@@ -234,7 +234,10 @@ enum Offer {
     /// The decision the recovered state already accepted.
     Accepted(Decision),
     /// A completed outcome, computed from its instant.
-    Selected(ExecutedOutcome, DateTime<Utc>),
+    Selected(
+        vala_verify::blocks::Retained<ExecutedOutcome>,
+        DateTime<Utc>,
+    ),
     /// A failure without an outcome.
     Failed(TerminalStatus, VerificationError),
 }
@@ -269,6 +272,7 @@ impl<'a> Frozen<'a> {
                 run_id,
                 verifier_version: &run.verifier_version,
                 card_uid: &run.card_uid,
+                subject: None,
                 owner_card_uid: owner(run),
                 group_id: run.group_id.as_ref(),
                 deployment_environment: run.deployment_environment.as_deref(),
@@ -562,7 +566,16 @@ impl VerifierRunner {
                     .await
             };
             match outcome {
-                EngineOutcome::Completed(outcome) => Offer::Selected(outcome, started_at),
+                EngineOutcome::Completed(mut outcome) => {
+                    // The input record owns the declared evidence; the
+                    // outcome keeps only the slots the engine added, whose
+                    // originals its output record stores.
+                    outcome
+                        .value
+                        .evidence
+                        .retain(|slot, _| !verifier.spec.inputs.contains_key(slot));
+                    Offer::Selected(outcome, started_at)
+                }
                 EngineOutcome::Terminal(status, error) => Offer::Failed(status, error),
                 EngineOutcome::Retry(error) if run.attempt >= run.max_attempts => {
                     Offer::Failed(TerminalStatus::Errored, error)
@@ -1257,6 +1270,7 @@ impl VerifierRunner {
                     &run.verifier_card_uid,
                     &run.card_uid,
                     status,
+                    None,
                     run.attribution,
                     occurred_at,
                 ),
@@ -1576,6 +1590,7 @@ impl VerifierRunner {
                 &run.verifier_card_uid,
                 &run.card_uid,
                 VerificationExecutionStatus::Running,
+                None,
                 run.attribution,
                 claim.claimed_at,
             ),
@@ -1713,9 +1728,8 @@ impl VerifierRunner {
 /// [`deliver`]. A decision whose persistence fails maps through
 /// [`state_failure`], and a lost lease settles nothing.
 ///
-/// The decision is an uncharged copy of the live state's terminal record,
-/// a small object graph covered by aggregate pressure. The selected
-/// decision drops once its result write is built, and that write is charged
+/// The selected decision holds its own charge for copied action buffers.
+/// It drops once its result write is built, and that write is charged
 /// only when [`deliver`] stages it, where the outbox takes its custody.
 async fn conclude(
     tenant: DataTenantId,
@@ -1729,7 +1743,7 @@ async fn conclude(
     let execution_id = frozen.run.execution_id;
     let decided = match offer {
         Offer::Accepted(decision) => Ok(decision),
-        Offer::Selected(outcome, started_at) => state.select(&outcome, started_at),
+        Offer::Selected(outcome, started_at) => state.select(outcome, started_at),
         Offer::Failed(status, error) => state.fail(execution_status(status), &error),
     };
     let decided = match decided {

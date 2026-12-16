@@ -17,7 +17,9 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use iceberg::spec::{DataFile, Datum, PrimitiveLiteral, PrimitiveType};
+use iceberg::spec::{
+    DataFile, Datum, Literal, PartitionSpec, PrimitiveLiteral, PrimitiveType, Struct, Transform,
+};
 
 use crate::catalog::TimePrecision;
 
@@ -130,6 +132,54 @@ impl EventTimeStatistics {
         ) {
             (Ok(min_micros), Ok(max_micros)) => Self::normalize(Some(min_micros), Some(max_micros)),
             (Err(defect), _) | (_, Err(defect)) => Self::Unusable(defect),
+        }
+    }
+
+    /// Decodes the interval one data file's time partition covers, by the
+    /// time column's field identity.
+    ///
+    /// A planned Iceberg scan task carries its manifest entry's partition
+    /// tuple but not its column bounds, so this is the time-column interval
+    /// Oracle knows for a published file before any footer is read: the
+    /// whole `day` or `hour` of the `Day` or `Hour` partition field whose
+    /// source is `field_id`. A spec with no such field, or a null partition
+    /// value, is [`EventTimeBoundsDefect::Missing`]; a value that is not an
+    /// integer ordinal, or an interval outside the microsecond domain, is
+    /// [`EventTimeBoundsDefect::Invalid`]. Both classes retain the file.
+    #[must_use]
+    pub fn from_partition(spec: &PartitionSpec, partition: &Struct, field_id: i32) -> Self {
+        let Some((transform, value)) = spec
+            .fields()
+            .iter()
+            .zip(partition.iter())
+            .find(|(field, _)| {
+                field.source_id == field_id
+                    && matches!(field.transform, Transform::Day | Transform::Hour)
+            })
+            .map(|(field, value)| (field.transform, value))
+        else {
+            return Self::Unusable(EventTimeBoundsDefect::Missing);
+        };
+        let width: i64 = if transform == Transform::Day {
+            86_400_000_000
+        } else {
+            3_600_000_000
+        };
+        let ordinal = match value {
+            None => return Self::Unusable(EventTimeBoundsDefect::Missing),
+            Some(Literal::Primitive(PrimitiveLiteral::Int(ordinal))) => i64::from(*ordinal),
+            Some(_) => return Self::Unusable(EventTimeBoundsDefect::Invalid),
+        };
+        let min_micros = ordinal.checked_mul(width);
+        let max_micros = min_micros.and_then(|min| min.checked_add(width - 1));
+        match (min_micros, max_micros) {
+            (Some(min), Some(max))
+                if DateTime::from_timestamp_micros(min).is_some()
+                    && DateTime::from_timestamp_micros(max).is_some() =>
+            {
+                Self::normalize(Some(min), Some(max))
+            }
+            _ => Self::Unusable(EventTimeBoundsDefect::Invalid),
         }
     }
 
@@ -246,6 +296,78 @@ mod tests {
         assert_eq!(
             EventTimeStatistics::normalize(None, None),
             EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing)
+        );
+    }
+
+    /// A day or hour partition of the time column bounds its file by the
+    /// whole period; another column's partition, a null value or a
+    /// non-integer value retains the file.
+    #[test]
+    fn time_partitions_bound_their_whole_period() {
+        use iceberg::spec::{NestedField, Schema, Type};
+
+        let schema = Schema::builder()
+            .with_fields([
+                NestedField::required(1, "event_time", Type::Primitive(PrimitiveType::Timestamptz))
+                    .into(),
+                NestedField::required(2, "host", Type::Primitive(PrimitiveType::String)).into(),
+            ])
+            .build()
+            .expect("schema builds");
+        let spec = |transform| {
+            PartitionSpec::builder(schema.clone())
+                .add_partition_field("host", "host", Transform::Identity)
+                .expect("identity field")
+                .add_partition_field("event_time", "event_time_part", transform)
+                .expect("time field")
+                .build()
+                .expect("spec builds")
+        };
+        let tuple = |value: Option<Literal>| {
+            Struct::from_iter([Some(Literal::string("github.com")), value])
+        };
+        let day = 20_500_i64;
+        assert_eq!(
+            EventTimeStatistics::from_partition(
+                &spec(Transform::Day),
+                &tuple(Some(Literal::int(20_500))),
+                1
+            ),
+            EventTimeStatistics::Bounded {
+                min_micros: day * 86_400_000_000,
+                max_micros: (day + 1) * 86_400_000_000 - 1
+            }
+        );
+        assert_eq!(
+            EventTimeStatistics::from_partition(
+                &spec(Transform::Hour),
+                &tuple(Some(Literal::int(7))),
+                1
+            ),
+            EventTimeStatistics::Bounded {
+                min_micros: 7 * 3_600_000_000,
+                max_micros: 8 * 3_600_000_000 - 1
+            }
+        );
+        assert_eq!(
+            EventTimeStatistics::from_partition(
+                &spec(Transform::Day),
+                &tuple(Some(Literal::int(1))),
+                2
+            ),
+            EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing)
+        );
+        assert_eq!(
+            EventTimeStatistics::from_partition(&spec(Transform::Day), &tuple(None), 1),
+            EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing)
+        );
+        assert_eq!(
+            EventTimeStatistics::from_partition(
+                &spec(Transform::Day),
+                &tuple(Some(Literal::long(1))),
+                1
+            ),
+            EventTimeStatistics::Unusable(EventTimeBoundsDefect::Invalid)
         );
     }
 

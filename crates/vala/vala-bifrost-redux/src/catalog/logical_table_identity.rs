@@ -28,7 +28,8 @@ impl<'a> LogicalTableIdentity<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`LogicalTableIdentityError::InvalidTenant`] for the system owner,
+    /// Returns [`LogicalTableIdentityError::InvalidTenant`] for the system owner
+    /// on any table but its server diagnostic spans,
     /// [`LogicalTableIdentityError::TenantMismatch`] when the binding tenant is
     /// foreign to the authenticated operation,
     /// [`LogicalTableIdentityError::InvalidTableName`] for an unsafe table
@@ -39,8 +40,15 @@ impl<'a> LogicalTableIdentity<'a> {
         binding_tenant: &'a DataTenantId,
         table: &'a TableRef,
     ) -> Result<Self, LogicalTableIdentityError<()>> {
-        if *authenticated_tenant == DataTenantId::SYSTEM_OWNER
-            || *binding_tenant == DataTenantId::SYSTEM_OWNER
+        // The system owner reads only its server diagnostic spans, under the
+        // server-built platform authority; its audit log and every other
+        // table stay unreadable.
+        let diagnostic_read = *authenticated_tenant == DataTenantId::SYSTEM_OWNER
+            && *binding_tenant == DataTenantId::SYSTEM_OWNER
+            && table.reads_as_system_owner();
+        if !diagnostic_read
+            && (*authenticated_tenant == DataTenantId::SYSTEM_OWNER
+                || *binding_tenant == DataTenantId::SYSTEM_OWNER)
         {
             return Err(LogicalTableIdentityError::InvalidTenant);
         }
@@ -387,21 +395,34 @@ mod tests {
         ));
     }
 
-    /// Foreign and system-owner tenants fail before projection planning.
+    /// Foreign tenants fail before projection planning, and the system owner
+    /// fails on every table but its diagnostic spans, whichever side names it.
     #[test]
     fn logical_table_identity_rejects_foreign_and_system_owner_tenants() {
         let tenant = DataTenantId::new_v7();
         let foreign = DataTenantId::new_v7();
         let nil = DataTenantId::SYSTEM_OWNER;
-        let table = table();
+        let spans = table();
         assert!(matches!(
-            LogicalTableIdentity::try_new(&tenant, &foreign, &table),
+            LogicalTableIdentity::try_new(&tenant, &foreign, &spans),
             Err(LogicalTableIdentityError::TenantMismatch)
         ));
-        assert!(matches!(
-            LogicalTableIdentity::try_new(&nil, &nil, &table),
-            Err(LogicalTableIdentityError::InvalidTenant)
-        ));
+        assert!(LogicalTableIdentity::try_new(&nil, &nil, &spans).is_ok());
+        for (authenticated, binding) in [(&nil, &tenant), (&tenant, &nil)] {
+            assert!(matches!(
+                LogicalTableIdentity::try_new(authenticated, binding, &spans),
+                Err(LogicalTableIdentityError::InvalidTenant)
+            ));
+        }
+        for other in [
+            TableRef::new(BifrostNamespace::Audit, "audit_log"),
+            TableRef::new(BifrostNamespace::Traces, "logs"),
+        ] {
+            assert!(matches!(
+                LogicalTableIdentity::try_new(&nil, &nil, &other),
+                Err(LogicalTableIdentityError::InvalidTenant)
+            ));
+        }
     }
 
     /// Unsafe logical names fail without creating a physical projection.

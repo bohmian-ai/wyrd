@@ -11,6 +11,9 @@ mod pg_approvals;
 /// Rust-owned opaque browser sessions through `/auth/browser`.
 mod pg_browser_sessions;
 mod pg_card_declaration_route;
+/// The server Citation Index across evidence views, citation validation,
+/// storage, and restarts.
+mod pg_citation_index;
 /// The code-review pipeline over Wyrd object storage and Postgres cache custody.
 mod pg_code_review_cache;
 mod pg_deferred_evidence;
@@ -18,9 +21,17 @@ mod pg_deferred_evidence;
 /// The durable publication backend of queued Verifier work.
 #[cfg(feature = "test-support")]
 mod pg_durable_verifier_work;
+// Arms one-shot query faults, which exist only under `test-support`.
+/// Experiment tracking reads and recording over real Postgres and Bifrost.
+#[cfg(feature = "test-support")]
+mod pg_experiment_tracking;
+/// Experiment workspace end-to-end UI journey over real Postgres, Bifrost, and storage.
+mod pg_experiment_ui_e2e;
 // Inspects recovered WAL state through `replay_wal_directory`, which exists only
 // under `vala-bifrost-redux/test-support`; this crate's `test-support` feature
 // forwards it.
+/// Saved queries, charts and dashboards over the authenticated HTTP routes.
+mod pg_analytics;
 /// The GitHub installation token facility against the GitHub App mock.
 mod pg_github_connection;
 /// GitHub Check and review delivery of pull request executions.
@@ -32,6 +43,8 @@ mod pg_grpc_ingest_smoke;
 mod pg_grpc_smoke;
 /// Registered Artifact evidence and code through the hosted runtime.
 mod pg_hosted_artifacts;
+/// Hosted Agent context compaction, recovery, and authority journeys.
+mod pg_hosted_compaction;
 /// Uploaded verification Files through the hosted evidence reader.
 mod pg_hosted_files;
 mod pg_merge_http_protected;
@@ -42,6 +55,8 @@ mod pg_operator_delivery;
 /// Principal discovery and Role assignment over the authenticated HTTP routes.
 mod pg_principal_roles;
 mod pg_router_smoke;
+/// Browser RUM admission against tenant resource budgets.
+mod pg_rum_admission;
 mod pg_verification_routes;
 // Arms one-shot query faults, which exist only under `test-support`.
 #[cfg(feature = "test-support")]

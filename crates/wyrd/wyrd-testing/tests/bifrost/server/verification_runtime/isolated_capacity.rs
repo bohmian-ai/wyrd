@@ -98,7 +98,10 @@ fn reply(request: &Request) -> ResponseTemplate {
             "tool_calls": [{
                 "id": "w1",
                 "type": "function",
-                "function": { "name": "fs_write", "arguments": arguments.to_string() },
+                "function": {
+                    "name": "wyrd_tool",
+                    "arguments": json!({ "tool": "fs.write", "arguments": arguments }).to_string(),
+                },
             }],
         }));
     }

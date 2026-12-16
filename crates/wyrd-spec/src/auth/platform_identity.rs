@@ -238,6 +238,29 @@ pub struct PlatformPrincipalSummary {
 pub struct PlatformPrincipalListResponse {
     /// Principals, newest first.
     pub principals: Vec<PlatformPrincipalSummary>,
+    /// `after` for the next page; `null` when no further principal exists.
+    #[serde(default)]
+    pub next: Option<PrincipalId>,
+}
+
+/// Query of `GET /platform/admins`: keyset paging, newest first. Without
+/// `limit` every principal is listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct PlatformPrincipalQuery {
+    /// Page size between 1 and 200; every row when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 200))]
+    #[cfg_attr(feature = "server", param(minimum = 1, maximum = 200))]
+    pub limit: Option<u32>,
+    /// Last `principal_id` of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<PrincipalId>,
+    /// `false` leaves deleted principals out; omitted or `true` lists them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_deleted: Option<bool>,
 }
 
 /// Change whether a platform principal may act.

@@ -13,5 +13,5 @@ spec:
     model: gpt-4o
     messages:
       - role: user
-        content: "POLICY JUDGE: read /inputs/policy.json with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}"
+        content: "POLICY JUDGE: read /inputs/policy.pdf with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}"
     response_format: verdict

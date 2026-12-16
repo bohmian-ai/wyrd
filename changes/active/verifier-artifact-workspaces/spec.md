@@ -1,6 +1,6 @@
 ---
 id: SPEC-verifier-artifact-workspaces
-revision: 3
+revision: 4
 status: approved
 ---
 
@@ -13,28 +13,27 @@ files a Verifier's Agent can access and where they appear. The same Artifact
 version can serve multiple Verifiers. An Agent receives application output at
 execution time and uses explicitly declared tools to inspect its attachments.
 
-Publication accepts arbitrary bytes. Optional client-side extraction prepares
-readable files once before upload. Those outputs are ordinary versioned Artifact
-files, not a cache. Mounting does not extract them again. Ordinary filesystem
-tools read, search, and list; a separate extraction tool performs conversion.
+Publication accepts arbitrary bytes and stores them unchanged; clients never
+parse or add files. Mounting does not extract. Ordinary filesystem tools read,
+search, and list; their evidence view reads a supported document's canonical
+units through the server Citation Index, and a separate extraction tool writes
+conversion output on request.
 
 For example:
 
 ```sh
-wyrd artifact upload ./references --name shared-references --extract
+wyrd artifact upload ./references --name shared-references
 ```
 
-The Artifact preserves the supplied paths and adds generated files:
+The Artifact preserves the supplied paths:
 
 ```text
 rules.xlsx
 notes.md
-extracted/rules.xlsx.json
-extracted/notes.md.json
 ```
 
 A user discovers these paths from upload output or Artifact inventory, then
-selects a stored directory with the existing Artifact selector shape:
+selects a stored file or directory with the existing Artifact selector shape:
 
 ```yaml
 workspace:
@@ -44,36 +43,34 @@ workspace:
         kind: Artifact
         name: shared-references
         version: 0.1.0
-      path: extracted
   /inputs/application-output: inputs.output
 ```
 
 Here `0.1.0` stands for the exact version returned by publication. The Agent sees
-`/inputs/policy/rules.xlsx.json` and can read it directly. It needs no knowledge
-of the Artifact's stored `extracted/` convention. The originals are not mounted
-unless selected separately. Existing registered and inline Agent forms remain.
+`/inputs/policy/rules.xlsx` and can search and read it in evidence view on its
+first tool turn. Existing registered and inline Agent forms remain.
 
 ## Rationale, cost, and limits
 
 Keep declaration, versioning, storage, dependency resolution, and hosted
-workspaces in their existing owners. Preparing extraction before registration
-lets originals and outputs enter one initial manifest; the server does not need
-to append files to an immutable activated Artifact. Existing storage, hashes,
-download, and deletion cover all declared files equally.
+workspaces in their existing owners. Existing storage, hashes, download, and
+deletion cover all declared files equally.
 
-Reuse the existing Rust parser implementation in a client-compatible shared
-owner for upload preparation, explicit server extraction actions, citation
-validation, and the new Agent extraction tool. Do not create separate Python or
-JavaScript parser stacks. This adds parser code to native SDK packages; no new
-Cargo feature, parser implementation, or extraction cache is required.
+The existing Rust parser implementation is server-owned (`wyrd-extract`) and
+serves explicit extraction actions, Artifact inspection, `fs.extract`, evidence
+views and citation validation. Clients carry no parser. Evidence views and
+citation validation share one persistent, tenant-scoped Citation Index of its
+canonical output, as
+[server citation index revision 1](../server-citation-index/spec.md) specifies;
+that approved revision supersedes this spec's client-side extraction, shared
+client parser and no-extraction-cache direction.
 
-The deliberate public changes are optional upload extraction, inspectable output
-mapping, Artifact file/directory workspace selection, ordinary filesystem-tool
-semantics, and an explicit `fs.extract` tool available to steps and checks.
-Existing callers relying on implicit document parsing must migrate within this
-change. This work does not add formats, rendering/OCR, provider-native upload,
-server-certified client transformations, or original-document citation mapping
-for uploaded prepared JSON.
+The deliberate public changes are Artifact file/directory workspace selection,
+ordinary filesystem-tool semantics, and an explicit `fs.extract` tool available
+to steps and checks. Existing callers relying on implicit document parsing must
+migrate within this change. This work does not add formats, rendering/OCR,
+provider-native upload, or original-document citation mapping for manually
+uploaded JSON.
 
 ## Requirements
 
@@ -118,7 +115,7 @@ for uploaded prepared JSON.
   relative to its selected root beneath the destination. Reject missing,
   traversal and conflicting destination paths, including file/directory conflicts.
   The same source may be mounted at distinct nonconflicting destinations.
-  Do not silently select originals, generated files, or both. Existing singleton
+  Do not silently select files beyond the selector. Existing singleton
   path-omission rules on other Artifact consumers do not change. Callers cannot
   replace fixed attachments via execution input or route overrides. Stage only
   the selected inventory files, unchanged; do not infer parsing or archive
@@ -138,16 +135,18 @@ for uploaded prepared JSON.
 
 - **REQ-007 — Filesystem semantics.** `fs.list` lists workspace paths/metadata
   without parsing contents. `fs.read(path, start?)` opens the selected file and
-  returns bounded UTF-8 text with existing resumable pagination; it does not
-  dispatch a document parser or read directories recursively. Invalid/binary
-  text contents and directory reads fail explicitly. `fs.search` searches visible
-  text files with the grep-style behavior in REQ-013 and no binary-document
-  extraction. It does not expose unselected files.
+  returns bounded UTF-8 text with existing resumable pagination; in its default
+  file view it does not dispatch a document parser or read directories
+  recursively. Invalid/binary text contents and directory reads fail explicitly.
+  `fs.search` searches visible text files with the grep-style behavior in REQ-013
+  and, in file view, no binary-document extraction. Evidence view follows the
+  server citation index spec. It does not expose unselected files.
   Original line positions describe the actual text file read, including JSON
   source text. Update descriptors, schemas, prompts and callers to these rules.
 - **REQ-008 — Evidence and citations.** Include fixed attachments in existing
-  evidence/source reachability. Uploaded generated JSON is its own registered
-  evidence; citations identify that file, not the document it was derived from.
+  evidence/source reachability. A manually uploaded JSON file is its own
+  registered evidence; citations identify that file, not any document it was
+  derived from.
   Ordinary read/search line locators are verified against actual registered text
   bytes. Existing extraction-specific original locations remain valid under the
   original extractor's rules. `/work` files are scratch, never independent
@@ -157,7 +156,7 @@ for uploaded prepared JSON.
 - **REQ-011 — Explicit Agent extraction.** Add `fs.extract` to the existing
   built-in tool catalog, permissions and generic provider-name projection.
   Required arguments are `path` and `output_path`. It reads one file from the
-  existing workspace, runs the shared extractor, and writes its existing
+  existing workspace, runs the server extractor, and writes its existing
   `ExtractOutput` JSON under `/work`. The bounded response contains
   `output_path`, original `sources` using existing source IDs (empty for scratch
   input), and `extractor_version`. The Agent can then read/search the output as
@@ -196,49 +195,28 @@ for uploaded prepared JSON.
   distinct from an invalid pattern. Larger context is obtained through fs.read.
   Update tool schemas, descriptors, SDK contracts and examples consistently.
 
-For example, after mounting selected extracted files, an Agent can call:
+For example, after mounting selected files, an Agent can call:
 
 ```json
-{"query":"refund|reimbursement","regex":true,"path":"/inputs/policy","glob":"*.json"}
+{"query":"refund|reimbursement","regex":true,"path":"/inputs/policy","glob":"*.md"}
 ```
 
 It then reads a matching file, optionally queries evidence, and returns its
 existing structured result through the same Agent loop. Regex mode adds content
 matching, not shell evaluation or document parsing.
 
-### Optional preparation before upload
+### Superseded upload preparation
 
-- **REQ-009 — Client-side opt-in.** CLI `--extract` and SDK named `extract`
-  argument default to false. When enabled, run the shared extractor locally
-  before declaring the Artifact. Prepare supported files in temporary storage,
-  leaving the source tree untouched. Preserve unsupported files as originals
-  and report them as unextracted. Corrupt supported files, extraction limit
-  failures, and output conflicts fail preparation before registration. Do not
-  publish a helper-generated output paired with different original bytes if a
-  source changes during preparation/transfer. Apply the shared bounded defaults
-  through existing hashing/transfer checks. Submit originals and outputs together;
-  do not add a server post-upload transformation or finalization lifecycle.
-- **REQ-010 — Output naming and discovery.** Source `P` produces
-  `extracted/P.json`, retaining its original extension and relative directories.
-  Extract only the supplied source snapshot, not outputs the helper generates.
-  Reject generated-path/ancestor collisions rather than rename or overwrite.
-  The helper records its report in existing typed `ArtifactSpec.metadata` under
-  `extraction`: `version` is the extractor version; `files` lists `{source,
-  output}` path pairs; `skipped` lists unsupported source paths. Represent these
-  using existing NonSecretValue object/list/string values; do not duplicate
-  sizes/digests there. With extraction enabled, refuse caller-supplied
-  `metadata.extraction` rather than overwrite it. These remain client-submitted
-  claims, not server attestations. CLI human output displays generated/skipped
-  paths. CLI JSON and SDK success keep the exact CardRef return; public
-  `Cards.list_artifacts` and `wyrd artifact files` expose the existing inventory
-  using existing selection/response conventions. Inventory plus Card metadata
-  make extraction outputs discoverable later, with no new endpoint or receipt
-  wrapper. Without extraction, ordinary submitted files/metadata remain ordinary
-  Artifact content and receive no claimed transformation certification.
-- **REQ-012 — One parser implementation.** Share the existing Rust Extraction
-  implementation and ExtractOutput with upload authoring and server consumers.
-  Remove its server-runtime coupling at the shared boundary; libraries at the
-  client tier must not import the server or Vala block executor. Reuse the
+- **REQ-009, REQ-010 — Superseded.** Client-side upload extraction (CLI
+  `--extract`, SDK `extract`) and helper-generated `extracted/P.json` outputs
+  with a `metadata.extraction` report are removed by
+  [server citation index revision 1](../server-citation-index/spec.md)
+  REQ-006. Upload publishes originals only; previously uploaded files remain
+  ordinary inventory.
+- **REQ-012 — One parser implementation.** The existing Rust Extraction
+  implementation and its heavy parser dependencies live in the server-owned
+  `wyrd-extract` crate, serving every server consumer through the canonical
+  `wyrd-spec` ExtractOutput; client-tier libraries carry no parser. Reuse the
   existing parser dependency stack and extractor version. Correct current
   mount-time/read-time implicit parsing instead of preserving it under a new
   name. Update all affected SDK fixtures, prompts, examples and tests; preserve
@@ -248,7 +226,7 @@ matching, not shell evaluation or document parsing.
 
 - **INV-001 — Immutable identity.** Bind exact versions with UID consistency;
   never follow latest/ranges or retarget an existing binding after publication.
-  Original and generated entries share ordinary Artifact version/deletion rules.
+  Every entry shares ordinary Artifact version/deletion rules.
 - **INV-002 — Caller authority.** Use the accepted caller's tenant and existing
   `cards:read`/`cards:write` grants, plus each tool's `tool:invoke` grant.
   An application authenticated as a Service principal uses that principal;
@@ -263,9 +241,10 @@ matching, not shell evaluation or document parsing.
   Unsupported extraction does not prevent plain upload, byte mounting or use
   by another suitable tool. Preserve cleanup on success, failure and cancellation.
 - **INV-004 — Existing owners.** Keep contracts in wyrd-spec, durable storage in
-  existing server owners, upload orchestration in Cards, shared parsing at a
-  client-compatible owner, and thin SDK projections. No new binding DSL, scope
-  root, cache, storage lifecycle, endpoint, result schema, parser implementation,
+  existing server owners, upload orchestration in Cards, parsing in the
+  server-owned `wyrd-extract` crate, and thin SDK projections. No new binding
+  DSL, scope root, storage lifecycle, endpoint, result schema, parser
+  implementation, or cache beyond the Citation Index,
   provider upload path or unrelated capability. Reuse installed dependencies and
   existing owners first; additional dependencies, Cargo features or migrations
   need source-backed justification, not an automatic spec stop. Changes to
@@ -273,7 +252,7 @@ matching, not shell evaluation or document parsing.
   spec review. Existing MCP Card discovery stays read-only; no MCP upload tool.
 
 Code action/check data contracts, standalone Agent hosting, extraction
-attestation, original-document mapping for prepared JSON, new file formats and
+attestation, original-document mapping for manually uploaded JSON, new file formats and
 SDK size optimization and shell execution are outside scope.
 
 ## Acceptance and credible evidence
@@ -282,14 +261,14 @@ SDK size optimization and shell execution are outside scope.
 |---|---|
 | AC-001 | Publish a file and nested collection before any consumer. Returned identity is Active; inventory/pull preserve selected source bytes and names. Unchanged, changed and exact-pin submissions follow existing version rules. |
 | AC-002 | Two Verifiers, using registered/inline Agent forms, select files/subdirectories from the same exact Artifact. Only requested contents appear at chosen paths. Dependency identity persists after a new version; omitted workspace path explicitly selects the collection, while other consumer singleton rules regress unchanged. |
-| AC-003 | Python uploads with extraction, discovers generated paths, creates a Service with a bound Verifier, then verifies through that Service. Its Agent check reads only selected prepared files with an explicitly declared tool and returns a valid citation to that registered file. |
+| AC-003 | Python uploads original files, discovers their paths, creates a Service with a bound Verifier, then verifies through that Service. Its Agent check reads only selected files with an explicitly declared tool and returns a valid citation to that registered file. |
 | AC-004 | The mock gateway requests the mounted path and accepts judgment only after the real tool response carries a fresh uploaded marker under the matching call ID. The marker is absent from prompts/input and fixed responder answers. Bad paths, denied tools and read errors cannot produce the successful transcript. |
 | AC-005 | Cross-tenant/denied access, wrong kind/UID, inactive/missing references, corrupt bytes, path conflicts, replacement attempts and limit failures are refused without protected content reaching tools/model. Audit and cleanup persist. |
 | AC-006 | Opaque bytes mount/list and reach existing sandbox processing without parsing. Ordinary text/JSON read/search returns actual text lines, with bounded pagination. No directory read or mount invokes extraction; unselected originals are neither staged nor parsed. |
-| AC-007 | Rust/TypeScript and CLI ship equivalent upload, optional preparation, inventory, selection, tool and Service-bound behavior. Types/exports/stubs and generated contracts agree. Existing explicit-extract and building-block journeys adapt without losing required behavior. |
-| AC-008 | Opt-in upload generates deterministic `extracted/P.json` files plus typed source/output/version/skipped metadata before registration. Pull preserves originals and outputs. Unsupported inputs are reported; malformed supported inputs, collisions and source mutation cannot yield a misleading successful publication. Repeated runs read stored outputs without re-extraction. |
+| AC-007 | Rust/TypeScript and CLI ship equivalent upload, inventory, selection, tool and Service-bound behavior. Types/exports/stubs and generated contracts agree. Existing explicit-extract and building-block journeys adapt without losing required behavior. |
+| AC-008 | Superseded with REQ-009 and REQ-010; removal of upload preparation and server extraction reuse are accepted under [server citation index revision 1](../server-citation-index/spec.md). |
 | AC-009 | An Agent explicitly invokes fs.extract, reads its written JSON, and receives source/version information. Single-file, no-overwrite, confinement, malformed/unsupported input, output limits and partial-file cleanup are enforced by the real host. |
-| AC-010 | Ordinary text citations use actual registered line locations; prepared JSON citations identify that JSON. Original extraction citations still validate with existing locators; scratch-file locations and fabricated derivation claims cannot impersonate original evidence. |
+| AC-010 | Ordinary text citations use actual registered line locations; uploaded JSON citations identify that JSON. Original extraction citations still validate with existing locators; scratch-file locations and fabricated derivation claims cannot impersonate original evidence. |
 | AC-011 | Search nested selected inputs and scratch across many files using literal/regex, path and glob filters, both case modes, and actual line locations. Invalid patterns differ from no matches; binary files are skipped, hidden selected files remain searchable, limits report truncation, and unselected files remain invisible. A real search → read → query → final sequence proves reuse of the bounded Agent loop and declared/principal-authorized tools. |
 
 Only the model upstream is mocked in journeys. Registration, storage, Service
@@ -298,7 +277,8 @@ real. The mock proves data access/orchestration, not model judgment quality.
 
 ## Authority, approval, and revision history
 
-Revision 2 remains the record of the approved artifact/extraction direction.
+Revision 2 remains the record of the approved artifact/extraction direction,
+as revised by revision 4.
 Revision 3 was explicitly approved by the user on 2026-10-26, including the
 regex/grep expansion and public search arguments/defaults specified above.
 There are no open material decisions. Approval does not start implementation.
@@ -306,8 +286,7 @@ There are no open material decisions. Approval does not start implementation.
 The approved direction carried forward is:
 
 - independent reusable Artifact upload through existing Card lifecycle/identity;
-- optional client-side extraction, stored as ordinary files under `extracted/`;
-- user-selected original/generated files or directories at chosen mount paths;
+- user-selected files or directories at chosen mount paths;
 - ordinary read/search/list and separate explicit extraction using existing tools;
 - existing references, result contracts, authorization and repeated Agent loop;
 - the Python Service-bound journey with real tools and a mocked model upstream.
@@ -338,3 +317,10 @@ remains [security posture](../../../architecture/wyrd-security-posture.md),
 - Revision 3 — approved grep-style multi-file regex search; records the subsequent
   approved authorization/destination/implementation corrections and explicitly
   keeps shell execution outside this change.
+- Revision 4 — reconciles this spec with the approved
+  [server citation index revision 1](../server-citation-index/spec.md), the
+  source of the superseding extraction and cache direction: client-side upload
+  extraction and `extracted/` outputs (REQ-009, REQ-010, AC-008) are removed,
+  parsing is server-owned, and supported `/inputs` documents have an evidence
+  view through the Citation Index. Artifact selection, lifecycle and security
+  promises are unchanged. It adds no decision beyond that approved revision.

@@ -240,6 +240,7 @@ impl VerificationControl<'_> {
                     caller.clone(),
                     *blocks.limits(),
                     blocks.resources().memory().clone(),
+                    Arc::clone(blocks.index()),
                 ))
             }
             _ => None,

@@ -57,13 +57,14 @@ const ORACLE_SCRATCH_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Rows in each tenant's bounded Interactive table.
 ///
 /// Small enough to stay a flat sub-second scan admission classifies
-/// Interactive, and large enough that its encoded result cannot fit in the
+/// Interactive: one ingest chunk inside one Scribe file candidate of 102,400
+/// rows, so the table publishes one object. Large enough that its encoded result cannot fit in the
 /// transport's buffers. The second half is what makes the observation window
 /// real rather than racy: a result that fits in a socket buffer lets the server
 /// finish and release the query before the client has sampled anything, so the
 /// window would observe an already-completed query. This size makes the
 /// undrained client the thing holding the query open.
-const INTERACTIVE_ROWS: i64 = 200_000;
+const INTERACTIVE_ROWS: i64 = 100_000;
 
 /// Distinct `filter_key` groups in a bounded Interactive table.
 const INTERACTIVE_GROUPS: i64 = 1_000;
@@ -225,6 +226,8 @@ async fn prove_lowest_rung_contention() -> Result<(), JourneyError> {
                      JOIN bifrost.bifrost.{right} AS r ON l.id = r.id GROUP BY l.id"
                 ),
                 deadline_ms: Some(ANALYTICAL_DEADLINE_MS),
+                profile: false,
+                row_limit: None,
             },
         )
         .await?;
@@ -390,6 +393,8 @@ async fn prove_interactive_window(
             // counted, not ordered.
             sql: format!("SELECT id, filter_key FROM bifrost.bifrost.{table}"),
             deadline_ms: Some(INTERACTIVE_DEADLINE_MS),
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let probe = tokio::time::timeout(OBSERVATION_DEADLINE, capture.wait_resource_probe())
@@ -753,7 +758,8 @@ fn accept_frame(
 /// surface uses and then frozen and published, so the files a later query reads
 /// are ones this cluster's own Scribe encoded. Ids `0..rows` are split into
 /// `objects` contiguous ranges, each flushed on its own so it publishes as one
-/// object. Query class follows that layout, not the statement's operators: a
+/// object while it fits one Scribe file candidate of 102,400 rows; a larger
+/// range seals several. Query class follows that layout, not the statement's operators: a
 /// table of more than one object distributes as Analytical, while a
 /// one-object table is one partition with no repartition and so no stage
 /// boundary, and stays on the leader as Interactive.
@@ -1318,6 +1324,8 @@ async fn prove_memory_refusal_preserves_health() -> Result<(), JourneyError> {
                 params: Vec::new(),
                 sql: format!("SELECT id FROM bifrost.bifrost.{table}"),
                 deadline_ms: Some(REFUSAL_HOLDER_DEADLINE_MS),
+                profile: false,
+                row_limit: None,
             })
             .await
             .map_err(|error| format!("holder query {index}: {error}"))?;
@@ -1391,6 +1399,8 @@ async fn prove_memory_refusal_preserves_health() -> Result<(), JourneyError> {
             params: Vec::new(),
             sql: format!("SELECT id FROM bifrost.bifrost.{table}"),
             deadline_ms: Some(REFUSAL_QUERY_DEADLINE_MS),
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut served = 0_u64;
@@ -1437,6 +1447,8 @@ async fn drain_query_within(query: &Bifrost, sql: &str, deadline_ms: i64) -> Res
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(deadline_ms),
+            profile: false,
+            row_limit: None,
         })
         .await
         .map_err(|error| {
@@ -1538,6 +1550,8 @@ async fn prove_memory_failure_is_query_local() -> Result<(), JourneyError> {
         params: Vec::new(),
         sql: format!("SELECT id FROM bifrost.bifrost.{table}"),
         deadline_ms: Some(REFUSAL_QUERY_DEADLINE_MS),
+        profile: false,
+        row_limit: None,
     };
 
     let mut siblings = Vec::new();
@@ -1828,6 +1842,8 @@ async fn hold_envelope(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(REFUSAL_HOLDER_DEADLINE_MS),
+            profile: false,
+            row_limit: None,
         })
         .await
         .map_err(|error| format!("parked query was not admitted: {error}"))?;
@@ -2203,6 +2219,8 @@ async fn prove_queue_is_fifo_and_tenant_rotated() -> Result<(), JourneyError> {
             params: Vec::new(),
             sql: scheduling_interactive_sql(&tables[tenant]),
             deadline_ms: Some(QUEUED_QUERY_DEADLINE_MS),
+            profile: false,
+            row_limit: None,
         };
         let granted_tx = granted_tx.clone();
         waiters.insert(
@@ -2854,6 +2872,8 @@ async fn grpc_query(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: Some(deadline_ms),
+            profile: false,
+            row_limit: None,
         }),
     );
     request.metadata_mut().insert(
@@ -2945,6 +2965,8 @@ async fn prove_query_waits_for_a_shared_lane() -> Result<(), JourneyError> {
                     sql,
                     deadline_ms: Some(60_000),
                     params: Vec::new(),
+                    profile: false,
+                    row_limit: None,
                 })
                 .await?;
             let mut rows = 0;
@@ -3032,6 +3054,8 @@ async fn prove_open_query_holds_no_lane() -> Result<(), JourneyError> {
             sql: format!("SELECT id, substr(unused_payload, 1, 1024) AS payload FROM {fqn}"),
             deadline_ms: Some(60_000),
             params: Vec::new(),
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let first = stream

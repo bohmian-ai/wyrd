@@ -232,6 +232,10 @@ export interface ServerOptions {
   readonly googleIssuer?: string;
   /** Start a fresh server for every test instead of one per story file. */
   readonly perTest?: boolean;
+  /** Self-collect the server's safe diagnostics, as `WYRD_SELF_COLLECT_SERVER_TRACES` does. */
+  readonly selfCollectServerTraces?: boolean;
+  /** The Prometheus-compatible HTTP API base the platform metric panels read. */
+  readonly platformMetricsUrl?: string;
 }
 
 /**
@@ -279,6 +283,8 @@ export function serverTest(options: ServerOptions = {}) {
           githubApp: options.githubApp,
           verifyTimeoutMs: options.verifyTimeoutMs,
           googleIssuer: options.googleIssuer,
+          selfCollectServerTraces: options.selfCollectServerTraces,
+          platformMetricsUrl: options.platformMetricsUrl,
         });
         deploy(server);
         await use(server);

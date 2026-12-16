@@ -30,10 +30,11 @@ use wyrd_client::cards::Declarable;
 use wyrd_client::verify::{
     Action, Agent, AgentRunConfigSpec, Artifact, ArtifactFile, Audit, Binding, CardDefinition,
     CardRef, Check, CodeSource, ComparisonOperator, Component, Data, Experiment, FieldValue,
-    InputSlot, Mcp, Model, Operator, Requirement, Service, Step, Table, Trigger, Verifier,
+    InputSlot, Mcp, Model, Operator, Requirement, Service, Step, Table, Trigger, VerdictTransform,
+    Verifier,
 };
-use wyrd_spec::ExecutionRoute;
 use wyrd_spec::envelope::CardKind;
+use wyrd_spec::{ExecutionRoute, ToolSource};
 
 use crate::observe::{invalid_argument, json_value};
 use crate::operators::to_python;
@@ -48,6 +49,39 @@ type Convert<T> = fn(&str, &Bound<'_, PyAny>) -> PyResult<T>;
 /// represent `value`.
 fn json(field: &str, value: &Bound<'_, PyAny>) -> PyResult<Value> {
     Ok(json_value(value.py(), field, value)?)
+}
+
+/// `value` as a canonical verdict transform: a `wyrd.verify` transform model
+/// or its canonical mapping, typed now so a malformed policy is refused where
+/// it is written and the stored form is the canonical one.
+///
+/// # Errors
+/// Raises `WYRD_SPEC_400_VALIDATION` naming `field` when `value` is not a
+/// transform's JSON form or breaks a rule the policy alone decides, such as
+/// `fail_at` at or above `pass_at`.
+fn transform(field: &str, value: &Bound<'_, PyAny>) -> PyResult<VerdictTransform> {
+    Ok(VerdictTransform::authored(field, json(field, value)?)
+        .map_err(wyrd_utils::py::WyrdPyError::from)?)
+}
+
+/// Refuse `value`, a `wyrd.verify` transform model or its canonical mapping,
+/// as a `verdict_transform` breaking a rule the policy alone decides; the
+/// typed models run this when they are constructed.
+///
+/// # Errors
+/// As [`transform`].
+#[pyfunction]
+fn validate_verdict_transform(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    transform("verdict_transform", value).map(drop)
+}
+
+/// Register [`validate_verdict_transform`] on the root native module, which
+/// the pure-Python transform models import and whose stub declares it.
+///
+/// # Errors
+/// Returns `PyO3` registration errors.
+pub(crate) fn register_verdict_transform(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(validate_verdict_transform, module)?)
 }
 
 /// `value` as a Python string.
@@ -177,7 +211,7 @@ pub(crate) fn declarable(value: &Bound<'_, PyAny>) -> Option<Declarable<'static>
 /// A value at any authoring position: a Card, which becomes a sibling
 /// reference; an authoring or `wyrd.cards` `CardRef`, which stays external;
 /// an original `wyrd.prompt.Prompt`, held inline; a canonical
-/// `ComparisonOperator`, `ExecutionRoute` or `AgentRunConfig`; any other
+/// `ComparisonOperator`, `ExecutionRoute`, `ToolSource` or `AgentRunConfig`; any other
 /// authoring value; a `dict` or `list` composed entry by entry, so these may
 /// stand anywhere inside it; or plain JSON, such as a reference string.
 ///
@@ -228,6 +262,7 @@ fn nested(field: &str, value: &Bound<'_, PyAny>, depth: usize) -> PyResult<Field
     values!(
         PyComparisonOperator,
         PyExecutionRoute,
+        PyToolSource,
         PyAgentRunConfig,
         PyCardRef,
         PyArtifactFile,
@@ -658,7 +693,10 @@ card_class! {
     /// An Agent Card: a prompt run through an execution route with tools.
     PyAgent(Agent) = "Agent" {
         one { prompt: field, execution_route: field, run_config: field }
-        list { tool_names, add_tool_name: string, verified_by, add_verified_by: binding }
+        list {
+            tool_names, add_tool_name: string, tool_sources, add_tool_source: field,
+            verified_by, add_verified_by: binding
+        }
         map {}
     }
 }
@@ -732,16 +770,6 @@ card_class! {
         })
     }
 
-    /// Set whether supported documents are extracted beside their originals
-    /// when the local source is published; returns this Artifact.
-    fn extract(slf: Bound<'_, Self>, extract: bool) -> Bound<'_, Self> {
-        {
-            let mut this = slf.borrow_mut();
-            this.inner = this.inner.clone().extract(extract);
-        }
-        slf
-    }
-
     /// Select the fixed file or directory prefix `path` of this exact
     /// Artifact version; a local Artifact is published first.
     fn file(&self, path: String) -> PyArtifactFile {
@@ -770,23 +798,21 @@ card_class! {
 }
 
 card_class! {
-    /// An Experiment Card: the targets and parameters of a set of runs, with
-    /// their summary metrics and best run.
+    /// An Experiment Card: the targets and parameters of a set of Runs.
     PyExperiment(Experiment) = "Experiment" {
-        one { experiment_type: json, description: json, best_run_ref: json }
+        one { experiment_type: json, description: json }
         list {
-            target_refs, add_target_ref: field, run_refs, add_run_ref: json,
-            summary_metrics, add_summary_metric: json, card_refs, add_card_ref: field,
+            target_refs, add_target_ref: field, card_refs, add_card_ref: field,
         }
         map { default_parameters, add_default_parameter: json, details, add_detail: json }
     }
 }
 
 card_class! {
-    /// An Mcp Card: an MCP server and the tools it exposes.
+    /// An Mcp Card: one external Streamable HTTP MCP connection.
     PyMcp(Mcp) = "Mcp" {
-        one { description: json, server_name: json, transport: json }
-        list { tool_refs, add_tool_ref: field, scopes, add_scope: json }
+        one { description: json, transport: json, url: json }
+        list { scopes, add_scope: json }
         map { details, add_detail: json }
     }
 }
@@ -1061,7 +1087,7 @@ definition_class! {
 definition_class! {
     /// A verdict-producing requirement check.
     PyCheck(Check) = "Check" {
-        one { runtime: json, response_format: json }
+        one { runtime: json, response_format: json, verdict_transform: transform, citations_required: json }
         list {}
         map { inputs, bind_input: json, workspace, add_workspace: field }
     }
@@ -1495,6 +1521,49 @@ impl PyExecutionRoute {
     }
 }
 
+/// A catalog of tools an Agent selects: `ToolSource.wyrd()` for Wyrd's own
+/// tools, or `ToolSource.mcp(name)` for a registered Mcp Card's tools.
+/// Selecting grants no permission.
+#[pyclass(module = "wyrd.verify", name = "ToolSource", frozen, eq)]
+#[derive(PartialEq)]
+pub(crate) struct PyToolSource {
+    /// The shared native source.
+    inner: ToolSource,
+}
+
+#[pymethods]
+impl PyToolSource {
+    /// Wyrd's own tools: every one except `publish`, or exactly `only`.
+    #[staticmethod]
+    #[pyo3(signature = (*, only=None))]
+    fn wyrd(only: Option<Vec<String>>) -> Self {
+        Self {
+            inner: ToolSource::Wyrd { only },
+        }
+    }
+
+    /// The tools of the registered Mcp Card `name`: its latest Active
+    /// version unless `version` pins one, and every tool unless `only`
+    /// names them.
+    ///
+    /// # Errors
+    /// Raises `WYRD_SPEC_400_VALIDATION` for an invalid Card name or version.
+    #[staticmethod]
+    #[pyo3(signature = (name, *, version=None, only=None))]
+    fn mcp(name: &str, version: Option<&str>, only: Option<Vec<String>>) -> PyResult<Self> {
+        let inner = serde_json::from_value(
+            json!({"kind": "mcp", "name": name, "version": version, "only": only}),
+        )
+        .map_err(|error| invalid_argument("tool_sources", error))?;
+        Ok(Self { inner })
+    }
+
+    /// The canonical wire form, as `repr`.
+    fn __repr__(&self) -> String {
+        format!("ToolSource({})", json!(self.inner))
+    }
+}
+
 /// An Agent's canonical run configuration; an unset field stays absent so
 /// the runtime keeps its default.
 #[pyclass(module = "wyrd.verify", name = "AgentRunConfig", frozen, eq)]
@@ -1506,36 +1575,59 @@ pub(crate) struct PyAgentRunConfig {
 
 #[pymethods]
 impl PyAgentRunConfig {
+    /// Default maximum active context budget in tokens (`300_000`).
+    #[classattr]
+    #[pyo3(name = "DEFAULT_MAX_CONTEXT_TOKENS")]
+    const DEFAULT_MAX_CONTEXT_TOKENS: u64 = wyrd_spec::DEFAULT_MAX_CONTEXT_TOKENS;
+
+    /// Default overflow policy (`"compact"`).
+    #[classattr]
+    #[pyo3(name = "DEFAULT_CONTEXT_OVERFLOW")]
+    const DEFAULT_CONTEXT_OVERFLOW: &'static str = "compact";
+
+    /// Default compaction trigger percentage (`90`).
+    #[classattr]
+    #[pyo3(name = "DEFAULT_COMPACT_AT_PERCENT")]
+    const DEFAULT_COMPACT_AT_PERCENT: u8 = wyrd_spec::DEFAULT_COMPACT_AT_PERCENT;
+
     /// The configuration with only the given fields set, each converted as
     /// the canonical `run_config` mapping is.
     ///
     /// # Errors
-    /// Raises `WYRD_SPEC_400_VALIDATION` naming `run_config` for a value
-    /// that is not a non-negative integer in its field's range.
+    /// Raises `TypeError` for an unknown keyword argument, or
+    /// `WYRD_SPEC_400_VALIDATION` naming `run_config` for an invalid field
+    /// type, an unknown `context_overflow` mode, a zero `max_context_tokens`,
+    /// or a `compact_at_percent` outside `1..=100`.
     #[new]
-    #[pyo3(signature = (*, max_iterations = None, tool_concurrency_cap = None, session_recent_limit = None, timeout_ms = None))]
-    fn __new__(
-        py: Python<'_>,
-        max_iterations: Option<&Bound<'_, PyAny>>,
-        tool_concurrency_cap: Option<&Bound<'_, PyAny>>,
-        session_recent_limit: Option<&Bound<'_, PyAny>>,
-        timeout_ms: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
-        let mut fields = serde_json::Map::new();
-        for (name, value) in [
-            ("max_iterations", max_iterations),
-            ("tool_concurrency_cap", tool_concurrency_cap),
-            ("session_recent_limit", session_recent_limit),
-            ("timeout_ms", timeout_ms),
-        ] {
-            if let Some(value) = value {
-                fields.insert(name.to_owned(), json_value(py, name, value)?);
+    #[pyo3(signature = (**fields))]
+    fn __new__(py: Python<'_>, fields: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+        const ALLOWED: [&str; 7] = [
+            "max_iterations",
+            "tool_concurrency_cap",
+            "session_recent_limit",
+            "timeout_ms",
+            "max_context_tokens",
+            "context_overflow",
+            "compact_at_percent",
+        ];
+        let mut map = serde_json::Map::new();
+        for (key, value) in fields.into_iter().flatten() {
+            let name = key.extract::<&str>()?;
+            if !ALLOWED.contains(&name) {
+                return Err(PyTypeError::new_err(format!(
+                    "AgentRunConfig() got an unexpected keyword argument '{name}'"
+                )));
+            }
+            if !value.is_none() {
+                map.insert(name.to_owned(), json_value(py, name, &value)?);
             }
         }
-        Ok(Self {
-            inner: serde_json::from_value(Value::Object(fields))
-                .map_err(|error| invalid_argument("run_config", error))?,
-        })
+        let inner: AgentRunConfigSpec = serde_json::from_value(Value::Object(map))
+            .map_err(|error| invalid_argument("run_config", error))?;
+        inner
+            .validate()
+            .map_err(|error| invalid_argument("run_config", error))?;
+        Ok(Self { inner })
     }
 
     /// The canonical wire form, as `repr`.
@@ -1573,6 +1665,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyCodeSource>()?;
     module.add_class::<PyComparisonOperator>()?;
     module.add_class::<PyExecutionRoute>()?;
+    module.add_class::<PyToolSource>()?;
     module.add_class::<PyAgentRunConfig>()?;
     Ok(())
 }

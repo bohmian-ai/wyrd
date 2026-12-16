@@ -5,9 +5,9 @@
  * and refused on its own; nothing is recomputed, awaited or resubmitted.
  */
 import type { CardTypes, VerificationExecutionState } from 'wyrd-ai';
-import { failed, wyrdProblem, type CardRef, type Executor, type Loaded, type Problem, type PublicationText, type QueryResult, type WireRequest, type WireResult } from './contract.js';
+import { failed, wyrdProblem, type CardRead, type CardRef, type Executor, type Loaded, type Problem, type PublicationText, type QueryResult, type WireRequest, type WireResult } from './contract.js';
 import { fmtBytes } from './format.js';
-import type { ExecutionInput } from './schemas.js';
+import { executionsById, executionsOfBinding, type ExecutionInput } from './schemas.js';
 import { definitionGraph, type DefinitionGraph } from './verifier.js';
 
 interface Context {
@@ -25,11 +25,22 @@ export interface ExecutionDefinition {
   readonly graph: DefinitionGraph;
 }
 
-/** One pinned member of a session source slot, in the recorded order. */
+/** One pinned member of a session source slot: its recorded status and selected verdict, both absent when no execution evidence of it is readable. */
 export interface SessionMember {
   readonly execution_id: string;
-  /** The member's own recorded status; absent beyond the read bound. */
-  readonly status?: Part<VerificationExecutionState>;
+  readonly status?: string;
+  readonly verdict?: string | null;
+}
+
+/** One page of a session source slot's pinned members, in the recorded order. */
+export interface SessionMembers {
+  /** The index of the page's first member in the recorded source. */
+  readonly offset: number;
+  /** How many members the source pinned. */
+  readonly total: number;
+  readonly page: readonly SessionMember[];
+  /** Why the page's statuses could not be read; the recorded members stay listed. */
+  readonly problem?: Problem;
 }
 
 /** One recorded drift result of the same binding. */
@@ -53,22 +64,26 @@ export interface DriftContext {
 export interface ExecutionData {
   readonly status: VerificationExecutionState;
   readonly definition: Part<ExecutionDefinition>;
-  /** Recorded progress, read only when the Verifier has steps or no result is recorded yet. */
+  /** Recorded progress, read for unfinished results, a selected step/history page, or navigation without a readable definition. */
   readonly invocations?: Part<CardTypes.InvocationPage>;
   /** Retained outputs, read only when the outputs or a step are selected. */
   readonly publications?: Part<CardTypes.PublicationPage>;
-  /** Completed records, read only when asked for. */
+  /** Completed records, read when asked for or when the report is selected. */
   readonly details?: Part<CardTypes.VerificationDetails>;
+  /** Feedback on the open finding, read only when the selected report holds it. */
+  readonly feedback?: Part<CardTypes.FindingFeedbackPage>;
   /** The selected publication's body or manifest. */
   readonly publication?: Part<CardTypes.Publication>;
   /** The selected file publication's text, when it is one file within the preview bound. */
   readonly text?: Part<PublicationText>;
-  /** The pinned members of the selected session source slot. */
-  readonly members?: readonly SessionMember[];
+  /** One page of the pinned members of the selected session source slot. */
+  readonly members?: SessionMembers;
   /** The accepted input declarations, read when an input is selected. */
   readonly inputs?: Part<unknown>;
   /** The drift context of the selected drift requirement. */
   readonly drift?: Part<DriftContext>;
+  /** The Repository Card and review generation a pull request execution's review record names; absent for other origins and until that record is readable. */
+  readonly review?: { readonly repository: string; readonly generation: string };
 }
 
 /** Props of `VerificationExecution`. */
@@ -79,7 +94,7 @@ export interface VerificationExecutionProps {
 
 /** The most invocations or publications one page reads; the server's own maximum. */
 export const EXECUTION_PAGE = 200;
-/** The most session members whose own status one load reads. */
+/** The session members one page shows, each status read in one summary query. */
 export const MEMBER_READS = 50;
 /** The most earlier results a drift history reads. */
 export const DRIFT_HISTORY = 30;
@@ -97,12 +112,18 @@ const part = <T>(read: WireResult, value: (value: never) => T = (each) => each a
 const NOT_QUEUED = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
 
 const VERIFIER_UID = 'SELECT verifier_card_uid FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
+/** The pull request review row of one execution: the policy's Card name a host routes by and the generation that admitted it. */
+const REVIEW =
+  "SELECT repository_policy_ref['name'] AS repository, generation FROM bifrost.github.pull_request_reviews " +
+  'WHERE host = $1 AND repository_id = $2 AND pr_number = $3 AND execution_id = $4 LIMIT 1';
 const INPUTS = 'SELECT to_json(inputs) AS inputs FROM bifrost.verification.execution_inputs WHERE execution_id = $1 LIMIT 1';
-const DRIFT_ROW = 'SELECT binding_id, window_start, window_end, ended_at FROM bifrost.verification.results WHERE execution_id = $1 LIMIT 1';
+/** The execution's binding and the window and finish of the result its checkpoint selected. */
+const DRIFT_ROW = `SELECT binding_id, result_id, window_start, window_end, ended_at FROM ${executionsById('$1')}`;
+/** The binding's executions that finished with a selected result by the cutoff, newest first, and the judgments each recorded. */
 const DRIFT_ROWS =
-  'SELECT r.execution_id, r.ended_at, r.window_start, r.window_end, to_json(o.output) AS output ' +
-  'FROM bifrost.verification.results r JOIN bifrost.verification.execution_outputs o ON o.result_id = r.result_id ' +
-  `WHERE r.binding_id = $1 AND r.ended_at <= $2::timestamptz ORDER BY r.ended_at DESC LIMIT ${DRIFT_HISTORY}`;
+  'SELECT executions.execution_id, executions.ended_at, executions.window_start, executions.window_end, to_json(o.output -> \'requirements\') AS requirements ' +
+  `FROM ${executionsOfBinding('$1')} LEFT JOIN bifrost.verification.execution_outputs o ON o.result_id = executions.result_id ` +
+  `WHERE executions.binding_id = $1 AND executions.result_id IS NOT NULL AND executions.ended_at <= $2::timestamptz ORDER BY executions.ended_at DESC, executions.execution_id LIMIT ${DRIFT_HISTORY}`;
 
 /** A Variant column arrives as JSON text or as the value itself. */
 function json(value: unknown): unknown {
@@ -129,26 +150,31 @@ async function readDefinition(state: VerificationExecutionState, one: (request: 
     read = await one({ op: 'cards.get_by_uid', kind: 'Verifier', card_uid: uid });
   }
   if (!read.ok) return failed(read.problem);
-  const card = read.value as CardTypes.RegisteredCard;
+  // The exact read answers with the Card and its times; the UID read with the Card alone.
+  const card = state.result ? (read.value as CardRead).card : (read.value as CardTypes.RegisteredCard);
   if (card.kind !== 'Verifier') return { state: 'error', problem: wyrdProblem('validation', `${card.metadata.name}@${card.metadata.version} is a ${card.kind} Card, not a Verifier`) };
   const spec = card.spec as CardTypes.VerifierSpec;
   const ref = { kind: 'Verifier', name: card.metadata.name, version: card.metadata.version, uid: card.metadata.uid } as CardRef;
   return { state: 'populated', data: { ref, spec, graph: definitionGraph(spec) } };
 }
 
-/** The recorded window of this execution's result and the earlier results of its binding. */
+/**
+ * The recorded window of the result this execution's checkpoint selected, and
+ * the earlier executions of its binding that finished by that result's end,
+ * each by its own selected result: never whichever result was produced last.
+ */
 async function readDrift(id: string, requirement: string, one: (request: WireRequest) => Promise<WireResult>): Promise<Part<DriftContext>> {
   const own = await one({ op: 'bifrost.query', sql: DRIFT_ROW, params: [id], max_rows: 1 });
   if (!own.ok) return failed(own.problem);
   const row = (own.value as QueryResult).rows[0];
-  if (!row) return { state: 'empty', reason: 'The retained result of this execution is not yet visible. Refresh to read it again.' };
-  const [binding, window_start, window_end, ended] = [text(row[0]), text(row[1]), text(row[2]), text(row[3])];
+  if (!row || row[1] === null) return { state: 'empty', reason: 'The retained result of this execution is not yet visible. Refresh to read it again.' };
+  const [binding, window_start, window_end, ended] = [text(row[0]), text(row[2]), text(row[3]), text(row[4])];
   if (binding === null || ended === null) return { state: 'populated', data: { window_start, window_end, history: [] } };
   const rows = await one({ op: 'bifrost.query', sql: DRIFT_ROWS, params: [binding, ended], max_rows: DRIFT_HISTORY });
   if (!rows.ok) return failed(rows.problem);
   const history = (rows.value as QueryResult).rows.map((each): DriftPoint => {
-    const output = json(each[4]) as { requirements?: readonly CardTypes.RequirementResult[] } | null;
-    const features = output?.requirements?.find((judged) => judged.id === requirement)?.detail?.drift?.features ?? {};
+    const requirements = json(each[4]) as readonly CardTypes.RequirementResult[] | null;
+    const features = requirements?.find((judged) => judged.id === requirement)?.detail?.drift?.features ?? {};
     return {
       execution_id: String(each[0]),
       ended_at: String(each[1]),
@@ -179,11 +205,13 @@ async function readPublication(
 /**
  * Load one exact execution. A refused or missing status ends the load with
  * that outcome and no further read. Otherwise the definition is read, the
- * invocation page only when the Verifier has steps, a step is selected or no
- * result is recorded yet, and the selection adds only what it names: the publication page for
- * the outputs or a step, completed details when asked for and the
- * execution has a result, one publication, one source slot's members, the
- * accepted inputs, or one drift requirement's recorded context. The returned
+ * invocation page only when a step or history page is selected, no result
+ * is recorded yet, or the definition cannot name the recorded steps. The
+ * selection adds only what it names: the publication page for
+ * the outputs or a step, completed details when asked for or the report is selected and the
+ * execution has a result, the open finding's feedback, one publication, one page of one source slot's members, the
+ * accepted inputs, one drift requirement's recorded context, or a pull
+ * request execution's Repository Card name. The returned
  * input carries the selection actually shown.
  */
 export async function loadExecution(input: ExecutionInput, context: Context): Promise<VerificationExecutionProps> {
@@ -197,15 +225,22 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
   if (first) input = { ...input, node: `req:${first.id}` };
   const [type, node] = (input.node ?? '').split(/:(.*)/s);
   const slot = type === 'input' ? state.group?.sources[node] : undefined;
+  const pull = state.pull_request;
   const drifted = type === 'req' && state.result?.outcome.requirements.some((each) => each.id === node && each.detail?.drift);
 
   const absent = (read: WireResult) => !read.ok && read.problem.code === NOT_QUEUED;
+  const finding = type === 'report' ? input.finding : undefined;
   const defined = readDefinition(state, one);
-  const [definition, invocations, publications, details, selected, members, inputs, drift] = await Promise.all([
+  const detailed =
+    !input.details && type !== 'report'
+      ? undefined
+      : !state.result
+        ? Promise.resolve({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
+        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read));
+  const [definition, invocations, publications, details, feedback, selected, members, inputs, drift, review] = await Promise.all([
     defined,
-    // Step states come from recorded progress, and so do requirement states until a result is recorded.
     defined.then(async (definition) => {
-      if (state.result && type !== 'step' && !(definition.state === 'populated' && definition.data.graph.steps.length)) return undefined;
+      if (state.result && type !== 'step' && !input.invocations && definition.state === 'populated') return undefined;
       const read = await one({ op: 'verification.list_invocations', execution_id: id, limit: EXECUTION_PAGE, ...(input.invocations ? { cursor: input.invocations } : {}) });
       return absent(read) ? undefined : part<CardTypes.InvocationPage>(read);
     }),
@@ -214,17 +249,11 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
           (read): Part<CardTypes.PublicationPage> => (absent(read) ? { state: 'empty', reason: 'This execution ran directly and retains no outputs.' } : part<CardTypes.PublicationPage>(read))
         )
       : undefined,
-    !input.details
-      ? undefined
-      : !state.result
-        ? ({ state: 'empty', reason: 'Details are recorded when the execution completes with a visible result.' } as const)
-        : one({ op: 'verification.get_execution_details', execution_id: id }).then((read) => part<CardTypes.VerificationDetails>(read)),
+    detailed,
+    // The open finding's feedback waits only on the details that say whether the report holds it.
+    finding ? detailed?.then((details) => readFeedback(id, details, finding, input.feedback, one)) : undefined,
     type === 'step' && input.producer && input.output ? readPublication({ execution_id: id, step_id: node, name: input.output, ...input.producer }, one) : undefined,
-    slot
-      ? context.executor
-          .run(slot.execution_ids.slice(0, MEMBER_READS).map((member) => ({ op: 'verification.get_execution', execution_id: member }) as const), context.signal)
-          .then((reads) => slot.execution_ids.map((member, index): SessionMember => ({ execution_id: member, ...(reads[index] ? { status: part<VerificationExecutionState>(reads[index]) } : {}) })))
-      : undefined,
+    slot ? readMembers(slot.execution_ids, input.members ?? 0, one) : undefined,
     type === 'input' && !slot
       ? one({ op: 'bifrost.query', sql: INPUTS, params: [id], max_rows: 1 }).then(
           (read): Part<unknown> =>
@@ -235,22 +264,74 @@ export async function loadExecution(input: ExecutionInput, context: Context): Pr
                 : { state: 'empty', reason: 'The accepted inputs of this execution are not yet visible. Refresh to read them again.' }
         )
       : undefined,
-    drifted ? readDrift(id, node, one) : undefined
+    drifted ? readDrift(id, node, one) : undefined,
+    // A pull request's status names it by provider identity; its review row names the policy and the generation that admitted it.
+    pull
+      ? one({ op: 'bifrost.query', sql: REVIEW, params: [pull.host, pull.repository_id, pull.number, id], max_rows: 1 }).then((read) => {
+          const [repository, generation] = read.ok ? ((read.value as QueryResult).rows[0] ?? []) : [];
+          return typeof repository === 'string' && typeof generation === 'string' ? { repository, generation } : undefined;
+        })
+      : undefined
   ]);
   return {
     input,
     result: {
       state: 'populated',
-      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }) }
+      data: { status: state, definition, ...(invocations && { invocations }), ...(publications && { publications }), ...(details && { details }), ...(feedback && { feedback }), ...selected, ...(members && { members }), ...(inputs && { inputs }), ...(drift && { drift }), ...(review && { review }) }
     }
   };
 }
 
-/** A recorded state as its node shows it: a word, the tone its glyph and colour follow, and whether it recedes. */
+/**
+ * One page of a session source's pinned members from `offset`, in the recorded
+ * order, with their statuses and verdicts from one identity read of the
+ * shared execution source: at most {@link MEMBER_READS} bound IDs, never one
+ * read per member. A member the read does not return has no readable
+ * execution evidence and stays listed without a status.
+ */
+async function readMembers(ids: readonly string[], offset: number, one: (request: WireRequest) => Promise<WireResult>): Promise<SessionMembers> {
+  const start = offset < ids.length ? offset : 0;
+  const shown = ids.slice(start, start + MEMBER_READS);
+  const pinned = [...new Set(shown)];
+  const members = { offset: start, total: ids.length };
+  if (!pinned.length) return { ...members, page: [] };
+  const sql = `SELECT execution_id, status, verdict FROM ${executionsById(pinned.map((_, index) => `$${index + 1}`).join(', '))}`;
+  const read = await one({ op: 'bifrost.query', sql, params: pinned, max_rows: pinned.length });
+  if (!read.ok) return { ...members, page: shown.map((execution_id) => ({ execution_id })), problem: read.problem };
+  const summaries = new Map((read.value as QueryResult).rows.map((row) => [String(row[0]), { status: String(row[1]), verdict: text(row[2]) }]));
+  return { ...members, page: shown.map((execution_id) => ({ execution_id, ...summaries.get(execution_id) })) };
+}
+
+/**
+ * Feedback on `finding` of the report the server selected in `details`; none
+ * when details are unread or the report does not hold that finding, so an
+ * unknown finding never reads another's feedback. `cursor` continues other
+ * reviewers from the page before.
+ */
+async function readFeedback(
+  id: string,
+  details: Part<CardTypes.VerificationDetails> | undefined,
+  finding: string,
+  cursor: string | undefined,
+  one: (request: WireRequest) => Promise<WireResult>
+): Promise<Part<CardTypes.FindingFeedbackPage> | undefined> {
+  const review = details?.state === 'populated' ? details.data.review : undefined;
+  if (review?.state !== 'selected' || !review.findings.some((each) => each.id === finding)) return undefined;
+  const { step, item } = review.source;
+  return part<CardTypes.FindingFeedbackPage>(await one({ op: 'verification.get_finding_feedback', execution_id: id, step, ...(item == null ? {} : { item }), finding, ...(cursor ? { cursor } : {}) }));
+}
+
+/**
+ * A recorded state as its node shows it: the `EXECUTION_MARKS` value its glyph,
+ * word and tone come from, the words that replace that word when items differ,
+ * and whether it recedes.
+ */
 export interface NodeState {
-  readonly word: string;
-  readonly tone: 'neutral' | 'ok' | 'warn' | 'danger' | 'running';
+  readonly value: string;
+  readonly word?: string;
   readonly dim?: boolean;
+  /** The node waits on something outside the execution: an input not provided yet or a pending approval. */
+  readonly wait?: boolean;
 }
 
 type Invocation = CardTypes.ExecutionInvocation;
@@ -267,47 +348,80 @@ export function attemptsOf(items: readonly Invocation[], step: string): Invocati
   return [...last.values()];
 }
 
-const OUTCOME_TONES = { passed: 'ok', failed: 'danger', inconclusive: 'warn', not_applicable: 'neutral' } as const;
-const STEP_TONES = { succeeded: 'ok', failed: 'danger', skipped: 'neutral' } as const;
-
-/** One word for several recorded values: the value they share, else how many of them are `bad`. */
-function together(values: readonly string[], bad: string): string {
-  if (new Set(values).size === 1) return values[0].replace('_', ' ');
-  return `${values.filter((value) => value === bad).length} of ${values.length} ${bad}`;
+/** One state for several recorded values: the value they share, else a failure, counted, when any failed. */
+function together(values: readonly string[]): Pick<NodeState, 'value' | 'word'> {
+  if (new Set(values).size === 1) return { value: values[0] };
+  const failed = values.filter((value) => value === 'failed').length;
+  return { value: failed ? 'failed' : values[0], word: `${failed} of ${values.length} failed` };
 }
 
 /**
- * The recorded state of every step and requirement node, by node key. A step
- * reads the last attempt of each of its items and iterations; a requirement
+ * The deferred inputs each task of an unfinished execution waits for, by step
+ * or whole-Verifier requirement ID, as its status reports them. A settled
+ * execution, or a retained state recorded before tasks reported waits, has none.
+ */
+export function inputWaits(status: VerificationExecutionState): ReadonlyMap<string, readonly string[]> {
+  return new Map(settled(status.status) ? [] : (status.input_waits ?? []).map((each) => [each.task_id, each.slots]));
+}
+
+/** Inputs an unfinished execution started without and still waits for: its parked summary and every slot a task reports, in name order. */
+export function missingInputs(status: VerificationExecutionState): string[] {
+  return settled(status.status) ? [] : [...new Set([...(status.waiting ?? []), ...[...inputWaits(status).values()].flat()])].sort();
+}
+
+/**
+ * The recorded state of every input, step and requirement node, by node key.
+ * In an unfinished execution, a missing input is not provided yet, and a step
+ * with a pending approval occurrence waits for approval. A step with no
+ * recorded invocation reads its latest decided occurrence, else waits for
+ * input when the status reports it waiting for one, else, once settled, is
+ * `not recorded`: a direct run records no invocations, so the compact status
+ * cannot tell a step that ran from one that never did. Otherwise a
+ * step reads the last attempt of each of its items and iterations; a requirement
  * reads the compact result, else its recorded requirement attempts. Nothing
  * here positions or sizes a node.
  */
 export function executionStates(graph: DefinitionGraph, status: VerificationExecutionState, items: readonly Invocation[]): Record<string, NodeState> {
   const done = settled(status.status);
-  const idle: NodeState = { word: done ? 'not run' : 'pending', tone: 'neutral', dim: done };
+  const idle: NodeState = { value: done ? 'not recorded' : 'not started', dim: done };
   const states: Record<string, NodeState> = {};
+  const waits = inputWaits(status);
+  for (const slot of missingInputs(status)) states[`input:${slot}`] = { value: 'not provided', wait: true };
   for (const step of graph.steps) {
     const latest = new Map<string, Invocation>();
     for (const item of attemptsOf(items, step.id)) if ((latest.get(slotKey(item.producer))?.producer.attempt ?? 0) <= item.producer.attempt) latest.set(slotKey(item.producer), item);
     const last = [...latest.values()];
     const speculation = last.find((item) => item.speculation !== 'none')?.speculation;
     const dim = speculation === 'discarded' || speculation === 'blocked';
-    if (last.length === 0) states[step.key] = idle;
-    else if (last.some((item) => item.state === 'started')) states[step.key] = done ? { word: 'not finished', tone: 'neutral', dim: true } : { word: 'running', tone: 'running', dim };
+    const occurrences = status.approvals?.filter((each) => each.step_id === step.id) ?? [];
+    if (!done && occurrences.some((each) => each.status === 'pending')) states[step.key] = { value: 'awaiting_approval', wait: true };
+    else if (last.length === 0 && occurrences.length) states[step.key] = { value: occurrences.at(-1)!.status };
+    else if (last.length === 0 && waits.has(step.id)) states[step.key] = { value: 'awaiting_input', wait: true };
+    else if (last.length === 0) states[step.key] = idle;
+    else if (last.some((item) => item.state === 'started')) states[step.key] = done ? { value: 'not finished', dim: true } : { value: 'running', dim };
     else {
       const recorded = last.map((item) => (item.state === 'action' ? item.status : item.state === 'requirement' ? item.outcome : 'started'));
-      const word = together(recorded, 'failed');
-      states[step.key] = { word, tone: recorded.includes('failed') ? 'danger' : (STEP_TONES[recorded[0] as keyof typeof STEP_TONES] ?? 'neutral'), dim };
+      states[step.key] = { ...together(recorded), dim };
     }
   }
-  for (const requirement of [...graph.steps.flatMap((step) => step.requirements), ...graph.requirements]) {
-    const judged = status.result?.outcome.requirements.filter((each) => each.id === requirement.id).map((each) => each.outcome);
-    const recorded = judged?.length ? judged : attemptsOf(items, requirement.id).flatMap((item) => (item.state === 'requirement' ? [item.outcome] : []));
-    if (recorded.length === 0) states[requirement.key] = { word: 'not judged', tone: 'neutral', dim: done };
-    else states[requirement.key] = { word: together(recorded, 'failed'), tone: recorded.includes('failed') ? 'danger' : OUTCOME_TONES[recorded[0]] };
-  }
+  for (const requirement of [...graph.steps.flatMap((step) => step.requirements), ...graph.requirements]) states[requirement.key] = requirementState(status, items, requirement.id);
   return states;
 }
+
+/**
+ * The recorded state of one requirement, with or without its definition: its
+ * judgments in the selected result, else its settled requirement invocations,
+ * else waiting for input when the status reports it waiting for one, else not judged.
+ */
+export function requirementState(status: VerificationExecutionState, items: readonly Invocation[], id: string): NodeState {
+  const judged = status.result?.outcome.requirements.filter((each) => each.id === id).map((each) => each.outcome);
+  const recorded = judged?.length ? judged : requirementAttempts(items, id).map((item) => item.outcome);
+  if (recorded.length) return together(recorded);
+  return inputWaits(status).has(id) ? { value: 'awaiting_input', wait: true } : { value: 'not judged', dim: settled(status.status) };
+}
+
+/** The settled requirement invocations of `id`, one per item, iteration and attempt, in first-seen order. */
+export const requirementAttempts = (items: readonly Invocation[], id: string) => attemptsOf(items, id).flatMap((item) => (item.state === 'requirement' ? [item] : []));
 
 /** A refused part's problem, for callers that only report it. */
 export const refusal = (part: Part<unknown> | undefined): Problem | undefined => (part?.state === 'denied' || part?.state === 'error' ? part.problem : undefined);

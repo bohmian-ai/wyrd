@@ -1,0 +1,40 @@
+/**
+ * The pinned review of one pull request, read apart from the review history
+ * its parent route reads, so following the member pages rereads only this.
+ * The parent draws the page; this route draws nothing.
+ */
+import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
+import { loadReview, validatePanel, type ReviewSetsInput } from 'wyrd-ai-ui/loaders';
+import { nodeExecutor } from 'wyrd-ai-ui/node';
+import { readCursor } from '$lib/repositories-host';
+import { requireTenantSession } from '~/server/session';
+
+/**
+ * The review the URL pins as `set`: its member page (P2), their executions
+ * (P3) and failed requirements (P4), read beside the history. With none
+ * pinned this reads nothing: the latest review is the history's first row, so
+ * the parent route reads it after the history.
+ */
+export async function loader({ params, request }: LoaderFunctionArgs) {
+  const { session, url } = await requireTenantSession(params.tenantKey ?? 'dev', request);
+  const host = url.searchParams.get('host');
+  const repository_id = url.searchParams.get('repository_id');
+  const set = url.searchParams.get('set');
+  if (!host || !repository_id || !set) return null;
+  const members = readCursor(url.searchParams, 'members');
+  const valid = validatePanel('ReviewSets', { host, repository_id, number: Number(params.number), generation: set, ...(members ? { members } : {}) });
+  if ('code' in valid) return { generation: set, membersCursor: members, selected: { state: 'error' as const, problem: valid } };
+  const input = valid.input as ReviewSetsInput;
+  const selected = await loadReview(input, set, { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal });
+  return { generation: set, membersCursor: members, selected };
+}
+
+/** Rereads for another pull request, review or member page; following the history rereads nothing here. */
+export function shouldRevalidate({ currentUrl, nextUrl, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
+  if (currentUrl.pathname !== nextUrl.pathname || currentUrl.search === nextUrl.search) return defaultShouldRevalidate;
+  return ['host', 'repository_id', 'set', 'members'].some((name) => currentUrl.searchParams.get(name) !== nextUrl.searchParams.get(name));
+}
+
+export default function TenantRepositoryPrReview() {
+  return null;
+}

@@ -45,6 +45,10 @@ pub const PLATFORM_STORED_SECRETS_RESOURCE: &str = "platform:stored_secrets";
 /// as a whole, rather than about one administrator in it.
 pub const PLATFORM_ADMINS_RESOURCE: &str = "platform:admins";
 
+/// Audited resource for a read of the deployment's fleet metrics or its
+/// self-collected server diagnostics.
+pub const PLATFORM_TELEMETRY_RESOURCE: &str = "platform:telemetry";
+
 /// Audited resource for a decision about the tenant directory as a whole,
 /// rather than about one tenant in it.
 pub const PLATFORM_TENANTS_RESOURCE: &str = "platform:tenants";

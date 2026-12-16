@@ -52,12 +52,33 @@ pub struct CardSummary {
     /// Optional BLAKE3-hex artifact hash.
     #[serde(default)]
     pub artifact_hash: Option<String>,
+    /// A Service Card's `spec.description`, projected so a list can name
+    /// what each Service is without reading every Card; `None` for every
+    /// other kind and for a Service without one.
+    #[serde(default)]
+    pub description: Option<String>,
     /// Lifecycle status.
     pub status: CardLifecycleStatus,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Last update time.
     pub updated_at: DateTime<Utc>,
+}
+
+/// Order of a [`ListCardsRequest`] page.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CardListOrder {
+    /// Registration order, oldest first. The default, and the inventory's order.
+    #[default]
+    RegistrationAsc,
+    /// One Card family's versions, highest SemVer precedence first. Versions
+    /// of equal precedence (differing only in build metadata) keep a stable
+    /// order. Requires `kind` and `name`.
+    VersionDesc,
 }
 
 /// Query parameters for card listing.
@@ -86,8 +107,12 @@ pub struct ListCardsRequest {
     pub include_prerelease: bool,
     /// Maximum result count.
     pub limit: Option<i32>,
-    /// Opaque continuation cursor.
+    /// Opaque continuation cursor. A cursor continues only the order that
+    /// issued it.
     pub cursor: Option<String>,
+    /// Page order; absent means [`CardListOrder::RegistrationAsc`].
+    #[serde(default)]
+    pub order: Option<CardListOrder>,
 }
 
 mod metadata_query_option {
@@ -128,6 +153,34 @@ pub struct ListCardsResponse {
     /// Opaque continuation cursor.
     #[serde(default)]
     pub next_cursor: Option<String>,
+}
+
+/// How many listed Card versions of one kind the caller may read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct CardKindCount {
+    /// Card kind.
+    pub kind: CardKind,
+    /// Readable, non-deleted versions of this kind, prereleases included.
+    pub count: i64,
+}
+
+/// The caller's readable Card inventory at a glance.
+///
+/// Counts and the newest registrations cover exactly the versions the
+/// caller's `cards:read` grants make visible, the same ones a Card listing
+/// returns: deleted versions are absent and prereleases are present.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct CardInventoryResponse {
+    /// One count per kind holding at least one readable version, in display
+    /// order: Verifier, Service, Agent, Prompt, Model, Data, then any other
+    /// kind by kind name.
+    pub counts: Vec<CardKindCount>,
+    /// The most recently registered readable versions, newest first.
+    pub recent: Vec<CardSummary>,
 }
 
 /// Versions available for one card identity.
@@ -181,7 +234,10 @@ pub struct StoredArtifactEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArtifactInventoryResponse, CardLocator, ListCardsRequest, StoredArtifactEntry};
+    use super::{
+        ArtifactInventoryResponse, CardListOrder, CardLocator, ListCardsRequest,
+        StoredArtifactEntry,
+    };
     use crate::envelope::CardKind;
     use crate::ids::CardUid;
     use crate::query::{FieldRef, MetadataQuery, Operator, Predicate, Value};
@@ -286,9 +342,11 @@ mod tests {
             include_prerelease: false,
             limit: Some(20),
             cursor: None,
+            order: Some(CardListOrder::VersionDesc),
         };
         let encoded = serde_urlencoded::to_string(&request).unwrap();
         assert!(encoded.contains("filter=labels.stage+%3D+%22prod%22"));
+        assert!(encoded.contains("order=version_desc"));
         assert_eq!(
             serde_urlencoded::from_str::<ListCardsRequest>(&encoded).unwrap(),
             request

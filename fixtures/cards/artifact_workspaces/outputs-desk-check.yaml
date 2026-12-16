@@ -1,0 +1,23 @@
+# Mounts all of trial-outputs 1.0.0 for a probe that lists, downloads and opens its files.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: outputs-desk-check
+  version: 1.0.0
+spec:
+  inputs:
+    script: {type: json, schema: {type: array}}
+  steps:
+    - id: probe
+      action:
+        kind: agent
+        agent: ./artifact-probe.yaml
+        inputs: {script: inputs.script}
+        workspace:
+          /inputs/outputs:
+            artifact:
+              card: {kind: Artifact, name: trial-outputs, version: 1.0.0}
+  requirements:
+    - id: probed
+      statement: The probe played its script
+      check: {kind: assert, path: steps.probe.output.done, operator: equals, expected: true}

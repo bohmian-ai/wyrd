@@ -369,6 +369,11 @@ impl Client {
             (Self::Anthropic(client), Prepared::Native(body)) => {
                 Answer::Native(client.send_raw_text(raw(&body)?).await?)
             }
+            (Self::Google(client), Prepared::Native(body))
+                if operation == GatewayOperation::Decisions =>
+            {
+                Answer::Native(client.send_decisions_text(raw(&body)?).await?)
+            }
             (Self::Google(client), Prepared::Native(body)) => {
                 Answer::Native(client.send_raw_text(raw(&body)?).await?)
             }
@@ -711,7 +716,7 @@ impl ProviderDispatch for HttpProviderDispatch {
         // pass-through; on its native route it answers in its own dialect.
         let translated =
             !matches!(prepared, Prepared::Native(_)) && attempt.ingress == IngressDialect::OpenAi;
-        let wire = Wire::of(&deployment.adapter);
+        let wire = Wire::of(&deployment.adapter, attempt.operation);
         let id = format!("chatcmpl-{}", attempt.call_id.as_uuid().simple());
         let model = attempt.model.as_str();
         if attempt.stream {

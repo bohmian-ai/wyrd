@@ -527,7 +527,7 @@ impl PromotedRewriteFixture {
         values
     }
 
-    /// Reads one object's stored batches exactly as the Parquet file holds them.
+    /// Reads one object's stored batches exactly as the Parquet or Vortex file holds them.
     ///
     /// `path` may be a full table location or a key relative to the staging
     /// root; both resolve to the same staging key. Nothing is unshredded or
@@ -535,7 +535,7 @@ impl PromotedRewriteFixture {
     ///
     /// # Panics
     ///
-    /// Panics when the object cannot be read or is not Parquet.
+    /// Panics when the object cannot be read or is neither Parquet nor Vortex.
     pub(crate) async fn object_batches(&self, path: &str) -> Vec<RecordBatch> {
         let prefix = &self.fixture.binding.object_prefix;
         let key = path.split_once(&format!("{prefix}/")).map_or_else(
@@ -543,6 +543,21 @@ impl PromotedRewriteFixture {
             |(_, suffix)| format!("{prefix}/{suffix}"),
         );
         let bytes = self.fixture.read_object(&key).await;
+        if key.ends_with(".vortex") || bytes.starts_with(b"VTXF") {
+            return tokio::task::spawn_blocking(move || {
+                let mut tmp = tempfile::NamedTempFile::new().expect("temp vortex file");
+                std::io::Write::write_all(&mut tmp, &bytes).expect("write temp vortex file");
+                let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(tmp.path())
+                    .expect("produced object is sealed Vortex");
+                let stored = run.stored_schema().expect("produced Vortex stored schema");
+                run.into_batches_as(stored, 8_192)
+                    .expect("produced Vortex reader")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("produced Vortex batches")
+            })
+            .await
+            .expect("join Vortex reader task");
+        }
         parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
             .expect("produced object is Parquet")
             .build()

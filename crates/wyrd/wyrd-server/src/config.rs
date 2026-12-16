@@ -370,7 +370,7 @@ pub struct ForgeRuntimeConfig {
     /// Soft rewrite file target for every table that declares no
     /// `write.target-file-size-bytes` property. Overridden by
     /// `WYRD_BIFROST_FORGE_TARGET_FILE_SIZE_BYTES`. Must be positive when set.
-    /// Default 1073741824 (1 GiB).
+    /// Default 2147483648 (2 GiB).
     #[serde(default)]
     pub target_file_size_bytes: Option<u64>,
 }
@@ -446,6 +446,11 @@ pub struct ScribeRuntimeConfig {
     /// past three quarters of it are refused with retryable pressure; past
     /// all of it, unreserved writes such as audit decisions are counted lost.
     /// Default 1,048,576, so `outbox_bytes` is the bound that normally binds.
+    ///
+    /// At least [`Self::MIN_OUTBOX_CAPACITY`] (28): three quarters of it must
+    /// hold the 20 object inventory facts a first boot stages before any is
+    /// written, one per built-in table it creates (two for the system owner
+    /// and 18 for one tenant). A smaller value is refused at validation.
     #[serde(default = "default_outbox_capacity")]
     pub outbox_capacity: usize,
     /// Most accounted bytes this process's Scribe outbox admits at once,
@@ -455,27 +460,35 @@ pub struct ScribeRuntimeConfig {
     /// calls are refused once reserved writes hold the rest. Default 1 GiB.
     #[serde(default = "default_outbox_bytes")]
     pub outbox_bytes: usize,
-    /// Number of Scribe shards, each with its own WAL and memtable.
+    /// Number of Scribe shards, each with its own memtable, appending to the
+    /// volume WAL.
     ///
-    /// Each shard syncs its own WAL, so more shards mean more syncs per
-    /// acknowledged request. `WYRD_SCRIBE_SHARD_COUNT` overrides the file
-    /// value. Default 1.
+    /// Shards supply CPU; they change no memory, disk, or object-size limit.
+    /// `WYRD_SCRIBE_SHARD_COUNT` overrides the file value. Default 1.
     #[serde(default = "default_scribe_shard_count")]
     pub shard_count: usize,
-    /// Megabytes one shard's WAL segment holds before the shard rotates.
+    /// Megabytes of WAL one data volume retains before Scribe flushes the
+    /// keys pinning its oldest segment.
     ///
-    /// `WYRD_MAX_FILE_SIZE_ON_DISK` overrides the file value. Default 512. It
-    /// also caps the staging hot-object target, which is the smaller of this
-    /// and Forge's rewrite target.
-    #[serde(default = "default_scribe_max_file_size_on_disk")]
-    pub max_file_size_on_disk: u64,
-    /// Megabytes of Arrow one shard's memtable holds before the shard rotates.
+    /// `WYRD_MAX_FILE_SIZE_ON_DISK` overrides the file value. Unset, the cap
+    /// equals the resolved memtable budget, whatever the shard count. It
+    /// bounds disk use and replay time, sizes
+    /// WAL segments at a sixteenth of itself, and does not change the staging
+    /// hot-object target.
+    #[serde(default)]
+    pub max_file_size_on_disk: Option<u64>,
+    /// Megabytes of Arrow every key of the pod may hold together, writable or
+    /// frozen and waiting for staging or upload.
     ///
-    /// `WYRD_MAX_FILE_SIZE_IN_MEMORY` overrides the file value. Default 512.
-    #[serde(default = "default_scribe_max_file_size_in_memory")]
-    pub max_file_size_in_memory: u64,
-    /// Seconds a shard generation, or a staged member awaiting assembly, may
-    /// age before it rotates or assembles.
+    /// Above 7/8 of it the largest keys flush; at the full budget writes
+    /// receive retryable pressure. Startup refuses a budget below four hot
+    /// object targets. `WYRD_MAX_FILE_SIZE_IN_MEMORY` overrides the file
+    /// value. Unset, it is half the shared Bifrost memory cap and at least
+    /// 2048.
+    #[serde(default)]
+    pub max_file_size_in_memory: Option<u64>,
+    /// Seconds one key stays writable, or a staged member awaits assembly,
+    /// before it flushes or assembles.
     ///
     /// `WYRD_MAX_FILE_RETENTION_TIME` overrides the file value. Default 600.
     #[serde(default = "default_scribe_max_file_retention_time")]
@@ -634,6 +647,14 @@ pub struct OracleRuntimeConfig {
     /// capped by the workers the query holds. Unset keeps its own default.
     #[serde(default)]
     pub file_scan_bytes_per_task: Option<usize>,
+    /// Days an executed query profile stays reopenable from history.
+    ///
+    /// A read-time visibility bound: a profile recorded earlier is not
+    /// returned. Forge expires `bifrost.system.query_profiles` partitions
+    /// after the same window. `WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS`
+    /// overrides it. Default 7; must be within `1..=36500`.
+    #[serde(default = "default_oracle_query_profile_retention_days")]
+    pub query_profile_retention_days: u32,
 }
 
 /// Default waiting places per Oracle node across both query classes.
@@ -651,6 +672,10 @@ fn default_oracle_default_query_deadline_ms() -> u64 {
 /// Default maximum Oracle query deadline in milliseconds: six hours.
 fn default_oracle_max_query_deadline_ms() -> u64 {
     21_600_000
+}
+/// Default executed query profile retention in days: one week.
+fn default_oracle_query_profile_retention_days() -> u32 {
+    7
 }
 fn default_oracle_max_workers_per_query() -> usize {
     2
@@ -678,6 +703,12 @@ impl OracleRuntimeConfig {
     pub const fn max_query_deadline(&self) -> Duration {
         Duration::from_millis(self.max_query_deadline_ms)
     }
+
+    /// Returns how long an executed query profile stays reopenable.
+    #[must_use]
+    pub const fn query_profile_retention(&self) -> Duration {
+        Duration::from_secs(self.query_profile_retention_days as u64 * 86_400)
+    }
 }
 
 impl Default for OracleRuntimeConfig {
@@ -692,6 +723,7 @@ impl Default for OracleRuntimeConfig {
             calibration_profile: PathBuf::new(),
             allow_unapproved_profile: false,
             file_scan_bytes_per_task: None,
+            query_profile_retention_days: default_oracle_query_profile_retention_days(),
         }
     }
 }
@@ -1565,16 +1597,6 @@ fn default_scribe_shard_count() -> usize {
     vala_bifrost_redux::scribe::geometry::DEFAULT_SHARD_COUNT
 }
 
-/// Returns the default for [`ScribeRuntimeConfig::max_file_size_on_disk`].
-fn default_scribe_max_file_size_on_disk() -> u64 {
-    vala_bifrost_redux::scribe::geometry::DEFAULT_WAL_SEGMENT_BYTES / SCRIBE_MEGABYTE
-}
-
-/// Returns the default for [`ScribeRuntimeConfig::max_file_size_in_memory`].
-fn default_scribe_max_file_size_in_memory() -> u64 {
-    vala_bifrost_redux::scribe::geometry::DEFAULT_GENERATION_ROTATION_BYTES / SCRIBE_MEGABYTE
-}
-
 /// Returns the default for [`ScribeRuntimeConfig::max_file_retention_time`].
 fn default_scribe_max_file_retention_time() -> u64 {
     vala_bifrost_redux::scribe::geometry::DEFAULT_GENERATION_MAX_AGE.as_secs()
@@ -1601,8 +1623,8 @@ impl Default for ScribeRuntimeConfig {
             outbox_capacity: default_outbox_capacity(),
             outbox_bytes: default_outbox_bytes(),
             shard_count: default_scribe_shard_count(),
-            max_file_size_on_disk: default_scribe_max_file_size_on_disk(),
-            max_file_size_in_memory: default_scribe_max_file_size_in_memory(),
+            max_file_size_on_disk: None,
+            max_file_size_in_memory: None,
             max_file_retention_time: default_scribe_max_file_retention_time(),
             seal_key_early_seal_bytes: None,
             seal_key_max_age_secs: None,
@@ -1613,6 +1635,15 @@ impl Default for ScribeRuntimeConfig {
 }
 
 impl ScribeRuntimeConfig {
+    /// The smallest `outbox_capacity` whose reserved share,
+    /// [`wyrd_runtime::outbox::RESERVED_SHARE`] of it rounded down, holds
+    /// every object inventory fact boot stages while creating the built-in
+    /// tables; see [`crate::components::platform::builtins::BOOT_INVENTORY_FACTS`].
+    pub const MIN_OUTBOX_CAPACITY: usize = {
+        let (taken, of) = wyrd_runtime::outbox::RESERVED_SHARE;
+        (crate::components::platform::builtins::BOOT_INVENTORY_FACTS * of).div_ceil(taken)
+    };
+
     /// WAL IO workers boot starts: `wal_io_threads`, raised to one per shard.
     ///
     /// Each shard's group commit holds a worker for its blocking append and
@@ -1642,7 +1673,8 @@ impl ScribeRuntimeConfig {
     /// bound is zero, a frozen cardinality bound exceeds its immutable V1 maximum, the
     /// configured request cannot be represented by tonic/WAL v4 framing, a
     /// shard count, file size, or retention time is zero or a size overflows
-    /// bytes, or the derived Scribe geometry is incoherent.
+    /// bytes. Geometry coherence depends on Forge's resolved target, so
+    /// [`Self::scribe_geometry`] refuses it separately.
     pub fn validate(&self) -> Result<(), String> {
         let thread_values = [
             ("coordination_threads", self.coordination_threads),
@@ -1661,16 +1693,28 @@ impl ScribeRuntimeConfig {
                 "shard_count",
                 u64::try_from(self.shard_count).unwrap_or(u64::MAX),
             ),
-            ("max_file_size_on_disk", self.max_file_size_on_disk),
-            ("max_file_size_in_memory", self.max_file_size_in_memory),
+            (
+                "max_file_size_on_disk",
+                self.max_file_size_on_disk.unwrap_or(1),
+            ),
+            (
+                "max_file_size_in_memory",
+                self.max_file_size_in_memory.unwrap_or(1),
+            ),
             ("max_file_retention_time", self.max_file_retention_time),
         ];
         if let Some((name, _value)) = rotation_values.into_iter().find(|(_, value)| *value == 0) {
             return Err(format!("scribe.{name} must be at least 1"));
         }
         for (name, megabytes) in [
-            ("max_file_size_on_disk", self.max_file_size_on_disk),
-            ("max_file_size_in_memory", self.max_file_size_in_memory),
+            (
+                "max_file_size_on_disk",
+                self.max_file_size_on_disk.unwrap_or(1),
+            ),
+            (
+                "max_file_size_in_memory",
+                self.max_file_size_in_memory.unwrap_or(1),
+            ),
         ] {
             if megabytes.checked_mul(SCRIBE_MEGABYTE).is_none() {
                 return Err(format!("scribe.{name} megabytes overflow a byte count"));
@@ -1682,8 +1726,13 @@ impl ScribeRuntimeConfig {
         if self.ingest_request_bytes == 0 {
             return Err("scribe.ingest_request_bytes must be at least 1".to_owned());
         }
-        if self.outbox_capacity == 0 {
-            return Err("scribe.outbox_capacity must be at least 1".to_owned());
+        if self.outbox_capacity < Self::MIN_OUTBOX_CAPACITY {
+            return Err(format!(
+                "scribe.outbox_capacity must be at least {}: three quarters of it must hold \
+                 the {} object inventory facts boot stages while creating the built-in tables",
+                Self::MIN_OUTBOX_CAPACITY,
+                crate::components::platform::builtins::BOOT_INVENTORY_FACTS,
+            ));
         }
         if self.outbox_bytes == 0 {
             return Err("scribe.outbox_bytes must be at least 1".to_owned());
@@ -1703,12 +1752,6 @@ impl ScribeRuntimeConfig {
                 "scribe.ingest_request_bytes exceeds WAL v4 payload representability".to_owned(),
             );
         }
-        // The staging target only takes the smaller of two positive sizes, so
-        // Forge's default stands in for its separately validated override.
-        self.scribe_geometry(
-            vala_bifrost_redux::forge::ForgeConfig::default().default_target_file_size_bytes,
-        )
-        .map_err(|error| format!("scribe geometry configuration is invalid: {error}"))?;
         let ingest_values = [
             (
                 "ingest_time_partitions",
@@ -1740,30 +1783,47 @@ impl ScribeRuntimeConfig {
     /// This is the single conversion from operator-facing megabyte and
     /// second fields into the checked [`ScribeGeometry`] the Scribe runtime
     /// owns, so no caller can assemble an unvalidated geometry of its own.
-    /// The staging hot-object target is the smaller of
-    /// the on-disk file size and `forge_target_file_size_bytes`, Forge's
-    /// resolved rewrite target.
+    /// The memtable budget is `max_file_size_in_memory` when set, otherwise
+    /// half of `bifrost_cap_bytes`, the shared Bifrost memory cap, and never
+    /// less than 2 GiB. The retained WAL cap is `max_file_size_on_disk` when
+    /// set, otherwise the memtable budget, and one WAL segment is a sixteenth
+    /// of it. The staging hot-object target
+    /// is the smaller of the 512 MiB default and
+    /// `forge_target_file_size_bytes`, Forge's resolved rewrite target, and
+    /// never follows the cap.
     ///
     /// # Errors
     ///
     /// Returns the [`ScribeGeometryError`] naming the geometry field that is
-    /// zero or out of range, or that would make a per-`SealKey` control fire
-    /// after its shard has already rotated. [`Self::validate`] refuses a
+    /// zero or out of range, a memtable budget below four hot object targets,
+    /// or a per-`SealKey` control that would fire after the key's own trigger. [`Self::validate`] refuses a
     /// megabyte size that overflows bytes; this conversion saturates.
     pub fn scribe_geometry(
         &self,
         forge_target_file_size_bytes: u64,
+        bifrost_cap_bytes: u64,
     ) -> Result<ScribeGeometry, ScribeGeometryError> {
-        let on_disk_bytes = self.max_file_size_on_disk.saturating_mul(SCRIBE_MEGABYTE);
+        use vala_bifrost_redux::scribe::geometry::{
+            DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES, WAL_RETAINED_SEGMENTS,
+        };
+        let memtable_bytes = self.max_file_size_in_memory.map_or_else(
+            || ScribeGeometry::derived_memtable_budget_bytes(bifrost_cap_bytes),
+            |megabytes| megabytes.saturating_mul(SCRIBE_MEGABYTE),
+        );
+        let retained_bytes = self.max_file_size_on_disk.map_or_else(
+            || ScribeGeometry::derived_wal_retained_bytes(memtable_bytes),
+            |megabytes| megabytes.saturating_mul(SCRIBE_MEGABYTE),
+        );
         ScribeGeometry::new(
             self.shard_count,
-            on_disk_bytes,
-            self.max_file_size_in_memory.saturating_mul(SCRIBE_MEGABYTE),
+            retained_bytes / WAL_RETAINED_SEGMENTS,
+            memtable_bytes,
             Duration::from_secs(self.max_file_retention_time),
             self.seal_key_early_seal_bytes,
             self.seal_key_max_age_secs.map(Duration::from_secs),
-            on_disk_bytes.min(forge_target_file_size_bytes),
-        )
+            DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES.min(forge_target_file_size_bytes),
+        )?
+        .with_wal_retained_bytes(retained_bytes)
     }
 
     /// Freezes the validated operator-selected limits passed to Gate and Scribe.
@@ -1782,6 +1842,73 @@ impl ScribeRuntimeConfig {
             },
             wal_workspace_bytes: self.ingest_wal_workspace_bytes,
         }
+    }
+}
+
+/// The Prometheus-compatible backend platform Performance reads fleet history
+/// from (`[platform_metrics]`).
+///
+/// The URL comes from TOML or `WYRD_PLATFORM_METRICS_URL`; the bearer token
+/// only from `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` or
+/// `WYRD_PLATFORM_METRICS_BEARER_TOKEN`, never TOML. Neither is accepted
+/// from a request or returned to a browser. Unset leaves the metric panels
+/// reporting an unconfigured source.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformMetricsConfig {
+    /// Base URL of the backend's HTTP API, `http` or `https`.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Bearer token the backend requires; environment or file only.
+    #[serde(skip)]
+    pub bearer_token: Option<SecretString>,
+}
+
+impl PlatformMetricsConfig {
+    /// The validated backend base URL, or `None` when unconfigured.
+    ///
+    /// The URL is operator configuration: it must be `http` or `https` and
+    /// carry no userinfo, query or fragment, so no credential rides in it
+    /// and the API path joins cleanly.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Invalid`] naming the field, never its value.
+    pub fn endpoint(&self) -> Result<Option<url::Url>, ConfigError> {
+        let Some(raw) = &self.url else {
+            return Ok(None);
+        };
+        let invalid = |reason: &str| ConfigError::Invalid {
+            message: format!("platform_metrics.url {reason}"),
+        };
+        let mut url = url::Url::parse(raw).map_err(|_| invalid("is not a URL"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(invalid("must use http or https"));
+        }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(invalid("must not carry credentials, a query or a fragment"));
+        }
+        if !url.path().ends_with('/') {
+            let path = format!("{}/", url.path());
+            url.set_path(&path);
+        }
+        Ok(Some(url))
+    }
+}
+
+impl Debug for PlatformMetricsConfig {
+    /// Redacting debug: prints the URL and whether a token is present.
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlatformMetricsConfig")
+            .field("url", &self.url)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
     }
 }
 
@@ -2266,6 +2393,47 @@ impl SocialConfig {
     }
 }
 
+/// External MCP servers the operator registers and the private destinations
+/// the deployment lets them use (`[mcp]`).
+///
+/// A registration names a tenant and an `Mcp` Card file. Startup declares that
+/// Card through the ordinary registry declaration, so it is the same Card a
+/// tenant could declare at runtime and is resolved by the same connection
+/// owner. No field holds a credential.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    /// `Mcp` Cards declared at startup (`[[mcp.registrations]]`).
+    #[serde(default)]
+    pub registrations: Vec<McpRegistration>,
+    /// Destination policy for every external MCP connection (`[mcp.network]`).
+    #[serde(default)]
+    pub network: McpNetworkConfig,
+}
+
+/// One `Mcp` Card an operator registers for one tenant at startup.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpRegistration {
+    /// Slug of the tenant that owns the registration.
+    pub tenant_key: TenantSlug,
+    /// Path of the `Mcp` Card document.
+    pub card: PathBuf,
+}
+
+/// Operator-owned destination policy for external MCP connections.
+///
+/// Only the operator can list an origin here; no Card or runtime request can
+/// add one.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpNetworkConfig {
+    /// Origins on a private network that registered servers may be reached
+    /// at. Metadata and link-local addresses stay refused even when listed.
+    #[serde(default)]
+    pub private_origins: Vec<wyrd_spec::operator_connection::HttpsOrigin>,
+}
+
 /// The deployment's GitHub App (`[github]`, `WYRD_GITHUB_*`).
 ///
 /// Optional: when every field is unset the GitHub integration is unavailable
@@ -2683,6 +2851,9 @@ pub struct WyrdServerConfig {
     /// Prometheus metrics server configuration.
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// The backend platform Performance reads fleet metric history from.
+    #[serde(default)]
+    pub platform_metrics: PlatformMetricsConfig,
     /// Readiness probe configuration.
     #[serde(default)]
     pub readiness: ReadinessConfig,
@@ -2704,6 +2875,9 @@ pub struct WyrdServerConfig {
     /// The deployment's optional GitHub App.
     #[serde(default)]
     pub github: GithubConfig,
+    /// Operator-registered external MCP servers and their network policy.
+    #[serde(default)]
+    pub mcp: McpConfig,
     /// Shared social sign-in provider endpoints.
     #[serde(default)]
     pub social: SocialConfig,
@@ -3043,6 +3217,65 @@ pub struct GatewayConfig {
     /// refuses any override at boot.
     #[serde(default)]
     pub endpoints: wyrd_gateway::BuiltinEndpoints,
+    /// Background price catalog source and refresh interval.
+    #[serde(default)]
+    pub price_catalog: GatewayPriceCatalogConfig,
+}
+
+/// `[gateway.price_catalog]`: where and how often the server refreshes the
+/// genai-prices catalog that prices models a tenant does not price itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewayPriceCatalogConfig {
+    /// Catalog document URL; the public genai-prices `data_slim.json` by
+    /// default.
+    #[serde(default = "GatewayPriceCatalogConfig::default_url")]
+    pub url: Url,
+    /// Seconds between refreshes; hourly by default.
+    #[serde(default = "GatewayPriceCatalogConfig::default_interval")]
+    pub refresh_interval_seconds: std::num::NonZeroU64,
+}
+
+impl GatewayPriceCatalogConfig {
+    /// The public genai-prices v2 catalog.
+    fn default_url() -> Url {
+        Url::parse(
+            "https://raw.githubusercontent.com/pydantic/genai-prices/main/prices/new_data/v2/data_slim.json",
+        )
+        .expect("the default price catalog URL parses")
+    }
+
+    /// One hour.
+    const fn default_interval() -> std::num::NonZeroU64 {
+        std::num::NonZeroU64::new(3_600).expect("3600 is non-zero")
+    }
+}
+
+impl GatewayPriceCatalogConfig {
+    /// A refresh aimed at an unreachable local address, so a test replica
+    /// that runs gateway background work never reaches the public catalog.
+    ///
+    /// # Panics
+    /// Never: the address is a literal URL.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn offline_for_test() -> Self {
+        Self {
+            url: Url::parse("http://127.0.0.1:1/prices.json").expect("the literal URL parses"),
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for GatewayPriceCatalogConfig {
+    /// The public genai-prices `data_slim.json`, refreshed hourly in the
+    /// background; calls never fetch prices themselves.
+    fn default() -> Self {
+        Self {
+            url: Self::default_url(),
+            refresh_interval_seconds: Self::default_interval(),
+        }
+    }
 }
 
 /// One operator Environment binding and its assignment.
@@ -3483,20 +3716,21 @@ impl WyrdServerConfig {
             Some(self.bifrost.oracle.max_query_deadline_ms),
         )?
         .unwrap_or(self.bifrost.oracle.max_query_deadline_ms);
+        self.bifrost.oracle.query_profile_retention_days = parse_optional_env(
+            "WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS",
+            Some(self.bifrost.oracle.query_profile_retention_days),
+        )?
+        .unwrap_or(self.bifrost.oracle.query_profile_retention_days);
         let scribe = &mut self.bifrost.scribe;
         scribe.shard_count =
             parse_optional_env("WYRD_SCRIBE_SHARD_COUNT", Some(scribe.shard_count))?
                 .unwrap_or(scribe.shard_count);
-        scribe.max_file_size_on_disk = parse_optional_env(
-            "WYRD_MAX_FILE_SIZE_ON_DISK",
-            Some(scribe.max_file_size_on_disk),
-        )?
-        .unwrap_or(scribe.max_file_size_on_disk);
+        scribe.max_file_size_on_disk =
+            parse_optional_env("WYRD_MAX_FILE_SIZE_ON_DISK", scribe.max_file_size_on_disk)?;
         scribe.max_file_size_in_memory = parse_optional_env(
             "WYRD_MAX_FILE_SIZE_IN_MEMORY",
-            Some(scribe.max_file_size_in_memory),
-        )?
-        .unwrap_or(scribe.max_file_size_in_memory);
+            scribe.max_file_size_in_memory,
+        )?;
         scribe.max_file_retention_time = parse_optional_env(
             "WYRD_MAX_FILE_RETENTION_TIME",
             Some(scribe.max_file_retention_time),
@@ -3607,6 +3841,23 @@ impl WyrdServerConfig {
                     key: "WYRD_OTLP_SAMPLE_RATIO".to_string(),
                     message: e.to_string(),
                 })?);
+        }
+
+        // telemetry.self_collect_server_traces
+        if let Some(val) = env_opt("WYRD_SELF_COLLECT_SERVER_TRACES")? {
+            self.telemetry.self_collect_server_traces =
+                parse_flag(&val, "WYRD_SELF_COLLECT_SERVER_TRACES")?;
+        }
+
+        // platform_metrics.url and its bearer token
+        if let Some(val) = env_opt("WYRD_PLATFORM_METRICS_URL")? {
+            self.platform_metrics.url = Some(val);
+        }
+        if let Some(token) = load_env_secret(
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE",
+            "WYRD_PLATFORM_METRICS_BEARER_TOKEN",
+        )? {
+            self.platform_metrics.bearer_token = Some(token);
         }
 
         // telemetry.export_timeout_ms
@@ -3793,6 +4044,20 @@ impl WyrdServerConfig {
                     .to_owned(),
             });
         }
+        // Oracle reads and Forge expires query history by the same window, so
+        // every target checks it before either starts.
+        if !wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            self.bifrost.oracle.query_profile_retention_days,
+        )
+        .is_valid()
+        {
+            return Err(ConfigError::Invalid {
+                message: format!(
+                    "bifrost.oracle.query_profile_retention_days must be between 1 and {}",
+                    wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS
+                ),
+            });
+        }
         if serves_api {
             if self.bifrost.oracle.max_workers_per_query > 63 {
                 return Err(ConfigError::Invalid {
@@ -3819,10 +4084,19 @@ impl WyrdServerConfig {
                     message: "bifrost.oracle bounds must be positive and finite".to_owned(),
                 });
             }
+            let forge_target = self.forge.target_file_size_bytes.unwrap_or(
+                vala_bifrost_redux::forge::ForgeConfig::default().default_target_file_size_bytes,
+            );
             self.bifrost
                 .scribe
                 .validate()
                 .map_err(|message| ConfigError::Invalid { message })?;
+            self.bifrost
+                .scribe
+                .scribe_geometry(forge_target, 0)
+                .map_err(|error| ConfigError::Invalid {
+                    message: format!("scribe geometry configuration is invalid: {error}"),
+                })?;
             self.validate_oracle_calibration()?;
         }
 
@@ -4009,6 +4283,8 @@ impl WyrdServerConfig {
                 message: format!("telemetry.endpoint is invalid: {msg}"),
             })?;
         }
+
+        self.platform_metrics.endpoint()?;
 
         // 15. telemetry.sample_ratio, when set, must be in [0.0, 1.0].
         self.telemetry
@@ -4404,7 +4680,8 @@ mod tests {
     }
 
     /// Proves the Forge maintenance target ignores malformed settings for
-    /// services it does not own while retaining its local concurrency guard.
+    /// services it does not own while retaining its local concurrency guard,
+    /// and still bounds the query-history window Forge expires by.
     #[test]
     fn maintenance_validation_ignores_api_only_settings() {
         let mut config = WyrdServerConfig {
@@ -4432,6 +4709,26 @@ mod tests {
         config
             .validate()
             .expect("bifrost-maintenance validates only owned Forge, peer, and metrics settings");
+
+        // Forge expires query history by this window, so maintenance checks it.
+        let max = wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS;
+        for days in [0, max + 1] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            let error = config
+                .validate()
+                .expect_err("maintenance refuses a retention outside the horizon range");
+            assert!(
+                matches!(&error, ConfigError::Invalid { message }
+                    if message.contains("bifrost.oracle.query_profile_retention_days")),
+                "{days} days: {error}"
+            );
+        }
+        for days in [1, 2, 7, max] {
+            config.bifrost.oracle.query_profile_retention_days = days;
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("maintenance accepts {days} days: {error}"));
+        }
     }
 
     /// Proves API-owning roles reject the same malformed service settings.
@@ -4670,7 +4967,7 @@ maintenance_interval_secs = 45
     fn file_target_environment_overrides_win_and_refuse_nonpositive_values() {
         let _guard = ENV_LOCK.lock().expect("environment test lock");
         let file = from_toml_str_with_dev_oracle_opt_in(
-            "[forge]\ntarget_file_size_bytes = 268435456\n\n[bifrost.scribe]\nshard_count = 2\nmax_file_size_on_disk = 128\nmax_file_size_in_memory = 64\nmax_file_retention_time = 30\n",
+            "[forge]\ntarget_file_size_bytes = 268435456\n\n[bifrost.scribe]\nshard_count = 2\nmax_file_size_on_disk = 128\nmax_file_size_in_memory = 1024\nmax_file_retention_time = 30\n",
         )
         .expect("file targets parse");
         assert_eq!(file.forge.target_file_size_bytes, Some(268_435_456));
@@ -4682,7 +4979,7 @@ maintenance_interval_secs = 45
                 scribe.max_file_size_in_memory,
                 scribe.max_file_retention_time,
             ),
-            (2, 128, 64, 30)
+            (2, Some(128), Some(1024), 30)
         );
         temp_env::with_vars(
             [
@@ -4692,7 +4989,7 @@ maintenance_interval_secs = 45
                 ),
                 ("WYRD_SCRIBE_SHARD_COUNT", Some("8")),
                 ("WYRD_MAX_FILE_SIZE_ON_DISK", Some("256")),
-                ("WYRD_MAX_FILE_SIZE_IN_MEMORY", Some("32")),
+                ("WYRD_MAX_FILE_SIZE_IN_MEMORY", Some("2048")),
                 ("WYRD_MAX_FILE_RETENTION_TIME", Some("60")),
             ],
             || {
@@ -4707,7 +5004,7 @@ maintenance_interval_secs = 45
                         scribe.max_file_size_in_memory,
                         scribe.max_file_retention_time,
                     ),
-                    (8, 256, 32, 60)
+                    (8, Some(256), Some(2048), 60)
                 );
                 config.validate().expect("positive targets validate");
             },
@@ -5170,6 +5467,45 @@ maintenance_interval_secs = 45
         }
     }
 
+    /// Proves executed query profiles stay reopenable for seven days by
+    /// default, that the window has an environment override, and that a zero
+    /// window is refused.
+    #[test]
+    fn query_profile_retention_defaults_overrides_and_validates() {
+        let defaults = OracleRuntimeConfig::default();
+        assert_eq!(
+            defaults.query_profile_retention(),
+            Duration::from_hours(7 * 24)
+        );
+
+        let _guard = ENV_LOCK.lock().expect("environment test lock");
+        temp_env::with_vars(
+            [(
+                "WYRD_BIFROST_ORACLE_QUERY_PROFILE_RETENTION_DAYS",
+                Some("2"),
+            )],
+            || {
+                let mut config = WyrdServerConfig::default();
+                config.apply_env_overrides().expect("valid override");
+                assert_eq!(
+                    config.bifrost.oracle.query_profile_retention(),
+                    Duration::from_hours(2 * 24)
+                );
+            },
+        );
+
+        let mut config = WyrdServerConfig::default();
+        config.bifrost.oracle.allow_unapproved_profile = true;
+        config.bifrost.oracle.query_profile_retention_days = 0;
+        assert!(config.validate().is_err(), "a zero retention is refused");
+        config.bifrost.oracle.query_profile_retention_days =
+            wyrd_spec::vala::expiration::ExpirationHorizon::MAX_DAYS + 1;
+        assert!(
+            config.validate().is_err(),
+            "a retention Forge cannot expire by is refused"
+        );
+    }
+
     /// Proves the maximum query deadline defaults to six hours, has an
     /// environment override, and must sit between the default deadline and
     /// Forge's snapshot retention.
@@ -5467,8 +5803,8 @@ minimum_slots = 2
             vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
         );
         assert_eq!(cfg.shard_count, 1);
-        assert_eq!(cfg.max_file_size_on_disk, 512);
-        assert_eq!(cfg.max_file_size_in_memory, 512);
+        assert_eq!(cfg.max_file_size_on_disk, None);
+        assert_eq!(cfg.max_file_size_in_memory, None);
         assert_eq!(cfg.max_file_retention_time, 600);
         assert_eq!(cfg.seal_key_early_seal_bytes, None);
         assert_eq!(cfg.seal_key_max_age_secs, None);
@@ -5483,50 +5819,97 @@ minimum_slots = 2
     ///
     /// # Panics
     ///
-    /// Panics when a setting does not reach its geometry field, when the
-    /// staging target is not the smaller of the on-disk size and Forge's
-    /// target, or when a per-`SealKey` control is allowed to fire after its
-    /// shard would already have rotated.
+    /// Panics when a setting does not reach its geometry field, when an unset
+    /// memtable budget is not half the Bifrost cap with a 2 GiB floor, when
+    /// the retained WAL cap is not one memtable budget unless set explicitly or
+    /// moves with the shard count, when a segment is not a sixteenth of the cap,
+    /// when the cap moves the memtable budget or the staging target, when the
+    /// staging target is not the smaller of 512 MiB and Forge's target, when a
+    /// budget below four hot targets is accepted, or when a per-`SealKey`
+    /// control is allowed to fire after the key's own target.
     #[test]
     fn scribe_geometry_is_derived_from_independent_configured_fields() {
         const MIB: u64 = 1024 * 1024;
         let mut config = ScribeRuntimeConfig::default();
+        // The smallest pod (3 GiB cap) keeps the 2 GiB floor.
         let geometry = config
-            .scribe_geometry(1024 * MIB)
+            .scribe_geometry(1024 * MIB, 3072 * MIB)
             .expect("the defaults form a coherent geometry");
         assert_eq!(geometry.shard_count(), 1);
-        assert_eq!(geometry.shard_generation_rotation_bytes(), 512 * MIB);
-        assert_eq!(geometry.wal_segment_bytes(), 512 * MIB);
+        assert_eq!(geometry.memtable_budget_bytes(), 2048 * MIB);
+        assert_eq!(geometry.wal_segment_bytes(), 128 * MIB);
         assert_eq!(geometry.generation_max_age(), Duration::from_mins(10));
         assert_eq!(geometry.staging_target_file_size_bytes(), 512 * MIB);
+        assert_eq!(geometry.wal_retained_bytes(), 2048 * MIB);
 
-        // Staging assembles to the smaller of the on-disk size and Forge's
-        // target, whichever side is smaller.
+        // A larger cap resolves the budget, and with it the WAL cap, to half
+        // the cap.
+        let large = config
+            .scribe_geometry(1024 * MIB, 90 * 1024 * MIB)
+            .expect("a half-cap budget is coherent");
+        assert_eq!(large.memtable_budget_bytes(), 45 * 1024 * MIB);
+        assert_eq!(large.wal_retained_bytes(), 45 * 1024 * MIB);
+
+        // An explicit on-disk cap replaces the derived one and sizes the
+        // segments; the memtable budget and hot object target stay put.
+        config.max_file_size_on_disk = Some(64);
+        let capped = config
+            .scribe_geometry(1024 * MIB, 3072 * MIB)
+            .expect("a small WAL cap is coherent");
+        assert_eq!(capped.wal_retained_bytes(), 64 * MIB);
+        assert_eq!(capped.wal_segment_bytes(), 4 * MIB);
+        assert_eq!(capped.memtable_budget_bytes(), 2048 * MIB);
+        assert_eq!(capped.staging_target_file_size_bytes(), 512 * MIB);
+        config.max_file_size_on_disk = None;
+
+        // Staging assembles to the smaller of 512 MiB and Forge's target.
         assert_eq!(
             config
-                .scribe_geometry(256 * MIB)
+                .scribe_geometry(256 * MIB, 3072 * MIB)
                 .expect("a smaller Forge target is coherent")
                 .staging_target_file_size_bytes(),
             256 * MIB
         );
 
-        // Each setting moves only its own geometry field.
+        // Each setting moves only its own geometry field; the derived cap and
+        // its segments follow the memtable budget, not the shard count.
         config.shard_count = 4;
-        config.max_file_size_in_memory = 64;
-        let narrowed = config
-            .scribe_geometry(1024 * MIB)
-            .expect("a smaller memtable limit is still coherent");
-        assert_eq!(narrowed.shard_count(), 4);
-        assert_eq!(narrowed.shard_generation_rotation_bytes(), 64 * MIB);
-        assert_eq!(narrowed.wal_segment_bytes(), 512 * MIB);
-        assert_eq!(narrowed.staging_target_file_size_bytes(), 512 * MIB);
+        config.max_file_size_in_memory = Some(4096);
+        let widened = config
+            .scribe_geometry(1024 * MIB, 3072 * MIB)
+            .expect("a larger memtable budget is still coherent");
+        assert_eq!(widened.shard_count(), 4);
+        assert_eq!(widened.memtable_budget_bytes(), 4096 * MIB);
+        assert_eq!(widened.wal_retained_bytes(), 4096 * MIB);
+        assert_eq!(widened.wal_segment_bytes(), 256 * MIB);
+        assert_eq!(widened.staging_target_file_size_bytes(), 512 * MIB);
 
-        // A per-key control may only seal earlier than the shard it belongs to.
-        config.seal_key_early_seal_bytes = Some(65 * 1024 * 1024);
+        // Startup refuses a budget below four hot targets.
+        // The floor follows the resolved target: a smaller Forge target admits
+        // a smaller budget.
+        config.max_file_size_in_memory = Some(2047);
         let error = config
-            .validate()
-            .expect_err("an early seal above the shard memtable limit must be refused");
-        assert!(error.contains("seal_key_early_seal_bytes"), "{error}");
+            .scribe_geometry(1024 * MIB, 3072 * MIB)
+            .expect_err("a budget below four hot targets must be refused");
+        assert!(
+            error.to_string().contains("memtable_budget_bytes"),
+            "{error}"
+        );
+        config.max_file_size_in_memory = Some(1024);
+        config
+            .scribe_geometry(256 * MIB, 3072 * MIB)
+            .expect("four 256 MiB hot targets fit a 1 GiB budget");
+        config.max_file_size_in_memory = None;
+
+        // A per-key control may only seal earlier than the key's own target.
+        config.seal_key_early_seal_bytes = Some(513 * 1024 * 1024);
+        let error = config
+            .scribe_geometry(1024 * MIB, 3072 * MIB)
+            .expect_err("an early seal above the hot target must be refused");
+        assert!(
+            error.to_string().contains("seal_key_early_seal_bytes"),
+            "{error}"
+        );
     }
 
     /// Omitted Scribe worker counts derive from the plan's capped effective
@@ -5633,11 +6016,11 @@ minimum_slots = 2
         assert_rejected!(persistence_cpu_threads, Some(0));
         assert_rejected!(wal_io_threads, 0);
         assert_rejected!(shard_count, 0);
-        assert_rejected!(max_file_size_on_disk, 0);
-        assert_rejected!(max_file_size_in_memory, 0);
+        assert_rejected!(max_file_size_on_disk, Some(0));
+        assert_rejected!(max_file_size_in_memory, Some(0));
         assert_rejected!(max_file_retention_time, 0);
-        assert_rejected!(max_file_size_on_disk, u64::MAX);
-        assert_rejected!(max_file_size_in_memory, u64::MAX);
+        assert_rejected!(max_file_size_on_disk, Some(u64::MAX));
+        assert_rejected!(max_file_size_in_memory, Some(u64::MAX));
         assert_rejected!(ingest_request_bytes, 0);
         assert_rejected!(ingest_time_partitions, 0);
         assert_rejected!(ingest_wal_workspace_bytes, 0);
@@ -5649,6 +6032,35 @@ minimum_slots = 2
         assert_rejected!(ingest_request_bytes, usize::MAX);
         #[cfg(target_pointer_width = "64")]
         assert_rejected!(ingest_request_bytes, u32::MAX as usize + 1);
+    }
+
+    /// Refuses an outbox too small to finish boot and names the minimum, and
+    /// accepts the minimum itself.
+    ///
+    /// # Panics
+    ///
+    /// Panics when validation accepts one slot below the minimum, omits the
+    /// minimum from its message, or refuses the minimum.
+    #[test]
+    fn scribe_runtime_refuses_an_outbox_too_small_to_boot() {
+        let minimum = ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY;
+        let too_small = ScribeRuntimeConfig {
+            outbox_capacity: minimum - 1,
+            ..ScribeRuntimeConfig::default()
+        };
+        let error = too_small
+            .validate()
+            .expect_err("an outbox below the boot minimum is refused");
+        assert!(
+            error.contains(&format!("outbox_capacity must be at least {minimum}")),
+            "{error}"
+        );
+        ScribeRuntimeConfig {
+            outbox_capacity: minimum,
+            ..ScribeRuntimeConfig::default()
+        }
+        .validate()
+        .expect("the boot minimum validates");
     }
 
     /// Proves the request value is a default rather than a hard cap, and that
@@ -7052,7 +7464,7 @@ provider = "anthropic"
     #[test]
     fn github_guide_settings_configure_a_production_server() {
         const GUIDE: &str =
-            include_str!("../../../../docs/src/content/docs/operate/connect-github.md");
+            include_str!("../../../../docs/src/content/docs/operate/connect-github.mdx");
         let block = include_str!("../../../../examples/connect-github/server.sh");
         assert!(
             GUIDE.contains(
@@ -7351,6 +7763,57 @@ provider = "anthropic"
                 "[github]\napp_id = 1\n{field} = \"value\"\n"
             ));
             assert!(parsed.is_err(), "{field} parsed from TOML");
+        }
+    }
+
+    /// The approved `[mcp]` section parses into registrations and the
+    /// operator's private origins, and holds nothing else: a credential or
+    /// any other unknown field is refused.
+    #[test]
+    fn mcp_section_parses_registrations_and_private_origins() {
+        let config = toml::from_str::<WyrdServerConfig>(
+            r#"
+            [[mcp.registrations]]
+            tenant_key = "retention"
+            card = "/etc/wyrd/mcp/mlflow.yaml"
+
+            [mcp.network]
+            private_origins = ["https://mlflow.internal.example"]
+            "#,
+        )
+        .expect("the approved section parses");
+
+        let [registration] = config.mcp.registrations.as_slice() else {
+            panic!("one registration parses");
+        };
+        assert_eq!(registration.tenant_key.to_string(), "retention");
+        assert_eq!(
+            registration.card,
+            PathBuf::from("/etc/wyrd/mcp/mlflow.yaml")
+        );
+        assert_eq!(
+            config
+                .mcp
+                .network
+                .private_origins
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["https://mlflow.internal.example"],
+        );
+        assert!(WyrdServerConfig::default().mcp.registrations.is_empty());
+
+        for refused in [
+            "[[mcp.registrations]]\ntenant_key = \"retention\"\n",
+            "[[mcp.registrations]]\ntenant_key = \"retention\"\ncard = \"a.yaml\"\ntoken = \"s\"\n",
+            "[mcp.network]\nprivate_origins = [\"http://mlflow.internal.example\"]\n",
+            "[mcp.network]\nprivate_origins = [\"https://mlflow.internal.example/mcp\"]\n",
+            "[mcp.network]\nallow_metadata = true\n",
+        ] {
+            assert!(
+                toml::from_str::<WyrdServerConfig>(refused).is_err(),
+                "{refused} must be refused",
+            );
         }
     }
 }

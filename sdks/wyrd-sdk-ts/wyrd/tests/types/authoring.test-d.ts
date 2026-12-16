@@ -84,6 +84,27 @@ expectTypeOf<ConstructorParameters<typeof verify.Agent>>().toEqualTypeOf<[string
 expectTypeOf<ReturnType<verify.Service["cardRef"]>>().toEqualTypeOf<verify.CardRef | undefined>();
 expectTypeOf<{ readonly type: "verdict" }>().toMatchTypeOf<verify.ResponseFormat>();
 
+// An all policy is an ordinary object literal of leaf policies, and a policy.
+expectTypeOf<{
+  readonly kind: "all";
+  readonly transforms: readonly [
+    {
+      readonly kind: "probability";
+      readonly question: "q";
+      readonly expected: false;
+      readonly pass_at: 0.9;
+      readonly fail_at: 0.1;
+    },
+    { readonly kind: "choice"; readonly question: "c" },
+  ];
+}>().toMatchTypeOf<verify.AllTransform>();
+expectTypeOf<verify.AllTransform>().toMatchTypeOf<verify.VerdictTransform>();
+expectTypeOf<{
+  readonly kind: "all";
+  readonly transforms: readonly [{ readonly kind: "all"; readonly transforms: readonly [] }];
+}>().not.toMatchTypeOf<verify.AllTransform>();
+expectTypeOf<verify.AllTransform>().toMatchTypeOf<NonNullable<verify.AgentCheckOptions["verdict_transform"]>>();
+
 // Card definitions are reachable only through `verify`.
 // @ts-expect-error the removed `wyrd-ai/authoring` export resolves to nothing
 export type Removed = typeof import("wyrd-ai/authoring");
@@ -91,3 +112,6 @@ export type Removed = typeof import("wyrd-ai/authoring");
 // One declaration name takes a Card file or bundle path and an authored Card.
 expectTypeOf<string>().toMatchTypeOf<Parameters<Cards["declare"]>[0]>();
 expectTypeOf<verify.Service>().toMatchTypeOf<Parameters<Cards["declare"]>[0]>();
+
+// Document extraction belongs to the server.
+expectTypeOf<"extract">().not.toMatchTypeOf<keyof Parameters<Cards["uploadArtifact"]>[1]>();

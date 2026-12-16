@@ -41,13 +41,13 @@ fn refuses(error: &WyrdError, needle: &str) -> bool {
 }
 
 /// The `report-reviewer` Agent: a gateway-routed inline verdict Prompt
-/// reading `/inputs/policy.json` with `fs.read` for at most three turns.
+/// reading `/inputs/policy.pdf` with `fs.read` for at most three turns.
 fn reviewer() -> Agent {
     Agent::new("report-reviewer", "1.0.0")
         .prompt(json!({
             "provider": "openai",
             "model": "gpt-4o",
-            "messages": [{"role": "user", "content": "Review {{report}} against /inputs/policy.json"}],
+            "messages": [{"role": "user", "content": "Review {{report}} against /inputs/policy.pdf"}],
             "response_format": "verdict",
         }))
         .execution_route(json!({"kind": "wyrd_gateway", "deployment": "openai"}))
@@ -55,10 +55,10 @@ fn reviewer() -> Agent {
         .run_config(json!({"max_iterations": 3}))
 }
 
-/// The local `company-sharing-policy` Artifact, extracted on publication;
-/// its source path is never read offline.
+/// The local `company-sharing-policy` Artifact; its source path is never
+/// read offline.
 fn policy() -> Artifact {
-    Artifact::from_path("company-sharing-policy", "1.0.0", "policy.pdf").extract(true)
+    Artifact::from_path("company-sharing-policy", "1.0.0", "drafts/policy.pdf")
 }
 
 /// The exact reference publishing the Artifact `name` at `version` returns.
@@ -102,10 +102,7 @@ fn every_primitive() -> Verifier {
     let mut review = Action::agent(reviewer()).inputs([("report", "inputs.report")]);
     review
         .add_workspace("/inputs/report.json", "inputs.report")
-        .add_workspace(
-            "/inputs/policy.json",
-            policy().file("extracted/company-sharing-policy.pdf.json"),
-        );
+        .add_workspace("/inputs/policy.pdf", policy().file("policy.pdf"));
     let policy_step = Step::new("policy", review).requirements([Requirement::new(
         "findings-cited",
         "Every finding cites the policy",
@@ -211,10 +208,10 @@ steps:
       inputs: {report: inputs.report}
       workspace:
         /inputs/report.json: inputs.report
-        /inputs/policy.json:
+        /inputs/policy.pdf:
           artifact:
             card: {sibling: {kind: Artifact, name: company-sharing-policy, version: 1.0.0}}
-            path: extracted/company-sharing-policy.pdf.json
+            path: policy.pdf
     requirements:
       - id: findings-cited
         statement: Every finding cites the policy
@@ -337,7 +334,7 @@ requirements:
 prompt:
   provider: openai
   model: gpt-4o
-  messages: [{role: user, content: "Review {{report}} against /inputs/policy.json"}]
+  messages: [{role: user, content: "Review {{report}} against /inputs/policy.pdf"}]
   response_format: verdict
 execution_route: {kind: wyrd_gateway, deployment: openai}
 tool_names: [fs.read]
@@ -390,8 +387,7 @@ components:
     let local = &declaration.artifacts[0];
     assert_eq!(local.metadata.name.as_str(), "company-sharing-policy");
     assert_eq!(local.spec.artifact_kind, "file");
-    assert_eq!(local.source, std::path::Path::new("policy.pdf"));
-    assert!(local.extract);
+    assert_eq!(local.source, std::path::Path::new("drafts/policy.pdf"));
     let kinds: Vec<CardKind> = declaration
         .input
         .as_ref()
@@ -429,7 +425,7 @@ components:
     )
     .expect("serializes");
     assert!(
-        !wire.contains("policy.pdf\""),
+        !wire.contains("drafts/policy.pdf"),
         "no local path reaches a submission: {wire}"
     );
     assert!(
@@ -497,8 +493,7 @@ components:
     let [local] = root.artifacts.as_slice() else {
         panic!("the root is its own publication: {root:?}");
     };
-    assert_eq!(local.source, std::path::Path::new("policy.pdf"));
-    assert!(local.extract);
+    assert_eq!(local.source, std::path::Path::new("drafts/policy.pdf"));
     assert_eq!(
         serde_json::to_value(&local.metadata.labels).expect("serializes"),
         json!({"team": "finance"})
@@ -884,7 +879,7 @@ fn policy_judge(name: &str) -> Agent {
             "model": "gpt-4o",
             "messages": [{
                 "role": "user",
-                "content": "POLICY JUDGE: read /inputs/policy.json with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}",
+                "content": "POLICY JUDGE: read /inputs/policy.pdf with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}",
             }],
             "response_format": "verdict",
         }))
@@ -961,7 +956,7 @@ fn finance_release(policy: ArtifactFile) -> Service {
         .inputs(["report", "recipient", "purpose"].map(|name| (name, format!("inputs.{name}"))));
     judge
         .bind_input("destination", "inputs.destination")
-        .add_workspace("/inputs/policy.json", policy);
+        .add_workspace("/inputs/policy.pdf", policy);
     let mut scan = fact_step(
         "policy",
         "report_facts",
@@ -1042,13 +1037,11 @@ fn declarations_match_file_authored_tree() {
         "company-sharing-policy",
         "1.0.0",
         story("company-sharing-policy.pdf"),
-    )
-    .extract(true);
-    let mut authored = CardDefinition::from(finance_release(
-        policy.file("extracted/company-sharing-policy.pdf.json"),
-    ))
-    .declaration()
-    .expect("valid graph");
+    );
+    let mut authored =
+        CardDefinition::from(finance_release(policy.file("company-sharing-policy.pdf")))
+            .declaration()
+            .expect("valid graph");
     assert_eq!(
         authored.artifacts.len(),
         1,
@@ -1666,6 +1659,14 @@ fn unversioned_definitions_take_the_original_prompt_and_typed_values() {
     let writer = Agent::new("report-writer", None)
         .prompt(prompt.clone())
         .execution_route(wyrd_spec::ExecutionRoute::Native {})
+        .tool_sources([
+            wyrd_spec::ToolSource::Wyrd { only: None },
+            wyrd_spec::ToolSource::Mcp {
+                name: "mlflow".parse().expect("a Card name"),
+                version: None,
+                only: Some(vec!["search_runs".to_owned()]),
+            },
+        ])
         .run_config(wyrd_spec::AgentRunConfigSpec {
             max_iterations: Some(3),
             ..Default::default()
@@ -1723,6 +1724,11 @@ fn unversioned_definitions_take_the_original_prompt_and_typed_values() {
         "the original Prompt is held inline"
     );
     assert_eq!(agent.execution_route, wyrd_spec::ExecutionRoute::Native {});
+    assert_eq!(
+        serde_json::to_value(&agent.tool_sources).expect("tool sources serialize"),
+        json!([{"kind": "wyrd"}, {"kind": "mcp", "name": "mlflow", "only": ["search_runs"]}]),
+        "typed tool sources are held in their wire form"
+    );
     assert_eq!(agent.run_config.max_iterations, Some(3));
     let verifier = input
         .submissions

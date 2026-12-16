@@ -10,6 +10,7 @@ mod agent_journey;
 mod agent_timeout;
 mod callbacks;
 mod construct;
+mod context_compaction;
 mod delegate;
 mod error_codes;
 mod loop_basic;

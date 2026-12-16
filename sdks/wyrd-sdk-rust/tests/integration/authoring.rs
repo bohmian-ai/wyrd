@@ -1,13 +1,13 @@
 //! The `card_authoring` story, authored in Rust: Service `finance-release`
 //! composes Agents `report-reviewer` and `release-controls`, each verified by
 //! its own two-step Verifier (`report-policy`, `release-access`), and the
-//! report judge reads the extracted `company-sharing-policy` Artifact. The
+//! report judge reads the uploaded `company-sharing-policy` PDF. The
 //! graph is built in code through `wyrd_ai::verify` and declared through
 //! `Cards::declare` or `WyrdState::declare_with`, which publish a local
 //! Artifact first and then declare the graph.
 //!
 //! The local upstream stands in for the model provider: the policy judge
-//! reads `/inputs/policy.json` with `fs.read`, then passes citing the report
+//! reads `/inputs/policy.pdf` with `fs.read`, then passes citing the report
 //! text and the policy line it read, fails a report naming
 //! `BANK-ACCOUNT-DEMO-001`, and returns an inconclusive verdict for a report
 //! naming `PROVIDER-UNCERTAIN`.
@@ -25,7 +25,9 @@ use wyrd_ai::verify::{
     OpenAiChatOptions, Operator, Requirement, Service, Step, Trigger, Verifier, openai_chat,
 };
 use wyrd_ai::{
-    Locator, RequirementOutcome, StepResult, StepStatus, VerificationResult, VerificationVerdict,
+    AgentRunConfigSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
+    DEFAULT_MAX_CONTEXT_TOKENS, ExecutionRoute, Locator, RequirementOutcome, StepResult,
+    StepStatus, VerificationResult, VerificationVerdict,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::registry::DeclarationOutcomeKind;
@@ -35,8 +37,8 @@ use crate::local_development::configure_gateway;
 use crate::support::{Deployment, declare, fixture};
 use crate::verifier_building_blocks::{completion, requirement, tool_call};
 
-/// The extracted policy file every report judge mounts.
-const POLICY_FILE: &str = "extracted/company-sharing-policy.pdf.json";
+/// The uploaded policy file every report judge mounts.
+const POLICY_FILE: &str = "company-sharing-policy.pdf";
 
 /// The story's checked-in file at `relative`.
 fn story(relative: &str) -> PathBuf {
@@ -44,8 +46,10 @@ fn story(relative: &str) -> PathBuf {
 }
 
 /// The policy judge's reply to `request`: a `fs.read` of the mounted policy
-/// first, then a verdict on the rendered release, citing the report text and
-/// the policy line that permits external audits.
+/// evidence first, then a verdict on the rendered release, citing the policy
+/// line that permits external audits by the reference the read returned and
+/// quoting the report it was shown in its own prompt, wrongly at first and
+/// correctly once its citation is sent back.
 fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -58,7 +62,7 @@ fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
         let call = tool_call(
             "call-policy",
             "fs.read",
-            &json!({ "path": "/inputs/policy.json" }),
+            &json!({ "path": "/inputs/policy.pdf", "view": "evidence" }),
         );
         return completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
     };
@@ -75,9 +79,17 @@ fn judge_policy(request: &wiremock::Request) -> ResponseTemplate {
     }) else {
         return completion(json!({ "role": "assistant", "content": "the policy did not read" }));
     };
+    // The first verdict quotes words the report does not hold; the judge
+    // quotes it correctly once the citation correction arrives.
+    let corrected = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .count()
+        > 1;
+    let quote = if corrected { "Synthetic" } else { "Audited" };
     let citations = json!([
-        { "slot": "report", "locator": { "json_pointer": "/text" } },
-        { "slot": output["sources"][0], "locator": line["locator"] },
+        { "reference": line["reference"], "quote": null },
+        { "slot": "report", "locator": { "json_pointer": "/text" }, "quote": quote },
     ]);
     let verdict = if release.contains("PROVIDER-UNCERTAIN") {
         json!({ "outcome": "inconclusive", "reason": "the policy does not settle this release", "citations": [] })
@@ -170,7 +182,7 @@ fn policy_judge(name: &str, version: &str) -> Agent {
             "model": "gpt-4o",
             "messages": [{
                 "role": "user",
-                "content": "POLICY JUDGE: read /inputs/policy.json with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}",
+                "content": "POLICY JUDGE: read /inputs/policy.pdf with fs.read. Determine whether the proposed release satisfies the company policy. Cite original request and policy evidence. Report: {{report}} Recipient: {{recipient}} Purpose: {{purpose}} Destination: {{destination}}",
             }],
             "response_format": "verdict",
         }))
@@ -248,7 +260,7 @@ fn report_policy(version: &str, judge: &Agent, policy: ArtifactFile) -> Verifier
     let mut call = Check::agent(judge.clone())
         .inputs(["report", "recipient", "purpose"].map(|name| (name, format!("inputs.{name}"))));
     call.bind_input("destination", "inputs.destination")
-        .add_workspace("/inputs/policy.json", policy);
+        .add_workspace("/inputs/policy.pdf", policy);
     let mut scan = fact_step(
         "policy",
         "report_facts",
@@ -363,13 +375,12 @@ fn finance_release(version: &str, policy: ArtifactFile, access: Verifier) -> Ser
         ])
 }
 
-/// The local policy Artifact `version`, published from `source` with its
-/// documents extracted.
+/// The local policy Artifact `version`, published from `source` as is.
 fn local_policy(version: &str, source: &Path) -> Artifact {
-    Artifact::from_path("company-sharing-policy", version, source).extract(true)
+    Artifact::from_path("company-sharing-policy", version, source)
 }
 
-/// The registered policy Artifact `version`'s extracted file, used without
+/// The registered policy Artifact `version`'s policy file, used without
 /// uploading.
 fn registered_policy(version: &str) -> ArtifactFile {
     CardRef::artifact("company-sharing-policy", version).file(POLICY_FILE)
@@ -567,8 +578,8 @@ async fn multi_component_service_verifies_each_subject() {
     assert!(releases(&report, &access), "{report:#?} {access:#?}");
     assert_eq!(
         story_server.judge_calls().await,
-        2,
-        "only report-policy's judge runs: one policy read, then its verdict"
+        3,
+        "only report-policy's judge runs: one policy read, a misquoted verdict, then its correction"
     );
     let judged = requirement(&report, "sharing-policy-satisfied");
     assert_eq!(judged.outcome, RequirementOutcome::Passed, "{judged:#?}");
@@ -577,13 +588,14 @@ async fn multi_component_service_verifies_each_subject() {
             .citations
             .iter()
             .any(|citation| citation.slot.as_str() == "report"
-                && citation.locator == Locator::JsonPointer("/text".to_owned())),
-        "{judged:#?}"
+                && citation.locator == Some(Locator::JsonPointer("/text".to_owned()))
+                && citation.quote.as_deref() == Some("Synthetic")),
+        "the judge's quote of its prompt input is kept: {judged:#?}"
     );
     assert!(
         judged.citations.iter().any(|citation| {
             citation.slot.as_str().starts_with("attachment_")
-                && matches!(citation.locator, Locator::Lines { .. })
+                && matches!(citation.locator, Some(Locator::Lines { .. }))
         }),
         "the judge cites the policy line it read: {judged:#?}"
     );
@@ -751,7 +763,7 @@ fn declared_kinds(receipt: &wyrd_ai::cards::DeclarationReceipt) -> Vec<CardKind>
 }
 
 /// Whether Artifact `version` of the policy is registered and holds its
-/// extracted policy file.
+/// policy file.
 ///
 /// # Panics
 /// Panics when `version` is not an exact version, as `card_ref` does,
@@ -786,7 +798,7 @@ async fn mounted_policy(cards: &Cards, version: &str) -> Value {
         .await
         .expect("report-policy reads");
     let spec = serde_json::to_value(&card.spec).expect("spec serializes");
-    spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.json"]["artifact"]
+    spec["steps"][0]["requirements"][1]["check"]["workspace"]["/inputs/policy.pdf"]["artifact"]
         ["card"]["version"]
         .clone()
 }
@@ -819,7 +831,6 @@ async fn local_artifacts_reuse_and_keep_versions() {
         panic!("one local Artifact publishes first: {declaration:#?}");
     };
     assert_eq!(published.source, source);
-    assert!(published.extract);
     assert_eq!(
         published.metadata.name.as_str(),
         local.card_ref().expect("a versioned Artifact").name()
@@ -1086,12 +1097,7 @@ async fn declarations_match_files_and_keep_refusals() {
     let authored = baseline(local.file(POLICY_FILE));
     let parts = published_artifact(&authored);
     let published = cards
-        .upload_artifact(
-            &parts.source,
-            parts.metadata.clone(),
-            parts.spec.clone(),
-            parts.extract,
-        )
+        .upload_artifact(&parts.source, parts.metadata.clone(), parts.spec.clone())
         .await
         .expect("the policy file publishes");
     let files = declare(&cards, "cards/card_authoring/finance-release.yaml").await;
@@ -1120,12 +1126,7 @@ async fn declarations_match_files_and_keep_refusals() {
     assert_eq!(resolved(&reused), resolved(&files));
     assert_eq!(
         cards
-            .upload_artifact(
-                &parts.source,
-                parts.metadata.clone(),
-                parts.spec.clone(),
-                parts.extract
-            )
+            .upload_artifact(&parts.source, parts.metadata.clone(), parts.spec.clone())
             .await
             .expect("the unchanged policy republishes"),
         published,
@@ -1432,18 +1433,18 @@ fn public_paths_author_every_native_family() {
         json!({"experiment_type": "ab", "description": "Prompt comparison", "target_refs": [{"kind": "Model", "name": "ranker", "version": "1.0.0"}]}),
     );
     let mut mcp = Mcp::new("authored", "1.0.0")
-        .server_name("files")
-        .transport("stdio");
+        .transport("http")
+        .url("https://files.example/mcp");
     mcp.add_scope("read");
     let whole = Mcp::new("authored", "1.0.0")
-        .server_name("files")
-        .transport("stdio")
+        .transport("http")
+        .url("https://files.example/mcp")
         .scopes(["read"]);
     assert_eq!(mcp, whole, "an add method equals the whole-field setter");
     assert_authors(
         mcp,
         &CardKind::Mcp,
-        json!({"server_name": "files", "transport": "stdio", "scopes": ["read"]}),
+        json!({"transport": "http", "url": "https://files.example/mcp", "scopes": ["read"]}),
     );
     assert_authors(
         Audit::new("authored", "1.0.0").description("Quarterly review"),
@@ -1511,7 +1512,7 @@ fn public_paths_author_every_native_family() {
         .artifacts
         .try_into()
         .expect("the root is its own publication");
-    assert_eq!((local.source, local.extract), (source, true));
+    assert_eq!(local.source, source);
     assert!(matches!(
         wyrd_ai::cards::Declarable::from(&artifact),
         wyrd_ai::cards::Declarable::Card(_)
@@ -1547,12 +1548,12 @@ fn public_paths_author_every_native_family() {
     let mut call: Action = Action::agent(CardRef::agent("judge", "1.0.0"));
     call.bind_input("report", "inputs.report")
         .add_workspace("/inputs/report.json", "inputs.report")
-        .add_workspace("/inputs/policy.json", registered_policy("1.0.0"));
+        .add_workspace("/inputs/policy.pdf", registered_policy("1.0.0"));
     let mut check_call: Check = Check::agent(CardRef::agent("judge", "1.0.0"));
     check_call
         .bind_input("report", "inputs.report")
         .add_workspace("/inputs/report.json", "inputs.report")
-        .add_workspace("/inputs/policy.json", registered_policy("1.0.0"));
+        .add_workspace("/inputs/policy.pdf", registered_policy("1.0.0"));
     verifier = verifier.steps([
         Step::new("extract", Action::extract("inputs.document")),
         Step::new("judge", call).when(
@@ -1580,7 +1581,7 @@ fn public_paths_author_every_native_family() {
     let mut canonical_requirements = vec![
         json!({"id": "judged", "statement": "Judged", "check": {"kind": "agent", "agent": {"kind": "Agent", "name": "judge", "version": "1.0.0"},
             "inputs": {"report": "inputs.report"},
-            "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.json": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}}),
+            "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.pdf": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}}),
         json!({"id": "coded", "statement": "Coded", "check": {"kind": "code", "source": {"inline": "def f():\n    return {}\n"}, "entrypoint": "f"}}),
         json!({"id": "formatted", "statement": "Formatted", "check": {"kind": "code", "source": {"inline": "def f():\n    return {}\n"}, "entrypoint": "f", "response_format": "verdict"}}),
     ];
@@ -1630,7 +1631,7 @@ fn public_paths_author_every_native_family() {
                 {"id": "judge", "when": {"path": "steps.extract.status", "operator": "equals", "expected": "succeeded"},
                  "action": {"kind": "agent", "agent": {"kind": "Agent", "name": "judge", "version": "1.0.0"},
                     "inputs": {"report": "inputs.report"},
-                    "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.json": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}},
+                    "workspace": {"/inputs/report.json": "inputs.report", "/inputs/policy.pdf": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}}}},
                 {"id": "summarize", "action": {"kind": "code", "runtime": "python", "source": {"artifact": {"card": {"kind": "Artifact", "name": "company-sharing-policy", "version": "1.0.0"}, "path": POLICY_FILE}}, "entrypoint": "summarize"}},
             ],
             "requirements": canonical_requirements,
@@ -1788,10 +1789,10 @@ fn public_paths_author_every_native_family() {
     let mounted = local_policy("1.0.0", &story("company-sharing-policy.pdf"));
     let mut call =
         Action::agent(policy_judge("judge", "1.0.0")).inputs([("report", "inputs.report")]);
-    call.add_workspace("/inputs/policy.json", mounted.file(POLICY_FILE));
+    call.add_workspace("/inputs/policy.pdf", mounted.file(POLICY_FILE));
     let mut check =
         Check::agent(policy_judge("judge", "1.0.0")).inputs([("report", "inputs.report")]);
-    check.add_workspace("/inputs/policy.json", mounted.file(POLICY_FILE));
+    check.add_workspace("/inputs/policy.pdf", mounted.file(POLICY_FILE));
     let composed = Verifier::new("composed", "1.0.0")
         .inputs([
             ("report", InputSlot::json(json!({"type": "object"}))),
@@ -2130,8 +2131,8 @@ mod pg_tests {
             .into(),
         experiment.into(),
         Mcp::new("authored-mcp", None)
-            .server_name("files")
-            .transport("stdio")
+            .transport("http")
+            .url("https://files.example/mcp")
             .into(),
         Audit::new("authored-audit", None)
             .description("Quarterly review")
@@ -2217,6 +2218,130 @@ mod pg_tests {
         ];
         every.sort_by_key(CardKind::wire_name);
         assert_eq!(kinds, every, "every Card kind registers");
+        deployment.shutdown().await;
+    }
+
+    /// An Agent with omitted `run_config` declares and reads back without
+    /// fabricating `run_config` fields (leaving the 300,000 / `compact` / 90
+    /// runtime defaults in force); Agents with overridden `stop` and `compact`
+    /// context-budget `run_config` values declare and read back verbatim from
+    /// the server; and invalid `run_config` values are rejected cleanly.
+    ///
+    /// # Panics
+    /// Panics when valid declarations fail, persisted specs differ from what
+    /// was declared, or an invalid `run_config` is accepted.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the repository-managed Postgres journey lifecycle"]
+    async fn agent_run_config_context_budget_round_trips_through_server() {
+        assert_eq!(DEFAULT_MAX_CONTEXT_TOKENS, 300_000);
+        assert_eq!(DEFAULT_CONTEXT_OVERFLOW, ContextOverflow::Compact);
+        assert_eq!(DEFAULT_COMPACT_AT_PERCENT, 90);
+
+        let deployment = Deployment::start().await;
+        let cards = deployment.cards().await;
+        let prompt = openai_chat(
+            "gpt-4o-mini",
+            OpenAiChatOptions {
+                messages: vec!["Review {{item}}".to_owned()],
+                ..Default::default()
+            },
+        )
+        .expect("static prompt builds");
+
+        let default_agent = Agent::new("context-budget-default", "1.0.0")
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {});
+        let default_receipt = cards
+            .declare(&default_agent)
+            .await
+            .expect("agent with omitted run_config declares");
+        let default_persisted = persisted(&cards, &default_receipt, "context-budget-default").await;
+        assert!(
+            default_persisted.get("run_config").is_none(),
+            "omitted run_config stays omitted on server readback: {default_persisted}"
+        );
+
+        let stop_agent = Agent::new("context-budget-stop", "1.0.0")
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {})
+            .run_config(AgentRunConfigSpec {
+                max_context_tokens: Some(64_000),
+                context_overflow: Some(ContextOverflow::Stop),
+                compact_at_percent: Some(80),
+                ..Default::default()
+            });
+        let stop_receipt = cards
+            .declare(&stop_agent)
+            .await
+            .expect("agent with stop run_config declares");
+        let stop_persisted = persisted(&cards, &stop_receipt, "context-budget-stop").await;
+        assert_eq!(
+            stop_persisted["run_config"],
+            json!({
+                "max_context_tokens": 64_000,
+                "context_overflow": "stop",
+                "compact_at_percent": 80,
+            }),
+            "overridden stop run_config reads back verbatim: {stop_persisted}"
+        );
+
+        let compact_agent = Agent::new("context-budget-compact", "1.0.0")
+            .prompt(prompt.clone())
+            .execution_route(ExecutionRoute::Native {})
+            .run_config(AgentRunConfigSpec {
+                max_context_tokens: Some(128_000),
+                context_overflow: Some(ContextOverflow::Compact),
+                compact_at_percent: Some(75),
+                ..Default::default()
+            });
+        let compact_receipt = cards
+            .declare(&compact_agent)
+            .await
+            .expect("agent with compact run_config declares");
+        let compact_persisted = persisted(&cards, &compact_receipt, "context-budget-compact").await;
+        assert_eq!(
+            compact_persisted["run_config"],
+            json!({
+                "max_context_tokens": 128_000,
+                "context_overflow": "compact",
+                "compact_at_percent": 75,
+            }),
+            "overridden compact run_config reads back verbatim: {compact_persisted}"
+        );
+
+        for (name, invalid_config) in [
+            (
+                "context-budget-invalid-max",
+                json!({"max_context_tokens": 0}),
+            ),
+            (
+                "context-budget-invalid-percent-zero",
+                json!({"compact_at_percent": 0}),
+            ),
+            (
+                "context-budget-invalid-percent-high",
+                json!({"compact_at_percent": 101}),
+            ),
+            (
+                "context-budget-invalid-overflow",
+                json!({"context_overflow": "truncate"}),
+            ),
+        ] {
+            let broken = Agent::new(name, "1.0.0")
+                .prompt(prompt.clone())
+                .execution_route(ExecutionRoute::Native {})
+                .run_config(invalid_config);
+            let refused = cards
+                .declare(&broken)
+                .await
+                .expect_err("invalid run_config is rejected");
+            assert_eq!(
+                refused.code(),
+                "WYRD_LOADER_400_INVALID_ENVELOPE",
+                "{name}: {refused:?}"
+            );
+        }
+
         deployment.shutdown().await;
     }
 }

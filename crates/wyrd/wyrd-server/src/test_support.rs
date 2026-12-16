@@ -168,17 +168,29 @@ pub fn shell_owners(
             deployment_profile: DeploymentProfile::Development,
             role: ServerTarget::Combined,
             limits: LimitsConfig::default(),
+            query_profile_retention: crate::config::OracleRuntimeConfig::default()
+                .query_profile_retention(),
         },
+        external_mcp: crate::mcp::external::ExternalMcp::new(
+            Arc::clone(&postgres),
+            verification.operator_secrets().clone(),
+            wyrd_auth_oidc::ScreenedHttp::allowing_internal(),
+            Vec::new(),
+        ),
         postgres,
         storage,
         bifrost,
         auth: ServerAuth::default(),
         gateway: Gateway::from_config(
-            GatewayConfig::default(),
+            GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..GatewayConfig::default()
+            },
             DeploymentProfile::Development,
             None,
         )
         .expect("the default gateway builds"),
+        tenant_policies: Arc::default(),
         resources: wyrd_runtime::resources::ProcessResources::new(
             std::num::NonZeroUsize::MIN,
             u64::MAX,
@@ -186,6 +198,7 @@ pub fn shell_owners(
         ),
         verification,
         mcp: Mcp::default(),
+        platform_telemetry: crate::components::platform::telemetry::PlatformTelemetry::default(),
         github: None,
         health: Health::default(),
         shutdown_token: tokio_util::sync::CancellationToken::new(),
@@ -274,6 +287,50 @@ pub(crate) async fn test_state_owners() -> AppStateInner {
     test_owners(test_server_postgres(), test_storage(), test_catalog().await)
 }
 
+/// Server state over `fixture`'s own Postgres, with the shared catalog and a
+/// private local storage root, for a test that seeds rows other tests must not
+/// see.
+///
+/// # Panics
+/// Panics when the storage root cannot be created.
+pub(crate) async fn fixture_state(fixture: &PgFixture) -> AppState {
+    let root = tempfile::tempdir()
+        .expect("storage tempdir")
+        .keep()
+        .join("fixture-storage");
+    std::fs::create_dir_all(&root).expect("storage root creates");
+    test_app_state(
+        Arc::new(ServerPostgres::from_parts(
+            fixture.wyrd_postgres().clone(),
+            fixture.vala_postgres().clone(),
+        )),
+        Arc::new(StorageHandle::new(
+            wyrd_storage::LocalSigner::new(root).expect("local signer creates"),
+        )),
+        test_catalog().await,
+    )
+}
+
+/// A platform administrator's caller holding exactly `permissions`, as the
+/// platform session extractor would hand it to a handler.
+///
+/// # Panics
+/// Panics when a generated UUIDv7 is not a valid request id.
+pub(crate) fn platform_caller(
+    permissions: impl IntoIterator<Item = wyrd_runtime::Permission>,
+) -> crate::components::auth::PlatformCaller {
+    crate::components::auth::PlatformCaller {
+        context: wyrd_runtime::AuthContext::from(wyrd_runtime::PlatformPrincipal::new(
+            wyrd_spec::auth::PrincipalId::new(uuid::Uuid::now_v7()),
+            wyrd_spec::auth::PrincipalKindTag::GlobalAdmin,
+            wyrd_runtime::permission::PermissionSet::from_iter(permissions),
+        )),
+        credential_id: None,
+        browser: None,
+        request_id: wyrd_spec::request_id::RequestId::now_v7(),
+    }
+}
+
 /// A fresh user in the fixture tenant holding exactly `permissions`.
 ///
 /// # Panics
@@ -335,10 +392,8 @@ pub(crate) fn admit_accounts(
     state.auth.authority.install(tenant, generation, loaded);
 }
 
-/// The library test binary's allocator: the system allocator plus a count of
-/// the bytes each thread requests, so a test can observe whether a workflow
-/// allocates a payload-sized buffer.
-pub(crate) struct CountingAllocator;
+mod counting_allocator;
+pub(crate) use counting_allocator::CountingAllocator;
 
 thread_local! {
     /// Bytes this thread has requested from [`CountingAllocator`].
@@ -358,38 +413,6 @@ impl CountingAllocator {
     /// storage is gone.
     fn charge(bytes: usize) {
         let _ = ALLOCATED.try_with(|count| count.set(count.get() + bytes));
-    }
-}
-
-// SAFETY: every method forwards its arguments unchanged to `System` and
-// returns what `System` returned; counting touches only a const-initialized
-// thread-local `Cell` with no destructor.
-#[expect(
-    unsafe_code,
-    reason = "a global allocator is unsafe; the counting it adds is safe"
-)]
-unsafe impl std::alloc::GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        Self::charge(layout.size());
-        // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        unsafe { std::alloc::System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        // SAFETY: `ptr` came from `System` with this same `layout`.
-        unsafe { std::alloc::System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        Self::charge(layout.size());
-        // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        unsafe { std::alloc::System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        Self::charge(new_size);
-        // SAFETY: the caller's `ptr`, `layout` and `new_size` are forwarded unchanged.
-        unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
     }
 }
 
@@ -425,4 +448,100 @@ pub(crate) fn seeded_kms(active: u8, retained: &[u8]) -> Arc<wyrd_kms::WyrdKms> 
         ..wyrd_kms::KmsConfig::default()
     };
     Arc::new(wyrd_kms::WyrdKms::new(&config, false).expect("file facade builds"))
+}
+
+/// Every SQL statement sqlx executed on one test's thread, in order.
+///
+/// sqlx reports each executed statement as a `sqlx::query` tracing event; a
+/// process-wide layer records them with the thread that ran them, and
+/// [`StatementLog::capture`] keeps those of its own thread. A test that pins
+/// how many statements one operation costs runs on a current-thread
+/// runtime, so the statements it awaits run on its thread.
+pub(crate) struct StatementLog(pub(crate) Vec<String>);
+
+/// The process-wide recorder behind [`StatementLog`].
+#[derive(Default)]
+struct StatementRecorder(std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for &'static StatementRecorder {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        /// The full statement, else its summary when it fits one line.
+        #[derive(Default)]
+        struct Text {
+            summary: String,
+            statement: String,
+        }
+        impl tracing::field::Visit for Text {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "summary" => value.clone_into(&mut self.summary),
+                    "db.statement" => value.trim().clone_into(&mut self.statement),
+                    _ => {}
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.record_str(field, format!("{value:?}").trim_matches('"'));
+            }
+        }
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        let mut text = Text::default();
+        event.record(&mut text);
+        let text = if text.statement.is_empty() {
+            text.summary
+        } else {
+            text.statement
+        };
+        self.0
+            .lock()
+            .expect("statement log lock")
+            .push((std::thread::current().id(), text));
+    }
+}
+
+impl StatementLog {
+    /// Runs `work` and returns the statements this thread executed meanwhile.
+    ///
+    /// # Panics
+    /// Panics when another global tracing subscriber is already installed.
+    pub(crate) async fn capture<T>(work: impl std::future::Future<Output = T>) -> (T, Self) {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        static RECORDER: OnceLock<&'static StatementRecorder> = OnceLock::new();
+        let recorder = RECORDER.get_or_init(|| {
+            let recorder: &'static StatementRecorder = Box::leak(Box::default());
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(recorder))
+                .expect("install the statement recorder");
+            recorder
+        });
+        let start = recorder.0.lock().expect("statement log lock").len();
+        let output = work.await;
+        let thread = std::thread::current().id();
+        let statements = recorder.0.lock().expect("statement log lock")[start..]
+            .iter()
+            .filter(|(ran_on, _)| *ran_on == thread)
+            .map(|(_, text)| text.clone())
+            .collect();
+        (output, Self(statements))
+    }
+
+    /// The statements naming any of `tables`, such as `wyrd.gateway_`.
+    pub(crate) fn naming(&self, tables: &[&str]) -> Vec<&str> {
+        self.0
+            .iter()
+            .filter(|text| tables.iter().any(|table| text.contains(table)))
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The statements up to the first `COMMIT`: one operation's own work,
+    /// before anything it runs after committing.
+    pub(crate) fn committed(&self) -> Self {
+        let end = self
+            .0
+            .iter()
+            .position(|text| text.trim().eq_ignore_ascii_case("COMMIT"))
+            .unwrap_or(self.0.len());
+        Self(self.0[..end].to_vec())
+    }
 }

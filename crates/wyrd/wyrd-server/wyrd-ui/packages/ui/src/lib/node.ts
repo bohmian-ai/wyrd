@@ -3,7 +3,7 @@
  * principal or forwarded browser session. Server-only; the client holds the credential.
  */
 import { Bifrost, Cards, GithubConnection, WyrdError, verify, type WyrdClient } from 'wyrd-ai';
-import { wyrdProblem, type Executor, type Problem, type WireRequest, type WireResult } from './contract.js';
+import { wyrdProblem, type CardRead, type Executor, type Problem, type WireRequest, type WireResult } from './contract.js';
 
 /** A `/v1` response that refused the read, carrying its problem. */
 class Refused extends Error {
@@ -36,14 +36,36 @@ async function refusal(response: Response): Promise<Problem> {
   return wyrdProblem('upstream', `The server answered ${response.status}`);
 }
 
+/** One `/v1` call as the executor's principal: method, server-relative path and optional JSON body. */
+export type V1Call = (method: 'GET' | 'POST', path: string, body?: unknown) => Promise<Response>;
+
+/** `call`'s JSON answer, or its refusal as a stable problem. */
+async function answered(call: Promise<Response>): Promise<unknown> {
+  const response = await call;
+  if (!response.ok) throw new Refused(await refusal(response));
+  return response.json();
+}
+
+/** `query`'s set fields as URL search params; nested values are not query fields. */
+function search(query: object): URLSearchParams {
+  return new URLSearchParams(Object.entries(query).flatMap(([key, value]) => (value == null ? [] : [[key, String(value)]])));
+}
+
 /**
  * Build an executor over one SDK client.
  *
- * `get` reads one `/v1` path as the same principal, for the reads the SDK has
- * no method for. A host whose client forwards a browser session passes its
- * session's own GET; absent, the client's authenticated fetch is used.
+ * `api` calls one `/v1` path as the same principal, for the reads the SDK has
+ * no method for or whose SDK values (such as 64-bit integers as `bigint`)
+ * cannot cross a JSON boundary. A host whose client forwards a browser
+ * session passes its session's own call; absent, the client's authenticated
+ * fetch is used.
  */
-export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<Response> = (path) => client.httpAuth(`${client.serverUrl}/v1${path}`)): Executor {
+export function nodeExecutor(
+  client: WyrdClient,
+  api: V1Call = (method, path, body) =>
+    client.httpAuth(`${client.serverUrl}/v1${path}`, body === undefined ? { method } : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+): Executor {
+  const get = (path: string) => api('GET', path);
   const cards = retained(() => Cards.connect({ client }));
   const bifrost = retained(() => Bifrost.connect({ client }));
   const github = retained(() => GithubConnection.connect({ client }));
@@ -51,8 +73,15 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
 
   async function read(request: WireRequest, signal?: AbortSignal): Promise<unknown> {
     switch (request.op) {
-      case 'cards.get_by_ref':
-        return (await cards()).get(request.card_ref);
+      case 'cards.get_by_ref': {
+        // The exact read's response, whose registration time the SDK's Card envelope drops.
+        const { kind, name, version, uid } = request.card_ref;
+        const response = await get(`/cards/by-ref?${new URLSearchParams({ kind, name, version })}`);
+        if (!response.ok) throw new Refused(await refusal(response));
+        const read = (await response.json()) as CardRead;
+        if (uid && read.card.metadata.uid !== uid) throw new Refused(wyrdProblem('notFound', `${kind}/${name}@${version} is not the Card ${uid}`));
+        return read;
+      }
       case 'cards.list': {
         const { op: _, ...query } = request;
         return (await cards()).list(query, { signal });
@@ -61,7 +90,7 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
         return (await cards()).listArtifacts(request.card_ref);
       case 'bifrost.query': {
         // Cancelled while the query starts, the SDK closes its request and throws.
-        const stream = await (await bifrost()).stream(request.sql, request.params ?? [], { deadlineMs: request.deadline_ms, signal });
+        const stream = await (await bifrost()).stream(request.sql, request.params ?? [], { deadlineMs: request.deadline_ms, profile: request.profile, rowLimit: request.row_limit, signal });
         const abort = () => void stream.return();
         // Cancelled as the stream arrived: close it before reading anything.
         if (signal?.aborted) abort();
@@ -76,8 +105,12 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
           signal?.removeEventListener('abort', abort);
         }
       }
-      case 'bifrost.list_tables':
-        return { tables: (await (await bifrost()).listTables()).map(({ namespace, name, status }) => ({ namespace, name, status })) };
+      case 'bifrost.query_profile':
+        return (await bifrost()).profile(request.request_id);
+      case 'bifrost.list_tables': {
+        const { op: _, ...query } = request;
+        return { tables: (await (await bifrost()).listTables(query)).map(({ namespace, name, status }) => ({ namespace, name, status })) };
+      }
       case 'bifrost.describe_table': {
         // The SDK widens the version to a bigint; the wire keeps the JSON-safe decimal string.
         const { table_version, ...table } = await (await bifrost()).describeTable(request.namespace, request.name);
@@ -94,8 +127,44 @@ export function nodeExecutor(client: WyrdClient, get: (path: string) => Promise<
         if (!response.ok) throw new Refused(await refusal(response));
         return ((await response.json()) as { card: unknown }).card;
       }
+      case 'cards.inventory':
+        return (await cards()).inventory();
+      case 'cards.lookup': {
+        const { op: _, ...lookup } = request;
+        return (await cards()).lookup(lookup);
+      }
+      case 'cards.related': {
+        const { op: _, ...related } = request;
+        return (await cards()).related(related);
+      }
+      case 'cards.repositories': {
+        const { op: _, ...query } = request;
+        return (await cards()).repositories(query);
+      }
       case 'verification.get_execution_details':
         return (await execution(request.execution_id)).details();
+      case 'verification.get_finding_feedback': {
+        const { op: _, execution_id, ...query } = request;
+        return answered(get(`/verification/executions/${encodeURIComponent(execution_id)}/feedback?${search(query)}`));
+      }
+      case 'experiments.search_runs': {
+        const { op: _, ...query } = request;
+        return answered(api('POST', '/experiments/runs/search', query));
+      }
+      case 'experiments.get_run':
+        return answered(get(`/experiments/runs/${encodeURIComponent(request.run_id)}`));
+      case 'experiments.metric_history': {
+        const { op: _, run_id, name, ...query } = request;
+        return answered(get(`/experiments/runs/${encodeURIComponent(run_id)}/metrics/${encodeURIComponent(name)}?${search(query)}`));
+      }
+      case 'experiments.run_files': {
+        const { op: _, run_id, ...query } = request;
+        return answered(get(`/experiments/runs/${encodeURIComponent(run_id)}/files?${search(query)}`));
+      }
+      case 'cards.preview_file': {
+        const { op: _, ...preview } = request;
+        return answered(api('POST', '/cards/preview', preview));
+      }
       case 'verification.list_invocations':
         return (await execution(request.execution_id)).invocations({ cursor: request.cursor, limit: request.limit });
       case 'verification.list_publications':

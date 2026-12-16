@@ -13,8 +13,8 @@
 
 use axum::Extension;
 use axum::Json;
-use axum::extract::rejection::PathRejection;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use secrecy::{ExposeSecret, SecretString};
@@ -26,7 +26,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{
     CreateTenantRequest, CreateTenantResponse, ExchangeTokenType, OAuthErrorCode,
     OAuthErrorResponse, ProvisionedTenant, ProvisionedTenantAdmin, RecoverTenantAdminRequest,
-    SetTenantStatusRequest, TenantListResponse,
+    SetTenantStatusRequest, TenantListQuery, TenantListResponse,
 };
 use wyrd_spec::auth::{SecretBearer, TokenRequest, TokenResponse, TokenType};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
@@ -38,7 +38,8 @@ use crate::components::auth::PlatformCaller;
 use crate::components::platform::builtins::BuiltinTables;
 use crate::components::platform::provisioning::{LocalAdmin, ProvisionError, TenantProvisioning};
 use crate::components::platform::recovery::TenantRecovery;
-use crate::http::error::{WyrdErrorResponse, internal_failure, path_rejection};
+use crate::http::DirectoryLimit;
+use crate::http::error::{WyrdErrorResponse, internal_failure, path_rejection, query_rejection};
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -310,30 +311,42 @@ pub(crate) fn provision_error(error: ProvisionError) -> WyrdErrorResponse {
     }
 }
 
-/// List the tenant directory, newest first.
+/// List the tenant directory, newest first: every live tenant, or one page
+/// when `limit` is given.
 ///
 /// # Errors
-/// Returns a stable Wyrd error when the caller is unauthorized, the platform
-/// plane is unconfigured, or the read fails.
+/// Returns a stable Wyrd error when the query is malformed or its limit is
+/// outside 1–200, the caller is unauthorized, the platform plane is
+/// unconfigured, or the read fails.
 #[utoipa::path(
     get,
     path = "/platform/tenants",
+    params(TenantListQuery),
     responses(
-        (status = 200, description = "Every live tenant, in every lifecycle state",
+        (status = 200, description = "Every live tenant, or one page of them, in every lifecycle state",
          body = TenantListResponse),
+        (status = 400, description = "The query is malformed or its limit is outside 1-200 \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
         (status = 403, description = "Tenant reading not granted (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
         (status = 500, description = "A platform store read or write failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
     ),
     tag = "Platform"
 )]
-#[tracing::instrument(level = "info", skip(state, caller))]
+#[tracing::instrument(
+    name = "platform.tenant.list",
+    level = "info",
+    skip(state, caller, query)
+)]
 async fn list_tenants(
     State(state): State<AppState>,
     caller: PlatformCaller,
+    query: Result<Query<TenantListQuery>, QueryRejection>,
 ) -> Result<Json<TenantListResponse>, WyrdErrorResponse> {
+    let Query(query) = query.map_err(|rejection| query_rejection(&rejection))?;
+    let limit = DirectoryLimit::new(query.limit)?;
     directory(&state)?
-        .list(&caller)
+        .list(&caller, query.after, limit)
         .await
         .map(Json)
         .map_err(provision_error)
@@ -442,4 +455,123 @@ pub(crate) fn directory(state: &AppState) -> Result<TenantProvisioning, WyrdErro
         Arc::clone(state.bifrost.scribe_outbox()),
         BuiltinTables::new(Arc::clone(catalog)),
     ))
+}
+
+/// Postgres-backed proofs for the bounded tenant directory.
+#[cfg(test)]
+mod pg_tests {
+    use axum::Json;
+    use axum::extract::{Query, State};
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::Permission;
+    use wyrd_spec::DataTenantId;
+    use wyrd_spec::auth::{TenantListQuery, TenantListResponse};
+    use wyrd_spec::error::WyrdError;
+
+    use super::{directory, list_tenants};
+    use crate::state::AppState;
+    use crate::test_support::{StatementLog, fixture_state, platform_caller};
+
+    /// Insert `count` live active tenants, past the provisioning triggers they
+    /// never need here.
+    ///
+    /// # Panics
+    /// Panics when the insert fails.
+    async fn seed(fixture: &PgFixture, count: i32) {
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips triggers");
+        sqlx::query(
+            "INSERT INTO platform.tenants (data_tenant_id, slug, display_name, status)
+             SELECT id, format('page-%s', g), 'Page', 'active'
+               FROM unnest($1::uuid[]) WITH ORDINALITY AS seeded(id, g)",
+        )
+        .bind((0..count).map(|_| uuid::Uuid::now_v7()).collect::<Vec<_>>())
+        .execute(&mut *seed)
+        .await
+        .expect("tenants seed");
+    }
+
+    /// One directory request and the statements naming `platform.tenants`.
+    async fn page(
+        state: &AppState,
+        permissions: &[Permission],
+        limit: Option<u32>,
+        after: Option<DataTenantId>,
+    ) -> (Result<TenantListResponse, WyrdError>, usize) {
+        let (result, log) = StatementLog::capture(list_tenants(
+            State(state.clone()),
+            platform_caller(permissions.iter().cloned()),
+            Ok(Query(TenantListQuery { limit, after })),
+        ))
+        .await;
+        let reads = log.naming(&["platform.tenants"]).len();
+        (
+            result.map(|Json(page)| page).map_err(|error| error.0),
+            reads,
+        )
+    }
+
+    /// A directory page is one tenant read whether it shows one tenant or
+    /// fifty, continuation reaches every live tenant once newest first, no
+    /// page size still answers the complete directory the client and CLI
+    /// rely on, the active count is one read at any directory size, and a
+    /// refused page size or caller reads nothing.
+    #[tokio::test]
+    async fn tenant_pages_are_one_read_at_any_size() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let state = fixture_state(&fixture).await;
+        let read = [Permission::tenant_read()];
+        let caller = platform_caller(read.iter().cloned());
+        let owner = directory(&state).expect("platform plane configured");
+
+        let (before, log) = StatementLog::capture(owner.count_active(&caller)).await;
+        let before = before.expect("small count");
+        assert_eq!(log.naming(&["platform.tenants"]).len(), 1, "{:?}", log.0);
+
+        let (one, reads) = page(&state, &read, Some(1), None).await;
+        let one = one.expect("one-tenant page");
+        assert_eq!((one.tenants.len(), reads), (1, 1));
+
+        seed(&fixture, 60).await;
+        let (after, log) = StatementLog::capture(owner.count_active(&caller)).await;
+        assert_eq!(after.expect("large count"), before + 60);
+        assert_eq!(log.naming(&["platform.tenants"]).len(), 1, "{:?}", log.0);
+
+        let (all, reads) = page(&state, &read, None, None).await;
+        let all = all.expect("complete directory");
+        assert_eq!((all.next, reads), (None, 1));
+        let (first, reads) = page(&state, &read, Some(50), None).await;
+        let first = first.expect("first page");
+        assert_eq!((first.tenants.len(), reads), (50, 1));
+        let (rest, reads) = page(&state, &read, Some(200), first.next).await;
+        let rest = rest.expect("last page");
+        assert_eq!((rest.next, reads), (None, 1));
+        let paged: Vec<DataTenantId> = first
+            .tenants
+            .iter()
+            .chain(&rest.tenants)
+            .map(|tenant| tenant.id)
+            .collect();
+        let listed: Vec<DataTenantId> = all.tenants.iter().map(|tenant| tenant.id).collect();
+        assert_eq!(paged, listed);
+
+        for limit in [0, 201] {
+            let (refused, reads) = page(&state, &read, Some(limit), None).await;
+            assert!(
+                matches!(refused, Err(WyrdError::Validation { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(reads, 0);
+        }
+        let (denied, reads) = page(&state, &[], Some(20), None).await;
+        assert!(
+            matches!(denied, Err(WyrdError::PermissionDeniedRbac { .. })),
+            "{denied:?}"
+        );
+        assert_eq!(reads, 0);
+    }
 }

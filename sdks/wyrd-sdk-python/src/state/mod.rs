@@ -25,8 +25,10 @@ use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::query::MetadataQuery;
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    CardDeclarationOutcome, CardLifecycleStatus, CardSummary, DeclarationOutcomeKind,
-    DeclarationReceipt, ListCardsRequest, ListCardsResponse,
+    CardDeclarationOutcome, CardInventoryResponse, CardLifecycleStatus, CardListOrder,
+    CardLookupItem, CardLookupRequest, CardSummary, DeclarationOutcomeKind, DeclarationReceipt,
+    ListCardsRequest, ListCardsResponse, ListRepositoriesRequest, RelatedCardsRequest,
+    RelatedDirection, RepositoryEntry, RepositoryShow,
 };
 
 use wyrd_client::state::{ConfigureOptions, DeclareOptions, TelemetryFlushFailure, WyrdState};
@@ -1686,6 +1688,12 @@ impl PyCardSummary {
         self.inner.artifact_hash.as_deref()
     }
 
+    /// A Service Card's description; `None` for other kinds.
+    #[getter]
+    fn description(&self) -> Option<&str> {
+        self.inner.description.as_deref()
+    }
+
     /// Server lifecycle status.
     #[getter]
     fn status(&self) -> &'static str {
@@ -1746,6 +1754,140 @@ impl PyCardList {
     fn next_cursor(&self) -> Option<String> {
         self.next_cursor.clone()
     }
+}
+
+/// The caller's readable Card inventory: per-kind counts in the server's
+/// display order and the newest registrations, newest first.
+#[pyclass(module = "wyrd.cards", name = "CardInventory", frozen)]
+pub struct PyCardInventory {
+    /// The server response, projected read-only through the getters.
+    inner: CardInventoryResponse,
+}
+
+#[pymethods]
+impl PyCardInventory {
+    /// `(kind, count)` for each kind holding a readable version, in the
+    /// server's display order.
+    #[getter]
+    fn counts(&self) -> Vec<(Kind, i64)> {
+        self.inner
+            .counts
+            .iter()
+            .map(|count| (kind_from_card_kind(&count.kind), count.count))
+            .collect()
+    }
+
+    /// The newest readable registrations, newest first.
+    #[getter]
+    fn recent(&self) -> Vec<PyCardSummary> {
+        self.inner
+            .recent
+            .iter()
+            .map(|inner| PyCardSummary {
+                inner: inner.clone(),
+            })
+            .collect()
+    }
+}
+
+/// One Card a lookup matched: its summary, and its stored spec and inbound
+/// referrers when requested.
+#[pyclass(module = "wyrd.cards", name = "CardLookupItem", frozen, get_all)]
+pub struct PyCardLookupItem {
+    /// The Card's metadata summary.
+    card: Py<PyCardSummary>,
+    /// The stored spec, when `include_spec` was requested.
+    spec: Option<Py<PyAny>>,
+    /// Exact refs of the first 50 live, readable Cards referencing this
+    /// one, when `include_inbound` was requested.
+    inbound_refs: Option<Vec<CardRefPy>>,
+    /// Whether more readable Cards reference this one than `inbound_refs`
+    /// holds.
+    more_inbound: bool,
+}
+
+impl PyCardLookupItem {
+    /// Project one wire item.
+    ///
+    /// # Errors
+    /// Returns an error when the summary or spec cannot become Python values.
+    fn new(py: Python<'_>, item: CardLookupItem) -> CardPyResult<Self> {
+        Ok(Self {
+            card: Py::new(py, PyCardSummary { inner: item.card })?,
+            spec: item
+                .spec
+                .as_ref()
+                .map(|spec| json_to_py(py, spec))
+                .transpose()?,
+            inbound_refs: item
+                .inbound_refs
+                .map(|refs| refs.into_iter().map(CardRefPy).collect()),
+            more_inbound: item.more_inbound,
+        })
+    }
+}
+
+/// One page of related Cards.
+#[pyclass(module = "wyrd.cards", name = "RelatedCards", frozen, get_all)]
+pub struct PyRelatedCards {
+    /// Related Cards by kind, name, version and UID.
+    items: Vec<Py<PyCardLookupItem>>,
+    /// Opaque cursor for the next page, absent on the last page.
+    next_cursor: Option<String>,
+}
+
+/// One Repository listing row: a declared family, or an undeclared
+/// repository the GitHub connection reaches.
+#[pyclass(module = "wyrd.cards", name = "RepositoryEntry", frozen, get_all)]
+pub struct PyRepositoryEntry {
+    /// The Repository family name; absent for an undeclared repository.
+    name: Option<String>,
+    /// The provider repository id.
+    repository_id: Option<String>,
+    /// The GitHub `owner/name` the connection reaches, if any.
+    full_name: Option<String>,
+    /// Live versions in the family.
+    versions: i64,
+    /// The selected version, if any.
+    selected_version: Option<String>,
+    /// The version the family opens on: selected, else newest.
+    opens: Option<String>,
+    /// Verifier bindings the selected version declares.
+    bindings: i64,
+    /// `ready`, `inactive`, `none`, `unselected` or `undeclared`.
+    readiness: String,
+}
+
+impl From<RepositoryEntry> for PyRepositoryEntry {
+    fn from(entry: RepositoryEntry) -> Self {
+        Self {
+            name: entry.name.map(|name| name.to_string()),
+            repository_id: entry.repository_id,
+            full_name: entry.full_name,
+            versions: entry.versions,
+            selected_version: entry.selected_version.map(|version| version.to_string()),
+            opens: entry.opens.map(|version| version.to_string()),
+            bindings: entry.bindings,
+            readiness: serde_json::to_value(entry.readiness)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// One Repository listing page.
+#[pyclass(module = "wyrd.cards", name = "RepositoryList", frozen, get_all)]
+pub struct PyRepositoryList {
+    /// Rows in server order: declared families by name, then undeclared
+    /// repositories by `owner/name`.
+    items: Vec<Py<PyRepositoryEntry>>,
+    /// Opaque cursor for the next page, absent on the last page.
+    next_cursor: Option<String>,
+    /// Rows matching the filters across every page.
+    total: i64,
+    /// Whether undeclared repositories were listed.
+    undeclared_included: bool,
 }
 
 /// One dependency-first declaration outcome.
@@ -2063,10 +2205,8 @@ impl PyCards {
     ///
     /// Thin projection of the shared Rust `Cards::upload_artifact`, run with
     /// the GIL released: a file keeps its basename, a directory keeps every
-    /// regular file at its relative path, and `extract=True` also publishes
-    /// `extracted/P.json` for each supported document `P` and records
-    /// `spec.metadata.extraction`. Every argument is validated before any
-    /// request is sent.
+    /// regular file at its relative path, byte for byte. Every argument is
+    /// validated before any request is sent.
     ///
     /// # Arguments
     /// * `source` - The regular file or directory to publish.
@@ -2076,7 +2216,6 @@ impl PyCards {
     ///   bump is never read from `metadata`.
     /// * `spec` - The `ArtifactSpec` mapping; defaults to
     ///   `{"artifact_kind": "file"}`.
-    /// * `extract` - Prepare extraction outputs before declaring.
     ///
     /// # Returns
     /// The exact Active `CardRef`, UID included.
@@ -2084,15 +2223,14 @@ impl PyCards {
     /// # Errors
     /// Returns `WYRD_SPEC_400_VALIDATION` naming the field for an invalid
     /// metadata, name, bump, or spec, and a Wyrd error for an invalid
-    /// source, a refused extraction, or a failed declaration.
-    #[pyo3(signature = (source, metadata, *, version_bump=None, spec=None, extract=false))]
+    /// source or a failed declaration.
+    #[pyo3(signature = (source, metadata, *, version_bump=None, spec=None))]
     fn upload_artifact(
         slf: &Bound<'_, Self>,
         source: PathBuf,
         metadata: &Bound<'_, PyAny>,
         version_bump: Option<&Bound<'_, PyAny>>,
         spec: Option<&Bound<'_, PyAny>>,
-        extract: bool,
     ) -> CardPyResult<CardRefPy> {
         let py = slf.py();
         let authored = json_value(py, "metadata", metadata)?;
@@ -2117,7 +2255,7 @@ impl PyCards {
         };
         let this = slf.borrow();
         let cards = this.cards(py)?;
-        crate::trace::block_on(py, cards.upload_artifact(&source, metadata, spec, extract))
+        crate::trace::block_on(py, cards.upload_artifact(&source, metadata, spec))
             .map(CardRefPy)
             .map_err(WyrdPyError::from)
     }
@@ -2204,6 +2342,151 @@ impl PyCards {
             kind,
             RegistryListQuery::from_kwargs(kwargs)?,
         )?)
+    }
+
+    /// Count the caller's readable Card versions per kind and return the
+    /// newest registrations.
+    ///
+    /// The registry call runs detached from the GIL on the shared runtime.
+    ///
+    /// # Errors
+    /// Returns `WYRD_PERMISSION_403_DENIED_RBAC` when the caller holds no Card
+    /// read grant, and a Wyrd error when the server request fails.
+    fn inventory(&self, py: Python<'_>) -> CardPyResult<PyCardInventory> {
+        crate::trace::block_on(py, self.cards(py)?.inventory())
+            .map(|inner| PyCardInventory { inner })
+            .map_err(WyrdPyError::from)
+    }
+
+    /// Read many Cards by exact ref or UID in one request.
+    ///
+    /// Every live Card named that the caller may read is returned once, in
+    /// kind, name and version order; absent, deleted and hidden Cards are
+    /// omitted. The registry call runs detached from the GIL.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for an invalid UID,
+    /// `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` above 1000 refs and UIDs,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, and a Wyrd error
+    /// when the server request fails.
+    #[pyo3(signature = (refs=Vec::new(), uids=Vec::new(), *, include_spec=false, include_inbound=false))]
+    fn lookup(
+        &self,
+        py: Python<'_>,
+        refs: Vec<PyRef<'_, CardRefPy>>,
+        uids: Vec<String>,
+        include_spec: bool,
+        include_inbound: bool,
+    ) -> CardPyResult<Vec<PyCardLookupItem>> {
+        let request = CardLookupRequest {
+            refs: refs.iter().map(|card_ref| card_ref.0.clone()).collect(),
+            uids: uids
+                .into_iter()
+                .map(CardUid::new)
+                .collect::<Result<_, _>>()
+                .map_err(|error| invalid_argument("uids", error))?,
+            include_spec,
+            include_inbound,
+        };
+        let response = crate::trace::block_on(py, self.cards(py)?.lookup(&request))
+            .map_err(WyrdPyError::from)?;
+        response
+            .items
+            .into_iter()
+            .map(|item| PyCardLookupItem::new(py, item))
+            .collect()
+    }
+
+    /// Read one page of the live, readable Cards related to one exact Card.
+    ///
+    /// `direction` is `inbound` (Cards referencing `card_ref`) or `outbound`
+    /// (Cards it references). The registry call runs detached from the GIL.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for an unknown direction or kind,
+    /// `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, and a Wyrd error
+    /// when the server request fails.
+    #[pyo3(signature = (card_ref, direction, *, kinds=Vec::new(), include_spec=false, include_inbound=false, cursor=None))]
+    fn related(
+        slf: PyRef<'_, Self>,
+        card_ref: PyRef<'_, CardRefPy>,
+        direction: String,
+        kinds: Vec<Bound<'_, PyAny>>,
+        include_spec: bool,
+        include_inbound: bool,
+        cursor: Option<String>,
+    ) -> CardPyResult<PyRelatedCards> {
+        let py = slf.py();
+        let request = RelatedCardsRequest {
+            card_ref: card_ref.0.clone(),
+            direction: serde_json::from_value::<RelatedDirection>(Value::String(direction))
+                .map_err(|error| invalid_argument("direction", error))?,
+            kinds: kinds.iter().map(parse_kind).collect::<Result<_, _>>()?,
+            include_spec,
+            include_inbound,
+            cursor,
+        };
+        let page = crate::trace::block_on(py, slf.cards(py)?.related(&request))
+            .map_err(WyrdPyError::from)?;
+        Ok(PyRelatedCards {
+            items: page
+                .items
+                .into_iter()
+                .map(|item| Ok(Py::new(py, PyCardLookupItem::new(py, item)?)?))
+                .collect::<CardPyResult<_>>()?,
+            next_cursor: page.next_cursor,
+        })
+    }
+
+    /// List one page of Repository families with their selected version,
+    /// `owner/name`, binding count and readiness.
+    ///
+    /// Undeclared repositories the GitHub connection reaches follow the
+    /// families when the caller may read the connection. The registry call
+    /// runs detached from the GIL.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` for an unknown `show`,
+    /// `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` outside a page of 1 to
+    /// 200, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for a foreign cursor,
+    /// `WYRD_PERMISSION_403_DENIED_RBAC` without Card read, and a Wyrd error
+    /// when the server request fails.
+    #[pyo3(signature = (*, query=None, show=None, repository_id=None, reachable=false, limit=None, cursor=None))]
+    fn repositories(
+        slf: PyRef<'_, Self>,
+        query: Option<String>,
+        show: Option<String>,
+        repository_id: Option<String>,
+        reachable: bool,
+        limit: Option<i32>,
+        cursor: Option<String>,
+    ) -> CardPyResult<PyRepositoryList> {
+        let py = slf.py();
+        let show = show
+            .map(|show| serde_json::from_value::<RepositoryShow>(Value::String(show)))
+            .transpose()
+            .map_err(|error| invalid_argument("show", error))?;
+        let request = ListRepositoriesRequest {
+            query,
+            show,
+            repository_id,
+            reachable,
+            limit,
+            cursor,
+        };
+        let page = crate::trace::block_on(py, slf.cards(py)?.repositories(&request))
+            .map_err(WyrdPyError::from)?;
+        Ok(PyRepositoryList {
+            items: page
+                .items
+                .into_iter()
+                .map(|entry| Py::new(py, PyRepositoryEntry::from(entry)))
+                .collect::<PyResult<_>>()?,
+            next_cursor: page.next_cursor,
+            total: page.total,
+            undeclared_included: page.undeclared_included,
+        })
     }
 
     /// Resolve the latest Active version of one named Card to an exact reference.
@@ -2386,6 +2669,8 @@ struct RegistryListQuery {
     limit: Option<i32>,
     /// Optional opaque continuation cursor.
     cursor: Option<String>,
+    /// Optional page order: `registration_asc` or `version_desc`.
+    order: Option<String>,
 }
 
 /// Normalizes the public Python list boundary before registry access.
@@ -2409,6 +2694,7 @@ impl RegistryListQuery {
                         | "include_prerelease"
                         | "limit"
                         | "cursor"
+                        | "order"
                 ) {
                     return Err(pyo3::exceptions::PyTypeError::new_err(format!(
                         "list() got an unexpected keyword argument '{key}'"
@@ -2425,6 +2711,7 @@ impl RegistryListQuery {
                 .unwrap_or(false),
             limit: Self::optional_i32(kwargs, "limit")?,
             cursor: RegistryGetQuery::optional_string(kwargs, "cursor")?,
+            order: RegistryGetQuery::optional_string(kwargs, "order")?,
         })
     }
 
@@ -2588,6 +2875,7 @@ fn list_registry(
         include_prerelease: query.include_prerelease,
         limit: query.limit,
         cursor: query.cursor,
+        order: query.order.as_deref().map(parse_list_order).transpose()?,
     };
     crate::trace::block_on(py, registry.list(request))
         .map(PyCardList::from)
@@ -3635,6 +3923,19 @@ fn parse_lifecycle_status(value: &str) -> CardPyResult<CardLifecycleStatus> {
         .map_err(|_| WyrdPyError::validation(format!("unknown Card lifecycle status: {value}")))
 }
 
+/// Parses a Python `list(order=...)` value into the wire list order.
+///
+/// # Errors
+///
+/// Returns a validation error for an order the server does not define.
+fn parse_list_order(value: &str) -> CardPyResult<CardListOrder> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned())).map_err(|_| {
+        WyrdPyError::validation(format!(
+            "unknown Card list order: {value}; expected registration_asc or version_desc"
+        ))
+    })
+}
+
 /// Builds the exact Card reference, including UID, for a list summary.
 fn card_ref_from_summary(summary: &CardSummary) -> CardRef {
     CardRef {
@@ -3758,6 +4059,11 @@ pub fn register_cards(module: &Bound<'_, PyModule>) -> CardPyResult<()> {
     module.add_class::<PyPromptCardRegistry>()?;
     module.add_class::<PyCardSummary>()?;
     module.add_class::<PyCardList>()?;
+    module.add_class::<PyCardInventory>()?;
+    module.add_class::<PyCardLookupItem>()?;
+    module.add_class::<PyRelatedCards>()?;
+    module.add_class::<PyRepositoryEntry>()?;
+    module.add_class::<PyRepositoryList>()?;
     module.add_class::<PyDeclarationOutcome>()?;
     module.add_class::<PyDeclarationReceipt>()?;
     module.add_class::<PyPullSummary>()?;

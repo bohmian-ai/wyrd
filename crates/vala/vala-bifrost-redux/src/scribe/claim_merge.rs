@@ -29,19 +29,16 @@ use arrow::compute::interleave_record_batch;
 use arrow::datatypes::SchemaRef;
 use arrow::row::{Row, RowConverter, Rows, SortField};
 use iceberg::writer::file_writer::variant_shredding::VariantLayout;
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
-use parquet::basic::Type as PhysicalType;
-use parquet::file::metadata::ParquetMetaData;
 
 use wyrd_spec::DataTenantId;
 
 use crate::catalog::layout::PhysicalLayout;
 use crate::contracts::ScribeError;
-use crate::parquet::footer::{footer_schema_fingerprint, verify_footer_tenant};
 use crate::resources::{ScribeMemoryLease, ScribeResources};
 use crate::schema::SchemaFingerprint;
 use crate::scribe::claim_assembly::MERGE_BATCH_BYTES;
 use crate::scribe::memory::MemoryCategory;
+use crate::vortex::{SealedBatches, SealedRun};
 
 /// One staged run positioned on the row it currently offers to the merge.
 ///
@@ -51,7 +48,7 @@ use crate::scribe::memory::MemoryCategory;
 /// persistence reservation for as long as they are held.
 struct RunCursor {
     /// Reader producing bounded batches from one staged run.
-    reader: ParquetRecordBatchReader,
+    reader: SealedBatches,
     /// Batch the cursor is currently offering rows from.
     batch: RecordBatch,
     /// Comparable encoding of `batch`'s sort key, row for row.
@@ -367,37 +364,6 @@ impl StagedRunMerge {
             .map_err(|error| changed(error.to_string()))
     }
 
-    /// Proves a run whose physical schema differs was sealed for this claim's logical schema and tenant.
-    ///
-    /// The footer fingerprint is the logical schema the writer sealed under,
-    /// whatever layout it shredded with, so a matching fingerprint and tenant
-    /// make the difference a layout rather than another table's rows.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] naming the run when its footer lacks
-    /// either field or names another logical schema or tenant.
-    fn verify_layout_footer(
-        &self,
-        run: &Path,
-        footer: &parquet::file::metadata::FileMetaData,
-    ) -> Result<(), ScribeError> {
-        let refuse = |detail: String| ScribeError::Internal {
-            detail: format!(
-                "staged run `{}` was encoded under a different physical schema: {detail}",
-                run.display()
-            ),
-        };
-        let expected = hex::encode(SchemaFingerprint::from_arrow_schema_exact(&self.schema).0);
-        if footer_schema_fingerprint(footer).map_err(refuse)? != expected {
-            return Err(refuse(format!(
-                "its footer names another logical schema than the claim's [{}]",
-                field_names(&self.schema)
-            )));
-        }
-        verify_footer_tenant(footer, self.tenant).map_err(refuse)
-    }
-
     /// Reports whether a decoded run carries the claim's logical schema.
     ///
     /// The comparison is the same decode-side identity ingress admitted the
@@ -418,48 +384,46 @@ impl StagedRunMerge {
     /// cursor: the staged writer never seals an empty run, so this only absorbs
     /// a caller passing a run list that outlived its rows.
     ///
-    /// Schema identity is [`Self::is_claim_schema`], not whole-schema equality:
-    /// metadata is publication evidence, not column identity, and a claim's
-    /// schema may carry the writer-v2 key/value envelope a sealed run's footer
-    /// records while a batch decoded back out of Parquet carries none.
+    /// The run's seal must prove the claim's tenant and name the claim's
+    /// logical schema ([`Self::is_claim_schema`]). A run that stores the
+    /// claim's physical Variant layout ([`SealedRun::stores`]) decodes
+    /// straight into the physical schema, its shredded children passed
+    /// through; any other run decodes in the logical schema and is shredded
+    /// with the selected layout.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError::Internal`] when the run cannot be opened or
-    /// decoded, it does not carry the claim's logical schema, a run in another
-    /// physical layout fails [`Self::verify_layout_footer`], or its sort key
-    /// cannot be encoded.
+    /// decoded, its seal refuses the claim's tenant or names another logical
+    /// schema, or its sort key cannot be encoded.
     fn open_cursor(&mut self, run: &Path) -> Result<Option<RunCursor>, ScribeError> {
-        let file = std::fs::File::open(run).map_err(|error| ScribeError::Internal {
-            detail: format!("open the staged run for merge: {error}"),
-        })?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|error| {
-            ScribeError::Internal {
-                detail: format!("build the staged run merge reader: {error}"),
-            }
-        })?;
-        if !self.is_claim_schema(builder.schema()) {
-            self.verify_layout_footer(run, builder.metadata().file_metadata())?;
+        let refuse = |detail: String| ScribeError::Internal {
+            detail: format!("staged run `{}` refused for merge: {detail}", run.display()),
+        };
+        let sealed =
+            SealedRun::open(run, self.tenant).map_err(|error| refuse(error.to_string()))?;
+        if !self.is_claim_schema(sealed.seal().schema()) {
+            return Err(refuse(format!(
+                "its seal names another logical schema than the claim's [{}]",
+                field_names(&self.schema)
+            )));
         }
-        let converts = !builder
-            .schema()
-            .fields()
-            .iter()
-            .map(|field| field.data_type())
-            .eq(self.physical.fields().iter().map(|field| field.data_type()));
-        let (batch_rows, row_bytes) = shaped_batch_rows(builder.metadata(), None, self.batch_rows);
+        let converts = !sealed
+            .stores(&self.physical)
+            .map_err(|error| refuse(error.to_string()))?;
+        let (batch_rows, row_bytes) = shaped_batch_rows(&sealed, None, self.batch_rows);
         let workspace = batch_rows
             .saturating_mul(row_bytes)
             .saturating_mul(if converts { 3 } else { 1 });
         let mut lease = self
             .memory
             .try_reserve_maintenance(MemoryCategory::Persistence, workspace)?;
-        let mut reader = builder
-            .with_batch_size(batch_rows)
-            .build()
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("start the staged run merge read: {error}"),
-            })?;
+        let reader = if converts {
+            sealed.into_batches(None, batch_rows)
+        } else {
+            sealed.into_batches_as(Arc::clone(&self.physical), batch_rows)
+        };
+        let mut reader = reader.map_err(|error| refuse(error.to_string()))?;
         let Some(batch) = decode_next(&mut reader)? else {
             return Ok(None);
         };
@@ -539,63 +503,19 @@ fn column_index(schema: &SchemaRef, column: &str) -> Result<usize, ScribeError> 
 
 /// Returns the rows one decoded batch of a run may carry and its estimated row width.
 ///
-/// The width is the widest row group's decoded bytes per row, over the
-/// projected `roots` when given, rounded up and never zero. A leaf's decoded
-/// bytes are its byte-array payload as the footer's size statistics record
-/// it before any encoding, plus its values' fixed width — an offset for byte
-/// arrays — and never less than its encoded pages, since dictionary encoding
-/// can shrink a repeated payload to almost nothing. Rows follow from
-/// [`MERGE_BATCH_BYTES`] over that width, between one and `max_rows` or the
-/// run's own row count when it is smaller, so the
-/// shape is a pure function of the run's footer and a retry decodes the same
-/// batches.
+/// The width is the run's decoded bytes per row over the projected `roots`
+/// when given, from the uncompressed sizes its footer records, rounded up and
+/// never zero. Rows follow from [`MERGE_BATCH_BYTES`] over that width,
+/// between one and `max_rows` or the run's own row count when it is smaller,
+/// so the shape is a pure function of the run's footer and a retry decodes
+/// the same batches.
 pub(crate) fn shaped_batch_rows(
-    metadata: &ParquetMetaData,
+    run: &SealedRun,
     roots: Option<&[usize]>,
     max_rows: usize,
 ) -> (usize, usize) {
-    let schema = metadata.file_metadata().schema_descr();
-    let row_bytes = metadata
-        .row_groups()
-        .iter()
-        .filter(|group| group.num_rows() > 0)
-        .map(|group| {
-            let bytes = group
-                .columns()
-                .iter()
-                .enumerate()
-                .filter(|(leaf, _)| {
-                    roots.is_none_or(|roots| roots.contains(&schema.get_column_root_idx(*leaf)))
-                })
-                .map(|(_, column)| {
-                    let width = match column.column_type() {
-                        PhysicalType::BOOLEAN => 1,
-                        PhysicalType::INT32 | PhysicalType::FLOAT | PhysicalType::BYTE_ARRAY => 4,
-                        PhysicalType::INT64 | PhysicalType::DOUBLE => 8,
-                        PhysicalType::INT96 => 12,
-                        PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-                            u64::try_from(column.column_descr().type_length()).unwrap_or(0)
-                        }
-                    };
-                    let values = u64::try_from(column.num_values()).unwrap_or(0);
-                    let payload = column
-                        .unencoded_byte_array_data_bytes()
-                        .and_then(|bytes| u64::try_from(bytes).ok())
-                        .unwrap_or(0);
-                    let encoded = u64::try_from(column.uncompressed_size()).unwrap_or(0);
-                    values
-                        .saturating_mul(width)
-                        .saturating_add(payload)
-                        .max(encoded)
-                })
-                .fold(0_u64, u64::saturating_add);
-            let rows = u64::try_from(group.num_rows()).unwrap_or(1);
-            usize::try_from(bytes.div_ceil(rows)).unwrap_or(usize::MAX)
-        })
-        .max()
-        .unwrap_or(0)
-        .max(1);
-    let run_rows = usize::try_from(metadata.file_metadata().num_rows()).unwrap_or(usize::MAX);
+    let row_bytes = run.row_bytes(roots).max(1);
+    let run_rows = usize::try_from(run.footer().row_count()).unwrap_or(usize::MAX);
     let max_rows = max_rows.min(run_rows).max(1);
     (
         (MERGE_BATCH_BYTES / row_bytes).clamp(1, max_rows),
@@ -613,7 +533,7 @@ fn held_bytes(batch: &RecordBatch, rows: &Rows) -> usize {
 /// # Errors
 ///
 /// Returns [`ScribeError::Internal`] when the reader fails to decode.
-fn decode_next(reader: &mut ParquetRecordBatchReader) -> Result<Option<RecordBatch>, ScribeError> {
+fn decode_next(reader: &mut SealedBatches) -> Result<Option<RecordBatch>, ScribeError> {
     loop {
         let Some(batch) = reader
             .next()
@@ -686,7 +606,7 @@ mod tests {
         ]))
     }
 
-    /// Writes one already sorted run and returns its path.
+    /// Writes one already sorted run sealed for `tenant` and returns its path.
     ///
     /// Rows are given as `(event_time, value)` so a test can place an exact
     /// tie on `event_time` and name each row in the merged output by its
@@ -695,8 +615,13 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the rows cannot form a batch under the merge schema or when the
-    /// Parquet file cannot be created, written, or closed.
-    fn write_run(directory: &Path, name: &str, rows: &[(i64, i32)]) -> PathBuf {
+    /// sealed run cannot be written.
+    fn write_run(
+        directory: &Path,
+        name: &str,
+        rows: &[(i64, i32)],
+        tenant: DataTenantId,
+    ) -> PathBuf {
         let schema = merge_schema();
         let times = TimestampMicrosecondArray::from_iter_values(rows.iter().map(|row| row.0))
             .with_timezone("+00:00");
@@ -705,11 +630,11 @@ mod tests {
             RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(times), Arc::new(values)])
                 .expect("fixture run batch");
         let path = directory.join(name);
-        let file = std::fs::File::create(&path).expect("fixture run file");
-        let mut writer =
-            parquet::arrow::ArrowWriter::try_new(file, schema, None).expect("fixture run writer");
-        writer.write(&batch).expect("fixture run rows");
-        writer.close().expect("fixture run footer");
+        std::fs::write(
+            &path,
+            crate::vortex::tests::write_sealed(&batch, &[], tenant),
+        )
+        .expect("fixture run file");
         path
     }
 
@@ -753,15 +678,18 @@ mod tests {
     #[test]
     fn merged_runs_leave_in_one_total_deterministic_order() {
         let directory = tempfile::tempdir().expect("merge fixture root");
+        let tenant = DataTenantId::new_v7();
         let first = write_run(
             directory.path(),
-            "run-0.parquet",
+            "run-0.vortex",
             &[(10, 0), (20, 1), (25, 10), (25, 11), (40, 3)],
+            tenant,
         );
         let second = write_run(
             directory.path(),
-            "run-1.parquet",
+            "run-1.vortex",
             &[(15, 100), (20, 101), (25, 20), (50, 102)],
+            tenant,
         );
         let schema = merge_schema();
         let layout = crate::tables::hourly_test_layout(schema.as_ref());
@@ -771,7 +699,7 @@ mod tests {
             &runs,
             Arc::clone(&schema),
             VariantLayout::default(),
-            DataTenantId::new_v7(),
+            tenant,
             &layout,
             2,
             &ScribeResources::for_test(),
@@ -798,7 +726,7 @@ mod tests {
             &runs,
             Arc::clone(&schema),
             VariantLayout::default(),
-            DataTenantId::new_v7(),
+            tenant,
             &layout,
             3,
             &ScribeResources::for_test(),
@@ -811,19 +739,20 @@ mod tests {
         );
     }
 
-    /// A run encoded under a different physical schema is refused at open:
+    /// A run sealed under a different logical schema is refused at open:
     /// merging it would put rows into an object whose footer claims the claim's
     /// schema fingerprint.
     ///
     /// # Panics
     ///
     /// Panics when the fixture run cannot be written, when the merge opens under
-    /// the foreign schema, or when the refusal does not name the physical schema
+    /// the foreign schema, or when the refusal does not name the logical schema
     /// disagreement.
     #[test]
     fn a_run_under_another_schema_is_refused() {
         let directory = tempfile::tempdir().expect("merge fixture root");
-        let run = write_run(directory.path(), "run-0.parquet", &[(10, 0)]);
+        let tenant = DataTenantId::new_v7();
+        let run = write_run(directory.path(), "run-0.vortex", &[(10, 0)], tenant);
         let schema = merge_schema();
         let layout = crate::tables::hourly_test_layout(schema.as_ref());
         let mut foreign_fields = merge_schema().fields().to_vec();
@@ -834,14 +763,14 @@ mod tests {
             &[run],
             foreign,
             VariantLayout::default(),
-            DataTenantId::new_v7(),
+            tenant,
             &layout,
             8,
             &ScribeResources::for_test(),
         )
         .expect_err("a foreign schema is refused");
         assert!(
-            refusal.to_string().contains("physical schema"),
+            refusal.to_string().contains("another logical schema"),
             "refusal names the schema disagreement: {refusal}"
         );
     }

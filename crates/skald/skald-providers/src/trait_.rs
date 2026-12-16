@@ -2,11 +2,11 @@
 
 use async_trait::async_trait;
 use skald_spec::{
-    AnthropicStreamEvent, OpenAiChatStreamChunk, OpenAiResponsesStreamEvent, ProviderRequest,
-    ProviderResponse,
+    AnthropicStreamEvent, ContextAccountingError, InputTokenCount, NativeCompactionResult,
+    OpenAiChatStreamChunk, OpenAiResponsesStreamEvent, ProviderRequest, ProviderResponse,
 };
 
-use crate::error::ProviderResult;
+use crate::error::{ProviderError, ProviderResult};
 
 /// Native provider stream output variants.
 #[derive(Debug, Clone, PartialEq)]
@@ -39,4 +39,41 @@ pub trait ProviderClient: Send + Sync {
     /// variant the client does not serve, unusable credentials, a
     /// non-success answer, a failed exchange, or an undecodable answer.
     async fn stream(&self, request: &ProviderRequest) -> ProviderResult<ProviderStream>;
+
+    /// Calculates the input-token cost of one prepared outgoing request.
+    ///
+    /// Defaults to the local representation-aware conservative calculator in
+    /// [`skald_spec::calculate_request_input_tokens`]. Clients with an exact
+    /// provider token-counting endpoint may override this method.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError::BadRequest`] when the request dialect or any of
+    /// its media/content shapes cannot be accounted for with a hard bound, or a
+    /// transport/status error if a remote counting endpoint is used.
+    async fn count_input_tokens(
+        &self,
+        request: &ProviderRequest,
+    ) -> ProviderResult<InputTokenCount> {
+        skald_spec::calculate_request_input_tokens(request).map_err(
+            |ContextAccountingError::Unsupported { dialect, reason }| {
+                ProviderError::bad_request(dialect, reason)
+            },
+        )
+    }
+
+    /// Requests provider-native context compaction for one prepared request.
+    ///
+    /// Defaults to `Ok(None)` for providers or routes without native compaction
+    /// support, allowing the shared Agent loop to fall back to a bounded
+    /// same-model summary call.
+    ///
+    /// # Errors
+    /// Returns [`ProviderError`] when a native compaction endpoint is called
+    /// and fails with auth, transport, HTTP status, timeout, or decode errors.
+    async fn compact(
+        &self,
+        _request: &ProviderRequest,
+    ) -> ProviderResult<Option<NativeCompactionResult>> {
+        Ok(None)
+    }
 }

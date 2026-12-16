@@ -1,8 +1,6 @@
 //! Shared Wyrd integration-test harness.
 
 pub mod bifrost;
-pub mod capacity;
-pub mod experiment;
 pub mod gateway_capture;
 /// A loopback GitHub for GitHub App connection journeys.
 pub mod github;
@@ -14,11 +12,12 @@ pub mod listener_stall;
 pub mod logs;
 pub mod oidc_fixture;
 pub mod principal;
-pub mod profile;
-pub mod release_server;
 pub mod server;
+pub mod statements;
 pub mod time;
 pub mod verification;
+
+pub use wyrd_capacity::{capacity, experiment, profile, release_server};
 
 pub use oidc_fixture::{
     DiscoveryFixture, KeycloakAdmin, LoginResult, OidcIssuerFixture, provider_sign_in,
@@ -28,6 +27,7 @@ pub use server::{
     OracleRuntimeInspection, WyrdTestServer, WyrdTestServerBuilder, WyrdTestServerError,
     reserve_loopback_addr, server_postgres_from_fixture,
 };
+pub use statements::StatementCapture;
 pub use time::ClockHandle;
 /// Isolated empty database for a test that runs a deployment's own migration,
 /// projected to the Python SDK's testing module.

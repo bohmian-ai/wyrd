@@ -17,7 +17,7 @@ spec:
         agent: ./handbook-judge.yaml
         inputs: {question: inputs.question}
         workspace:
-          /inputs/handbook.json:
+          /inputs/handbook.md:
             artifact:
               card: {kind: Artifact, name: staff-handbook, version: 1.0.0}
-              path: extracted/handbook.md.json
+              path: handbook.md

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Print a throwaway GCS service-account key for the fake-gcs-server lanes.
+# Print a throwaway GCS service-account key for the Floci GCP lanes.
 #
 # The emulator ignores authentication, but `object_store` signs GCS URLs only
 # with a service-account private key. Each run generates a fresh RSA key that

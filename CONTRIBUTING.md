@@ -17,20 +17,53 @@ commands, and review expectations for this repository.
 
 ## Environment Setup
 
-Wyrd uses a Rust workspace, a SvelteKit frontend, and a future Python package
-stub. Tooling is managed through `mise`.
+Wyrd uses a Rust workspace, a React Router frontend, and a Python SDK. Tooling is managed through `mise`.
 
 ```console
 mise install
 mise run check
-mise run dev:full
 ```
 
 If `mise install` fails, ensure mise itself is installed:
 <https://mise.jdx.dev>.
 
+### Local development stack
+
+Run `mise run dev:full`. It runs the
+[wyrd-example-py](https://github.com/bohmian-ai/wyrd-example-py) checkout
+beside the current worktree, or beside the main Wyrd checkout when the current
+worktree has none. Only the start of `dev:full` touches that checkout's Git
+state:
+
+- Absent: it clones `main` there with full history.
+- On `main` with no staged, unstaged or untracked changes: it runs
+  `git pull --ff-only origin main` and stops with an error if that fails, for
+  example because `main` has diverged.
+- Any other state (local changes, another branch or a detached `HEAD`): it
+  says so and runs the checkout as-is, with no fetch or branch switch.
+
+The path must be the root of a Git checkout; a `.git` file, as in a linked
+worktree, works. A plain folder, even one inside another repository, is
+refused. `dev:batch` and the other steps never update the checkout.
+
+```console
+mise run dev:full
+# In a second shell
+mise run dev:batch -- --requests 20
+```
+
+The app runs directly from that working tree, including uncommitted edits.
+Setup builds this Wyrd checkout's production SDK and installs it with the
+example's `pyproject.toml` dependencies in a virtual environment under
+`target/dev`. It leaves the example's `.venv`, `vendor/` and `uv.lock`
+alone. Deployment refreshes the app's local `.wyrd-bundle`.
+When `scripts/experiments.py` is present, setup runs it once before starting
+the app. Open the Experiment Card in the UI to compare Runs. `dev:batch`
+only sends more workload requests.
+
 The local dev stack starts:
 
+- Example API: <http://127.0.0.1:8000/docs>
 - UI: <http://localhost:3000>
 - wyrd-server: <http://localhost:8080/healthz>
 
@@ -44,11 +77,28 @@ the dev tenant's GitHub connection covers `bohmian-ai/wyrd-example-py`, it
 registers that repository through the Cards API, bound to the Verifier, so each
 non-draft pull request gets a `wyrd/code-review` Check and a `COMMENT` review.
 Model answers come from MockServer; everything else is the real integration.
-Without GitHub settings it prints `review       off: this server has no GitHub
-App` and the rest of the stack runs unchanged.
+
+By default, `dev:full` starts a local GitHub App
+(`target/debug/dev-github`, from `wyrd-testing`) on `127.0.0.1:8090`. It
+serves the local example's `HEAD` as pull request #1 against its first parent.
+The review uses committed files only and needs both commits in the checkout.
+The mock connects tenant `dev` through the App's install page.
+The harness then registers the repository, requests a review of #1 through the
+SDK and prints its pull request and report links:
+
+```console
+review       pull request #1 admitted: http://127.0.0.1:3000/t/dev/repositories/wyrd-example-py/pulls/1?set=<generation>
+review       #1 failed; report http://127.0.0.1:3000/t/dev/verify/executions/<id>?node=report
+```
+
+The pull request's `[wyrd-demo-fail]` title makes MockServer's scripted
+reviewer report one high finding, so the review fails and has a finding to
+inspect and give feedback on. No model and no github.com reads anything.
+
+To review real pull requests instead, connect your own App:
 
 1. Create your own GitHub App as in
-   [Connect GitHub](docs/src/content/docs/operate/connect-github.md), with the
+   [Connect GitHub](docs/src/content/docs/operate/connect-github.mdx), with the
    same permissions (Contents read-only, Pull requests and Checks read and
    write) and events (Pull request, Push), installed on
    `bohmian-ai/wyrd-example-py`. Use the loopback server for the browser
@@ -79,7 +129,7 @@ App` and the rest of the stack runs unchanged.
    export WYRD_GITHUB_OAUTH_CLIENT_SECRET_FILE="$HOME/.config/wyrd-dev-github/client-secret"
    export WYRD_GITHUB_WEBHOOK_SECRET_FILE="$HOME/.config/wyrd-dev-github/webhook-secret"
    export WYRD_GITHUB_APP_PRIVATE_KEY_FILE="$HOME/.config/wyrd-dev-github/app.pem"
-   mise run dev:full
+   mise run dev:full -- --real-github
    ```
 
 4. While it prints `review       waiting: GitHub connection is not_connected`,

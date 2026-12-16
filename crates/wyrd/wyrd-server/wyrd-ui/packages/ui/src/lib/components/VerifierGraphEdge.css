@@ -1,0 +1,27 @@
+.wyrd-verifier-graph-edge-line {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.4;
+}
+.wyrd-verifier-graph-edge-arrow {
+  fill: var(--muted);
+  stroke: none;
+}
+.wyrd-verifier-graph-edge-awaited .wyrd-verifier-graph-edge-line {
+  stroke-dasharray: 4 4;
+}
+.wyrd-verifier-graph-edge-hot .wyrd-verifier-graph-edge-line {
+  stroke: var(--declare);
+  stroke-width: 2;
+}
+.wyrd-verifier-graph-edge-hot .wyrd-verifier-graph-edge-arrow {
+  fill: var(--declare);
+}
+.wyrd-verifier-graph-edge-label {
+  fill: var(--declare);
+  font: 11px var(--font-mono);
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}

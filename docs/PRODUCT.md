@@ -92,7 +92,7 @@ Hosted Wyrd SaaS workflows are out of scope until explicitly added.
   become separate public client APIs.
 - A published task must describe an executable workflow and show how the user
   confirms success. Planned behavior does not occupy primary task navigation.
-- The existing SvelteKit, mdsvex, Pagefind, Shiki, and static-site toolchain is
+- The React Router, Fumadocs, Shiki, and static-prerender toolchain is
   the implementation foundation unless a later approved decision replaces it.
 
 ## Brand Commitments

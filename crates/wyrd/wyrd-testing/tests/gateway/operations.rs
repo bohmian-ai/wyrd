@@ -4,13 +4,20 @@
 //! Python client journeys. These drive the three families no client journey
 //! reaches — Responses, Audio, and Batches — against a real bound server and
 //! one local mock upstream, and prove that an adapter which carries only Chat
-//! Completions refuses the others before any provider is dispatched.
+//! Completions refuses the others before any provider is dispatched. Native
+//! Gemini Decisions on `/v1/decisions` is proven against its deployment,
+//! capability, permission, and tenant boundaries.
 
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, ResponseTemplate};
 
-use crate::harness::{Journey, PROVIDER_KEY, assert_provider_credentials, openai_code, refusal};
+use secrecy::ExposeSecret;
+use wyrd_testing::Bootstrap;
+
+use crate::harness::{
+    Journey, PROVIDER_KEY, assert_provider_credentials, openai_code, refusal, tokens,
+};
 
 /// The `<deployment>/<model>` address every call in these journeys names.
 const PROJECTION: &str = "openai/gpt-4o";
@@ -54,6 +61,8 @@ fn upstream_batch(status: &str) -> Value {
         "input_file_id": UPSTREAM_FILE,
         "output_file_id": null,
         "error_file_id": null,
+        "request_counts": {"total": 2, "completed": 0, "failed": 0},
+        "metadata": {"team": "provider-extension"},
     })
 }
 
@@ -468,5 +477,358 @@ async fn responses_audio_and_batches_dispatch_through_the_public_server() {
         journey.upstream_calls().await.len(),
         dispatched.len(),
         "no refused operation reaches a provider"
+    );
+}
+
+/// Proves native Gemini Decisions on `POST /v1/decisions`.
+///
+/// A caller granted the `gemini` deployment reaches Google's
+/// `/v1beta/decisions` with the operator key and the resolved model, gets
+/// Google's answer intact, Noul confidence included, and the captured row
+/// accounts Google's input tokens. Before any provider is called, the
+/// Gateway refuses a principal without invoke permission, an unknown member
+/// or generation option, a provider whose adapter cannot serve Decisions at
+/// administration and at dispatch, the `gemini` deployment once it no longer
+/// declares the capability, and a second tenant, which also sees none of
+/// the first tenant's captured calls.
+///
+/// # Panics
+/// Panics when a status, body, upstream request, credential, capture, or
+/// refusal expectation fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gemini_decisions_dispatch_natively_within_their_boundaries() {
+    let journey = Journey::start().await;
+    journey.capture_metadata().await;
+    let answer = json!({
+        "answers": {"billing": {"type": "noul", "noul": 0.97, "confidence": 0.97}},
+        "usage": {"total_input_tokens": 310, "total_output_tokens": 0, "total_tokens": 310,
+                  "input_tokens_by_modality": [{"modality": "text", "tokens": 310}]},
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(answer.clone()))
+        .mount(&journey.upstream)
+        .await;
+    journey
+        .deploy("gemini", "x-goog-api-key", &["decisions"])
+        .await;
+    journey
+        .deploy("anthropic", "x-api-key", &["chat_completions"])
+        .await;
+    let bearer = |token: &str| vec![("authorization", format!("Bearer {token}"))];
+    let questions = json!({"billing": {"type": "noul", "instructions": "Is it about billing?"}});
+    let body = |model: &str| json!({"model": model, "input": "My card was charged twice.", "questions": questions});
+
+    let answered = journey
+        .post(
+            "/v1/decisions",
+            &bearer(&journey.caller),
+            &body("gemini/gemini-decision-1"),
+        )
+        .await;
+    assert_eq!(answered.status().as_u16(), 200);
+    assert_eq!(
+        answered.json::<Value>().await.expect("answer json"),
+        answer,
+        "Google's answer relays intact"
+    );
+    let dispatched = journey.upstream_calls().await;
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].url.path(), "/v1beta/decisions");
+    assert_eq!(
+        dispatched[0].body_json::<Value>().expect("upstream body"),
+        body("gemini-decision-1"),
+        "the upstream sees the resolved model and the caller's input and questions"
+    );
+    assert_provider_credentials(&dispatched, "x-goog-api-key", PROVIDER_KEY, &journey.caller);
+    assert_eq!(journey.settled_usage(1).await, vec![tokens(310, 0)]);
+
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(&journey.reader),
+                &body("gemini/gemini-decision-1"),
+            )
+            .await,
+        403,
+        "WYRD_PERMISSION_403_DENIED_RBAC",
+        openai_code,
+    )
+    .await;
+    for member in ["tools", "temperature"] {
+        let mut extra = body("gemini/gemini-decision-1");
+        extra[member] = json!([]);
+        refusal(
+            journey
+                .post("/v1/decisions", &bearer(&journey.caller), &extra)
+                .await,
+            400,
+            "WYRD_GATEWAY_400_INVALID_REQUEST",
+            openai_code,
+        )
+        .await;
+    }
+    let declared = journey
+        .try_put(
+            "provider-deployments/anthropic-decisions",
+            json!({
+                "name": "anthropic-decisions",
+                "adapter": "anthropic",
+                "auth": {"api_key_header": {"header": "x-api-key", "credential": "anthropic-key"}},
+                "capabilities": ["decisions"],
+            }),
+        )
+        .await;
+    assert_eq!(declared.status().as_u16(), 400);
+    let declared: Value = declared.json().await.expect("refusal is JSON");
+    assert_eq!(
+        declared.get("code").and_then(Value::as_str),
+        Some("WYRD_GATEWAY_400_INVALID_CONFIGURATION"),
+        "an Anthropic deployment cannot declare Decisions: {declared}"
+    );
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(&journey.caller),
+                &body("anthropic/claude-sonnet-5"),
+            )
+            .await,
+        404,
+        "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+        openai_code,
+    )
+    .await;
+    journey
+        .deploy("gemini", "x-goog-api-key", &["chat_completions"])
+        .await;
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(&journey.caller),
+                &body("gemini/gemini-decision-1"),
+            )
+            .await,
+        404,
+        "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+        openai_code,
+    )
+    .await;
+
+    let other = journey
+        .server
+        .seed_tenant("decisions-other")
+        .await
+        .expect("second tenant seeds");
+    let Bootstrap::Machine {
+        api_key: other_key, ..
+    } = journey
+        .server
+        .bootstrap_service_in_tenant(other, "decisions_other", &["admin"])
+        .await
+        .expect("second-tenant service bootstraps")
+    else {
+        panic!("service bootstrap returned a user principal");
+    };
+    refusal(
+        journey
+            .post(
+                "/v1/decisions",
+                &bearer(other_key.expose_secret()),
+                &body("gemini/gemini-decision-1"),
+            )
+            .await,
+        404,
+        "WYRD_GATEWAY_404_MODEL_UNAVAILABLE",
+        openai_code,
+    )
+    .await;
+    assert!(
+        journey.captured_calls(&other_key, 0).await.is_empty(),
+        "the second tenant reads none of the first tenant's captured calls"
+    );
+    assert_eq!(
+        journey.upstream_calls().await.len(),
+        1,
+        "no refused call reaches a provider"
+    );
+}
+
+/// Proves the batch list serves the stored metadata projection and follows
+/// committed changes, while create, read and cancel relay the provider's live
+/// object.
+///
+/// A created batch reads back with the provider's request counts and
+/// metadata. Listing it twice answers the same six-member projection with
+/// Wyrd ids and no request counts or metadata. After a cancel commits the
+/// provider's new status, the next listing shows it.
+///
+/// # Panics
+/// Panics when a status, relayed member, listed projection, or listed status
+/// after the cancel differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn gateway_cache_batches() {
+    let journey = Journey::start().await;
+    mount_upstream(&journey).await;
+    journey
+        .deploy("openai", "authorization", &["chat_completions", "batches"])
+        .await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+    let jsonl = format!("{}\n", batch_line("a", "/v1/chat/completions", PROJECTION));
+    let form = multipart(
+        &[("purpose", "batch")],
+        ("file", "in.jsonl", "application/jsonl", jsonl.as_bytes()),
+    );
+    let uploaded = journey
+        .http
+        .post(format!("{}/v1/files", journey.base))
+        .bearer_auth(&journey.caller)
+        .header("content-type", "multipart/form-data; boundary=wyrd")
+        .body(form)
+        .send()
+        .await
+        .expect("upload sends");
+    assert_eq!(uploaded.status().as_u16(), 200);
+    let file: Value = uploaded.json().await.expect("file json");
+    let created = journey
+        .post(
+            "/v1/batches",
+            &bearer,
+            &json!({"input_file_id": file["id"], "endpoint": "/v1/chat/completions",
+                    "completion_window": "24h"}),
+        )
+        .await;
+    assert_eq!(created.status().as_u16(), 200);
+    let created: Value = created.json().await.expect("batch json");
+    assert_eq!(
+        created["request_counts"]["total"], 2,
+        "creation relays live"
+    );
+    let batch_id = created["id"].as_str().expect("batch id").to_owned();
+
+    let list = || async {
+        let listed = journey
+            .http
+            .get(format!("{}/v1/batches?limit=10", journey.base))
+            .bearer_auth(&journey.caller)
+            .send()
+            .await
+            .expect("batch list sends");
+        assert_eq!(listed.status().as_u16(), 200);
+        let listed: Value = listed.json().await.expect("batch list json");
+        listed["data"].as_array().expect("a batch list").clone()
+    };
+    let projected = json!([{
+        "id": batch_id,
+        "object": "batch",
+        "status": "validating",
+        "input_file_id": file["id"],
+        "output_file_id": null,
+        "error_file_id": null,
+    }]);
+    assert_eq!(
+        Value::Array(list().await),
+        projected,
+        "the stored projection"
+    );
+    assert_eq!(Value::Array(list().await), projected, "a repeated listing");
+
+    let cancelled = journey
+        .post(
+            &format!("/v1/batches/{batch_id}/cancel"),
+            &bearer,
+            &json!({}),
+        )
+        .await;
+    assert_eq!(cancelled.status().as_u16(), 200);
+    let listed = list().await;
+    assert_eq!(
+        listed[0]["status"], "cancelling",
+        "the committed cancel reaches the next listing"
+    );
+}
+
+/// Proves a captured binary answer is billed as standalone storage, never as
+/// accepted ingress, through the tenant's own `/v1/usage` report.
+///
+/// A `payload` capture policy selecting the response stores a 64 KiB speech
+/// answer as one Gateway capture object. Once the call drains and its usage
+/// is projected, the report's standalone storage is exactly the answer's
+/// bytes, while Gateway ingress counts only the call record, which is far
+/// smaller than the audio it references.
+///
+/// # Panics
+/// Panics when the call or report is refused, or a measured category differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn a_captured_speech_answer_is_standalone_storage_not_ingress() {
+    let audio = vec![7_u8; 64 * 1024];
+    let journey = Journey::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/speech"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(audio.clone(), "audio/mpeg"))
+        .mount(&journey.upstream)
+        .await;
+    journey.deploy("openai", "authorization", &["audio"]).await;
+    journey
+        .put(
+            "capture-policy",
+            json!({"mode": "payload", "payload_fields": ["response"]}),
+        )
+        .await;
+    let bearer = vec![("authorization", format!("Bearer {}", journey.caller))];
+
+    let speech = journey
+        .post(
+            "/v1/audio/speech",
+            &bearer,
+            &json!({"model": PROJECTION, "input": "hi", "voice": "alloy"}),
+        )
+        .await;
+    assert_eq!(speech.status().as_u16(), 200);
+    assert_eq!(
+        speech.bytes().await.expect("audio bytes").len(),
+        audio.len()
+    );
+    journey.drain_calls().await;
+    journey
+        .server
+        .project_usage()
+        .await
+        .expect("the call's usage is recorded");
+
+    let today = chrono::Utc::now().date_naive();
+    let report = journey
+        .http
+        .get(format!(
+            "{}/v1/usage?from={today}T00:00:00Z&to={}T00:00:00Z",
+            journey.base,
+            today + chrono::TimeDelta::days(1)
+        ))
+        .header("x-wyrd-access-token", format!("Bearer {}", journey.admin))
+        .send()
+        .await
+        .expect("usage read sends");
+    assert_eq!(report.status().as_u16(), 200);
+    let report: Value = report.json().await.expect("usage json");
+    assert_eq!(
+        report["storage"]["standalone_bytes"].as_u64(),
+        Some(audio.len() as u64),
+        "the captured answer is stored once as standalone content: {report}"
+    );
+    let gateway = report["totals"]
+        .as_array()
+        .expect("totals")
+        .iter()
+        .find(|total| total["source"] == "gateway")
+        .and_then(|total| total["bytes"].as_u64())
+        .expect("a gateway total");
+    assert!(
+        gateway > 0 && gateway < audio.len() as u64,
+        "Gateway ingress counts the call record, not the audio it references: {report}"
     );
 }

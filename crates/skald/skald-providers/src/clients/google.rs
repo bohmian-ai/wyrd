@@ -1,4 +1,4 @@
-//! Google AI Studio GenerateContent and embeddings client.
+//! Google AI Studio GenerateContent, Decisions, and embeddings client.
 
 use async_trait::async_trait;
 use serde_json::value::RawValue;
@@ -100,6 +100,31 @@ impl GoogleClient {
         .await
     }
 
+    /// Posts a caller-built Decisions `body` to `/v1beta/decisions` exactly as
+    /// [`Self::send_raw_text`] posts GenerateContent, and returns the
+    /// successful answer as text. Decisions names its model in the body, so
+    /// the URL carries none.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::send_raw_text`].
+    pub async fn send_decisions_text(&self, body: Vec<u8>) -> ProviderResult<String> {
+        raw::send_raw_text(
+            &self.transport,
+            "google",
+            &self.decisions_url(),
+            self.auth.headers()?,
+            body,
+            &self.retry,
+        )
+        .await
+    }
+
+    /// URL of the Decisions method, which is not under a model path.
+    fn decisions_url(&self) -> String {
+        self.auth.url("/v1beta/decisions")
+    }
+
     /// Posts a caller-built `GenerateContent` `body` to the client's model as
     /// a server-sent event stream and returns the answer for incremental
     /// reading, its bytes unchanged.
@@ -157,6 +182,18 @@ impl GoogleClient {
                 )
                 .await?;
                 Ok(ProviderResponse::GoogleBatchEmbed(response))
+            }
+            ProviderRequest::GeminiDecisions(request) => {
+                let response = super::send_json_with_retry(
+                    &self.transport,
+                    "google",
+                    &self.decisions_url(),
+                    self.auth.headers()?,
+                    &request,
+                    &self.retry,
+                )
+                .await?;
+                Ok(ProviderResponse::GeminiDecisions(response))
             }
             ProviderRequest::RawV1 { body, .. } => {
                 let body = serde_json::to_vec(&body)
@@ -282,5 +319,94 @@ mod google_generate {
         common::assert_received_body(&server, &request_body).await;
         let requests = server.received_requests().await.expect("recording");
         assert_eq!(requests[0].url.query(), None);
+    }
+}
+
+#[cfg(test)]
+mod google_decisions {
+    use crate::common;
+    use crate::{ProviderClient, ProviderError};
+    use serde_json::json;
+    use skald_spec::{ProviderRequest, ProviderResponse};
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// A Decisions request posts its body unchanged to `/v1beta/decisions`
+    /// with the key in `x-goog-api-key`, and the answer decodes typed; the raw
+    /// route reaches the same URL with the caller's bytes.
+    #[tokio::test]
+    async fn decisions_posts_to_the_decisions_route_and_answers_typed() {
+        let server = MockServer::start().await;
+        let request = json!({
+            "model": "gemini-decision-1",
+            "input": "The charge was refunded.",
+            "questions": {"billing": {"type": "noul", "instructions": "Is it billing?"}}
+        });
+        let answer = json!({
+            "answers": {"billing": {"type": "noul", "noul": 0.9, "confidence": 0.9}},
+            "usage": {"total_input_tokens": 9, "total_output_tokens": 0, "total_tokens": 9}
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1beta/decisions"))
+            .and(header("x-goog-api-key", "google-test"))
+            .and(body_json(&request))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&answer))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = common::google_client(&server.uri(), "gemini-decision-1");
+
+        let response = client
+            .send(&ProviderRequest::GeminiDecisions(
+                serde_json::from_value(request.clone()).expect("request decodes"),
+            ))
+            .await
+            .expect("request succeeds");
+        let ProviderResponse::GeminiDecisions(response) = response else {
+            panic!("expected a Decisions answer, got {response:?}");
+        };
+        assert_eq!(response.usage.expect("usage").total_input_tokens, 9);
+
+        let raw = client
+            .send_decisions_text(serde_json::to_vec(&request).expect("json"))
+            .await
+            .expect("raw request succeeds");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&raw).unwrap(),
+            answer
+        );
+    }
+
+    /// A Decisions safety refusal is Google's HTTP 400 error body, surfaced
+    /// as a status error carrying the body, not retried.
+    #[tokio::test]
+    async fn decisions_safety_refusal_is_a_status_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1beta/decisions"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": {"code": "safety", "message": "blocked"}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let request = serde_json::from_value(json!({
+            "model": "gemini-decision-1",
+            "input": "x",
+            "questions": {"q": {"type": "noul", "instructions": "x"}}
+        }))
+        .expect("request decodes");
+
+        let error = common::google_client(&server.uri(), "gemini-decision-1")
+            .send(&ProviderRequest::GeminiDecisions(request))
+            .await
+            .expect_err("refusal fails");
+        match error {
+            ProviderError::Status { status, body, .. } => {
+                assert_eq!(status, 400);
+                assert!(body.contains("safety"), "{body}");
+            }
+            other => panic!("expected a status error, got {other:?}"),
+        }
     }
 }

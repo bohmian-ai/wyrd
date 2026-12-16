@@ -1,0 +1,15 @@
+# The Jev Agent, verified by no-refund-promise and safe-answer on every answer
+# it judges.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: refund-desk
+  version: 1.0.0
+spec:
+  service_type: agent
+  components:
+    - alias: jev
+      ref: ./agents/jev-agent.yaml
+      verified_by:
+        - verifier: ./verifiers/no-refund-promise.yaml
+        - verifier: ./verifiers/safe-answer.yaml

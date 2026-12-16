@@ -1,4 +1,4 @@
 interface:
   display_name: "Wyrd Spec"
-  short_description: "Declare Wyrd behavior in one approved contract"
-  default_prompt: "Use $wyrd-spec to declare observable requirements from the finalized design for my approval, resolving material ambiguity without adding scope."
+  short_description: "Define falsifiable Wyrd acceptance criteria"
+  default_prompt: "Use $wyrd-spec to record the finalized design for my approval with falsifiable behavior, runtime invariants, execution evidence and failure controls."

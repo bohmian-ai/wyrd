@@ -41,6 +41,7 @@ from wyrd.verify import (
     Service,
     Step,
     Table,
+    ToolSource,
     Trace,
     Trigger,
     Verifier,
@@ -371,7 +372,12 @@ def test_every_native_family_constructs_canonical_specs() -> None:
             ),
             "Experiment",
         ),
-        (Mcp("authored", "1.0.0", server_name="files", transport="stdio").add_scope("read"), "Mcp"),
+        (
+            Mcp("authored", "1.0.0", transport="http", url="https://files.example/mcp").add_scope(
+                "read"
+            ),
+            "Mcp",
+        ),
         (Audit("authored", "1.0.0", description="Quarterly review"), "Audit"),
         (Trigger("authored", "1.0.0", kind="schedule", cron="0 0 * * *"), "Trigger"),
         (Operator("authored", "1.0.0").action(pager), "Operator"),
@@ -389,15 +395,15 @@ def test_every_native_family_constructs_canonical_specs() -> None:
         assert reference is not None and reference.kind == getattr(CardKind, kind)
         card.validate()
     assert singles[3][0].spec() == {
-        "server_name": "files",
-        "transport": "stdio",
+        "transport": "http",
+        "url": "https://files.example/mcp",
         "scopes": ["read"],
     }
     assert singles[6][0].spec() == pager, "an Operator's action is flattened into its spec"
     assert singles[2][0].spec()["target_refs"] == [ref("Model", "ranker")]
 
-    policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("extracted/policy.json")
-    local = Artifact.from_path("company-sharing-policy", "2.0.0", SHARING_POLICY).extract(True)
+    policy = CardRef.artifact("company-sharing-policy", "1.0.0").file("policy.pdf")
+    local = Artifact.from_path("company-sharing-policy", "2.0.0", SHARING_POLICY)
     assert isinstance(policy, ArtifactFile)
     local.validate()
 
@@ -457,7 +463,7 @@ def test_every_native_family_constructs_canonical_specs() -> None:
     assert spec["steps"][1]["action"]["workspace"]["/inputs/policy.json"] == {
         "artifact": {
             "card": ref("Artifact", "company-sharing-policy"),
-            "path": "extracted/policy.json",
+            "path": "policy.pdf",
         }
     }
     assert (
@@ -663,7 +669,7 @@ def test_canonical_mappings_carry_native_values() -> None:
     nested = Step(
         "summarize",
         Action.code(CodeSource.inline("def f(**_):\n    return {}\n"), "f").add_workspace(
-            "/inputs/policy.json", local.file("extracted/policy.json")
+            "/inputs/policy.json", local.file("policy.pdf")
         ),
     )
     nested_verifier = Verifier("nested", "1.0.0", inputs={"report": str})
@@ -677,7 +683,7 @@ def test_canonical_mappings_carry_native_values() -> None:
                     "kind": "code",
                     "source": CodeSource.inline("def f(**_):\n    return {}\n"),
                     "entrypoint": "f",
-                    "workspace": {"/inputs/policy.json": local.file("extracted/policy.json")},
+                    "workspace": {"/inputs/policy.json": local.file("policy.pdf")},
                 },
             }
         ]
@@ -892,6 +898,73 @@ def test_run_config_integers_convert_as_the_canonical_mapping_does() -> None:
         assert refused.value.details["field"] == "run_config", refused.value.details
 
 
+def test_run_config_context_budget_defaults_overrides_and_rejection() -> None:
+    assert AgentRunConfig.DEFAULT_MAX_CONTEXT_TOKENS == 300_000
+    assert AgentRunConfig.DEFAULT_CONTEXT_OVERFLOW == "compact"
+    assert AgentRunConfig.DEFAULT_COMPACT_AT_PERCENT == 90
+
+    prompt = Prompt.openai_chat("gpt-4o-mini", messages="Review {{item}}")
+    default_agent = Agent(
+        "default-ctx",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+    )
+    assert "run_config" not in default_agent.spec()
+    default_agent.validate()
+
+    overridden = Agent(
+        "stop-ctx",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config=AgentRunConfig(
+            max_context_tokens=64_000,
+            context_overflow="stop",
+            compact_at_percent=80,
+        ),
+    )
+    assert overridden.spec()["run_config"] == {
+        "max_context_tokens": 64_000,
+        "context_overflow": "stop",
+        "compact_at_percent": 80,
+    }
+    overridden.validate()
+
+    mapping_agent = Agent(
+        "dict-ctx",
+        prompt=prompt,
+        execution_route=ExecutionRoute.Native,
+        run_config={
+            "max_context_tokens": 64_000,
+            "context_overflow": "stop",
+            "compact_at_percent": 80,
+        },
+    )
+    assert mapping_agent.spec()["run_config"] == overridden.spec()["run_config"]
+    mapping_agent.validate()
+
+    for kwargs in (
+        {"max_context_tokens": 0},
+        {"compact_at_percent": 0},
+        {"compact_at_percent": 101},
+        {"context_overflow": "truncate"},
+    ):
+        with pytest.raises(WyrdError) as refused:
+            AgentRunConfig(**kwargs)  # ty: ignore[invalid-argument-type]
+        assert refused.value.code == "WYRD_SPEC_400_VALIDATION", kwargs
+        assert refused.value.details["field"] == "run_config", refused.value.details
+
+        with pytest.raises(WyrdError):
+            Agent(
+                "invalid-dict-ctx",
+                prompt=prompt,
+                execution_route=ExecutionRoute.Native,
+                run_config=kwargs,  # ty: ignore[invalid-argument-type]
+            ).validate()
+
+    with pytest.raises(TypeError):
+        AgentRunConfig(unknown_field=1)  # ty: ignore[unknown-argument]
+
+
 def test_local_artifacts_take_an_omitted_version() -> None:
     for omitted in (
         Artifact.from_path("company-sharing-policy", SHARING_POLICY),
@@ -904,3 +977,21 @@ def test_local_artifacts_take_an_omitted_version() -> None:
     assert pinned.card_ref() == CardRef.artifact("company-sharing-policy", "2.0.0")
     with pytest.raises(TypeError):
         Artifact.from_path("company-sharing-policy")  # ty: ignore[no-matching-overload]
+
+
+def test_agent_selects_tool_sources() -> None:
+    agent = Agent(
+        "sourced",
+        "1.0.0",
+        tool_sources=[ToolSource.wyrd(), {"kind": "wyrd", "only": ["publish"]}],
+    ).add_tool_source(ToolSource.mcp("mlflow", version="1.2.0", only=["search_runs"]))
+
+    assert agent.spec()["tool_sources"] == [
+        {"kind": "wyrd"},
+        {"kind": "wyrd", "only": ["publish"]},
+        {"kind": "mcp", "name": "mlflow", "version": "1.2.0", "only": ["search_runs"]},
+    ]
+    assert ToolSource.mcp("mlflow") == ToolSource.mcp("mlflow")
+    with pytest.raises(WyrdError) as refused:
+        ToolSource.mcp("not a card name")
+    assert refused.value.code == "WYRD_SPEC_400_VALIDATION"

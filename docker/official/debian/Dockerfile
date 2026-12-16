@@ -7,9 +7,9 @@
 # Public ports: HTTP on 8080 (Rust routes to wyrd-server, everything else to
 # the BFF) and gRPC on 50051. wyrd-server and the BFF listen on loopback only.
 
-FROM node:26.2.0-bookworm-slim AS node
+FROM node:26.2.0-trixie-slim AS node
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
   && apt-get install --no-install-recommends --yes ca-certificates tzdata nginx gettext-base libatomic1 libstdc++6 \
@@ -23,7 +23,7 @@ COPY docker/official/extras/nginx/nginx.conf.template /etc/nginx/nginx.conf.temp
 COPY docker/official/extras/entrypoint.sh /entrypoint.sh
 # The image's Node loads the BFF and every runtime dependency it ships with.
 RUN chmod 0755 /usr/local/bin/wyrd-server /entrypoint.sh \
-  && cd /app/ui && node --input-type=module -e 'await import("./build/handler.js")' && cd / \
+  && cd /app/ui && node --input-type=module -e 'await import("./build/server/index.js"); await import("@react-router/node")' && cd / \
   && mkdir -p /var/lib/wyrd/storage /var/lib/wyrd/bifrost /var/lib/nginx /var/log/nginx \
   && chown -R wyrd:wyrd /etc/nginx /var/lib/wyrd /var/lib/nginx /var/log/nginx
 

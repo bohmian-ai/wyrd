@@ -11,8 +11,8 @@ use arrow_schema::SchemaRef;
 #[cfg(feature = "internal")]
 use wyrd_queue::ClientByteMetrics;
 use wyrd_queue::{
-    BatchSink, ClientByteBudget, ClientByteGuard, Producer, QueueConfig, SealedBatchSender,
-    WyrdQueueError,
+    BatchSink, ClientByteBudget, ClientByteGuard, DurableBatchAck, Producer, QueueConfig,
+    SealedBatchSender, WyrdQueueError,
 };
 use wyrd_spec::ids::CardUid;
 #[cfg(feature = "internal")]
@@ -284,6 +284,36 @@ impl WriterPool {
             .send(table.fqn(), table.table_version(), batch)
             .await
             .map(|_| ())
+    }
+
+    /// Send the longest leading slice of `batch` that fits one frame as its
+    /// own durable batch, returning its acknowledgement.
+    ///
+    /// The bounded counterpart of [`Self::write_batch`], admitted, charged
+    /// and settled the same way; the acknowledged `rows` tell the caller how
+    /// far through `batch` it has advanced.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_batch`], with the errors of
+    /// [`SealedBatchSender::send_leading`].
+    ///
+    /// # Cancellation
+    ///
+    /// As [`Self::write_batch`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the producer pool or direct-send mutex is poisoned.
+    pub(crate) async fn write_leading(
+        &self,
+        table: &WriterTable,
+        batch: &RecordBatch,
+    ) -> Result<DurableBatchAck, WyrdQueueError> {
+        let _admitted = DirectSendPermit::admit(self)?;
+        SealedBatchSender::new(Arc::clone(&self.sink), self.budget.clone(), self.config)
+            .send_leading(table.fqn(), table.table_version(), batch)
+            .await
     }
 
     /// Flush every pooled producer and wait for each sink acknowledgement.
@@ -600,6 +630,14 @@ mod tests {
             .expect("admitted send acknowledged");
         assert!(matches!(
             pool.write_batch(
+                &WriterTable::new("late", Arc::clone(&schema), TableVersion::INITIAL),
+                &batch
+            )
+            .await,
+            Err(WyrdQueueError::QueueFull)
+        ));
+        assert!(matches!(
+            pool.write_leading(
                 &WriterTable::new("late", Arc::clone(&schema), TableVersion::INITIAL),
                 &batch
             )

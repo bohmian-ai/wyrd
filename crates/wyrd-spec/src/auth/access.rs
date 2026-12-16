@@ -178,13 +178,70 @@ pub struct RoleView {
     pub member_count: u64,
 }
 
-/// Every role of the tenant.
+/// Roles returned per page of `GET /v1/access/roles`.
+pub const ROLE_PAGE_SIZE: usize = 50;
+
+/// Grants returned per page of `GET /v1/principals/{id}/access`.
+pub const ACCESS_GRANT_PAGE_SIZE: usize = 50;
+
+/// Which roles `GET /v1/access/roles` returns: a name-ordered page, a page
+/// of names starting with `q`, or exactly the role `name`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct RoleQuery {
+    /// Only roles whose name starts with this text, compared literally and
+    /// case-insensitively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+    /// Exactly the role with this name, or none; excludes `q` and `after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The previous page's `next_cursor`, issued for the same `q`; the first
+    /// page when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+/// One page of the tenant's roles, ordered by name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RoleList {
-    /// Roles, ordered by name.
+    /// At most [`ROLE_PAGE_SIZE`] roles, ordered by name.
     pub roles: Vec<RoleView>,
+    /// Pass as `after` for the next page; `null` on the last page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// How many accounts are in each status, for the Settings shell.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AccessCounts {
+    /// Users by status.
+    pub people: crate::auth::PrincipalStatusCounts,
+    /// Service accounts by status.
+    pub services: crate::auth::PrincipalStatusCounts,
+    /// Every role, built-in and custom.
+    pub roles: u64,
+}
+
+/// Which page of an account's grants `GET /v1/principals/{id}/access`
+/// returns.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct AccessQuery {
+    /// The previous page's `next_cursor` for the same account; the first
+    /// page when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// Request to create or replace a custom role's operations.
@@ -295,9 +352,14 @@ pub struct AccessSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "crate::schema::skipped_option::<WorkloadRestriction>")]
     pub workload_restriction: Option<WorkloadRestriction>,
-    /// Every contributing binding with its source.
+    /// One page of at most [`ACCESS_GRANT_PAGE_SIZE`] contributing
+    /// bindings with their sources, in binding order.
     pub grants: Vec<AccessGrant>,
-    /// The combined scoped permissions.
+    /// Pass as `after` for the next page of grants; `null` on the last page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// The combined scoped permissions of every contributing binding, on
+    /// every page.
     pub permissions: Vec<Permission>,
 }
 
@@ -420,7 +482,7 @@ mod tests {
     }
 }
 
-/// Empty input of the read-only MCP role and group listings.
+/// Empty input of the read-only MCP group listing.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ListAccessArgs {}
@@ -431,6 +493,10 @@ pub struct ListAccessArgs {}
 pub struct PrincipalAccessArgs {
     /// Account whose access to summarize.
     pub principal_id: PrincipalId,
+    /// The previous page's `next_cursor` for the same account; the first
+    /// page of grants when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// MCP input creating or replacing one custom role: the HTTP path's role

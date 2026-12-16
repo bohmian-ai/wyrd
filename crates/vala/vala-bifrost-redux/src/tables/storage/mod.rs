@@ -5,4 +5,4 @@
 
 mod objects;
 
-pub use objects::{ObjectOrigin, ObjectState, ObjectsTable};
+pub use objects::{INTAKE_ID, ObjectOrigin, ObjectState, ObjectsTable};

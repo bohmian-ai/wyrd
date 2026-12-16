@@ -424,7 +424,9 @@ impl Spec {
     }
 }
 
-/// Server-derived relationship summary for graph, UI, policy, imports, and diff.
+/// Server-derived outbound relationship summary for graph, UI, policy,
+/// imports, and diff. The Cards that reference this one are a paged
+/// collection of their own (`cards.related`), never part of the Card.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct Relationships {
@@ -434,12 +436,6 @@ pub struct Relationships {
     /// Exact outbound references with optional user-facing aliases.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbound_refs: Vec<CardRelationship>,
-    /// Inbound references as normalized display strings.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inbound: Vec<String>,
-    /// Exact inbound references.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub inbound_refs: Vec<CardRelationship>,
 }
 
 /// One server-derived relationship edge.
@@ -500,6 +496,10 @@ pub struct RepositoryStatus {
     /// The family's selected version; `None` before any declaration of the
     /// family completed.
     pub selected_version: Option<VersionBlock>,
+    /// Bindings the selected version's spec declares, so a reader of any
+    /// version learns the family's readiness without reading the selected
+    /// one; `0` before any declaration completed.
+    pub selected_bindings: u32,
     /// `owner/name` as the provider last reported it, while the tenant's
     /// connection can reach the repository; `None` when it cannot.
     pub full_name: Option<String>,
@@ -826,7 +826,11 @@ fn spec_from_kind_value(kind: &CardKind, mut value: serde_json::Value) -> Result
         CardKind::Model => decode(value).map(Spec::Model),
         CardKind::Experiment => decode(value).map(Spec::Experiment),
         CardKind::Prompt => decode(value).map(Spec::Prompt),
-        CardKind::Agent => decode(value).map(Spec::Agent),
+        CardKind::Agent => decode::<crate::card::agent::AgentSpec>(value).and_then(|spec| {
+            spec.validate()
+                .map(|()| Spec::Agent(spec))
+                .map_err(|error| error.to_string())
+        }),
         CardKind::Verifier => decode(value).map(Spec::Verifier),
         CardKind::Service => decode(value).map(Spec::Service),
         CardKind::Policy => decode(value).map(Spec::Policy),

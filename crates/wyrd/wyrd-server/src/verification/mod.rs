@@ -525,6 +525,7 @@ impl VerificationRuntimeBuilder<'_> {
                     .tenant_issuer(self.state.bifrost.scribe_outbox()),
             ),
             DriftEngine::new(self.state.clone(), self.limits.execution_timeout),
+            Arc::clone(&self.state.tenant_policies),
             self.limits.poll_interval,
         );
         let scheduler = match self.state.verification.blocks() {

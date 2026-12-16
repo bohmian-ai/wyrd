@@ -12,7 +12,7 @@ use std::str::FromStr;
 
 use axum::Json;
 use axum::body::Body;
-use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -21,6 +21,7 @@ use wyrd_runtime::Permission;
 use wyrd_spec::error::storage::WyrdStorageError;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{CardUid, IdempotencyKey};
+use wyrd_spec::registry::{CardFilePreview, CardFilePreviewRequest};
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, IDEMPOTENCY_KEY_HEADER, LocalBlobUploadResponse,
     PartUrlResponse, UploadCompleteRequest, UploadId, UploadInitRequest,
@@ -31,12 +32,11 @@ use wyrd_storage::service::{self, StorageCaller, UploadOwner};
 use crate::components::auth::Caller;
 use crate::components::cards::routes::{authorize_card_objects, authorize_card_uid};
 use crate::components::cards::service::card_file;
-use crate::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-};
+use crate::components::storage::inventory::ObjectInventory;
 use crate::components::verification::service::VerificationControl;
-use crate::http::error::WyrdErrorResponse;
+use crate::http::error::{WyrdErrorResponse, body_rejection};
 use crate::state::AppState;
+use crate::verification::hosted::inspection;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
@@ -47,7 +47,9 @@ pub fn storage_router(state: &AppState) -> OpenApiRouter<AppState> {
         .routes(routes!(part_url))
         .routes(routes!(complete))
         .routes(routes!(abort))
-        .routes(routes!(download_init));
+        .routes(routes!(download_init))
+        .routes(routes!(preview))
+        .routes(routes!(delete_file));
 
     if matches!(state.storage.backend_config(), BackendConfig::Local { .. }) {
         router
@@ -66,6 +68,8 @@ pub fn storage_router(state: &AppState) -> OpenApiRouter<AppState> {
     params(("Idempotency-Key" = Option<String>, Header, description = "Replays an \
       initialization instead of planning a second upload")),
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 200, description = "Upload plan, replayed unchanged for a repeated \
           idempotency key", body = wyrd_spec::storage::UploadInitResponse),
         (status = 400, description = "The idempotency key, the artifact path, or the declared \
@@ -102,6 +106,12 @@ async fn init(
         &body.card_uid,
     )
     .await?;
+    state
+        .admit(
+            caller.data_tenant_id,
+            &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+        )
+        .await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
     let storage_caller = storage_caller(&caller);
     service::upload_init(
@@ -139,6 +149,8 @@ struct PartUrlQuery {
         ("part_number" = u32, Query, description = "One-based multipart part number")
     ),
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 200, description = "Part upload instructions", body = PartUrlResponse),
         (status = 400, description = "The upload identifier is not one this server minted \
           (WYRD_STORAGE_400_INVALID_UPLOAD_ID)", body = WyrdProblem),
@@ -169,6 +181,12 @@ async fn part_url(
 ) -> Result<Json<PartUrlResponse>, WyrdErrorResponse> {
     let upload_id = parse_upload_id(&id)?;
     authorize_upload(&state, &caller, "storage.upload.part_url", &upload_id).await?;
+    state
+        .admit(
+            caller.data_tenant_id,
+            &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+        )
+        .await?;
     let storage_caller = storage_caller(&caller);
     service::upload_part_url(
         &state.storage,
@@ -251,65 +269,134 @@ async fn complete(
     let upload_id = parse_upload_id(&id)?;
     let (owner, _) =
         authorize_upload(&state, &caller, "storage.upload.complete", &upload_id).await?;
-    let storage_caller = storage_caller(&caller);
-    let response = service::upload_complete(
+    let attribution = match owner {
+        // A deleted Card's upload fails completion on its absent object, so
+        // the caller's attribution is never recorded for a Card file.
+        UploadOwner::Card(card_uid) => {
+            card_upload_creator(&state, caller.data_tenant_id, &card_uid)
+                .await?
+                .unwrap_or_else(|| caller.attribution())
+        }
+        UploadOwner::File => caller.attribution(),
+    };
+    let (response, acks) = service::upload_complete(
         &state.storage,
         state.postgres.wyrd(),
-        &storage_caller,
-        upload_id.clone(),
+        &storage_caller(&caller),
+        upload_id,
         idempotency_key,
         body,
+        attribution,
     )
     .await?;
-    let stored = &response.stored;
-    let (origin, card_uid, relative_path) = match owner {
-        UploadOwner::Card(card_uid) => {
-            let path =
-                wyrd_storage::tenant_path::validate(&stored.storage_path, caller.data_tenant_id)
-                    .map_err(|error| {
-                        WyrdError::internal(format!("completed object path: {error}"))
-                    })?;
-            (
-                ObjectOrigin::CardFile,
-                Some(card_uid),
-                Some(path.relative_path),
-            )
-        }
-        UploadOwner::File => (ObjectOrigin::FileUpload, None, None),
-    };
-    let mut fact = completed_file(&state, &upload_id, stored)?;
-    fact.origin = origin;
-    fact.card_uid = card_uid;
-    fact.relative_path = relative_path;
-    ObjectInventory::new(&state)
-        .record(caller.data_tenant_id, caller.attribution(), &[fact])
-        .await?;
+    acks.wait(state.settings.limits.timeout / 2).await?;
     Ok(Json(response))
 }
 
-/// The inventory fact of upload `upload_id`'s completed File `stored`.
+/// The principals that started Card `card_uid`'s uploads: the Card's
+/// creation attribution, since its declaration opens them and a replay
+/// re-mints the same uploads.
+///
+/// A Card upload's intake row is recorded under it whichever path completes
+/// the upload, this route or Card activation, so both writes are the same
+/// row and Scribe absorbs the second as a replay. Accountability for the
+/// completing caller stays in the audit log. `None` when the Card no longer
+/// exists.
 ///
 /// # Errors
-/// Returns an internal error when the stored size overflows.
-pub(crate) fn completed_file(
+/// Returns the registry unavailable or invalid-spec error of the Card read.
+pub(crate) async fn card_upload_creator(
     state: &AppState,
-    upload_id: &UploadId,
-    stored: &wyrd_spec::storage::StoredObjectRef,
-) -> Result<ObjectFact, WyrdError> {
-    Ok(ObjectFact {
-        storage_path: stored.storage_path.clone(),
-        upload_id: Some(upload_id.to_string()),
-        backend: state.storage.backend().to_string(),
-        sha256: Some(stored.sha256.clone()),
-        size_bytes: i64::try_from(stored.size_bytes)
-            .map_err(|_| WyrdError::internal("completed object size overflows"))?,
-        content_type: stored.content_type.clone(),
-        sse_marker: stored.sse_marker.clone(),
-        origin: ObjectOrigin::FileUpload,
-        card_uid: None,
-        relative_path: None,
-        state: ObjectState::Completed,
+    tenant: wyrd_spec::DataTenantId,
+    card_uid: &CardUid,
+) -> Result<Option<wyrd_spec::auth::Attribution>, WyrdError> {
+    let unavailable = || WyrdError::registry_unavailable("card registry unavailable");
+    let mut conn = state.registry_tenant_conn(tenant).await?;
+    let row = wyrd_sql::queries::cards::fetch_card_row(&mut conn, card_uid)
+        .await
+        .map_err(|_| unavailable())?;
+    conn.commit().await.map_err(|_| unavailable())?;
+    row.map(|row| {
+        wyrd_sql::row_types::cards::ParsedCardRow::try_from(row)
+            .map(|card| card.attribution)
+            .map_err(|error| {
+                WyrdError::registry_invalid_card_spec(format!(
+                    "stored card failed to parse: {error}"
+                ))
+            })
     })
+    .transpose()
+}
+
+/// Delete one standalone verification File and its stored object.
+///
+/// Requires a grant naming `storage:delete`; the built-in `admin` wildcard
+/// and `verifier:run` never authorize it. The upload id resolves only under
+/// the caller's tenant, so another tenant's File reads as absent, and a Card
+/// file is refused because it is deleted with its Card. A retry after a
+/// partial failure finishes the deletion; once it is complete the File is
+/// gone and the same request answers 404.
+///
+/// # Errors
+/// Returns the upload-id parse refusal, the permission denial,
+/// `WYRD_STORAGE_404_UPLOAD_NOT_FOUND`, `WYRD_STORAGE_409_UPLOAD_CARD_OWNED`,
+/// and the storage service's backend and inventory-capacity errors.
+#[utoipa::path(
+    delete,
+    path = "/storage/files/{upload_id}",
+    params(("upload_id" = String, Path, description = "The completed File upload to delete")),
+    responses(
+        (status = 204, description = "The File's object and metadata are deleted"),
+        (status = 400, description = "The upload identifier is malformed \
+          (WYRD_STORAGE_400_INVALID_UPLOAD_ID)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal holds no grant naming `storage:delete`; \
+          wildcards and `verifier:run` never suffice (WYRD_PERMISSION_403_DENIED_RBAC)",
+          body = WyrdProblem),
+        (status = 404, description = "No completed File with this id exists in the caller's \
+          tenant, including one already deleted (WYRD_STORAGE_404_UPLOAD_NOT_FOUND)",
+          body = WyrdProblem),
+        (status = 409, description = "The upload belongs to a Card; delete the Card instead \
+          (WYRD_STORAGE_409_UPLOAD_CARD_OWNED)", body = WyrdProblem),
+        (status = 500, description = "The storage backend or the platform store failed \
+          (WYRD_STORAGE_500_BACKEND, WYRD_SPEC_500_INTERNAL)", body = WyrdProblem),
+        (status = 503, description = "No verifier is configured for the access token, or the \
+          storage backend or object inventory is transiently unavailable; retry the deletion \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE, WYRD_STORAGE_503_BACKEND_UNAVAILABLE)",
+          body = WyrdProblem)
+    ),
+    tag = "Storage"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "storage.file.delete"))]
+async fn delete_file(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(upload_id): Path<String>,
+) -> Result<StatusCode, WyrdErrorResponse> {
+    let upload_id = parse_upload_id(&upload_id)?;
+    crate::audit::authorize(
+        &state,
+        &caller,
+        &Permission::storage_delete(),
+        "storage.file.delete",
+        &format!("upload:{upload_id}"),
+    )?;
+    let tenant = caller.data_tenant_id;
+    service::delete_file(
+        &state.storage,
+        state.postgres.wyrd(),
+        &storage_caller(&caller),
+        &upload_id,
+        async || {
+            ObjectInventory::new(&state)
+                .produced_file(tenant, &upload_id)
+                .await
+        },
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Abort an upload and release its pending storage state.
@@ -463,11 +550,11 @@ async fn local_blob(
 
 /// Create a signed or local download plan for a stored artifact.
 ///
-/// The artifact must be a completed file of the Card's manifest after
-/// card-read authorization.
+/// The artifact must be a completed file the object inventory records for
+/// the Card, after card-read authorization.
 ///
 /// # Errors
-/// Returns the authorization refusal, the Card and manifest lookup errors,
+/// Returns the authorization refusal, the Card and inventory lookup errors,
 /// and the storage service's planning errors.
 #[utoipa::path(
     post,
@@ -521,6 +608,76 @@ async fn download_init(
         .await
         .map(Json)
         .map_err(WyrdErrorResponse::from)
+}
+
+/// Read a bounded browser preview of one completed Artifact file.
+///
+/// The file must be one the object inventory records for the Card, after
+/// card-read authorization; its bytes are read only when within the preview
+/// limit, and an unreadable format or selection answers its limitation.
+///
+/// # Errors
+/// Returns the authorization refusal, the Card and inventory lookup errors,
+/// and the errors of [`inspection::preview`].
+#[utoipa::path(
+    post,
+    path = "/cards/preview",
+    request_body = CardFilePreviewRequest,
+    responses(
+        (status = 200, description = "The preview, or why it read nothing",
+         body = CardFilePreview),
+        (status = 400, description = "The request is outside the operation's closed shape \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks card read \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such Card or completed file \
+          (WYRD_REGISTRY_404_CARD_NOT_FOUND, WYRD_STORAGE_404_OBJECT_NOT_FOUND)",
+         body = WyrdProblem),
+        (status = 500, description = "The storage backend or the platform store failed \
+          (WYRD_STORAGE_500_BACKEND, WYRD_SPEC_500_INTERNAL)", body = WyrdProblem),
+        (status = 503, description = "Process memory, the storage backend, or the object \
+          inventory is transiently unavailable; retry the preview \
+          (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_STORAGE_503_BACKEND_UNAVAILABLE, \
+          WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Storage"
+)]
+#[tracing::instrument(skip(state, caller, body), fields(operation = "storage.preview"))]
+async fn preview(
+    State(state): State<AppState>,
+    caller: Caller,
+    body: Result<Json<CardFilePreviewRequest>, JsonRejection>,
+) -> Result<Json<CardFilePreview>, WyrdErrorResponse> {
+    let Json(body) = body.map_err(|rejection| body_rejection(&rejection))?;
+    let objects = authorize_card_objects(
+        &state,
+        &caller,
+        "storage.preview",
+        &format!("card:{}", body.card_uid),
+    )?;
+    let stored = card_file(
+        &state,
+        &caller,
+        &body.card_uid,
+        &body.relative_path,
+        objects.as_deref(),
+    )
+    .await?;
+    let object = wyrd_storage::tenant_path::validate(
+        &wyrd_storage::tenant_path::build(
+            caller.data_tenant_id,
+            body.card_uid.as_str(),
+            stored.relative_path.as_str(),
+        ),
+        caller.data_tenant_id,
+    )
+    .map_err(|_| WyrdError::internal("the stored file path is not a valid tenant path"))?;
+    Ok(Json(
+        inspection::preview(&state, &object, &stored, body.selection).await?,
+    ))
 }
 
 /// Query naming one stored object on the local development backend.

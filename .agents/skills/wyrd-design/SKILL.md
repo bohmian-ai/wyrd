@@ -1,16 +1,15 @@
 ---
 name: wyrd-design
-description: Settle a Wyrd change's solution, implementation flow, material decisions, and observable success with the user, maintaining design notes for wyrd-spec and wyrd-plan. Use for exploring or resuming a design; ordinary advice and implementation belong to their existing workflows.
+description: Design the architecture of a Wyrd change with the user, from the problem and existing context through the complete solution, tradeoffs and evidence of success. Use for exploring or resuming a design before specification and planning.
 ---
 
 # Wyrd Design
 
-Help the user turn an idea into the simplest evidence-backed implementation
-proposal that solves the agreed problem. Maintain the design record throughout
-the conversation. The user owns the decisions and decides when design is
-finished. Produce a decision-complete implementation proposal for `$wyrd-spec`
-to record and `$wyrd-plan` to divide into deliverable tasks. Preserve the shared
-handoff agreement; do not expand scope to make the proposal seem complete.
+Be the user's architecture design partner. Understand the goal, investigate
+the current system and propose how the complete solution should work. Bring
+concrete recommendations to the conversation and refine them with the user.
+Maintain the design record as you go. The user owns the decisions and decides
+when the design is finished.
 
 ## Start or resume
 
@@ -39,7 +38,7 @@ Status: exploring
 ## Problem
 ## Desired outcome
 ## Constraints and non-goals
-## Proposed implementation
+## Proposed architecture and end-to-end flow
 ## Evidence and rationale
 ## Decisions and alternatives
 ## Standards conflicts
@@ -54,51 +53,75 @@ do not precreate empty folders or duplicate evidence.
 ## Agree on the problem and outcome
 
 Establish what happens today, who or what it affects, why it matters, and what
-would be observably different after the change. Identify actual constraints and
-non-goals, including the user's implementation idea when supplied.
+would be observably different after the change. Establish the starting state
+from the relevant owners, consumers, tests, and governing authority. Record
+what changes, what behavior and invariants carry forward, and what the user
+explicitly defers. For new work, identify the existing boundaries it must fit.
+For a refactor, state the structural outcome and the behavior callers will
+continue to observe. Include the user's implementation idea when supplied.
 
-Ask the material question that most affects the next decision. Avoid a fixed
-questionnaire and questions already answered by available context. Record the
-agreed problem and outcome before moving into implementation discussion; use
-ordinary conversational agreement rather than a separate approval ceremony.
-Keep agent assumptions and proposals distinct from user decisions. Silence is
-not agreement. Revisit the problem if later evidence shows it was misframed.
+When resuming, explain how the existing proposal serves the full goal.
+Use the workload, success measures and decisions already supplied. Examples
+and implementation order do not narrow the outcome. Record the agreed problem
+and outcome through ordinary conversation. Revisit them if evidence changes.
+Keep recommendations distinct from user decisions. Silence is not agreement.
 
-## Develop the implementation proposal
+## Design the architecture together
 
-Start from the user's suggested approach when one exists. Investigate it fairly
-before replacing it. Otherwise inspect the existing workflow and propose the
-smallest sufficient extension.
+Start with the user's approach when supplied. Trace the current flow through
+its owners, callers, tests and configuration. Identify the gap and propose
+the simplest complete architecture that closes it. For new capabilities,
+show how they fit the surrounding system and how existing callers benefit.
 
-Research only questions that could change the proposal. Inspect existing
-owners, callers, tests, and relevant configuration before inventing machinery.
-Compare complete workflows, not just reusable leaf calls. For uncertain or
-current external facts, use primary documentation or original research. Link
-repository paths/symbols and primary sources near the claims they support.
-Distinguish verified facts, inferences, untested hypotheses, and user choices;
-never imply inspection or experimental verification that did not occur.
+Research relevant systems, algorithms and prior work where the evidence
+could change the design. Link repository symbols and primary sources near
+the claims they support. Distinguish observations from estimates and untested
+hypotheses. If evidence is missing, describe the experiment that would settle
+the question. Design work alone does not authorize production edits or runs.
 
-Explain enough for the user to assess:
+Walk the user through the proposed solution from real inputs to observable
+results. Explain what each component owns, how its interfaces connect, where
+data lives and how it moves. Choose data structures, algorithms, storage
+layouts and execution strategies where they materially affect the outcome.
+Explain how the design meets the expected workload, where time and memory
+go, and which costs or limits remain. Use diagrams or sketches when helpful.
 
-- the end-to-end flow, its actual inputs and sources, what changes, what each
-  part produces and consumes, and what can be reused;
-- affected owners and consumers, including public surfaces or stored data;
-- important success, failure, edge, and transition behavior where relevant;
-- why the approach achieves the agreed outcome, its costs and limitations;
-- how the connected flow will be exercised and what observation proves success;
-- supporting evidence and uncertainties that could change the choice.
+## Ask for design decisions
 
-Algorithms, code sketches, and possible module changes are welcome when they
-resolve a real question. Label suggested private mechanics separately from
-explicit user constraints and expensive-to-reverse decisions. Design research
-does not authorize production changes. Do not change production code or run
-consequential experiments without user authorization; describe a useful
-experiment when evidence is missing.
+Ask only about decisions the available evidence and prior agreement leave
+open. Include all four elements with every material interview question,
+including follow-ups and multiple-choice prompts:
 
-Offer alternatives only for meaningful trade-offs; do not manufacture an option
-count. Develop the strongest simple proposal and explain when another approach
-would win. Update the notes after material decisions, evidence, or proposal
-changes rather than leaving the record until finalization.
+1. **Context** — Explain why the decision matters and what it affects.
+2. **Options** — Compare viable approaches against the same goals and
+   constraints. Explain the tradeoffs without inventing alternatives.
+3. **Recommendation** — State which approach you recommend, why it fits
+   and what evidence would change your recommendation.
+4. **Question** — Ask the user for the specific decision that remains open.
+
+Keep the question self-contained. A preselected option alone does not explain
+a recommendation. The user decides. Update the notes after material discoveries
+and decisions.
+
+## Resolve material decisions in the design
+
+Follow each affected path through the proposed architecture. Settle choices
+that affect correctness, resource guarantees, concurrency, ownership, failure
+behavior or required proof, even inside private code. As applicable, explain:
+
+- which module and type own each capability, how sibling callers reach it
+  and which superseded paths or flags the change removes;
+- who creates, shares, isolates and releases state on success, cancellation
+  and failure, and how errors reach the caller;
+- which admission or reservation precedes allocation, what runs concurrently
+  and which owner accounts for each event exactly once;
+- where callers observe changed and preserved behavior, which checks reach
+  those boundaries and how a plausible regression would be detected.
+
+Identify conflicting test expectations and the decision needed to replace
+or retire each one. Preserve coverage of continuing guarantees. Leave
+equivalent private choices to implementation and executable acceptance
+test authorship to planning.
 
 ## Keep complexity earned
 
@@ -135,8 +158,10 @@ or execution permissions.
 When the user asks to finalize, reconcile the notes and relevant supplements.
 The agreed solution, end-to-end implementation flow, material decisions,
 constraints, limits and observable success must make sense without the
-conversation. Remove stale or contradictory proposals; retain rejected
-approaches only when their rationale is useful.
+conversation. Check that the handoff identifies the outcomes that change, the
+affected behavior that carries forward, and where both can be observed. Remove
+stale or contradictory proposals. Keep the rationale for rejected approaches
+when it is useful.
 
 Set `Status: finalized` when the user agrees the proposal and no unresolved
 decision would materially change the solution. If such a decision remains,

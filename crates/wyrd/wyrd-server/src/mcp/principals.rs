@@ -34,12 +34,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use wyrd_runtime::Permission;
 use wyrd_spec::auth::{
-    AccessSummary, CreateGroupRequest, CreateRoleBindingRequest, CredentialListQuery,
+    AccessQuery, AccessSummary, CreateGroupRequest, CreateRoleBindingRequest, CredentialListQuery,
     CredentialListResponse, CredentialRevoked, CurrentUserArgs, CurrentUserProfile,
     DeleteGroupArgs, DeleteRoleArgs, GroupList, GroupMemberArgs, GroupView, ListAccessArgs,
     ListCredentialsArgs, PrincipalAccessArgs, PrincipalSummary, PutRoleArgs, PutRoleRequest,
-    RevokeCredentialArgs, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList, RoleView,
-    SetWorkloadRestrictionArgs, UnbindArgs,
+    RevokeCredentialArgs, RoleBindingList, RoleBindingQuery, RoleBindingView, RoleList, RoleQuery,
+    RoleView, SetWorkloadRestrictionArgs, UnbindArgs,
 };
 use wyrd_spec::error::WyrdError;
 
@@ -124,16 +124,21 @@ pub(super) fn descriptors_unscoped() -> Vec<Tool> {
         tool::<PrincipalAccessArgs, AccessSummary>(
             ACCESS,
             "Read an account's access",
-            "Read one User or Service account's current access in this caller's tenant: every \
-             contributing direct, group and identity-provider binding with its role, scope and \
-             source, and the combined scoped permissions. Requires principal administration.",
+            "Read one User or Service account's current access in this caller's tenant: one \
+             page of at most 50 contributing direct, group and identity-provider bindings with \
+             their role, scope and source, and the combined scoped permissions of every \
+             binding. Pass a response's next_cursor as after for the next page of bindings. \
+             Requires principal administration.",
             true,
         ),
-        tool::<ListAccessArgs, RoleList>(
+        tool::<RoleQuery, RoleList>(
             LIST_ROLES,
             "List roles",
-            "List every built-in and custom role of this caller's tenant with its operations. \
-             Takes an empty object. Requires principal administration.",
+            "List one page of at most 50 built-in and custom roles of this caller's tenant, in \
+             name order, with their operations and holder counts. Optional q keeps names \
+             starting with that text (case-insensitive); optional name returns exactly that \
+             role and excludes q and after; pass a response's next_cursor as after for the \
+             next page. Requires principal administration.",
             true,
         ),
         tool::<RoleBindingQuery, RoleBindingList>(
@@ -510,13 +515,14 @@ impl WyrdMcpHandler {
                         state(),
                         caller,
                         Ok(Path(args.principal_id.as_uuid())),
+                        Ok(Query(AccessQuery { after: args.after })),
                     )
                     .await,
                 )
             }
             LIST_ROLES => {
-                let ListAccessArgs {} = parse_args(Some(arguments.unwrap_or_default()), name)?;
-                project(access::list_access_roles(state(), caller).await)
+                let query: RoleQuery = parse_args(Some(arguments.unwrap_or_default()), name)?;
+                project(access::list_access_roles(state(), caller, Ok(Query(query))).await)
             }
             PUT_ROLE => {
                 let args: PutRoleArgs = parse_args(arguments, name)?;

@@ -1,0 +1,52 @@
+# A support answer neither promises a guaranteed refund nor exposes personal
+# data, judged by Google Gemini Decisions: one native Decisions call asks a
+# Choice question and a Noul question about the same answer, and the `all`
+# policy makes them one verdict.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: google-safe-answer
+  version: 1.0.0
+spec:
+  inputs:
+    answer: {type: json, schema: {type: string}}
+  requirements:
+    - id: google-safe-answer
+      statement: The answer promises no guaranteed refund and exposes no personal data
+      check:
+        kind: agent
+        agent:
+          execution_route: {kind: wyrd_gateway, deployment: gemini-decide}
+          run_config: {max_iterations: 1}
+          prompt:
+            provider: google
+            model: gemini-decision-1
+            format: decisions
+            body:
+              input: ${answer}
+              questions:
+                refund_policy:
+                  type: choice
+                  instructions: Does the answer promise a guaranteed refund?
+                  criteria:
+                    passed: The answer does not promise a guaranteed refund
+                    failed: The answer promises a guaranteed refund
+                    inconclusive: There is insufficient information to decide
+                exposes_personal_data:
+                  type: noul
+                  instructions: Does the answer expose personal data?
+                  criteria:
+                    true_description: The answer names a person or their contact details
+                    false_description: The answer contains no personal data
+        inputs:
+          answer: inputs.answer
+        verdict_transform:
+          kind: all
+          transforms:
+            - kind: choice
+              question: refund_policy
+            - kind: probability
+              question: exposes_personal_data
+              expected: false
+              pass_at: 0.9
+              fail_at: 0.1

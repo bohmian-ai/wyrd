@@ -1,0 +1,178 @@
+.wyrd-card-header {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+.wyrd-card-header-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px 16px;
+}
+.wyrd-card-header-identity {
+  display: flex;
+  flex: 1 1 320px;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.wyrd-card-header-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.wyrd-card-header-name {
+  margin: 0;
+  min-width: 0;
+  font: 600 28px/1.15 var(--font-sans);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.wyrd-card-header-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--selected-border);
+  border-radius: var(--r);
+  padding: 2px 8px;
+  background: var(--declare-soft);
+  color: color-mix(in srgb, var(--declare) 45%, var(--text));
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.wyrd-card-header-version {
+  display: inline-flex;
+}
+.wyrd-card-header-chooser {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 3px 9px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: 12px var(--font-mono);
+  text-decoration: none;
+  cursor: pointer;
+}
+.wyrd-card-header-chooser:hover {
+  background: var(--surface-hover);
+}
+.wyrd-card-header-versions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 480px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 8px 10px;
+  background: var(--surface);
+  font: 12px var(--font-mono);
+}
+.wyrd-card-header-versions ul {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 280px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.wyrd-card-header-versions li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 4px;
+}
+.wyrd-card-header-versions li[aria-current] {
+  background: var(--surface-hover);
+}
+.wyrd-card-header-versions :is(a, button) {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--declare);
+  font: inherit;
+  cursor: pointer;
+}
+.wyrd-card-header-muted {
+  color: var(--muted);
+}
+.wyrd-card-header-status .wyrd-status-pill {
+  text-transform: uppercase;
+}
+.wyrd-card-header-description {
+  margin: 0;
+  color: var(--text);
+  font: 15px var(--font-sans);
+}
+.wyrd-card-header-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  margin: 0;
+  color: var(--muted);
+  font: 11.5px var(--font-mono);
+}
+.wyrd-card-header-meta span {
+  overflow-wrap: anywhere;
+}
+.wyrd-card-header-problem {
+  margin: 0;
+  color: var(--warn-text);
+}
+.wyrd-card-header-icon {
+  border: 0;
+  padding: 0 2px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.wyrd-card-header-icon:hover {
+  color: var(--declare);
+}
+.wyrd-card-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-left: auto;
+}
+.wyrd-card-header-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 22px;
+}
+.wyrd-card-header-tabs > :is(a, button) {
+  border: 0;
+  padding: 10px 2px;
+  background: none;
+  color: var(--muted);
+  font: 13px var(--font-sans);
+  text-decoration: none;
+  cursor: pointer;
+}
+.wyrd-card-header-tabs > :is(a, button):hover {
+  color: var(--text);
+}
+.wyrd-card-header-tabs > [aria-current='page'] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--declare);
+}
+.wyrd-card-header-tabs > button:disabled {
+  cursor: default;
+}
+/* The header's own links and buttons; the action buttons beside them keep their own focus ring. */
+:is(.wyrd-card-header-identity, .wyrd-card-header-tabs) :is(a, button):focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}

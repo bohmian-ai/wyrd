@@ -1,0 +1,9 @@
+# A Service whose one Verifier's saved citations resolve to exact files; see recorded-desk-check.yaml.
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: recorded-desk
+  version: 1.0.0
+spec:
+  verified_by:
+    - verifier: ./recorded-desk-check.yaml

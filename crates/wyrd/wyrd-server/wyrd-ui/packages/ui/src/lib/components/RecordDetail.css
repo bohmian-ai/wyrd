@@ -1,0 +1,193 @@
+.wyrd-record-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+.wyrd-record-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.wyrd-record-detail-title {
+  margin: 0;
+  font: 13px/1.3 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wyrd-record-detail-title.wyrd-record-detail-error,
+.wyrd-record-detail-title[data-tone='danger'] {
+  color: var(--danger-text);
+}
+.wyrd-record-detail-title[data-tone='warn'] {
+  color: var(--warn-text);
+}
+.wyrd-record-detail-heading {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.wyrd-record-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin: 0;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wyrd-record-detail-warn {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--warn-text);
+  font: 12px var(--font-sans);
+}
+.wyrd-record-detail-exception {
+  margin: 0;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--border));
+  padding: 8px 10px;
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font: 12px var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wyrd-record-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.wyrd-record-detail-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+}
+.wyrd-record-detail-tab {
+  border: 0;
+  padding: 8px 14px;
+  background: none;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+  cursor: pointer;
+}
+.wyrd-record-detail-tab[aria-selected='true'] {
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--declare);
+}
+.wyrd-record-detail-tab:focus-visible,
+.wyrd-record-detail-summary:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}
+.wyrd-record-detail-messages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.wyrd-record-detail-blocks {
+  display: flex;
+  flex: 999 1 420px;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.wyrd-record-detail-msg {
+  border: 1px solid var(--border);
+  padding: 10px 12px;
+  background: var(--bg);
+  font: 13px/1.5 var(--font-sans);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wyrd-record-detail-msg.wyrd-record-detail-mono {
+  font: 12px/1.5 var(--font-mono);
+}
+/* Keys take what they need up to 40%, so a long key never squeezes its value. */
+.wyrd-record-detail-list {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 0;
+  font: 12px var(--font-mono);
+}
+.wyrd-record-detail-side {
+  flex: 1 1 240px;
+  align-content: start;
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+}
+.wyrd-record-detail-side .wyrd-record-detail-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wyrd-record-detail-key {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.wyrd-record-detail-value {
+  margin: 0;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wyrd-record-detail-pre {
+  margin: 0;
+  border: 1px solid var(--border);
+  padding: 10px;
+  border-radius: var(--r);
+  background: var(--code-bg);
+  color: var(--code-text);
+  font: 12px/1.5 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wyrd-record-detail-body {
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+}
+.wyrd-record-detail-wide {
+  grid-column: 1 / -1;
+}
+/* The extra class keeps this rule above the plain `dd pre` reset below, as element specificity did. */
+.wyrd-record-detail-value .wyrd-record-detail-pre.wyrd-record-detail-lines {
+  max-height: 320px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  padding: 10px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.wyrd-record-detail-raw {
+  max-height: 480px;
+  overflow: auto;
+  white-space: pre;
+}
+.wyrd-record-detail-value .wyrd-record-detail-pre {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+}
+.wyrd-record-detail-summary {
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+.wyrd-record-detail-details[open] .wyrd-record-detail-summary {
+  margin-bottom: 8px;
+}
+@media (max-width: 560px) {
+  /* The side list keeps its own columns, as its class outranked the element rule. */
+  .wyrd-record-detail-list:not(.wyrd-record-detail-side) {
+    grid-template-columns: 1fr;
+  }
+}

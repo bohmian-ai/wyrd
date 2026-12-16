@@ -13,7 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use skald_providers::{ProviderError, ProviderStream};
 use skald_runtime::{Provider, ProviderRegistry, SkaldRuntimeError};
-use skald_spec::{Prompt, ProviderName, ProviderRequest, ProviderResponse};
+use skald_spec::{NativeCompactionResult, Prompt, ProviderName, ProviderRequest, ProviderResponse};
 use tokio_util::sync::CancellationToken;
 use wyrd_spec::gateway::ModelRef;
 use wyrd_spec::ids::{ModelId, ProviderDeploymentName};
@@ -68,6 +68,23 @@ pub trait WyrdGatewayCaller: Send + Sync {
         call: WyrdGatewayCall<'_>,
         cancellation: &CancellationToken,
     ) -> Result<ProviderResponse, ProviderError>;
+
+    /// Request provider-native context compaction through the gateway.
+    ///
+    /// Defaults to `Ok(None)` when the gateway route does not support native
+    /// compaction, allowing the shared Agent loop to fall back to bounded
+    /// same-model summarization.
+    ///
+    /// # Errors
+    ///
+    /// Returns the provider-layer failure of the compaction call.
+    async fn compact(
+        &self,
+        _call: WyrdGatewayCall<'_>,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<NativeCompactionResult>, ProviderError> {
+        Ok(None)
+    }
 }
 
 /// Build a provider registry serving `prompt`'s model calls through `caller`
@@ -116,7 +133,7 @@ pub fn agent_error_retryable(error: &AgentError) -> bool {
 }
 
 /// Return whether a provider-layer failure is retryable.
-fn provider_error_retryable(error: &ProviderError) -> bool {
+pub(crate) fn provider_error_retryable(error: &ProviderError) -> bool {
     match error {
         ProviderError::Connect { .. }
         | ProviderError::Timeout { .. }
@@ -175,5 +192,23 @@ impl Provider for WyrdGatewayProvider {
     /// The Prompt's provider, so registry dispatch reaches this adapter.
     fn name(&self) -> ProviderName {
         self.provider.clone()
+    }
+
+    /// Request provider-native context compaction through the gateway caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's failure.
+    async fn compact(
+        &self,
+        request: &ProviderRequest,
+    ) -> Result<Option<NativeCompactionResult>, ProviderError> {
+        let call = WyrdGatewayCall {
+            request,
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            timeout: DEFAULT_GATEWAY_CALL_TIMEOUT,
+        };
+        self.caller.compact(call, &self.cancellation).await
     }
 }

@@ -13,7 +13,7 @@ use crate::SqlError;
 use crate::queries::oracle_reader_authority::{
     BIFROST_CATALOG_NAME, BifrostTableMaintenanceAuthority,
 };
-use crate::row_types::olap_catalog::BifrostTableRow;
+use crate::row_types::olap_catalog::{BifrostTableListingRow, BifrostTableRow};
 use crate::row_types::oracle_reader_authority::TableAuthorityIdentity;
 
 // ── vala.bifrost_tables ──────────────────────────────────────────────────────
@@ -188,6 +188,41 @@ pub async fn registered_physical_layout(
     .bind(tenant.as_uuid())
     .bind(fqn)
     .fetch_optional(operator.pool())
+    .await
+    .map_err(SqlError::from)
+}
+
+/// List one bounded page of the current tenant's registrations, in byte
+/// order of their FQN: those whose FQN starts with `prefix` and sorts after
+/// `after`, at most `limit` of them, compact columns only.
+///
+/// One range scan of `bifrost_tables_fqn_bytes_idx`; an empty `prefix` or
+/// `after` bounds nothing.
+///
+/// # Errors
+/// Returns [`SqlError`] when the query fails.
+pub async fn list_table_page(
+    conn: &mut TenantConn<'_>,
+    prefix: &str,
+    after: &str,
+    limit: i64,
+) -> Result<Vec<BifrostTableListingRow>, SqlError> {
+    sqlx::query_as::<_, BifrostTableListingRow>(
+        r#"
+        SELECT table_uid, fqn, fingerprint, status, registered_at, updated_at
+          FROM vala.bifrost_tables
+         WHERE data_tenant_id = wyrd.current_tenant()
+           AND fqn COLLATE "C" >= $1
+           AND fqn COLLATE "C" < $1 || chr(1114111)
+           AND fqn COLLATE "C" > $2
+         ORDER BY fqn COLLATE "C"
+         LIMIT $3
+        "#,
+    )
+    .bind(prefix)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(&mut **conn.transaction())
     .await
     .map_err(SqlError::from)
 }

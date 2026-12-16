@@ -75,6 +75,9 @@ use crate::sandbox_worker::{roomy, worker, workspaces};
 /// The registered Artifact's text evidence.
 const NOTES: &[u8] = b"alpha\nbeta\n";
 
+/// A complete one-pixel PNG.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 /// The registered Artifact's Python source.
 const CHECK: &[u8] = b"def main(x):\n    return x + 1\n";
 
@@ -136,6 +139,47 @@ impl Registered {
         }
     }
 
+    /// Register Artifact `hosted-plot` 1.0.0 holding [`PIXEL`] as
+    /// `plot.png`, as another writer of the tenant, returning its exact
+    /// reference.
+    ///
+    /// # Panics
+    /// Panics when bootstrap, load, or registration fails.
+    async fn plot(&self) -> CardRef {
+        use base64::Engine as _;
+        let temp = tempfile::tempdir().expect("loader workspace creates");
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(PIXEL)
+            .expect("base64");
+        std::fs::write(temp.path().join("plot.png"), png).expect("plot writes");
+        let card = temp.path().join("plot.yaml");
+        std::fs::write(
+            &card,
+            "apiVersion: wyrd/v1\nkind: Artifact\nmetadata:\n  name: hosted-plot\n  version: 1.0.0\nartifacts:\n  - relative_path: plot.png\n    content_type: image/png\nspec:\n  artifact_kind: dataset\n",
+        )
+        .expect("card writes");
+        let input = build_declaration_input(load(&card).expect("loader tree builds"))
+            .expect("registration input builds");
+        let Bootstrap::User { jwt, .. } = self
+            .server
+            .bootstrap_user("hosted-plot-writer", &["editor"])
+            .await
+            .expect("writer bootstraps")
+        else {
+            panic!("user bootstrap returned a non-user principal");
+        };
+        let cards = Cards::connect_with(&client(
+            self.server.base_url().expect("bound server has a base URL"),
+            &jwt,
+        ))
+        .await
+        .expect("handle connects");
+        Box::pin(cards.declare(&input))
+            .await
+            .expect("the plot registers")
+            .root
+    }
+
     /// Register Experiment `seeded` 1.0.0, whose structured `seed`
     /// default parameter is `u64::MAX`, as another writer of the tenant.
     ///
@@ -186,6 +230,7 @@ impl Registered {
             user(tenant, permissions),
             limits,
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         )
     }
 
@@ -282,6 +327,7 @@ async fn native_media_holds_raw_and_encoded_bytes_only_while_they_live() {
             ),
             HostedLimits::default(),
             memory.clone(),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         );
         evidence
             .admit(&BTreeMap::new(), &pinned)
@@ -375,27 +421,49 @@ async fn artifact_evidence_and_code_reach_every_consumer() {
         .expect("text is native media");
     let cited = Citation {
         slot: notes(),
-        locator: Locator::Lines { start: 1, end: 2 },
+        locator: Some(Locator::Lines { start: 1, end: 2 }),
+        quote: None,
     };
-    evidence
-        .validate(&[&cited])
+    let beyond = Citation {
+        locator: Some(Locator::Lines { start: 9, end: 9 }),
+        ..cited.clone()
+    };
+    let whole = Citation {
+        locator: None,
+        quote: Some("alpha".to_owned()),
+        ..cited.clone()
+    };
+    let ranged = Citation {
+        quote: Some("alpha\nbeta".to_owned()),
+        ..cited.clone()
+    };
+    let reasons = evidence
+        .validate(&[&beyond, &cited, &whole, &ranged])
         .await
-        .expect("the citation names a location in the pinned file");
+        .expect("the citations are classified");
+    assert!(
+        matches!(&reasons[..], [Some(reason), None, None, None] if reason.contains("has no location")),
+        "only the lines the pinned file has, and text it holds once, are accepted: {reasons:?}"
+    );
 
-    let workspace = workspaces(HostedLimits::default())
-        .open(
-            &BTreeMap::from([(
-                "/inputs/notes.txt".to_owned(),
-                CallInput {
-                    value: CallValue::Evidence(declaration),
-                    sources: BTreeSet::from([notes()]),
-                },
-            )]),
-            &evidence,
-        )
-        .await
-        .expect("the workspace opens");
+    let workspace = Arc::new(
+        workspaces(HostedLimits::default())
+            .open(
+                &BTreeMap::from([(
+                    "/inputs/notes.txt".to_owned(),
+                    CallInput {
+                        value: CallValue::Evidence(declaration),
+                        sources: BTreeSet::from([notes()]),
+                    },
+                )]),
+                &evidence,
+            )
+            .await
+            .expect("the workspace opens"),
+    );
     let read = workspace
+        .reader()
+        .await
         .read("/inputs/notes.txt", 0)
         .expect("the file mounts");
     assert_eq!(read["sources"], json!(["notes"]), "{read}");
@@ -516,7 +584,11 @@ async fn artifact_reads_refuse_before_use() {
     let storage = &registered.server.state().storage;
     for tampered in [&b"alpha\nbetA\n"[..], b"alpha\nbeta\ngamma\n"] {
         storage
-            .put_object(&object, tampered.to_vec())
+            .put_object(
+                &object,
+                tampered.to_vec(),
+                wyrd_spec::storage::ObjectDetail::default(),
+            )
             .await
             .expect("tamper");
         refused(readable.artifact(card, Some("notes.txt")).await);
@@ -543,6 +615,7 @@ async fn evidence_reads_charge_process_memory_before_reading() {
             ),
             HostedLimits::default(),
             memory.clone(),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         )
     };
     let size = NOTES.len() as u64;
@@ -571,7 +644,7 @@ async fn evidence_reads_charge_process_memory_before_reading() {
 /// with memory charged only for the chunk in flight and the whole file
 /// charged to scratch, and dropping the workspace returns it. A stored body
 /// that no longer matches its declaration is refused terminal and leaves no
-/// file or charge behind.
+/// file or charge behind. Restoring the original permits another mount.
 ///
 /// # Panics
 /// Panics when the File does not stage byte for byte, a charge is wrong or
@@ -604,6 +677,7 @@ async fn workspaces_stream_evidence_to_disk() {
         },
         HostedLimits::default(),
         process.memory().clone(),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     let root = tempfile::tempdir().expect("scratch root");
     let workspaces = Workspaces::new(HostedLimits::default(), &process, root.path().to_owned());
@@ -649,7 +723,11 @@ async fn workspaces_stream_evidence_to_disk() {
     server
         .state()
         .storage
-        .put_object(&object, tampered)
+        .put_object(
+            &object,
+            tampered,
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("tamper");
     let refused = workspaces.open(&files, &evidence).await.map(drop);
@@ -666,18 +744,36 @@ async fn workspaces_stream_evidence_to_disk() {
         0,
         "the refused workspace is removed"
     );
+
+    server
+        .state()
+        .storage
+        .put_object(
+            &object,
+            document.clone(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
+        .await
+        .expect("restore the original");
+    let retried = workspaces
+        .open(&files, &evidence)
+        .await
+        .expect("a failed stream leaves the mount retryable");
+    assert_eq!(
+        std::fs::read(retried.inputs_dir().join("doc.txt")).expect("retried file"),
+        document
+    );
+    assert_eq!(process.memory().used(), 0);
 }
 
 /// One execution resolves each input's metadata once: an uploaded File's
-/// recorded location is read from the object inventory, and an exact
-/// Artifact's files from its Card manifest, a single time each, at
-/// admission, and every later selection, read, citation, native media, and
-/// workspace reuses them.
+/// recorded location and an exact Artifact's completed files are each read
+/// from the object inventory a single time, at admission, and every later
+/// selection, read, citation, native media, and workspace reuses them.
 ///
-/// The one inventory read runs as the execution's SYSTEM executor, here a
-/// fresh principal the tenant registry never named, so it does not look the
-/// SYSTEM principal up in Postgres; the Artifact never reads the inventory.
-/// Every Artifact use still makes its own
+/// Both inventory reads run as the execution's SYSTEM executor, here a
+/// fresh principal the tenant registry never named, so neither looks the
+/// SYSTEM principal up in Postgres. Every Artifact use still makes its own
 /// `card:read` decision: a caller without the grant or in another tenant is
 /// refused before any object is read, and a foreign tenant's caller finds
 /// no completed File for the same digest.
@@ -720,6 +816,7 @@ async fn evidence_metadata_is_resolved_once() {
         caller,
         HostedLimits::default(),
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     let before = server
         .bifrost_read_decision_count()
@@ -752,31 +849,43 @@ async fn evidence_metadata_is_resolved_once() {
         .expect("text is native media");
     let cited = Citation {
         slot: doc.clone(),
-        locator: Locator::Lines { start: 1, end: 1 },
+        locator: Some(Locator::Lines { start: 1, end: 1 }),
+        quote: None,
     };
-    evidence
-        .validate(&[&cited])
+    let beyond = Citation {
+        locator: Some(Locator::Lines { start: 9, end: 9 }),
+        ..cited.clone()
+    };
+    let reasons = evidence
+        .validate(&[&beyond, &cited])
         .await
-        .expect("the citation names a location in the pinned file");
+        .expect("the citations are classified");
+    assert!(
+        matches!(&reasons[..], [Some(reason), None] if reason.contains("has no location")),
+        "only the line the pinned file has is accepted: {reasons:?}"
+    );
     let mounted = |value: InputDeclaration, slot: &SlotName| CallInput {
         value: CallValue::Evidence(value),
         sources: BTreeSet::from([slot.clone()]),
     };
-    let workspace = workspaces(HostedLimits::default())
-        .open(
-            &BTreeMap::from([
-                ("/inputs/doc.json".to_owned(), mounted(file.clone(), &doc)),
-                (
-                    "/inputs/notes.txt".to_owned(),
-                    mounted(registered.file("notes.txt"), &notes()),
-                ),
-            ]),
-            &evidence,
-        )
-        .await
-        .expect("the workspace opens");
+    let workspace = Arc::new(
+        workspaces(HostedLimits::default())
+            .open(
+                &BTreeMap::from([
+                    ("/inputs/doc.json".to_owned(), mounted(file.clone(), &doc)),
+                    (
+                        "/inputs/notes.txt".to_owned(),
+                        mounted(registered.file("notes.txt"), &notes()),
+                    ),
+                ]),
+                &evidence,
+            )
+            .await
+            .expect("the workspace opens"),
+    );
+    let reader = workspace.reader().await;
     for path in ["/inputs/doc.json", "/inputs/notes.txt"] {
-        workspace.read(path, 0).expect("the input mounts");
+        reader.read(path, 0).expect("the input mounts");
     }
 
     let after = server
@@ -785,8 +894,8 @@ async fn evidence_metadata_is_resolved_once() {
         .expect("read decisions count");
     assert_eq!(
         after - before,
-        1,
-        "one inventory read for the File and none for the Artifact"
+        2,
+        "one inventory read for the File and one for the Artifact"
     );
     let executed = server
         .retained_audit_records(
@@ -800,8 +909,8 @@ async fn evidence_metadata_is_resolved_once() {
         .expect("retained audit reads");
     assert_eq!(
         executed.len(),
-        1,
-        "the File read ran as the executor: {executed:?}"
+        2,
+        "both inventory reads ran as the executor: {executed:?}"
     );
 
     let other = server
@@ -853,18 +962,19 @@ impl PromptCardResolver for NoRegistry {
     }
 }
 
-/// One scripted OpenAI answer: `text`, or else the `calls` it requests.
+/// One scripted OpenAI answer: `text`, or else the `calls` of selected
+/// tools it requests through `wyrd_tool`.
 pub(crate) fn answer(text: Option<&str>, calls: &[(&str, Value)]) -> ProviderResponse {
     let tool_calls = (!calls.is_empty()).then(|| {
         calls
             .iter()
             .enumerate()
-            .map(|(index, (name, args))| OpenAiToolCall {
+            .map(|(index, (tool, args))| OpenAiToolCall {
                 id: format!("call_{index}"),
                 kind: "function".to_owned(),
                 function: OpenAiToolFunctionCall {
-                    name: (*name).to_owned(),
-                    arguments: args.to_string(),
+                    name: "wyrd_tool".to_owned(),
+                    arguments: json!({"tool": tool, "arguments": args}).to_string(),
                 },
             })
             .collect()
@@ -873,7 +983,7 @@ pub(crate) fn answer(text: Option<&str>, calls: &[(&str, Value)]) -> ProviderRes
         id: "resp".to_owned(),
         object: "chat.completion".to_owned(),
         created: 0,
-        model: "gpt-test".to_owned(),
+        model: "gpt-4o".to_owned(),
         choices: vec![OpenAiChatChoice {
             index: 0,
             message: OpenAiChatMessage {
@@ -905,7 +1015,7 @@ pub(crate) fn answer(text: Option<&str>, calls: &[(&str, Value)]) -> ProviderRes
 /// Panics when the static Prompt or schema is invalid.
 pub(crate) fn reviewer(tools: &[&str]) -> AgentCall {
     let prompt = openai_chat(
-        "gpt-test",
+        "gpt-4o",
         OpenAiChatOptions {
             messages: vec!["Review: {{document}}".to_owned()],
             output: Some(
@@ -920,6 +1030,7 @@ pub(crate) fn reviewer(tools: &[&str]) -> AgentCall {
             prompt: InlineableRef::Inline(Box::new(prompt.into_native())),
             execution_route: ExecutionRoute::Native {},
             tool_names: tools.iter().map(|&name| name.to_owned()).collect(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         })),
@@ -1024,6 +1135,7 @@ async fn recovered_authority_bounds_every_agent_tool() {
         caller.clone(),
         limits,
         wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     ));
     let pinned = Arc::new(BTreeMap::from([(notes(), declaration.clone())]));
     evidence
@@ -1053,12 +1165,12 @@ async fn recovered_authority_bounds_every_agent_tool() {
         answer(
             None,
             &[
-                ("bifrost_query", json!({"sql": LOGS})),
-                ("bifrost_query", json!({"sql": SPANS})),
-                ("bifrost_query", json!({"sql": MIXED})),
-                ("code_run", code.clone()),
-                ("fs_read", read.clone()),
-                ("code_run", nested.clone()),
+                ("bifrost.query", json!({"sql": LOGS})),
+                ("bifrost.query", json!({"sql": SPANS})),
+                ("bifrost.query", json!({"sql": MIXED})),
+                ("code.run", code.clone()),
+                ("fs.read", read.clone()),
+                ("code.run", nested.clone()),
             ],
         ),
         answer(
@@ -1068,14 +1180,14 @@ async fn recovered_authority_bounds_every_agent_tool() {
         answer(
             Some(
                 &json!({"outcome": "passed", "reason": "grounded", "citations": [
-                    cited,
-                    {"slot": "notes", "locator": {"lines": {"start": 9, "end": 9}}}
+                    {"slot": "notes", "locator": {"lines": {"start": 1, "end": 1}}, "quote": null},
+                    {"slot": "notes", "locator": {"lines": {"start": 9, "end": 9}}, "quote": null}
                 ]})
                 .to_string(),
             ),
             &[],
         ),
-        answer(None, &[("cards_list", json!({}))]),
+        answer(None, &[("cards.list", json!({}))]),
     ]);
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::new(mock.clone()));
@@ -1133,7 +1245,7 @@ async fn recovered_authority_bounds_every_agent_tool() {
         .iter()
         .map(|record| {
             (
-                record.tool,
+                record.tool.clone(),
                 serde_json::to_value(record.recipient).expect("recipient"),
                 record.arguments["sql"].clone(),
                 record
@@ -1146,14 +1258,24 @@ async fn recovered_authority_bounds_every_agent_tool() {
     assert_eq!(
         nested_records,
         [
-            (BuiltinTool::CodeRun, json!("model"), Value::Null, None),
             (
-                BuiltinTool::BifrostQuery,
+                BuiltinTool::CodeRun.into(),
+                json!("model"),
+                Value::Null,
+                None
+            ),
+            (
+                BuiltinTool::BifrostQuery.into(),
                 json!("code"),
                 json!(SPANS),
                 Some(true)
             ),
-            (BuiltinTool::BifrostQuery, json!("code"), json!(LOGS), None),
+            (
+                BuiltinTool::BifrostQuery.into(),
+                json!("code"),
+                json!(LOGS),
+                None
+            ),
         ],
         "nested calls keep the accepted authority's narrow scope"
     );
@@ -1180,7 +1302,13 @@ async fn recovered_authority_bounds_every_agent_tool() {
         "the caught denial is the safe problem with no rows, and the repair succeeds"
     );
 
-    let check = Check::Agent(reviewer(&[]));
+    // One turn leaves no room for a citation correction, so the judge's
+    // verdict comes back as it wrote it.
+    let mut judge = reviewer(&[]);
+    if let InlineableRef::Inline(spec) = &mut judge.agent {
+        spec.run_config.max_iterations = Some(1);
+    }
+    let check = Check::Agent(judge.into());
     let checked = ToolCallsOwner::default();
     let verdict = CheckExecutor::execute(
         executor,
@@ -1207,20 +1335,17 @@ async fn recovered_authority_bounds_every_agent_tool() {
         json!([cited, fabricated]),
         "the executor returns the verdict as authored"
     );
-    evidence
-        .validate(&[&verdict.citations[0]])
-        .await
-        .expect("the located line validates");
-    match evidence
-        .validate(&verdict.citations.iter().collect::<Vec<_>>())
-        .await
-    {
-        Err(BlockError::Terminal { reason }) => assert_eq!(
-            reason,
-            r#"invalid citation: slot notes has no location {"lines":{"start":9,"end":9}}"#
-        ),
-        other => panic!("the fabricated line was accepted: {other:?}"),
-    }
+    assert_eq!(
+        evidence
+            .validate(&verdict.citations.iter().collect::<Vec<_>>())
+            .await
+            .expect("the citations are classified"),
+        [
+            None,
+            Some(r#"slot notes has no location {"lines":{"start":9,"end":9}}"#.to_owned())
+        ],
+        "the located line is accepted and the fabricated one rejected"
+    );
 
     let refused = step(Action::Agent(declared), &ToolCallsOwner::default())
         .await
@@ -1456,7 +1581,7 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     );
 
     let mock = Arc::new(MockProvider::new(ProviderName::OpenAi));
-    mock.push_response(answer(None, &[("code_run", json!({"source": "1"}))]));
+    mock.push_response(answer(None, &[("code.run", json!({"source": "1"}))]));
     mock.push_response(answer(Some("{}"), &[]));
     let mut providers = ProviderRegistry::new();
     providers.register(Arc::clone(&mock) as _);
@@ -1537,9 +1662,9 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     mock.push_response(answer(
         None,
         &[
-            ("code_run", json!({"source": catching})),
+            ("code.run", json!({"source": catching})),
             (
-                "code_run",
+                "code.run",
                 json!({"source": format!("# {}\n1", "x".repeat(8192))}),
             ),
         ],
@@ -1550,7 +1675,7 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     );
     assert_eq!(mock.remaining(), 0, "no model turn follows the refusal");
     drop(held);
-    mock.push_response(answer(None, &[("code_run", json!({"source": catching}))]));
+    mock.push_response(answer(None, &[("code.run", json!({"source": catching}))]));
     mock.push_response(answer(Some("{}"), &[]));
     let calls = ToolCallsOwner::default();
     step_recording(&["code.run", "fs.read"], &calls)
@@ -1569,11 +1694,116 @@ async fn capacity_refusal_is_busy_at_every_hosted_consumer() {
     assert_eq!(
         ran,
         [
-            (BuiltinTool::CodeRun, None, true),
-            (BuiltinTool::FsRead, None, true),
+            (BuiltinTool::CodeRun.into(), None, true),
+            (BuiltinTool::FsRead.into(), None, true),
         ],
         "the program and its nested read both ran and returned"
     );
+}
+
+/// An `artifacts.open` whose working buffers process memory cannot hold
+/// stops the Agent step busy before the model is called again, so no image
+/// reaches it and no charge is left behind; with room, the same open
+/// delivers the selected pixels and returns every charge.
+///
+/// # Panics
+/// Panics when a refused open answers the model, leaks its charge, or a
+/// roomy one sends no image.
+#[tokio::test(flavor = "multi_thread")]
+async fn artifacts_open_refused_capacity_sends_no_image() {
+    let registered = Registered::start().await;
+    let plot = registered.plot().await;
+    let tenant = registered.server.data_tenant_id();
+    let permissions = [Permission::card_read(), Permission::tool_invoke_any()];
+    let limits = HostedLimits {
+        monty_min_workers: 0,
+        ..HostedLimits::default()
+    };
+    let sandbox = Arc::new(
+        Sandbox::start(worker(), limits, &roomy())
+            .await
+            .expect("pool starts"),
+    );
+    let open = json!({
+        "source": {"artifact": {"card": plot, "path": "plot.png"}},
+        "selection": {"image": {"crop": {"x": 0, "y": 0, "width": 1, "height": 1}}},
+    });
+    let run = async |capacity: u64| {
+        let memory = wyrd_runtime::resources::ByteLedger::new(capacity);
+        let evidence = Arc::new(TenantEvidence::new(
+            registered.server.state().clone(),
+            user(tenant, permissions.clone()),
+            limits,
+            memory.clone(),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
+        ));
+        let model = Scripted::new([
+            answer(None, &[("artifacts.open", open.clone())]),
+            answer(Some("{}"), &[]),
+        ]);
+        let mut providers = ProviderRegistry::new();
+        providers.register(Arc::new(model.clone()));
+        let executor = AgentExecutor::new(
+            Arc::new(providers),
+            Arc::new(NoRegistry),
+            Arc::new(NoRegistry),
+        )
+        .with_toolset(Arc::new(HostedTools::new(
+            registered.server.state().clone(),
+            user(tenant, permissions.clone()),
+            Arc::clone(&evidence),
+            Arc::new(workspaces(limits)),
+            Arc::clone(&sandbox),
+            limits,
+        )))
+        .with_evidence(evidence as Arc<dyn EvidenceReader>);
+        let id = TaskId::new("open").expect("task id");
+        let action = Action::Agent(reviewer(&["artifacts.open"]));
+        let calls = ToolCallsOwner::default();
+        let output = ActionExecutor::execute(
+            &executor,
+            BlockCall {
+                id: &id,
+                position: Position::Step,
+                block: &action,
+                inputs: document(json!("the plot")),
+                workspace: BTreeMap::new(),
+                deadline: Instant::now() + Duration::from_secs(30),
+                attempt: 1,
+                item_index: None,
+                iteration_index: None,
+                tool_calls: calls.handle(),
+            },
+        )
+        .await
+        .map(drop);
+        calls.settle().await;
+        (output, model.seen(), memory.used())
+    };
+
+    // The one-pixel source fits; its decode and encodings do not.
+    let (output, seen, used) = run(1024).await;
+    assert!(matches!(output, Err(BlockError::Busy { .. })), "{output:?}");
+    assert_eq!(
+        seen.len(),
+        1,
+        "the refusal ends the loop before the model is called again"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|request| request.to_string().contains("image/png"))
+    );
+    assert_eq!(used, 0, "the refused open holds no charge");
+
+    let (output, seen, used) = run(u64::MAX).await;
+    output.expect("the roomy open runs");
+    let shown = seen.last().expect("the model saw the result").to_string();
+    assert!(
+        shown.contains("image/png"),
+        "the selected pixels reach the model: {shown}"
+    );
+    assert_eq!(used, 0, "every charge returns once the step ends");
 }
 
 /// A queued execution that process memory cannot admit returns to the
@@ -2162,7 +2392,21 @@ struct Scripted {
     mock: MockProvider,
     /// Every received request as JSON, in order.
     seen: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Signals the first request, then waits to answer it; see
+    /// [`Scripted::pause_first`].
+    paused: Pause,
 }
+
+/// The first-request pause of a [`Scripted`] model: whom to tell it was
+/// asked, and what to wait for before answering.
+type Pause = Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
 
 impl Scripted {
     /// A model answering `responses` in order.
@@ -2174,7 +2418,26 @@ impl Scripted {
         Self {
             mock,
             seen: Arc::default(),
+            paused: Arc::default(),
         }
+    }
+
+    /// Pause before answering the next request: the first receiver fires
+    /// once it arrives, and the answer waits until the sender is used or
+    /// dropped.
+    ///
+    /// # Panics
+    /// Panics when the lock is poisoned.
+    fn pause_first(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (asked, on_asked) = tokio::sync::oneshot::channel();
+        let (resume, on_resume) = tokio::sync::oneshot::channel();
+        *self.paused.lock().expect("pause") = Some((asked, on_resume));
+        (on_asked, resume)
     }
 
     /// The requests received so far.
@@ -2222,6 +2485,11 @@ impl skald_runtime::provider::Provider for Scripted {
             .lock()
             .expect("requests")
             .push(serde_json::to_value(request).expect("request serializes"));
+        let paused = self.paused.lock().expect("pause").take();
+        if let Some((asked, resume)) = paused {
+            asked.send(()).ok();
+            resume.await.ok();
+        }
         self.mock.send(request).await
     }
 
@@ -2244,7 +2512,7 @@ impl skald_runtime::provider::Provider for Scripted {
 
 /// A model turn asking `code.run` to run `source`.
 fn code_run(source: &str) -> ProviderResponse {
-    answer(None, &[("code_run", json!({"source": source}))])
+    answer(None, &[("code.run", json!({"source": source}))])
 }
 
 /// A hosted Agent over the notes file, running as one user of the server's
@@ -2337,6 +2605,25 @@ impl CodeAgent {
         call: AgentCall,
         calls: &ToolCallsOwner,
     ) -> Result<Value, BlockError> {
+        self.call_over(notes_workspace(registered), id, call, calls)
+            .await
+    }
+
+    /// Run `call` as Agent step `id` over `workspace`, recording into
+    /// `calls` and returning once its host work has settled.
+    ///
+    /// # Errors
+    /// Returns the step's [`BlockError`].
+    ///
+    /// # Panics
+    /// Panics when `id` is not a valid task id.
+    async fn call_over(
+        &self,
+        workspace: BTreeMap<String, CallInput>,
+        id: &str,
+        call: AgentCall,
+        calls: &ToolCallsOwner,
+    ) -> Result<Value, BlockError> {
         let id = TaskId::new(id).expect("task id");
         let action = Action::Agent(call);
         let output = ActionExecutor::execute(
@@ -2346,7 +2633,7 @@ impl CodeAgent {
                 position: Position::Step,
                 block: &action,
                 inputs: document(json!("the notes")),
-                workspace: notes_workspace(registered),
+                workspace,
                 deadline: Instant::now() + Duration::from_secs(30),
                 attempt: 1,
                 item_index: None,
@@ -2356,7 +2643,7 @@ impl CodeAgent {
         )
         .await;
         calls.settle().await;
-        output.map(|output| output.output)
+        output.map(|output| output.output.value)
     }
 }
 
@@ -2481,7 +2768,7 @@ raise ValueError('after delivery')
         .iter()
         .map(|record| {
             (
-                record.tool,
+                record.tool.clone(),
                 serde_json::to_value(record.recipient).expect("recipient"),
                 record.error.is_some(),
             )
@@ -2490,12 +2777,12 @@ raise ValueError('after delivery')
     assert_eq!(
         shape,
         [
-            (BuiltinTool::CodeRun, json!("model"), false),
-            (BuiltinTool::FsList, json!("code"), false),
-            (BuiltinTool::FsRead, json!("code"), false),
-            (BuiltinTool::CardsGet, json!("code"), false),
-            (BuiltinTool::FsRead, json!("code"), true),
-            (BuiltinTool::FsRead, json!("code"), true),
+            (BuiltinTool::CodeRun.into(), json!("model"), false),
+            (BuiltinTool::FsList.into(), json!("code"), false),
+            (BuiltinTool::FsRead.into(), json!("code"), false),
+            (BuiltinTool::CardsGet.into(), json!("code"), false),
+            (BuiltinTool::FsRead.into(), json!("code"), true),
+            (BuiltinTool::FsRead.into(), json!("code"), true),
         ],
         "only admitted calls are recorded, in start order: {records:?}"
     );
@@ -2517,8 +2804,8 @@ raise ValueError('after delivery')
     );
     let records = failing.settled();
     assert_eq!(
-        (records[0].tool, records[0].error.is_some()),
-        (BuiltinTool::CodeRun, true),
+        (records[0].tool.clone(), records[0].error.is_some()),
+        (BuiltinTool::CodeRun.into(), true),
         "{records:?}"
     );
     assert!(
@@ -2746,27 +3033,200 @@ print(json.dumps({
             .iter()
             .map(|record| {
                 (
-                    record.tool,
+                    record.tool.clone(),
                     record.arguments["start"].clone(),
                     record.error.clone(),
                 )
             })
             .collect();
-        let query = (BuiltinTool::BifrostQuery, Value::Null, None);
+        let query = (BuiltinTool::BifrostQuery.into(), Value::Null, None);
         assert_eq!(
             order,
             [
-                (BuiltinTool::CodeRun, Value::Null, None),
-                (BuiltinTool::FsRead, json!(1), None),
-                (BuiltinTool::FsRead, json!(0), None),
-                (BuiltinTool::FsRead, json!(1), None),
-                (BuiltinTool::FsRead, json!(0), None),
+                (BuiltinTool::CodeRun.into(), Value::Null, None),
+                (BuiltinTool::FsRead.into(), json!(1), None),
+                (BuiltinTool::FsRead.into(), json!(0), None),
+                (BuiltinTool::FsRead.into(), json!(1), None),
+                (BuiltinTool::FsRead.into(), json!(0), None),
                 query.clone(),
                 query,
             ],
             "cap {cap} keeps start order"
         );
     }
+}
+
+/// Open the FIFO at `path` for writing once a reader has opened it, which
+/// is how the test knows a tool call is reading it.
+///
+/// # Panics
+/// Panics when no reader opens it within 20 seconds or it cannot open.
+async fn reader_opened(path: &std::path::Path) -> std::fs::File {
+    let path = path.to_owned();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("the FIFO opens for writing")
+        }),
+    )
+    .await
+    .expect("a tool call reads the FIFO")
+    .expect("the opener runs")
+}
+
+/// Blocking work keeps its call's concurrency admission after the call is
+/// dropped, through the hosted built-in's own task.
+///
+/// Every workspace file is a FIFO, so each `fs.read` stays in the blocking
+/// pool until the test writes it. With a shared cap of two, a `code.run`
+/// program starts reading `a.txt`, awaits a read of `b.txt`, and completes,
+/// dropping the unfinished `a.txt` call while its read continues. The next
+/// model turn reads `c.txt` and lists `/inputs`: once `c.txt` is being read,
+/// the listing is recorded but stays waiting for admission, because the
+/// dropped read still holds the other permit. Ending that read admits the
+/// listing, which finishes before `c.txt` is released; the step then
+/// completes and its host work settles, the dropped call recorded as
+/// cancelled.
+///
+/// # Panics
+/// Panics when the listing finishes while both reads are held, does not
+/// finish once the dropped read ends, or the step or records differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_blocking_work_keeps_its_admission_after_its_call_drops() {
+    use std::io::Write as _;
+
+    let held = format!("held-{}", uuid::Uuid::now_v7().simple());
+    let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| format!("/inputs/{held}/{name}"));
+    let program = format!(
+        "held = call_tool('fs.read', {{'path': '{a}'}})\n\
+         await call_tool('fs.read', {{'path': '{b}'}})\n\
+         print('{{}}')\n"
+    );
+    let registered = Registered::start().await;
+    let agent = CodeAgent::start(
+        &registered,
+        &[Permission::card_read(), Permission::tool_invoke_any()],
+        HostedLimits {
+            monty_min_workers: 0,
+            ..HostedLimits::default()
+        },
+        [
+            code_run(&program),
+            answer(
+                None,
+                &[
+                    ("fs.read", json!({"path": c})),
+                    ("fs.list", json!({"path": "/inputs"})),
+                ],
+            ),
+            answer(Some("{}"), &[]),
+        ],
+    )
+    .await;
+    let workspace = [&a, &b, &c]
+        .into_iter()
+        .map(|path| {
+            (
+                path.clone(),
+                CallInput {
+                    value: CallValue::Evidence(registered.file("notes.txt")),
+                    sources: BTreeSet::from([notes()]),
+                },
+            )
+        })
+        .collect();
+    let calls = ToolCallsOwner::default();
+    let (asked, resume) = agent.model.pause_first();
+    let step = agent.call_over(
+        workspace,
+        "held",
+        capped(&["code.run", "fs.read", "fs.list"], 2),
+        &calls,
+    );
+    let listed = || {
+        calls
+            .settled()
+            .into_iter()
+            .find(|record| record.tool == BuiltinTool::FsList)
+    };
+    let driver = async {
+        asked.await.expect("the model is asked");
+        let dir = std::fs::read_dir(std::env::temp_dir())
+            .expect("the scratch root lists")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("inputs").join(&held))
+            .find(|dir| dir.is_dir())
+            .expect("the workspace is materialized");
+        let fifos = ["a.txt", "b.txt", "c.txt"].map(|name| dir.join(name));
+        for fifo in &fifos {
+            std::fs::remove_file(fifo).expect("the input is replaced");
+            let made = std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .expect("mkfifo runs");
+            assert!(made.success(), "the FIFO is made");
+        }
+        resume.send(()).expect("the model waits");
+        let mut dropped = reader_opened(&fifos[0]).await;
+        let mut awaited = reader_opened(&fifos[1]).await;
+        awaited.write_all(b"beta\n").expect("b.txt is written");
+        drop(awaited);
+        let mut read = reader_opened(&fifos[2]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let waiting = listed().expect("the listing is requested");
+        assert!(
+            waiting.output_sha256.is_none(),
+            "the listing waits while the dropped read holds a permit: {waiting:?}"
+        );
+        dropped.write_all(b"alpha\n").expect("a.txt is written");
+        drop(dropped);
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while listed().and_then(|record| record.output_sha256).is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listing runs once the dropped read ends");
+        read.write_all(b"gamma\n").expect("c.txt is written");
+    };
+    let (output, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(step, driver)
+    })
+    .await
+    .expect("the step completes");
+    output.expect("the step succeeds");
+    let results = agent.model.tool_results();
+    assert_eq!(printed(&results[0]), json!({}), "{}", results[0]);
+    assert_eq!(
+        results[1]["units"][0]["text"],
+        json!("gamma"),
+        "{}",
+        results[1]
+    );
+    let records: Vec<_> = calls
+        .settled()
+        .into_iter()
+        .map(|record| {
+            (
+                record.tool,
+                record.arguments["path"].clone(),
+                record.error.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        records,
+        [
+            (BuiltinTool::CodeRun.into(), Value::Null, false),
+            (BuiltinTool::FsRead.into(), json!(a), true),
+            (BuiltinTool::FsRead.into(), json!(b), false),
+            (BuiltinTool::FsRead.into(), json!(c), false),
+            (BuiltinTool::FsList.into(), json!("/inputs"), false),
+        ]
+    );
 }
 
 /// One request allowance spans direct calls, `code.run`, its nested calls,
@@ -2817,9 +3277,9 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
         [
             code_run(SPEND),
             answer(Some("{}"), &[]),
-            answer(None, &[("fs_read", read.clone())]),
+            answer(None, &[("fs.read", read.clone())]),
             answer(Some("{}"), &[]),
-            answer(None, &[("fs_read", read.clone())]),
+            answer(None, &[("fs.read", read.clone())]),
             answer(Some("{\"never\": true}"), &[]),
         ],
     )
@@ -2875,7 +3335,10 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
     );
     let records = calls.settled();
     assert_eq!(
-        records.iter().map(|record| record.tool).collect::<Vec<_>>(),
+        records
+            .iter()
+            .map(|record| record.tool.clone())
+            .collect::<Vec<_>>(),
         [
             BuiltinTool::CodeRun,
             BuiltinTool::FsRead,
@@ -2968,7 +3431,7 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
         .into_iter()
         .map(|record| {
             (
-                record.tool,
+                record.tool.clone(),
                 record.output_sha256,
                 record.returned_bytes,
                 record.error,
@@ -2979,8 +3442,8 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
     assert_eq!(
         cancelled,
         [
-            (BuiltinTool::CodeRun, None, 0, gone.clone()),
-            (BuiltinTool::BifrostQuery, None, 0, gone.clone()),
+            (BuiltinTool::CodeRun.into(), None, 0, gone.clone()),
+            (BuiltinTool::BifrostQuery.into(), None, 0, gone.clone()),
         ],
         "the later read never dispatches"
     );
@@ -3019,8 +3482,11 @@ await call_tool('fs.read', {'path': '/inputs/notes.txt', 'start': 0})
     assert_eq!(
         errors,
         [
-            (BuiltinTool::CodeRun, errors[0].1.clone()),
-            (BuiltinTool::BifrostQuery, gone.clone().unwrap_or_default()),
+            (BuiltinTool::CodeRun.into(), errors[0].1.clone()),
+            (
+                BuiltinTool::BifrostQuery.into(),
+                gone.clone().unwrap_or_default()
+            ),
         ],
         "the stop cancels the pending query and dispatches nothing more"
     );
@@ -3150,4 +3616,173 @@ fn stand_in_verifier() -> CardPermissionScope {
         CardName::new("stand-in").expect("name"),
         CardUid::from_uuid(uuid::Uuid::now_v7()).expect("uid"),
     )
+}
+
+/// A hosted Agent's `code.run` program that asks `artifacts.download` for
+/// `card`'s `notes.txt` at `/work/notes.txt` and then `../notes.txt`, and
+/// prints each refusal's repair rule, or `ok`, beside whether a file was
+/// placed and the bytes it holds.
+fn download_program(card: &CardRef) -> String {
+    let card = serde_json::to_string(card).expect("card serializes");
+    format!(
+        r"import json
+from pathlib import Path
+CARD = json.loads('{card}')
+async def rule(path, destination):
+    try:
+        await call_tool('artifacts.download', {{'card': CARD, 'path': path, 'destination': destination}})
+        return 'ok'
+    except RuntimeError as error:
+        problem = json.loads(str(error))
+        return (problem.get('details') or {{}}).get('rule') or problem['code']
+placed = Path('/work/notes.txt')
+report = {{'rule': await rule('notes.txt', '/work/notes.txt'), 'placed': placed.exists()}}
+report['bytes'] = placed.read_text() if report['placed'] else None
+report['traversal'] = await rule('../notes.txt', '/work/up.txt')
+report['up'] = Path('/work/up.txt').exists()
+print(json.dumps(report))
+"
+    )
+}
+
+/// Run [`download_program`] as a user of `tenant` holding `permissions`,
+/// with no declared workspace, returning what the program printed and
+/// every tool result the model was shown.
+///
+/// # Panics
+/// Panics when the pool does not start or the step fails.
+async fn download_as(
+    registered: &Registered,
+    tenant: DataTenantId,
+    permissions: &[Permission],
+) -> (Value, Vec<Value>) {
+    let limits = HostedLimits {
+        monty_min_workers: 0,
+        ..HostedLimits::default()
+    };
+    let evidence = Arc::new(registered.evidence(tenant, permissions.iter().cloned(), limits));
+    let model = Scripted::new([
+        code_run(&download_program(&registered.card)),
+        answer(Some("{}"), &[]),
+    ]);
+    let mut providers = ProviderRegistry::new();
+    providers.register(Arc::new(model.clone()));
+    let executor = AgentExecutor::new(
+        Arc::new(providers),
+        Arc::new(NoRegistry),
+        Arc::new(NoRegistry),
+    )
+    .with_toolset(Arc::new(HostedTools::new(
+        registered.server.state().clone(),
+        user(tenant, permissions.iter().cloned()),
+        Arc::clone(&evidence),
+        Arc::new(workspaces(limits)),
+        Arc::new(
+            Sandbox::start(worker(), limits, &roomy())
+                .await
+                .expect("pool starts"),
+        ),
+        limits,
+    )))
+    .with_evidence(evidence as Arc<dyn EvidenceReader>);
+    let id = TaskId::new("download").expect("task id");
+    let action = Action::Agent(reviewer(&["code.run", "artifacts.download"]));
+    let calls = ToolCallsOwner::default();
+    let output = ActionExecutor::execute(
+        &executor,
+        BlockCall {
+            id: &id,
+            position: Position::Step,
+            block: &action,
+            inputs: document(json!("the notes")),
+            workspace: BTreeMap::new(),
+            deadline: Instant::now() + Duration::from_secs(30),
+            attempt: 1,
+            item_index: None,
+            iteration_index: None,
+            tool_calls: calls.handle(),
+        },
+    )
+    .await;
+    calls.settle().await;
+    output.expect("the step runs");
+    let shown = model.tool_results();
+    (printed(&shown[0]), shown)
+}
+
+/// `artifacts.download` places only bytes that match the stored Artifact
+/// file, for a caller whose audited `card:read` holds now, at a new `/work`
+/// path. Real storage faults (a changed byte, appended bytes, a truncated
+/// object) are refused while staging, and no file is left at the
+/// destination; a caller without `card:read`, or one of another tenant
+/// naming the same UID, is refused before a byte is read; and an Artifact
+/// path outside the inventory is never resolved. No refused result carries
+/// the file's bytes.
+///
+/// # Panics
+/// Panics when a refused download places a file or leaks bytes, or an
+/// honest one is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_place_only_verified_bytes_the_caller_may_read() {
+    let registered = Registered::start().await;
+    let tenant = registered.server.data_tenant_id();
+    let readers = [Permission::card_read(), Permission::tool_invoke_any()];
+    let refused = |report: &Value, shown: &[Value], why: &str| {
+        assert_eq!(
+            report,
+            &json!({"rule": "artifact_read", "placed": false, "bytes": null, "traversal": "artifact_read", "up": false}),
+            "{why}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|result| result.to_string().contains("beta")),
+            "{why}: no refused result carries the bytes"
+        );
+    };
+
+    let (report, _) = download_as(&registered, tenant, &readers).await;
+    assert_eq!(
+        report,
+        json!({"rule": "ok", "placed": true, "bytes": "alpha\nbeta\n", "traversal": "artifact_read", "up": false}),
+        "an honest download places the verified original"
+    );
+
+    let (report, shown) = download_as(&registered, tenant, &[Permission::tool_invoke_any()]).await;
+    refused(&report, &shown, "no card:read");
+    let other = registered
+        .server
+        .seed_tenant("hosted-download-other")
+        .await
+        .expect("the other tenant seeds");
+    let (report, shown) = download_as(&registered, other, &readers).await;
+    refused(&report, &shown, "another tenant");
+
+    let uid = registered
+        .card
+        .uid
+        .as_ref()
+        .expect("the receipt names the UID");
+    let object = wyrd_storage::tenant_path::validate(
+        &wyrd_storage::tenant_path::build(tenant, uid.as_str(), "notes.txt"),
+        tenant,
+    )
+    .expect("valid path");
+    let storage = &registered.server.state().storage;
+    for (fault, tampered) in [
+        ("a changed byte", &b"alpha\nbetA\n"[..]),
+        ("appended bytes", b"alpha\nbeta\ngamma\n"),
+        ("a truncated object", b"alpha\nbe"),
+    ] {
+        storage
+            .put_object(
+                &object,
+                tampered.to_vec(),
+                wyrd_spec::storage::ObjectDetail::default(),
+            )
+            .await
+            .expect("tamper");
+        let (report, shown) = download_as(&registered, tenant, &readers).await;
+        refused(&report, &shown, fault);
+    }
 }

@@ -9,7 +9,10 @@ mod upload;
 
 use wyrd_loader::DeclarationInput;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::registry::{CardLifecycleStatus, DeclarationReceipt, DeclareCardResponse};
+use wyrd_spec::registry::{
+    CardLifecycleStatus, DeclarationReceipt, DeclareCardResponse, RelativeArtifactPath,
+};
+use wyrd_spec::storage::StoredObjectRef;
 
 use crate::cards::engine::RegistryEngine;
 use crate::cards::error::RegistryEngineError;
@@ -53,6 +56,27 @@ pub(crate) async fn declare(
     input: &DeclarationInput,
     progress: Option<DeclarationProgressSink>,
 ) -> Result<DeclarationReceipt, RegistryEngineError> {
+    declare_with_objects(engine, input, progress)
+        .await
+        .map(|(receipt, _)| receipt)
+}
+
+/// Drive one declaration input through the lifecycle as [`declare`] does, also
+/// returning the server-verified [`StoredObjectRef`] of every uploaded file.
+///
+/// # Errors
+/// As [`declare`].
+pub(crate) async fn declare_with_objects(
+    engine: &RegistryEngine,
+    input: &DeclarationInput,
+    progress: Option<DeclarationProgressSink>,
+) -> Result<
+    (
+        DeclarationReceipt,
+        Vec<(RelativeArtifactPath, StoredObjectRef)>,
+    ),
+    RegistryEngineError,
+> {
     emit_phase(progress.as_ref(), DeclarationPhase::Preparing);
     let prepared = build_submission::prepare(input).await?;
     let idempotency_key = idempotency::mint();
@@ -62,7 +86,7 @@ pub(crate) async fn declare(
             .await?;
 
     emit_phase(progress.as_ref(), DeclarationPhase::Uploading);
-    upload::upload_artifacts(
+    let uploaded = upload::upload_artifacts(
         &engine.storage,
         &response,
         &prepared.artifact_sources,
@@ -80,7 +104,7 @@ pub(crate) async fn declare(
     }
     emit_phase(progress.as_ref(), DeclarationPhase::Verifying);
     ensure_active(&response)?;
-    Ok(response.into())
+    Ok((response.into(), uploaded))
 }
 
 /// Forward one phase event without changing the no-progress declaration path.

@@ -232,8 +232,16 @@ fn is_problem(content: Option<&Content>) -> bool {
             description = "Tenant human OIDC login connection administration"
         ),
         (
+            name = "Analytics",
+            description = "Saved queries, charts and dashboards, their sharing, and execution as the viewer"
+        ),
+        (
             name = "Cards",
             description = "Card registration, resolution, listing, and deletion"
+        ),
+        (
+            name = "Experiments",
+            description = "Experiment tracking Runs, records, and comparisons"
         ),
         (
             name = "Storage",

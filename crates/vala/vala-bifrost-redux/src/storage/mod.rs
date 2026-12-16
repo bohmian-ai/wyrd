@@ -11,9 +11,9 @@ use datafusion::execution::cache::cache_manager::FileMetadataCache;
 use object_store::ObjectStore;
 use object_store::limit::LimitStore;
 use object_store::local::LocalFileSystem;
-use wyrd_storage::BackendConfig;
 #[cfg(feature = "cloud")]
 use wyrd_storage::CloudStore;
+use wyrd_storage::{BackendConfig, ObjectRecorder, ObjectScope, RecordedObjectStore};
 
 use crate::resources::{BifrostResourceError, OracleMetadataResources};
 use crate::storage::footer_cache::FooterCache;
@@ -31,12 +31,16 @@ pub use crate::storage::policy::{BifrostStorageConfig, BifrostStoragePolicy};
 /// configured backend behind one node-wide [`LimitStore`]; timeouts and
 /// retries are the cloud clients' own. The client is built by
 /// `wyrd_storage::CloudStore` constructors, the same ones its card and
-/// artifact storage uses.
+/// artifact storage uses. The limited store is wrapped in the shared
+/// [`RecordedObjectStore`], so every confirmed effect on a tenant table's
+/// data or metadata file stages one inventory fact.
 #[derive(Debug)]
 pub struct BifrostStorage {
     /// The backend store every Bifrost operation runs against, rooted at the
-    /// warehouse.
+    /// warehouse; it records every confirmed effect on a tenant's table file.
     objects: Arc<dyn ObjectStore>,
+    /// The recorder [`Self::objects`] stages through.
+    recorder: ObjectRecorder,
     /// The backend the store was built for; the Iceberg catalog derives its
     /// warehouse location from it.
     backend: BackendConfig,
@@ -50,6 +54,9 @@ pub struct BifrostStorage {
     /// warehouse objects; absent on a node that serves no Oracle or has a zero
     /// budget.
     data_cache: Option<Arc<RangeCache>>,
+    /// Shared Oracle metadata-memory issuer bound when Oracle caches are
+    /// attached, reused by catalog snapshot caching.
+    metadata_resources: Option<OracleMetadataResources>,
 }
 
 impl BifrostStorage {
@@ -62,6 +69,8 @@ impl BifrostStorage {
     /// retry bounds and `wyrd-storage`'s idle-connection lifetime for that
     /// backend. An endpoint selects an S3-compatible service, or a GCS or
     /// Azure emulator in builds with `wyrd-storage`'s `emulator` feature.
+    /// Its recorder starts unbound and records nothing until composition
+    /// binds it.
     ///
     /// # Errors
     /// Returns [`BifrostStorageError::InvalidConfiguration`] when the local
@@ -72,12 +81,20 @@ impl BifrostStorage {
         policy: BifrostStoragePolicy,
     ) -> Result<Self, BifrostStorageError> {
         let store = Self::backend_store(backend, policy)?;
+        let recorder = ObjectRecorder::default();
         Ok(Self {
-            objects: Arc::new(LimitStore::new(store, policy.max_concurrent_requests())),
+            objects: Arc::new(RecordedObjectStore::new(
+                Arc::new(LimitStore::new(store, policy.max_concurrent_requests())),
+                recorder.clone(),
+                ObjectScope::Bifrost,
+                backend.kind(),
+            )),
+            recorder,
             backend: backend.clone(),
             policy,
             metadata_cache: None,
             data_cache: None,
+            metadata_resources: None,
         })
     }
 
@@ -159,13 +176,28 @@ impl BifrostStorage {
         if ranges > 0 {
             self.data_cache = Some(Arc::new(RangeCache::new(ranges, resources.clone())));
         }
+        self.metadata_resources = Some(resources.clone());
         Ok(self)
+    }
+
+    /// Returns the shared Oracle metadata-memory issuer when Oracle caches are
+    /// enabled on this storage owner.
+    #[must_use]
+    pub(crate) const fn metadata_resources(&self) -> Option<&OracleMetadataResources> {
+        self.metadata_resources.as_ref()
     }
 
     /// Returns the store every Bifrost read and write goes through.
     #[must_use]
     pub fn objects(&self) -> &Arc<dyn ObjectStore> {
         &self.objects
+    }
+
+    /// Returns the recorder every Bifrost object effect stages through;
+    /// composition binds it to the process inventory stage.
+    #[must_use]
+    pub fn recorder(&self) -> &ObjectRecorder {
+        &self.recorder
     }
 
     /// Returns the backend this store was built for.
@@ -184,6 +216,15 @@ impl BifrostStorage {
     #[must_use]
     pub(crate) fn data_cache(&self) -> Option<&Arc<RangeCache>> {
         self.data_cache.as_ref()
+    }
+
+    /// Drops every cached range/segment entry so a test read barrier observes
+    /// a real object-store ranged read instead of a warm-cache hit.
+    #[cfg(feature = "test-support")]
+    pub fn clear_data_cache_for_test(&self) {
+        if let Some(cache) = &self.data_cache {
+            cache.clear_for_test();
+        }
     }
 
     /// Returns the validated policy this owner applies.

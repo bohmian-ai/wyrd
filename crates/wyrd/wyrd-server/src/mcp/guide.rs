@@ -24,7 +24,7 @@ pub(super) fn descriptor() -> Tool {
         "Guide Wyrd onboarding or an investigation",
         "Explain the start onboarding workflow, or the overview, cards, verification, or \
          bifrost_sql investigation workflows, with bounded tool examples. Contains no tenant data and grants no permissions. Replace example \
-         placeholders with exact discovered identifiers; consult tools/list for current schemas.",
+         placeholders with exact discovered identifiers; an example naming wyrd.read passes {operation, arguments}, and wyrd.describe_operation returns that operation's exact schema.",
         true,
     )
 }
@@ -100,6 +100,15 @@ fn example(tool: &str, purpose: &str, arguments: Value) -> GuideExample {
     }
 }
 
+/// An example invoking on-demand read `operation` through `wyrd.read`.
+fn read_example(operation: &str, purpose: &str, arguments: Value) -> GuideExample {
+    example(
+        super::discovery::READ,
+        purpose,
+        json!({ "operation": operation, "arguments": arguments }),
+    )
+}
+
 /// A bounded SQL example uses Oracle's existing result ceilings.
 fn sql_example(purpose: &str, sql: &str) -> GuideExample {
     example(
@@ -149,22 +158,34 @@ fn response(topic: GuideTopic) -> GuideResponse {
         ),
         GuideTopic::Overview => (
             vec![
-                "Use tools/list to inspect the current caller-dependent catalog and each tool's input/output schema. Discovery does not grant permission; a named call can still be refused.",
+                "tools/list advertises the direct tools wyrd.guide, cards.list, cards.get, bifrost.list_tables, bifrost.describe_table, bifrost.query, and verification.get_execution. Every other operation, such as execution details and history, publications, Experiments, principals, Operator and GitHub connections, and gateway administration, is found with wyrd.search_operations (query words, namespace, or effect), inspected with wyrd.describe_operation for its exact input_schema, and called with wyrd.read or, for a caller with a write scope, wyrd.write as {operation, arguments}. Discovery does not grant permission; a call can still be refused.",
                 "For a Service name, start with cards.list. For a request or trace, discover and describe Bifrost tables. For a Verifier execution, read verification.get_execution. Choose the investigation path from the evidence.",
-                "Use wyrd.guide topic start to declare, observe, and verify an application, and topics cards, verification, and bifrost_sql for those investigations. Consult tool descriptors for principal credentials, Operator connections, and gateway administration.",
+                "Use wyrd.guide topic start to declare, observe, and verify an application, and topics cards, verification, and bifrost_sql for those investigations. Search operations for principal credentials, Operator connections, and gateway administration.",
                 "Cite exact Card UIDs and versions, result IDs, table names, and returned rows. State empty evidence, uncertainty, refusals, and failed queries explicitly.",
             ],
-            vec![example(
-                GUIDE,
-                "Learn bounded SQL",
-                json!({ "topic": "bifrost_sql" }),
-            )],
+            vec![
+                example(
+                    GUIDE,
+                    "Learn bounded SQL",
+                    json!({ "topic": "bifrost_sql" }),
+                ),
+                example(
+                    super::discovery::SEARCH,
+                    "Find execution history operations",
+                    json!({ "query": "execution invocations", "namespace": "verification" }),
+                ),
+                example(
+                    super::discovery::DESCRIBE,
+                    "Read one operation's exact argument schema",
+                    json!({ "operation": "verification.get_execution_details" }),
+                ),
+            ],
         ),
         GuideTopic::Cards => (
             vec![
                 "Call cards.list with kind/name or other advertised filters. Read metadata summaries, select an explicit version, and follow next_cursor unchanged to continue the same filtered list. There is no fuzzy search or implicit newest version.",
                 "Call cards.get with the selected card_ref, including its version, or with kind and card_uid; pass exactly one form. It requires cards:read and returns the full Card.",
-                "Use Service spec.components and declared tables to establish scope. card.relationships.outbound_refs and inbound_refs contain exact related identities in each edge's ref field; follow them with repeated cards.get calls by card_ref.",
+                "Use Service spec.components and declared tables to establish scope. card.relationships.outbound_refs holds the exact Cards a Card references, each in its edge's ref field; follow them with cards.lookup, which reads up to 1000 exact refs in one call, or cards.get by card_ref. A Card read never lists the Cards referencing it: cards.related with direction inbound pages them, 50 per page with next_cursor.",
                 "A principal is an authenticated identity and a Card is a versioned component. Do not substitute principal IDs for Card UIDs. Missing and foreign-tenant Cards are indistinguishable; stop or narrow the question on refusal.",
             ],
             vec![
@@ -182,17 +203,17 @@ fn response(topic: GuideTopic) -> GuideResponse {
         ),
         GuideTopic::Verification => (
             vec![
-                "Read the owner Card's status.verification.binding_ids and call verification.get_binding for the exact owner, subject, Verifier, readiness, and last_execution_id.",
+                "Only verification.get_execution is a direct tool; call the other verification operations named here through wyrd.read or wyrd.write as {operation, arguments}, after wyrd.describe_operation shows their exact arguments. Read the owner Card's status.verification.binding_ids and call verification.get_binding for the exact owner, subject, Verifier, readiness, and last_execution_id.",
                 "Call verification.get_execution for execution status, its result, execution errors, and Operator dispatches. A failed judgment differs from an execution failure. Pending, errored, and timed-out executions do not establish a completed judgment. A just-enqueued execution may read as not found until the queue accepts it. Its result is the compact decision: the verdict and each requirement's outcome, reason, actual, citations, data, and detail. Call verification.get_execution_details only to read what a completed execution ran: each requirement's authored check and provenance, its steps, and its pinned evidence.",
                 "Persisted judgment history lives in Bifrost SQL: query bifrost.verification.results by result_id, or by exact subject_card_uid or workload_card_uid within a suitable time window. The summary holds no payload: read requirement and step detail, including Drift feature scores, from bifrost.verification.execution_outputs by matching result_id, and the execution's inputs from bifrost.verification.execution_inputs by matching execution_id.",
                 "subject_card_uid identifies the Card verified, workload_card_uid the owner Service, and verifier_card_uid the Verifier; sub_principal_id and act_principal_id record who the work was for and who performed it. Verification details follow table query permission. Gateway request/response payload columns additionally require gateway_payload:read. Empty evidence is not proof of a passing judgment.",
                 "verification.execute and verification.enqueue require verifier:run on the Verifier and take the same inline inputs. verification.execute returns the judgment directly and dispatches no Operator. verification.enqueue accepts the work with 202 and an execution_id; poll verification.get_execution. File inputs are referenced by digest: verification.evidence returns an upload_id and plan for each file the tenant lacks; the SDK or HTTP client sends the bytes as the plan says and completes the upload with POST /v1/cards/upload/{upload_id}/complete; a local path is not server-readable. Drift Verifiers judge windows and run only on their binding schedule.",
-                "A Repository's pull_request bindings queue one execution per binding when GitHub delivers an opened, reopened, ready_for_review, synchronize, or base-changing edited event for a ready pull request; drafts and other edits queue nothing. The execution's pull_request field pins the number, base and head ref and commit, head repository, the generation every execution admitted together shares, its complete members, and the delivery_id or review request_key that admitted it. github_connection.review_pull_request asks for a fresh review at the current head under an idempotency_key: a new key admits and returns a new generation and supersedes the older one, a retried key returns the same generation. Every member keeps its pins in bifrost.verification.execution_inputs with recorded_at set to its generation's observation time; the current set is the latest generation, complete only when every member has a record. A newer head commit or base branch cancels unfinished work with error code pull_request_superseded, also after an empty policy; closing, draft conversion, and lost repository access cancel with pull_request_closed, pull_request_draft, and repository_access_lost. An errored execution right after admission means the declaring principal can no longer run the Verifier. Reading a pull request's execution, its results and its evidence needs executions:read on the Repository, its trusted parent; no grant on the Verifier is needed.",
+                "A Repository's pull_request bindings queue one execution per binding when GitHub delivers an opened, reopened, ready_for_review, synchronize, or base-changing edited event for a ready pull request; drafts and other edits queue nothing. The execution's pull_request field pins the number, base and head ref and commit, and head repository; the generation every execution admitted together shares and the delivery_id or review request_key that admitted it are recorded on each execution's row of bifrost.github.pull_request_reviews. github_connection.review_pull_request asks for a fresh review at the current head under an idempotency_key: a new key admits and returns a new generation and supersedes the older one, a retried key returns the same generation. Every member keeps its pins in bifrost.verification.execution_inputs with recorded_at set to its generation's observation time; the current set is the latest generation, complete only when every member has a record. A newer head commit or base branch cancels unfinished work with error code pull_request_superseded, also after an empty policy; closing, draft conversion, and lost repository access cancel with pull_request_closed, pull_request_draft, and repository_access_lost. An errored execution right after admission means the declaring principal can no longer run the Verifier. Reading a pull request's execution, its results and its evidence needs executions:read on the Repository, its trusted parent; no grant on the Verifier is needed.",
                 "A Verifier input declared deferred: true arrives later as published evidence. A pull request execution whose deferred input has not been published reads as status waiting with the input names in waiting; its independent work keeps running and it keeps its original deadline, timing out if the evidence never arrives. verification.publish_evidence supplies one input for a repository owner/name at one full commit SHA (tags.commit); every Verifier subscribed to that input on the repository, or already executing for that commit, receives it and its waiting executions resume. Publishing the same content again replays the receipt; different content is refused as an evidence conflict, and with no subscriber the call is refused as unmatched and nothing is kept.",
                 "A Verifier step with action {kind: approval, message} waits for a person. The execution reads as status waiting and lists each reached occurrence in approvals with its approval_id, step_id, message and status pending; independent work keeps running, and the occurrence expires with the execution's original deadline (no actor). verification.decide_approval approves or rejects one pending occurrence with an optional reason and needs verifier:approve on the execution's Verifier and executions:read on its trusted parent, the Repository for pull request work; the receipt returns once the decision is durable and the same execution continues. The step's output is the receipt, so a requirement asserting steps.<id>.output.status equals approved passes only an approval; a rejection fails it as a verdict. The same decision and reason by the same person replays; anything else is refused as approval not pending.",
             ],
             vec![
-                example(
+                read_example(
                     "verification.get_binding",
                     "Read a discovered binding",
                     json!({ "binding_id": "<binding_id>" }),
@@ -202,7 +223,7 @@ fn response(topic: GuideTopic) -> GuideResponse {
                     "Read an execution's status and result",
                     json!({ "execution_id": "<execution_id>" }),
                 ),
-                example(
+                read_example(
                     "verification.get_execution_details",
                     "Read what a completed execution ran",
                     json!({ "execution_id": "<execution_id>" }),
@@ -232,7 +253,7 @@ fn response(topic: GuideTopic) -> GuideResponse {
                     "Read telemetry fields and types",
                     json!({ "namespace": "bifrost.traces", "name": "spans" }),
                 ),
-                example(
+                read_example(
                     "bifrost.validate_predicate",
                     "Check a WHERE filter before using it",
                     json!({ "namespace": "bifrost.logs", "name": "records", "expression": "severity_number >= 17" }),

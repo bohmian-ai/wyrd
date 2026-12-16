@@ -12,7 +12,7 @@ use std::str::FromStr;
 use crate::auth::permission_scope::{
     CardPermissionScope, GatewayAccess, PermissionScope, PermissionScopeError,
 };
-use crate::card::agent::BuiltinTool;
+use crate::card::agent::ToolId;
 use crate::ids::GithubConnectionId;
 use serde::{Deserialize, Serialize};
 
@@ -162,8 +162,22 @@ pub enum Resource {
     /// prove it. An operator may need to rotate the deployment's root
     /// credential without also being able to register new administrators.
     PlatformCredentials,
+    /// Platform-only fleet metrics and self-collected `wyrd-server` traces.
+    ///
+    /// A platform-plane resource for explaining fleet pressure. Holding it
+    /// reads safe server diagnostics under the system owner only; it confers no
+    /// tenant read, no Observe, Query, RUM or archival access, and no tenant
+    /// data the projection did not already exclude.
+    PlatformTelemetry,
     /// Bifrost table definitions (DDL: create/list/describe).
     BifrostTable,
+    /// The tenant's per-table data expiration policies.
+    ///
+    /// Separate from [`Resource::BifrostTable`] because a horizon decides when
+    /// retained evidence is removed: defining tables never confers it. The
+    /// built-in `admin` role reaches it through its wildcard; no other
+    /// built-in role grants it.
+    TableExpiration,
     /// Bifrost record ingest (the streaming write surface).
     BifrostRecord,
     /// Bifrost table reads (SQL/scan).
@@ -179,12 +193,37 @@ pub enum Resource {
     Gateway,
     /// Captured gateway request and response payload fields.
     GatewayPayload,
+    /// Private browser RUM source artifacts and the original frames they resolve.
+    ///
+    /// `read` exposes resolved stack frames; `write` uploads and deletes
+    /// source maps. Reading RUM events never implies it.
+    RumSource,
     /// Built-in Agent tool invocation, optionally scoped to one tool.
     ///
     /// Invocation authority only: a tool's underlying Cards or Bifrost access
     /// is checked separately against those resources, and holding them never
     /// implies this one.
     Tool,
+    /// Saved analytics definitions: queries, charts, and dashboards, scoped
+    /// to one asset.
+    ///
+    /// Definition authority only. Executing a definition always checks the
+    /// viewer's own Bifrost and Card authority, so holding this resource
+    /// never confers telemetry access.
+    Analytics,
+    /// The tenant's accepted-ingress accounting: hourly and daily usage
+    /// totals, their sources, and recording freshness.
+    ///
+    /// Reading it reveals how much data the tenant sent, never the data
+    /// itself. The built-in `admin` role reaches it through its wildcard.
+    Usage,
+    /// Deletion of the tenant's standalone completed Files.
+    ///
+    /// Only a grant that names `storage:delete` authorizes it: a wildcard or
+    /// any other broad grant, including the built-in `admin` role's, never
+    /// does, so an administrator holds it only when it is explicitly
+    /// assigned. Uploading or using a File (`verifier:run`) never implies it.
+    Storage,
     /// One of several resources.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Resource`; the variant still references it by name.
@@ -226,6 +265,12 @@ pub enum Action {
     /// platform plane act on a tenant's administration is distinguishable in a
     /// grant and in audit, rather than hiding inside a general write.
     Recover,
+    /// Grant and revoke others' access to an object, and reassign who
+    /// maintains it.
+    ///
+    /// Distinct from [`Self::Write`] so editing a definition never confers
+    /// deciding who else may read it.
+    ManageAccess,
     /// One of several actions.
     // `no_recursion` stops OpenAPI schema collection from re-entering
     // `Action`; the variant still references it by name.
@@ -292,13 +337,19 @@ impl Resource {
             Self::Tenants => "tenants",
             Self::PlatformIdentity => "platform_identity",
             Self::PlatformCredentials => "platform_credentials",
+            Self::PlatformTelemetry => "platform_telemetry",
             Self::BifrostTable => "bifrost_table",
+            Self::TableExpiration => "table_expiration",
             Self::BifrostRecord => "bifrost_record",
             Self::BifrostQuery => "bifrost_query",
             Self::BifrostPeer => "bifrost_peer",
             Self::Gateway => "gateway",
             Self::GatewayPayload => "gateway_payload",
+            Self::RumSource => "rum_source",
             Self::Tool => "tool",
+            Self::Analytics => "analytics",
+            Self::Usage => "usage",
+            Self::Storage => "storage",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -342,6 +393,7 @@ impl Action {
             Self::Approve => "approve",
             Self::Suspend => "suspend",
             Self::Recover => "recover",
+            Self::ManageAccess => "manage_access",
             Self::Wildcard => "wildcard",
             Self::AnyOf(_) => return None,
         })
@@ -362,10 +414,41 @@ impl Permission {
     /// Subsumption is [`Self::covers`] except that an `all`-scoped grant never
     /// subsumes an explicit gateway grant: `all` reaches only `open`
     /// deployments, while the explicit grant is the only one reaching a
-    /// `granted` deployment. Requirement matching still uses `covers`.
+    /// `granted` deployment. Likewise a grant never subsumes an
+    /// [`Self::explicit_only`] grant it does not [`Self::names`], since only
+    /// the naming grant authorizes that operation. Requirement matching still
+    /// uses `covers`.
     #[must_use]
     pub fn subsumes(&self, other: &Permission) -> bool {
-        self.covers(other) && !(self.scope == PermissionScope::All && other.scope.is_gateway())
+        self.covers(other)
+            && !(self.scope == PermissionScope::All && other.scope.is_gateway())
+            && (!other.explicit_only() || self.names(other))
+    }
+
+    /// True when this grant lists every resource and action `other` lists,
+    /// member by member, rather than reaching them through a wildcard.
+    #[must_use]
+    pub fn names(&self, other: &Permission) -> bool {
+        let resources = self.resource.members();
+        let actions = self.action.members();
+        other
+            .resource
+            .members()
+            .iter()
+            .all(|resource| resources.contains(resource))
+            && other
+                .action
+                .members()
+                .iter()
+                .all(|action| actions.contains(action))
+    }
+
+    /// True when this grant reaches an operation only a grant naming it may
+    /// authorize: today `storage:*`, whose deletion must be explicitly
+    /// assigned.
+    #[must_use]
+    pub fn explicit_only(&self) -> bool {
+        self.resource.members().contains(&&Resource::Storage)
     }
 
     /// Rejects a permission whose object scope cannot apply to its operation.
@@ -377,6 +460,7 @@ impl Permission {
     ///   `bifrost_record:write`.
     /// - Gateway deployment/model scope: `gateway:invoke`.
     /// - Tool scope: `tool:invoke`.
+    /// - Analytics asset scope: `analytics:read|write|manage_access`.
     /// - GitHub connection scope: `github_connections:read` and `:write`.
     /// - Card family/version scope: `cards:read|write|delete`,
     ///   `executions:read`, `artifacts:read|write` on any registrable kind;
@@ -407,18 +491,20 @@ impl Permission {
         };
         let actions: &[Action] = match (&self.scope, &self.resource) {
             (PermissionScope::All, _) => return Ok(()),
-            (PermissionScope::Bifrost(_), Resource::BifrostQuery)
-            | (PermissionScope::Card(_), Resource::Executions) => &[Action::Read],
+            (PermissionScope::Bifrost(_), Resource::BifrostQuery) => &[Action::Read],
             (PermissionScope::Bifrost(_), Resource::BifrostRecord) => &[Action::Write],
             (PermissionScope::Gateway(_), Resource::Gateway)
             | (PermissionScope::Tool(_), Resource::Tool) => &[Action::Invoke],
-            (PermissionScope::GithubConnection(_), Resource::GithubConnections) => {
-                &[Action::Read, Action::Write]
-            }
             (PermissionScope::Card(_), Resource::Cards) => {
                 &[Action::Read, Action::Write, Action::Delete]
             }
-            (PermissionScope::Card(_), Resource::Artifacts) => &[Action::Read, Action::Write],
+            (PermissionScope::GithubConnection(_), Resource::GithubConnections)
+            | (PermissionScope::Card(_), Resource::Artifacts | Resource::Executions) => {
+                &[Action::Read, Action::Write]
+            }
+            (PermissionScope::Analytics(_), Resource::Analytics) => {
+                &[Action::Read, Action::Write, Action::ManageAccess]
+            }
             (PermissionScope::Card(card), Resource::Verifier) => {
                 if *card.kind() != crate::envelope::CardKind::Verifier {
                     return refuse("scope", Some(card.kind().wire_name()));
@@ -597,6 +683,18 @@ impl Permission {
         }
     }
 
+    /// Record the caller's own feedback on executions whose trusted parent
+    /// is `parent`. Writing also requires [`Self::executions_read`] of the
+    /// same parent; it never lets one author revise another's feedback.
+    #[must_use]
+    pub const fn executions_write(parent: CardPermissionScope) -> Self {
+        Self {
+            resource: Resource::Executions,
+            action: Action::Write,
+            scope: PermissionScope::Card(parent),
+        }
+    }
+
     /// Read every execution and derived record in the tenant.
     #[must_use]
     pub const fn executions_read_any() -> Self {
@@ -690,6 +788,26 @@ impl Permission {
         Self {
             resource: Resource::Policy,
             action: Action::Lock,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Read the tenant's resource policy and its effective revision.
+    #[must_use]
+    pub const fn policy_read() -> Self {
+        Self {
+            resource: Resource::Policy,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Replace the tenant's own resource rules.
+    #[must_use]
+    pub const fn policy_write() -> Self {
+        Self {
+            resource: Resource::Policy,
+            action: Action::Write,
             scope: PermissionScope::All,
         }
     }
@@ -794,6 +912,16 @@ impl Permission {
         }
     }
 
+    /// Read platform fleet metrics and self-collected server traces.
+    #[must_use]
+    pub const fn platform_telemetry_read() -> Self {
+        Self {
+            resource: Resource::PlatformTelemetry,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
     /// List the calling User's own personal keys.
     #[must_use]
     pub const fn personal_credentials_read() -> Self {
@@ -859,6 +987,26 @@ impl Permission {
     pub const fn bifrost_table_write() -> Self {
         Self {
             resource: Resource::BifrostTable,
+            action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Read the tenant's table expiration policies.
+    #[must_use]
+    pub const fn table_expiration_read() -> Self {
+        Self {
+            resource: Resource::TableExpiration,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Set or clear the tenant's table expiration policies.
+    #[must_use]
+    pub const fn table_expiration_write() -> Self {
+        Self {
+            resource: Resource::TableExpiration,
             action: Action::Write,
             scope: PermissionScope::All,
         }
@@ -948,26 +1096,69 @@ impl Permission {
         }
     }
 
-    /// Invoke the one built-in Agent tool `tool`.
+    /// Read resolved RUM stack frames from private source artifacts.
+    #[must_use]
+    pub const fn rum_source_read() -> Self {
+        Self {
+            resource: Resource::RumSource,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Upload or delete RUM source artifacts.
+    #[must_use]
+    pub const fn rum_source_write() -> Self {
+        Self {
+            resource: Resource::RumSource,
+            action: Action::Write,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Invoke the one Agent tool `tool`, a built-in or an external tool.
     ///
     /// The permission each tool call requires before it runs: only a grant of
     /// this exact tool, [`Self::tool_invoke_any`], or a covering wildcard
     /// covers it. It grants none of the tool's underlying data access.
     #[must_use]
-    pub const fn tool_invoke(tool: BuiltinTool) -> Self {
+    pub fn tool_invoke(tool: impl Into<ToolId>) -> Self {
         Self {
             resource: Resource::Tool,
             action: Action::Invoke,
-            scope: PermissionScope::Tool(tool),
+            scope: PermissionScope::Tool(tool.into()),
         }
     }
 
-    /// Invoke every built-in Agent tool.
+    /// Invoke every Agent tool, built-in and external.
     #[must_use]
     pub const fn tool_invoke_any() -> Self {
         Self {
             resource: Resource::Tool,
             action: Action::Invoke,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Read the tenant's accepted-ingress usage totals and freshness.
+    #[must_use]
+    pub const fn usage_read() -> Self {
+        Self {
+            resource: Resource::Usage,
+            action: Action::Read,
+            scope: PermissionScope::All,
+        }
+    }
+
+    /// Delete one of the tenant's standalone completed Files.
+    ///
+    /// Authorization requires a grant that names it, as
+    /// [`PermissionSet::contains`] decides; a wildcard never suffices.
+    #[must_use]
+    pub const fn storage_delete() -> Self {
+        Self {
+            resource: Resource::Storage,
+            action: Action::Delete,
             scope: PermissionScope::All,
         }
     }
@@ -1041,12 +1232,17 @@ fn parse_resource(value: &str) -> Result<Resource, PermissionParseError> {
         "github_connections" => Resource::GithubConnections,
         "personal_credentials" => Resource::PersonalCredentials,
         "bifrost_table" => Resource::BifrostTable,
+        "table_expiration" => Resource::TableExpiration,
         "bifrost_record" => Resource::BifrostRecord,
         "bifrost_peer" => Resource::BifrostPeer,
         "bifrost_query" => Resource::BifrostQuery,
         "gateway" => Resource::Gateway,
         "gateway_payload" => Resource::GatewayPayload,
+        "rum_source" => Resource::RumSource,
         "tool" => Resource::Tool,
+        "analytics" => Resource::Analytics,
+        "usage" => Resource::Usage,
+        "storage" => Resource::Storage,
         "wildcard" => Resource::Wildcard,
         _ => return Err(PermissionParseError),
     })
@@ -1062,6 +1258,7 @@ fn parse_action(value: &str) -> Result<Action, PermissionParseError> {
         "lock" => Action::Lock,
         "run" => Action::Run,
         "approve" => Action::Approve,
+        "manage_access" => Action::ManageAccess,
         "wildcard" => Action::Wildcard,
         _ => return Err(PermissionParseError),
     })
@@ -1115,9 +1312,16 @@ impl PermissionSet {
     }
 
     /// True if the set covers `required`.
+    ///
+    /// An operation whose authority must be explicitly assigned, such as
+    /// [`Permission::storage_delete`], is covered only by a grant that
+    /// [`Permission::names`] it, so a broad grant like the built-in `admin`
+    /// wildcard never reaches it. A grant listing it in an `AnyOf` names it.
     #[must_use]
     pub fn contains(&self, required: &Permission) -> bool {
-        self.0.iter().any(|permission| permission.covers(required))
+        self.0.iter().any(|permission| {
+            permission.covers(required) && (!required.explicit_only() || permission.names(required))
+        })
     }
 
     /// True if a grant naming specific objects, not [`PermissionScope::All`],
@@ -1157,6 +1361,10 @@ impl PermissionSet {
     /// yields the other grant, and a schema grant meeting a table grant in that
     /// schema yields the table grant.
     ///
+    /// An [`Permission::explicit_only`] meet survives only when both sides
+    /// name it, so a delegated token never turns a wildcard into an explicit
+    /// assignment.
+    ///
     /// The one meet no scope can state is `all` against an explicit gateway
     /// grant: `all` reaches only `open` deployments, so their shared authority
     /// is "that deployment, only while it is open". Such a meet is accepted only
@@ -1195,7 +1403,10 @@ impl PermissionSet {
                             action: action.clone(),
                             scope: scope.clone(),
                         };
-                        if permission.validate().is_err() {
+                        if permission.validate().is_err()
+                            || (permission.explicit_only()
+                                && !(left.names(&permission) && right.names(&permission)))
+                        {
                             continue;
                         }
                         if conditional {
@@ -1288,6 +1499,8 @@ mod tests {
             Resource::Users,
             Resource::IdentityConnections,
             Resource::PersonalCredentials,
+            Resource::TableExpiration,
+            Resource::Storage,
             Resource::AnyOf(vec![Resource::Operators, Resource::Triggers]),
             Resource::Wildcard,
         ];
@@ -1323,6 +1536,11 @@ mod tests {
             (Permission::bifrost_record_write(), "bifrost_record:write"),
             (Permission::bifrost_table_read(), "bifrost_table:read"),
             (Permission::bifrost_table_write(), "bifrost_table:write"),
+            (Permission::table_expiration_read(), "table_expiration:read"),
+            (
+                Permission::table_expiration_write(),
+                "table_expiration:write",
+            ),
             (Permission::bifrost_query_read(), "bifrost_query:read"),
             (Permission::bifrost_peer_invoke(), "bifrost_peer:invoke"),
         ] {
@@ -2119,6 +2337,58 @@ mod tests {
 
         // A scoped grant never satisfies an object-wide requirement.
         assert!(!logs_schema_grant().covers(&Permission::bifrost_query_read()));
+    }
+
+    /// Only a grant naming `storage:delete` contains it: the admin wildcard, a
+    /// resource wildcard and an action wildcard cover it but never name it,
+    /// while a direct grant or an `AnyOf` member does, beside a wildcard too.
+    ///
+    /// # Panics
+    /// Panics when a broad grant names the permission or a naming grant does
+    /// not.
+    #[test]
+    fn contains_admits_only_a_grant_naming_storage_delete() {
+        let grant = |resource, action| Permission {
+            resource,
+            action,
+            scope: PermissionScope::All,
+        };
+        let required = Permission::storage_delete();
+        let broad = [
+            Permission::wildcard(),
+            grant(Resource::Wildcard, Action::Delete),
+            grant(Resource::Storage, Action::Wildcard),
+            Permission::verifier_run_any(),
+        ];
+        for grant in broad {
+            let set = PermissionSet::from_iter([grant.clone()]);
+            assert!(!set.contains(&required), "{grant} must not name it");
+        }
+        let named = [
+            Permission::storage_delete(),
+            grant(
+                Resource::AnyOf(vec![Resource::Usage, Resource::Storage]),
+                Action::AnyOf(vec![Action::Read, Action::Delete]),
+            ),
+        ];
+        for grant in named {
+            let set = PermissionSet::from_iter([Permission::wildcard(), grant.clone()]);
+            assert!(set.contains(&required), "{grant} names it");
+        }
+
+        // Delegation never turns a wildcard into an explicit assignment, and
+        // keeps one both sides name.
+        let admin = PermissionSet::from_iter([Permission::wildcard()]);
+        let asked = PermissionSet::from_iter([required.clone()]);
+        let minted = admin
+            .intersection(&asked)
+            .expect("the meet is representable");
+        assert!(!minted.contains(&required));
+        let assigned = PermissionSet::from_iter([Permission::wildcard(), required.clone()]);
+        let minted = assigned
+            .intersection(&asked)
+            .expect("the meet is representable");
+        assert!(minted.contains(&required));
     }
 
     /// Proves coarse operation admission and authoritative object coverage are

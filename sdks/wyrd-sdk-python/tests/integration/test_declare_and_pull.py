@@ -49,6 +49,16 @@ def test_latest_version_resolves_to_the_registered_card(
     assert refused.value.code == "WYRD_REGISTRY_404_CARD_NOT_FOUND"
 
 
+def test_a_listed_service_names_its_description(
+    cards: Cards, support_desk: dict[str, CardRef]
+) -> None:
+    [desk] = cards.list(kind="Service", name="support-desk").items
+    [model] = cards.list(kind="Model", name="support-model").items
+
+    assert desk.description == "Support agent"
+    assert model.description is None
+
+
 SPACED_SERVICE = """\
 apiVersion: wyrd/v1
 kind: Service

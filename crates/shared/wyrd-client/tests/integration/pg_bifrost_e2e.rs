@@ -260,6 +260,8 @@ mod pg_tests {
                 params: Vec::new(),
                 sql: format!("SELECT id, value FROM {fqn} ORDER BY id"),
                 deadline_ms: None,
+                profile: false,
+                row_limit: None,
             })
             .await
             .expect("the Oracle query starts");
@@ -361,6 +363,8 @@ mod pg_tests {
                 params: Vec::new(),
                 sql: format!("SELECT value FROM {fqn}"),
                 deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
             })
             .await
             .expect("the owner query starts");

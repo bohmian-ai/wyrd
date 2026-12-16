@@ -16,15 +16,17 @@
 
 pub(crate) mod agent;
 mod tools;
+mod transform;
 
 pub use agent::{
     AGENT_PHASE_DURATION_SECONDS, AgentCardResolver, AgentExecutor, EvidenceReader,
     PromptCardResolver, block_error,
 };
 pub use tools::{
-    AgentToolset, CodeTool, Delivery, HostWork, ToolBridge, ToolCalls, ToolCallsOwner, ToolLimits,
-    ToolSession, hold_permit, provider_tool_name, tool_error,
+    AgentToolset, CodeTool, Delivery, EvidenceReferences, ExternalBinding, HostWork, ToolBridge,
+    ToolCalls, ToolCallsOwner, ToolLimits, ToolSession, carry_permit, hold_permit, tool_error,
 };
+pub use transform::VerdictTransformer;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
@@ -36,11 +38,12 @@ use skald_spec::{PreparedSchemas, SharedSchema};
 use thiserror::Error;
 use tokio::time::Instant;
 
+use wyrd_runtime::resources::ByteCharge;
 use wyrd_spec::card::verifier::{Action, Check, PathSegment};
 use wyrd_spec::ids::SlotName;
 use wyrd_spec::verification::execution::{
-    CallProvenance, InputDeclaration, InvocationSettlement, Producer, PublicationCollection,
-    RequirementDetail, Verdict,
+    CallProvenance, InputDeclaration, InputWait, InvocationSettlement, Producer,
+    PublicationCollection, RequirementDetail, Verdict,
 };
 use wyrd_spec::verification::state::{ApprovalOccurrence, ControlRecord};
 use wyrd_spec::verification::{PublicationName, TaskId};
@@ -120,7 +123,7 @@ enum Bound {
     /// The value at `path` in a settled step's output.
     Output {
         /// The step's output, shared with the ledger.
-        output: Arc<Value>,
+        output: Arc<Retained<Value>>,
         /// Field and index selectors below the output.
         path: Vec<PathSegment>,
     },
@@ -145,9 +148,31 @@ impl BoundJson {
         }))
     }
 
+    /// The JSON evidence slot this value was selected from and the JSON
+    /// pointer (RFC 6901) of the selection within it, or `None` for a value
+    /// with no single original coordinate: an owned, wildcard-built, or step
+    /// output value.
+    #[must_use]
+    pub fn origin(&self) -> Option<(&SlotName, String)> {
+        let Bound::Evidence { slot, path, .. } = &self.0 else {
+            return None;
+        };
+        let mut pointer = String::new();
+        for segment in path {
+            let token = match segment {
+                PathSegment::Field(name) => name.replace('~', "~0").replace('/', "~1"),
+                PathSegment::Index(index) => index.to_string(),
+                PathSegment::Wildcard => return None,
+            };
+            pointer.push('/');
+            pointer.push_str(&token);
+        }
+        Some((slot, pointer))
+    }
+
     /// The value at `path` in a step's `output`, or `None` when `path`
     /// selects nothing.
-    pub(crate) fn output(output: &Arc<Value>, path: &[PathSegment]) -> Option<Self> {
+    pub(crate) fn output(output: &Arc<Retained<Value>>, path: &[PathSegment]) -> Option<Self> {
         scope::find(output, path)?;
         Some(Self(Bound::Output {
             output: Arc::clone(output),
@@ -257,11 +282,54 @@ impl<B> BlockCall<'_, B> {
     }
 }
 
+/// A runtime value and the process memory owned by its hosted buffers.
+/// Bindings share this owner. Only the wire value enters a serialized result.
+#[derive(Debug)]
+pub struct Retained<T> {
+    /// The materialized value.
+    pub value: T,
+    /// Admission for dynamically allocated output, if the producer supplied it.
+    pub memory: Option<ByteCharge>,
+}
+
+impl<T> From<T> for Retained<T> {
+    /// Wrap a value with no hosted allocation to transfer.
+    fn from(value: T) -> Self {
+        Self {
+            value,
+            memory: None,
+        }
+    }
+}
+
+impl<T> Deref for Retained<T> {
+    type Target = T;
+
+    /// Borrow the value while its buffers stay admitted.
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+
+impl<T: PartialEq> PartialEq for Retained<T> {
+    /// Accounting identity does not participate in value equality.
+    fn eq(&self, other: &Self) -> bool {
+        self.value == other.value
+    }
+}
+
+impl<T: PartialEq> PartialEq<T> for Retained<T> {
+    /// Compare against an ordinary wire value.
+    fn eq(&self, other: &T) -> bool {
+        self.value == *other
+    }
+}
+
 /// Data one step action produced.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct ActionOutput {
     /// The output `steps.<id>.output` reads; may embed citations.
-    pub output: Value,
+    pub output: Retained<Value>,
     /// What executed the action.
     pub provenance: Option<CallProvenance>,
 }
@@ -278,6 +346,10 @@ pub struct CheckOutput {
     pub detail: Option<RequirementDetail>,
     /// What executed the check.
     pub provenance: Option<CallProvenance>,
+    /// Original slots the check's own tools showed it beyond its bindings,
+    /// named by the issued references its citations resolved; the engine
+    /// counts them as evidence the check reaches.
+    pub consumed: BTreeSet<SlotName>,
 }
 
 /// Why a block produced no output. Never a judgment about the subject.
@@ -397,7 +469,7 @@ pub trait Checkpoints: Send + Sync {
     async fn settle(
         &self,
         producer: &Producer,
-        settled: &InvocationSettlement,
+        settled: Retained<InvocationSettlement>,
     ) -> Result<(), String>;
 
     /// Record a scheduling decision recovery must reproduce rather than make
@@ -418,6 +490,16 @@ pub trait Checkpoints: Send + Sync {
     /// Returns a bounded reason when the occurrence cannot be recorded, such
     /// as a lost lease; nothing downstream of it then runs.
     async fn reached(&self, occurrence: &ApprovalOccurrence) -> Result<(), String>;
+
+    /// Record `waits`, every declared task the engine holds before dispatch
+    /// for deferred inputs not yet supplied, in task order, as the complete
+    /// current snapshot while independent work may still run. Recording the
+    /// same snapshot again changes nothing. Nothing waits for it to persist.
+    ///
+    /// # Errors
+    /// Returns a bounded reason when the snapshot cannot be recorded, such
+    /// as a lost lease; the drive then stops as for any checkpoint failure.
+    fn waits(&self, waits: &[InputWait]) -> Result<(), String>;
 }
 
 /// Decodes a check's raw `response` as the Verdict its declared `schema`
@@ -467,6 +549,37 @@ mod tests {
 
     use super::*;
 
+    /// A selection from JSON evidence names its slot and the RFC 6901
+    /// pointer of the selected value, escaping `~` and `/`; a wildcard
+    /// selection and an owned value have no single coordinate.
+    ///
+    /// # Panics
+    /// Panics when a pointer or its absence differs.
+    #[test]
+    fn a_selection_knows_where_it_sits_in_its_slot() {
+        let slot = SlotName::new("notes").expect("slot");
+        let evidence = Arc::new(BTreeMap::from([(
+            slot.clone(),
+            InputDeclaration::Json {
+                value: json!({"a/b": [0, 1, {"c~d": "x"}]}),
+            },
+        )]));
+        let path = [
+            PathSegment::Field("a/b".to_owned()),
+            PathSegment::Index(2),
+            PathSegment::Field("c~d".to_owned()),
+        ];
+        let bound = BoundJson::evidence(&evidence, &slot, &path).expect("selects");
+        assert_eq!(bound.origin(), Some((&slot, "/a~1b/2/c~0d".to_owned())));
+        assert_eq!(
+            BoundJson::evidence(&evidence, &slot, &[])
+                .expect("selects")
+                .origin(),
+            Some((&slot, String::new()))
+        );
+        assert_eq!(BoundJson::from(json!(1)).origin(), None);
+    }
+
     /// Echoes its `from` input so the test can observe what the engine
     /// handed over.
     struct Echo;
@@ -481,7 +594,7 @@ mod tests {
         async fn execute(&self, call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
             match call.inputs.get("from").map(|input| &input.value) {
                 Some(CallValue::Json(value)) => Ok(ActionOutput {
-                    output: Value::clone(value),
+                    output: Value::clone(value).into(),
                     provenance: None,
                 }),
                 _ => Err(BlockError::Terminal {

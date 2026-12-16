@@ -94,10 +94,10 @@ spec:
             agent: ./report-reviewer.yaml
             inputs: {report: inputs.report, recipient: inputs.recipient, purpose: inputs.purpose, destination: inputs.destination}
             workspace:
-              /inputs/policy.json:
+              /inputs/policy.pdf:
                 artifact:
                   card: {kind: Artifact, name: company-sharing-policy, version: 1.0.0}
-                  path: extracted/company-sharing-policy.pdf.json
+                  path: company-sharing-policy.pdf
     - id: policy-context
       action:
         kind: code

@@ -6,6 +6,8 @@
 //! audited platform-admin reads and writes and take the operator pool or its
 //! audited `TenantConn`.
 //!
+//! `gateway_prices` stores the deployment-wide Gateway price catalog revisions.
+//!
 //! `principals`, `credentials`, and `principal_grants` own the deployment's
 //! administrative identity: a durable principal, the credentials that
 //! authenticate it, and the grants that authorize it, kept as three separate
@@ -27,6 +29,7 @@
 pub mod console;
 pub mod credentials;
 pub mod discovery;
+pub mod gateway_prices;
 pub mod identity;
 pub mod principal_grants;
 pub mod principals;

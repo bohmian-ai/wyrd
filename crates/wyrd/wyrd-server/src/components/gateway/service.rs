@@ -1,6 +1,6 @@
 //! Gateway administration owner: authorization, audit, persistence, views.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Error as SqlxError;
 use wyrd_gateway::{
-    GatewayCredentialSnapshot, GatewayCredentialSource, GatewayTenantSnapshot, ManagedSecretBinding,
+    GatewayCredentialSnapshot, GatewayCredentialSource, GatewayTenantSnapshot,
+    ManagedSecretBinding, ManagedSecretPreparation, PriceBook,
 };
-use wyrd_kms::{KmsError, WyrdKms};
+use wyrd_kms::WyrdKms;
 use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::error::WyrdError;
@@ -24,25 +25,36 @@ use wyrd_spec::gateway::{
     GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayModelPricing,
     ProviderCredentialSourceView, ProviderCredentialState, ProviderCredentialView,
     ProviderCredentialWrite, ProviderCredentialWriteSource, ProviderDeployment,
-    ProviderDeploymentsApplied, ProviderDeploymentsApply,
+    ProviderDeploymentsApplied, ProviderDeploymentsApply, UnknownCostPolicy,
+};
+use wyrd_spec::gateway::{
+    GatewayDeploymentHealthView, GatewayModelPriceView, GatewayPriceInForce, GatewayPriceSource,
+    GatewayStatusView, ModelRef,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName, ProviderId};
 use wyrd_sql::queries::gateway::{
-    GatewayCredentialWrite, GatewayDeploymentWrite, GatewayPricingWrite, delete_gateway_credential,
-    delete_gateway_deployment, gateway_credential, gateway_credential_for_share,
-    gateway_credential_secret, gateway_credentials, gateway_deployment, gateway_deployments,
-    gateway_policies, gateway_pricing, gateway_snapshot, lock_gateway_policies,
-    renew_gateway_credential, revoke_gateway_credential, update_gateway_policies,
-    upsert_gateway_credential, upsert_gateway_deployment, upsert_gateway_pricing,
+    GatewayCredentialWrite, GatewayDeploymentWrite, GatewayPricingSetRow,
+    delete_gateway_credential, delete_gateway_deployment, gateway_credential,
+    gateway_credential_for_share, gateway_credential_secret, gateway_credentials,
+    gateway_deployment, gateway_deployments, gateway_policies, gateway_pricing, gateway_snapshot,
+    lock_gateway_policies, renew_gateway_credential, revoke_gateway_credential,
+    update_gateway_policies, upsert_gateway_credential, upsert_gateway_deployment,
+    upsert_gateway_pricing_set,
 };
+use wyrd_sql::queries::tenant_policies::advance;
 use wyrd_sql::row_types::gateway::{GatewayCredentialRow, GatewayPricingRow};
 use wyrd_sql::{SqlError, TenantConn, WyrdPostgres};
 
+use super::GatewayPriceCatalogs;
+use super::ledger::GatewayLedger;
+use super::snapshots::SecretPreparation;
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::config::GatewayConfig;
 use crate::postgres::ServerPostgres;
 use crate::state::AppState;
+
+mod views;
 
 /// Dependency-owning handle for every tenant gateway administration operation.
 ///
@@ -591,7 +603,10 @@ impl<'a> GatewayAdministration<'a> {
     /// Submitted pricing versions must match any stored version exactly
     /// (only `active` may change). Omitted versions are retained inactive so
     /// admitted calls and accounting history keep the version they hold. The
-    /// merged policy is validated as a whole.
+    /// merged policy is validated as a whole. A policy with a budget or that
+    /// rejects unknown cost pins the price catalog revision active now for
+    /// enforcement; any other policy pins none. A submitted
+    /// `catalog_revision` is ignored.
     ///
     /// # Errors
     /// Returns a permission error without `gateway:write`,
@@ -600,8 +615,9 @@ impl<'a> GatewayAdministration<'a> {
     pub async fn put_governance(
         &self,
         caller: &Caller,
-        policy: GatewayGovernancePolicy,
+        mut policy: GatewayGovernancePolicy,
     ) -> Result<GatewayGovernancePolicy, WyrdError> {
+        policy.catalog_revision = self.pinned_revision(&policy);
         self.audited(
             caller,
             &Permission::gateway_write(),
@@ -609,8 +625,7 @@ impl<'a> GatewayAdministration<'a> {
             "gateway_governance_policy",
             |mut conn| async move {
                 policy.validate().map_err(invalid)?;
-                replace_governance(&mut conn, policy).await?;
-                let stored = load_governance(&mut conn).await?;
+                let stored = replace_governance(&mut conn, policy).await?;
                 conn.commit().await.map_err(unavailable)?;
                 Ok(stored)
             },
@@ -748,6 +763,93 @@ impl<'a> GatewayAdministration<'a> {
             .snapshots()
             .load_through(self.postgres.wyrd(), self.config, tenant)
             .await
+    }
+
+    /// The catalog revision a governance write pins for enforcement: the
+    /// active one when `policy` has a budget or rejects unknown cost, else
+    /// none.
+    fn pinned_revision(&self, policy: &GatewayGovernancePolicy) -> Option<String> {
+        let monetary =
+            !policy.budgets.is_empty() || policy.unknown_cost == UnknownCostPolicy::Reject;
+        monetary
+            .then(|| self.state.gateway.catalogs().active())
+            .flatten()
+            .map(|catalog| catalog.revision().to_owned())
+    }
+
+    /// The tenant's Gateway status as this replica's enforcement owners hold
+    /// it: catalog freshness, the analytics and enforcement price in force
+    /// for every model the tenant prices or lists on a deployment, quota
+    /// consumption, deployment cooldown, and metadata recording health.
+    ///
+    /// Reads memory and the cached snapshot, reading each through once on a
+    /// miss, including the shared usage view of a tenant with limits or
+    /// budgets; no provider or catalog is contacted. Values the replica does
+    /// not hold are null.
+    ///
+    /// # Errors
+    /// Returns a permission error without `gateway:read`, and
+    /// `ServiceUnavailable` or `Internal` when the snapshot or usage view
+    /// cannot load.
+    pub async fn status(&self, caller: &Caller) -> Result<GatewayStatusView, WyrdError> {
+        audit::authorize(
+            self.state,
+            caller,
+            &Permission::gateway_read(),
+            "gateway.status.get",
+            "gateway_status",
+        )?;
+        let tenant = caller.data_tenant_id;
+        let snapshot = self.snapshot(tenant).await?;
+        let gateway = &self.state.gateway;
+        let now = chrono::Utc::now();
+        let active = gateway.catalogs().active();
+        let governance = &snapshot.governance;
+        if !governance.limits.is_empty() || !governance.budgets.is_empty() {
+            gateway.usage().ready(self.postgres.wyrd(), tenant).await?;
+        }
+        let analytics = PriceBook::new(governance, &snapshot.deployments, active.as_deref());
+        let enforcement = PriceBook::new(
+            governance,
+            &snapshot.deployments,
+            snapshot.enforcement_prices.as_deref(),
+        );
+        let mut models: BTreeSet<ModelRef> = governance
+            .pricing
+            .iter()
+            .map(|entry| entry.model.clone())
+            .collect();
+        for deployment in &snapshot.deployments {
+            for model in deployment.models.iter().flatten() {
+                models.insert(ModelRef {
+                    deployment: deployment.name.clone(),
+                    model: model.clone(),
+                });
+            }
+        }
+        let health = gateway.engine().health();
+        Ok(GatewayStatusView {
+            catalog: gateway.catalogs().status(),
+            enforcement_catalog_revision: governance.catalog_revision.clone(),
+            prices: models
+                .into_iter()
+                .map(|model| GatewayModelPriceView {
+                    analytics: price_in_force(&analytics, &model, now),
+                    enforcement: price_in_force(&enforcement, &model, now),
+                    model,
+                })
+                .collect(),
+            quotas: GatewayLedger::new(gateway.usage()).quotas(tenant, governance, now)?,
+            deployments: snapshot
+                .deployments
+                .iter()
+                .map(|deployment| GatewayDeploymentHealthView {
+                    deployment: deployment.name.clone(),
+                    cooling_down: !health.is_healthy(tenant, &deployment.name),
+                })
+                .collect(),
+            recording: gateway.recorder().health(tenant),
+        })
     }
 
     /// Makes `tenant`'s committed configuration and a shared usage view
@@ -1051,6 +1153,24 @@ impl<'a> GatewayAdministration<'a> {
     }
 }
 
+/// The price `book` values `model` at `now`, as its wire view.
+fn price_in_force(
+    book: &PriceBook<'_>,
+    model: &ModelRef,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<GatewayPriceInForce> {
+    book.select(model, now).map(|priced| GatewayPriceInForce {
+        source: if priced.is_catalog() {
+            GatewayPriceSource::Catalog
+        } else {
+            GatewayPriceSource::Tenant
+        },
+        version: priced.version().to_owned(),
+        currency: priced.currency().clone(),
+        rates: priced.rates().to_vec(),
+    })
+}
+
 /// Credential object as emitted by the snapshot statement.
 #[derive(Deserialize)]
 struct StoredCredential {
@@ -1072,10 +1192,11 @@ struct StoredCredential {
 /// the operator reference and external secrets only their opaque backend
 /// reference.
 ///
-/// With `kms`, each managed secret's envelope is opened after the statement's
-/// transaction commits, so no key-service wait holds a connection or lock;
-/// without it, managed secrets stay unprepared. Returns the snapshot and
-/// whether an open failed retryably, so the caller can load again.
+/// Each managed secret is returned pending with the envelope its caller
+/// opens once the statement's transaction has committed, so no key-service
+/// wait holds a connection or lock. The price catalog revision the
+/// governance policy pins is resolved from `catalogs`, so admission values
+/// enforcement without reading storage.
 ///
 /// # Errors
 /// Returns `ServiceUnavailable` when storage fails and `Internal` when a
@@ -1084,21 +1205,23 @@ pub(super) async fn load_snapshot(
     postgres: &WyrdPostgres,
     config: &GatewayConfig,
     tenant: DataTenantId,
-    kms: Option<&WyrdKms>,
-) -> Result<(GatewayTenantSnapshot, bool), WyrdError> {
+    catalogs: &GatewayPriceCatalogs,
+) -> Result<(GatewayTenantSnapshot, Vec<SecretPreparation>), WyrdError> {
     let mut conn = postgres.tenant_conn(tenant).await.map_err(unavailable)?;
     let row = gateway_snapshot(&mut conn).await.map_err(unavailable)?;
     conn.commit().await.map_err(unavailable)?;
     let stored: Vec<StoredCredential> = decode(row.credentials)?;
     let mut governance: GatewayGovernancePolicy = decode_or_default(row.governance)?;
     governance.pricing = decode(row.pricing)?;
-    let mut retry = false;
-    let mut credentials = Vec::with_capacity(stored.len());
-    for credential in stored {
-        let (snapshot, retryable) = credential_snapshot(config, tenant, kms, credential).await;
-        retry |= retryable;
-        credentials.push(snapshot);
-    }
+    let enforcement_prices = match &governance.catalog_revision {
+        Some(revision) => catalogs.pinned(postgres, revision).await?,
+        None => None,
+    };
+    let mut preparations = Vec::new();
+    let credentials = stored
+        .into_iter()
+        .map(|credential| credential_snapshot(config, tenant, credential, &mut preparations))
+        .collect();
     Ok((
         GatewayTenantSnapshot {
             deployments: decode(row.deployments)?,
@@ -1106,24 +1229,22 @@ pub(super) async fn load_snapshot(
             fallback: decode_or_default(row.fallback)?,
             governance,
             capture: capture_from(row.capture)?,
+            enforcement_prices,
         },
-        retry,
+        preparations,
     ))
 }
 
 /// Builds one credential's runtime resolution inputs, attaching the
 /// operator reference and the assignment the resolver re-checks before
-/// dispatch, and opening a managed secret with `kms` when given.
-///
-/// Returns the snapshot and whether its managed secret failed to open
-/// retryably. A refused envelope stays unprepared and resolves as
-/// unavailable; other credentials are unaffected.
-async fn credential_snapshot(
+/// dispatch. A managed secret is pending, and its envelope is pushed onto
+/// `preparations` for the caller to open.
+fn credential_snapshot(
     config: &GatewayConfig,
     tenant: DataTenantId,
-    kms: Option<&WyrdKms>,
     stored: StoredCredential,
-) -> (GatewayCredentialSnapshot, bool) {
+    preparations: &mut Vec<SecretPreparation>,
+) -> GatewayCredentialSnapshot {
     let StoredCredential {
         name,
         provider,
@@ -1132,7 +1253,6 @@ async fn credential_snapshot(
         secret_ciphertext,
     } = stored;
     let assignment = config.assignment(&source).cloned();
-    let mut retry = false;
     let source = match source {
         ProviderCredentialSourceView::Environment { binding } => {
             GatewayCredentialSource::Environment {
@@ -1147,40 +1267,24 @@ async fn credential_snapshot(
             GatewayCredentialSource::ExternalSecret { backend, reference }
         }
         ProviderCredentialSourceView::ManagedSecret => {
-            let mut secret = None;
-            if let Some(kms) = kms {
-                let binding = ManagedSecretBinding {
-                    tenant,
-                    name: &name,
-                    provider: &provider,
-                };
-                match binding.open(kms, &sealed(secret_ciphertext)).await {
-                    Ok(opened) => secret = Some(opened),
-                    Err(error) => {
-                        retry = matches!(error, KmsError::Unavailable { .. });
-                        tracing::warn!(
-                            tenant = %tenant.as_uuid(), credential = %name, %error,
-                            "gateway managed secret could not be prepared"
-                        );
-                    }
-                }
-            }
-            GatewayCredentialSource::ManagedSecret {
-                secret,
-                pending: retry,
-            }
+            let secret = Arc::new(ManagedSecretPreparation::pending());
+            preparations.push(SecretPreparation {
+                tenant,
+                name: name.clone(),
+                provider: provider.clone(),
+                envelope: sealed(secret_ciphertext),
+                secret: Arc::clone(&secret),
+            });
+            GatewayCredentialSource::ManagedSecret { secret }
         }
     };
-    (
-        GatewayCredentialSnapshot {
-            name,
-            provider,
-            state,
-            source,
-            assignment,
-        },
-        retry,
-    )
+    GatewayCredentialSnapshot {
+        name,
+        provider,
+        state,
+        source,
+        assignment,
+    }
 }
 
 /// Decodes the envelope of a managed secret from its snapshot column.
@@ -1195,18 +1299,26 @@ fn sealed(ciphertext: Option<String>) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// Replaces governance on the locked policy row, merging pricing history.
+/// Replaces governance on the locked policy row, merging pricing history,
+/// and returns the stored policy.
 ///
 /// Pricing is never deleted: an omitted version is retained inactive, so a
-/// call admitted on it can still append accounting that references it.
+/// call admitted on it can still append accounting that references it. A
+/// stored version's content is never rewritten: a resend with different
+/// content is refused, and only new versions and eligibility changes are
+/// written, in one set statement, so the
+/// statement count is constant: ensure, lock, read pricing, write set,
+/// update policy, and advance the tenant policy revision, since governance
+/// is part of that policy.
 ///
 /// # Errors
-/// Returns `GatewayInvalidConfiguration` when a stored pricing version would
-/// change or the merged policy is invalid, and storage errors.
+/// Returns `GatewayResourceConflict` when a resent pricing version's content
+/// differs from the stored one, `GatewayInvalidConfiguration` when the
+/// merged policy is invalid, and storage errors.
 async fn replace_governance(
     conn: &mut TenantConn<'_>,
     policy: GatewayGovernancePolicy,
-) -> Result<(), WyrdError> {
+) -> Result<GatewayGovernancePolicy, WyrdError> {
     let mut policies = lock_gateway_policies(conn).await.map_err(unavailable)?;
     let existing = gateway_pricing(conn)
         .await
@@ -1214,66 +1326,101 @@ async fn replace_governance(
         .into_iter()
         .map(pricing_entry)
         .collect::<Result<Vec<_>, _>>()?;
+    let stored: HashMap<(&ModelRef, &str), &GatewayModelPricing> = existing
+        .iter()
+        .map(|entry| ((&entry.model, entry.version.as_str()), entry))
+        .collect();
     let mut merged = policy;
     for (index, entry) in merged.pricing.iter().enumerate() {
-        let changed = existing.iter().any(|stored| {
-            stored.model == entry.model
-                && stored.version == entry.version
-                && !stored.same_version_content(entry)
-        });
+        let changed = stored
+            .get(&(&entry.model, entry.version.as_str()))
+            .is_some_and(|stored| !stored.same_version_content(entry));
         if changed {
-            return Err(invalid(GatewayContractError::new(
-                format!("pricing[{index}]"),
-                "a pricing version is immutable",
-            )));
+            return Err(WyrdError::GatewayResourceConflict {
+                message: format!(
+                    "pricing version {} of {} already exists with different content",
+                    entry.version, entry.model
+                ),
+                details: json!({
+                    "field": format!("pricing[{index}]"),
+                    "reason": "a pricing version is immutable; add a new version instead",
+                }),
+            });
         }
     }
+    let submitted: HashSet<(&ModelRef, &str)> = merged
+        .pricing
+        .iter()
+        .map(|entry| (&entry.model, entry.version.as_str()))
+        .collect();
     let retained: Vec<GatewayModelPricing> = existing
-        .into_iter()
-        .filter(|stored| {
-            !merged
-                .pricing
-                .iter()
-                .any(|entry| entry.model == stored.model && entry.version == stored.version)
-        })
+        .iter()
+        .filter(|stored| !submitted.contains(&(&stored.model, stored.version.as_str())))
         .map(|stored| GatewayModelPricing {
             active: false,
-            ..stored
+            ..stored.clone()
         })
         .collect();
+    drop(submitted);
     merged.pricing.extend(retained);
     merged.validate().map_err(invalid)?;
 
-    for entry in &merged.pricing {
-        let document = encode(entry)?;
-        upsert_gateway_pricing(
-            conn,
-            GatewayPricingWrite {
-                deployment: entry.model.deployment.as_str(),
-                model: entry.model.model.as_str(),
-                version: &entry.version,
+    let writes = merged
+        .pricing
+        .iter()
+        .filter(|entry| {
+            stored
+                .get(&(&entry.model, entry.version.as_str()))
+                .is_none_or(|stored| stored.active != entry.active)
+        })
+        .map(|entry| {
+            Ok(GatewayPricingSetRow {
+                deployment: entry.model.deployment.as_str().to_owned(),
+                model: entry.model.model.as_str().to_owned(),
+                version: entry.version.clone(),
                 effective_at: entry.effective_at,
                 active: entry.active,
-                entry: &document,
-            },
-        )
+                entry: price_content(entry)?,
+            })
+        })
+        .collect::<Result<Vec<_>, WyrdError>>()?;
+    upsert_gateway_pricing_set(conn, writes)
         .await
         .map_err(unavailable)?;
-    }
     policies.governance = Some(encode(&GatewayGovernancePolicy {
         pricing: Vec::new(),
-        ..merged
+        ..merged.clone()
     })?);
     update_gateway_policies(conn, &policies)
         .await
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+    // Governance is part of the tenant policy, so this transaction also
+    // advances its revision.
+    let tenant = conn.data_tenant_id();
+    advance(conn, tenant).await.map_err(unavailable)?;
+    // The stored order: deployment, model, then effective time.
+    merged.pricing.sort_by(|a, b| {
+        (
+            a.model.deployment.as_str(),
+            a.model.model.as_str(),
+            a.effective_at,
+        )
+            .cmp(&(
+                b.model.deployment.as_str(),
+                b.model.model.as_str(),
+                b.effective_at,
+            ))
+    });
+    Ok(merged)
 }
 
 /// Reads governance with its pricing rows.
 ///
 /// # Errors
 /// Returns storage errors and `Internal` for undecodable documents.
-async fn load_governance(conn: &mut TenantConn<'_>) -> Result<GatewayGovernancePolicy, WyrdError> {
+pub(crate) async fn load_governance(
+    conn: &mut TenantConn<'_>,
+) -> Result<GatewayGovernancePolicy, WyrdError> {
     let policies = gateway_policies(conn).await.map_err(unavailable)?;
     let pricing = gateway_pricing(conn).await.map_err(unavailable)?;
     let mut governance: GatewayGovernancePolicy = decode_or_default(policies.governance)?;
@@ -1343,6 +1490,19 @@ fn require_path_name(path: &str, body: &str) -> Result<(), WyrdError> {
             "must match the path name",
         )))
     }
+}
+
+/// The stored, immutable content of a pricing version: the entry without
+/// `active`, which only its column holds, so retiring never rewrites it.
+///
+/// # Errors
+/// Returns `Internal` when serialization fails.
+fn price_content(entry: &GatewayModelPricing) -> Result<Value, WyrdError> {
+    let mut content = encode(entry)?;
+    if let Some(fields) = content.as_object_mut() {
+        fields.remove("active");
+    }
+    Ok(content)
 }
 
 /// Encodes a contract value as JSON.

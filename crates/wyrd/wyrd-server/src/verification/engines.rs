@@ -27,10 +27,10 @@ use crate::components::github::extraction::PULL_REQUEST_EXTRACT_VERSION;
 /// interval without charging an attempt, `Parked` persists the waiting
 /// state and requeues the same execution without charging an attempt, and
 /// `Terminal` settles without a verdict.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum EngineOutcome {
     /// The engine produced a verdict and its breakdown.
-    Completed(ExecutedOutcome),
+    Completed(vala_verify::blocks::Retained<ExecutedOutcome>),
     /// A transient failure; the same execution and frozen input may be
     /// attempted again.
     Retry(VerificationError),
@@ -147,6 +147,7 @@ mod tests {
                 reason: "failed".to_owned(),
                 actual: None,
                 citations: Vec::new(),
+                rejected_citations: Vec::new(),
                 data: None,
                 detail,
             },
@@ -166,6 +167,36 @@ mod tests {
             features: BTreeMap::new(),
             verdict: DriftVerdict::Drift,
         })
+    }
+
+    /// An abstention neither supplies a drift report nor obscures a sibling's report.
+    ///
+    /// # Panics
+    /// Panics if the recorded detail cannot be decoded or changes Operator counts.
+    #[test]
+    fn abstention_preserves_the_single_drift_report() {
+        let detail = serde_json::from_value(serde_json::json!("abstention"))
+            .expect("recorded abstention detail");
+        let mut claim = requirement("claim", Some(detail));
+        claim.result.outcome = RequirementOutcome::Inconclusive;
+        let mut outcome = ExecutedOutcome {
+            verdict: VerificationVerdict::Inconclusive,
+            requirements: vec![claim],
+            steps: Vec::new(),
+            evidence: BTreeMap::new(),
+        };
+        assert_eq!(drift_counts(&outcome), None);
+        outcome
+            .requirements
+            .push(requirement("distribution", Some(drift())));
+        outcome.verdict = VerificationVerdict::Failed;
+        assert_eq!(
+            drift_counts(&outcome),
+            Some(DriftCounts {
+                drifted_features: 0,
+                total_features: 0,
+            })
+        );
     }
 
     /// The summary counts failed requirements, and drift counts exist only

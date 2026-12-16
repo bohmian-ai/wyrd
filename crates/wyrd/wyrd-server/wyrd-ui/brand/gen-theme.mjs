@@ -21,9 +21,9 @@ export function loadPalette() {
   return JSON.parse(readFileSync(join(here, 'palette.json'), 'utf8'));
 }
 
-// Evidence Thread has exactly two faces: Familjen Grotesk for interface and
-// reading, Fragment Mono for machine-shaped values.
-const FONT_KEYS = ['sans', 'mono'];
+// Evidence Thread faces: DM Sans for interface and reading, JetBrains Mono for
+// machine-shaped values, and Caprasimo for the Wyrd wordmark only.
+const FONT_KEYS = ['sans', 'mono', 'wordmark'];
 const HEX = /^#[0-9A-Fa-f]{6}$/;
 
 // The README Wyrd mark geometry (docs/src/assets/wyrd-mark.svg as approved).
@@ -144,7 +144,13 @@ function fontLines(scale) {
   return FONT_KEYS.map((k) => `  --font-${k}: ${scale.fonts[k]};`);
 }
 
-/** Workbench: a Tailwind @theme mapping plus one block per [data-mode]. */
+/**
+ * Workbench: a Tailwind @theme mapping plus one block per mode. The host app
+ * imports this file and toggles `.dark` on <html>, so light also covers bare
+ * :root and dark covers `.dark`; [data-mode] still scopes a region to one mode.
+ */
+const WORKBENCH_SELECTORS = { light: ':root,\n[data-mode="light"]', dark: '.dark,\n[data-mode="dark"]' };
+
 function workbenchCss({ modes, scale, tokens }) {
   const theme = ['@theme {', ...fontLines(scale), `  --radius-wy: ${scale.radius};`];
   theme.push('  /* mode-aware color utilities: bg-*, text-*, border-* resolve per [data-mode] */');
@@ -153,7 +159,7 @@ function workbenchCss({ modes, scale, tokens }) {
   }
   theme.push('}');
   const modeBlocks = modes.map(
-    (mode) => `[data-mode="${mode}"] {\n${tokenLines(tokens, mode).join('\n')}\n}`
+    (mode) => `${WORKBENCH_SELECTORS[mode] ?? `[data-mode="${mode}"]`} {\n${tokenLines(tokens, mode).join('\n')}\n}`
   );
   // Plain :root copy so static pages (renders/) that load theme.css without Tailwind get the faces.
   const fonts = `:root {\n${fontLines(scale).join('\n')}\n}`;
@@ -193,11 +199,11 @@ const BANNER = [
 /**
  * One Wyrd mark SVG. `mode` is `light`, `dark`, or `adaptive`; adaptive follows
  * the viewer's color scheme and is used where the embedding page cannot pass a
- * mode (favicons, the README). Wings are Declare, the spine is Retained Evidence,
+ * mode (favicons, the README). Wings are the Declare fill, the spine is Retained Evidence,
  * and the outline is Ink on light and Canvas on dark.
  */
 function markSvg({ tokens }, mode, size) {
-  const colors = (m) => ({ wing: tokens['--declare'][m], line: m === 'light' ? tokens['--text'][m] : tokens['--bg'][m] });
+  const colors = (m) => ({ wing: tokens['--declare-fill'][m], line: m === 'light' ? tokens['--text'][m] : tokens['--bg'][m] });
   const spine = tokens['--evidence'].light;
   const dims = size ? ` width="${size}" height="${size}"` : '';
   const lines = [`<svg xmlns="http://www.w3.org/2000/svg"${dims} viewBox="0 0 100 100" role="img" aria-label="Wyrd">`, '  <title>Wyrd</title>'];

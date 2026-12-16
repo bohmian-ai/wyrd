@@ -4,6 +4,7 @@
 //! message fragments. It does not execute tools or call providers.
 
 pub mod def;
+pub mod discovery;
 pub mod error;
 pub mod helpers;
 pub mod registry;
@@ -20,4 +21,4 @@ pub use helpers::{
 pub use registry::{ToolRegistry, default_registry};
 pub use resolver::ToolResolver;
 pub use toolerror::{StructuredInvocationError, ToolError, ToolResult};
-pub use trait_::AgentTool;
+pub use trait_::{AgentTool, ToolOutput};

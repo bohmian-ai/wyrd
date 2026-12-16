@@ -8,6 +8,8 @@ use futures_util::FutureExt;
 use serde_json::json;
 use vala_verify::blocks::{CallInput, CallValue};
 
+use super::super::tools::pg_tests::with_workspace;
+use super::tests::{busy_stop, following};
 use super::*;
 use crate::test_support::{test_caller, test_state};
 
@@ -46,6 +48,7 @@ fn workspace_cleans_up_on_drop() {
             test_caller([]),
             limits,
             process.memory().clone(),
+            crate::verification::hosted::index::CitationIndex::unbounded(),
         );
         let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
         let files = BTreeMap::from([(
@@ -116,7 +119,13 @@ fn cancelled_open_returns_its_charges() {
     let process = process(1 << 30, 1 << 30);
     let root = tempfile::tempdir().expect("scratch root");
     let state = wyrd_runtime::runtime().block_on(test_state());
-    let evidence = TenantEvidence::new(state, test_caller([]), limits, process.memory().clone());
+    let evidence = TenantEvidence::new(
+        state,
+        test_caller([]),
+        limits,
+        process.memory().clone(),
+        crate::verification::hosted::index::CitationIndex::unbounded(),
+    );
     let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
     let files = large_input();
 
@@ -182,6 +191,7 @@ fn workspace_inputs_beyond_process_memory_are_busy() {
             test_caller([]),
             limits,
             process.memory().clone(),
+            crate::verification::hosted::index::CitationIndex::unbounded(),
         );
         let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
 
@@ -215,6 +225,7 @@ fn workspace_inputs_beyond_process_scratch_are_busy() {
             test_caller([]),
             limits,
             process.memory().clone(),
+            crate::verification::hosted::index::CitationIndex::unbounded(),
         );
         let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
 
@@ -272,6 +283,7 @@ fn workspace_open_is_profiled_as_its_own_spans() {
                 test_caller([]),
                 limits,
                 process.memory().clone(),
+                crate::verification::hosted::index::CitationIndex::unbounded(),
             );
             let workspaces = Workspaces::new(limits, &process, root.path().to_owned());
             workspaces
@@ -289,4 +301,190 @@ fn workspace_open_is_profiled_as_its_own_spans() {
     ] {
         assert!(names.contains(&span), "{span} is opened: {names:?}");
     }
+}
+
+tokio::task_local! {
+    /// Headroom left specifically for emission after JSON decoding has ended.
+    static EMISSION_ROOM: (ByteLedger, u64);
+}
+
+/// Hold the rest of the process ledger through the scoped read only.
+///
+/// # Panics
+/// Panics if the fixture cannot leave the requested room.
+pub(super) fn pressure_after_projection() -> Option<ByteCharge> {
+    EMISSION_ROOM
+        .try_with(|(memory, room)| {
+            memory
+                .try_charge(memory.available() - room)
+                .expect("emission headroom")
+        })
+        .ok()
+}
+
+/// Cancel a hosted judge after it shows one JSON leaf, keeping one reader
+/// alive to measure the reservation across the attempt boundary.
+///
+/// # Panics
+/// Panics if the displayed leaf differs, lacks a reference or costs nothing.
+fn cancelled_read(
+    process: &ProcessResources,
+    passage: bool,
+    text: &str,
+) -> (EvidenceReferences, String, u64) {
+    with_workspace(
+        process,
+        passage,
+        json!({"line":text}),
+        |workspace, references, memory| {
+            let before = memory.used();
+            let read = workspace
+                .read_evidence("/inputs/policy.json", 0, references)
+                .expect("one leaf");
+            assert_eq!(read["units"].as_array().expect("units").len(), 1);
+            let unit = &read["units"][0];
+            assert_eq!(unit["text"], text);
+            assert_eq!(unit["source"]["quote"], Value::Null);
+            let held = memory.used() - before;
+            assert!(held > 0);
+            let reader = references.clone();
+            let id = unit["reference"].as_str().expect("delivered ID").to_owned();
+            let resolved = reader.resolve(&id).expect("issued leaf");
+            assert_eq!(
+                resolved.locator,
+                Some(Locator::JsonPointer("/line".to_owned()))
+            );
+            assert_eq!(memory.used(), before + held);
+            (reader, id, held)
+        },
+    )
+}
+
+/// A default hosted judge releases its workspace charge at cancellation
+/// even when the reader survives.
+///
+/// # Panics
+/// Panics if the source reservation outlives the workspace.
+#[test]
+fn source_judge_releases_workspace_charges_on_cancellation() {
+    let process = process(1 << 30, 1 << 30);
+    let (reader, _, _) = cancelled_read(&process, false, "refund within 30 days");
+    assert_eq!(process.memory().used(), 0);
+    drop(reader);
+}
+
+/// Relative to one short leaf, an equally located UTF-8 passage holds exactly
+/// the extra bytes shown, even while multiple readers share its registry.
+///
+/// # Panics
+/// Panics if one leaf is split, omitted, uncharged or charged more than once.
+#[test]
+fn passage_read_charges_displayed_utf8_once() {
+    let process = process(1 << 30, 1 << 30);
+    let retained = |text: &str| {
+        let (reader, _, held) = cancelled_read(&process, true, text);
+        drop(reader);
+        assert_eq!(process.memory().used(), 0);
+        held
+    };
+    let long = "𐍈".repeat(1000);
+    assert_eq!(retained(&long) - retained("x"), (long.len() - 1) as u64);
+}
+
+/// A cancelled attempt cannot reclaim evidence still visible to an in-flight
+/// reader. A retry gets its own IDs and returns only its own reservation.
+///
+/// # Panics
+/// Panics on premature release, a stale ID resolving, or a leaked charge.
+#[test]
+fn cancelled_passage_read_stays_charged_until_last_reader() {
+    let process = process(1 << 30, 1 << 30);
+    let memory = process.memory();
+    let start = || cancelled_read(&process, true, "refund within 30 days");
+    let (reader, id, held) = start();
+    assert!(reader.resolve(&id).is_some());
+    assert_eq!(memory.used(), held, "surviving reader owns its evidence");
+    let (fresh, new_id, _) = start();
+    assert_eq!(fresh.resolve(&id), None);
+    assert_eq!(reader.resolve(&new_id), None);
+    assert_eq!(fresh.resolve(&new_id), reader.resolve(&id));
+    assert_eq!(memory.used(), 2 * held);
+    drop(fresh);
+    assert_eq!(memory.used(), held);
+    drop(reader);
+    assert_eq!(memory.used(), 0);
+}
+
+/// Once the original is projected, room for a short reference cannot
+/// authorize copying or publishing a longer displayed leaf.
+///
+/// # Panics
+/// Panics on a failed projection control, a premature payload allocation,
+/// an undelivered ID, or a retry that cannot return exactly the shown leaf.
+#[test]
+fn workspace_reserves_displayed_bytes_before_copying_or_issuing() {
+    use crate::test_support::CountingAllocator;
+
+    let process = process(1 << 30, 1 << 30);
+    let path = "/inputs/policy.json";
+    let passage = "𐍈".repeat(1000);
+    with_workspace(
+        &process,
+        true,
+        json!({"line":passage}),
+        |workspace, references, memory| {
+            let before = memory.used();
+            let first = workspace
+                .read_evidence("/inputs/short.json", 0, references)
+                .expect("short leaf");
+            let prior = first["units"][0]["reference"]
+                .as_str()
+                .expect("delivered ID");
+            let next = following(prior);
+            let baseline = memory.used();
+            let short = baseline - before;
+            let room = passage.len() as u64 - 1;
+            assert!(short > 0 && short <= room);
+            let (units, projection) = CountingAllocator::measure(|| workspace.evidence(path));
+            let units = units.expect("projection fits");
+            assert_eq!(units.first().expect("leaf").1, passage);
+            let (copy, copied) = CountingAllocator::measure(|| passage.clone());
+            assert_eq!(copy, passage);
+            assert!(copied >= passage.len());
+            drop((copy, units));
+            assert_eq!(memory.used(), baseline);
+
+            let (refused, allocated) = EMISSION_ROOM.sync_scope((memory.clone(), room), || {
+                CountingAllocator::measure(|| workspace.read_evidence(path, 0, references))
+            });
+            assert!(allocated >= projection, "missing projection");
+            assert!(
+                allocated - projection < passage.len(),
+                "copied before admission: {} bytes beyond projection",
+                allocated - projection
+            );
+            assert!(busy_stop(&refused, "memory"), "expected a memory refusal");
+            assert_eq!(memory.used(), baseline, "refusal leaked a charge");
+            assert_eq!(references.resolve(&next), None, "undelivered leaf");
+            assert!(references.resolve(prior).is_some());
+
+            let (delivered, fitting) =
+                CountingAllocator::measure(|| workspace.read_evidence(path, 0, references));
+            let delivered = delivered.expect("the refunded room admits the passage");
+            assert!(
+                fitting >= projection + passage.len(),
+                "missing payload allocation"
+            );
+            let unit = &delivered["units"][0];
+            assert_eq!(unit["text"], passage);
+            let id = unit["reference"].as_str().expect("delivered ID");
+            let resolved = references.resolve(id).expect("issued passage");
+            assert_eq!(
+                resolved.locator,
+                Some(Locator::JsonPointer("/line".to_owned()))
+            );
+            assert!(memory.used() >= baseline + passage.len() as u64);
+        },
+    );
+    assert_eq!(process.memory().used(), 0);
 }

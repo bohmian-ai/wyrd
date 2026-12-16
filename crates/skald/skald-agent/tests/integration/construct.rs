@@ -220,6 +220,7 @@ fn agent_with_chain_matches_locked_fixture() {
             tool_concurrency_cap: Some(2),
             session_recent_limit: Some(4),
             timeout: Some(std::time::Duration::from_millis(2_500)),
+            ..Default::default()
         });
     let path = temp_path("chain_parity");
     agent.save(&path).expect("agent saves");
@@ -245,6 +246,7 @@ fn agent_projects_locked_agent_envelope_shape() {
             tool_concurrency_cap: Some(2),
             session_recent_limit: Some(4),
             timeout: Some(std::time::Duration::from_millis(2_500)),
+            ..Default::default()
         });
 
     let yaml = agent.to_yaml_string().expect("agent serializes");
@@ -349,6 +351,7 @@ fn unknown_runtime_local_tool_uses_wyrd_code() {
             prompt: InlineableRef::Inline(Box::new(prompt())),
             execution_route: wyrd_spec::ExecutionRoute::Native {},
             tool_names: vec!["missing_tool".to_owned()],
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         },
@@ -399,6 +402,7 @@ fn run_config_spec_converts_to_engine_config() {
         tool_concurrency_cap: Some(1),
         session_recent_limit: Some(2),
         timeout_ms: Some(50),
+        ..AgentRunConfigSpec::default()
     };
     let config = run_config_from_agent_run_config_spec(&spec);
 

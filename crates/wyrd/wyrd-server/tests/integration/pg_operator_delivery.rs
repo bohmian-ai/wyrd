@@ -584,6 +584,7 @@ fn failing_script(runs: usize) -> EngineScript {
                 reason: "latency drifted".to_owned(),
                 actual: None,
                 citations: Vec::new(),
+                rejected_citations: Vec::new(),
                 data: None,
                 detail: Some(RequirementDetail::Drift(report)),
             },
@@ -601,7 +602,7 @@ fn failing_script(runs: usize) -> EngineScript {
     };
     let script = EngineScript::default();
     for _ in 0..runs {
-        script.push(EngineOutcome::Completed(outcome.clone()));
+        script.push(EngineOutcome::Completed(outcome.clone().into()));
     }
     script
 }
@@ -881,9 +882,8 @@ async fn next_attempt_on_another_replica_uses_the_rotated_credential() {
     let (_, list) = delivery
         .call(Method::GET, "/v1/operator-connections", None)
         .await;
-    let slack_id = list
+    let slack_id = list["connections"]
         .as_array()
-        .or_else(|| list["connections"].as_array())
         .expect("connection list")
         .iter()
         .find(|view| view["provider"] == "slack")
@@ -978,9 +978,8 @@ async fn racing_rotations_keep_the_first_commit_and_deliver_it() {
     let (_, list) = delivery
         .call(Method::GET, "/v1/operator-connections", None)
         .await;
-    let slack_id = list
+    let slack_id = list["connections"]
         .as_array()
-        .or_else(|| list["connections"].as_array())
         .expect("connection list")
         .iter()
         .find(|view| view["provider"] == "slack")
@@ -1074,7 +1073,7 @@ async fn renewed_encryption_keeps_the_credential_and_delivers_it() {
     let (_, list) = delivery
         .call(Method::GET, "/v1/operator-connections", None)
         .await;
-    let before = list
+    let before = list["connections"]
         .as_array()
         .expect("connection list")
         .iter()
@@ -1309,9 +1308,8 @@ async fn revoked_connection_fails_closed_and_key_outage_retries() {
     let (_, list) = delivery
         .call(Method::GET, "/v1/operator-connections", None)
         .await;
-    let slack_id = list
+    let slack_id = list["connections"]
         .as_array()
-        .or_else(|| list["connections"].as_array())
         .expect("connection list")
         .iter()
         .find(|view| view["provider"] == "slack")
@@ -2120,7 +2118,7 @@ async fn verifiers_progress_while_operator_deliveries_are_capped() {
 
     script.hold();
     for _ in 0..8 {
-        script.push(EngineOutcome::Completed(passed_outcome()));
+        script.push(EngineOutcome::Completed(passed_outcome().into()));
     }
     let mut held = Vec::new();
     for _ in 0..6 {

@@ -1,20 +1,24 @@
-"""Credentials, models, and the one live server shared by the smoke modules.
+"""Credentials, models, and the servers shared by the smoke modules.
 
 Operator credentials come from the environment — normally exported by an
 untracked ``mise.local.toml`` — and a provider whose credential is absent is
-skipped explicitly instead of failing the lane. Credentials are never printed,
-logged, or written to a fixture; only the provider name and model reach the
-skip and failure messages.
+skipped explicitly instead of failing the lane, except under
+``provider_client``'s live mode, which fails setup. Credentials are never
+printed, logged, or written to a fixture; only the provider name and model
+reach the skip and failure messages.
 
-The whole session shares one live server, set up the production way: one
+The live gateway modules share one live server, set up the production way: one
 deployment per keyed provider on one tenant, and one caller token for every
-deployed model.
+deployed model. ``provider_client`` gives a test its own verifying server with
+the same deployments, reaching the native provider mock unless
+``WYRD_SMOKE_LIVE=1``.
 """
 
 from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -22,6 +26,8 @@ import pytest
 from wyrd.client import WyrdClient
 from wyrd.gateway_admin import Gateway, GatewayOperation, ProviderAuth, ProviderDeployment
 from wyrd.testing import WyrdTestServer, cli
+
+from ..upstream import upstream
 
 # Every provider this lane sweeps.
 Provider = Literal["openai", "anthropic", "gemini", "jev"]
@@ -39,13 +45,18 @@ CREDENTIAL_VARIABLES = {
 }
 
 # Provider → current model this lane calls, overridable per provider with
-# ``WYRD_SMOKE_<PROVIDER>_MODEL``.
+# ``WYRD_SMOKE_<PROVIDER>_MODEL``. ``gemini_decisions`` is the Gemini
+# deployment's Decisions model, overridden with ``WYRD_SMOKE_GEMINI_DECISIONS_MODEL``.
 MODELS = {
     "openai": "gpt-6-luna",
     "anthropic": "claude-haiku-5-5",
     "gemini": "gemini-3.8-flash",
     "jev": "jev-latest",
+    "gemini_decisions": "gemini-decision-1",
 }
+
+LIVE_MODE = "WYRD_SMOKE_LIVE"
+"""Set to ``1`` to send ``provider_client``'s deployments to the real providers instead of the mock."""
 
 
 # Provider → header its deployment authenticates with; bearer when absent.
@@ -102,7 +113,8 @@ def deployed_models(provider: str) -> list[tuple[str, Sequence[GatewayOperation]
     """Each ``(model, capabilities)`` pair ``provider``'s deployment declares.
 
     An operation family is only reachable through a deployment that declares
-    it, so OpenAI carries every family its cases call and Jev its typed route.
+    it, so OpenAI carries every family its cases call, Jev its typed route,
+    and Gemini its Decisions model.
     """
     if provider == "openai":
         return [
@@ -114,6 +126,8 @@ def deployed_models(provider: str) -> list[tuple[str, Sequence[GatewayOperation]
         ]
     if provider == "jev":
         return [(model("jev"), ["system_one", "chat_completions"])]
+    if provider == "gemini":
+        return [(model("gemini"), ["chat_completions"]), (model("gemini_decisions"), ["decisions"])]
     return [(model(provider), ["chat_completions"])]
 
 
@@ -195,6 +209,38 @@ def live_gateway() -> Iterator[LiveGateway]:
         )
         token = WyrdClient(server_url=server.base_url, credential=caller).access_token()
         yield LiveGateway(server, token)
+
+
+@pytest.fixture
+def provider_client() -> Iterator[WyrdClient]:
+    """An administrator of a verifying server with one deployment per provider.
+
+    By default each deployment holds a synthetic key and reaches the shared
+    native provider mock. ``WYRD_SMOKE_LIVE=1`` alone selects the real
+    providers with the operator's keys, and then fails setup naming every
+    missing credential family; a credential's presence never selects live mode.
+    """
+    live = os.environ.get(LIVE_MODE) == "1"
+    keys = {
+        provider: secret(provider) if live else f"mock-{provider}-key" for provider in PROVIDERS
+    }
+    missing = [" or ".join(CREDENTIAL_VARIABLES[p]) for p, key in keys.items() if not key]
+    if missing:
+        raise RuntimeError(f"live provider smoke needs {', '.join(missing)}")
+    with (
+        nullcontext() if live else upstream() as mock,
+        WyrdTestServer(
+            mutate_env=False,
+            verification_runtime=True,
+            live_providers=live,
+            provider_base_url=mock.url if mock else None,
+        ) as server,
+    ):
+        admin = WyrdClient(server_url=server.base_url, credential=server.api_key)
+        for provider, key in keys.items():
+            assert key
+            deploy(admin, provider, key)
+        yield admin
 
 
 # One Jev typed question of each form. The state carries quotes and a newline

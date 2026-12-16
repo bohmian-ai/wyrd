@@ -22,8 +22,10 @@ use wyrd_runtime::{AcceptedAuthority, Permission};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::CardPermissionScope;
 use wyrd_spec::card::verifier::VerifierSpec;
+use wyrd_spec::envelope::Spec;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, IdempotencyKey};
+use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::AuditOutcome;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::{SpanId, TraceId};
@@ -32,11 +34,15 @@ use wyrd_spec::verification::execution::{
     ExecutedOutcome, GithubDelivery, GithubDeliveryStatus, OutcomeDetails, VerificationDetails,
     VerificationExecutionState, VerificationRequest, VerificationResult,
 };
+use wyrd_spec::verification::report::{
+    InspectionUnavailableReason, ReportSelection, ReviewInspection, select_report,
+};
 use wyrd_spec::verification::{
     VerificationBindingStatus, VerificationExecutionStatus, VerifierReadiness,
 };
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::auth::service_accounts::system_principal_id;
+use wyrd_sql::queries::cards::get_card_for_reconciliation;
 use wyrd_sql::queries::verifier_executions::{
     Admission, Cause, EnqueueRefusal, Submission, SubmissionOutcome, VerifierExecutionQueue,
 };
@@ -45,6 +51,7 @@ use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::gateway::GatewayCallContext;
 use crate::components::github::delivery::GithubDeliveries;
+use crate::components::github::presentation::{inspect, retained_extraction};
 use crate::components::storage::inventory::ObjectInventory;
 use crate::components::storage::routes::storage_caller;
 use crate::http::error::permission_deny_reason_to_wyrd;
@@ -65,9 +72,10 @@ use crate::verification::telemetry::{ExecutionMode, ExecutionTelemetry, Phase};
 
 mod approvals;
 mod evidence;
+mod feedback;
 mod inspection;
 
-pub(crate) use inspection::Presented;
+pub(crate) use inspection::{InputDownload, Presented};
 
 /// Audit operation of a binding status read.
 const GET_BINDING: &str = "verification.binding.read";
@@ -86,6 +94,12 @@ const PUBLISH_EVIDENCE: &str = "verification.evidence.publish";
 
 /// Audit operation of an approval decision.
 const DECIDE_APPROVAL: &str = "verification.approval.decide";
+
+/// The finding-feedback read operation name used for audit.
+const READ_FEEDBACK: &str = "verification.feedback.read";
+
+/// The finding-feedback save operation name used for audit.
+const SAVE_FEEDBACK: &str = "verification.feedback.save";
 
 /// Audit operation of a direct execution.
 const EXECUTE: &str = "verification.execute";
@@ -263,14 +277,19 @@ impl<'a> VerificationControl<'a> {
     /// answers the queue's status until its queue row commits completion
     /// with the dispatches; otherwise only unfinished work answers the
     /// queue's status. Dispatches and a group execution's source
-    /// selection are read from the queue row and the input record. A result
+    /// selection are read from the queue row and the input record. Once the
+    /// queue row is gone, a `pull_request` execution's PR source, generation
+    /// and members are read from its input record, so its recorded GitHub
+    /// delivery is still read for its accepted revision. A result
     /// Scribe has not yet published leaves `result` absent, so the caller
     /// polls again. The result is the compact decision: its stored checks
     /// are skipped, never decoded or compiled.
     ///
     /// # Errors
-    /// The errors of [`Self::retained`](VerificationControl::retained), and
-    /// the query error when a record read fails.
+    /// The errors of [`Self::retained`](VerificationControl::retained), the
+    /// query error when a record read fails, and
+    /// `WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE` when an execution with no
+    /// queue row has no visible input record.
     pub(crate) async fn get_execution(
         &self,
         caller: &Caller,
@@ -295,12 +314,29 @@ impl<'a> VerificationControl<'a> {
                 pull_request: None,
                 waiting: std::collections::BTreeSet::new(),
                 approvals: Vec::new(),
+                input_waits: Vec::new(),
                 github_delivery: None,
             },
         };
         state.status = retained.status();
         state.waiting = retained.waiting();
         state.approvals = retained.approvals();
+        state.input_waits = retained.input_waits();
+        let grouped = state.group_id.is_some() && state.owner_card_uid.is_some();
+        let queue_free = retained.queued.is_none() && retained.direct.is_none();
+        let record = if grouped || queue_free {
+            records.record(execution_id).await?
+        } else {
+            None
+        };
+        if queue_free {
+            // With no queue row, the input record Scribe acknowledged before
+            // queueing is the one retained source of the PR association.
+            let record = record
+                .as_ref()
+                .ok_or(BifrostError::QueryVisibilityUnavailable)?;
+            state.pull_request = record.pull_request()?;
+        }
         if state.pull_request.is_some() {
             let recorded = GithubDeliveries::new(self.state, caller.data_tenant_id)
                 .recorded(&records, execution_id, retained.revision, state.status)
@@ -313,9 +349,11 @@ impl<'a> VerificationControl<'a> {
         }
         if let Some(failure) = &retained.state.failure {
             state.error = Some(failure.error.clone());
+        } else if let Some((_, error)) = &retained.settled {
+            state.error.clone_from(error);
         }
-        if state.group_id.is_some() && state.owner_card_uid.is_some() {
-            state.group = match records.record(execution_id).await? {
+        if grouped {
+            state.group = match &record {
                 Some(record) => record.group()?.map(|selector| selector.snapshot()),
                 None => None,
             };
@@ -373,8 +411,73 @@ impl<'a> VerificationControl<'a> {
             verifier: identity.verifier.clone(),
             subject: identity.subject.clone(),
             deployment_environment: identity.deployment_environment.clone(),
+            review: Some(
+                self.inspect_review(caller, &identity.verifier, &outcome)
+                    .await,
+            ),
             outcome,
         })
+    }
+
+    /// The code review report `outcome`'s final steps hold, selected
+    /// against the executed Verifier's own declarations, and where its
+    /// extraction retains each finding anchor; unavailable when the
+    /// definition is, as [`Self::select_review`] reads it.
+    async fn inspect_review(
+        &self,
+        caller: &Caller,
+        verifier: &CardRef,
+        outcome: &OutcomeDetails,
+    ) -> ReviewInspection {
+        let Some(selection) = self.select_review(caller, verifier, outcome).await else {
+            return ReviewInspection::Unavailable {
+                reason: InspectionUnavailableReason::DefinitionUnavailable,
+            };
+        };
+        ReviewInspection::of(&selection, |report| {
+            let extraction = retained_extraction(&outcome.steps);
+            inspect(
+                report,
+                extraction
+                    .as_ref()
+                    .map(|(step, extraction)| (*step, extraction)),
+            )
+        })
+    }
+
+    /// The code review report `outcome`'s final steps hold, selected
+    /// against the executed Verifier's own declarations, without placing
+    /// any anchor; `None` when the definition cannot be read.
+    ///
+    /// The Verifier is read by its trusted executed identity with no
+    /// permission check of its own: the caller already reads the execution,
+    /// and the definition only says which steps fan out; nothing of it is
+    /// returned. A definition that cannot be read makes the selection
+    /// unavailable rather than failing the read.
+    async fn select_review(
+        &self,
+        caller: &Caller,
+        verifier: &CardRef,
+        outcome: &OutcomeDetails,
+    ) -> Option<ReportSelection> {
+        let uid = verifier.uid.as_ref()?;
+        let read = async {
+            let mut conn = self
+                .state
+                .registry_tenant_conn(caller.data_tenant_id)
+                .await?;
+            let row = get_card_for_reconciliation(&mut conn, uid).await?;
+            conn.commit().await.map_err(registry_db_error)?;
+            Ok::<_, WyrdError>(row.spec)
+        };
+        match read.await {
+            Ok(Spec::Verifier(spec)) => Some(select_report(&spec, &outcome.steps)),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "the executed Verifier definition is unreadable");
+                None
+            }
+        }
     }
 
     /// Plan uploads of the caller's evidence files that are not completed
@@ -439,6 +542,14 @@ impl<'a> VerificationControl<'a> {
                 .is_some()
             {
                 continue;
+            }
+            if uploads.is_empty() {
+                self.state
+                    .admit(
+                        caller.data_tenant_id,
+                        &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+                    )
+                    .await?;
             }
             let init = wyrd_storage::service::file_upload_init(
                 &self.state.storage,
@@ -621,6 +732,21 @@ impl<'a> VerificationControl<'a> {
             Ok(staged) => staged,
             Err(error) => return ("refused", Err(error)),
         };
+        // Results and pinned inputs are Bifrost rows staged on the outbox.
+        // A cold policy read spends the same arrival deadline.
+        match tokio::time::timeout_at(
+            deadline,
+            self.state.admit(
+                caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            ),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return ("refused", Err(error)),
+            Err(_) => return timed_out(),
+        }
         let Some(_admitted) = blocks.admit_direct() else {
             return (
                 "unavailable",
@@ -692,7 +818,7 @@ impl<'a> VerificationControl<'a> {
             )
             .instrument(tracing::debug_span!("verification.engine"))
             .await;
-        let mut outcome = match ran {
+        let retained = match ran {
             Ok(outcome) => outcome,
             Err(EngineError::DeadlineExceeded) => return timed_out(),
             // A capacity wait bounded by the deadline that ends with it is
@@ -743,14 +869,17 @@ impl<'a> VerificationControl<'a> {
             }
             Err(error) => return ("errored", Err(WyrdError::internal(error.to_string()))),
         };
-        // The engine returned the one evidence copy it ran on; stage the
-        // caller's declarations from it, apart from the engine's
-        // synthetic attachment slots, which no Verifier declares. The
-        // compact result carries no evidence.
-        outcome
-            .evidence
-            .retain(|slot, _| target.spec.inputs.contains_key(slot));
-        request.inputs = std::mem::take(&mut outcome.evidence);
+        // Keep the step buffers admitted through staging and compaction.
+        let mut outcome = retained.value;
+        // The engine returned the one evidence copy it ran on. The caller's
+        // declarations become the input record; the slots the engine added,
+        // which no Verifier declares, stay with the outcome, whose output
+        // record keeps each one's exact original. The compact result
+        // carries no evidence.
+        let (declared, added) = std::mem::take(&mut outcome.evidence)
+            .into_iter()
+            .partition(|(slot, _)| target.spec.inputs.contains_key(slot));
+        (request.inputs, outcome.evidence) = (declared, added);
         telemetry.time(Phase::Stage, || {
             Self::stage_direct(
                 &staged,
@@ -824,7 +953,7 @@ impl<'a> VerificationControl<'a> {
         // memory only. A target that does not resolve is refused by
         // acceptance with its own reason, so only an operation-level grant is
         // required to learn it.
-        let required = match self
+        let target = self
             .state
             .verification
             .verifier_cards()
@@ -835,8 +964,12 @@ impl<'a> VerificationControl<'a> {
                 &request.card_uid,
             )
             .await
-            .map_err(registry_db_error)?
-        {
+            .map_err(registry_db_error)?;
+        let subject = target
+            .as_ref()
+            .ok()
+            .map(|target| CardPermissionScope::exact(&target.subject, request.card_uid.clone()));
+        let required = match target {
             Ok(target) => Permission::verifier_run(CardPermissionScope::exact(
                 &target.verifier,
                 request.verifier_card_uid.clone(),
@@ -845,6 +978,12 @@ impl<'a> VerificationControl<'a> {
         };
         self.authorize_verifier(caller, required, ENQUEUE, &resource)?;
         environment_tag(&request)?;
+        self.state
+            .admit(
+                caller.data_tenant_id,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            )
+            .await?;
         let cause = wyrd_telemetry::current_context().and_then(|context| {
             Some(Cause {
                 trace_id: TraceId::from_hex(&context.trace_id).ok()?,
@@ -870,6 +1009,7 @@ impl<'a> VerificationControl<'a> {
                 // The inputs row records no Verifier version.
                 verifier_version: "",
                 card_uid: &submission.request.card_uid,
+                subject: subject.as_ref(),
                 owner_card_uid: wyrd_runtime::owning_root(
                     &caller.principal,
                     &caller.delegation_chain,
@@ -959,12 +1099,14 @@ impl<'a> VerificationControl<'a> {
         started_at: chrono::DateTime<Utc>,
     ) {
         let verifier_version = target.verifier.version.to_string();
+        let subject = CardPermissionScope::exact(&target.subject, request.card_uid.clone());
         let builder = ResultPayloadBuilder::new(
             ResultRun {
                 execution_id,
                 run_id: request.run_id.as_ref(),
                 verifier_version: &verifier_version,
                 card_uid: &request.card_uid,
+                subject: Some(&subject),
                 owner_card_uid: wyrd_runtime::owning_root(
                     &caller.principal,
                     &caller.delegation_chain,

@@ -27,22 +27,22 @@ use wyrd_runtime::permission::{Action, PermissionScope, Resource};
 use wyrd_spec::error::WyrdError;
 
 use wyrd_spec::auth::CardPermissionScope;
-use wyrd_spec::ids::{ApprovalId, ExecutionId, VerificationResultId};
+use wyrd_spec::ids::{ApprovalId, ExecutionId, SlotName, VerificationResultId};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::storage::{DownloadInitResponse, StorageBackendKind};
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::verification::execution::{
     ApprovalOccurrenceState, ApprovalReceipt, ApprovalStatus, CancelExecutionResponse,
     EXECUTION_PAGE_DEFAULT, EXECUTION_PAGE_MAX, ExecutionInvocation, ExecutionPageQuery,
-    HistoryProjection, InvocationPage, InvocationProgress, InvocationSettlement, OutcomeDetails,
-    Publication, PublicationContent, PublicationFile, PublicationPage, PublicationSelector,
-    PublicationSummary, PullRequestActivation, Speculation, StepResult,
+    HistoryProjection, InputDeclaration, InvocationPage, InvocationProgress, InvocationSettlement,
+    OutcomeDetails, Publication, PublicationContent, PublicationFile, PublicationPage,
+    PublicationSelector, PublicationSummary, PullRequestActivation, Speculation, StepResult,
 };
 use wyrd_spec::verification::state::{
     AcceptedPublication, ExecutionIdentity, ExecutionState, InvocationRecord, RecordedApproval,
 };
 use wyrd_spec::verification::{
-    PublicationName, TaskId, VerificationExecutionStatus, VerificationVerdict,
+    PublicationName, TaskId, VerificationError, VerificationExecutionStatus, VerificationVerdict,
 };
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::cards::get_card_for_reconciliation;
@@ -54,6 +54,7 @@ use super::VerificationControl;
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::github::delivery::GithubDeliveries;
+use crate::components::storage::inventory::ObjectInventory;
 use crate::scribe_outbox::ScribeWrite;
 use crate::state::registry_db_error;
 use crate::verification::approvals::ApprovalDecisions;
@@ -76,6 +77,23 @@ const DOWNLOAD_PUBLICATION: &str = "verification.execution.publication.download"
 
 /// Audit operation of one publication file's local bytes.
 const READ_PUBLICATION_CONTENT: &str = "verification.execution.publication.content";
+
+/// Audit operation of one execution input file download.
+const DOWNLOAD_INPUT: &str = "verification.execution.input.download";
+
+/// Result of downloading an execution's [`InputDeclaration::File`] input:
+/// either a direct local byte stream or a presigned cloud redirect URL.
+pub(crate) enum InputDownload {
+    /// Local storage backend byte stream and exact byte length.
+    Stream {
+        /// Byte stream of the stored file.
+        stream: BoxStream<'static, Result<Bytes, StorageError>>,
+        /// Exact length in bytes.
+        len: u64,
+    },
+    /// Presigned download URL on cloud storage backends.
+    Redirect(String),
+}
 
 /// Audit operation of a cancellation.
 const CANCEL: &str = "verification.execution.cancel";
@@ -279,19 +297,29 @@ pub(super) struct Retained {
     /// The accepted decision of each approval occurrence `state` recorded
     /// that has one.
     pub(super) decisions: BTreeMap<ApprovalId, ApprovalReceipt>,
+    /// With no queue row, the terminal status and sanitized error its
+    /// newest retained `status` event recorded; `None` while a queue row
+    /// exists, for direct work, or when no terminal status is visible.
+    pub(super) settled: Option<(VerificationExecutionStatus, Option<VerificationError>)>,
+    /// The trusted authorization parent the read was authorized against;
+    /// `None` for delivery's own unauthorized read.
+    pub(super) parent: Option<CardPermissionScope>,
 }
 
 impl Retained {
     /// The execution's status: the outcome its state selected, read as
     /// completed once its queue row, if any, commits completion; else the
     /// failure its state retained; else `waiting` for a queued execution parked on deferred inputs or an
-    /// undecided approval, else its queue status, else `running`, since a
-    /// state with neither and no queue row belongs to direct work still in
-    /// flight.
+    /// undecided approval, else its queue status or, once the queue row is
+    /// gone, its retained terminal status, else `running`, since a state
+    /// with none of them belongs to work still in flight.
     pub(super) fn status(&self) -> VerificationExecutionStatus {
         execution_status(
             &self.state,
-            self.queued.as_ref().map(|queued| queued.state.status),
+            self.queued
+                .as_ref()
+                .map(|queued| queued.state.status)
+                .or_else(|| self.settled.as_ref().map(|(status, _)| *status)),
             self.direct.is_some(),
             self.undecided(),
         )
@@ -304,6 +332,29 @@ impl Retained {
             self.state.waiting.clone()
         } else {
             std::collections::BTreeSet::new()
+        }
+    }
+
+    /// Whether the execution is unfinished: pending, retrying, running, or
+    /// waiting.
+    fn open(&self) -> bool {
+        matches!(
+            self.status(),
+            VerificationExecutionStatus::Pending
+                | VerificationExecutionStatus::Retrying
+                | VerificationExecutionStatus::Running
+                | VerificationExecutionStatus::Waiting
+        )
+    }
+
+    /// The tasks an unfinished execution holds for deferred inputs not yet
+    /// consumed; empty once it ended, however it ended, so a cancelled or
+    /// superseded execution never reports a wait its engine left behind.
+    pub(super) fn input_waits(&self) -> Vec<wyrd_spec::verification::execution::InputWait> {
+        if self.open() {
+            self.state.input_waits.clone()
+        } else {
+            Vec::new()
         }
     }
 
@@ -329,13 +380,7 @@ impl Retained {
     /// `pending` while the execution is unfinished and its step was not
     /// withdrawn, and otherwise `expired`, with no actor.
     pub(super) fn approvals(&self) -> Vec<ApprovalOccurrenceState> {
-        let open = matches!(
-            self.status(),
-            VerificationExecutionStatus::Pending
-                | VerificationExecutionStatus::Retrying
-                | VerificationExecutionStatus::Running
-                | VerificationExecutionStatus::Waiting
-        );
+        let open = self.open();
         self.state
             .approvals
             .iter()
@@ -536,12 +581,8 @@ impl<'a> VerificationControl<'a> {
             .records(&mut conn, caller.data_tenant_id, Some(caller))
             .await?;
         conn.commit().await.map_err(registry_db_error)?;
-        let (revision, state) = accepted(
-            execution_id,
-            queued.as_ref(),
-            &InputResolver::new(&query, None),
-        )
-        .await?;
+        let records = InputResolver::new(&query, None);
+        let (revision, state) = accepted(execution_id, queued.as_ref(), &records).await?;
         let mut direct = None;
         let exact = |reference: &CardRef| {
             reference
@@ -551,26 +592,31 @@ impl<'a> VerificationControl<'a> {
         };
         // The trusted scopes come from the queue row's registered Cards, or
         // the accepted identity, or the published direct result's exact
-        // Cards; never from caller input. An unprovable one hides the
-        // execution.
+        // Cards, or, for queued work that never checkpointed, its input
+        // record's subject; never from caller input. An unprovable one hides
+        // the execution.
         let (verifier, parent) = match (&queued, &state.identity) {
             (Some(queued), _) => (queued.verifier_scope.clone(), queued.card_scope.clone()),
             (None, Some(identity)) => (exact(&identity.verifier), exact(&identity.subject)),
-            (None, None) => {
-                let found = InputResolver::new(&query, None)
-                    .direct(execution_id)
-                    .await?
-                    .ok_or_else(|| execution_not_found(execution_id))?;
-                let found = self.direct_identity(caller, execution_id, found).await?;
-                let scopes = (exact(&found.1.verifier), exact(&found.1.subject));
-                direct = Some(found);
-                scopes
-            }
+            (None, None) => match records.direct(execution_id).await? {
+                Some(found) => {
+                    let found = self.direct_identity(caller, execution_id, found).await?;
+                    let scopes = (exact(&found.1.verifier), exact(&found.1.subject));
+                    direct = Some(found);
+                    scopes
+                }
+                // Settled queued work is only read, so it needs no Verifier
+                // scope.
+                None => (None, records.parent(execution_id).await?),
+            },
         };
-        let (Some(verifier), Some(parent)) = (verifier, parent) else {
+        let Some(parent) = parent else {
             return Err(execution_not_found(execution_id));
         };
         if !reading {
+            let Some(verifier) = verifier else {
+                return Err(execution_not_found(execution_id));
+            };
             let required = Permission {
                 resource: Resource::Verifier,
                 action,
@@ -584,7 +630,7 @@ impl<'a> VerificationControl<'a> {
         audit::authorize(
             self.state,
             caller,
-            &Permission::executions_read(parent),
+            &Permission::executions_read(parent.clone()),
             operation,
             &resource,
         )
@@ -601,8 +647,21 @@ impl<'a> VerificationControl<'a> {
             .map(|recorded| recorded.approval_id)
             .collect();
         let decisions = ApprovalDecisions::new(self.state, caller.data_tenant_id)
-            .decided(&InputResolver::new(&query, None), execution_id, &approvals)
+            .decided(&records, execution_id, &approvals)
             .await?;
+        let settled = if queued.is_none() && direct.is_none() {
+            records.settled(execution_id).await?.filter(|(status, _)| {
+                matches!(
+                    status,
+                    VerificationExecutionStatus::Completed
+                        | VerificationExecutionStatus::Cancelled
+                        | VerificationExecutionStatus::TimedOut
+                        | VerificationExecutionStatus::Errored
+                )
+            })
+        } else {
+            None
+        };
         Ok(Retained {
             queued,
             revision,
@@ -610,6 +669,8 @@ impl<'a> VerificationControl<'a> {
             query,
             direct,
             decisions,
+            settled,
+            parent: Some(parent),
         })
     }
 
@@ -663,6 +724,8 @@ impl<'a> VerificationControl<'a> {
             query,
             direct: None,
             decisions,
+            settled: None,
+            parent: None,
         };
         let status = retained.status();
         let waiting = retained
@@ -952,6 +1015,74 @@ impl<'a> VerificationControl<'a> {
         wyrd_storage::service::download_local_object(&self.state.storage, &object).await
     }
 
+    /// Download one file input declared on `execution_id`: streams bytes on the
+    /// local storage backend, or hands back a presigned redirect URL on cloud
+    /// backends.
+    ///
+    /// Authorizes `executions:read` on the execution's trusted parent, works
+    /// for both queued and direct executions, and resolves the stored evidence
+    /// object by `(tenant, sha256, size_bytes)` from the execution's recorded
+    /// input declaration.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationExecutionNotFound`] when the execution
+    /// or its input record is absent or hidden by parent scope,
+    /// [`WyrdError::Validation`] when `slot` is absent or not an
+    /// [`InputDeclaration::File`], [`WyrdError::Internal`] when the retained
+    /// declaration is malformed, and query-visibility, registry, or storage
+    /// errors when backing reads fail.
+    pub(crate) async fn download_input(
+        &self,
+        caller: &Caller,
+        execution_id: ExecutionId,
+        slot: &SlotName,
+    ) -> Result<InputDownload, WyrdError> {
+        let retained = self
+            .retained(caller, execution_id, DOWNLOAD_INPUT, Action::Read)
+            .await?;
+        let records = InputResolver::new(&retained.query, None);
+        let row = records
+            .record(execution_id)
+            .await?
+            .ok_or_else(|| execution_not_found(execution_id))?;
+        let raw = row
+            .inputs
+            .get(slot.as_str())
+            .ok_or_else(|| invalid("execution has no such input slot", "slot"))?;
+        let decl: InputDeclaration = serde_json::from_value(raw.clone()).map_err(|error| {
+            WyrdError::internal(format!("malformed input declaration: {error}"))
+        })?;
+        let InputDeclaration::File {
+            sha256, size_bytes, ..
+        } = decl
+        else {
+            return Err(invalid("input slot is not a file declaration", "slot"));
+        };
+        let object = ObjectInventory::new(self.state)
+            .file_object(caller.data_tenant_id, &sha256, size_bytes)
+            .await?
+            .ok_or_else(|| {
+                WyrdError::from(wyrd_spec::error::WyrdStorageError::ObjectNotFound {
+                    storage_path: format!("execution/{execution_id}/inputs/{slot}"),
+                })
+            })?;
+        if self.state.storage.backend() == StorageBackendKind::Local {
+            let (stream, len) =
+                wyrd_storage::service::download_local_object(&self.state.storage, &object).await?;
+            Ok(InputDownload::Stream { stream, len })
+        } else {
+            let plan = wyrd_storage::service::download_plan(
+                &self.state.storage,
+                &object,
+                self.state.storage.presign_ttl_secs(),
+                size_bytes,
+                base64::engine::general_purpose::STANDARD.encode(sha256.as_bytes()),
+            )
+            .await?;
+            Ok(InputDownload::Redirect(plan.plan.get_url))
+        }
+    }
+
     /// Authorize `operation` on the publication `selector` names and locate
     /// its one file: the file publication's only file, or the directory's
     /// regular file at `selector.path`, through the completed File
@@ -1095,6 +1226,7 @@ impl<'a> VerificationControl<'a> {
                     &status.verifier_card_uid,
                     &status.card_uid,
                     VerificationExecutionStatus::Cancelled,
+                    status.state.error.as_ref(),
                     status.attribution,
                     occurred_at,
                 ),

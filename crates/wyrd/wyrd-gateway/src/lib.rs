@@ -36,11 +36,15 @@ pub use engine::{
 };
 pub use health::DeploymentHealth;
 pub use managed::ManagedSecretBinding;
-pub use pricing::{GatewayCost, PricedModel};
+pub use pricing::{
+    GatewayCost, PRICE_CATALOG_SOURCE, PriceBook, PriceCatalog, PriceCatalogError, PricedModel,
+    PricingContext,
+};
 pub use request::RequestJson;
 pub use routing::{CallPlan, PlannedCandidate};
 pub use skald_providers::{MediaAnswer, OpenAiMediaRoute, UploadContent, UploadFile};
 pub use snapshot::{
-    CredentialAssignment, GatewayCredentialSnapshot, GatewayCredentialSource, GatewayTenantSnapshot,
+    CredentialAssignment, GatewayCredentialSnapshot, GatewayCredentialSource,
+    GatewayTenantSnapshot, ManagedSecretPreparation,
 };
 pub use vault::VaultBackend;

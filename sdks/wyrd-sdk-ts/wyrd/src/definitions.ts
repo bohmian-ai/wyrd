@@ -251,7 +251,8 @@ type InputSlotFields = Fields<Pick<Wire.TypedInputSlotMedia, "max_bytes">>;
 type ActionFields = Fields<Pick<Wire.ActionAgent, "inputs" | "workspace"> & Pick<Wire.ActionCode, "runtime">>;
 /** Check fields as authored. */
 type CheckFields = Fields<
-  Pick<Wire.CheckAgent, "inputs" | "workspace"> & Pick<Wire.CheckCode, "runtime" | "response_format">
+  Pick<Wire.CheckAgent, "inputs" | "workspace" | "citations_required"> &
+    Pick<Wire.CheckCode, "runtime" | "response_format">
 >;
 
 /**
@@ -728,6 +729,26 @@ export class Agent extends AuthoredCard {
   }
 
   /**
+   * Set the whole `tool_sources` list, replacing every earlier entry and whatever it referenced.
+   *
+   * @param items - The new entries.
+   * @returns This value.
+   */
+  toolSources(items: Value<AgentFields, "tool_sources">): this {
+    return set(this, "tool_sources", items);
+  }
+
+  /**
+   * Append one entry to `tool_sources`; Mcp sources naming the same exact version are combined, any other repeated Mcp name is refused at validation.
+   *
+   * @param item - The entry.
+   * @returns This value.
+   */
+  addToolSource(item: Item<AgentFields, "tool_sources">): this {
+    return add(this, "tool_sources", item);
+  }
+
+  /**
    * Set the whole `verified_by` list, replacing every earlier entry and whatever it referenced.
    *
    * @param items - The new entries.
@@ -945,7 +966,7 @@ export class Data extends AuthoredCard {
   }
 }
 
-/** An Experiment Card: the targets and parameters of a set of runs, with their summary metrics and best run. */
+/** An Experiment Card: the targets and parameters of a set of Runs. */
 export class Experiment extends AuthoredCard {
   /**
    * An empty Experiment Card named `name`, at `options.version` when given, else
@@ -983,16 +1004,6 @@ export class Experiment extends AuthoredCard {
   }
 
   /**
-   * Set `best_run_ref`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `best_run_ref`.
-   * @returns This value.
-   */
-  bestRunRef(value: Value<ExperimentFields, "best_run_ref">): this {
-    return set(this, "best_run_ref", value);
-  }
-
-  /**
    * Set the whole `target_refs` list, replacing every earlier entry and whatever it referenced.
    *
    * @param items - The new entries.
@@ -1010,46 +1021,6 @@ export class Experiment extends AuthoredCard {
    */
   addTargetRef(item: Item<ExperimentFields, "target_refs">): this {
     return add(this, "target_refs", item);
-  }
-
-  /**
-   * Set the whole `run_refs` list, replacing every earlier entry and whatever it referenced.
-   *
-   * @param items - The new entries.
-   * @returns This value.
-   */
-  runRefs(items: Value<ExperimentFields, "run_refs">): this {
-    return set(this, "run_refs", items);
-  }
-
-  /**
-   * Append one entry to `run_refs`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addRunRef(item: Item<ExperimentFields, "run_refs">): this {
-    return add(this, "run_refs", item);
-  }
-
-  /**
-   * Set the whole `summary_metrics` list, replacing every earlier entry and whatever it referenced.
-   *
-   * @param items - The new entries.
-   * @returns This value.
-   */
-  summaryMetrics(items: Value<ExperimentFields, "summary_metrics">): this {
-    return set(this, "summary_metrics", items);
-  }
-
-  /**
-   * Append one entry to `summary_metrics`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addSummaryMetric(item: Item<ExperimentFields, "summary_metrics">): this {
-    return add(this, "summary_metrics", item);
   }
 
   /**
@@ -1143,16 +1114,6 @@ export class Mcp extends AuthoredCard {
   }
 
   /**
-   * Set `server_name`, replacing its earlier value and whatever it referenced.
-   *
-   * @param value - The new `server_name`.
-   * @returns This value.
-   */
-  serverName(value: Value<McpFields, "server_name">): this {
-    return set(this, "server_name", value);
-  }
-
-  /**
    * Set `transport`, replacing its earlier value and whatever it referenced.
    *
    * @param value - The new `transport`.
@@ -1163,23 +1124,13 @@ export class Mcp extends AuthoredCard {
   }
 
   /**
-   * Set the whole `tool_refs` list, replacing every earlier entry and whatever it referenced.
+   * Set `url`, replacing its earlier value and whatever it referenced.
    *
-   * @param items - The new entries.
+   * @param value - The new `url`.
    * @returns This value.
    */
-  toolRefs(items: Value<McpFields, "tool_refs">): this {
-    return set(this, "tool_refs", items);
-  }
-
-  /**
-   * Append one entry to `tool_refs`; a repeated ID is refused at validation.
-   *
-   * @param item - The entry.
-   * @returns This value.
-   */
-  addToolRef(item: Item<McpFields, "tool_refs">): this {
-    return add(this, "tool_refs", item);
+  url(value: Value<McpFields, "url">): this {
+    return set(this, "url", value);
   }
 
   /**
@@ -1625,18 +1576,6 @@ export class Artifact extends AuthoredCard {
     const artifact = adopt(Artifact.prototype, NativeAuthored.artifactFromPath(name, version, path));
     apply(artifact, fields);
     return artifact;
-  }
-
-  /**
-   * Set whether supported documents are extracted beside their originals when
-   * the local source is published.
-   *
-   * @param extract - Whether to extract.
-   * @returns This Artifact.
-   */
-  extract(extract: boolean): this {
-    authoredOf(this).extract(extract);
-    return this;
   }
 
   /**
@@ -2285,15 +2224,23 @@ export class Check {
   }
 
   /**
-   * Judge with `agent`, which returns the Verdict schema.
+   * Judge with `agent`, which returns the Verdict schema, or a fixed decision
+   * answer that `options.verdict_transform` converts; `null` omits the policy.
    *
    * @param agent - The Agent.
    * @param options - Other fields, each set as its setter sets it.
    * @returns The check.
+   * @throws a `WYRD_SPEC_400_VALIDATION` {@link WyrdError} naming the field of a
+   * policy that breaks a rule it alone decides, such as `fail_at` at or above
+   * `pass_at`.
    */
   static agent(agent: Authorable<Wire.CheckAgent["agent"]>, options: AgentCheckOptions = {}): Check {
+    const { verdict_transform: policy, ...fields } = options;
     const check = adopt(Check.prototype, NativeAuthored.checkAgent(argument("agent", agent)));
-    apply(check, options);
+    apply(check, fields);
+    if (policy !== undefined) {
+      lifecycleValue<null>(authoredOf(check).setVerdictTransform(argument("verdict_transform", policy)));
+    }
     return check;
   }
 
@@ -2342,6 +2289,21 @@ export class Check {
    */
   responseFormat(value: Value<CheckFields, "response_format">): this {
     return set(this, "response_format", value);
+  }
+
+  /**
+   * Set `citations_required`: whether a direct-Verdict Agent check needs at
+   * least one accepted citation. Without one the requirement is inconclusive
+   * whatever the Agent judged; rejected citations stay visible either way. It
+   * cannot be set beside `verdict_transform`, whose fixed answer carries no
+   * citations.
+   *
+   * @param value - `true` to require an accepted citation; the default `false`
+   * records rejected citations without changing the judgment.
+   * @returns This value.
+   */
+  citationsRequired(value: Value<CheckFields, "citations_required">): this {
+    return set(this, "citations_required", value);
   }
 
   /**
@@ -2400,6 +2362,124 @@ export type ResponseFormat =
   | { readonly type: "verdict"; readonly data?: Readonly<Record<string, Wire.JsonValue>> }
   | { readonly type: "code_review" };
 
+/** A {@link NoulQuestion}'s descriptions of each polarity. */
+export type NoulCriteria = {
+  /** What a true answer means. */
+  readonly true_description: string;
+  /** What a false answer means. */
+  readonly false_description: string;
+};
+
+/** A typed Jev yes-or-no question, answered with the probability it is true. */
+export class NoulQuestion {
+  /** The question type. */
+  readonly type = "noul";
+  /** What Jev is asked. */
+  readonly instructions: string;
+  /** The optional description of each polarity; absent, not `undefined`, when omitted. */
+  declare readonly criteria?: NoulCriteria;
+
+  /**
+   * A Noul question.
+   *
+   * @param options - The instructions and optional polarity descriptions.
+   */
+  constructor(options: { readonly instructions: string; readonly criteria?: NoulCriteria }) {
+    this.instructions = options.instructions;
+    if (options.criteria !== undefined) {
+      this.criteria = options.criteria;
+    }
+  }
+}
+
+/** A typed Jev question answered by selecting one labelled choice. */
+export class ChoiceQuestion {
+  /** The question type. */
+  readonly type = "choice";
+  /** What Jev is asked. */
+  readonly instructions: string;
+  /** Each choice label and its description. */
+  readonly criteria: Readonly<Record<string, string>>;
+
+  /**
+   * A Choice question.
+   *
+   * @param options - The instructions and the choices by label.
+   */
+  constructor(options: { readonly instructions: string; readonly criteria: Readonly<Record<string, string>> }) {
+    this.instructions = options.instructions;
+    this.criteria = options.criteria;
+  }
+}
+
+/** A typed Jev question answered with a score over ordered levels. */
+export class ScoreQuestion {
+  /** The question type. */
+  readonly type = "score";
+  /** What Jev is asked. */
+  readonly instructions: string;
+  /** The levels, lowest first. */
+  readonly criteria: readonly string[];
+
+  /**
+   * A Score question.
+   *
+   * @param options - The instructions and the levels, lowest first.
+   */
+  constructor(options: { readonly instructions: string; readonly criteria: readonly string[] }) {
+    this.instructions = options.instructions;
+    this.criteria = options.criteria;
+  }
+}
+
+/**
+ * A typed decision question, lowered to its provider's native form by
+ * {@link Prompt.jev} or {@link Prompt.geminiDecisions}.
+ */
+export type DecisionQuestion = NoulQuestion | ChoiceQuestion | ScoreQuestion;
+
+/** A native Jev question exactly as Jev's `system_one` request carries it. */
+export type JevQuestion = Readonly<Record<string, Wire.JsonValue>>;
+
+/** {@link Prompt.jev} options. */
+export type JevPromptOptions = {
+  /** The state template, such as `${context}`. */
+  readonly state: string;
+  /** Each question by name: a typed {@link DecisionQuestion} or a native {@link JevQuestion}. */
+  readonly questions: Readonly<Record<string, DecisionQuestion | JevQuestion>>;
+};
+
+/** A native Gemini Decisions question exactly as Google's `decisions` request carries it. */
+export type GoogleDecisionsQuestion = Readonly<Record<string, Wire.JsonValue>>;
+
+/** A native Gemini Decisions content block, such as `{ type: "image", data, mime_type }`. */
+export type GoogleDecisionsContent = Readonly<Record<string, Wire.JsonValue>>;
+
+/** {@link Prompt.geminiDecisions} options. */
+export type GeminiDecisionsPromptOptions = {
+  /**
+   * What the questions are about: text, usually holding a `${name}`
+   * placeholder, or native content blocks; a `${media:name}` placeholder
+   * binds media as a native block.
+   */
+  readonly input: string | GoogleDecisionsContent | readonly GoogleDecisionsContent[];
+  /** Each question by name: a typed {@link DecisionQuestion} or a native {@link GoogleDecisionsQuestion}. */
+  readonly questions: Readonly<Record<string, DecisionQuestion | GoogleDecisionsQuestion>>;
+};
+
+/** How an Agent check reads a decision answer as its verdict. */
+export type VerdictTransform = Wire.VerdictTransform;
+/** A Choice answer's selected label mapped to an outcome. */
+export type ChoiceTransform = Wire.VerdictTransformChoice;
+/** A Noul answer's probability read against inclusive pass and fail bounds. */
+export type ProbabilityTransform = Wire.VerdictTransformProbability;
+/** A Score answer compared with an expected value. */
+export type ScoreTransform = Wire.VerdictTransformScore;
+/** Several questions of one answer judged together: any failed fails, else any inconclusive is inconclusive. */
+export type AllTransform = Wire.VerdictTransformAll;
+/** A policy judging one selected question: a member of an {@link AllTransform}. */
+export type LeafTransform = Wire.LeafTransform;
+
 /** The options every {@link Prompt} factory takes, by the native builder's names. */
 export type PromptOptions = {
   /** System text: the system message, or OpenAI Responses `instructions`. */
@@ -2446,6 +2526,26 @@ function builtPrompt(built: NativeAuthoredHandle | NativeErrorMetadata): Prompt 
     throw projectedError(built) ?? new TypeError("the Prompt builder returned no Prompt");
   }
   return adopt(Prompt.prototype, built);
+}
+
+/**
+ * The JSON snapshot of `questions` and the names of its typed decision
+ * questions, which the native builder lowers to the provider's native form;
+ * every other question is native and kept as written.
+ */
+function decisionQuestions(
+  questions: Readonly<Record<string, DecisionQuestion | Readonly<Record<string, Wire.JsonValue>>>>,
+): [Wire.JsonValue, string[]] {
+  const typed: string[] = [];
+  const entries = Object.entries(questions).map(([name, question]) => {
+    const decision =
+      question instanceof NoulQuestion || question instanceof ChoiceQuestion || question instanceof ScoreQuestion;
+    if (decision) {
+      typed.push(name);
+    }
+    return [name, decision ? { ...question } : question];
+  });
+  return [snapshot("questions", Object.fromEntries(entries)), typed];
 }
 
 /** The JSON snapshot of `value`, refused as `field` when it is not plain JSON. */
@@ -2535,6 +2635,45 @@ export class Prompt {
    */
   static vertex(model: string, options: PromptOptions = {}): Prompt {
     return Prompt.build("vertex", model, options);
+  }
+
+  /**
+   * The native TypeSafe Jev `system_one` Prompt for `model` asking
+   * `options.questions` about `options.state`. A {@link NoulQuestion},
+   * {@link ChoiceQuestion}, or {@link ScoreQuestion} is lowered to its native
+   * Jev question; a plain object is a native Jev question kept as written,
+   * never translated, so Noul criteria stay `{ true, false }` there.
+   *
+   * @param model - The literal Jev model name, such as `jev-latest`.
+   * @param options - The state template and the questions by name.
+   * @returns The Prompt.
+   * @throws `WyrdError` from the native builder, such as
+   * `WYRD_PROMPT_400_EMPTY_MODEL`, or `WYRD_PROMPT_400_INVALID` for a
+   * malformed question.
+   */
+  static jev(model: string, options: JevPromptOptions): Prompt {
+    const [questions, typed] = decisionQuestions(options.questions);
+    return builtPrompt(NativeAuthored.promptJev(model, options.state, questions, typed));
+  }
+
+  /**
+   * The native Google Gemini Decisions Prompt for `model` asking
+   * `options.questions` about `options.input`. A {@link NoulQuestion},
+   * {@link ChoiceQuestion}, or {@link ScoreQuestion} is lowered to its native
+   * Decisions question, so Noul criteria become
+   * `{ true_description, false_description }`; a plain object is a native
+   * Decisions question kept as written, never translated from Jev's form.
+   *
+   * @param model - The literal Decisions model name, such as `gemini-decision-1`.
+   * @param options - The native input and the questions by name.
+   * @returns The Prompt.
+   * @throws `WyrdError` from the native builder, such as
+   * `WYRD_PROMPT_400_EMPTY_MODEL`, or `WYRD_PROMPT_400_INVALID` for a
+   * malformed input or question or a broken Decisions bound.
+   */
+  static geminiDecisions(model: string, options: GeminiDecisionsPromptOptions): Prompt {
+    const [questions, typed] = decisionQuestions(options.questions);
+    return builtPrompt(NativeAuthored.promptGeminiDecisions(model, snapshot("input", options.input), questions, typed));
   }
 
   /**

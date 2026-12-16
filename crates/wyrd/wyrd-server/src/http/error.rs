@@ -127,6 +127,7 @@ fn retryable_now(error: &WyrdError) -> bool {
         WyrdError::AuthVerifyUnavailable { .. }
             | WyrdError::ServiceUnavailable { .. }
             | WyrdError::VerificationStagingFull { .. }
+            | WyrdError::PlatformTelemetryUnavailable { .. }
             | WyrdError::Vala {
                 error: wyrd_spec::vala::error::BifrostError::QueryAdmissionRejected
                     | wyrd_spec::vala::error::BifrostError::QueryQueueFull

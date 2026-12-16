@@ -1,23 +1,30 @@
 //! Thin napi projection of the Rust-owned `wyrd_client` capabilities:
 //! the shared client, Bifrost, Cards, Verification, Operator connections,
-//! the GitHub connection, Gateway administration, offline `WyrdState`, and
+//! the GitHub connection, Gateway administration, tenant usage, offline `WyrdState`, and
 //! the in-process `wyrd` CLI commands.
 
 #![deny(missing_docs)]
 
+/// napi projection of the saved analytics handle.
+pub mod analytics;
 pub mod authoring;
 #[cfg(feature = "bench")]
 pub mod benchmark;
 pub mod cards;
 pub mod cli;
 pub mod client;
+pub mod experiments;
 pub mod gateway;
 /// napi projection of the tenant GitHub connection handle.
 pub mod github;
 pub mod operators;
 /// The napi projection of the tenant principal handle.
 pub mod principals;
+/// Browser RUM application, ingest, source-map, and read handle.
+pub mod rum;
 pub mod trace;
+/// napi projection of the tenant usage handle.
+pub mod usage;
 pub mod verification;
 
 use std::collections::HashMap;
@@ -44,7 +51,7 @@ use wyrd_queue::QueueConfig;
 use wyrd_queue::json_result::{DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS, JsonResultBuilder};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
-use wyrd_spec::vala::api::{AlterTableRequest, BifrostQueryRequest, QueryParam};
+use wyrd_spec::vala::api::{AlterTableRequest, BifrostQueryRequest, ListTablesQuery, QueryParam};
 use wyrd_spec::vala::api::{CompactionTypeWire, PhysicalLayoutWire};
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::{RunId, TraceId};
@@ -63,6 +70,12 @@ pub struct NativeQueryRequest {
     pub deadline_ms: Option<f64>,
     /// Ordered bind values for the `$1..$n` placeholders in `sql`.
     pub params: Option<Vec<NativeQueryParam>>,
+    /// Whether the terminal carries the executed profile and the profile is
+    /// recorded in query history; omitted means no profile.
+    pub profile: Option<bool>,
+    /// Most rows the server produces, valid in `1..=u32::MAX`; omitted
+    /// means no server row limit.
+    pub row_limit: Option<u32>,
 }
 
 /// One JavaScript bind value, tagged by its JavaScript runtime type.
@@ -1072,6 +1085,8 @@ impl NativeBifrost {
                     Ok(deadline_ms) => deadline_ms,
                     Err(error) => return NativeQueryStart::failure(&error),
                 },
+                profile: request.profile.unwrap_or(false),
+                row_limit: request.row_limit,
             };
             match client.query(&request).await {
                 Ok(stream) => NativeQueryStart::success(stream),
@@ -1129,6 +1144,35 @@ impl NativeBifrost {
             };
             match client.status(&request_id).await {
                 Ok(summary) => NativeLifecycleResult::success(&summary),
+                Err(error) => Ok(NativeLifecycleResult::failure(&error)),
+            }
+        })
+    }
+
+    /// Reopens one profiled query's executed profile from query history.
+    ///
+    /// Reopening never reruns the query. Cancelling the JavaScript promise
+    /// abandons the pending HTTP request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the native result cannot be projected;
+    /// validation, not-found, and denial failures are returned in
+    /// [`NativeLifecycleResult`].
+    #[napi]
+    pub fn profile<'env>(
+        &self,
+        env: &'env Env,
+        request_id: String,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let client = self.client.clone();
+        crate::trace::spawn(env, async move {
+            let request_id = match parse_request_id(&request_id) {
+                Ok(request_id) => request_id,
+                Err(error) => return Ok(NativeLifecycleResult::failure(&error)),
+            };
+            match client.profile(&request_id).await {
+                Ok(entry) => NativeLifecycleResult::success(&entry),
                 Err(error) => Ok(NativeLifecycleResult::failure(&error)),
             }
         })
@@ -1194,7 +1238,8 @@ impl NativeBifrost {
         })
     }
 
-    /// Lists the compact entries of every table the caller may read.
+    /// Lists the compact entries the caller may read: every one, or the
+    /// bounded page `query_json`, a `ListTablesQuery`, selects.
     ///
     /// The server's authorized `BifrostTableEntry` values, unchanged and
     /// without schemas; JavaScript describes one table with `describeTable`
@@ -1203,15 +1248,25 @@ impl NativeBifrost {
     /// # Errors
     ///
     /// Returns a napi error only when the native result cannot be projected;
-    /// Wyrd control failures are returned in [`NativeLifecycleResult`].
+    /// a malformed selection and Wyrd control failures are returned in
+    /// [`NativeLifecycleResult`].
     #[napi]
     pub fn list_tables<'env>(
         &self,
         env: &'env Env,
+        query_json: Option<String>,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let client = self.client.clone();
         crate::trace::spawn(env, async move {
-            match client.list_tables().await {
+            let query = match query_json
+                .as_deref()
+                .map(|json| crate::operators::decode::<ListTablesQuery>("query", json))
+                .transpose()
+            {
+                Ok(query) => query.unwrap_or_default(),
+                Err(error) => return Ok(NativeLifecycleResult::from_wyrd(&error)),
+            };
+            match client.list_table_page(&query).await {
                 Ok(entries) => NativeLifecycleResult::success(&entries),
                 Err(error) => Ok(NativeLifecycleResult::failure(&error)),
             }

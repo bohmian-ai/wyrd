@@ -1,0 +1,11 @@
+.wyrd-action-note {
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wyrd-action-note[data-state='denied'] {
+  color: var(--warn-text);
+}
+.wyrd-action-note[data-state='error'] {
+  color: var(--danger-text);
+}

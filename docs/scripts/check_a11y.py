@@ -4,7 +4,7 @@
 Asserts:
 - <main> / <nav aria-label> landmarks on every real doc page
 - single <h1> + non-skipping heading order
-- accessible-name + focusability on search / theme-toggle / nav-drawer controls
+- accessible names on the search, theme, and sidebar buttons
 - light+dark WCAG AA contrast from wyrd-tokens.css (text+muted on bg)
 
 Checks exactly the published content pages (every non-draft page in
@@ -94,7 +94,6 @@ _BUTTON_TAG = re.compile(r'<button\b([^>]*)>', re.IGNORECASE)
 _ARIA_LABEL = re.compile(r'\baria-label\s*=\s*["\']([^"\']*)["\']', re.IGNORECASE)
 _ARIA_EXPANDED = re.compile(r'\baria-expanded\s*=', re.IGNORECASE)
 _ARIA_CONTROLS = re.compile(r'\baria-controls\s*=', re.IGNORECASE)
-_CLASS = re.compile(r'\bclass\s*=\s*["\']([^"\']*)["\']', re.IGNORECASE)
 
 
 def _has_main(html: str) -> bool:
@@ -137,19 +136,19 @@ def _has_search_button_with_label(html: str) -> bool:
 
 
 def _has_theme_toggle_with_label(html: str) -> bool:
-    for attrs, label in _buttons(html):
-        cls_m = _CLASS.search(attrs)
-        classes = cls_m.group(1) if cls_m else ""
-        if "theme-toggle" in classes and label:
-            return True
-    return False
+    """A button whose accessible name says it changes the theme."""
+    return any("theme" in label.lower() for _attrs, label in _buttons(html))
 
 
 def _has_nav_drawer_control(html: str) -> bool:
-    for attrs, _label in _buttons(html):
-        if _ARIA_EXPANDED.search(attrs) and _ARIA_CONTROLS.search(attrs):
-            return True
-    return False
+    """A button that opens the sidebar on narrow screens: named for the
+    sidebar and exposing the drawer state it controls."""
+    return any(
+        ("sidebar" in label.lower() or "navigation" in label.lower())
+        and _ARIA_EXPANDED.search(attrs)
+        and _ARIA_CONTROLS.search(attrs)
+        for attrs, label in _buttons(html)
+    )
 
 
 def check_page(path: Path) -> list[str]:
@@ -172,9 +171,9 @@ def check_page(path: Path) -> list[str]:
     if not _has_search_button_with_label(html):
         failures.append(f"{name}: search button missing aria-label")
     if not _has_theme_toggle_with_label(html):
-        failures.append(f"{name}: theme-toggle button missing aria-label")
+        failures.append(f"{name}: theme button missing aria-label")
     if not _has_nav_drawer_control(html):
-        failures.append(f"{name}: nav-drawer button missing aria-expanded/aria-controls")
+        failures.append(f"{name}: sidebar button missing an accessible name, aria-expanded, or aria-controls")
 
     return failures
 
@@ -186,7 +185,7 @@ def published_pages() -> list[Path]:
     return sorted(
         BUILD_DIR / slug_for(path) / "index.html"
         for path in CONTENT_DIR.rglob("*")
-        if path.suffix in {".svx", ".md"} and read_frontmatter(path).get("draft") != "true"
+        if path.suffix in {".md", ".mdx"} and read_frontmatter(path).get("draft") != "true"
     )
 
 

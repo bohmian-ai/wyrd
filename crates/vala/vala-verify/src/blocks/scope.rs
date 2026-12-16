@@ -22,7 +22,7 @@ use wyrd_spec::verification::execution::{
     RequirementOutcome, RequirementResult, Speculation, StepResult, StepStatus,
 };
 
-use super::{BoundJson, CallInput, CallValue};
+use super::{BoundJson, CallInput, CallValue, Retained};
 use crate::walk::RunLedger;
 
 /// Why a value is missing. Ordered so the stronger cause is the greater:
@@ -95,7 +95,7 @@ pub(super) enum Settled {
         /// Original slots the action read.
         sources: BTreeSet<SlotName>,
         /// The action's output.
-        output: Arc<Value>,
+        output: Arc<Retained<Value>>,
     },
     /// The step failed or was skipped, so it has no output.
     NoOutput {

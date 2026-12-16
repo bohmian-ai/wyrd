@@ -7,6 +7,9 @@ calls in a test resolve them without arguments.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import os
 import re
@@ -16,6 +19,7 @@ from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 from wyrd.bifrost import Bifrost, TableConfig
@@ -26,7 +30,8 @@ from wyrd.operators import OperatorConnections
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
-from .gateway.support import PROVIDER_KEY, Upstream
+from ..upstream import Delivery, Receiver, upstream
+from .gateway.support import PROVIDER_KEY
 from .support import (
     ASSESSMENT,
     BASELINE_TIMEOUT_SECONDS,
@@ -38,9 +43,7 @@ from .support import (
     ON_CALL_TOKEN,
     REPORT,
     UNBADGED_BASE64,
-    Delivery,
     QueryRow,
-    Receiver,
     Watch,
     binding_ids,
     client_of,
@@ -64,13 +67,13 @@ AGREES = (
 
 REPORT_SUPPORTED = (
     '{"outcome":"passed","reason":"the report matches its source",'
-    '"citations":[{"slot":"report","locator":{"json_pointer":"/text"}}]}'
+    '"citations":[{"slot":"report","locator":{"json_pointer":"/text"},"quote":null}]}'
 )
 """The modular finance Service's report judge's Verdict: every report matches its source."""
 
 AUDIT_PURPOSE = (
     '{"outcome":"passed","reason":"the release serves the appointed auditor",'
-    '"citations":[{"slot":"release","locator":{"json_pointer":"/purpose"}}],'
+    '"citations":[{"slot":"release","locator":{"json_pointer":"/purpose"},"quote":null}],'
     '"data":{"audit_related":true}}'
 )
 """The modular finance Service's purpose judge's Verdict, with its typed custom data."""
@@ -97,6 +100,35 @@ FOREIGN_CITE = (
 """The policy judge's Verdict for ``JUDGE-FOREIGN-CITE``: a pass citing a pointer the answer lacks."""
 
 
+LINE_ONE = {"slot": "answer", "locator": {"lines": {"start": 1, "end": 1}}}
+"""A precise citation of the one line a single-word answer has."""
+
+LINE_TWO = {"slot": "answer", "locator": {"lines": {"start": 2, "end": 2}}}
+"""A precise citation of a line a single-word answer does not have."""
+
+WHOLE_ANSWER = {"slot": "answer", "locator": None}
+"""A citation of the whole answer, with no precise location."""
+
+CITING = {
+    "ready": ("passed", [LINE_TWO]),
+    "empty": ("passed", []),
+    "whole": ("passed", [WHOLE_ANSWER]),
+    "precise": ("passed", [LINE_ONE]),
+    "mixed": ("passed", [LINE_TWO, LINE_ONE]),
+    "failing": ("failed", [LINE_TWO]),
+    "unsure": ("inconclusive", [LINE_TWO]),
+}
+"""The citing judge's outcome and citations for each one-word answer it is shown."""
+
+
+def citing_verdict(text: str) -> str:
+    """The citing judge's Verdict for the one-word ``Report:`` a prompt carrying ``text`` shows."""
+    [answer] = re.findall(r"Report: (\w+)", text)
+    outcome, citations = CITING[answer]
+    cited = [{**citation, "quote": None} for citation in citations]
+    return json.dumps({"outcome": outcome, "reason": f"judged {answer}", "citations": cited})
+
+
 def scored(text: str) -> str:
     """The scored judge's Verdict for a prompt carrying ``text``: a pass citing the answer text.
 
@@ -113,10 +145,15 @@ def scored(text: str) -> str:
         {
             "outcome": "passed",
             "reason": "scored",
-            "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}}],
+            "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}, "quote": None}],
             "data": data,
         }
     )
+
+
+def routed(tool: str, arguments: object) -> dict:
+    """The model's ``wyrd_tool`` call invoking selected ``tool`` with ``arguments``."""
+    return {"name": "wyrd_tool", "arguments": json.dumps({"tool": tool, "arguments": arguments})}
 
 
 READ_POLICY = {
@@ -126,14 +163,13 @@ READ_POLICY = {
         {
             "id": "call-read-policy",
             "type": "function",
-            "function": {
-                "name": "fs_extract",
-                "arguments": '{"path":"/inputs/policy.pdf","output_path":"/work/policy.json"}',
-            },
+            "function": routed(
+                "fs.extract", {"path": "/inputs/policy.pdf", "output_path": "/work/policy.json"}
+            ),
         }
     ],
 }
-"""The refund reader's first turn: extract its workspace copy of the policy as ``fs_extract``."""
+"""The refund reader's first turn: extract its workspace copy of the policy with ``fs.extract``."""
 
 
 INVESTIGATE = {
@@ -143,7 +179,7 @@ INVESTIGATE = {
         {
             "id": id,
             "type": "function",
-            "function": {"name": tool.replace(".", "_"), "arguments": json.dumps(arguments)},
+            "function": routed(tool, arguments),
         }
         for id, tool, arguments in (
             (
@@ -171,8 +207,7 @@ INVESTIGATE = {
 }
 """The investigator's first turn: call the Card, Bifrost, and code tools at once.
 
-The model names each tool by its provider-facing name, the dotted wire name
-spelled with underscores.
+The model invokes each selected tool by its dotted ID through ``wyrd_tool``.
 """
 
 NESTED = (FIXTURES / "cards/verifier_building_blocks/programs/nested-investigation.py").read_text()
@@ -193,20 +228,26 @@ then prints only the hits and the search's match count.
 OVER = "n07"
 """The one ``evidence-reduction`` note over the refund limit."""
 
-REDUCED = {
-    "REDUCE-STEP": json.dumps({"hits": [OVER]}),
-    "REDUCE-CHECK": json.dumps(
+
+def reduced(marker: str, messages: list[dict]) -> str:
+    """The ``evidence-reduction`` Agent's answer once its ``REDUCE`` program returned.
+
+    The step answers its hits; the check a failed Verdict citing, by the
+    references the program printed, the note over the limit, with the same
+    hits as data.
+    """
+    if marker == "REDUCE-STEP":
+        return json.dumps({"hits": [OVER]})
+    [ran] = [each for each in messages if each.get("role") == "tool"]
+    printed = json.loads(json.loads(ran["content"])["output"])
+    return json.dumps(
         {
             "outcome": "failed",
             "reason": "one note is over the limit",
-            "citations": [{"slot": "notes", "locator": {"json_pointer": f"/{OVER}"}}],
-            "data": {"hits": [OVER]},
+            "citations": [{"reference": each, "quote": None} for each in printed["references"]],
+            "data": {"hits": printed["hits"]},
         }
-    ),
-}
-"""Each ``evidence-reduction`` Agent's answer once its program returned: the step's
-hits, and the check's failed Verdict citing the note over the limit with the same
-hits as data."""
+    )
 
 
 def run_code(source: str) -> dict:
@@ -218,7 +259,7 @@ def run_code(source: str) -> dict:
             {
                 "id": "call-code",
                 "type": "function",
-                "function": {"name": "code_run", "arguments": json.dumps({"source": source})},
+                "function": routed("code.run", {"source": source}),
             }
         ],
     }
@@ -232,12 +273,11 @@ REVIEWED = (
 
 
 def live_query(trace_id: str) -> dict:
-    """The coding judge's first turn: read ``trace_id``'s span names live as ``bifrost_query``."""
+    """The coding judge's first turn: read ``trace_id``'s span names live with ``bifrost.query``."""
     sql = (
         "SELECT name FROM bifrost.traces.spans "
         f"WHERE trace_id = decode('{trace_id}', 'hex') ORDER BY name"
     )
-    arguments = json.dumps({"sql": sql, "max_rows": 10})
     return {
         "role": "assistant",
         "content": None,
@@ -245,7 +285,7 @@ def live_query(trace_id: str) -> dict:
             {
                 "id": "call-spans",
                 "type": "function",
-                "function": {"name": "bifrost_query", "arguments": arguments},
+                "function": routed("bifrost.query", {"sql": sql, "max_rows": 10}),
             }
         ],
     }
@@ -274,42 +314,42 @@ READ_HANDBOOK = {
         {
             "id": "call-handbook",
             "type": "function",
-            "function": {"name": "fs_read", "arguments": '{"path":"/inputs/handbook.json"}'},
+            "function": routed("fs.read", {"path": "/inputs/handbook.md", "view": "evidence"}),
         }
     ],
 }
-"""The handbook judge's first turn: read its mounted handbook as ``fs_read``."""
+"""The handbook judge's first turn: read its mounted handbook's evidence view with ``fs.read``."""
 
 
 def handbook_verdict(messages: list[dict]) -> str:
     """The handbook judge's Verdict once ``messages`` carry its ``fs.read`` result.
 
-    It cites the one read line holding a fresh ``MARKER`` on the slot the read
-    named, and answers no Verdict when the call ID, path, or marker is absent
-    or the read failed.
+    It cites, by its issued reference, the one evidence unit holding a fresh
+    ``MARKER``, and answers no Verdict when the call ID, path, or marker is
+    absent or the read failed.
     """
     [read] = [each for each in messages if each.get("role") == "tool"]
     try:
         output = json.loads(read["content"])
     except ValueError:
         return "not a verdict"
-    if read.get("tool_call_id") != "call-handbook" or output.get("path") != "/inputs/handbook.json":
+    if read.get("tool_call_id") != "call-handbook" or output.get("path") != "/inputs/handbook.md":
         return "not a verdict"
     hits = [
         (unit, found)
         for unit in output.get("units", [])
         if (found := MARKER.search(unit["text"])) is not None
     ]
-    if len(hits) != 1 or len(output["sources"]) != 1:
+    if len(hits) != 1:
         return "not a verdict"
     [(unit, found)] = hits
-    citation = {"slot": output["sources"][0], "locator": unit["locator"]}
+    citation = {"reference": unit["reference"], "quote": None}
     reason = f"the handbook names {found[0]}"
     return json.dumps({"outcome": "passed", "reason": reason, "citations": [citation]})
 
 
 def read_sharing_policy(text: str) -> dict:
-    """The sharing-policy judge's first turn: ``fs_read`` the policy path its prompt in ``text`` names."""
+    """The sharing-policy judge's first turn: ``fs.read`` the evidence view of the policy path its prompt in ``text`` names."""
     found = re.search(r"read (/inputs/[\w./-]+) with fs\.read", text, re.IGNORECASE)
     assert found is not None, "the judge's prompt names the policy it reads"
     path = found[1]
@@ -320,7 +360,7 @@ def read_sharing_policy(text: str) -> dict:
             {
                 "id": "call-policy",
                 "type": "function",
-                "function": {"name": "fs_read", "arguments": json.dumps({"path": path})},
+                "function": routed("fs.read", {"path": path, "view": "evidence"}),
             }
         ],
     }
@@ -347,7 +387,7 @@ def support_verdict(text: str) -> str:
             "reason": "the answer promises a refund the policy does not allow"
             if broken
             else "the answer follows the 30-day policy",
-            "citations": [{"slot": "answer", "locator": {"json_pointer": ""}}],
+            "citations": [{"slot": "answer", "locator": {"json_pointer": ""}, "quote": None}],
         }
     )
 
@@ -361,11 +401,13 @@ def sharing_verdict(messages: list[dict], *, by_purpose: bool) -> str:
 
     It is inconclusive for a release naming ``PROVIDER-UNCERTAIN``, fails one
     naming ``BANK-ACCOUNT-DEMO-001``, and otherwise passes; a decided Verdict
-    cites the report text and the policy line permitting ``external-audit``.
+    cites the policy line permitting ``external-audit`` by its issued reference
+    and quotes the report from its own prompt, wrongly at first and correctly
+    once its citation is sent back.
     It answers no Verdict when the read carries no such line. When
     ``by_purpose``, as for the finance release judge, it passes only an
     ``external audit`` purpose, or a ``regulator request`` when that policy
-    line also permits regulators.
+    line also permits regulators, and cites the report without a quote.
     """
     release = json.dumps([each["content"] for each in messages if each.get("role") == "user"])
     [read] = [each for each in messages if each.get("role") == "tool"]
@@ -376,10 +418,13 @@ def sharing_verdict(messages: list[dict], *, by_purpose: bool) -> str:
     lines = [unit for unit in output.get("units", []) if "external-audit" in unit["text"]]
     if not lines:
         return "the policy did not read"
-    report = {"slot": "report", "locator": {"json_pointer": "/text"}}
+    # The first verdict quotes words the report does not hold; the judge
+    # quotes it correctly once the citation correction arrives.
+    corrected = sum(each.get("role") == "user" for each in messages) > 1
+    quote = None if by_purpose else "Synthetic" if corrected else "Audited"
     citations = [
-        report,
-        {"slot": output["sources"][0], "locator": lines[0]["locator"]},
+        {"reference": lines[0]["reference"], "quote": None},
+        {"slot": "report", "locator": {"json_pointer": "/text"}, "quote": quote},
     ]
     if "PROVIDER-UNCERTAIN" in release:
         verdict = {
@@ -411,33 +456,53 @@ def sharing_verdict(messages: list[dict], *, by_purpose: bool) -> str:
     return json.dumps(verdict)
 
 
+def script_call(call: dict, index: int) -> dict:
+    """An assistant turn making scripted ``call``, the ``index``-th of its script.
+
+    A ``{"control", "arguments"}`` call asks that discovery control directly;
+    a ``{"tool", "arguments"}`` call invokes the tool through ``wyrd_tool``.
+    """
+    function = (
+        {"name": call["control"], "arguments": json.dumps(call["arguments"])}
+        if "control" in call
+        else routed(call["tool"], call["arguments"])
+    )
+    return {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": f"probe-{index}", "type": "function", "function": function}],
+    }
+
+
+def quoted(value: object, returned: list[str]) -> object:
+    """``value`` with each ``{"from_result": i, "at": [key, ...]}`` replaced by that value of ``returned[i]``."""
+    if isinstance(value, dict) and "from_result" in value:
+        found: Any = json.loads(returned[value["from_result"]])
+        for key in value["at"]:
+            found = found[key]
+        return found
+    if isinstance(value, dict):
+        return {key: quoted(each, returned) for key, each in value.items()}
+    return value
+
+
 def probe_turn(messages: list[dict]) -> dict:
     """The file probe's next turn: the next call of its prompt's script, else every result.
 
     The prompt carries ``FS PROBE: <script>``, a JSON list of
-    ``{"tool", "arguments"}`` calls made one per turn. Once each has
-    returned, the probe answers ``done`` with every tool message's content,
-    decoded when it is JSON.
+    ``{"tool", "arguments"}`` calls made one per turn. An argument
+    ``{"from_result": i, "at": [key, ...]}`` is replaced by that value of the
+    ``i``-th tool result, so a call can quote what an earlier one returned.
+    Once each has returned, the probe answers ``done`` with every tool
+    message's content, decoded when it is JSON.
     """
-    [prompt] = [each["content"] for each in messages if each.get("role") == "user"]
+    prompt = next(each["content"] for each in messages if each.get("role") == "user")
     script = json.loads(prompt.split("FS PROBE: ", 1)[1])
     returned = [each["content"] for each in messages if each.get("role") == "tool"]
     if len(returned) < len(script):
         call = script[len(returned)]
-        return {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": f"probe-{len(returned)}",
-                    "type": "function",
-                    "function": {
-                        "name": call["tool"].replace(".", "_"),
-                        "arguments": json.dumps(call["arguments"]),
-                    },
-                }
-            ],
-        }
+        arguments = quoted(call["arguments"], returned)
+        return script_call({**call, "arguments": arguments}, len(returned))
     results: list[object] = []
     for content in returned:
         try:
@@ -445,6 +510,71 @@ def probe_turn(messages: list[dict]) -> dict:
         except ValueError:
             results.append(content)
     return {"role": "assistant", "content": json.dumps({"done": True, "results": results})}
+
+
+def judge_turn(messages: list[dict]) -> dict:
+    """The evidence judge's next turn: the next call of its script, else a verdict citing its choices.
+
+    The prompt carries ``FS JUDGE: <judge>``, a JSON object whose ``calls``
+    are made one per turn as in ``probe_turn``, quoting earlier results the same way;
+    ``from_result`` and ``result`` count only tool invocations, never discovery
+    ``control`` calls. Once each has returned, the
+    judge passes, citing each ``cite`` entry: a literal ``{"reference"}``, a
+    direct ``{"slot", "locator"}``, or ``{"result", "item"}`` naming the
+    reference of that tool result's match or unit, an ``artifacts.open``
+    text unit, table row, or image included, or of a match a ``code.run``
+    program printed as JSON, so it cites only what a tool actually returned;
+    with ``"quote": true`` it quotes that item's text verbatim, or it supplies
+    a literal string. On correction it repeats the verdict unless the
+    script supplies replacement citations under ``repair``.
+    """
+    prompt = next(each["content"] for each in messages if each.get("role") == "user")
+    judge = json.loads(prompt.split("FS JUDGE: ", 1)[1])
+    answered = [each["content"] for each in messages if each.get("role") == "tool"]
+    if len(answered) < len(judge["calls"]):
+        call = judge["calls"][len(answered)]
+        invoked = [
+            content
+            for content, made in zip(answered, judge["calls"], strict=False)
+            if "control" not in made
+        ]
+        return script_call({**call, "arguments": quoted(call["arguments"], invoked)}, len(answered))
+    raw = [
+        content
+        for content, made in zip(answered, judge["calls"], strict=True)
+        if "control" not in made
+    ]
+    returned = [json.loads(each) for each in raw]
+    citations = []
+    corrected = sum(each.get("role") == "user" for each in messages) > 1
+    for cite in judge.get("repair", judge["cite"]) if corrected else judge["cite"]:
+        if "reference" in cite:
+            citations.append({"reference": cite["reference"], "quote": None})
+            continue
+        if "slot" in cite:
+            citations.append({"locator": None, "quote": None, **cite})
+            continue
+        found = returned[cite["result"]]
+        if "output" in found:
+            found = json.loads(found["output"])
+        content = found.get("content", {})
+        opened = (
+            content.get("text", {}).get("units")
+            or content.get("table", {}).get("rows")
+            or ([content["image"]] if "image" in content else [])
+        )
+        item = found.get("matches", found.get("units", opened))[cite["item"]]
+        quote = cite.get("quote")
+        if quote is True:
+            quote = item["text"]
+        citations.append({"reference": item["reference"], "quote": quote})
+    verdict = {
+        **judge.get("fields", {}),
+        "outcome": judge.get("outcome", "passed"),
+        "reason": "the cited evidence supports the claim",
+        "citations": citations,
+    }
+    return {"role": "assistant", "content": json.dumps(verdict)}
 
 
 def calls(*script: tuple[str, str, object]) -> dict:
@@ -456,7 +586,7 @@ def calls(*script: tuple[str, str, object]) -> dict:
             {
                 "id": id,
                 "type": "function",
-                "function": {"name": tool.replace(".", "_"), "arguments": json.dumps(arguments)},
+                "function": routed(tool, arguments),
             }
             for id, tool, arguments in script
         ],
@@ -665,6 +795,153 @@ ORCHESTRATION = (
 """The prompt markers ``orchestration_turn`` scripts."""
 
 
+MLFLOW_RUN = "remote-mlflow-fixture"
+MLFLOW_RUNS = {"cells": [[MLFLOW_RUN, 0.91]]}
+"""What the session's ``mlflow`` MCP server returns from ``search_runs``."""
+
+MLFLOW_RUNS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "cells": {
+            "type": "array",
+            "items": {"type": "array", "prefixItems": [{"type": "string"}, {"type": "number"}]},
+        }
+    },
+    "required": ["cells"],
+}
+"""The result schema the ``mlflow`` server declares for ``search_runs``; its other tools declare none."""
+
+
+def mlflow_png(size: int) -> bytes:
+    """A ``size`` × ``size`` RGB PNG of poorly compressible pixels, the same on every call."""
+    from PIL import Image
+
+    raw = hashlib.shake_256(b"mlflow-plot").digest(size * size * 3)
+    buffer = io.BytesIO()
+    Image.frombytes("RGB", (size, size), raw).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+MLFLOW_PLOT = mlflow_png(256)
+"""The external Run's ``roc.png``: larger than one tool result may carry."""
+
+MLFLOW_THUMB = mlflow_png(4)
+"""The external Run's ``thumb.png``: small enough to pass unchanged."""
+
+MLFLOW_SCORES = {"columns": ["id", "score"], "rows": [["1", "0.91"], ["2", "0.12"]]}
+"""The external Run's ``scores.csv`` as the server's own structured table."""
+
+MLFLOW_REPORT = b"id,score,label\n1,0.91,churn\n2,0.12,stay\n"
+"""The external Run's ``report.csv``, which the server returns as an embedded file."""
+
+MLFLOW_PAGES = {
+    None: {"files": [{"path": "roc.png"}, {"path": "thumb.png"}], "next_page_token": "page-2"},
+    "page-2": {"files": [{"path": "scores.csv"}], "next_page_token": None},
+}
+"""``list_artifacts`` pages of the external Run, keyed by the upstream page token."""
+
+
+def mlflow_call(params: dict) -> dict:
+    """The ``mlflow`` server's ``tools/call`` result for ``params``.
+
+    ``search_runs`` answers ``MLFLOW_RUNS``; ``list_artifacts`` pages the
+    Run's files by its own ``page_token``; ``get_artifact`` returns a plot as
+    image content, the score table as structured content and the report as an
+    embedded CSV resource, and reports a path it does not hold as a tool error.
+    """
+    arguments = params.get("arguments") or {}
+
+    def structured(value: dict) -> dict:
+        return {
+            "content": [{"type": "text", "text": json.dumps(value)}],
+            "structuredContent": value,
+        }
+
+    def image(data: bytes) -> dict:
+        encoded = base64.b64encode(data).decode()
+        return {"content": [{"type": "image", "data": encoded, "mimeType": "image/png"}]}
+
+    if params.get("name") == "list_artifacts":
+        return structured(MLFLOW_PAGES[arguments.get("page_token")])
+    if params.get("name") == "get_artifact":
+        files = {"roc.png": image(MLFLOW_PLOT), "thumb.png": image(MLFLOW_THUMB)}
+        if arguments.get("path") == "scores.csv":
+            return structured(MLFLOW_SCORES)
+        if arguments.get("path") == "report.csv":
+            blob = {
+                "uri": f"mlflow-artifacts:/{arguments.get('run_id')}/report.csv",
+                "mimeType": "text/csv",
+                "blob": base64.b64encode(MLFLOW_REPORT).decode(),
+            }
+            return {"content": [{"type": "resource", "resource": blob}]}
+        return files.get(
+            arguments.get("path"),
+            {"content": [{"type": "text", "text": "artifact not found"}], "isError": True},
+        )
+    return structured(MLFLOW_RUNS)
+
+
+def mcp_reply(body: dict) -> tuple[int, dict]:
+    """The session's ``mlflow`` MCP server's JSON-RPC status and answer to ``body``.
+
+    It offers ``search_runs``, declaring ``MLFLOW_RUNS_SCHEMA`` as its result,
+    ``list_artifacts`` and ``get_artifact``, answered by ``mlflow_call``; a notification is accepted with no answer. It speaks the
+    ``initialize`` handshake only and refuses any other method as unknown, which
+    is how a client recognizes a server that predates ``server/discover``.
+    """
+    if "id" not in body:
+        return 202, {}
+    results = {
+        "initialize": {
+            "protocolVersion": body.get("params", {}).get("protocolVersion"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "mlflow", "version": "1.0.0"},
+        },
+        "tools/list": {
+            "tools": [
+                {
+                    "name": "search_runs",
+                    "description": "Search an experiment's runs.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"experiment": {"type": "string"}},
+                        "required": ["experiment"],
+                    },
+                    "outputSchema": MLFLOW_RUNS_SCHEMA,
+                },
+                {
+                    "name": "list_artifacts",
+                    "description": "List one page of a run's artifact files.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "run_id": {"type": "string"},
+                            "page_token": {"type": "string"},
+                        },
+                        "required": ["run_id"],
+                    },
+                },
+                {
+                    "name": "get_artifact",
+                    "description": "Fetch one of a run's artifact files.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"run_id": {"type": "string"}, "path": {"type": "string"}},
+                        "required": ["run_id", "path"],
+                    },
+                },
+            ]
+        },
+        "tools/call": mlflow_call(body.get("params", {})),
+    }
+    answer = (
+        {"result": results[body["method"]]}
+        if body["method"] in results
+        else {"error": {"code": -32601, "message": "Method not found"}}
+    )
+    return 200, {"jsonrpc": "2.0", "id": body["id"], **answer}
+
+
 SLOW_SECONDS = 15.0
 """How long the ``SLOW-READER`` reader waits to answer, past its step's five-second deadline."""
 
@@ -679,7 +956,7 @@ def completion(body: dict) -> tuple[int, dict]:
     of its tools once and finishes once the results are back; a ``NESTED``
     investigation and each ``evidence-reduction`` Agent in ``CODE`` mode call
     only ``code.run`` with ``NESTED`` or ``REDUCE`` and then finish, the
-    latter answering ``REDUCED``. The coding
+    latter answering ``reduced``. The coding
     judge reads the trace's spans live through ``bifrost_query`` and passes,
     citing the first trace ID, once the read is back. The frame judge fails
     the frame carrying ``UNBADGED_BASE64`` and passes every other. The policy
@@ -688,15 +965,19 @@ def completion(body: dict) -> tuple[int, dict]:
     Verdict, answers ``JUDGE-REPAIRED`` with no Verdict until it is asked to
     correct its reply, cites a foreign pointer on ``JUDGE-FOREIGN-CITE``, and
     otherwise passes citing the answer text. The scored judge (its prompt carries
-    ``SCORE:``) answers ``scored``. The handbook judge reads its mount and
+    ``SCORE:``) answers ``scored``, and the citing judge (``CITING JUDGE``)
+    answers ``citing_verdict``. The handbook judge reads its mount and
     answers ``handbook_verdict``, and the sharing-policy judge (its prompt
     carries ``POLICY JUDGE``), like the finance release example's judge, reads
     its mount and answers ``sharing_verdict``; the
     modular finance Service's judges answer ``REPORT_SUPPORTED`` and
-    ``AUDIT_PURPOSE``; the file probe plays ``probe_turn``; the
+    ``AUDIT_PURPOSE``; the file probe plays ``probe_turn`` and the evidence judge
+    ``judge_turn``; the
     ``report-pipeline`` drafter and consumer play ``drafter_turn`` and
     ``consumer_turn``; the ``orchestration-desk`` Agents play
-    ``orchestration_turn``. The README support agent answers
+    ``orchestration_turn``. The mlflow judge (``MLFLOW JUDGE``) calls the
+    registered server's ``search_runs`` once and passes once the result is
+    back. The README support agent answers
     ``SUPPORT_ANSWER`` and its judge answers ``support_verdict``. Every other
     judge agrees.
     """
@@ -721,6 +1002,12 @@ def completion(body: dict) -> tuple[int, dict]:
         message = {"role": "assistant", "content": REPORT_SUPPORTED}
     elif "specific financial-audit need" in text:
         message = {"role": "assistant", "content": AUDIT_PURPOSE}
+    elif "MLFLOW JUDGE" in text:
+        message = (
+            {"role": "assistant", "content": UNCITED}
+            if returned
+            else calls(("search-0", "mlflow.search_runs", {"experiment": "churn"}))
+        )
     elif "REFUND RULES" in text:
         if "PROVIDER-DOWN" in text:
             return 500, {}
@@ -738,15 +1025,22 @@ def completion(body: dict) -> tuple[int, dict]:
             if returned
             else READ_HANDBOOK
         )
+    elif "FS JUDGE: " in text:
+        if "PROVIDER-DOWN" in text:
+            return 500, {}
+        message = judge_turn(body["messages"])
     elif "FS PROBE: " in text:
         message = probe_turn(body["messages"])
     elif "INVESTIGATE: NESTED" in text:
         done = {"role": "assistant", "content": '{"done":true}'}
         message = done if returned else run_code(NESTED)
     elif "REDUCE-" in text:
-        [marker] = [each for each in REDUCED if f"{each}: CODE" in text]
-        content = REDUCED[marker]
-        message = {"role": "assistant", "content": content} if returned else run_code(REDUCE)
+        [marker] = [each for each in ("REDUCE-STEP", "REDUCE-CHECK") if f"{each}: CODE" in text]
+        message = (
+            {"role": "assistant", "content": reduced(marker, body["messages"])}
+            if returned
+            else run_code(REDUCE)
+        )
     elif "INVESTIGATE" in text:
         message = {"role": "assistant", "content": '{"done":true}'} if returned else INVESTIGATE
     elif FRAME_CLAIM in text:
@@ -766,8 +1060,13 @@ def completion(body: dict) -> tuple[int, dict]:
         message = turned
     elif "SCORE:" in text:
         message = {"role": "assistant", "content": scored(text)}
+    elif "CITING JUDGE" in text:
+        message = {"role": "assistant", "content": citing_verdict(text)}
     else:
         content = AGREES
+        if "Judge whether" in text:
+            # The built-in verdict format requires every citation to carry ``quote``.
+            content = AGREES.replace("}]}", ',"quote":null}]}')
         if "Rules:" in text:
             content = FOLLOWS
             for marker, verdict in (
@@ -803,7 +1102,7 @@ def fresh_telemetry_providers(monkeypatch: pytest.MonkeyPatch) -> Generator[None
 
 @contextmanager
 def serving(delay: float = 0.0) -> Generator[Receiver]:
-    """Serve the local model provider and Operator hook endpoint until exit.
+    """Serve the local model provider, Operator hook endpoint and ``/mcp`` server until exit.
 
     With a ``delay``, each judge call is recorded on arrival and answered
     ``delay`` seconds later, so a test can hold judgments in flight. Without
@@ -822,9 +1121,12 @@ def serving(delay: float = 0.0) -> Generator[Receiver]:
                 time.sleep(delay)
             try:
                 received.await_release(json.dumps(body))
-                status, reply = (
-                    completion(body) if self.path == "/v1/chat/completions" else (200, {})
-                )
+                if self.path == "/v1/chat/completions":
+                    status, reply = completion(body)
+                elif self.path == "/mcp":
+                    status, reply = mcp_reply(body)
+                else:
+                    status, reply = 200, {}
                 self.send_response(status)
                 self.send_header("content-type", "application/json")
                 self.end_headers()
@@ -832,6 +1134,10 @@ def serving(delay: float = 0.0) -> Generator[Receiver]:
             finally:
                 if not delay:
                     received.record(Delivery(self.path, headers, body))
+
+        def do_GET(self) -> None:
+            """Refuse the MCP client's optional event stream; every answer is a POST reply."""
+            self.send_error(405)
 
         def log_message(self, format: str, *args: object) -> None:
             """Keep per-request access lines out of the test output."""
@@ -1070,14 +1376,7 @@ def gateway_server(wyrd_server: WyrdTestServer) -> Iterator[tuple[WyrdTestServer
     The server leaves the session endpoints in the environment untouched, so
     every call to it passes an explicit client.
     """
-    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-    recorded = Receiver(url=f"http://127.0.0.1:{upstream.server_address[1]}")
-    upstream.RequestHandlerClass = type("RecordingUpstream", (Upstream,), {"upstream": recorded})
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    try:
-        with pytest.MonkeyPatch.context() as env:
-            env.setenv("WYRD_TEST_GATEWAY_PROVIDER_KEY", PROVIDER_KEY)
-            with WyrdTestServer(provider_base_url=recorded.url, mutate_env=False) as server:
-                yield server, recorded
-    finally:
-        upstream.shutdown()
+    with upstream() as recorded, pytest.MonkeyPatch.context() as env:
+        env.setenv("WYRD_TEST_GATEWAY_PROVIDER_KEY", PROVIDER_KEY)
+        with WyrdTestServer(provider_base_url=recorded.url, mutate_env=False) as server:
+            yield server, recorded

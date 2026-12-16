@@ -1,0 +1,69 @@
+# TASK-005 independent behavior review
+
+Subject: base `512b8cbbab58d2043be9fb2c37a1506756d6d189`, candidate `b4e1ed3632c8190681773f67fa1d6f3e615e316b`. Read the actual two-dot diff and TASK-005 only at candidate HEAD. Source was not edited. This is discovery evidence for independent validation, not the final verdict.
+
+## Authority and scope
+
+Read root and applicable Python, TypeScript and docs AGENTS, the spec-driven workflow, maintainer-style, Rust/errors/agent-surfaces guides, TESTING, architecture authority map, relevant Artifact/Agent sections, and the approved Artifact tool design. The committed approved spec is revision 9; TASK-005 labels itself revision 10. The working-tree spec is revision 15 and has unrelated changes. The user's explicit decisions govern this review: tools are Agent-only, and an execution keeps its accepted authority until its deadline, with grant revocation effective at its next run. Neither the stale all-surfaces task paragraph nor working-tree grant semantics creates a blocker against those decisions. The remaining behavior below is already explicit in committed REQ-007 and REQ-013–016.
+
+Navigation: BuiltinTool contracts and hosted descriptor → HostedTools::open → Builtin::invoke_content → Invocation::{dispatch,list_files,download,open,original}; source resolution uses TenantEvidence/Workspace; Selection and wyrd-loader implement readers; ToolOutput carries media to the existing Agent/provider path. Tracking::{search,artifacts} remains the existing read owner. CodeGraph was consulted before source tracing. Independent domain and invariant reports own detailed custody/auth/resource/decoder review; this report retains coverage of the complete assignment and user-visible seams.
+
+## Requirement and scenario coverage
+
+| Requirement / existing scenario | Implementation and actual assertions inspected | Assessment |
+|---|---|---|
+| REQ-007, REQ-014; scenario 2 discover prior outputs | Hosted dispatch uses existing Tracking search/artifacts and unscoped MCP descriptor definitions. `test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output` publishes two real Runs with log_artifact, verifies latest recording-complete Run/source, exact output UID, an empty search, stable continuation after a third Run, receipt digest, workspace table cells delivered in provider messages, no overwrite and lost original mapping after mutation. The script's list_artifacts argument is supplied by the test after reading the producing Run ID, rather than dynamically interpreting an earlier model result. It still exercises the real query, storage and hosted consumers. | PASS for discovery, transfer and source identity tested; downstream accepted citations/retention remain uncovered below. |
+| REQ-013, REQ-015; scenario 1 mounted content | `Invocation::open` shares Selection for exact Artifact/workspace sources. Mounted image/table journey decodes captured provider image blocks, compares original PNG bytes and exact crop pixels, checks original Card UID/path/digest and ordered cells plus cursor, and proves no image before open. | PASS for tested image/CSV delivery. |
+| REQ-015–016; scenario 3 deferred CI | Queued GitHub event → waiting execution → public Evidence.publish → resumed probe → same mounted reader. Test checks input mismatch, wrong format, wrong commit remains waiting, matching publication, exact source digest/path/dimensions and conflict. New test does not decode provider pixels itself; scenario 1 independently exercises the same image transport. Existing deferred tests own tenant and deadline negatives. | PASS for new format-discovery seam; relevant unchanged dependency coverage belongs in final validation. |
+| REQ-015; scenario 4 supported selections | Mixed-format journey drives the real server and captures blue pixels of GIF frame 2, Auto, PDF text page 3, XLSX named sheet cells, HTML source, Markdown lines, CSV continuation and unsupported/oversized refusals. Parser tests cover GIF and XLSX. The advertised model schema excludes the new calls (B-01). PDF/TIFF image conversion is absent (B-02). | FAIL. |
+| REQ-016; scenario 4 pagination/bounds | Inventory asserts default 50, max 200, last five in path order and prefix cursor refusal; text/table continuation checks no gap/overlap. A single 20,000-row CSV is used, but no resource-accounting or full-download-budget-fails/open-succeeds assertion is supplied. Decoder/IO bounds and forged/stale cursors are assigned to invariant reviewer. | UNRESOLVED pending invariant report. |
+| REQ-014–016; scenario 5 custody/authority | Rust staging/storage tests and fresh-run revoked-principal Python journey are recorded in TASK-005. The Python assertion checks no new provider request after revocation. Its name mentions retention, but it starts a fresh execution and does not establish retained evidence rereading after compaction. Detailed transfer/tenant/accounting acceptance is assigned to domain reviewer. | UNRESOLVED pending domain report; original retention promise is not proved by this test. |
+| REQ-013, REQ-015–016; scenario 6 external source | Registered controlled MCP actually receives seven calls; test checks unchanged upstream pagination/structured table cells, thumbnail byte identity, downscaled plot reaching provider, exact Mcp UID/version/tool records and distinct delivered digests, missing-file error, no native import and denied get_artifact sends no upstream request/image. This proves direct remote result delivery, but does not implement external-file-source admission/open (B-03). | FAIL for external file source; PASS for tested direct MCP result path. |
+| REQ-015–016; citations, retention and post-compaction reread across scenarios 2/5/6 | OpenArtifactResult has source/original/digest/locations but no issued references. Invocation::open never uses EvidenceReferences or admits dynamically discovered evidence into check inputs. Existing Citation accepts original slot/locator only. All new probes are step actions returning results, not citation-requiring judges. Capture/missing-retention are explicitly unproved in TASK-005. Domain reviewer must reconcile custody evidence; independently discovered content cannot currently supply an accepted source citation (B-04). | FAIL for citation consumer seam; retention unresolved pending domain report. |
+
+## Proposed blocking findings
+
+### B-01 — INCORRECT: advertised open schema forbids the new selections
+
+- Authority: REQ-015 typed auto/image page/frame/table sheet/text selections; agent-surfaces requires truthful discoverable schemas.
+- Location: `crates/wyrd/wyrd-server/src/verification/hosted/tools.rs:1383–1417`, `Builtin::input_schema` and HostedTools registry construction at 276–284.
+- Starting condition/trigger: an Agent is offered artifacts.open and needs GIF frame 2, an XLSX named sheet, PDF text page, text range or Auto, all explicitly supported by this change.
+- Expected: its provider-visible schema advertises the actual accepted wire forms.
+- Actual: schema allows only an object selection containing image.crop or table.columns/limit/cursor. `additionalProperties:false` forbids image.page, table.sheet and text; selection.type=object rejects the literal string `"auto"`. Description still says CSV and image/table only. The parser accepts these forms, but discovery/schema-constrained generation cannot produce them as valid tool arguments.
+- Evidence: new mixed-format test supplies these out-of-schema calls through `probe_turn` → `script_call` in conftest.py, which copies script arguments without checking the advertised schema. No assertion checks tools sent to the provider.
+- Consequence: the main model-facing interface contradicts the successfully exercised parser path.
+- Smallest correction: update/reuse the shared request contract for the hosted descriptor and description; assert provider-visible schema accepts all supported request alternatives (including actual Auto wire form) and the existing hosted journey consumes them. No new client surface.
+
+### B-02 — MISSING: selected-page PDF/TIFF image conversion was replaced by refusal
+
+- Authority: REQ-015 explicitly says “Reuse supported image/tabular/document extractors with bounded selected-page PDF/TIFF conversion”; approved agent-evidence-tools design explicitly requires TIFF/PDF selected-page conversion where native image consumption is unavailable. Scenario 4 names multipage PDF/TIFF.
+- Location: `hosted/inspection.rs:104–108` permits image only for PNG/JPEG/GIF; `wyrd-spec/src/registry/inspection.rs:93–106` has no TIFF/read-kind image for PDF.
+- Trigger: a reviewer opens an actual plot/visual on one PDF/TIFF page.
+- Expected: bounded actual pixels from the selected page; text alone cannot inspect a plot's visual facts.
+- Actual/evidence: PDF image is refused with selection_kind, and the mixed-format test asserts that refusal. No TIFF representation/reader exists. Task's limitations record absence but do not amend approved behavior.
+- Why unsupported-format wording does not excuse this: the same paragraph explicitly names PDF/TIFF conversion before its general rule for unsupported formats/model routes. Treating the general limitation clause as authorization to omit these named required formats erases the specific promise. If the maintainer elects to exclude them, revise the approved behavior explicitly instead of accepting refusal as compliance.
+- Smallest correction: add bounded selected-page conversion at the shared reader owner and prove pixels/selection/source identity through a focused hosted journey plus reader bounds tests. Do not add OCR/browser execution.
+
+### B-03 — MISSING: external-file source is absent from artifacts.open
+
+- Authority: REQ-015 explicitly accepts “an invocation- and tenant-bound external file handle”; approved design's tagged source includes opaque external handles, distinct from arbitrary URLs.
+- Location: `wyrd-spec/src/registry/inspection.rs:174–185` ArtifactSource has only Artifact/Workspace; hosted/tools.rs:665–707 exhaustively handles those two sources; remote_output only converts direct upstream text/structured/image results.
+- Trigger: a registered MCP provides accessible file content/handle and the Agent needs a bounded crop/frame/table/text selection of it under the same reader.
+- Expected: admitted opaque source bound to invocation/tenant/integration and exact external identity, opened via existing bounded shared reader.
+- Actual: no external source form, admission or resolution exists. Scenario 6 upstream already emits image bytes and structured table cells; receiving those directly does not establish external handle/source support.
+- Consequence: a named approved input and its selection workflow are unavailable; upstream metadata or original content cannot be selected through artifacts.open.
+- Smallest correction: extend the existing source/custody and registered MCP boundaries to admit and resolve an accessible opaque external source, retaining server/tool/Run/file/digest and source authority; reuse Selection. Focused registered-tool → admitted source → open → provider test, plus foreign invocation/tenant refusal. No arbitrary fetch, automatic native Card/Run import or MLflow-specific adapter.
+
+### B-04 — MISSING: discovered Artifact opens do not reach the accepted citation path
+
+- Authority: REQ-015 returns citations/exact locations; REQ-016 retains consumed source references; existing approved tool design explicitly says server-issued references and dynamically consumed source custody. This is material to Wyrd verification, not a request for a new freeform citation format.
+- Location: hosted/tools.rs:664–746 constructs OpenArtifactResult without issuing EvidenceReferences; inspection contract's result at approximately 292–324 has no citation reference. Existing `Citation` at `wyrd-spec/src/verification/execution.rs:1867` accepts a slot only. `AgentExecutor` computes reachable slots from declared inputs/workspace (`blocks/agent.rs` around 634–644); engine classifies citations only against reachable original sources.
+- Trigger: a citation-requiring check discovers an output independently of its prebound inputs, opens its cells/plot and cites exactly that newly consumed source.
+- Expected: an accepted citation tied to the exact dynamically consumed original and its selected location.
+- Actual: open returns useful identity metadata, but does not register a source/issued reference with the existing citation owner. A newly discovered Artifact has no reachable declared slot. Probes exercise step actions and merely echo metadata, so no test reaches a citation-requiring judge.
+- Consequence: the review Agent can see a prior result but cannot support its verification judgment with an accepted citation to that discovered evidence.
+- Smallest correction: extend existing evidence admission/reference/citation owners for dynamically consumed sources, preserving exact identity/digest/location; prove the real check returns an accepted citation and rejects unconsumed/foreign sources. Avoid a parallel citation/capture pipeline.
+
+## Evidence limits
+
+Read executable assertions and recorded task execution evidence. No new build/test was run: workspace Cargo.toml/Cargo.lock and spec are dirty with unrelated work, so executing the existing environment would not independently bind results to the pinned candidate. TASK-005 reports individual GREEN commands, loader/spec tests, hosted lib 50/50 and pg_hosted_artifacts 21/21; the caller additionally reports 56 Python journeys and mandatory gates. Those are implementation execution records, not fresh reviewer execution. Historical RED is not an acceptance criterion. No claim is made that a test was rerun or that the unmeasured memory/capture promises pass. Candidate identity must be rechecked before final verdict.

@@ -1,0 +1,73 @@
+.wyrd-version-diff-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 2px 0 6px;
+  font: 12px var(--font-mono);
+  cursor: pointer;
+}
+/* A flex summary drops the native marker, so the open state is drawn here. */
+.wyrd-version-diff-summary::before {
+  content: '▸';
+  color: var(--muted);
+}
+.wyrd-version-diff-change[open] > .wyrd-version-diff-summary::before {
+  content: '▾';
+}
+.wyrd-version-diff-summary:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}
+.wyrd-version-diff-field {
+  color: var(--text);
+}
+.wyrd-version-diff-change [data-count='added'],
+.wyrd-version-diff-change [data-line='added'] {
+  color: var(--ok-text);
+}
+.wyrd-version-diff-change [data-count='removed'],
+.wyrd-version-diff-change [data-line='removed'] {
+  color: var(--danger-text);
+}
+.wyrd-version-diff-change [data-line] {
+  display: block;
+  border-left: 2px solid transparent;
+  padding-left: 6px;
+}
+.wyrd-version-diff-change [data-line='same'],
+.wyrd-version-diff-change [data-line='gap'] {
+  color: var(--muted);
+}
+.wyrd-version-diff-change [data-line='gap'] {
+  font-style: italic;
+}
+.wyrd-version-diff-change [data-line='removed'] {
+  border-left-color: var(--danger);
+  background: var(--danger-soft);
+}
+.wyrd-version-diff-change [data-line='added'] {
+  border-left-color: var(--ok);
+}
+/* `:where` keeps the cell rules below the Panel body's own, as the source's bare `th`/`td` selectors were. */
+.wyrd-version-diff-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 12px var(--font-mono);
+}
+:where(.wyrd-version-diff-table) th,
+:where(.wyrd-version-diff-table) td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+:where(.wyrd-version-diff-table) th {
+  color: var(--muted);
+  font-weight: 500;
+}
+.wyrd-version-diff-table tr[aria-current] td {
+  background: var(--surface-hover);
+}
+.wyrd-version-diff-pages {
+  display: flex;
+  gap: 16px;
+}

@@ -105,6 +105,7 @@ fields!(Agent [card.spec] {
     one prompt: FieldValue = "prompt";
     one execution_route: FieldValue = "execution_route";
     list tool_names, add_tool_name: Value = "tool_names";
+    list tool_sources, add_tool_source: FieldValue = "tool_sources";
     one run_config: FieldValue = "run_config";
     list verified_by, add_verified_by: Binding = "verified_by";
 });
@@ -142,9 +143,8 @@ fields!(Data [card.spec] {
 });
 
 card_kind!(
-    /// An Experiment Card: the targets and parameters of a set of runs,
-    /// with their summary metrics and best run. A heavy Card, it is
-    /// registered before any graph that references it.
+    /// An Experiment Card: the targets and parameters of a set of Runs. A
+    /// heavy Card, it is registered before any graph that references it.
     Experiment => Experiment
 );
 
@@ -153,23 +153,19 @@ fields!(Experiment [card.spec] {
     one description: Value = "description";
     list target_refs, add_target_ref: FieldValue = "target_refs";
     map default_parameters, add_default_parameter: Value = "default_parameters";
-    list run_refs, add_run_ref: Value = "run_refs";
-    list summary_metrics, add_summary_metric: Value = "summary_metrics";
-    one best_run_ref: Value = "best_run_ref";
     list card_refs, add_card_ref: FieldValue = "card_refs";
     map details, add_detail: Value = "details";
 });
 
 card_kind!(
-    /// An Mcp Card: an MCP server and the tools it exposes.
+    /// An Mcp Card: one external Streamable HTTP MCP connection.
     Mcp => Mcp
 );
 
 fields!(Mcp [card.spec] {
     one description: Value = "description";
-    one server_name: Value = "server_name";
     one transport: Value = "transport";
-    list tool_refs, add_tool_ref: FieldValue = "tool_refs";
+    one url: Value = "url";
     list scopes, add_scope: Value = "scopes";
     map details, add_detail: Value = "details";
 });
@@ -234,14 +230,6 @@ impl Artifact {
         let mut artifact = Self::new(name, version).artifact_kind("file");
         artifact.card.source = Some(path.as_ref().to_path_buf());
         artifact
-    }
-
-    /// Set whether supported documents are extracted beside their originals
-    /// when the local source is published.
-    #[must_use]
-    pub fn extract(mut self, extract: bool) -> Self {
-        self.card.extract = extract;
-        self
     }
 
     /// Select the fixed file or directory prefix `path` of this Artifact,

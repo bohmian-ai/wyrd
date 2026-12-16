@@ -11,7 +11,7 @@ use arrow::datatypes::{Field, TimeUnit};
 use crate::tables::fields::{CanonicalField, CanonicalType, canonical_arrow_fields};
 use wyrd_spec::vala::{
     ACT_PRINCIPAL_ID, RUN_ID, SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, WORKLOAD_CARD_UID,
-    WYRD_INGESTED_AT, WYRD_REQUEST_ID,
+    WYRD_INGESTED_AT, WYRD_REQUEST_ID, WYRD_ROW_ID,
 };
 
 /// How a managed column's value relates to one accepted batch.
@@ -23,6 +23,8 @@ pub enum ManagedScope {
     Request,
     /// The admission instant.
     Time,
+    /// Per-row server identity stamped fresh at admission; volatile across retries.
+    Row,
 }
 
 /// One server-managed column: its physical declaration and its scope.
@@ -57,12 +59,21 @@ impl ManagedColumn {
             scope: ManagedScope::Time,
         }
     }
+
+    /// Declare one non-null 16-byte row-scoped identifier column.
+    const fn row_id(name: &'static str) -> Self {
+        Self {
+            field: CanonicalField::meta(name, CanonicalType::FixedSizeBinary(16), false),
+            scope: ManagedScope::Row,
+        }
+    }
 }
 
 /// Every server-managed column, in physical order; every table appends all
 /// of them after its own fields.
 ///
-/// Correlation columns come first, then the request and ingestion time:
+/// Correlation columns come first, then the request, ingestion time, and row
+/// identity:
 ///
 /// - `workload_card_uid`: the validated exact Service release the work ran
 ///   under, null without proof;
@@ -72,7 +83,9 @@ impl ManagedColumn {
 /// - `act_principal_id`: the principal that performed it;
 /// - `wyrd_request_id`: the request that wrote the row, the join key to audit;
 /// - `wyrd_ingested_at`: when Wyrd accepted the row, read once per batch from
-///   `PostgreSQL` and never caller-supplied.
+///   `PostgreSQL` and never caller-supplied;
+/// - `wyrd_row_id`: unique non-null 16-byte UUIDv7 stamped per row at Scribe
+///   admission, monotonic within a batch and volatile across retries.
 ///
 /// Tenant ownership is not a column: every Parquet file proves it in footer
 /// metadata. Field ids are assigned by each registered Iceberg table, never
@@ -85,6 +98,7 @@ pub static MANAGED_COLUMNS: &[ManagedColumn] = &[
     ManagedColumn::identity(ACT_PRINCIPAL_ID, false, ManagedScope::Correlation),
     ManagedColumn::identity(WYRD_REQUEST_ID, false, ManagedScope::Request),
     ManagedColumn::time(WYRD_INGESTED_AT),
+    ManagedColumn::row_id(WYRD_ROW_ID),
 ];
 
 /// Report whether `name` is a server-managed column.
@@ -153,12 +167,12 @@ pub fn canonical_physical_fields(declared: &[CanonicalField]) -> Vec<Field> {
 mod tests {
     use super::*;
 
-    /// Every table appends the seven-field envelope in declared order.
+    /// Every table appends the eight-field envelope in declared order.
     ///
     /// # Panics
     ///
     /// Panics when the order changes, a retired column reappears, or an
-    /// envelope field's nullability differs from the contract.
+    /// envelope field's type or nullability differs from the contract.
     #[test]
     fn observation_policy_appends_every_managed_column_in_order() {
         let fields = ensure_managed_columns(vec![]);
@@ -176,8 +190,18 @@ mod tests {
                 (ACT_PRINCIPAL_ID, false),
                 (WYRD_REQUEST_ID, false),
                 (WYRD_INGESTED_AT, false),
+                (WYRD_ROW_ID, false),
             ]
         );
+        let row_id = fields
+            .iter()
+            .find(|field| field.name() == WYRD_ROW_ID)
+            .expect("wyrd_row_id is in the managed envelope");
+        assert_eq!(
+            row_id.data_type(),
+            &arrow::datatypes::DataType::FixedSizeBinary(16)
+        );
+        assert!(!row_id.is_nullable());
         assert!(
             !is_managed_column("card_uid"),
             "the retired name is ordinary"
@@ -219,6 +243,7 @@ mod tests {
         assert!(is_reserved_column("wyrd_batch_id"));
         assert!(is_reserved_column(SUB_PRINCIPAL_ID));
         assert!(is_reserved_column(ACT_PRINCIPAL_ID));
+        assert!(is_reserved_column(WYRD_ROW_ID));
         assert!(!is_reserved_column("value"));
         assert!(is_correlation_column(WORKLOAD_CARD_UID));
         assert!(is_correlation_column(RUN_ID));
@@ -226,6 +251,7 @@ mod tests {
         assert!(is_correlation_column(ACT_PRINCIPAL_ID));
         assert!(!is_correlation_column(WYRD_REQUEST_ID));
         assert!(!is_correlation_column(WYRD_INGESTED_AT));
+        assert!(!is_correlation_column(WYRD_ROW_ID));
     }
 
     /// Canonical tables declare the managed columns with no metadata.

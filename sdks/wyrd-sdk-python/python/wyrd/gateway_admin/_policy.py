@@ -8,19 +8,32 @@ if TYPE_CHECKING:
     from typing_extensions import NotRequired
 
 GatewayOperation = Literal[
-    "chat_completions", "responses", "embeddings", "images", "audio", "batches", "system_one"
+    "chat_completions",
+    "responses",
+    "embeddings",
+    "images",
+    "audio",
+    "batches",
+    "system_one",
+    "decisions",
 ]
 """``"system_one"`` is Jev's ``POST /v1/systemone`` question answering, served
-only by the ``"jev"`` adapter."""
+only by the ``"jev"`` adapter; ``"decisions"`` is Google's
+``POST /v1beta/decisions`` question answering, served only by the
+``"gemini"`` adapter."""
 ProviderCredentialState = Literal["active", "revoked"]
 GatewayCaptureMode = Literal["disabled", "metadata", "payload"]
-"""``"disabled"`` publishes nothing to Bifrost, ``"metadata"`` publishes call
-metadata only, and ``"payload"`` adds the selected redacted payload fields."""
+"""Call metadata is recorded under every mode; ``"disabled"`` and
+``"metadata"`` capture no content, and ``"payload"`` adds the selected redacted
+payload fields."""
 GatewayPayloadField = Literal["request", "response"]
-GatewayBudgetPeriod = Literal["calendar_day_utc", "calendar_month_utc"]
+AccountingPeriod = Literal["calendar_day_utc", "calendar_month_utc"]
+BudgetExhaustionAction = Literal["allow_and_report", "reject"]
+"""What admission does once a budget is exhausted: ``"allow_and_report"``
+admits the work and reports the budget; ``"reject"`` refuses new covered work."""
 UnknownCostPolicy = Literal["reject", "allow_unpriced"]
 """Admission of a call whose cost cannot be bounded: ``"reject"`` refuses it;
-``"allow_unpriced"`` admits it as unpriced when no budget applies."""
+``"allow_unpriced"`` admits it as unpriced unless a ``"reject"`` budget covers it."""
 
 
 class ModelRef(TypedDict):
@@ -134,12 +147,14 @@ ProviderAdapter = (
 
 ``"openai"``, ``"anthropic"``, ``"gemini"``, and ``"jev"`` require a credential
 for the provider of the same name. OpenAI-protocol adapters serve every operation except
-``system_one``; the Anthropic, Gemini, and Vertex adapters serve
-``chat_completions`` only. The Jev adapter serves ``system_one``, typed
+``system_one`` and ``decisions``; the Anthropic and Vertex adapters serve
+``chat_completions`` only, and the Gemini adapter serves ``chat_completions``
+and ``decisions``, typed ``{"model", "input", "questions"}`` requests answered
+by typed ``answers`` and Google's usage. The Jev adapter serves ``system_one``, typed
 ``{"model", "state", "questions"}`` requests answered by typed ``answers``, and
 a ``chat_completions`` pass-through whose last user message is the JSON text of
 ``{"state", "questions"}`` and whose answer content is Jev's answer as JSON.
-Jev calls carry no usage bound, so a tenant budget or token limit refuses them.
+Jev calls carry no usage bound, so a rejecting budget or token limit refuses them.
 """
 
 
@@ -311,18 +326,21 @@ class GatewayLimit(TypedDict):
 
 
 class GatewayBudget(TypedDict):
-    """Spending budget for one subject and period.
+    """Spending budget for one subject, target, and period.
 
     ``amount`` is a positive decimal string such as ``"100.50"`` and
     ``currency`` an ISO-4217 code of three uppercase letters. Budgets and
     active pricing must share one currency; at most one budget exists per
-    subject and period.
+    subject, target, and period. An omitted ``on_exhaustion`` reports without
+    refusing; only ``"reject"`` refuses new covered calls.
     """
 
     subject: GatewayPolicySubject
-    period: GatewayBudgetPeriod
+    target: GatewayPolicyTarget
+    period: AccountingPeriod
     amount: str
     currency: str
+    on_exhaustion: NotRequired[BudgetExhaustionAction]
 
 
 class GatewayPriceRate(TypedDict):
@@ -330,12 +348,15 @@ class GatewayPriceRate(TypedDict):
 
     ``dimension`` (such as ``input_tokens``) and ``unit`` (such as
     ``1m_tokens``) are each 1 to 128 bytes; ``price`` is a non-negative
-    decimal string per unit.
+    decimal string per unit. ``min_input_tokens`` makes the rate tiered: of a
+    dimension's rates, the one with the greatest threshold not above the
+    call's ``input_tokens`` applies, and absent means zero.
     """
 
     dimension: str
     unit: str
     price: str
+    min_input_tokens: NotRequired[int]
 
 
 class GatewayModelPricing(TypedDict):
@@ -359,13 +380,17 @@ class GatewayGovernancePolicy(TypedDict):
     """Tenant limits, budgets, pricing, and unknown-cost admission.
 
     The default policy has no limits, budgets, or active pricing and
-    ``unknown_cost`` ``"allow_unpriced"``.
+    ``unknown_cost`` ``"allow_unpriced"``. ``catalog_revision`` is
+    server-managed: a policy with a budget or ``"reject"`` pins the price
+    catalog revision active when it is stored, so enforcement changes only
+    when the policy changes; a submitted value is ignored.
     """
 
     limits: list[GatewayLimit]
     budgets: list[GatewayBudget]
     pricing: list[GatewayModelPricing]
     unknown_cost: UnknownCostPolicy
+    catalog_revision: NotRequired[str]
 
 
 class GatewayCapturePolicyWrite(TypedDict):
@@ -389,3 +414,129 @@ class GatewayCapturePolicy(TypedDict):
     mode: GatewayCaptureMode
     payload_fields: list[GatewayPayloadField]
     version: int
+
+
+GatewayCatalogState = Literal["current", "stale", "unavailable"]
+"""``"current"`` refreshed within two intervals, ``"stale"`` serves a last-good
+revision older than that, ``"unavailable"`` has no validated revision."""
+GatewayPriceSource = Literal["tenant", "catalog"]
+GatewayQuotaMeasure = Literal[
+    "requests_per_minute", "tokens_per_minute", "concurrent_calls", "spend"
+]
+
+
+class GatewayPriceCatalogStatus(TypedDict):
+    """Source, revision, and age of the background price catalog.
+
+    Timestamps are RFC 3339 strings; ``revision``, ``fetched_at``,
+    ``last_attempt_at``, and ``last_error`` are ``None`` when unknown.
+    ``last_error`` is a closed reason such as ``"fetch"`` or ``"invalid"``.
+    """
+
+    source: str
+    state: GatewayCatalogState
+    revision: str | None
+    fetched_at: str | None
+    last_attempt_at: str | None
+    last_error: str | None
+    refresh_interval_seconds: int
+
+
+class GatewayPriceInForce(TypedDict):
+    """The price one valuation uses for a model now.
+
+    ``version`` is the tenant pricing version or ``catalog:<revision>``.
+    """
+
+    source: GatewayPriceSource
+    version: str
+    currency: str
+    rates: list[GatewayPriceRate]
+
+
+class GatewayModelPriceView(TypedDict):
+    """Analytics and enforcement prices of one model; ``None`` is unpriced."""
+
+    model: ModelRef
+    analytics: GatewayPriceInForce | None
+    enforcement: GatewayPriceInForce | None
+
+
+class _LimitQuotaScope(TypedDict):
+    subject: GatewayLimitSubject
+    target: GatewayPolicyTarget
+
+
+class _BudgetQuotaScope(TypedDict):
+    subject: GatewayPolicySubject
+    target: GatewayPolicyTarget
+    period: AccountingPeriod
+
+
+class LimitQuotaScope(TypedDict):
+    """A rate or concurrency limit's quota."""
+
+    limit: _LimitQuotaScope
+
+
+class BudgetQuotaScope(TypedDict):
+    """A spending budget's quota."""
+
+    budget: _BudgetQuotaScope
+
+
+GatewayQuotaScope = LimitQuotaScope | BudgetQuotaScope
+
+
+class GatewayQuotaView(TypedDict):
+    """Configured limit, consumption, remaining allowance, and reset of one quota.
+
+    Quantities are decimal strings. ``consumed`` and ``remaining`` are ``None``
+    when the answering server holds no usable view. Consumption is approximate
+    across servers (``approximate`` is always true) and ``refreshed_at`` names
+    when the view of other servers was refreshed. ``refusal_code`` is the
+    stable error a covered call meets once the quota is exhausted, or ``None``
+    for a budget that reports spend past its amount without refusing.
+    """
+
+    scope: GatewayQuotaScope
+    measure: GatewayQuotaMeasure
+    limit: str
+    consumed: str | None
+    remaining: str | None
+    currency: str | None
+    resets_at: str | None
+    refusal_code: str | None
+    refreshed_at: str | None
+    approximate: bool
+
+
+class GatewayDeploymentHealthView(TypedDict):
+    """One deployment's cooldown on the answering server only."""
+
+    deployment: str
+    cooling_down: bool
+
+
+class GatewayRecordingHealth(TypedDict):
+    """The answering server's call metadata recording counts since it started."""
+
+    staged: int
+    dropped: int
+    last_staged_at: str | None
+    last_dropped_at: str | None
+    last_drop_reason: str | None
+
+
+class GatewayStatusView(TypedDict):
+    """Tenant Gateway status as one server's enforcement owners hold it.
+
+    Provider-side rate limits are not tenant quotas and are not reported.
+    """
+
+    catalog: GatewayPriceCatalogStatus
+    enforcement_catalog_revision: str | None
+    prices: list[GatewayModelPriceView]
+    quotas: list[GatewayQuotaView]
+    deployments: list[GatewayDeploymentHealthView]
+    recording: GatewayRecordingHealth

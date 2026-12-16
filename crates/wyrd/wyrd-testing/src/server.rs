@@ -479,6 +479,8 @@ pub struct WyrdTestServerBuilder {
     auth_verify_settings: Option<WyrdAuthVerifySettings>,
     trusted_issuer_configs: Vec<IssuerEntry>,
     workload_binding_configs: Vec<WorkloadBindingEntry>,
+    /// `Mcp` Card files registered at startup for the fixture tenant.
+    mcp_registration_cards: Vec<std::path::PathBuf>,
     forge_interval: Duration,
     /// Executor slots composed into the production Forge worker.
     wal_sync_delay: Duration,
@@ -537,6 +539,11 @@ pub struct WyrdTestServerBuilder {
     github: Option<crate::github::GithubAppMock>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
+    /// Whether the server self-collects its safe platform diagnostics.
+    self_collect_server_traces: bool,
+    /// The platform metrics backend the server reads fleet history from,
+    /// boxed so the rarely set backend does not enlarge every builder future.
+    platform_metrics: Option<Box<wyrd_server::config::PlatformMetricsConfig>>,
     /// Optional production-shaped Oracle server identity and peer trust paths.
     /// Peer identity for this server; provisioned by the builder when absent.
     peer_tls: Option<TestBifrostPeerTls>,
@@ -567,6 +574,11 @@ pub struct WyrdTestServerBuilder {
     /// variable, which is what every journey that never resolves a Vault
     /// credential wants.
     gateway_vault_backend: Option<(Url, String)>,
+    /// Price catalog config of the attached gateway; `None` points the
+    /// refresh at an unreachable local address so offline tests never reach
+    /// the public catalog. Boxed so the builder, which journeys hold across
+    /// awaits, stays small.
+    gateway_price_catalog: Option<Box<wyrd_server::config::GatewayPriceCatalogConfig>>,
     /// Replace the serve task with a cancellation-resistant test task.
     stalled_drain_for_test: Option<Arc<AtomicBool>>,
     /// Optional bounded drain budget copied into the bound server's config.
@@ -675,6 +687,7 @@ impl Default for WyrdTestServerBuilder {
             auth_verify_settings: None,
             trusted_issuer_configs: Vec::new(),
             workload_binding_configs: Vec::new(),
+            mcp_registration_cards: Vec::new(),
             forge_interval: Duration::from_mins(1),
             wal_sync_delay: Duration::ZERO,
             scribe_admission: None,
@@ -705,6 +718,8 @@ impl Default for WyrdTestServerBuilder {
             github: None,
             social: None,
             trusted_ingress: None,
+            self_collect_server_traces: false,
+            platform_metrics: None,
             peer_tls: None,
             peer_tls_root: None,
             peer_bind: None,
@@ -717,6 +732,7 @@ impl Default for WyrdTestServerBuilder {
             limits: None,
             gateway_endpoints: None,
             gateway_vault_backend: None,
+            gateway_price_catalog: None,
             stalled_drain_for_test: None,
             shutdown_drain_for_test: None,
             postgres_proxy_for_test: None,
@@ -938,7 +954,8 @@ impl WyrdTestServer {
     /// supervised Forge task exists, as the bound serve task would) against a
     /// `budget` deadline, whose failure path aborts every selected role, and
     /// falls back to [`Bifrost::abort`] when that shutdown does not finish in
-    /// time. A zero `budget` skips the graceful Bifrost drain and aborts
+    /// time, then shuts the verification submission outbox down and joins its
+    /// writer, as the serve task does. A zero `budget` skips the graceful Bifrost drain and aborts
     /// directly. The abort is awaited to completion without a deadline: it is
     /// the fence that guarantees no governed storage request or retained
     /// loader is still live, so the owner is marked settled only after a clean
@@ -983,9 +1000,9 @@ impl WyrdTestServer {
                 }
             }
         }
+        let deadline = tokio::time::Instant::now() + budget;
         if !self.bifrost_settled {
             let bifrost = &self.inner.state.bifrost;
-            let deadline = tokio::time::Instant::now() + budget;
             if matches!(self.mode, Mode::InProcess) && !budget.is_zero() {
                 // No serve task runs this drain, so follow its order here:
                 // write the Scribe outbox while Scribe still accepts, then
@@ -1007,7 +1024,18 @@ impl WyrdTestServer {
                 tracing::warn!("Bifrost did not drain within the teardown budget; awaiting abort");
                 bifrost.abort();
             }
+            // As the serve task does: queue what the submission outbox holds,
+            // then join its writer, whose sink holds the Scribe outbox.
+            self.inner
+                .state
+                .verification
+                .submissions()
+                .shutdown(deadline.into_std())
+                .await;
             self.bifrost_settled = true;
+        }
+        if !budget.is_zero() {
+            let _ = tokio::time::timeout_at(deadline, self.inner.state.postgres.close()).await;
         }
         outcome
     }
@@ -1047,10 +1075,13 @@ impl WyrdTestServer {
         if builder.bind_addrs.is_none() {
             builder.bind_addrs = Some((reserve_loopback_addr()?, reserve_loopback_addr()?));
         }
-        Box::pin(builder.start_with_resources(fixture, storage, storage_root))
-            .await?
-            .bind()
-            .await
+        on_shared_runtime(move || async move {
+            Box::pin(builder.start_with_resources(fixture, storage, storage_root))
+                .await?
+                .bind()
+                .await
+        })
+        .await
     }
 
     /// Start `builder` as a second in-process replica over this server's
@@ -1323,6 +1354,37 @@ impl WyrdTestServer {
         usize::from(self.serve_handle.is_some())
     }
 
+    /// Stage one server span write for `tenant` on the process Scribe outbox,
+    /// the write the server's tenant span sink and its platform diagnostic
+    /// writer stage, carrying a caller-chosen span.
+    ///
+    /// A journey uses it to place spans at instants the server's own clock
+    /// cannot produce, such as diagnostics older than their retention, and
+    /// then reads them back through the production Scribe, Forge and query
+    /// paths. The write is delivered in the background like every staged
+    /// write; [`Self::settle_bifrost_outbox`] waits for it.
+    ///
+    /// # Panics
+    /// Never in practice: the write's permit comes from a fresh one-permit
+    /// semaphore.
+    pub fn stage_server_spans_for_test(
+        &self,
+        tenant: DataTenantId,
+        spans: wyrd_tonic::otlp::trace::v1::ResourceSpans,
+    ) {
+        let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("a fresh semaphore grants its only permit");
+        self.inner.state.bifrost.scribe_outbox().stage(
+            tenant,
+            wyrd_server::scribe_outbox::ScribeWrite::ServerSpans {
+                attribution: Attribution::unresolved(),
+                spans: Box::new(spans),
+                permit,
+            },
+        );
+    }
+
     /// Wait until every write staged on the server's Scribe outbox has reached Scribe.
     ///
     /// Audit decisions, gateway captures, and Verifier results are staged on
@@ -1390,6 +1452,46 @@ impl WyrdTestServer {
             ))
         })?
         .map_err(|error| WyrdTestServerError::Flush(error.to_string()))
+    }
+
+    /// Publish every accepted row, then record and publish its usage, so a
+    /// following usage read reports it.
+    ///
+    /// Flushes accepted rows (which directly emits `usage_hourly` on
+    /// publication), runs one [`StorageReconciler`] pass into
+    /// `bifrost.system.storage_hourly` and `wyrd.tenant_storage_summary`,
+    /// syncs real-time ingress budget totals and the Scribe watermark, and
+    /// flushes the emitted usage/storage rows to published visibility.
+    ///
+    /// # Errors
+    /// Returns flush or sync errors when the pod has no operator pool or
+    /// publication fails.
+    ///
+    /// [`StorageReconciler`]: wyrd_server::components::storage::reconciler::StorageReconciler
+    pub async fn project_usage(&self) -> Result<(), WyrdTestServerError> {
+        use wyrd_server::components::storage::reconciler::StorageReconciler;
+        self.flush_bifrost().await?;
+        let operator = self.inner.state.postgres.operator_pool().ok_or_else(|| {
+            WyrdTestServerError::Flush("the pod owns no operator pool".to_owned())
+        })?;
+        StorageReconciler::new(self.inner.state.clone(), operator.clone())
+            .tick()
+            .await;
+        let local_scribe = self
+            .inner
+            .state
+            .bifrost
+            .scribe()
+            .map(|s| (s.node_id(), std::sync::Arc::clone(s.scribe_impl())));
+        let scribe_ref = local_scribe.as_ref().map(|(id, s)| (*id, s));
+        self.inner
+            .state
+            .tenant_policies
+            .ingress_budget()
+            .sync_once(&operator, Some(&operator), scribe_ref)
+            .await
+            .map_err(WyrdTestServerError::Flush)?;
+        self.flush_bifrost().await
     }
 
     /// Freeze every writable generation into an immutable staged member.
@@ -1602,6 +1704,29 @@ impl WyrdTestServer {
         self.inner
             .query_stream_fault
             .set_next(QueryStreamFault::EofAfterBatch);
+    }
+
+    /// Lose the next executed profile's query-history recording while the
+    /// query and its terminal profile complete unchanged.
+    ///
+    /// # Errors
+    /// Returns an error when this server composes no Oracle.
+    pub fn lose_next_query_profile_recording(&self) -> Result<(), WyrdTestServerError> {
+        self.inner
+            .state
+            .bifrost_query()
+            .ok_or_else(|| WyrdTestServerError::Io("server composes no Oracle".to_owned()))?
+            .engine()
+            .lose_next_profile_recording_for_test();
+        Ok(())
+    }
+
+    /// Bound this server's query-history visibility to `retention` instead
+    /// of the configured whole days, so a journey can observe expiry.
+    pub fn set_query_profile_retention_for_test(&self, retention: Duration) {
+        self.inner
+            .query_stream_fault
+            .set_profile_retention(retention);
     }
 
     /// Stall the next query after its schema frame using test-tier notifications.
@@ -2009,6 +2134,33 @@ impl WyrdTestServer {
         namespace: BifrostNamespace,
         table_name: &str,
     ) -> Result<BTreeSet<String>, WyrdTestServerError> {
+        fn collect_leaf_paths(
+            prefix: &str,
+            data_type: &arrow::datatypes::DataType,
+            paths: &mut BTreeSet<String>,
+        ) {
+            match data_type {
+                arrow::datatypes::DataType::Struct(fields) => {
+                    for field in fields {
+                        let next = format!("{prefix}.{}", field.name());
+                        collect_leaf_paths(&next, field.data_type(), paths);
+                    }
+                }
+                arrow::datatypes::DataType::List(item)
+                | arrow::datatypes::DataType::LargeList(item)
+                | arrow::datatypes::DataType::FixedSizeList(item, _) => {
+                    let next = format!("{prefix}.list.{}", item.name());
+                    collect_leaf_paths(&next, item.data_type(), paths);
+                }
+                arrow::datatypes::DataType::Map(entries, _) => {
+                    let next = format!("{prefix}.{}", entries.name());
+                    collect_leaf_paths(&next, entries.data_type(), paths);
+                }
+                _ => {
+                    paths.insert(prefix.to_owned());
+                }
+            }
+        }
         let start = |error: &dyn std::fmt::Display| WyrdTestServerError::Start(error.to_string());
         let binding = TenantTableBinding::resolve((tenant, TableRef::new(namespace, table_name)))
             .map_err(|error| start(&error))?;
@@ -2030,17 +2182,14 @@ impl WyrdTestServer {
                 .read()
                 .await
                 .map_err(|error| start(&error))?;
-            let footer = parquet::file::metadata::ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes)
+            let copy = tempfile::NamedTempFile::new().map_err(|error| start(&error))?;
+            std::fs::write(copy.path(), &bytes).map_err(|error| start(&error))?;
+            let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
                 .map_err(|error| start(&error))?;
-            paths.extend(
-                footer
-                    .file_metadata()
-                    .schema_descr()
-                    .columns()
-                    .iter()
-                    .map(|column| column.path().string()),
-            );
+            let schema = run.stored_schema().map_err(|error| start(&error))?;
+            for field in schema.fields() {
+                collect_leaf_paths(field.name(), field.data_type(), &mut paths);
+            }
         }
         Ok(paths)
     }
@@ -2193,6 +2342,8 @@ impl WyrdTestServer {
                     params: Vec::new(),
                     sql,
                     deadline_ms: Some(60_000),
+                    profile: false,
+                    row_limit: None,
                 },
             )
             .await;
@@ -2267,6 +2418,8 @@ impl WyrdTestServer {
                  AND sub_principal_id <> '{AUDIT_INSPECTION_PRINCIPAL}'"
                     ),
                     deadline_ms: Some(60_000),
+                    profile: false,
+                    row_limit: None,
                 })
                 .await;
         match outcome {
@@ -2502,28 +2655,6 @@ impl WyrdTestServer {
         .await
     }
 
-    /// Return every claim this pod's Scribe has published, in commit order.
-    ///
-    /// Each entry names the objects one committed claim produced and the
-    /// distinct shard lanes its contributing members were frozen on. Neither
-    /// the `file_list` row nor its promotion record carries that binding, so
-    /// this is how a harness proves a published object is the product of a real
-    /// cross-shard merge rather than inferring it from object counts.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when this server owns no Scribe.
-    pub fn published_scribe_claims_for_test(
-        &self,
-    ) -> Result<
-        Vec<vala_bifrost_redux::scribe::staging_runtime::PublishedClaimObservation>,
-        WyrdTestServerError,
-    > {
-        self.bifrost_scribe()
-            .map(|scribe| scribe.published_claims_for_test())
-            .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))
-    }
-
     /// Report the staged backlog of one logical table, or of the whole pod
     /// when `table_name` is `None`, from the Scribe staging owner.
     ///
@@ -2643,6 +2774,44 @@ impl WyrdTestServer {
     #[must_use]
     pub fn state(&self) -> &AppState {
         &self.inner.state
+    }
+
+    /// Records one confirmed effect on the managed object at `path` through
+    /// the server's shared storage recorder, exactly as a storage writer
+    /// would after its backend confirmed it, and waits until the inventory
+    /// accepts the fact.
+    ///
+    /// Tests use it to replay a fact that lands late, such as a completion
+    /// acknowledged after its Card was deleted, without touching the bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WyrdTestServerError::Io`] when `path` is never recorded,
+    /// the inventory is full or unbound, or the fact is not acknowledged.
+    pub async fn record_object_for_test(
+        &self,
+        path: &wyrd_storage::tenant_path::ValidatedPath,
+        state: wyrd_spec::storage::ObjectState,
+        size_bytes: u64,
+        detail: wyrd_spec::storage::ObjectDetail,
+    ) -> Result<(), WyrdTestServerError> {
+        let io = |error: &dyn std::fmt::Display| WyrdTestServerError::Io(error.to_string());
+        let pending = self
+            .inner
+            .state
+            .storage
+            .reserve_fact(path)
+            .map_err(|error| io(&error))?
+            .ok_or_else(|| io(&format!("{} is never recorded", path.full)))?;
+        let mut acks = wyrd_storage::recorded::ObjectAcks::default();
+        acks.push(Some(
+            pending
+                .confirm(state, size_bytes, detail)
+                .ok_or_else(|| io(&"the inventory recorder is unbound"))?,
+        ));
+        acks.wait(Duration::from_secs(30))
+            .await
+            .map_err(|error| io(&error))
     }
 
     /// Reclaim expired Forge attempts through a production worker instance.
@@ -3144,6 +3313,32 @@ impl WyrdTestServer {
         sqlx::query(
             "UPDATE platform.browser_sessions SET fresh_at = fresh_at - interval '10 minutes'",
         )
+        .execute(self.operator_pool().pool())
+        .await
+        .map(drop)
+        .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
+    }
+
+    /// Remove platform resource `resource` from every platform principal's
+    /// grant, as if an administrator had withdrawn it.
+    ///
+    /// Test-support for journeys that must show a signed-in platform
+    /// administrator refused one platform capability: every administrator
+    /// is registered with the whole platform grant and no route narrows it.
+    /// The next authorization of a live session sees the narrower grant.
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Sql`] when the update fails.
+    pub async fn withdraw_platform_permission(
+        &self,
+        resource: &str,
+    ) -> Result<(), WyrdTestServerError> {
+        sqlx::query(
+            "UPDATE platform.principal_grants SET permissions = \
+             (SELECT COALESCE(jsonb_agg(grant_), '[]'::jsonb) \
+              FROM jsonb_array_elements(permissions) grant_ WHERE grant_->>'resource' <> $1)",
+        )
+        .bind(resource)
         .execute(self.operator_pool().pool())
         .await
         .map(drop)
@@ -3775,14 +3970,19 @@ impl WyrdTestServer {
     ///
     /// # Errors
     ///
-    /// Returns an error when the permissions cannot be serialized, name an
-    /// unparseable scope, the name collides with a builtin role, or the
-    /// tenant write fails.
+    /// Returns an error when the name breaks the role-name rule, the
+    /// permissions cannot be serialized or name an unparseable scope, the
+    /// name collides with a builtin role, or the tenant write fails.
     pub async fn seed_role<P: serde::Serialize>(
         &self,
         name: &str,
         permissions: &[P],
     ) -> Result<(), WyrdTestServerError> {
+        let valid = |role: &str| {
+            wyrd_runtime::RoleRef::new(role)
+                .map_err(|error| WyrdTestServerError::Io(format!("role {role}: {error}")))
+        };
+        valid(name)?;
         let mut payload = serde_json::to_value(permissions)
             .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
         let mut groups = std::collections::BTreeMap::<String, Vec<serde_json::Value>>::new();
@@ -3822,7 +4022,7 @@ impl WyrdTestServer {
                     &wyrd_runtime::builtin_roles::NS_BUILTIN_ROLE,
                     format!("{}:{role}", self.data_tenant_id()).as_bytes(),
                 ),
-                role,
+                &valid(role)?,
                 operations,
                 false,
             )
@@ -4337,6 +4537,44 @@ impl WyrdTestServer {
         Ok(())
     }
 
+    /// Moves every usage pricing revision of `tenant` back `months` UTC
+    /// calendar months.
+    ///
+    /// A pricing write applies from the next UTC month, which a journey
+    /// cannot wait for; moving the scheduled start back is the equivalent of
+    /// the operator having written it `months` months earlier, so the
+    /// journey can read a month that revision prices. Runs on the fixture
+    /// superuser in an operator session, because only operators change
+    /// pricing.
+    ///
+    /// # Errors
+    /// Returns a harness SQL error when the superuser pool or the update fails.
+    pub async fn backdate_usage_pricing_for_test(
+        &self,
+        tenant: DataTenantId,
+        months: u32,
+    ) -> Result<(), WyrdTestServerError> {
+        let pool = self.inner.fixture.superuser_pool().map_err(sql)?;
+        let mut tx = pool.begin().await.map_err(sql)?;
+        sqlx::query("SET LOCAL app.operator = 'on'")
+            .execute(&mut *tx)
+            .await
+            .map_err(sql)?;
+        sqlx::query(
+            "UPDATE wyrd.usage_pricing_revisions \
+                SET effective_from = ((effective_from AT TIME ZONE 'UTC') \
+                    - make_interval(months => $2)) AT TIME ZONE 'UTC' \
+              WHERE data_tenant_id = $1",
+        )
+        .bind(tenant.as_uuid())
+        .bind(i32::try_from(months).unwrap_or(i32::MAX))
+        .execute(&mut *tx)
+        .await
+        .map_err(sql)?;
+        tx.commit().await.map_err(sql)?;
+        Ok(())
+    }
+
     /// Return the durable Scribe WAL root this fixture composed the server with.
     ///
     /// Durability assertions replay the WAL directly rather than trusting an
@@ -4490,6 +4728,28 @@ impl WyrdTestServer {
             .await
             .map_err(|error| WyrdTestServerError::Sql(error.to_string()))?
             .make_binding_due(binding)
+            .await
+            .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
+    }
+
+    /// Remove settled `execution`'s scheduling row, so a journey reads the
+    /// execution from its retained records alone.
+    ///
+    /// Delegates to [`VerificationFixture::remove_settled_execution_row`];
+    /// no production owner removes these rows yet, so this stands in for
+    /// cleanup of terminal coordination state.
+    ///
+    /// # Errors
+    /// Returns [`WyrdTestServerError::Sql`] when the fixture tenant cannot be
+    /// opened, the execution has no settled row, or the delete fails.
+    pub async fn remove_settled_execution_row(
+        &self,
+        execution: wyrd_spec::ids::ExecutionId,
+    ) -> Result<(), WyrdTestServerError> {
+        self.verification_fixture()
+            .await
+            .map_err(|error| WyrdTestServerError::Sql(error.to_string()))?
+            .remove_settled_execution_row(execution)
             .await
             .map_err(|error| WyrdTestServerError::Sql(error.to_string()))
     }
@@ -4829,7 +5089,12 @@ impl WyrdTestServerBuilder {
     /// provider. Delegates to [`Self::with_gateway_endpoints_for_test`] with
     /// no overrides, so each adapter keeps its production base URL.
     #[must_use]
-    pub fn with_live_gateway_providers_for_test(self) -> Self {
+    pub fn with_live_gateway_providers_for_test(mut self) -> Self {
+        if self.gateway_price_catalog.is_none() {
+            self.gateway_price_catalog = Some(Box::new(
+                wyrd_server::config::GatewayPriceCatalogConfig::default(),
+            ));
+        }
         self.with_gateway_endpoints_for_test(BuiltinEndpoints::default())
     }
 
@@ -4851,6 +5116,23 @@ impl WyrdTestServerBuilder {
         token_variable: &str,
     ) -> Self {
         self.gateway_vault_backend = Some((address, token_variable.to_owned()));
+        self
+    }
+
+    /// Refresh the gateway's price catalog from `url`, such as a local mock
+    /// serving a genai-prices document, every second, so a journey sees a
+    /// changed document activate without waiting for the hourly default.
+    ///
+    /// Default off: the refresh targets an unreachable local address, so a
+    /// server boots without any catalog revision, its status reports the
+    /// failed fetch, and no test ever reaches the public catalog.
+    #[must_use]
+    pub fn with_gateway_price_catalog_for_test(mut self, url: Url) -> Self {
+        self.gateway_price_catalog =
+            Some(Box::new(wyrd_server::config::GatewayPriceCatalogConfig {
+                url,
+                refresh_interval_seconds: std::num::NonZeroU64::MIN,
+            }));
         self
     }
 
@@ -4886,6 +5168,30 @@ impl WyrdTestServerBuilder {
             proxies.iter().map(|proxy| (*proxy).to_owned()).collect(),
             header.to_owned(),
         ));
+        self
+    }
+
+    /// Self-collect this server's safe platform diagnostics, as
+    /// `WYRD_SELF_COLLECT_SERVER_TRACES=true` does.
+    #[must_use]
+    pub fn with_server_trace_self_collection_for_test(mut self) -> Self {
+        self.self_collect_server_traces = true;
+        self
+    }
+
+    /// Read platform fleet metrics from the Prometheus-compatible backend at
+    /// `url`, presenting `bearer_token` when one is given, as
+    /// `[platform_metrics]` and its token environment variables do.
+    #[must_use]
+    pub fn with_platform_metrics_for_test(
+        mut self,
+        url: &str,
+        bearer_token: Option<secrecy::SecretString>,
+    ) -> Self {
+        self.platform_metrics = Some(Box::new(wyrd_server::config::PlatformMetricsConfig {
+            url: Some(url.to_owned()),
+            bearer_token,
+        }));
         self
     }
 
@@ -5128,6 +5434,17 @@ impl WyrdTestServerBuilder {
         self
     }
 
+    /// Register `Mcp` Card files at startup through `[[mcp.registrations]]`.
+    ///
+    /// Start declares each file through the production boot path, bound to
+    /// the fixture's implicit tenant, exactly the way a deployment registers
+    /// the external MCP servers its `server.toml` lists.
+    #[must_use]
+    pub fn with_mcp_registrations(mut self, cards: Vec<std::path::PathBuf>) -> Self {
+        self.mcp_registration_cards = cards;
+        self
+    }
+
     /// Use a shorter Forge interval for scheduler-driven integration journeys.
     #[must_use]
     pub fn with_forge_interval(mut self, interval: Duration) -> Self {
@@ -5163,8 +5480,18 @@ impl WyrdTestServerBuilder {
 
     /// Lowers `scribe.outbox_capacity` so a journey can fill the production
     /// Scribe outbox bound with a handful of calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `capacity` is below
+    /// [`ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY`](wyrd_server::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY),
+    /// which configuration validation refuses because boot could not finish.
     #[must_use]
     pub const fn with_scribe_outbox_capacity_for_test(mut self, capacity: usize) -> Self {
+        assert!(
+            capacity >= wyrd_server::config::ScribeRuntimeConfig::MIN_OUTBOX_CAPACITY,
+            "scribe.outbox_capacity is below the minimum a server boots with"
+        );
         self.scribe_outbox_capacity = Some(capacity);
         self
     }
@@ -5678,6 +6005,9 @@ impl WyrdTestServerBuilder {
         if let Some(endpoints) = self.gateway_endpoints {
             config.gateway.endpoints = endpoints;
         }
+        if let Some(catalog) = self.gateway_price_catalog {
+            config.gateway.price_catalog = *catalog;
+        }
         if let Some(social) = &self.social {
             config.social = social.clone();
         }
@@ -5715,12 +6045,29 @@ impl WyrdTestServerBuilder {
                 .parse()
                 .map_err(|error: wyrd_spec::ids::IdError| start(error.to_string()))?,
         );
+        config.mcp.registrations = self
+            .mcp_registration_cards
+            .iter()
+            .map(|card| {
+                Ok(wyrd_server::config::McpRegistration {
+                    tenant_key: fixture
+                        .tenant_slug()
+                        .parse()
+                        .map_err(|error: wyrd_spec::ids::IdError| start(error.to_string()))?,
+                    card: card.clone(),
+                })
+            })
+            .collect::<Result<_, WyrdTestServerError>>()?;
         config.trusted_issuers = self.trusted_issuer_configs.clone();
         config.workload_bindings = self.workload_binding_configs.clone();
         if let Some(drain) = self.shutdown_drain_for_test {
             config.shutdown.drain_ms = u64::try_from(drain.as_millis()).unwrap_or(u64::MAX);
         }
         config.metrics.enabled = false;
+        config.telemetry.self_collect_server_traces = self.self_collect_server_traces;
+        if let Some(platform_metrics) = self.platform_metrics.take() {
+            config.platform_metrics = *platform_metrics;
+        }
         config.serve.mode = ServeMode::Both;
         let query_stream_fault = QueryStreamFaultController::default();
         let BootedServer {
@@ -5879,7 +6226,9 @@ impl WyrdTestServerBuilder {
 /// # Errors
 /// Returns the start failure, or [`WyrdTestServerError::Join`] when the
 /// starting thread panics.
-async fn on_shared_runtime<F, Fut>(start: F) -> Result<WyrdTestServer, WyrdTestServerError>
+pub(crate) async fn on_shared_runtime<F, Fut>(
+    start: F,
+) -> Result<WyrdTestServer, WyrdTestServerError>
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<WyrdTestServer, WyrdTestServerError>>,
@@ -5971,6 +6320,7 @@ fn test_gateway_config(
     };
     Ok(wyrd_server::config::GatewayConfig {
         endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+        price_catalog: wyrd_server::config::GatewayPriceCatalogConfig::offline_for_test(),
         credential_bindings: [
             binding(TEST_GATEWAY_CREDENTIAL_BINDING, "openai")?,
             binding(TEST_GATEWAY_ANTHROPIC_BINDING, "anthropic")?,
@@ -6725,24 +7075,33 @@ mod tests {
         "/../../../sdks/wyrd-sdk-ts/testing/native.d.cts"
     ));
 
-    /// The six Python controls REQ-195 sanctions.
-    const PYTHON_CONTROLS: [&str; 6] = [
+    /// The Python controls TESTING.md sanctions: the six every SDK shares,
+    /// in the Rust order, then the Python-only hooks.
+    const PYTHON_CONTROLS: [&str; 8] = [
         "flush_bifrost",
         "wait_for_baseline",
         "make_binding_due",
         "hold_publications",
         "occupy_hosted_memory",
         "wait_for_hosted_waiters",
+        "project_usage",
+        "remove_settled_execution_row",
     ];
 
-    /// The same six controls in TypeScript's camelCase projection.
-    const TYPESCRIPT_CONTROLS: [&str; 6] = [
+    /// The shared controls in TypeScript's camelCase projection, then the
+    /// TypeScript-only hooks TESTING.md sanctions.
+    const TYPESCRIPT_CONTROLS: [&str; 11] = [
         "flushBifrost",
         "waitForBaseline",
         "makeBindingDue",
         "holdPublications",
         "occupyHostedMemory",
         "waitForHostedWaiters",
+        "projectUsage",
+        "backdateUsagePricing",
+        "withdrawPlatformPermission",
+        "removeSettledExecutionRow",
+        "bifrostReadDecisionCount",
     ];
 
     /// Python members that start, address, or credential the server and so
@@ -6858,22 +7217,23 @@ mod tests {
             .collect();
         assert!(
             hooks.is_empty(),
-            "{language} WyrdTestServer exposes test hooks outside the six sanctioned controls: {hooks:?}"
+            "{language} WyrdTestServer exposes test hooks outside the sanctioned controls: {hooks:?}"
         );
     }
 
     /// Rust, Python, and TypeScript test servers expose `flush_bifrost`,
     /// `wait_for_baseline`, `make_binding_due`, `hold_publications`,
-    /// `occupy_hosted_memory`, and `wait_for_hosted_waiters`, and the Python
-    /// and TypeScript projections expose no other hook that steers or
-    /// inspects server state.
+    /// `occupy_hosted_memory`, and `wait_for_hosted_waiters`; the Python and
+    /// TypeScript projections add only the language hooks TESTING.md
+    /// sanctions and expose no other hook that steers or inspects server
+    /// state.
     ///
     /// # Panics
     /// Panics when a Rust control is not the named `WyrdTestServer` method, or
-    /// a Python or TypeScript projection misses one of the six controls or
-    /// exposes any member beyond them and its setup surface.
+    /// a Python or TypeScript projection misses one of its sanctioned controls
+    /// or exposes any member beyond them and its setup surface.
     #[test]
-    fn public_controls_are_the_six_sanctioned_operations() {
+    fn public_controls_are_the_sanctioned_operations() {
         let rust_controls = [
             std::any::type_name_of_val(&WyrdTestServer::flush_bifrost),
             std::any::type_name_of_val(&WyrdTestServer::wait_for_baseline),

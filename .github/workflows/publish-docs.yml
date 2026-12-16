@@ -1,10 +1,10 @@
 name: publish-docs
 
-# Builds the SvelteKit static docs site and deploys it to GitHub Pages.
+# Builds the static docs site and deploys it to GitHub Pages.
 #
 # The site is served at https://docs.bohmian.ai/wyrd/, the custom domain set in
-# the repository's Pages settings. `paths.base = '/wyrd'` in
-# docs/svelte.config.js prefixes every asset and link, so the build is uploaded
+# the repository's Pages settings. The `/wyrd` base in
+# docs/site.js prefixes every asset and link, so the build is uploaded
 # inside a wyrd/ folder. The llms.txt origin constant
 # (docs/scripts/generate_llms_txt.py) and docs/site.js must name the same domain.
 
@@ -77,8 +77,8 @@ jobs:
         run: mise run docs:build
 
       # The custom domain serves the artifact root, so the build goes under
-      # wyrd/ to match paths.base. Pages only serves a 404 page from the root,
-      # so the fallback shell is copied there, and the bare domain redirects to
+      # wyrd/ to match that base. Pages only serves a 404 page from the root,
+      # so the not-found page is copied there, and the bare domain redirects to
       # the docs. Crawlers read robots.txt only at the domain root, so it is
       # written there: every page may be crawled, and it names the sitemap.
       - name: Stage Pages artifact under /wyrd

@@ -2,36 +2,37 @@
 //!
 //! A frozen `SealKey` bucket holds the only copy of its rows outside the WAL.
 //! [`ScribeMemberStager`] is the owner that ends that condition: it sorts and
-//! encodes the bucket into local Parquet runs, fsyncs them, proves they decode,
-//! and publishes the [`StagedHotSourceRecordV1`] that makes the member a query
-//! source. Only after that record lands may the frozen Arrow be released and
-//! the member's WAL be considered for cohort retirement.
+//! encodes the bucket into local Parquet runs whose footers carry the member's
+//! [`StagedMemberFacts`], proves they decode, and then names the member and
+//! makes its runs and directory entries durable in one batch of fsyncs. Only
+//! after that may the frozen Arrow be released and the member's WAL be
+//! considered for cohort retirement.
 //!
 //! The work splits in two because the runtime does: encoding is CPU-bound
-//! blocking work that belongs on the persistence CPU lane, while publishing the
-//! record is durable async IO owned by [`ScribeHotStage`]. [`StagedRuns`] is
-//! the handoff between them, and it is deliberately inert — holding it proves
-//! nothing about visibility, because a member becomes visible only when its
-//! record is renamed into place.
+//! blocking work that belongs on the persistence CPU lane, while naming and
+//! syncing the member is durable async IO owned by [`ScribeHotStage`].
+//! [`StagedRuns`] is the handoff between them, and it is deliberately inert:
+//! holding it proves nothing about recoverability until
+//! [`ScribeMemberStager::publish_ready`] returns.
 //!
 //! Nothing here decides *when* a member is claimed or published. That is the
 //! assembler's decision, taken over the ready index this owner feeds.
 
 use std::path::Path;
 use std::sync::Arc;
+
 use wyrd_runtime::resources::CpuLanes;
+use wyrd_spec::DataTenantId;
 
 use chrono::{DateTime, Utc};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
 use crate::catalog::TenantTableBinding;
 use crate::catalog::layout::PhysicalLayout;
 use crate::contracts::ScribeError;
 use crate::scribe::assembly::{ReadyMember, ScribeAssemblyKey, StagedMemberId};
-use crate::scribe::hot_source::RunFooters;
-use crate::scribe::hot_stage::{
-    RECORD_FILE_NAME, ScribeHotStage, StagedHotSourceRecordV1, StagedLsnRange, StagedRunFile,
-};
+use crate::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
+use crate::scribe::hot_source::{RunFooter, RunFooters};
+use crate::scribe::hot_stage::{ScribeHotStage, StagedLsnRange, StagedMemberFacts};
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 
@@ -68,13 +69,59 @@ pub struct StageMemberRequest<'a> {
     pub origin: StagedMemberOrigin,
     /// Scribe capability charged for the batches the writer materializes.
     pub memory: crate::resources::ScribeResources,
+    /// Instant the member counts as ready from, stamped into its footer facts
+    /// so a restored member keeps the age its live registration had.
+    pub ready_at: DateTime<Utc>,
 }
 
-/// Fsynced, preflighted runs waiting only for their record to be published.
+impl StageMemberRequest<'_> {
+    /// Returns the compatibility scope the frozen bucket's rows belong to.
+    #[must_use]
+    pub fn assembly_key(&self) -> ScribeAssemblyKey {
+        ScribeAssemblyKey::new(
+            self.frozen.seal_key.tenant,
+            self.frozen.seal_key.table.clone(),
+            crate::parquet::footer::schema_fingerprint(self.frozen.schema.as_ref()),
+            self.frozen.seal_key.table_version,
+            self.frozen.seal_key.partition.clone(),
+            StreamIdentity::new(self.origin.node_id, self.origin.writer_epoch),
+        )
+    }
+
+    /// Returns the member identity the origin names.
+    #[must_use]
+    pub const fn member(&self) -> StagedMemberId {
+        StagedMemberId::new(self.origin.shard, self.origin.generation)
+    }
+
+    /// Returns the frozen bucket's uncompressed Arrow bytes and rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when either count exceeds `u64`.
+    pub fn raw_bytes_and_rows(&self) -> Result<(u64, u64), ScribeError> {
+        let internal = |detail: &str| ScribeError::Internal {
+            detail: detail.to_owned(),
+        };
+        let raw_bytes = u64::try_from(self.frozen.arrow_bytes)
+            .map_err(|_| internal("staged member raw size exceeds u64"))?;
+        let rows = self
+            .frozen
+            .batches
+            .iter()
+            .try_fold(0_u64, |total, batch| {
+                total.checked_add(u64::try_from(batch.num_rows()).ok()?)
+            })
+            .ok_or_else(|| internal("staged member row count exceeds u64"))?;
+        Ok((raw_bytes, rows))
+    }
+}
+
+/// Preflighted runs in their pending directory, waiting to be named and synced.
 ///
-/// A value of this type is durable but invisible: recovery ignores a member
-/// directory that holds no record, so dropping it strands files that the next
-/// encode of the same member reclaims rather than exposing a partial member.
+/// Dropping a value of this type strands complete runs that recovery would
+/// restore as Ready; the WAL still covers them, and recovery folds their range
+/// so replay does not restore the rows twice.
 #[derive(Debug, Clone)]
 pub struct StagedRuns {
     /// Compatibility scope the member may later be claimed under.
@@ -83,8 +130,9 @@ pub struct StagedRuns {
     member: StagedMemberId,
     /// Inclusive WAL range the runs cover.
     wal: StagedLsnRange,
-    /// Sorted runs in sort order, named relative to the member directory.
-    runs: Vec<StagedRunFile>,
+    /// Absolute paths the sorted runs take once the member registers, in sort
+    /// order; until then they sit in its pending directory.
+    runs: Vec<std::path::PathBuf>,
     /// The runs' footers in run order, read by their preflight.
     footers: RunFooters,
     /// Durable staged bytes committed to the staging volume for these runs.
@@ -92,6 +140,12 @@ pub struct StagedRuns {
     /// Uncompressed Arrow bytes the frozen bucket held, recorded so the
     /// assembler's size target counts raw data rather than encoded bytes.
     raw_bytes: u64,
+    /// Accepted ingress of the bucket's rows; `None` for an unmetered table.
+    usage: Option<crate::usage::UsageSummary>,
+    /// Rows across every run, which the footers' facts also carry.
+    rows: u64,
+    /// Ready instant the footers' facts carry.
+    ready_at: DateTime<Utc>,
 }
 
 impl StagedRuns {
@@ -105,8 +159,9 @@ impl StagedRuns {
         self.member
     }
 
-    /// Returns the fsynced runs in sort order.
-    pub fn runs(&self) -> &[StagedRunFile] {
+    /// Returns the absolute paths the runs take once the member is named, in
+    /// sort order.
+    pub fn runs(&self) -> &[std::path::PathBuf] {
         &self.runs
     }
 
@@ -137,7 +192,7 @@ impl StagedRuns {
     ///
     /// A live-tail reader needs these to decide whether a pinned cut already
     /// owns the member, so they travel with the runs rather than being read
-    /// back from the record the caller has not published yet.
+    /// back from the footers.
     pub const fn wal(&self) -> crate::scribe::hot_stage::StagedLsnRange {
         self.wal
     }
@@ -156,112 +211,125 @@ impl ScribeMemberStager {
         Self { stage }
     }
 
-    /// Sorts, encodes, fsyncs, and preflights one frozen bucket's runs.
+    /// Sorts, encodes, and preflights one frozen bucket's runs.
     ///
     /// This is the blocking half and belongs on the persistence CPU lane. It
-    /// writes into the member directory rather than ephemeral scratch, so the
-    /// bytes that were validated are the bytes the record will name; a scratch
-    /// copy afterwards would revalidate a different file. The directory stays
-    /// invisible to recovery until [`Self::publish_ready`] renames the record
-    /// in, so a failed or crashed attempt leaves only residue, which the next
-    /// attempt for the same member removes before encoding.
+    /// writes into the member's pending directory rather than ephemeral
+    /// scratch, so the bytes that were validated are the bytes recovery reads;
+    /// every run's footer carries the member's [`StagedMemberFacts`], which is
+    /// all recovery needs. The directory takes the member's name only when
+    /// [`Self::publish_ready`] registers it. A failed or crashed attempt leaves
+    /// a pending directory, which recovery deletes and the next attempt for
+    /// the same member removes before encoding. Nothing is fsynced here: the
+    /// WAL still owns the rows, and [`Self::publish_ready`] issues the member's
+    /// one batch of fsyncs.
     ///
-    /// Re-encoding a member whose record is published is refused rather than
-    /// silently overwriting its runs: the record that names them is the
-    /// authority a WAL segment may already have been retired against. The
-    /// shard submits one encode per member at a time, so reclaiming residue
-    /// never races a live attempt.
+    /// Re-encoding a member whose runs are complete is refused rather than
+    /// silently overwriting them: they are the authority a WAL segment may
+    /// already have been retired against. The shard submits one encode per
+    /// member at a time, so reclaiming residue never races a live attempt.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError::Internal`] when the member directory cannot be
     /// created or its residue removed, a member is already staged, encoding or
-    /// its footer inspection
-    /// fails, a run cannot be fsynced or decoded, or a sealed checksum is not
-    /// the exact digest the record must carry.
+    /// its footer inspection fails, or a run cannot be decoded.
     pub fn encode_runs(&self, request: StageMemberRequest<'_>) -> Result<StagedRuns, ScribeError> {
-        let key = ScribeAssemblyKey::new(
-            request.frozen.seal_key.tenant,
-            request.frozen.seal_key.table.clone(),
-            crate::parquet::footer::schema_fingerprint(request.frozen.schema.as_ref()),
-            request.frozen.seal_key.table_version,
-            request.frozen.seal_key.partition.clone(),
-            StreamIdentity::new(request.origin.node_id, request.origin.writer_epoch),
-        );
-        let member = StagedMemberId::new(request.origin.shard, request.origin.generation);
-        let directory = self.stage.member_directory(&key, member);
-        // Directory preparation and the final syncs wait on the disk, so they
+        let key = request.assembly_key();
+        let member = request.member();
+        let directory = self.stage.pending_member_directory(&key, member);
+        let named = self.stage.member_directory(&key, member);
+        let internal = |detail: String| ScribeError::Internal { detail };
+        let (raw_bytes, rows) = request.raw_bytes_and_rows()?;
+        // Reuse the canonical usage already computed on the preparation CPU
+        // lane when every batch in this generation was metered there; fall
+        // back to metering on this persistence CPU lane for WAL-recovered or
+        // directly constructed generations.
+        let usage = match &request.frozen.usage {
+            Some(usage) => Some(usage.clone()),
+            None => crate::usage::meter_rows(
+                request.frozen.seal_key.tenant,
+                &request.frozen.seal_key.table,
+                &request.frozen.batches,
+            )
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("meter the staged member's accepted rows: {error}"),
+            })?,
+        };
+        let facts = StagedMemberFacts::new(
+            &key,
+            member,
+            request.origin.wal,
+            rows,
+            raw_bytes,
+            request.ready_at,
+        )
+        .with_usage(usage.clone());
+        // Directory preparation and the preflight wait on the disk, so they
         // run off the CPU lane the persistence job holds; only encoding
         // keeps it.
         CpuLanes::off_lane(|| -> Result<(), ScribeError> {
-            let staged = directory
-                .join(RECORD_FILE_NAME)
-                .try_exists()
-                .map_err(|error| ScribeError::Internal {
-                    detail: format!("inspect the staged member record: {error}"),
-                })?;
-            if staged {
-                return Err(ScribeError::Internal {
-                    detail: format!(
-                        "staged member {}-{} already occupies its durable directory",
-                        member.shard(),
-                        member.generation()
-                    ),
-                });
+            if self
+                .stage
+                .holds_member(&key, member)
+                .map_err(|error| internal(format!("inspect the staged member: {error}")))?
+            {
+                return Err(internal(format!(
+                    "staged member {}-{} already occupies its durable directory",
+                    member.shard(),
+                    member.generation()
+                )));
             }
-            match std::fs::remove_dir_all(&directory) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(ScribeError::Internal {
-                        detail: format!("remove the unrecorded staged member residue: {error}"),
-                    });
+            for residue in [&named, &directory] {
+                match std::fs::remove_dir_all(residue) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(internal(format!(
+                            "remove the incomplete staged member residue: {error}"
+                        )));
+                    }
                 }
             }
-            std::fs::create_dir_all(&directory).map_err(|error| ScribeError::Internal {
-                detail: format!("create the staged member directory: {error}"),
-            })?;
-            Ok(())
+            std::fs::create_dir_all(&directory)
+                .map_err(|error| internal(format!("create the staged member directory: {error}")))
         })?;
         let encode_started = std::time::Instant::now();
+        let object_base = run_object_base(&key, member);
         let encoded = crate::scribe::parquet_writer::encode_batch(
             request.frozen,
             request.binding,
-            request.frozen.seal_key.tenant,
-            &directory,
-            &run_object_base(&key, member),
-            request.layout,
-            request.memory,
+            crate::scribe::parquet_writer::ArtifactPlan {
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Local(&directory),
+                object_base: &object_base,
+                layout: request.layout,
+                first_ordinal: 0,
+                target_object_bytes: DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
+                tenant: request.frozen.seal_key.tenant,
+                table_version: key.table_version(),
+                partition: key.partition(),
+                member_facts: Some(&facts),
+            },
+            request.memory.clone(),
         )?;
         crate::scribe::persistence::record_persist_stage("encode", encode_started);
-        let sync_started = std::time::Instant::now();
         let (runs, footers, staged_bytes) = CpuLanes::off_lane(|| -> Result<_, ScribeError> {
             let mut runs = Vec::with_capacity(encoded.artifacts.len());
             let mut footers = Vec::with_capacity(encoded.artifacts.len());
             let mut staged_bytes = 0_u64;
             for artifact in &encoded.artifacts {
-                let file_name = file_name_of(&artifact.scratch_path)?;
                 staged_bytes = staged_bytes
                     .checked_add(artifact.file_size)
-                    .ok_or_else(|| ScribeError::Internal {
-                        detail: "staged member size exceeds u64".to_owned(),
-                    })?;
-                fsync_file(&artifact.scratch_path)?;
-                footers.push(preflight_run(&artifact.scratch_path)?);
-                runs.push(StagedRunFile::new(
-                    file_name,
-                    artifact.file_size,
-                    u64::try_from(artifact.row_count).map_err(|_| ScribeError::Internal {
-                        detail: "staged run row count exceeds u64".to_owned(),
-                    })?,
-                    run_digest(&artifact.checksum)?,
-                ));
+                    .ok_or_else(|| internal("staged member size exceeds u64".to_owned()))?;
+                let path = artifact.local_file()?;
+                footers.push(preflight_run(path, key.tenant())?);
+                let file = path
+                    .file_name()
+                    .ok_or_else(|| internal("a staged run has no file name".to_owned()))?;
+                runs.push(named.join(file));
             }
-            encoded.artifacts.retain_for_reconciliation();
-            fsync_directory(&directory)?;
             Ok((runs, footers, staged_bytes))
         })?;
-        crate::scribe::persistence::record_persist_stage("sync_runs", sync_started);
         Ok(StagedRuns {
             key,
             member,
@@ -269,47 +337,52 @@ impl ScribeMemberStager {
             runs,
             footers: RunFooters::new(footers),
             staged_bytes,
-            raw_bytes: u64::try_from(request.frozen.arrow_bytes).map_err(|_| {
-                ScribeError::Internal {
-                    detail: "staged member raw size exceeds u64".to_owned(),
-                }
-            })?,
+            raw_bytes,
+            usage,
+            rows,
+            ready_at: request.ready_at,
         })
     }
 
-    /// Publishes the record that makes the staged member a query source.
+    /// Makes the staged member durable and returns it as a claimable member.
     ///
     /// This is the durable boundary the WAL retires against: when it returns,
     /// the member's rows survive and are servable without the WAL behind them.
+    /// [`ScribeHotStage::publish_member`] names the member and issues its run
+    /// and directory fsyncs together, once.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when the record cannot be published
-    /// durably or the published member carries no bytes or rows.
-    pub async fn publish_ready(
-        &self,
-        staged: StagedRuns,
-        ready_at: DateTime<Utc>,
-    ) -> Result<ReadyMember, ScribeError> {
-        let record = StagedHotSourceRecordV1::ready(
-            &staged.key,
-            staged.member,
-            staged.wal,
-            staged.runs,
-            staged.raw_bytes,
-            ready_at,
-        );
+    /// Returns [`ScribeError::Internal`] when the member cannot be named or
+    /// synced, or carries no bytes or rows.
+    pub async fn publish_ready(&self, staged: StagedRuns) -> Result<ReadyMember, ScribeError> {
+        let sync_started = std::time::Instant::now();
         self.stage
-            .publish_record(&staged.key, &record)
+            .publish_member(&staged.key, staged.member, &staged.runs)
             .await
             .map_err(|error| ScribeError::Internal {
-                detail: format!("publish the staged member record: {error}"),
+                detail: format!("make the staged member durable: {error}"),
             })?;
-        record
-            .ready_member(crate::scribe::hot_stage::RECORD_FILE_NAME)
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("staged member is not a claimable ready member: {error}"),
-            })
+        crate::scribe::persistence::record_persist_stage("sync_runs", sync_started);
+        let oldest_usage_at = staged.usage.as_ref().and_then(|summary| {
+            summary
+                .entries
+                .iter()
+                .map(|entry| entry.hour_start_micros)
+                .min()
+                .and_then(DateTime::from_timestamp_micros)
+        });
+        ReadyMember::new(
+            staged.member,
+            staged.raw_bytes,
+            staged.staged_bytes,
+            staged.rows,
+            staged.ready_at,
+        )
+        .map(|member| member.with_oldest_usage_at(oldest_usage_at))
+        .map_err(|error| ScribeError::Internal {
+            detail: format!("staged member is not a claimable ready member: {error}"),
+        })
     }
 }
 
@@ -333,78 +406,35 @@ fn run_object_base(key: &ScribeAssemblyKey, member: StagedMemberId) -> String {
     identity
 }
 
-/// Returns one sealed run's file name relative to its member directory.
-///
-/// # Errors
-///
-/// Returns [`ScribeError::Internal`] when the path has no final component or
-/// that component is not valid UTF-8, neither of which the encoder produces.
-fn file_name_of(path: &Path) -> Result<String, ScribeError> {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-        .ok_or_else(|| ScribeError::Internal {
-            detail: format!(
-                "sealed run path `{}` has no usable file name",
-                path.display()
-            ),
-        })
-}
-
-/// Decodes one sealed artifact's lowercase hex checksum into record form.
-///
-/// # Errors
-///
-/// Returns [`ScribeError::Internal`] when the checksum is not exactly 32 hex
-/// bytes, which would let a record describe a digest it cannot verify.
-fn run_digest(checksum: &str) -> Result<[u8; 32], ScribeError> {
-    let bytes = hex::decode(checksum).map_err(|error| ScribeError::Internal {
-        detail: format!("sealed run checksum is not hex: {error}"),
-    })?;
-    <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| ScribeError::Internal {
-        detail: "sealed run checksum is not a 32-byte digest".to_owned(),
-    })
-}
-
-/// Proves one fsynced run decodes before it is offered as a query source,
+/// Proves one encoded run decodes before it is offered as a query source,
 /// and returns the footer the proof read.
 ///
-/// The preflight is bounded to one small batch: it exists to catch a run that
-/// is structurally sealed but undecodable, not to re-read the member. The
-/// footer, with its Arrow schema, is kept in [`RunFooters`] so the Scribe
-/// listing sizes the run's scans without reading it again. Staging runs it on
-/// every new run and boot recovery on every recovered one, so every staged
-/// run is offered with its footer.
+/// The run is opened through its seal for `tenant`. The preflight is bounded
+/// to one small batch: it exists to catch a run that is structurally sealed
+/// but undecodable, not to re-read the member. The footer, with the sealed
+/// schema, is kept in [`RunFooters`] so the Scribe listing sizes the run's
+/// scans without reading it again. Staging runs it on every new run, so every
+/// staged run is offered with its footer.
 ///
 /// # Errors
 ///
-/// Returns [`ScribeError::Internal`] when the run cannot be opened, its footer
-/// cannot be read, decoding fails, or it yields no rows.
-pub(crate) fn preflight_run(path: &Path) -> Result<ArrowReaderMetadata, ScribeError> {
-    let file = std::fs::File::open(path).map_err(|error| ScribeError::Internal {
-        detail: format!("open the staged run for preflight: {error}"),
-    })?;
-    let footer = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new()).map_err(|error| {
-        ScribeError::Internal {
-            detail: format!("read the staged run footer: {error}"),
-        }
-    })?;
-    let mut reader =
-        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::new_with_metadata(
-            file,
-            footer.clone(),
-        )
-        .with_batch_size(PREFLIGHT_BATCH_ROWS)
-        .build()
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("start the staged run preflight read: {error}"),
-        })?;
-    let batch = reader
+/// Returns [`ScribeError::Internal`] when the run cannot be opened, its seal
+/// refuses `tenant`, decoding fails, or it yields no rows.
+pub(crate) fn preflight_run(path: &Path, tenant: DataTenantId) -> Result<RunFooter, ScribeError> {
+    let refuse = |error: crate::vortex::VortexFormatError| ScribeError::Internal {
+        detail: format!("preflight the staged run: {error}"),
+    };
+    let sealed = crate::vortex::SealedRun::open(path, tenant).map_err(refuse)?;
+    let footer = RunFooter {
+        footer: sealed.footer().clone(),
+        schema: Arc::clone(sealed.seal().schema()),
+    };
+    let batch = sealed
+        .into_batches(None, PREFLIGHT_BATCH_ROWS)
+        .map_err(refuse)?
         .next()
         .transpose()
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("decode the staged run preflight batch: {error}"),
-        })?
+        .map_err(refuse)?
         .ok_or_else(|| ScribeError::Internal {
             detail: "staged run decoded no rows".to_owned(),
         })?;
@@ -416,35 +446,8 @@ pub(crate) fn preflight_run(path: &Path) -> Result<ArrowReaderMetadata, ScribeEr
     Ok(footer)
 }
 
-/// Flushes one sealed run to stable storage.
-///
-/// # Errors
-///
-/// Returns [`ScribeError::Internal`] when the file cannot be opened or synced.
-fn fsync_file(path: &Path) -> Result<(), ScribeError> {
-    std::fs::File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("fsync the staged run: {error}"),
-        })
-}
-
-/// Flushes one member directory's entries to stable storage.
-///
-/// # Errors
-///
-/// Returns [`ScribeError::Internal`] when the directory cannot be opened or
-/// synced.
-fn fsync_directory(path: &Path) -> Result<(), ScribeError> {
-    std::fs::File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| ScribeError::Internal {
-            detail: format!("fsync the staged member directory: {error}"),
-        })
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arrow::array::{RecordBatch, TimestampMicrosecondArray};
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -455,20 +458,21 @@ mod tests {
     use crate::scribe::seal_key::SealKey;
 
     /// Builds one frozen bucket with the managed columns the encoder requires.
-    fn frozen_member(tenant: DataTenantId, rows: usize) -> FrozenMemtable {
+    pub(crate) fn frozen_member(tenant: DataTenantId, rows: usize) -> FrozenMemtable {
         let row_count = i64::try_from(rows).expect("test row count fits i64");
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "event_time",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-            false,
-        )]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(
-                TimestampMicrosecondArray::from_iter_values(0..row_count).with_timezone("+00:00"),
-            )],
-        )
-        .expect("frozen member fixture");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "event_time",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
+                false,
+            ),
+            crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
+        ]));
+        let times: arrow::array::ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from_iter_values(0..row_count).with_timezone("+00:00"),
+        );
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&times), times])
+            .expect("frozen member fixture");
         let arrow_bytes = crate::scribe::memory::retained_arrow_bytes(&batch);
         FrozenMemtable {
             seal_id: 11,
@@ -486,6 +490,8 @@ mod tests {
             closed_at: std::time::Instant::now(),
             arrow_bytes,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros: None,
         }
     }
 
@@ -508,8 +514,8 @@ mod tests {
     ///
     /// Panics when a fixture directory, binding, encode, publication, or recovery
     /// step fails, when the encoded member does not name its one fsynced run, or
-    /// when the recovered member is not the single ready record whose identity,
-    /// rows, encoded bytes, WAL range, and run paths match what was written.
+    /// when the recovered member is not the single ready member whose rows,
+    /// raw and encoded bytes, and WAL range match what was written.
     #[tokio::test]
     async fn staged_member_recovers_ready_with_the_runs_it_named() {
         let root = tempfile::tempdir().expect("staged root");
@@ -529,19 +535,15 @@ mod tests {
                 layout: &layout,
                 origin: origin(),
                 memory: crate::resources::ScribeResources::for_test(),
+                ready_at: chrono::DateTime::from_timestamp(1_800_000_000, 0)
+                    .expect("fixture instant"),
             })
             .expect("frozen member encodes into local runs");
         assert_eq!(member.member(), StagedMemberId::new(5, 9));
         assert_eq!(member.runs().len(), 1);
 
-        assert!(
-            stage.member(member.key(), member.member()).await.is_err(),
-            "runs without a record are never a query authority"
-        );
-
-        let ready_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture instant");
         let ready = stager
-            .publish_ready(member.clone(), ready_at)
+            .publish_ready(member.clone())
             .await
             .expect("staged member publishes ready");
         assert_eq!(ready.id(), StagedMemberId::new(5, 9));
@@ -552,20 +554,20 @@ mod tests {
             "the size target counts the frozen bucket's raw Arrow bytes"
         );
 
-        let recovered = stage.recover().await.expect("scan after publication");
-        let members = recovered
+        let recovered = stage
+            .recover(&std::collections::HashSet::new())
+            .await
+            .expect("scan after publication");
+        let members = &recovered
             .get(member.key())
-            .expect("the member recovers under its own assembly key");
-        assert_eq!(members.len(), 1);
-        let record = members[0].record();
-        assert!(record.state().is_ready());
-        assert_eq!(record.rows(), 512);
-        assert_eq!(record.encoded_bytes(), ready.encoded_bytes());
-        assert_eq!(record.wal_range().min, 40);
-        assert_eq!(record.wal_range().max, 96);
-        for path in members[0].run_paths() {
-            assert!(path.exists(), "recovery names a run that exists: {path:?}");
-        }
+            .expect("the member recovers under its own assembly key")
+            .ready;
+        assert_eq!(members.len(), 1, "an unclaimed member recovers ready");
+        let recovered = members[0].ready_member().expect("the member projects");
+        assert_eq!(recovered.rows(), 512);
+        assert_eq!(recovered.raw_bytes(), ready.raw_bytes());
+        assert_eq!(recovered.encoded_bytes(), ready.encoded_bytes());
+        assert_eq!(members[0].wal_range(), StagedLsnRange { min: 40, max: 96 });
     }
 
     /// Encoding a member inside laned persistence work returns the CPU lane
@@ -603,6 +605,7 @@ mod tests {
                     layout: &layout,
                     origin: origin(),
                     memory: crate::resources::ScribeResources::for_test(),
+                    ready_at: Utc::now(),
                 })
                 .expect("frozen member encodes into local runs");
             (before, lanes.free())
@@ -617,9 +620,9 @@ mod tests {
         assert_eq!(lanes.free(), 1, "the lane is returned exactly once");
     }
 
-    /// Re-encoding a member whose record is published is refused: the record
-    /// may already have authorized retiring the WAL behind it, so overwriting
-    /// the runs it names would remove the only copy of those rows.
+    /// Re-encoding a member whose runs are complete is refused: they may
+    /// already have authorized retiring the WAL behind them, so overwriting
+    /// them would remove the only copy of those rows.
     #[tokio::test]
     async fn restaging_an_existing_member_is_refused() {
         let root = tempfile::tempdir().expect("staged root");
@@ -638,15 +641,15 @@ mod tests {
             layout: &layout,
             origin: origin(),
             memory: crate::resources::ScribeResources::for_test(),
+            ready_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture instant"),
         };
         let first = stager
             .encode_runs(request())
             .expect("first staging encodes");
-        let ready_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture instant");
         stager
-            .publish_ready(first, ready_at)
+            .publish_ready(first)
             .await
-            .expect("first staging publishes its record");
+            .expect("first staging becomes durable");
         let refusal = stager
             .encode_runs(request())
             .expect_err("second staging is refused");
@@ -656,9 +659,101 @@ mod tests {
         );
     }
 
-    /// An attempt that never published its record leaves only residue: the
-    /// WAL still owns those rows, so the retry reclaims the directory and
-    /// encodes the member again instead of wedging the generation.
+    /// Holds every staged fsync until `expected` of them have started, so
+    /// syncs issued one after another never all start and the first fails.
+    fn rendezvous(expected: usize) -> crate::scribe::hot_stage::SyncProbe {
+        let started = Arc::new((std::sync::Mutex::new(0_usize), std::sync::Condvar::new()));
+        crate::scribe::hot_stage::SyncProbe(Arc::new(move |_: &Path| {
+            let (count, all_started) = &*started;
+            let mut count = count.lock().expect("sync probe count");
+            *count += 1;
+            all_started.notify_all();
+            let (count, timeout) = all_started
+                .wait_timeout_while(count, std::time::Duration::from_secs(5), |count| {
+                    *count < expected
+                })
+                .expect("sync probe wait");
+            if timeout.timed_out() {
+                return Err(std::io::Error::other(format!(
+                    "only {count} of {expected} staged syncs started together"
+                )));
+            }
+            Ok(())
+        }))
+    }
+
+    /// A member's run, member-directory, key-directory and first root fsyncs
+    /// are issued together, once, when it registers. A failed sync leaves
+    /// nothing under the member's name, so no staged evidence exists to
+    /// retire the WAL against and the retry encodes the member again.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the syncs do not start together, a failed sync leaves the
+    /// member named, or the retried member does not publish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_members_syncs_are_issued_together_and_gate_its_name() {
+        let root = tempfile::tempdir().expect("staged root");
+        let stage_root = root.path().join("stage");
+        std::fs::create_dir_all(&stage_root).expect("staged namespace");
+        let tenant = DataTenantId::new_v7();
+        let frozen = frozen_member(tenant, 64);
+        let binding = TenantTableBinding::resolve((tenant, frozen.seal_key.table.clone()))
+            .expect("tenant binding");
+        let layout = crate::tables::hourly_test_layout(frozen.schema.as_ref());
+        let request = || StageMemberRequest {
+            frozen: &frozen,
+            binding: &binding,
+            layout: &layout,
+            origin: origin(),
+            memory: crate::resources::ScribeResources::for_test(),
+            ready_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture instant"),
+        };
+
+        let failing = Arc::new(ScribeHotStage::new(stage_root.clone()).with_sync_probe(
+            crate::scribe::hot_stage::SyncProbe(Arc::new(|path: &Path| {
+                if path.is_dir() {
+                    Err(std::io::Error::other("injected directory sync failure"))
+                } else {
+                    Ok(())
+                }
+            })),
+        ));
+        let staged = ScribeMemberStager::new(Arc::clone(&failing))
+            .encode_runs(request())
+            .expect("encoding issues no sync");
+        let (key, member) = (staged.key().clone(), staged.member());
+        assert!(
+            !failing.member_directory(&key, member).exists(),
+            "a member is not under its name before it registers"
+        );
+        let refusal = ScribeMemberStager::new(Arc::clone(&failing))
+            .publish_ready(staged)
+            .await
+            .expect_err("a failed sync fails registration");
+        assert!(refusal.to_string().contains("injected"), "{refusal}");
+        assert!(
+            !failing.member_directory(&key, member).exists(),
+            "a failed sync leaves nothing under the member's name"
+        );
+
+        // One small member writes one run: its sync, its directory's, its
+        // key directory's, and the root's for the key's first member.
+        let stage = Arc::new(ScribeHotStage::new(stage_root).with_sync_probe(rendezvous(4)));
+        let stager = ScribeMemberStager::new(Arc::clone(&stage));
+        let staged = stager
+            .encode_runs(request())
+            .expect("the retry encodes the member again");
+        stager
+            .publish_ready(staged)
+            .await
+            .expect("the run and directory syncs start together");
+        assert!(stage.holds_member(&key, member).expect("member scan"));
+    }
+
+    /// An attempt that left an incomplete member leaves only residue: the WAL
+    /// still owns those rows, so the retry reclaims the directory and encodes
+    /// the member again instead of wedging the generation.
     #[tokio::test]
     async fn unrecorded_member_residue_is_reclaimed_by_the_retry() {
         let root = tempfile::tempdir().expect("staged root");
@@ -677,22 +772,22 @@ mod tests {
             layout: &layout,
             origin: origin(),
             memory: crate::resources::ScribeResources::for_test(),
+            ready_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture instant"),
         };
         let abandoned = stager
             .encode_runs(request())
             .expect("the abandoned attempt encodes");
         let stray = stage
-            .member_directory(abandoned.key(), abandoned.member())
+            .pending_member_directory(abandoned.key(), abandoned.member())
             .join("stray.partial");
         std::fs::write(&stray, b"partial").expect("residue from a failed attempt");
 
         let retried = stager
             .encode_runs(request())
-            .expect("the retry reclaims the unrecorded residue");
+            .expect("the retry reclaims the incomplete residue");
         assert!(!stray.exists(), "the retry starts from an empty directory");
-        let ready_at = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("fixture instant");
         let ready = stager
-            .publish_ready(retried, ready_at)
+            .publish_ready(retried)
             .await
             .expect("the retried member publishes");
         assert_eq!(ready.rows(), 64);

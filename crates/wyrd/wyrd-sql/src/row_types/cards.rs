@@ -22,6 +22,65 @@ pub const CARD_ROW_COLUMNS: &str = "card_uid, data_tenant_id, kind, name, versio
      spec, spec_hash, artifact_hash, labels, annotations, \
      status, sub_principal_id, act_principal_id, created_at, updated_at, card_blob_uri";
 
+/// SELECT list of a Card summary: the summary fields and a Service's string
+/// `spec.description`, never the spec, metadata, principals or blob URI.
+///
+/// Must stay in lockstep with the `FromRow` decode of [`CardSummaryRow`].
+pub const CARD_SUMMARY_COLUMNS: &str = "card_uid, kind, name, version, spec_hash, artifact_hash, \
+     CASE WHEN kind = 'Service' AND jsonb_typeof(spec -> 'description') = 'string' \
+          THEN spec ->> 'description' END AS description, \
+     status, created_at, updated_at";
+
+/// One listed Card version: what a Card summary shows.
+#[derive(Debug, Clone, FromRow)]
+pub struct CardSummaryRow {
+    /// Stable per-card UUID (PK).
+    pub card_uid: Uuid,
+    /// Wire-name kind string.
+    pub kind: String,
+    /// Card name slug.
+    pub name: String,
+    /// Canonical version block string.
+    pub version: String,
+    /// BLAKE3-256 of the canonical spec bytes.
+    pub spec_hash: String,
+    /// BLAKE3-256 of the artifact blob, when present.
+    pub artifact_hash: Option<String>,
+    /// A Service's string `spec.description`; `None` for every other kind.
+    pub description: Option<String>,
+    /// Lifecycle status literal.
+    pub status: String,
+    /// Row creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// Row update timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Project a full row onto its summary, as [`CARD_SUMMARY_COLUMNS`] does.
+impl From<&CardRow> for CardSummaryRow {
+    fn from(row: &CardRow) -> Self {
+        Self {
+            card_uid: row.card_uid,
+            kind: row.kind.clone(),
+            name: row.name.clone(),
+            version: row.version.clone(),
+            spec_hash: row.spec_hash.clone(),
+            artifact_hash: row.artifact_hash.clone(),
+            description: (row.kind == "Service")
+                .then(|| {
+                    row.spec
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .flatten()
+                .map(str::to_owned),
+            status: row.status.clone(),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
 /// Live `wyrd.cards` row, decoded for handler return.
 ///
 /// `spec`, `labels`, and `annotations` decode lazily through [`serde_json::Value`]

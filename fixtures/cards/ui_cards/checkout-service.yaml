@@ -1,0 +1,7 @@
+apiVersion: wyrd/v1
+kind: Service
+metadata:
+  name: checkout
+  version: 1.0.0
+spec:
+  description: Checkout API

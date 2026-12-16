@@ -1,0 +1,31 @@
+.wyrd-status-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font: 12px var(--font-mono);
+  white-space: nowrap;
+}
+.wyrd-status-mark-badge {
+  padding: 0 6px;
+  border: 2px solid currentColor;
+  border-radius: var(--r);
+  font: 11px/16px var(--font-mono);
+}
+.wyrd-status-mark[data-tone='text'] {
+  color: var(--text);
+}
+.wyrd-status-mark[data-tone='muted'] {
+  color: var(--muted);
+}
+.wyrd-status-mark[data-tone='run'] {
+  color: var(--declare);
+}
+.wyrd-status-mark[data-tone='ok'] {
+  color: var(--ok-text);
+}
+.wyrd-status-mark[data-tone='warn'] {
+  color: var(--warn-text);
+}
+.wyrd-status-mark[data-tone='danger'] {
+  color: var(--danger-text);
+}

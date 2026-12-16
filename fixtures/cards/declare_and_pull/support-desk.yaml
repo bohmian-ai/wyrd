@@ -4,6 +4,7 @@ metadata:
   name: support-desk
   version: 1.0.0
 spec:
+  description: Support agent
   service_type: agent
   components:
     - alias: model

@@ -6,12 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use arrow::array::{Array, ArrayRef, AsArray, StringArray, TimestampMicrosecondArray};
+use arrow::array::{
+    Array, ArrayRef, AsArray, FixedSizeBinaryBuilder, StringArray, TimestampMicrosecondArray,
+};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use futures_util::FutureExt as _;
 use iceberg::spec::Schema as IcebergSchema;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use uuid::{ContextV7, Timestamp, Uuid};
 use wyrd_runtime::resources::{Operation, Workload, WorkloadManager};
 
 use crate::catalog::TenantTableBinding;
@@ -32,7 +35,7 @@ use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::managed_columns::{
     ACT_PRINCIPAL_ID, DEPLOYMENT_ENVIRONMENT, RUN_ID, SERVICE_NAME, SERVICE_VERSION,
     SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, SUBJECT_VERSION,
-    WORKLOAD_CARD_UID, WYRD_INGESTED_AT, WYRD_REQUEST_ID,
+    WORKLOAD_CARD_UID, WYRD_INGESTED_AT, WYRD_REQUEST_ID, WYRD_ROW_ID,
 };
 
 use crate::tables::managed_columns::{
@@ -1752,6 +1755,7 @@ fn managed_arrays(
                     })
                 }
                 WYRD_INGESTED_AT => Arc::clone(&admitted_at),
+                WYRD_ROW_ID => stamp_row_ids(row_count)?,
                 other => {
                     return Err(ScribeError::Internal {
                         detail: format!("managed column {other} has no stamping rule"),
@@ -1762,6 +1766,29 @@ fn managed_arrays(
         .collect()
 }
 
+/// Mints `row_count` strictly monotonic 16-byte UUIDv7 values for `wyrd_row_id`.
+///
+/// Uses a per-batch [`ContextV7`] so even large batches admitted within one
+/// millisecond receive strictly increasing, unique 16-byte identifiers.
+///
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] if building the fixed-width Arrow array
+/// fails.
+fn stamp_row_ids(row_count: usize) -> Result<ArrayRef, ScribeError> {
+    let mut builder = FixedSizeBinaryBuilder::with_capacity(row_count, 16);
+    let context = ContextV7::new();
+    for _ in 0..row_count {
+        let id = Uuid::new_v7(Timestamp::now(&context));
+        builder
+            .append_value(id.as_bytes())
+            .map_err(|err| ScribeError::Internal {
+                detail: format!("failed to append {WYRD_ROW_ID}: {err}"),
+            })?;
+    }
+    Ok(Arc::new(builder.finish()) as ArrayRef)
+}
+
 /// Closed set of CPU work permitted after admission has returned.
 #[derive(Debug)]
 pub(crate) enum ScribePersistenceCpuOp {
@@ -1769,6 +1796,8 @@ pub(crate) enum ScribePersistenceCpuOp {
     StageMember(Box<StageMemberOp>),
     /// Merge one claim's staged runs into rolling sealed objects.
     AssembleClaim(Box<AssembleClaimOp>),
+    /// Encode one target-size generation into its direct claim's objects.
+    EncodeDirect(Box<EncodeDirectOp>),
     RestoreReplay {
         replayed: Box<ReplayedSealKey>,
     },
@@ -1825,11 +1854,27 @@ pub(crate) struct AssembleClaimOp {
     pub(crate) claim: Box<crate::scribe::assembly::StagingClaim>,
     /// Runs gathered and re-validated for that claim.
     pub(crate) runs: Box<crate::scribe::claim_assembly::ClaimRuns>,
-    /// Claim-owned output directory receiving the sealed objects.
-    pub(crate) scratch_dir: std::path::PathBuf,
+    /// Object storage the sealed objects stream into.
+    pub(crate) remote: crate::scribe::parquet_writer::RemoteObjects,
     /// Scribe capability charged for the batches the writer materializes.
     pub(crate) memory: crate::resources::ScribeResources,
     /// Pod-level owner holding the schema and layout the claim merges under.
+    pub(crate) staging: std::sync::Arc<crate::scribe::staging_runtime::ScribeStagingRuntime>,
+}
+
+/// Move-only inputs for encoding one target-size generation into the sealed
+/// objects its direct claim publishes, without a local run.
+#[derive(Debug)]
+pub(crate) struct EncodeDirectOp {
+    /// Frozen generation encoded without retaining the shard actor.
+    pub(crate) frozen: Box<FrozenMemtable>,
+    /// The direct claim the objects are sealed for.
+    pub(crate) direct: Box<crate::scribe::staging_runtime::DirectClaim>,
+    /// Object storage the sealed object streams into.
+    pub(crate) remote: crate::scribe::parquet_writer::RemoteObjects,
+    /// Scribe capability charged for the batches the writer materializes.
+    pub(crate) memory: crate::resources::ScribeResources,
+    /// Pod-level owner of the staged lifecycle.
     pub(crate) staging: std::sync::Arc<crate::scribe::staging_runtime::ScribeStagingRuntime>,
 }
 
@@ -1839,6 +1884,7 @@ pub(crate) enum ScribePersistenceCpuResult {
     ReplayRestored(Box<FrozenMemtable>),
     MemberStaged(Box<crate::scribe::member_stager::StagedRuns>),
     ClaimAssembled(Box<crate::scribe::claim_assembly::AssembledClaim>),
+    DirectEncoded(Box<crate::scribe::parquet_writer::BoundedParquetArtifactSet>),
 }
 
 /// Executes one persistence operation after it has moved onto a Rayon worker.
@@ -1876,6 +1922,23 @@ fn execute_persistence_operation(
     match operation {
         ScribePersistenceCpuOp::StageMember(operation) => stage_member(*operation),
         ScribePersistenceCpuOp::AssembleClaim(operation) => assemble_claim(*operation),
+        ScribePersistenceCpuOp::EncodeDirect(operation) => {
+            let EncodeDirectOp {
+                frozen,
+                direct,
+                remote,
+                memory,
+                staging,
+            } = *operation;
+            staging
+                .encode_direct(
+                    &direct,
+                    &frozen,
+                    crate::scribe::parquet_writer::ArtifactDestination::Remote(&remote),
+                    memory,
+                )
+                .map(|artifacts| ScribePersistenceCpuResult::DirectEncoded(Box::new(artifacts)))
+        }
         ScribePersistenceCpuOp::RestoreReplay { replayed } => {
             let frozen = crate::scribe::memtable::Memtable::decode_replayed(&replayed)?;
             Ok(ScribePersistenceCpuResult::ReplayRestored(Box::new(frozen)))
@@ -1934,6 +1997,7 @@ fn stage_member(operation: StageMemberOp) -> Result<ScribePersistenceCpuResult, 
                 layout: &recipe.layout,
                 origin,
                 memory,
+                ready_at: chrono::Utc::now(),
             },
             context,
         )
@@ -1951,7 +2015,7 @@ fn assemble_claim(operation: AssembleClaimOp) -> Result<ScribePersistenceCpuResu
     let AssembleClaimOp {
         claim,
         runs,
-        scratch_dir,
+        remote,
         memory,
         staging,
     } = operation;
@@ -1960,7 +2024,7 @@ fn assemble_claim(operation: AssembleClaimOp) -> Result<ScribePersistenceCpuResu
             &claim,
             crate::scribe::staging_runtime::AssembleRequest {
                 runs: &runs,
-                scratch_dir: &scratch_dir,
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Remote(&remote),
                 memory,
             },
         )
@@ -2209,13 +2273,9 @@ pub(crate) enum ScribeWalIoOp {
     },
     RetireWal {
         wal: WalHandle,
-        segments: Vec<WalSegmentRef>,
-    },
-    /// Trims, fsyncs and detaches one shard's non-empty active WAL generation,
-    /// so the shard owner's rotation never fsyncs on an async worker.
-    CloseActiveGeneration {
-        /// Fixed shard WAL handle whose active generation closes.
-        wal: WalHandle,
+        /// Segments to release, each with the bound below which the shard's
+        /// appends to it are retired.
+        segments: Vec<(WalSegmentRef, crate::scribe::wal::WalLsn)>,
     },
 }
 
@@ -2236,9 +2296,6 @@ pub(crate) enum ScribeWalIoResult {
     },
     WalSynced,
     Completed,
-    /// The closed generation's segment, or `None` when the stream held no
-    /// accepted record and nothing closed.
-    GenerationClosed(Option<WalSegmentRef>),
     /// Reports a fully settled in-worker replay after each manifest was durably
     /// advanced before generation retirement and all safe reader pins closed.
     ReplayStreamCompleted {
@@ -2247,6 +2304,129 @@ pub(crate) enum ScribeWalIoResult {
         /// Maximum completed retirements awaiting settlement at one time.
         retirement_high_water: usize,
     },
+}
+
+/// One shard's coalescing WAL cleanup backlog.
+///
+/// The shard owner hands off physical retirement here and never waits for
+/// it. At most one batch per shard runs at a time;
+/// everything handed off while it runs merges into the next batch, so a slow
+/// disk grows one batch's segment list instead of the number of waiting
+/// tasks. Retirement segments are concatenated, never deduplicated: each one
+/// releases one WAL reference. A failed batch is not re-queued, because
+/// releasing its references again would double-count them; the WAL keeps
+/// failed deletions deferred and retries them on its next pass.
+#[derive(Debug, Clone)]
+pub(crate) struct ScribeWalCleanup {
+    lane: ScribeWalIoPool,
+    wal: WalHandle,
+    backlog: Arc<std::sync::Mutex<WalCleanupBacklog>>,
+}
+
+/// Work handed to a [`ScribeWalCleanup`] and not yet taken by a batch.
+#[derive(Debug, Default)]
+struct WalCleanupBacklog {
+    /// WAL references to release, one per entry, each with its append bound.
+    retire: Vec<(WalSegmentRef, crate::scribe::wal::WalLsn)>,
+    /// Callers answered once the batch holding their request finishes.
+    waiters: Vec<oneshot::Sender<Result<(), ScribeError>>>,
+    /// Whether a batch task is running; it drains the backlog before exiting.
+    running: bool,
+}
+
+impl WalCleanupBacklog {
+    /// Whether no work or waiter is left for a batch.
+    fn is_empty(&self) -> bool {
+        self.retire.is_empty() && self.waiters.is_empty()
+    }
+}
+
+impl ScribeWalCleanup {
+    /// Creates the cleanup backlog for one shard's WAL handle.
+    pub(crate) fn new(lane: ScribeWalIoPool, wal: WalHandle) -> Self {
+        Self {
+            lane,
+            wal,
+            backlog: Arc::default(),
+        }
+    }
+
+    /// Releases one WAL reference per segment in the background, and the
+    /// shard's append claims below `below`.
+    pub(crate) fn retire(&self, segments: Vec<WalSegmentRef>, below: crate::scribe::wal::WalLsn) {
+        if segments.is_empty() {
+            return;
+        }
+        self.enqueue(|backlog| {
+            backlog
+                .retire
+                .extend(segments.into_iter().map(|segment| (segment, below)));
+        });
+    }
+
+    /// Answers `response` once every cleanup handed off before this call has
+    /// finished. Failed cleanup is logged and left deferred in the WAL, so
+    /// the answer marks the boundary, not the outcome.
+    pub(crate) fn answer_when_finished(&self, response: oneshot::Sender<Result<(), ScribeError>>) {
+        self.enqueue(|backlog| backlog.waiters.push(response));
+    }
+
+    /// Returns a receiver answered as [`Self::answer_when_finished`] does.
+    #[cfg(test)]
+    pub(crate) fn finished(&self) -> oneshot::Receiver<Result<(), ScribeError>> {
+        let (sender, receiver) = oneshot::channel();
+        self.answer_when_finished(sender);
+        receiver
+    }
+
+    /// Locks the backlog. It holds only plain lists that no panic can leave
+    /// half-updated, so a poisoned lock still guards valid state.
+    fn lock(&self) -> std::sync::MutexGuard<'_, WalCleanupBacklog> {
+        self.backlog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Adds work and starts a batch task unless one is already running.
+    fn enqueue(&self, add: impl FnOnce(&mut WalCleanupBacklog)) {
+        let mut backlog = self.lock();
+        add(&mut backlog);
+        if std::mem::replace(&mut backlog.running, true) {
+            return;
+        }
+        drop(backlog);
+        let cleanup = self.clone();
+        self.lane
+            .spawn_background(async move { cleanup.run().await });
+    }
+
+    /// Runs batches until the backlog is empty, then clears `running` under
+    /// the same lock, so a later hand-off starts a new task.
+    async fn run(&self) {
+        loop {
+            let batch = {
+                let mut backlog = self.lock();
+                if backlog.is_empty() {
+                    backlog.running = false;
+                    return;
+                }
+                let batch = std::mem::take(&mut *backlog);
+                backlog.running = true;
+                batch
+            };
+            if !batch.retire.is_empty() {
+                self.lane
+                    .run_background(ScribeWalIoOp::RetireWal {
+                        wal: self.wal.clone(),
+                        segments: batch.retire,
+                    })
+                    .await;
+            }
+            for waiter in batch.waiters {
+                let _ = waiter.send(Ok(()));
+            }
+        }
+    }
 }
 
 /// Bounded filesystem lane for WAL append, sync, replay support, and retirement.
@@ -2270,6 +2450,12 @@ pub struct ScribeWalIoPool {
     saturation_events: Arc<AtomicU64>,
     /// Notification used by bounded drain waiters.
     drained: Arc<Notify>,
+    /// Bounds running background cleanup to the pool's extra threads, so
+    /// retirement never holds a configured worker that appends and syncs need.
+    background_permits: Arc<Semaphore>,
+    /// Background jobs spawned and not yet terminal, including those still
+    /// waiting for a background permit; drain waits for them too.
+    background: Arc<AtomicUsize>,
     /// Deterministic synchronization delay used by approved test harnesses.
     sync_delay: std::time::Duration,
     /// Maximum admitted WAL operations.
@@ -2277,22 +2463,42 @@ pub struct ScribeWalIoPool {
     /// Retire operations submitted through the production lane in unit tests.
     #[cfg(test)]
     retire_submissions: Arc<AtomicU64>,
-    /// Generation closes submitted through the production lane in unit tests.
-    #[cfg(test)]
-    close_submissions: Arc<AtomicU64>,
     /// Sync operations submitted through the production lane in unit tests.
     #[cfg(test)]
     sync_submissions: Arc<AtomicU64>,
     /// Record write operations submitted through the production lane in unit tests.
     #[cfg(test)]
     write_submissions: Arc<AtomicU64>,
-    /// One armed hold on the next sync: the worker reports the completed sync
-    /// and keeps its result until the holder releases it.
+    /// One armed hold on the next operation of one kind: the worker reports
+    /// the completed operation and keeps its result until the holder
+    /// releases it.
     #[cfg(test)]
-    sync_hold: Arc<std::sync::Mutex<Option<WalSyncHold>>>,
+    sync_hold: Arc<std::sync::Mutex<Option<(WalHoldKind, WalSyncHold)>>>,
 }
 
-/// A test hold placed on one WAL sync after it is durable.
+/// The WAL operation kind a test hold catches.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalHoldKind {
+    /// [`ScribeWalIoOp::SyncWal`].
+    Sync,
+    /// [`ScribeWalIoOp::RetireWal`].
+    Retire,
+}
+
+#[cfg(test)]
+impl WalHoldKind {
+    /// Reports whether `operation` is of this kind.
+    fn matches(self, operation: &ScribeWalIoOp) -> bool {
+        matches!(
+            (self, operation),
+            (Self::Sync, ScribeWalIoOp::SyncWal { .. })
+                | (Self::Retire, ScribeWalIoOp::RetireWal { .. })
+        )
+    }
+}
+
+/// A test hold placed on one WAL operation after it completes.
 #[cfg(test)]
 #[derive(Debug)]
 struct WalSyncHold {
@@ -2339,8 +2545,10 @@ impl ScribeWalIoPool {
         sync_delay: std::time::Duration,
     ) -> Result<Self, rayon::ThreadPoolBuildError> {
         let capacity = capacity.max(1);
+        let worker_count = worker_count.max(1);
+        let background_slots = (worker_count / 2).max(1);
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(worker_count.max(1))
+            .num_threads(worker_count + background_slots)
             .thread_name(|index| format!("wyrd-scribe-wal-io-{index}"))
             .build()?;
         register_lane_gauges("wal_io");
@@ -2354,12 +2562,12 @@ impl ScribeWalIoPool {
             failed: Arc::new(AtomicU64::new(0)),
             saturation_events: Arc::new(AtomicU64::new(0)),
             drained: Arc::new(Notify::new()),
+            background_permits: Arc::new(Semaphore::new(background_slots)),
+            background: Arc::new(AtomicUsize::new(0)),
             sync_delay,
             capacity,
             #[cfg(test)]
             retire_submissions: Arc::new(AtomicU64::new(0)),
-            #[cfg(test)]
-            close_submissions: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             sync_submissions: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
@@ -2380,10 +2588,6 @@ impl ScribeWalIoPool {
         #[cfg(test)]
         if matches!(&operation, ScribeWalIoOp::SyncWal { .. }) {
             self.sync_submissions.fetch_add(1, Ordering::AcqRel);
-        }
-        #[cfg(test)]
-        if matches!(&operation, ScribeWalIoOp::CloseActiveGeneration { .. }) {
-            self.close_submissions.fetch_add(1, Ordering::AcqRel);
         }
         #[cfg(test)]
         if matches!(
@@ -2418,14 +2622,17 @@ impl ScribeWalIoPool {
         let delay = self.sync_delay;
         let (sender, receiver) = oneshot::channel();
         #[cfg(test)]
-        let hold = matches!(&operation, ScribeWalIoOp::SyncWal { .. })
-            .then(|| {
-                self.sync_hold
-                    .lock()
-                    .expect("WAL sync hold lock must not be poisoned")
-                    .take()
-            })
-            .flatten();
+        let hold = {
+            let mut armed = self
+                .sync_hold
+                .lock()
+                .expect("WAL sync hold lock must not be poisoned");
+            armed
+                .as_ref()
+                .is_some_and(|(kind, _)| kind.matches(&operation))
+                .then(|| armed.take().map(|(_, hold)| hold))
+                .flatten()
+        };
         depth.fetch_add(1, Ordering::AcqRel);
         record_lane_enqueued("wal_io");
         let active = Arc::clone(&self.active);
@@ -2482,9 +2689,41 @@ impl ScribeWalIoPool {
     /// WAL state, resource leases, or lane metrics before the owning Scribe
     /// releases them. Delegates to [`wait_lane_drained`], which registers for
     /// the drain edge before sampling the counter so an already-idle lane
-    /// cannot be missed.
+    /// cannot be missed. Background jobs count from the moment they are
+    /// spawned, so one still waiting for its permit is not missed either.
     pub(crate) async fn drain(&self) {
+        wait_lane_drained(&self.background, &self.drained).await;
         wait_lane_drained(&self.depth, &self.drained).await;
+    }
+
+    /// Runs `work` as a detached background task that [`Self::drain`]
+    /// waits for from the moment it is spawned.
+    fn spawn_background(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.background.fetch_add(1, Ordering::AcqRel);
+        let lane = self.clone();
+        tokio::spawn(async move {
+            work.await;
+            lane.background.fetch_sub(1, Ordering::AcqRel);
+            lane.drained.notify_waiters();
+        });
+    }
+
+    /// Runs one cleanup operation under a background permit.
+    ///
+    /// The pool has one extra thread per permit, so the configured workers
+    /// stay free for appends and syncs. A failure is logged, not returned:
+    /// cleanup results change no owner state, and the WAL keeps a failed
+    /// deletion deferred for its next pass.
+    async fn run_background(&self, operation: ScribeWalIoOp) {
+        let result = match Arc::clone(&self.background_permits).acquire_owned().await {
+            Ok(_permit) => self.submit(operation).await,
+            Err(error) => Err(ScribeError::Internal {
+                detail: format!("WAL background permits closed: {error}"),
+            }),
+        };
+        if let Err(error) = result {
+            tracing::warn!(error = %error, "background WAL cleanup failed; the WAL keeps it deferred for the next retirement pass");
+        }
     }
 
     #[cfg(test)]
@@ -2501,12 +2740,6 @@ impl ScribeWalIoPool {
     #[cfg(test)]
     pub(crate) fn retire_submissions_for_test(&self) -> u64 {
         self.retire_submissions.load(Ordering::Acquire)
-    }
-
-    /// Returns generation closes observed at the production WAL lane boundary.
-    #[cfg(test)]
-    pub(crate) fn close_submissions_for_test(&self) -> u64 {
-        self.close_submissions.load(Ordering::Acquire)
     }
 
     /// Returns sync submissions observed at the production WAL lane boundary.
@@ -2535,13 +2768,27 @@ impl ScribeWalIoPool {
     pub(crate) fn hold_next_sync_for_test(
         &self,
     ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        self.hold_next_for_test(WalHoldKind::Sync)
+    }
+
+    /// Holds the next submitted operation of `kind` after it completes; see
+    /// [`Self::hold_next_sync_for_test`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the hold lock is poisoned.
+    #[cfg(test)]
+    pub(crate) fn hold_next_for_test(
+        &self,
+        kind: WalHoldKind,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
         let (reached, reached_rx) = oneshot::channel();
         let (release_tx, release) = std::sync::mpsc::channel();
         *self
             .sync_hold
             .lock()
             .expect("WAL sync hold lock must not be poisoned") =
-            Some(WalSyncHold { reached, release });
+            Some((kind, WalSyncHold { reached, release }));
         (reached_rx, release_tx)
     }
 }
@@ -2600,12 +2847,9 @@ fn execute_wal_io(
             fences.as_ref(),
         ),
         ScribeWalIoOp::RetireWal { wal, segments } => {
-            wal.retire_segments(&segments)?;
+            wal.retire_segments_below(&segments)?;
             Ok(ScribeWalIoResult::Completed)
         }
-        ScribeWalIoOp::CloseActiveGeneration { wal } => wal
-            .close_active_generation()
-            .map(ScribeWalIoResult::GenerationClosed),
     }
 }
 
@@ -2777,16 +3021,16 @@ mod tests {
     use wyrd_spec::vala::managed_columns::{
         ACT_PRINCIPAL_ID, DEPLOYMENT_ENVIRONMENT, SERVICE_NAME, SERVICE_VERSION, SUB_PRINCIPAL_ID,
         SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, SUBJECT_VERSION, WORKLOAD_CARD_UID,
-        WYRD_INGESTED_AT, WYRD_REQUEST_ID,
+        WYRD_INGESTED_AT, WYRD_REQUEST_ID, WYRD_ROW_ID,
     };
 
     use bytes::Bytes;
 
     use super::{
         DecodeContext, ReplayRetirementSettlement, ScribeIngressCpuPool, ScribePersistenceCpuOp,
-        ScribePersistenceCpuPool, ScribeWalIoPool, conform_to_registered, decode, decode_rows,
-        record_lane_saturation, source_schema_fingerprint, stamp_correlation_columns,
-        wait_lane_drained,
+        ScribePersistenceCpuPool, ScribeWalCleanup, ScribeWalIoOp, ScribeWalIoPool, WalHoldKind,
+        WalSegmentRef, conform_to_registered, decode, decode_rows, record_lane_saturation,
+        source_schema_fingerprint, stamp_correlation_columns, wait_lane_drained,
     };
     use crate::contracts::{IngressPayload, ScribeError, StampedAttribution};
     use crate::resources::{BifrostRole, BifrostRuntimeResources, ScribeMemoryCategory};
@@ -3563,6 +3807,84 @@ mod tests {
         );
     }
 
+    /// Stamping mints unique, strictly monotonic 16-byte UUIDv7 `wyrd_row_id`
+    /// values across byte-identical rows in one batch, and refuses a
+    /// caller-supplied `wyrd_row_id` column.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `wyrd_row_id` is absent, wrong type, nullable, non-UUIDv7,
+    /// not strictly increasing across identical rows, or when a caller-supplied
+    /// `wyrd_row_id` is accepted.
+    #[test]
+    fn stamping_mints_unique_monotonic_row_ids_and_refuses_caller_supplied() {
+        let identical = batch(
+            vec![Field::new("value", DataType::Int64, false)],
+            vec![Arc::new(Int64Array::from(vec![42_i64; 64]))],
+        );
+        let principal = principal();
+        let request_id = RequestId::now_v7();
+        let mut context = stamping_context(&principal, None, &request_id);
+        context.expected_schema_fingerprint =
+            Some(source_schema_fingerprint(identical.schema().as_ref()));
+
+        let stamped =
+            decode_rows(&identical, &context, false).expect("decode_rows stamps identical batch");
+        let field = stamped
+            .schema()
+            .field_with_name(WYRD_ROW_ID)
+            .expect("wyrd_row_id field")
+            .clone();
+        assert_eq!(field.data_type(), &DataType::FixedSizeBinary(16));
+        assert!(!field.is_nullable());
+
+        let row_ids = stamped
+            .column_by_name(WYRD_ROW_ID)
+            .expect("wyrd_row_id column")
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+            .expect("wyrd_row_id is FixedSizeBinary(16)");
+        assert_eq!(row_ids.len(), 64);
+        assert_eq!(row_ids.null_count(), 0);
+
+        let mut previous: Option<&[u8]> = None;
+        for row in 0..row_ids.len() {
+            let raw = row_ids.value(row);
+            let parsed = Uuid::from_slice(raw).expect("16-byte UUID");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::SortRand));
+            if let Some(prev) = previous {
+                assert!(
+                    prev < raw,
+                    "wyrd_row_id must be strictly monotonic within one batch"
+                );
+            }
+            previous = Some(raw);
+        }
+
+        let forged = batch(
+            vec![
+                Field::new("value", DataType::Int64, false),
+                Field::new(WYRD_ROW_ID, DataType::FixedSizeBinary(16), false),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![42_i64])),
+                Arc::new(
+                    arrow::array::FixedSizeBinaryArray::try_from_iter(std::iter::once(
+                        [0xaa_u8; 16],
+                    ))
+                    .expect("forged row id"),
+                ),
+            ],
+        );
+        assert!(
+            matches!(
+                decode_rows(&forged, &context, false),
+                Err(ScribeError::InvalidFrame)
+            ),
+            "caller-supplied wyrd_row_id must be refused"
+        );
+    }
+
     /// A row-attributed frame stamps each row's own subject and actor and
     /// refuses a value that is not a principal id, while a frame pair still
     /// refuses caller-supplied principal columns.
@@ -4084,6 +4406,142 @@ mod tests {
         );
     }
 
+    /// Builds a two-shard WAL for cleanup tests.
+    fn cleanup_wal() -> (tempfile::TempDir, crate::scribe::wal::WalWriter) {
+        let wal_root = tempfile::TempDir::new().expect("WAL directory");
+        let writer = crate::scribe::wal::WalWriter::new(
+            wal_root.path(),
+            [3_u8; 16],
+            2,
+            crate::scribe::wal::WalConfig::default(),
+        )
+        .expect("WAL writer");
+        (wal_root, writer)
+    }
+
+    /// Names a segment that was never written; cleanup tolerates it.
+    fn segment(name: &str) -> WalSegmentRef {
+        WalSegmentRef {
+            path: std::path::PathBuf::from(name),
+        }
+    }
+
+    /// Background WAL cleanup runs on the pool's extra threads, so a held
+    /// retirement never keeps a foreground sync from running, even when only
+    /// one worker is configured.
+    ///
+    /// One worker gets one background permit and one extra thread. With
+    /// shard 0's retirement held on that thread, shard 1's waits for the
+    /// permit before it reaches the lane, while a sync still runs on the
+    /// configured worker. Drain waits for both shards' cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics if shard 1's retirement reaches the lane while shard 0 holds
+    /// the only permit, the sync waits behind cleanup, or drain returns early.
+    #[tokio::test]
+    async fn background_cleanup_never_holds_every_wal_worker() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        let (_root, writer) = cleanup_wal();
+        let lane = ScribeWalIoPool::new(1);
+        let shard = |id| {
+            ScribeWalCleanup::new(
+                lane.clone(),
+                writer.handle_for_shard(id).expect("WAL handle"),
+            )
+        };
+        let (first, second) = (shard(0), shard(1));
+        let (reached, release) = lane.hold_next_for_test(WalHoldKind::Retire);
+
+        first.retire(vec![segment("first.wal")], crate::scribe::wal::WalLsn::END);
+        tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("the first retirement runs")
+            .expect("the hold reports");
+        second.retire(vec![segment("second.wal")], crate::scribe::wal::WalLsn::END);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            lane.retire_submissions_for_test(),
+            1,
+            "the second retirement waits for the only background permit"
+        );
+        tokio::time::timeout(
+            BOUND,
+            lane.submit(ScribeWalIoOp::SyncWal {
+                wal: writer.handle_for_shard(0).expect("WAL handle"),
+                segments: Vec::new(),
+            }),
+        )
+        .await
+        .expect("a sync does not wait behind background cleanup")
+        .expect("the sync completes");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), lane.drain())
+                .await
+                .is_err(),
+            "drain waits for held background cleanup"
+        );
+
+        drop(release);
+        tokio::time::timeout(BOUND, lane.drain())
+            .await
+            .expect("drain returns once cleanup ends");
+        assert_eq!(lane.retire_submissions_for_test(), 2);
+    }
+
+    /// Cleanup handed off while a shard's batch runs merges into one next
+    /// batch, so a slow disk cannot pile up waiting tasks, and a waiter is
+    /// answered only after the work handed off before it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the held batch does not run, the waiter is answered before
+    /// the merged batch, or the three later retirements run as more than one
+    /// batch.
+    #[tokio::test]
+    async fn cleanup_handed_off_during_a_batch_merges_into_one_batch() {
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+        let (_root, writer) = cleanup_wal();
+        let lane = ScribeWalIoPool::new(1);
+        let cleanup = ScribeWalCleanup::new(
+            lane.clone(),
+            writer.handle_for_shard(0).expect("WAL handle"),
+        );
+        let (reached, release) = lane.hold_next_for_test(WalHoldKind::Retire);
+
+        cleanup.retire(vec![segment("held.wal")], crate::scribe::wal::WalLsn::END);
+        tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("the first batch runs")
+            .expect("the hold reports");
+        for name in ["a.wal", "b.wal", "c.wal"] {
+            cleanup.retire(vec![segment(name)], crate::scribe::wal::WalLsn::END);
+            // Let any task a hand-off spawned take its work before the next.
+            tokio::task::yield_now().await;
+        }
+        let mut finished = cleanup.finished();
+        tokio::task::yield_now().await;
+        assert!(
+            finished.try_recv().is_err(),
+            "the waiter is not answered while earlier cleanup is held"
+        );
+
+        drop(release);
+        tokio::time::timeout(BOUND, finished)
+            .await
+            .expect("the waiter is answered")
+            .expect("the backlog answers before it exits")
+            .expect("the boundary is reported as reached");
+        assert_eq!(
+            lane.retire_submissions_for_test(),
+            2,
+            "the three later retirements ran as one batch"
+        );
+        tokio::time::timeout(BOUND, lane.drain())
+            .await
+            .expect("drain returns once cleanup ends");
+    }
+
     #[test]
     fn wal_io_runs_on_separate_named_rayon_thread() {
         assert!(
@@ -4165,6 +4623,7 @@ mod tests {
             ),
             seal_key: idle_seal_key(),
             shard_id: 0,
+            wal_lane: 0,
             data_records: Vec::new(),
             append_metas: Vec::new(),
             wal_segments: Vec::new(),

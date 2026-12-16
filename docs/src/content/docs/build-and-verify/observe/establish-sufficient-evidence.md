@@ -29,7 +29,7 @@ Pass the record the claim is about, not a description of it:
 
 **Prevents:** a model judgment nobody can audit.
 
-A model judge returns citations: the input slot and the location in it that its decision rests on, such as a page of the policy. Wyrd checks each citation against the pinned evidence, and a judge that passes without a valid citation makes the requirement `inconclusive`. Citations name the original input, never a scratch file the judge wrote while working. [Verdicts and citations](/reference/verifier-card/#verdicts-and-citations) has the citation format.
+A model judge returns citations: the input slot and the location in it that its decision rests on, such as a page of the policy. Wyrd checks each citation against the pinned evidence, and a citation it rejects never counts as evidence. A check that sets `citations_required` makes the requirement `inconclusive` when the judge passes without a valid citation. Citations name the original input, never a scratch file the judge wrote while working. [Verdicts and citations](/reference/verifier-card/#verdicts-and-citations) has the citation format.
 
 Read a sample of citations when you test a judge. A citation to the right page with the wrong reasoning is still a wrong judgment.
 
@@ -71,7 +71,7 @@ Conclude that a step was skipped only when the capture path records every execut
 
 | You see | Fix |
 | --- | --- |
-| A model judge's passes come back `inconclusive` | It passed without a valid citation. Ask for citations to the input in its prompt |
+| A model judge's passes come back `inconclusive` | Its check sets `citations_required` and it passed without a valid citation. Ask for citations to the input in its prompt |
 | A `trace` check is `inconclusive` from `verify` | The spans had not landed. `submit` the Verifier instead, so the server retries |
 | A rising share of `inconclusive` results | A capture path stopped supplying a slot. Check what your application passes |
 

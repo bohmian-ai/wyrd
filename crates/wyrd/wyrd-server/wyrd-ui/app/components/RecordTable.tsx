@@ -1,0 +1,653 @@
+import { Fragment, useState, useMemo } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  EXECUTION_MARKS,
+  EXECUTION_VERDICTS,
+  STATUS_NAMES,
+  cellText,
+  columnLabel,
+  isInstant,
+  listSort,
+  rowsCsv,
+  shortId,
+  shownColumns,
+  signalColumns,
+  sortColumns,
+  type ListSort,
+  type PullRequestRef,
+  type QueryParam,
+  type RecordTableProps,
+} from 'wyrd-ai-ui/loaders';
+import { fmtCount, fmtDuration } from 'wyrd-ai-ui/format';
+import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
+import { Badge, cn } from './ui/primitives';
+import type { useLiveHold } from '~/lib/board';
+
+/** A Live list's hold: its state, its Resume and the handlers of the region it watches. */
+export type ListHold = Pick<ReturnType<typeof useLiveHold>, 'holding' | 'fresh' | 'resume' | 'region'>;
+
+/** While Live holds a list: what arrived meanwhile, and Resume, which shows the latest rows. */
+export function HoldNotice({ hold, noun }: { hold: ListHold; noun: string }) {
+  if (!hold.holding) return null;
+  return (
+    <button
+      type="button"
+      onClick={hold.resume}
+      className="flex w-full items-center gap-2 border-0 border-b border-[var(--border)] bg-[var(--declare-soft)] px-3.5 py-1.5 text-left font-mono text-[12px] text-[var(--declare)] cursor-pointer"
+    >
+      Live paused · {hold.fresh > 0 ? `↑ ${fmtCount(hold.fresh)} new ${noun}` : 'Resume'}
+    </button>
+  );
+}
+
+/** A list page's server cursors: the rows before and after it, when there are any. */
+export type ListPage = { readonly older?: readonly QueryParam[]; readonly newer?: readonly QueryParam[] };
+/** Which page a reader asked for: after or before one row's cursor values. */
+export type PageAsk = { readonly after: readonly QueryParam[] } | { readonly before: readonly QueryParam[] };
+
+/** Older/Newer by the server's cursors under a list; renders nothing on a list with one page. */
+export function Pager({ page, shown, onPage }: { page: ListPage; shown: string; onPage: (ask: PageAsk) => void }) {
+  if (!page.newer && !page.older) return null;
+  const button = 'inline-flex h-7 items-center rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 font-sans text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
+  return (
+    <nav aria-label="Pages" className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3.5 py-2 font-mono text-[12px] text-[var(--muted)]">
+      <span>Showing {shown}</span>
+      <span className="inline-flex gap-1.5">
+        <button type="button" disabled={!page.newer} onClick={() => page.newer && onPage({ before: page.newer })} className={button}>
+          ‹ Newer
+        </button>
+        <button type="button" disabled={!page.older} onClick={() => page.older && onPage({ after: page.older })} className={button}>
+          Older ›
+        </button>
+      </span>
+    </nav>
+  );
+}
+
+interface LiveRecordTableProps {
+  table: RecordTableProps;
+  labels?: Readonly<Record<string, string>>;
+  onOpen?: (target: { execution_id?: string; trace_id?: string; span_id?: string }) => void;
+  onOpenPullRequest?: (ref: PullRequestRef) => void;
+  onSort?: (sort: ListSort) => void;
+  onColumns?: (columns: readonly string[]) => void;
+  /** Newer and Older: the page before the first row or after the last, by the server's cursors; absent, no pager renders. */
+  onPage?: (page: PageAsk) => void;
+  /** Where Wrap lines, Columns and CSV render, such as the host's list bar, instead of a bar above the table; `null` while the host mounts it. */
+  controls?: HTMLElement | null;
+  /** A results grid: 30px rows, tabular numerals, and a header pinned over a body that scrolls both ways. */
+  dense?: boolean;
+  /** A Live list's hold, which this table watches and offers to resume. */
+  hold?: ListHold;
+}
+
+const NOUNS = {
+  traces: ['trace', 'traces'],
+  spans: ['span', 'spans'],
+  logs: ['record', 'records'],
+  metrics: ['point', 'points'],
+  executions: ['execution', 'executions'],
+} as const;
+
+/**
+ * 1:1 React port of `packages/ui/src/lib/components/RecordTable.svelte`
+ * preserving exact canonical columns (`shownColumns`), `SPANS`/`ERRORS` trace count columns,
+ * `DurationBar` with p95 coloring, `Status` & `Verdict` badges, `Group by` collapsible headers,
+ * server sort, `Wrap lines`, `Columns`, `CSV`, and clickable rows.
+ */
+export function LiveRecordTable({
+  table,
+  labels = {},
+  onOpen,
+  onOpenPullRequest,
+  onSort,
+  onColumns,
+  onPage,
+  controls,
+  dense,
+  hold,
+}: LiveRecordTableProps) {
+  const { input, result } = table;
+  const signal = 'signal' in input ? input.signal : undefined;
+  const nouns = signal ? NOUNS[signal] : (['row', 'rows'] as const);
+  const counted = (n: number) => `${fmtCount(n)} ${nouns[n === 1 ? 0 : 1]}`;
+
+  const [wrap, setWrap] = useState(false);
+  const [colsOpen, setColsOpen] = useState(false);
+  /** Columns the reader toggled here; any other column follows its default. */
+  const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+
+  const loaded = result.state === 'populated' ? result.data : result.state === 'empty' ? { rows: result.data.rows, counts: undefined, page: undefined } : undefined;
+  const page = onPage && loaded?.page;
+  const rows = loaded?.rows;
+
+  const projection = useMemo(() => ('signal' in input ? shownColumns(input) : undefined), [input]);
+  const columns = useMemo(
+    () => (rows ? (projection ?? rows.columns.map((c) => c.name)) : []),
+    [rows, projection]
+  );
+  /** Session is shown by default only when it says something: a row on this page has one, or the list is grouped by it. */
+  const sessionless = useMemo(() => {
+    if (signal !== 'executions' || !rows || input.groupBy === 'group_id') return false;
+    const at = columnIndex(rows, 'group_id');
+    return rows.rows.every((r) => !r[at]);
+  }, [signal, rows, input.groupBy]);
+  const visible = useMemo(() => columns.filter((c) => chosen.get(c) ?? !(c === 'group_id' && sessionless)), [columns, chosen, sessionless]);
+
+  const extrasBefore = signal === 'spans' ? 'duration_nano' : 'status_code';
+  const extraCount = signal === 'traces' || signal === 'spans' ? 2 : 0;
+  const extrasLast = !visible.includes(extrasBefore);
+
+  const counts = loaded?.counts;
+  const pendingCount = counts?.state === 'denied' || counts?.state === 'error' ? '—' : '…';
+  const byTrace = useMemo(
+    () =>
+      new Map<string, [number, number]>(
+        counts?.state === 'populated' ? counts.data.rows.map((r) => [String(r[0]), [numeric(r[1]), numeric(r[2])]]) : []
+      ),
+    [counts]
+  );
+
+  const longest = useMemo(
+    () =>
+      rows && signal && columns.includes('duration_nano')
+        ? Math.max(0, ...rows.rows.map((r) => numeric(r[columnIndex(rows, 'duration_nano')]) / 1e6))
+        : 0,
+    [rows, signal, columns]
+  );
+
+  const p95 = useMemo(() => {
+    if (!longest || !rows) return Infinity;
+    const sorted = rows.rows.map((r) => numeric(r[columnIndex(rows, 'duration_nano')]) / 1e6).sort((a, b) => a - b);
+    return sorted[Math.ceil(sorted.length * 0.95) - 1] ?? Infinity;
+  }, [longest, rows]);
+
+  const inputSort = 'sort' in input ? input.sort : undefined;
+  const order = signal ? listSort(signal, 'signal' in input ? input.sort : undefined) : undefined;
+  const sortKey = (col: string) => (signal === 'logs' && col === 'severity_text' ? 'severity_number' : col);
+  const isSortable = (col: string) => Boolean(signal && onSort && sortColumns(signal).includes(sortKey(col)));
+  const heading = (col: string) => (signal ? columnLabel(col) : col);
+  const isId = (col: string) => signal === 'executions' && col !== 'group_id' && (col.endsWith('_id') || col.endsWith('_uid'));
+
+  const handleSort = (col: string) => {
+    if (!rows || !signal || !onSort) return;
+    const key = sortKey(col);
+    const val = rows.rows.map((r) => r[columnIndex(rows, key)]).find((v) => v !== null);
+    const desc = order?.column === key ? !order.desc : isInstant(key) || typeof val === 'number';
+    onSort({ column: key, desc });
+  };
+
+  const groups = useMemo(() => {
+    if (!rows) return [];
+    const at = input.groupBy ? columnIndex(rows, input.groupBy) : -1;
+    const map = new Map<string, { value: unknown; members: (readonly unknown[])[] }>();
+    for (const row of rows.rows) {
+      const key = at < 0 ? '' : JSON.stringify(row[at] ?? null);
+      const entry = map.get(key) ?? { value: row[at] ?? null, members: [] };
+      entry.members.push(row);
+      map.set(key, entry);
+    }
+    return Array.from(map.entries()).map(([key, { value, members }]) => ({
+      key,
+      members,
+      caption: labels[String(value)] ?? cellText(input.groupBy ?? '', value),
+    }));
+  }, [rows, input.groupBy, labels]);
+
+  const tally = (members: readonly (readonly unknown[])[]) => {
+    if (!rows) return '';
+    const at = columnIndex(rows, 'verdict');
+    const n = (verdict: string | null) => members.filter((r) => r[at] === verdict).length;
+    return [
+      counted(members.length),
+      ...EXECUTION_VERDICTS.filter((v) => n(v)).map((v) => `${n(v)} ${v}`),
+      ...(n(null) ? [`${n(null)} no verdict`] : []),
+    ].join(' · ');
+  };
+
+  const offeredColumns = onColumns && signal ? signalColumns(signal) : columns;
+  const toggleCol = (col: string) => {
+    if (onColumns && signal) {
+      const next = offeredColumns.filter((c) => (c === col ? !visible.includes(c) : visible.includes(c)));
+      if (next.length) onColumns(next);
+      return;
+    }
+    if (visible.length > 1 || !visible.includes(col)) setChosen(new Map(chosen).set(col, !visible.includes(col)));
+  };
+
+  const downloadCsv = () => {
+    if (!rows) return;
+    const csv = rowsCsv(rows, visible);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `wyrd-${signal ?? 'query'}.csv`;
+    a.click();
+  };
+
+  const handleRowClick = (row: readonly unknown[]) => {
+    if (!rows || !onOpen || !signal || signal === 'metrics') return;
+    const at = (name: string) => {
+      const i = columnIndex(rows, name);
+      return i >= 0 ? row[i] : undefined;
+    };
+    if (signal === 'executions') {
+      const id = at('execution_id');
+      if (id) onOpen({ execution_id: String(id) });
+    } else if (signal === 'traces' || signal === 'spans') {
+      const tid = at('trace_id');
+      const sid = at('span_id');
+      if (tid) onOpen({ trace_id: String(tid), span_id: sid ? String(sid) : undefined });
+    }
+  };
+
+  const pad = signal === 'executions' ? 'px-2' : 'px-3.5';
+  // Collapsed borders do not travel with a pinned cell, so a pinned header draws its rule as a shadow.
+  const head = cn(pad, 'h-[30px] py-0 font-normal whitespace-nowrap', dense && 'sticky top-0 z-10 bg-[var(--surface)] shadow-[inset_0_-1px_0_var(--border-soft)]');
+  const cell = cn(pad, dense ? 'h-[30px] tabular-nums' : signal === 'spans' ? 'h-[34px]' : 'h-10', 'py-0');
+  /** Execution columns that take exactly their content's width and never wrap or clip, so a pill is never cut mid-word. */
+  const tight = (col: string) => signal === 'executions' && ['recorded_at', 'run_id', 'service_name', 'status', 'verdict'].includes(col);
+  const pinned = (col: string) =>
+    tight(col)
+      ? cn('w-px whitespace-nowrap', col === 'verdict' && 'text-right')
+      : signal === 'executions' && (col === 'verifier_card_uid' || col === 'subject_name')
+        ? 'min-w-[200px]'
+        : undefined;
+
+  if (result.state === 'loading') {
+    return (
+      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
+        Loading {nouns[1]}…
+      </div>
+    );
+  }
+  if (result.state === 'error' || result.state === 'denied') {
+    return (
+      <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-4 py-4 font-mono text-[12px] text-[var(--danger-text)]">
+        {result.problem.title}: {result.problem.detail}
+      </div>
+    );
+  }
+  if (!rows || rows.rows.length === 0) {
+    return (
+      <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
+        No {nouns[1]} recorded in this range.
+      </div>
+    );
+  }
+
+  const renderExtraHeads = () => {
+    if (signal === 'traces') {
+      return (
+        <>
+          <th scope="col" className={cn(head, 'text-right')}>
+            spans
+          </th>
+          <th scope="col" className={cn(head, 'text-right')}>
+            errors
+          </th>
+        </>
+      );
+    }
+    if (signal === 'spans') {
+      return (
+        <>
+          <th scope="col" className={head}>
+            TRACE
+          </th>
+          <th scope="col" className={head}>
+            PARENT
+          </th>
+        </>
+      );
+    }
+    return null;
+  };
+
+  const renderExtraCells = (row: readonly unknown[]) => {
+    if (signal === 'traces') {
+      const tid = String(row[columnIndex(rows, 'trace_id')] ?? '');
+      const tc = byTrace.get(tid);
+      const errCount = tc ? tc[1] : undefined;
+      return (
+        <>
+          <td className={cn(cell, 'text-right font-mono text-[12px] tabular-nums text-[var(--text)]')}>
+            {tc ? fmtCount(tc[0]) : pendingCount}
+          </td>
+          <td
+            className={cn(
+              cell,
+              'text-right font-mono text-[12px] tabular-nums',
+              errCount && errCount > 0 ? 'font-medium text-[var(--danger-text)]' : 'text-[var(--text)]'
+            )}
+          >
+            {tc ? fmtCount(tc[1]) : pendingCount}
+          </td>
+        </>
+      );
+    }
+    if (signal === 'spans') {
+      const tid = String(row[columnIndex(rows, 'trace_id')] ?? '');
+      const pid = row[columnIndex(rows, 'parent_span_id')];
+      return (
+        <>
+          <td className={cn(cell, 'font-mono text-[11.5px] text-[var(--muted)]')} title={tid}>
+            {tid ? shortId(tid) : '—'}
+          </td>
+          <td className={cn(cell, 'font-mono text-[11.5px] text-[var(--muted)]')} title={pid ? String(pid) : undefined}>
+            {pid ? shortId(String(pid)) : 'root'}
+          </td>
+        </>
+      );
+    }
+    return null;
+  };
+
+  const renderCell = (col: string, row: readonly unknown[]) => {
+    const idx = columnIndex(rows, col);
+    const val = idx >= 0 ? row[idx] : null;
+    const str = val === null || val === undefined ? '' : String(val);
+
+    if (col === 'duration_nano') {
+      const ms = val === null || val === undefined ? 0 : numeric(val) / 1e6;
+      const pct = longest > 0 ? Math.max(1.5, Math.min(100, (ms / longest) * 100)) : 0;
+      const isErr = columnIndex(rows, 'status_code') >= 0 && numeric(row[columnIndex(rows, 'status_code')]) === 2;
+      const barColor = isErr ? 'var(--danger)' : ms >= p95 ? 'var(--observe)' : 'var(--declare)';
+      return (
+        <div className="flex items-center gap-2.5">
+          <div className="h-[5px] w-24 rounded-[1px] bg-[var(--surface-2)]">
+            <div className="h-full rounded-[1px]" style={{ width: `${pct}%`, background: barColor }} />
+          </div>
+          <span className="min-w-[44px] text-right font-mono text-[12px] tabular-nums text-[var(--text)]">
+            {fmtDuration(Math.round(ms))}
+          </span>
+        </div>
+      );
+    }
+
+    if (col === 'service_name') {
+      return str ? (
+        <Badge tone="declare">{str}</Badge>
+      ) : (
+        <span className="text-[var(--muted)]">{signal === 'executions' ? '—' : cellText(col, val)}</span>
+      );
+    }
+
+    if (col === 'status_code') {
+      const code = Number(val ?? 0);
+      const name = STATUS_NAMES[code] ?? String(code);
+      if (code === 1) return <Badge tone="ok">✓ {name}</Badge>;
+      if (code === 2) return <Badge tone="danger">✕ {name}</Badge>;
+      return <Badge tone="neutral">{name}</Badge>;
+    }
+
+    if (signal === 'executions' && col === 'status') {
+      const mark = EXECUTION_MARKS[str];
+      const glyph = mark?.[0] ?? '';
+      const label = mark?.[1] ?? str;
+      const color =
+        str === 'errored' || str === 'timed_out'
+          ? 'text-[var(--danger-text)]'
+          : str === 'completed'
+            ? 'text-[var(--ok-text)]'
+            : str === 'running' || str === 'pending'
+              ? 'text-[var(--declare)]'
+              : 'text-[var(--muted)]';
+      return (
+        <span className={cn('inline-flex items-center gap-1.5 font-mono text-[12px] whitespace-nowrap', color)}>
+          {glyph && <span aria-hidden="true">{glyph}</span>}
+          {label}
+        </span>
+      );
+    }
+
+    if (signal === 'executions' && col === 'pull_request' && typeof val === 'string') {
+      if (!onOpenPullRequest) return <span className="font-mono text-[12px] text-[var(--declare)]">{val}</span>;
+      const at = (name: string) => {
+        const i = columnIndex(rows, name);
+        return i >= 0 ? row[i] : undefined;
+      };
+      const host = at('pr_host');
+      const repository_id = at('pr_repository_id');
+      const generation = at('review_set');
+      const repository = String(at('pr_repository') ?? '');
+      const number = Number(at('pr_number') ?? 0);
+      return (
+        <button
+          type="button"
+          title={`Open the review sets of ${val}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (repository && number) {
+              onOpenPullRequest({
+                repository,
+                number,
+                ...(typeof host === 'string' && typeof repository_id === 'string' ? { host, repository_id } : {}),
+                ...(typeof generation === 'string' ? { generation } : {}),
+              });
+            }
+          }}
+          className="border-0 bg-transparent p-0 font-mono text-[12px] text-[var(--declare)] hover:underline cursor-pointer"
+        >
+          {val}
+        </button>
+      );
+    }
+
+    if (signal === 'executions' && col === 'head' && typeof val === 'string') {
+      return (
+        <span className="font-mono text-[12px] text-[var(--muted)]" title={val}>
+          {val.slice(0, 7)}
+        </span>
+      );
+    }
+
+    if (signal === 'executions' && col === 'verdict') {
+      if (!str) return <Badge tone="neutral">no verdict</Badge>;
+      if (str === 'passed') return <Badge tone="ok">✓ passed</Badge>;
+      if (str === 'failed') return <Badge tone="danger">✕ failed</Badge>;
+      return <Badge tone="neutral">{str}</Badge>;
+    }
+
+    if (signal === 'executions' && (val === null || val === undefined)) {
+      return <span className="text-[var(--muted)]">—</span>;
+    }
+
+    if (signal === 'executions' && col === 'verifier_card_uid') {
+      const labeled = labels[str];
+      return (
+        <span className={cn('font-mono text-[12px]', labeled ? 'text-[var(--text)]' : 'text-[var(--declare)]')} title={labeled ?? str}>
+          {labeled?.split('@')[0] ?? shortId(str)}
+        </span>
+      );
+    }
+
+    if (signal === 'executions' && col === 'subject_name') {
+      return (
+        <span className="text-[var(--text)]" title={str}>
+          {str.split('@')[0]}
+        </span>
+      );
+    }
+
+    if (signal === 'executions' && col === 'recorded_at' && str) {
+      const formatted = Date.now() - Date.parse(str) < 86_400_000 ? str.slice(11, 19) : cellText(col, val);
+      return (
+        <span className="font-mono text-[12px] tabular-nums text-[var(--text)]" title={str}>
+          {formatted}
+        </span>
+      );
+    }
+
+    if (isId(col)) {
+      const labeled = labels[str];
+      const isLinkish = col === 'run_id' && Boolean(str);
+      return (
+        <span
+          className={cn('font-mono text-[12px]', isLinkish ? 'text-[var(--declare)]' : str ? 'text-[var(--text)]' : 'text-[var(--muted)]')}
+          title={str}
+        >
+          {labeled ?? (str ? shortId(str) : '—')}
+        </span>
+      );
+    }
+
+    const formatted = cellText(signal ? col : '', val);
+    return (
+      <span className={cn(col === 'name' ? 'text-[var(--text)]' : 'text-[var(--text)]')}>
+        {formatted}
+      </span>
+    );
+  };
+
+  const ordering = inputSort ? `by ${heading(inputSort.column)} ${inputSort.desc ? '↓' : '↑'}` : 'newest first';
+  const toolButton =
+    'inline-flex h-7 items-center rounded-[2px] border bg-[var(--surface)] px-2.5 font-sans text-[12px] hover:bg-[var(--surface-hover)] cursor-pointer';
+  const tools = (
+    <span className="relative flex min-w-0 flex-wrap gap-1.5">
+      <button
+        type="button"
+        aria-pressed={wrap}
+        onClick={() => setWrap((w) => !w)}
+        className={cn(toolButton, wrap ? 'border-[var(--declare)] text-[var(--declare)]' : 'border-[var(--border)] text-[var(--text)]')}
+      >
+        Wrap lines
+      </button>
+      <button
+        type="button"
+        aria-expanded={colsOpen}
+        onClick={() => setColsOpen((o) => !o)}
+        className={cn(toolButton, 'border-[var(--border)] text-[var(--text)]')}
+      >
+        Columns
+      </button>
+      <button type="button" onClick={downloadCsv} className={cn(toolButton, 'border-[var(--border)] text-[var(--text)]')}>
+        CSV
+      </button>
+      {colsOpen && (
+        <div className="absolute top-[30px] right-0 z-30 min-w-[180px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-2 shadow-lg">
+          <div className="mb-1.5 font-mono text-[10px] uppercase tracking-[0.06em] text-[var(--muted)]">Columns</div>
+          <div className="space-y-1">
+            {offeredColumns.map((col) => (
+              <label key={col} className="flex items-center gap-2 font-sans text-[12px] text-[var(--text)] cursor-pointer">
+                <input type="checkbox" checked={visible.includes(col)} onChange={() => toggleCol(col)} />
+                <span>{heading(col)}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+    </span>
+  );
+
+  return (
+    <div className="min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]">
+      {controls !== undefined ? (
+        controls && createPortal(tools, controls)
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3.5 py-2.5 font-mono text-[12px] text-[var(--text)]">
+          <span>
+            {counted(rows.rows.length)} · {ordering}
+          </span>
+          {tools}
+        </div>
+      )}
+
+      {hold && <HoldNotice hold={hold} noun={nouns[1]} />}
+      <div className={cn('overflow-x-auto', dense && 'max-h-[70vh] overflow-y-auto')} {...hold?.region}>
+        {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
+        <table className="w-full text-left">
+          <thead>
+            <tr className="border-b border-[var(--border-soft)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
+              {visible.map((col) => (
+                <Fragment key={col}>
+                  {col === extrasBefore && renderExtraHeads()}
+                  <th scope="col" className={cn(head, pinned(col))} title={col}>
+                    {isSortable(col) ? (
+                      <button
+                        type="button"
+                        onClick={() => handleSort(col)}
+                        className="inline-flex items-center gap-1 border-0 bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.05em] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                      >
+                        {heading(col)}
+                        {order?.column === sortKey(col) && <span>{order.desc ? '↓' : '↑'}</span>}
+                      </button>
+                    ) : (
+                      heading(col)
+                    )}
+                  </th>
+                </Fragment>
+              ))}
+              {extrasLast && renderExtraHeads()}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--border-soft)] font-mono text-[12px]">
+            {groups.map(({ key, caption, members }) => {
+              const shut = collapsed.has(key);
+              return (
+                <Fragment key={key || 'all'}>
+                  {input.groupBy && (
+                    <tr className="bg-[var(--surface-2)]/60">
+                      <th colSpan={visible.length + extraCount} className="px-2.5 py-1.5 text-left font-sans text-[12px]">
+                        <span className="inline-flex items-center gap-2">
+                          {signal === 'executions' && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCollapsed((prev) => {
+                                  const next = new Set(prev);
+                                  if (!next.delete(key)) next.add(key);
+                                  return next;
+                                })
+                              }
+                              className="border-0 bg-transparent p-0 font-mono text-[var(--muted)] cursor-pointer"
+                            >
+                              {shut ? '▸' : '▾'}
+                            </button>
+                          )}
+                          <strong className="text-[var(--text)]">{key === 'null' ? 'Ungrouped' : caption}</strong>
+                          <span className="font-mono text-[11px] text-[var(--muted)]">
+                            {signal === 'executions' ? tally(members) : `${members.length}`}
+                          </span>
+                        </span>
+                      </th>
+                    </tr>
+                  )}
+                  {!shut &&
+                    members.map((row, idx) => (
+                      <tr
+                        key={idx}
+                        onClick={() => handleRowClick(row)}
+                        className={cn(
+                          'transition-colors hover:bg-[var(--surface-hover)]',
+                          onOpen && signal && signal !== 'metrics' && 'cursor-pointer'
+                        )}
+                      >
+                        {visible.map((col) => (
+                          <Fragment key={col}>
+                            {col === extrasBefore && renderExtraCells(row)}
+                            <td
+                              className={cn(
+                                cell,
+                                pinned(col),
+                                !tight(col) && (wrap ? 'whitespace-normal break-words' : 'max-w-[360px] truncate whitespace-nowrap')
+                              )}
+                            >
+                              {renderCell(col, row)}
+                            </td>
+                          </Fragment>
+                        ))}
+                        {extrasLast && renderExtraCells(row)}
+                      </tr>
+                    ))}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {page && onPage && <Pager page={page} shown={counted(rows.rows.length)} onPage={onPage} />}
+    </div>
+  );
+}

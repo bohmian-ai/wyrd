@@ -2,8 +2,6 @@ use arrow::datatypes::Field;
 
 use wyrd_types::variant::variant_field;
 
-use crate::catalog::TableRef;
-use crate::namespaces::BifrostNamespace;
 use crate::tables::fields::{ts_us_utc, utf8};
 use crate::tables::{DomainTable, PayloadClass, daily_layout, sort_desc, with_shared_dimensions};
 use wyrd_spec::vala::api::PhysicalLayoutWire;
@@ -23,20 +21,6 @@ use wyrd_spec::vala::managed_columns::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID, WYRD_
 /// time column, so a retained row partitions by when the boundary decided
 /// rather than by when Scribe received it.
 pub struct AuditLogTable;
-
-impl AuditLogTable {
-    /// Whether `table` is the one table the system owner may physically own.
-    ///
-    /// System-attributed security decisions (unverified peer and tail
-    /// rejections) stage under `DataTenantId::SYSTEM_OWNER` and must reach
-    /// retained history like any tenant's. Every other table keeps rejecting
-    /// the system owner, and Gate refuses caller writes into the audit namespace,
-    /// so only the server's internal audit write can use this exception.
-    #[must_use]
-    pub fn admits_system_owner(table: &TableRef) -> bool {
-        table.namespace == BifrostNamespace::Audit && table.name == Self::NAME
-    }
-}
 
 /// The content column holding the decision's structured detail as a Variant.
 ///

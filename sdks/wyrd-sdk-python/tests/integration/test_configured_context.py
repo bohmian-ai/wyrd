@@ -10,8 +10,6 @@ the rows are still in Scribe's memtable, staged, or published.
 from __future__ import annotations
 
 import logging
-import threading
-from http.server import ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
@@ -30,9 +28,9 @@ from wyrd.otel import span_exporter
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
-from .gateway.support import PROVIDER_KEY, Upstream, deploy
+from ..upstream import upstream
+from .gateway.support import PROVIDER_KEY, deploy
 from .support import (
-    Receiver,
     client_of,
     declare,
     pull,
@@ -78,23 +76,17 @@ def server(
     fresh_telemetry_providers: None, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[WyrdTestServer]:
     """A server running Verifiers whose gateway reaches a mock OpenAI upstream."""
-    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
-    recorded = Receiver(url=f"http://127.0.0.1:{upstream.server_address[1]}")
-    upstream.RequestHandlerClass = type("RecordingUpstream", (Upstream,), {"upstream": recorded})
-    threading.Thread(target=upstream.serve_forever, daemon=True).start()
     monkeypatch.setenv("WYRD_TEST_GATEWAY_PROVIDER_KEY", PROVIDER_KEY)
-    try:
-        with WyrdTestServer(
+    with (
+        upstream() as recorded,
+        WyrdTestServer(
             verification_runtime=True, provider_base_url=recorded.url, mutate_env=False
-        ) as running:
-            deploy(running, "openai")
-            Gateway(client_of(running)).put_capture_policy(
-                {"mode": "metadata", "payload_fields": []}
-            )
-            yield running
-            shut_down_telemetry_providers()
-    finally:
-        upstream.shutdown()
+        ) as running,
+    ):
+        deploy(running, "openai")
+        Gateway(client_of(running)).put_capture_policy({"mode": "metadata", "payload_fields": []})
+        yield running
+        shut_down_telemetry_providers()
 
 
 def configured_service(server: WyrdTestServer, tmp_path: Path) -> tuple[Path, str, str]:

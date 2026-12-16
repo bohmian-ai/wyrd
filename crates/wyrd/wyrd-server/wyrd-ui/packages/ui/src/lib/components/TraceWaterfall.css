@@ -1,0 +1,200 @@
+.wyrd-trace-waterfall {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+.wyrd-trace-waterfall-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0;
+}
+.wyrd-trace-waterfall-caption {
+  margin-right: auto;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.wyrd-trace-waterfall-tool {
+  height: 26px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 0 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px var(--font-sans);
+  cursor: pointer;
+}
+.wyrd-trace-waterfall-tool:enabled:hover {
+  background: var(--surface-hover);
+}
+.wyrd-trace-waterfall-tool[aria-pressed='true'] {
+  border-color: var(--declare);
+  color: var(--declare);
+}
+.wyrd-trace-waterfall-tool:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.wyrd-trace-waterfall-tree {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.wyrd-trace-waterfall-row {
+  display: grid;
+  grid-template-columns: minmax(0, 300px) 110px minmax(80px, 1fr) 64px;
+  align-items: center;
+  gap: 10px;
+  height: 28px;
+  padding: 0 16px 0 14px;
+  border-left: 2px solid transparent;
+  font: 12px var(--font-mono);
+}
+.wyrd-trace-waterfall-item:hover {
+  background: var(--surface-hover);
+}
+.wyrd-trace-waterfall-item[aria-selected='true'] {
+  border-left-color: var(--declare);
+  background: var(--declare-soft);
+}
+.wyrd-trace-waterfall-axis {
+  height: 20px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.wyrd-trace-waterfall-ticks {
+  position: relative;
+  height: 100%;
+}
+.wyrd-trace-waterfall-tick {
+  position: absolute;
+  top: 3px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+.wyrd-trace-waterfall-first {
+  transform: none;
+}
+.wyrd-trace-waterfall-last {
+  transform: translateX(-100%);
+}
+.wyrd-trace-waterfall-name {
+  display: flex;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+  white-space: nowrap;
+}
+.wyrd-trace-waterfall-guide {
+  flex: none;
+  align-self: stretch;
+  width: 14px;
+  border-left: 1px solid var(--border-soft);
+}
+.wyrd-trace-waterfall-twisty {
+  flex: none;
+  width: 16px;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.wyrd-trace-waterfall-select {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.wyrd-trace-waterfall-select:disabled {
+  cursor: default;
+}
+.wyrd-trace-waterfall-collapsed {
+  flex: none;
+  margin-left: 6px;
+  color: var(--muted);
+}
+.wyrd-trace-waterfall-error .wyrd-trace-waterfall-select,
+.wyrd-trace-waterfall-error .wyrd-trace-waterfall-duration {
+  color: var(--danger-text);
+}
+.wyrd-trace-waterfall-service {
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wyrd-trace-waterfall-track {
+  position: relative;
+  height: 6px;
+  background: var(--surface-2);
+}
+.wyrd-trace-waterfall-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.wyrd-trace-waterfall-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 0 6px;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+}
+.wyrd-trace-waterfall-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+}
+.wyrd-trace-waterfall-duration {
+  color: var(--muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.wyrd-trace-waterfall-tool:focus-visible,
+.wyrd-trace-waterfall-twisty:focus-visible,
+.wyrd-trace-waterfall-select:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 1px;
+}
+/* A narrow panel keeps the tree and timeline and drops the service; a phone keeps the tree. */
+@container (max-width: 560px) {
+  .wyrd-trace-waterfall-row {
+    grid-template-columns: minmax(110px, 3fr) minmax(50px, 2fr) 56px;
+  }
+  .wyrd-trace-waterfall-service {
+    display: none;
+  }
+  /* A short track keeps only its two end labels, so the ticks never overprint. */
+  .wyrd-trace-waterfall-tick:not(.wyrd-trace-waterfall-first, .wyrd-trace-waterfall-last) {
+    display: none;
+  }
+}
+@container (max-width: 280px) {
+  .wyrd-trace-waterfall-row {
+    grid-template-columns: minmax(0, 1fr) 56px;
+  }
+  .wyrd-trace-waterfall-track,
+  .wyrd-trace-waterfall-ticks {
+    display: none;
+  }
+}

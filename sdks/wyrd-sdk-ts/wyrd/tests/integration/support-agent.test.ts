@@ -43,7 +43,7 @@ function model({ body }: ReceivedRequest): Reply {
       reason: broken
         ? "the answer promises a refund the policy does not allow"
         : "the answer follows the 30-day policy",
-      citations: [{ slot: "answer", locator: { json_pointer: "" } }],
+      citations: [{ slot: "answer", locator: { json_pointer: "" }, quote: null }],
     }),
   );
 }

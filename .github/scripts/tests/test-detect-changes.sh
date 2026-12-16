@@ -156,7 +156,7 @@ check_selection "docs-only change runs docs checks" \
   "docs/src/index.mdx"
 check_selection "UI-only change runs UI checks" \
   "full_gate=false ui=true ci_lanes= identity=false storage=false rust_client=false" \
-  "crates/wyrd/wyrd-server/wyrd-ui/src/routes/+page.svelte"
+  "crates/wyrd/wyrd-server/wyrd-ui/app/routes/home.tsx"
 check_selection "Python SDK change runs Python on both platforms and its journey" \
   "full_gate=false python=true typescript=false ci_lanes~py:test:integration ci_lanes~codegen:check" \
   "sdks/wyrd-sdk-python/python/wyrd/__init__.py"
@@ -364,7 +364,7 @@ check_selection "wire contract builds the server image" \
   "crates/wyrd-spec/src/lib.rs"
 check_selection "UI change leaves the server image alone" \
   "package_server=false" \
-  "crates/wyrd/wyrd-server/wyrd-ui/src/routes/+page.svelte"
+  "crates/wyrd/wyrd-server/wyrd-ui/app/routes/home.tsx"
 check_selection "TypeScript SDK change leaves the server image alone" \
   "package_server=false" \
   "sdks/wyrd-sdk-ts/wyrd/src/index.ts"

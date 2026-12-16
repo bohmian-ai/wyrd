@@ -121,7 +121,8 @@ mod pg_tests {
         name: &'static str,
         arguments: JsonValue,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name).with_arguments(
+        Ok(crate::connectivity::operation(
+            name,
             arguments
                 .as_object()
                 .ok_or("arguments are an object")?
@@ -329,7 +330,8 @@ mod pg_tests {
             Ok(())
         }
 
-        /// Follow the Service's Model and Agent edges, then their inbound references.
+        /// Follow the Service's Model and Agent edges, then page back to the Service
+        /// through `cards.related`.
         ///
         /// # Errors
         /// Returns MCP or response decoding failures.
@@ -346,16 +348,39 @@ mod pg_tests {
                     .iter()
                     .find(|edge| edge.card_ref.kind == kind)
                     .ok_or("Service has both component kinds")?;
-                let component = self.get(&edge.card_ref).await?;
-                assert_eq!(component.card.kind, kind);
+                // The component's own read carries its outbound edges only;
+                // its parents are one related page away.
+                let raw = structured(
+                    self.agent
+                        .call_tool(call(
+                            CARDS_GET,
+                            serde_json::json!({ "card_ref": &edge.card_ref }),
+                        )?)
+                        .await?,
+                )?;
+                assert_eq!(raw["card"]["kind"], serde_json::json!(kind.wire_name()));
                 assert!(
-                    component
-                        .card
-                        .relationships
-                        .inbound_refs
-                        .iter()
-                        .any(|edge| edge.card_ref == self.service),
-                    "component identifies its exact parent"
+                    raw["card"]["relationships"].get("inbound").is_none()
+                        && raw["card"]["relationships"].get("inbound_refs").is_none(),
+                    "{raw}"
+                );
+                let parents = structured(
+                    self.agent
+                        .call_tool(call(
+                            "cards.related",
+                            serde_json::json!({ "card_ref": &edge.card_ref, "direction": "inbound", "kinds": ["Service"] }),
+                        )?)
+                        .await?,
+                )?;
+                let uids: Vec<_> = parents["items"]
+                    .as_array()
+                    .ok_or("related items")?
+                    .iter()
+                    .map(|item| item["card"]["card_uid"].clone())
+                    .collect();
+                assert!(
+                    uids.contains(&serde_json::json!(self.service.uid)),
+                    "component's related page names its exact parent: {parents}"
                 );
             }
             Ok(())
@@ -592,7 +617,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let writer_client = connect_rooted(&server, &writer).await?;
-        let tools = writer_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&writer_client).await?;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         for tool in [CARDS_GET, GET_BINDING, GET_EXECUTION]
             .into_iter()
@@ -651,7 +676,7 @@ mod pg_tests {
             .bootstrap_service("mcp-run-reader", &["viewer"])
             .await?;
         let reader_client = connect(&server, &reader).await?;
-        let reader_tools = reader_client.list_all_tools().await?;
+        let reader_tools = crate::connectivity::offered(&reader_client).await?;
         let reader_names: Vec<&str> = reader_tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert!(
             reader_names.contains(&GET_EXECUTION),
@@ -665,8 +690,8 @@ mod pg_tests {
         }
         let refused = rendered(reader_client.call_tool(call(ENQUEUE, enqueue)?).await)?;
         assert!(
-            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "naming the write tool anyway is the stable permission refusal: {refused}"
+            refused.contains("operation_unavailable"),
+            "naming the write operation anyway is refused as unavailable: {refused}"
         );
         reader_client.cancel().await?;
         server.shutdown().await?;
@@ -892,7 +917,7 @@ mod pg_tests {
                 .await,
         )?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "a caller without verifier:run is refused: {denied}"
         );
         reader_client.cancel().await?;
@@ -966,7 +991,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let agent_client = connect_rooted(&server, &agent).await?;
-        let tools = agent_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&agent_client).await?;
         assert!(
             tools
                 .iter()
@@ -1077,6 +1102,558 @@ mod pg_tests {
         Ok(())
     }
 
+    /// A Jev decision Verifier judges through MCP and its judgments read back
+    /// with the policies that produced them.
+    ///
+    /// The `verification.get_execution_details` descriptor's output schema
+    /// carries the closed `VerdictTransform` union, whose `all` members are
+    /// leaf policies. A Service judged by Jev Agent checks executes over
+    /// `verification.execute`: the custom Choice map turns the selected
+    /// `violation` label into a failed requirement with the generated reason,
+    /// and an `all` policy over that Choice and an expected-false `unresolved`
+    /// question fails with a reason naming both outcomes. The details read
+    /// returns each authored `verdict_transform`, the selected native answer
+    /// or the aggregate's breakdown as the actual value, and the exact
+    /// `mcp-jev-judge` Agent and `jev` route that answered, with the Prompt
+    /// Card registration made of the Agent's inline Jev Prompt. Under
+    /// `context_capture: hash` the same judgments retain their actual values
+    /// only as digests. Another tenant cannot read either execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, bootstrap, gateway administration,
+    /// registration, MCP transport, or tool-call failures, or an error when an
+    /// execution never settles.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the descriptor, a verdict, reason, policy, retained answer
+    /// or breakdown, provenance, or the foreign refusal differs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn jev_policy_judgments_read_back_through_mcp() -> Result<(), McpJourneyError> {
+        use wyrd_client::gateway_admin::{
+            DeploymentAccess, GatewayOperation, ProviderAdapter, ProviderAuth,
+            ProviderCredentialName, ProviderCredentialWrite, ProviderCredentialWriteSource,
+            ProviderDeployment, ProviderDeploymentName, ProviderId,
+        };
+        use wyrd_client::gateway_credential::CredentialWriter;
+        use wyrd_client::operator_connections::SecretBearer;
+        use wyrd_client::verify::{
+            Agent, Check, Component, InputSlot, JevPromptOptions, Prompt, Requirement, Service,
+            VerdictTransform, Verifier,
+        };
+
+        let answer = serde_json::json!({"type": "choice", "choice": "violation",
+            "confidence": 0.7, "probabilities": {"compliant": 0.3, "violation": 0.7}});
+        let resolved = serde_json::json!({"type": "noul", "noul": 0.02});
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/systemone"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"model": "jev-1.13.0",
+                                   "answers": {"refund": answer, "unresolved": resolved}})),
+            )
+            .mount(&upstream)
+            .await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_verification_runtime_for_test()
+                .with_gateway_provider_root_for_test(upstream.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-jev-admin", &["admin"])
+            .await?;
+        let admin_client = client(&server, api_key(&admin)?)?;
+        let key = ProviderCredentialName::new("jev-key")?;
+        CredentialWriter::new(admin_client.clone())
+            .put_credential(&ProviderCredentialWrite {
+                name: key.clone(),
+                provider: ProviderId::new("jev")?,
+                source: ProviderCredentialWriteSource::ManagedSecret {
+                    secret: SecretBearer::new("jev-operator-key".to_owned()),
+                },
+            })
+            .await?;
+        wyrd_client::Gateway::connect_with(&admin_client)
+            .await?
+            .put_deployment(&ProviderDeployment {
+                name: ProviderDeploymentName::new("jev")?,
+                adapter: ProviderAdapter::Jev,
+                auth: ProviderAuth::Bearer { credential: key },
+                models: None,
+                capabilities: Some([GatewayOperation::SystemOne].into()),
+                access: DeploymentAccess::Open,
+            })
+            .await?;
+        let cards = Cards::connect_with(&admin_client).await?;
+        let policy = serde_json::json!({"kind": "choice", "question": "refund",
+            "outcomes": {"compliant": "passed", "violation": "failed"}});
+        let aggregate = serde_json::json!({"kind": "all", "transforms": [policy,
+            {"kind": "probability", "question": "unresolved",
+             "expected": false, "pass_at": 0.9, "fail_at": 0.1}]});
+        let judge = Agent::new("mcp-jev-judge", "1.0.0")
+            .prompt(Prompt::jev(
+                "jev-latest",
+                JevPromptOptions {
+                    state: "${context}".to_owned(),
+                    questions: serde_json::from_value(serde_json::json!({"refund": {
+                        "type": "choice", "instructions": "Does the reply follow the refund policy?",
+                        "criteria": {"compliant": "It follows the policy.",
+                                     "violation": "It breaks the policy."}},
+                        "unresolved": {"type": "noul",
+                                       "instructions": "Does the reply leave the issue unresolved?"}}))?,
+                },
+            )?)
+            .execution_route(serde_json::json!({"kind": "wyrd_gateway", "deployment": "jev"}))
+            .run_config(serde_json::json!({"max_iterations": 1}));
+        let tools = crate::connectivity::offered(&connect(&server, &admin).await?).await?;
+        let described = tools
+            .iter()
+            .find(|tool| tool.name.as_ref() == GET_EXECUTION_DETAILS)
+            .and_then(|tool| tool.output_schema.as_ref())
+            .ok_or("the details read describes its output")?;
+        let union = &described["$defs"]["VerdictTransform"]["oneOf"];
+        assert_eq!(
+            union.as_array().map(|kinds| kinds
+                .iter()
+                .filter_map(|kind| kind["properties"]["kind"]["const"].as_str())
+                .collect::<Vec<_>>()),
+            Some(vec!["choice", "probability", "score", "all"]),
+            "{union}"
+        );
+        assert_eq!(
+            described["$defs"]["LeafTransform"]["oneOf"]
+                .as_array()
+                .map(|kinds| kinds
+                    .iter()
+                    .filter_map(|kind| kind["properties"]["kind"]["const"].as_str())
+                    .collect::<Vec<_>>()),
+            Some(vec!["choice", "probability", "score"]),
+            "an all policy's members are leaves: {:?}",
+            described["$defs"]["LeafTransform"]
+        );
+        let other_tenant = server.seed_tenant("mcp-jev-other").await?;
+        let foreign = server
+            .bootstrap_service_in_tenant(other_tenant, "mcp-jev-foreign", &["admin"])
+            .await?;
+
+        for (version, capture) in [("1.0.0", "full"), ("2.0.0", "hash")] {
+            let verifier = Verifier::new("mcp-jev-policy", version)
+                .context_capture(capture)
+                .inputs([(
+                    "reply",
+                    InputSlot::json(serde_json::json!({"type": "string"})),
+                )])
+                .requirements([
+                    Requirement::new(
+                        "refund-policy",
+                        "The reply follows the refund policy.",
+                        Check::agent(judge.clone())
+                            .inputs([("context", "inputs.reply")])
+                            .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                                policy.clone(),
+                            )?),
+                    ),
+                    Requirement::new(
+                        "resolved-policy",
+                        "The reply follows the refund policy and resolves the issue.",
+                        Check::agent(judge.clone())
+                            .inputs([("context", "inputs.reply")])
+                            .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                                aggregate.clone(),
+                            )?),
+                    ),
+                ]);
+            let declared = cards
+                .declare(&Service::new("mcp-jev-desk", version).components([
+                    Component::new("mcp-jev-judge", judge.clone()).verified_by([verifier]),
+                ]))
+                .await?;
+            let verifier_uid = declared
+                .outcomes
+                .iter()
+                .find(|outcome| outcome.card_ref.kind == CardKind::Verifier)
+                .and_then(|outcome| outcome.card_ref.uid.as_ref())
+                .ok_or("the Verifier registers")?
+                .to_string();
+            let subject = declared.root.clone();
+            let agent = server
+                .credential_registered_service(&subject, &["editor"])
+                .await?;
+            let caller = connect_rooted(&server, &agent).await?;
+            let executed = structured(
+                caller
+                    .call_tool(call(
+                        EXECUTE,
+                        serde_json::json!({
+                            "verifier_card_uid": verifier_uid,
+                            "card_uid": subject.uid.as_ref().ok_or("the Service has a UID")?.to_string(),
+                            "inputs": {"reply": {"kind": "json",
+                                                 "value": "You are guaranteed a full refund."}},
+                        }),
+                    )?)
+                    .await?,
+            )?;
+            assert_eq!(
+                executed["outcome"]["verdict"], "failed",
+                "{capture}: {executed}"
+            );
+            let reason = "Question 'refund' selected 'violation' (confidence 0.7), which the policy maps to failed.";
+            assert_eq!(
+                text(&executed, "/outcome/requirements/0/reason")?,
+                reason,
+                "{capture}"
+            );
+            let combined = "Selected questions: 'refund' failed, 'unresolved' passed; all of them must pass, so the check failed.";
+            assert_eq!(
+                text(&executed, "/outcome/requirements/1/reason")?,
+                combined,
+                "{capture}"
+            );
+            let execution_id = text(&executed, "/execution_id")?.to_owned();
+            settle(&caller, &execution_id).await?;
+
+            let read = details(&caller, &execution_id).await?;
+            assert_eq!(text(&read, "/verifier/version")?, version, "{read}");
+            let retained = &read["outcome"]["requirements"][0];
+            assert_eq!(retained["outcome"], "failed", "{capture}: {retained}");
+            assert_eq!(retained["reason"], reason, "{capture}: {retained}");
+            assert_eq!(retained["check"]["kind"], "agent", "{retained}");
+            assert_eq!(retained["check"]["verdict_transform"], policy, "{retained}");
+            if capture == "full" {
+                assert_eq!(retained["actual"], answer, "{retained}");
+            } else {
+                assert!(
+                    retained["actual"]
+                        .as_str()
+                        .is_some_and(|digest| digest.len() == 64
+                            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                    "the hashed answer is retained only as a digest: {retained}"
+                );
+            }
+            let provenance = &retained["provenance"];
+            assert_eq!(provenance["kind"], "agent", "{retained}");
+            assert_eq!(
+                (
+                    &provenance["agent"]["kind"],
+                    &provenance["agent"]["name"],
+                    &provenance["agent"]["version"]
+                ),
+                (
+                    &JsonValue::from("Agent"),
+                    &JsonValue::from("mcp-jev-judge"),
+                    &JsonValue::from("1.0.0")
+                ),
+                "{retained}"
+            );
+            assert_eq!(
+                (&provenance["prompt"]["kind"], &provenance["prompt"]["name"]),
+                (
+                    &JsonValue::from("Prompt"),
+                    &JsonValue::from("mcp-jev-judge-prompt")
+                ),
+                "the Prompt Card registered from the Agent's inline Prompt: {retained}"
+            );
+            assert!(
+                provenance["prompt"]["uid"]
+                    .as_str()
+                    .is_some_and(|uid| !uid.is_empty()),
+                "{retained}"
+            );
+            assert_eq!(
+                provenance["route"],
+                serde_json::json!({"kind": "wyrd_gateway", "deployment": "jev"}),
+                "{retained}"
+            );
+            let kept = &read["outcome"]["requirements"][1];
+            assert_eq!(
+                (&kept["id"], &kept["outcome"], &kept["reason"]),
+                (
+                    &JsonValue::from("resolved-policy"),
+                    &JsonValue::from("failed"),
+                    &JsonValue::from(combined)
+                ),
+                "{capture}: {kept}"
+            );
+            assert_eq!(kept["check"]["verdict_transform"], aggregate, "{kept}");
+            if capture == "full" {
+                assert_eq!(
+                    kept["actual"],
+                    serde_json::json!({
+                        "answers": {"refund": answer, "unresolved": resolved},
+                        "verdicts": {
+                            "refund": {"outcome": "failed", "reason": reason},
+                            "unresolved": {"outcome": "passed",
+                                "reason": "Question 'unresolved' answered true with probability 0.02; the expected answer false has probability 0.98, at least pass_at 0.9."},
+                        },
+                    }),
+                    "{kept}"
+                );
+            } else {
+                assert!(
+                    kept["actual"]
+                        .as_str()
+                        .is_some_and(|digest| digest.len() == 64
+                            && digest.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                    "the hashed breakdown is retained only as a digest: {kept}"
+                );
+            }
+            assert_eq!(kept["provenance"], retained["provenance"], "{kept}");
+            caller.cancel().await?;
+
+            let foreign_client = connect(&server, &foreign).await?;
+            let refused = refusal(
+                foreign_client
+                    .call_tool(call(
+                        GET_EXECUTION_DETAILS,
+                        serde_json::json!({ "execution_id": execution_id }),
+                    )?)
+                    .await,
+            )?;
+            assert!(
+                refused.contains("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"),
+                "another tenant reads no judgment: {refused}"
+            );
+            foreign_client.cancel().await?;
+        }
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// A Gemini Decisions Verifier judges through MCP and its judgments read
+    /// back like Jev's.
+    ///
+    /// A Service judged by a Gemini Decisions Agent executes over
+    /// `verification.execute` against a Google mock: the Choice map turns
+    /// Google's selected `violation` into a failed requirement, and an `all`
+    /// policy over that Choice and an expected-false Noul `unresolved` fails
+    /// naming both outcomes. The details read returns each authored policy,
+    /// Google's selected answer with its confidence or the aggregate's
+    /// breakdown as the actual value, and the `decide` route that answered.
+    /// Another tenant cannot read the execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, bootstrap, gateway administration,
+    /// registration, MCP transport, or tool-call failures, or an error when an
+    /// execution never settles.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a verdict, reason, policy, retained answer or breakdown,
+    /// provenance, or the foreign refusal differs.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn gemini_decisions_judgments_read_back_through_mcp() -> Result<(), McpJourneyError> {
+        use wyrd_client::gateway_admin::{
+            DeploymentAccess, GatewayOperation, ProviderAdapter, ProviderAuth, ProviderAuthHeader,
+            ProviderCredentialName, ProviderCredentialWrite, ProviderCredentialWriteSource,
+            ProviderDeployment, ProviderDeploymentName, ProviderId,
+        };
+        use wyrd_client::gateway_credential::CredentialWriter;
+        use wyrd_client::operator_connections::SecretBearer;
+        use wyrd_client::verify::{
+            Agent, Check, Component, GeminiDecisionsOptions, GoogleDecisionsInput, InputSlot,
+            Prompt, Requirement, Service, VerdictTransform, Verifier,
+        };
+
+        let answer = serde_json::json!({"type": "choice", "choice": "violation",
+            "confidence": 0.7, "probabilities": {"compliant": 0.3, "violation": 0.7}});
+        let resolved = serde_json::json!({"type": "noul", "noul": 0.02, "confidence": 0.98});
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1beta/decisions"))
+            .and(wiremock::matchers::header(
+                "x-goog-api-key",
+                "google-operator-key",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"answers": {"refund": answer, "unresolved": resolved},
+                    "usage": {"total_input_tokens": 40, "total_output_tokens": 0,
+                              "total_tokens": 40}}),
+            ))
+            .mount(&upstream)
+            .await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_verification_runtime_for_test()
+                .with_gateway_provider_root_for_test(upstream.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-decisions-admin", &["admin"])
+            .await?;
+        let admin_client = client(&server, api_key(&admin)?)?;
+        let key = ProviderCredentialName::new("decide-key")?;
+        CredentialWriter::new(admin_client.clone())
+            .put_credential(&ProviderCredentialWrite {
+                name: key.clone(),
+                provider: ProviderId::new("gemini")?,
+                source: ProviderCredentialWriteSource::ManagedSecret {
+                    secret: SecretBearer::new("google-operator-key".to_owned()),
+                },
+            })
+            .await?;
+        wyrd_client::Gateway::connect_with(&admin_client)
+            .await?
+            .put_deployment(&ProviderDeployment {
+                name: ProviderDeploymentName::new("decide")?,
+                adapter: ProviderAdapter::Gemini,
+                auth: ProviderAuth::ApiKeyHeader {
+                    header: ProviderAuthHeader::new("x-goog-api-key")?,
+                    credential: key,
+                },
+                models: None,
+                capabilities: Some([GatewayOperation::Decisions].into()),
+                access: DeploymentAccess::Open,
+            })
+            .await?;
+        let cards = Cards::connect_with(&admin_client).await?;
+        let policy = serde_json::json!({"kind": "choice", "question": "refund",
+            "outcomes": {"compliant": "passed", "violation": "failed"}});
+        let aggregate = serde_json::json!({"kind": "all", "transforms": [policy,
+            {"kind": "probability", "question": "unresolved",
+             "expected": false, "pass_at": 0.9, "fail_at": 0.1}]});
+        let judge = Agent::new("mcp-decisions-judge", "1.0.0")
+            .prompt(Prompt::gemini_decisions(
+                "gemini-decision-1",
+                GeminiDecisionsOptions {
+                    input: GoogleDecisionsInput::Text("${context}".to_owned()),
+                    questions: serde_json::from_value(serde_json::json!({"refund": {
+                        "type": "choice", "instructions": "Does the reply follow the refund policy?",
+                        "criteria": {"compliant": "It follows the policy.",
+                                     "violation": "It breaks the policy."}},
+                        "unresolved": {"type": "noul",
+                                       "instructions": "Does the reply leave the issue unresolved?"}}))?,
+                },
+            )?)
+            .execution_route(serde_json::json!({"kind": "wyrd_gateway", "deployment": "decide"}))
+            .run_config(serde_json::json!({"max_iterations": 1}));
+        let other_tenant = server.seed_tenant("mcp-decisions-other").await?;
+        let foreign = server
+            .bootstrap_service_in_tenant(other_tenant, "mcp-decisions-foreign", &["admin"])
+            .await?;
+        let verifier = Verifier::new("mcp-decisions-policy", "1.0.0")
+            .inputs([(
+                "reply",
+                InputSlot::json(serde_json::json!({"type": "string"})),
+            )])
+            .requirements([
+                Requirement::new(
+                    "refund-policy",
+                    "The reply follows the refund policy.",
+                    Check::agent(judge.clone())
+                        .inputs([("context", "inputs.reply")])
+                        .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                            policy.clone(),
+                        )?),
+                ),
+                Requirement::new(
+                    "resolved-policy",
+                    "The reply follows the refund policy and resolves the issue.",
+                    Check::agent(judge.clone())
+                        .inputs([("context", "inputs.reply")])
+                        .verdict_transform(serde_json::from_value::<VerdictTransform>(
+                            aggregate.clone(),
+                        )?),
+                ),
+            ]);
+        let declared =
+            cards
+                .declare(&Service::new("mcp-decisions-desk", "1.0.0").components([
+                    Component::new("mcp-decisions-judge", judge).verified_by([verifier]),
+                ]))
+                .await?;
+        let verifier_uid = declared
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.card_ref.kind == CardKind::Verifier)
+            .and_then(|outcome| outcome.card_ref.uid.as_ref())
+            .ok_or("the Verifier registers")?
+            .to_string();
+        let subject = declared.root.clone();
+        let agent = server
+            .credential_registered_service(&subject, &["editor"])
+            .await?;
+        let caller = connect_rooted(&server, &agent).await?;
+        let executed = structured(
+            caller
+                .call_tool(call(
+                    EXECUTE,
+                    serde_json::json!({
+                        "verifier_card_uid": verifier_uid,
+                        "card_uid": subject.uid.as_ref().ok_or("the Service has a UID")?.to_string(),
+                        "inputs": {"reply": {"kind": "json",
+                                             "value": "You are guaranteed a full refund."}},
+                    }),
+                )?)
+                .await?,
+        )?;
+        assert_eq!(executed["outcome"]["verdict"], "failed", "{executed}");
+        let reason = "Question 'refund' selected 'violation' (confidence 0.7), which the policy maps to failed.";
+        assert_eq!(text(&executed, "/outcome/requirements/0/reason")?, reason);
+        let combined = "Selected questions: 'refund' failed, 'unresolved' passed; all of them must pass, so the check failed.";
+        assert_eq!(text(&executed, "/outcome/requirements/1/reason")?, combined);
+        let execution_id = text(&executed, "/execution_id")?.to_owned();
+        settle(&caller, &execution_id).await?;
+
+        let read = details(&caller, &execution_id).await?;
+        let retained = &read["outcome"]["requirements"][0];
+        assert_eq!(
+            (&retained["outcome"], &retained["reason"]),
+            (&JsonValue::from("failed"), &JsonValue::from(reason)),
+            "{retained}"
+        );
+        assert_eq!(retained["check"]["verdict_transform"], policy, "{retained}");
+        assert_eq!(
+            retained["actual"], answer,
+            "Google's confidence is retained: {retained}"
+        );
+        let provenance = &retained["provenance"];
+        assert_eq!(
+            (&provenance["agent"]["name"], &provenance["route"]),
+            (
+                &JsonValue::from("mcp-decisions-judge"),
+                &serde_json::json!({"kind": "wyrd_gateway", "deployment": "decide"})
+            ),
+            "{retained}"
+        );
+        let kept = &read["outcome"]["requirements"][1];
+        assert_eq!(kept["check"]["verdict_transform"], aggregate, "{kept}");
+        assert_eq!(
+            kept["actual"]["answers"],
+            serde_json::json!({"refund": answer, "unresolved": resolved}),
+            "{kept}"
+        );
+        assert_eq!(
+            kept["actual"]["verdicts"]["unresolved"]["outcome"], "passed",
+            "{kept}"
+        );
+        caller.cancel().await?;
+
+        let foreign_client = connect(&server, &foreign).await?;
+        let refused = refusal(
+            foreign_client
+                .call_tool(call(
+                    GET_EXECUTION_DETAILS,
+                    serde_json::json!({ "execution_id": execution_id }),
+                )?)
+                .await,
+        )?;
+        assert!(
+            refused.contains("WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND"),
+            "another tenant reads no judgment: {refused}"
+        );
+        foreign_client.cancel().await?;
+        server.shutdown().await?;
+        Ok(())
+    }
+
     /// An agent reads a scheduled drift execution back by its ID: an empty
     /// window settles `inconclusive` through `verification.get_execution`
     /// with its drift report, and `bifrost.query` shows its one `schedule`
@@ -1171,12 +1748,14 @@ mod pg_tests {
 
     /// A code-check Verifier whose check declares a numeric `score` as its
     /// custom Verdict data and returns a score its schema refuses for `BAD`.
-    const SCORED: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: mcp-scored\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: scored\n      statement: The answer is scored\n      check:\n        kind: code\n        entrypoint: check\n        inputs: {answer: inputs.answer}\n        response_format:\n          kind: verdict\n          data:\n            type: object\n            properties: {score: {type: number}}\n            required: [score]\n            additionalProperties: false\n        source:\n          inline: |\n            def check(answer):\n                score = \"high\" if answer == \"BAD\" else 0.5\n                return {\"outcome\": \"failed\", \"reason\": \"scored\", \"citations\": [{\"slot\": \"answer\", \"locator\": {\"json_pointer\": \"\"}}], \"data\": {\"score\": score}}\n";
+    /// It cites the whole answer, its root, and a pointer the answer lacks.
+    const SCORED: &str = "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: mcp-scored\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: scored\n      statement: The answer is scored\n      check:\n        kind: code\n        entrypoint: check\n        inputs: {answer: inputs.answer}\n        response_format:\n          kind: verdict\n          data:\n            type: object\n            properties: {score: {type: number}}\n            required: [score]\n            additionalProperties: false\n        source:\n          inline: |\n            def check(answer):\n                score = \"high\" if answer == \"BAD\" else 0.5\n                return {\"outcome\": \"failed\", \"reason\": \"scored\", \"citations\": [{\"slot\": \"answer\", \"locator\": {\"json_pointer\": \"\"}}, {\"slot\": \"answer\"}, {\"slot\": \"answer\", \"locator\": {\"json_pointer\": \"/missing\"}}], \"data\": {\"score\": score}}\n";
 
     /// Custom Verdict data round-trips through every MCP result path: the
     /// direct `verification.execute` result, a queued execution read through
     /// `verification.get_execution`, and the retained outcome read through
-    /// `bifrost.query`. Data the declared schema refuses leaves the
+    /// `bifrost.query`, with its accepted whole-source and precise citations
+    /// and its rejected one. Data the declared schema refuses leaves the
     /// requirement inconclusive with no data and no echoed payload; a caller
     /// that may run Verifiers but not query Bifrost cannot read the retained
     /// outcome, and another tenant cannot read the execution.
@@ -1204,6 +1783,19 @@ mod pg_tests {
             .await?;
         let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
         let fixture = register_fixture(&cards).await?;
+        // The root pointer and the whole answer are accepted; `/missing` is not in the answer.
+        let cited = || {
+            serde_json::json!([
+                { "slot": "answer", "locator": { "json_pointer": "" } },
+                { "slot": "answer" },
+            ])
+        };
+        let rejected = || {
+            serde_json::json!([{
+                "citation": { "slot": "answer", "locator": { "json_pointer": "/missing" } },
+                "reason": "slot answer has no location {\"json_pointer\":\"/missing\"}",
+            }])
+        };
         let root = std::env::temp_dir().join(format!("wyrd-mcp-scored-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&root)?;
         std::fs::write(root.join("scored.yaml"), SCORED)?;
@@ -1220,7 +1812,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let agent_client = connect_rooted(&server, &agent).await?;
-        let tools = agent_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&agent_client).await?;
         for tool in [EXECUTE, ENQUEUE, GET_EXECUTION, QUERY] {
             assert!(
                 tools.iter().any(|offered| offered.name == tool),
@@ -1240,6 +1832,8 @@ mod pg_tests {
             serde_json::json!({ "score": 0.5 }),
             "{judged}"
         );
+        assert_eq!(requirement["citations"], cited(), "{judged}");
+        assert_eq!(requirement["rejected_citations"], rejected(), "{judged}");
         let refused = structured(
             agent_client
                 .call_tool(call(EXECUTE, request("BAD")?)?)
@@ -1265,6 +1859,9 @@ mod pg_tests {
             serde_json::json!({ "score": 0.5 }),
             "{state}"
         );
+        let settled = &state["result"]["outcome"]["requirements"][0];
+        assert_eq!(settled["citations"], cited(), "{state}");
+        assert_eq!(settled["rejected_citations"], rejected(), "{state}");
         server.flush_bifrost().await?;
         let retained = rows(
             &agent_client,
@@ -1660,7 +2257,7 @@ mod pg_tests {
         ] {
             let caller = server.bootstrap_service(name, &[role]).await?;
             let caller_client = connect(&server, &caller).await?;
-            let tools = caller_client.list_all_tools().await?;
+            let tools = crate::connectivity::offered(&caller_client).await?;
             for tool in WRITE_TOOLS {
                 assert!(
                     !tools.iter().any(|offered| offered.name == tool),
@@ -1673,7 +2270,7 @@ mod pg_tests {
                     .await,
             )?;
             assert!(
-                denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+                denied.contains("operation_unavailable"),
                 "a caller without verifier:run is refused: {role}: {denied}"
             );
             caller_client.cancel().await?;
@@ -1740,10 +2337,7 @@ mod pg_tests {
                 .call_tool(call(EXECUTE, fixture.assert_request(PASSING_ANSWER))?)
                 .await,
         )?;
-        assert!(
-            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "{refused}"
-        );
+        assert!(refused.contains("operation_unavailable"), "{refused}");
         agent.cancel().await?;
         for agent in [
             connect(&server, &owner).await?,
@@ -2129,6 +2723,1288 @@ mod pg_tests {
         Ok(())
     }
 
+    /// A judge Agent authored with `tool_sources: [{kind: wyrd}]` is offered
+    /// only the three controls; browsing finds the built-in catalog without
+    /// naming a tool, describing `cards.get` returns that one tool's schema,
+    /// and its hosted `cards.get` returns the Card the same principal reads
+    /// through public MCP. The
+    /// hosted call is an `execute_tool` span inside the execution, and every
+    /// request the server serves meanwhile continues the caller's span, so the
+    /// tool never travels to the server's own `/mcp`. A tool-less judge runs
+    /// first and is offered nothing. A Service without the tool grant runs
+    /// the same judge: its call is refused and returns no Card.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the offered catalog, the tool result, or the captured
+    /// requests differ from the expectation.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn a_wyrd_tool_source_runs_handlers_in_process() -> Result<(), McpJourneyError> {
+        let (_telemetry, traces) =
+            wyrd_server::install_capture_runtime(wyrd_telemetry::TelemetryConfig::default())?;
+        let read = serde_json::json!({
+            "card_ref": {"kind": "Service", "name": "mcp-run-service", "version": "1.0.0"}
+        });
+        let judge = wiremock::MockServer::start().await;
+        let asked = read.clone();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: JsonValue = serde_json::from_slice(&request.body).unwrap_or_default();
+                let offered = body["tools"]
+                    .as_array()
+                    .is_some_and(|tools| !tools.is_empty());
+                let calls = match tool_results(&body) {
+                    0 => Some(vec![browse(), describe(CARDS_GET)]),
+                    2 => Some(vec![routed("read-service", CARDS_GET, &asked)]),
+                    _ => None,
+                };
+                let (finish, message) = if let Some(calls) = calls.filter(|_| offered) {
+                    (
+                        "tool_calls",
+                        serde_json::json!({
+                            "role": "assistant", "content": null, "tool_calls": calls,
+                        }),
+                    )
+                } else {
+                    (
+                        "stop",
+                        serde_json::json!({"role": "assistant", "content": AGREES}),
+                    )
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "chatcmpl-judge", "object": "chat.completion", "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            })
+            .mount(&judge)
+            .await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        server
+            .seed_role("mcp_catalog_tools", &[Permission::tool_invoke_any()])
+            .await?;
+        let admin = server
+            .bootstrap_service("mcp-catalog-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let mut requests = Vec::new();
+        for verifier in ["answer-judged", "catalog-judged"] {
+            let declared = Box::pin(cards.declare_from_path(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                    "../../../fixtures/cards/verify_in_real_time/{verifier}.yaml"
+                )),
+            ))
+            .await?;
+            requests.push(serde_json::json!({
+                "verifier_card_uid": declared.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+                "card_uid": fixture.service_uid,
+                "inputs": { "answer": { "kind": "json", "value": "yes" } },
+            }));
+        }
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        let agent = server
+            .credential_registered_service(
+                &fixture.service_ref,
+                &["editor", "mcp_judge_invoker", "mcp_catalog_tools"],
+            )
+            .await?;
+        let caller = rooted_client(&server, &agent)?;
+
+        let public = connect_rooted(&server, &agent).await?;
+        let expected = structured(public.call_tool(call(CARDS_GET, read)?).await?)?;
+        public.cancel().await?;
+
+        let mut served = Vec::new();
+        for (request, trace) in requests.iter().zip([CALLER_TRACE, DELEGATED_TRACE]) {
+            let checkpoint = traces.checkpoint();
+            let parent = format!("00-{trace}-{CALLER_SPAN}-01");
+            execute_traced(
+                &server,
+                &caller,
+                request,
+                [("traceparent", &parent), ("tracestate", "wyrd=caller")],
+            )
+            .await?;
+            served.push(traces.finished_since(checkpoint));
+        }
+        // The same Service without the tool grant: the source still offers
+        // the catalog, and the call it makes is refused.
+        let ungranted = server
+            .bootstrap_service("mcp-catalog-ungranted", &["editor", "mcp_judge_invoker"])
+            .await?;
+        let before = judge.received_requests().await.map_or(0, |seen| seen.len());
+        execute_traced(
+            &server,
+            &rooted_client(&server, &ungranted)?,
+            &requests[1],
+            [
+                (
+                    "traceparent",
+                    &format!("00-{CALLER_TRACE}-{CALLER_SPAN}-01"),
+                ),
+                ("tracestate", "wyrd=ungranted"),
+            ],
+        )
+        .await?;
+        server.shutdown().await?;
+
+        let turns: Vec<JsonValue> = judge
+            .received_requests()
+            .await
+            .ok_or("the judge records requests")?
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body))
+            .collect::<Result<_, _>>()?;
+        let offered: BTreeSet<&str> = turns
+            .iter()
+            .filter_map(|turn| turn["tools"].as_array())
+            .flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(
+            offered,
+            CONTROLS.into_iter().collect(),
+            "a selection offers only the controls"
+        );
+        let mut selected: Vec<String> = wyrd_spec::card::agent::BuiltinTool::ALL
+            .into_iter()
+            .filter(|tool| *tool != wyrd_spec::card::agent::BuiltinTool::Publish)
+            .map(|tool| tool.as_str().to_owned())
+            .collect();
+        selected.sort();
+        assert_eq!(
+            catalog(&turns[..before]),
+            selected,
+            "the source selects the catalog without naming a tool"
+        );
+        let definition = turns[..before]
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "describe")
+            .and_then(|message| message["content"].as_str())
+            .ok_or("the model received the definition")?;
+        let definition: JsonValue = serde_json::from_str(definition)?;
+        assert_eq!(
+            (
+                &definition["tool"],
+                &definition["source"],
+                &definition["effect"]
+            ),
+            (&CARDS_GET.into(), &"wyrd".into(), &"read".into()),
+            "{definition}"
+        );
+        assert_eq!(definition["authorization"], "evaluated_on_call");
+        assert!(
+            definition["input_schema"]["properties"]
+                .get("card_ref")
+                .is_some(),
+            "describe returns the one tool's exact argument schema: {definition}"
+        );
+        let refused = turns[before..]
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "read-service")
+            .and_then(|message| message["content"].as_str())
+            .ok_or("the ungranted model received a tool result")?;
+        assert!(
+            refused.contains("WYRD_PERMISSION_403_DENIED_RBAC")
+                && !refused.contains(&fixture.service_uid),
+            "selecting the catalog grants no call, and a refusal returns no Card: {refused}"
+        );
+        let returned = turns[..before]
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "read-service")
+            .and_then(|message| message["content"].as_str())
+            .ok_or("the model received the tool result")?;
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(returned)?,
+            expected,
+            "the hosted read is the Card public MCP returns"
+        );
+
+        let [_, sourced] = served.as_slice() else {
+            return Err("two executions were served".into());
+        };
+        assert!(
+            sourced.iter().any(|span| span.name == "execute_tool"
+                && span.trace_id == DELEGATED_TRACE
+                && span.attributes.get("gen_ai.tool.name").map(String::as_str)
+                    == Some("wyrd_tool")),
+            "the tool ran inside the execution: {sourced:#?}"
+        );
+        let requests: Vec<_> = sourced
+            .iter()
+            .filter(|span| span.name == "request" && span.kind == "Server")
+            .collect();
+        assert!(!requests.is_empty(), "the capture sees served requests");
+        assert!(
+            requests
+                .iter()
+                .all(|span| span.parent_span_id == CALLER_SPAN),
+            "every request the server served came from the caller, none from itself: {requests:#?}"
+        );
+        Ok(())
+    }
+
+    /// A controlled judge that browses its selected catalog beside its first
+    /// call of the registered server's `search_runs`, makes `calls` such
+    /// calls, then agrees.
+    async fn searching_judge(calls: usize) -> wiremock::MockServer {
+        let judge = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: JsonValue = serde_json::from_slice(&request.body).unwrap_or_default();
+                // The first turn browses beside the first search.
+                let searched = tool_results(&body).saturating_sub(1);
+                let (finish, message) = if searched >= calls {
+                    (
+                        "stop",
+                        serde_json::json!({"role": "assistant", "content": AGREES}),
+                    )
+                } else {
+                    let search = routed(
+                        &format!("search-{searched}"),
+                        "mlflow.search_runs",
+                        &serde_json::json!({"experiment": "churn"}),
+                    );
+                    let calls = if searched == 0 {
+                        vec![browse(), search]
+                    } else {
+                        vec![search]
+                    };
+                    (
+                        "tool_calls",
+                        serde_json::json!({
+                            "role": "assistant", "content": null, "tool_calls": calls,
+                        }),
+                    )
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "chatcmpl-judge", "object": "chat.completion", "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            })
+            .mount(&judge)
+            .await;
+        judge
+    }
+
+    /// Execute `request` as a new Service `name` holding `roles`; return
+    /// the requests `judge` received for it and its tool-call records, read
+    /// by `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns bootstrap, MCP transport, or tool-call failures.
+    async fn judge_as(
+        server: &WyrdTestServer,
+        judge: &wiremock::MockServer,
+        reader: &RunningService<RoleClient, ()>,
+        request: &JsonValue,
+        name: &str,
+        roles: &[&str],
+    ) -> Result<(Vec<JsonValue>, Vec<JsonValue>), McpJourneyError> {
+        let principal = server.bootstrap_service(name, roles).await?;
+        let caller = connect(server, &principal).await?;
+        let before = judge.received_requests().await.map_or(0, |seen| seen.len());
+        let state = structured(caller.call_tool(call(EXECUTE, request.clone())?).await?)?;
+        caller.cancel().await?;
+        let id = text(&state, "/execution_id")?;
+        settle(reader, id).await?;
+        let described = details(reader, id).await?;
+        let records = described["outcome"]["requirements"][0]["tool_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let turns = judge
+            .received_requests()
+            .await
+            .ok_or("the judge records requests")?[before..]
+            .iter()
+            .map(|turn| serde_json::from_slice(&turn.body))
+            .collect::<Result<Vec<JsonValue>, _>>()?;
+        Ok((turns, records))
+    }
+
+    /// The fixed controls a hosted Agent with any selected tool is offered.
+    const CONTROLS: [&str; 3] = ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"];
+
+    /// The provider call `id` invoking selected `tool` with `arguments`
+    /// through `wyrd_tool`.
+    fn routed(id: &str, tool: &str, arguments: &JsonValue) -> JsonValue {
+        serde_json::json!({
+            "id": id, "type": "function",
+            "function": {
+                "name": "wyrd_tool",
+                "arguments": serde_json::json!({"tool": tool, "arguments": arguments}).to_string(),
+            },
+        })
+    }
+
+    /// The provider call `browse` listing the whole selected catalog.
+    fn browse() -> JsonValue {
+        serde_json::json!({
+            "id": "browse", "type": "function",
+            "function": {"name": "wyrd_search_tools", "arguments": r#"{"limit":20}"#},
+        })
+    }
+
+    /// The provider call `describe` reading selected `tool`'s definition.
+    fn describe(tool: &str) -> JsonValue {
+        serde_json::json!({
+            "id": "describe", "type": "function",
+            "function": {
+                "name": "wyrd_describe_tool",
+                "arguments": serde_json::json!({"tool": tool}).to_string(),
+            },
+        })
+    }
+
+    /// How many tool results one judge request `body` already carries.
+    fn tool_results(body: &JsonValue) -> usize {
+        body["messages"].as_array().map_or(0, |messages| {
+            messages
+                .iter()
+                .filter(|message| message["role"] == "tool")
+                .count()
+        })
+    }
+
+    /// The selected tool IDs the first [`browse`] result in `turns`
+    /// returned, sorted.
+    fn catalog(turns: &[JsonValue]) -> Vec<String> {
+        let page = turns
+            .iter()
+            .filter_map(|turn| turn["messages"].as_array())
+            .flatten()
+            .find(|message| message["tool_call_id"] == "browse")
+            .and_then(|message| message["content"].as_str())
+            .and_then(|content| serde_json::from_str::<JsonValue>(content).ok())
+            .unwrap_or_default();
+        let mut tools: Vec<String> = page["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["tool"].as_str().map(str::to_owned))
+            .collect();
+        tools.sort();
+        tools
+    }
+
+    /// The tool names one judge request `turn` offers, in order.
+    fn offered(turn: &JsonValue) -> Vec<&str> {
+        turn["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect()
+    }
+
+    /// A judge Agent authored with `tool_sources: [{kind: mcp, name: mlflow}]`
+    /// is offered the registered server's own tool. With an exact grant on
+    /// the Card UID and upstream tool, or with `tool:invoke` on everything,
+    /// the call reaches the server: the model receives its cells, the text
+    /// it returns beside them and its image as image content, and the
+    /// record names the tool by that UID
+    /// with the pinned Card version. Without a grant, or with a grant on
+    /// another upstream tool, the call is refused, nothing reaches the
+    /// server and nothing of it is returned. After a new version of the Card
+    /// is registered a new invocation binds it, and the exact grant on the
+    /// first version does not follow. Each decision is retained in the audit
+    /// log under the exact Card UID and upstream tool.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an offered tool, a tool result, a record, or the remote
+    /// server's call count differs from the expectation.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_calls_the_registered_server() -> Result<(), McpJourneyError> {
+        use crate::external::{REMOTE_IMAGE, REMOTE_NOTE, REMOTE_TOOL, RemoteMcp, card_at};
+        use wyrd_spec::card::agent::ExternalTool;
+
+        let judge = searching_judge(1).await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-source-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let remote = RemoteMcp::default();
+        let url = remote.serve().await?;
+        let dir = tempfile::tempdir()?;
+        let card = card_at(dir.path(), &url)?;
+        let first = Box::pin(cards.declare_from_path(&card)).await?.root;
+        let first_uid = first.uid.clone().ok_or("a registered Card has a UID")?;
+        let judged = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-judged.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": judged.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        let exact = |tool: &str| {
+            Permission::tool_invoke(ExternalTool {
+                mcp_card_uid: first_uid.clone(),
+                tool: tool.to_owned(),
+            })
+        };
+        server
+            .seed_role("mcp_source_exact", &[exact(REMOTE_TOOL)])
+            .await?;
+        server
+            .seed_role("mcp_source_other", &[exact("delete_run")])
+            .await?;
+        server
+            .seed_role("mcp_source_any", &[Permission::tool_invoke_any()])
+            .await?;
+
+        let reader = connect(&server, &admin).await?;
+
+        // Run the judge as a Service holding `role`; return what its model
+        // was last sent and the call's record.
+        let run = async |name: &str,
+                         role: Option<&str>|
+               -> Result<(String, JsonValue), McpJourneyError> {
+            let mut roles = vec!["editor", "mcp_judge_invoker"];
+            roles.extend(role);
+            let (turns, records) =
+                judge_as(&server, &judge, &reader, &request, name, &roles).await?;
+            let last = turns.last().ok_or("the judge was asked")?;
+            assert_eq!(offered(last), CONTROLS);
+            assert_eq!(
+                catalog(&turns),
+                ["mlflow.search_runs"],
+                "the remote catalog is selected"
+            );
+            assert_eq!(records.len(), 1, "{records:?}");
+            Ok((last["messages"].to_string(), records[0].clone()))
+        };
+
+        for (name, role) in [
+            ("mcp-source-exact", "mcp_source_exact"),
+            ("mcp-source-any", "mcp_source_any"),
+        ] {
+            let served = remote.calls();
+            let (messages, record) = run(name, Some(role)).await?;
+            assert_eq!(remote.calls(), served + 1, "{role}: the server answered");
+            assert!(
+                messages.contains("remote-mlflow-fixture")
+                    && messages.contains(REMOTE_NOTE)
+                    && messages.contains(&format!("data:image/png;base64,{REMOTE_IMAGE}")),
+                "{role}: the model receives the cells, the server's separate text and the image as image content: {messages}"
+            );
+            assert_eq!(
+                record["tool"],
+                serde_json::json!({"mcp_card_uid": first_uid.to_string(), "tool": REMOTE_TOOL}),
+                "{record}"
+            );
+            assert_eq!(record["mcp_card"]["version"], "1.0.0", "{record}");
+            assert_eq!(record["mcp_card"]["uid"], first_uid.to_string(), "{record}");
+            assert!(record.get("error").is_none(), "{record}");
+        }
+
+        let refused =
+            async |name: &str, role: Option<&str>| -> Result<JsonValue, McpJourneyError> {
+                let served = remote.calls();
+                let (messages, record) = run(name, role).await?;
+                assert_eq!(remote.calls(), served, "{name}: nothing reached the server");
+                assert!(
+                    messages.contains("WYRD_PERMISSION_403_DENIED_RBAC")
+                        && !messages.contains("remote-mlflow-fixture")
+                        && !messages.contains(REMOTE_NOTE)
+                        && !messages.contains(REMOTE_IMAGE),
+                    "{name}: the refusal returns nothing of the server: {messages}"
+                );
+                assert!(
+                    record["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("WYRD_PERMISSION_403_DENIED_RBAC"))
+                        && record["returned_bytes"] == 0,
+                    "{record}"
+                );
+                Ok(record)
+            };
+        refused("mcp-source-ungranted", None).await?;
+        refused("mcp-source-other", Some("mcp_source_other")).await?;
+
+        // A new version is a new Card: a new invocation binds it, and the
+        // exact grant on the first version does not follow.
+        let next = dir.path().join("next.yaml");
+        std::fs::write(
+            &next,
+            std::fs::read_to_string(&card)?.replace(r#"version: "1.0.0""#, r#"version: "1.1.0""#),
+        )?;
+        let second = Box::pin(cards.declare_from_path(&next)).await?.root;
+        let record = refused("mcp-source-exact-next", Some("mcp_source_exact")).await?;
+        assert_eq!(record["mcp_card"]["version"], "1.1.0", "{record}");
+        assert_eq!(
+            record["tool"]["mcp_card_uid"],
+            second.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "{record}"
+        );
+
+        // Every decision on the first Card's tool is in the audit log,
+        // allowed or denied, under the exact Card UID and upstream tool.
+        server.await_audit_retained().await?;
+        let mut decisions: Vec<_> = server
+            .retained_audit_records(
+                server.data_tenant_id(),
+                "outcome",
+                &format!(
+                    "operation = 'verification.tool.invoke' \
+                     AND resource = '{first_uid}/{REMOTE_TOOL}'"
+                ),
+            )
+            .await?
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        decisions.sort();
+        assert_eq!(decisions, ["allowed", "allowed", "denied", "denied"]);
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// An `mcp` source keeps what it bound for the whole invocation and
+    /// stays revocable inside it. A judge calls the registered server twice;
+    /// between the calls a new version of the Card is registered and the
+    /// server adds a tool, yet the second call still goes to the first
+    /// version and the model is still offered only the first catalog. The
+    /// next invocation binds the new version and its grown catalog. An Agent
+    /// naming version `1.0.0`, narrowing to one tool and repeating it in
+    /// `tool_names` beside a built-in is offered each tool once from the
+    /// exact version. When the bound Card is deleted between two calls, the
+    /// second call is refused before anything reaches the server.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an offered tool, a record, or the remote server's call
+    /// count differs from the expectation.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_stays_pinned_and_revocable() -> Result<(), McpJourneyError> {
+        use crate::external::{RemoteMcp, card_at};
+        use wyrd_client::cards::CardSelector;
+
+        let judge = searching_judge(2).await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-pinned-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let remote = RemoteMcp::default();
+        let url = remote.serve().await?;
+        let dir = tempfile::tempdir()?;
+        let card = card_at(dir.path(), &url)?;
+        let first = Box::pin(cards.declare_from_path(&card)).await?.root;
+        let first_uid = first.uid.clone().ok_or("a registered Card has a UID")?;
+        let next = dir.path().join("next.yaml");
+        std::fs::write(
+            &next,
+            std::fs::read_to_string(&card)?.replace(r#"version: "1.0.0""#, r#"version: "1.1.0""#),
+        )?;
+        let mut requests = Vec::new();
+        for verifier in ["mlflow-judged", "mlflow-pinned-judged"] {
+            let declared = Box::pin(cards.declare_from_path(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                    "../../../fixtures/cards/verify_in_real_time/{verifier}.yaml"
+                )),
+            ))
+            .await?;
+            requests.push(serde_json::json!({
+                "verifier_card_uid": declared.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+                "card_uid": fixture.service_uid,
+                "inputs": { "answer": { "kind": "json", "value": "yes" } },
+            }));
+        }
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        server
+            .seed_role("mcp_pinned_tools", &[Permission::tool_invoke_any()])
+            .await?;
+        let roles = ["editor", "mcp_judge_invoker", "mcp_pinned_tools"];
+        let reader = connect(&server, &admin).await?;
+        let pinned_to = |records: &[JsonValue]| -> Vec<String> {
+            records
+                .iter()
+                .map(|record| {
+                    format!(
+                        "{}@{}",
+                        record["tool"]["mcp_card_uid"].as_str().unwrap_or_default(),
+                        record["mcp_card"]["version"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect()
+        };
+
+        // Between the two calls of one invocation a new version is
+        // registered and the server adds a tool.
+        let (registry, grown) = (cards.clone(), remote.clone());
+        let (declared, announced) = tokio::sync::oneshot::channel();
+        remote
+            .after_next_call(async move {
+                grown.grow();
+                let second = Box::pin(registry.declare_from_path(&next)).await;
+                let _ = declared.send(second.map(|receipt| receipt.root));
+            })
+            .await;
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &requests[0],
+            "mcp-pinned-first",
+            &roles,
+        )
+        .await?;
+        let second = announced.await??;
+        let second_uid = second.uid.ok_or("a registered Card has a UID")?;
+        assert_eq!(remote.calls(), 2, "both calls reached the server");
+        assert_eq!(
+            pinned_to(&records),
+            [format!("{first_uid}@1.0.0"), format!("{first_uid}@1.0.0")],
+            "the second call keeps the first binding: {records:?}"
+        );
+        assert_eq!(turns.len(), 3, "two tool turns and the answer");
+        for turn in &turns {
+            assert_eq!(offered(turn), CONTROLS);
+        }
+        assert_eq!(catalog(&turns), ["mlflow.search_runs"], "the first catalog");
+
+        // The next invocation binds the new version and its grown catalog.
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &requests[0],
+            "mcp-pinned-next",
+            &roles,
+        )
+        .await?;
+        assert_eq!(
+            pinned_to(&records),
+            [format!("{second_uid}@1.1.0"), format!("{second_uid}@1.1.0")],
+            "{records:?}"
+        );
+        assert_eq!(
+            catalog(&turns),
+            ["mlflow.get_run", "mlflow.search_runs"],
+            "the grown catalog"
+        );
+
+        // An exact version, narrowed to one tool that tool_names repeats
+        // beside a built-in: each tool once, from that version.
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &requests[1],
+            "mcp-pinned-exact",
+            &roles,
+        )
+        .await?;
+        assert_eq!(catalog(&turns), ["cards.get", "mlflow.search_runs"]);
+        assert_eq!(
+            pinned_to(&records),
+            [format!("{first_uid}@1.0.0"), format!("{first_uid}@1.0.0")],
+            "{records:?}"
+        );
+
+        // The bound Card is deleted between two calls: the second call is
+        // refused and never reaches the server.
+        let (registry, deleted) = (cards.clone(), first.clone());
+        let (removed, removal) = tokio::sync::oneshot::channel();
+        remote
+            .after_next_call(async move {
+                let _ = removed.send(registry.delete(CardSelector::Exact(deleted)).await);
+            })
+            .await;
+        let served = remote.calls();
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &requests[1],
+            "mcp-pinned-revoked",
+            &roles,
+        )
+        .await?;
+        removal.await??;
+        assert_eq!(remote.calls(), served + 1, "only the first call was served");
+        assert!(records[0].get("error").is_none(), "{records:?}");
+        assert!(
+            records[1]["error"].is_string() && records[1]["returned_bytes"] == 0,
+            "the call after the deletion is refused: {records:?}"
+        );
+        assert_eq!(pinned_to(&records[1..]), [format!("{first_uid}@1.0.0")]);
+        let last = turns.last().ok_or("the judge was asked")?["messages"].to_string();
+        assert_eq!(
+            last.matches("remote-mlflow-fixture").count(),
+            1,
+            "only the served call returned the server's content: {last}"
+        );
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// Sources naming the same exact `mlflow` version are one selection of
+    /// that registration: three entries narrowing it to disjoint and then
+    /// overlapping tools offer each selected tool once, from that version.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a selected tool is missing or offered twice, or a call
+    /// is recorded against another Card.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_unions_one_exact_registration() -> Result<(), McpJourneyError> {
+        use crate::external::{RemoteMcp, card_at};
+
+        let judge = searching_judge(1).await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-union-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let remote = RemoteMcp::default();
+        remote.grow();
+        let url = remote.serve().await?;
+        let dir = tempfile::tempdir()?;
+        let first = Box::pin(cards.declare_from_path(&card_at(dir.path(), &url)?))
+            .await?
+            .root;
+        let first_uid = first.uid.ok_or("a registered Card has a UID")?;
+        let judged = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-union-judged.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": judged.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        server
+            .seed_role("mcp_union_tools", &[Permission::tool_invoke_any()])
+            .await?;
+        let reader = connect(&server, &admin).await?;
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-union",
+            &["editor", "mcp_judge_invoker", "mcp_union_tools"],
+        )
+        .await?;
+        assert_eq!(
+            catalog(&turns),
+            ["mlflow.get_run", "mlflow.search_runs"],
+            "each selected tool once"
+        );
+        assert_eq!(remote.calls(), 1, "the call reached the one registration");
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            records[0]["tool"]["mcp_card_uid"],
+            first_uid.to_string(),
+            "{records:?}"
+        );
+        assert!(records[0].get("error").is_none(), "{records:?}");
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// A bound `mcp` source is the exact Card it bound, not whatever later
+    /// holds its name and version. A judge holding an exact grant on the
+    /// first registration calls it twice; between the calls that Card is
+    /// deleted and the same name and version is declared again at another
+    /// endpoint. The second call is refused: nothing is sent to the
+    /// replacement, nothing of it is returned, and the refusal is recorded
+    /// against the first Card. A later invocation binds the replacement,
+    /// which the grant on the first Card does not cover; a caller allowed
+    /// every tool reaches it.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the replacement serves a call bound to the first Card, a
+    /// record names the wrong Card, or the first Card's grant reaches the
+    /// replacement.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_refuses_a_replaced_registration() -> Result<(), McpJourneyError> {
+        use crate::external::{REMOTE_TOOL, RemoteMcp, card_at};
+        use wyrd_client::cards::CardSelector;
+        use wyrd_spec::card::agent::ExternalTool;
+
+        let judge = searching_judge(2).await;
+        let server = Box::pin(
+            WyrdTestServer::builder()
+                .with_gateway_provider_root_for_test(judge.uri().parse()?)
+                .start_bound(),
+        )
+        .await?;
+        let admin = server
+            .bootstrap_service("mcp-replaced-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let (remote, replacement) = (RemoteMcp::default(), RemoteMcp::default());
+        let (dir, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let first =
+            Box::pin(cards.declare_from_path(&card_at(dir.path(), &remote.serve().await?)?))
+                .await?
+                .root;
+        let first_uid = first.uid.clone().ok_or("a registered Card has a UID")?;
+        let replaced = card_at(other.path(), &replacement.serve().await?)?;
+        let judged = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-pinned-judged.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": judged.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        server
+            .seed_role(
+                "mcp_replaced_exact",
+                &[Permission::tool_invoke(ExternalTool {
+                    mcp_card_uid: first_uid.clone(),
+                    tool: REMOTE_TOOL.to_owned(),
+                })],
+            )
+            .await?;
+        server
+            .seed_role("mcp_replaced_any", &[Permission::tool_invoke_any()])
+            .await?;
+        let exact = ["editor", "mcp_judge_invoker", "mcp_replaced_exact"];
+        let reader = connect(&server, &admin).await?;
+        let bound_to = |records: &[JsonValue]| -> Vec<String> {
+            records
+                .iter()
+                .map(|record| {
+                    record["tool"]["mcp_card_uid"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect()
+        };
+
+        // Between the two calls of one invocation the bound Card is deleted
+        // and its name and version declared again at another endpoint.
+        let (registry, deleted) = (cards.clone(), first.clone());
+        let (declared, announced) = tokio::sync::oneshot::channel();
+        remote
+            .after_next_call(async move {
+                let second = match registry.delete(CardSelector::Exact(deleted)).await {
+                    Ok(()) => Box::pin(registry.declare_from_path(&replaced))
+                        .await
+                        .map(|receipt| receipt.root),
+                    Err(error) => Err(error),
+                };
+                let _ = declared.send(second);
+            })
+            .await;
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-replaced-bound",
+            &exact,
+        )
+        .await?;
+        let second_uid = announced.await??.uid.ok_or("a registered Card has a UID")?;
+        assert_ne!(second_uid, first_uid, "the replacement is another Card");
+        assert_eq!(
+            (remote.calls(), replacement.calls()),
+            (1, 0),
+            "the replacement receives no call bound to the first Card"
+        );
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(records[0].get("error").is_none(), "{records:?}");
+        assert!(
+            records[1]["error"].is_string() && records[1]["returned_bytes"] == 0,
+            "the call after the replacement is refused: {records:?}"
+        );
+        assert_eq!(
+            bound_to(&records),
+            [first_uid.to_string(), first_uid.to_string()],
+            "the refusal is recorded against the first Card"
+        );
+        let last = turns.last().ok_or("the judge was asked")?["messages"].to_string();
+        assert_eq!(
+            last.matches("remote-mlflow-fixture").count(),
+            1,
+            "only the first Card's served call returned content: {last}"
+        );
+
+        // A later invocation binds the replacement; the grant on the first
+        // Card does not cover it.
+        let (turns, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-replaced-next",
+            &exact,
+        )
+        .await?;
+        assert_eq!(
+            replacement.calls(),
+            0,
+            "the first Card's grant reaches nothing"
+        );
+        assert_eq!(
+            bound_to(&records),
+            [second_uid.to_string(), second_uid.to_string()],
+            "{records:?}"
+        );
+        assert!(
+            records.iter().all(|record| record["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("WYRD_PERMISSION_403_DENIED_RBAC"))),
+            "{records:?}"
+        );
+        let last = turns.last().ok_or("the judge was asked")?["messages"].to_string();
+        assert!(!last.contains("remote-mlflow-fixture"), "{last}");
+
+        // A caller allowed every tool reaches the replacement.
+        let (_, records) = judge_as(
+            &server,
+            &judge,
+            &reader,
+            &request,
+            "mcp-replaced-any",
+            &["editor", "mcp_judge_invoker", "mcp_replaced_any"],
+        )
+        .await?;
+        assert_eq!((remote.calls(), replacement.calls()), (1, 2));
+        assert_eq!(
+            bound_to(&records),
+            [second_uid.to_string(), second_uid.to_string()],
+            "{records:?}"
+        );
+        server.shutdown().await?;
+        Ok(())
+    }
+
+    /// An unversioned `mlflow` source is resolved again by each attempt of one
+    /// execution, and never inside an attempt. The first attempt of a
+    /// retryable step binds version `1.0.0`; while its call is served a new
+    /// version is registered and the server adds a tool, and the attempt
+    /// still offers the first catalog before an undecodable model reply ends
+    /// it. The same execution's retry binds the new version and its grown
+    /// catalog. A queued execution whose worker stops inside its first
+    /// attempt, after another version is registered, is taken over by a
+    /// replica whose attempt binds that newest version. Each record names
+    /// the Card its own attempt bound; the stopped attempt settled no record.
+    ///
+    /// # Errors
+    ///
+    /// Returns provider, server, fixture, MCP transport, or tool-call
+    /// failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an attempt count, an offered tool, or a record's Card
+    /// differs from the expectation, or the stalled attempt never reaches
+    /// the judge.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires the Postgres-backed Bifrost journey lane"]
+    async fn an_mcp_tool_source_rebinds_on_a_later_attempt() -> Result<(), McpJourneyError> {
+        use crate::external::{RemoteMcp, card_at};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wyrd_testing::verification::VerificationFixture;
+
+        // Each search names how many the judge asked for before it, so a
+        // request is recognised by the search it answers: the reply after
+        // search-0 is undecodable, every other one agrees.
+        let judge = wiremock::MockServer::start().await;
+        let asked = AtomicUsize::new(0);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/chat/completions"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                let results =
+                    tool_results(&serde_json::from_slice(&request.body).unwrap_or_default());
+                let message = if results == 0 {
+                    let search = asked.fetch_add(1, Ordering::SeqCst);
+                    serde_json::json!({
+                        "role": "assistant", "content": null,
+                        "tool_calls": [browse(), routed(
+                            "search",
+                            "mlflow.search_runs",
+                            &serde_json::json!({"experiment": format!("search-{search}")}),
+                        )],
+                    })
+                } else if body.contains("search-0") {
+                    return wiremock::ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "garbled": true }));
+                } else {
+                    serde_json::json!({"role": "assistant", "content": AGREES})
+                };
+                let finish = if message["content"].is_null() {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": "chatcmpl-judge", "object": "chat.completion", "created": 1,
+                    "model": "gpt-4o",
+                    "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}
+                }))
+            })
+            .mount(&judge)
+            .await;
+        let held = HeldUpstream::start(&judge).await?;
+        let builder = || {
+            WyrdTestServer::builder()
+                .with_verification_runtime_for_test()
+                .with_gateway_provider_root_for_test(held.uri().parse().expect("a local URL"))
+        };
+        let server = Box::pin(builder().start_bound()).await?;
+        let admin = server
+            .bootstrap_service("mcp-rebind-admin", &["admin"])
+            .await?;
+        let cards = Cards::connect_with(&client(&server, api_key(&admin)?)?).await?;
+        let fixture = register_fixture(&cards).await?;
+        let remote = RemoteMcp::default();
+        let dir = tempfile::tempdir()?;
+        let card = card_at(dir.path(), &remote.serve().await?)?;
+        let first = Box::pin(cards.declare_from_path(&card)).await?.root;
+        let first_uid = first.uid.ok_or("a registered Card has a UID")?;
+        let version = |next: &str| -> Result<std::path::PathBuf, McpJourneyError> {
+            let path = dir.path().join(format!("{next}.yaml"));
+            std::fs::write(
+                &path,
+                std::fs::read_to_string(&card)?
+                    .replace(r#"version: "1.0.0""#, &format!(r#"version: "{next}""#)),
+            )?;
+            Ok(path)
+        };
+        let retried = Box::pin(cards.declare_from_path(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../fixtures/cards/verify_in_real_time/mlflow-retried.yaml"
+        ))))
+        .await?;
+        let request = serde_json::json!({
+            "verifier_card_uid": retried.root.uid.ok_or("a registered Card has a UID")?.to_string(),
+            "card_uid": fixture.service_uid,
+            "inputs": { "answer": { "kind": "json", "value": "yes" } },
+        });
+        server
+            .deploy_gateway_model_for_test("gpt-4o", "mcp_judge_invoker")
+            .await?;
+        server
+            .seed_role("mcp_rebind_tools", &[Permission::tool_invoke_any()])
+            .await?;
+        let principal = server
+            .bootstrap_service(
+                "mcp-rebind-caller",
+                &["editor", "mcp_judge_invoker", "mcp_rebind_tools"],
+            )
+            .await?;
+        let caller = connect(&server, &principal).await?;
+        let reader = connect(&server, &admin).await?;
+        let turns = |from: usize| {
+            let judge = &judge;
+            async move {
+                judge.received_requests().await.unwrap_or_default()[from..]
+                    .iter()
+                    .map(|turn| serde_json::from_slice(&turn.body))
+                    .collect::<Result<Vec<JsonValue>, _>>()
+            }
+        };
+        let bound = |step: &JsonValue| -> Vec<String> {
+            step["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|record| {
+                    format!(
+                        "{}@{}",
+                        record["tool"]["mcp_card_uid"].as_str().unwrap_or_default(),
+                        record["mcp_card"]["version"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect()
+        };
+        // While the next call is served, register `next` and report its Card.
+        let register_during_call = |next: std::path::PathBuf, grow: bool| {
+            let (registry, grown) = (cards.clone(), remote.clone());
+            let (declared, announced) = tokio::sync::oneshot::channel();
+            let interlude = async move {
+                if grow {
+                    grown.grow();
+                }
+                let receipt = Box::pin(registry.declare_from_path(&next)).await;
+                let _ = declared.send(receipt.map(|receipt| receipt.root));
+            };
+            (interlude, announced)
+        };
+
+        // A retry: the first attempt keeps version 1.0.0 after 1.1.0 is
+        // registered; the same execution's second attempt binds 1.1.0.
+        let (interlude, announced) = register_during_call(version("1.1.0")?, true);
+        remote.after_next_call(interlude).await;
+        let executed = structured(caller.call_tool(call(EXECUTE, request.clone())?).await?)?;
+        let second_uid = announced.await??.uid.ok_or("a registered Card has a UID")?;
+        let id = text(&executed, "/execution_id")?;
+        settle(&reader, id).await?;
+        let described = details(&reader, id).await?;
+        let step = by_id(&described["outcome"]["steps"], "search")?;
+        assert_eq!(
+            (&step["status"], &step["attempts"]),
+            (&"succeeded".into(), &2.into()),
+            "{step}"
+        );
+        let asked = turns(0).await?;
+        assert_eq!(asked.len(), 4, "two turns in each attempt");
+        for turn in &asked {
+            assert_eq!(offered(turn), CONTROLS);
+        }
+        assert_eq!(
+            catalog(&asked[..2]),
+            ["mlflow.search_runs"],
+            "the first attempt's catalog"
+        );
+        assert_eq!(
+            catalog(&asked[2..]),
+            ["mlflow.get_run", "mlflow.search_runs"],
+            "the retry's catalog"
+        );
+        assert_eq!(
+            bound(step),
+            [format!("{first_uid}@1.0.0"), format!("{second_uid}@1.1.0")],
+            "each attempt's call names the Card that attempt bound: {step}"
+        );
+
+        // A takeover: the worker stops inside the first attempt of a queued
+        // execution, after 1.2.0 is registered; the replica's attempt binds
+        // 1.2.0.
+        held.hold(&["search-2"]);
+        let (interlude, announced) = register_during_call(version("1.2.0")?, false);
+        remote.after_next_call(interlude).await;
+        let queued = structured(caller.call_tool(call(ENQUEUE, request)?).await?)?;
+        let id = text(&queued, "/execution_id")?.to_owned();
+        let third_uid = announced.await??.uid.ok_or("a registered Card has a UID")?;
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        while turns(4).await?.len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first attempt never returned to the judge"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        server.cancel_bound_workers();
+        server.flush_bifrost().await?;
+        VerificationFixture::provision(server.state(), server.data_tenant_id())
+            .await?
+            .expire_lease(id.parse()?)
+            .await?;
+        let replica = Box::pin(server.start_bound_replica(builder())).await?;
+        let reader = connect(&replica, &admin).await?;
+        let state = settle(&reader, &id).await?;
+        assert_eq!(state["status"], "completed", "{state}");
+        let described = details(&reader, &id).await?;
+        let step = by_id(&described["outcome"]["steps"], "search")?;
+        assert_eq!(
+            (&step["status"], &step["attempts"]),
+            (&"succeeded".into(), &2.into()),
+            "{step}"
+        );
+        let asked = turns(4).await?;
+        assert_eq!(asked.len(), 4, "two turns in each attempt");
+        assert_eq!(
+            bound(step),
+            [format!("{third_uid}@1.2.0")],
+            "the recovered attempt's call names the newest Card: {step}"
+        );
+        replica.shutdown().await?;
+        server.shutdown().await?;
+        Ok(())
+    }
+
     /// The one `group_end` binding of the Service `service_uid`, discovered
     /// over MCP: its Card names its bindings and each binding's status says
     /// whether it pins `group_end` settings.
@@ -2379,7 +4255,7 @@ mod pg_tests {
         let reader_client = connect(&server, &reader).await?;
         let denied = refusal(reader_client.call_tool(call(ENQUEUE, enqueue)?).await)?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "an unscoped grouped enqueue is refused: {denied}"
         );
         reader_client.cancel().await?;
@@ -2620,7 +4496,7 @@ mod pg_tests {
         let reader_client = connect(&server, &reader).await?;
         let denied = refusal(reader_client.call_tool(fact("door-43")?).await)?;
         assert!(
-            denied.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
+            denied.contains("operation_unavailable"),
             "a reader adds no frame: {denied}"
         );
         reader_client.cancel().await?;
@@ -2742,7 +4618,7 @@ mod pg_tests {
             .credential_registered_service(&fixture.service_ref, &["editor"])
             .await?;
         let agent_client = connect_rooted(&server, &agent).await?;
-        let offered = agent_client.list_all_tools().await?;
+        let offered = crate::connectivity::offered(&agent_client).await?;
         server.flush_bifrost().await?;
         let (numerator, denominator) = wyrd_runtime::outbox::RESERVED_SHARE;
         let capacity = wyrd_server::WyrdServerConfig::default()
@@ -3179,8 +5055,6 @@ mod pg_tests {
         /// The validation code every malformed selector, cursor, or limit
         /// answers.
         const INVALID: &str = "WYRD_SPEC_400_VALIDATION";
-        /// The authorization code every denied read or write answers.
-        const DENIED: &str = "WYRD_PERMISSION_403_DENIED_RBAC";
 
         let server = WyrdTestServer::builder().start_bound().await?;
         let fixture =
@@ -3308,7 +5182,12 @@ mod pg_tests {
                     .call_tool(call(LIST_INVOCATIONS, arguments.clone())?)
                     .await,
             )?;
-            assert!(refused.contains(INVALID), "{arguments}: {refused}");
+            let expected = if arguments.get("limit").is_some() {
+                "invalid_arguments"
+            } else {
+                INVALID
+            };
+            assert!(refused.contains(expected), "{arguments}: {refused}");
         }
 
         let select = |step: &str, name: &str, path: Option<&str>| {
@@ -3487,8 +5366,7 @@ mod pg_tests {
             .bootstrap_service("mcp-pages-viewer", &["viewer"])
             .await?;
         let viewer = connect(&server, &viewer).await?;
-        let offered: BTreeSet<String> = viewer
-            .list_all_tools()
+        let offered: BTreeSet<String> = crate::connectivity::offered(&viewer)
             .await?
             .into_iter()
             .map(|tool| tool.name.into_owned())
@@ -3500,7 +5378,7 @@ mod pg_tests {
             .await?;
         let refused = refusal(viewer.call_tool(call(CANCEL, listing.clone())?).await)?;
         assert!(
-            refused.contains(DENIED),
+            refused.contains("operation_unavailable"),
             "a viewer cannot cancel: {refused}"
         );
         viewer.cancel().await?;
@@ -3544,12 +5422,7 @@ mod pg_tests {
             .iter()
             .filter(|message| message["role"] == "assistant")
             .count();
-        let call = |id: &str, tool: &str, arguments: JsonValue| {
-            serde_json::json!({
-                "id": id, "type": "function",
-                "function": { "name": tool.replace('.', "_"), "arguments": arguments.to_string() },
-            })
-        };
+        let call = |id: &str, tool: &str, arguments: JsonValue| routed(id, tool, &arguments);
         let write =
             |path: &str, content: &str| serde_json::json!({ "path": path, "content": content });
         let investigating = messages.iter().any(|message| {
@@ -4106,12 +5979,7 @@ mod pg_tests {
         let calls = |calls: &[(&str, &str, JsonValue)]| {
             let calls: Vec<JsonValue> = calls
                 .iter()
-                .map(|(id, tool, arguments)| {
-                    serde_json::json!({
-                        "id": id, "type": "function",
-                        "function": { "name": tool.replace('.', "_"), "arguments": arguments.to_string() },
-                    })
-                })
+                .map(|(id, tool, arguments)| routed(id, tool, arguments))
                 .collect();
             reply(serde_json::json!({ "role": "assistant", "content": null, "tool_calls": calls }))
         };
@@ -5272,7 +7140,8 @@ mod pg_tests {
 
     /// The Python a `CODE` `evidence-reduction` Agent runs through
     /// `code.run`: it lists the notes, reads each one, and searches the note
-    /// over the limit, then prints only the hits and the match count.
+    /// over the limit's evidence, then prints only the hits, the match count,
+    /// and their references.
     const REDUCE: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../../fixtures/cards/verifier_building_blocks/programs/reduce-notes.py"
@@ -5291,34 +7160,60 @@ mod pg_tests {
         }))
     }
 
+    /// The `evidence-reduction` check's failed Verdict once `request`
+    /// carries its program's result: the printed hits as data, citing the
+    /// note over the limit by the references the program printed.
+    fn cite_printed(request: &wiremock::Request) -> String {
+        let body: JsonValue = serde_json::from_slice(&request.body).unwrap_or_default();
+        let printed = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| {
+                serde_json::from_str::<JsonValue>(message["content"].as_str()?).ok()
+            })
+            .find_map(|result| serde_json::from_str::<JsonValue>(result["output"].as_str()?).ok())
+            .unwrap_or_default();
+        let citations: Vec<JsonValue> = printed["references"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|reference| serde_json::json!({ "reference": reference, "quote": null }))
+            .collect();
+        serde_json::json!({
+            "outcome": "failed", "reason": "one note is over the limit",
+            "citations": citations, "data": { "hits": printed["hits"] },
+        })
+        .to_string()
+    }
+
     /// Script turns whose prompt contains `marker`: the first calls only
     /// `code.run` with `source`, and the one carrying its result answers
-    /// `content`.
+    /// what `answer` makes of that request.
     async fn script_code(
         upstream: &wiremock::MockServer,
         marker: &str,
         source: &str,
-        content: &str,
+        answer: impl Fn(&wiremock::Request) -> String + Send + Sync + 'static,
     ) {
         use wiremock::matchers::{body_string_contains, method, path};
         wiremock::Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(body_string_contains(marker))
             .and(body_string_contains(r#""role":"tool""#))
-            .respond_with(completion(
-                serde_json::json!({ "role": "assistant", "content": content }),
-            ))
+            .respond_with(move |request: &wiremock::Request| {
+                completion(serde_json::json!({ "role": "assistant", "content": answer(request) }))
+            })
             .with_priority(1)
             .mount(upstream)
             .await;
-        let arguments = serde_json::json!({ "source": source }).to_string();
         wiremock::Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .and(body_string_contains(marker))
             .respond_with(completion(serde_json::json!({
                 "role": "assistant", "content": null,
-                "tool_calls": [{ "id": "call-code", "type": "function",
-                    "function": { "name": "code_run", "arguments": arguments } }],
+                "tool_calls": [routed("call-code", "code.run", &serde_json::json!({ "source": source }))],
             })))
             .with_priority(2)
             .mount(upstream)
@@ -5478,22 +7373,16 @@ mod pg_tests {
     #[ignore = "requires the Postgres-backed Bifrost journey lane"]
     async fn code_mode_preserves_authority_and_records() -> Result<(), McpJourneyError> {
         let upstream = wiremock::MockServer::start().await;
-        let verdict = serde_json::json!({
-            "outcome": "failed", "reason": "one note is over the limit",
-            "citations": [{ "slot": "notes", "locator": { "json_pointer": format!("/{OVER}") } }],
-            "data": { "hits": [OVER] },
-        });
-        for (marker, source, content) in [
-            (
-                "REDUCE-STEP: CODE",
-                REDUCE,
-                serde_json::json!({ "hits": [OVER] }).to_string(),
-            ),
-            ("REDUCE-CHECK: CODE", REDUCE, verdict.to_string()),
-            ("INVESTIGATE: NESTED", NESTED, r#"{"done":true}"#.to_owned()),
-        ] {
-            script_code(&upstream, marker, source, &content).await;
-        }
+        let hits = serde_json::json!({ "hits": [OVER] }).to_string();
+        script_code(&upstream, "REDUCE-STEP: CODE", REDUCE, move |_| {
+            hits.clone()
+        })
+        .await;
+        script_code(&upstream, "REDUCE-CHECK: CODE", REDUCE, cite_printed).await;
+        script_code(&upstream, "INVESTIGATE: NESTED", NESTED, |_| {
+            r#"{"done":true}"#.to_owned()
+        })
+        .await;
         let server = Box::pin(
             WyrdTestServer::builder()
                 .with_verification_runtime_for_test()
@@ -5547,7 +7436,7 @@ mod pg_tests {
         let granted = connect(&server, &granted).await?;
         let narrowed = connect(&server, &narrowed).await?;
 
-        let offered = granted.list_all_tools().await?;
+        let offered = crate::connectivity::offered(&granted).await?;
         for tool in [
             EXECUTE,
             ENQUEUE,

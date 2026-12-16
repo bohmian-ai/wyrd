@@ -1,0 +1,12 @@
+# The notes quote-review judges, registered as an Artifact whose file names
+# its content type so a media slot accepts it.
+apiVersion: wyrd/v1
+kind: Artifact
+metadata:
+  name: quote-notes
+  version: 1.0.0
+artifacts:
+  - relative_path: notes.txt
+    content_type: text/plain
+spec:
+  artifact_kind: dataset

@@ -485,7 +485,56 @@ async fn admin_manages_redacted_encrypted_connections() {
 
     let (status, listed) = call(&server, &jwt, Method::GET, "/v1/operator-connections", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(listed.as_array().expect("array").len(), 3);
+    assert_eq!(listed["connections"].as_array().expect("array").len(), 3);
+    assert_eq!(
+        listed["next"],
+        Value::Null,
+        "no limit lists every connection"
+    );
+    let (status, first) = call(
+        &server,
+        &jwt,
+        Method::GET,
+        "/v1/operator-connections?limit=2",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let next = first["next"].as_str().expect("a second page exists");
+    let (status, rest) = call(
+        &server,
+        &jwt,
+        Method::GET,
+        &format!("/v1/operator-connections?limit=2&after={next}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rest["next"], Value::Null);
+    let paged: Vec<&Value> = first["connections"]
+        .as_array()
+        .expect("first page")
+        .iter()
+        .chain(rest["connections"].as_array().expect("last page"))
+        .collect();
+    let every: Vec<&Value> = listed["connections"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .collect();
+    assert_eq!(paged, every, "pages continue in the complete list's order");
+    for refused in ["limit=0", "limit=201", "after=not-an-id"] {
+        let (status, problem) = call(
+            &server,
+            &jwt,
+            Method::GET,
+            &format!("/v1/operator-connections?{refused}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert_eq!(problem["code"], "WYRD_SPEC_400_VALIDATION", "{refused}");
+    }
 
     let slack = format!("/v1/operator-connections/{}", ids[0]);
     let before = stored_row(&server, tenant, &ids[0]).await;
@@ -765,7 +814,10 @@ async fn read_write_separation_and_tenant_isolation() {
         None,
     )
     .await;
-    assert_eq!((status, listed), (StatusCode::OK, json!([])));
+    assert_eq!(
+        (status, &listed["connections"]),
+        (StatusCode::OK, &json!([]))
+    );
     for method in [Method::GET, Method::DELETE] {
         let (status, problem) = call(&server, &foreign, method, &path, None).await;
         assert_eq!(

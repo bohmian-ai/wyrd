@@ -67,6 +67,7 @@ impl Uploads {
             user(self.server.data_tenant_id(), []),
             HostedLimits::default(),
             wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
         )
     }
 }
@@ -141,6 +142,7 @@ async fn evidence_refuses_tampered_body() {
             &wyrd_storage::tenant_path::validate_evidence(&stored, uploads.server.data_tenant_id())
                 .expect("the recorded File location validates"),
             b"jello".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
         )
         .await
         .expect("tamper");
@@ -176,6 +178,7 @@ async fn evidence_binds_native_media_only() {
         user(uploads.server.data_tenant_id(), []),
         HostedLimits::default(),
         memory.clone(),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     let (media, charge) = evidence
         .media(&file(pdf, 8, MediaFormat::Pdf))
@@ -201,6 +204,7 @@ async fn evidence_binds_native_media_only() {
         user(uploads.server.data_tenant_id(), []),
         HostedLimits::default(),
         short.clone(),
+        wyrd_server::verification::hosted::index::CitationIndex::unbounded(),
     );
     assert!(
         matches!(
@@ -268,7 +272,7 @@ async fn extract_action_returns_locked_shape() {
     assert_eq!(
         output.provenance,
         Some(CallProvenance::Extract {
-            version: wyrd_loader::EXTRACT_VERSION.to_owned()
+            version: wyrd_extract::EXTRACT_VERSION.to_owned()
         })
     );
     assert!(
@@ -286,98 +290,393 @@ async fn extract_action_returns_locked_shape() {
         .expect("test server shuts down");
 }
 
-/// Citations of pinned slots validate only at existing locations: PDF pages
-/// and regions, text lines, JSON pointers into inline JSON, and canonical
-/// DOCX pointers. Any other location, or an unpinned slot, is refused by name
-/// rather than dropped.
+/// Every supported input format accepts a whole-source citation and its own
+/// existing locations, and rejects, by slot name, a location its pinned
+/// evidence lacks: lines outside the original bytes, or zero or reversed,
+/// pages and slides it does not have, a region on a missing page, absent or
+/// misescaped JSON pointers, and any precise location in a format with no
+/// extraction or UTF-8 text, such as an archive or a legacy Office binary.
+/// Inline JSON is located through its pretty-printed lines, an uploaded JSON
+/// file through its own. A citation of an unpinned slot is rejected too, and
+/// classification never stops at the first rejection.
 ///
 /// # Panics
-/// Panics when a valid citation is refused or an invalid one accepted.
+/// Panics when a valid citation is rejected or an invalid one accepted.
 #[tokio::test(flavor = "current_thread")]
 async fn citations_must_locate_pinned_evidence() {
     let uploads = Uploads::start().await;
-    let mut slots = BTreeMap::new();
-    for (slot, bytes, format) in [
+    let sample = |name: &str| {
+        std::fs::read(format!(
+            "{}/../../../fixtures/cards/verifier_building_blocks/samples/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .expect("fixture")
+    };
+    let archive = {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file("policy.txt", zip::write::SimpleFileOptions::default())
+            .expect("member");
+        std::io::Write::write_all(&mut writer, b"refunds within 30 days\n").expect("member");
+        writer.finish().expect("zip").into_inner()
+    };
+    let ole = |kind: &[u8]| [&b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00"[..], kind].concat();
+    let lines = |start, end| Locator::Lines { start, end };
+    let pointer = |pointer: &str| Locator::JsonPointer(pointer.to_owned());
+    let page = Locator::Page;
+    let region = |page| Locator::Region {
+        page,
+        x: 0.0,
+        y: 0.0,
+        width: 10.0,
+        height: 10.0,
+    };
+    let media = [
         (
             "deck",
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../fixtures/cards/verifier_building_blocks/samples/sample.pdf"
-            ))
-            .to_vec(),
+            sample("sample.pdf"),
             MediaFormat::Pdf,
+            vec![page(1), region(1), lines(32, 32)],
+            vec![page(2), region(2), lines(33, 33), Locator::Slide(1)],
+        ),
+        (
+            "slides",
+            sample("sample.pptx"),
+            MediaFormat::Pptx,
+            vec![Locator::Slide(1)],
+            vec![Locator::Slide(9), page(1)],
         ),
         (
             "memo",
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../../fixtures/cards/verifier_building_blocks/samples/sample.docx"
-            ))
-            .to_vec(),
+            sample("sample.docx"),
             MediaFormat::Docx,
+            vec![pointer("/blocks/0/text")],
+            vec![pointer("/format"), pointer("/blocks/99"), page(1)],
         ),
-        ("notes", b"alpha\nbeta\ngamma".to_vec(), MediaFormat::Text),
-    ] {
+        (
+            "sheet",
+            sample("sample.xlsx"),
+            MediaFormat::Xlsx,
+            vec![pointer("/sheets/0")],
+            vec![pointer("/sheets/9"), Locator::Slide(1)],
+        ),
+        (
+            "notes",
+            b"alpha\nbeta\ngamma".to_vec(),
+            MediaFormat::Text,
+            vec![lines(2, 3)],
+            vec![lines(3, 4), lines(0, 1), lines(3, 2), page(1)],
+        ),
+        (
+            "readme",
+            b"# Title\n\nbody".to_vec(),
+            MediaFormat::Markdown,
+            vec![lines(1, 3)],
+            vec![lines(4, 4), lines(0, 0), lines(2, 1), pointer("")],
+        ),
+        (
+            "page",
+            b"<p>a</p>\n<p>b</p>".to_vec(),
+            MediaFormat::Html,
+            vec![lines(2, 2)],
+            vec![lines(3, 3), lines(0, 2), lines(2, 1), Locator::Slide(1)],
+        ),
+        (
+            "table",
+            sample("sample.csv"),
+            MediaFormat::Csv,
+            vec![lines(1, 2)],
+            vec![lines(3, 3), lines(0, 1), lines(2, 1), page(1)],
+        ),
+        (
+            "record",
+            sample("sample.json"),
+            MediaFormat::Json,
+            vec![pointer("/nested/1"), lines(1, 1)],
+            vec![pointer("/nested/2"), lines(2, 2), page(1)],
+        ),
+        (
+            "photo",
+            b"\x89PNG\r\n\x1a\nimage".to_vec(),
+            MediaFormat::Png,
+            vec![page(1), region(1)],
+            vec![page(2), region(2)],
+        ),
+        (
+            "jpeg",
+            b"\xFF\xD8\xFFimage".to_vec(),
+            MediaFormat::Jpeg,
+            vec![page(1)],
+            vec![page(2), region(2)],
+        ),
+        (
+            "gif",
+            b"GIF89aimage".to_vec(),
+            MediaFormat::Gif,
+            vec![page(1)],
+            vec![page(2), region(2)],
+        ),
+        (
+            "webp",
+            b"RIFF\x04\x00\x00\x00WEBPimage".to_vec(),
+            MediaFormat::Webp,
+            vec![page(1)],
+            vec![page(2), region(2)],
+        ),
+        (
+            "legacy_doc",
+            ole(b"doc"),
+            MediaFormat::Doc,
+            vec![],
+            vec![lines(1, 1), page(1)],
+        ),
+        (
+            "legacy_xls",
+            ole(b"xls"),
+            MediaFormat::Xls,
+            vec![],
+            vec![lines(1, 1), pointer("")],
+        ),
+        (
+            "legacy_ppt",
+            ole(b"ppt"),
+            MediaFormat::Ppt,
+            vec![],
+            vec![lines(1, 1), Locator::Slide(1)],
+        ),
+        (
+            "bundle",
+            archive,
+            MediaFormat::Zip,
+            vec![],
+            vec![lines(1, 1), pointer("/policy.txt"), page(1)],
+        ),
+        (
+            "tarball",
+            b"\x1F\x8B\x08\x00tarball".to_vec(),
+            MediaFormat::TarGz,
+            vec![],
+            vec![lines(1, 1), page(1)],
+        ),
+    ];
+    let json = [
+        (
+            "scalar",
+            serde_json::json!(30),
+            vec![pointer(""), lines(1, 1)],
+            vec![pointer("/x"), lines(2, 2)],
+        ),
+        (
+            "multiline",
+            serde_json::json!("a\nb"),
+            vec![pointer("")],
+            vec![lines(2, 2), pointer("/0")],
+        ),
+        (
+            "object",
+            serde_json::json!({"rows": [{"days": 30}], "a/b": 1}),
+            vec![
+                pointer("/rows/0/days"),
+                pointer("/rows/0"),
+                pointer("/a~1b"),
+                lines(2, 3),
+            ],
+            vec![
+                pointer("/rows/1"),
+                pointer("/ro"),
+                pointer("/a/b"),
+                pointer("/a~2b"),
+                lines(0, 1),
+                lines(3, 2),
+                lines(99, 99),
+            ],
+        ),
+        (
+            "array",
+            serde_json::json!([1, []]),
+            vec![pointer("/1"), lines(1, 4)],
+            vec![pointer("/2"), pointer("/1/0")],
+        ),
+        (
+            "nothing",
+            serde_json::json!(null),
+            vec![pointer("")],
+            vec![pointer("/x"), lines(2, 2)],
+        ),
+        (
+            "blanks",
+            serde_json::json!({"s": "", "o": {}, "l": []}),
+            vec![pointer("/s"), pointer("/o"), pointer("/l")],
+            vec![pointer("/o/x"), pointer("/l/0")],
+        ),
+    ];
+    let mut slots = BTreeMap::new();
+    // Each slot's rejected and accepted citations alternate, so a reader
+    // stopping at the first rejection, or rejecting everything, fails.
+    let mut cases: Vec<(Citation, bool)> = Vec::new();
+    let mut expect = |slot: &str, accepted: Vec<Locator>, rejected: Vec<Locator>| {
+        let cite = |locator| Citation {
+            slot: SlotName::new(slot).expect("slot"),
+            locator,
+            quote: None,
+        };
+        let accepted = std::iter::once(None).chain(accepted.into_iter().map(Some));
+        let mut rejected = rejected.into_iter().map(Some);
+        for locator in accepted {
+            if let Some(bad) = rejected.next() {
+                cases.push((cite(bad), false));
+            }
+            cases.push((cite(locator), true));
+        }
+        cases.extend(rejected.map(|bad| (cite(bad), false)));
+    };
+    for (slot, bytes, format, accepted, rejected) in media {
         let sha256 = uploads.put(&bytes).await;
         slots.insert(
             SlotName::new(slot).expect("slot"),
             file(sha256, bytes.len() as u64, format),
         );
+        expect(slot, accepted, rejected);
     }
-    slots.insert(
-        SlotName::new("facts").expect("slot"),
-        InputDeclaration::Json {
-            value: serde_json::json!({"rows": [{"days": 30}]}),
+    for (slot, value, accepted, rejected) in json {
+        slots.insert(
+            SlotName::new(slot).expect("slot"),
+            InputDeclaration::Json { value },
+        );
+        expect(slot, accepted, rejected);
+    }
+    cases.push((
+        Citation {
+            slot: SlotName::new("ghost").expect("slot"),
+            locator: Some(page(1)),
+            quote: None,
         },
-    );
+        false,
+    ));
+    cases.push((
+        Citation {
+            slot: SlotName::new("ghost").expect("slot"),
+            locator: None,
+            quote: None,
+        },
+        false,
+    ));
     let evidence = uploads.reader();
     let slots = std::sync::Arc::new(slots);
     evidence
         .admit(&BTreeMap::new(), &slots)
         .await
         .expect("the slots are admitted");
-    let cite = |slot: &str, locator: Locator| Citation {
-        slot: SlotName::new(slot).expect("slot"),
-        locator,
-    };
-    let valid = [
-        cite("deck", Locator::Page(1)),
-        cite(
-            "deck",
-            Locator::Region {
-                page: 1,
-                x: 0.0,
-                y: 0.0,
-                width: 10.0,
-                height: 10.0,
+
+    let reasons = evidence
+        .validate(
+            &cases
+                .iter()
+                .map(|(citation, _)| citation)
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("every citation is classified");
+
+    assert_eq!(
+        reasons.len(),
+        cases.len(),
+        "one classification per citation"
+    );
+    for ((citation, valid), reason) in cases.iter().zip(&reasons) {
+        match reason {
+            None => assert!(*valid, "{citation:?} was accepted"),
+            Some(reason) => {
+                assert!(!*valid, "{citation:?} was rejected: {reason}");
+                assert!(
+                    reason.starts_with(&format!("slot {}", citation.slot)),
+                    "{citation:?}: {reason}"
+                );
+            }
+        }
+    }
+    uploads
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// A quote is accepted only when it occurs once in the text cited. An
+/// uploaded text File's sentence is quoted across the whole source and
+/// within a line range; a line the File repeats is rejected wherever both
+/// copies are cited and accepted on one of its lines. In inline JSON a
+/// quote starting twice in its leaf, overlapping itself, is repeated too.
+///
+/// # Panics
+/// Panics when a unique quote is rejected or a repeated one accepted.
+#[tokio::test(flavor = "current_thread")]
+async fn quotes_must_occur_once_in_pinned_evidence() {
+    let uploads = Uploads::start().await;
+    let notes = b"Unique sentence.\nRepeated line.\nRepeated line.\n";
+    let sha256 = uploads.put(notes).await;
+    let slots = std::sync::Arc::new(BTreeMap::from([
+        (
+            SlotName::new("notes").expect("slot"),
+            file(sha256, notes.len() as u64, MediaFormat::Text),
+        ),
+        (
+            SlotName::new("fruit").expect("slot"),
+            InputDeclaration::Json {
+                value: serde_json::json!({"text": "banana"}),
             },
         ),
-        cite("notes", Locator::Lines { start: 2, end: 3 }),
-        cite("facts", Locator::JsonPointer("/rows/0/days".to_owned())),
-        cite("facts", Locator::JsonPointer("/rows/0".to_owned())),
-        cite("memo", Locator::JsonPointer("/blocks/0/text".to_owned())),
+    ]));
+    let lines = |start, end| Some(Locator::Lines { start, end });
+    let text = || Some(Locator::JsonPointer("/text".to_owned()));
+    let cases = [
+        ("notes", None, "Unique sentence.", None),
+        ("notes", lines(1, 1), "Unique sentence.", None),
+        (
+            "notes",
+            lines(1, 2),
+            "Unique sentence.\nRepeated line.",
+            None,
+        ),
+        ("notes", lines(2, 2), "Repeated line.", None),
+        ("notes", None, "Repeated line.", Some("more than once")),
+        (
+            "notes",
+            lines(2, 3),
+            "Repeated line.",
+            Some("more than once"),
+        ),
+        ("notes", lines(1, 1), "Repeated line.", Some("is not at")),
+        ("fruit", text(), "ban", None),
+        ("fruit", text(), "ana", Some("more than once")),
     ];
-    let invalid = [
-        cite("deck", Locator::Page(2)),
-        cite("deck", Locator::Slide(1)),
-        cite("notes", Locator::Lines { start: 3, end: 4 }),
-        cite("notes", Locator::Lines { start: 0, end: 1 }),
-        cite("facts", Locator::JsonPointer("/rows/1".to_owned())),
-        cite("facts", Locator::JsonPointer("/ro".to_owned())),
-        cite("memo", Locator::JsonPointer("/format".to_owned())),
-        cite("ghost", Locator::Page(1)),
-    ];
+    let citations: Vec<Citation> = cases
+        .iter()
+        .map(|(slot, locator, quote, _)| Citation {
+            slot: SlotName::new(*slot).expect("slot"),
+            locator: locator.clone(),
+            quote: Some((*quote).to_owned()),
+        })
+        .collect();
+    let evidence = uploads.reader();
     evidence
-        .validate(&valid.iter().collect::<Vec<_>>())
+        .admit(&BTreeMap::new(), &slots)
         .await
-        .expect("every valid citation names a pinned location");
-    for citation in &invalid {
-        match evidence.validate(&[&valid[0], citation]).await {
-            Err(BlockError::Terminal { reason }) => assert!(
-                reason.starts_with(&format!("invalid citation: slot {}", citation.slot)),
-                "{citation:?}: {reason}"
-            ),
-            other => panic!("{citation:?} was not refused: {other:?}"),
+        .expect("the slots are admitted");
+
+    let reasons = evidence
+        .validate(&citations.iter().collect::<Vec<_>>())
+        .await
+        .expect("every citation is classified");
+
+    assert_eq!(reasons.len(), cases.len());
+    for ((citation, reason), (.., expected)) in citations.iter().zip(&reasons).zip(&cases) {
+        match (reason, expected) {
+            (None, None) => {}
+            (Some(reason), Some(expected)) => {
+                assert!(reason.contains(expected), "{citation:?}: {reason}");
+            }
+            _ => panic!("{citation:?} was classified {reason:?}"),
         }
     }
     uploads

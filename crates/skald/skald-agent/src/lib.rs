@@ -17,6 +17,8 @@
 pub mod agent;
 pub mod callbacks;
 pub mod card_error;
+mod compaction;
+pub mod context;
 pub mod conversation;
 pub mod delegate;
 pub mod delegation;
@@ -37,9 +39,10 @@ pub use agent::{
 };
 pub use callbacks::{
     AfterAgentFn, AfterModelFn, AfterToolFn, AgentContext, BeforeAgentFn, BeforeModelFn,
-    BeforeToolFn, CallbackOutcome,
+    BeforeToolFn, CallbackOutcome, ReviewOutputFn,
 };
 pub use card_error::AgentCardError;
+pub use context::{CompactionMethod, ContextAccounting, ContextDecision, ContextPolicy};
 pub use conversation::{Conversation, ConversationTurn};
 pub use delegate::AgentDelegateTool;
 pub use error::{AgentError, AgentResult};
@@ -50,4 +53,7 @@ pub use gateway::{
 pub use journal::{Journal, JournalError, JournalEvent, NoopJournal};
 pub use registry::system_messages;
 pub use run::{AgentRun, FinishReason, RunConfig, RunError};
-pub use session::{NoSession, Role, SessionError, SessionId, SessionMemory, SessionTurn};
+pub use session::{
+    NoSession, Role, SessionCompaction, SessionError, SessionExchange, SessionId, SessionMemory,
+    SessionTurn,
+};

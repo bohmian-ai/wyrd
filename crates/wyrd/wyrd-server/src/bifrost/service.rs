@@ -13,8 +13,8 @@ use vala_bifrost_redux::catalog::{
 use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::{
-    AlterTableRequest, BifrostTableDescription, BifrostTableEntry, RegisterTableRequest,
-    RegisterTableResponse,
+    AlterTableRequest, BifrostTableDescription, BifrostTableEntry, ListTablesQuery,
+    RegisterTableRequest, RegisterTableResponse,
 };
 use wyrd_types::spec_to_field;
 
@@ -103,21 +103,25 @@ pub async fn register_table(
         .map_err(map_engine_error)
 }
 
-/// List the tables visible to the caller's tenant (schema-free entries).
+/// List the tables visible to the caller's tenant (schema-free entries):
+/// every one, or the one bounded page `query` selects.
 ///
 /// Listing requires `bifrost_table:read`. Either verdict stages exactly one
 /// canonical row on the process audit outbox before the entries are returned
-/// or the public 403 is raised; the read never waits for the audit commit.
+/// or the public 403 is raised; the read never waits for the audit commit. A
+/// page is one statement reading at most its limit of rows.
 ///
 /// # Errors
 ///
 /// Returns a permission error when the caller lacks `bifrost_table:read`,
+/// `WYRD_SPEC_400_VALIDATION` for a page limit outside `1..=500`,
 /// [`wyrd_spec::vala::BifrostError::ScribeRoleUnavailable`] when this server
 /// carries no catalog, or the mapped catalog error when the listing query
 /// fails.
 pub async fn list_tables(
     state: &AppState,
     caller: Caller,
+    query: &ListTablesQuery,
 ) -> Result<Vec<BifrostTableEntry>, WyrdError> {
     audit::authorize(
         state,
@@ -126,13 +130,20 @@ pub async fn list_tables(
         "bifrost.bifrost.list",
         "bifrost.tables",
     )?;
-    state
+    let page = query.page()?;
+    let catalog = state
         .bifrost
         .catalog()
-        .ok_or(wyrd_spec::vala::BifrostError::ScribeRoleUnavailable)?
-        .list_tables(caller.data_tenant_id)
-        .await
-        .map_err(map_engine_error)
+        .ok_or(wyrd_spec::vala::BifrostError::ScribeRoleUnavailable)?;
+    match page {
+        Some((prefix, after, limit)) => {
+            catalog
+                .list_table_page(caller.data_tenant_id, prefix, after, limit)
+                .await
+        }
+        None => catalog.list_tables(caller.data_tenant_id).await,
+    }
+    .map_err(map_engine_error)
 }
 
 /// Describe a single table (entry plus its stored field list).
@@ -743,7 +754,9 @@ mod pg_tests {
             .await
             .expect("register creates");
 
-            let entries = list_tables(&state, caller.clone()).await.expect("list");
+            let entries = list_tables(&state, caller.clone(), &ListTablesQuery::default())
+                .await
+                .expect("list");
             assert!(
                 entries
                     .iter()
@@ -810,7 +823,7 @@ mod pg_tests {
         wyrd_runtime::runtime().block_on(async {
             let (state, scribe) = RecordingScribe::attach(test_state().await);
             let caller = caller_with([]);
-            let err = list_tables(&state, caller.clone())
+            let err = list_tables(&state, caller.clone(), &ListTablesQuery::default())
                 .await
                 .expect_err("no read permission is denied");
             assert_eq!(err.status(), 403);

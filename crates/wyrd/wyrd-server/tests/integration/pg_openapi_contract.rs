@@ -270,6 +270,10 @@ async fn the_served_document_describes_the_composed_surface() {
         "/auth/revoke",
         "/platform/tenants",
         "/platform/stored-secrets/maintenance",
+        "/platform/telemetry/status",
+        "/platform/telemetry/metrics/query",
+        "/platform/telemetry/traces/search",
+        "/platform/telemetry/traces/{trace_id}",
         "/v1/admin/gateway/provider-credentials",
         "/v1/admin/gateway/provider-credentials/{name}",
         "/v1/admin/gateway/provider-credentials/{name}/revoke",
@@ -282,6 +286,7 @@ async fn the_served_document_describes_the_composed_surface() {
         "/v1/chat/completions",
         "/v1/messages",
         "/v1/systemone",
+        "/v1/decisions",
         "/v1beta/models/{deployment}/{target}",
     ] {
         assert!(paths.contains_key(path), "missing {path}");
@@ -1228,7 +1233,11 @@ async fn gateway_operations_publish_problem_json_refusals() {
         ("/v1/admin/gateway/fallback-policy", "put", &["400"]),
         ("/v1/admin/gateway/fallback-policy", "get", &[]),
         ("/v1/admin/gateway/fallback-policy", "delete", &[]),
-        ("/v1/admin/gateway/governance-policy", "put", &["400"]),
+        (
+            "/v1/admin/gateway/governance-policy",
+            "put",
+            &["400", "409"],
+        ),
         ("/v1/admin/gateway/governance-policy", "get", &[]),
         ("/v1/admin/gateway/governance-policy", "delete", &[]),
         ("/v1/admin/gateway/capture-policy", "put", &["400"]),
@@ -1239,7 +1248,7 @@ async fn gateway_operations_publish_problem_json_refusals() {
         assert_eq!(
             responses.get("409").is_some(),
             specific.contains(&"409"),
-            "{method} {path} publishes 409 only for reachable credential conflicts"
+            "{method} {path} publishes 409 only for reachable conflicts"
         );
         for status in ["401", "403", "503", "default"].iter().chain(specific) {
             assert_eq!(
@@ -1484,6 +1493,12 @@ async fn gateway_ingress_publishes_typed_contracts() {
             "GatewayJevResponse",
             "OpenAiErrorEnvelope",
         ),
+        (
+            "/v1/decisions",
+            "GatewayGeminiDecisionsRequest",
+            "GatewayGeminiDecisionsResponse",
+            "OpenAiErrorEnvelope",
+        ),
     ] {
         let operation = &document["paths"][path]["post"];
         assert_eq!(
@@ -1531,6 +1546,11 @@ async fn gateway_ingress_publishes_typed_contracts() {
     for (component, fields) in [
         ("GatewayJevRequest", &["model", "state", "questions"][..]),
         ("GatewayJevResponse", &["model", "answers", "usage"]),
+        (
+            "GatewayGeminiDecisionsRequest",
+            &["model", "input", "questions"],
+        ),
+        ("GatewayGeminiDecisionsResponse", &["answers", "usage"]),
     ] {
         let schema = &schemas[component];
         for field in fields {
@@ -1549,6 +1569,11 @@ async fn gateway_ingress_publishes_typed_contracts() {
         schemas["GatewayJevRequest"]["properties"]["state"]["type"],
         serde_json::json!("string"),
         "the Jev state is typed text"
+    );
+    assert_eq!(
+        schemas["GatewayGeminiDecisionsRequest"]["additionalProperties"],
+        serde_json::json!(false),
+        "the Gemini Decisions request contract is closed"
     );
 
     let responses_request = jsonschema::validator_for(&serde_json::json!({
@@ -1615,6 +1640,7 @@ async fn gateway_inference_ingress_publishes_the_fallback_header() {
         "/v1/responses",
         "/v1/messages",
         "/v1/systemone",
+        "/v1/decisions",
         "/v1beta/models/{deployment}/{target}",
     ] {
         let header = fallback(path).unwrap_or_else(|| panic!("{path} publishes the header"));
@@ -1753,12 +1779,13 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
     server.shutdown().await.expect("server shuts down");
 }
 
-/// The Verification surface is exactly fourteen typed operations.
+/// The Verification surface is exactly sixteen typed operations.
 ///
 /// Binding status, evidence planning, deferred evidence publication, direct
 /// execution, enqueue, execution
 /// status, invocation and publication pages, publication read, download, and
-/// local content, cancellation, and an approval decision publish their typed
+/// local content, cancellation, an approval decision, and reading and saving
+/// finding feedback publish their typed
 /// request and response schemas; local content answers `application/octet-stream` bytes,
 /// enqueue answers `202 Accepted`, direct execution answers `200` with its
 /// compact result and documents its stable refusals, execution details are
@@ -1769,9 +1796,10 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
 /// document names no retired evaluation identifier — neither an abbreviation
 /// (`Eval…`, `…_EVAL_…`) nor an expanded product name (`EvaluationRun`,
 /// `evaluation_runs`, `/evaluations`), while descriptive `Evaluation` prose
-/// and words such as `retrieval` stay legal. A recorded tool call names one
-/// built-in by its dotted identity, the new `fs.write` and `publish`
-/// included, and never by its provider-facing spelling. A step publishes
+/// and words such as `retrieval` stay legal. A recorded tool call names
+/// either one built-in by its dotted identity, the new `fs.write` and
+/// `publish` included and never by its provider-facing spelling, or an
+/// external tool by its exact `Mcp` Card UID and upstream name. A step publishes
 /// its orchestration controls (`depends_on` with its `any_succeeded` form,
 /// `when`, `foreach`, `repeat`, `speculative`) and a Verifier its `limits`;
 /// invocation and publication listings report each producer's speculative
@@ -1785,7 +1813,7 @@ async fn card_contract_publishes_typed_lifecycle_and_problem_shapes() {
 /// disposition, or producer field is unpublished, or when the document names
 /// a retired evaluation identifier.
 #[tokio::test]
-async fn verification_contract_publishes_fourteen_typed_operations_and_the_local_upload() {
+async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_upload() {
     let server = WyrdTestServer::start_in_process()
         .await
         .expect("test server starts");
@@ -1818,6 +1846,12 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
             ),
             ("/v1/verification/executions/{execution_id}/cancel", "post"),
             ("/v1/verification/executions/{execution_id}/details", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "get"),
+            ("/v1/verification/executions/{execution_id}/feedback", "put"),
+            (
+                "/v1/verification/executions/{execution_id}/inputs/{slot}/download",
+                "get"
+            ),
             (
                 "/v1/verification/executions/{execution_id}/invocations",
                 "get"
@@ -1854,6 +1888,11 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
     assert_eq!(
         schema_ref(enqueue, "202").as_deref(),
         Some("#/components/schemas/EnqueueVerificationResponse")
+    );
+    assert_eq!(
+        paths["/v1/verification/executions/{execution_id}/feedback"]["put"]["requestBody"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SaveFindingFeedbackRequest"
     );
     let decide =
         &paths["/v1/verification/executions/{execution_id}/approvals/{approval_id}"]["post"];
@@ -1918,6 +1957,16 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
             "/v1/verification/executions/{execution_id}/cancel",
             "post",
             "CancelExecutionResponse",
+        ),
+        (
+            "/v1/verification/executions/{execution_id}/feedback",
+            "get",
+            "FindingFeedbackPage",
+        ),
+        (
+            "/v1/verification/executions/{execution_id}/feedback",
+            "put",
+            "FindingFeedback",
         ),
     ] {
         assert_eq!(
@@ -1997,12 +2046,37 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
         &document,
         &document["components"]["schemas"]["ToolCallRecord"]["properties"]["tool"],
     );
-    let tools: BTreeSet<&str> = tool["enum"]
-        .as_array()
-        .expect("a recorded tool is one built-in")
+    let arms: Vec<&Value> = ["oneOf", "anyOf"]
+        .iter()
+        .find_map(|combinator| tool[*combinator].as_array())
+        .expect("a recorded tool is a built-in or an external tool")
+        .iter()
+        .map(|arm| resolve_schema(&document, arm))
+        .collect();
+    assert_eq!(arms.len(), 2, "{tool}");
+    let tools: BTreeSet<&str> = arms
+        .iter()
+        .find_map(|arm| arm["enum"].as_array())
+        .expect("one arm names every built-in")
         .iter()
         .filter_map(Value::as_str)
         .collect();
+    let external = arms
+        .iter()
+        .find(|arm| arm["enum"].is_null())
+        .expect("one arm names an external tool");
+    let mut required: Vec<&str> = external["required"]
+        .as_array()
+        .expect("an external tool requires its identity")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(
+        required,
+        ["mcp_card_uid", "tool"],
+        "an external tool is its exact Mcp Card UID and upstream name: {external}"
+    );
     assert!(
         ["fs.write", "publish", "fs.read", "code.run"]
             .iter()
@@ -2083,7 +2157,8 @@ async fn verification_contract_publishes_fourteen_typed_operations_and_the_local
 /// historical results without it still conform, while the compact
 /// requirement result carries none; each record may name its `recipient`,
 /// optional because a historical record without one was model-directed, as
-/// exactly `model` or `code`; and digest, bytes, and error keep their meaning.
+/// exactly `model` or `code`; an external call may name its pinned
+/// `mcp_card`; and digest, bytes, and error keep their meaning.
 ///
 /// # Panics
 /// Panics when the server fails to start or stop, or when a record field,
@@ -2148,6 +2223,7 @@ async fn verification_tool_records_match_served_contract() {
         BTreeSet::from([
             "arguments",
             "error",
+            "mcp_card",
             "output_sha256",
             "recipient",
             "returned_bytes",
@@ -2616,6 +2692,95 @@ fn documented_description(document: &Value, path: &str, method: &str, status: u1
         .as_str()
         .unwrap_or_else(|| panic!("{method} {path} documents a {status} response"))
         .to_owned()
+}
+
+/// Every tracking operation that decodes a body or a query refuses input
+/// outside its closed shape with `400 WYRD_SPEC_400_VALIDATION`, and lists
+/// that code under its `400`.
+///
+/// # Panics
+/// Panics when the server cannot start, the credential cannot be exchanged,
+/// or a refusal disagrees with the published contract.
+#[tokio::test]
+async fn tracking_operations_document_their_closed_shape_refusal() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let document = served_document(&server).await;
+    let editor = server
+        .bootstrap_service("openapi-tracking", &["editor"])
+        .await
+        .expect("service bootstraps");
+    let token = server
+        .exchange_api_key(editor.api_key().expect("machine has key"))
+        .await
+        .expect("api key exchanges");
+
+    let run = "/v1/experiments/runs/01a1fc00-0000-7000-8000-000000000001";
+    let cases = [
+        (
+            "post",
+            "/v1/experiments/runs".to_owned(),
+            "/v1/experiments/runs",
+        ),
+        (
+            "post",
+            "/v1/experiments/runs/search".to_owned(),
+            "/v1/experiments/runs/search",
+        ),
+        (
+            "post",
+            format!("{run}/records"),
+            "/v1/experiments/runs/{run_id}/records",
+        ),
+        (
+            "post",
+            format!("{run}/end"),
+            "/v1/experiments/runs/{run_id}/end",
+        ),
+        (
+            "get",
+            format!("{run}/metrics/auc?flush=true"),
+            "/v1/experiments/runs/{run_id}/metrics/{name}",
+        ),
+        (
+            "get",
+            format!("{run}/artifacts?flush=true"),
+            "/v1/experiments/runs/{run_id}/artifacts",
+        ),
+    ];
+    for (method, uri, path) in cases {
+        let body = if method == "post" {
+            Body::from(json!({"flush": true}).to_string())
+        } else {
+            Body::empty()
+        };
+        let response = server
+            .oneshot_authenticated(
+                &token,
+                Request::builder()
+                    .method(method.to_uppercase().as_str())
+                    .uri(&uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(body)
+                    .expect("request builds"),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{method} {uri}");
+        let problem = problem_json(response).await;
+        assert_eq!(
+            problem["code"], "WYRD_SPEC_400_VALIDATION",
+            "{method} {uri}: {problem}"
+        );
+        assert!(
+            documented_description(&document, path, method, 400)
+                .contains("WYRD_SPEC_400_VALIDATION"),
+            "{method} {path} lists WYRD_SPEC_400_VALIDATION on its 400"
+        );
+    }
+
+    server.shutdown().await.expect("server shuts down");
 }
 
 /// A storage lookup that finds nothing must answer with the stable code its own

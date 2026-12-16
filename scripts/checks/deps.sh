@@ -34,8 +34,13 @@ for crate in crates/shared/*/; do
 done
 
 # Test tooling never reaches a production package.
-deny 'wyrd-testing|wyrd-bench|mockall|wiremock|mockito' --workspace \
-  --exclude wyrd-testing --exclude wyrd-sdk-ts-testing --exclude wyrd-bench
+deny 'wyrd-testing|wyrd-capacity|wyrd-bench|mockall|wiremock|mockito' --workspace \
+  --exclude wyrd-testing --exclude wyrd-capacity --exclude wyrd-sdk-ts-testing --exclude wyrd-bench
+
+# The out-of-process capacity benchmark driver never depends on the server or
+# Bifrost engine crates, so `bench:build` compiles `wyrd-server` and `capacity`
+# in one uniform build without unifying test-support features.
+deny 'wyrd-server|vala-bifrost-redux|wyrd-gateway|wyrd-auth' -p wyrd-capacity
 
 # Client tier: contracts, clients, CLI, and SDKs stay free of server,
 # database, engine, and cloud crates.
@@ -60,7 +65,7 @@ for crate in crates/skald/*/; do
   crate="wyrd-$(basename "$crate")"
   hits=$(cargo tree --locked -p "$crate" --all-features -e normal --prefix none |
     rg '^(wyrd|vala)-' |
-    rg -v '^(wyrd-skald-[a-z]+|wyrd-spec|wyrd-semver|wyrd-interfaces|wyrd-utils|wyrd-runtime|wyrd-error-derive|wyrd-tls) ' |
+    rg -v '^(wyrd-skald-[a-z]+|wyrd-spec|wyrd-semver|wyrd-interfaces|wyrd-types|wyrd-utils|wyrd-runtime|wyrd-error-derive|wyrd-tls) ' |
     sort -u || true)
   if [[ -n "$hits" ]]; then
     echo "FAIL: $crate reaches Wyrd/Vala crates outside the Skald foundation set:"

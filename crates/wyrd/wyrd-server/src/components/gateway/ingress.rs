@@ -27,6 +27,7 @@ use wyrd_spec::auth::DEPLOYMENT_ENVIRONMENT_HEADER;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::native::{
     AnthropicErrorEnvelope, GatewayAnthropicMessage, GatewayAnthropicMessagesRequest,
+    GatewayGeminiDecisionsRequest, GatewayGeminiDecisionsResponse,
     GatewayGeminiGenerateContentRequest, GatewayGeminiGenerateContentResponse, GatewayJevRequest,
     GatewayJevResponse, GoogleErrorEnvelope,
 };
@@ -128,9 +129,14 @@ impl GatewayIngress {
     /// refuses, is refused in the protocol's envelope without reading the
     /// body; a refused key never falls back to token verification. An
     /// authenticated request also carries the [`IngressClock`] its handler
-    /// uses to time the call from the request's arrival.
+    /// uses to time the call from the request's arrival, with the call's one
+    /// deadline, [`PUBLIC_CALL_TIMEOUT`] from the start of authentication,
+    /// which already bounds the exchange, authorization and root selection:
+    /// a request still authenticating at it is refused as
+    /// `GatewayDeadlineExceeded`.
     async fn authenticate(self, state: AppState, mut request: Request, next: Next) -> Response {
         let authenticating = std::time::Instant::now();
+        let deadline = tokio::time::Instant::from_std(authenticating) + PUBLIC_CALL_TIMEOUT;
         let native = self.native_header();
         let credential = extract_gateway_access_token(
             request.headers(),
@@ -139,41 +145,58 @@ impl GatewayIngress {
             self.query_names(&request),
         )
         .map(GatewayCredential::classify);
-        let verified = match (credential, workload_uid_header(request.headers())) {
-            (Err(error), _) | (_, Err(error)) => Err(error),
-            (Ok(GatewayCredential::AccessToken(token)), Ok(root)) => {
-                match verify_access_token(
-                    state.auth.token_verifier.as_deref(),
-                    token,
-                    wyrd_auth_verify::TokenAudience::Wyrd,
-                ) {
-                    Ok(bearer) => match bearer.authorize(&state).await {
-                        Ok(principal) => principal.select_root(&state, root.as_ref()).await,
-                        Err(error) => Err(error),
-                    },
-                    Err(WyrdErrorResponse(error)) => Err(error),
+        let request_id = request
+            .extensions()
+            .get::<RequestId>()
+            .cloned()
+            .unwrap_or_else(RequestId::now_v7);
+        let root = workload_uid_header(request.headers());
+        let verifying = async {
+            match (credential, root) {
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                (Ok(GatewayCredential::AccessToken(token)), Ok(root)) => {
+                    match verify_access_token(
+                        state.auth.token_verifier.as_deref(),
+                        token,
+                        wyrd_auth_verify::TokenAudience::Wyrd,
+                    ) {
+                        Ok(bearer) => match bearer.authorize(&state).await {
+                            Ok(principal) => principal.select_root(&state, root.as_ref()).await,
+                            Err(error) => Err(error),
+                        },
+                        Err(WyrdErrorResponse(error)) => Err(error),
+                    }
+                }
+                (Ok(GatewayCredential::ApiKey(api_key)), Ok(root)) => {
+                    state
+                        .gateway
+                        .api_keys()
+                        .authenticate(&state, &api_key, root, request_id.as_str())
+                        .await
                 }
             }
-            (Ok(GatewayCredential::ApiKey(api_key)), Ok(root)) => {
-                let request_id = request
-                    .extensions()
-                    .get::<RequestId>()
-                    .cloned()
-                    .unwrap_or_else(RequestId::now_v7);
-                state
-                    .gateway
-                    .api_keys()
-                    .authenticate(&state, &api_key, root, request_id.as_str())
-                    .await
-            }
         };
+        let verified = tokio::time::timeout_at(deadline, verifying)
+            .await
+            .unwrap_or_else(|_| {
+                Err(WyrdError::GatewayDeadlineExceeded {
+                    message: "the gateway call exceeded its deadline while authenticating"
+                        .to_owned(),
+                    details: serde_json::json!({}),
+                })
+            });
         match verified {
             Ok(principal) => {
                 let arrival = request.extensions().get::<RequestArrival>().copied();
                 let body = request.extensions().get::<BodyCustody>().cloned();
                 let extensions = request.extensions_mut();
                 extensions.insert(principal);
-                extensions.insert(IngressClock::authenticated(arrival, authenticating, body));
+                extensions.insert(IngressClock::authenticated(
+                    arrival,
+                    authenticating,
+                    body,
+                    deadline,
+                ));
                 next.run(request).await
             }
             Err(error) => self.error(&error),
@@ -238,7 +261,8 @@ pub fn gateway_ingress_router(state: &AppState) -> OpenApiRouter<AppState> {
         .routes(routes!(routes::create_batch, routes::list_batches))
         .routes(routes!(routes::get_batch))
         .routes(routes!(routes::cancel_batch))
-        .routes(routes!(jev_systemone));
+        .routes(routes!(jev_systemone))
+        .routes(routes!(gemini_decisions));
     let anthropic = OpenApiRouter::new().routes(routes!(anthropic_messages));
     let gemini = OpenApiRouter::new()
         .routes(routes!(gemini_generate_content))
@@ -597,7 +621,28 @@ fn jev_call(
     headers: &HeaderMap,
     request: Result<JsonBody, WyrdErrorResponse>,
 ) -> Result<GatewayCallRequest, WyrdError> {
-    let body = typed_body::<GatewayJevRequest>(request)?;
+    native_question_call(
+        headers,
+        typed_body::<GatewayJevRequest>(request)?,
+        GatewayOperation::SystemOne,
+        IngressDialect::Jev,
+    )
+}
+
+/// The governed call of a checked native question `body`, Jev or Gemini
+/// Decisions, whose `model` member is a `<deployment>/<model>` address. The
+/// call has no usage bound and never streams.
+///
+/// # Errors
+/// Returns `GatewayInvalidRequest` naming `model` for a missing or invalid
+/// model id, and every error of [`requested_fallback`],
+/// [`requested_context`], and [`requested_prompt_provider`].
+fn native_question_call(
+    headers: &HeaderMap,
+    body: RequestJson,
+    operation: GatewayOperation,
+    ingress: IngressDialect,
+) -> Result<GatewayCallRequest, WyrdError> {
     let model = body
         .member("model")
         .as_deref()
@@ -605,8 +650,8 @@ fn jev_call(
         .ok_or_else(|| invalid_request(GatewayContractError::new("model", "is required")))
         .and_then(native_model)?;
     Ok(GatewayCallRequest {
-        operation: GatewayOperation::SystemOne,
-        ingress: IngressDialect::Jev,
+        operation,
+        ingress,
         fallback: requested_fallback(headers, &model)?,
         model,
         stream: false,
@@ -619,6 +664,88 @@ fn jev_call(
         subject: requested_context(headers)?,
         prompt_provider: requested_prompt_provider(headers)?,
     })
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/decisions",
+    params(
+        ("wyrd-gateway-fallback" = Option<String>, Header, description = FALLBACK_HEADER_DOC),
+        ("wyrd-run-id" = Option<String>, Header, description = RUN_HEADER_DOC),
+        ("wyrd-card-uid" = Option<String>, Header, description = CARD_UID_HEADER_DOC),
+        ("wyrd-prompt-provider" = Option<String>, Header, description = PROMPT_PROVIDER_HEADER_DOC)
+    ),
+    request_body(content = GatewayGeminiDecisionsRequest, description = "Gemini Decisions request whose `model` is a `<deployment>/<model>` address of a Gemini decision model, with keyed `noul`, `choice`, or `score` questions about `input`"),
+    responses(
+        (status = 200, description = "Gemini Decisions answer: intact keyed answers, each with Google's confidence, and usage", body = GatewayGeminiDecisionsResponse),
+        (status = 400, description = "Invalid request or a broken documented bound, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 401, description = "Authentication required, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 403, description = "Invoke permission required for the model, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 404, description = "No authorized Gemini deployment serves the model with `decisions`, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 422, description = "Call cost cannot be bounded: Decisions answers carry no request output bound, so a token limit or budget refuses them, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 429, description = "Limit or budget exhausted, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 502, description = "No provider attempt completed, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 503, description = "The server is draining, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = 504, description = "Deadline exceeded, as an OpenAI error envelope", body = OpenAiErrorEnvelope),
+        (status = "default", description = "Other gateway refusal as an OpenAI error envelope, or the refusing provider's status with its error body, such as Google's safety refusal", body = OpenAiErrorEnvelope)
+    ),
+    tag = "Gateway"
+)]
+/// `POST /v1/decisions`: one governed Gemini Decisions call.
+///
+/// The body's `model` is a `<deployment>/<model>` address, and only Gemini
+/// deployments serving `decisions` serve it, so fallback never leaves the
+/// protocol. A body that does not match [`GatewayGeminiDecisionsRequest`],
+/// or breaks a documented bound, is refused before dispatch; an accepted body
+/// reaches Google's `/v1beta/decisions` with only its model rewritten and the
+/// answer returns unchanged. Decisions never streams. Failures render as on
+/// [`jev_systemone`].
+#[tracing::instrument(
+    name = "gateway.invoke",
+    skip_all,
+    fields(operation = "gateway.invoke")
+)]
+pub(crate) async fn gemini_decisions(
+    State(state): State<AppState>,
+    caller: Result<Caller, WyrdErrorResponse>,
+    clock: Option<Extension<IngressClock>>,
+    headers: HeaderMap,
+    request: Result<JsonBody, WyrdErrorResponse>,
+) -> Response {
+    let answer = match caller {
+        Err(WyrdErrorResponse(error)) => Err(error),
+        Ok(caller) => match decisions_call(&headers, request) {
+            Ok(call) => {
+                GatewayInvocation::new(&state)
+                    .parsed(clock.map(|Extension(clock)| clock), call.operation)
+                    .invoke(&caller, call)
+                    .await
+            }
+            Err(error) => Err(error),
+        },
+    };
+    match answer {
+        Ok(answer) => relay(answer.status, answer.body, answer.custody),
+        Err(error) => GatewayIngress::OpenAi.error(&error),
+    }
+}
+
+/// Builds the governed call of a Gemini Decisions body, as [`jev_call`]
+/// builds a Jev one.
+///
+/// # Errors
+/// Returns the errors of [`jev_call`], for a body that is not a Decisions
+/// request.
+fn decisions_call(
+    headers: &HeaderMap,
+    request: Result<JsonBody, WyrdErrorResponse>,
+) -> Result<GatewayCallRequest, WyrdError> {
+    native_question_call(
+        headers,
+        typed_body::<GatewayGeminiDecisionsRequest>(request)?,
+        GatewayOperation::Decisions,
+        IngressDialect::GeminiDecisions,
+    )
 }
 
 #[utoipa::path(

@@ -42,10 +42,10 @@ requirements:
       agent: ./policy-judge.yaml
       inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
       workspace:
-        /inputs/company-sharing-policy.pdf.json:
+        /inputs/company-sharing-policy.pdf:
           artifact:
             card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-            path: extracted/company-sharing-policy.pdf.json
+            path: company-sharing-policy.pdf
   - id: destination-restricted
     statement: The destination restricts access to the report.
     check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -474,9 +474,9 @@ class Release(BaseModel):
     recipient: Recipient
     destination: Destination
 
-# The company sharing policy, uploaded from this directory with its text
-# extracted so the judge can read it.
-policy = Artifact.from_path("company-sharing-policy", "company-sharing-policy.pdf").extract(True)
+# The company sharing policy, uploaded from this directory as is; the server
+# reads the PDF's pages for the judge.
+policy = Artifact.from_path("company-sharing-policy", "company-sharing-policy.pdf")
 
 # `policy-judge`: a model that reads the policy with `fs.read` and returns a
 # verdict on the report. Its model calls go through the `openai` gateway
@@ -486,7 +486,7 @@ policy_judge = Agent(
     prompt=Prompt.openai_chat(
         "gpt-4o",
         messages=(
-            "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing "
+            "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing "
             "policy permits sharing this report with this recipient for this purpose, "
             "citing the report and the policy line you apply. Purpose: {{purpose}} "
             "Report: {{report}} Recipient: {{recipient}}"
@@ -501,7 +501,7 @@ policy_judge = Agent(
 follows_policy = (
     Check.agent(policy_judge)
     .inputs({"purpose": "inputs.purpose", "report": "inputs.report", "recipient": "inputs.recipient"})
-    .add_workspace("/inputs/company-sharing-policy.pdf.json", policy.file("extracted/company-sharing-policy.pdf.json"))
+    .add_workspace("/inputs/company-sharing-policy.pdf", policy.file("company-sharing-policy.pdf"))
 )
 
 release_check = Verifier(
@@ -629,10 +629,9 @@ pub struct Release {
 /// # Errors
 /// Returns the policy judge's Prompt or route refusal.
 pub fn service() -> Result<Service, Box<dyn Error>> {
-    // The company sharing policy, uploaded from this directory with its
-    // text extracted so the judge can read it.
-    let policy = Artifact::from_path("company-sharing-policy", None, "company-sharing-policy.pdf")
-        .extract(true);
+    // The company sharing policy, uploaded from this directory as is; the
+    // server reads the PDF's pages for the judge.
+    let policy = Artifact::from_path("company-sharing-policy", None, "company-sharing-policy.pdf");
     Ok(Service::new("finance-release", None).verified_by([release_check(&policy)?]))
 }
 
@@ -648,8 +647,8 @@ fn release_check(policy: &Artifact) -> Result<Verifier, Box<dyn Error>> {
         ("recipient", "inputs.recipient"),
     ]);
     follows_policy.add_workspace(
-        "/inputs/company-sharing-policy.pdf.json",
-        policy.file("extracted/company-sharing-policy.pdf.json"),
+        "/inputs/company-sharing-policy.pdf",
+        policy.file("company-sharing-policy.pdf"),
     );
 
     Ok(Verifier::new("release-check", None)
@@ -692,7 +691,7 @@ fn policy_judge() -> Result<Agent, Box<dyn Error>> {
         "gpt-4o",
         OpenAiChatOptions {
             messages: vec![
-                "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing \
+                "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing \
                  policy permits sharing this report with this recipient for this purpose, \
                  citing the report and the policy line you apply. Purpose: {{purpose}} \
                  Report: {{report}} Recipient: {{recipient}}"
@@ -822,9 +821,9 @@ export const Release = z.object({
 });
 export type Release = z.infer<typeof Release>;
 
-// The company sharing policy, uploaded from this directory with its text
-// extracted so the judge can read it.
-const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-policy.pdf").extract(true);
+// The company sharing policy, uploaded from this directory as is; the server
+// reads the PDF's pages for the judge.
+const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-policy.pdf");
 
 // `policy-judge`: a model that reads the policy with `fs.read` and returns a
 // verdict on the report. Its model calls go through the `openai` gateway
@@ -832,7 +831,7 @@ const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-poli
 const policyJudge = new Agent("policy-judge", {
   prompt: Prompt.openaiChat("gpt-4o", {
     messages:
-      "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing " +
+      "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing " +
       "policy permits sharing this report with this recipient for this purpose, " +
       "citing the report and the policy line you apply. Purpose: {{purpose}} " +
       "Report: {{report}} Recipient: {{recipient}}",
@@ -845,7 +844,7 @@ const policyJudge = new Agent("policy-judge", {
 
 const followsPolicy = Check.agent(policyJudge)
   .inputs({ purpose: "inputs.purpose", report: "inputs.report", recipient: "inputs.recipient" })
-  .addWorkspace("/inputs/company-sharing-policy.pdf.json", policy.file("extracted/company-sharing-policy.pdf.json"));
+  .addWorkspace("/inputs/company-sharing-policy.pdf", policy.file("company-sharing-policy.pdf"));
 
 const releaseCheck = new Verifier("release-check", {
   inputs: Release,
@@ -905,7 +904,7 @@ await state.shutdown();
 node finance_release.ts
 ```
 
-The program uploads the policy with its extracted text and declares the Service, the Verifier, and the judge Agent. Then it verifies each release with one call and prints the verdict, with the reason for each requirement that did not pass:
+The program uploads the policy PDF and declares the Service, the Verifier, and the judge Agent. Then it verifies each release with one call and prints the verdict, with the reason for each requirement that did not pass:
 
 ```text title="output"
 external audit · Synthetic customer report: quarterly total $120. → passed
@@ -922,7 +921,7 @@ The judge's wording varies. The failed releases pass both assertions and fail `f
 
 **Declare the same Cards from YAML:**
 
-In production, Cards usually live in YAML files instead of code; [Code or YAML](/wyrd/understand/how-verification-works/#code-or-yaml) explains why. These three files declare the same Service, Verifier, and judge Agent. Upload the policy with `wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract`, then pass the Service file to `WyrdState.declare` instead of the Service built in code.
+In production, Cards usually live in YAML files instead of code; [Code or YAML](/wyrd/understand/how-verification-works/#code-or-yaml) explains why. These three files declare the same Service, Verifier, and judge Agent. Upload the policy with `wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0`, then pass the Service file to `WyrdState.declare` instead of the Service built in code.
 
 **finance-release.yaml**
 
@@ -942,8 +941,8 @@ spec:
 
 ```yaml title="release-check.yaml"
 # The release-check Verifier that finance_service.py declares in code. Upload
-# the policy with its extracted text first:
-#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract
+# the policy first:
+#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0
 apiVersion: wyrd/v1
 kind: Verifier
 metadata:
@@ -965,10 +964,10 @@ spec:
         agent: ./policy-judge.yaml
         inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
         workspace:
-          /inputs/company-sharing-policy.pdf.json:
+          /inputs/company-sharing-policy.pdf:
             artifact:
               card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-              path: extracted/company-sharing-policy.pdf.json
+              path: company-sharing-policy.pdf
     - id: destination-restricted
       statement: The destination restricts access to the report.
       check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -994,7 +993,7 @@ spec:
     messages:
       - role: user
         content: >-
-          Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the
+          Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the
           company sharing policy permits sharing this report with this recipient for this
           purpose, citing the report and the policy line you apply. Purpose: {{purpose}}
           Report: {{report}} Recipient: {{recipient}}
@@ -1236,10 +1235,10 @@ requirements:
       agent: ./policy-judge.yaml
       inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
       workspace:
-        /inputs/company-sharing-policy.pdf.json:
+        /inputs/company-sharing-policy.pdf:
           artifact:
             card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-            path: extracted/company-sharing-policy.pdf.json
+            path: company-sharing-policy.pdf
   - id: destination-restricted
     statement: The destination restricts access to the report.
     check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -1467,7 +1466,7 @@ const card = await (await Cards.connect()).get("default/Service/support-desk@1.0
 for (const edge of card.relationships.outbound_refs) console.log(edge.alias, edge.ref);
 ```
 
-It prints one line per component, with its alias and exact version. Fetching `support-prompt` instead shows, under `inbound_refs`, both the Agent and the Service that use it.
+It prints one line per component, with its alias and exact version. A Card read carries only the Cards it references. To find the Cards that use `support-prompt`, page them with `cards.related` (`POST /v1/cards/related` with `direction: inbound`), at most 50 per page with a `next_cursor` for the rest.
 
 ## 6. Change a component
 
@@ -2241,7 +2240,7 @@ Report quality: passed
 Release controls: passed
 ```
 
-`ComparisonOperator` and `ExecutionRoute` are typed forms of the YAML values, and `AgentRunConfig`, also from `wyrd.verify`, sets an Agent's run limits through `run_config`:
+`ComparisonOperator` and `ExecutionRoute` are typed forms of the YAML values, and `AgentRunConfig`, also from `wyrd.verify`, sets an Agent's run limits through `run_config` (including active context budget defaults of `max_context_tokens: 300000`, `context_overflow: "compact"` or `"stop"`, and `compact_at_percent: 90`):
 
 ```python title="finance_service.py"
 # `policy-judge`: a model that reads the policy with `fs.read` and returns a
@@ -2252,7 +2251,7 @@ policy_judge = Agent(
     prompt=Prompt.openai_chat(
         "gpt-4o",
         messages=(
-            "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing "
+            "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing "
             "policy permits sharing this report with this recipient for this purpose, "
             "citing the report and the policy line you apply. Purpose: {{purpose}} "
             "Report: {{report}} Recipient: {{recipient}}"
@@ -2345,7 +2344,7 @@ Wyrd reads the repository from the `origin` remote, confirms that your tenant's 
 wyrd get --kind Repository --name <name> --version <version>
 ```
 
-Its `status.repository` shows `"selected": true`, the `selected_version`, and the repository's GitHub `full_name`.
+Its `status.repository` shows `"selected": true`, the `selected_version`, how many bindings that version declares in `selected_bindings`, and the repository's GitHub `full_name`.
 
 Declaring an unchanged `wyrd.toml` again reuses the same version. Changing the list declares a new version and selects it; a declaration that fails keeps the previous selection.
 
@@ -2383,11 +2382,11 @@ Open a pull request on the repository. When GitHub delivers the event, Wyrd queu
 wyrd execution status --execution-id <execution_id>
 ```
 
-Reading a pull request's execution, its results, and its evidence needs `executions:read` on the Repository, which a `viewer` binding on the Repository gives; no grant on the Verifier is needed. Its `pull_request` field shows what the execution was pinned to when GitHub's delivery was accepted: the pull request `number`, the `base` and `head` branch and exact commit, the head repository (it differs for a fork), the `generation` shared by every execution admitted together, its complete `members`, and the `delivery_id` or review `request_key` that admitted it. The policy is always the repository's selected version at that moment, never `wyrd.toml` from the pull request's own branch.
+Reading a pull request's execution, its results, and its evidence needs `executions:read` on the Repository, which a `viewer` binding on the Repository gives; no grant on the Verifier is needed. Its `pull_request` field shows what the execution was pinned to when GitHub's delivery was accepted: the pull request `number`, the `base` and `head` branch and exact commit, and the head repository (it differs for a fork). The `generation` shared by every execution admitted together and the `delivery_id` or review `request_key` that admitted it are recorded on each execution's row of `bifrost.github.pull_request_reviews`. The policy is always the repository's selected version at that moment, never `wyrd.toml` from the pull request's own branch.
 
 To review a pull request again without a new commit, send `POST /v1/integrations/github/pull-requests/reviews` with its `host`, `repository_id` and `number` and an `Idempotency-Key`, or call `review_pull_request` on `GithubConnection` in an SDK or `github_connection.review_pull_request` over MCP. Wyrd admits a new generation under the selected policy, supersedes the older one, and returns the `generation` and every member execution, refused ones included. A retry with the same key returns the same generation, even after the head moves. It needs `cards:read`, and `verifier:run` on every selected Verifier. A pull request that is closed, a draft, missing, or bound to no Verifier answers `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` with `details.reason`, and nothing is admitted.
 
-Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution in its `members` has a record; fewer visible records mean its handoff has not finished.
+Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution its generation admitted has a record; fewer visible records mean its handoff has not finished.
 
 Opening, reopening, marking ready for review, pushing commits and changing the base branch queue a new run. Draft pull requests and title or description edits queue nothing. An unfinished run that no longer applies ends `cancelled` with one of these error codes and keeps its pins:
 
@@ -2582,7 +2581,7 @@ Pass the record the claim is about, not a description of it:
 
 **Prevents:** a model judgment nobody can audit.
 
-A model judge returns citations: the input slot and the location in it that its decision rests on, such as a page of the policy. Wyrd checks each citation against the pinned evidence, and a judge that passes without a valid citation makes the requirement `inconclusive`. Citations name the original input, never a scratch file the judge wrote while working. [Verdicts and citations](/wyrd/reference/verifier-card/#verdicts-and-citations) has the citation format.
+A model judge returns citations: the input slot and the location in it that its decision rests on, such as a page of the policy. Wyrd checks each citation against the pinned evidence, and a citation it rejects never counts as evidence. A check that sets `citations_required` makes the requirement `inconclusive` when the judge passes without a valid citation. Citations name the original input, never a scratch file the judge wrote while working. [Verdicts and citations](/wyrd/reference/verifier-card/#verdicts-and-citations) has the citation format.
 
 Read a sample of citations when you test a judge. A citation to the right page with the wrong reasoning is still a wrong judgment.
 
@@ -2624,13 +2623,150 @@ Conclude that a step was skipped only when the capture path records every execut
 
 | You see | Fix |
 | --- | --- |
-| A model judge's passes come back `inconclusive` | It passed without a valid citation. Ask for citations to the input in its prompt |
+| A model judge's passes come back `inconclusive` | Its check sets `citations_required` and it passed without a valid citation. Ask for citations to the input in its prompt |
 | A `trace` check is `inconclusive` from `verify` | The spans had not landed. `submit` the Verifier instead, so the server retries |
 | A rising share of `inconclusive` results | A capture path stopped supplying a slot. Check what your application passes |
 
 ## Next
 
 [Verify an agent's workflow](/wyrd/build-and-verify/verify/verify-an-agent-workflow/) requires a positive record of each step from a trace. [Act on verdicts in production](/wyrd/build-and-verify/verify/act-on-verdicts-in-production/) covers what your application does with each outcome.
+
+# Track an experiment
+
+Page: /wyrd/build-and-verify/observe/track-an-experiment/
+
+> Record a training Run's parameters, metrics, and outputs from Python, Rust, or TypeScript, then read the Run back.
+
+Record each training attempt as a Run of an Experiment: the settings it used, the metrics it produced at each step, and the files it wrote. You can then read any Run back and compare it with the others.
+
+You need a running server from [Set up Wyrd](/wyrd/get-started/setup/).
+
+## 1. Record a Run
+
+Save the program and run it:
+
+**Python**
+
+```python title="train.py"
+"""Record one training Run of the churn-training Experiment."""
+
+from wyrd.experiment import Metric, start_run
+
+# Starting a Run declares the churn-training Experiment the first time.
+with start_run("churn-training", run_name="baseline") as run:
+    run.log_parameters({"learning_rate": 0.05, "max_depth": 3})
+    for epoch, loss in enumerate([0.52, 0.41, 0.33], start=1):
+        # Queued locally and delivered in the background.
+        run.log_metric(Metric("loss", loss, step=epoch))
+    run.log_text("loss fell from 0.52 to 0.33", path="notes/summary.txt")
+# Leaving the block delivers what is queued and ends the Run.
+
+print(f"{run.status}: Run {run.run_id}")
+
+```
+
+```bash
+uv run train.py
+```
+
+**Rust**
+
+```rust title="src/main.rs"
+//! Record one training Run of the churn-training Experiment.
+
+use wyrd_ai::experiments::{Metric, Parameter, RunStatus, StartRun};
+use wyrd_ai::{Experiments, WyrdError};
+
+/// Records two parameters, three loss samples and a note, then ends the Run.
+///
+/// # Errors
+///
+/// Returns the [`WyrdError`] of an invalid value or a refused request.
+#[tokio::main]
+async fn main() -> Result<(), WyrdError> {
+    let experiments = Experiments::connect().await?;
+    // Starting a Run declares the churn-training Experiment the first time.
+    let start = StartRun::builder("churn-training")
+        .run_name("baseline")
+        .build()?;
+    let run = experiments.start_run(start).await?;
+    run.log_parameters(&[
+        Parameter::new("learning_rate", 0.05)?,
+        Parameter::new("max_depth", 3)?,
+    ])?;
+    for (epoch, loss) in (1..).zip([0.52, 0.41, 0.33]) {
+        // Queued locally and delivered in the background.
+        run.log_metrics(&[Metric::new("loss", loss)?.with_step(epoch)?])?;
+    }
+    run.log_text("loss fell from 0.52 to 0.33", "notes/summary.txt")
+        .await?;
+    // Delivers what is queued and ends the Run.
+    let summary = run.end(RunStatus::Finished).await?;
+
+    println!("{}: Run {}", summary.status.as_str(), summary.run_id);
+    Ok(())
+}
+
+```
+
+```bash
+cargo run
+```
+
+**TypeScript**
+
+```typescript title="train.ts"
+// Record one training Run of the churn-training Experiment.
+import { Metric, WyrdClient } from "wyrd-ai";
+
+const experiments = WyrdClient.connect().experiments;
+// Starting a Run declares the churn-training Experiment the first time.
+const run = await experiments.withRun({ experiment: "churn-training", runName: "baseline" }, async (run) => {
+  run.logParameters({ learning_rate: 0.05, max_depth: 3 });
+  for (const [epoch, loss] of [0.52, 0.41, 0.33].entries()) {
+    // Queued locally and delivered in the background.
+    run.logMetric(new Metric("loss", loss, { step: epoch + 1 }));
+  }
+  await run.logText("loss fell from 0.52 to 0.33", { path: "notes/summary.txt" });
+  return run;
+});
+// withRun delivered what was queued and ended the Run.
+
+console.log(`${run.status}: Run ${run.runId}`);
+
+```
+
+```bash
+node train.ts
+```
+
+The program prints the Run it finished:
+
+```text
+finished: Run <run-id>
+```
+
+If your training code raises an error inside the block (or the `withRun` callback), the Run ends `failed`, and your error still reaches your code.
+
+## 2. Read the Run back
+
+```bash
+wyrd experiment get <run-id>
+```
+
+Look for `max_depth` and `learning_rate` under `parameters` and the latest `loss` under `metrics`. These values can take a moment to appear after the Run finishes. To see each loss sample in step order, run `wyrd experiment metrics <run-id> loss`.
+
+## If it fails
+
+| You see | Fix |
+| --- | --- |
+| `WYRD_CLIENT_401_NO_CREDENTIALS` | Run the program in the terminal where you set up Wyrd, or run `wyrd auth login` |
+| `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | A parameter name already has a different value in this Run; use a new name or start a new Run |
+| A finished Run is missing a parameter or loss sample | Wait a moment and read the Run again |
+
+## Next
+
+Every command and its options are in [Experiment commands](/wyrd/reference/experiment-commands/).
 
 # Write a Verifier
 
@@ -2759,7 +2895,7 @@ The function must return the requirement's [verdict](/wyrd/reference/verifier-ca
 | `reason` | One sentence shown in the result |
 | `citations` | Where in the evidence the decision rests, as `{slot, locator}` |
 
-Any other shape, an exception, or a citation that does not locate evidence the check reaches makes the requirement `inconclusive`. A valid verdict counts as returned, including a `passed` outcome with no citations. The same function used as a step instead of a check may return any JSON. The code runs in Wyrd's sandbox with no files, network, or environment.
+Any other shape or an exception makes the requirement `inconclusive`. A valid verdict counts as returned, including a `passed` outcome with no citations; a citation that does not locate evidence the check reaches is listed in `rejected_citations` instead. The same function used as a step instead of a check may return any JSON. The code runs in Wyrd's sandbox with no files, network, or environment.
 
 Tickets come from the agent, so bind this Verifier to the agent component rather than the whole Service:
 
@@ -3218,10 +3354,10 @@ Steps can also be `agent` actions, which read files with built-in tools. [Action
 Upload a file or directory once as an Artifact Card, then mount the exact files a judge needs into its workspace.
 
 ```bash
-wyrd artifact upload ./handbook --name staff-handbook --version 1.0.0 --extract
+wyrd artifact upload ./handbook --name staff-handbook --version 1.0.0
 ```
 
-The command prints the exact Active reference, UID included. Each file keeps its path relative to `./handbook`, byte for byte. Nothing is parsed unless you pass `--extract`; then each supported document `P` is also published as `extracted/P.json` before the Card is declared, and `spec.metadata.extraction` records the report.
+The command prints the exact Active reference, UID included. Each file keeps its path relative to `./handbook`, byte for byte. Nothing is parsed or added; the server reads each mounted document when a judge needs it.
 
 The version follows the ordinary rules: uploading the same bytes to a pinned version returns the same Card, changed bytes under it are refused with `WYRD_REGISTRY_409_SPEC_DRIFT`, and `--bump patch` without `--version` publishes the next version. List what a version holds from the server:
 
@@ -3233,9 +3369,9 @@ The SDKs run the same upload:
 
 | Language | Upload | Inventory |
 | --- | --- | --- |
-| Python | `Cards().upload_artifact(source, {"name": ..., "version": ...}, version_bump=None, spec=None, extract=False)` | `Cards().list_artifacts(card_ref)` |
-| Rust | `Cards::upload_artifact(source, metadata, spec, extract)` | `Cards::list_artifacts(selector)` |
-| TypeScript | `cards.uploadArtifact(source, { metadata, spec, extract })` | `cards.listArtifacts(ref)` |
+| Python | `Cards().upload_artifact(source, {"name": ..., "version": ...}, version_bump=None, spec=None)` | `Cards().list_artifacts(card_ref)` |
+| Rust | `Cards::upload_artifact(source, metadata, spec)` | `Cards::list_artifacts(selector)` |
+| TypeScript | `cards.uploadArtifact(source, { metadata, spec })` | `cards.listArtifacts(ref)` |
 
 `metadata` takes `labels` and `annotations` too, and `spec` defaults to `{artifact_kind: file}`.
 
@@ -3245,14 +3381,11 @@ A refused upload declares no Card. A `WYRD_SPEC_400_VALIDATION` refusal names it
 | --- | --- |
 | Rule `artifact_source_regular` | The source, or an entry under it, is a symbolic link or another non-regular file. Replace or remove the entry `details.source` names |
 | Rule `artifact_source_empty` | The directory holds no regular files. Upload a directory with at least one file |
-| Rule `extraction_refused` | With `--extract`, a supported document is malformed or over the extraction limits; `details.reason` says which. Fix or remove it, or upload without `--extract` |
-| Rule `extraction_output_collision` | With `--extract`, an uploaded file sits at or around `extracted/P.json`. Rename or remove the file `details.collides_with` names |
-| Rule `extraction_report` | With `--extract`, `spec` already sets `metadata.extraction`. Remove it; the upload writes the report |
 | `WYRD_LOADER_400_INVALID_ENVELOPE` | The source is missing or unreadable, or a file changed during the upload. Check the path and run the upload again |
 
 Upload is not atomic. Interrupted after it starts sending, it can leave the version declared but not yet Active; run the same upload again, which follows the version rules above.
 
-Mount the uploaded files by exact reference in an Agent's `workspace`, here the extraction of one handbook:
+Mount the uploaded files by exact reference in an Agent's `workspace`, here one handbook:
 
 **handbook-review.yaml**
 
@@ -3276,17 +3409,17 @@ spec:
         agent: ./handbook-judge.yaml
         inputs: {question: inputs.question}
         workspace:
-          /inputs/handbook.json:
+          /inputs/handbook.md:
             artifact:
               card: {kind: Artifact, name: staff-handbook, version: 1.0.0}
-              path: extracted/handbook.md.json
+              path: handbook.md
 
 ```
 
 **handbook-judge.yaml**
 
 ```yaml title="handbook-judge.yaml"
-# Reads the mounted handbook extraction and cites the line answering the question.
+# Reads the mounted handbook and cites the line answering the question.
 apiVersion: wyrd/v1
 kind: Agent
 metadata:
@@ -3301,7 +3434,7 @@ spec:
     model: gpt-4o
     messages:
       - role: user
-        content: "HANDBOOK JUDGE: read /inputs/handbook.json with fs.read and cite the line that answers: {{question}}"
+        content: "HANDBOOK JUDGE: read /inputs/handbook.md with fs.read and cite the line that answers: {{question}}"
     response_format: verdict
 
 ```
@@ -3330,7 +3463,7 @@ for citation in judged.get("citations", []):
     print(citation["slot"], citation["locator"])  # attachment_<n> and the cited lines
 ```
 
-The judge's verdict counts as returned, with or without citations; a citation that does not locate the handbook makes the requirement `inconclusive`. Put exact rules, such as an amount limit, in `assert` or `code` requirements of the same Verifier, so they never depend on the model; `decide` combines every requirement's verdict. Your application reads the verdict and decides what to do, such as holding a payment. `verify` waits for the judge; `submit` queues it instead, as [verify and submit](/wyrd/understand/how-verification-works/#verify-and-submit) explains.
+The judge's verdict counts as returned, with or without citations; a citation that does not locate the handbook is listed in `rejected_citations` and never counts as evidence. Put exact rules, such as an amount limit, in `assert` or `code` requirements of the same Verifier, so they never depend on the model; `decide` combines every requirement's verdict. Your application reads the verdict and decides what to do, such as holding a payment. `verify` waits for the judge; `submit` queues it instead, as [verify and submit](/wyrd/understand/how-verification-works/#verify-and-submit) explains.
 
 ## Grouped session
 
@@ -5252,30 +5385,35 @@ Have an Agent review every pull request, decide the verdict from its report with
 - A gateway deployment for your model; the example uses one named `openai`.
 - A credential holding `cards:write` and `verifier:run`, as for [Repositories](/wyrd/build-and-verify/declare/declare-a-repository/).
 
-## 1. Ask the Agent for a report
+## 1. Sweep the change independently
 
-Give the reviewer's Prompt `response_format: code_review`:
+The reviewer Agent makes one find-only sweep of the pinned pull request and returns candidate findings:
 
 ```yaml title="reviewer.yaml"
 apiVersion: wyrd/v1
 kind: Agent
 metadata:
   name: code-reviewer
-  version: 1.0.0
+  version: 1.1.0
 spec:
-  execution_route: {kind: wyrd_gateway, deployment: openai}  # your gateway deployment
+  execution_route: {kind: wyrd_gateway, deployment: openai}
   tool_names: [fs.read]
   prompt:
     provider: openai
     model: gpt-4o
     system: |
-      Review the active changes using the supplied source context.
-      Return supported findings with severity, confidence, explanation,
-      source locations and remediation when available.
-      Disclose incomplete coverage. Do not invent findings or fixes.
+      Perform one independent find-only sweep of the pinned pull request.
+      Read /inputs/pr.json with fs.read when more source is needed. Review the
+      whole change and its supporting context. Prioritize correctness, security,
+      failure handling and tests; do not invent findings or fixes. Every finding
+      must explain a supported failure and cite exact retained source ranges.
+      Do not assume another sweep will cover anything you omit. Disclose missing
+      source, unexamined paths and incomplete coverage. Return candidate analysis,
+      not a final code_review report. Another Agent independently validates it.
     messages:
       - role: user
         content: |
+          REVIEW-SWEEP {{sweep}}
           Pull request:
           {{pr}}
 
@@ -5284,11 +5422,138 @@ spec:
 
           Supporting source context:
           {{context}}
-    response_format: code_review  # the standard report GitHub delivery renders
+    response_format:
+      type: object
+      properties:
+        summary: {type: string}
+        coverage:
+          type: object
+          properties:
+            complete: {type: boolean}
+            limitations: {type: array, items: {type: string}}
+          required: [complete, limitations]
+          additionalProperties: false
+        findings:
+          type: array
+          items: {$ref: '#/$defs/finding'}
+      required: [summary, coverage, findings]
+      additionalProperties: false
+      $defs:
+        anchor:
+          type: object
+          properties:
+            path: {type: string}
+            commit: {type: string}
+            start_line: {type: integer, minimum: 1}
+            end_line: {type: integer, minimum: 1}
+          required: [path, commit, start_line, end_line]
+          additionalProperties: false
+        finding:
+          type: object
+          properties:
+            id: {type: string}
+            severity: {type: string, enum: [critical, high, medium, low]}
+            confidence: {type: string, enum: [high, medium, low]}
+            title: {type: string}
+            explanation: {type: string}
+            locations: {type: array, items: {$ref: '#/$defs/anchor'}}
+            evidence: {type: array, items: {$ref: '#/$defs/anchor'}}
+            remediation:
+              anyOf:
+                - type: 'null'
+                - type: object
+                  properties:
+                    explanation: {type: string}
+                    suggested_edit:
+                      anyOf:
+                        - type: 'null'
+                        - type: object
+                          properties:
+                            location: {$ref: '#/$defs/anchor'}
+                            replacement: {type: string}
+                          required: [location, replacement]
+                          additionalProperties: false
+                  required: [explanation, suggested_edit]
+                  additionalProperties: false
+          required: [id, severity, confidence, title, explanation, locations, evidence, remediation]
+          additionalProperties: false
 
 ```
 
-The model must answer in the standard code review report: a `summary`, `coverage` (`complete` and its `limitations`) and `findings`. Each finding has an `id`, a `severity` (`critical`, `high`, `medium` or `low`), a `confidence` (`high`, `medium` or `low`), a `title`, an `explanation`, source `locations`, and an optional `remediation` whose `suggested_edit` replaces an exact line range. A location names the `path`, the `commit` and the inclusive `start_line` and `end_line`. A code step may return the same report.
+A critic Agent then validates every candidate against the same source, groups candidates with the same cause and names which sweeps support each group. It never invents findings or drops one silently:
+
+```yaml title="critic.yaml"
+apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: code-review-critic
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_names: [fs.read]
+  prompt:
+    provider: openai
+    model: gpt-4o
+    system: |
+      Independently validate the sweep candidates against the pinned changes and
+      retained source in /inputs/pr.json. A repeated claim is not proof. Reject
+      unsupported claims, intentional behavior and corrections that break another
+      supported path. Group only candidates with the same demonstrated cause.
+      For each group, name one representative primary candidate and all supporting
+      candidates by zero-based sweep and finding index. Include the primary in
+      support. Preserve rejected groups and explain your decision. Do not invent
+      new findings, silently discard candidates or rewrite their source anchors.
+      Report incomplete coverage honestly; no candidate is evidence of complete
+      coverage. Consensus is applied by a separate deterministic step.
+    messages:
+      - role: user
+        content: |
+          REVIEW-CRITIC
+          Pull request:
+          {{pr}}
+
+          Active changes:
+          {{changes}}
+
+          Supporting source context:
+          {{context}}
+
+          Independent sweep outputs, in sweep order:
+          {{sweeps}}
+    response_format:
+      type: object
+      properties:
+        summary: {type: string}
+        coverage:
+          type: object
+          properties:
+            complete: {type: boolean}
+            limitations: {type: array, items: {type: string}}
+          required: [complete, limitations]
+          additionalProperties: false
+        groups:
+          type: array
+          items:
+            type: object
+            properties:
+              primary: {$ref: '#/$defs/candidate'}
+              support: {type: array, items: {$ref: '#/$defs/candidate'}}
+              accepted: {type: boolean}
+              reason: {type: string}
+            required: [primary, support, accepted, reason]
+            additionalProperties: false
+      required: [summary, coverage, groups]
+      additionalProperties: false
+      $defs:
+        candidate:
+          type: object
+          properties:
+            sweep: {type: integer, minimum: 0, maximum: 7}
+            index: {type: integer, minimum: 0}
+          required: [sweep, index]
+          additionalProperties: false
+
+```
 
 ## 2. Decide the verdict from the report
 
@@ -5299,30 +5564,93 @@ apiVersion: wyrd/v1
 kind: Verifier
 metadata:
   name: code-review
-  version: 1.0.0
+  version: 1.1.0
 spec:
-  description: An Agent reviews each pull request; it passes when the review is complete with no critical or high findings.
+  description: Eight independent sweeps, an independent critic and three-sweep consensus review the pinned pull request before one final report is judged.
   steps:
-    - id: pr  # the pull request's pinned source, changes and context
+    - id: pr
       action: {kind: extract, extractor: pull_request}
-    - id: review
+    - id: sweeps
       depends_on: [pr]
+      foreach: {count: 8}
       action:
         kind: agent
         agent: ./reviewer.yaml
-        inputs: {pr: steps.pr.output.pr, changes: steps.pr.output.changes, context: steps.pr.output.context}
-        workspace: {/inputs/pr.json: steps.pr.output}  # the whole extraction, readable with fs.read
+        inputs: {sweep: item_index, pr: steps.pr.output.pr, changes: steps.pr.output.changes, context: steps.pr.output.context}
+        workspace: {/inputs/pr.json: steps.pr.output}
+    - id: critic
+      depends_on: [sweeps]
+      action:
+        kind: agent
+        agent: ./critic.yaml
+        inputs: {pr: steps.pr.output.pr, changes: steps.pr.output.changes, context: steps.pr.output.context, sweeps: steps.sweeps.output}
+        workspace: {/inputs/pr.json: steps.pr.output}
+    - id: consensus
+      depends_on: [critic]
+      action:
+        kind: code
+        entrypoint: consolidate
+        inputs: {sweeps: steps.sweeps.output, critique: steps.critic.output}
+        source:
+          inline: |
+            def consolidate(sweeps, critique):
+                if len(sweeps) != 8:
+                    raise ValueError("The review requires eight settled sweeps.")
+                limitations = []
+                for analysis in sweeps + [critique]:
+                    for limitation in analysis["coverage"]["limitations"]:
+                        if limitation not in limitations:
+                            limitations.append(limitation)
+                complete = all(analysis["coverage"]["complete"] for analysis in sweeps + [critique])
+                referenced = set()
+                findings = []
+                decisions = []
+                ids = set()
+                for group in critique["groups"]:
+                    support = set()
+                    for reference in group["support"]:
+                        sweep, index = reference["sweep"], reference["index"]
+                        if not 0 <= sweep < len(sweeps) or not 0 <= index < len(sweeps[sweep]["findings"]):
+                            raise ValueError("The critic referenced an unknown candidate.")
+                        if (sweep, index) in referenced:
+                            raise ValueError("The critic assigned a candidate to more than one group.")
+                        referenced.add((sweep, index))
+                        support.add(sweep)
+                    primary = group["primary"]
+                    key = (primary["sweep"], primary["index"])
+                    if not any(reference == primary for reference in group["support"]):
+                        raise ValueError("The representative must belong to its support group.")
+                    accepted = group["accepted"] and len(support) >= 3
+                    decisions.append({"primary": primary, "supporting_sweeps": sorted(support), "accepted": accepted, "reason": group["reason"] if not group["accepted"] or accepted else "Fewer than three independent sweeps support this finding."})
+                    if accepted:
+                        finding = dict(sweeps[key[0]]["findings"][key[1]])
+                        if finding["id"] in ids:
+                            finding["id"] = f'{finding["id"]}-s{key[0]}i{key[1]}'
+                        ids.add(finding["id"])
+                        findings.append(finding)
+                expected = {(sweep, index) for sweep, analysis in enumerate(sweeps) for index in range(len(analysis["findings"]))}
+                if referenced != expected:
+                    raise ValueError("The critic must account for every sweep candidate.")
+                return {"summary": critique["summary"], "coverage": {"complete": complete, "limitations": limitations}, "findings": findings, "decisions": decisions}
+    - id: report
+      depends_on: [consensus]
+      action:
+        kind: code
+        entrypoint: render
+        inputs: {analysis: steps.consensus.output}
+        source:
+          inline: |
+            def render(analysis):
+                return {"format": "code_review", "version": 1, "summary": analysis["summary"], "coverage": analysis["coverage"], "findings": analysis["findings"]}
   requirements:
     - id: acceptable-review
       statement: The review is complete with no critical or high findings
       check:
         kind: code
         entrypoint: judge
-        inputs: {report: steps.review.output, pr: steps.pr.output.pr}  # the code_review report and the pinned pull request
+        inputs: {report: steps.report.output, pr: steps.pr.output.pr}
         source:
           inline: |
-            # `pull_request` is the extraction's own source slot: these cite the
-            # reviewed head commit and the commit the review compared from.
             CITATIONS = [
                 {"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}},
                 {"slot": "pull_request", "locator": {"json_pointer": "/review/comparison_base"}},
@@ -5337,7 +5665,9 @@ spec:
 
 ```
 
-The `pr` step extracts the pull request; `review` hands its source to the Agent. `acceptable-review` fails on a `critical` or `high` finding and is `inconclusive` when the review did not cover the whole change, so an empty report from an incomplete review never passes. Its verdict cites the reviewed pull request through `pull_request`, the extraction's own source slot, so a clean review with no findings still names the commits it reviewed. Change the rule to suit your team.
+The `pr` step extracts the pull request. `sweeps` runs the reviewer eight times, `critic` validates their candidates, and the `consensus` code step publishes a finding only when the critic accepts it and at least three distinct sweeps support it. It refuses a critique that names an unknown candidate, assigns one twice or leaves one unaccounted for. `report` returns the standard code review report: a `summary`, `coverage` (`complete` and its `limitations`) and `findings`. Each finding has an `id`, a `severity` (`critical`, `high`, `medium` or `low`), a `confidence` (`high`, `medium` or `low`), a `title`, an `explanation`, source `locations` and `evidence`, and an optional `remediation` whose `suggested_edit` replaces an exact line range. A location names the `path`, the `commit` and the inclusive `start_line` and `end_line`. An Agent whose Prompt declares `response_format: code_review` may return the same report directly.
+
+`acceptable-review` fails on a `critical` or `high` finding and is `inconclusive` when the review did not cover the whole change, so an empty report from an incomplete review never passes. Its verdict cites the reviewed pull request through `pull_request`, the extraction's own source slot, so a clean review with no findings still names the commits it reviewed. Change the thresholds and the rule to suit your team.
 
 ## 3. Bind it to pull requests
 
@@ -5399,6 +5729,12 @@ Read the execution with the MCP tool `verification.get_execution` or `GET /v1/ve
 | `report_invalid` | The report did not match the format; the Check shows only the verdict |
 
 Delivery runs after the verdict, from the stored result: it never reruns the review. Wyrd waits as long as GitHub's `Retry-After` or rate-limit reset asks and retries a few times. Before writing it looks for the Check and review it may already have posted, so a retry or a server restart updates them in place. If GitHub accepted a write but its answer was lost, a rare duplicate review is possible.
+
+## 6. Read the report and assess its findings
+
+The execution's completed details (`GET /v1/verification/executions/{execution_id}/details`) carry `review`: which step output the server selected as the report, where each finding's anchors sit in the retained source, and how delivery placed each finding. In the Wyrd UI, open the pull request under Repositories and choose **Open review report** for a settled member.
+
+Record whether a finding is right with `PUT /v1/verification/executions/{execution_id}/feedback`, giving the finding's `target`, an `assessment` (`correct`, `incorrect` or `not_actionable`) and an optional `note`. Read it back with `GET` on the same path, passing the target's `step`, `item` and `finding` as query parameters; the answer holds your assessment as `mine` and other authors' as `others`. Each caller keeps one current assessment per finding; send the `expected_revision` you read to change it, and a stale revision is refused without overwriting the newer one. Saving needs `executions:write` on the execution's Repository or Service. Feedback stays in Wyrd: it never changes the report, the verdict or what was posted to GitHub.
 
 ## If it fails
 
@@ -5889,6 +6225,9 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
 | `WYRD_OTLP_ENDPOINT` | Your OpenTelemetry collector's OTLP/gRPC URL, such as `http://collector:4317` | The server exports no traces to you; tenants' own timelines still work |
 | `WYRD_OTLP_SAMPLE_RATIO` | The share of traces exported to your collector, from `0` to `1` | `0.01`: 1% of traces |
 | `WYRD_TRACE_FILTER` | Which spans reach your collector, such as `info,wyrd_server=debug` | `info` |
+| `WYRD_SELF_COLLECT_SERVER_TRACES` | `true` to keep the server's own sampled traces, without customer data, for Platform admin's Performance page | Performance shows no server traces |
+| `WYRD_PLATFORM_METRICS_URL` | Your Prometheus-compatible backend's HTTP API base, such as `http://prometheus:9090`, scraping each server every 15 seconds with a `replica` label | Performance shows its metric panels as unconfigured |
+| `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` | Path to a file holding the backend's bearer token, if it needs one | The server calls the backend without a token |
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash
@@ -6385,7 +6724,7 @@ wyrd principal list --kind service
 wyrd principal access show --principal <principal-id>
 ```
 
-`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. A Service account holds the grants it was created with; [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
+`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. It shows 50 grants at a time; when more remain it ends with a `next_cursor:` line, and `--after <cursor>` shows the next 50. The combined permissions are always complete. A Service account holds the grants it was created with; [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
 
 ## 2. Bind or remove a role
 
@@ -7060,8 +7399,8 @@ Because the verdict arrives before step 6, nothing has left when the application
 
 ```yaml title="release-check.yaml"
 # The release-check Verifier that finance_service.py declares in code. Upload
-# the policy with its extracted text first:
-#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract
+# the policy first:
+#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0
 apiVersion: wyrd/v1
 kind: Verifier
 metadata:
@@ -7083,10 +7422,10 @@ spec:
         agent: ./policy-judge.yaml
         inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
         workspace:
-          /inputs/company-sharing-policy.pdf.json:
+          /inputs/company-sharing-policy.pdf:
             artifact:
               card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-              path: extracted/company-sharing-policy.pdf.json
+              path: company-sharing-policy.pdf
     - id: destination-restricted
       statement: The destination restricts access to the report.
       check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}
@@ -7133,11 +7472,11 @@ The Monty pool is sandboxed Python: a fresh worker per call that the server star
 
 ### Workspaces and fixed policy files
 
-An Agent that reads files works in a workspace. The Verifier maps paths under `/inputs` to evidence: an input slot such as `inputs.policy`, or files of an uploaded Artifact Card. `release-check` mounts the extracted text of `company-sharing-policy@0.1.0`. The Agent explores its files with `fs.list`, `fs.read`, and `fs.search`, and can run `code.run` over them.
+An Agent that reads files works in a workspace. The Verifier maps paths under `/inputs` to evidence: an input slot such as `inputs.policy`, or files of an uploaded Artifact Card. `release-check` mounts the policy PDF of `company-sharing-policy@0.1.0`. The Agent explores its files with `fs.list`, `fs.read`, and `fs.search`, and can run `code.run` over them.
 
 An Artifact selection is part of the Verifier version. Uploading a newer version of that Artifact does not change what the Verifier reads, and a caller cannot replace the files at run time. To judge against a new policy, declare the Verifier again with the new file, which registers a new Verifier version; the Quickstart's [policy update](/wyrd/get-started/quickstart/#5-update-the-policy) creates `release-check@0.1.1`. A selection that matches no file fails before any model call.
 
-Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw text, so they refuse or skip a PDF until the Agent calls `fs.extract`, which writes its extraction JSON under `/work`. `/work` is scratch for one call and is never evidence: a citation names the `/inputs` file's `attachment_<n>` slot, not a `/work` path. [Uploaded files](/wyrd/build-and-verify/verify/verifier-recipes/#uploaded-files) shows the upload and the mount.
+Files are mounted unchanged and unparsed. `fs.read` and `fs.search` serve raw text by default and refuse or skip a PDF; with `view: evidence` they read its pages, which the server extracts on first use and reuses for later reads and citation checks. `fs.extract` writes extraction JSON under `/work` when the Agent wants the whole structure. `/work` is scratch for one call and is never evidence: a citation names the `/inputs` file's `attachment_<n>` slot, not a `/work` path. [Uploaded files](/wyrd/build-and-verify/verify/verifier-recipes/#uploaded-files) shows the upload and the mount.
 
 ### Bindings
 
@@ -7201,7 +7540,7 @@ Each outcome that is not a pass has a defined meaning, and the application decid
 | --- | --- | --- |
 | An input slot is omitted | The requirements that need it are `inconclusive` | The same |
 | A trace has no visible spans yet | The `trace` check is `inconclusive` at once | Tries 3 times, then `inconclusive` |
-| A model judge cannot decide, or passes without a valid citation | That requirement is `inconclusive` | The same |
+| A model judge cannot decide, or its check sets `citations_required` and it passes without a valid citation | That requirement is `inconclusive` | The same |
 | The call exceeds the timeout | `WYRD_VERIFICATION_504_EXECUTION_TIMED_OUT`, no verdict | Status `timed_out`, no verdict |
 | The input does not match the Verifier | `WYRD_VERIFICATION_400_INPUT_INVALID`; nothing ran | No verdict: `submit` is refused or the execution ends `errored` |
 
@@ -7707,7 +8046,7 @@ When to use each kind is in [Steps and checks](/wyrd/understand/how-verification
 | --- | --- | --- |
 | `assert` | `path` or `each`, `operator`, `expected` | Comparing a value; `each` with `[*]` requires every item to pass |
 | `trace` | `on`, `span_selector`, `operator`, `expected` | Comparing values selected from trace spans |
-| `agent` | `agent`, `inputs`, `workspace` | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema |
+| `agent` | `agent`, `inputs`, `workspace`, optional `verdict_transform`, optional `citations_required` (default `false`) | An Agent, with its declared tools and optional workspace as in a step, whose Prompt `response_format` is `verdict` or a closed [verdict](#verdicts-and-citations) schema, or whose Jev `system_one` or Google `decisions` answer a [`verdict_transform`](#decision-answers) reads |
 | `code` | `runtime`, `source`, `entrypoint`, `inputs`, optional `response_format` | A Python function that returns a verdict |
 | `drift` | `on`, `method`, `signal`, `condition`, `profile` | Comparing a window of samples with a baseline |
 
@@ -7784,7 +8123,7 @@ An `agent` or `code` check returns a verdict:
 }
 ```
 
-`outcome` is `passed`, `failed`, or `inconclusive`. Each citation names an input `slot` and one `locator`:
+`outcome` is `passed`, `failed`, or `inconclusive`. Each citation names an input `slot` and, optionally, one `locator`; a citation without one, `null` in a model's answer, cites the whole source. A citation may also carry `quote`, the highlighted passage: at most 1,000 characters copied exactly from that location, or from the whole source without a `locator`. It is accepted only when it occurs there exactly once, and a citation without one, `null` in a model's answer, highlights nothing. Locators:
 
 | Locator | For |
 | --- | --- |
@@ -7792,13 +8131,36 @@ An `agent` or `code` check returns a verdict:
 | `{slide: n}` | PPTX slides |
 | `{lines: {start, end}}` | Text, Markdown, HTML, CSV |
 | `{json_pointer: "/path"}` | JSON inputs and DOCX or XLSX extraction output |
-| `{region: {page, x, y, width, height}}` | A rectangle on a page, in page coordinates |
+| `{region: {page, x, y, width, height}}` | A rectangle on a page, in page coordinates, or in pixels on an image |
 
-A citation names the original slot, the `attachment_<n>` slot a fixed workspace file reports in `sources`, or `pull_request`, never an extract step or `/work` file. `pull_request` is the original source of a successful `extract` with `extractor: pull_request`: every value derived from that step's output reaches it, and its `json_pointer` locators resolve against that execution's extraction, such as `{"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}}`. A Verifier using that extractor cannot declare an input named `pull_request`. With `response_format: verdict`, an Agent check's model may cite only the bare slots its inputs and workspace reach, such as `answer`, never `inputs.answer`. A valid verdict keeps its outcome, including a `passed` verdict with no citations. A citation of a slot the check does not reach, or of a location its evidence does not have, makes the requirement `inconclusive` with a reason starting `invalid citation:`; the verdict is not kept. For JSON pointers into extracted files, see [Extraction output](/wyrd/reference/extraction-output/#citations).
+A citation names the original slot, the `attachment_<n>` slot a fixed workspace file reports in `sources`, or `pull_request`, never an extract step or `/work` file. `pull_request` is the original source of a successful `extract` with `extractor: pull_request`: every value derived from that step's output reaches it, and its `json_pointer` locators resolve against that execution's extraction, such as `{"slot": "pull_request", "locator": {"json_pointer": "/pr/head/sha"}}`. A Verifier using that extractor cannot declare an input named `pull_request`. With `response_format: verdict`, an Agent check's model may cite only the bare slots its inputs and workspace reach, such as `answer`, never `inputs.answer`. An Agent check with `response_format: verdict`, a `workspace`, and `fs.read` or `fs.search` cites what its tools read by reference instead: such an item of the model's `citations` is `{"reference": "<id>", "quote": <text or null>}`, an ID its own `fs.read` or `fs.search` returned in `view: evidence` during that attempt ([evidence view](/wyrd/reference/agent-tools-and-authorization/#evidence-view)), with an optional `quote` from that passage. A source bound into the check's own Prompt is still cited directly, as `{slot, locator, quote}`. Wyrd resolves each reference to its canonical `{slot, locator}` citation, keeping the `quote`, before validation, so the recorded verdict and `rejected_citations` hold canonical citations, never references. A reference the attempt's tools did not return, such as an invented, expired, or another attempt's ID, makes the requirement `inconclusive` once the Agent's turns are spent. A Prompt whose `response_format` is a raw JSON Schema keeps the citation shape it declares, even with these tools. A valid verdict keeps its outcome, including a `passed` verdict with no citations. Each citation is checked on its own. One naming a slot the check does not reach, or a location its evidence does not have, is not accepted. A quote that is empty, too long, absent from its location, or repeated there is not accepted either. While the Agent has turns left in `run_config.max_iterations`, Wyrd returns one message listing every citation that was not accepted, by position and reason, and the model answers again; the message never repeats a reference, a quote, or evidence text. A citation still not accepted on the Agent's last turn appears in the requirement's `rejected_citations` as `{citation, reason}`, and the verdict is kept. An Agent check with `citations_required: true` needs at least one citation and every citation it supplied accepted: otherwise the requirement is `inconclusive` whatever its outcome, with a reason starting `invalid citation:`. `citations_required` cannot be set beside `verdict_transform`. An evidence read that fails for now leaves the requirement `inconclusive`; it never counts as a rejected citation. For JSON pointers into extracted files, see [Extraction output](/wyrd/reference/extraction-output/#citations).
 
 ### Custom data
 
 `response_format: verdict` (or `{kind: verdict}`) asks for exactly the verdict above. `{kind: verdict, data: <JSON Schema>}` also requires a `data` object matching that object schema, written in JSON Schema 2020-12 (omit `$schema` or declare 2020-12) and without a root `$id`. An Agent declares it on its Prompt; a `code` check declares it on the check, beside `entrypoint`, and returns `data` in its verdict. Without a `data` schema, a verdict must not carry `data`.
+
+### Decision answers
+
+A Jev `system_one` Prompt or a Google `decisions` Prompt answers fixed questions instead of a verdict, in one provider call. An Agent check reads its answers through `verdict_transform`, which only checks take, never steps; the Prompt keeps no `response_format`:
+
+| `kind` | Fields | Reads | Outcome |
+| --- | --- | --- | --- |
+| `choice` | `question`, optional `outcomes` | A `choice` question | The selected label, which must be `passed`, `failed`, or `inconclusive`; `outcomes` instead maps every declared label to one of them |
+| `probability` | `question`, `expected`, `pass_at`, `fail_at` | A `noul` question | With `q` the probability of `expected`: `passed` when `q >= pass_at`, `failed` when `q <= fail_at`, else `inconclusive`; `0 <= fail_at < pass_at <= 1` |
+| `score` | `question`, `operator`, `expected` | A `score` question | `passed` when the score compares true with a scalar [operator](#comparison-operators), else `failed` |
+| `all` | `transforms`: one or more `choice`, `probability`, or `score` policies, each selecting a different question | The selected questions of the one answer | `failed` if any selected question fails; otherwise `inconclusive` if any is inconclusive; otherwise `passed` |
+
+```yaml
+check:
+  kind: agent
+  agent: ./refund-judge.yaml   # a Jev system_one or Google decisions Prompt with a choice question refund_policy
+  inputs: {answer: inputs.answer}
+  verdict_transform: {kind: choice, question: refund_policy}
+```
+
+The reason states the selected answer and the policy, such as `Question 'refund_policy' selected 'failed' (confidence 1).`. The verdict has no citations, and the requirement's `actual` is the selected native answer, retained under `context_capture`. A missing answer, an answer of another form, an undeclared label, or a value outside its range makes the requirement `inconclusive` with the reason.
+
+An `all` policy asks once and gives one verdict. Its reason names each selected question's outcome, such as `Selected questions: 'promises_refund' passed, 'exposes_personal_data' failed; all of them must pass, so the check failed.`, and its `actual` is `{answers, verdicts}`: each selected native answer and each question's `outcome` and `reason`, by question key. Unselected answers do not count. Every selected answer is checked before the outcome is decided, so an unusable one makes the requirement `inconclusive` even beside a failed one. An `all` policy does not nest. Google answers also carry a `confidence`, kept in `actual`; it does not change the outcome. A Google safety refusal or other provider error makes the requirement `inconclusive` with the provider's error code. [Gateway setup](https://github.com/bohmian-ai/wyrd/tree/main/examples/gateway-setup) has runnable Jev and Google examples.
 
 An Agent step's Prompt may instead declare `response_format: code_review`, the standard code review report Wyrd renders on a pull request's Check and review; it takes no `data`. See [Review a pull request](/wyrd/build-and-verify/verify/review-a-pull-request/).
 
@@ -7844,6 +8206,8 @@ Common `rule` values in `WYRD_SPEC_400_VALIDATION`:
 | `pass_rate` | `threshold` is not above 0 and at most 1 |
 | `check_response_format` | A `code` check's `response_format` names an unknown format or an invalid `data` schema |
 | `check_agent_schema` | A check Agent's Prompt cannot produce a verdict, or declares `data` without requiring an object |
+| `verdict_transform` | A `verdict_transform` names an unknown or blank question, reads another question form, leaves a `choice` label unmapped, maps an undeclared one, or has invalid thresholds or a non-scalar operator; an `all` policy lists no policy or selects a question twice |
+| `verdict_transform_prompt` | A `verdict_transform` judges with an Agent whose Prompt is neither a Jev `system_one` nor a Google `decisions` Prompt |
 
 # Extraction output
 
@@ -7972,7 +8336,9 @@ Page: /wyrd/reference/agent-tools-and-authorization/
 
 > Built-in tools a Verifier's Agent can call and the permissions each call needs.
 
-A Verifier's Agent calls server built-in tools, named in its `tool_names`. There is no fetch tool and no network access.
+A Verifier's Agent calls server built-in tools, named in its `tool_names` or selected as a catalog in its `tool_sources`. There is no fetch tool and no network access.
+
+`tool_sources: [{kind: wyrd}]` selects every built-in tool except `publish`; add `only: [<tool>, ...]` to select exact tools, which is the only way a source selects `publish`. The Agent's tools are the union of `tool_names` and `tool_sources`, each tool once. Selecting a tool grants nothing: every call still needs `tool:invoke` and the tool's resource permission. In Python a source is `ToolSource.wyrd()`; in Rust `ToolSource::Wyrd`; in TypeScript and YAML the mapping itself.
 
 ## Built-in tools
 
@@ -7983,17 +8349,39 @@ A Verifier's Agent calls server built-in tools, named in its `tool_names`. There
 | `bifrost.list_tables` | Lists tables | `bifrost_table:read` |
 | `bifrost.describe_table` | Reads one table's schema | `bifrost_table:read` |
 | `bifrost.query` | Runs one read-only SQL query | `bifrost_query:read` on every table it reads |
-| `fs.list` | Lists workspace files | Workspace only |
-| `fs.read` | Reads a UTF-8 workspace file's actual lines, with `lines` locators and a resumable `next` | Workspace only |
-| `fs.search` | Finds matching lines: literal and case-insensitive by default, or `regex`, `case_sensitive`, a `path` file or directory scope, and a filename `glob` | Workspace only |
-| `fs.extract` | Extracts one supported `/inputs` document to a new `/work` `output_path` as extraction JSON | Workspace only |
+| `fs.list` | Lists workspace files with their `sources` and whether each has an `evidence` view | Workspace only |
+| `fs.read` | Reads a UTF-8 workspace file's actual lines, with `lines` locators and a resumable `next`; with `view: evidence`, the original evidence the file holds instead ([evidence view](#evidence-view)) | Workspace only |
+| `fs.search` | Finds matching lines: literal and case-insensitive by default, or `regex`, `case_sensitive`, a `path` file or directory scope, and a filename `glob`; with `view: evidence`, matches in the original evidence instead ([evidence view](#evidence-view)) | Workspace only |
+| `fs.extract` | Extracts one supported `/inputs` document to a new `/work` `output_path` as extraction JSON, and says whether the output has an `evidence` view | Workspace only |
 | `fs.write` | Creates or replaces one UTF-8 file under `/work`, creating its parent directories, and returns `path` and `bytes` | Workspace only |
 | `code.run` | Runs sandboxed Python against the workspace, which can call the Agent's other declared tools except `fs.write` and `publish` | Workspace only; each call from Python needs that tool's grants |
 | `publish` | Retains one `/work` file or directory, or one JSON value, under a logical `name` for the steps that read this step's publications; returns `{name, kind}` | Step Agents only |
+| `experiments.search_runs` | Finds Experiment Runs by status, labels, parameters, metrics, Cards, and source, latest finished first; same query and result as the MCP tool | `cards:read` |
+| `experiments.list_artifacts` | Pages the exact Artifact Cards a Run recorded as outputs, by logical `path` | `cards:read` |
+| `artifacts.list_files` | Pages an exact Artifact's stored files in path order, each with `path`, `size_bytes`, `sha256`, `format`, and the `read_kinds` `artifacts.open` can select, without reading a byte | `cards:read` on the Artifact |
+| `artifacts.download` | Copies one Artifact file to a new `/work` `destination` as its verified original and returns `path`, the exact `card`, `artifact_path`, `size_bytes`, and `sha256` | `cards:read` on the Artifact; counts against `/work` |
+| `artifacts.open` | Opens a bounded selection of an Artifact file, a workspace file, or an `external` file a registered MCP tool returned to this step: `image` (PNG, JPEG, GIF, TIFF, or a rendered PDF page; optional `crop`, and `page` for a GIF frame, TIFF page, or PDF page), `table` (CSV or XLSX; optional `sheet` for XLSX, `columns`, `limit`, or a `cursor`), `text` (lines of text, Markdown, HTML, or CSV, or the extracted units of PDF, DOCX, XLSX, or PPTX; optional `page` for PDF or PPTX, `start`, `limit`, or a `cursor`), or `auto`, the file's first `read_kinds` value; image pixels reach the model as an image, and the result names the source's `sha256`, its exact Artifact `original` while the bytes are one, the `external` server, tool, and resource for an external file, `next_cursor`, and `limitations` | `cards:read` on an Artifact source or original |
 
 Arguments are capped by `WYRD_VERIFICATION_TOOL_ARGUMENT_MAX_KIB`, results by `WYRD_VERIFICATION_TOOL_RESULT_MAX_KIB`, and one Agent step or check, across its retries, makes at most `WYRD_VERIFICATION_AGENT_TOOL_MAX_CALLS` calls, direct and from Python together ([limits](/wyrd/reference/verification-runtime-limits/)).
 
 Each call is recorded in `tool_calls` in the execution's details (`Execution.details`, or `verification.get_execution_details` over MCP): on the step for a step Agent, on the requirement for a check Agent. A record has `tool`, `arguments`, `recipient`, `output_sha256` (absent when nothing was returned), `returned_bytes`, and `error` (present when the call failed). `recipient` is `model` for a call the model made and `code` for a call a `code.run` program made; a record written before `recipient` existed reads as `model`. A requirement written before check records existed has no `tool_calls`.
+
+## Evidence view
+
+`fs.read` and `fs.search` take `view`: `file`, the default, or `evidence`. In `file` view they serve a file's own lines and refuse or skip binary files. In `evidence` view they serve the original evidence a file holds, as units. Each unit has its `text`, its original `source` citation, and a `reference`:
+
+| File | Units |
+| --- | --- |
+| An `/inputs` text, Markdown, HTML, CSV, or JSON file, or one with no declared format, from exactly one original input | Its lines, or its JSON values by `json_pointer`; a value selected from a larger input keeps its pointer in that input |
+| An `/inputs` file derived from one input at no known coordinate | The same units, each citing the whole source |
+| An `/inputs` image, archive, or other file with no located text | One whole-source unit |
+| An `/inputs` PDF, DOCX, XLSX, or PPTX from exactly one original input | Its pages, slides, or values by `json_pointer`, read on first use; no `fs.extract` is needed |
+| An unchanged `fs.extract` output of one input | The original document's pages, slides, lines, or values, cited where they sit in the original when that input is original and declared its format, otherwise citing the whole source |
+| Any other file, including scratch, a file from several inputs, and an extraction output changed after it was written | None: `fs.read` refuses it with rule `evidence_view`, and `fs.search` counts it in `unavailable` |
+
+An extraction output loses its evidence view for good once `fs.write` or `code.run` changes it; extract the original again to a new path. `fs.search` in `evidence` view returns `truncated: true` when its result was cut or it did not visit every file in scope.
+
+A `reference` belongs to the invocation attempt whose tool returned it. It is issued only for a unit the result shows, and another attempt, check, or retry cannot use it. Issued references hold process memory until the attempt ends. For how an Agent check cites them, see [Verifier Card](/wyrd/reference/verifier-card/#verdicts-and-citations).
 
 ## Tools from Python
 
@@ -8027,11 +8415,19 @@ Fewer model turns are not guaranteed to cost fewer tokens or less time: the prog
 
 ## Rules
 
-- `fs.write`, `code.run`, and `publish` get private `/work` scratch without a `workspace`. `fs.list`, `fs.read`, `fs.search`, and `fs.extract` need a `workspace` or one of `fs.write` and `code.run` beside them. A `workspace` needs a tool that uses it.
+- `fs.write`, `code.run`, `publish`, `artifacts.download`, and `artifacts.open` get private `/work` scratch without a `workspace`. `fs.list`, `fs.read`, `fs.search`, and `fs.extract` need a `workspace` or one of `fs.write` and `code.run` beside them. A `workspace` needs a tool that uses it.
+- `artifacts.download` stages the bytes outside every mount and checks them against the stored size and digest before renaming them into place, so a failed transfer leaves nothing at `destination`. An existing `destination` is refused, never replaced. `artifacts.open` on the returned path reports the Artifact `original` only while the file still holds those bytes; once `fs.write` or `code.run` changes it, `original` is `null`.
+- An image an external MCP tool returns is bounded like an `artifacts.open` image: each PNG, JPEG, or GIF that cannot fit its share of the tool result limit reaches the model downscaled, and the result's text says so.
+- Cursors from `artifacts.list_files` and `artifacts.open` continue only the exact Artifact, prefix, or file digest that issued them; an `experiments.search_runs` cursor continues its own query, so a Run finishing later never enters it. Search again to see that Run. An `artifacts.open` cursor that would skip outside the file, or return more than 200 rows or units, is refused.
+- A GIF frame is composed as the file shows it, honouring each earlier frame's disposal. A PDF page is rendered to pixels; a TIFF page is decoded as it is.
+- A file a registered MCP tool returns as an embedded resource does not reach the model as bytes. The tool result lists it under `files`, each with an opaque `handle`, the `mcp` Card, `tool`, `uri`, `mime_type`, `sha256`, and `size_bytes`; `artifacts.open` with source `{"external": {"handle": ...}}` reads a bounded selection of it. A handle opens only in the step attempt whose call received it; any other is refused with rule `external_source`. Each file counts against `WYRD_VERIFICATION_FILE_MAX_MIB` and process memory until the attempt ends.
+- What `artifacts.open` reads from an exact Artifact original carries a `reference`, as `fs.read`'s evidence view does: each text unit, each table row, and the selected image. A row cites its CSV record's first line, or for XLSX its sheet (`/sheets/<n>`); an image cites its page, and a crop of a PNG, JPEG, GIF, or TIFF cites that `region` in pixels. An Agent check cites a reference like any other; the Verdict records the citation under a `consumed_<n>` slot naming that Artifact file, even though the Verifier bound no such input. The execution's details keep, under `outcome.evidence`, the exact Artifact version, UID, and path behind every `consumed_<n>` and `attachment_<n>` slot a recorded citation names. An external file, or a `/work` file that no longer holds an original's bytes, has no references, and its `limitations` say that nothing cites or retains it past the step.
+- When process memory cannot hold an opened file, a decoded image, or another reference, the call stops the step as busy rather than returning a partial result; see [limits](/wyrd/reference/verification-runtime-limits/).
 - `/work` belongs to one invocation attempt. A later step, a retry, or a sibling never sees it; only what `publish` accepts reaches other steps.
-- Each tool is named once. The provider-facing spelling, such as `fs_write`, is not a tool name.
+- The model is offered three fixed tools whatever the Agent selects: `wyrd_search_tools` finds selected tools by words, exact ID, or `source` (`wyrd` or an `Mcp` Card name), `wyrd_describe_tool` returns one tool's exact argument schema, and `wyrd_tool` invokes one with `{"tool": <ID>, "arguments": {...}}`. An Agent that selects no tools is offered none. A registered MCP tool's ID is `<Mcp Card name>.<tool>`.
+- Each of the three requests spends one call of the step's limit, success or failure; an invocation through `wyrd_tool` is not charged again. The execution records the invoked tool, never the control, and only tools the Agent selected can be found or invoked. Code in `code.run` cannot call the controls.
 - Step and check Agents follow the same rules, except that only a step Agent may declare `publish`. Each call still needs its grants.
-- Nothing is parsed unless the Agent calls `fs.extract`; `fs.read` and `fs.search` serve raw text and refuse or skip binary files.
+- In `file` view nothing is parsed: `fs.read` and `fs.search` serve raw text and refuse or skip binary files. `evidence` view reads `/inputs` lines, JSON values, and a document's original pages, slides, or values. The server extracts each document once and reuses that extraction for later reads and citation checks, including in later executions.
 
 ## Permissions
 
@@ -8056,7 +8452,7 @@ Publications belong to queued executions. Registration marks a Verifier `queue_o
 
 ## Failed tool calls
 
-A failed call does not end the step. The model, or the program for a call from Python, receives `code`, `error`, and, for a call it can repair, `details`, then may call again; the call's `tool_calls` record keeps the `error`. An `fs.*` or `publish` call that breaks one of the rules below returns `WYRD_SPEC_400_VALIDATION` with `details` naming the `rule`, the argument `field`, its `value`, and what was `expected`. A local IO failure returns `SKALD_TOOL_500_CALL` without `details`.
+A failed call does not end the step. The model, or the program for a call from Python, receives `code`, `error`, and, for a call it can repair, `details`, then may call again; the call's `tool_calls` record keeps the `error`. An `fs.*`, `artifacts.*`, or `publish` call that breaks one of the rules below returns `WYRD_SPEC_400_VALIDATION` with `details` naming the `rule`, the argument `field`, its `value`, and what was `expected`. A local IO failure returns `SKALD_TOOL_500_CALL` without `details`.
 
 | Rule | Cause |
 | --- | --- |
@@ -8064,17 +8460,29 @@ A failed call does not end the step. The model, or the program for a call from P
 | `workspace_missing` | No file or directory exists at the path |
 | `regular_file` | A file argument names a directory or a non-regular file |
 | `utf8_text` | `fs.read` names a file that is not UTF-8 text |
-| `result_limit` | The `fs.read` path is too long for any line to fit within the tool result limit |
+| `result_limit` | The `fs.read` path is too long for any line to fit within the tool result limit, or the first `artifacts.open` text unit does not fit it |
 | `search_query` | `fs.search` has an empty `query` |
 | `search_pattern` | A `regex` query is not valid Rust regex syntax |
 | `search_glob` | `glob` is not a relative glob without `..` segments |
 | `extractable_document` | `fs.extract` names a file that is not an extractable document |
 | `extraction_refused` | `fs.extract` names a malformed document or one over the extraction limits |
-| `output_path` | `output_path` is not a new file path under `/work` |
-| `output_exists` | `output_path` already exists |
+| `output_path` | `output_path` or `destination` is not a new file path under `/work` |
+| `output_exists` | `output_path` or `destination` already exists |
 | `work_budget` | The file, the written content, or the extraction exceeds the `/work` write budget |
 | `write_path` | `fs.write` names `/inputs`, `/work` itself, or a path outside `/work` or with an empty, `.`, or `..` segment |
 | `write_parent` | An `fs.write` parent is a file or a link |
+| `artifact_read` | The Artifact has no such file, or its stored bytes do not match their size or digest |
+| `selection_kind` | The `selection` kind cannot read the file's format; use a `read_kinds` value `artifacts.list_files` reports |
+| `source_format` | The file's bytes do not read as its format |
+| `image_crop` | The `crop` lies outside the image |
+| `image_page` | The image or PDF has no such `page`, or `page` was given for a format without frames or pages |
+| `image_budget` | The image cannot fit the tool result limit even downscaled; select a smaller `crop` |
+| `table_selection` | A projected column is not in the table's header, a `sheet` is not in the workbook, or a `sheet` was given for CSV |
+| `table_cursor` | A table `cursor` came with `sheet`, `columns`, or `limit`, or continues another file or version |
+| `text_selection` | A `text` `page` came with `start` or `limit`, was given for a format without pages, or names no page in the file |
+| `text_cursor` | A text `cursor` came with `page`, `start`, or `limit`, or continues another file or version |
+| `cursor` | The `cursor` was not issued by this tool, or continues another Artifact or prefix |
+| `external_source` | No file a registered MCP tool returned to this step attempt has that `handle` |
 | `publication_path` | `publish` names a `path` outside `/work` |
 | `publication_source` | `publish` has both or neither of `path` and `value` |
 | `publication_name` | The `name` was already published in this step attempt |
@@ -8111,7 +8519,7 @@ Environment variables on `wyrd-server`, read once at startup; a change takes a r
 | `WYRD_VERIFICATION_EXECUTION_TIMEOUT_MS` | 300000 | One queued execution, from its first claim; waiting and retries do not reset it |
 | `WYRD_VERIFICATION_DIRECT_EXECUTIONS` | 256 | `verify` calls running at once in one server process |
 | `WYRD_VERIFICATION_QUEUED_EXECUTIONS` | 64 | Queued executions running at once in one server process; more wait in the queue |
-| `WYRD_VERIFICATION_FILE_MAX_MIB` | 20 | One input file, and one file a publication retains |
+| `WYRD_VERIFICATION_FILE_MAX_MIB` | 20 | One input file, one file a publication retains, and one file a registered MCP tool returns to an Agent |
 | `WYRD_VERIFICATION_FILES_MAX_MIB` | 100 | All input files of one request or one workspace together, and all bytes one execution's publications retain |
 | `WYRD_VERIFICATION_PUBLICATIONS_MAX` | 1000 | Publications one execution accepts across all its attempts |
 | `WYRD_VERIFICATION_ARCHIVE_MAX_MIB` | 200 | Decompressed bytes of one archive, including DOCX, XLSX, and PPTX containers |
@@ -8205,8 +8613,20 @@ The server serves MCP protocol revision 2026-07-28 over HTTP at `/mcp`; `wyrd mc
 
 ## Discovery
 
-- `tools/list` returns each tool's current input and output JSON Schemas; named shapes below, such as `VerificationRequest`, are those schemas. Unknown argument fields are refused.
-- Read tools and `wyrd.guide` are always listed. Write, revoke, reset, and delete tools are listed only to callers holding their permission. Listing grants nothing.
+`tools/list` returns ten tools to a reader and eleven to a caller holding any write permission:
+
+| Tool | Input → output | Purpose |
+| --- | --- | --- |
+| `wyrd.guide`, `cards.list`, `cards.get`, `bifrost.list_tables`, `bifrost.describe_table`, `bifrost.query`, `verification.get_execution` | Their own shapes below | Direct tools |
+| `wyrd.search_operations` | `{query?, namespace?, effect?, limit?, cursor?}` → `{operations, next_cursor}` | Find operation IDs; `{}` browses every operation the caller can use by ID, 5 per page by default and at most 20 |
+| `wyrd.describe_operation` | `{operation}` → `{operation, description, input_schema, output_schema, effect, invoke_with, scopes, authorization}` | Read one operation's exact schemas and the tool that invokes it |
+| `wyrd.read` | `{operation, arguments}` → the operation's output | Run one read operation |
+| `wyrd.write` | `{operation, arguments}` → the operation's output | Run one write, revoke, reset, or delete operation; listed only to a caller holding a write permission |
+
+- Every operation in the tables below that is not a direct tool runs through `wyrd.read` or `wyrd.write` with its ID as `operation`. A known ID needs no search or describe first.
+- `arguments` must match the operation's `input_schema`; unknown fields are refused. Named shapes below, such as `VerificationRequest`, are those schemas.
+- Search lists a write operation only to a caller holding its permission, and never changes `tools/list`. Discovery grants nothing: each call is authorized when it runs.
+- An MCP host approves `wyrd.write` as one tool, so a host approval covers every write operation the caller's permissions allow.
 - Credentials and secrets are never returned.
 
 ## Agent frameworks
@@ -8233,6 +8653,9 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | --- | --- | --- | --- |
 | `cards.list` | `cards:read` | List filters and optional cursor → `{items, next_cursor}` | List Card summaries |
 | `cards.get` | `cards:read` | `{card_ref}` or `{kind, card_uid}` → `{card, created_at, updated_at}` | Read one Card; pass exactly one form |
+| `cards.lookup` | `cards:read` | `{refs, uids, include_spec, include_inbound}`, at most 1000 refs and UIDs → `{items: [{card, spec?, inbound_refs?, more_inbound?}]}` | Read many exact Cards at once; missing, deleted and unreadable Cards are omitted; at most 50 readable inbound refs each |
+| `cards.related` | `cards:read` | `{card_ref, direction, kinds, include_spec, include_inbound, cursor}` → `{items, next_cursor}` | Page the readable Cards referencing (`inbound`) or referenced by (`outbound`) one exact Card, at most 50 per page |
+| `cards.repositories` | `cards:read` | `{query, show, repository_id, reachable, limit, cursor}` → `{items, next_cursor, total, undeclared_included}` | List Repository families joined to the GitHub connection, then reachable repositories without a Card |
 | `verification.get_binding` | `cards:read` | `{binding_id}` → binding status | Read one binding |
 | `verification.get_execution` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution status with its compact result | Read one execution |
 | `verification.get_execution_details` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution details: checks, provenance, steps, and pinned evidence | Read what one completed execution ran |
@@ -8249,14 +8672,30 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 
 `cards.list.filter` is a query string, such as `labels.env = "prod" and labels.deprecated not exists`, over `labels.<key>`, `annotations.<key>`, and `attributes.<key>`, with `=`, `in`, `not exists`, `and`, `or`, and `not`; at most 64 predicates. A caller passes `next_cursor` back unchanged with the same filters. Missing and foreign-tenant Cards look the same. An execution's trusted parent is fixed when the work is accepted: the subject Card, the Verifier for direct work with no subject, or the Repository for pull request work; a grant on the Verifier that ran does not unlock it. An execution whose parent the caller cannot read answers not found. `verification.execute` refuses a scheduled drift Verifier.
 
+## Experiment tracking
+
+| Tool | Permission | Input → output | Purpose |
+| --- | --- | --- | --- |
+| `experiments.get_run` | `cards:read` | `{run_id}` → RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, hardware state, table outputs, and whether its recording is `pending` or `complete` |
+| `experiments.search_runs` | `cards:read` | RunQuery → `{items, next_cursor, recording}` | Find Runs by Experiment, status, labels, parameters, latest metrics, associated Cards, source, and start, end, or metric observation time; latest finished first unless `sort` says otherwise |
+| `experiments.get_metric_history` | `cards:read` | `{run_id, name, observed_from?, observed_before?, order?, direction?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page one metric's samples, in recorded order unless `order` says otherwise |
+| `experiments.list_artifacts` | `cards:read` | `{run_id, path?, history?, limit?, cursor?}` → `{items, next_cursor, recording}` | Page a Run's named outputs |
+| `experiments.start` | `cards:write` | StartRunRequest → RunSummary | Start one Run; a missing named Experiment is declared |
+| `experiments.resume` | `cards:write` | `{run_id}` → RunSummary | Check that an unfinished Run can be continued |
+| `experiments.record` | `cards:write` | `{run_id}` plus RecordRunRequest → `{run_id}` | Record one batch of parameters, metrics, labels, Card associations, and hardware samples |
+| `experiments.end` | `cards:write` | `{run_id}` plus EndRunRequest → RunSummary | End a Run as `finished`, `failed`, or `killed` |
+
+Each write carries an `idempotency_key`. Repeating a request with its key changes nothing; the same key with other content is refused. An accepted write is durable before it is readable: a read reports `recording: pending` until every accepted record is readable, and a Run answers `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` until its start is readable.
+
 ## Bifrost
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `bifrost.list_tables` | `bifrost_table:read` | `{}` → `{tables}` | List readable tables |
-| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description | Read one table's schema and layout |
-| `bifrost.query` | scoped `bifrost_query:read` | `{sql, deadline_ms?, max_rows?, max_bytes?}` → `{columns, rows, terminal}` | Run one bounded `SELECT` |
+| `bifrost.list_tables` | `bifrost_table:read` | `{prefix?, after?, limit?}` → `{tables}` | List readable tables; any argument returns one page in `namespace.name` byte order |
+| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description: `user_fields`, `correlation_fields`, `envelope_fields` (the seven managed columns), layout | Read one table's schema and layout |
+| `bifrost.query` | scoped `bifrost_query:read` | `{sql, deadline_ms?, max_rows?, max_bytes?, profile?}` → `{columns, rows, terminal}` | Run one bounded `SELECT`; `profile: true` adds this run's executed profile as `terminal.profile` |
 | `bifrost.validate_predicate` | scoped `bifrost_query:read` | `{namespace, name, expression}` → `{expression}` | Check one `WHERE` filter over a table's columns, up to 8 KiB, and return it normalized |
+| `bifrost.query_profile` | the query's creator or `audit:read`, plus every source permission the query used | `{request_id}` → `{recorded_at, profile}` | Reopen a profiled query's executed profile without running it again |
 
 Gateway request and response payload columns also need `gateway_payload:read`.
 
@@ -8285,8 +8724,8 @@ A token already minted from a revoked credential lapses within five minutes.
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `principals.access` | `service_accounts:write` | `{principal_id}` → AccessSummary | Read an account's grants, their sources, and combined permissions |
-| `principals.list_roles` | `service_accounts:write` | `{}` → RoleList | List built-in and custom roles |
+| `principals.access` | `service_accounts:write` | `{principal_id, after?}` → AccessSummary | Read one page of an account's grants and their sources with its complete combined permissions; pass `next_cursor` as `after` for the next page |
+| `principals.list_roles` | `service_accounts:write` | `{q?, name?, after?}` → RoleList | List one page of built-in and custom roles by name prefix `q`, or the one role named exactly `name`; pass `next_cursor` as `after` for the next page |
 | `principals.list_bindings` | `service_accounts:write` | `{principal_id?, group_id?, role?}` → RoleBindingList | List role bindings, optionally for one account, group, or role |
 | `principals.list_groups` | `service_accounts:write` | `{}` → GroupList | List local groups and their members |
 | `principals.put_role` | `*` | `{role, operations}` → RoleView | Create or replace a custom role |
@@ -8309,6 +8748,25 @@ A binding change reaches the subject's existing credentials within about five se
 | `operator_connections.create` | `operators:write` | `{request: CreateOperatorConnectionRequest}` → OperatorConnectionView | Create a Slack, PagerDuty, or HTTP connection |
 | `operator_connections.update` | `operators:write` | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
 | `operator_connections.disable` | `operators:write` | `{connection_id}` → OperatorConnectionView | Disable a connection |
+
+## Saved analytics
+
+Reads and runs are listed for every caller and authorized per asset: an asset
+the caller cannot read is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`. Saving and
+sharing are not MCP tools; use HTTP, an SDK, the CLI, or the UI. Every run
+uses the caller's own data authority; a refused or failed run is its
+`outcome`, not a tool error.
+
+| Tool | Permission | Input → output | Purpose |
+| --- | --- | --- | --- |
+| `analytics.list` | read on each asset | ListAnalyticsAssetsQuery → AnalyticsAssetList | List readable queries, charts and dashboards; `service_uid` lists a Service family's assets as viewed in that exact version |
+| `analytics.get` | read | `{id, revision?}` → AnalyticsAsset | Read the current or an exact revision |
+| `analytics.revisions` | read | `{id, after?}` → AssetRevisionList | List one page of at most 50 immutable revisions, newest first; pass `next_cursor` as `after` |
+| `analytics.references` | read | `{id, after?}` → AssetReferenceList | List one page of at most 50 readable references by referencing asset and pinned revision; `hidden` counts every reference in an unreadable asset, whatever the page; pass `next_cursor` as `after` |
+| `analytics.access` | manage | `{id, after?}` → AssetAccessList | Show maintainer, association and one page of at most 100 grants; pass `next_cursor` as `after` |
+| `analytics.execute` | read; the caller's data rights | `{request: ExecuteAnalyticsRequest}` → AnalyticsExecution | Run a saved or draft query or chart |
+| `analytics.execute_dashboard` | read; the caller's data rights | `{id, request: ExecuteDashboardRequest}` → DashboardExecution | Run a dashboard's panels, each with its own outcome |
+| `analytics.execute_dashboard_definition` | the caller's data rights | `{request: ExecuteDashboardDefinitionRequest}` → DashboardExecution | Run an unsaved dashboard definition in one request; `dashboard` is absent from the result |
 
 ## GitHub connection
 
@@ -8337,6 +8795,7 @@ Gateway tools address resources by exact `name` and never call a model.
 | `gateway.get_fallback_policy` | `gateway:read` | `{}` → fallback policy | Read the fallback policy |
 | `gateway.get_governance_policy` | `gateway:read` | `{}` → governance policy | Read limits, budgets, and pricing |
 | `gateway.get_capture_policy` | `gateway:read` | `{}` → versioned capture policy | Read the capture policy |
+| `gateway.get_status` | `gateway:read` | `{}` → Gateway status | Read catalog freshness, prices in force, quota consumption, cooldown, and recording health |
 | `gateway.put_provider_credential` | `gateway:write` | ProviderCredentialWrite → credential view | Create or rotate a credential |
 | `gateway.put_provider_deployment` | `gateway:write` | ProviderDeployment → deployment | Create or replace a deployment |
 | `gateway.apply_provider_deployments` | `gateway:write` | ProviderDeploymentsApply → applied credentials and deployments | Write credentials and deployments in one transaction |
@@ -8353,12 +8812,77 @@ A managed secret is write-only. A credential still referenced by a deployment ca
 
 ## Errors
 
-A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem with `code` and remediation.
+A refusal is a JSON-RPC error or an `isError` result carrying a Wyrd problem with `code` and remediation. A facade refusal is a JSON-RPC invalid-params error whose `data.reason` is one of the first four codes.
 
 | Code | Cause |
 | --- | --- |
+| `operation_unavailable` | `wyrd.read`, `wyrd.write`, or `wyrd.describe_operation` named an unknown operation, a facade tool, or a write the caller cannot use |
+| `wrong_effect` | A write operation was sent to `wyrd.read`, or a read operation to `wyrd.write` |
+| `invalid_arguments` | `arguments` do not match the operation's `input_schema` |
+| `invalid_search` | A search `limit` is out of range or its `cursor` belongs to another query |
 | `WYRD_QUERY_400_INVALID_SYNTAX` | Malformed `cards.list` filter |
+| `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` | The Run does not exist or the caller cannot read it |
+| `WYRD_EXPERIMENT_409_RUN_CLOSED` | A record or resume named a Run that already ended |
+| `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | A parameter was recorded again with another value |
+| `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` | An `idempotency_key` was reused with other content |
+| `WYRD_EXPERIMENT_409_STATUS_CONFLICT` | A Run was ended again with another status; ending again with the status it has succeeds |
+| `WYRD_EXPERIMENT_422_INVALID_INPUT` | A tracking request, page size, or cursor is invalid |
 | `WYRD_VALA_413_QUERY_RESULT_TOO_LARGE` | The query result is too large to return |
+
+# Experiment commands
+
+Page: /wyrd/reference/experiment-commands/
+
+> The wyrd experiment commands that start, record, end, and read Experiment Runs, with their arguments, permissions, and errors.
+
+`wyrd experiment` starts, records, ends, and reads Experiment Runs from a terminal or a CI job. Each command sends one request, prints the server's JSON answer on standard output, and exits non-zero with the error code on standard error when the server refuses it.
+
+## Commands
+
+| Command | Permission | Prints | Purpose |
+| --- | --- | --- | --- |
+| `wyrd experiment start --file <PATH>` | `cards:write` | RunSummary | Start one Run from a StartRunRequest; a missing named Experiment is declared |
+| `wyrd experiment resume <RUN_ID>` | `cards:write` | RunSummary | Check that an unfinished Run can be continued |
+| `wyrd experiment record <RUN_ID> --file <PATH>` | `cards:write` | `{run_id}` | Record one batch of parameters, metrics, labels, Card associations, and hardware samples from a RecordRunRequest |
+| `wyrd experiment end <RUN_ID> --file <PATH>` | `cards:write` | RunSummary | End a Run as `finished`, `failed`, or `killed` from an EndRunRequest |
+| `wyrd experiment get <RUN_ID>` | `cards:read` | RunRecord | Read one Run: status, parameters, latest metrics, associated Cards, hardware state, table outputs, and whether its recording is `pending` or `complete` |
+| `wyrd experiment list [--file <PATH>]` | `cards:read` | `{items, next_cursor, recording}` | Search Runs with a RunQuery; every Run the caller may read when `--file` is omitted, latest finished first |
+| `wyrd experiment metrics <RUN_ID> <NAME>` | `cards:read` | `{items, next_cursor, recording}` | Page one metric's samples, in recorded order unless `--order` says otherwise |
+| `wyrd experiment artifacts <RUN_ID>` | `cards:read` | `{items, next_cursor, recording}` | Page a Run's named outputs |
+
+The request and answer shapes are the ones the [MCP tracking tools](/wyrd/reference/mcp-tools/#experiment-tracking) and the [HTTP API](/wyrd/api/openapi/) use.
+
+## Options
+
+| Option | Commands | Meaning |
+| --- | --- | --- |
+| `--server <URL>` | all | Server base URL; defaults to `WYRD_SERVER_URL`. The credential comes from `WYRD_ACCESS_TOKEN`, workload identity, `WYRD_API_KEY`, or `credentials.toml` |
+| `--file <PATH>` | `start`, `record`, `end`, `list` | The request as a JSON file, or `-` for standard input. Unknown fields are refused |
+| `--limit <N>` | `list`, `metrics`, `artifacts` | Entries per page: 50 by default, at most 200. On `list` it replaces the query document's `limit` |
+| `--cursor <CURSOR>` | `list`, `metrics`, `artifacts` | `next_cursor` of the previous page of the same listing. On `list` it replaces the query document's `cursor` |
+| `--observed-from <TIME>` | `metrics` | Only samples observed at or after this RFC 3339 time |
+| `--observed-before <TIME>` | `metrics` | Only samples observed before this RFC 3339 time |
+| `--order <ORDER>` | `metrics` | `recorded` (default), `step`, or `observed_at` |
+| `--direction <DIRECTION>` | `metrics` | `asc` (default) or `desc` |
+| `--path <PREFIX>` | `artifacts` | Only outputs under this logical path prefix |
+| `--history` | `artifacts` | Also list earlier selections of each path |
+
+Each write document carries an `idempotency_key`. Repeating a command with the same document changes nothing; the same key with other content is refused.
+
+An accepted write is durable before it is readable. A read reports `recording: pending` until every accepted record is readable, and a Run answers `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` until its start is readable.
+
+## Errors
+
+| Condition | Result |
+| --- | --- |
+| The request document is unreadable or is not the command's request shape | The command fails before any request is sent |
+| The Run does not exist or the caller cannot read it | `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` |
+| `record` or `resume` names a Run that already ended | `WYRD_EXPERIMENT_409_RUN_CLOSED` |
+| A parameter is recorded again with another value | `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` |
+| An `idempotency_key` is reused with other content | `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` |
+| A Run is ended again with another status; ending again with the status it has succeeds | `WYRD_EXPERIMENT_409_STATUS_CONFLICT` |
+| A request, page size, or cursor is invalid | `WYRD_EXPERIMENT_422_INVALID_INPUT` |
+| The credential lacks the command's permission | `WYRD_PERMISSION_403_DENIED_RBAC` |
 
 # Stored-secret encryption
 
@@ -8604,6 +9128,119 @@ Errors at runtime, when a stored secret is written or opened:
 | The unwrapped data key is not 32 bytes | Invalid data key |
 | The backend refuses, times out, cannot be reached, or has no usable credential | Backend unavailable, with the backend and one of `refused`, `timeout`, `transport`, or `credential` |
 
+# Browser RUM
+
+Page: /wyrd/reference/browser-rum/
+
+> Browser collector options, controls and diagnostics, the relay contract, source-map commands, HTTP routes, permissions and errors of Wyrd browser real-user monitoring.
+
+Browser RUM records what people's browsers did in an application: views, `fetch` and XHR requests, errors, named actions, long tasks and Web Vitals. The browser sends batches to the application's own same-origin relay, and the relay forwards them to Wyrd as the application's Service. The browser never holds a Wyrd credential.
+
+The pieces, in the order a team sets them up:
+
+| Piece | Owner |
+| --- | --- |
+| RUM application: a name, a Service and its allowed environments | `PUT /v1/rum/applications/{name}` or `Rum.put_application` |
+| Collector in the page | `initBrowserRum` from `wyrd-ai/browser` (`pnpm add wyrd-ai`) |
+| Relay: a same-origin route in the application's backend | `Rum.ingest` with a credential rooted at the application's Service |
+| Debug ids and private source maps from CI | `wyrd rum sourcemaps inject` and `wyrd rum sourcemaps upload` |
+| Sessions, errors and performance | **Observe → Browser** in the Wyrd UI, or the HTTP reads below |
+
+## Collector options
+
+`initBrowserRum(options)` starts collecting at once unless `initialState` is `stopped`. It throws a `TypeError` when `endpoint` is not same-origin or `release` or `environment` is empty.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `endpoint` | required | The relay URL, such as `/rum`; must be same-origin |
+| `release` | required | The deployed release; must be an exact version of the application's Service |
+| `environment` | required | One of the application's environments |
+| `initialState` | `started` | `stopped` waits for `start()`, for applications that decide consent themselves |
+| `signals` | all | Any of `view`, `resource`, `error`, `action`, `long_task`, `vital` |
+| `sessionSampleRate` | `1` | Fraction of sessions collected, 0 to 1. Every batch reports its rate |
+| `session.idleTimeoutMs` | `1800000` | Inactivity that starts a new session |
+| `session.maxDurationMs` | `14400000` | Longest one session lasts |
+| `session.storage` | `session_storage` | `memory` keeps the session per page instead of per tab |
+| `normalizeRoute` | URL path | Names a view; a navigation to the same name is not a new view |
+| `normalizeResource` | origin and path | Names a request, or returns `null` to skip it |
+| `beforeSend` | none | Returns the event, a redacted copy, or `null` to drop it |
+| `traceTargets` | none | Origins, `{ origin, pathPrefix }` objects or regular expressions whose requests receive a W3C `traceparent` |
+| `batch.maxEvents` | `100` | Events in one batch |
+| `batch.maxBytes` | `65536` | JSON bytes in one batch; a larger single event is dropped |
+| `batch.flushIntervalMs` | `5000` | Longest an event waits before its batch is sent |
+| `batch.maxQueueEvents` | `1000` | Events queued while a batch is in flight; newer events are dropped |
+| `batch.maxRetries` | `5` | Retries of one batch after a 408, 429, 5xx or network failure |
+| `batch.retryDelayMs` | `1000` | First retry delay, doubled per retry up to 60 seconds |
+
+The collector never reads DOM text, form values, request or response bodies, headers or cookies, and strips query strings and fragments from default names. A user id is sent only after `setUser`. Vitals are LCP and INP in milliseconds and CLS unitless; each view reports which of them its browser can measure, and a view whose browser cannot measure a vital counts as unknown, not zero.
+
+## Controls and diagnostics
+
+| Call | Effect |
+| --- | --- |
+| `start()` | Start or resume collection and delivery |
+| `stop()` | Stop collection and delivery; queued events stay |
+| `clear()` | Drop every queued and retrying event |
+| `flush()` | Send queued events now; resolves when the attempt settles |
+| `addAction(name, { durationMs })` | Record one named action |
+| `addError(error)` | Record one handled error |
+| `setUser(id)` | Attach a deliberately chosen user id to later events, or remove it with `null` |
+| `diagnostics()` | `state`, `sampled`, `queued`, `in_flight`, `delivered`, `failed_attempts`, `dropped` by reason, `last_failure` |
+
+Drop reasons are `queue_full`, `oversize`, `filtered`, `filter_failed`, `rejected`, `retries_exhausted` and `cleared`. Delivery never blocks the application's own requests or rendering.
+
+## Relay contract
+
+The relay posts the browser's JSON body unchanged to `POST /v1/rum/applications/{name}/batches` and returns the answer's status to the browser. Its credential must be rooted at the application's Service and hold `bifrost_record:write`. Wyrd takes the tenant, Service, environment and release check from that credential and the stored application, never from the batch. A retried batch, or an event already received in another batch, is stored once; the receipt counts `accepted` and `duplicates`. Apply the application's own session and abuse controls in the relay.
+
+## Source maps
+
+| Command | Effect |
+| --- | --- |
+| `wyrd rum sourcemaps inject DIR` | Gives every `.js` or `.mjs` bundle under `DIR` with a sibling `.map` a debug id derived from its content; rerunning changes nothing. Prints each bundle and its id as JSON |
+| `wyrd rum sourcemaps upload DIR --application NAME --release RELEASE [--url-prefix PATH]` | Uploads every `.map` under `DIR` as a private artifact; each minified path is `--url-prefix` (default `/`) joined with the bundle's path under `DIR` |
+
+An error resolves against an artifact with the matching debug id, or the same release and minified path. Wyrd never fetches frame URLs. Mapping status is `resolved`, `unmatched` (a later upload resolves it), `unavailable` (the map was deleted or expired), `pending` or `not_applicable` (no stack). The reported stack is always kept.
+
+### Expiring source maps
+
+Wyrd sets no expiry on source maps. `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` removes one map, its index row and its usage. To expire maps by age, add a lifecycle rule to the `WYRD_STORAGE_URL` bucket. The rule must match only the tenant's RUM prefix, because the same tenant prefix also holds Cards and Bifrost tables. Each map is stored at `<data_tenant_id>/rum/<application_id>/<artifact_id>`.
+
+| Store | Rule |
+| --- | --- |
+| S3 | Expiration `Days: N` with `Filter.Prefix` set to `<data_tenant_id>/rum/` |
+| GCS | `Delete` with `age: N` and `matchesPrefix: ["<data_tenant_id>/rum/"]` |
+| Azure | Base blob `delete` after `daysAfterCreationGreaterThan: N` with `prefixMatch: ["<container>/<data_tenant_id>/rum/"]` |
+
+Once a rule removes a map, its errors read with mapping `unavailable` and keep their reported stack. The map is still listed and still counted in usage until you delete it through the route.
+
+## HTTP routes and permissions
+
+| Route | Permission |
+| --- | --- |
+| `GET /v1/rum/applications` | `cards:read` on the Service family; lists only readable applications |
+| `GET`, `PUT`, `DELETE /v1/rum/applications/{name}` | `cards:read` or `cards:write` on the Service family |
+| `POST /v1/rum/applications/{name}/batches` | `bifrost_record:write`, rooted at the application's Service |
+| `POST /v1/rum/applications/{name}/sources` | `rum_source:write` |
+| `GET /v1/rum/applications/{name}/sources` | `rum_source:read` |
+| `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
+| `GET /v1/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
+| `GET /v1/rum/explorer` | the same, per section: one application's view, an error group's occurrences, and an open session or error in one request |
+
+Reads take `from` and `to` (ingestion time, `to` exclusive). Lists return 50 rows and a `next_cursor`; pass it back as `cursor` with the same application, window and filter to read the next 50, and a cursor from another read is refused with `WYRD_RUM_400_INVALID_REQUEST`. Sessions take `page` to keep only sessions that viewed that exact page, with all their events. Errors group by exact type and message, and their session counts are estimates. Performance reports each view's latest vital sample, ten slowest pages and requests, and the minimum and maximum sampling rate; a failed section is named in `problems` while the others still answer. An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events follow tenant table expiration, and source maps follow the bucket lifecycle rule above; RUM adds no default expiry.
+
+## Errors
+
+| Condition | Result |
+| --- | --- |
+| Malformed application, batch, identity, map or range; release not a version of the Service; environment not allowed | `WYRD_RUM_400_INVALID_REQUEST` naming `details.field` |
+| Body that does not match the wire schema | `WYRD_SPEC_400_VALIDATION` |
+| Unknown application, event, session or artifact in the tenant | `WYRD_RUM_404_NOT_FOUND` |
+| Missing permission | `WYRD_PERMISSION_403_DENIED_RBAC` |
+| Relay credential rooted at another Card | `WYRD_VALA_403_BIFROST_CARD_SCOPE` |
+| Relay credential with no Service root | `WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED` |
+| Ingest not acknowledged in time; the relay retries | `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` |
+
 # Error codes
 
 Page: /wyrd/api/errors/
@@ -8652,6 +9289,16 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AGENT_502_PROVIDER` | 502 | Provider call failed | Inspect the provider backend and retry once it is healthy. |
 | `WYRD_AGENT_504_TIMEOUT` | 504 | Agent run exceeded configured timeout | Increase the run timeout or reduce iteration count and tool latency. |
 
+## WYRD_ANALYTICS
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_ANALYTICS_400_INVALID_DEFINITION` | 400 | Invalid analytics definition | Fix the field named in details.field so the definition matches the published analytics schema, then retry. |
+| `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` | 404 | Analytics asset not found | Check the asset id and revision; ask its maintainer or a tenant asset manager to share it if it should be visible. |
+| `WYRD_ANALYTICS_409_ASSET_ARCHIVED` | 409 | Analytics asset is archived | Existing references keep working. Copy the archived revision to a new asset and reference the copy instead. |
+| `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` | 409 | Analytics asset has a private dependency | Share each asset in details.dependencies with the same recipient first, or retry with include_dependencies when you manage them; nothing was granted. |
+| `WYRD_ANALYTICS_409_REVISION_CONFLICT` | 409 | Analytics asset revision conflict | Nothing was saved. Read details.current_revision, merge your draft onto it, then save again with that base_revision, or save your draft as a copy. |
+
 ## WYRD_AUTH
 
 | Code | Status | Title | Fix |
@@ -8692,6 +9339,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_409_ADMIN_CONFLICT` | 409 | Admin resource already exists or is still referenced | A trusted issuer or workload binding with this key already exists, or the issuer still has live bindings. Use a distinct key, or delete the bindings first (or with --cascade). |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | 409 | Tenant OIDC connection conflict | Re-read GET /v1/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`. |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` | 409 | Tenant OIDC candidate is not freshly tested | Run POST /v1/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test. |
+| `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` | 409 | Tenant member limit reached | Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry. |
 | `WYRD_AUTH_409_WORKLOAD_BINDING_CONFLICT` | 409 | Workload family already has a runtime account | Each Service family has at most one family-restricted runtime account. Issue another credential on that account for rotation or concurrent releases, or first set the existing account's restriction to `unrestricted`. |
 | `WYRD_AUTH_413_CARD_SCOPE_TOO_LARGE` | 413 | Card scope too large | Reduce or split the selected root's declared Card graph so its transitive observation-target scope fits the token size limit, or select a root with a smaller graph. |
 | `WYRD_AUTH_429_EMAIL_ATTEMPTS` | 429 | Too many email requests | Wait `details.retry_after_seconds` until the fixed email window ends, then ask again. |
@@ -8769,6 +9417,17 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_DRIFT_400_SIGNAL_METHOD_MISMATCH` | 400 | Drift signal/method mismatch | Use a signal variant supported by the chosen DriftMethod (see DriftSpec docs). |
 | `WYRD_DRIFT_400_VALIDATION` | 400 | Drift Verifier validation failed | Fix the drift implementation profile, condition, or signal fields. |
 
+## WYRD_EXPERIMENT
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` | 404 | No Run matches the supplied identity | Check the Run id and that the caller may read its Experiment in the current tenant. |
+| `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` | 409 | Parameter already has a different value | A parameter's first value is fixed for its Run: record changed hyperparameters in another Run. |
+| `WYRD_EXPERIMENT_409_REQUEST_CONFLICT` | 409 | Idempotency key was reused with changed content | Retry the original request unchanged, or send the new content under a new idempotency key. |
+| `WYRD_EXPERIMENT_409_RUN_CLOSED` | 409 | Run is closed | A finished, failed, or killed Run accepts no records, resume, or child Runs: start another Run. |
+| `WYRD_EXPERIMENT_409_STATUS_CONFLICT` | 409 | Run already ended with another status | Read the Run to see its recorded terminal status; ending again with that status succeeds. |
+| `WYRD_EXPERIMENT_422_INVALID_INPUT` | 422 | Experiment tracking input is invalid | Correct the field details.field names as details.reason describes, then send the request again. |
+
 ## WYRD_GATEWAY
 
 | Code | Status | Title | Fix |
@@ -8778,7 +9437,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_GATEWAY_404_MODEL_UNAVAILABLE` | 404 | Gateway model unavailable | Request a model the tenant has deployed for this operation, or ask a tenant administrator to add a deployment or fallback candidate. |
 | `WYRD_GATEWAY_404_RESOURCE_NOT_FOUND` | 404 | Gateway resource not found in tenant | List provider credentials or deployments to confirm the name exists in the current tenant. |
 | `WYRD_GATEWAY_409_RESOURCE_CONFLICT` | 409 | Gateway resource conflicts with its current state | A revoked credential cannot be replaced, a credential referenced by a deployment cannot be deleted, a pricing version's content is immutable, and an identical batch creation still pending cannot be repeated. Use a new name or version, remove the referencing deployment first, or vary the batch metadata. |
-| `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A budget applies or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
+| `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
 | `WYRD_GATEWAY_429_BUDGET_EXCEEDED` | 429 | Gateway budget exceeded | Wait for the next budget period, request a smaller bounded call, or ask a tenant administrator to raise the budget. |
 | `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` | 429 | Gateway capture staging is full | Nothing of the refused call was charged or sent upstream: retry the identical call after `details.retry_after_seconds`, or lower the request rate. |
 | `WYRD_GATEWAY_429_LIMIT_EXCEEDED` | 429 | Gateway limit exceeded | Retry after `details.retry_after_seconds`, reduce concurrency, or ask a tenant administrator to raise the limit. |
@@ -8928,6 +9587,13 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` | 503 | Transient Postgres or RLS misconfiguration; retry with backoff | Retry with exponential backoff (60s cap). If persistent, check Postgres connectivity, the tenant row, and the RLS role bindings. |
 | `WYRD_REGISTRY_507_ARTIFACT_VERIFY_FAILED` | 507 | Artifact verification failed | Re-upload the artifact and retry finalization. |
 
+## WYRD_RUM
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_RUM_400_INVALID_REQUEST` | 400 | RUM request is invalid | Correct the field named in details.field; a batch must declare a release that is an exact version of the application's Service and one of its environments. |
+| `WYRD_RUM_404_NOT_FOUND` | 404 | RUM resource not found in tenant | List RUM applications or source artifacts to confirm the name exists in the current tenant. |
+
 ## WYRD_RUNTIME
 
 | Code | Status | Title | Fix |
@@ -8961,6 +9627,7 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_SERVER_503_NOT_READY` | 503 | Server not ready | Wait for readiness probes to recover; check the `details.checks` object for the failing component and reason code. |
+| `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` | 503 | Platform telemetry unavailable | Retry with backoff. Check the named source's health on the telemetry status route; the other source keeps answering independently. |
 | `WYRD_SERVER_503_SERVICE_UNAVAILABLE` | 503 | Service unavailable | Retry with exponential backoff; the server is shedding load to protect inflight requests. |
 | `WYRD_SERVER_504_REQUEST_TIMEOUT` | 504 | Request timeout | Reduce the request size or split the operation; the server's per-request timeout was exceeded. |
 
@@ -9037,6 +9704,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_STORAGE_404_OBJECT_NOT_FOUND` | 404 | Object not found in backend | Verify card_uid and relative_path; re-upload if the object was deleted. |
 | `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/cards/upload/init. |
 | `WYRD_STORAGE_409_ENCRYPTION_MISSING` | 409 | Server-side encryption verification failed | Configure backend server-side encryption and retry. |
+| `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` | 409 | Card files are deleted with their Card | Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id. |
 | `WYRD_STORAGE_409_UPLOAD_NOT_PENDING` | 409 | Cannot complete or abort a terminal upload | Inspect upload status; only pending uploads can be completed or aborted. |
 | `WYRD_STORAGE_412_PRECONDITION` | 412 | Object changed during download | Delete the partial file and re-issue download init for a fresh URL. |
 | `WYRD_STORAGE_416_RANGE_NOT_SATISFIABLE` | 416 | Source changed mid-download | Delete the partial file and sidecar, then re-download. |
@@ -9064,22 +9732,32 @@ This page is generated from the error definitions in the Wyrd source.
 | --- | ---: | --- | --- |
 | `WYRD_TS_501_HEAVY_UPLOAD_DEFERRED` | 501 | TypeScript heavy upload is deferred | Use the CLI or Python SDK for heavy artifact uploads. |
 
+## WYRD_USAGE
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_USAGE_429_BUDGET_EXCEEDED` | 429 | Tenant resource budget exceeded | Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations. |
+
 ## WYRD_VALA
 
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_VALA_400_BIFROST_INVALID_COMPACTION_TARGET` | 400 | Invalid Bifrost compaction target | Omit compaction_target_file_size_bytes to follow the deployment default, or supply at least 134217728 bytes. |
-| `WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT` | 400 | Invalid Bifrost physical layout | Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most four unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns. |
+| `WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT` | 400 | Invalid Bifrost physical layout | Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most five unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns. |
 | `WYRD_VALA_400_BIFROST_INVALID_TABLE_EDIT` | 400 | Invalid Bifrost table edit | Describe the table and send at least one effective change: nullable top-level custom columns to add, existing top-level custom columns to rename to unused names, or partition, sort, and Bloom lists. |
 | `WYRD_VALA_400_BIFROST_RESERVED_COLUMN` | 400 | Reserved system column name | Rename the column; workload_card_uid, subject_card_uid, run_id, sub_principal_id, act_principal_id, and every wyrd_ name are reserved. |
 | `WYRD_VALA_400_BIFROST_TENANT_ISOLATION_COLUMN_MISSING` | 400 | Tenant isolation column missing | Add the server-managed data_tenant_id Utf8 column to the physical table schema. |
 | `WYRD_VALA_400_BIFROST_UNDECLARED_FIELD` | 400 | Undeclared Bifrost field | Remove the key or declare it on the table; store open data in a Variant field. |
 | `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE` | 400 | Unsupported Bifrost type | Use a supported Bifrost column type; store open data in a Variant field. |
+| `WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM` | 400 | Expiration horizon below minimum | Send a horizon at least as long as the minimum reported for this table. |
+| `WYRD_VALA_400_EXPIRATION_HORIZON_INVALID` | 400 | Expiration horizon out of range | Send an amount from 1 to 36500 days or 1 to 1200 months. |
+| `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` | 400 | Table does not support expiration | List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy. |
 | `WYRD_VALA_400_FILTER_INVALID` | 400 | Query filter invalid | Correct the filter value; see the error detail for the offending field. |
 | `WYRD_VALA_400_INGEST_PROTO` | 400 | Invalid ingest request | Fix the ingest request fields and retry with a valid Wyrd ingest payload. |
 | `WYRD_VALA_400_OTLP_REQUEST_MALFORMED` | 400 | OTLP request body malformed | The OTLP request body could not be decoded. Verify the Content-Type matches the encoding (application/x-protobuf or application/json) and that the payload is a valid OTLP ExportRequest. |
 | `WYRD_VALA_400_PAGE_TOKEN_INVALID` | 400 | Page token invalid | Restart the query from page 1 without a page_token. |
 | `WYRD_VALA_400_QUERY_INVALID_SQL` | 400 | Invalid or unsupported query SQL | Submit a single SELECT statement, or one EXPLAIN [ANALYZE] of it; DDL/DML and unsupported constructs are rejected. |
+| `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED` | 400 | Query cannot be scoped to the Service | In a Service-scoped query read only tables with a workload_card_uid or subject_card_uid column, or run the query without Service scope. |
 | `WYRD_VALA_400_SCHEMA_PARSE` | 400 | Bifrost schema parse failed | Correct the column type or the row value so it satisfies the table's declared DataTypeSpec; declare a Variant field for open data. |
 | `WYRD_VALA_400_VARIANT_INVALID_JSON` | 400 | Invalid Variant JSON | Supply valid JSON text or a valid arrow.parquet.variant value for the Variant field; use try_parse_json in SQL to map invalid text to null. |
 | `WYRD_VALA_400_VARIANT_NUMERIC_OUT_OF_RANGE` | 400 | Variant numeric value out of range | Send integers within the signed 64-bit or Variant decimal range, or send the number as a string. |
@@ -9091,9 +9769,12 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_403_BIFROST_RESERVED_BUILTIN_WRITE` | 403 | Reserved built-in write denied | Write through the supported observation or audit API instead of directly targeting a reserved built-in table. |
 | `WYRD_VALA_403_BIFROST_TENANT_BINDING_MISSING` | 403 | No tenant binding for OLAP operation | Acquire a TenantConn for a valid tenant before writing or querying Bifrost tables. |
 | `WYRD_VALA_403_CARD_UNRESOLVED` | 403 | Card reference unresolved | Use a card_ref that resolves to a declared card in the current tenant. |
+| `WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED` | 403 | Table expiration is deployment-owned | This table's horizon is set by deployment configuration; ask the deployment operator to change it. |
 | `WYRD_VALA_403_QUERY_FORBIDDEN` | 403 | Query forbidden | The principal lacks bifrost_query:read for this table. |
 | `WYRD_VALA_403_QUERY_PEER_SECURITY` | 403 | Query peer security validation failed | Reject the peer attempt and investigate credential/fence/replay state. |
+| `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN` | 403 | Query profile forbidden | Reopen a profile you created, or ask for audit:read history authority; either way you must still hold read access to every table, Card, and payload the query read. |
 | `WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND` | 404 | Bifrost table not found | Create the table via the catalog API before writing or querying. |
+| `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND` | 404 | Query profile not found | Run the query again with profiling requested; a profile is retained only for the deployment's retention window and is not recorded when recording fails. |
 | `WYRD_VALA_404_RUNNING_QUERY_NOT_FOUND` | 404 | Running query not found | Verify the request identity or list currently running queries for the authenticated tenant. |
 | `WYRD_VALA_404_TRACE_NOT_FOUND` | 404 | Trace not found | Confirm the trace_id and that it falls within the queried time window. |
 | `WYRD_VALA_409_BIFROST_BATCH_CONFLICT` | 409 | Batch id already committed with different rows | Another batch already committed this batch_id with different rows. Read the table to learn what was accepted; send new rows under a new batch_id. |
@@ -9154,6 +9835,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VERIFICATION_404_APPROVAL_NOT_FOUND` | 404 | Verification approval not found | Read the execution and decide an approval_id listed in its approvals. |
 | `WYRD_VERIFICATION_404_BINDING_NOT_FOUND` | 404 | Verification binding not found | Read the owner Card's card.status.verification.binding_ids and retry with one of those binding IDs. |
 | `WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND` | 404 | Verification execution not found | Use the execution_id returned by POST /v1/verification/enqueue in the same tenant; a just-accepted execution may take a moment to become visible. |
+| `WYRD_VERIFICATION_404_FINDING_NOT_FOUND` | 404 | Verification finding not found | Read the execution's details: feedback targets a finding of its one valid retained report, by that report's producer step, fanout item and finding ID. |
 | `WYRD_VERIFICATION_404_PUBLICATION_NOT_FOUND` | 404 | Verification publication not found | List GET /v1/verification/executions/`{execution_id}`/publications and select a listed name with its exact producer attempt, item_index, and iteration_index. |
 | `WYRD_VERIFICATION_404_TARGET_NOT_FOUND` | 404 | Verification target not found | Use an active Verifier Card UID and an active subject Card UID declared in the caller's tenant. |
 | `WYRD_VERIFICATION_409_APPROVAL_NOT_PENDING` | 409 | Verification approval not pending | An accepted decision is final and an ended execution takes none: read the execution for the occurrence's status, and decide a pending occurrence of a current execution instead. |
@@ -9161,6 +9843,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VERIFICATION_409_BASELINE_NOT_READY` | 409 | Verification baseline not ready | Poll the Verifier Card's card.status.verification.baseline until it is ready, then retry. |
 | `WYRD_VERIFICATION_409_EVIDENCE_CONFLICT` | 409 | Verification evidence conflict | Accepted evidence is never replaced: republish the original content to replay its receipt, or publish the new content for a new commit. |
 | `WYRD_VERIFICATION_409_EVIDENCE_UNMATCHED` | 409 | Verification evidence unmatched | Check the input name and repository: publish only an input a Verifier bound to the connected repository declares with deferred: true. Nothing was retained, so publish again once a binding subscribes. |
+| `WYRD_VERIFICATION_409_FEEDBACK_CONFLICT` | 409 | Verification feedback conflict | Read the finding's feedback again and save against its current revision, or keep the newer feedback. |
 | `WYRD_VERIFICATION_409_SNAPSHOT_INCOMPLETE` | 409 | Verification snapshot incomplete | Check Bifrost publication for the named source executions, then submit a new turn to the group. |
 | `WYRD_VERIFICATION_409_VERIFIER_NOT_READY` | 409 | Verifier not ready | Poll the Verifier Card's card.status.verification.baseline until it is ready, then retry. |
 | `WYRD_VERIFICATION_413_INPUT_TOO_LARGE` | 413 | Verification input too large | Keep the request body and each evidence file within the Deployment's verification limits, or upload large files through verification.evidence and pass them by digest. |

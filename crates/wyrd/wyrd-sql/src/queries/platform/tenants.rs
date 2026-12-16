@@ -72,7 +72,23 @@ pub async fn tenant_by_id(
     .map_err(SqlError::from)
 }
 
-/// List the whole live tenant directory, newest first.
+/// Live tenants newest first after the tenant `$1` names, at most `$2` rows
+/// (all when `NULL`), on the live-directory order index.
+const LIST_TENANTS_SQL: &str = "
+    SELECT data_tenant_id, slug, display_name, status, plan,
+           created_at, updated_at, deleted_at
+      FROM platform.tenants
+     WHERE deleted_at IS NULL
+       AND ($1::uuid IS NULL OR (created_at, data_tenant_id) < (
+               SELECT a.created_at, a.data_tenant_id FROM platform.tenants a
+                WHERE a.data_tenant_id = $1 AND a.deleted_at IS NULL))
+     ORDER BY created_at DESC, data_tenant_id DESC
+     LIMIT $2";
+
+/// List the live tenant directory newest first, after the tenant `after`
+/// names, up to `limit` rows or all of them when `None`: `(created_at,
+/// data_tenant_id)` descending on the live-directory order index. An `after`
+/// naming no live tenant reads an empty page.
 ///
 /// Unlike [`list_active_tenant_ids`], which exists for background sweeps, this
 /// is the administrative view: every lifecycle state is included because an
@@ -81,15 +97,111 @@ pub async fn tenant_by_id(
 ///
 /// # Errors
 /// Returns [`SqlError::Query`] when Postgres rejects the directory read.
-pub async fn list_tenants(directory: &OperatorPool) -> Result<Vec<TenantRow>, SqlError> {
-    sqlx::query_as::<_, TenantRow>(
-        "SELECT data_tenant_id, slug, display_name, status, plan,
-                created_at, updated_at, deleted_at
-           FROM platform.tenants
-          WHERE deleted_at IS NULL
-          ORDER BY created_at DESC, data_tenant_id",
+pub async fn list_tenants(
+    directory: &OperatorPool,
+    after: Option<DataTenantId>,
+    limit: Option<i64>,
+) -> Result<Vec<TenantRow>, SqlError> {
+    sqlx::query_as::<_, TenantRow>(LIST_TENANTS_SQL)
+        .bind(after.map(|id| id.as_uuid()))
+        .bind(limit)
+        .fetch_all(directory.pool())
+        .await
+        .map_err(SqlError::from)
+}
+
+/// Count the live tenants whose status is `active`, on the active-status
+/// index.
+///
+/// # Errors
+/// Returns [`SqlError::Query`] when Postgres rejects the count.
+pub async fn count_active_tenants(directory: &OperatorPool) -> Result<i64, SqlError> {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM platform.tenants WHERE status = 'active' AND deleted_at IS NULL",
     )
-    .fetch_all(directory.pool())
+    .fetch_one(directory.pool())
     .await
     .map_err(SqlError::from)
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::{Json, Uuid};
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::LIST_TENANTS_SQL;
+
+    /// The node types of `plan` and every relation it scans sequentially.
+    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
+        let (mut types, mut scans) = (Vec::new(), Vec::new());
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            types.push(node["Node Type"].clone());
+            if node["Node Type"] == "Seq Scan" {
+                scans.push(node["Relation Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        (types, scans)
+    }
+
+    /// On the operator session, with 20,000 analyzed live and 2,000 deleted
+    /// tenants, a directory page,
+    /// first or continued, reads tenants newest first on the live-directory
+    /// order index and the resume key by its primary key: no sequential scan
+    /// and no sort.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan scans or sorts the directory.
+    #[tokio::test]
+    async fn tenant_pages_read_the_live_directory_in_index_order() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        sqlx::query("SET session_replication_role = replica")
+            .execute(&mut *seed)
+            .await
+            .expect("seeding skips triggers");
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "INSERT INTO platform.tenants
+                 (data_tenant_id, slug, display_name, status, created_at, deleted_at)
+             SELECT gen_random_uuid(), format('plan-%s', g), 'Plan', 'active',
+                    now() - g * interval '1 minute',
+                    CASE WHEN g % 11 = 0 THEN now() END
+               FROM generate_series(1, 22000) AS g
+             RETURNING data_tenant_id",
+        )
+        .fetch_all(&mut *seed)
+        .await
+        .expect("tenants seed");
+        sqlx::query("ANALYZE platform.tenants")
+            .execute(&mut *seed)
+            .await
+            .expect("analyze");
+
+        // Explained on the operator pool, the role and session the directory
+        // is read under in production, so its row policy is planned too.
+        let mut conn = fixture
+            .operator_pool()
+            .pool()
+            .acquire()
+            .await
+            .expect("operator conn");
+        for after in [None, Some(ids[ids.len() / 2])] {
+            let (Json(plan),): (Json<Value>,) = sqlx::query_as(AssertSqlSafe(format!(
+                "EXPLAIN (FORMAT JSON) {LIST_TENANTS_SQL}"
+            )))
+            .bind(after)
+            .bind(101_i64)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("tenant page explains");
+            let (types, scans) = shape(&plan);
+            assert!(scans.is_empty(), "{plan}");
+            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+        }
+    }
 }

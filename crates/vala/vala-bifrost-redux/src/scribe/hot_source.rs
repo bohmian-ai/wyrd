@@ -22,9 +22,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use parquet::arrow::arrow_reader::ArrowReaderMetadata;
-
-use crate::scan_sizing::{ScanScope, ScanSizer};
+use crate::scan_sizing::ScanScope;
 use crate::scribe::assembly::StagedMemberId;
 use crate::scribe::seal_key::SealKey;
 use crate::scribe::wal::WalLsn;
@@ -67,33 +65,41 @@ impl GenerationOrdinal {
     }
 }
 
+/// One staged run's footer and the logical schema its seal proved.
+#[derive(Debug, Clone)]
+pub struct RunFooter {
+    /// The run's Vortex footer.
+    pub footer: vortex::file::Footer,
+    /// The logical schema the run's seal records.
+    pub schema: arrow::datatypes::SchemaRef,
+}
+
 /// The footers of one staged member's runs, in run order.
 ///
 /// Read once, by [`crate::scribe::member_stager::preflight_run`] when the
 /// runs are staged or recovered, so the Scribe listing sizes a scan of them
-/// through [`ScanSizer`] without touching the disk.
+/// without touching the disk.
 #[derive(Debug, Clone, Default)]
-pub struct RunFooters(Arc<[ArrowReaderMetadata]>);
+pub struct RunFooters(Arc<[RunFooter]>);
 
 impl RunFooters {
     /// Wraps the footers of a member's runs, in run order.
     #[must_use]
-    pub fn new(footers: Vec<ArrowReaderMetadata>) -> Self {
+    pub fn new(footers: Vec<RunFooter>) -> Self {
         Self(footers.into())
     }
 
-    /// Returns the bytes `scope` reads from the runs, each sized by
-    /// [`ScanSizer::footer_size`] under the first run's Arrow schema, which
-    /// every run of one member shares; no runs read no bytes.
+    /// Returns the uncompressed bytes of the columns `scope` covers in the
+    /// runs, from each run's footer; no runs read no bytes.
+    ///
+    /// A Vortex run is one unit with no row groups, so every run counts.
     #[must_use]
     pub fn scoped_bytes(&self, scope: &ScanScope) -> u64 {
-        let Some(first) = self.0.first() else {
-            return 0;
-        };
-        let sizer = ScanSizer::new(scope, first.schema());
         self.0
             .iter()
-            .map(|run| sizer.footer_size(run.metadata()).bytes)
+            .map(|run| {
+                crate::vortex::evidence::column_bytes(&run.footer, |name| scope.covers(name))
+            })
             .fold(0_u64, u64::saturating_add)
     }
 }

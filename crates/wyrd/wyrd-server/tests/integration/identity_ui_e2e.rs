@@ -11,7 +11,7 @@
 //! the first in front of replica A over loopback HTTP, the second in front of
 //! replica B only through a Node TLS terminator whose certificate the
 //! repository's test CA issues and the BFF trusts — and runs the Vitest HTTP journey
-//! `src/lib/server/auth/production-auth.integration.test.ts` against them. The
+//! `app/lib/server/auth/production-auth.integration.test.ts` against them. The
 //! journey drives both BFFs over HTTP like a browser behind a TCP load
 //! balancer, reaching every `/auth/*` route only through a BFF's public
 //! origin; no Vitest mock stands in for the BFF or the server. Rust owns every
@@ -38,7 +38,10 @@ use std::time::Duration;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 use wyrd_testing::bifrost::peer_ca::BifrostPeerCa;
+use wyrd_testing::github::{GithubAppMock, PullRequest};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
+
+use super::pg_github_pull_requests::{INSTALLATION, REPOSITORY, install};
 
 /// Keycloak realm issuer the lane's compose service serves.
 fn keycloak_issuer() -> String {
@@ -190,7 +193,7 @@ async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
         origin,
         None,
         // The client-address settings the official entrypoint passes its BFF:
-        // adapter-node reads the visitor from the header the server trusts.
+        // its entry reads the visitor from the header the server trusts.
         &[
             ("WYRD_CLIENT_ADDRESS_HEADER", CLIENT_ADDRESS_HEADER),
             ("ADDRESS_HEADER", CLIENT_ADDRESS_HEADER),
@@ -204,11 +207,15 @@ async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
         .expect("client builds");
     for visitor in ["198.51.100.31", "198.51.100.32"] {
         client
-            .post(format!("{}/t/{tenant}/login?/password", bff.url))
+            .post(format!("{}/t/{tenant}/login", bff.url))
             .header("origin", origin)
             .header(CLIENT_ADDRESS_HEADER, visitor)
             .header("x-forwarded-for", "203.0.113.9")
-            .form(&[("username", "nobody"), ("password", "not-the-password")])
+            .form(&[
+                ("intent", "password"),
+                ("username", "nobody"),
+                ("password", "not-the-password"),
+            ])
             .send()
             .await
             .expect("the BFF answers the sign-in action");
@@ -619,7 +626,7 @@ async fn production_ui_bff_journey() {
             "exec",
             "vitest",
             "run",
-            "src/lib/server/auth/production-auth.integration.test.ts",
+            "app/lib/server/auth/production-auth.integration.test.ts",
         ])
         .env("WYRD_UI_INTEGRATION", "1")
         .env("WYRD_UI_JOURNEY", fixture.to_string());
@@ -678,13 +685,587 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
         .to_owned()
 }
 
+/// Settings → Usage in a real Chromium through a production BFF in front of
+/// one bound Wyrd server.
+///
+/// A seeded tenant's administrator writes three labels of 6 logical bytes
+/// through the SDK and the pod records their usage. The Vitest journey
+/// `app/lib/server/usage.integration.test.ts` signs in on the tenant's API key
+/// page as a member holding only `usage:read` and asserts the exact totals and
+/// export, the legend selection across Table and Chart, one page-data load per
+/// month change and none per view change, the refusal of a viewer, and the
+/// session's tenant boundary. The
+/// host then makes the deployment's accounting unreadable and runs the
+/// journey's `unavailable` phase, which must show the outage, never zero.
+///
+/// # Panics
+/// Panics when setup fails or either Vitest phase does not pass.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a built UI; run via `mise run test:identity:ui`"]
+async fn usage_ui_journey() {
+    use wyrd_client::bifrost::{BifrostOptions, Correlation, TableConfig};
+    use wyrd_client::config::ClientConfig;
+    use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
+    use wyrd_client::{Bifrost, WyrdClient};
+
+    let host = format!("localhost:{}", free_port());
+    let origin = format!("http://{host}");
+    let srv = WyrdTestServerBuilder::default()
+        .start_bound()
+        .await
+        .expect("server starts");
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+    let tenant = srv.seed_tenant("ui-usage").await.expect("tenant seeds");
+    srv.seed_tenant("ui-usage-other")
+        .await
+        .expect("tenant seeds");
+    let key = |bootstrap: wyrd_testing::Bootstrap| {
+        bootstrap
+            .api_key()
+            .expect("a service has a key")
+            .expose_secret()
+            .to_owned()
+    };
+    let admin_key = key(srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-admin", &["admin"])
+        .await
+        .expect("admin bootstraps"));
+    let viewer_key = key(srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-viewer", &["viewer"])
+        .await
+        .expect("viewer bootstraps"));
+    // A member holding only `usage:read`, granted as the administrator grants one.
+    let reader = srv
+        .bootstrap_service_in_tenant(tenant, "ui-usage-reader", &[])
+        .await
+        .expect("a member bootstraps");
+    let token = access_token(&server, &admin_key).await;
+    call(
+        &server,
+        &host,
+        &token,
+        reqwest::Method::PUT,
+        "/v1/access/roles/usage_reader",
+        json!({ "operations": [{ "resource": "usage", "action": "read" }] }),
+    )
+    .await;
+    call(
+        &server,
+        &host,
+        &token,
+        reqwest::Method::POST,
+        "/v1/access/bindings",
+        json!({
+            "subject": { "principal": { "id": reader.id(), "kind": "service" } },
+            "role": "usage_reader",
+            "scope": "all",
+        }),
+    )
+    .await;
+    let reader_key = key(reader);
+    let admin = WyrdClient::with_config(ClientConfig {
+        http: HttpConfig {
+            base_url: server.clone(),
+            ..HttpConfig::default()
+        },
+        grpc: GrpcConfig {
+            endpoint: srv.grpc_url().expect("bound server has a gRPC URL"),
+            ..GrpcConfig::default()
+        },
+        credential: Some(admin_key.clone().into()),
+        ..ClientConfig::default()
+    })
+    .expect("client builds");
+    let labels = Bifrost::connect_with(
+        &admin,
+        BifrostOptions {
+            table: Some(
+                TableConfig::from_json_schema(
+                    "bifrost.datasets.usage_labels",
+                    &json!({
+                        "type": "object",
+                        "properties": { "label": { "type": "string" } },
+                        "required": ["label"],
+                    }),
+                )
+                .expect("table declares"),
+            ),
+            ..BifrostOptions::default()
+        },
+    )
+    .await
+    .expect("writer connects");
+    labels.register().await.expect("table registers");
+    for label in ["a", "bb", "ccc"] {
+        labels
+            .insert(
+                serde_json::to_vec(&json!({ "label": label })).expect("row encodes"),
+                Correlation::default(),
+            )
+            .expect("row inserts");
+    }
+    labels.shutdown().await.expect("writer drains");
+    srv.project_usage().await.expect("usage is recorded");
+
+    let bff = start_bff(&server, &origin, None, &[]).await;
+    let fixture = json!({
+        "origin": origin,
+        "bff": bff.url,
+        "tenant": "ui-usage",
+        "otherTenant": "ui-usage-other",
+        "adminKey": admin_key,
+        "viewerKey": viewer_key,
+        "readerKey": reader_key,
+    });
+    let phase = |name: &str| {
+        let mut vitest = Command::new("pnpm");
+        vitest
+            .current_dir(ui_dir())
+            .args([
+                "exec",
+                "vitest",
+                "run",
+                "app/lib/server/usage.integration.test.ts",
+                "-t",
+                &format!("^{name}:"),
+            ])
+            .env("WYRD_UI_INTEGRATION", "1")
+            .env("WYRD_UI_USAGE", fixture.to_string());
+        vitest
+    };
+    let run = |mut vitest: Command| async move {
+        tokio::task::spawn_blocking(move || vitest.status())
+            .await
+            .expect("vitest task joins")
+            .expect("vitest runs")
+    };
+    let available = run(phase("available")).await;
+    sqlx::query("DELETE FROM vala.usage_accounting")
+        .execute(srv.operator_pool().pool())
+        .await
+        .expect("accounting becomes unreadable");
+    let unavailable = run(phase("unavailable")).await;
+    drop(bff);
+    srv.shutdown().await.expect("server shuts down");
+    assert!(
+        available.success(),
+        "the usage UI journey failed: {available}"
+    );
+    assert!(
+        unavailable.success(),
+        "the unavailable usage UI journey failed: {unavailable}"
+    );
+}
+
+/// The password of each board tenant's local User, `<service>-human`.
+const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
+
+/// One board tenant's seed: its route key, the service its records name,
+/// its Verifier's name, and how many logs and executions it holds.
+struct BoardSeed {
+    tenant: &'static str,
+    service: &'static str,
+    severity: &'static str,
+    verifier: &'static str,
+    records: usize,
+}
+
+/// POST `body` to `path` as `token` under a fresh idempotency key and return
+/// the JSON reply.
+///
+/// # Panics
+/// Panics when the request fails or does not succeed.
+async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
+    let response = reqwest::Client::new()
+        .post(format!("{server}{path}"))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .header("Idempotency-Key", uuid::Uuid::now_v7().to_string())
+        .json(&body)
+        .send()
+        .await
+        .expect("server answers");
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "{path} returned {status}: {body}");
+    body
+}
+
+/// Seed one board tenant through public HTTP: `records` OTLP log records,
+/// one every 30 seconds back from `now_ns`, alternating `seed.severity` and
+/// `ERROR` past the first, a root span of its own trace at each record's
+/// instant, named like it and alternating `OK` and `ERROR` the same way,
+/// `records` direct verifications of its
+/// Verifier against version 1.0.0 of its Prompt (which also has a 2.0.0),
+/// failing every third, up to 51 refused Gateway calls each naming its own
+/// model, a local password User `<service>-human` holding
+/// `viewer`, and one saved Dashboard over its logs whose
+/// authored panel order (trend, total, errors) differs from its saved visual
+/// order (total and errors above trend); its Verifier then gains a 2.0.0.
+/// Returns the tenant and its journey fixture entry: route key, service,
+/// Verifier, record count, admin key, the verified Prompt's 1.0.0 uid and
+/// the Dashboard's id.
+///
+/// # Panics
+/// Panics when any seed write is refused.
+async fn seed_board(
+    srv: &WyrdTestServer,
+    server: &str,
+    seed: &BoardSeed,
+    now_ns: i64,
+) -> (wyrd_spec::ids::DataTenantId, Value) {
+    let tenant = srv.seed_tenant(seed.tenant).await.expect("tenant seeds");
+    for (namespace, table) in [("traces", "spans"), ("logs", "records")] {
+        srv.ensure_builtin_table_for_test(tenant, namespace, table)
+            .await
+            .expect("signal table provisions");
+    }
+    let admin_key = srv
+        .bootstrap_service_in_tenant(tenant, &format!("{}-admin", seed.tenant), &["admin"])
+        .await
+        .expect("admin bootstraps")
+        .api_key()
+        .expect("a service has a key")
+        .expose_secret()
+        .to_owned();
+    let records: Vec<Value> = (0..seed.records)
+        .map(|index| {
+            let severity = if index % 2 == 1 {
+                "ERROR"
+            } else {
+                seed.severity
+            };
+            json!({
+                "timeUnixNano": (now_ns - 30_000_000_000 * i64::try_from(index + 1).expect("a seeded record index fits i64")).to_string(),
+                "severityText": severity,
+                "body": { "stringValue": format!("{}-{index:03}", seed.service) },
+            })
+        })
+        .collect();
+    let logs = reqwest::Client::new()
+        .post(format!("{server}/v1/logs"))
+        .header("x-wyrd-api-key", &admin_key)
+        .json(&json!({ "resourceLogs": [{
+            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": seed.service } }] },
+            "scopeLogs": [{ "scope": { "name": "board" }, "logRecords": records }],
+        }] }))
+        .send()
+        .await
+        .expect("OTLP answers");
+    assert!(logs.status().is_success(), "logs ingest: {}", logs.status());
+    // One root span per record, at the same instant: its own trace, named
+    // like the record, `index + 1` ms long, and an error past the first
+    // alternate one.
+    let spans: Vec<Value> = (0..seed.records)
+        .map(|index| {
+            let ordinal = i64::try_from(index + 1).expect("a seeded span index fits i64");
+            let start = now_ns - 30_000_000_000 * ordinal;
+            json!({
+                "traceId": format!("{:016x}{:016x}", seed.service.len(), index + 1),
+                "spanId": format!("{:016x}", index + 1),
+                "name": format!("{}-{index:03}", seed.service),
+                "kind": 2,
+                "startTimeUnixNano": start.to_string(),
+                "endTimeUnixNano": (start + 1_000_000 * ordinal).to_string(),
+                "status": { "code": if index % 2 == 1 { 2 } else { 1 } },
+            })
+        })
+        .collect();
+    let traces = reqwest::Client::new()
+        .post(format!("{server}/v1/traces"))
+        .header("x-wyrd-api-key", &admin_key)
+        .json(&json!({ "resourceSpans": [{
+            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": seed.service } }] },
+            "scopeSpans": [{ "scope": { "name": "board" }, "spans": spans }],
+        }] }))
+        .send()
+        .await
+        .expect("OTLP answers");
+    assert!(
+        traces.status().is_success(),
+        "traces ingest: {}",
+        traces.status()
+    );
+
+    let token = access_token(server, &admin_key).await;
+    post(
+        server,
+        &token,
+        "/v1/principals/users",
+        json!({
+            "username": format!("{}-human", seed.service),
+            "password": BOARD_HUMAN_PASSWORD,
+            "assignments": [{ "role": "viewer", "scope": "all" }],
+        }),
+    )
+    .await;
+    // Each refused Gateway call still records its requested model, so 51
+    // models give Gateway Overview's 50-row model table a second page.
+    for index in 0..seed.records.min(51) {
+        let answer = reqwest::Client::new()
+            .post(format!("{server}/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(
+                &json!({ "model": format!("board/m{index:02}"), "max_completion_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }] }),
+            )
+            .send()
+            .await
+            .expect("gateway answers");
+        assert_eq!(
+            answer.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "an undeployed model is refused"
+        );
+    }
+    let prompt = |version: &str| {
+        json!({ "apiVersion": "wyrd/v1", "kind": "Prompt",
+            "metadata": { "name": format!("{}-prompt", seed.service), "version": version },
+            "spec": { "provider": "openai", "model": "gpt-4o", "messages": [{ "role": "user", "content": version }] },
+            "artifacts": [] })
+    };
+    let subject = post(
+        server,
+        &token,
+        "/v1/cards",
+        json!({ "submissions": [prompt("1.0.0")] }),
+    )
+    .await;
+    let verifier = post(server, &token, "/v1/cards", json!({ "submissions": [
+        { "apiVersion": "wyrd/v1", "kind": "Verifier",
+          "metadata": { "name": seed.verifier, "version": "1.0.0" },
+          "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
+              "id": "answer-is-one", "statement": "The answer is one.",
+              "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": 1 } }] },
+          "artifacts": [] },
+    ] })).await;
+    post(
+        server,
+        &token,
+        "/v1/cards",
+        json!({ "submissions": [prompt("2.0.0")] }),
+    )
+    .await;
+    let uid = |declared: Value| {
+        declared["outcomes"][0]["card_ref"]["uid"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no uid in {declared}"))
+            .to_owned()
+    };
+    let (subject, verifier) = (uid(subject), uid(verifier));
+    for index in 0..seed.records {
+        post(server, &token, "/v1/verification/execute", json!({
+            "verifier_card_uid": verifier,
+            "card_uid": subject,
+            "inputs": { "answer": { "kind": "json", "value": if index % 3 == 2 { 2 } else { 1 } } },
+        })).await;
+    }
+    // A later version of the Verifier, so an execution's Card link must pin the one it ran.
+    post(server, &token, "/v1/cards", json!({ "submissions": [
+        { "apiVersion": "wyrd/v1", "kind": "Verifier",
+          "metadata": { "name": seed.verifier, "version": "2.0.0" },
+          "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
+              "id": "answer-is-one", "statement": "The answer is one.",
+              "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": 1 } }] },
+          "artifacts": [] },
+    ] })).await;
+    let window = "time_unix_nano >= $1::timestamptz AND time_unix_nano < $2::timestamptz";
+    let ranged = json!([{ "binding": "range_start" }, { "binding": "range_end" }]);
+    let stat = |sql: String| {
+        json!({ "inline": { "visualization": { "type": "stat", "y": "records" },
+            "query": { "inline": { "sql": sql, "parameters": ranged } } } })
+    };
+    let panels = json!([
+        { "id": "trend", "title": "Records per bucket", "layout": { "x": 0, "y": 6, "w": 12, "h": 6 },
+          "chart": { "inline": { "visualization": { "type": "timeseries", "x": "at", "y": ["records"] },
+            "query": { "inline": {
+                "sql": format!("SELECT date_bin($3::interval, time_unix_nano, $1::timestamptz) AS at, count(*) AS records FROM bifrost.logs.records WHERE {window} GROUP BY 1 ORDER BY at"),
+                "parameters": [{ "binding": "range_start" }, { "binding": "range_end" }, { "binding": "bucket" }] } } } } },
+        { "id": "total", "title": "Records in range", "layout": { "x": 0, "y": 0, "w": 6, "h": 6 },
+          "chart": stat(format!("SELECT count(*) AS records FROM bifrost.logs.records WHERE {window}")) },
+        { "id": "errors", "title": "Errors in range", "layout": { "x": 6, "y": 0, "w": 6, "h": 6 },
+          "chart": stat(format!("SELECT count(*) AS records FROM bifrost.logs.records WHERE {window} AND severity_text = 'ERROR'")) },
+    ]);
+    let dashboard = post(server, &token, "/v1/analytics/assets", json!({
+        "title": format!("{} board", seed.service),
+        "definition": { "kind": "dashboard", "spec": { "default_range": { "last": "1h" }, "panels": panels } },
+    })).await;
+    let dashboard = dashboard["summary"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no dashboard id in {dashboard}"))
+        .to_owned();
+    let fixture = json!({
+        "key": seed.tenant, "service": seed.service, "verifier": seed.verifier,
+        "records": seed.records, "adminKey": admin_key, "prompt": subject, "dashboard": dashboard,
+    });
+    (tenant, fixture)
+}
+
+/// The two heads pull request 7 of `acme/policy` has had, oldest first.
+const PULL_HEADS: [&str; 2] = [
+    "aaaaaaa000000000000000000000000000000001",
+    "bbbbbbb000000000000000000000000000000002",
+];
+
+/// Connect `tenant` (route key `slug`) to the GitHub mock's `acme/policy`,
+/// declare a Repository binding the queued Verifier `pr-review` to its pull
+/// requests, open pull request 7 at the first of [`PULL_HEADS`] and push the
+/// second, so the pull request has two review generations: the first's
+/// execution superseded, the second's queued.
+///
+/// # Panics
+/// Panics when the connection, declaration or a delivery is refused.
+async fn seed_pull_request(
+    srv: &WyrdTestServer,
+    server: &str,
+    mock: &GithubAppMock,
+    tenant: wyrd_spec::ids::DataTenantId,
+    slug: &str,
+    admin_key: &str,
+) {
+    install(srv, mock, tenant, slug, &format!("{slug}-github-admin")).await;
+    let dir = tempfile::tempdir().expect("checkout creates");
+    std::fs::write(
+        dir.path().join("pr-review.yaml"),
+        "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: pr-review\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: approves\n      statement: The answer is approve\n      check: {kind: assert, path: inputs.answer, operator: equals, expected: approve}\n",
+    )
+    .expect("verifier file writes");
+    std::fs::write(
+        dir.path().join("policy.yaml"),
+        format!("apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.0\nspec:\n  repository_id: \"{REPOSITORY}\"\n  verified_by:\n    - verifier: ./pr-review.yaml\n      runs_on: {{kind: pull_request}}\n"),
+    )
+    .expect("policy file writes");
+    let input = wyrd_loader::build_declaration_input(
+        wyrd_loader::load(&dir.path().join("policy.yaml")).expect("policy loads"),
+    )
+    .expect("declaration input builds");
+    let token = access_token(server, admin_key).await;
+    post(
+        server,
+        &token,
+        "/v1/cards",
+        serde_json::to_value(input.to_declare_card_request()).expect("request serializes"),
+    )
+    .await;
+    mock.set_pull_request(
+        REPOSITORY,
+        7,
+        PullRequest::open(
+            REPOSITORY,
+            "base000000000000000000000000000000000000",
+            PULL_HEADS[0],
+        ),
+    );
+    for (action, head) in [("opened", PULL_HEADS[0]), ("synchronize", PULL_HEADS[1])] {
+        mock.edit_pull_request(REPOSITORY, 7, |pull| head.clone_into(&mut pull.head_sha));
+        let payload = mock.pull_request_event(INSTALLATION, REPOSITORY, 7, action);
+        let (status, _) = mock
+            .deliver_new(server, "pull_request", &payload)
+            .await
+            .expect("delivery sends");
+        assert_eq!(status.as_u16(), 202, "{action} is accepted");
+    }
+}
+
+/// The Verify and Observe board journey: a real Chromium at the public
+/// origin of a production BFF, which the Vitest journey starts in front of a
+/// recording proxy to one bound Wyrd server, over two workspaces whose
+/// filters match and whose seeded records differ.
+///
+/// `board-a` holds 70 logs, 70 single-span traces and 70 executions, more
+/// than one 50-row page; `board-b` holds 3 of each, so each read budget is observed at two sizes,
+/// and is connected to the GitHub App mock, whose pull request 7 holds two
+/// review generations. Every record is written through public HTTP (OTLP
+/// logs and traces, Card declaration, direct verification and GitHub webhook
+/// deliveries), and the Vitest journey
+/// `app/lib/board.integration.test.ts` ingests more logs while Live holds.
+///
+/// # Panics
+/// Panics when setup fails or the Vitest journey does not pass.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a built UI; run via `mise run test:board:ui`"]
+async fn board_ui_journey() {
+    let host = format!("localhost:{}", free_port());
+    let origin = format!("http://{host}");
+    let mock = GithubAppMock::start().expect("the GitHub mock starts");
+    mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
+    mock.add_user("octo", &[INSTALLATION]);
+    mock.sign_in("octo");
+    mock.install_target(INSTALLATION);
+    let srv = WyrdTestServerBuilder::default()
+        .with_github_app_for_test(&mock)
+        .start_bound()
+        .await
+        .expect("server starts");
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+    let now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after the epoch")
+            .as_nanos(),
+    )
+    .expect("now fits in i64 nanoseconds");
+    let seeds = [
+        BoardSeed {
+            tenant: "board-a",
+            service: "alpha",
+            severity: "INFO",
+            verifier: "alpha-verifier",
+            records: 70,
+        },
+        BoardSeed {
+            tenant: "board-b",
+            service: "beta",
+            severity: "WARN",
+            verifier: "beta-verifier",
+            records: 3,
+        },
+    ];
+    let mut tenants = Vec::new();
+    for seed in &seeds {
+        let (tenant, fixture) = seed_board(&srv, &server, seed, now_ns).await;
+        tenants.push((tenant, fixture));
+    }
+    let (pulled, pulled_fixture) = &tenants[1];
+    seed_pull_request(
+        &srv,
+        &server,
+        &mock,
+        *pulled,
+        seeds[1].tenant,
+        pulled_fixture["adminKey"].as_str().expect("admin key"),
+    )
+    .await;
+    let tenants: Vec<Value> = tenants.into_iter().map(|(_, fixture)| fixture).collect();
+    srv.flush_bifrost().await.expect("seeded records flush");
+
+    let fixture = json!({ "origin": origin, "server": server, "seededAt": now_ns.to_string(), "humanPassword": BOARD_HUMAN_PASSWORD, "pullHeads": PULL_HEADS, "tenants": tenants });
+    let mut vitest = Command::new("pnpm");
+    vitest
+        .current_dir(ui_dir())
+        .args(["exec", "vitest", "run", "app/lib/board.integration.test.ts"])
+        .env("WYRD_UI_INTEGRATION", "1")
+        .env("WYRD_UI_BOARD", fixture.to_string());
+    if let Some(filter) = std::env::var("WYRD_UI_BOARD_FILTER")
+        .ok()
+        .filter(|f| !f.is_empty())
+    {
+        vitest.args(["-t", &filter]);
+    }
+    let status = tokio::task::spawn_blocking(move || vitest.status())
+        .await
+        .expect("vitest task joins")
+        .expect("vitest runs");
+    srv.shutdown().await.expect("server shuts down");
+    assert!(status.success(), "the board UI journey failed: {status}");
+}
+
 /// The production onboarding UI journey: a real Chromium at the public
 /// origin of a production BFF in front of one bound Wyrd server, with the
 /// repository Mailpit as the deployment's mail relay, and the journey's own
 /// fake Google and fake Turnstile Siteverify as the deployment's provider
 /// endpoints.
 ///
-/// The Vitest journey `src/lib/server/auth/onboarding.integration.test.ts`
+/// The Vitest journey `app/lib/server/auth/onboarding.integration.test.ts`
 /// configures the relay and signup through the platform API with the
 /// operator token, then drives the root, signup, email-proof, workspace,
 /// discovery, recovery-contact and reset pages, and Google and challenged
@@ -739,7 +1320,7 @@ async fn onboarding_ui_journey() {
             "exec",
             "vitest",
             "run",
-            "src/lib/server/auth/onboarding.integration.test.ts",
+            "app/lib/server/auth/onboarding.integration.test.ts",
         ])
         .env("WYRD_UI_INTEGRATION", "1")
         .env("WYRD_UI_ONBOARDING", fixture.to_string());
@@ -766,6 +1347,8 @@ struct Visit {
     location: Option<String>,
     /// Every raw `Set-Cookie` header.
     set_cookies: Vec<String>,
+    /// Whether React Router answered it as route data (`X-Remix-Response`).
+    router_data: bool,
     /// The response body as text.
     body: String,
 }
@@ -855,11 +1438,13 @@ impl NginxBrowser {
                 self.cookies.insert(name.to_owned(), value.to_owned());
             }
         }
+        let router_data = response.headers().contains_key("x-remix-response");
         let body = response.text().await.unwrap_or_default();
         Visit {
             status,
             location,
             set_cookies,
+            router_data,
             body,
         }
     }
@@ -918,7 +1503,8 @@ async fn published_origin(app: &str) -> String {
 /// the credential, then as a browser begins SSO on the sign-in page, signs in
 /// at Keycloak, completes Wyrd's callback, uses the session on pages and
 /// directly on `/v1`, is refused a replayed callback and foreign-origin
-/// mutations, keeps the session across a container restart, and logs out.
+/// mutations, signs in to the platform console and navigates it through its
+/// route data, keeps the session across a container restart, and logs out.
 ///
 /// # Panics
 /// Panics when the fixture is missing or any step fails.
@@ -960,7 +1546,9 @@ async fn production_ui_nginx_journey() {
         page.body.contains("Sign in with SSO"),
         "the sign-in page renders"
     );
-    let begun = browser.go("/t/acme/login?/sso", Some(&[]), None).await;
+    let begun = browser
+        .go("/t/acme/login", Some(&[("intent", "sso")]), None)
+        .await;
     assert_eq!(
         begun.status,
         reqwest::StatusCode::SEE_OTHER,
@@ -1047,10 +1635,84 @@ async fn production_ui_nginx_journey() {
         "{}",
         refused.body
     );
+    // React Router refuses a cross-site page post before any action runs.
     let csrf = browser
-        .go("/t/acme/settings?/deactivate", Some(&[]), evil)
+        .go(
+            "/t/acme/settings/sign-in",
+            Some(&[("intent", "deactivate")]),
+            evil,
+        )
         .await;
-    assert_eq!(csrf.status, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        csrf.status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "{}",
+        csrf.body
+    );
+    let kept = browser
+        .go("/v1/identity/oidc/connections", None, None)
+        .await;
+    assert_eq!(
+        kept.body, connections.body,
+        "the refused post changed nothing"
+    );
+
+    // The platform console signs in on its page and navigates by its data route.
+    let mut console = NginxBrowser::new(&origin);
+    let entered = console
+        .go(
+            "/platform",
+            Some(&[("username", "acme-admin"), ("password", "acme-admin-local")]),
+            None,
+        )
+        .await;
+    assert_eq!(
+        entered.location.as_deref(),
+        Some("/platform/ui"),
+        "{}",
+        entered.body
+    );
+    let console_session = console
+        .cookies
+        .get("wyrd_platform_session")
+        .expect("the console session is set")
+        .clone();
+    // nginx's exact console data locations reach the BFF, not the Rust `/platform` API.
+    for path in ["/platform.data", "/platform/ui.data"] {
+        let entry = console.go(path, None, None).await;
+        assert!(
+            entry.router_data,
+            "{path} answered from the server: {}",
+            entry.body
+        );
+        assert!(
+            entry.status.is_success(),
+            "{path}: {} {}",
+            entry.status,
+            entry.body
+        );
+    }
+    let navigated = console.go("/platform/ui/workspaces.data", None, None).await;
+    assert!(navigated.router_data, "{}", navigated.body);
+    assert_eq!(
+        navigated.status,
+        reqwest::StatusCode::OK,
+        "{}",
+        navigated.body
+    );
+    assert!(navigated.body.contains("acme"), "{}", navigated.body);
+    assert!(
+        !navigated.body.contains(&console_session),
+        "route data never carries the console session"
+    );
+    let unsigned = NginxBrowser::new(&origin)
+        .go("/platform/ui/workspaces.data", None, None)
+        .await;
+    assert!(
+        !unsigned.body.contains("acme"),
+        "route data needs a console session: {}",
+        unsigned.body
+    );
 
     // The session outlives a restart of the whole container: Rust keeps it in Postgres.
     // The forwarder shares the app's network namespace, so it restarts after it.
@@ -1067,7 +1729,11 @@ async fn production_ui_nginx_journey() {
 
     // Logout revokes this session at once and clears its cookie.
     let logout = browser
-        .go("/?/logout", Some(&[("tenantKey", "acme")]), None)
+        .go(
+            "/t/acme/settings/account",
+            Some(&[("intent", "logout")]),
+            None,
+        )
         .await;
     assert_eq!(logout.location.as_deref(), Some("/t/acme/login"));
     assert!(!browser.cookies.contains_key("wyrd_session_acme"));

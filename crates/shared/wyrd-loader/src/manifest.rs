@@ -69,12 +69,35 @@ pub(crate) fn manifest_of(
             relative_path: relative_path.clone(),
             sha256: Some(sha256),
             size_bytes: Some(size_bytes),
-            content_type: None,
+            content_type: infer_content_type(&path).map(str::to_owned),
         });
         sources.insert(relative_path, path);
     }
 
     Ok(ArtifactManifest { entries, sources })
+}
+
+/// Infer a standard media type from `path`'s extension when known.
+fn infer_content_type(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "avif" => Some("image/avif"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        "csv" => Some("text/csv"),
+        "json" => Some("application/json"),
+        "jsonl" => Some("application/jsonl"),
+        "html" | "htm" => Some("text/html"),
+        "txt" | "log" => Some("text/plain"),
+        "md" | "markdown" => Some("text/markdown"),
+        "yaml" | "yml" => Some("application/yaml"),
+        _ => None,
+    }
 }
 
 /// Every regular file below `root`, recursively.

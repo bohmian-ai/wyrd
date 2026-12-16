@@ -116,6 +116,10 @@ pub(crate) struct PullRequestSide {
 pub(crate) struct PullRequestRepository {
     /// Stable repository id.
     pub(crate) id: u64,
+    /// The repository's current `owner/name`; GitHub omits it for a
+    /// deleted fork.
+    #[serde(default)]
+    pub(crate) full_name: Option<String>,
 }
 
 /// `GET /repositories/{id}/pulls/{number}` body, as far as Wyrd reads it:
@@ -124,6 +128,8 @@ pub(crate) struct PullRequestRepository {
 pub(crate) struct PullRequestBody {
     /// `open` or `closed`.
     pub(crate) state: String,
+    /// The pull request's current title.
+    pub(crate) title: String,
     /// Whether it is a draft.
     #[serde(default)]
     pub(crate) draft: bool,

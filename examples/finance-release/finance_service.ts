@@ -12,9 +12,9 @@ export const Release = z.object({
 });
 export type Release = z.infer<typeof Release>;
 
-// The company sharing policy, uploaded from this directory with its text
-// extracted so the judge can read it.
-const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-policy.pdf").extract(true);
+// The company sharing policy, uploaded from this directory as is; the server
+// reads the PDF's pages for the judge.
+const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-policy.pdf");
 
 // `policy-judge`: a model that reads the policy with `fs.read` and returns a
 // verdict on the report. Its model calls go through the `openai` gateway
@@ -22,7 +22,7 @@ const policy = Artifact.fromPath("company-sharing-policy", "company-sharing-poli
 const policyJudge = new Agent("policy-judge", {
   prompt: Prompt.openaiChat("gpt-4o", {
     messages:
-      "Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the company sharing " +
+      "Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the company sharing " +
       "policy permits sharing this report with this recipient for this purpose, " +
       "citing the report and the policy line you apply. Purpose: {{purpose}} " +
       "Report: {{report}} Recipient: {{recipient}}",
@@ -35,7 +35,7 @@ const policyJudge = new Agent("policy-judge", {
 
 const followsPolicy = Check.agent(policyJudge)
   .inputs({ purpose: "inputs.purpose", report: "inputs.report", recipient: "inputs.recipient" })
-  .addWorkspace("/inputs/company-sharing-policy.pdf.json", policy.file("extracted/company-sharing-policy.pdf.json"));
+  .addWorkspace("/inputs/company-sharing-policy.pdf", policy.file("company-sharing-policy.pdf"));
 
 // ANCHOR: verifier
 const releaseCheck = new Verifier("release-check", {

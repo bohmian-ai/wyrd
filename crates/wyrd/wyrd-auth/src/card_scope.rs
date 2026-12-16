@@ -126,7 +126,7 @@ fn children(row: &ParsedCardRow, depth: usize) -> Vec<(CardRef, usize)> {
 
 /// The one refusal for every unusable selected root, so unknown and foreign
 /// roots are indistinguishable.
-fn refused_root(root_uid: &CardUid) -> WyrdError {
+pub(crate) fn refused_root(root_uid: &CardUid) -> WyrdError {
     WyrdError::WorkloadUidRefused {
         message: format!("workload root {root_uid} cannot be used by this account"),
         details: json!({ "workload_uid": root_uid }),

@@ -50,7 +50,7 @@ pub use wyrd_spec::storage::DownloadInitResponse;
 /// The wire shapes [`Execution`]'s inspection and cancellation exchange.
 pub use wyrd_spec::verification::execution::{
     ApprovalDecision, ApprovalOccurrenceState, ApprovalReceipt, ApprovalStatus,
-    CancelExecutionResponse, ExecutionInvocation, ExecutionPageQuery, HistoryProjection,
+    CancelExecutionResponse, ExecutionInvocation, ExecutionPageQuery, HistoryProjection, InputWait,
     InvocationPage, InvocationProgress, Producer, Publication, PublicationContent, PublicationFile,
     PublicationKind, PublicationManifest, PublicationPage, PublicationSelector, PublicationSummary,
     Speculation,
@@ -65,11 +65,27 @@ pub use crate::authoring::{
     Verifier,
 };
 pub use skald_prompt::{
-    AnthropicOptions, GeminiOptions, OpenAiChatOptions, OpenAiResponsesOptions, Prompt,
-    PromptBuilderError, ResponseFormat, ResponseFormatKind, VertexOptions, anthropic, gemini,
-    openai_chat, openai_responses, vertex,
+    AnthropicOptions, ChoiceQuestion, DecisionQuestion, GeminiDecisionsOptions, GeminiOptions,
+    JevPromptOptions, NoulCriteria, NoulQuestion, OpenAiChatOptions, OpenAiResponsesOptions,
+    Prompt, PromptBuilderError, ResponseFormat, ResponseFormatKind, ScoreQuestion, VertexOptions,
+    anthropic, gemini, gemini_decisions, jev, openai_chat, openai_responses, vertex,
 };
+/// The native Gemini Decisions input and questions a
+/// [`GeminiDecisionsOptions`] holds.
+pub use skald_spec::wire::google_decisions::{
+    GoogleDecisionsContent, GoogleDecisionsInput, GoogleDecisionsNoulCriteria,
+    GoogleDecisionsQuestion, GoogleDecisionsResolution, GoogleDecisionsText,
+    GoogleDecisionsTextBlock,
+};
+/// The native Jev questions a [`JevPromptOptions`] map holds.
+pub use skald_spec::wire::jev::{JevNoulCriteria, JevQuestion};
 pub use wyrd_spec::AgentRunConfigSpec;
+/// The policies converting a fixed decision answer into an Agent check's
+/// Verdict.
+pub use wyrd_spec::card::verifier::{
+    AllTransform, ChoiceTransform, LeafTransform, ProbabilityTransform, ScoreTransform,
+    VerdictTransform,
+};
 pub use wyrd_spec::verification::ComparisonOperator;
 
 /// Time an execute response may take to arrive after the server's

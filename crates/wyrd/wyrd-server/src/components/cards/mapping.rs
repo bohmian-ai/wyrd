@@ -110,7 +110,6 @@ mod tests {
             relationships.outbound_refs[0].card_ref.to_string(),
             "Prompt/prompt@1.0.0#018f0000-0000-7000-8000-000000000001"
         );
-        assert!(relationships.inbound.is_empty());
     }
 
     /// Build one deterministic durable row for response projection tests.

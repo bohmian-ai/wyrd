@@ -35,9 +35,39 @@ struct OracleScan {
 pub(super) struct OracleScans {
     /// Scans in plan order; a table scanned twice appears twice.
     scans: Vec<OracleScan>,
+    /// Pre-computed per-table live-listing scopes when constructed from a
+    /// cached physical plan instead of an optimized logical plan.
+    cached_listing_scopes: Option<Vec<(String, ScanScope)>>,
 }
 
 impl OracleScans {
+    /// Builds a listing-only view from precomputed `(table_fqn, scope)` pairs
+    /// retained alongside a cached physical plan.
+    #[must_use]
+    pub(super) fn from_listing_scopes(scopes: Vec<(String, ScanScope)>) -> Self {
+        Self {
+            scans: Vec::new(),
+            cached_listing_scopes: Some(scopes),
+        }
+    }
+
+    /// Snapshots the live-listing scope for every table in `cuts` so a cached
+    /// physical plan can run live-route discovery without an optimized logical
+    /// plan.
+    #[must_use]
+    pub(super) fn snapshot_listing_scopes(
+        &self,
+        cuts: &[crate::catalog::PinnedSealedTable],
+    ) -> Vec<(String, ScanScope)> {
+        cuts.iter()
+            .map(|cut| {
+                let fqn = cut.binding.table_ref.fqn();
+                let scope = self.listing_scope(&fqn);
+                (fqn, scope)
+            })
+            .collect()
+    }
+
     /// Collects every Oracle table scan of `plan` with its scope.
     ///
     /// A `Filter` directly above a scan contributes its conjuncts: a predicate
@@ -65,7 +95,10 @@ impl OracleScans {
             }
             Ok(TreeNodeRecursion::Continue)
         });
-        Self { scans }
+        Self {
+            scans,
+            cached_listing_scopes: None,
+        }
     }
 
     /// Builds one scan's entry, or `None` when it reads no Oracle provider.
@@ -100,6 +133,12 @@ impl OracleScans {
     /// byte: no single scope covers two scans.
     #[must_use]
     pub(super) fn listing_scope(&self, table: &str) -> ScanScope {
+        if let Some(cached) = &self.cached_listing_scopes {
+            return cached
+                .iter()
+                .find(|(fqn, _)| fqn == table)
+                .map_or_else(ScanScope::default, |(_, scope)| scope.clone());
+        }
         let mut scans = self
             .scans
             .iter()
@@ -134,5 +173,14 @@ impl OracleScans {
             total = total.plus(size);
         }
         Ok(total)
+    }
+
+    /// Returns `true` when any scan's [`OracleTableProvider::scan_size`] fell
+    /// back on a cold/unread footer or filter metadata segment.
+    #[must_use]
+    pub(super) fn had_cold_sizing(&self) -> bool {
+        self.scans
+            .iter()
+            .any(|scan| scan.provider.had_cold_sizing())
     }
 }

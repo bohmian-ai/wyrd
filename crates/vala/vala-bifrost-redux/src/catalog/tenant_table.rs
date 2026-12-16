@@ -5,7 +5,6 @@ use thiserror::Error;
 use wyrd_spec::DataTenantId;
 
 use crate::catalog::table_ref::{TableRef, is_safe_name};
-use crate::tables::AuditLogTable;
 
 /// The logical table plus the authenticated organization that owns its data.
 pub type TenantTableKey = (DataTenantId, TableRef);
@@ -106,8 +105,9 @@ pub struct TenantTableBinding {
 impl TenantTableBinding {
     /// Computes the exact checked physical-name allocation facts without allocating.
     ///
-    /// The system owner is accepted only for the retained audit log, which it
-    /// publishes its security decisions into.
+    /// The system owner is accepted only for its system-owned tables
+    /// ([`TableRef::system_owned`]): the retained audit log and the server's
+    /// diagnostic spans.
     ///
     /// # Errors
     ///
@@ -119,7 +119,7 @@ impl TenantTableBinding {
         tenant: &'a DataTenantId,
         table_ref: &'a TableRef,
     ) -> Result<PhysicalBindingFacts<'a>, TenantTableBindingError> {
-        if *tenant == DataTenantId::SYSTEM_OWNER && !AuditLogTable::admits_system_owner(table_ref) {
+        if *tenant == DataTenantId::SYSTEM_OWNER && !table_ref.system_owned() {
             return Err(TenantTableBindingError::InvalidTenant);
         }
         if !is_safe_name(&table_ref.name) {
@@ -396,22 +396,27 @@ mod tests {
         );
     }
 
-    /// The system owner may bind only the audit-log table.
+    /// The system owner may not bind an ordinary tenant table.
     #[test]
-    fn tenant_table_binding_rejects_system_owner_outside_audit_log() {
+    fn tenant_table_binding_rejects_system_owner_outside_system_tables() {
         assert_eq!(
-            TenantTableBinding::resolve((DataTenantId::SYSTEM_OWNER, table())),
+            TenantTableBinding::resolve((
+                DataTenantId::SYSTEM_OWNER,
+                TableRef::new(BifrostNamespace::Bifrost, "events"),
+            )),
             Err(TenantTableBindingError::InvalidTenant)
         );
     }
 
-    /// The system owner binds only the retained audit log, under its own prefix.
+    /// The system owner binds only the retained audit log and the server
+    /// diagnostic spans table, each under its own prefix.
     ///
     /// # Panics
     ///
-    /// Panics when the audit-log binding is refused or its prefix differs.
+    /// Panics when either binding is refused, its prefix differs, or any other
+    /// system-owner table binds.
     #[test]
-    fn tenant_table_binding_admits_system_owner_only_for_audit_log() {
+    fn tenant_table_binding_admits_system_owner_only_for_system_tables() {
         let audit_log = TableRef::new(BifrostNamespace::Audit, "audit_log");
         let binding = TenantTableBinding::resolve((DataTenantId::SYSTEM_OWNER, audit_log))
             .expect("the system owner binds the retained audit log");
@@ -419,13 +424,24 @@ mod tests {
             binding.object_prefix,
             format!("tenants/{}/system/audit_log", DataTenantId::SYSTEM_OWNER)
         );
+        let spans = TenantTableBinding::resolve((
+            DataTenantId::SYSTEM_OWNER,
+            TableRef::new(BifrostNamespace::Traces, "spans"),
+        ))
+        .expect("the system owner binds its server diagnostic spans");
         assert_eq!(
-            TenantTableBinding::resolve((
-                DataTenantId::SYSTEM_OWNER,
-                TableRef::new(BifrostNamespace::Audit, "other"),
-            )),
-            Err(TenantTableBindingError::InvalidTenant)
+            spans.object_prefix,
+            format!("tenants/{}/traces/spans", DataTenantId::SYSTEM_OWNER)
         );
+        for other in [
+            TableRef::new(BifrostNamespace::Audit, "other"),
+            TableRef::new(BifrostNamespace::Traces, "logs"),
+        ] {
+            assert_eq!(
+                TenantTableBinding::resolve((DataTenantId::SYSTEM_OWNER, other)),
+                Err(TenantTableBindingError::InvalidTenant)
+            );
+        }
     }
 
     /// A tenant id spelled inside a logical table name stays an opaque local name:

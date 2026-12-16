@@ -113,3 +113,82 @@ pub struct GatewayBatchRow {
     /// Last observed provider batch object; `None` while creation is pending.
     pub batch: Option<Value>,
 }
+
+/// One redacted credential row with the deployments naming it.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayCredentialUseRow {
+    /// The redacted credential.
+    #[sqlx(flatten)]
+    pub credential: GatewayCredentialRow,
+    /// Names of the deployments referencing it, ordered.
+    pub deployments: Vec<String>,
+}
+
+/// One configured deployment with the state of the credential it names.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayDeploymentStateRow {
+    /// Deployment name.
+    pub name: String,
+    /// Stored deployment document.
+    pub deployment: Value,
+    /// `active` or `revoked`; `None` when the named credential is missing.
+    pub credential_state: Option<String>,
+}
+
+/// One configured deployment's name and listed models.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayDeploymentModelsRow {
+    /// Deployment name.
+    pub name: String,
+    /// The deployment document's `models` list, if it has one.
+    pub models: Option<Value>,
+}
+
+/// One `(deployment, model)` identity of the Pricing listing.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct GatewayModelKeyRow {
+    /// Deployment name.
+    pub deployment: String,
+    /// Model id.
+    pub model: String,
+}
+
+/// One requested model's stored deployment, tenant price in force and
+/// override marker.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayModelPriceRow {
+    /// Deployment name.
+    pub deployment: String,
+    /// Model id.
+    pub model: String,
+    /// The deployment document, if the deployment exists.
+    pub stored: Option<Value>,
+    /// The active tenant version in force at the requested instant.
+    pub in_force: Option<Value>,
+    /// Whether any tenant version of the model is active, future ones included.
+    pub overridden: bool,
+}
+
+/// One retained pricing version of a model's history.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayPriceVersionRow {
+    /// Complete pricing entry JSON with its authoritative `active` flag.
+    pub entry: Value,
+    /// When the version takes effect.
+    pub effective_at: DateTime<Utc>,
+}
+
+/// The locked policy row with the facts a governance section write
+/// validates against.
+#[derive(Debug, Clone, FromRow)]
+pub struct GatewayGovernanceLockRow {
+    /// Fallback, governance and capture documents.
+    #[sqlx(flatten)]
+    pub policies: GatewayPolicyRow,
+    /// Currency of any one active pricing version.
+    pub currency: Option<String>,
+    /// Versions of the named model equal to or suffixing the base label.
+    pub taken: Vec<String>,
+    /// Whether the named model already has a version at the effective time.
+    pub clash: bool,
+}

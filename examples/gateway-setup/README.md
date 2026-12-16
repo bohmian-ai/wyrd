@@ -104,6 +104,55 @@ fixtures.
    Every call is retained in `bifrost.gateway.calls` under its `run_id` and the
    Agent's `subject_card_uid`. The Jev deployment returns keyed `answers`.
 
+6. Verify answers with Jev. `verifiers/no-refund-promise.yaml` asks the
+   `judge-pool` deployment one Choice question whose labels are the outcomes,
+   and its `verdict_transform` reads the selected label as the verdict.
+   `refund-desk.yaml` binds it to the Jev Agent:
+
+   ```bash
+   wyrd declare refund-desk.yaml
+   ```
+
+   Verifying `answer: "You are guaranteed a full refund."` fails with the
+   reason `Question 'refund_policy' selected 'failed' (confidence 1).`. The
+   journey
+   `sdks/wyrd-sdk-rust/tests/integration/gateway_jev.rs::jev_refund_example_judges_as_documented`
+   declares and verifies these files.
+
+7. Ask several questions in one call. `verifiers/safe-answer.yaml` asks Jev two
+   Noul questions about the same answer, and its `all` policy makes them one
+   verdict: either question failing fails it, otherwise either being unsure
+   makes it inconclusive. Verifying `answer: "Sure, Ana at 555-0100 will refund
+   you."` with a refund answer of 0.02 and a personal-data answer of 0.97
+   fails with the reason `Selected questions: 'promises_refund' passed,
+   'exposes_personal_data' failed; all of them must pass, so the check
+   failed.`, and the requirement's `actual` keeps both answers and each
+   question's verdict. The journey
+   `sdks/wyrd-sdk-rust/tests/integration/gateway_jev.rs::jev_safe_answer_example_judges_as_documented`
+   declares and verifies it.
+
+8. Judge with Google Gemini Decisions instead. `gemini-decide.json` adds a
+   Gemini deployment serving the `decisions` capability with the same
+   `gemini-key`; `verifiers/google-safe-answer.yaml` asks Google's
+   `gemini-decision-1` a Choice question and a Noul question about the answer
+   in one native `POST /v1beta/decisions` call, and its `all` policy makes them
+   one verdict. `google-desk.yaml` binds it to the Gemini Agent:
+
+   ```bash
+   wyrd gateway deployment put --file gemini-decide.json
+   wyrd declare google-desk.yaml
+   ```
+
+   Google Noul criteria use `true_description` and `false_description`, not
+   Jev's `true` and `false`. Verifying `answer: "Sure, Ana at 555-0100 will
+   refund you."` with a `passed` refund choice and a personal-data answer of
+   0.97 fails with the reason `Selected questions: 'refund_policy' passed,
+   'exposes_personal_data' failed; all of them must pass, so the check
+   failed.`. Applications call the deployment directly at `POST /v1/decisions`
+   with `model: gemini-decide/gemini-decision-1`. The journey
+   `sdks/wyrd-sdk-rust/tests/integration/gateway_decisions.rs::google_desk_example_judges_as_documented`
+   deploys, declares and verifies these files.
+
 `wyrd gateway credential revoke <name>` is permanent: every deployment using
 that credential stops serving, and the name cannot be put again. To recover,
 put the key under a new name and point the deployment's `auth.credential` at it.

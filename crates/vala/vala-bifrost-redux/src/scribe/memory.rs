@@ -530,6 +530,26 @@ impl ScribeOwnership {
         Ok(())
     }
 
+    /// Frozen and replay-generation Arrow bytes the pod holds now, awaiting
+    /// staging or upload.
+    ///
+    /// Shard owners share this ledger, so it is pod-wide; freezing defers
+    /// while it is full (`ScribeShardStartConfig::freeze_limit_bytes`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the immutable ledger lock is
+    /// poisoned.
+    pub(crate) fn immutable_bytes(&self) -> Result<usize, ScribeError> {
+        Ok(self
+            .immutable
+            .lock()
+            .map_err(|_| ScribeError::Internal {
+                detail: "immutable memory ledger lock poisoned".to_owned(),
+            })?
+            .bytes())
+    }
+
     /// Grow the active Arrow ownership reservation.
     ///
     /// # Errors
@@ -785,23 +805,6 @@ impl ScribeOwnership {
         self.active
             .lock()
             .expect("active memory ledger lock poisoned")
-            .bytes()
-    }
-
-    /// Read the immutable-category byte total for accounting assertions in
-    /// tests.
-    ///
-    /// Counterpart to [`Self::active_bytes`]; together they let a seal-path
-    /// test assert the net-zero category move (state A has zero immutable
-    /// bytes; state B has the frozen bytes). Test-only.
-    ///
-    /// # Panics
-    /// Panics if the immutable ledger lock is poisoned.
-    #[cfg(test)]
-    pub(crate) fn immutable_bytes(&self) -> usize {
-        self.immutable
-            .lock()
-            .expect("immutable memory ledger lock poisoned")
             .bytes()
     }
 

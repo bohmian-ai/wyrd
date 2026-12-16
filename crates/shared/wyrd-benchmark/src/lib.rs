@@ -74,9 +74,9 @@ pub const SIGNIFICANT_DIGITS: u8 = 3;
 /// and counted exactly.
 pub const LOWEST_NS: u64 = 1;
 
-/// The highest trackable duration, nanoseconds (2^37 ns, about 137 s); a
-/// longer observation is counted out of range.
-pub const HIGHEST_NS: u64 = 1 << 37;
+/// The highest trackable duration, nanoseconds (2^42 ns, about 4,398 s / 73 min);
+/// a longer observation is counted out of range.
+pub const HIGHEST_NS: u64 = 1 << 42;
 
 /// The highest trackable scanned-row or scanned-byte count of one query
 /// (2^50); a larger fact is counted out of range.
@@ -116,6 +116,9 @@ pub const CASES: &[&str] = &[
     "otlp-spans",
     "otlp-spans-1k",
     "otlp-logs",
+    "otlp-logs-tenants",
+    "otlp-logs-skewed",
+    "native-write-tables",
     "direct-verify",
     "direct-verify-model",
     "queued-verify",
@@ -788,7 +791,7 @@ mod recording_tests {
             &gateway,
             "gateway.buffered",
             "success",
-            Duration::from_secs(600),
+            Duration::from_nanos(super::HIGHEST_NS.saturating_mul(2)),
             Some(Duration::ZERO),
         );
         let verify = request("direct-verify", "repetition-1");

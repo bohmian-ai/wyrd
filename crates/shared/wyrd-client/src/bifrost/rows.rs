@@ -174,7 +174,7 @@ fn nested<T>(
 /// # Errors
 /// Returns a description when the column is absent, is not Variant storage,
 /// the value does not decode, or the value is not an object.
-fn attribute_column(
+pub fn attribute_column(
     batch: &RecordBatch,
     name: &str,
     row: usize,
@@ -270,7 +270,11 @@ fn int64(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<i64>, Str
 ///
 /// # Errors
 /// Returns the column failure or a column that is not a nanosecond timestamp.
-fn instant(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<DateTime<Utc>>, String> {
+pub fn instant(
+    batch: &RecordBatch,
+    name: &str,
+    row: usize,
+) -> Result<Option<DateTime<Utc>>, String> {
     let column = column(batch, name)?
         .as_primitive_opt::<TimestampNanosecondType>()
         .ok_or_else(|| format!("column {name} is not a nanosecond timestamp"))?;
@@ -283,7 +287,7 @@ fn instant(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<DateTim
 ///
 /// # Errors
 /// Returns the column failure or a column that is not `Int32`.
-fn int32(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<i32>, String> {
+pub fn int32(batch: &RecordBatch, name: &str, row: usize) -> Result<Option<i32>, String> {
     let column = column(batch, name)?
         .as_primitive_opt::<Int32Type>()
         .ok_or_else(|| format!("column {name} is not a 32-bit integer"))?;

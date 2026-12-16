@@ -1,0 +1,5798 @@
+//! Comprehensive unit, parity, distributed `Partial`, zero-copy, and OOM tests
+//! for the orthogonal Vortex OLAP engine.
+
+use std::sync::Arc;
+
+use arrow::array::{
+    ArrayRef, BooleanArray, Date32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+    RecordBatch, StringArray, StringViewArray, UInt64Array,
+};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::common::hash_utils::LocalByteHasher;
+use datafusion::common::tree_node::{Transformed, TreeNode as _};
+use datafusion::datasource::listing::PartitionedFile;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+use datafusion::datasource::source::DataSourceExec;
+use datafusion::error::DataFusionError;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool};
+use datafusion::execution::object_store::ObjectStoreUrl;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::prelude::{SessionConfig, SessionContext};
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjectPath;
+use object_store::{ObjectStore, ObjectStoreExt as _};
+use vortex::array::IntoArray as _;
+use vortex::array::VortexSessionExecute as _;
+use vortex::array::arrays::{
+    ChunkedArray, DictArray, PrimitiveArray, SliceArray, StructArray, VarBinViewArray,
+};
+use vortex::array::validity::Validity;
+use vortex::arrow::ArrowSessionExt as _;
+use vortex::dtype::FieldNames;
+use vortex::file::WriteOptionsSessionExt as _;
+use vortex::layout::arrays::shared::Shared;
+use vortex_datafusion::{VortexScanBatch, VortexSource};
+
+use super::agg_state::{AccSlot, AggKind, ScatterColKind, ScatterSpec, TypedScatterCol};
+use super::german_str::{
+    BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore,
+};
+use super::ingest::{INGEST_L2_MAX_ENTRIES, SegmentScratchBufs, WorkerState};
+use super::key_layout::KeyLayout;
+use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
+use super::{VortexAggregateExec, fuse_vortex_plans};
+
+/// Writes `batches` into an in-memory Vortex store and returns a [`SessionContext`]
+/// with table `"t"` registered over real [`VortexSource`].
+async fn setup_vortex_table(
+    batches: &[RecordBatch],
+    target_partitions: usize,
+    memory_limit_bytes: Option<usize>,
+) -> SessionContext {
+    let schema = batches[0].schema();
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+    let mut file_groups = Vec::with_capacity(batches.len());
+    for (idx, b) in batches.iter().enumerate() {
+        let vx_arr = session
+            .arrow()
+            .from_arrow_record_batch(b.clone(), &b.schema())
+            .expect("record batch to vortex");
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .write(&mut buf, vx_arr.to_array_stream())
+            .await
+            .expect("write vortex file");
+        let path = format!("part-{idx}.vortex");
+        let size = buf.len() as u64;
+        store
+            .put(
+                &ObjectPath::from(path.as_str()),
+                bytes::Bytes::from(buf).into(),
+            )
+            .await
+            .expect("put vortex file");
+        file_groups.push(FileGroup::new(vec![PartitionedFile::new(path, size)]));
+    }
+
+    let mut rt_builder = RuntimeEnvBuilder::new();
+    if let Some(limit) = memory_limit_bytes {
+        rt_builder = rt_builder.with_memory_pool(Arc::new(GreedyMemoryPool::new(limit)));
+    } else {
+        rt_builder = rt_builder.with_memory_pool(Arc::new(FairSpillPool::new(256 * 1024 * 1024)));
+    }
+    let runtime = rt_builder.build_arc().expect("runtime env");
+    let url = ObjectStoreUrl::parse("memory://test").expect("url");
+    runtime.register_object_store(url.as_ref(), store);
+
+    let config = SessionConfig::new().with_target_partitions(target_partitions);
+    let ctx = SessionContext::new_with_config_rt(config, runtime);
+    let provider = TestVortexProvider {
+        schema,
+        object_store_url: url,
+        file_groups,
+        session,
+    };
+    ctx.register_table("t", Arc::new(provider))
+        .expect("register table");
+    ctx
+}
+
+#[derive(Debug)]
+struct TestVortexProvider {
+    schema: SchemaRef,
+    object_store_url: ObjectStoreUrl,
+    file_groups: Vec<FileGroup>,
+    session: vortex::session::VortexSession,
+}
+
+#[async_trait::async_trait]
+impl datafusion::datasource::TableProvider for TestVortexProvider {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+    fn table_type(&self) -> datafusion::datasource::TableType {
+        datafusion::datasource::TableType::Base
+    }
+    async fn scan(
+        &self,
+        _state: &dyn datafusion::catalog::Session,
+        projection: Option<&[usize]>,
+        _filters: &[datafusion::prelude::Expr],
+        limit: Option<usize>,
+    ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+        let source = VortexSource::new(
+            datafusion_datasource::TableSchema::from(Arc::clone(&self.schema)),
+            self.session.clone(),
+        );
+        let mut builder =
+            FileScanConfigBuilder::new(self.object_store_url.clone(), Arc::new(source))
+                .with_file_groups(self.file_groups.clone())
+                .with_projection_indices(projection.map(<[usize]>::to_vec))?;
+        if let Some(l) = limit {
+            builder = builder.with_limit(Some(l));
+        }
+        Ok(DataSourceExec::from_data_source(builder.build()))
+    }
+}
+
+/// Converts RecordBatches into sorted canonical text rows for order-independent parity checks.
+fn batches_to_sorted_lines(batches: &[RecordBatch]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let formatters: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|c| {
+                arrow::util::display::ArrayFormatter::try_new(
+                    c.as_ref(),
+                    &arrow::util::display::FormatOptions::default(),
+                )
+                .expect("formatter")
+            })
+            .collect();
+        for r in 0..batch.num_rows() {
+            let vals: Vec<String> = formatters.iter().map(|f| f.value(r).to_string()).collect();
+            rows.push(vals.join("|"));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// Builds a rich multi-type test batch exercising all 7 KeyLayouts, NULLs, `""`, and numeric widths.
+fn build_test_batch() -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k_i32_nn", DataType::Int32, false),
+        Field::new("k_i32_null", DataType::Int32, true),
+        Field::new("k_i64_nn", DataType::Int64, false),
+        Field::new("k_i64_null", DataType::Int64, true),
+        Field::new("k_str", DataType::Utf8, true),
+        Field::new("k_str2", DataType::Utf8, true),
+        Field::new("v_i16", DataType::Int16, true),
+        Field::new("v_i32", DataType::Int32, true),
+        Field::new("v_i64", DataType::Int64, true),
+        Field::new("v_f64", DataType::Float64, true),
+    ]));
+
+    let n = 400;
+    let k_i32_nn: Vec<i32> = (0..n).map(|i| i % 7).collect();
+    let k_i32_null: Vec<Option<i32>> = (0..n)
+        .map(|i| if i % 9 == 0 { None } else { Some(i % 5) })
+        .collect();
+    let k_i64_nn: Vec<i64> = (0..n).map(|i| i64::from(i % 11) * 1000).collect();
+    let k_i64_null: Vec<Option<i64>> = (0..n)
+        .map(|i| {
+            if i % 8 == 0 {
+                None
+            } else {
+                Some(i64::from(i % 6) * 10_000_000_000)
+            }
+        })
+        .collect();
+    let k_str: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 6 {
+            0 => None,
+            1 => Some(String::new()), // "" distinct from NULL!
+            2 => Some("short".to_owned()),
+            3 => Some("exactly12chr".to_owned()),
+            4 => Some("a_much_longer_string_exceeding_12_bytes_alpha".to_owned()),
+            _ => Some("a_much_longer_string_exceeding_12_bytes_beta!".to_owned()),
+        })
+        .collect();
+    let k_str2: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 4 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some("tag_a".to_owned()),
+            _ => Some("longer_second_string_key_value".to_owned()),
+        })
+        .collect();
+    let v_i16: Vec<Option<i16>> = (0..n)
+        .map(|i| {
+            if i % 13 == 0 {
+                None
+            } else {
+                Some((i % 50) as i16)
+            }
+        })
+        .collect();
+    let v_i32: Vec<Option<i32>> = (0..n)
+        .map(|i| if i % 10 == 0 { None } else { Some(i * 3) })
+        .collect();
+    let v_i64: Vec<Option<i64>> = (0..n)
+        .map(|i| {
+            if i % 12 == 0 {
+                None
+            } else {
+                Some(i64::from(i) * 17)
+            }
+        })
+        .collect();
+    let v_f64: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            if i % 15 == 0 {
+                None
+            } else {
+                Some(f64::from(i) * 0.5)
+            }
+        })
+        .collect();
+
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(k_i32_nn)) as ArrayRef,
+            Arc::new(Int32Array::from(k_i32_null)),
+            Arc::new(Int64Array::from(k_i64_nn)),
+            Arc::new(Int64Array::from(k_i64_null)),
+            Arc::new(StringArray::from(k_str)),
+            Arc::new(StringArray::from(k_str2)),
+            Arc::new(Int16Array::from(v_i16)),
+            Arc::new(Int32Array::from(v_i32)),
+            Arc::new(Int64Array::from(v_i64)),
+            Arc::new(Float64Array::from(v_f64)),
+        ],
+    )
+    .expect("build batch")
+}
+
+/// Executes `sql` against both DataFusion's baseline plan and the fused
+/// [`VortexAggregateExec`] plan, asserting the expected key layout and exact
+/// row-by-row output parity.
+async fn assert_sql_parity(ctx: &SessionContext, sql: &str, expect_layout: &str) {
+    let df = ctx.sql(sql).await.expect("parse sql");
+    let baseline_plan = df.create_physical_plan().await.expect("create plan");
+    let fused_plan = fuse_vortex_plans(Arc::clone(&baseline_plan));
+    let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("VortexAggregateExec") && explain.contains(expect_layout),
+        "SQL `{sql}` did not fuse to expected layout `{expect_layout}`:\n{explain}"
+    );
+    let baseline = collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline exec");
+    let fused = collect(fused_plan, ctx.task_ctx())
+        .await
+        .expect("fused exec");
+    assert_eq!(
+        batches_to_sorted_lines(&baseline),
+        batches_to_sorted_lines(&fused),
+        "SQL parity mismatch for `{sql}`"
+    );
+}
+
+#[tokio::test]
+async fn all_seven_key_layouts_and_null_vs_empty_parity() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // 1. Empty (global)
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(*), COUNT(v_i16), SUM(v_i16), SUM(v_i32), SUM(v_i64), AVG(v_f64), MIN(v_i32), MAX(v_i64), MIN(k_str), MAX(k_str) FROM t",
+        "layout=Empty",
+    )
+    .await;
+
+    // 2. FixedU32 (non-null i32)
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i32_nn, COUNT(*), SUM(v_i16), AVG(v_f64) FROM t GROUP BY k_i32_nn",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // 3. FixedU32 (nullable i32 via single-col NULL side accumulator) & FixedU64 (i64 / nullable i64)
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i32_null, COUNT(*), SUM(v_i32), MIN(v_i16), MAX(v_i64) FROM t GROUP BY k_i32_null",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i64_nn, COUNT(*), SUM(v_i64) FROM t GROUP BY k_i64_nn",
+        "layout=FixedU64",
+    )
+    .await;
+
+    // 4. FixedU64 (nullable i64 via single-col NULL side accumulator) & FixedU128 ((i64, nullable i32) -> 97 bits)
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i64_null, COUNT(*), SUM(v_i32) FROM t GROUP BY k_i64_null",
+        "layout=FixedU64",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i64_nn, k_i32_null, COUNT(*), SUM(v_i16) FROM t GROUP BY k_i64_nn, k_i32_null",
+        "layout=FixedU128",
+    )
+    .await;
+
+    // 5. GermanStr (NULL vs "" vs inline <= 12B vs out-of-line > 12B)
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_str, COUNT(*), SUM(v_i32), MIN(k_str2), MAX(k_str2) FROM t GROUP BY k_str",
+        "layout=GermanStr",
+    )
+    .await;
+
+    // 6. FixedPlusStr (both column orders, structurally separating NULL vs "")
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i32_null, k_str, COUNT(*), SUM(v_i16) FROM t GROUP BY k_i32_null, k_str",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_str, k_i32_nn, COUNT(*), AVG(v_f64) FROM t GROUP BY k_str, k_i32_nn",
+        "layout=FixedPlusStr",
+    )
+    .await;
+
+    // 7. RowBytes fallback (two string columns)
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_str, k_str2, COUNT(*), SUM(v_i32) FROM t GROUP BY k_str, k_str2",
+        "layout=RowBytes",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn zero_copy_german_str_over_shared_dict_onpair_and_chunked_slice() {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut ctx = session.create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+
+    // Build a Dict(Shared(OnPair)) with strings > 12 bytes, "" and NULL.
+    let dict_vals: Vec<Option<&str>> = vec![
+        Some("https://example.com/long/path/segment/alpha/001"),
+        Some("https://example.com/long/path/segment/beta/002"),
+        Some(""),
+        Some("short"),
+        None,
+    ];
+    let vbv = VarBinViewArray::from_iter_nullable_str(dict_vals);
+    let onpair = vortex_onpair::onpair_compress(
+        &vbv.into_array(),
+        vortex_onpair::Config::default(),
+        &mut ctx,
+    )
+    .expect("onpair compress");
+    let shared_vals = Shared::new(onpair.into_array()).into_array();
+
+    // Two chunks sharing the EXACT same `vortex.shared` Dict values, wrapped in Chunked + Slice!
+    let codes1 = PrimitiveArray::from_iter([0u16, 1, 2, 3, 4, 0, 1]).into_array();
+    let codes2 = PrimitiveArray::from_iter([1u16, 0, 2, 4, 3, 1]).into_array();
+    let dict1 = DictArray::try_new(codes1, shared_vals.clone())
+        .expect("dict1")
+        .into_array();
+    let dict2 = DictArray::try_new(codes2, shared_vals)
+        .expect("dict2")
+        .into_array();
+    let chunked_str =
+        ChunkedArray::try_new(vec![dict1.clone(), dict2.clone()], dict1.dtype().clone())
+            .expect("chunked")
+            .into_array();
+    let sliced_str = SliceArray::new(chunked_str, 1..12).into_array(); // 11 rows across chunk boundary!
+
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![sliced_str],
+        11,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+
+    let segs = peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut ctx).expect("peel");
+    assert_eq!(
+        segs.len(),
+        2,
+        "common-refinement should yield 2 sub-segments"
+    );
+    assert_eq!(segs[0].len + segs[1].len, 11);
+
+    let layout = KeyLayout::choose(&[(0, Arc::new(Field::new("url", DataType::Utf8View, true)))]);
+    let aggs = vec![AggKind::CountStar];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let mut state = WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut dict_cache = DictValuesCache::default();
+    let mut arena = StrArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    let mut local_dicts = shared_dicts.snapshot();
+    let mut bufs = SegmentScratchBufs::default();
+    let mut scratch = WorkerScratch {
+        dict_cache: &mut dict_cache,
+        shared_dicts: &shared_dicts,
+        shared_eval: None,
+        local_dicts: &mut local_dicts,
+        arena: &mut arena,
+        hasher: &hasher,
+        ctx: &mut ctx,
+    };
+    for seg in &segs {
+        state
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .expect("ingest");
+    }
+    state
+        .flush_pending_dict_pre_agg(&aggs, &mut scratch)
+        .expect("flush pending dict");
+
+    // Zero arena bytes copied for Dict(Shared(OnPair)) strings > 12 B!
+    assert_eq!(
+        arena.len(),
+        0,
+        "expected 0 arena bytes copied for zero-copy Dict(Shared(OnPair)) GermanStr"
+    );
+    let frozen = shared_dicts.freeze().expect("freeze");
+    assert_eq!(
+        frozen.len(),
+        1,
+        "expected exactly 1 shared dictionary reservation across both chunks"
+    );
+    drop(frozen);
+    assert_eq!(pool.reserved(), 0, "memory pool must return to 0 on drop");
+}
+
+#[tokio::test]
+async fn count_distinct_mixed_and_two_level_single_distinct_to_group_by_parity() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Global COUNT(DISTINCT) via 2-level SingleDistinctToGroupBy (Q04-style)
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(DISTINCT k_i64_null) FROM t",
+        "layout=Empty",
+    )
+    .await;
+    assert_sql_parity(&ctx, "SELECT COUNT(DISTINCT k_str) FROM t", "layout=Empty").await;
+
+    // Grouped COUNT(DISTINCT) via 2-level SingleDistinctToGroupBy (Q05-style)
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i32_nn, COUNT(DISTINCT k_i64_null) FROM t GROUP BY k_i32_nn",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // Mixed COUNT(DISTINCT) + SUM + COUNT + AVG (Q08-style: single AggregateExec with is_distinct())
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i32_nn, COUNT(DISTINCT k_i64_null), COUNT(*), SUM(v_i32), AVG(v_f64) FROM t GROUP BY k_i32_nn",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i32_nn, COUNT(DISTINCT k_str), SUM(v_i16) FROM t GROUP BY k_i32_nn",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn distributed_partial_to_final_end_to_end_parity() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    let queries = [
+        "SELECT COUNT(*), COUNT(v_i16), SUM(v_i16), SUM(v_i64), AVG(v_f64), MIN(v_i32), MAX(v_i64), MIN(k_str), MAX(k_str) FROM t",
+        "SELECT k_i32_nn, COUNT(*), COUNT(v_i16), SUM(v_i32), AVG(v_f64), MIN(v_i16), MAX(v_i64) FROM t GROUP BY k_i32_nn",
+        "SELECT k_str, COUNT(*), SUM(v_i64), AVG(v_f64), MIN(k_str2), MAX(k_str2) FROM t GROUP BY k_str",
+        "SELECT k_i32_null, k_str, COUNT(*), SUM(v_i16), AVG(v_f64) FROM t GROUP BY k_i32_null, k_str",
+    ];
+
+    for sql in queries {
+        let df = ctx.sql(sql).await.expect("sql");
+        let baseline_plan = df.create_physical_plan().await.expect("plan");
+
+        // Simulate follower.rs::PhysicalPlanFollower::decode: fuse ONLY the
+        // `AggregateExec(Partial)` leaf subtree below `AggregateExec(Final)` so the
+        // follower executes `VortexAggregateExec(Partial)` and the leader runs
+        // DataFusion's `AggregateExec(Final)`!
+        let distributed_plan = Arc::clone(&baseline_plan)
+            .transform_down(|node| {
+                if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                    && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+                {
+                    let fused = fuse_vortex_plans(Arc::clone(&node));
+                    return Ok(Transformed::yes(fused));
+                }
+                Ok(Transformed::no(node))
+            })
+            .expect("transform")
+            .data;
+
+        let explain = displayable(distributed_plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            explain.contains("VortexAggregateExec: mode=Partial"),
+            "expected follower Partial fusion for `{sql}`:\n{explain}"
+        );
+
+        let baseline = collect(baseline_plan, ctx.task_ctx())
+            .await
+            .expect("baseline");
+        let distributed = collect(distributed_plan, ctx.task_ctx())
+            .await
+            .expect("distributed");
+        assert_eq!(
+            batches_to_sorted_lines(&baseline),
+            batches_to_sorted_lines(&distributed),
+            "distributed Partial -> Final parity mismatch for `{sql}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn high_cardinality_l2_overflow_and_adaptive_merge_sub_buckets_parity() {
+    // 40,000 rows with 22,000 distinct keys -> forces Phase 1 L2 overflow (> 16,384)
+    // and tests both narrow (<= 2 scatter cols -> 64 sub-buckets) and wide (> 2 scatter cols -> 32 sub-buckets).
+    let n = 40_000i32;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("a", DataType::Int16, true),
+        Field::new("b", DataType::Int32, true),
+        Field::new("c", DataType::Int64, true),
+        Field::new("d", DataType::Float64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from_iter_values((0..n).map(|i| i % 22_000))) as ArrayRef,
+            Arc::new(Int16Array::from_iter(
+                (0..n).map(|i| (i % 7 != 0).then_some((i % 100) as i16)),
+            )),
+            Arc::new(Int32Array::from_iter(
+                (0..n).map(|i| (i % 11 != 0).then_some(i)),
+            )),
+            Arc::new(Int64Array::from_iter(
+                (0..n).map(|i| Some(i64::from(i) * 3)),
+            )),
+            Arc::new(Float64Array::from_iter(
+                (0..n).map(|i| Some(f64::from(i) * 0.25)),
+            )),
+        ],
+    )
+    .expect("batch");
+    const { assert!(22_000 > INGEST_L2_MAX_ENTRIES) };
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    // Narrow (0 scatter cols: COUNT(*))
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) FROM t GROUP BY k",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // Wide (4 scatter cols -> adaptive 32 sub-buckets)
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, SUM(a), SUM(b), SUM(c), AVG(d) FROM t GROUP BY k",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn top_k_having_guard_unordered_limit_and_oom_pool_zero() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(std::slice::from_ref(&batch), 4, None).await;
+
+    // Streaming Top-K parity
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_str, COUNT(*) AS c FROM t GROUP BY k_str ORDER BY c DESC, k_str ASC LIMIT 3",
+        "top_k=3",
+    )
+    .await;
+
+    // Pushable HAVING COUNT(*) > 50 pushes BOTH having=1 and top_k=2!
+    let having_sql = "SELECT k_i32_nn, COUNT(*) AS c FROM t GROUP BY k_i32_nn HAVING COUNT(*) > 50 ORDER BY c DESC, k_i32_nn ASC LIMIT 2";
+    let df = ctx.sql(having_sql).await.expect("having sql");
+    let baseline_plan = df.create_physical_plan().await.expect("plan");
+    let fused_plan = fuse_vortex_plans(Arc::clone(&baseline_plan));
+    let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("having=1") && explain.contains("top_k=2"),
+        "Pushable HAVING + SortExec(fetch=2) should push both having=1 and top_k=2:\n{explain}"
+    );
+    let base_having =
+        batches_to_sorted_lines(&collect(baseline_plan, ctx.task_ctx()).await.unwrap());
+    let fused_having = batches_to_sorted_lines(&collect(fused_plan, ctx.task_ctx()).await.unwrap());
+    assert_eq!(base_having, fused_having, "HAVING explain:\n{explain}");
+
+    // Unpushable HAVING (arithmetic expression) MUST NOT be crossed by SortExec(fetch=K) pushdown!
+    let unpushable_having_sql = "SELECT k_i32_nn, COUNT(*) AS c FROM t GROUP BY k_i32_nn HAVING COUNT(*) + 1 > 50 ORDER BY c DESC, k_i32_nn ASC LIMIT 2";
+    let df_u = ctx.sql(unpushable_having_sql).await.expect("having sql");
+    let baseline_u = df_u.create_physical_plan().await.expect("plan");
+    let fused_u = fuse_vortex_plans(Arc::clone(&baseline_u));
+    let explain_u = displayable(fused_u.as_ref()).indent(true).to_string();
+    assert!(
+        !explain_u.contains("top_k="),
+        "TopK MUST NOT cross an unpushable FilterExec/HAVING:\n{explain_u}"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline_u, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused_u, ctx.task_ctx()).await.unwrap()),
+    );
+
+    // Unordered LIMIT K (locked semi-join path: K = 3 <= 7 distinct keys)
+    let lim_sql = "SELECT k_i32_nn, COUNT(*), SUM(v_i32) FROM t GROUP BY k_i32_nn LIMIT 3";
+    let df = ctx.sql(lim_sql).await.expect("lim sql");
+    let fused_plan = fuse_vortex_plans(df.create_physical_plan().await.unwrap());
+    let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("unordered_limit=3"),
+        "expected unordered_limit=3:\n{explain}"
+    );
+    let lim_batches = collect(fused_plan, ctx.task_ctx()).await.unwrap();
+    let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(lim_rows, 3);
+
+    // Verify exact counts on every returned key against full aggregation!
+    let full_df = ctx
+        .sql("SELECT k_i32_nn, COUNT(*), SUM(v_i32) FROM t GROUP BY k_i32_nn")
+        .await
+        .unwrap();
+    let full_lines = batches_to_sorted_lines(&full_df.collect().await.unwrap());
+    for line in batches_to_sorted_lines(&lim_batches) {
+        assert!(
+            full_lines.contains(&line),
+            "unordered_limit returned inexact aggregate row: {line}"
+        );
+    }
+
+    // Unordered LIMIT K fallback path (K = 50 > 7 distinct keys)
+    let fb_sql = "SELECT k_i32_nn, COUNT(*) FROM t GROUP BY k_i32_nn LIMIT 50";
+    let df = ctx.sql(fb_sql).await.expect("fb sql");
+    let fused_plan = fuse_vortex_plans(df.create_physical_plan().await.unwrap());
+    let fb_batches = collect(fused_plan, ctx.task_ctx()).await.unwrap();
+    let fb_rows: usize = fb_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(fb_rows, 7);
+
+    // OOM ResourcesExhausted check: tiny 64-byte pool must fail cleanly and leave pool.reserved() == 0!
+    let oom_ctx = setup_vortex_table(&[batch], 2, Some(64)).await;
+    let df = oom_ctx
+        .sql("SELECT k_str, COUNT(*), SUM(v_i32) FROM t GROUP BY k_str")
+        .await
+        .unwrap();
+    let fused_plan = fuse_vortex_plans(df.create_physical_plan().await.unwrap());
+    let task_ctx: Arc<TaskContext> = oom_ctx.task_ctx();
+    let err = collect(fused_plan, Arc::clone(&task_ctx))
+        .await
+        .expect_err("expected ResourcesExhausted OOM");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got: {err:?}"
+    );
+    assert_eq!(
+        task_ctx.memory_pool().reserved(),
+        0,
+        "memory pool must be 0 after OOM drop"
+    );
+}
+
+#[test]
+fn typed_scatter_col_lazy_nulls_and_native_widths() {
+    let mut i16_col = TypedScatterCol::new(ScatterColKind::I16);
+    assert_eq!(i16_col.allocated_bytes(), 0);
+    let spec = ScatterSpec::build(&[
+        AggKind::CountStar,
+        AggKind::Sum {
+            proj_col: 0,
+            input_type: DataType::Int16,
+            output_type: DataType::Int64,
+        },
+        AggKind::Avg {
+            proj_col: 0,
+            input_type: DataType::Int16,
+        },
+    ]);
+    // COUNT(*) scatters 0 cols; SUM(col0) + AVG(col0) deduplicate to 1 I16 col!
+    assert_eq!(spec.num_cols(), 1);
+    assert_eq!(spec.agg_to_col, vec![None, Some(0), Some(0)]);
+    let _ = (
+        &mut i16_col,
+        AccSlot::default(),
+        GermanStr::EMPTY,
+        StrStore::single(&[], &[]),
+    );
+    let _ = StringViewArray::from(vec!["a"]);
+    let _ = std::any::type_name::<VortexAggregateExec>();
+}
+
+#[tokio::test]
+async fn q40_date32_extension_primitive_dict_and_constant_parity() {
+    // Regression test for Gate 2a Q40: EventDate (DataType::Date32, stored in
+    // Vortex as `vortex.date` Extension) grouped with Int64 URLHash.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("url_hash", DataType::Int64, false),
+        Field::new("event_date", DataType::Date32, false),
+        Field::new("const_date", DataType::Date32, true),
+    ]));
+    // 2013-07-15 = 15901 days since 1970-01-01; 2013-07-16 = 15902.
+    let n = 300i32;
+    let url_hash: Vec<i64> = (0..n)
+        .map(|i| i64::from(i % 17) - 5_968_684_202_638_057_156)
+        .collect();
+    let event_date: Vec<i32> = (0..n)
+        .map(|i| if i % 2 == 0 { 15_901 } else { 15_902 })
+        .collect();
+    let const_date: Vec<Option<i32>> = vec![Some(15_901); 300];
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(url_hash)) as ArrayRef,
+            Arc::new(Date32Array::from(event_date)),
+            Arc::new(Date32Array::from(const_date)),
+        ],
+    )
+    .expect("q40 batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT url_hash, event_date, COUNT(*) AS pv FROM t GROUP BY url_hash, event_date ORDER BY pv DESC, url_hash ASC, event_date ASC LIMIT 10",
+        "layout=FixedU128",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT const_date, COUNT(*) FROM t GROUP BY const_date",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // Confirm decoded string is exact ISO date "2013-07-15" (never "").
+    let df = ctx
+        .sql("SELECT const_date, COUNT(*) FROM t GROUP BY const_date")
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(df.create_physical_plan().await.unwrap());
+    let lines = batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap());
+    assert_eq!(lines, vec!["2013-07-15|300"]);
+}
+
+#[tokio::test]
+async fn planner_safety_filter_where_lossy_cast_hash_join_and_rowbytes_topk() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // 1. FILTER (WHERE ...) on aggregate MUST NOT fuse.
+    let filter_sql =
+        "SELECT k_i32_nn, COUNT(*) FILTER (WHERE v_i32 > 100) FROM t GROUP BY k_i32_nn";
+    let baseline = ctx
+        .sql(filter_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(
+        ctx.sql(filter_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        !explain.contains("VortexAggregateExec"),
+        "FILTER (WHERE ...) aggregate must not fuse:\n{explain}"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+    );
+
+    // 2. Lossy CAST (Float64 -> Int64) inside SUM MUST NOT be lossily unwrapped;
+    //    `dict_eval` evaluates `CastExpr` faithfully as a ComputedColSpec with exact SQL parity!
+    let cast_sql = "SELECT k_i32_nn, SUM(CAST(v_f64 AS BIGINT)) FROM t GROUP BY k_i32_nn";
+    let baseline = ctx
+        .sql(cast_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(
+        ctx.sql(cast_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+        "CAST(v_f64 AS BIGINT) inside SUM must preserve exact SQL truncation parity"
+    );
+
+    // 3. HashJoinExec over two FinalPartitioned aggregates MUST preserve hash partitioning parity.
+    let join_sql = "SELECT a.k_i32_nn, a.c1, b.c2 \
+                    FROM (SELECT k_i32_nn, COUNT(*) AS c1 FROM t GROUP BY k_i32_nn) a \
+                    JOIN (SELECT k_i32_nn, SUM(v_i32) AS c2 FROM t GROUP BY k_i32_nn) b \
+                    ON a.k_i32_nn = b.k_i32_nn";
+    let baseline = ctx
+        .sql(join_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(
+        ctx.sql(join_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+        "HashJoin over grouped aggregates must preserve exact parity"
+    );
+
+    // 4. RowBytes + ORDER BY second key col LIMIT 3 MUST NOT push down top_k on key cols.
+    let rb_sql = "SELECT k_str, k_str2, COUNT(*) AS c FROM t GROUP BY k_str, k_str2 ORDER BY k_str2 DESC, k_str ASC LIMIT 3";
+    let baseline = ctx
+        .sql(rb_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(
+        ctx.sql(rb_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("layout=RowBytes") && !explain.contains("top_k="),
+        "RowBytes must decline top_k pushdown on key cols:\n{explain}"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+    );
+}
+
+#[tokio::test]
+async fn uint64_unsigned_semantics_count_bool_str_and_limit_zero() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::UInt64, false),
+        Field::new("v_u64", DataType::UInt64, true),
+        Field::new("b_col", DataType::Boolean, true),
+        Field::new("s_col", DataType::Utf8, true),
+    ]));
+    let hi1 = u64::MAX - 10;
+    let hi2 = u64::MAX - 1;
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(UInt64Array::from(vec![1, 1, 2, 2, hi1, hi1])) as ArrayRef,
+            Arc::new(UInt64Array::from(vec![
+                Some(5),
+                Some(hi2),
+                Some(hi1),
+                None,
+                Some(10),
+                Some(20),
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                None,
+                Some(false),
+                Some(true),
+                None,
+                Some(false),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("a_very_long_string_that_must_not_enter_arena_for_count"),
+                None,
+                Some(""),
+                Some("short"),
+                None,
+                Some("another_very_long_string_for_count_validity_check"),
+            ])),
+        ],
+    )
+    .expect("u64 batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    // Unsigned UInt64 MIN/MAX/AVG + TopK ordering on values > i64::MAX!
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, MIN(v_u64) AS mn, MAX(v_u64) AS mx, AVG(v_u64), COUNT(b_col), COUNT(s_col) FROM t GROUP BY k ORDER BY mx DESC, k DESC LIMIT 2",
+        "layout=FixedU64",
+    )
+    .await;
+
+    // Verify ScatterSpec uses 1-byte Bool validity-only scatter for COUNT(str_col).
+    let spec = ScatterSpec::build(&[AggKind::Count {
+        proj_col: 3,
+        input_type: DataType::Utf8,
+    }]);
+    assert_eq!(spec.cols, vec![(3, ScatterColKind::Bool)]);
+
+    // LIMIT 0 short-circuits cleanly with 0 rows and 0 reserved memory.
+    let df = ctx
+        .sql("SELECT k, COUNT(*) FROM t GROUP BY k LIMIT 0")
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(df.create_physical_plan().await.unwrap());
+    let task_ctx = ctx.task_ctx();
+    let batches = collect(fused, Arc::clone(&task_ctx)).await.unwrap();
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 0);
+    assert_eq!(task_ctx.memory_pool().reserved(), 0);
+}
+
+#[tokio::test]
+async fn high_cardinality_grouped_count_distinct_merge_sub_buckets_parity() {
+    // > 32,768 rows in Phase 2 partition with grouped COUNT(DISTINCT) to exercise
+    // sub-bucketing of both main group streams and distinct pair streams.
+    let n = 40_000i32;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, false),
+        Field::new("d", DataType::Int32, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from_iter_values((0..n).map(|i| i % 20_000))) as ArrayRef,
+            Arc::new(Int32Array::from_iter(
+                (0..n).map(|i| (i % 5 != 0).then_some(i % 7)),
+            )),
+            Arc::new(Int64Array::from_iter_values((0..n).map(i64::from))),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT d), SUM(v) FROM t GROUP BY g",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reset_state_reexecution_produces_identical_results_and_zero_reserved_memory() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+    let sql = "SELECT k_str, COUNT(*), SUM(v_i32), AVG(v_f64) FROM t GROUP BY k_str";
+    let df = ctx.sql(sql).await.unwrap();
+    let fused = fuse_vortex_plans(df.create_physical_plan().await.unwrap());
+
+    let task_ctx1 = ctx.task_ctx();
+    let run1 = batches_to_sorted_lines(
+        &collect(Arc::clone(&fused), Arc::clone(&task_ctx1))
+            .await
+            .unwrap(),
+    );
+
+    // Reset state recursively across all nodes (consuming `fused`, releasing its Phase 1
+    // arenas/dictionaries back to 0) and re-execute!
+    let reset = fused
+        .transform_up(|n| Ok(Transformed::yes(n.reset_state()?)))
+        .expect("reset_state")
+        .data;
+    assert_eq!(task_ctx1.memory_pool().reserved(), 0);
+    let task_ctx2 = ctx.task_ctx();
+    let run2 = batches_to_sorted_lines(&collect(reset, Arc::clone(&task_ctx2)).await.unwrap());
+    assert_eq!(
+        run1, run2,
+        "re-execution after reset_state() must match first run"
+    );
+    assert_eq!(task_ctx2.memory_pool().reserved(), 0);
+}
+
+#[tokio::test]
+async fn topk_unordered_limit_int16_scatter_and_dict_distinct_parity() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // 1. Q34-style `SELECT 1, k_str, COUNT(*) AS c ... GROUP BY 1, k_str ORDER BY c DESC LIMIT 3`
+    //    must push `top_k=3` through the pass-through `ProjectionExec(1, k_str, c)`!
+    assert_sql_parity(
+        &ctx,
+        "SELECT 1, k_str, COUNT(*) AS c FROM t GROUP BY 1, k_str ORDER BY c DESC, k_str ASC LIMIT 3",
+        "top_k=3",
+    )
+    .await;
+
+    // 2. Q17-style `SELECT k_i64_null, k_str, COUNT(*) FROM t GROUP BY k_i64_null, k_str LIMIT 3`
+    //    (nullable Int64 = 65 bits + Utf8 -> MUST choose FixedPlusStr, NOT RowBytes, AND fire unordered_limit=3!)
+    let q17_sql = "SELECT k_i64_null, k_str, COUNT(*) FROM t GROUP BY k_i64_null, k_str LIMIT 3";
+    let fused = fuse_vortex_plans(
+        ctx.sql(q17_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("layout=FixedPlusStr") && explain.contains("unordered_limit=3"),
+        "Q17-style nullable Int64 + Str query must choose FixedPlusStr and fire unordered_limit=3:\n{explain}"
+    );
+    let lim_batches = collect(fused, ctx.task_ctx()).await.unwrap();
+    let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(lim_rows, 3);
+    let full_lines = batches_to_sorted_lines(
+        &ctx.sql("SELECT k_i64_null, k_str, COUNT(*) FROM t GROUP BY k_i64_null, k_str")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap(),
+    );
+    for line in batches_to_sorted_lines(&lim_batches) {
+        assert!(
+            full_lines.contains(&line),
+            "Q17 unordered_limit returned inexact row: {line}"
+        );
+    }
+
+    // 3. Q32-style Int16 SUM/AVG must scatter at native ScatterColKind::I16 (not I32).
+    let spec = ScatterSpec::build(&[
+        AggKind::Sum {
+            proj_col: 0,
+            input_type: DataType::Int16,
+            output_type: DataType::Int64,
+        },
+        AggKind::Avg {
+            proj_col: 0,
+            input_type: DataType::Int16,
+        },
+    ]);
+    assert_eq!(spec.cols, vec![(0, ScatterColKind::I16)]);
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i64_nn, k_i32_nn, COUNT(*) AS c, SUM(v_i16), AVG(v_i16) FROM t GROUP BY k_i64_nn, k_i32_nn ORDER BY c DESC, k_i64_nn ASC, k_i32_nn ASC LIMIT 5",
+        "top_k=5",
+    )
+    .await;
+
+    // 4. Q05-style `COUNT(DISTINCT dict_str)` L1 code dedup over Vortex DictArray.
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let dict_vals: Vec<Option<&str>> = vec![
+        Some(""),
+        Some("https://example.com/repeated/url/alpha/001"),
+        Some("https://example.com/repeated/url/beta/002"),
+        None,
+    ];
+    let vbv = VarBinViewArray::from_iter_nullable_str(dict_vals).into_array();
+    // 100 rows heavily repeating code 0 ("") and code 3 (NULL) -> only 3 non-null distinct values!
+    let codes = PrimitiveArray::from_iter((0u16..100).map(|i| match i % 10 {
+        0..=6 => 0u16,
+        7 => 1u16,
+        8 => 2u16,
+        _ => 3u16,
+    }))
+    .into_array();
+    let dict_arr = DictArray::try_new(codes, vbv).expect("dict").into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![dict_arr],
+        100,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+
+    let aggs = vec![AggKind::CountDistinct {
+        proj_col: 0,
+        input_type: DataType::Utf8View,
+    }];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let mut state = WorkerState::new(&KeyLayout::Empty, &aggs, &scatter_spec, None);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = shared_dicts.snapshot();
+    let mut arena = StrArena::new();
+    let mut bufs = SegmentScratchBufs::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut scratch = WorkerScratch {
+        dict_cache: &mut dict_cache,
+        shared_dicts: &shared_dicts,
+        shared_eval: None,
+        local_dicts: &mut local_dicts,
+        arena: &mut arena,
+        hasher: &hasher,
+        ctx: &mut vx_ctx,
+    };
+    for seg in &segs {
+        state
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .expect("ingest");
+    }
+    if let WorkerState::Empty { distinct, .. } = state {
+        assert_eq!(distinct.len(), 1);
+        let (_, parts) = distinct.into_iter().next().unwrap().finish(0);
+        let emitted_pairs: usize = parts
+            .iter()
+            .map(|c| match c {
+                super::count_distinct::DistinctChunkAny::Str(v) => v.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            emitted_pairs, 3,
+            "L1 dict-code dedup must collapse 100 rows to exactly 3 non-null unique dict entries"
+        );
+    } else {
+        panic!("expected Empty WorkerState");
+    }
+}
+
+#[tokio::test]
+async fn dict_lifted_expressions_and_having_guard_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("counter_id", DataType::Int32, false),
+        Field::new("event_time", DataType::Int32, false),
+        Field::new("referer", DataType::Utf8, true),
+        Field::new("url", DataType::Utf8, true),
+        Field::new("phrase", DataType::Utf8, true),
+    ]));
+    let n = 400i32;
+    let user_id: Vec<Option<i64>> = (0..n)
+        .map(|i| (i % 19 != 0).then(|| i64::from(i % 11) * 1_000_000))
+        .collect();
+    let counter_id: Vec<i32> = (0..n).map(|i| i % 9).collect();
+    let event_time: Vec<i32> = (0..n).map(|i| 1_373_846_400 + (i % 7) * 60).collect();
+    let referer: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 6 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some("https://www.example.com/path/alpha/123".to_owned()),
+            3 => Some("http://news.example.org/story/456".to_owned()),
+            4 => Some("https://www.example.com/other/page/789".to_owned()),
+            _ => Some("https://docs.wyrd.dev/reference/vortex".to_owned()),
+        })
+        .collect();
+    let url: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 4 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some("https://example.com/short".to_owned()),
+            _ => Some("https://example.com/a/much/longer/url/with/utf8/🚀".to_owned()),
+        })
+        .collect();
+    let phrase: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 3 {
+            0 => Some(String::new()),
+            1 => Some("vortex olap".to_owned()),
+            _ => None,
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(user_id)) as ArrayRef,
+            Arc::new(Int32Array::from(counter_id)),
+            Arc::new(Int32Array::from(event_time)),
+            Arc::new(StringArray::from(referer)),
+            Arc::new(StringArray::from(url)),
+            Arc::new(StringArray::from(phrase)),
+        ],
+    )
+    .expect("dict-lifted expr batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // 1. Q28-style REGEXP_REPLACE + AVG(octet_length) + MIN + HAVING (TopK MUST NOT cross HAVING!)
+    let q28_sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                   AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) \
+                   FROM t WHERE referer <> '' \
+                   GROUP BY k HAVING COUNT(*) > 50 \
+                   ORDER BY l DESC, k ASC LIMIT 25";
+    let baseline = ctx
+        .sql(q28_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(
+        ctx.sql(q28_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("VortexAggregateExec")
+            && explain.contains("having=1")
+            && explain.contains("top_k=25"),
+        "Q28 must fuse with pushed-down having=1 and top_k=25:\n{explain}"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+        "Q28 SQL parity mismatch"
+    );
+
+    // 2. Q18-style extract(minute FROM to_timestamp_seconds(event_time)) + nullable Int64 + Str -> FixedPlusStr!
+    assert_sql_parity(
+        &ctx,
+        "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, phrase, COUNT(*) AS c \
+         FROM t GROUP BY user_id, m, phrase ORDER BY c DESC, user_id ASC, m ASC, phrase ASC LIMIT 10",
+        "layout=FixedPlusStr",
+    )
+    .await;
+
+    // 3. Q27-style AVG(octet_length(url))
+    assert_sql_parity(
+        &ctx,
+        "SELECT counter_id, AVG(octet_length(url)) AS l, COUNT(*) AS c \
+         FROM t GROUP BY counter_id ORDER BY l DESC, counter_id ASC LIMIT 10",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // 4. COALESCE(referer, 'missing') with NULL values
+    assert_sql_parity(
+        &ctx,
+        "SELECT COALESCE(referer, 'missing') AS r, COUNT(*) FROM t GROUP BY r",
+        "layout=GermanStr",
+    )
+    .await;
+
+    // 5. Boolean computed expression over Dict column (`GROUP BY referer IS NULL`)
+    assert_sql_parity(
+        &ctx,
+        "SELECT referer IS NULL AS is_null_ref, COUNT(*) FROM t GROUP BY is_null_ref",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // 6. Self-referencing alias (`counter_id + 1 AS counter_id`) inside nested ProjectionExec
+    //    must compose cleanly via TreeNodeRecursion::Jump without re-traversing substituted nodes!
+    assert_sql_parity(
+        &ctx,
+        "SELECT counter_id, COUNT(*) FROM (SELECT counter_id + 1 AS counter_id FROM t) sub GROUP BY counter_id",
+        "layout=FixedU64",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn native_byte_length_zero_decompression_and_fallible_cast_over_dict() {
+    use datafusion::physical_expr::expressions::{CastExpr, Column};
+    use vortex::layout::arrays::shared::SharedArrayExt as _;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+
+    // 1. Native ByteLength over Dict(Shared(OnPair)) MUST NOT decompress OnPair!
+    let raw_vals: Vec<Option<&str>> = vec![
+        Some("https://example.com/alpha/001"),
+        Some("🚀🎉_utf8_bytes"),
+        Some(""),
+        None,
+    ];
+    let vbv = VarBinViewArray::from_iter_nullable_str(raw_vals).into_array();
+    let onpair =
+        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair");
+    let shared = Shared::new(onpair.into_array());
+    let codes = PrimitiveArray::from_iter([0u16, 1, 2, 3, 0, 1, 2, 0]).into_array();
+    let dict_arr = DictArray::try_new(codes, shared.clone().into_array())
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![dict_arr],
+        8,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+
+    // Build an `octet_length(col0)` ComputedColSpec.
+    let in_schema = super::dict_eval::single_col_schema(&Field::new("url", DataType::Utf8, true));
+    let df_ctx = SessionContext::new();
+    let octet_fn = df_ctx.state().scalar_functions()["octet_length"].clone();
+    let octet_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+        Arc::new(datafusion::physical_expr::ScalarFunctionExpr::new(
+            "octet_length",
+            octet_fn,
+            vec![Arc::new(Column::new("url", 0))],
+            Arc::new(Field::new("len", DataType::Int32, true)),
+            datafusion::config::ConfigOptions::default().into(),
+        ));
+    let spec = super::dict_eval::ComputedColSpec::new(
+        octet_expr,
+        vec![0],
+        Arc::clone(&in_schema),
+        Arc::new(Field::new("len", DataType::Int32, true)),
+    );
+    assert_eq!(
+        spec.native_kernel,
+        Some(super::dict_eval::NativeKernel::ByteLength)
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
+    let mut eval_cache = super::dict_eval::DictEvalCache::default();
+    let mut eval_ctx = super::dict_eval::DictEvalCtx {
+        cache: &mut eval_cache,
+        shared_eval: &shared_eval,
+        shared_dicts: None,
+        session: &session,
+        ctx: &mut vx_ctx,
+    };
+    super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+        .expect("materialize byte_length");
+    assert!(
+        !shared.is_cached(),
+        "Native ByteLength over Dict(Shared(OnPair)) MUST NOT decompress OnPair!"
+    );
+
+    // 2. Fallible CAST(str AS INT) over Dict with an unreferenced invalid entry MUST NOT fail!
+    let dict_vals = VarBinViewArray::from_iter_nullable_str(vec![
+        Some("42"),
+        Some("100"),
+        Some("not_an_integer"), // unreferenced by codes!
+    ])
+    .into_array();
+    let codes = PrimitiveArray::from_iter([0u16, 1, 0, 1]).into_array();
+    let dict_arr = DictArray::try_new(codes, dict_vals)
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![dict_arr],
+        4,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+    let cast_schema = super::dict_eval::single_col_schema(&Field::new("s", DataType::Utf8, true));
+    let cast_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(Column::new("s", 0)),
+        DataType::Int32,
+        None,
+    ));
+    let cast_spec = super::dict_eval::ComputedColSpec::new(
+        cast_expr,
+        vec![0],
+        cast_schema,
+        Arc::new(Field::new("c", DataType::Int32, true)),
+    );
+    let shared_eval2 = super::dict_eval::SharedDictEvalRegistry::new(&pool);
+    let mut eval_cache2 = super::dict_eval::DictEvalCache::default();
+    let mut eval_ctx2 = super::dict_eval::DictEvalCtx {
+        cache: &mut eval_cache2,
+        shared_eval: &shared_eval2,
+        shared_dicts: None,
+        session: &session,
+        ctx: &mut vx_ctx,
+    };
+    super::dict_eval::materialize_computed_cols(&mut segs[0], &[cast_spec], &mut eval_ctx2)
+        .expect("fallible CAST on unreferenced dict entry must fall back cleanly without failing");
+    let mut dict_cache = DictValuesCache::default();
+    let mut vals = Vec::new();
+    let mut valid = Vec::new();
+    let has_nulls = super::vector::resolve_i64_segment(
+        &segs[0].columns[1],
+        4,
+        &mut dict_cache,
+        &mut vx_ctx,
+        &mut vals,
+        &mut valid,
+    )
+    .expect("resolve cast");
+    assert!(!has_nulls);
+    assert_eq!(vals, vec![42, 100, 42, 100]);
+}
+
+#[tokio::test]
+async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity() {
+    use arrow::array::Array as _;
+    use vortex::layout::arrays::shared::SharedArrayExt as _;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+
+    // 1. Shared-dict test: two separate OnPair chunks sharing the EXACT same OnPair dictionary
+    //    must keep compressed tokens through Phase 1 AND Phase 2 with ZERO decompression!
+    let mut all_urls: Vec<Option<String>> = Vec::new();
+    for i in 0..200 {
+        let s = match i % 5 {
+            0 => Some(format!(
+                "https://news.ycombinator.com/item?id={}",
+                1000 + (i % 7)
+            )),
+            1 => Some(format!(
+                "https://docs.vortex.dev/encodings/onpair/section/{}",
+                i % 3
+            )),
+            2 => Some("short".to_owned()),
+            3 => Some(String::new()),
+            _ => None,
+        };
+        all_urls.push(s);
+    }
+    let full_vbv =
+        VarBinViewArray::from_iter_nullable_str(all_urls.iter().map(Option::as_deref)).into_array();
+    let full_onpair =
+        vortex_onpair::onpair_compress(&full_vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair compress")
+            .into_array();
+    let chunk1 = full_onpair.slice(0..100).expect("slice 0..100");
+    let chunk2 = full_onpair.slice(100..200).expect("slice 100..200");
+    let shared1 = Shared::new(chunk1);
+    let shared2 = Shared::new(chunk2);
+
+    let struct1 = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![shared1.clone().into_array()],
+        100,
+        Validity::NonNullable,
+    )
+    .expect("struct1")
+    .into_array();
+    let struct2 = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![shared2.clone().into_array()],
+        100,
+        Validity::NonNullable,
+    )
+    .expect("struct2")
+    .into_array();
+
+    let segs1 = peel_scan_batch(VortexScanBatch::Vortex(struct1), &[0], &mut vx_ctx).expect("p1");
+    let segs2 = peel_scan_batch(VortexScanBatch::Vortex(struct2), &[0], &mut vx_ctx).expect("p2");
+
+    let layout = KeyLayout::GermanStr(super::key_layout::StrKeySchema {
+        proj_col: 0,
+        data_type: DataType::Utf8View,
+        nullable: true,
+    });
+    let aggs = vec![super::agg_state::AggKind::CountStar];
+    let scatter_spec = super::agg_state::ScatterSpec::build(&aggs);
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut state = super::ingest::WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = shared_dicts.snapshot();
+    let mut arena = StrArena::new();
+    let mut bufs = super::ingest::SegmentScratchBufs::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    for seg in segs1.iter().chain(segs2.iter()) {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .expect("ingest shared onpair");
+    }
+    {
+        let mut scratch = super::vector::WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
+            .expect("flush pending dict");
+    }
+    dict_cache.clear();
+    let frozen_dicts = shared_dicts.freeze().expect("freeze");
+    assert!(
+        frozen_dicts.has_any_compressed(),
+        "shared OnPair chunks must register as compressed"
+    );
+    assert!(
+        !frozen_dicts.has_mixed_compressed(),
+        "shared OnPair chunks with identical dictionary must NOT trigger mixed fallback"
+    );
+    assert!(
+        !shared1.is_cached() && !shared2.is_cached(),
+        "Phase 1 over shared OnPair chunks MUST NOT decompress OnPair!"
+    );
+
+    let arenas = vec![arena.into_vec()];
+    let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
+    let p1_res = super::memory::IngestReservationPool::new(Vec::new());
+    let data = super::assemble_ingest_partitions(vec![state], &layout, &aggs, &store)
+        .expect("assemble ingest");
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let ingest = Arc::new(super::partitions::IngestOutput {
+        borrowed_dicts: Arc::clone(&frozen_dicts),
+        worker_arenas: arenas,
+        data,
+        total_rows: 200,
+        ingest_reservations: p1_res,
+    });
+    let mut actual_counts: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    let batches = super::merge::aggregate_output_partition(super::merge::MergeRunRequest {
+        out_part: 0,
+        num_out_parts: 1,
+        ingest: &ingest,
+        aggs: &aggs,
+        scatter_spec: &scatter_spec,
+        mode: super::agg_state::AggregateOutputMode::Final,
+        having: &[],
+        top_k: None,
+        output_schema: &out_schema,
+        memory_pool: &pool,
+    })
+    .expect("merge");
+    for rb in batches {
+        let urls = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .expect("Utf8View");
+        let cnts = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64");
+        for r in 0..rb.num_rows() {
+            let k = if urls.is_null(r) {
+                None
+            } else {
+                Some(urls.value(r).to_owned())
+            };
+            *actual_counts.entry(k).or_insert(0) += cnts.value(r);
+        }
+    }
+    assert!(
+        !shared1.is_cached() && !shared2.is_cached(),
+        "Phase 2 + output decoding over shared OnPair chunks MUST NOT bulk-decompress Shared(OnPair)!"
+    );
+    let mut expected_counts: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    for u in &all_urls {
+        *expected_counts.entry(u.clone()).or_insert(0) += 1;
+    }
+    assert_eq!(
+        actual_counts, expected_counts,
+        "shared-dict compressed OnPair group counts mismatch"
+    );
+
+    // 2. Mixed-dict test: two OnPair chunks trained on DIFFERENT dictionaries with
+    //    overlapping strings must detect mixed dicts, reconcile via `redecode_dirty_workers`,
+    //    and produce 100% exact group counts!
+    let mut chunk_a_strs: Vec<Option<String>> = Vec::new();
+    let mut chunk_b_strs: Vec<Option<String>> = Vec::new();
+    for i in 0..80 {
+        chunk_a_strs.push(Some(format!(
+            "https://alpha-only-corpus-aaaa.example.com/path/{}",
+            i % 4
+        )));
+        chunk_b_strs.push(Some(format!(
+            "https://zzzz-beta-corpus-9999.example.org/item/{}",
+            i % 4
+        )));
+    }
+    // Overlapping strings present in BOTH chunks under different OnPair dictionaries:
+    for _ in 0..20 {
+        chunk_a_strs.push(Some(
+            "https://shared-overlap.example.net/very/long/url/that/exceeds/twelve/bytes".to_owned(),
+        ));
+        chunk_b_strs.push(Some(
+            "https://shared-overlap.example.net/very/long/url/that/exceeds/twelve/bytes".to_owned(),
+        ));
+        chunk_a_strs.push(Some("tiny".to_owned()));
+        chunk_b_strs.push(Some("tiny".to_owned()));
+        chunk_a_strs.push(Some(String::new()));
+        chunk_b_strs.push(Some(String::new()));
+        chunk_a_strs.push(None);
+        chunk_b_strs.push(None);
+    }
+
+    let onpair_a = vortex_onpair::onpair_compress(
+        &VarBinViewArray::from_iter_nullable_str(chunk_a_strs.iter().map(Option::as_deref))
+            .into_array(),
+        vortex_onpair::Config::default(),
+        &mut vx_ctx,
+    )
+    .expect("onpair_a")
+    .into_array();
+    let onpair_b = vortex_onpair::onpair_compress(
+        &VarBinViewArray::from_iter_nullable_str(chunk_b_strs.iter().map(Option::as_deref))
+            .into_array(),
+        vortex_onpair::Config::default(),
+        &mut vx_ctx,
+    )
+    .expect("onpair_b")
+    .into_array();
+
+    let s_a = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![onpair_a],
+        chunk_a_strs.len(),
+        Validity::NonNullable,
+    )
+    .expect("s_a")
+    .into_array();
+    let s_b = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![onpair_b],
+        chunk_b_strs.len(),
+        Validity::NonNullable,
+    )
+    .expect("s_b")
+    .into_array();
+
+    let segs_a = peel_scan_batch(VortexScanBatch::Vortex(s_a), &[0], &mut vx_ctx).expect("sa");
+    let segs_b = peel_scan_batch(VortexScanBatch::Vortex(s_b), &[0], &mut vx_ctx).expect("sb");
+
+    let shared_dicts_m = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut state_m = super::ingest::WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut dict_cache_m = DictValuesCache::default();
+    let mut local_dicts_m = shared_dicts_m.snapshot();
+    let mut arena_m = StrArena::new();
+    let mut bufs_m = super::ingest::SegmentScratchBufs::default();
+
+    for seg in segs_a.iter().chain(segs_b.iter()) {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_m,
+            shared_dicts: &shared_dicts_m,
+            shared_eval: None,
+            local_dicts: &mut local_dicts_m,
+            arena: &mut arena_m,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state_m
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs_m)
+            .expect("ingest mixed onpair");
+    }
+    {
+        let mut scratch = super::vector::WorkerScratch {
+            dict_cache: &mut dict_cache_m,
+            shared_dicts: &shared_dicts_m,
+            shared_eval: None,
+            local_dicts: &mut local_dicts_m,
+            arena: &mut arena_m,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state_m
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
+            .expect("flush pending dict mixed");
+    }
+    let saw_compressed_m = dict_cache_m.saw_compressed();
+    assert!(
+        saw_compressed_m,
+        "worker observing compressed OnPair dict must set saw_compressed"
+    );
+    dict_cache_m.clear();
+    state_m.flush_l2();
+    let frozen_m = shared_dicts_m.freeze().expect("freeze mixed");
+    assert!(
+        frozen_m.has_mixed_compressed(),
+        "two different OnPair dictionaries must be detected as mixed"
+    );
+
+    let mut worker_states_m = vec![state_m];
+    let mut worker_arenas_m = vec![arena_m];
+    let mut worker_res_m = vec![super::memory::TrackedReservation::new(
+        "test[redecode]".to_owned(),
+        &pool,
+    )];
+    super::redecode_dirty_workers(
+        &mut worker_states_m,
+        &mut worker_arenas_m,
+        &mut worker_res_m,
+        &[saw_compressed_m],
+        &frozen_m,
+    )
+    .expect("redecode mixed");
+    let arenas_m: Vec<Vec<u8>> = worker_arenas_m
+        .into_iter()
+        .map(StrArena::into_vec)
+        .collect();
+    let p1_res_m = super::memory::IngestReservationPool::new(Vec::new());
+    let data_m = {
+        let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
+        super::assemble_ingest_partitions(worker_states_m, &layout, &aggs, &store_m)
+            .expect("assemble mixed ingest")
+    };
+    let ingest_m = Arc::new(super::partitions::IngestOutput {
+        borrowed_dicts: frozen_m,
+        worker_arenas: arenas_m,
+        data: data_m,
+        total_rows: (chunk_a_strs.len() + chunk_b_strs.len()) as u64,
+        ingest_reservations: p1_res_m,
+    });
+    let mut actual_mixed: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    let batches = super::merge::aggregate_output_partition(super::merge::MergeRunRequest {
+        out_part: 0,
+        num_out_parts: 1,
+        ingest: &ingest_m,
+        aggs: &aggs,
+        scatter_spec: &scatter_spec,
+        mode: super::agg_state::AggregateOutputMode::Final,
+        having: &[],
+        top_k: None,
+        output_schema: &out_schema,
+        memory_pool: &pool,
+    })
+    .expect("merge mixed");
+    for rb in batches {
+        let urls = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .expect("Utf8View");
+        let cnts = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64");
+        for r in 0..rb.num_rows() {
+            let k = if urls.is_null(r) {
+                None
+            } else {
+                Some(urls.value(r).to_owned())
+            };
+            *actual_mixed.entry(k).or_insert(0) += cnts.value(r);
+        }
+    }
+    let mut expected_mixed: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    for u in chunk_a_strs.iter().chain(chunk_b_strs.iter()) {
+        *expected_mixed.entry(u.clone()).or_insert(0) += 1;
+    }
+    assert_eq!(
+        actual_mixed, expected_mixed,
+        "mixed-dict OnPair reconciliation group counts mismatch"
+    );
+
+    // 3. Regression test (P1 #1): revisiting an evicted compressed OnPair dict after mixed
+    //    mode disables compression must allocate a SEPARATE decoded slot (never alias the
+    //    compressed slot index!).
+    let shared_dicts_evict = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut dict_cache_e = DictValuesCache::default();
+    let mut local_dicts_e = shared_dicts_evict.snapshot();
+    let mut arena_e = StrArena::new();
+    let (slot_a_comp, slot_a_dec, gstr_dec) = {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_e,
+            shared_dicts: &shared_dicts_evict,
+            shared_eval: None,
+            local_dicts: &mut local_dicts_e,
+            arena: &mut arena_e,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        let a_ref = match &segs_a[0].columns[0] {
+            super::vector::VortexColumn::OnPair { array, .. } => array.clone(),
+            _ => panic!("expected OnPair column"),
+        };
+        let b_ref = match &segs_b[0].columns[0] {
+            super::vector::VortexColumn::OnPair { array, .. } => array.clone(),
+            _ => panic!("expected OnPair column"),
+        };
+        let slot_a_comp = scratch.get_or_decode_str(&a_ref).expect("a comp").dict_slot;
+        // Second dict with different OnPair dictionary flips registry to Mixed.
+        let _slot_b = scratch.get_or_decode_str(&b_ref).expect("b dec").dict_slot;
+        assert!(
+            !shared_dicts_evict.allow_compressed(),
+            "mixed dict must disable compressed mode"
+        );
+        // Evict worker MRU cache and revisit `a_ref` while compressed mode is disabled!
+        scratch.dict_cache.clear();
+        let cached_a_dec = scratch.get_or_decode_str(&a_ref).expect("a dec revisit");
+        let slot_a_dec = cached_a_dec.dict_slot;
+        let (gs, _) = cached_a_dec.resolve(0, &hasher);
+        (slot_a_comp, slot_a_dec, gs)
+    };
+    assert_ne!(
+        slot_a_comp, slot_a_dec,
+        "decoded revisit of evicted compressed dict must allocate a separate slot"
+    );
+    assert!(
+        !gstr_dec.is_compressed_ref(),
+        "decoded revisit must produce a non-compressed GermanStr"
+    );
+    let frozen_e = shared_dicts_evict.freeze().expect("freeze evict");
+    let store_e = StrStore::new(frozen_e.as_slice(), &[]);
+    store_e.with_bytes(gstr_dec, |opt| {
+        assert_eq!(
+            opt.map(|b| std::str::from_utf8(b).expect("valid utf8")),
+            chunk_a_strs[0].as_deref(),
+            "decoded revisit GermanStr must resolve to exact UTF-8 bytes"
+        );
+    });
+
+    // 4. Regression test (P1 #2): Shared(Slice(non-OnPair VarBinView)) must NOT double-add
+    //    slice_range.start to the ArrowFallback offset!
+    let raw_non_onpair = VarBinViewArray::from_iter_str([
+        "row_00_long_string",
+        "row_01_long_string",
+        "row_02_long_string",
+        "row_03_long_string",
+        "row_04_long_string",
+        "row_05_long_string",
+        "row_06_long_string",
+    ])
+    .into_array();
+    let sliced_vbv = raw_non_onpair.slice(3..7).expect("slice 3..7");
+    let shared_sliced_vbv = Shared::new(sliced_vbv);
+    let s_vbv = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![shared_sliced_vbv.into_array()],
+        4,
+        Validity::NonNullable,
+    )
+    .expect("struct shared slice vbv")
+    .into_array();
+    let segs_vbv = peel_scan_batch(VortexScanBatch::Vortex(s_vbv), &[0], &mut vx_ctx)
+        .expect("peel shared slice vbv");
+    let shared_dicts_v = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut dict_cache_v = DictValuesCache::default();
+    let mut local_dicts_v = shared_dicts_v.snapshot();
+    let mut arena_v = StrArena::new();
+    let mut resolved_v = Vec::new();
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_v,
+            shared_dicts: &shared_dicts_v,
+            shared_eval: None,
+            local_dicts: &mut local_dicts_v,
+            arena: &mut arena_v,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        super::vector::resolve_str_segment(
+            &segs_vbv[0].columns[0],
+            4,
+            &mut scratch,
+            &mut resolved_v,
+        )
+        .expect("resolve shared slice vbv");
+    }
+    let store_v = StrStore::single(&local_dicts_v, arena_v.as_slice());
+    let actual_v: Vec<String> = resolved_v
+        .iter()
+        .map(|&(gs, _)| {
+            store_v.with_bytes(gs, |opt| {
+                std::str::from_utf8(opt.expect("non-null"))
+                    .expect("utf8")
+                    .to_owned()
+            })
+        })
+        .collect();
+    assert_eq!(
+        actual_v,
+        vec![
+            "row_03_long_string",
+            "row_04_long_string",
+            "row_05_long_string",
+            "row_06_long_string",
+        ],
+        "Shared(Slice(non-OnPair)) must preserve exact slice window without double-offsetting"
+    );
+}
+
+/// Verifies parallel global `COUNT(DISTINCT)` and parallel 64-sub-bucket skewed
+/// grouped `COUNT(DISTINCT)` parity across integer and string value types.
+#[tokio::test]
+async fn parallel_count_distinct_global_and_skewed_grouped_parity() {
+    // 1. Global parallel COUNT(DISTINCT) over multiple Vortex files with NULLs and `""`.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, false),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("tag", DataType::Utf8View, true),
+    ]));
+    let build_batch = |offset: i32, count: i32| -> RecordBatch {
+        let g: Vec<i32> = (0..count)
+            .map(|i| if i % 5 == 0 { 0 } else { (i % 7) + 1 })
+            .collect();
+        let uid: Vec<Option<i64>> = (0..count)
+            .map(|i| {
+                if i % 11 == 0 {
+                    None
+                } else {
+                    Some(i64::from((offset + i) % 9_000))
+                }
+            })
+            .collect();
+        let tag: Vec<Option<String>> = (0..count)
+            .map(|i| match i % 13 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("tag_{}", (offset + i) % 3_500)),
+            })
+            .collect();
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(g)),
+                Arc::new(Int64Array::from(uid)),
+                Arc::new(arrow::array::StringViewArray::from(tag)),
+            ],
+        )
+        .expect("batch")
+    };
+    let ctx = setup_vortex_table(
+        &[build_batch(0, 12_000), build_batch(6_000, 12_000)],
+        4,
+        None,
+    )
+    .await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(DISTINCT uid), COUNT(DISTINCT tag), COUNT(*) FROM t",
+        "layout=Empty",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT uid), COUNT(DISTINCT tag), COUNT(*) FROM t GROUP BY g ORDER BY g",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // 2. Deterministic parallel 64-sub-bucket dedup via `dedup_with_threshold(..., 1_024, ...)`
+    //    covering skewed grouped (u32, i64) and (u32, HashedGermanStr) pairs.
+    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut i64_pairs: Vec<(u32, i64)> = Vec::with_capacity(40_000);
+    let mut expected_i64: std::collections::BTreeMap<u32, std::collections::HashSet<i64>> =
+        std::collections::BTreeMap::new();
+    for i in 0u32..40_000 {
+        let g = if i % 4 != 0 { 0u32 } else { i % 8 };
+        let v = (i64::from(i) * 17) % 12_345;
+        i64_pairs.push((g, v));
+        expected_i64.entry(g).or_default().insert(v);
+    }
+    let chunks_i64 = super::count_distinct::DistinctPartitionChunks::I64(vec![i64_pairs]);
+    let empty_store = StrStore::new(&[], &[]);
+    let mut actual_i64: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    chunks_i64
+        .dedup_with_threshold(&empty_store, &hasher, &pool, None, 1_024, |k, delta| {
+            *actual_i64.entry(k).or_insert(0) += delta;
+            Ok(())
+        })
+        .expect("parallel i64 dedup");
+    let expected_i64_counts: std::collections::BTreeMap<u32, u64> = expected_i64
+        .into_iter()
+        .map(|(k, s)| (k, s.len() as u64))
+        .collect();
+    assert_eq!(
+        actual_i64, expected_i64_counts,
+        "parallel 64-sub-bucket i64 distinct counts mismatch"
+    );
+
+    let mut arena = StrArena::new();
+    let mut str_pairs: Vec<(u32, super::german_str::HashedGermanStr)> = Vec::with_capacity(36_000);
+    let mut expected_str: std::collections::BTreeMap<u32, std::collections::HashSet<String>> =
+        std::collections::BTreeMap::new();
+    for i in 0i32..36_000 {
+        let g = if i % 3 != 0 {
+            0u32
+        } else {
+            u32::try_from(i % 6).expect("non-negative")
+        };
+        let s = if i % 100 == 0 {
+            String::new()
+        } else {
+            format!("https://distinct.example.org/p/{}", (i * 13) % 9_001)
+        };
+        let gs = GermanStr::from_bytes_in_arena(s.as_bytes(), &mut arena);
+        let h = super::german_str::hash_opt_bytes(&hasher, Some(s.as_bytes()));
+        str_pairs.push((g, super::german_str::HashedGermanStr::new(gs, h)));
+        expected_str.entry(g).or_default().insert(s);
+    }
+    let arenas = vec![arena.into_vec()];
+    let str_store = StrStore::new(&[], &arenas);
+    let chunks_str = super::count_distinct::DistinctPartitionChunks::Str(vec![str_pairs]);
+    let mut actual_str: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    chunks_str
+        .dedup_with_threshold(&str_store, &hasher, &pool, None, 1_024, |k, delta| {
+            *actual_str.entry(k).or_insert(0) += delta;
+            Ok(())
+        })
+        .expect("parallel str dedup");
+    let expected_str_counts: std::collections::BTreeMap<u32, u64> = expected_str
+        .into_iter()
+        .map(|(k, s)| (k, s.len() as u64))
+        .collect();
+    assert_eq!(
+        actual_str, expected_str_counts,
+        "parallel 64-sub-bucket str distinct counts mismatch"
+    );
+}
+
+/// Verifies hoisted same-dict co-pre-aggregation and L2 buffer reuse across
+/// `INGEST_L2_MAX_ENTRIES` flush with `COUNT(*)`, `AVG`, `MIN`, and `MAX` bytes.
+#[tokio::test]
+async fn same_dict_co_pre_agg_l2_flush_reuse_parity() {
+    // >16,384 distinct dictionary keys so `ingest_pre_resolved_dict_run` crosses
+    // `INGEST_L2_MAX_ENTRIES` and exercises `flush_l2_to_parts(true)` L2 buffer reuse
+    // with CountStar + Avg(octet_length) + MinBytes + MaxBytes.
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "referer",
+        DataType::Utf8View,
+        true,
+    )]));
+    let n = 40_000i32;
+    let mut refs: Vec<Option<String>> = Vec::with_capacity(usize::try_from(n).expect("positive"));
+    for i in 0..n {
+        if i % 50 == 0 {
+            refs.push(None);
+        } else {
+            let domain_id = i % 19_000;
+            refs.push(Some(format!(
+                "https://domain-{domain_id:05}.example.com/page/{}",
+                i % 3
+            )));
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(arrow::array::StringViewArray::from(refs))],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 1, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT regexp_replace(referer, '^https?://([^/]+)/.*$', '$1') AS host, \
+                COUNT(*) AS c, \
+                AVG(octet_length(referer)) AS avg_len, \
+                MIN(referer) AS min_ref, \
+                MAX(referer) AS max_ref \
+         FROM t \
+         GROUP BY host \
+         ORDER BY c DESC, host ASC \
+         LIMIT 25",
+        "layout=GermanStr",
+    )
+    .await;
+}
+
+/// Verifies monomorphized Phase 1 (`ResolvedScatterCol::scatter_by_indices`) and
+/// Phase 2 (`TypedScatterCol::scatter_by_indices`) scatter with mixed nullable and
+/// non-nullable `I16`, `I32`, `I64`, `F64`, `Bool`/`COUNT`, and `Str` columns,
+/// skewing >32,768 rows into one partition so Phase 2 32-way sub-bucket scatter
+/// is guaranteed to execute.
+#[tokio::test]
+async fn monomorphized_scatter_mixed_nullable_and_non_nullable_parity() {
+    // First 20,000 rows have distinct keys (crossing INGEST_L2_MAX_ENTRIES into
+    // Phase 1 Scattered mode); remaining 38,000 rows share key 0 so its partition
+    // exceeds PHASE2_DIRECT_THRESHOLD (32,768) and runs Phase 2 32-way sub-bucket
+    // `TypedScatterCol::scatter_by_indices`.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v_i16_nn", DataType::Int16, false),
+        Field::new("v_i16_null", DataType::Int16, true),
+        Field::new("v_i32_nn", DataType::Int32, false),
+        Field::new("v_i32_null", DataType::Int32, true),
+        Field::new("v_i64_null", DataType::Int64, true),
+        Field::new("v_f64_nn", DataType::Float64, false),
+        Field::new("v_f64_null", DataType::Float64, true),
+        Field::new("v_str", DataType::Utf8View, true),
+    ]));
+    let n = 58_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut v_i16_nn = Vec::with_capacity(cap);
+    let mut v_i16_null = Vec::with_capacity(cap);
+    let mut v_i32_nn = Vec::with_capacity(cap);
+    let mut v_i32_null = Vec::with_capacity(cap);
+    let mut v_i64_null = Vec::with_capacity(cap);
+    let mut v_f64_nn = Vec::with_capacity(cap);
+    let mut v_f64_null = Vec::with_capacity(cap);
+    let mut v_str = Vec::with_capacity(cap);
+    for i in 0..n {
+        k.push(if i < 20_000 { i } else { 0 });
+        let s16 = i16::try_from(i % 500).expect("fits i16");
+        v_i16_nn.push(s16);
+        v_i16_null.push((i % 7 != 0).then_some(s16));
+        v_i32_nn.push(i % 10_000);
+        v_i32_null.push((i % 9 != 0).then_some(i % 10_000));
+        v_i64_null.push((i % 11 != 0).then_some(i64::from(i) * 3));
+        v_f64_nn.push(f64::from(i % 250) * 0.5);
+        v_f64_null.push((i % 5 != 0).then_some(f64::from(i % 250) * 1.25));
+        v_str.push((i % 13 != 0).then(|| format!("val_{:05}", i % 1000)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(arrow::array::Int16Array::from(v_i16_nn)),
+            Arc::new(arrow::array::Int16Array::from(v_i16_null)),
+            Arc::new(Int32Array::from(v_i32_nn)),
+            Arc::new(Int32Array::from(v_i32_null)),
+            Arc::new(Int64Array::from(v_i64_null)),
+            Arc::new(arrow::array::Float64Array::from(v_f64_nn)),
+            Arc::new(arrow::array::Float64Array::from(v_f64_null)),
+            Arc::new(arrow::array::StringViewArray::from(v_str)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 1, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, \
+                SUM(v_i16_nn), SUM(v_i16_null), \
+                SUM(v_i32_nn), COUNT(v_i32_null), \
+                SUM(v_i64_null), \
+                AVG(v_f64_nn), MIN(v_f64_null), \
+                MIN(v_str), MAX(v_str) \
+         FROM t \
+         GROUP BY k \
+         ORDER BY k ASC \
+         LIMIT 30",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies chunked Phase 1 `PartitionScatter` block rolling across
+/// `SCATTER_BLOCK_CAP` (`8,192`) with >16,384 rows in a single partition for
+/// both mixed nullable/non-nullable scatter columns and `COUNT(*)` RLE blocks.
+#[tokio::test]
+async fn chunked_ingest_scatter_block_rolling_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v_i16", DataType::Int16, true),
+        Field::new("v_i64", DataType::Int64, false),
+        Field::new("v_f64", DataType::Float64, true),
+        Field::new("v_str", DataType::Utf8View, true),
+    ]));
+    // First 20,000 rows overflow L2 into Scattered mode; next 25,000 rows alternate
+    // between two keys in the same partition (breaking RLE) to roll multiple 8,192-row
+    // scatter blocks in one partition.
+    let n = 45_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut v_i16 = Vec::with_capacity(cap);
+    let mut v_i64 = Vec::with_capacity(cap);
+    let mut v_f64 = Vec::with_capacity(cap);
+    let mut v_str = Vec::with_capacity(cap);
+    for i in 0..n {
+        let key = if i < 20_000 {
+            i
+        } else if i % 2 == 0 {
+            0
+        } else {
+            16
+        };
+        k.push(key);
+        v_i16.push((i % 5 != 0).then(|| i16::try_from(i % 200).expect("fits i16")));
+        v_i64.push(i64::from(i % 1000) * 7);
+        v_f64.push((i % 7 != 0).then(|| f64::from(i % 300) * 0.25));
+        v_str.push((i % 11 != 0).then(|| format!("blk_{:04}", i % 500)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(arrow::array::Int16Array::from(v_i16)),
+            Arc::new(Int64Array::from(v_i64)),
+            Arc::new(arrow::array::Float64Array::from(v_f64)),
+            Arc::new(arrow::array::StringViewArray::from(v_str)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 1, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) AS c, SUM(v_i16), SUM(v_i64), AVG(v_f64), MIN(v_str), MAX(v_str) \
+         FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies hoisted `FixedKeySchema::pack_segment_u128` (zero-`memset` first column
+/// and hoisted `PType` / `Dict` code dispatch) across signed/unsigned integer types,
+/// nullable columns, dictionary-encoded integers, and multi-column key packing.
+#[tokio::test]
+async fn hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("c_i8", DataType::Int8, true),
+        Field::new("c_i16", DataType::Int16, false),
+        Field::new("c_i32", DataType::Int32, true),
+        Field::new("c_i64", DataType::Int64, true),
+        Field::new("c_u8", DataType::UInt8, false),
+        Field::new("c_u16", DataType::UInt16, true),
+        Field::new("c_u32", DataType::UInt32, false),
+        Field::new("c_u64", DataType::UInt64, true),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let n = 8_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut c_i8 = Vec::with_capacity(cap);
+    let mut c_i16 = Vec::with_capacity(cap);
+    let mut c_i32 = Vec::with_capacity(cap);
+    let mut c_i64 = Vec::with_capacity(cap);
+    let mut c_u8 = Vec::with_capacity(cap);
+    let mut c_u16 = Vec::with_capacity(cap);
+    let mut c_u32 = Vec::with_capacity(cap);
+    let mut c_u64 = Vec::with_capacity(cap);
+    let mut val = Vec::with_capacity(cap);
+    for i in 0..n {
+        c_i8.push((i % 9 != 0).then(|| i8::try_from((i % 11) - 5).expect("fits i8")));
+        c_i16.push(i16::try_from((i % 23) - 10).expect("fits i16"));
+        c_i32.push((i % 7 != 0).then_some((i % 31) - 15));
+        c_i64.push((i % 13 != 0).then_some(i64::from((i % 19) - 9) * 1_000_000_000));
+        c_u8.push(u8::try_from(i % 7).expect("fits u8"));
+        c_u16.push((i % 5 != 0).then(|| u16::try_from(i % 13).expect("fits u16")));
+        c_u32.push(u32::try_from(i % 17).expect("fits u32"));
+        c_u64.push((i % 11 != 0).then(|| u64::try_from(i % 29).expect("fits u64") + (1u64 << 62)));
+        val.push(i64::from(i));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(arrow::array::Int8Array::from(c_i8)),
+            Arc::new(arrow::array::Int16Array::from(c_i16)),
+            Arc::new(Int32Array::from(c_i32)),
+            Arc::new(Int64Array::from(c_i64)),
+            Arc::new(arrow::array::UInt8Array::from(c_u8)),
+            Arc::new(arrow::array::UInt16Array::from(c_u16)),
+            Arc::new(arrow::array::UInt32Array::from(c_u32)),
+            Arc::new(arrow::array::UInt64Array::from(c_u64)),
+            Arc::new(Int64Array::from(val)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    // FixedU32 multi-column: nullable i8 + non-null i16 (9 + 16 = 25 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_i8, c_i16, SUM(val), COUNT(*) FROM t GROUP BY c_i8, c_i16 ORDER BY c_i8, c_i16",
+        "layout=FixedU32",
+    )
+    .await;
+    // FixedU64 multi-column: nullable i32 + non-null u8 + nullable u16 (33 + 8 + 17 = 58 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_i32, c_u8, c_u16, SUM(val), COUNT(*) \
+         FROM t GROUP BY c_i32, c_u8, c_u16 ORDER BY c_i32, c_u8, c_u16 LIMIT 50",
+        "layout=FixedU64",
+    )
+    .await;
+    // FixedU128 multi-column: nullable i64 + non-null u32 (65 + 32 = 97 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_i64, c_u32, SUM(val), COUNT(*) \
+         FROM t GROUP BY c_i64, c_u32 ORDER BY c_i64, c_u32 LIMIT 50",
+        "layout=FixedU128",
+    )
+    .await;
+    // FixedU128: nullable u64 + non-null u8 (65 + 8 = 73 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_u64, c_u8, SUM(val), COUNT(*) \
+         FROM t GROUP BY c_u64, c_u8 ORDER BY c_u64, c_u8 LIMIT 50",
+        "layout=FixedU128",
+    )
+    .await;
+}
+
+/// Verifies worker-scoped `redecode_dirty_workers` parity when multiple Vortex
+/// files across multiple workers mix compressed `OnPair` dictionaries with
+/// distinct dictionaries and plain/short strings (some workers `saw_compressed = true`,
+/// others `false`).
+#[tokio::test]
+async fn worker_scoped_redecode_mixed_compressed_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("uid", DataType::Int64, true),
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // Build 4 distinct files with different string distributions so Vortex produces
+    // distinct OnPair dictionaries across files while parallel workers process them.
+    let make_file_batch = |prefix: &str, seed: i32| -> RecordBatch {
+        let n = 6_000i32;
+        let cap = usize::try_from(n).expect("positive");
+        let mut uid = Vec::with_capacity(cap);
+        let mut url = Vec::with_capacity(cap);
+        let mut v = Vec::with_capacity(cap);
+        for i in 0..n {
+            uid.push((i % 19 != 0).then_some(i64::from((i + seed) % 40)));
+            let u = match i % 23 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!(
+                    "https://{prefix}.wyrd-analytics.example.org/events/segment-{}/item-{}?src=redecode",
+                    (i + seed) % 120,
+                    (i * 7 + seed) % 35
+                )),
+            };
+            url.push(u);
+            v.push(i64::from(i % 100));
+        }
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(uid)),
+                Arc::new(arrow::array::StringViewArray::from(url)),
+                Arc::new(Int64Array::from(v)),
+            ],
+        )
+        .expect("batch")
+    };
+    let batches = vec![
+        make_file_batch("alpha-region-east", 0),
+        make_file_batch("beta-region-west", 13),
+        make_file_batch("gamma-region-north", 29),
+        make_file_batch("delta-region-south", 47),
+    ];
+    let ctx = setup_vortex_table(&batches, 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT url, COUNT(*) AS c, SUM(v) FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 25",
+        "layout=GermanStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, url, COUNT(*) AS c, SUM(v) \
+         FROM t GROUP BY uid, url ORDER BY c DESC, uid ASC, url ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(DISTINCT url), COUNT(*) FROM t",
+        "layout=Empty",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, COUNT(DISTINCT url), COUNT(*) FROM t GROUP BY uid ORDER BY uid ASC",
+        "layout=FixedU64",
+    )
+    .await;
+}
+
+/// Verifies single-column nullable fixed-key 1-slot `NULL` side accumulators
+/// (`Int32` -> `FixedU32`, `Int64` -> `FixedU64`) with real `NULL` rows,
+/// `COUNT(DISTINCT)`, `ORDER BY ... NULLS FIRST/LAST LIMIT K`, and unordered `LIMIT K`.
+#[tokio::test]
+async fn single_col_null_side_accumulator_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k32", DataType::Int32, true),
+        Field::new("k64", DataType::Int64, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 10_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k32 = Vec::with_capacity(cap);
+    let mut k64 = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        k32.push((i % 10 != 0).then_some(i % 25));
+        k64.push((i % 8 != 0).then_some(i64::from(i % 30) * 100_000_000_000));
+        uid.push((i % 13 != 0).then_some(i64::from(i % 500)));
+        v.push((i % 7 != 0).then_some(i64::from(i % 100)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k32)),
+            Arc::new(Int64Array::from(k64)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Nullable Int32 stays FixedU32 (4 B) with NULL side accumulator + COUNT(DISTINCT).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k32, COUNT(*) AS c, SUM(v), AVG(v), COUNT(DISTINCT uid) \
+         FROM t GROUP BY k32 ORDER BY k32 ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+    // Nullable Int64 stays FixedU64 (8 B) with NULL side accumulator + TopK NULLS LAST.
+    assert_sql_parity(
+        &ctx,
+        "SELECT k64, COUNT(*) AS c, SUM(v), COUNT(DISTINCT uid) \
+         FROM t GROUP BY k64 ORDER BY k64 DESC NULLS LAST LIMIT 15",
+        "layout=FixedU64",
+    )
+    .await;
+    // Unordered LIMIT K with nullable Int32 (FixedU32) including NULL key.
+    let df_vortex = ctx
+        .sql("SELECT k32, COUNT(*) AS c FROM t GROUP BY k32 LIMIT 5")
+        .await
+        .expect("sql");
+    let rows: usize = df_vortex
+        .collect()
+        .await
+        .expect("collect")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 5);
+}
+
+/// Verifies generic `HAVING` predicate pushdown (standalone and fused with
+/// `SortExec(fetch = K)`) plus fast numeric single-column `StreamingTopK`.
+#[tokio::test]
+async fn having_pushdown_and_fast_numeric_topk_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, false),
+        Field::new("host", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 12_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut g = Vec::with_capacity(cap);
+    let mut host = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        let grp = if i % 3 == 0 { i % 10 } else { 10 + (i % 400) };
+        g.push(grp);
+        host.push(Some(format!("host-{grp:04}.example.com")));
+        v.push((i % 17 != 0).then_some(i64::from(grp) * 10 + i64::from(i % 5)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(g)),
+            Arc::new(arrow::array::StringViewArray::from(host)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Q28-shaped HAVING COUNT(*) > N ORDER BY COUNT(*) DESC LIMIT 10 -> pushes BOTH having & top_k!
+    assert_sql_parity(
+        &ctx,
+        "SELECT host, COUNT(*) AS c, AVG(v) AS a \
+         FROM t GROUP BY host HAVING COUNT(*) > 100 ORDER BY c DESC, host ASC LIMIT 10",
+        "having=1, top_k=10",
+    )
+    .await;
+    // Conjunctive HAVING with SUM and AVG.
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(*) AS c, SUM(v) AS s, AVG(v) AS a \
+         FROM t GROUP BY g HAVING SUM(v) >= 500 AND AVG(v) > 20.0 ORDER BY s DESC LIMIT 12",
+        "having=2, top_k=12",
+    )
+    .await;
+    // Standalone HAVING on global Empty aggregate (filtered out -> 0 rows).
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(*) AS c FROM t HAVING COUNT(*) > 1000000",
+        "having=1",
+    )
+    .await;
+    // Unsupported HAVING expression stays in outer FilterExec with exact parity.
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(*) AS c, SUM(v) AS s \
+         FROM t GROUP BY g HAVING SUM(v) + COUNT(*) > 1000 ORDER BY g ASC LIMIT 15",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies `Q17` fixed-first short-circuit on `LockedKeys::FixedPlusStr` and
+/// vectorized `FixedPlusStr` batched split across L2 and scattered modes.
+#[tokio::test]
+async fn fixed_first_locked_key_and_fixed_plus_str_batched_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("uid", DataType::Int64, true),
+        Field::new("phrase", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 28_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut uid = Vec::with_capacity(cap);
+    let mut phrase = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        uid.push(Some(i64::from(i % 20_000)));
+        phrase.push(match i % 7 {
+            0 => Some(String::new()),
+            1 => None,
+            _ => Some(format!("search-phrase-{}", i % 200)),
+        });
+        v.push((i % 9 != 0).then_some(i64::from(i % 50)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(arrow::array::StringViewArray::from(phrase)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Batched FixedPlusStr split crossing L2 -> Scattered mode with empty, NULL, and non-empty strings.
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, phrase, COUNT(*) AS c, SUM(v) \
+         FROM t GROUP BY uid, phrase ORDER BY c DESC, uid ASC, phrase ASC LIMIT 20",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    // Unordered LIMIT 10 (Q17-shaped) hitting FixedPlusStr fixed-first short-circuit.
+    let df = ctx
+        .sql("SELECT uid, phrase, COUNT(*) AS c FROM t GROUP BY uid, phrase LIMIT 10")
+        .await
+        .expect("sql");
+    let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+    let display = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        display.contains("unordered_limit=10"),
+        "expected unordered_limit=10 in plan:\n{display}"
+    );
+    let rows: usize = collect(plan, ctx.task_ctx())
+        .await
+        .expect("collect")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 10);
+}
+
+/// Verifies skew-free `pair_hash` 2-stage grouped `COUNT(DISTINCT)` and chunked
+/// 8,192-entry `DistinctWorkerStream` blocks under heavy Moscow-style key skew.
+#[tokio::test]
+async fn skewed_pair_hash_grouped_count_distinct_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("region", DataType::Int32, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("tag", DataType::Utf8View, true),
+    ]));
+    let n = 36_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut region = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    let mut tag = Vec::with_capacity(cap);
+    for i in 0..n {
+        // 50% of rows hit region 229 (heavy skew), crossing multiple 8,192-entry blocks.
+        let r = if i % 2 == 0 {
+            Some(229)
+        } else if i % 31 == 0 {
+            None
+        } else {
+            Some(i % 20)
+        };
+        region.push(r);
+        uid.push((i % 19 != 0).then_some(i64::from((i * 13) % 15_000)));
+        tag.push((i % 17 != 0).then(|| format!("t_{}", (i * 7) % 4_000)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(region)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(arrow::array::StringViewArray::from(tag)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT region, COUNT(DISTINCT uid), COUNT(DISTINCT tag), COUNT(*) \
+         FROM t GROUP BY region ORDER BY region ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies native `TimestampSecondsPart` kernel (`second`, `minute`, `hour`)
+/// against DataFusion `date_part(to_timestamp_seconds(...))` across positive,
+/// zero, negative, and `NULL` epoch timestamps.
+#[tokio::test]
+async fn native_timestamp_seconds_part_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts32", DataType::Int32, true),
+        Field::new("ts64", DataType::Int64, true),
+    ]));
+    let ts32_vals: Vec<Option<i32>> = vec![
+        None,
+        Some(0),
+        Some(1),
+        Some(59),
+        Some(60),
+        Some(3599),
+        Some(3600),
+        Some(86_399),
+        Some(1_374_739_200),
+        Some(-1),
+        Some(-60),
+        Some(-61),
+        Some(-3600),
+        Some(-3601),
+        Some(-86_401),
+    ];
+    let ts64_vals: Vec<Option<i64>> = ts32_vals.iter().map(|v| v.map(i64::from)).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(ts32_vals)),
+            Arc::new(Int64Array::from(ts64_vals)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT date_part('minute', to_timestamp_seconds(ts32)) AS m, COUNT(*) \
+         FROM t GROUP BY m ORDER BY m ASC NULLS FIRST",
+        "VortexAggregateExec",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT date_part('hour', to_timestamp_seconds(ts64)) AS h, \
+                date_part('second', to_timestamp_seconds(ts32)) AS s, COUNT(*) \
+         FROM t GROUP BY h, s ORDER BY h ASC NULLS FIRST, s ASC NULLS FIRST",
+        "VortexAggregateExec",
+    )
+    .await;
+}
+
+/// Verifies fused single-pass `FixedPlusStr` `COUNT(*)` scatter
+/// (`scatter_spec.cols.is_empty()`) across `L2 -> Scattered` transitions with
+/// `""`, `NULL`, and non-empty strings for both Vortex `Dict` and non-`Dict` columns.
+#[tokio::test]
+async fn fused_fixed_plus_str_count_only_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("uid", DataType::Int64, false),
+        Field::new("dict_phrase", DataType::Utf8View, true),
+        Field::new("raw_phrase", DataType::Utf8View, true),
+    ]));
+    // Two 38,000-row batches on a single worker: batch 1 overflows BOTH `main`
+    // and `empty_str` past INGEST_L2_MAX_ENTRIES (16,384) into `scattered_mode`,
+    // and batch 2 enters the hoisted `main.scattered_mode && es.scattered_mode` path.
+    let make_batch = |offset: i32| {
+        let n = 38_000i32;
+        let cap = usize::try_from(n).expect("positive");
+        let mut uid = Vec::with_capacity(cap);
+        let mut dict_phrase = Vec::with_capacity(cap);
+        let mut raw_phrase = Vec::with_capacity(cap);
+        for j in 0..n {
+            let i = offset + j;
+            // ~19,000 distinct empty-string keys (j % 2 == 0) + ~19,000 non-empty/NULL
+            // keys (j % 2 == 1) per batch so both L2 tables overflow on batch 1.
+            uid.push(i64::from(i / 2));
+            let kind = if j % 2 == 0 {
+                0
+            } else if j % 6 == 1 {
+                1
+            } else {
+                2
+            };
+            dict_phrase.push(match kind {
+                0 => Some(String::new()),
+                1 => None,
+                _ => Some(format!("d-{}", i % 32)),
+            });
+            raw_phrase.push(match kind {
+                0 => Some(String::new()),
+                1 => None,
+                _ => Some(format!("unique-payload-row-{i}-{}", i % 7_919)),
+            });
+        }
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(uid)),
+                Arc::new(arrow::array::StringViewArray::from(dict_phrase)),
+                Arc::new(arrow::array::StringViewArray::from(raw_phrase)),
+            ],
+        )
+        .expect("batch")
+    };
+    let ctx = setup_vortex_table(&[make_batch(0), make_batch(10_000)], 1, None).await;
+
+    // Dict FixedPlusStr COUNT(*) (Q16/Q18 shape).
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, dict_phrase, COUNT(*) AS c \
+         FROM t GROUP BY uid, dict_phrase ORDER BY c DESC, uid ASC, dict_phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    // Non-Dict FixedPlusStr COUNT(*).
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, raw_phrase, COUNT(*) AS c \
+         FROM t GROUP BY uid, raw_phrase ORDER BY c DESC, uid ASC, raw_phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+}
+
+/// Verifies `group_hash & (DISTINCT_PARTITIONS - 1)` grouped `COUNT(DISTINCT)` parity across
+/// both uniform high-cardinality groups (`Q13` shape) and heavily skewed groups
+/// (`Q09` shape), plus global `COUNT(DISTINCT)` without thread oversubscription.
+#[tokio::test]
+async fn skewed_and_uniform_group_hash_count_distinct_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("skew_key", DataType::Int32, false),
+        Field::new("unif_key", DataType::Utf8View, true),
+        Field::new("uid", DataType::Int64, true),
+    ]));
+    let n = 24_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut skew_key = Vec::with_capacity(cap);
+    let mut unif_key = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    for i in 0..n {
+        skew_key.push(if i % 2 == 0 { 229 } else { i % 15 });
+        unif_key.push((i % 23 != 0).then(|| format!("phrase_{}", i % 2_000)));
+        uid.push((i % 17 != 0).then_some(i64::from((i * 11) % 6_000)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(skew_key)),
+            Arc::new(arrow::array::StringViewArray::from(unif_key)),
+            Arc::new(Int64Array::from(uid)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT skew_key, COUNT(DISTINCT uid) AS d, COUNT(*) AS c \
+         FROM t GROUP BY skew_key ORDER BY d DESC, skew_key ASC",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT unif_key, COUNT(DISTINCT uid) AS d, COUNT(*) AS c \
+         FROM t GROUP BY unif_key ORDER BY d DESC, unif_key ASC NULLS LAST LIMIT 30",
+        "layout=GermanStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(DISTINCT uid), COUNT(DISTINCT unif_key) FROM t",
+        "layout=Empty",
+    )
+    .await;
+}
+
+/// Verifies adaptive 2-pass `16 -> 16` merge radix split parity
+/// against the direct path across `FlushedPart`, `PartitionScatter`, grouped
+/// `DistinctPartitionChunks`, `HAVING`, and `StreamingTopK`, with zero leaked
+/// memory reservation.
+#[test]
+fn two_pass_16x16_merge_radix_parity() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec, TypedScatterCol};
+    use super::count_distinct::{DistinctChunkAny, DistinctPartitionChunks};
+    use super::german_str::{BYTE_HASHER_SEED, StrStore};
+    use super::having::{HavingOp, HavingPredicate, HavingThreshold};
+    use super::memory::{IngestReservationPool, TrackedReservation};
+    use super::merge::{MergeContext, execute_merge_partition_with_thresholds};
+    use super::partitions::{FlushedPart, PartitionInput, PartitionScatter};
+    use super::top_k::{BorrowedSortVal, TopKSortCol, TopKSpec};
+
+    let aggs = vec![
+        AggKind::CountStar,
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+        },
+        AggKind::CountDistinct {
+            proj_col: 2,
+            input_type: DataType::Int32,
+        },
+    ];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let output_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new("dist_v", DataType::Int64, false),
+    ]));
+    let having = vec![HavingPredicate {
+        agg_idx: 0,
+        op: HavingOp::Gt,
+        threshold: HavingThreshold::I64(2),
+    }];
+    let top_k = TopKSpec {
+        limit: 15,
+        sort_cols: vec![
+            TopKSortCol {
+                output_col: 1,
+                descending: true,
+                nulls_first: false,
+            },
+            TopKSortCol {
+                output_col: 0,
+                descending: false,
+                nulls_first: false,
+            },
+        ],
+    };
+
+    let build_input = || {
+        let mut fl = FlushedPart {
+            keys: Vec::new(),
+            accs: Vec::new(),
+        };
+        for k in 0u32..120 {
+            fl.keys.push(k);
+            let mut c = AccSlot::init(&aggs[0]);
+            c.add_count(u64::from(k % 4) + 1);
+            let mut s = AccSlot::init(&aggs[1]);
+            s.lo = i64::from(k * 10).cast_unsigned();
+            s.hi = 1;
+            fl.accs.push(c);
+            fl.accs.push(s);
+            fl.accs.push(AccSlot::init(&aggs[2]));
+        }
+        let mut sp = PartitionScatter::new(&scatter_spec);
+        for i in 0u32..600 {
+            let k = i % 150;
+            sp.keys.push(k);
+            if let TypedScatterCol::I64(nv) = &mut sp.cols[0] {
+                nv.push_opt(Some(i64::from((i % 7) + 1)));
+            }
+        }
+        let mut d_pairs: Vec<(u32, i32)> = Vec::new();
+        for i in 0u32..900 {
+            d_pairs.push((i % 150, i32::try_from(i % 29).expect("fits")));
+        }
+        let total_d = d_pairs.len();
+        PartitionInput {
+            flushed: vec![fl],
+            scattered: vec![sp],
+            distinct: vec![(
+                2,
+                DistinctPartitionChunks::from_chunk(DistinctChunkAny::I32(vec![d_pairs])),
+                total_d,
+            )],
+            null_acc: None,
+            null_distinct: Vec::new(),
+        }
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let store = StrStore::new(&[], &[]);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let p1_res = IngestReservationPool::new(Vec::new());
+    let p2 = MergeContext {
+        aggs: &aggs,
+        scatter_spec: &scatter_spec,
+        mode: AggregateOutputMode::Final,
+        having: &having,
+        top_k: Some(&top_k),
+        num_key_cols: 1,
+        store: &store,
+        hasher: &hasher,
+        output_schema: &output_schema,
+        memory_pool: &pool,
+        ingest_res: &p1_res,
+    };
+
+    let key_sort_val = |k: Option<u32>, _: usize| BorrowedSortVal::I64(k.map(i64::from));
+    let decode_keys =
+        |ks: &[Option<u32>]| -> datafusion::error::Result<Vec<arrow::array::ArrayRef>> {
+            let arr: Int32Array = ks
+                .iter()
+                .map(|k| k.map(|v| i32::try_from(v).expect("fits")))
+                .collect();
+            Ok(vec![Arc::new(arr)])
+        };
+
+    let mut tracked_direct = TrackedReservation::new("direct".to_owned(), &pool);
+    let direct_batches = execute_merge_partition_with_thresholds(
+        build_input(),
+        &p2,
+        &mut tracked_direct,
+        usize::MAX,
+        usize::MAX,
+        &key_sort_val,
+        &decode_keys,
+    )
+    .expect("direct merge");
+
+    let mut tracked_two_level = TrackedReservation::new("two_level".to_owned(), &pool);
+    let two_level_batches = execute_merge_partition_with_thresholds(
+        build_input(),
+        &p2,
+        &mut tracked_two_level,
+        4,
+        16,
+        &key_sort_val,
+        &decode_keys,
+    )
+    .expect("2-pass 16x16 merge");
+
+    assert_eq!(pool.reserved(), 0, "all Phase 2 reservations must be freed");
+    let direct_txt =
+        arrow::util::pretty::pretty_format_batches(&direct_batches).expect("format direct");
+    let two_level_txt =
+        arrow::util::pretty::pretty_format_batches(&two_level_batches).expect("format 2-level");
+    assert_eq!(
+        direct_txt.to_string(),
+        two_level_txt.to_string(),
+        "2-pass 16x16 Phase 2 output must match direct path identically"
+    );
+}
+
+/// Verifies compact word-packed `AccWordLayout` (`1 word = 8 B` for
+/// `CountStar`/`Count`/`CountDistinct`, `2 words = 16 B` for `Sum`/`Avg`/`Min`/
+/// `Max`/`MinBytes`/`MaxBytes`) across both `Final` and `Partial -> Final` modes.
+#[tokio::test]
+async fn compact_acc_words_all_aggs_final_and_partial_parity() {
+    use super::agg_state::{AccWordLayout, AggKind};
+
+    let sample_aggs = vec![
+        AggKind::CountStar,
+        AggKind::Count {
+            proj_col: 1,
+            input_type: DataType::Int64,
+        },
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+        },
+        AggKind::Avg {
+            proj_col: 2,
+            input_type: DataType::Float64,
+        },
+        AggKind::Min {
+            proj_col: 1,
+            data_type: DataType::Int64,
+        },
+        AggKind::Max {
+            proj_col: 1,
+            data_type: DataType::Int64,
+        },
+        AggKind::MinBytes {
+            proj_col: 3,
+            data_type: DataType::Utf8View,
+        },
+        AggKind::MaxBytes {
+            proj_col: 3,
+            data_type: DataType::Utf8View,
+        },
+        AggKind::CountDistinct {
+            proj_col: 4,
+            input_type: DataType::Int32,
+        },
+    ];
+    let wl = AccWordLayout::new(&sample_aggs);
+    assert_eq!(wl.offsets, vec![0, 1, 2, 4, 6, 8, 10, 12, 14]);
+    assert_eq!(
+        wl.stride, 15,
+        "3x 1-word + 6x 2-word = 15 words (120 B vs 144 B)"
+    );
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("vi", DataType::Int64, true),
+        Field::new("vf", DataType::Float64, true),
+        Field::new("vs", DataType::Utf8View, true),
+        Field::new("vd", DataType::Int32, true),
+    ]));
+    let n = 6_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut vi = Vec::with_capacity(cap);
+    let mut vf = Vec::with_capacity(cap);
+    let mut vs = Vec::with_capacity(cap);
+    let mut vd = Vec::with_capacity(cap);
+    for i in 0..n {
+        k.push(i % 250);
+        vi.push((i % 7 != 0).then_some(i64::from(i % 97) - 30));
+        vf.push((i % 9 != 0).then_some(f64::from(i % 53) * 0.5));
+        vs.push((i % 11 != 0).then(|| format!("s_{:03}", i % 40)));
+        vd.push((i % 13 != 0).then_some(i % 31));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(Int64Array::from(vi)),
+            Arc::new(Float64Array::from(vf)),
+            Arc::new(arrow::array::StringViewArray::from(vs)),
+            Arc::new(Int32Array::from(vd)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*), COUNT(vi), SUM(vi), AVG(vf), MIN(vi), MAX(vi), MIN(vs), MAX(vs), COUNT(DISTINCT vd) \
+         FROM t GROUP BY k ORDER BY k ASC LIMIT 40",
+        "layout=FixedU32",
+    )
+    .await;
+    // Partial -> Final parity (without COUNT(DISTINCT), which stays Final-only).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*), COUNT(vi), SUM(vi), AVG(vf), MIN(vi), MAX(vi), MIN(vs), MAX(vs) \
+         FROM t GROUP BY k ORDER BY k ASC LIMIT 40",
+        "VortexAggregateExec",
+    )
+    .await;
+}
+
+/// Verifies streaming L1 `FastLanes` `BitPacked` dictionary code unpack
+/// (`DictCodes::Packed` + `visit_dict_codes`) across `U8`, `U16`, and `U32`
+/// codes, non-zero slice offsets, and nullable validity masks.
+#[test]
+fn fastlanes_bitpacked_dict_codes_streaming_parity() {
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+    use vortex::session::VortexSession;
+
+    use super::vector::{DictCodes, visit_dict_codes};
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    let len = 3_100usize; // > 3 FastLanes 1,024-element blocks + tail
+
+    // U8 codes (bit_width = 5)
+    let u8_vals: Vec<u8> = (0..len)
+        .map(|i| u8::try_from(i % 29).expect("u8"))
+        .collect();
+    let u8_prim = PrimitiveArray::new(
+        Buffer::from_iter(u8_vals.iter().copied()),
+        Validity::NonNullable,
+    );
+    let u8_bp = bitpack_encode(&u8_prim, 5, None, &mut ctx)
+        .expect("bitpack u8")
+        .into_array();
+    let u8_packed = DictCodes::Packed(u8_bp);
+    for (off, slice_len) in [(0, len), (17, 2_050), (1_024, 1_025), (2_900, 200)] {
+        let mut got = Vec::with_capacity(slice_len);
+        visit_dict_codes(&u8_packed, off, slice_len, &mut ctx, |r, c| {
+            assert_eq!(r, got.len());
+            got.push(c);
+        })
+        .expect("visit u8");
+        let expected: Vec<usize> = u8_vals[off..off + slice_len]
+            .iter()
+            .map(|&v| usize::from(v))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "u8 packed mismatch at off={off}, len={slice_len}"
+        );
+    }
+
+    // U16 codes (bit_width = 11, with nulls via Validity::from_iter)
+    let u16_vals: Vec<u16> = (0..len)
+        .map(|i| u16::try_from((i * 37) % 1_900).expect("u16"))
+        .collect();
+    let validity = Validity::from_iter((0..len).map(|i| i % 13 != 0));
+    let u16_prim = PrimitiveArray::new(Buffer::from_iter(u16_vals.iter().copied()), validity);
+    let u16_bp = bitpack_encode(&u16_prim, 11, None, &mut ctx)
+        .expect("bitpack u16")
+        .into_array();
+    let u16_packed = DictCodes::Packed(u16_bp);
+    for (off, slice_len) in [(0, len), (513, 1_537), (2_048, 1_052)] {
+        let mut got = Vec::with_capacity(slice_len);
+        visit_dict_codes(&u16_packed, off, slice_len, &mut ctx, |r, c| {
+            assert_eq!(r, got.len());
+            got.push(c);
+        })
+        .expect("visit u16");
+        let expected: Vec<usize> = u16_vals[off..off + slice_len]
+            .iter()
+            .map(|&v| usize::from(v))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "u16 packed mismatch at off={off}, len={slice_len}"
+        );
+    }
+
+    // U32 codes (bit_width = 17)
+    let u32_vals: Vec<u32> = (0..len)
+        .map(|i| u32::try_from((i * 1_009) % 120_000).expect("u32"))
+        .collect();
+    let u32_prim = PrimitiveArray::new(
+        Buffer::from_iter(u32_vals.iter().copied()),
+        Validity::NonNullable,
+    );
+    let u32_bp = bitpack_encode(&u32_prim, 17, None, &mut ctx)
+        .expect("bitpack u32")
+        .into_array();
+    let u32_packed = DictCodes::Packed(u32_bp);
+    for (off, slice_len) in [(0, len), (33, 2_500)] {
+        let mut got = Vec::with_capacity(slice_len);
+        visit_dict_codes(&u32_packed, off, slice_len, &mut ctx, |r, c| {
+            assert_eq!(r, got.len());
+            got.push(c);
+        })
+        .expect("visit u32");
+        let expected: Vec<usize> = u32_vals[off..off + slice_len]
+            .iter()
+            .map(|&v| usize::try_from(v).expect("usize"))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "u32 packed mismatch at off={off}, len={slice_len}"
+        );
+    }
+}
+
+/// Verifies zero-copy [`CompressedOnPairDict`] (token bytes, offsets,
+/// empty strings, NULLs, dictionary identity, and sliced `OnPair` arrays)
+/// against [`vortex_onpair::OnPairCompressedView`].
+#[test]
+fn zero_copy_compressed_onpair_dict_parity() {
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::array::optimizer::ArrayOptimizer as _;
+    use vortex::session::VortexSession;
+    use vortex_onpair::{Config as OnPairConfig, OnPair, OnPairCompressedView, onpair_compress};
+
+    use super::german_str::CompressedOnPairDict;
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    let rows: Vec<Option<String>> = (0..500)
+        .map(|i| match i % 11 {
+            0 => None,
+            1 => Some(String::new()),
+            _ => Some(format!(
+                "https://example.com/path/segment-{}/item-{}",
+                i % 17,
+                i % 43
+            )),
+        })
+        .collect();
+    let vbv = VarBinViewArray::from_iter_nullable_str(rows.iter().map(|s| s.as_deref()));
+    let onpair_arr = onpair_compress(&vbv.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair compress")
+        .into_array();
+    let sliced_arr = onpair_arr
+        .slice(25..325)
+        .expect("slice onpair")
+        .optimize_ctx(&ctx)
+        .expect("optimize slice");
+
+    let comp_full = CompressedOnPairDict::try_new(&onpair_arr, &mut ctx)
+        .expect("try_new full")
+        .expect("is OnPair");
+    let comp_slice = CompressedOnPairDict::try_new(&sliced_arr, &mut ctx)
+        .expect("try_new slice")
+        .expect("is OnPair");
+
+    assert!(comp_full.shares_dictionary_with(&comp_slice));
+    assert!(comp_full.allocated_bytes() > 0);
+    assert_eq!(comp_full.len(), rows.len());
+    assert_eq!(comp_slice.len(), 300);
+
+    let full_view =
+        OnPairCompressedView::try_new(onpair_arr.as_opt::<OnPair>().expect("onpair"), &mut ctx)
+            .expect("full view");
+    for (i, expected_opt) in rows.iter().enumerate() {
+        assert_eq!(comp_full.validity().value(i), expected_opt.is_some());
+        assert_eq!(
+            comp_full.is_empty_str(i),
+            matches!(expected_opt.as_deref(), Some(""))
+        );
+        let expected_bytes: Vec<u8> = full_view
+            .row_codes(i)
+            .iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        assert_eq!(comp_full.token_bytes_at(i), expected_bytes.as_slice());
+    }
+
+    let slice_view =
+        OnPairCompressedView::try_new(sliced_arr.as_opt::<OnPair>().expect("onpair"), &mut ctx)
+            .expect("slice view");
+    for i in 0..300 {
+        assert_eq!(comp_slice.validity().value(i), slice_view.is_valid(i));
+        let expected_bytes: Vec<u8> = slice_view
+            .row_codes(i)
+            .iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        assert_eq!(comp_slice.token_bytes_at(i), expected_bytes.as_slice());
+    }
+}
+
+/// Verifies sparse `Dict` active-code `take()` decompression
+/// (`len * 4 < values.len()`) matches full-dictionary decoding bit-for-bit
+/// across duplicate codes, `NULL` codes, empty strings, and non-zero offsets,
+/// without registering/decompressing the full dictionary.
+#[test]
+fn sparse_dict_active_code_take_parity() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::mask::Mask;
+    use vortex::session::VortexSession;
+    use vortex_onpair::{Config as OnPairConfig, onpair_compress};
+
+    use super::german_str::{
+        BYTE_HASHER_SEED, BorrowedDict, SharedBorrowedDictRegistry, StrArena, StrStore,
+    };
+    use super::vector::{
+        DictCodes, DictValuesCache, VortexColumn, WorkerScratch, resolve_str_segment,
+    };
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    let dict_len = 2_000usize;
+    let dict_rows: Vec<Option<String>> = (0..dict_len)
+        .map(|i| match i {
+            0 => Some(String::new()),
+            1 => None,
+            _ => Some(format!("https://news.example.org/article/{i}/title-body")),
+        })
+        .collect();
+    let vbv = VarBinViewArray::from_iter_nullable_str(dict_rows.iter().map(|s| s.as_deref()));
+    let values_arr = onpair_compress(&vbv.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair")
+        .into_array();
+
+    let total_codes = 200usize;
+    let offset = 37usize;
+    let slice_len = 120usize; // 120 * 4 = 480 < 2,000 -> sparse path!
+    let codes_vec: Vec<u16> = (0..total_codes)
+        .map(|i| u16::try_from((i * 19) % 40).expect("u16"))
+        .collect();
+    let codes_prim = PrimitiveArray::new(Buffer::from(codes_vec), Validity::NonNullable);
+    let codes_validity = Mask::from_iter((0..total_codes).map(|i| i % 9 != 0));
+    let col = VortexColumn::Dict {
+        codes: DictCodes::Primitive(codes_prim),
+        codes_validity,
+        values: values_arr.clone(),
+        compacted: None,
+        offset,
+        len: slice_len,
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let shared_sparse = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut dict_cache_sparse = DictValuesCache::default();
+    let mut local_dicts_sparse: Vec<BorrowedDict> = Vec::new();
+    let mut arena_sparse = StrArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut out_sparse = Vec::new();
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_sparse,
+            shared_dicts: &shared_sparse,
+            shared_eval: None,
+            local_dicts: &mut local_dicts_sparse,
+            arena: &mut arena_sparse,
+            hasher: &hasher,
+            ctx: &mut ctx,
+        };
+        resolve_str_segment(&col, slice_len, &mut scratch, &mut out_sparse)
+            .expect("sparse resolve");
+    }
+    assert!(
+        !shared_sparse.contains(&values_arr).expect("contains"),
+        "sparse take() must NOT decompress or register the full dictionary"
+    );
+
+    // Compare against full-dictionary decode (pre-populate cache so sparse gate skips).
+    let shared_full = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut dict_cache_full = DictValuesCache::default();
+    let mut local_dicts_full: Vec<BorrowedDict> = Vec::new();
+    let mut arena_full = StrArena::new();
+    let mut out_full = Vec::new();
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_full,
+            shared_dicts: &shared_full,
+            shared_eval: None,
+            local_dicts: &mut local_dicts_full,
+            arena: &mut arena_full,
+            hasher: &hasher,
+            ctx: &mut ctx,
+        };
+        let _ = scratch.get_or_decode_str(&values_arr).expect("full decode");
+        resolve_str_segment(&col, slice_len, &mut scratch, &mut out_full).expect("full resolve");
+    }
+
+    let frozen_sparse = shared_sparse.freeze().expect("freeze sparse");
+    let frozen_full = shared_full.freeze().expect("freeze full");
+    let arenas_sparse = vec![arena_sparse.into_vec()];
+    let arenas_full = vec![arena_full.into_vec()];
+    let store_sparse = StrStore::new(frozen_sparse.as_slice(), &arenas_sparse);
+    let store_full = StrStore::new(frozen_full.as_slice(), &arenas_full);
+
+    assert_eq!(out_sparse.len(), slice_len);
+    assert_eq!(out_full.len(), slice_len);
+    for r in 0..slice_len {
+        let (gs_s, h_s) = out_sparse[r];
+        let (gs_f, h_f) = out_full[r];
+        assert_eq!(h_s, h_f, "hash mismatch at row {r}");
+        let bs_s = store_sparse.with_bytes(gs_s, |b| b.map(<[u8]>::to_vec));
+        let bs_f = store_full.with_bytes(gs_f, |b| b.map(<[u8]>::to_vec));
+        assert_eq!(bs_s, bs_f, "string bytes mismatch at row {r}");
+    }
+}
+
+/// Verifies `NUM_PARTITIONS = 32` + `>> 5` merge radix shift parity
+/// across 16 output partitions with `COUNT(DISTINCT)`, `HAVING`, and `TopK`.
+#[tokio::test]
+async fn num_partitions_32_and_merge_shift5_parity() {
+    assert_eq!(super::partitions::NUM_PARTITIONS, 32);
+    assert_eq!(super::count_distinct::DISTINCT_PARTITIONS, 32);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("d", DataType::Int64, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let n = 40_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut d = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        k.push(i % 2_500);
+        d.push((i % 13 != 0).then_some(i64::from((i * 7) % 500)));
+        v.push(i64::from(i % 31));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(Int64Array::from(d)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 16, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) AS c, SUM(v) AS sv, COUNT(DISTINCT d) AS cd \
+         FROM t GROUP BY k HAVING COUNT(*) > 10 ORDER BY cd DESC, k ASC LIMIT 30",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies fused single-pass `Fixed` ingest scatter (`FixedU32`,
+/// `FixedU64`, `FixedU128`) in `scattered_mode` across both `COUNT(*)` and
+/// scattered-column aggregates (`SUM`, `MIN`).
+#[tokio::test]
+async fn fused_fixed_ingest_scatter_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k32", DataType::Int32, false),
+        Field::new("k64", DataType::Int64, false),
+        Field::new("k64b", DataType::Int64, false),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    // Two 22,000-row batches on 1 worker: batch 1 overflows INGEST_L2_MAX_ENTRIES
+    // (16,384) into `scattered_mode`, and batch 2 enters `scatter_fixed_segment_fused`.
+    let make_batch = |offset: i32| {
+        let n = 22_000i32;
+        let cap = usize::try_from(n).expect("positive");
+        let mut k32 = Vec::with_capacity(cap);
+        let mut k64 = Vec::with_capacity(cap);
+        let mut k64b = Vec::with_capacity(cap);
+        let mut v = Vec::with_capacity(cap);
+        for j in 0..n {
+            let i = offset + j;
+            k32.push(i % 20_000);
+            k64.push(i64::from(i % 20_000) * 1_000_003);
+            k64b.push(i64::from(i % 20_000) * 7);
+            v.push((j % 11 != 0).then_some(i64::from(j % 97)));
+        }
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(k32)),
+                Arc::new(Int64Array::from(k64)),
+                Arc::new(Int64Array::from(k64b)),
+                Arc::new(Int64Array::from(v)),
+            ],
+        )
+        .expect("batch")
+    };
+    let ctx = setup_vortex_table(&[make_batch(0), make_batch(5_000)], 1, None).await;
+
+    // FixedU32 COUNT(*) (count-only fused scatter).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k32, COUNT(*) AS c FROM t GROUP BY k32 ORDER BY c DESC, k32 ASC LIMIT 25",
+        "layout=FixedU32",
+    )
+    .await;
+    // FixedU64 with SUM + MIN (non-empty scatter_spec fused scatter).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k64, COUNT(*) AS c, SUM(v), MIN(v) \
+         FROM t GROUP BY k64 ORDER BY c DESC, k64 ASC LIMIT 25",
+        "layout=FixedU64",
+    )
+    .await;
+    // FixedU128 (two Int64 keys -> u128) with SUM + MIN (Q32 shape).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k64, k64b, COUNT(*) AS c, SUM(v), MIN(v) \
+         FROM t GROUP BY k64, k64b ORDER BY c DESC, k64 ASC, k64b ASC LIMIT 25",
+        "layout=FixedU128",
+    )
+    .await;
+}
+
+/// Verifies `COUNT(DISTINCT)`-only ingest skip fast path preserves
+/// `COUNT(DISTINCT) = 0` for groups whose distinct inputs are ALL `NULL`,
+/// exact counts for mixed `NULL`/non-`NULL` groups, and exact counts for
+/// non-null groups across both integer and string distinct columns.
+#[tokio::test]
+async fn count_distinct_only_all_null_and_mixed_groups_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("d_int", DataType::Int64, true),
+        Field::new("d_str", DataType::Utf8View, true),
+    ]));
+    let mut g = Vec::new();
+    let mut d_int = Vec::new();
+    let mut d_str = Vec::new();
+    for i in 0..12_000i32 {
+        match i % 4 {
+            0 => {
+                // Group 100..110: ALL distinct inputs are NULL -> MUST emit 0!
+                g.push(Some(100 + (i % 10)));
+                d_int.push(None);
+                d_str.push(None);
+            }
+            1 => {
+                // Group 200..210: mixed NULL and non-NULL distinct inputs.
+                g.push(Some(200 + (i % 10)));
+                d_int.push((i % 3 != 0).then_some(i64::from(i % 40)));
+                d_str.push((i % 5 != 0).then(|| format!("s_{}", i % 25)));
+            }
+            2 => {
+                // Group 300..310: zero NULLs (hits pure skip fast path).
+                g.push(Some(300 + (i % 10)));
+                d_int.push(Some(i64::from(i % 60)));
+                d_str.push(Some(format!("p_{}", i % 35)));
+            }
+            _ => {
+                // NULL group key with mixed NULL / non-NULL distinct inputs.
+                g.push(None);
+                d_int.push((i % 7 != 0).then_some(i64::from(i % 20)));
+                d_str.push((i % 7 != 0).then(|| format!("n_{}", i % 15)));
+            }
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(g)),
+            Arc::new(Int64Array::from(d_int)),
+            Arc::new(arrow::array::StringViewArray::from(d_str)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT d_int) AS c FROM t GROUP BY g ORDER BY g ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT d_str) AS c FROM t GROUP BY g ORDER BY g ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT d_int) AS ci, COUNT(DISTINCT d_str) AS cs \
+         FROM t GROUP BY g ORDER BY g ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies `PrimaryWordThreshold` fast-reject preserves exact
+/// multi-column `ORDER BY` tie-breaking at the Top-K cutoff boundary for both
+/// `COUNT(*)` and signed `SUM(Int64)`.
+#[tokio::test]
+async fn topk_primary_word_fast_reject_tie_breaking_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let mut k = Vec::new();
+    let mut v = Vec::new();
+    // 5 winners with count=10 (sum=100), 200 tied groups at count=5 (sum=50),
+    // and 500 losers with count=1..3 (rejected by PrimaryWordThreshold).
+    for g in 0..5i32 {
+        for _ in 0..10 {
+            k.push(1_000 + g);
+            v.push(Some(10));
+        }
+    }
+    for g in 0..200i32 {
+        for _ in 0..5 {
+            k.push(2_000 + g);
+            v.push(Some(10));
+        }
+    }
+    for g in 0..500i32 {
+        let reps = (g % 3) + 1;
+        for _ in 0..reps {
+            k.push(3_000 + g);
+            v.push(Some(10));
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(k)), Arc::new(Int64Array::from(v))],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Limit 12 crosses the 200-way tie at count=5; secondary `k ASC` must pick 2000..2006.
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 12",
+        "top_k=12",
+    )
+    .await;
+    // Same tie-breaking test on signed SUM(Int64).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, SUM(v) AS sv FROM t GROUP BY k ORDER BY sv DESC, k ASC LIMIT 12",
+        "top_k=12",
+    )
+    .await;
+}
+
+/// Verifies inline compressed `OnPair` [`GermanStr`] handles (`<= 12`
+/// token bytes) and out-of-line compressed handles (`> 12` token bytes) across
+/// both `SingleCompressed` register equality/decoding AND `SingleCompressed ->
+/// Mixed` reconciliation.
+#[test]
+fn inline_compressed_onpair_single_and_mixed_parity() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::session::VortexSession;
+    use vortex_onpair::{Config as OnPairConfig, onpair_compress};
+
+    use super::german_str::{
+        BYTE_HASHER_SEED, CompressedOnPairDict, GermanStr, SharedBorrowedDictRegistry, StrArena,
+        StrOutputDecoder, StrStore, hash_opt_bytes,
+    };
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    // Mix of short strings (compress to <= 12 token bytes -> inline!) and long
+    // strings (compress to > 12 token bytes -> out-of-line dict ref!).
+    let dict1_rows: Vec<Option<String>> = (0..300)
+        .map(|i| match i % 5 {
+            0 => Some(String::new()),
+            1 => None,
+            2 => Some(format!("short-{i}")),
+            3 => Some(format!("https://a.io/{i}")),
+            _ => Some(format!(
+                "https://very-long-domain.example.com/section-{i}/subpath/alpha/beta/gamma/delta/epsilon/zeta/eta/theta/{i}"
+            )),
+        })
+        .collect();
+    let vbv1 = VarBinViewArray::from_iter_nullable_str(dict1_rows.iter().map(|s| s.as_deref()));
+    let onpair1 = onpair_compress(&vbv1.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair1")
+        .into_array();
+
+    // Second distinct OnPair dict to trigger `SingleCompressed -> Mixed`.
+    let dict2_rows: Vec<Option<String>> = (0..200)
+        .map(|i| Some(format!("completely-different-vocab-{i}-zzzz-qqqq-xxxx")))
+        .collect();
+    let vbv2 = VarBinViewArray::from_iter_nullable_str(dict2_rows.iter().map(|s| s.as_deref()));
+    let onpair2 = onpair_compress(&vbv2.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair2")
+        .into_array();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let reg = SharedBorrowedDictRegistry::new(&pool, true);
+    let comp1 = Arc::new(
+        CompressedOnPairDict::try_new(&onpair1, &mut ctx)
+            .expect("try_new 1")
+            .expect("is OnPair"),
+    );
+    let (slot1, _) = reg
+        .try_register_compressed(&onpair1, &comp1)
+        .expect("reg1")
+        .expect("single compressed");
+
+    let mut handles = Vec::with_capacity(dict1_rows.len());
+    let mut saw_inline_compressed = false;
+    let mut saw_out_of_line_compressed = false;
+    for (idx, row_opt) in dict1_rows.iter().enumerate() {
+        let gs = if row_opt.is_none() {
+            GermanStr::NULL
+        } else {
+            let tok = comp1.token_bytes_at(idx);
+            let h =
+                GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(idx).expect("u32"));
+            if h.is_compressed_inline() {
+                saw_inline_compressed = true;
+            } else if h.is_compressed_ref() {
+                saw_out_of_line_compressed = true;
+            }
+            h
+        };
+        handles.push(gs);
+    }
+    assert!(
+        saw_inline_compressed,
+        "must exercise inline compressed OnPair"
+    );
+    assert!(
+        saw_out_of_line_compressed,
+        "must exercise out-of-line compressed OnPair"
+    );
+
+    // Trigger SingleCompressed -> Mixed by registering incompatible dict2.
+    let comp2 = Arc::new(
+        CompressedOnPairDict::try_new(&onpair2, &mut ctx)
+            .expect("try_new 2")
+            .expect("is OnPair"),
+    );
+    assert!(
+        reg.try_register_compressed(&onpair2, &comp2)
+            .expect("reg2")
+            .is_none(),
+        "incompatible dict must trigger Mixed mode"
+    );
+    let frozen = reg.freeze().expect("freeze");
+    assert!(frozen.has_mixed_compressed());
+
+    let arenas: Vec<Vec<u8>> = Vec::new();
+    let store = StrStore::new(frozen.as_slice(), &arenas);
+    let mut decoder = StrOutputDecoder::new(store.num_dicts());
+    let mut redecode_arena = StrArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    for (idx, (&gs, expected_opt)) in handles.iter().zip(dict1_rows.iter()).enumerate() {
+        // Reflexive equality (2-instruction inline register compare for inline compressed!).
+        assert!(store.eq(gs, gs), "reflexive eq failed at {idx}");
+        let decoded: Option<String> = decoder
+            .with_decoded_bytes(&store, gs, |opt| {
+                opt.map(|b| String::from_utf8(b.to_vec()).expect("utf8"))
+            })
+            .expect("decode");
+        assert_eq!(
+            &decoded,
+            expected_opt,
+            "decoded mismatch at idx={idx} (inline={})",
+            gs.is_compressed_inline()
+        );
+        // Simulate Mixed reconciliation into `redecode_arena`.
+        if gs.is_compressed_ref() {
+            let (redec_gs, redec_h) = decoder
+                .with_decoded_bytes(&store, gs, |opt| {
+                    (
+                        GermanStr::from_opt_bytes_in_arena(opt, &mut redecode_arena),
+                        hash_opt_bytes(&hasher, opt),
+                    )
+                })
+                .expect("redecode");
+            assert!(!redec_gs.is_compressed_ref());
+            assert_eq!(
+                redec_h,
+                hash_opt_bytes(&hasher, expected_opt.as_deref().map(str::as_bytes))
+            );
+        }
+    }
+}
+
+/// Verifies narrow `u64` (`total_bits <= 64`) AND wide `u128`
+/// (`total_bits > 64`) `EmptyStrKeyState` sides in `FixedPlusStr` with empty
+/// strings `""`, `NULL`s, and non-empty strings.
+#[tokio::test]
+async fn narrow_u64_and_wide_u128_empty_str_fixed_plus_str_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int64, false),
+        Field::new("k2", DataType::Int64, false),
+        Field::new("phrase", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 10_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k1 = Vec::with_capacity(cap);
+    let mut k2 = Vec::with_capacity(cap);
+    let mut phrase = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        k1.push(i64::from(i % 2_000));
+        k2.push(i64::from((i * 7) % 1_500));
+        phrase.push(match i % 4 {
+            0 => Some(String::new()),
+            1 => None,
+            _ => Some(format!("p_{}", i % 40)),
+        });
+        v.push((i % 9 != 0).then_some(i64::from(i % 23)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(k1)),
+            Arc::new(Int64Array::from(k2)),
+            Arc::new(arrow::array::StringViewArray::from(phrase)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Narrow u64 empty_str (k1: Int64 -> 64 bits <= 64) with COUNT(*) and SUM(v).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, phrase, COUNT(*) AS c FROM t GROUP BY k1, phrase ORDER BY c DESC, k1 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, phrase, COUNT(*) AS c, SUM(v) FROM t GROUP BY k1, phrase ORDER BY c DESC, k1 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    // Wide u128 empty_str (k1 + k2: 128 bits > 64) with COUNT(*) and SUM(v).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, k2, phrase, COUNT(*) AS c FROM t GROUP BY k1, k2, phrase ORDER BY c DESC, k1 ASC, k2 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, k2, phrase, COUNT(*) AS c, SUM(v) FROM t GROUP BY k1, k2, phrase ORDER BY c DESC, k1 ASC, k2 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+}
+
+/// Verifies cross-segment L1 same-dict pre-aggregation across multiple
+/// segments sharing a computed `Dict` key (`REGEXP_REPLACE(referer, ...)`) with
+/// `COUNT(*)`, `AVG(octet_length(referer))`, `MIN(referer)`, `HAVING`, and `NULL`s
+/// (both `Final` and `Partial` modes).
+#[tokio::test]
+async fn cross_segment_same_dict_pre_agg_parity() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "referer",
+        DataType::Utf8View,
+        true,
+    )]));
+    let mut batches = Vec::new();
+    for b in 0..4i32 {
+        let mut refs = Vec::with_capacity(3_000);
+        for i in 0..3_000i32 {
+            let v = match (i + b) % 17 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => {
+                    let dom = (i + b * 3) % 12;
+                    let path = (i * 7 + b) % 80;
+                    Some(format!(
+                        "https://www.host{dom}.example.org/page/{path}?q={b}"
+                    ))
+                }
+            };
+            refs.push(v);
+        }
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::StringViewArray::from(refs))],
+            )
+            .expect("batch"),
+        );
+    }
+    let ctx = setup_vortex_table(&batches, 2, None).await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
+         FROM t \
+         WHERE referer <> '' \
+         GROUP BY k \
+         HAVING COUNT(*) > 50 \
+         ORDER BY l DESC, k ASC LIMIT 20",
+        "layout=GermanStr",
+    )
+    .await;
+    // Also exercise nullable key + COUNT(*)-only cross-segment dict accumulation.
+    assert_sql_parity(
+        &ctx,
+        "SELECT referer, COUNT(*) AS c FROM t GROUP BY referer ORDER BY c DESC, referer ASC LIMIT 25",
+        "layout=GermanStr",
+    )
+    .await;
+
+    // Verify distributed `Partial -> Final` parity on the same cross-segment
+    // same-dict pre-aggregation queries (simulating follower `VortexAggregateExec(Partial)`
+    // feeding leader `AggregateExec(Final)`).
+    for sql in [
+        "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
+         FROM t \
+         WHERE referer <> '' \
+         GROUP BY k \
+         HAVING COUNT(*) > 50 \
+         ORDER BY l DESC, k ASC LIMIT 20",
+        "SELECT referer, COUNT(*) AS c FROM t GROUP BY referer ORDER BY c DESC, referer ASC LIMIT 25",
+    ] {
+        let df = ctx.sql(sql).await.expect("sql");
+        let baseline_plan = df.create_physical_plan().await.expect("plan");
+        let distributed_plan = Arc::clone(&baseline_plan)
+            .transform_down(|node| {
+                if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                    && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+                {
+                    return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
+                }
+                Ok(Transformed::no(node))
+            })
+            .expect("transform")
+            .data;
+        let explain = displayable(distributed_plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            explain.contains("VortexAggregateExec: mode=Partial"),
+            "expected follower Partial fusion for `{sql}`:\n{explain}"
+        );
+        let baseline = collect(baseline_plan, ctx.task_ctx())
+            .await
+            .expect("baseline");
+        let distributed = collect(distributed_plan, ctx.task_ctx())
+            .await
+            .expect("distributed");
+        assert_eq!(
+            batches_to_sorted_lines(&baseline),
+            batches_to_sorted_lines(&distributed),
+            "K1 distributed Partial -> Final parity mismatch for `{sql}`"
+        );
+    }
+}
+
+/// Verifies single-flight deduplication in [`SharedBorrowedDictRegistry`]
+/// across 8 concurrent threads simultaneously requesting both compressed `OnPair`
+/// registration and decoded `VarBinViewArray` registration on the same dictionary.
+#[test]
+fn shared_dict_registry_single_flight_dedup_concurrent() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+
+    use super::german_str::{
+        CompressedOnPairDict, SharedBorrowedDictRegistry, varbinview_allocated_bytes,
+    };
+
+    let strings: Vec<&str> = (0..128)
+        .map(|i| match i % 4 {
+            0 => "https://alpha.example.com/path/segment/one",
+            1 => "https://beta.example.com/path/segment/two",
+            2 => "https://gamma.example.com/path/segment/three",
+            _ => "https://delta.example.com/path/segment/four",
+        })
+        .collect();
+    let vbv = VarBinViewArray::from_iter_str(strings);
+    let mut vx_ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+    let onpair_arr = vortex_onpair::onpair_compress(
+        &vbv.into_array(),
+        vortex_onpair::Config::default(),
+        &mut vx_ctx,
+    )
+    .expect("onpair compress")
+    .into_array();
+
+    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+        Arc::new(UnboundedMemoryPool::default());
+    let registry = Arc::new(SharedBorrowedDictRegistry::new(&pool, true));
+    let n_threads = 8usize;
+
+    // 1. Single-flight compressed OnPair registration: `build` must execute exactly once.
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let comp_builds = Arc::new(AtomicUsize::new(0));
+    let comp_results: Vec<(u32, usize)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let reg = Arc::clone(&registry);
+            let arr = onpair_arr.clone();
+            let bar = Arc::clone(&barrier);
+            let cnt = Arc::clone(&comp_builds);
+            handles.push(s.spawn(move || {
+                let mut local_ctx =
+                    vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+                bar.wait();
+                let (slot, comp) = reg
+                    .get_or_try_register_compressed(&arr, || {
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        CompressedOnPairDict::try_new(&arr, &mut local_ctx)
+                    })
+                    .expect("compressed register")
+                    .expect("compressed hit");
+                (slot, Arc::as_ptr(&comp) as usize)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    assert_eq!(
+        comp_builds.load(Ordering::SeqCst),
+        1,
+        "concurrent compressed OnPair registration must unpack at most once"
+    );
+    for r in &comp_results[1..] {
+        assert_eq!(
+            *r, comp_results[0],
+            "all threads must share identical slot & Arc"
+        );
+    }
+
+    // 2. Single-flight decoded VarBinViewArray registration: `decode` must execute exactly once.
+    let barrier2 = Arc::new(Barrier::new(n_threads));
+    let dec_builds = Arc::new(AtomicUsize::new(0));
+    let dec_results: Vec<(u32, usize)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let reg = Arc::clone(&registry);
+            let arr = onpair_arr.clone();
+            let bar = Arc::clone(&barrier2);
+            let cnt = Arc::clone(&dec_builds);
+            handles.push(s.spawn(move || {
+                let mut local_ctx =
+                    vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+                bar.wait();
+                let (slot, dec) = reg
+                    .get_or_register_decoded(&arr, || {
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        let decoded = Arc::new(
+                            arr.clone()
+                                .execute::<VarBinViewArray>(&mut local_ctx)
+                                .expect("decode"),
+                        );
+                        let validity = decoded
+                            .as_ref()
+                            .validity()
+                            .expect("validity")
+                            .execute_mask(decoded.len(), &mut local_ctx)
+                            .expect("mask");
+                        let bytes = varbinview_allocated_bytes(&decoded, &validity);
+                        Ok((decoded, bytes))
+                    })
+                    .expect("decoded register");
+                (slot, Arc::as_ptr(&dec) as usize)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    assert_eq!(
+        dec_builds.load(Ordering::SeqCst),
+        1,
+        "concurrent decoded dictionary registration must decompress at most once"
+    );
+    for r in &dec_results[1..] {
+        assert_eq!(
+            *r, dec_results[0],
+            "all threads must share identical slot & Arc"
+        );
+    }
+}
+
+/// Verifies direct run-aware `RunEnd` scanning across sliced windows
+/// (non-zero `ree.offset()` + segment slice offset), with and without NULL runs,
+/// and for `DictCodes::RunEnd` dictionary code iteration.
+#[test]
+fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
+    use arrow::array::Array as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::runend::RunEndArrayExt as _;
+    use vortex::array::arrays::{PrimitiveArray, RunEnd};
+    use vortex::array::validity::Validity;
+
+    use super::key_layout::vortex_col_to_arrow_slice;
+    use super::vector::{
+        DictCodes, DictValuesCache, VortexColumn, pack_fixed_col_into_u128, read_i64_col_row,
+        resolve_f64_segment, resolve_i64_segment, resolve_u64_segment, visit_dict_codes,
+    };
+
+    let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+
+    // Runs: [10 x 5, NULL x 3, -7 x 4, 42 x 6] -> total 18 rows.
+    let ends = PrimitiveArray::from_iter([5u32, 8, 12, 18]).into_array();
+    let vals = PrimitiveArray::new(
+        vortex::buffer::Buffer::from(vec![10i64, 0, -7, 42]),
+        Validity::from_iter([true, false, true, true]),
+    )
+    .into_array();
+    // Slice with non-zero ree.offset() = 3, length = 13 -> logical rows [3..16):
+    // [10, 10, NULL, NULL, NULL, -7, -7, -7, -7, 42, 42, 42, 42]
+    let ree =
+        RunEnd::try_new_offset_length(ends.clone(), vals.clone(), 3, 13, &mut ctx).expect("ree");
+    let expected: Vec<Option<i64>> = vec![
+        Some(10),
+        Some(10),
+        None,
+        None,
+        None,
+        Some(-7),
+        Some(-7),
+        Some(-7),
+        Some(-7),
+        Some(42),
+        Some(42),
+        Some(42),
+        Some(42),
+    ];
+
+    // Further slice window inside VortexColumn::RunEnd (source_offset = 1, len = 10 -> expected[1..11]).
+    let slice_off = 1usize;
+    let slice_len = 10usize;
+    let expected_win = &expected[slice_off..slice_off + slice_len];
+
+    let ends_prim = ends.execute::<PrimitiveArray>(&mut ctx).expect("ends");
+    let vals_prim = vals.execute::<PrimitiveArray>(&mut ctx).expect("vals");
+    let vals_validity = vals_prim
+        .as_ref()
+        .validity()
+        .expect("validity")
+        .execute_mask(vals_prim.len(), &mut ctx)
+        .expect("mask");
+    let col = VortexColumn::RunEnd {
+        ends: ends_prim.clone(),
+        values: vals_prim,
+        values_validity: vals_validity,
+        offset: ree.offset() + slice_off,
+        len: slice_len,
+        source: ree.into_array(),
+        source_offset: slice_off,
+    };
+
+    let mut dict_cache = DictValuesCache::default();
+    let mut out_i64 = Vec::new();
+    let mut out_valid = Vec::new();
+    let has_nulls = resolve_i64_segment(
+        &col,
+        slice_len,
+        &mut dict_cache,
+        &mut ctx,
+        &mut out_i64,
+        &mut out_valid,
+    )
+    .expect("resolve_i64");
+    assert!(has_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (out_valid[r] != 0).then_some(out_i64[r]);
+        assert_eq!(got, exp, "resolve_i64 mismatch at row {r}");
+        assert_eq!(
+            read_i64_col_row(&col, r, &mut dict_cache, &mut ctx).expect("row"),
+            exp,
+            "read_i64_col_row mismatch at row {r}"
+        );
+    }
+
+    // Verify pack_fixed_col_into_u128 parity against expected window.
+    let mut packed = Vec::new();
+    let mut pack_valid = Vec::new();
+    let pack_seg = super::vector::DecodedSegment {
+        len: slice_len,
+        columns: vec![col],
+    };
+    let pack_key_col = super::key_layout::FixedKeyCol {
+        proj_col: 0,
+        data_type: DataType::Int64,
+        nullable: true,
+        bit_offset: 0,
+        bit_width: 64,
+        null_bit: Some(64),
+    };
+    let pack_nulls = pack_fixed_col_into_u128(
+        &pack_seg,
+        &pack_key_col,
+        true,
+        &mut dict_cache,
+        &mut ctx,
+        &mut packed,
+        Some(&mut pack_valid),
+    )
+    .expect("pack_fixed");
+    assert!(pack_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        assert_eq!(pack_valid[r] != 0, exp.is_some());
+        if let Some(v) = exp {
+            let expected_word = (1u128 << 64) | u128::from(v.cast_unsigned());
+            assert_eq!(packed[r], expected_word, "packed mismatch at row {r}");
+        } else {
+            assert_eq!(packed[r], 0, "null packed word must be 0 at row {r}");
+        }
+    }
+
+    // Verify resolve_f64_segment & vortex_col_to_arrow_slice parity.
+    let mut out_f64 = Vec::new();
+    let f64_nulls = resolve_f64_segment(
+        &pack_seg.columns[0],
+        slice_len,
+        &mut dict_cache,
+        &mut ctx,
+        &mut out_f64,
+        &mut out_valid,
+    )
+    .expect("resolve_f64");
+    assert!(f64_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (out_valid[r] != 0).then_some(out_f64[r]);
+        assert_eq!(got, exp.map(|v| v as f64));
+    }
+    let arrow_arr =
+        vortex_col_to_arrow_slice(&pack_seg.columns[0], &DataType::Int64, &mut ctx).expect("arrow");
+    let arrow_i64 = arrow_arr
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64Array");
+    assert_eq!(arrow_i64.len(), slice_len);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (!arrow_i64.is_null(r)).then(|| arrow_i64.value(r));
+        assert_eq!(got, exp);
+    }
+
+    // Verify non-null unsigned RunEnd (`resolve_u64_segment`) + `DictCodes::RunEnd`.
+    let u_vals = PrimitiveArray::from_iter([1u32, 3, 2, 0]);
+    let u_ree = RunEnd::try_new_offset_length(
+        ends_prim.clone().into_array(),
+        u_vals.clone().into_array(),
+        2,
+        14,
+        &mut ctx,
+    )
+    .expect("u_ree");
+    let u_col = VortexColumn::RunEnd {
+        ends: ends_prim.clone(),
+        values: u_vals.clone(),
+        values_validity: vortex::mask::Mask::new_true(u_vals.len()),
+        offset: u_ree.offset(),
+        len: 14,
+        source: u_ree.clone().into_array(),
+        source_offset: 0,
+    };
+    let mut out_u64 = Vec::new();
+    let u_nulls = resolve_u64_segment(
+        &u_col,
+        14,
+        &mut dict_cache,
+        &mut ctx,
+        &mut out_u64,
+        &mut out_valid,
+    )
+    .expect("resolve_u64");
+    assert!(!u_nulls);
+    let expected_codes = vec![1u64, 1, 1, 3, 3, 3, 2, 2, 2, 2, 0, 0, 0, 0];
+    assert_eq!(out_u64, expected_codes);
+
+    let dict_codes = DictCodes::RunEnd {
+        ends: ends_prim,
+        values: u_vals,
+        ree_offset: u_ree.offset(),
+        source: u_ree.into_array(),
+    };
+    let mut visited = Vec::new();
+    visit_dict_codes(&dict_codes, 1, 10, &mut ctx, |r, c| {
+        assert_eq!(r, visited.len());
+        visited.push(u64::try_from(c).expect("u64"));
+    })
+    .expect("visit_dict_codes");
+    assert_eq!(visited, expected_codes[1..11]);
+    assert_eq!(dict_codes.read_at(4, &mut ctx).expect("read_at"), 3);
+}
+
+/// Verifies agg-outer, row-inner L2 accumulator updates across
+/// mid-segment L2-to-scattered overflow (`> INGEST_L2_MAX_ENTRIES = 16,384`
+/// distinct keys in a single segment) with `SUM`, `COUNT(*)`, `AVG`, `MIN(str)`
+/// (exercising `StrStore::cmp_non_null` common-prefix register fast path), and
+/// `COUNT(DISTINCT)` in both `Final` and `Partial -> Final` modes.
+#[tokio::test]
+async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
+    use super::german_str::{GermanStr, StrArena, StrStore};
+
+    // 1. Unit-verify `StrStore::cmp_non_null` across every prefix/length boundary.
+    let mut arena = StrArena::default();
+    let samples = [
+        "",
+        "http",
+        "http:",
+        "http://a.com",
+        "http://b.com",
+        "http://www.example.org/a",
+        "http://www.example.org/b",
+        "https://a.com",
+        "https://www.example.org/a",
+    ];
+    let gstrs: Vec<GermanStr> = samples
+        .iter()
+        .map(|s| GermanStr::from_bytes_in_arena(s.as_bytes(), &mut arena))
+        .collect();
+    let store = StrStore::single(&[], arena.as_slice());
+    for (i, &sa) in samples.iter().enumerate() {
+        for (j, &sb) in samples.iter().enumerate() {
+            assert_eq!(
+                store.cmp_non_null(gstrs[i], gstrs[j]),
+                sa.as_bytes().cmp(sb.as_bytes()),
+                "cmp_non_null mismatch for `{sa}` vs `{sb}`"
+            );
+        }
+    }
+
+    // 2. Mid-segment L2-to-scattered overflow (> 16,384 distinct keys in one batch)
+    //    with SUM, COUNT(*), AVG, MIN(str), and COUNT(DISTINCT).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("adv", DataType::Int32, true),
+        Field::new("res", DataType::Int32, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("url", DataType::Utf8View, true),
+    ]));
+    let n = 22_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut adv = Vec::with_capacity(cap);
+    let mut res = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    let mut url = Vec::with_capacity(cap);
+    for i in 0..n {
+        // First 18,000 rows insert 18,000 distinct keys (triggering L2 overflow at 16,384
+        // mid-segment); remaining 4,000 rows hit existing keys across both L2 and scattered!
+        let key = if i < 18_000 { i } else { i % 17_500 };
+        k.push((i % 251 != 0).then_some(key));
+        adv.push((i % 13 != 0).then_some(i % 7));
+        res.push((i % 17 != 0).then_some(640 + (i % 5) * 160));
+        uid.push((i % 19 != 0).then_some(i64::from(i % 9_000)));
+        url.push((i % 23 != 0).then(|| {
+            if i % 2 == 0 {
+                format!("http://www.host{}.example.org/p/{}", i % 11, i % 97)
+            } else {
+                format!("https://www.host{}.example.org/p/{}", i % 11, i % 97)
+            }
+        }));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(Int32Array::from(adv)),
+            Arc::new(Int32Array::from(res)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(arrow::array::StringViewArray::from(url)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m, COUNT(DISTINCT uid) AS d \
+         FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30",
+        "layout=FixedU32",
+    )
+    .await;
+    // Also verify non-distinct Partial -> Final parity on the exact same mid-segment overflow table.
+    let partial_sql = "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m \
+                       FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30";
+    let df = ctx.sql(partial_sql).await.expect("sql");
+    let baseline_plan = df.create_physical_plan().await.expect("plan");
+    let distributed_plan = Arc::clone(&baseline_plan)
+        .transform_down(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+            {
+                return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
+            }
+            Ok(Transformed::no(node))
+        })
+        .expect("transform")
+        .data;
+    let explain = displayable(distributed_plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        explain.contains("VortexAggregateExec: mode=Partial"),
+        "expected follower Partial fusion:\n{explain}"
+    );
+    let baseline = collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline");
+    let distributed = collect(distributed_plan, ctx.task_ctx())
+        .await
+        .expect("distributed");
+    assert_eq!(
+        batches_to_sorted_lines(&baseline),
+        batches_to_sorted_lines(&distributed),
+        "L4 mid-segment overflow Partial -> Final parity mismatch"
+    );
+}
+
+/// Verifies that `WorkerState::flush_pending_dict_pre_agg` retires
+/// `PendingDictPreAgg` scratch capacities before final reservation
+/// synchronization so freed dictionary scratch does not remain charged against
+/// a tight [`GreedyMemoryPool`] during merge.
+#[test]
+fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
+    use vortex::session::VortexSession;
+
+    use super::agg_state::{AggKind, ScatterSpec};
+    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena};
+    use super::ingest::{SegmentScratchBufs, WorkerState};
+    use super::key_layout::{KeyLayout, StrKeySchema};
+    use super::memory::TrackedReservation;
+    use super::vector::{DecodedSegment, DictCodes, DictValuesCache, VortexColumn, WorkerScratch};
+
+    // Build a large dictionary (65,536 entries => >= 512 KiB `dict_counts` vector)
+    // with only 4 distinct active codes touched so the flushed L2 output is tiny
+    // while `PendingDictPreAgg` temporarily allocates > 512 KiB.
+    let dict_len = 65_536usize;
+    let dict_strs: Vec<String> = (0..dict_len).map(|i| format!("k{i:06}")).collect();
+    let dict_refs: Vec<&str> = dict_strs.iter().map(String::as_str).collect();
+    let dict_values = VarBinViewArray::from_iter_str(dict_refs).into_array();
+    let codes_arr = PrimitiveArray::from_iter((0..1_024u32).map(|i| i % 4));
+    let _dict_check = DictArray::try_new(codes_arr.clone().into_array(), dict_values.clone())
+        .expect("valid dict");
+
+    let seg = DecodedSegment {
+        len: 1_024,
+        columns: vec![VortexColumn::Dict {
+            codes: DictCodes::Primitive(codes_arr),
+            codes_validity: vortex::mask::Mask::new_true(1_024),
+            values: dict_values,
+            compacted: None,
+            offset: 0,
+            len: 1_024,
+        }],
+    };
+
+    let layout = KeyLayout::GermanStr(StrKeySchema {
+        proj_col: 0,
+        data_type: DataType::Utf8View,
+        nullable: false,
+    });
+    let aggs = vec![AggKind::CountStar];
+    let scatter_spec = ScatterSpec::build(&aggs);
+
+    let pool_limit = 4 * 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let session = VortexSession::default();
+    let mut vx_ctx = session.create_execution_ctx();
+
+    let mut state = WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut bufs = SegmentScratchBufs::default();
+    let mut tracked = TrackedReservation::new("test::ingest_dict_retire", &pool);
+
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .ingest_segment(&seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .expect("ingest dict segment");
+    }
+    let bytes_during_ingest = state.allocated_bytes();
+    assert!(
+        bytes_during_ingest >= dict_len * size_of::<u64>(),
+        "expected PendingDictPreAgg::dict_counts to be charged during ingest (got {bytes_during_ingest})"
+    );
+    tracked
+        .sync_exact(bytes_during_ingest)
+        .expect("reserve during ingest");
+
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
+            .expect("flush and retire pending dict");
+    }
+    state.flush_l2();
+    let final_bytes = state.allocated_bytes();
+    assert!(
+        final_bytes < 64 * 1024,
+        "expected retired PendingDictPreAgg scratch to be released before merge handoff (got {final_bytes})"
+    );
+    let reserved_before_sync = pool.reserved();
+    tracked
+        .sync_exact(final_bytes)
+        .expect("shrink reservation to final handoff bytes");
+
+    let reserved_after_sync = pool.reserved();
+    assert!(
+        reserved_before_sync.saturating_sub(reserved_after_sync) >= dict_len * size_of::<u64>() / 2,
+        "expected pool reservation to drop after retiring PendingDictPreAgg (before={reserved_before_sync}, after={reserved_after_sync})"
+    );
+
+    // Verify the reclaimed headroom is genuinely available in the tight pool:
+    // request strictly more than would have fit if the dict scratch had remained charged.
+    let headroom_without_reclaim = pool_limit.saturating_sub(reserved_before_sync);
+    let merge_request = headroom_without_reclaim + dict_len * size_of::<u64>() / 2;
+    let mut merge_probe = TrackedReservation::new("test::merge_headroom", &pool);
+    merge_probe
+        .sync_exact(merge_request)
+        .expect("reclaimed dict scratch headroom must be available during merge");
+}
+
+/// Verifies `NativeKernel::PrefixDelimExtract` directly over compressed `OnPair`
+/// dictionaries matches DataFusion's `regexp_replace` across `http://`, `https://`,
+/// `www.`, `http://www./...` backtracking, empty host `http:///...`, missing
+/// trailing `/`, non-matching strings, empty strings, NULLs, multi-byte UTF-8,
+/// and embedded newlines without decompressing the `Shared(OnPair)` array.
+#[tokio::test]
+async fn prefix_delim_extract_onpair_parity_with_datafusion() {
+    use arrow::array::Array as _;
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::FieldNames;
+    use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let df_ctx = SessionContext::new();
+    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+
+    let samples: Vec<Option<&str>> = vec![
+        Some("http://example.com/path/to/page?x=1&y=2"),
+        Some("https://www.example.com/a/b/c/d/e"),
+        Some("http://www.www.example.com/nested"),
+        Some("http://www./only-www-host"),
+        Some("http:///empty-host"),
+        Some("https:///empty-https"),
+        Some("http://no-trailing-slash.example.com"),
+        Some("https://www.no-trailing-slash.example.com"),
+        Some("foo/bar/no-scheme"),
+        Some(""),
+        None,
+        Some("https://www.bücher.de/pfad/日本語"),
+        Some("http://sub.домен.рф/путь"),
+    ];
+
+    let check_cases = |raw_vals: &[Option<&str>],
+                       pattern: &str,
+                       replacement: &str,
+                       expected_strip_www: bool,
+                       vx_ctx: &mut vortex::array::ExecutionCtx| {
+        let vbv = VarBinViewArray::from_iter_nullable_str(raw_vals.iter().copied()).into_array();
+        let onpair = vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), vx_ctx)
+            .expect("onpair");
+        let shared = Shared::new(onpair.into_array());
+        let n = raw_vals.len();
+        let codes =
+            PrimitiveArray::from_iter((0..n).map(|i| u16::try_from(i).expect("u16"))).into_array();
+        let dict_arr = DictArray::try_new(codes, shared.clone().into_array())
+            .expect("dict")
+            .into_array();
+        let struct_arr = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![dict_arr],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+        let mut segs =
+            peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], vx_ctx).expect("peel");
+
+        let in_schema =
+            super::dict_eval::single_col_schema(&Field::new("url", DataType::Utf8, true));
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+            "regexp_replace",
+            Arc::clone(&re_fn),
+            vec![
+                Arc::new(Column::new("url", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(pattern.to_owned())))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                    replacement.to_owned(),
+                )))),
+            ],
+            Arc::new(Field::new("host", DataType::Utf8, true)),
+            datafusion::config::ConfigOptions::default().into(),
+        ));
+        let spec = super::dict_eval::ComputedColSpec::new(
+            Arc::clone(&expr),
+            vec![0],
+            Arc::clone(&in_schema),
+            Arc::new(Field::new("host", DataType::Utf8, true)),
+        );
+        assert_eq!(
+            spec.native_kernel,
+            Some(super::dict_eval::NativeKernel::PrefixDelimExtract(
+                super::dict_eval::PrefixDelimPattern {
+                    strip_www: expected_strip_www,
+                }
+            )),
+            "expected PrefixDelimExtract detection for pattern {pattern}"
+        );
+
+        let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
+        let mut eval_cache = super::dict_eval::DictEvalCache::default();
+        let mut eval_ctx = super::dict_eval::DictEvalCtx {
+            cache: &mut eval_cache,
+            shared_eval: &shared_eval,
+            shared_dicts: None,
+            session: &session,
+            ctx: vx_ctx,
+        };
+        super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+            .expect("materialize prefix_delim");
+        assert!(
+            !shared.is_cached(),
+            "PrefixDelimExtract over OnPair must not decompress Shared(OnPair)"
+        );
+
+        let actual_arrow = super::key_layout::vortex_col_to_arrow_slice(
+            &segs[0].columns[1],
+            &DataType::Utf8,
+            vx_ctx,
+        )
+        .expect("actual arrow");
+        let actual = actual_arrow
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .expect("Utf8 array");
+
+        // Compare element-by-element against DataFusion's own regexp_replace.
+        let ref_input: ArrayRef = Arc::new(arrow::array::StringArray::from(raw_vals.to_vec()));
+        let ref_batch = RecordBatch::try_new(in_schema, vec![ref_input]).expect("ref batch");
+        let expected_arrow = expr
+            .evaluate(&ref_batch)
+            .expect("df eval")
+            .into_array(n)
+            .expect("into_array");
+        let expected = expected_arrow
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .expect("expected Utf8");
+
+        assert_eq!(actual.len(), expected.len());
+        for (i, raw) in raw_vals.iter().enumerate() {
+            assert_eq!(
+                actual.is_null(i),
+                expected.is_null(i),
+                "null mismatch at row {i} ({raw:?}) for pattern {pattern}",
+            );
+            if !expected.is_null(i) {
+                assert_eq!(
+                    actual.value(i),
+                    expected.value(i),
+                    "value mismatch at row {i} ({raw:?}) for pattern {pattern}",
+                );
+            }
+        }
+    };
+
+    check_cases(
+        &samples,
+        r"^https?://(?:www\.)?([^/]+)/.*$",
+        r"\1",
+        true,
+        &mut vx_ctx,
+    );
+    check_cases(&samples, r"^https?://([^/]+)/.*$", "$1", false, &mut vx_ctx);
+
+    let newline_samples: Vec<Option<&str>> = vec![
+        Some("http://example.com/line1\nline2/very/long/tail/after/newline"),
+        Some("https://www.example.com/ok/path/with/a/very/long/tail/segment/0123456789/abcdef"),
+        Some("http://host\nline/tail/with/many/trailing/bytes/0123456789/abcdef"),
+        Some("https://www.alpha.example.org/deep/nested/url/path/query?foo=bar&baz=qux"),
+        None,
+    ];
+    check_cases(
+        &newline_samples,
+        r"^https?://(?:www\.)?([^/]+)/.*$",
+        r"\1",
+        true,
+        &mut vx_ctx,
+    );
+
+    // Explicitly verify that production OnPair dictionaries (which always seed
+    // all 256 single-byte tokens including `b'\n'`) still take the prefix-only
+    // early-stop path and skip decoding trailing tokens on matching rows.
+    let vbv_nl =
+        VarBinViewArray::from_iter_nullable_str(newline_samples.iter().copied()).into_array();
+    let onpair_nl =
+        vortex_onpair::onpair_compress(&vbv_nl, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair with newline");
+    assert!(
+        onpair_nl
+            .as_opt::<vortex_onpair::OnPair>()
+            .expect("onpair array")
+            .dict_bytes()
+            .as_slice()
+            .contains(&b'\n'),
+        "expected OnPair dictionary to contain b'\\n' token"
+    );
+    let out_field = Field::new("host", DataType::Utf8, true);
+    let (_, stats) = super::dict_eval::eval_native_prefix_delim_with_stats(
+        &onpair_nl,
+        super::dict_eval::PrefixDelimPattern { strip_www: true },
+        &out_field,
+        false,
+        &mut vx_ctx,
+    )
+    .expect("eval with stats")
+    .expect("onpair fast path");
+    assert!(
+        stats.early_stopped_rows >= 3,
+        "expected matching rows without tail newline to stop early at '/' even when OnPair dict contains b'\\n' (stats={stats:?})"
+    );
+    assert!(
+        stats.tail_tokens_skipped > 0,
+        "expected trailing URL tokens to be skipped without decoding (stats={stats:?})"
+    );
+}
+
+/// Verifies `SharedDictEvalRegistry` preserves strict single-flight exclusion
+/// across fallback (`Ok(None)`) retries without splitting flights, duplicates
+/// neither entries nor reservations, and accurately accounts for retained
+/// `source_values` exactly once across multiple expressions on the same dict.
+#[test]
+fn shared_dict_eval_single_flight_fallback_retry_and_source_accounting() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use vortex::array::arrays::VarBinViewArray;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let registry = Arc::new(super::dict_eval::SharedDictEvalRegistry::new(&pool));
+    let source_vals =
+        VarBinViewArray::from_iter_str((0..256).map(|i| {
+            format!("https://www.example-{i:03}.com/very/long/shared/path/segment/{i:04}")
+        }))
+        .into_array();
+    let source_bytes = usize::try_from(source_vals.nbytes()).expect("nbytes fits in usize");
+    assert!(source_bytes > 0);
+
+    let result_arr_0 =
+        VarBinViewArray::from_iter_str((0..256).map(|i| format!("host-{i:03}"))).into_array();
+    let result_0_bytes = usize::try_from(result_arr_0.nbytes()).expect("nbytes fits in usize");
+
+    let active_builders = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let a_in_flight = Arc::new(Barrier::new(2));
+    let release_a = Arc::new(Barrier::new(2));
+    let b_in_flight = Arc::new(Barrier::new(2));
+    let release_b = Arc::new(Barrier::new(2));
+
+    // 1. Thread A enters flight #1 and blocks inside `build`.
+    let thread_a = {
+        let reg = Arc::clone(&registry);
+        let src = source_vals.clone();
+        let active = Arc::clone(&active_builders);
+        let max_c = Arc::clone(&max_concurrent);
+        let att = Arc::clone(&attempts);
+        let entered = Arc::clone(&a_in_flight);
+        let release = Arc::clone(&release_a);
+        std::thread::spawn(move || {
+            reg.get_or_eval(&src, 0, || {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                att.fetch_add(1, Ordering::SeqCst);
+                entered.wait();
+                release.wait();
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(None)
+            })
+        })
+    };
+    a_in_flight.wait();
+
+    // 2. Thread B joins and deterministically parks waiting on Thread A's flight.
+    let thread_b = {
+        let reg = Arc::clone(&registry);
+        let src = source_vals.clone();
+        let res_arr = result_arr_0.clone();
+        let active = Arc::clone(&active_builders);
+        let max_c = Arc::clone(&max_concurrent);
+        let att = Arc::clone(&attempts);
+        let entered = Arc::clone(&b_in_flight);
+        let release = Arc::clone(&release_b);
+        std::thread::spawn(move || {
+            reg.get_or_eval(&src, 0, || {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                att.fetch_add(1, Ordering::SeqCst);
+                entered.wait();
+                release.wait();
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(Some(super::dict_eval::CachedEvalResult::Values {
+                    values: res_arr,
+                    compacted: None,
+                }))
+            })
+        })
+    };
+    registry.wait_until_waiters(1);
+
+    // 3. Release Thread A to return fallback (`Ok(None)`), waking Thread B to start flight #2.
+    release_a.wait();
+    assert!(
+        thread_a
+            .join()
+            .expect("thread A join")
+            .expect("thread A ok")
+            .is_none()
+    );
+
+    // 4. Wait until Thread B is actively inside flight #2.
+    b_in_flight.wait();
+
+    // 5. Spawn newcomer Thread C while Thread B is actively inside flight #2 and
+    //    verify Thread C deterministically parks waiting instead of starting flight #3.
+    let thread_c = {
+        let reg = Arc::clone(&registry);
+        let src = source_vals.clone();
+        let res_arr = result_arr_0.clone();
+        let active = Arc::clone(&active_builders);
+        let max_c = Arc::clone(&max_concurrent);
+        let att = Arc::clone(&attempts);
+        std::thread::spawn(move || {
+            reg.get_or_eval(&src, 0, || {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(cur, Ordering::SeqCst);
+                att.fetch_add(1, Ordering::SeqCst);
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(Some(super::dict_eval::CachedEvalResult::Values {
+                    values: res_arr,
+                    compacted: None,
+                }))
+            })
+        })
+    };
+    registry.wait_until_waiters(1);
+
+    // 6. Release Thread B to succeed; Thread C must wake and receive the cached entry.
+    release_b.wait();
+    assert!(
+        thread_b
+            .join()
+            .expect("thread B join")
+            .expect("thread B ok")
+            .is_some()
+    );
+    assert!(
+        thread_c
+            .join()
+            .expect("thread C join")
+            .expect("thread C ok")
+            .is_some()
+    );
+
+    assert_eq!(
+        max_concurrent.load(Ordering::SeqCst),
+        1,
+        "single-flight must never run two concurrent evaluations for the same key"
+    );
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        2,
+        "expected exactly 1 failed/fallback attempt + 1 successful retry"
+    );
+    assert_eq!(registry.entry_count(), 1);
+    assert_eq!(
+        registry.reserved_bytes(),
+        result_0_bytes + source_bytes,
+        "reservation must account for evaluated result + retained source_values once"
+    );
+
+    // Evaluating a second expression (`expr_idx = 1`) over the SAME `source_values`
+    // must charge only the second result, never double-charging `source_values`.
+    let result_arr_1 =
+        VarBinViewArray::from_iter_str((0..256).map(|i| format!("alt-{i:03}"))).into_array();
+    let result_1_bytes = usize::try_from(result_arr_1.nbytes()).expect("nbytes fits in usize");
+    let res1 = registry
+        .get_or_eval(&source_vals, 1, || {
+            Ok(Some(super::dict_eval::CachedEvalResult::Values {
+                values: result_arr_1,
+                compacted: None,
+            }))
+        })
+        .expect("expr 1 ok");
+    assert!(res1.is_some());
+    assert_eq!(registry.entry_count(), 2);
+    assert_eq!(
+        registry.reserved_bytes(),
+        result_0_bytes + result_1_bytes + source_bytes,
+        "shared source_values must not be double-charged across expressions"
+    );
+
+    drop(res1);
+    drop(registry);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "dropping SharedDictEvalRegistry must release all result and source reservations"
+    );
+}
+
+/// Verifies compacted `SharedDictEvalRegistry` evaluation, bounded-pool
+/// reservation accounting, and exact SQL parity in both `Final` and `Partial`
+/// aggregation modes with NULLs and low-cardinality extracted GROUP BY keys.
+#[tokio::test]
+async fn shared_dict_eval_compaction_parity_final_and_partial_modes() {
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::FieldNames;
+
+    // 1. Direct unit check of compaction + SharedDictEvalRegistry reservation lifecycle.
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let df_ctx = SessionContext::new();
+    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+
+    let dict_len = 512usize;
+    let urls: Vec<Option<String>> = (0..dict_len)
+        .map(|i| {
+            if i % 37 == 0 {
+                None
+            } else {
+                Some(format!(
+                    "https://www.host-{:02}.example.com/path/segment/{i}",
+                    i % 16
+                ))
+            }
+        })
+        .collect();
+    let url_refs: Vec<Option<&str>> = urls.iter().map(|s| s.as_deref()).collect();
+    let vbv = VarBinViewArray::from_iter_nullable_str(url_refs).into_array();
+    let onpair =
+        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair")
+            .into_array();
+    let codes = PrimitiveArray::from_iter((0..1_024u16).map(|i| i % 512)).into_array();
+    let dict_arr = DictArray::try_new(codes, onpair)
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["referer"]),
+        vec![dict_arr],
+        1_024,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+
+    let in_schema =
+        super::dict_eval::single_col_schema(&Field::new("referer", DataType::Utf8, true));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "regexp_replace",
+        re_fn,
+        vec![
+            Arc::new(Column::new("referer", 0)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+            )))),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+        ],
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+        datafusion::config::ConfigOptions::default().into(),
+    ));
+    let spec = super::dict_eval::ComputedColSpec::new(
+        expr,
+        vec![0],
+        in_schema,
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+    )
+    .with_group_key(true);
+
+    let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
+    assert_eq!(shared_eval.reserved_bytes(), 0);
+    let mut eval_cache = super::dict_eval::DictEvalCache::default();
+    let mut eval_ctx = super::dict_eval::DictEvalCtx {
+        cache: &mut eval_cache,
+        shared_eval: &shared_eval,
+        shared_dicts: None,
+        session: &session,
+        ctx: &mut vx_ctx,
+    };
+    super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+        .expect("materialize compacted");
+    assert!(
+        shared_eval.reserved_bytes() > 0,
+        "SharedDictEvalRegistry must charge its MemoryReservation"
+    );
+    match &segs[0].columns[1] {
+        super::vector::VortexColumn::Dict { compacted, .. } => {
+            let comp = compacted
+                .as_ref()
+                .expect("512 -> 16 unique hosts must trigger automatic compaction");
+            assert_eq!(comp.remap.len(), dict_len);
+            assert_eq!(comp.unique_values.len(), 16);
+            assert_eq!(comp.remap[0], super::dict_eval::COMPACT_NULL_ID);
+            assert_eq!(comp.remap[37], super::dict_eval::COMPACT_NULL_ID);
+        }
+        _ => panic!("expected Dict column"),
+    }
+    eval_cache.clear();
+    drop(segs);
+    drop(shared_eval);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "dropping SharedDictEvalRegistry must release all reserved memory"
+    );
+
+    // 2. End-to-end SQL parity in Final AND Partial modes over a Vortex file.
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "referer",
+        DataType::Utf8View,
+        true,
+    )]));
+    let mut refs: Vec<Option<String>> = Vec::with_capacity(4_096);
+    for i in 0..4_096usize {
+        if i % 29 == 0 {
+            refs.push(None);
+        } else if i % 41 == 0 {
+            refs.push(Some(String::new()));
+        } else {
+            let host_id = i % 16;
+            let path_id = i % 512;
+            refs.push(Some(format!(
+                "https://www.domain-{host_id:02}.example.com/shared/prefix/segment/{path_id:04}"
+            )));
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(arrow::array::StringViewArray::from(refs))],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+    let sql = "SELECT regexp_replace(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, \
+                      COUNT(*) AS c, \
+                      AVG(octet_length(referer)) AS avg_len, \
+                      MIN(referer) AS min_ref, \
+                      MAX(referer) AS max_ref \
+               FROM t \
+               GROUP BY host \
+               ORDER BY c DESC, host ASC";
+
+    // Final mode parity.
+    assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
+
+    // Partial mode parity: fuse the Partial AggregateExec inside a 2-phase plan.
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let expected = datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx())
+        .await
+        .expect("ref");
+    let fused_partial = datafusion::common::tree_node::TreeNode::transform_down(plan, |node| {
+        if let Some(agg) = node.downcast_ref::<AggregateExec>()
+            && matches!(agg.mode(), AggregateMode::Partial)
+        {
+            let transformed = fuse_vortex_plans(Arc::clone(&node));
+            return Ok(datafusion::common::tree_node::Transformed::yes(transformed));
+        }
+        Ok(datafusion::common::tree_node::Transformed::no(node))
+    })
+    .expect("transform")
+    .data;
+    let explain = datafusion::physical_plan::displayable(fused_partial.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        explain.contains("VortexAggregateExec: mode=Partial"),
+        "expected Partial AggregateExec to fuse:\n{explain}"
+    );
+    let actual = datafusion::physical_plan::collect(fused_partial, ctx.task_ctx())
+        .await
+        .expect("partial exec");
+    assert_eq!(
+        batches_to_sorted_lines(&actual),
+        batches_to_sorted_lines(&expected),
+        "Partial mode compacted SharedDictEvalRegistry mismatch"
+    );
+}
+
+/// Verifies lazy prefix-first `MIN`/`MAX` (`OnPairCompressedView::cmp_rows_lazy`)
+/// over a compressed `OnPair` dictionary inside `PendingDictPreAgg` with shared
+/// URL prefixes and NULLs, matching full decompressed `MIN`/`MAX` without
+/// registering the full `OnPair` dictionary in `SharedBorrowedDictRegistry`.
+#[tokio::test]
+async fn lazy_onpair_minmax_compacted_preagg_parity() {
+    use std::collections::BTreeMap;
+
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::FieldNames;
+
+    use super::agg_state::{AggKind, ScatterSpec};
+    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore};
+    use super::ingest::{SegmentScratchBufs, WorkerState};
+    use super::key_layout::{KeyLayout, StrKeySchema};
+    use super::vector::{DictValuesCache, WorkerScratch};
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let df_ctx = SessionContext::new();
+    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
+
+    let dict_len = 512usize;
+    let raw_urls: Vec<Option<String>> = (0..dict_len)
+        .map(|i| {
+            if i % 23 == 0 {
+                None
+            } else {
+                let host = i % 12;
+                let suffix = (i * 73) % 1000;
+                Some(format!(
+                    "https://www.shared-domain-{host:02}.example.com/common/very/long/url/prefix/{suffix:03}/leaf-{i:04}"
+                ))
+            }
+        })
+        .collect();
+    let raw_refs: Vec<Option<&str>> = raw_urls.iter().map(|s| s.as_deref()).collect();
+    let vbv = VarBinViewArray::from_iter_nullable_str(raw_refs).into_array();
+    let onpair =
+        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair")
+            .into_array();
+
+    let n_rows = 2_048usize;
+    let row_codes: Vec<u16> = (0..n_rows)
+        .map(|r| u16::try_from((r * 17) % dict_len).expect("u16"))
+        .collect();
+    let code_validity = Validity::from_iter((0..n_rows).map(|r| r % 31 != 0));
+    let codes_arr = PrimitiveArray::new(
+        vortex::buffer::Buffer::from(row_codes.clone()),
+        code_validity,
+    )
+    .into_array();
+    let dict_arr = DictArray::try_new(codes_arr, onpair.clone())
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["referer"]),
+        vec![dict_arr],
+        n_rows,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+
+    let in_schema =
+        super::dict_eval::single_col_schema(&Field::new("referer", DataType::Utf8, true));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "regexp_replace",
+        re_fn,
+        vec![
+            Arc::new(Column::new("referer", 0)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+            )))),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+        ],
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+        datafusion::config::ConfigOptions::default().into(),
+    ));
+    let spec = super::dict_eval::ComputedColSpec::new(
+        expr,
+        vec![0],
+        in_schema,
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+    )
+    .with_group_key(true);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut eval_cache = super::dict_eval::DictEvalCache::default();
+    {
+        let mut eval_ctx = super::dict_eval::DictEvalCtx {
+            cache: &mut eval_cache,
+            shared_eval: &shared_eval,
+            shared_dicts: Some(&shared_dicts),
+            session: &session,
+            ctx: &mut vx_ctx,
+        };
+        super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+            .expect("materialize host");
+    }
+
+    let layout = KeyLayout::GermanStr(StrKeySchema {
+        proj_col: 1,
+        data_type: DataType::Utf8,
+        nullable: true,
+    });
+    let aggs = vec![
+        AggKind::CountStar,
+        AggKind::MinBytes {
+            proj_col: 0,
+            data_type: DataType::Utf8,
+        },
+        AggKind::MaxBytes {
+            proj_col: 0,
+            data_type: DataType::Utf8,
+        },
+    ];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let mut state = WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = shared_dicts.snapshot();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut bufs = SegmentScratchBufs::default();
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .ingest_segment(&segs[0], &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .expect("ingest segment");
+        state
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
+            .expect("flush pending dict");
+    }
+    state.flush_l2();
+
+    assert!(
+        !shared_dicts.contains(&onpair).expect("contains"),
+        "lazy OnPair MIN/MAX must never register/decompress the full OnPair Referer dictionary"
+    );
+
+    // Collect actual flushed groups from WorkerState::GermanStr.
+    let frozen = shared_dicts.freeze().expect("freeze");
+    let arena_bytes = arena.into_vec();
+    let store = StrStore::single(frozen.as_slice(), &arena_bytes);
+    let mut actual: BTreeMap<Option<String>, (u64, Option<String>, Option<String>)> =
+        BTreeMap::new();
+    let WorkerState::GermanStr { state: ks, .. } = state else {
+        panic!("expected GermanStr worker state");
+    };
+    let finished = ks.finish(0, &aggs);
+    for part_flushed in finished.flushed {
+        for chunk in part_flushed {
+            for (gi, hk) in chunk.keys.iter().enumerate() {
+                let k_str = store.with_bytes(hk.str, |opt| {
+                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
+                });
+                let base = gi * aggs.len();
+                let cnt = chunk.accs[base].lo;
+                let min_gs = super::german_str::GermanStr::from_u64_pair(
+                    chunk.accs[base + 1].lo,
+                    chunk.accs[base + 1].hi,
+                );
+                let max_gs = super::german_str::GermanStr::from_u64_pair(
+                    chunk.accs[base + 2].lo,
+                    chunk.accs[base + 2].hi,
+                );
+                let min_s = store.with_bytes(min_gs, |opt| {
+                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
+                });
+                let max_s = store.with_bytes(max_gs, |opt| {
+                    opt.map(|b| std::str::from_utf8(b).expect("utf8").to_owned())
+                });
+                actual.insert(k_str, (cnt, min_s, max_s));
+            }
+        }
+    }
+
+    // Compute exact ground-truth reference from raw_urls.
+    let mut expected: BTreeMap<Option<String>, (u64, Option<String>, Option<String>)> =
+        BTreeMap::new();
+    for (r, &code) in row_codes.iter().enumerate() {
+        let url = if r % 31 == 0 {
+            None
+        } else {
+            raw_urls[code as usize].as_deref()
+        };
+        let host = url.map(|u| {
+            let after_scheme = u
+                .strip_prefix("https://")
+                .or_else(|| u.strip_prefix("http://"))
+                .expect("scheme");
+            let after_www = after_scheme.strip_prefix("www.").unwrap_or(after_scheme);
+            after_www.split('/').next().expect("host").to_owned()
+        });
+        let entry = expected.entry(host).or_insert((0, None, None));
+        entry.0 += 1;
+        if let Some(u) = url {
+            entry.1 = Some(match entry.1.take() {
+                Some(prev) => prev.min(u.to_owned()),
+                None => u.to_owned(),
+            });
+            entry.2 = Some(match entry.2.take() {
+                Some(prev) => prev.max(u.to_owned()),
+                None => u.to_owned(),
+            });
+        }
+    }
+
+    assert_eq!(actual, expected);
+}
+
+/// Verifies (1) fused `FlatTagTable` compaction abort fallback when
+/// `unique_len > n / 2` (reconstructing `0..row` cleanly and producing an
+/// exact full `N`-entry `VarBinViewArray` matching DataFusion) and (2) safe
+/// consumption of compacted `VortexColumn::Dict` (where `values.len() == unique_len`)
+/// across non-pre-agg consumers (`resolve_str_segment`, `read_str_col_row`,
+/// `col_is_valid_row`, `resolve_valid_segment`, `vortex_col_to_arrow_slice`,
+/// `FixedPlusStr`, and `COUNT(DISTINCT)`).
+#[tokio::test]
+async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
+    use arrow::array::Array as _;
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::FieldNames;
+
+    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore};
+    use super::vector::{
+        DictValuesCache, WorkerScratch, col_is_valid_row, read_str_col_row, resolve_str_segment,
+        resolve_valid_segment,
+    };
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let df_ctx = SessionContext::new();
+    let re_fn = df_ctx.state().scalar_functions()["regexp_replace"].clone();
+
+    // 1. High-cardinality OnPair dict (N = 300, 250 distinct hosts > N/2) ->
+    //    must abort fused compaction cleanly and match DataFusion row-for-row.
+    let n_abort = 300usize;
+    let abort_urls: Vec<Option<String>> = (0..n_abort)
+        .map(|i| {
+            if i % 29 == 0 {
+                None
+            } else if i % 43 == 0 {
+                Some(format!("no-scheme-entry-{i}"))
+            } else {
+                Some(format!("https://www.uniq-{i:04}.example.com/tail/path/{i}"))
+            }
+        })
+        .collect();
+    let abort_refs: Vec<Option<&str>> = abort_urls.iter().map(|s| s.as_deref()).collect();
+    let vbv_abort = VarBinViewArray::from_iter_nullable_str(abort_refs.clone()).into_array();
+    let onpair_abort =
+        vortex_onpair::onpair_compress(&vbv_abort, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair abort");
+    let out_field = Field::new("host", DataType::Utf8, true);
+    let (res_abort, stats_abort) = super::dict_eval::eval_native_prefix_delim_with_stats(
+        &onpair_abort,
+        super::dict_eval::PrefixDelimPattern { strip_www: true },
+        &out_field,
+        true,
+        &mut vx_ctx,
+    )
+    .expect("eval abort")
+    .expect("onpair fast path");
+    assert!(
+        stats_abort.early_stopped_rows > 0 && stats_abort.tail_tokens_skipped > 0,
+        "expected prefix-only early stopping during compaction abort path"
+    );
+    let abort_vals = match res_abort {
+        super::dict_eval::CachedEvalResult::Values { values, compacted } => {
+            assert!(
+                compacted.is_none(),
+                "unique_len > N/2 must abort compaction and return compacted = None"
+            );
+            assert_eq!(values.len(), n_abort);
+            values
+        }
+        super::dict_eval::CachedEvalResult::Constant(_) => panic!("expected Values"),
+    };
+    let in_schema =
+        super::dict_eval::single_col_schema(&Field::new("referer", DataType::Utf8, true));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
+        "regexp_replace",
+        Arc::clone(&re_fn),
+        vec![
+            Arc::new(Column::new("referer", 0)),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                r"^https?://(?:www\.)?([^/]+)/.*$".to_owned(),
+            )))),
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+        ],
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+        datafusion::config::ConfigOptions::default().into(),
+    ));
+    let ref_batch = RecordBatch::try_new(
+        Arc::clone(&in_schema),
+        vec![Arc::new(arrow::array::StringArray::from(abort_refs)) as ArrayRef],
+    )
+    .expect("ref batch");
+    let expected_arr = expr
+        .evaluate(&ref_batch)
+        .expect("df eval")
+        .into_array(n_abort)
+        .expect("into_array");
+    let expected_utf8 = expected_arr
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .expect("expected Utf8");
+    let actual_arr =
+        vortex::arrow::ExecuteArrowExt::execute_arrow(abort_vals, Some(&out_field), &mut vx_ctx)
+            .expect("actual arrow");
+    let actual_utf8 = actual_arr
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .expect("actual Utf8");
+    for i in 0..n_abort {
+        assert_eq!(actual_utf8.is_null(i), expected_utf8.is_null(i));
+        if !expected_utf8.is_null(i) {
+            assert_eq!(actual_utf8.value(i), expected_utf8.value(i));
+        }
+    }
+
+    // 2. Low-cardinality compacted dict (`values.len() == 8 < raw_dict_len == 512`):
+    //    exercise every non-pre-agg VortexColumn::Dict consumer directly!
+    let n_comp = 512usize;
+    let comp_urls: Vec<Option<String>> = (0..n_comp)
+        .map(|i| {
+            if i % 19 == 0 {
+                None
+            } else {
+                Some(format!(
+                    "https://www.site-{:02}.example.org/long/path/{i:04}",
+                    i % 8
+                ))
+            }
+        })
+        .collect();
+    let comp_refs: Vec<Option<&str>> = comp_urls.iter().map(|s| s.as_deref()).collect();
+    let vbv_comp = VarBinViewArray::from_iter_nullable_str(comp_refs).into_array();
+    let onpair_comp =
+        vortex_onpair::onpair_compress(&vbv_comp, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair comp");
+    let seg_rows = 64usize;
+    let seg_codes: Vec<u16> = (0..seg_rows)
+        .map(|r| u16::try_from((r * 7) % n_comp).expect("u16"))
+        .collect();
+    let codes_arr = PrimitiveArray::new(
+        vortex::buffer::Buffer::from(seg_codes.clone()),
+        Validity::from_iter((0..seg_rows).map(|r| r % 11 != 0)),
+    )
+    .into_array();
+    let dict_arr = DictArray::try_new(codes_arr, onpair_comp)
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["referer"]),
+        vec![dict_arr],
+        seg_rows,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+
+    let spec = super::dict_eval::ComputedColSpec::new(
+        expr,
+        vec![0],
+        in_schema,
+        Arc::new(Field::new("host", DataType::Utf8, true)),
+    )
+    .with_group_key(true);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let shared_eval = super::dict_eval::SharedDictEvalRegistry::new(&pool);
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut eval_cache = super::dict_eval::DictEvalCache::default();
+    {
+        let mut eval_ctx = super::dict_eval::DictEvalCtx {
+            cache: &mut eval_cache,
+            shared_eval: &shared_eval,
+            shared_dicts: Some(&shared_dicts),
+            session: &session,
+            ctx: &mut vx_ctx,
+        };
+        super::dict_eval::materialize_computed_cols(&mut segs[0], &[spec], &mut eval_ctx)
+            .expect("materialize compacted");
+    }
+    let comp_col = &segs[0].columns[1];
+    match comp_col {
+        super::vector::VortexColumn::Dict {
+            values, compacted, ..
+        } => {
+            assert_eq!(
+                values.len(),
+                8,
+                "fused compaction must skip 512-entry array"
+            );
+            assert_eq!(compacted.as_ref().expect("compacted").remap.len(), n_comp);
+        }
+        _ => panic!("expected Dict column"),
+    }
+
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = shared_dicts.snapshot();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut resolved = Vec::new();
+    let mut valid_vec = Vec::new();
+    let mut row_strs = Vec::new();
+    let mut row_valids = Vec::new();
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: Some(&shared_eval),
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        resolve_str_segment(comp_col, seg_rows, &mut scratch, &mut resolved)
+            .expect("resolve_str_segment");
+        resolve_valid_segment(comp_col, seg_rows, &mut scratch, &mut valid_vec)
+            .expect("resolve_valid_segment");
+        for r in 0..seg_rows {
+            row_strs.push(read_str_col_row(comp_col, r, &mut scratch).expect("read_str_col_row"));
+            row_valids.push(col_is_valid_row(comp_col, r, &mut scratch).expect("col_is_valid_row"));
+        }
+    }
+    let arrow_slice =
+        super::key_layout::vortex_col_to_arrow_slice(comp_col, &DataType::Utf8, &mut vx_ctx)
+            .expect("vortex_col_to_arrow_slice");
+    let arrow_utf8 = arrow_slice
+        .as_any()
+        .downcast_ref::<arrow::array::StringArray>()
+        .expect("Utf8");
+
+    let frozen = shared_dicts.freeze().expect("freeze");
+    let arena_bytes = arena.into_vec();
+    let store = StrStore::single(frozen.as_slice(), &arena_bytes);
+    for (r, &code) in seg_codes.iter().enumerate() {
+        let exp: Option<String> = if r % 11 == 0 || (code as usize).is_multiple_of(19) {
+            None
+        } else {
+            Some(format!("site-{:02}.example.org", (code as usize) % 8))
+        };
+        let got_seg = store.with_bytes(resolved[r].0, |b| {
+            b.map(|s| std::str::from_utf8(s).expect("utf8").to_owned())
+        });
+        let got_row = store.with_bytes(row_strs[r].0, |b| {
+            b.map(|s| std::str::from_utf8(s).expect("utf8").to_owned())
+        });
+        let got_arrow = (!arrow_utf8.is_null(r)).then(|| arrow_utf8.value(r).to_owned());
+        assert_eq!(got_seg, exp);
+        assert_eq!(got_row, exp);
+        assert_eq!(got_arrow, exp);
+        assert_eq!(valid_vec[r] != 0, exp.is_some());
+        assert_eq!(row_valids[r], exp.is_some());
+    }
+
+    // 3. End-to-end SQL parity for FixedPlusStr and COUNT(DISTINCT) over a
+    //    compacted GROUP BY key expression.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Int32, false),
+        Field::new("referer", DataType::Utf8View, true),
+        Field::new("user_id", DataType::Int32, false),
+    ]));
+    let mut grps = Vec::with_capacity(2_048);
+    let mut refs = Vec::with_capacity(2_048);
+    let mut uids = Vec::with_capacity(2_048);
+    for i in 0..2_048usize {
+        grps.push(i32::try_from(i % 4).expect("i32"));
+        uids.push(i32::try_from(i % 50).expect("i32"));
+        if i % 23 == 0 {
+            refs.push(None);
+        } else {
+            refs.push(Some(format!(
+                "https://www.host-{:02}.example.com/path/{:04}",
+                i % 10,
+                i % 400
+            )));
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(arrow::array::Int32Array::from(grps)),
+            Arc::new(arrow::array::StringViewArray::from(refs)),
+            Arc::new(arrow::array::Int32Array::from(uids)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT grp, \
+                regexp_replace(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, \
+                COUNT(*) AS c \
+         FROM t \
+         GROUP BY grp, host \
+         ORDER BY grp ASC, host ASC",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT regexp_replace(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS host, \
+                COUNT(DISTINCT user_id) AS u \
+         FROM t \
+         GROUP BY host \
+         ORDER BY host ASC",
+        "layout=GermanStr",
+    )
+    .await;
+}
+
+/// Verifies `SharedDictEvalRegistry::get_or_build_onpair_view` single-flight
+/// concurrent reuse (one unpacked `SharedOnPairView` shared across threads),
+/// exact `MemoryReservation` accounting (including nullable `Mask::Values`
+/// bytes and deduplicated `source_values`), OOM rollback on a tight pool, and
+/// full reservation release on drop.
+#[tokio::test]
+async fn shared_onpair_view_single_flight_reuse_oom_and_release() {
+    use std::sync::Barrier;
+
+    use vortex::array::arrays::VarBinViewArray;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+
+    // Build a nullable OnPair dictionary so `Mask::Values` bytes are non-zero.
+    let urls: Vec<Option<String>> = (0..512usize)
+        .map(|i| {
+            if i % 17 == 0 {
+                None
+            } else {
+                Some(format!(
+                    "https://www.host-{:02}.example.com/shared/path/segment/{i:04}",
+                    i % 16
+                ))
+            }
+        })
+        .collect();
+    let url_refs: Vec<Option<&str>> = urls.iter().map(|s| s.as_deref()).collect();
+    let vbv = VarBinViewArray::from_iter_nullable_str(url_refs).into_array();
+    let onpair =
+        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair");
+    let source_bytes = usize::try_from(onpair.nbytes()).expect("nbytes fits in usize");
+
+    // 1. Concurrent callers share a single unpacked `SharedOnPairView` (`Arc::ptr_eq`)
+    //    with exact reservation accounting (`view.allocated_bytes() + source_bytes`).
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let registry = Arc::new(super::dict_eval::SharedDictEvalRegistry::new(&pool));
+    let n_threads = 4usize;
+    let start_barrier = Arc::new(Barrier::new(n_threads));
+    let mut handles = Vec::with_capacity(n_threads);
+    for _ in 0..n_threads {
+        let reg = Arc::clone(&registry);
+        let src = onpair.clone();
+        let sess = session.clone();
+        let bar = Arc::clone(&start_barrier);
+        handles.push(std::thread::spawn(move || {
+            let mut local_ctx = sess.create_execution_ctx();
+            bar.wait();
+            reg.get_or_build_onpair_view(&src, &mut local_ctx)
+                .expect("build onpair view")
+                .expect("is onpair")
+        }));
+    }
+    let views: Vec<Arc<super::dict_eval::SharedOnPairView>> = handles
+        .into_iter()
+        .map(|h| h.join().expect("join"))
+        .collect();
+    for v in &views[1..] {
+        assert!(
+            Arc::ptr_eq(&views[0], v),
+            "all concurrent callers must share one unpacked SharedOnPairView"
+        );
+    }
+    assert_eq!(registry.onpair_view_count(), 1);
+    let expected_reserved = views[0].allocated_bytes().saturating_add(source_bytes);
+    assert_eq!(
+        registry.reserved_bytes(),
+        expected_reserved,
+        "reservation must equal view.allocated_bytes() (including Mask::Values) + source_bytes"
+    );
+    drop(views);
+    drop(registry);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "dropping SharedDictEvalRegistry must release all SharedOnPairView reservations"
+    );
+
+    // 2. Tight-pool OOM rejection must roll back cleanly (0 cached views, 0 reserved bytes).
+    let tight_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(expected_reserved.saturating_sub(1)));
+    let tight_reg = super::dict_eval::SharedDictEvalRegistry::new(&tight_pool);
+    let err = tight_reg
+        .get_or_build_onpair_view(&onpair, &mut vx_ctx)
+        .err()
+        .expect("tight pool must reject SharedOnPairView reservation");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got {err:?}"
+    );
+    assert_eq!(tight_reg.onpair_view_count(), 0);
+    assert_eq!(tight_reg.reserved_bytes(), 0);
+    assert_eq!(tight_pool.reserved(), 0);
+}

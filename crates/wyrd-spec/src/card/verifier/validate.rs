@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde_json::{Value, json};
-use skald_spec::{Prompt, ResponseFormat, ResponseType};
+use skald_spec::{Prompt, ProviderRequest, ResponseFormat, ResponseType};
 
 use super::extract::ExtractOutput;
 use super::pull_request::{Extractor, PULL_REQUEST_SOURCE};
@@ -16,7 +16,8 @@ use super::reference::{OrderBy, Reference, ReferenceRoot, SourceField};
 use super::schema_path::{admits, fits};
 use super::{
     Action, AgentCall, Check, CheckEvidence, CodeCall, CodeSource, Condition, Decide, DependsOn,
-    DriftCheck, InputSlot, MAX_STEP_RETRIES, Requirement, Step, VerifierSpec, WorkspaceSource,
+    DriftCheck, InputSlot, MAX_STEP_RETRIES, Requirement, Step, VerdictTransform, VerifierSpec,
+    WorkspaceSource,
 };
 use crate::card::agent::{AgentSpec, BuiltinTool};
 use crate::card::drift::DriftSignal;
@@ -107,6 +108,45 @@ impl VerifierSpec {
             ancestors: BTreeMap::new(),
         }
         .run()
+    }
+
+    /// Checks every Agent check's `verdict_transform` against the Prompt
+    /// request `resolve` returns for its Agent, for Agents or Prompts that
+    /// only a declaration graph or the registry can resolve, such as a
+    /// sibling or a registered Agent; [`VerifierSpec::validate`] already
+    /// checks an inline Agent with an inline Prompt. A check whose Agent
+    /// `resolve` cannot answer is skipped.
+    ///
+    /// # Errors
+    /// Returns [`VerdictTransform::validate_for`]'s refusal at the check's
+    /// `verdict_transform` path, such as
+    /// `requirements[0].check.verdict_transform.question`.
+    pub fn validate_transforms_with<'a, F>(&'a self, resolve: F) -> Result<(), WyrdError>
+    where
+        F: Fn(&'a InlineableRef<AgentSpec>) -> Option<&'a ProviderRequest>,
+    {
+        let steps = self.steps.iter().enumerate().flat_map(|(index, step)| {
+            step.requirements
+                .iter()
+                .enumerate()
+                .map(move |(req, requirement)| {
+                    (format!("steps[{index}].requirements[{req}]"), requirement)
+                })
+        });
+        let whole = self
+            .requirements
+            .iter()
+            .enumerate()
+            .map(|(index, requirement)| (format!("requirements[{index}]"), requirement));
+        for (path, requirement) in steps.chain(whole) {
+            if let Check::Agent(check) = &requirement.check
+                && let Some(policy) = &check.verdict_transform
+                && let Some(request) = resolve(&check.call.agent)
+            {
+                policy.validate_for(request, &format!("{path}.check.verdict_transform"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Plans step stages from `depends_on` plus every step reference in each
@@ -254,11 +294,14 @@ impl Requirement {
         let references: Vec<&Reference> = match &self.check {
             Check::Assert { path, each, .. } => path.iter().chain(each).collect(),
             Check::Trace(trace) => vec![&trace.on],
-            Check::Agent(call) => call
+            Check::Agent(check) => check
+                .call
                 .inputs
                 .values()
                 .chain(
-                    call.workspace
+                    check
+                        .call
+                        .workspace
                         .values()
                         .filter_map(WorkspaceSource::reference),
                 )
@@ -605,7 +648,7 @@ where
                     ));
                 }
             }
-            Action::Agent(call) => self.validate_agent(call, position, &action_path)?,
+            Action::Agent(call) => self.validate_agent(call, None, position, &action_path)?,
             Action::Code(call) => self.validate_code(call, position, &action_path)?,
         }
         Ok(())
@@ -656,7 +699,20 @@ where
                 }
                 validate_operator(&trace.operator, &path)
             }
-            Check::Agent(call) => self.validate_agent(call, position, &path),
+            Check::Agent(check) => {
+                let transform = check.verdict_transform.as_ref();
+                if let Some(policy) = transform {
+                    policy.validate(&format!("{path}.verdict_transform"))?;
+                    if check.citations_required {
+                        return Err(invalid(
+                            "citations_required",
+                            &format!("{path}.citations_required"),
+                            "a verdict_transform judges a fixed decision answer, which carries no citations; remove citations_required or the transform",
+                        ));
+                    }
+                }
+                self.validate_agent(&check.call, transform, position, &path)
+            }
             Check::Code(check) => {
                 self.validate_code(&check.call, position, &path)?;
                 match &check.response_format {
@@ -758,6 +814,7 @@ where
     fn validate_agent(
         &self,
         call: &'a AgentCall,
+        transform: Option<&VerdictTransform>,
         position: Position<'a>,
         path: &str,
     ) -> Result<(), WyrdError> {
@@ -786,26 +843,12 @@ where
         let Some(resolved) = (self.resolve)(&call.agent) else {
             return Ok(());
         };
+        resolved.agent.validate()?;
         self.validate_placeholders(call, resolved.prompt, path)?;
-        let tools = &resolved.agent.tool_names;
-        let mut builtins = Vec::with_capacity(tools.len());
-        for name in tools {
-            let Some(tool) = BuiltinTool::from_name(name) else {
-                return Err(invalid(
-                    "agent_tools",
-                    path,
-                    format!("{name} is not a built-in tool"),
-                ));
-            };
-            if builtins.contains(&tool) {
-                return Err(invalid(
-                    "agent_tools",
-                    path,
-                    format!("{name} is selected more than once"),
-                ));
-            }
-            builtins.push(tool);
-        }
+        let builtins = resolved
+            .agent
+            .builtin_tools()
+            .map_err(|refusal| invalid("agent_tools", path, refusal))?;
         let fs_tool = builtins.iter().any(|tool| tool.is_filesystem());
         if fs_tool
             && call.workspace.is_empty()
@@ -832,7 +875,12 @@ where
                 "publish is available only to step Agents; a check's Agent cannot publish",
             ));
         }
-        if !matches!(position, Position::Step(_)) {
+        if let Some(policy) = transform {
+            policy.validate_for(
+                &resolved.prompt.request,
+                &format!("{path}.verdict_transform"),
+            )?;
+        } else if !matches!(position, Position::Step(_)) {
             let named = resolved.prompt.authored().is_ok_and(|authored| {
                 matches!(authored.response_format, Some(ResponseFormat::Named(_)))
             });
@@ -1175,12 +1223,25 @@ fn format_refusal(error: skald_spec::SkaldError, path: &str) -> WyrdError {
 /// generated by [`Verdict::response_format`]: the plain Verdict without
 /// `data`, and the Verdict requiring non-null object `data`.
 ///
+/// A citation's `quote` is optional here. The generated format requires the
+/// nullable member only because strict structured-output providers demand
+/// every property; a handwritten schema may omit it and offer no quotes.
+///
 /// # Panics
 /// Never in practice: both formats are fixed and resolve.
 fn verdict_shapes() -> [Value; 2] {
     let shape = |format: Value| {
         let format = serde_json::from_value(format).expect("a fixed verdict format");
-        Value::Object(Verdict::response_format(&format).expect("a fixed verdict format resolves"))
+        let mut shape = Value::Object(
+            Verdict::response_format(&format).expect("a fixed verdict format resolves"),
+        );
+        if let Some(required) = shape
+            .pointer_mut("/$defs/Citation/required")
+            .and_then(Value::as_array_mut)
+        {
+            required.retain(|field| field != "quote");
+        }
+        shape
     };
     [
         shape(json!("verdict")),
@@ -2336,9 +2397,61 @@ mod tests {
         assert_eq!(rule(&publishes), "agent_tools", "a check cannot publish");
     }
 
+    /// A `wyrd` tool source selects the built-in catalog for a step or a
+    /// check Agent with or without a workspace, beside `tool_names` it may
+    /// repeat; a narrowed source obeys the same rules as the names it lists.
+    ///
+    /// # Panics
+    /// Panics when a valid selection is refused or an invalid one admitted.
+    #[test]
+    fn verifier_spec_admits_tool_sources() {
+        let sources = |pointer: &str, sources: Value| with(review(), pointer, sources);
+        for body in [
+            sources(
+                "/steps/1/action/agent/tool_sources",
+                json!([{"kind": "wyrd"}]),
+            ),
+            with(
+                sources(
+                    "/steps/1/action/agent/tool_sources",
+                    json!([{"kind": "wyrd"}]),
+                ),
+                "/steps/1/action/workspace",
+                json!({}),
+            ),
+            sources(
+                "/requirements/2/check/agent/tool_sources",
+                json!([{"kind": "wyrd"}, {"kind": "mcp", "name": "mlflow"}]),
+            ),
+        ] {
+            parse(&body).validate().expect("a wyrd source validates");
+        }
+        for (pointer, selected) in [
+            (
+                "/requirements/2/check/agent/tool_sources",
+                json!([{"kind": "wyrd", "only": ["publish"]}]),
+            ),
+            (
+                "/steps/1/action/agent/tool_sources",
+                json!([{"kind": "wyrd", "only": ["http.fetch"]}]),
+            ),
+            (
+                "/steps/1/action/agent/tool_sources",
+                json!([{"kind": "mcp", "name": "mlflow"}, {"kind": "mcp", "name": "mlflow"}]),
+            ),
+        ] {
+            assert_eq!(
+                rule(&sources(pointer, selected.clone())),
+                "agent_tools",
+                "{selected}"
+            );
+        }
+    }
+
     /// Check Agents in either position, inline or resolver-supplied, must
     /// declare a response that produces the typed Verdict; compatible
-    /// restrictions and local references are accepted.
+    /// restrictions and local references are accepted, and a citation may
+    /// omit `quote` or declare it as a string.
     ///
     /// # Panics
     /// Panics when a compatible schema is refused or an incompatible one is
@@ -2377,6 +2490,14 @@ mod tests {
                 "/patternProperties",
                 json!({"^reason$": {"maxLength": 500}}),
             ),
+            schema(
+                "/properties/citations/items/properties/quote",
+                json!({"type": "string"}),
+            ),
+            schema(
+                "/properties/citations/items/properties/quote",
+                json!({"type": ["string", "null"]}),
+            ),
         ];
         for compatible in compatible {
             let body = with(
@@ -2406,6 +2527,10 @@ mod tests {
             schema("/properties/citations", json!({"type": "string"})),
             schema("/properties/citations", json!({"type": "array"})),
             schema("/properties/citations/items/required", json!(["slot"])),
+            schema(
+                "/properties/citations/items/properties/quote",
+                json!({"type": "integer"}),
+            ),
             schema(
                 "/properties/citations/items/properties/locator",
                 json!({"type": "object", "properties": {"page": {"type": "string"}}, "required": ["page"], "additionalProperties": false}),
@@ -2505,7 +2630,10 @@ mod tests {
                 *format,
                 "the authored format is kept"
             );
-            let crate::card::verifier::Check::Agent(call) = &spec.requirements[2].check else {
+            let crate::card::verifier::Check::Agent(crate::card::verifier::AgentCheck {
+                call, ..
+            }) = &spec.requirements[2].check
+            else {
                 panic!("agent check");
             };
             let prompt = call

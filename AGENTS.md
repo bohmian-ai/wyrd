@@ -88,9 +88,12 @@ These are not open for discussion in a task or review.
   enterprise cloud share one code path with full tenant separation.
   "Single-server" means one logical `wyrd-server` surface, possibly many
   replicas and `WYRD_TARGET` pods. No private enterprise code, keys, or gates.
-- **Agent-first.** MCP, CLI, HTTP, schemas, stable errors, and
-  machine-readable docs are primary. The UI never owns a workflow. MCP read
-  tools are always available; write tools need explicit scopes. Design every
+- **Agent-first.** HTTP, CLI, MCP, schemas, stable errors, and
+  machine-readable docs are primary; each capability's approved spec names its
+  surfaces, and not every capability is exposed over MCP. The UI never owns a
+  workflow. Where a capability ships MCP, its read operations are always
+  available, directly or through `wyrd.read` discovery; write operations need
+  explicit scopes. Design every
   surface for ML engineers, data scientists, platform teams, and agents: a
   careful, literal reader who cannot ask for clarification.
 - **Cards.** Envelope `apiVersion: wyrd/v1`, `metadata`, `kind`, `spec`,
@@ -126,7 +129,12 @@ These are not open for discussion in a task or review.
 ## Code
 
 - Put the durable contract in `wyrd-spec`, the behavior in the owning server
-  crate, and the projection in each SDK.
+  crate, and projections on the surfaces the user or agent journey needs.
+  An HTTP operation does not by itself require a CLI command, an MCP direct
+  tool, or an SDK convenience method; state the chosen surfaces and why in
+  the spec, and never infer more in planning or review. Explicit existing
+  capability promises stay until revised. Every shipped surface keeps its
+  journey test.
 - Before adding a file, type, trait, helper, dependency, option, or fixture,
   find the existing owner. Stop at the first rung that works: delete, reuse,
   standard library, platform feature, installed dependency, minimum new code.
@@ -193,6 +201,19 @@ Details: `agent_docs/rust.md`, `agent_docs/errors.md`,
 - Never circumvent a gate: no `#[allow]`, `#[ignore]`, deleted or weakened
   tests, or widened boundary globs. A red gate is yours to fix whoever turned
   it red; don't spend effort proving a failure predates you.
+- A test must protect behavior a user or caller depends on, at the cheapest
+  tier that catches the failure. Shared machinery is tested once, at its
+  owner; its callers test only their own behavior. Do not re-prove a
+  dependency's guarantees, pin implementation details, or add a case that
+  would fail only alongside another test.
+- Reads have budgets. Each spec states, per page or endpoint, the HTTP
+  requests, SQL/Bifrost statements and sequential waves it may cost, and
+  those budgets do not grow with the number of rows. Every new or changed read
+  ships a `StatementCapture` test that pins its statement count at two sizes
+  (for example 1 and 50 rows), plus an EXPLAIN test against a large seeded table
+  showing it uses the intended index without a sort or full scan. Lists are
+  bounded and paged. Reviews reject any per-row read, including a "get one"
+  call made once per row in a list.
 - A new check must protect a property the compiler or a test cannot. Delete a
   check once the failure it prevents is unreachable, and say why.
 

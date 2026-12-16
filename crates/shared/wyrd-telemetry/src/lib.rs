@@ -3,6 +3,7 @@
 #![deny(missing_docs)]
 
 mod context;
+mod diagnostics;
 mod export;
 mod log_writer;
 
@@ -10,6 +11,7 @@ pub use context::{
     caller_sampled, continued_context, current_context, inbound_context, serve_linked_work,
     serve_request,
 };
+pub use diagnostics::diagnostic_work;
 pub use export::{
     TRACE_EXPORT_FAILED_BATCHES_TOTAL, TenantSpanRoute, TenantSpanSink, bind_operation_route,
     bind_tenant_route,
@@ -46,6 +48,10 @@ pub struct TelemetryConfig {
     pub sample_ratio: Option<f64>,
     /// Optional exporter timeout in milliseconds.
     pub export_timeout_ms: Option<u64>,
+    /// Whether this server stages the safe projection of its operator-sampled
+    /// spans as platform diagnostics, independent of `endpoint`.
+    #[serde(default)]
+    pub self_collect_server_traces: bool,
 }
 
 impl Default for TelemetryConfig {
@@ -58,6 +64,7 @@ impl Default for TelemetryConfig {
             protocol: OtlpProtocol::Grpc,
             sample_ratio: None,
             export_timeout_ms: None,
+            self_collect_server_traces: false,
         }
     }
 }
@@ -445,6 +452,7 @@ pub fn init(config: TelemetryConfig) -> Result<TelemetryGuard, WyrdError> {
         telemetry_sampler(&config)?,
         telemetry_resource(&config),
         operator,
+        config.self_collect_server_traces,
     );
     let (writer, log_writer) =
         log_writer::LogWriter::start(std::io::stdout(), log_writer::QUEUED_LINES).map_err(
@@ -511,6 +519,7 @@ pub fn init_test_capture(
         Some(export::OperatorExport(
             opentelemetry_sdk::trace::SimpleSpanProcessor::new(exporter),
         )),
+        true,
     );
     subscriber(
         resolve_filter(&config),
@@ -564,7 +573,9 @@ where
 
     let tenant = filter_fn(|metadata| {
         *metadata.level() <= tracing::Level::INFO
-            && (metadata.is_event() || export::in_catalog(metadata.name()))
+            && (metadata.is_event()
+                || export::in_catalog(metadata.name())
+                || metadata.name() == diagnostics::DIAGNOSTIC_SPAN)
     });
     // Color only a terminal: styling every span's fields costs CPU on every
     // span, and piped or collected logs would carry the escape codes.
@@ -804,6 +815,7 @@ mod tests {
             Some(super::export::OperatorExport(
                 opentelemetry_sdk::trace::SimpleSpanProcessor::new(operator),
             )),
+            false,
         );
         let staged = Arc::new(Staged::default());
         let sink: Arc<dyn TenantSpanSink> = Arc::clone(&staged) as _;
@@ -1173,6 +1185,7 @@ mod tests {
             opentelemetry_sdk::trace::Sampler::AlwaysOn,
             opentelemetry_sdk::Resource::builder_empty().build(),
             Some(super::export::OperatorExport(processor)),
+            false,
         );
         let tracer = provider.tracer("wyrd");
         let logs = Logs::default();
@@ -1256,6 +1269,7 @@ mod tests {
                 opentelemetry_sdk::trace::Sampler::AlwaysOn,
                 opentelemetry_sdk::Resource::builder_empty().build(),
                 Some(super::export::OperatorExport(processor)),
+                false,
             );
             let tracer = provider.tracer("wyrd");
             let guard = super::TelemetryGuard {

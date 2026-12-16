@@ -7,6 +7,7 @@
 //! them. The remaining modules let integration tests drive the real
 //! argument-parsing, request-building, and response-handling code paths.
 
+mod analytics;
 /// `wyrd auth` tenant identity commands: API keys, OIDC login, refresh, trusted issuers, and workload bindings.
 pub mod auth;
 mod card;
@@ -16,6 +17,8 @@ pub mod declaration;
 pub mod error;
 mod evidence;
 mod execution;
+mod experiment;
+mod expiration;
 pub mod gateway;
 /// `wyrd github`: connect, check and release the tenant's GitHub App connection.
 mod github;
@@ -28,6 +31,7 @@ mod operator_connection;
 mod platform;
 mod principal;
 pub mod query;
+mod rum;
 /// `wyrd server`: verified installation of official server releases.
 pub mod server;
 #[cfg(unix)]

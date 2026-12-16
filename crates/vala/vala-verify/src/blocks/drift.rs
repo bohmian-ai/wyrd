@@ -141,6 +141,7 @@ impl DriftChecks {
             actual: None,
             detail: Some(RequirementDetail::Drift(wire)),
             provenance: Some(self.provenance()),
+            consumed: std::collections::BTreeSet::new(),
         }
     }
 
@@ -156,6 +157,7 @@ impl DriftChecks {
             actual: None,
             detail: None,
             provenance: Some(self.provenance()),
+            consumed: std::collections::BTreeSet::new(),
         }
     }
 

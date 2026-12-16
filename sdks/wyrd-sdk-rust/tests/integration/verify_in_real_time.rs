@@ -20,7 +20,7 @@ use wyrd_ai::auth::{
     BindingSubject, CreateRoleBindingRequest, PermissionScope, PrincipalId, PrincipalKindTag,
     Principals, RoleBindingQuery,
 };
-use wyrd_ai::bifrost::QueryParam;
+use wyrd_ai::bifrost::{ListTablesQuery, QueryParam};
 use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards, DeclarationReceipt};
 use wyrd_ai::gateway_admin::{GatewayCaptureMode, GatewayCapturePolicyWrite};
 use wyrd_ai::state::WyrdState;
@@ -152,7 +152,15 @@ impl Assistant {
     /// # Panics
     /// Panics when the server does not restart.
     pub(crate) async fn restart(self) -> Self {
-        let builder = on_judge(WyrdTestServer::builder(), &self.judge);
+        self.restart_with(WyrdTestServer::builder()).await
+    }
+
+    /// [`Self::restart`] onto `builder`, still on the same judge.
+    ///
+    /// # Panics
+    /// Panics when the server does not restart.
+    async fn restart_with(self, builder: WyrdTestServerBuilder) -> Self {
+        let builder = on_judge(builder, &self.judge);
         Self {
             deployment: self.deployment.restart(builder).await,
             ..self
@@ -176,17 +184,15 @@ impl Assistant {
         state
     }
 
-    /// The assistant registered and hydrated in a new tenant `slug`, loaded
-    /// as that tenant's assistant Service with Bifrost started, beside the
-    /// bundle directory it was loaded from.
+    /// The assistant registered and hydrated in the tenant `admin_key`
+    /// administers, loaded as that tenant's assistant Service with Bifrost
+    /// started, beside the bundle directory it was loaded from.
     ///
     /// # Panics
-    /// Panics when the tenant, a registration, the hydration, the key, or
-    /// Bifrost startup fails.
-    async fn in_tenant(&self, slug: &str) -> (WyrdState, TempDir) {
-        let admin = self
-            .deployment
-            .client(&self.deployment.other_tenant_admin(slug).await);
+    /// Panics when a registration, the hydration, the key, or Bifrost
+    /// startup fails.
+    async fn in_tenant(&self, admin_key: &str) -> (WyrdState, TempDir) {
+        let admin = self.deployment.client(admin_key);
         let cards = Cards::connect_with(&admin).await.expect("handle connects");
         declare(&cards, "cards/latency_baseline/latency-baseline.yaml").await;
         declare(&cards, "cards/verify_in_real_time/latency-model.yaml").await;
@@ -526,7 +532,8 @@ async fn judged_answer_passes_the_agent_check() {
         requirement.citations,
         [Citation {
             slot: "answer".parse().expect("slot name"),
-            locator: Locator::JsonPointer(String::new()),
+            locator: Some(Locator::JsonPointer(String::new())),
+            quote: None,
         }]
     );
     let details = assistant.deployment.details(result.execution_id).await;
@@ -1188,6 +1195,48 @@ async fn retired_verification_contracts_are_refused() {
         listed.iter().all(|table| table.namespace != "bifrost.eval"),
         "retired tables are listed: {listed:?}"
     );
+    // A page is the named namespace's tables in name order, continued after the last one read.
+    let page = |after: Option<String>, limit: u32| ListTablesQuery {
+        prefix: Some("bifrost.verification.".to_owned()),
+        after,
+        limit: Some(limit),
+    };
+    let first = bifrost
+        .list_table_page(&page(None, 1))
+        .await
+        .expect("first page");
+    let [first] = first.as_slice() else {
+        panic!("a page holds its limit: {first:?}")
+    };
+    assert_eq!(first.namespace, "bifrost.verification");
+    let rest = bifrost
+        .list_table_page(&page(
+            Some(format!("bifrost.verification.{}", first.name)),
+            500,
+        ))
+        .await
+        .expect("next page");
+    let mut names: Vec<&str> = std::iter::once(first.name.as_str())
+        .chain(rest.iter().map(|table| table.name.as_str()))
+        .collect();
+    let paged = names.clone();
+    names.sort_unstable();
+    assert_eq!(paged, names, "pages read in name order");
+    let mut listed_names: Vec<&str> = listed
+        .iter()
+        .filter(|table| table.namespace == "bifrost.verification")
+        .map(|table| table.name.as_str())
+        .collect();
+    listed_names.sort_unstable();
+    assert_eq!(
+        paged, listed_names,
+        "the pages cover the namespace's listing exactly"
+    );
+    let refused = bifrost
+        .list_table_page(&page(None, 501))
+        .await
+        .expect_err("limit above the page cap");
+    assert_eq!(WyrdError::from(refused).code(), "WYRD_SPEC_400_VALIDATION");
     // A retired name is refused exactly as a namespace that never existed.
     let refusals = async |namespace: &str, name: &str| {
         let fqn = format!("{namespace}.{name}");
@@ -3166,10 +3215,17 @@ async fn grouped_executions_include_late_evidence() {
     assistant.deployment.shutdown().await;
 }
 
-/// Scribe outbox capacity of the staging-pressure story: three quarters of
-/// it, six writes, is what two direct judgments reserve, two result writes
-/// and one gateway capture each.
-const STAGING_CAPACITY: usize = 8;
+/// Scribe outbox capacity of the staging-pressure story: the smallest even
+/// reserved-share capacity a server boots with. Its reserved three quarters,
+/// 22 writes, is what verifier calls may hold.
+const STAGING_CAPACITY: usize = 30;
+
+/// Direct judgments that hold the whole reserved share, an inputs and a
+/// result write each. The server's own background writes, such as object
+/// inventory records, also reserve from the share while they are staged, so
+/// a judgment refused before the burst is complete is retried after they
+/// drain; once the burst holds every slot, no other call can fit.
+const STAGING_BURST: usize = STAGING_CAPACITY * 3 / 4 / 2;
 
 /// How long the slow judge of the staging-pressure story holds each call.
 const JUDGE_DELAY: Duration = Duration::from_secs(15);
@@ -3184,7 +3240,8 @@ struct InputRows {
     rows: i64,
 }
 
-/// A tenant's slow judgments fill the server's reserved staging share while
+/// A tenant's slow judgments fill the server's whole reserved staging share
+/// while
 /// another tenant's submission is accepted and judged beside the first of
 /// them, the bursting tenant offering normal calls one at a time until the
 /// neighbor's execution completes; once the share is full, further verify and
@@ -3192,7 +3249,8 @@ struct InputRows {
 /// pressure before staging anything. Once the burst drains, the identical
 /// refused call is accepted and judged once, the refused grouped turn is
 /// accepted and its group judged over exactly that one turn, and the
-/// bursting tenant holds exactly one inputs row per accepted call.
+/// bursting tenant holds exactly one inputs row per accepted call. The
+/// recovery proves the burst's slots come back once its judgments settle.
 ///
 /// The normal calls hold at most one reserved slot at a time, so beside the
 /// first judgment's two the neighbor's execution always has its slot.
@@ -3205,11 +3263,20 @@ struct InputRows {
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn verification_staging_refuses_and_recovers() {
     let assistant = Box::pin(Assistant::start_with(
-        WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(STAGING_CAPACITY),
+        WyrdTestServer::builder(),
         JUDGE_DELAY,
     ))
     .await;
-    let (neighbor, _neighbor_bundle) = assistant.in_tenant("burst-neighbor").await;
+    let neighbor_key = assistant
+        .deployment
+        .other_tenant_admin("burst-neighbor")
+        .await;
+    let assistant = assistant
+        .restart_with(
+            WyrdTestServer::builder().with_scribe_outbox_capacity_for_test(STAGING_CAPACITY),
+        )
+        .await;
+    let (neighbor, _neighbor_bundle) = assistant.in_tenant(&neighbor_key).await;
     let state = assistant.state().await;
     let support = assistant
         .grouped("cards/verify_in_real_time/support.yaml")
@@ -3220,17 +3287,36 @@ async fn verification_staging_refuses_and_recovers() {
 
     let mut burst = Vec::new();
     let mut offered = 0;
-    for in_flight in 1..=2 {
+    let mut refusals = 0;
+    while burst.len() < STAGING_BURST {
         let judging = state.clone();
-        burst.push(tokio::spawn(async move {
+        let mut call = tokio::spawn(async move {
             judging
                 .run_for_card("agent")
                 .expect("agent run opens")
                 .observe()
                 .verify("answer-judged", json!("yes"))
                 .await
-        }));
-        assistant.await_judge_calls(in_flight).await;
+        });
+        let in_flight = burst.len() + 1;
+        tokio::select! {
+            () = assistant.await_judge_calls(in_flight) => burst.push(call),
+            refused = &mut call => {
+                let refused = refused
+                    .expect("the judgment joins")
+                    .expect_err("a judgment that never reached the judge was refused");
+                assert_eq!(refused.code(), STAGING_FULL, "{refused}");
+                refusals += 1;
+                assert!(
+                    refusals <= STAGING_BURST,
+                    "staging refused {refusals} judgments with only {} held; drained \
+                     background writes must free the verify share",
+                    burst.len()
+                );
+                server.flush_bifrost().await.expect("background writes drain");
+                continue;
+            }
+        }
         if in_flight == 1 {
             let Submission::Queued(accepted) = neighbor
                 .run_for_card("agent")
@@ -3309,6 +3395,7 @@ async fn verification_staging_refuses_and_recovers() {
         "the bursting tenant's judgments are still in flight"
     );
 
+    let burst_len = burst.len();
     for judging in burst {
         let judged = judging
             .await
@@ -3361,7 +3448,7 @@ async fn verification_staging_refuses_and_recovers() {
         .expect("the inputs rows count");
     assert_eq!(
         recorded.iter().map(|count| count.rows).collect::<Vec<_>>(),
-        [5 + offered],
+        [i64::try_from(burst_len).expect("a small burst") + 3 + offered],
         "the burst judgments, the normal calls, the recovered and grouped calls, and the group's selector; nothing of the refused calls"
     );
     assistant.deployment.shutdown().await;

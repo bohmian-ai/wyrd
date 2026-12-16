@@ -11,7 +11,7 @@ use wyrd_spec::storage::DownloadPlan;
 use crate::storage::{DownloadProgressSink, error::StorageClientError};
 
 /// Result of a download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct DownloadOutcome {
     /// Number of bytes written to the destination.
     pub bytes_written: u64,

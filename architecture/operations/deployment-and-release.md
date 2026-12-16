@@ -302,8 +302,8 @@ closed. The manifest is stored beside the immutable artifact and contains:
 - public schema/stub digest;
 - ordered Wyrd and Vala migration-registry digests;
 - configuration-schema digest;
-- Bifrost RPC, peer-context, WAL, staged-manifest, Parquet-layout, and Iceberg
-  operation versions;
+- Bifrost RPC, peer-context, WAL, staged-run footer, claim-record, Parquet-layout,
+  and Iceberg operation versions;
 - minimum and maximum compatible peer/application versions for each contract;
 - irreversible-format boundary; and
 - provenance signature and verification identity.
@@ -331,10 +331,11 @@ official Node image. Release publishes `bohmian/wyrd:<distro>-<arch>-<version>`
 for debian on amd64 and arm64 and rocky on amd64 only, each built on a native
 runner from the bundle its build job recorded, then the multi-arch tags
 `<distro>-<version>` and `<distro>-latest`, with debian also as `<version>` and
-`latest`. The gnu bundles build in the `docker/builder/ubuntu-22.04` image and
-the rocky bundle in `docker/builder/rockylinux-9`, so each links against the
-oldest glibc it supports (2.35 and 2.34) whichever host or runner builds it,
-and runs on its image's newer or equal glibc.
+`latest`. A bundle links the glibc of the system that builds it, so release
+builds the gnu bundles on Ubuntu 22.04 runners (glibc 2.35) and the rocky
+bundle in a Rocky Linux 9 job container (glibc 2.34). The debian image is
+Debian 13 (glibc 2.41), so it also runs a bundle built on any Linux host whose
+glibc is no newer; the rocky image runs only a bundle built on Rocky 9.
 
 No Wyrd image has been published yet. Until the first release, image
 acceptance builds the debian image on Linux with `scripts/build.sh image` from
@@ -366,10 +367,13 @@ Native local servers run on three targets: `aarch64-apple-darwin`,
 `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`; Intel macOS is
 not supported. Each release publishes `wyrd-server-<target>.tar.gz` for those
 targets and for `x86_64-unknown-linux-gnu-rocky`, which only the rocky image
-uses, each built by `scripts/build.sh bundle` (Linux bundles through
-`scripts/build.sh bundle-in <builder>`) and holding `wyrd-server` and the
-production UI under `ui/` (its adapter-node build, `package.json`, and
-production `node_modules`; no Node.js executable), plus
+uses, each built by `scripts/build.sh bundle` on its target system and
+holding `wyrd-server` and the production UI under `ui/`: the React Router v7
+build (the Node listener `build/index.js`, the server bundle
+`build/server/index.js`, and client assets under `build/client/`),
+`package.json`, and production `node_modules`, including the packed `wyrd-ai`
+SDK and the target's native addon; no Node.js executable. The bundle step loads the server bundle and its runtime
+dependencies once before publishing. The release also publishes
 `checksums.txt` and `checksums.txt.sig`: a raw Ed25519 signature over the
 checksums made with the `WYRD_RELEASE_SIGNING_KEY` release secret.
 Publication refuses a secret whose public half differs from the key the CLI

@@ -1,0 +1,22 @@
+# One retryable step whose Agent selects the latest registered mlflow MCP
+# server, so each attempt of the step resolves that selection again.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: mlflow-retried
+  version: 1.0.0
+spec:
+  description: A retryable search step over the registered mlflow MCP server.
+  inputs:
+    answer: {type: json}
+  steps:
+    - id: search
+      retries: 1
+      action:
+        kind: agent
+        agent: ./mlflow-agent.yaml
+        inputs: {claim: inputs.answer, answer: inputs.answer}
+  requirements:
+    - id: agrees
+      statement: The search agreed
+      check: {kind: assert, path: steps.search.output.outcome, operator: equals, expected: passed}

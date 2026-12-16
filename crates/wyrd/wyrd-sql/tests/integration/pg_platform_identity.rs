@@ -594,7 +594,9 @@ mod pg_tests {
         conn.commit().await.expect("pin commits");
         set_status(&fixture, principal, "suspended").await;
 
-        let listed = list_platform_principals(pool).await.expect("listing reads");
+        let listed = list_platform_principals(pool, None, true, None)
+            .await
+            .expect("listing reads");
         let row = listed
             .iter()
             .find(|row| row.id == principal)

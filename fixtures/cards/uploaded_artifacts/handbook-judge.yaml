@@ -1,4 +1,4 @@
-# Reads the mounted handbook extraction and cites the line answering the question.
+# Reads the mounted handbook and cites the line answering the question.
 apiVersion: wyrd/v1
 kind: Agent
 metadata:
@@ -13,5 +13,5 @@ spec:
     model: gpt-4o
     messages:
       - role: user
-        content: "HANDBOOK JUDGE: read /inputs/handbook.json with fs.read and cite the line that answers: {{question}}"
+        content: "HANDBOOK JUDGE: read /inputs/handbook.md with fs.read and cite the line that answers: {{question}}"
     response_format: verdict

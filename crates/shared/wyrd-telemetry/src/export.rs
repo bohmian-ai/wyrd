@@ -61,18 +61,26 @@ const EXCEPTION_TYPE: &str = "exception.type";
 /// Build the process tracer provider.
 ///
 /// The provider has the [`ServerSampler`] over the configured operator
-/// `policy`, the [`TenantExport`], and the `operator` processor when an
-/// operator destination is configured. Without one, spans still record for
-/// tenants and nothing reaches an operator.
+/// `policy`, the [`TenantExport`], the `operator` processor when an operator
+/// destination is configured, and, when `diagnostics` is set, the
+/// [`crate::diagnostics::DiagnosticExport`] over the operator's sampled spans.
+/// Without an operator processor, spans still record for tenants and
+/// diagnostics, and nothing reaches an external operator backend.
 pub(crate) fn tracer_provider(
     policy: Sampler,
     resource: Resource,
     operator: Option<impl SpanProcessor + 'static>,
+    diagnostics: bool,
 ) -> SdkTracerProvider {
-    let builder = SdkTracerProvider::builder()
+    let mut builder = SdkTracerProvider::builder()
         .with_sampler(ServerSampler::new(policy))
         .with_resource(resource)
         .with_span_processor(TenantExport::default());
+    if diagnostics {
+        builder = builder.with_span_processor(OperatorExport(
+            crate::diagnostics::DiagnosticExport::default(),
+        ));
+    }
     match operator {
         Some(operator) => builder.with_span_processor(operator),
         None => builder,
@@ -333,6 +341,16 @@ pub trait TenantSpanSink: Send + Sync {
     /// This must return without waiting. The sink counts a copy it cannot
     /// take and drops it.
     fn stage(&self, route: TenantSpanRoute, span: ResourceSpans);
+
+    /// Stage one safe platform diagnostic, a single-span OTLP resource span
+    /// with an empty resource, for the server to stamp with its own identity
+    /// and write under the system owner.
+    ///
+    /// This must return without waiting. A sink that does not self-collect
+    /// drops it; a full or failing one counts it and drops it.
+    fn stage_diagnostic(&self, span: ResourceSpans) {
+        let _ = span;
+    }
 }
 
 /// One request's route, shared by every span of the request.
@@ -1008,6 +1026,7 @@ mod tests {
                 ])
                 .build(),
             operator.then(|| OperatorExport(recorder.clone())),
+            false,
         );
         let tracer = provider.tracer("wyrd");
         let parent = remote(sampled);
@@ -1117,6 +1136,7 @@ mod tests {
             Sampler::AlwaysOff,
             Resource::builder_empty().build(),
             None::<OperatorExport<Recorder>>,
+            false,
         );
         let tracer = provider.tracer("wyrd");
         let parent = remote(true);
@@ -1226,6 +1246,7 @@ mod tests {
             Sampler::AlwaysOff,
             Resource::builder_empty().build(),
             None::<OperatorExport<Recorder>>,
+            false,
         );
         let tracer = provider.tracer("wyrd");
         for sampled in [true, false] {
@@ -1286,6 +1307,7 @@ mod tests {
             Sampler::AlwaysOn,
             Resource::builder_empty().build(),
             None::<OperatorExport<Recorder>>,
+            false,
         );
         let tracer = provider.tracer("wyrd");
         let servers = [Arc::new(Staged::default()), Arc::new(Staged::default())];
@@ -1338,6 +1360,7 @@ mod tests {
             Sampler::AlwaysOn,
             Resource::builder_empty().build(),
             None::<OperatorExport<Recorder>>,
+            false,
         );
         let tracer = provider.tracer("wyrd");
         let staged = Arc::new(Staged::default());

@@ -1,6 +1,6 @@
 # The release-check Verifier that finance_service.py declares in code. Upload
-# the policy with its extracted text first:
-#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0 --extract
+# the policy first:
+#   wyrd artifact upload company-sharing-policy.pdf --name company-sharing-policy --version 0.1.0
 # ANCHOR: verifier
 apiVersion: wyrd/v1
 kind: Verifier
@@ -24,10 +24,10 @@ spec:
         agent: ./policy-judge.yaml
         inputs: {purpose: inputs.purpose, report: inputs.report, recipient: inputs.recipient}
         workspace:
-          /inputs/company-sharing-policy.pdf.json:
+          /inputs/company-sharing-policy.pdf:
             artifact:
               card: {kind: Artifact, name: company-sharing-policy, version: 0.1.0}
-              path: extracted/company-sharing-policy.pdf.json
+              path: company-sharing-policy.pdf
     - id: destination-restricted
       statement: The destination restricts access to the report.
       check: {kind: assert, path: inputs.destination.restricted, operator: equals, expected: true}

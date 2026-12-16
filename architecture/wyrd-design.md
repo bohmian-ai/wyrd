@@ -28,7 +28,8 @@ drift, not permission for code and documentation to diverge.
   - [Data](#data) · [Model](#model) · [Artifact](#artifact) · [Experiment](#experiment)
   - [Prompt](#prompt) · [Agent](#agent) · [Mcp](#mcp)
   - [Service](#service) · [Audit](#audit)
-  - [Verifier](#verifier) · [Bifrost](#bifrost)
+  - [Verifier](#verifier) · [Bifrost](#bifrost) · [Browser RUM](#browser-rum) ·
+    [Saved analytics](#saved-analytics)
   - [Trigger](#trigger) · [Operator](#operator)
 - [Registry lifecycle](#registry-lifecycle) — composite declaration, card blob, idempotency
 - [Bifrost design](./bifrost-design.md) — OLAP warehouse: tables, Scribe ingest, Oracle admission, Forge, public surface
@@ -103,13 +104,18 @@ services.
 7. **Status is server-managed.** Authors never write `status:`.
 8. **Every cross-card pointer is a `CardRef`.** No string-typed parents or
     path-typed lookups in the protocol. Co-location is expressed by the
-    deployment directory, not by a path field on any card.
+    deployment directory, not by a path field on any card. The narrow exception
+    is `Agent.tool_sources` MCP selection: a typed name/optional-version selector
+    resolves once at invocation start and retains its exact Card identity; it is
+    not an incomplete CardRef and does not weaken other reference slots.
 9. **Sub-agency is a relationship, not a noun.** An Agent invoking another
     Agent is the sub-agent call. The callee is an `AgentCard`. The caller's
     prompt / runtime expresses the invocation. No `SubAgent` kind.
 10. **Tools are runtime names, not cards.** `AgentSpec.tool_names: Vec<String>`
     resolves through the runtime tool registry. MCP servers auto-register
-    their tools by name; host tools register themselves. No `Tool` kind.
+    their tools by name; host tools register themselves. `AgentSpec.tool_sources`
+    selects whole trusted Wyrd or registered external MCP catalogs alongside
+    optional `tool_names`. Selection grants no permission. No `Tool` kind.
 11. **No event vocabulary on the wire.** Evidence comes from typed Verifier input slots;
     "activation" comes from the closed `TriggerSpec` activation. Free-form
     event-name strings are doctrine drift.
@@ -270,7 +276,8 @@ services.
     forms and rewrites them to the target's full registered `Ref(CardRef)`,
     selected version and UID, before hashing, relationship derivation, blob
     persistence, or any read response. `Sibling` is not a
-    durable reference form, and there is no separate selector reference enum.
+    durable reference form. The Agent MCP tool-source selector is the narrow
+    invocation-time selection exception described in doctrine 8.
     The server, registry, and evaluator reject unresolved paths at their
     boundaries.
 
@@ -400,6 +407,17 @@ Gate is the server dispatcher, not a deployment role or client type. Language
 bindings wrap `wyrd_client::Bifrost`; they do not assemble independent query
 and ingest clients or implement their own HTTP or gRPC transports.
 
+Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
+`usage.read`, `wyrd_client::Usage` and its Python (`wyrd.usage.Usage`) and
+TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
+server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
+closed source, the meter version, accounting start, retained-from bound,
+recording freshness and provisional status, the tenant's stored and
+standalone object bytes now, and standalone storage accrued over the range,
+both reported apart from ingress. The caller needs `usage:read`. No surface
+regroups sources, infers compression, or owns a billing cap; mechanics are in
+`architecture/bifrost-design.md` § Ingress accounting.
+
 ---
 
 ## Kind catalog
@@ -425,6 +443,9 @@ relationship), `Skill`, and `Bifrost` (server state) are not Card kinds.
 Every Card uses one envelope: `apiVersion: wyrd/v1`, `metadata`, `kind`,
 `spec`, server-derived `relationships`, and server-managed `status`. There is
 no outer `kind: Card` wrapper and no `spec.type` discriminator.
+`relationships` holds the Card's outbound references only (`outbound`,
+`outbound_refs`); the Cards referencing it are paged through `cards.related`
+(see Related Cards), and a lookup's bounded `inbound_refs` preview.
 `metadata.labels` are short indexed classification fields that humans,
 agents, and inventory views filter on; `metadata.annotations` carry
 longer descriptive context that travels with the Card but is not indexed.
@@ -495,19 +516,17 @@ spec:
 ```
 
 `wyrd artifact upload SOURCE --name N [--version V | --bump LEVEL]
-[--artifact-kind K] [--extract]`, `Cards.upload_artifact`, and TypeScript
+[--artifact-kind K]`, `Cards.upload_artifact`, and TypeScript
 `uploadArtifact` publish one regular file (at its basename) or every regular
 file of a directory (at its relative path) unchanged through the ordinary
 declaration lifecycle; symlinks, other non-regular sources, empty directories,
 and a blank `artifact_kind` are refused, and version decisions stay with the
-registry. Nothing is parsed by default. With extraction, the client runs the
-shared `wyrd-loader` extractor on each supported document `P`, publishes its
-output beside the original as `extracted/P.json`, and records
-`metadata.extraction = {version, files: [{source, output}], skipped}`; a
-caller-supplied report, an output colliding with an original, a refused
-document, or a source changing during preparation fails before anything is
-declared. `wyrd artifact files`, `list_artifacts`, and `listArtifacts` read
-the stored inventory.
+registry. Clients never parse or add files: upload publishes the originals
+only, and a source changing during the upload fails it. Document extraction
+is server-owned (`wyrd-extract`): verification reads uploaded originals
+through the Citation Index described under Agents, tools, and workspaces.
+`wyrd artifact files`, `list_artifacts`, and `listArtifacts` read the stored
+inventory.
 
 ### Experiment
 Run grouping for comparison and lineage.
@@ -517,12 +536,87 @@ spec:
   experiment_type?: string
   target_refs: [CardRef]
   default_parameters: { string: ParameterValue }
-  run_refs: [RunRef]
-  summary_metrics: [MetricEntry]
-  best_run_ref?: RunRef
   card_refs: [CardRef]
   details: { string: NonSecretValue }
 ```
+
+An Experiment is a versioned comparison group; a tracking Run is one explicit
+trial under its exact identity. Membership, metric summaries and best-Run queries
+are derived from tracking history, never authored in the Experiment definition.
+Changing parameters, Model or Data does not choose another group automatically.
+The tracking client starts a fresh Run or explicitly resumes an unfinished one;
+there is one active recording handle per Run and no ambient active-Run stack.
+Sequential resume preserves identity, parameters, source and outputs. Run states
+are running, finished, failed and killed; status is not a writer lease or liveness
+claim. Terminal Runs refuse writes and resume. Abrupt client loss may leave running.
+
+The shared Rust client owns bounded buffering, periodic delivery, portable
+hardware sampling and transport. Python and TypeScript wrap it. Managed clean
+exit stops sampling, drains recording and ends finished; application failure
+attempts cleanup and ends failed while preserving the original error. Failed
+final delivery cannot report successful completion. Rust completion is explicitly
+awaited, never performed by blocking Drop. No public tracking flush is needed.
+Local acceptance, server acceptance and analytical visibility remain distinct;
+terminal status alone does not establish recording completeness. Parameter
+reads keep their existing projection. The shared Rust SDK Run remembers typed
+values: identical repeats are no-ops and changed values fail locally before
+enqueueing. Plural refusal leaves its cache/queue unchanged; failed admission
+does not remember unqueued data. Resume seeds from existing reads, retaining the
+accepted visibility gap. This is not global enforcement across direct writes
+or clients. Normal delivery retries retain existing identity
+and do not duplicate observations. This does not introduce multi-writer admission or lease machinery.
+
+Model/Data/Artifact helpers reuse existing Card declaration and byte publication.
+Keep Card logging helpers, without role/context options, Run read fields or
+filters. Registered references retain exact Card identity in run_cards. File and
+plot references and native table references live in experiments.artifacts; native
+table contents stay in their Bifrost table, while files retain ordinary Artifact
+publication and readers. Parameters retain typed scalar/JSON values including
+full signed-64-bit integers. Producing Repository/commit is independent of the
+reviewing PR, with readable descriptors alongside exact identities.
+
+log_table(data, name=..., schema=None, layout=None) appends queryable rows through
+existing Bifrost catalog/Arrow ingestion. One destination per Experiment name and
+logical output name is reused across versions/Runs. Rows retain validated
+Experiment UID/name/version, managed Run ID and internal sequence. Identity Blooms
+and existing optional layout validation remain. Register its reference even for
+typed zero-row output. Artifact references retain record_ordinal within each
+run_sequence for current-snapshot selection and history pagination. Incompatible definitions fail without silently altering/
+forking tables. Existing batch retry identity and explicit partial failure remain;
+no per-output accepted totals or Run table_outputs column is needed.
+
+The six tracking-history tables are runs, parameters, metrics, hardware, artifacts
+and run_cards. Highest Run sequence supplies current recorded metadata; revisions
+are emitted for metadata/start/end changes. No expected counts, per-batch completion
+marker or complete-only read projection is added. Existing Scribe ACK semantics
+and the accepted gap to Scribe remain; reads use ordinary Bifrost visibility.
+Client Run state remembers uploaded paths/references and checks ordinary reads
+on sequential resume to avoid repeated unchanged uploads. This is not global
+uniqueness across clients, crashes or incomplete visibility.
+
+Reuse the existing Bifrost client and thin SDK projections; add only missing
+exposure needed by consumers. Existing Experiment routes, upload/publication,
+authorization, query and preview owners remain. No Experiment-specific PostgreSQL
+logic, locks, ledger, upload record extension, receipt query, coverage cache or
+read-visibility barrier is introduced. Existing lifecycle, typed input validation and retry checks remain. Delete the
+PostgreSQL state and the parameter-conflict check it held; do not retain or
+replace server enforcement; SDK checks remain local to the shared Run handle.
+No allow-change override is added. Other approved schema cleanup and caller adaptations
+remain. Recorded reads have no PostgreSQL result fallback. General row
+update/delete is outside this change.
+
+Optional portable hardware sampling keeps measurement meanings and honest
+limitations. Simplified stored samples use Run/name/value/observed_at plus
+sequence/ordinal ties. get_run supplies enabled state/limitations; charts use
+existing authenticated Bifrost queries with optional name/observation bounds,
+bounded pages and deterministic observed_at/sequence/ordinal ordering. Native
+outputs use that same query machinery; no hardware-only endpoint or UI-owned
+tracking stream is added. The Experiment UI uses existing bounded pagination,
+loaded-data reuse, lazy previews, cancellation and refresh, without a mandatory
+SQL-count/scan-audit project. The named thorrester/wyrd-ui-react integration
+and agreed Experiment remediation are performed together in TASK-005A; new
+Experiment pages use the merged React host and shared package in TASK-006. The
+Svelte change mock is presentation reference, not a second production host.
 
 ### Prompt
 A Prompt is authored once, in exactly one of two forms, and is stored,
@@ -574,7 +668,9 @@ and `evidence` anchors (path, commit, inclusive line range) and an optional
 `remediation` with an optional `suggested_edit`. It takes no `data`. The
 report is ordinary step output: normal code may return the same envelope,
 authored requirements judge it like any other output, and its severities
-never decide a verdict. It is optional; only GitHub delivery reads it.
+never decide a verdict. It is optional; GitHub delivery and authorized execution
+inspection consume it. Inspection selects the same accepted successful final
+outputs as delivery and never makes the report a new execution outcome or store.
 
 `provider` names the Prompt's protocol family and the native destination; a
 custom name is an OpenAI-compatible Chat provider. It never names a gateway
@@ -601,9 +697,56 @@ spec:
   prompt: InlineableRef<Prompt>  # Ref (→ Prompt), authored Path, or inline Prompt
   execution_route: ExecutionRoute # required: {kind: native} | {kind: wyrd_gateway, deployment: <name>}
   tool_names: [string]
-  run_config: AgentRunConfigSpec # max_iterations, tool_concurrency_cap, session_recent_limit, timeout_ms
+  tool_sources: [ToolSource] # {kind: wyrd, only?} | {kind: mcp, name, version?, only?}
+  run_config: AgentRunConfigSpec # iteration, concurrency, session, timeout and context policy
   verified_by: [VerificationBinding]
 ```
+Tool sources and explicit tool names form a deduplicated union; qualified-name
+collisions fail. Exact-name narrowing is optional. Name-only MCP selection resolves
+the tenant's latest Active version once as each attempt starts; explicit versions do
+not retarget. An attempt keeps the exact source and discovered definitions for all
+its calls; a later attempt, a recovered run or a new invocation resolves again.
+Catalog selection never replaces source authorization. Hosted Wyrd tools bind the
+same domain handlers as public MCP directly under accepted invocation context,
+without self-HTTP, MCP framing or another login.
+
+Selected tools are not exposed tools. A session with any selected built-in or
+external tool shows the model exactly three fixed controls, `wyrd.search_tools`,
+`wyrd.describe_tool` and `wyrd.tool` (provider names `wyrd_search_tools`,
+`wyrd_describe_tool`, `wyrd_tool`), whose schemas and instructions never name or
+embed the selection; a session selecting nothing has no tools. Search pages the
+selection's IDs (built-in wire names, `<mcp card>.<tool>` for external tools),
+summaries, source and effect; describe returns one selected tool's exact schemas.
+`wyrd.tool {tool, arguments}` validates the arguments against that tool's schema
+and runs it through the same session dispatch, so the call record names the
+underlying tool, recipient and provider call ID, and `publish` keeps its replay
+anchor. Each control request spends one tool-call allowance; an invocation is
+not charged twice. Discovery grants nothing, the controls cannot invoke
+themselves, and code execution reaches only the bridge's direct built-ins. Workspace tools remain scoped to
+the invocation. External clients use Wyrd's authenticated public MCP; external
+sources use the official MCP client with reused connection resources.
+
+Agent context policy defaults to max_context_tokens=300000,
+context_overflow=compact and compact_at_percent=90; authors may override the budget,
+trigger or select stop. This is a policy cap, not provider-limit discovery. One
+Skald accounting owner holds ContextUsage {input_tokens, reserved_output_tokens,
+accounting_method: exact|conservative}, compares totals, reserves headroom and
+recounts rebuilt requests. Adapters supply only model-specific input calculations
+for the complete actual outgoing request, including tools, media and rendered
+instructions. Invocation state and existing journal/observability owners retain
+accounting; provider-reported usage remains actual consumption.
+
+Prefer native compaction; otherwise make a bounded same-model summary call with
+tools disabled. Preserve authoritative instructions, task, recent complete
+exchanges, exact references and completed actions. Commit only validated fitting
+continuation; do not split call/result groups, silently truncate or loop without
+progress. At most one successful compaction serves a pending normal call, with
+existing bounded transient retries. Stop/unsupported accounting/impossible input
+fails explicitly. Compaction consumes existing allowances and deadlines, emits
+before/after accounting and preserves pinned rereads without replaying completed
+effects. Native state remains provider-bound; no separate compaction model or
+per-provider accounting storage is introduced.
+
 Every declared Agent persists `prompt` as an exact Prompt Card reference:
 Path and Sibling forms resolve to the authored Prompt Card, and an inline body
 declares as `<agent-name>-prompt` (doctrine 17). Hydrated state therefore
@@ -637,16 +780,27 @@ repaired: it ends the run at once with the same code and a fixed diagnostic. The
 under the run's sensitive capture policy, not error or log content.
 
 ### Mcp
-MCP server registration. The server enumerates its own tools at runtime; we do
-not shadow them as cards.
+External MCP connection registration; the remote server owns its tool schemas.
 ```yaml
 spec:
   description?: string
-  server_name: string
-  transport?: string             # stdio | http | sse
+  transport: http
+  url: string
   scopes: [string]
   details: { string: NonSecretValue }
 ```
+Card metadata owns name/version; no redundant server_name or per-tool Cards.
+Operator server.toml registrations and runtime Mcp Card declarations feed the
+same connection resolver. Runtime registration needs no restart. Identical exact
+identity/content is a no-op; changed content conflicts under ordinary registry
+rules. Use the official MCP SDK for Streamable HTTP, discovery, calls, pagination,
+typed results and standard HTTP authorization, including discovery, client
+identification/registration, token acquisition and refresh as applicable.
+Unauthenticated servers work. No custom bearer/header protocol, credential-binding
+schema or raw HTTP-operation mapping replaces MCP. Secrets remain in existing
+secure tenant-bound owners, outside Cards and model arguments; never forward Wyrd
+caller credentials. Outbound authorization and network policy belong to the
+security posture. This registration does not spawn local stdio processes.
 
 ### Service
 Runtime composition for deployment. **Components are runtime-aliased only.**
@@ -660,6 +814,8 @@ spec:
                                  # Importing it materializes the service's locked card snapshot
                                  # at runtime. Wyrd doesn't import this; the deploy image does.
   verified_by: [VerificationBinding]
+  charts?: [DeclaredChart]       # { name, title, visualization, query: inline } — versioned with
+                                 # the Service; validated at registration, never executed there.
 ```
 
 Identity is derived from the Service's `card_ref` and bound on first deploy
@@ -696,7 +852,12 @@ is a server-internal write holding no token, role, or grant; Scribe stamps
 each captured row with the verified pair the call ran under. Each `wyrd-server` process stages captures on its one
 Scribe outbox, which submits in-process when Scribe runs in the pod
 (`WYRD_TARGET`) and otherwise over the peer plane to a live, ready Scribe,
-retrying Scribe backpressure. A standalone capturing call reserves its outbox slot during
+retrying Scribe backpressure. Every terminal call, including one policy refuses
+after authentication, stages one non-content `bifrost.gateway.calls` row whatever the
+capture policy says. A call recording metadata alone reserves no slot and never
+waits: its row is staged unreserved and, when the outbox is full, shed and
+counted lost under the tenant, and `GET /admin/gateway/status` reports the
+replica's staged and lost counts. A standalone call that captures payload content reserves its outbox slot during
 admission, before it is charged or dispatched; while the outbox is full,
 admission backs off and retries until the call's deadline, and then refuses the
 call with the retryable `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`. A reserved
@@ -1169,8 +1330,15 @@ Content-Type: application/json
 Gateway request, token, concurrency and spending-budget checks use a per-server
 cache of tenant policy, refreshed shared usage and pending local reservations.
 Each server reserves atomically against its local view before provider dispatch.
-Quota admission and accounting do not await PostgreSQL; the existing Gateway
-background lifecycle batches usage writes and refreshes shared state. This
+Admission and settlement run in process memory and never await PostgreSQL on a
+held view. A tenant with no current shared view awaits one read-through load,
+shared by its concurrent calls and bounded by the call's deadline, then is
+admitted or denied as usual. The existing Gateway background lifecycle persists
+shared usage as per-server aggregates (window counts, concurrency leases and one
+absolute spend total per budget subject, target and period), never per-call
+rows, and
+refreshes shared state; a usage change another server commits is announced on
+`LISTEN`/`NOTIFY` and reloads that tenant's view in the background. This
 guarantee excludes explicit authentication/token exchanges and administration.
 
 Enforcement across servers is approximate, including monetary budgets. A
@@ -1181,16 +1349,220 @@ preserve tenant isolation and combine server contributions without losing local
 pending reservations or double-counting retried/committed updates. Local
 concurrency releases when execution ends, including stream completion.
 
-Missing usable policy/usage, unhealthy refresh or full pending-accounting state
-refuses quota-covered work before dispatch with retryable
-`503 WYRD_SERVER_503_SERVICE_UNAVAILABLE` until background recovery succeeds.
-Unknown policy is not assumed unrestricted. Cache misses do not substitute a
-synchronous quota-path database read. Buffers and background work remain bounded
+A cache miss never refuses a valid request. A read-through load that storage
+fails, or full pending-accounting state, refuses quota-covered work before
+dispatch with retryable `503 WYRD_SERVER_503_SERVICE_UNAVAILABLE`. Unknown
+policy is not assumed unrestricted. Buffers and background work remain bounded
 under the existing Gateway lifecycle, and normal shutdown drains accepted work;
 an expired shutdown deadline may lose unflushed usage.
 
 These approximate quota rules never relax permission checks, tenant isolation,
 credential handling, or the capture-slot reservation required before dispatch.
+
+#### Gateway pricing and status
+
+The server refreshes the genai-prices catalog in the background on
+`[gateway.price_catalog]`'s interval (hourly by default), validates each
+document, stores each content revision once, and activates the newest for
+analytics on every replica; a replica that cannot reach the source adopts the
+newest revision another stored. A failed refresh keeps the last-good revision
+and its age. No request fetches a price.
+
+Each call is valued twice from memory at admission. Analytics uses the tenant's
+active pricing versions, which override the catalog, then the active catalog
+revision; it fills `cost`, `currency` and `pricing_versions`. Enforcement uses
+the same tenant versions, then the catalog revision `catalog_revision` the
+governance policy pinned: a governance `PUT` with a budget or with
+`unknown_cost: reject` pins the revision active at that moment and any other
+policy pins none, so a catalog refresh never changes what an existing budget
+charges until the policy is saved again. `budget_cost`, `budget_currency` and
+`budget_pricing_versions` are set only when enforcement differs from
+analytics. A call with no usable price keeps a null cost, never zero. Without one,
+work a rejecting budget covers, or any work when `unknown_cost` is `reject`,
+is refused before dispatch; a report-only budget admits it with an unknown
+cost. Tiered rates
+apply by input token count. A usage dimension no rate names leaves the call
+unpriced, except a subset such as cached input, which its parent's rate
+already charges; a subset with its own rate is charged at it and removed from
+its parent, so nothing is counted twice.
+
+Tenant price versions are immutable, append-only history. A price change is a
+new version with its own effective time; the version in force is the latest
+active one effective at or before admission, and each call keeps the version
+and cost it was admitted under. A stored version's content (model, version,
+currency, effective time, rates) is written once and never rewritten:
+resending a version with identical content is accepted and writes nothing,
+and resending it with different content is refused with
+`WYRD_GATEWAY_409_RESOURCE_CONFLICT`. Eligibility is the separate `active`
+column, not part of the stored entry; retiring a model's versions, omitting a
+version from a governance `PUT`, or deleting governance sets only `active`.
+
+`GET /admin/gateway/status` (also MCP `gateway.get_status`, `wyrd gateway status`
+and each SDK) needs `gateway:read` and reports what this replica's enforcement
+owners hold: catalog source, state (`current`, `stale` past two intervals, or
+`unavailable`), revision and age; the pinned enforcement revision; the
+analytics and enforcement price in force per model; one quota entry per limit
+measure and budget with limit, consumption, remaining, reset, currency and the
+refusal code a covered call meets (null for a budget that only reports),
+always labelled approximate with its
+refresh time; replica-local deployment cooldown; and recording counts.
+Unknown values stay null. Status is not a strict cluster-wide total.
+
+The administration screens read bounded views instead of status, each needing
+`gateway:read` and costing a fixed number of flat SQL statements on one tenant
+transaction plus facts this replica holds in memory; none loads the runtime
+snapshot or opens a credential through KMS. Overview and credentials read one
+statement; Deployments two (the deployment page with credential state, then the
+policy row for fallback); Controls three (the policy row, the active pricing
+currency, the page of deployment models); Pricing four (the policy row, the
+active currency, the page of model identities, then one price batch for the
+shown models and an opened model beyond them, skipped when empty) and a fifth
+for the opened model's history. No view packs a page into SQL-built JSON.
+`GET /admin/gateway/views/{overview,deployments,controls,pricing,credentials}`
+page by name with `after` and `limit` (1–200, default 200) and answer `next`;
+`pricing` also takes `model` for one model's version history, newest first,
+paged by `before`; `credentials` also takes `name` to read just that
+credential, so a key linked from a deployment beyond the first page still
+shows. Controls carries governance without pricing. Section writes
+need `gateway:write`: `PATCH /admin/gateway/governance-policy` replaces only the
+named `limits`, `budgets` or `unknown_cost`; `POST /admin/gateway/model-prices`
+adds one tenant version (the server names it and refuses a clashing start or a
+second currency); `POST /admin/gateway/model-prices/retire` deactivates one
+model's versions, which are retained. A full governance `PUT` writes pricing in
+one set-based statement, so its cost does not grow with retained history.
+`GET /principals/choices` (`service_accounts:write`) pages assignable principals
+as id and label only, or resolves up to 200 `ids` in one batch, for subject
+pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
+model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
+other deployments' files; a warehouse holding the older built-in schema is
+rebuilt under the built-in schema rule.
+
+A spending budget (`GatewayBudget`) names its `subject`, its `target`
+(`all`, one deployment, or one model), its `period` and a positive amount;
+at most one budget exists per subject, target and period. Every provider
+attempt, including a chargeable failed or fallback attempt, counts against the
+budgets whose target matches its actual deployment and model. An omitted
+`on_exhaustion` is `allow_and_report`, which reports an exhausted budget
+without refusing; only an explicit `reject` refuses new covered calls.
+Admission checks each fallback candidate before dispatch: an exhausted
+rejecting budget removes only the candidates it covers, and the call is
+refused only when no candidate remains. An unpriced candidate's cost stays
+unknown; it is admitted unless a rejecting budget covers it or `unknown_cost`
+is `reject`, because a rejecting budget needs a bounded maximum cost. A
+report-only budget's spend counts only the known cost of the attempts it
+covers, so an unpriced attempt adds nothing to it and its cost stays
+unknown on its call and attempt records. `unknown_cost` stays a separate setting.
+
+#### Tenant resource policy and pricing
+
+Wyrd carries generic, versioned resource-policy and pricing contracts
+(`wyrd_spec::tenant_policy`). Core ships no plan names, prices or included
+commercial allowances. Operators supply values through these contracts, and
+enterprise billing owns agreements, invoices and payments.
+
+- **Shared primitives** (`wyrd_spec::accounting`). `Decimal` is the one
+  non-negative exact decimal carried as canonical text, used by Gateway prices
+  and costs and by resource pricing. `AccountingPeriod` is `calendar_day_utc`
+  or `calendar_month_utc`. `BudgetExhaustionAction` is `allow_and_report`
+  (the default when omitted) or `reject`. Currencies reuse the Gateway
+  `CurrencyCode`.
+- **Tenant policy.** `TenantPolicyDocument` is
+  `{"schema_version": "1", "spec": TenantPolicyV1}`, where `TenantPolicyV1`
+  holds `resources` and the tenant's Gateway `gateway` governance. A
+  `TenantPolicyRevision` pins one immutable server-minted
+  `TenantPolicyRevisionId`, its tenant, its PostgreSQL-derived `effective_from`
+  and the document. The document's schema version, the policy revision, the
+  usage meter version and Gateway price versions are independent identities.
+  An incompatible definition needs a new schema version.
+- **Resources** (`TenantResourcePolicyV1`). Every field is optional:
+  - `bifrost_ingress` (`IngressBudget`: period, positive bytes, action) limits
+    accepted logical Bifrost data per UTC period.
+  - `object_storage` (`StorageCapacityBudget`: positive bytes, action) limits
+    current retained standalone-object bytes, with no period.
+  - `default_retention` is an `ExpirationHorizon`; absent retains.
+  - `retention` holds exact-table `TableRetentionRule`s, at most one per
+    table. A horizon selects that duration, an explicit `null` retains, and a
+    table without a rule inherits the default. Retention reaches only eligible
+    Bifrost tables, under the existing expiration owner and its minimums. It
+    never expires Cards or standalone Files.
+  - `member_limit` is a positive tenant-member count enforced by the
+    membership provisioning owner. It is not a byte counter.
+
+  An absent budget is not configured. Budgets never reset when the policy
+  changes. Operator rules use the same types, are stored apart from the tenant
+  document under operator-only authority, and are evaluated alongside it. A
+  tenant edit cannot relax them: the smaller member limit applies, and each
+  budget is decided against both sources, the most severe answer winning.
+  Operator retention is a ceiling. A tenant-owned table's effective horizon is
+  the shorter of the tenant's choice and the operator's; a tenant retain does
+  not lift an operator horizon, an operator rule with `null` lifts the
+  operator default for that table, and table minimums still bind.
+  Deployment-configured tables keep their declared horizon.
+- **Resource pricing.** `UsagePricingDocument` is
+  `{"schema_version": "1", "spec": UsagePricing}`, and each
+  `UsagePricingRevision` has its own `UsagePricingRevisionId`. `UsagePricing`
+  has a `currency`, a monthly `base_fee`, an optional `bifrost_ingress`
+  (`IngressPricing`: `included_bytes` plus an overage `ByteRate`, an exact
+  `amount` per explicit `per_bytes` denominator) and an optional
+  `object_storage` (`StoragePricing`: `included_gib_month` and
+  `overage_per_gib_month`). Zero amounts are valid. An absent category has no
+  configured charge, and no pricing means no estimate. Included amounts never
+  refuse work; only budgets do. One pricing revision applies to a whole UTC
+  calendar month, and a change takes effect the next month without
+  repricing or proration. A usage report of exactly one UTC calendar month
+  carries a `UsageEstimate` under that month's revision: base, ingress,
+  storage and total amounts as exact decimals at the Gateway cost precision
+  (12 fractional digits, truncated). An unpriced category is zero; a charge
+  whose usage is not completely measured is `null`, and so is the total.
+- **Serving snapshot.** `TenantPolicySnapshot` (`schema_version` `"1"`) is
+  derived, rebuildable state assembled on read from the tenant's effective
+  policy revision and live PostgreSQL budget tables. It carries the effective
+  policy revision, the meter version, and optional current-day ingress,
+  current-month ingress and current-storage slots with their real source
+  timestamps. It has no history, and a missing slot is unknown, never zero.
+
+Documents decode with unknown fields refused. `TenantPolicyDocument::validate`
+refuses an out-of-range horizon, a duplicated retention table, and any Gateway
+governance violation, which it reports under `gateway.`. The server write
+owner validates each retention table name with the Bifrost table-name owner
+(`TableRef::parse_fqn`) and reports the offending
+`resources.retention[i].table`.
+
+Administration keeps each section with its existing owner. Tenant
+administrators read the effective policy at `GET /v1/tenant/policy`
+(`policy:read`) and replace their own budgets and member limit at
+`PUT /v1/tenant/policy/resources` (`policy:write`) at an expected revision;
+retention is written through the table expiration routes and Gateway
+governance through the Gateway routes, each advancing the revision in the
+same transaction that stores its section. Platform operators read and replace
+the operator rules, retention ceilings included, at
+`/platform/tenants/{tenant_id}/policy` and schedule pricing at
+`/platform/tenants/{tenant_id}/pricing`. Every write, from any source, mints
+one new effective revision; a stale expected revision is refused with 409 and
+changes nothing.
+
+Each replica caches tenants' effective rules and derived serving snapshot
+lazily. A cache hit answers budget admission with no SQL; concurrent misses
+share one bounded PostgreSQL read (`tenant_policy_entries`) that joins
+`wyrd.tenant_policies` with live active-period per-server ingress sums from
+`wyrd.tenant_ingress_budget_usage` (synced every 5–10s from each pod's
+in-memory Scribe acceptance counter) and current reconciled standalone bytes
+from `wyrd.tenant_storage_summary` (written solely by the hourly storage
+reconciler), with zero Oracle queries. Committed policy updates or deletions,
+storage summary updates, and ingress syncs that change a budgeted tenant's
+synced bytes hint the tenant on `wyrd_tenant_policy` (unchanged ingress
+heartbeats update freshness without emitting a hint). Each replica's listener
+marks hinted cached tenants dirty; a bounded background pull re-reads dirty
+tenants in batches (up to 256 every second) using the same single combined
+query, and a 60-second fallback reconciliation marks every cached tenant dirty
+so a dropped hint heals without reviving evicted entries or overwriting a newer
+fill. Because budget admission reads cached rules and synced control-plane
+totals, `reject` budgets are enforced eventually across replicas. Each slot
+carries its real source timestamp (`updated_at` for ingress, `measured_at` for
+storage), remains absent when unmeasured, and counts only inside its own period
+and within its per-resource staleness TTL (5 minutes for `bifrost_ingress`, 2
+hours for `object_storage`), after which an expired slot becomes unmeasured and
+emits a staleness metric rather than enforcing stale values indefinitely.
 
 #### Request correlator — `Wyrd-Request-Id`
 
@@ -1230,7 +1602,7 @@ one. Verification, its agent checks, and their gateway calls stay in that
 trace; deferred Verifier runs link to the request that enqueued them rather
 than becoming its children.
 
-Server spans export twice from one tracer provider:
+Server spans export from one tracer provider to up to three destinations:
 
 - The operator's configured trace backend (`WYRD_OTLP_ENDPOINT`) receives
   the server spans its own sampler samples: 1% of traces by default, or the
@@ -1278,6 +1650,20 @@ Server spans export twice from one tracer provider:
   conventions); the tenant id is never a span attribute. The copy is
   non-blocking and never fails the request, and it works with or without an
   operator endpoint and at operator ratio `0`.
+- With `WYRD_SELF_COLLECT_SERVER_TRACES=true`, the operator-sampled spans of
+  request work whose names are in the registered server-operation catalog
+  (`wyrd_spec::platform_telemetry::OPERATIONS`) are also written as safe
+  platform diagnostics to the system owner's `bifrost.traces.spans`, with no
+  external endpoint needed. Each record is rebuilt from the closed
+  `DiagnosticPolicy` fields (opaque ids, timing, operation, subsystem, closed
+  outcome, HTTP method and status, stable error code) and the writer's own
+  `wyrd-server` service name, version, replica and role; nothing is copied from
+  span attributes, events, links, status text, trace state or resource. Work
+  inside `wyrd_telemetry::diagnostic_work`, which the diagnostic writer and
+  reader open, is never projected. Platform administrators read these through
+  `/platform/telemetry/traces/*` (`wyrd_client::Platform::search_traces` and
+  `server_trace`); tenants never see them, and disabling collection or the
+  operator ratio leaves the tenant copy unchanged.
 
 Operator export uses the stock OpenTelemetry batch processor and its bounded,
 non-blocking queue; a full queue drops spans rather than delaying requests.
@@ -1403,10 +1789,13 @@ Consequences, stated so they stop drifting:
   validates the client-generated UUIDv7 `wyrd_batch_id` request field (the
   idempotency key; it is not a row column), stamps request-scoped
   `wyrd_request_id` and `wyrd_ingested_at` — the PostgreSQL admission instant,
-  read once per batch and never caller-supplied. Each table partitions on its
+  read once per batch and never caller-supplied — and stamps one row-scoped
+  `wyrd_row_id` (`FixedSizeBinary(16)`, UUIDv7, monotonic within a batch) per
+  row at Scribe admission. Each table partitions on its
   one declared time column, `wyrd_ingested_at` unless the registration names
-  another non-null timestamp column; any time value is accepted. Row
-  identity is batch-level; no per-row position is stamped.
+  another non-null timestamp column; any time value is accepted. Batch
+  idempotency remains batch-level; `wyrd_row_id` is volatile and excluded from
+  logical batch identity on retry.
 
 - **`card_uid` is optional and authorized, not trusted.** Its absence is valid
   generic telemetry and produces null `card_uid`; the authenticated publisher
@@ -1726,7 +2115,21 @@ published later for one connected repository's commit with
 `POST /v1/verification/evidence/publish` (`repository` as `owner/name`,
 `tags.commit`, `input`, `value`). References alone make a step or check a
 consumer of the slot, so a consumer and its dependents wait while independent
-steps run; there is no wait action, Trigger, or `depends_on` for it. When no
+steps run; there is no wait action, Trigger, or `depends_on` for it. Execution
+inspection reports each direct pending consumer immediately in `input_waits`:
+`{task_id, slots}`, with one entry per declared step or whole-Verifier requirement,
+ordered by task ID and nonempty sorted unique missing-slot names. Attached checks
+contribute to their owning step; indirect dependents are not input consumers.
+This is pre-dispatch state and creates no invocation or fanout occurrence.
+Independent work keeps the execution `running`; input waits do not determine run
+status or verdict. The engine records the snapshot through the existing fenced
+asynchronous state writer. Consuming accepted evidence removes its slots;
+publication acceptance alone does not refresh a running engine's inputs. Recovery
+recomputes the snapshot, terminal selection clears it, and terminal inspection
+exposes no active waits. Definitions never determine recorded task waits.
+Execution-state format 6 retains this list; formats 3–5 load it empty until
+resumed scheduling. Upgrade by stopping old workers before format-6 writers
+start; no mixed-version reader guarantee or SQL migration is implied. When no
 runnable work remains the execution reports `waiting` with the slot names,
 releases its workspace, Python, and model capacity, keeps its claim and lease
 until Scribe acknowledges the parked revision, and only then releases its
@@ -1773,10 +2176,52 @@ aggregation are unchanged.
 | Check | Judges |
 |---|---|
 | `assert` | A typed comparison operator over `path`, or every element of an `each` selector |
+| `policy` | A statically checked Boolean policy over one typed JSON input, compiled at registration |
 | `trace` | Span existence, order, and attributes over a `trace` slot |
 | `agent` | An Agent returning the closed Verdict schema `{outcome, reason, citations}` its Prompt declares, plus declared `data`; alternatively, an explicit `verdict_transform` converts a supported fixed native decision response to that Verdict. Tools and optional `workspace` remain subject to the selected provider contract |
 | `code` | Sandboxed Python returning the same Verdict schema; an optional `response_format` on the check declares its `data` |
 | `drift` | The existing PSI, SPC, or Custom decision over one `samples` slot, with full statistical detail |
+
+**Policy checks.** A requirement with `kind: policy`, `language: cel`,
+`on: inputs.transaction` and `source: "transaction.amount_cents <= transaction.limit_cents"`
+binds the whole declared JSON slot under its own name. The application
+authenticates its facts. Policy checks cannot read step outputs or another
+check's judgment. A Verifier can require both this comparison and a separate
+Agent's interpretation of a document. Existing skips, aggregation, direct
+eligibility, lineage and asynchronous recording apply.
+
+The typed language selects a compiler and evaluator inside vala-verify. CEL
+is the sole language. Before a registration transaction, the server invokes
+upstream parsing and macro expansion and Vala's static checks for the
+versioned typed-JSON profile. Require a typed schema, sound field and
+index access including presence guards on optional properties, compatible
+operators and macros, bounded work and a Boolean result. Reject unsupported
+constructs at registration. This proves no business rule true. Keep CEL out
+of wyrd-spec and the SDKs. Preserve the authored Card unchanged.
+
+Persist the verified typed program atomically with registration in
+`wyrd.verifier_policy_artifacts` under forced tenant RLS. Bind its digest to
+language, exact Card UID and requirement ID, input slot, source and canonical
+schema digests, compiler, format and verification-rule versions. No evidence
+values belong in that table. Load artifacts with the existing single
+`wyrd.verification_target` lookup, validate before caching and invalidate on
+update or deletion through target notifications. Missing, mismatched, corrupt
+or incompatible programs refuse direct execution and queued admission with
+`VerifierUnavailable`, even for a skipped check. Never recompile on recovery.
+Charge shared programs through their last live owner. Warm target hits with
+a connected listener cost zero SQL.
+
+Compile, prepare and evaluate synchronously without blocking-pool dispatch
+or CPU lanes. Execute the accepted program over borrowed JSON with isolated
+per-call state, bounded temporary allocations and no IO or upfront input
+conversion. Limit source to 64 KiB and expression depth to 64. Default to
+100,000 evaluated steps and 10,000 comprehension iterations per check.
+Meter collection work and observe interruption inside loops. True passes,
+false fails. An admitted omission, unresolved expression error or local work
+exhaustion is inconclusive. Evaluate schema-valid null as null. Ordinary CEL
+Boolean error recovery cannot mask exhaustion, cancellation or deadline.
+Execution interruption keeps its execution-level outcome. Report safe reasons
+without custom policy data.
 
 `verdict_transform` belongs only to Agent checks and is part of the versioned
 Verifier. It explicitly selects question keys and declares Choice outcome
@@ -1882,32 +2327,122 @@ returned dictionary key), and never reruns or changes the result.
 
 A citation names an original input slot, a fixed workspace file's
 `attachment_<n>` slot as the `fs.*` tools report it in `sources`, or the
-engine-owned original source of a retained `pull_request` extraction, with a
-typed locator (`page`, `slide`, `lines`, `json_pointer`, or page `region`). The
+engine-owned original source of a retained `pull_request` extraction. Its
+`locator` is optional: absent means the whole original source; a supplied typed
+locator is `page`, `slide`, `lines`, `json_pointer`, or page `region`. The
 PR source identifies the accepted provider repository and pinned comparison/head
 commits; JSON pointers resolve against that execution's retained extraction.
 Its documented source slot is available to check authors without a caller input,
 cannot collide with caller slots, and cannot be supplied or replaced by callers.
 Workspace paths and derived outputs preserve reachability to their original
-sources; `/work` scratch is never a source. Before an Agent check runs, a
-`verdict`-format Prompt's citation slots are narrowed on that invocation's copy
+sources; `/work` scratch is never a source. Before an Agent check returning canonical
+citations runs, a `verdict`-format Prompt's citation slots are narrowed on that
+invocation's copy
 to the bare slots its bound inputs and workspace reach, so the provider request
 and the Agent's validation admit the same slots and a wrong or `inputs.`-prefixed
 slot is repaired; with no reachable source the slots are left open. The Card
 and concurrent invocations are unchanged.
 
 The server validates every supplied citation against reachable pinned evidence.
-Invalid output or a supplied citation that does not validate is an explicit
-check validation error, following the existing check-error path; citations are
-not silently discarded. That path may record an inconclusive error result with
-the validation reason, not an accepted and rewritten authored verdict. Existing
-schema and declared-data validation remain unchanged. A valid Agent or code check verdict is preserved,
-including a pass with no citations. The engine never changes an accepted verdict
-to enforce an implicit citation requirement. An authored requirement may demand
-particular evidence. Requirement aggregation and provider/infrastructure error
-handling remain as defined above. A clean PR review may cite the reviewed PR
-source even when it has no findings or inline source anchors. Retained source
-custody, access, and recovery remain with their existing owners.
+Accepted references appear in `RequirementResult.citations`; structurally valid
+references with an invalid source or location appear separately in host-derived
+`rejected_citations`, each with its original `citation` and bounded `reason`,
+under the existing sensitive-result capture and access rules. Omit that list
+when empty. A whole-source reference needs no location extraction; a
+document location and its quote are validated against the same Citation
+Index output the workspace evidence view reads, so validation never parses a
+document the index already holds. Never
+silently discard a rejected reference or downgrade its invalid locator to a
+whole-source reference. A reference establishes source/location existence, not
+semantic support for a judgment.
+
+A citation may carry a `quote`, the highlight: text copied exactly from the
+cited location, or from the whole source when it has no locator. The server
+accepts it only when it is non-empty, at most 1,000 characters, and occurs
+exactly once in that text, with no trimming, case folding or normalization; a
+line range is its lines joined by a newline, and a container pointer or a
+region has no text to quote. An empty, over-long, unmatched or repeated supplied quote
+rejects the citation like an invalid location. The accepted quote is recorded
+on the citation under the evidence capture and access rules, so a reader can
+show the highlight in the source; no offsets are stored.
+
+Direct-Verdict Agent checks on Verifiers and steps declare
+`citations_required` (default false), `citation_precision` (default `source`)
+and `allow_uncited_inconclusive` (default false). Omit defaults on the wire.
+Reject unknown precision and require `citations_required: true` for stronger precision
+or the abstention option. Native verdict transforms retain empty citations and
+refuse required citations. Code checks retain optional citation handling.
+
+Optional checks preserve the judgment and classify accepted and rejected
+references separately. Required checks need at least one accepted reference
+and every supplied reference must validate at the requested precision.
+`source` permits the whole reachable original. `location` also requires a
+typed location finer than the whole source (a root JSON pointer is insufficient).
+`passage` also requires a unique exact highlight of 1–1,000 Unicode scalars
+at that location. Authenticity does not establish relevance. Independently
+judged claims have separate requirements and cannot borrow citations.
+
+Only the opt-in waives the count for a schema-valid Agent-authored
+`inconclusive` with an empty citation array. Under the opt-in, mark accepted
+authored inconclusives, cited or uncited, with server-owned
+`RequirementDetail::Abstention` at settlement. Preserve validated data,
+reason and citations in immediate and recorded results. This detail is
+neither drift nor a skip. The result stays in the pass-rate denominator
+without adding a pass. Never infer abstention from missing inputs, custom
+fields, execution failures or rejected evidence. Uncorrected required
+citation failures follow the existing inconclusive validation error path
+with rejection diagnostics and no accepted judgment.
+
+Malformed output and invalid declared data retain existing error behavior.
+Temporary inability to validate evidence retains existing retryable, busy or
+infrastructure handling; it is not a rejected reference. Existing per-invocation
+slot narrowing and structured-output correction remain. A direct-Verdict Agent
+check's schema-valid answer whose citations would be rejected, or which cites
+nothing when the minimum count applies, is sent back inside the Agent's existing
+iteration budget, exactly as a schema repair is: one correction turn lists every
+refused citation by its index and reason and never repeats a reference, a quote
+or evidence text. The last iteration's answer is never sent back; when the
+budget ends, the latest schema-valid answer is classified as above. Whole-source and optional located references share
+the canonical Verdict contract. Historical precise citations remain readable;
+missing rejection metadata does not imply historical revalidation. An authored
+requirement may demand particular evidence. Requirement aggregation, source
+custody, access, recovery and asynchronous recording remain with their existing
+owners. These rules do not add precise locators for archives or traces, change
+image-region geometry checks, or add Agent input capabilities.
+
+A direct named-Verdict Agent check with a workspace and declared fs.search or
+fs.read uses an invocation-specific reference-selection response schema instead:
+model-facing citation items are `{reference: string, quote: string | null}` for
+references returned by its evidence-view tool calls, or the canonical slot,
+locator and quote form naming an original source bound into the check's own
+prompt, which no tool issues a reference for. A workspace file is cited only by
+reference. Resolve these IDs to canonical Citation values using the selection rules below,
+while the attempt's ToolSession is alive, before existing engine validation,
+citations_required and aggregation. An unknown, foreign or expired ID is sent
+back in the citation correction turn; one still unknown when the budget ends
+is invalid model output on the existing check-error path even when citations
+are optional, not a structurally valid canonical reference to classify as
+rejected. Preserve custom data and the stored Card.
+For passage checks, explain selection in the invocation-local schema and
+include precision in its cache identity. Keep the exact displayed text with
+the attempt's reference. A null quote selects that text. An explicit quote
+must narrow it to a contiguous substring. Apply the same rule at correction
+and settlement and validate independently against the pinned source.
+Other levels retain the model's optional quote. Direct citations without IDs
+must supply their own passage. Evidence search shows a whole short unit or
+a contiguous match window with leading context. Reads split on UTF-8
+boundaries. Both obey tool budgets and the 1,000-scalar passage limit.
+Exact text from `artifacts.open` follows the same selection rules even
+without a workspace. Oversized opened text requires explicit narrowing.
+Never infer text from an image, container or projected cells. Reserve bytes
+before retaining text and issuing IDs, refund undelivered results, bound
+repeated selection before copying and release charges with the last owner.
+
+Reference state is bounded, attempt-local and expires at teardown. Existing
+interrupted/retry behavior gets fresh state, with no independently resumable
+registry. Recorded results contain canonical original-source citations, never
+these temporary IDs. Tool-free/code checks, native verdict transforms and general
+Agent action output contracts retain their existing forms.
 
 Verifiers judge one of two evidence modes, fixed at declaration; mixing them
 is refused.
@@ -2194,12 +2729,15 @@ status assembly rather than a separate dispatch resource. Binding inspection
 uses `last_execution_id` for its latest admitted execution, not an application
 Run or an unaccepted staged submission.
 
-MCP projects the HTTP contracts as `verification.evidence`,
+MCP projects the HTTP contracts as the operations `verification.evidence`,
 `verification.execute`, `verification.enqueue`,
 `verification.get_execution`, and `verification.get_execution_details`, with
-retained `verification.get_binding`.
+retained `verification.get_binding`. `verification.get_execution` is a direct
+tool; the others are on-demand operations found with
+`wyrd.search_operations`, inspected with `wyrd.describe_operation`, and called
+through `wyrd.read` or `wyrd.write` with unchanged behavior and authorization.
 The old `verification.start_run` and `verification.get_run` have no aliases.
-Read tools remain discoverable; write scopes supplement domain authorization.
+Read operations remain discoverable; write scopes supplement domain authorization.
 
 Execution status is `pending`, `running`, `retrying`, `completed`,
 `cancelled`, `timed_out`, or `errored`, separate from the verdict. The runner
@@ -2291,8 +2829,13 @@ of the replacement's and is then inherited; this rare interval is accepted and n
 PostgreSQL ownership table closes it. An attempt's execution failure is recorded
 in the state with the execution's exact identity before the queue settles it, so
 retained reads of it need neither the queue row nor the source Cards. A
-cancellation or revocation settles only the queue row, which owns that status; a
-running holder learns of it through its lost token and records nothing more.
+cancellation or revocation settles the queue row, which coordinates live work and
+writes no revision. After that commit its owner stages a `cancelled` `status`
+event with the sanitized cancellation error and the execution's exact Verifier and
+subject UIDs, and the execution's input record names its subject's kind and name,
+so retained reads of work that never checkpointed need neither the queue row nor a
+checkpoint. A running holder learns of the cancellation through
+its lost token and records nothing more.
 
 Queue leases renew on the PostgreSQL clock; expiry never revives an old lease.
 The background lease-renewal owner sets each claim's local lost/cancelled token
@@ -2332,6 +2875,14 @@ Prompt. SDKs expose it only as `Execution.details` and its typed sibling; no
 other read requests it.
 Provenance records code hash and runtime, extraction version, Agent and Prompt
 versions, effective routes, drift baselines and windows, and input digests.
+Tool-call records use the same typed tool identity as permission scope: a built-in
+or an external tool's exact tenant-local Mcp Card UID and upstream tool name.
+External records also retain the pinned exact Mcp Card reference, including
+version and UID; a displayed qualified name alone is insufficient. Existing
+arguments, recipient, delivered-output digest and byte count, and error semantics
+apply to both, including refused calls delivering no source content. The existing
+recording owner retains these records; external calls add no per-tool Cards or
+separate recording pipeline. Rust, Python and TypeScript project this contract.
 `bifrost.verification.results` is the canonical payload-free result summary,
 `bifrost.verification.execution_outputs` holds each result's `requirements`
 and `steps`, and `bifrost.verification.execution_inputs` holds each
@@ -2350,11 +2901,53 @@ loading reconstructs logical progress rather than replaying engine instructions.
 Unknown IDs are not found only after an authoritative read; unavailable required
 sources cause retryable failure. Existing result payload meanings stay unchanged.
 
+Completed details may include optional server-derived code-review inspection.
+Reuse canonical report selection, trusted executed Verifier fanout metadata and
+the retained-source validation shared with GitHub delivery. Reference the existing
+selected output and retained source ranges rather than copying payloads. Report
+selection is unique, no retained envelope, invalid, ambiguous or unavailable;
+no retained envelope does not establish whether a report was authored. A missing
+internal definition makes optional inspection unavailable without suppressing
+otherwise readable generic details or requiring a definition grant. Older details
+without the extension remain readable. Source commit/path/side/context offsets
+stay exact; unavailable source does not hide a readable report. Inspection never
+fetches live provider source, reruns verification or changes its verdict.
+
+Finding feedback is separate mutable control data, not verification outcome
+content. The verification service owns typed reads and conditional own-assessment
+writes over HTTP only; no SDK, CLI or MCP surface carries feedback. Store one current
+`correct`, `incorrect` or `not_actionable` assessment and optional plain-text note
+(up to 2,000 Unicode scalar values) per subject principal and exact tenant/
+execution/selected-result/report-producer/item/finding. Validate the target against
+the selected valid retained report; unknown, invalid or ambiguous targets refuse
+writes. Preserve subject/actor attribution and principal kind. Feedback never
+changes the report, authored verdict or GitHub delivery and supplies no threads,
+edit history, delete action or vote score.
+
+`wyrd-sql` owns `wyrd.verification_finding_feedback`, introduced by the new migration
+`20261125000000_verification_finding_feedback.sql`: tenant-qualified exact-target/
+author uniqueness, assessment/note, attribution, revision and database timestamps,
+with forced RLS. Store no copied source/report payload. Read under trusted-parent
+and sensitive-content authority; writing also requires `executions:write` on that
+parent and only updates the authenticated subject's assessment. After authorization,
+a save matching the current assessment/note returns its current receipt with no
+write, duplicate or revision increment, even with an old expected revision.
+Different values require the current revision; stale edits conflict and preserve
+newer feedback. The UI reads current state before another save. No idempotency
+ledger or separate retry service is needed. Feedback survives queue cleanup and
+author deactivation, remains attributable by ID and is retained until tenant
+deletion. Unavailable report evidence cannot expose orphan feedback as finding
+proof or allow new writes. No queue cascade or retention scheduler is introduced.
+
 Dedicated execution reads check current caller grants on the trusted retained
 authorization parent, plus explicit sensitive-content controls, without requiring
 source Card retrieval or leftover queue rows. At acceptance, the parent is the
 subject Card for ordinary verification, the Verifier for subjectless direct work,
-and the Repository for PR work and all members. Exact and family identity survive
+and the Repository for PR work and all members. Once the queue row is gone, an
+execution's accepted identity proves its parent; for work that never
+checkpointed, its retained input record does, and its newest terminal `status`
+event answers its status and cancellation error. A status event never authorizes on
+its own. Exact and family identity survive
 with inputs, outputs, events, results, evidence and approvals. Unknown/inaccessible
 objects are indistinguishable; unprovable parents remain hidden even from admins.
 Parent visibility governs reads/downloads/lists/search/counts before aggregation
@@ -2403,6 +2996,7 @@ selections are part of the Verifier version, so execution input cannot
 replace them and a newer Artifact version never retargets them; overlapping
 destinations are refused at declaration, and a selection matching no file is
 refused before any model call. Only selected files are staged, unparsed;
+mounting and listing never extract a document;
 each is a citable attachment slot counted with the other inputs. `/work` is
 bounded scratch for that invocation only.
 
@@ -2443,7 +3037,7 @@ case-insensitive literal by default, with `regex`, `case_sensitive`, a `path`
 file or directory scope, and a filename `glob` (the basename, or the path
 relative to the scope when it contains `/`); an invalid pattern or scope is
 refused and a cut result says `truncated`. `fs.extract` takes one input
-`path` and a new `/work` `output_path`, writes the shared extractor's JSON
+`path` and a new `/work` `output_path`, writes the server extractor's JSON
 without overwriting, and returns `{output_path, sources, extractor_version}`.
 `fs.write` creates or replaces one UTF-8 file under `/work`, creating safe
 parents within the `/work` budget, and returns `{path, bytes}`; `/inputs`,
@@ -2458,14 +3052,83 @@ never a publication. An Agent that selects `fs.write`, `code.run`, or
 Invoker resolves them before the first model call through the existing
 `ToolResolver`/`ToolRegistry`; an unknown or repeated name fails, the
 reading `fs.*` tools need a workspace or a scratch writer (`fs.write`,
-`code.run`), and a workspace needs a tool that uses it. There is no fetch
+`code.run`), and a workspace needs a tool that uses it. There is no arbitrary URL fetch
 tool.
+The catalog also exposes entity-owned tracking reads and Artifact inspection:
+experiments.search_runs/get_run/get_metric_history/list_artifacts and
+artifacts.list_files/download/open. Definition discovery stays with cards.list/get.
+Artifact inventory is bounded and does not acquire originals. Download verifies a
+selected original into safe invocation /work staging and returns the resulting
+path plus exact source/digest; it never means visual inspection. Open consumes an
+exact Artifact/file, admitted workspace path or invocation/tenant-bound external
+file handle, returning bounded actual pixels, cells or text with source locations,
+selection, continuation and limitations. It is not an arbitrary URL fetch tool.
+Mounted, deferred-CI and discovered files share readers and custody. Modified
+workspace bytes invalidate their original-source mapping. Preserve typed media
+through provider conversion and journal/session continuation; JSON metadata or a
+URL alone does not establish model-visible pixels. Permissions/resource budgets
+apply at each source. Retain selected identities for rereads; unsupported formats,
+vision and retention limits remain explicit. UI HTML preview is isolated and does
+not imply Agent browser execution.
+
 Every call first needs `{"resource":"tool","action":"invoke"}` with scope
 `all` or `{ "tool": <exact name> }`, then the called capability's own
 permission (for `bifrost.query`, read on every table it touches). Neither
 grant implies the other, and neither is inferred from `verifier:run` or the
 Agent declaration. Calls run under the execution's accepted authority; each
 decision is audited non-blocking.
+
+fs.search and fs.read additionally accept `view: file | evidence`, default
+file. The file behavior above remains unchanged. Evidence view matches/reads
+canonical source-unit text with bounded results, server-issued references and
+original-source metadata. fs.list indicates view availability. A supported
+`/inputs` document (PDF, PPTX, DOCX, XLSX, CSV, JSON, Markdown, text, HTML)
+has an evidence view directly, with native Page, Slide, Lines or JsonPointer
+locators, so an Agent searches, reads and cites it on its first tool turn with
+no `fs.extract` preparation, from the model or from `code.run`. fs.extract keeps
+its locked JSON output and registers an evidence view for that output path from
+the canonical extractor units: PDF pages, PPTX slides and canonical JSON pointers
+are not physical lines of the extracted JSON. Unsupported/unavailable views and
+truncation/continuation are explicit; no match does not assert exhaustive access.
+
+Views retain original provenance and are tied to exact content; mutation through
+fs.write or code.run cannot issue new references from a stale derived view.
+Existing issued references still name their pinned original source. Known source
+lineage without exact reverse mapping permits only whole-source references;
+ordinary scratch has no original-evidence authority. A selected value's view
+cannot reveal unmounted content. Apply the same source/tool permissions, capture,
+resource and deadline budgets. Reuse the workspace, extractor and original
+location validator; no extra search-agent loop, search service, OCR, archive-member
+locator or input capability is implied.
+
+The process Citation Index owns document extraction for evidence views and
+citation validation. It holds the canonical `ExtractOutput`, never a flattened
+text copy, keyed by tenant, the SHA-256 the server computes over the acquired
+bytes (never a client-declared upload digest), and the extractor version.
+Lookup is per document, never per unit, match or citation: bounded process
+memory, then one internal `wyrd-storage` object, then one extraction whose
+output is written back. That storage lookup and write are the only storage
+waits evidence views add; they add no public HTTP call or SQL/Bifrost
+statement. Concurrent builds of one key coalesce. Extraction stays within
+`HostedLimits`, and retained entries are charged to process memory and evicted
+least recently used; a document too large to retain is still served within
+those limits. A memory or storage failure is a busy or retryable
+infrastructure outcome, never an invalid citation, and neither a refusal nor
+a partial build is persisted. A hit grants nothing: source, tool and
+selected-content authorization apply as on a miss, and equal bytes in another
+tenant select another entry. Index objects are internal, never Artifact files,
+inventory or an API.
+
+Authorized immutable mounts may borrow already resident verified bytes
+from staging, retaining exact object, size, digest and mount provenance.
+A resident query performs no workspace reread or full-source rehash.
+Otherwise keep the bounded staged read and hash without another download.
+Search, read and grouped validation borrow canonical PDF pages and physical
+source lines through wyrd-extract on the blocking worker. Preserve ordering,
+line endings, continuations and original locations. Do not copy untouched
+units or pin a document with a snippet. Retain charged owners through the
+last reader including cancellation. Add no index, retention budget or IO
+wait. Authorization and independent validation still apply on every use.
 
 Inside an Agent's `code.run`, and nowhere else, Python may
 `await call_tool(name, arguments)`: `name` is a declared dotted built-in
@@ -2705,6 +3368,153 @@ including rows published while it runs. A Scribe that cannot be listed yields a
 degraded terminal; losing a Scribe whose capture was accepted fails the query,
 even before its first row. `bifrost-design.md` owns the source-selection and failure details.
 
+### Browser RUM
+
+Browser RUM is customer-application execution evidence linked to a Service: a
+browser's views, requests, errors, named actions, long tasks and Web Vitals,
+stored per tenant and read beside that Service's server traces. It is not a
+Card kind, a consent or policy engine, Session Replay, or direct public
+browser ingestion.
+
+```text
+browser (wyrd-ai/browser) -> application's same-origin relay
+  -> POST /v1/rum/applications/{name}/batches as the application's Service
+  -> Postgres event claims + Scribe outbox -> bifrost.rum.events
+  -> sessions, errors, performance reads -> HTTP and the Observe Browser view
+```
+
+- **Application.** A tenant RUM application (`wyrd.rum_applications`) names a
+  Service family and its allowed environments. A batch's release must be an
+  exact version of that Service. The browser cannot choose tenant, Service or
+  authority; the relay's credential and the stored application do.
+- **Collection.** `wyrd-ai/browser` is browser-safe: no native addon, Node API
+  or `WyrdClient`. Applications configure signals, sampling, session policy,
+  route and resource normalization, `beforeSend` filtering and redaction, and
+  the origins that receive W3C `traceparent`; they may start stopped and wire
+  their own consent through `start`, `stop` and `clear`. It never captures DOM
+  text, form values, bodies, headers or cookies. Delivery is bounded and never
+  blocks the page; diagnostics report queue, retries and drops.
+- **Ingest.** Event and batch ids are UUIDv7 and stable across retries.
+  Duplicate event ids within a single batch are rejected by request validation,
+  and each valid batch stages directly to Scribe under a deterministic batch-id
+  fence derived from `(application_id, batch_id)` with zero per-event PostgreSQL
+  receipt writes, so a retried batch stores nothing twice and `wyrd_ingested_at`
+  records the server-stamped ingestion time.
+- **Source maps.** CI injects content-derived debug ids
+  (`wyrd rum sourcemaps inject`) and uploads maps
+  (`wyrd rum sourcemaps upload`) as private storage objects indexed in
+  Postgres and recorded in the object inventory. Error reads resolve stacks by
+  debug id or by release and minified path, never by fetching frame URLs; a
+  late upload resolves earlier errors, and a deleted or expired map reports
+  `unavailable`. Original frames need `rum_source:read`.
+- **Reads.** Every read filters one application over a resolved absolute
+  ingestion-time (`ingested_at`) range. Sessions, a session's timeline, error
+  groups and an error's occurrences are pages of 50, reading 51, continued by
+  opaque cursors bound to the application, range and selection. A session
+  reports its latest event's release and environment and the first and last
+  client time of its events in range, not the session's lifetime. Errors
+  group exact stored type and message pairs with an approximate
+  affected-session estimate; a selected error is exact, with its mapping.
+  Performance runs seven statements, at most four at once, and answers once
+  after all settle: approximate p75 over each measured view's latest vital
+  sample, vital trends, and ten-row slow-page and slow-request previews, with
+  a failed section named in `problems` beside the others. Only requested
+  sections read events, and a failed application or permission check reads
+  none. The lowest and highest session sampling rates are reported, since
+  sampled data is not total traffic.
+- **Surfaces.** HTTP under `/v1/rum` and the Observe Browser view own
+  exploration reads; the `Rum` handle in `wyrd-client`, with Rust, Python and
+  TypeScript projections, covers applications, ingest and source maps only.
+  The CLI has the source-map commands. RUM has no MCP tools.
+- **Retention.** No RUM-specific default: events follow tenant table
+  expiration, and source artifacts follow the deployment's bucket lifecycle
+  rule on the tenant's `rum/` prefix; an expired object reads as an
+  `unavailable` mapping.
+
+[`wyrd-security-posture.md`](./wyrd-security-posture.md#resource-and-retained-data-visibility)
+owns the RUM permissions.
+
+### Saved analytics
+
+Saved queries, charts and dashboards are tenant resources, never Cards. Each
+has a stable `AnalyticsAssetId` and immutable numbered revisions. A definition
+holds SQL, typed parameter declarations, visualization settings and layout;
+it never holds results, credentials or rendered output. `wyrd-spec::analytics`
+owns the contract and its pure structural validation; the server
+`Analytics` owner in `wyrd-server` owns persistence, authorization and
+execution; HTTP `/v1/analytics/*`, `wyrd_client::Analytics` (Rust, Python,
+TypeScript), the `wyrd analytics` CLI and the `analytics.*` MCP tools are its
+projections.
+
+- **Revisions.** A save names the `base_revision` it edited; a stale base is
+  `WYRD_ANALYTICS_409_REVISION_CONFLICT` with `details.current_revision`, so
+  the editor rereads and merges instead of overwriting.
+- **Pins.** A chart's saved query and a dashboard's panels pin an exact
+  revision. Revising a library asset never changes what already pins it.
+  Archive refuses new placements (`WYRD_ANALYTICS_409_ASSET_ARCHIVED`) and
+  keeps existing pins working. Copy makes a new asset from one readable
+  revision, recording provenance.
+- **Association.** An asset is private to its maintainer unless associated
+  with a Service family, whose Card authority then governs it. A Service's
+  own `spec.charts` are versioned with the Service and carry inline queries.
+  Saving or revising an associated asset whose query cannot be restricted to
+  a Service population (a table without population columns) is
+  `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
+  runs nothing. Listing with `service_uid` reads a family's assets as viewed
+  in that exact version, so a reader of the version alone sees them.
+- **Access.** `GET /v1/analytics/assets/{id}/access` answers the maintainer,
+  association and one page of at most 100 explicit grants in grant order;
+  `next_cursor` passed as `after` reads the next page. A grant or revoke
+  answers the first page after the change. Dependency checks read the
+  recipient's own grants on the dependencies, never a displayed page.
+- **Execution.** Every run reads through the ordinary Bifrost query service
+  as the viewer, never the author. A Service-scoped run restricts every scan
+  to its `ResolvedPopulation`
+  ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)):
+  `exact` for `selections.scope` (one Service version's UID and its directly
+  declared component UIDs), or `family` for `family: true` with
+  `selections.service` (that recorded `service_name` across versions).
+  `family` beside `selections.scope` is `WYRD_SPEC_400_VALIDATION`. Each
+  outcome's executed query names the population that ran.
+  Result-schema drift is reported in the outcome and never edits the
+  definition. The executor resolves the selected range once per execution
+  and reaches SQL only through the query's typed `range_start`, `range_end`
+  and `bucket` bindings; it adds no time predicate to any scan. Time and
+  identity bounds are the statement's own: built-in and shared queries carry
+  explicit predicates on each source's time column, and authored SQL is
+  windowed only where it uses its range bindings. A dashboard runs at most
+  24 panels, at most `MAX_CONCURRENT_PANEL_READS = 4` reads at once,
+  deduplicating only reads identical in SQL, bindings and population within
+  one request; nothing is cached across requests or viewers. Each panel carries its own outcome, so a
+  refusal or failure never hides another panel. An unsaved definition
+  (built-in or declared charts) runs the same way through
+  `POST /v1/analytics/dashboards/execute`, so one page load is one request;
+  further `batches` of 24 and, with `family: true`, the Service family's
+  latest dashboard run in that same request under the same limit.
+- **Reopen.** `GET /v1/analytics/assets/{id}/query` returns a query or chart
+  with the query it runs, a saved reference resolved to its pinned revision in
+  the same read; the pinned target is authorized and audited like a direct
+  get, and a dashboard is `WYRD_ANALYTICS_400_INVALID_DEFINITION`.
+- **History and references.** `GET /v1/analytics/assets/{id}/revisions` and
+  `/references` answer pages of `COLLECTION_PAGE_SIZE = 50`, reading 51;
+  `next_cursor` passed as `after` continues only that collection of that
+  asset, and every page reauthorizes. Revisions are summaries, newest first,
+  without definitions. References are the current revisions pinning the
+  target, ordered by referencing asset id and pinned revision, with visibility
+  applied before `LIMIT`; `hidden` counts the unreadable entries of the whole
+  collection, whatever the page.
+- **Home.** `GET|PUT|DELETE /v1/analytics/home`, projected by the Rust,
+  Python and TypeScript `Analytics` clients only, read, set and clear one
+  pointer per tenant and principal (`wyrd.analytics_home_selections`) to an
+  ordinary dashboard. GET never writes and answers `dashboard: null` when
+  nothing is selected; a selected dashboard that became unreadable is
+  refused, never replaced by defaults, and an archived one still reads. PUT
+  accepts only a readable, unassociated, unarchived dashboard. DELETE clears
+  only the pointer. A saved empty dashboard stays empty.
+
+Access rules live in
+[the security posture](./wyrd-security-posture.md#saved-analytics-access).
+
 ### Coordination clock
 
 The system evaluating a time predicate owns the timestamp used by that
@@ -2829,13 +3639,16 @@ due only when the outbox commits them. A delivery is answered 2xx only after
 every execution of its generation is due, or after durable obsolete or
 refusal settlement establishes that no work is owed; a refusal settles as an
 `errored` execution, and an unavailable authority store answers non-2xx. A
-retained admission records the exact generation, source, selected policy and
-full member identities, including terminal refusals that never become runnable.
-Interrupted handoff must remain distinguishable from complete retained membership;
-neither an observed subset nor delayed older records can define a complete or
-newer current set. The existing verification input/event family retains these
-facts under existing tenant/Card/Verifier/payload read authorization, without
-a new SQL evidence ledger or history service. A
+generation's exact source, selected policy and every member execution,
+including terminal refusals that never become runnable, are recorded as one
+`bifrost.github.pull_request_reviews` row per execution, staged after the
+handoff's activations commit and never awaited, on a Scribe outbox lane no
+other write shares, so PR history is never an admission, input, activation or
+execution prerequisite. An interrupted handoff records
+no rows until a replay completes it; neither an observed subset nor delayed
+older records can define a complete or newer current set. The newest observed
+generation is current. Verifier and Repository refs are frozen when bindings
+resolve, so later Card edits never rename a settled member. A
 redelivery of an accepted generation that is still current and not
 deactivated re-stages the stored pins, never a newer policy; a newer source
 is admitted under the selected policy instead, and a closed or draft pull
@@ -3056,7 +3869,8 @@ GitHub request and survive disconnect; new PR work retains provider availability
 selected declaration authority and webhook checks.
 
 `status.repository` projects the server-managed `full_name`, whether this
-version is `selected`, and the family's `selected_version`. Adding repository
+version is `selected`, the family's `selected_version`, and the
+`selected_bindings` count that version declares. Adding repository
 access never creates a Repository Card or bindings, and `verified_by: []`
 selects no automatic reviews without disconnecting access.
 
@@ -3148,6 +3962,87 @@ retried up to 3 times with exponential backoff, then dead-lettered.
 The dead letter is reconciliation lineage on the Card row, not a canonical
 audit event: reconciliation evaluates no principal permission.
 
+### Card listing
+
+`ListCardsRequest.order` selects a listing's page order. `registration_asc`,
+the default, pages the tenant's readable versions oldest registration first.
+`version_desc` pages one family, named by `kind` and `name`
+(`WYRD_SPEC_400_VALIDATION` otherwise), highest SemVer precedence first,
+prerelease identifiers compared by SemVer rules and equal-precedence versions
+by UID, from a stored precedence key, so a family's page reads its index
+range whatever the family's size. Filters and readable scopes apply before
+`LIMIT`; a page reads one row past `limit` for its cursor, and a cursor
+continues only the order that issued it
+(`WYRD_REGISTRY_400_INVALID_CARD_SPEC` otherwise).
+
+### Card inventory
+
+`GET /v1/cards/inventory` returns `CardInventoryResponse`: one count per
+kind holding a readable version, and the newest registrations, newest
+first. Counts come in a fixed display order: Verifier, Service, Agent,
+Prompt, Model, Data, then any other kind by kind name; clients render that
+order rather than re-sorting. It covers exactly the versions a Card listing returns to the same
+caller under its `cards:read` grants: deleted versions are absent and
+prereleases are present. Both are read in one PostgreSQL transaction in
+the caller's tenant and are authorized and audited as
+`card.read.inventory`; a caller without Card read is refused with
+`WYRD_PERMISSION_403_DENIED_RBAC`, never given zero counts.
+
+### Card lookup
+
+`POST /v1/cards/lookup` takes `CardLookupRequest`: exact `refs` (kind,
+name, version) and `uids`, at most 1000 together, with optional
+`include_spec` and `include_inbound`. It returns `CardLookupResponse`:
+each live Card the caller may read once, as a summary ordered by kind,
+name and version, with its stored spec and its UID-bearing inbound refs
+when asked. Inbound refs are the first 50 live Cards the caller may read
+that point at the Card, by kind, name, version and UID; `more_inbound`
+says more exist. A missing, deleted or unreadable Card is omitted rather
+than refused, so a reader cannot tell them apart, and an unreadable Card
+never appears among inbound refs. More than 1000 entries is
+`WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`. One SQL statement reads the
+batch through the Card identity indexes in the caller's tenant; it is
+authorized and audited as `card.read.lookup`. The MCP tool
+`cards.lookup` is the same read.
+
+### Related Cards
+
+`POST /v1/cards/related` takes `RelatedCardsRequest`: one exact
+`card_ref`, a `direction` (`inbound`, the Cards referencing it, or
+`outbound`, the Cards it references), optional `kinds`, `include_spec`,
+`include_inbound` and an opaque `cursor`. It returns
+`RelatedCardsResponse`: one page of at most 50 live related Cards the
+caller may read, each once, as lookup items ordered by kind, name, version
+and UID, with `next_cursor` for the rest. An absent or unreadable
+`card_ref` relates to nothing, so the page is empty. One SQL statement
+builds the page in the caller's tenant as one keyset range of the edge
+table: each edge stores both ends' kind, name, version and UID, so the
+`kinds` filter and the cursor bound the range and a page reads its own rows,
+with no sort over the Card's other edges. It is authorized and
+audited as `card.read.related`. The MCP tool `cards.related` is the same
+read.
+
+A Card read (HTTP by-ref and by-UID, MCP `cards.get`, every SDK and CLI
+get) never embeds the Cards that reference it: those are this paged
+collection, `direction: inbound`. A read issues the same statements
+whatever the number of referencing Cards.
+
+### Repository listing
+
+`GET /v1/cards/repositories` takes `ListRepositoriesRequest` query
+parameters (`query`, `show`, `repository_id`, `reachable`, `limit` up to
+200, default 50, and an opaque `cursor`). It returns
+`ListRepositoriesResponse`: one row per Repository Card family, with its
+version count, selected version, the version a row opens, the selected
+version's binding count and readiness, joined to the tenant's GitHub
+connection by provider repository id. Reachable repositories with no
+Card follow, only when the caller may read the GitHub connection
+(`undeclared_included`). Families sort by name, then undeclared rows by
+`owner/name`; `total` counts every row before filters. One SQL statement
+builds the page in the caller's tenant, authorized and audited as
+`card.read.repositories`. The MCP tool `cards.repositories` is the same
+read.
+
 ### Heavy artifacts
 
 A submission whose `artifacts` manifest is non-empty MUST be the sole
@@ -3158,14 +4053,21 @@ complicates recovery for negligible authoring benefit, so v1 refuses
 it. Presigned upload URLs are tenant-scoped, `PUT`-only,
 single-artifact, and expire after 3600s.
 
-PostgreSQL coordinates manifests and upload sessions. Every completed
-artifact, envelope, and deletion is also a row in `bifrost.storage.objects`
-(see the Bifrost authority), the durable object record. Card reads never
-query Bifrost: Card listing, hydration, downloads, verifier Card resolution,
-workspace Artifact files, and drift baseline fitting serve a Card's
-declared files that storage completed, from its PostgreSQL manifest, read in
-the Card's own tenant transaction. Activation re-verifies each declared
-upload and records it before the Card turns `Active`.
+PostgreSQL owns Card registry/declaration and upload coordination. Completed
+object metadata is authoritative in `bifrost.storage.objects` (see the Bifrost
+authority), including completion and deletion facts. A standalone completed File
+bound to no Card is deleted through `DELETE /v1/storage/files/{upload_id}` under
+an explicit `storage:delete` grant; a Card's files are deleted only with the
+Card. Card file listing, hydration, previews and downloads, including workspace
+Artifact files and baseline file reads, use that shared inventory after existing
+Card/resource authorization. Registry identity/definition reads remain in
+PostgreSQL; manifest/upload-state rows never substitute for stored-object facts.
+Actual bytes use the existing authorized object-storage readers. Upload
+coordination is internal server state and is not queried or displayed by the
+Experiment UI. Activation re-verifies each declared upload and records it before
+the Card turns `Active`. Each Card listing summary carries a Service Card's
+`spec.description` as `description`, projected from the same row; every other
+kind carries none.
 
 ### Idempotency
 
@@ -3585,8 +4487,8 @@ foreign-card content pinning are not supported workflows.
 |---------|--------------------------------------|--------------------------------|
 | Data    | `card_refs`, `splits`                 | Verifier drift check `signal.baseline_ref`, `Experiment.target_refs` |
 | Model   | `card_refs`                           | `Service.components.ref`, `Experiment.target_refs` |
-| Agent   | `prompt`, `tool_names`, `verified_by` | `Service.components.ref`, Agent prompts (sub-agent calls), Verifier `agent` actions and checks |
-| Mcp     | `server_name`, `transport`, `scopes` | `Service.components.ref` |
+| Agent   | `prompt`, `tool_names`, `tool_sources`, `verified_by` | `Service.components.ref`, Agent prompts (sub-agent calls), Verifier `agent` actions and checks |
+| Mcp     | `url`, `transport`, `scopes` | `Service.components.ref` |
 | Verifier| `agent` actions and checks, `code` Artifact sources, drift `signal.baseline_ref` | `*.verified_by[].verifier` |
 | Audit   | `subject_refs`, `query` (roots), `lineage` (nodes), `investigator` (Agent variant) | — |
 | Service | `components[].ref`, `components[].verified_by`, `verified_by` | — |

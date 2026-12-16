@@ -49,6 +49,43 @@ pub fn arm_tail_listing_stale_for_test(count: usize) {
     STALE_LISTINGS.store(count, Ordering::Release);
 }
 
+/// Table whose listings in this process answer as unavailable once its
+/// remaining successful listings are spent, if any.
+///
+/// A journey needs a later query of one request to run without its live
+/// source after an earlier query of the same request listed it, which a
+/// real outage cannot time deterministically. Counting the table's listings
+/// selects the query without any timing.
+#[cfg(feature = "test-support")]
+static UNAVAILABLE_TABLE: Mutex<Option<(String, usize)>> = Mutex::new(None);
+
+/// Lets the next `listed` listings of the table named `table` in this
+/// process succeed, then makes every later one answer as unavailable, as an
+/// unreachable Scribe would, until called with `None`.
+#[cfg(feature = "test-support")]
+pub fn set_tail_listing_unavailable_for_table_for_test(table: Option<(&str, usize)>) {
+    if let Ok(mut unavailable) = UNAVAILABLE_TABLE.lock() {
+        *unavailable = table.map(|(table, listed)| (table.to_owned(), listed));
+    }
+}
+
+/// Whether the injected outage of [`UNAVAILABLE_TABLE`] refuses this
+/// listing of `table`, spending one of its successful listings otherwise.
+#[cfg(feature = "test-support")]
+fn listing_unavailable(table: &str) -> bool {
+    let Ok(mut unavailable) = UNAVAILABLE_TABLE.lock() else {
+        return false;
+    };
+    match unavailable.as_mut() {
+        Some((named, 0)) => named == table,
+        Some((named, listed)) if named == table => {
+            *listed -= 1;
+            false
+        }
+        _ => false,
+    }
+}
+
 /// Arms the next listing in this process to stall until its deadline.
 #[cfg(feature = "test-support")]
 pub fn arm_tail_listing_stall_for_test() {
@@ -312,7 +349,7 @@ impl TailStreamDiscovery for RegistryTailStreamDiscovery {
         deadline: Instant,
     ) -> Result<DiscoveredTail, TailReadError> {
         #[cfg(feature = "test-support")]
-        if self.unavailable.load(Ordering::Acquire) {
+        if self.unavailable.load(Ordering::Acquire) || listing_unavailable(&binding.table) {
             return Err(TailReadError::Unavailable {
                 detail: "injected private Scribe discovery outage".to_owned(),
             });

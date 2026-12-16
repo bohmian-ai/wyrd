@@ -90,8 +90,9 @@ Run Cargo-backed commands sequentially across agents sharing a checkout or
 
 ### Named tests
 
-A specifically named test runs through its exact command, never only through a
-package-wide lane:
+A specifically named test runs through an exact focused selection, never only
+through a package-wide lane. Related named tests may share one invocation, for
+example a nextest filter joining exact `test(=...)` expressions with `or`:
 
 ```bash
 mise exec -- cargo nextest run --locked -p <crate> --lib \
@@ -103,7 +104,7 @@ mise exec -- cargo nextest run --locked -p <crate> --test <target> \
 Confirm target and test names from source or `mise exec -- cargo nextest list`.
 For new tests, planning identifies the test owner, tier, existing runner and
 needed setup without inventing names or selectors. After adding a test, the
-implementer confirms and records its actual focused command before RED.
+implementer confirms and records its actual focused command.
 Include the repository-managed setup wrapper, or use the narrowest
 environment-owning `mise` task, when the test needs Postgres, storage
 emulators, or a live server. Never use a positional filter that can pass after
@@ -180,8 +181,9 @@ lane instead; Bifrost-only pull requests run `verify:bifrost`.
 Performance is measured by opt-in benchmark experiments, never by a test lane,
 `gate`, or CI: `mise run benchmark:l1:<category>` and
 `mise run bench:l2:<engine>` for `bifrost`, `verification`, and `gateway`.
-`mise run test:benchmark:l1` is the harness lane for the L1 sweep path: short
-smoke sweeps that check workflow and evidence integrity, never performance.
+`mise run test:benchmark:l1` is the harness lane for the L1 sweep path: one
+smoke-scale case per category must run VALID, keep its records, and clean up.
+It checks the workflow, never performance.
 `benchmarks/README.md` explains levels, verdicts, records, baselines, and
 how reviewed same-method references are qualified and promoted.
 
@@ -278,8 +280,10 @@ multi-process fixtures, Forge fixtures, Bifrost telemetry capture, and the
 capability-target Bifrost journeys. Do not replace them with globally
 serialized shared-container fixtures or in-process engine substitutes.
 
-Storage tests use local emulators (RustFS, fake-gcs, Azurite); providers are
-mocked. Unit tests never need credentials.
+Storage tests use RustFS, Floci GCP and Azurite. Run `mise run test:storage:matrix`
+for local coverage, including GCS XML multipart uploads. The GCS create-only
+test runs against real GCS because Floci 0.14.0 ignores the XML
+`x-goog-if-generation-match` header. Unit tests never need credentials.
 
 ## When a test fails
 
@@ -359,7 +363,8 @@ against this checklist:
   functions, exactly the six sanctioned test controls (`flush_bifrost`,
   `wait_for_baseline`, `make_binding_due`, `hold_publications`, and for
   contended process memory `occupy_hosted_memory` with
-  `wait_for_hosted_waiters`), and the server's credential
+  `wait_for_hosted_waiters`), the language hooks below, which back approved
+  journeys that no public API can drive, and the server's credential
   fixtures for principals that are not Service accounts. A Service or Agent
   runtime key comes from its family's Service account, created through the
   public `Principals` surface holding `workload`, and its client selects the
@@ -367,6 +372,25 @@ against this checklist:
   effect for a client built from the key after the assignment. No private or extension import,
   subprocess, raw HTTP, SQL against server tables, digest computation, YAML or
   JSON parsing of results, sleep, or polling loop.
+
+  Python and TypeScript (camelCase there: `projectUsage`,
+  `removeSettledExecutionRow`):
+  - `project_usage`: runs the usage projector, which otherwise runs every
+    minute, until every published summary is recorded, so a usage read
+    reports the rows just accepted.
+  - `remove_settled_execution_row`: deletes a settled execution's
+    scheduling row, standing in for terminal-state cleanup no production
+    owner performs yet, so inspection reads the execution from its retained
+    records alone.
+
+  TypeScript only:
+  - `backdateUsagePricing`: moves a tenant's pricing revision months
+    earlier, standing in for the months a revision waits before it applies.
+  - `withdrawPlatformPermission`: withdraws one platform resource from every
+    platform administrator's grant, so a live console session is refused
+    that capability on its next read.
+  - `bifrostReadDecisionCount`: counts a tenant's retained Bifrost read
+    decisions; a before/after pair measures the reads a page caused.
 - [ ] **Readable without repository archaeology.** The test body shows the
   user action and typed assertion directly. Support code uses domain names,
   stays close to the story, and does not force a reader through generic

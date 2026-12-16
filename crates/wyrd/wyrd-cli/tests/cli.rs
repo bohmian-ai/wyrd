@@ -1,8 +1,16 @@
+/// Saved analytics through `wyrd analytics`.
+#[path = "analytics_journey.rs"]
+mod analytics_journey;
 #[path = "card_lifecycle.rs"]
 mod card_lifecycle;
 /// Provider-backed `wyrd auth login`, `status`, and `logout` journey.
 #[path = "cli_login_journey.rs"]
 mod cli_login_journey;
+/// `wyrd experiment` against a real server.
+mod experiment_journey;
+/// Tenant table expiration through `wyrd expiration`.
+#[path = "expiration_journey.rs"]
+mod expiration_journey;
 #[path = "gateway_server_journey.rs"]
 mod gateway_server_journey;
 /// Tenant GitHub connection through `wyrd github`, following the guide.
@@ -19,6 +27,8 @@ mod operator_journey;
 mod principal_journey;
 #[path = "query_server_journey.rs"]
 mod query_server_journey;
+#[path = "rum_journey.rs"]
+mod rum_journey;
 #[path = "secret_sources.rs"]
 mod secret_sources;
 /// `wyrd server install` against a mock release service.

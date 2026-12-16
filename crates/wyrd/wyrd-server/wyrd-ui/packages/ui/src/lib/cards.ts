@@ -4,19 +4,21 @@
  * loader; nothing here re-derives what the server owns (status,
  * relationships, compiled variables).
  */
-import type { CardRelationships, ExecutionRoute, PromptSpec } from 'wyrd-ai';
+import type { CardRelationships, CardTypes, PromptSpec } from 'wyrd-ai';
 import {
   failed,
   wyrdProblem,
+  type CardRead,
   type CardRef,
   type CardSummary,
   type Executor,
   type Loaded,
+  type Problem,
   type RegisteredCard,
   type StoredArtifactEntry,
   type WireRequest
 } from './contract.js';
-import type { CardDetailInput, CardFactsInput, CardInventoryInput, VersionDiffInput } from './schemas.js';
+import type { CardDetailInput, CardFactsInput, CardInventoryInput, RelationshipListInput, VersionDiffInput } from './schemas.js';
 
 /** What a card loader receives from its host; the same shape as every `LoadContext`. */
 interface Context {
@@ -42,23 +44,41 @@ export function compareVersions(left: string, right: string): number {
   return b.pre.localeCompare(a.pre, undefined, { numeric: true });
 }
 
-/** The exact versions of one Card, newest first. */
-export interface CardVersions {
+/** Versions per page of a Card family's version listing. */
+export const VERSION_PAGE = 50;
+
+/** One page of a Card family's versions, highest SemVer precedence first; `next` continues to the following page. */
+export interface VersionPage {
   readonly items: readonly CardSummary[];
-  /** More versions exist than the loader pages through. */
-  readonly truncated: boolean;
+  readonly next?: string;
 }
 
-/** Versions per `cards.list` page, and the pages a version listing follows before reporting truncation. */
-const VERSION_PAGE = 100;
-const VERSION_PAGES = 5;
-
-/** Every listed version sharing `card`'s resolved kind and name, prereleases included, newest first. */
-export function listVersions(card: RegisteredCard, context: Context): Promise<Read<CardVersions>> {
-  return shared(context, `versions\n${card.kind}\n${card.metadata.name}`, () => readVersions(card, context));
+/**
+ * One page of the readable versions of one Card family, prereleases
+ * included, highest SemVer precedence first: the first page, or the one
+ * `cursor` continues to. One `cards.list` read in the server's
+ * `version_desc` order, once per load context, so a header chooser and a
+ * Versions table on the same page share it.
+ */
+export function readVersions(family: { readonly kind: CardRef['kind']; readonly name: string }, cursor: string | undefined, context: Context): Promise<Read<VersionPage>> {
+  return shared(context, `versions\n${family.kind}\n${family.name}\n${cursor ?? ''}`, async () => {
+    const request: Extract<WireRequest, { op: 'cards.list' }> = {
+      op: 'cards.list',
+      kind: family.kind,
+      name: family.name,
+      order: 'version_desc',
+      include_prerelease: true,
+      limit: VERSION_PAGE,
+      cursor: cursor ?? null
+    };
+    const [listed] = await context.executor.run([request], context.signal);
+    if (!listed.ok) return failed(listed.problem);
+    const next = listed.value.next_cursor;
+    return { state: 'populated' as const, data: { items: listed.value.items, ...(next ? { next } : {}) } };
+  });
 }
 
-/** Panels of one load share its context, so they share each Card read and version listing; the memo dies with the context. */
+/** Panels of one load share its context, so they share each Card read and version page; the memo dies with the context. */
 function shared<T>(context: Context, key: string, read: () => Promise<T>): Promise<T> {
   const memo = SHARED.get(context) ?? new Map<string, Promise<unknown>>();
   SHARED.set(context, memo);
@@ -67,31 +87,8 @@ function shared<T>(context: Context, key: string, read: () => Promise<T>): Promi
   return once;
 }
 
-/** Each load context's Card reads and version listings, by request. */
+/** Each load context's Card reads and version pages, by request. */
 const SHARED = new WeakMap<Context, Map<string, Promise<unknown>>>();
-
-/** Page through every exact version sharing `card`'s kind and name; see {@link listVersions}. */
-async function readVersions(card: RegisteredCard, context: Context): Promise<Read<CardVersions>> {
-  const items: CardSummary[] = [];
-  let cursor: string | null = null;
-  for (let page = 0; page < VERSION_PAGES; page += 1) {
-    context.signal?.throwIfAborted();
-    const request: Extract<WireRequest, { op: 'cards.list' }> = {
-      op: 'cards.list',
-      kind: card.kind,
-      name: card.metadata.name,
-      include_prerelease: true,
-      limit: VERSION_PAGE,
-      cursor
-    };
-    const [listed] = await context.executor.run([request], context.signal);
-    if (!listed.ok) return failed(listed.problem);
-    items.push(...listed.value.items);
-    cursor = listed.value.next_cursor;
-    if (cursor === null) break;
-  }
-  return { state: 'populated', data: { items: items.sort((a, b) => compareVersions(a.version, b.version)), truncated: cursor !== null } };
-}
 
 /** Inventory rows per `cards.list` page. */
 export const INVENTORY_PAGE = 50;
@@ -99,8 +96,8 @@ export const INVENTORY_PAGE = 50;
 /** Props of `CardInventory`. */
 export interface CardInventoryProps {
   readonly input: CardInventoryInput;
-  /** Rows in registration order; `more` when the last page returned a cursor; `filtered` when any filter applied. */
-  readonly result: Loaded<{ readonly items: readonly CardSummary[]; readonly more: boolean; readonly filtered: boolean }>;
+  /** One page of rows in registration order; `next` continues to the following page; `filtered` when any filter applied. */
+  readonly result: Loaded<{ readonly items: readonly CardSummary[]; readonly next?: string; readonly filtered: boolean }>;
 }
 
 /** One word that is not a query keyword: the inventory matches it against Card names. */
@@ -121,33 +118,27 @@ export function inventoryFilter(query: string | undefined): string | undefined {
 }
 
 /**
- * Load the inventory: follow `next_cursor` for `input.pages` pages, so a
- * reload or Back restores the same rows. A refused page is the panel's state;
- * rows already read are never shown beside a failure.
+ * Load one inventory page: the first, or the one `input.cursor` continues
+ * to, in one `cards.list` read, so a reload or Back restores the same rows
+ * without rereading earlier pages. A refused page is the panel's state.
  */
 export async function loadCardInventory(input: CardInventoryInput, context: Context): Promise<CardInventoryProps> {
   const filter = inventoryFilter(input.query);
   const filtered = filter !== undefined || input.kind !== undefined || input.status !== undefined || input.include_prerelease === true;
-  const items: CardSummary[] = [];
-  let cursor: string | null = null;
-  for (let page = 0; page < (input.pages ?? 1); page += 1) {
-    context.signal?.throwIfAborted();
-    const request: Extract<WireRequest, { op: 'cards.list' }> = {
-      op: 'cards.list',
-      limit: INVENTORY_PAGE,
-      cursor,
-      ...(filter ? { filter } : {}),
-      ...(input.kind ? { kind: input.kind } : {}),
-      ...(input.status ? { status: input.status } : {}),
-      ...(input.include_prerelease ? { include_prerelease: true } : {})
-    };
-    const [listed] = await context.executor.run([request], context.signal);
-    if (!listed.ok) return { input, result: failed(listed.problem) };
-    items.push(...listed.value.items);
-    cursor = listed.value.next_cursor;
-    if (cursor === null) break;
-  }
-  const data = { items, more: cursor !== null, filtered };
+  const request: Extract<WireRequest, { op: 'cards.list' }> = {
+    op: 'cards.list',
+    limit: INVENTORY_PAGE,
+    cursor: input.cursor ?? null,
+    ...(filter ? { filter } : {}),
+    ...(input.kind ? { kind: input.kind } : {}),
+    ...(input.status ? { status: input.status } : {}),
+    ...(input.include_prerelease ? { include_prerelease: true } : {})
+  };
+  const [listed] = await context.executor.run([request], context.signal);
+  if (!listed.ok) return { input, result: failed(listed.problem) };
+  const items = listed.value.items;
+  const next = listed.value.next_cursor;
+  const data = { items, ...(next ? { next } : {}), filtered };
   if (items.length > 0) return { input, result: { state: 'populated', data } };
   const reason = filtered ? 'No Card version matches these filters.' : 'This tenant has no registered Cards.';
   return { input, result: { state: 'empty', data, reason } };
@@ -156,12 +147,50 @@ export async function loadCardInventory(input: CardInventoryInput, context: Cont
 /** A settled read: its value, or the refusal or failure that replaced it. */
 type Read<T> = Extract<Loaded<T>, { state: 'populated' | 'denied' | 'error' }>;
 
-/** Read one exact Card, once per load context. */
-export function readCard(ref: CardRef, context: Context): Promise<Read<RegisteredCard>> {
+/**
+ * Read one exact Card, once per load context: the Card with its outbound
+ * relationships, and when the server registered it. The Cards referencing it
+ * are paged through `cards.related`.
+ */
+export function readExactCard(ref: CardRef, context: Context): Promise<Read<CardRead>> {
   return shared(context, `card\n${ref.kind}\n${ref.name}\n${ref.version}\n${ref.uid ?? ''}`, async () => {
     const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: ref }], context.signal);
     return read.ok ? { state: 'populated' as const, data: read.value } : failed(read.problem);
   });
+}
+
+/** The exact Card alone, from the same once-per-context read as {@link readExactCard}. */
+export async function readCard(ref: CardRef, context: Context): Promise<Read<RegisteredCard>> {
+  const read = await readExactCard(ref, context);
+  return read.state === 'populated' ? { state: 'populated', data: read.data.card } : read;
+}
+
+/** The most refs and UIDs one `cards.lookup` names. */
+export const LOOKUP_LIMIT = 1000;
+
+/**
+ * One page of the live Cards related to an exact Card that this reader may
+ * read, from one `cards.related` read: at most 50, with the cursor of the
+ * next page. A refused read is the result.
+ */
+export async function readRelated(request: CardTypes.RelatedCardsRequest, context: Context): Promise<Read<CardTypes.RelatedCardsResponse>> {
+  const [answer] = await context.executor.run([{ op: 'cards.related', ...request }], context.signal);
+  return answer.ok ? { state: 'populated', data: answer.value } : failed(answer.problem);
+}
+
+/** The exact reference of a related Card's summary. */
+export const relatedRef = (card: CardSummary): CardRef => ({ kind: card.kind, name: card.name, version: card.version });
+
+/**
+ * Name the Verifiers behind exact Card UIDs as `name@version`, from one
+ * `cards.lookup` of the distinct UIDs. A UID the lookup omits, or every UID
+ * when it is refused, stays unnamed so its row shows the exact UID.
+ */
+export async function verifierLabels(uids: Iterable<unknown>, context: Context): Promise<Record<string, string>> {
+  const wanted = [...new Set([...uids].filter((uid): uid is string => typeof uid === 'string' && uid.length > 0))].slice(0, LOOKUP_LIMIT);
+  if (wanted.length === 0) return {};
+  const [answer] = await context.executor.run([{ op: 'cards.lookup', uids: wanted }], context.signal);
+  return answer.ok ? Object.fromEntries(answer.value.items.map(({ card }) => [card.card_uid, `${card.name}@${card.version}`])) : {};
 }
 
 /** Props of `CardFacts`. */
@@ -178,23 +207,32 @@ export async function loadCardFacts(input: CardFactsInput, context: Context): Pr
 /** One exact related Card and the alias a parent composition gave it. */
 export type CardRelationship = NonNullable<CardRelationships['outbound_refs']>[number];
 
-/** A Card's server-derived relationships, each direction in the server's order. */
+/** A Card's server-derived relationships, each direction in the server's order; `next` continues the inbound page. */
 export interface CardRelationshipsData {
   readonly outbound: readonly CardRelationship[];
   readonly inbound: readonly CardRelationship[];
+  readonly next?: string;
 }
 
 /** Props of `RelationshipList`. */
 export interface RelationshipListProps {
-  readonly input: CardDetailInput;
+  readonly input: RelationshipListInput;
   readonly result: Loaded<CardRelationshipsData>;
 }
 
-/** Load an exact Card's relationships as the server derived them. */
-export async function loadRelationshipList(input: CardDetailInput, context: Context): Promise<RelationshipListProps> {
+/**
+ * Load an exact Card's outbound relationships from its read, and one page of
+ * the readable Cards referencing it, of `input.kinds` when given, from one
+ * `cards.related` read. A refused Card read issues no related read.
+ */
+export async function loadRelationshipList(input: RelationshipListInput, context: Context): Promise<RelationshipListProps> {
   const read = await readCard(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
-  const data = { outbound: read.data.relationships?.outbound_refs ?? [], inbound: read.data.relationships?.inbound_refs ?? [] };
+  const page = await readRelated({ card_ref: input.cardRef, direction: 'inbound', ...(input.kinds ? { kinds: input.kinds } : {}), cursor: input.cursor ?? null }, context);
+  if (page.state !== 'populated') return { input, result: page };
+  const inbound = page.data.items.map((item): CardRelationship => ({ ref: { ...relatedRef(item.card), uid: item.card.card_uid } }));
+  const next = page.data.next_cursor;
+  const data = { outbound: read.data.relationships?.outbound_refs ?? [], inbound, ...(next ? { next } : {}) };
   if (data.outbound.length + data.inbound.length > 0) return { input, result: { state: 'populated', data } };
   return { input, result: { state: 'empty', data, reason: 'This Card references no Card and no Card references it.' } };
 }
@@ -234,6 +272,25 @@ export async function loadPromptMessages(input: { readonly cardRef: CardRef }, c
   return { input, result: read.state === 'populated' ? { state: 'populated', data: read.data.spec } : read };
 }
 
+/** One page of the Prompts an Agent references, each as its `PromptMessages` props. */
+export interface AgentPromptsProps {
+  readonly input: { readonly cardRef: CardRef; readonly cursor?: string };
+  /** The page's Prompts; `next` continues to the following page. */
+  readonly result: Read<{ readonly prompts: readonly PromptMessagesProps[]; readonly next?: string }>;
+}
+
+/**
+ * Load one page of the readable Prompts an exact Agent references, each with
+ * its authored definition, from one `cards.related` read. A refused read is
+ * the result; a Prompt this reader may not read is not on the page.
+ */
+export async function loadAgentPrompts(input: AgentPromptsProps['input'], context: Context): Promise<AgentPromptsProps> {
+  const page = await readRelated({ card_ref: input.cardRef, direction: 'outbound', kinds: ['Prompt'], include_spec: true, cursor: input.cursor ?? null }, context);
+  if (page.state !== 'populated') return { input, result: page };
+  const prompts = page.data.items.map((item): PromptMessagesProps => ({ input: { cardRef: relatedRef(item.card) }, result: { state: 'populated', data: item.spec as unknown as PromptSpec } }));
+  return { input, result: { state: 'populated', data: { prompts, ...(page.data.next_cursor ? { next: page.data.next_cursor } : {}) } } };
+}
+
 /** One derived Prompt variable. */
 export interface PromptVariable {
   readonly name: string;
@@ -264,46 +321,27 @@ export async function loadPromptVariables(input: { readonly cardRef: CardRef }, 
   return { input, result: { state: 'empty', data, reason: 'This Prompt renders with no variables.' } };
 }
 
-/** One Agent using a Prompt, with what its own read reported. */
-export interface PromptUser {
-  readonly ref: CardRef;
-  /** The Agent's route and the Services referencing it; a refused Agent read keeps the row with its problem. */
-  readonly agent: Loaded<{ readonly route: ExecutionRoute; readonly services: readonly CardRef[] }>;
-}
-
 /** Props of `UsedBy`. */
 export interface UsedByProps {
-  readonly input: { readonly cardRef: CardRef };
-  readonly result: Loaded<readonly PromptUser[]>;
+  readonly input: { readonly cardRef: CardRef; readonly cursor?: string };
+  /** One page of the exact Agents; `next` continues to the following page. */
+  readonly result: Loaded<{ readonly users: readonly CardRef[]; readonly next?: string }>;
 }
 
-/** Agents a `UsedBy` panel reads at most; further Agents still list without a route. */
-const AGENT_READS = 50;
-
 /**
- * Load the Agents whose spec references an exact Prompt, from its inbound
- * relationships, then read each Agent for its route. A refused Prompt read
- * issues no Agent read.
+ * Load one page of the readable Agents whose spec references an exact
+ * Prompt, from one `cards.related` read of Agent summaries. A refused Prompt
+ * read issues no related read.
  */
-export async function loadUsedBy(input: { readonly cardRef: CardRef }, context: Context): Promise<UsedByProps> {
+export async function loadUsedBy(input: UsedByProps['input'], context: Context): Promise<UsedByProps> {
   const read = await readPrompt(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
-  const refs = (read.data.relationships?.inbound_refs ?? []).map((edge) => edge.ref).filter((ref) => ref.kind === 'Agent');
-  if (refs.length === 0) return { input, result: { state: 'empty', data: [], reason: 'No registered Agent uses this Prompt version.' } };
-  const reads = await context.executor.run(
-    refs.slice(0, AGENT_READS).map((ref) => ({ op: 'cards.get_by_ref', card_ref: ref }) as const),
-    context.signal
-  );
-  const data = refs.map((ref, index): PromptUser => {
-    const agent = reads[index];
-    if (agent === undefined)
-      return { ref, agent: { state: 'error', problem: wyrdProblem('validation', `UsedBy reads at most ${AGENT_READS} Agents`) } };
-    if (!agent.ok) return { ref, agent: failed(agent.problem) };
-    if (agent.value.kind !== 'Agent') return { ref, agent: { state: 'error', problem: wyrdProblem('upstream', `${ref.name} is not an Agent`) } };
-    const services = (agent.value.relationships?.inbound_refs ?? []).map((edge) => edge.ref).filter((each) => each.kind === 'Service');
-    return { ref, agent: { state: 'populated', data: { route: agent.value.spec.execution_route, services } } };
-  });
-  return { input, result: { state: 'populated', data } };
+  const page = await readRelated({ card_ref: input.cardRef, direction: 'inbound', kinds: ['Agent'], cursor: input.cursor ?? null }, context);
+  if (page.state !== 'populated') return { input, result: page };
+  const users = page.data.items.map((item) => relatedRef(item.card));
+  const data = { users, ...(page.data.next_cursor ? { next: page.data.next_cursor } : {}) };
+  if (users.length > 0) return { input, result: { state: 'populated', data } };
+  return { input, result: { state: 'empty', data, reason: 'No registered Agent uses this Prompt version.' } };
 }
 
 /** One authored field that differs between two Prompt versions; an absent side is unset. */
@@ -313,14 +351,18 @@ export interface PromptChange {
   readonly to?: unknown;
 }
 
-/** What `VersionDiff` compares. */
-export interface VersionDiffData {
-  /** Every listed version, newest first, for choosing the other side. */
-  readonly versions: readonly string[];
-  /** The other version, or undefined when the Prompt has only one. */
-  readonly other?: string;
-  /** Changes from `other` to the selected version. */
+/** The comparison of one Prompt version with the exact counterpart the reader chose. */
+export interface PromptComparison {
+  readonly other: CardRef;
+  /** Changes from `other` to the shown version. */
   readonly changes: readonly PromptChange[];
+}
+
+/** What `VersionDiff` shows: one page of versions to compare with, and the chosen comparison, each read on its own. */
+export interface VersionDiffData {
+  readonly versions: Read<VersionPage>;
+  /** Absent until the reader chooses a counterpart. */
+  readonly comparison?: Read<PromptComparison>;
 }
 
 /** Props of `VersionDiff`. */
@@ -365,27 +407,23 @@ export function diffPrompts(
 }
 
 /**
- * Load a comparison: the Prompt, its versions, then the other version (the
- * one listed below it unless `otherVersion` names one). A refused Prompt read
- * issues no further read; a Prompt with one version, or the first of several
- * with no other named, is empty: nothing came before it.
+ * Load the Prompt's Versions tab: after the exact Prompt read, one page of
+ * its family's versions and, only when `otherVersion` names one, that exact
+ * counterpart, by its own UID when given, compared by {@link diffPrompts}.
+ * Nothing infers a predecessor. A refused Prompt read issues no further
+ * read; a refused page or counterpart is that part's own state.
  */
 export async function loadVersionDiff(input: VersionDiffInput, context: Context): Promise<VersionDiffProps> {
   const read = await readPrompt(input.cardRef, context);
   if (read.state !== 'populated') return { input, result: read };
-  const listed = await listVersions(read.data, context);
-  if (listed.state !== 'populated') return { input, result: listed };
-  const versions = listed.data.items.map((item) => item.version);
-  const others = versions.filter((version) => version !== input.cardRef.version);
-  const other = input.otherVersion ?? others.find((version) => compareVersions(input.cardRef.version, version) < 0);
-  if (other === undefined && others.length > 0)
-    return { input, result: { state: 'empty', data: { versions, changes: [] }, reason: `Version ${input.cardRef.version} is the first registered version. Choose a version to compare it with.` } };
-  if (other === undefined)
-    return { input, result: { state: 'empty', data: { versions, changes: [] }, reason: `Only version ${input.cardRef.version} is registered.` } };
-  const otherRead = await readPrompt({ kind: 'Prompt', name: read.data.metadata.name, version: other }, context);
-  if (otherRead.state !== 'populated') return { input, result: otherRead };
-  const changes = diffPrompts(otherRead.data, read.data);
-  const data = { versions, other, changes };
-  if (changes.length > 0) return { input, result: { state: 'populated', data } };
-  return { input, result: { state: 'empty', data, reason: `Versions ${other} and ${input.cardRef.version} are authored identically.` } };
+  const prompt = read.data;
+  const other = input.otherVersion && { kind: 'Prompt' as const, name: prompt.metadata.name, version: input.otherVersion, ...(input.otherUid ? { uid: input.otherUid } : {}) };
+  const [versions, comparison] = await Promise.all([
+    readVersions({ kind: 'Prompt', name: prompt.metadata.name }, input.cursor, context),
+    other &&
+      readPrompt(other, context).then((counterpart): Read<PromptComparison> =>
+        counterpart.state === 'populated' ? { state: 'populated', data: { other, changes: diffPrompts(counterpart.data, prompt) } } : counterpart
+      )
+  ]);
+  return { input, result: { state: 'populated', data: { versions, ...(comparison ? { comparison } : {}) } } };
 }

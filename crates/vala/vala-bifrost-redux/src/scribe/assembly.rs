@@ -250,6 +250,9 @@ pub struct ReadyMember {
     rows: u64,
     /// Instant the member became durable and queryable.
     ready_at: DateTime<Utc>,
+    /// Earliest accepted usage hour across this member's metered rows, or
+    /// `None` when the member's table is excluded from ingress metering.
+    oldest_usage_at: Option<DateTime<Utc>>,
 }
 
 impl ReadyMember {
@@ -280,7 +283,23 @@ impl ReadyMember {
             encoded_bytes,
             rows,
             ready_at,
+            oldest_usage_at: None,
         })
+    }
+
+    /// Attaches the earliest accepted usage hour carried by this member's
+    /// durable `UsageSummary`.
+    #[must_use]
+    pub const fn with_oldest_usage_at(mut self, oldest_usage_at: Option<DateTime<Utc>>) -> Self {
+        self.oldest_usage_at = oldest_usage_at;
+        self
+    }
+
+    /// Returns the earliest accepted usage hour across this member's metered
+    /// rows, or `None` when the member carries no metered usage.
+    #[must_use]
+    pub const fn oldest_usage_at(self) -> Option<DateTime<Utc>> {
+        self.oldest_usage_at
     }
 
     /// Returns the member's immutable identity.
@@ -455,6 +474,38 @@ pub struct StagingClaim {
 }
 
 impl StagingClaim {
+    /// Builds the claim that publishes one target-size generation directly.
+    ///
+    /// The member never reaches the staging volume, so it occupies no encoded
+    /// staging bytes and never enters the ready index or the claim budget; its
+    /// identity is still derived from the key and the member, so a retry of the
+    /// same generation forms the same claim.
+    #[must_use]
+    pub fn direct(
+        key: ScribeAssemblyKey,
+        member: StagedMemberId,
+        raw_bytes: u64,
+        rows: u64,
+        ready_at: DateTime<Utc>,
+    ) -> Self {
+        let members = vec![ReadyMember {
+            id: member,
+            raw_bytes,
+            encoded_bytes: 0,
+            rows,
+            ready_at,
+            oldest_usage_at: None,
+        }];
+        Self {
+            id: StagingClaimId::derive(&key, &members),
+            key,
+            members,
+            encoded_bytes: 0,
+            rows,
+            cause: ClaimCause::Target,
+        }
+    }
+
     /// Returns the claim's derived identity.
     #[must_use]
     pub const fn id(&self) -> StagingClaimId {
@@ -688,6 +739,8 @@ pub struct StagingBacklog {
     pub live_bytes: u64,
     /// Earliest persisted ready time among those members, if any.
     pub oldest_ready_at: Option<DateTime<Utc>>,
+    /// Earliest accepted usage hour among metered live members, if any.
+    pub oldest_unemitted_usage_at: Option<DateTime<Utc>>,
     /// Claims taken or restored that have not settled.
     pub outstanding_claims: usize,
 }
@@ -1021,6 +1074,13 @@ impl StagingAssembler {
                     .oldest_ready_at
                     .map_or(member.ready_at(), |oldest| oldest.min(member.ready_at())),
             );
+            if let Some(usage_at) = member.oldest_usage_at() {
+                backlog.oldest_unemitted_usage_at = Some(
+                    backlog
+                        .oldest_unemitted_usage_at
+                        .map_or(usage_at, |oldest| oldest.min(usage_at)),
+                );
+            }
         }
         backlog
     }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::WyrdClient;
 use wyrd_spec::storage::{
-    DownloadPlan, PartUrlResponse, SinglePutComplete, UploadCompleteRequest,
+    DownloadPlan, PartUrlResponse, SinglePutComplete, StoredObjectRef, UploadCompleteRequest,
     UploadCompleteResponse, UploadId, UploadPlan,
 };
 
@@ -119,6 +119,24 @@ impl WyrdStorageClient {
         idempotency_key: &str,
         progress: Option<UploadProgressSink>,
     ) -> Result<(), StorageClientError> {
+        self.upload_artifact_stored(upload_id, plan, source, idempotency_key, progress)
+            .await
+            .map(drop)
+    }
+
+    /// Upload one artifact and return the server's verified [`StoredObjectRef`]
+    /// from completion.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::upload_artifact`].
+    pub(crate) async fn upload_artifact_stored<S: ArtifactSource>(
+        &self,
+        upload_id: &UploadId,
+        plan: &UploadPlan,
+        source: S,
+        idempotency_key: &str,
+        progress: Option<UploadProgressSink>,
+    ) -> Result<StoredObjectRef, StorageClientError> {
         let part_url_minter = upload::part_url_minter(self, upload_id, plan);
         let progress_callback = progress.map(|sink| {
             let upload_id = upload_id.clone();
@@ -153,8 +171,8 @@ impl WyrdStorageClient {
                 expected: "server-completable upload outcome",
                 actual: "provider upload reported complete without completion details",
             })?;
-        self.complete(upload_id, &request, idempotency_key).await?;
-        Ok(())
+        let completed = self.complete(upload_id, &request, idempotency_key).await?;
+        Ok(completed.stored)
     }
 
     /// Dispatch an artifact according to a server-minted plan.

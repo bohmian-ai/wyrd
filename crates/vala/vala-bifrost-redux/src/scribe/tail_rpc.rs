@@ -1196,34 +1196,29 @@ pub(crate) mod tests {
         }
     }
 
-    /// Writes `rows` as one staged Parquet run under `directory`, one row per
-    /// row group, so a selective scan has row groups to prune. The footer
-    /// records `tenant`, the way every staged run Scribe writes does.
+    /// Writes `rows` as one staged run under `directory`, sealed for
+    /// `tenant` the way every staged run Scribe writes is.
     ///
     /// # Panics
     /// Panics when the fixture cannot write its own run.
     fn write_staged_run(
         directory: &std::path::Path,
-        schema: Arc<Schema>,
         rows: &RecordBatch,
         tenant: DataTenantId,
     ) -> std::path::PathBuf {
-        let run = directory.join("run-0.parquet");
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&run).expect("staged run file"),
-            schema,
-            Some(
-                parquet::file::properties::WriterProperties::builder()
-                    .set_max_row_group_row_count(Some(1))
-                    .set_key_value_metadata(Some(vec![crate::parquet::footer::tenant_key_value(
-                        tenant,
-                    )]))
-                    .build(),
-            ),
+        let run = directory.join("run-0.vortex");
+        // One row per zone, so each row is an independently prunable unit.
+        let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_row_block_size(
+            Vec::new(),
+            rows.schema_ref(),
+            crate::vortex::tests::FIXTURE_OBJECT,
+            &[],
+            1,
         )
         .expect("staged run writer");
         writer.write(rows).expect("staged run rows");
-        writer.close().expect("staged run footer");
+        let bytes = writer.finish(tenant, None).expect("staged run seals").2;
+        std::fs::write(&run, bytes).expect("staged run file");
         run
     }
 
@@ -1261,12 +1256,10 @@ pub(crate) mod tests {
             })
             .collect::<Vec<_>>();
         for run in runs {
-            let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
-                std::fs::File::open(run).expect("leased staged run opens"),
-            )
-            .expect("staged run footer")
-            .build()
-            .expect("staged run reader");
+            let reader = crate::vortex::SealedRun::open_recovered(&run)
+                .expect("leased staged run opens")
+                .into_batches(None, 8192)
+                .expect("staged run reader");
             for batch in reader {
                 values.extend(first_column_values(&batch.expect("staged run batch")));
             }
@@ -1429,10 +1422,10 @@ pub(crate) mod tests {
         };
 
         let directory = tempfile::tempdir().expect("staged run directory");
-        let run = write_staged_run(directory.path(), schema, &rows, tenant);
+        let run = write_staged_run(directory.path(), &rows, tenant);
         let runs = (0..runs)
             .map(|index| {
-                let copy = directory.path().join(format!("run-copy-{index}.parquet"));
+                let copy = directory.path().join(format!("run-copy-{index}.vortex"));
                 std::fs::copy(&run, &copy).expect("fixture staged run copies");
                 copy
             })
@@ -1577,7 +1570,7 @@ pub(crate) mod tests {
             )
             .expect("fixture batch inserts");
         let directory = tempfile::tempdir().expect("staged run directory");
-        let run = write_staged_run(directory.path(), Arc::clone(&schema), &rows, tenant);
+        let run = write_staged_run(directory.path(), &rows, tenant);
         let service = Arc::new(
             FetchLiveTailService::new(stream, Arc::clone(&memtable))
                 .with_hot_sources(Arc::clone(&registry)),

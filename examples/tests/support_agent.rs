@@ -43,7 +43,7 @@ fn answer(request: &Request) -> ResponseTemplate {
             } else {
                 "the answer follows the 30-day policy"
             },
-            "citations": [{ "slot": "answer", "locator": { "json_pointer": "" } }],
+            "citations": [{ "slot": "answer", "locator": { "json_pointer": "" }, "quote": null }],
         })
         .to_string()
     } else {

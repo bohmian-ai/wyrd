@@ -12,6 +12,30 @@ use crate::metadata::{Annotations, Labels};
 use crate::reference::{CardRef, InlineableRef};
 use wyrd_semver::VersionBlock;
 
+/// Policy applied when an Agent's active context approaches or exceeds its
+/// configured token budget.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ContextOverflow {
+    /// Compact the active context and continue within the configured budget.
+    #[default]
+    Compact,
+    /// Stop and fail explicitly without summarizing or truncating history.
+    Stop,
+}
+
+/// Default maximum active context budget in tokens for an Agent run.
+pub const DEFAULT_MAX_CONTEXT_TOKENS: u64 = 300_000;
+
+/// Default policy when an Agent's active context approaches its token budget.
+pub const DEFAULT_CONTEXT_OVERFLOW: ContextOverflow = ContextOverflow::Compact;
+
+/// Default percentage of `max_context_tokens` at which compaction triggers.
+pub const DEFAULT_COMPACT_AT_PERCENT: u8 = 90;
+
 /// Pure-serde mirror of the Skald agent run configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
@@ -28,6 +52,47 @@ pub struct AgentRunConfigSpec {
     /// Overall agent run timeout in milliseconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Maximum active context budget in tokens before overflow policy applies.
+    ///
+    /// Defaults to [`DEFAULT_MAX_CONTEXT_TOKENS`] (`300_000`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<u64>,
+    /// Policy when active context approaches or exceeds `max_context_tokens`.
+    ///
+    /// Defaults to [`DEFAULT_CONTEXT_OVERFLOW`] (`compact`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_overflow: Option<ContextOverflow>,
+    /// Percentage of `max_context_tokens` (`1..=100`) at which compaction triggers.
+    ///
+    /// Defaults to [`DEFAULT_COMPACT_AT_PERCENT`] (`90`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_at_percent: Option<u8>,
+}
+
+impl AgentRunConfigSpec {
+    /// Validate the authored context-budget settings.
+    ///
+    /// Rejects `max_context_tokens == Some(0)` and `compact_at_percent` outside
+    /// `1..=100`.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::AgentValidation`] when any configured field is
+    /// invalid.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        if self.max_context_tokens == Some(0) {
+            return Err(validation_error(
+                "run_config.max_context_tokens must be greater than 0",
+            ));
+        }
+        if let Some(percent) = self.compact_at_percent
+            && !(1..=100).contains(&percent)
+        {
+            return Err(validation_error(format!(
+                "run_config.compact_at_percent must be between 1 and 100, got {percent}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Where an Agent's model calls go.
@@ -96,11 +161,94 @@ pub enum BuiltinTool {
     /// for the step's successors; only a step Agent may declare it.
     #[serde(rename = "publish")]
     Publish,
+    /// List one page of an exact Artifact's stored files without reading a
+    /// byte.
+    #[serde(rename = "artifacts.list_files")]
+    ArtifactsListFiles,
+    /// Copy one verified Artifact original into the invocation's `/work`.
+    #[serde(rename = "artifacts.download")]
+    ArtifactsDownload,
+    /// Read a bounded image or table selection of an Artifact file or a
+    /// workspace file, with its identity and digest.
+    #[serde(rename = "artifacts.open")]
+    ArtifactsOpen,
+    /// Find Experiment Runs by status, labels, parameters, metrics, Cards,
+    /// and source.
+    #[serde(rename = "experiments.search_runs")]
+    ExperimentsSearchRuns,
+    /// Page the exact Artifact Cards a Run recorded as outputs.
+    #[serde(rename = "experiments.list_artifacts")]
+    ExperimentsListArtifacts,
+}
+
+/// One tool of a registered external MCP server.
+///
+/// The exact `Mcp` Card version, by its tenant-local UID, and the upstream
+/// tool name as that server spells it. A new version of the Card is a new
+/// UID, so this identity never follows a re-registration.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ExternalTool {
+    /// UID of the exact registered `Mcp` Card.
+    pub mcp_card_uid: CardUid,
+    /// Upstream tool name, unchanged.
+    pub tool: String,
+}
+
+/// The identity of one Agent tool: a built-in or an external MCP tool.
+///
+/// The object a `tool:invoke` permission is scoped to and the tool a
+/// tool-call record names. A built-in is its wire name, as before; an
+/// external tool is an object, so the two never share a spelling.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum ToolId {
+    /// A server-owned built-in.
+    Builtin(BuiltinTool),
+    /// A tool of a registered external MCP server.
+    External(ExternalTool),
+}
+
+impl From<BuiltinTool> for ToolId {
+    /// The identity of built-in `tool`: its wire name, unchanged. Never an
+    /// external identity, whatever the name.
+    fn from(tool: BuiltinTool) -> Self {
+        Self::Builtin(tool)
+    }
+}
+
+impl From<ExternalTool> for ToolId {
+    /// The identity of external `tool`: its exact `Mcp` Card UID and
+    /// upstream name, both unchanged, so it never equals a built-in.
+    fn from(tool: ExternalTool) -> Self {
+        Self::External(tool)
+    }
+}
+
+impl PartialEq<BuiltinTool> for ToolId {
+    /// Whether this identity is exactly the built-in `other`. An external
+    /// tool equals no built-in, even one whose upstream name is spelled the
+    /// same.
+    fn eq(&self, other: &BuiltinTool) -> bool {
+        matches!(self, Self::Builtin(tool) if tool == other)
+    }
+}
+
+impl std::fmt::Display for ToolId {
+    /// The built-in's wire name, or `<mcp card uid>/<upstream tool>`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Builtin(tool) => formatter.write_str(tool.as_str()),
+            Self::External(tool) => write!(formatter, "{}/{}", tool.mcp_card_uid, tool.tool),
+        }
+    }
 }
 
 impl BuiltinTool {
     /// Every built-in, in catalog order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::CardsList,
         Self::CardsGet,
         Self::BifrostListTables,
@@ -113,6 +261,11 @@ impl BuiltinTool {
         Self::FsWrite,
         Self::CodeRun,
         Self::Publish,
+        Self::ArtifactsListFiles,
+        Self::ArtifactsDownload,
+        Self::ArtifactsOpen,
+        Self::ExperimentsSearchRuns,
+        Self::ExperimentsListArtifacts,
     ];
 
     /// The wire name, identical to the serde spelling.
@@ -131,6 +284,11 @@ impl BuiltinTool {
             Self::FsWrite => "fs.write",
             Self::CodeRun => "code.run",
             Self::Publish => "publish",
+            Self::ArtifactsListFiles => "artifacts.list_files",
+            Self::ArtifactsDownload => "artifacts.download",
+            Self::ArtifactsOpen => "artifacts.open",
+            Self::ExperimentsSearchRuns => "experiments.search_runs",
+            Self::ExperimentsListArtifacts => "experiments.list_artifacts",
         }
     }
 
@@ -152,18 +310,31 @@ impl BuiltinTool {
     }
 
     /// True for every tool that runs in the invocation's workspace: the
-    /// filesystem tools, `fs.write`, `code.run`, and `publish`. Without a
-    /// declared workspace they share a private scratch-only one.
+    /// filesystem tools, `fs.write`, `code.run`, `publish`,
+    /// `artifacts.download`, and `artifacts.open`. Without a declared
+    /// workspace they share a private scratch-only one.
     #[must_use]
     pub const fn uses_workspace(self) -> bool {
-        self.is_filesystem() || matches!(self, Self::FsWrite | Self::CodeRun | Self::Publish)
+        self.is_filesystem()
+            || matches!(
+                self,
+                Self::FsWrite
+                    | Self::CodeRun
+                    | Self::Publish
+                    | Self::ArtifactsDownload
+                    | Self::ArtifactsOpen
+            )
     }
 
     /// True for the tools that create files in private `/work` scratch,
-    /// `fs.write` and `code.run`. Selecting one gives the filesystem reading
-    /// tools something to read, so they need no declared input workspace.
+    /// `fs.write`, `code.run`, and `artifacts.download`. Selecting one gives
+    /// the filesystem reading tools something to read, so they need no
+    /// declared input workspace.
     pub const fn writes_scratch(self) -> bool {
-        matches!(self, Self::FsWrite | Self::CodeRun)
+        matches!(
+            self,
+            Self::FsWrite | Self::CodeRun | Self::ArtifactsDownload
+        )
     }
 }
 
@@ -187,6 +358,10 @@ pub struct AgentSpec<F: PromptForm = Compiled> {
     /// Runtime-local tool names resolved from a local Skald tool registry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_names: Vec<String>,
+    /// Whole tool catalogs selected beside `tool_names`; the two form one
+    /// deduplicated selection, and selecting a catalog grants no permission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_sources: Vec<ToolSource>,
     /// Agent run configuration.
     #[serde(default, skip_serializing_if = "is_default_run_config")]
     pub run_config: AgentRunConfigSpec,
@@ -196,13 +371,219 @@ pub struct AgentSpec<F: PromptForm = Compiled> {
 }
 
 impl<F: PromptForm> AgentSpec<F> {
+    /// Validate this Agent spec's durable configuration.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::AgentValidation`] when `run_config` contains
+    /// invalid context-budget settings.
+    pub fn validate(&self) -> Result<(), WyrdError> {
+        self.run_config.validate()
+    }
+
     /// Whether this Agent declares the built-in `publish` tool, whose
     /// publications only queued execution keeps. Pure: no IO.
     #[must_use]
     pub fn publishes(&self) -> bool {
-        self.tool_names
-            .iter()
-            .any(|name| name == BuiltinTool::Publish.as_str())
+        let publish = |name: &String| name == BuiltinTool::Publish.as_str();
+        self.tool_names.iter().any(publish)
+            || self.tool_sources.iter().any(|source| {
+                matches!(source, ToolSource::Wyrd { only: Some(only) } if only.iter().any(publish))
+            })
+    }
+
+    /// The built-in tools this Agent selects: its `tool_names`, then what
+    /// each `wyrd` source adds, each tool once in selection order.
+    ///
+    /// A whole `wyrd` source selects every built-in except `publish`, which
+    /// retains content for a step's successors and is selected only by name.
+    /// A name under a selected `mcp` source's `<name>.` prefix is that
+    /// server's tool, bound as each attempt starts, and is skipped here.
+    /// Pure: no IO.
+    ///
+    /// # Errors
+    /// Returns the refusal text when a name is no built-in, `tool_names`
+    /// repeats one, or two `mcp` sources select the same Card name without
+    /// both naming the same exact version, so their qualified tool names
+    /// could collide.
+    pub fn builtin_tools(&self) -> Result<Vec<BuiltinTool>, String> {
+        self.selected().map(|(tools, _)| tools)
+    }
+
+    /// What each `mcp` source selects, in source order, with the
+    /// `tool_names` entries under its `<name>.` prefix. Sources naming the
+    /// same exact version are one selection: the union of their `only`
+    /// names, or the whole catalog when either selects it. Pure: no IO; the
+    /// host resolves each against the registered server as each attempt
+    /// starts.
+    ///
+    /// # Errors
+    /// Returns the refusal text of [`Self::builtin_tools`].
+    pub fn mcp_selections(&self) -> Result<Vec<McpSelection>, String> {
+        self.selected().map(|(_, sources)| sources)
+    }
+
+    /// The built-in and `mcp` selections of `tool_names` and
+    /// `tool_sources` together.
+    ///
+    /// # Errors
+    /// Returns the refusal text [`Self::builtin_tools`] documents.
+    fn selected(&self) -> Result<(Vec<BuiltinTool>, Vec<McpSelection>), String> {
+        let builtin = |name: &str| {
+            BuiltinTool::from_name(name).ok_or_else(|| format!("{name} is not a built-in tool"))
+        };
+        let mut tools = Vec::with_capacity(self.tool_names.len());
+        let mut sources: Vec<McpSelection> = Vec::new();
+        for name in &self.tool_names {
+            if self.tool_sources.iter().any(|source| source.owns(name)) {
+                continue;
+            }
+            let tool = builtin(name)?;
+            if tools.contains(&tool) {
+                return Err(format!("{name} is selected more than once"));
+            }
+            tools.push(tool);
+        }
+        for source in &self.tool_sources {
+            let only = match source {
+                ToolSource::Wyrd { only } => only,
+                ToolSource::Mcp {
+                    name,
+                    version,
+                    only,
+                } => {
+                    if let Some(earlier) = sources.iter_mut().find(|s| s.name == *name) {
+                        // Only the same explicit version is certainly the
+                        // same registration; anything else could bind two
+                        // Cards under one qualified name.
+                        if version.is_none() || earlier.version != *version {
+                            return Err(format!("mcp source {name} is selected more than once"));
+                        }
+                        earlier.only = match (earlier.only.take(), only) {
+                            (Some(mut names), Some(more)) => {
+                                names.extend(more.iter().cloned());
+                                Some(names)
+                            }
+                            _ => None,
+                        };
+                        continue;
+                    }
+                    let prefix = format!("{name}.");
+                    sources.push(McpSelection {
+                        name: name.clone(),
+                        version: version.clone(),
+                        only: only.clone(),
+                        named: self
+                            .tool_names
+                            .iter()
+                            .filter_map(|tool| tool.strip_prefix(&prefix))
+                            .map(str::to_owned)
+                            .collect(),
+                    });
+                    continue;
+                }
+            };
+            let selected = match only {
+                Some(names) => names
+                    .iter()
+                    .map(|name| builtin(name))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => BuiltinTool::ALL
+                    .into_iter()
+                    .filter(|tool| *tool != BuiltinTool::Publish)
+                    .collect(),
+            };
+            for tool in selected {
+                if !tools.contains(&tool) {
+                    tools.push(tool);
+                }
+            }
+        }
+        Ok((tools, sources))
+    }
+}
+
+/// One tool catalog an Agent selects whole, optionally narrowed to exact
+/// tool names.
+///
+/// Selection is authoring convenience only: every call still needs its own
+/// `tool:invoke` grant and the tool's resource permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ToolSource {
+    /// The server's own built-in catalog, run in-process under the
+    /// invocation's accepted caller. Never inferred from a URL or a name.
+    Wyrd {
+        /// Exact built-in names to select instead of the whole catalog.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Vec<String>>,
+    },
+    /// A registered external `Mcp` Card's catalog, reached through its
+    /// registered connection; its tools are named `<name>.<tool>`.
+    Mcp {
+        /// The `Mcp` Card name.
+        #[cfg_attr(feature = "server", schema(value_type = String))]
+        name: CardName,
+        /// The exact version; omitted, the tenant's latest Active version is
+        /// resolved once as each attempt starts and kept for all its calls.
+        /// A later attempt, a recovered run or a new invocation resolves
+        /// again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
+        version: Option<VersionBlock>,
+        /// Exact upstream tool names to select instead of the whole catalog.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        only: Option<Vec<String>>,
+    },
+}
+
+/// What one `mcp` source selects of its server's catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSelection {
+    /// The `Mcp` Card name.
+    pub name: CardName,
+    /// The exact version; `None` resolves the latest Active one.
+    pub version: Option<VersionBlock>,
+    /// The source's `only` names; `None` selects the whole catalog.
+    pub only: Option<Vec<String>>,
+    /// Upstream names `tool_names` selects under this source's prefix.
+    pub named: Vec<String>,
+}
+
+impl McpSelection {
+    /// The upstream names this selection requires the server to offer, each
+    /// once: its `only` names, then its `tool_names` entries.
+    #[must_use]
+    pub fn required(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = Vec::new();
+        for name in self.only.iter().flatten().chain(&self.named) {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// Whether the upstream tool `name` is selected: any tool of a whole
+    /// catalog, otherwise only a [required](Self::required) one.
+    #[must_use]
+    pub fn selects(&self, name: &str) -> bool {
+        self.only.is_none() || self.required().contains(&name)
+    }
+}
+
+impl ToolSource {
+    /// Whether the qualified tool `name` belongs to this source: never for
+    /// `wyrd`, whose tools are the built-ins, and for `mcp` any name under
+    /// its `<name>.` prefix.
+    #[must_use]
+    pub fn owns(&self, name: &str) -> bool {
+        match self {
+            Self::Wyrd { .. } => false,
+            Self::Mcp { name: source, .. } => name
+                .strip_prefix(source.as_str())
+                .is_some_and(|rest| rest.len() > 1 && rest.starts_with('.')),
+        }
     }
 }
 
@@ -319,6 +700,7 @@ impl AgentCard {
     /// # Errors
     /// Returns validation errors for invalid identity fields.
     pub fn to_envelope(&self) -> Result<Card, WyrdError> {
+        self.spec.validate()?;
         Ok(Card {
             api_version: ApiVersion::v1(),
             kind: CardKind::Agent,
@@ -360,6 +742,7 @@ impl AgentCard {
         let Spec::Agent(spec) = card.spec else {
             return Err(validation_error("Agent Card spec must be an Agent spec"));
         };
+        spec.validate()?;
 
         let cascade_children = derive_cascade_children(&spec);
         Ok(Self {
@@ -496,11 +879,15 @@ mod agent_spec_tests {
             prompt: InlineableRef::from(prompt()),
             execution_route: crate::card::agent::ExecutionRoute::Native {},
             tool_names: vec!["search_docs".to_owned()],
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec {
                 max_iterations: Some(7),
                 tool_concurrency_cap: Some(2),
                 session_recent_limit: Some(5),
                 timeout_ms: Some(1_500),
+                max_context_tokens: Some(128_000),
+                context_overflow: Some(crate::card::agent::ContextOverflow::Stop),
+                compact_at_percent: Some(80),
             },
             verified_by: Vec::new(),
         };
@@ -532,6 +919,7 @@ mod agent_spec_tests {
             }),
             execution_route: crate::card::agent::ExecutionRoute::Native {},
             tool_names: Vec::new(),
+            tool_sources: Vec::new(),
             run_config: AgentRunConfigSpec::default(),
             verified_by: Vec::new(),
         };
@@ -567,6 +955,7 @@ mod agent_spec_tests {
                 prompt: InlineableRef::from(prompt()),
                 execution_route: crate::card::agent::ExecutionRoute::Native {},
                 tool_names: Vec::new(),
+                tool_sources: Vec::new(),
                 run_config: AgentRunConfigSpec::default(),
                 verified_by: Vec::new(),
             },
@@ -588,6 +977,170 @@ mod agent_spec_tests {
             serde_json::from_value(serialized).expect("agent card round trips");
         assert_eq!(restored.name, card.name);
         assert_eq!(restored.spec, card.spec);
+    }
+
+    /// Tool sources decode from the tagged authored form, serialize exactly
+    /// as authored, and select built-ins as one deduplicated union with
+    /// `tool_names`; a whole `wyrd` source leaves `publish` to explicit
+    /// selection, and unknown fields, unknown built-ins, and a repeated
+    /// `mcp` name are refused.
+    ///
+    /// # Panics
+    /// Panics when a source does not round-trip, selects the wrong tools,
+    /// or a refused shape is admitted.
+    #[test]
+    fn tool_sources_round_trip_and_select_builtins() {
+        use serde_json::{Value, json};
+
+        use crate::card::agent::BuiltinTool;
+
+        let agent = |names: Value, sources: Value| -> Result<AgentSpec, serde_json::Error> {
+            let mut authored = json!({
+                "prompt": {"kind": "Prompt", "name": "review", "version": "1.0.0"},
+                "execution_route": {"kind": "native"},
+            });
+            if names != json!([]) {
+                authored["tool_names"] = names;
+            }
+            authored["tool_sources"] = sources;
+            serde_json::from_value(authored)
+        };
+        let sources = json!([
+            {"kind": "wyrd"},
+            {"kind": "mcp", "name": "mlflow"},
+            {"kind": "mcp", "name": "tracker", "version": "1.0.0", "only": ["search_runs"]},
+        ]);
+        let spec = agent(json!(["fs.read", "mlflow.search_runs"]), sources.clone())
+            .expect("sources decode");
+        assert_eq!(
+            serde_json::to_value(&spec).expect("encodes")["tool_sources"],
+            sources,
+            "sources serialize exactly as authored"
+        );
+        let tools = spec.builtin_tools().expect("selects");
+        assert_eq!(tools[0], BuiltinTool::FsRead, "tool_names come first");
+        assert_eq!(tools.len(), BuiltinTool::ALL.len() - 1, "each tool once");
+        assert!(!tools.contains(&BuiltinTool::Publish));
+        assert!(!spec.publishes());
+        let selections = spec.mcp_selections().expect("selects");
+        assert_eq!(selections.len(), 2, "one selection per mcp source");
+        assert!(
+            selections[0].selects("delete_run") && selections[0].required() == ["search_runs"],
+            "a whole catalog selects any tool and requires the named one"
+        );
+        assert!(
+            selections[1].selects("search_runs") && !selections[1].selects("delete_run"),
+            "only narrows to exact upstream names"
+        );
+
+        let narrowed = agent(
+            json!(["cards.get"]),
+            json!([{"kind": "wyrd", "only": ["cards.get", "publish"]}]),
+        )
+        .expect("narrowed source decodes");
+        assert_eq!(
+            narrowed.builtin_tools().expect("selects"),
+            vec![BuiltinTool::CardsGet, BuiltinTool::Publish]
+        );
+        assert!(narrowed.publishes());
+
+        for (names, sources, why) in [
+            (
+                json!([]),
+                json!([{"kind": "wyrd", "only": ["http.fetch"]}]),
+                "an unknown built-in",
+            ),
+            (
+                json!(["mlflow.search_runs"]),
+                json!([{"kind": "wyrd"}]),
+                "an unselected source's tool",
+            ),
+            (
+                json!([]),
+                json!([{"kind": "mcp", "name": "mlflow"}, {"kind": "mcp", "name": "mlflow", "version": "2.0.0"}]),
+                "a repeated mcp name",
+            ),
+        ] {
+            let spec = agent(names, sources).expect("decodes");
+            assert!(spec.builtin_tools().is_err(), "{why} is refused");
+        }
+        for sources in [
+            json!([{"kind": "wyrd", "url": "http://localhost/mcp"}]),
+            json!([{"kind": "mcp"}]),
+            json!([{"kind": "http", "name": "mlflow"}]),
+            json!([{"kind": "mcp", "name": "mlflow", "version": "^1"}]),
+        ] {
+            assert!(
+                agent(json!([]), sources.clone()).is_err(),
+                "{sources} is refused"
+            );
+        }
+    }
+
+    /// Two `mcp` sources naming the same explicit exact version are one
+    /// selection of that registration: disjoint and overlapping `only` lists
+    /// select each tool once, and a whole-catalog entry keeps the whole
+    /// catalog. Sources that could bind different Cards under one name are
+    /// still refused.
+    ///
+    /// # Panics
+    /// Panics when a compatible repeat is refused or selects a tool twice,
+    /// or a competing identity is admitted.
+    #[test]
+    fn same_exact_mcp_source_selections_form_a_union() {
+        use serde_json::{Value, json};
+
+        let selections = |sources: Value| {
+            serde_json::from_value::<AgentSpec>(json!({
+                "prompt": {"kind": "Prompt", "name": "review", "version": "1.0.0"},
+                "execution_route": {"kind": "native"},
+                "tool_sources": sources,
+            }))
+            .expect("sources decode")
+            .mcp_selections()
+        };
+        let exact = |only: Value| json!({"kind": "mcp", "name": "mlflow", "version": "1.0.0", "only": only});
+
+        let disjoint = selections(json!([
+            exact(json!(["search_runs"])),
+            exact(json!(["get_run"]))
+        ]))
+        .expect("disjoint narrowing of one exact source is a union");
+        assert_eq!(disjoint.len(), 1, "one registration, one selection");
+        assert_eq!(disjoint[0].required(), ["search_runs", "get_run"]);
+        assert!(!disjoint[0].selects("delete_run"));
+
+        let overlapping = selections(json!([
+            exact(json!(["search_runs", "get_run"])),
+            exact(json!(["get_run", "delete_run"])),
+        ]))
+        .expect("overlapping narrowing of one exact source is a union");
+        assert_eq!(overlapping.len(), 1);
+        assert_eq!(
+            overlapping[0].required(),
+            ["search_runs", "get_run", "delete_run"],
+            "each selected tool once"
+        );
+
+        let whole = selections(json!([
+            exact(json!(["search_runs"])),
+            {"kind": "mcp", "name": "mlflow", "version": "1.0.0"},
+        ]))
+        .expect("a whole-catalog repeat is a union");
+        assert!(whole.len() == 1 && whole[0].selects("delete_run"));
+
+        for (sources, why) in [
+            (
+                json!([exact(json!(["search_runs"])), {"kind": "mcp", "name": "mlflow", "version": "2.0.0"}]),
+                "two versions under one name",
+            ),
+            (
+                json!([{"kind": "mcp", "name": "mlflow"}, {"kind": "mcp", "name": "mlflow"}]),
+                "a repeated unversioned source",
+            ),
+        ] {
+            assert!(selections(sources).is_err(), "{why} is refused");
+        }
     }
 
     /// T01: an Agent carries a Prompt in either authored form, inline or by
@@ -699,5 +1252,113 @@ mod agent_spec_tests {
         mixed["format"] = json!("chat_completion");
         mixed["body"] = json!({"messages": []});
         refused(agent(&mixed, gateway), "a mixed portable/native Prompt");
+    }
+
+    /// Context budget settings default to omitted in the durable spec,
+    /// round-trip through JSON/YAML with snake_case `context_overflow`, and
+    /// reject zero budgets or out-of-range trigger percentages at both
+    /// `validate()` and Card envelope decoding.
+    ///
+    /// # Panics
+    /// Panics when defaults, round-trips, or validation rejections disagree
+    /// with the context-budget contract.
+    #[test]
+    fn context_budget_run_config_contract_and_validation() {
+        use serde_json::json;
+
+        use crate::card::agent::{
+            ContextOverflow, DEFAULT_COMPACT_AT_PERCENT, DEFAULT_CONTEXT_OVERFLOW,
+            DEFAULT_MAX_CONTEXT_TOKENS,
+        };
+        use crate::envelope::Spec;
+
+        assert_eq!(DEFAULT_MAX_CONTEXT_TOKENS, 300_000);
+        assert_eq!(DEFAULT_CONTEXT_OVERFLOW, ContextOverflow::Compact);
+        assert_eq!(DEFAULT_COMPACT_AT_PERCENT, 90);
+        assert_eq!(ContextOverflow::default(), ContextOverflow::Compact);
+
+        let default_spec: AgentSpec = AgentSpec {
+            prompt: InlineableRef::from(prompt()),
+            execution_route: crate::card::agent::ExecutionRoute::Native {},
+            tool_names: Vec::new(),
+            tool_sources: Vec::new(),
+            run_config: AgentRunConfigSpec::default(),
+            verified_by: Vec::new(),
+        };
+        default_spec.validate().expect("default spec is valid");
+        let default_yaml = serde_yaml::to_string(&default_spec).expect("serialize");
+        assert!(
+            !default_yaml.contains("run_config"),
+            "default run_config stays omitted: {default_yaml}"
+        );
+
+        let configured = AgentRunConfigSpec {
+            max_context_tokens: Some(64_000),
+            context_overflow: Some(ContextOverflow::Stop),
+            compact_at_percent: Some(75),
+            ..Default::default()
+        };
+        configured.validate().expect("valid overrides pass");
+        let yaml = serde_yaml::to_string(&configured).expect("serialize");
+        assert!(yaml.contains("max_context_tokens: 64000"));
+        assert!(yaml.contains("context_overflow: stop"));
+        assert!(yaml.contains("compact_at_percent: 75"));
+        let decoded: AgentRunConfigSpec = serde_yaml::from_str(&yaml).expect("deserialize");
+        assert_eq!(decoded, configured);
+
+        for boundary in [1_u8, 100_u8] {
+            AgentRunConfigSpec {
+                max_context_tokens: Some(1),
+                compact_at_percent: Some(boundary),
+                ..Default::default()
+            }
+            .validate()
+            .expect("boundary values are valid");
+        }
+
+        for (invalid, label) in [
+            (
+                AgentRunConfigSpec {
+                    max_context_tokens: Some(0),
+                    ..Default::default()
+                },
+                "zero max_context_tokens",
+            ),
+            (
+                AgentRunConfigSpec {
+                    compact_at_percent: Some(0),
+                    ..Default::default()
+                },
+                "zero compact_at_percent",
+            ),
+            (
+                AgentRunConfigSpec {
+                    compact_at_percent: Some(101),
+                    ..Default::default()
+                },
+                "compact_at_percent above 100",
+            ),
+        ] {
+            let err = invalid.validate().expect_err(label);
+            assert_eq!(err.code(), "WYRD_AGENT_422_VALIDATION", "{label}");
+
+            let card_spec = json!({
+                "prompt": {"kind": "Prompt", "name": "review", "version": "1.0.0"},
+                "execution_route": {"kind": "native"},
+                "run_config": invalid,
+            });
+            assert!(
+                Spec::from_kind_and_value(&CardKind::Agent, card_spec).is_err(),
+                "Spec::from_kind_and_value rejects {label}"
+            );
+        }
+
+        assert!(
+            serde_json::from_value::<AgentRunConfigSpec>(json!({
+                "context_overflow": "truncate"
+            }))
+            .is_err(),
+            "unknown context_overflow variant is rejected"
+        );
     }
 }

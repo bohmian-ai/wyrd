@@ -19,6 +19,7 @@ doctest = false
 # The one foreign-runtime boundary: PyO3 and every retained owner-crate
 # Python feature activate only when the extension is built.
 python = [
+    "dep:chrono",
     "dep:pyo3",
     "skald-prompt/python",
     "wyrd-cards/python",
@@ -29,7 +30,7 @@ python = [
 # `wyrd._wyrd._benchmark` and a sampling global allocator. Only
 # `bench:build:sdks` enables it; no published wheel does (`check:deps`).
 bench = ["python", "wyrd-benchmark/bench"]
-testing = ["python", "dep:wyrd-testing", "dep:tracing", "dep:url", "dep:chrono", "dep:wyrd-auth-verify"]
+testing = ["python", "dep:wyrd-testing", "dep:tracing", "dep:url", "dep:wyrd-auth-verify"]
 
 [dependencies]
 pyo3 = { workspace = true, features = ["extension-module", "abi3-py311", "chrono"], optional = true }

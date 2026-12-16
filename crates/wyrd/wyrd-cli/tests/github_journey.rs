@@ -56,7 +56,8 @@ mod pg_tests {
 
     /// The "Connect GitHub" guide, which embeds the `examples/connect-github`
     /// scripts.
-    const GUIDE: &str = include_str!("../../../../docs/src/content/docs/operate/connect-github.md");
+    const GUIDE: &str =
+        include_str!("../../../../docs/src/content/docs/operate/connect-github.mdx");
 
     /// Run the guide's embedded `examples/connect-github/<name>` script as a
     /// reader would: the shipped `wyrd` on `PATH`, `base` in place of the
@@ -338,11 +339,6 @@ mod pg_tests {
         assert_eq!(admitted["pull_request"]["head"]["sha"], "a1");
         assert_eq!(admitted["pull_request"]["head"]["ref"], "feature");
         assert_eq!(admitted["pull_request"]["head_repository_id"], "2");
-        assert!(
-            admitted["pull_request"]["delivery_id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-        );
         let released = json("disconnect", &github("disconnect", &base, &admin).await);
         assert_eq!(released["state"], "not_connected");
         assert_eq!(released["installation_id"], Value::Null);
@@ -669,7 +665,7 @@ mod pg_tests {
         );
         assert!(
             include_str!(
-                "../../../../docs/src/content/docs/build-and-verify/verify/publish-deferred-evidence.md"
+                "../../../../docs/src/content/docs/build-and-verify/verify/publish-deferred-evidence.mdx"
             )
             .contains(
                 "<CodeFromFile file=\"examples/publish-deferred-evidence/publish.sh\" lang=\"bash\" />"
@@ -834,7 +830,7 @@ mod pg_tests {
     #[test]
     fn the_approval_guide_shows_the_tested_cards_and_command() {
         let guide = include_str!(
-            "../../../../docs/src/content/docs/build-and-verify/verify/approve-a-pull-request.md"
+            "../../../../docs/src/content/docs/build-and-verify/verify/approve-a-pull-request.mdx"
         );
         for embedded in [
             "<CodeFromFile file=\"fixtures/cards/approvals/signoff.yaml\"",

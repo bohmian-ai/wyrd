@@ -54,6 +54,14 @@ from .. import cards
 from ..cards import CardKind, JsonScalar, JsonValue
 from ..client import WyrdClient
 from ..prompt import Prompt, ResponseFormat
+from ._transforms import (
+    AllTransform,
+    ChoiceTransform,
+    LeafTransform,
+    ProbabilityTransform,
+    ScoreTransform,
+    VerdictTransform,
+)
 
 # Wire views of the fixed records ``VerificationResult`` and
 # ``Execution.status`` return as dictionaries. They mirror the shared Rust
@@ -139,10 +147,22 @@ Locator: TypeAlias = PageLocator | SlideLocator | LinesLocator | JsonPointerLoca
 """A one-key location in an original input slot, such as ``{"page": 7}``."""
 
 class Citation(TypedDict):
-    """An original-evidence location supporting a judgment."""
+    """An original-evidence location supporting a judgment; a citation with no ``locator`` names the whole slot.
+
+    ``quote`` is the highlighted passage: text copied exactly from the cited
+    location, or from the whole slot when there is no ``locator``, that occurs
+    there exactly once. It is absent when the check highlighted nothing.
+    """
 
     slot: str
-    locator: Locator
+    locator: NotRequired[Locator | None]
+    quote: NotRequired[str | None]
+
+class RejectedCitation(TypedDict):
+    """A citation the check answered that names no location of its evidence, and why."""
+
+    citation: Citation
+    reason: str
 
 class _NativeRoute(TypedDict):
     kind: Literal["native"]
@@ -154,6 +174,19 @@ class _GatewayRoute(TypedDict):
 ExecutionRouteWire: TypeAlias = _NativeRoute | _GatewayRoute
 """The canonical wire form of an ``ExecutionRoute``."""
 
+class _WyrdToolSource(TypedDict):
+    kind: Literal["wyrd"]
+    only: NotRequired[Sequence[str]]
+
+class _McpToolSource(TypedDict):
+    kind: Literal["mcp"]
+    name: str
+    version: NotRequired[str]
+    only: NotRequired[Sequence[str]]
+
+ToolSourceWire: TypeAlias = _WyrdToolSource | _McpToolSource
+"""The canonical wire form of a ``ToolSource``."""
+
 class AgentRunConfigWire(TypedDict, total=False):
     """The canonical wire form of an ``AgentRunConfig``; an omitted field keeps the runtime's default."""
 
@@ -161,6 +194,9 @@ class AgentRunConfigWire(TypedDict, total=False):
     tool_concurrency_cap: int
     session_recent_limit: int
     timeout_ms: int
+    max_context_tokens: int
+    context_overflow: Literal["compact", "stop"]
+    compact_at_percent: int
 
 class AgentProvenance(TypedDict):
     """An Agent call; ``agent`` and ``prompt`` are absent when declared inline."""
@@ -344,7 +380,10 @@ class RequirementResult(TypedDict, Generic[DataT]):
 
     ``actual`` is the JSON value the check read; ``data`` is the custom data
     the check's declared ``verdict`` format returned, absent when it declared
-    none. The check and provenance are read with ``Execution.details``.
+    none. ``citations`` are the accepted evidence; ``rejected_citations`` are
+    the answered citations naming no location, absent when none were
+    rejected or the result predates their recording. The check and
+    provenance are read with ``Execution.details``.
     """
 
     id: str
@@ -354,6 +393,7 @@ class RequirementResult(TypedDict, Generic[DataT]):
     reason: str
     actual: NotRequired[JsonValue]
     citations: NotRequired[list[Citation]]
+    rejected_citations: NotRequired[list[RejectedCitation]]
     data: NotRequired[DataT]
     detail: NotRequired[RequirementDetail]
 
@@ -385,7 +425,24 @@ BuiltinTool: TypeAlias = Literal[
     "fs.write",
     "code.run",
     "publish",
+    "artifacts.list_files",
+    "artifacts.download",
+    "artifacts.open",
+    "experiments.search_runs",
+    "experiments.list_artifacts",
 ]
+
+class ExternalTool(TypedDict):
+    """One tool of a registered external MCP server.
+
+    ``mcp_card_uid`` is the UID of the exact registered ``Mcp`` Card version
+    and ``tool`` is the upstream tool name, unchanged.
+    """
+
+    mcp_card_uid: str
+    tool: str
+
+ToolId: TypeAlias = BuiltinTool | ExternalTool
 
 ToolRecipient: TypeAlias = Literal["model", "code"]
 
@@ -398,7 +455,8 @@ class ToolCallRecord(TypedDict):
     never kept.
     """
 
-    tool: BuiltinTool
+    tool: ToolId
+    mcp_card: NotRequired[CardRefWire]
     arguments: JsonValue
     recipient: ToolRecipient
     output_sha256: NotRequired[str]
@@ -442,6 +500,8 @@ class VerificationDetails(TypedDict, Generic[DataT]):
     subject: CardRefWire
     outcome: OutcomeDetails[DataT]
     deployment_environment: NotRequired[str]
+    review: NotRequired[ReviewInspection]
+    """Where the selected code review report is and how its anchors resolve."""
 
 class VerificationResultWire(TypedDict, Generic[DataT]):
     """A result as ``Execution.status()`` carries it under ``result``."""
@@ -606,16 +666,14 @@ class PullRequestRef(TypedDict):
 class PullRequestActivation(TypedDict):
     """The pull request source a queued execution was admitted for.
 
-    Every execution of one admission shares its ``generation``. A newer source
-    of the same pull request cancels unfinished work with
+    A newer source of the same pull request cancels unfinished work with
     ``pull_request_superseded``; close, draft conversion and lost repository
     access cancel it with ``pull_request_closed``, ``pull_request_draft`` and
-    ``repository_access_lost``. Settled history keeps these pins. ``members``
-    lists every execution the generation admitted, refused ones included, so
-    fewer visible retained records than members means the set is incomplete.
+    ``repository_access_lost``. Settled history keeps these pins. The review
+    generation and what admitted it are recorded on each execution's row of
+    ``bifrost.github.pull_request_reviews``.
     """
 
-    generation: str
     host: str
     repository_id: str
     number: int
@@ -623,12 +681,39 @@ class PullRequestActivation(TypedDict):
     head: PullRequestRef
     head_repository_id: NotRequired[str | None]
     """Differs from ``repository_id`` for a fork; absent once the fork is deleted."""
-    delivery_id: NotRequired[str]
-    """Provider delivery that admitted the source; absent for a review request."""
-    request_key: NotRequired[str]
-    """Idempotency key of the review request that admitted the source."""
-    members: NotRequired[list[str]]
-    """Every execution ID the generation admitted."""
+
+class AnchorProblem(TypedDict):
+    """A report finding anchor the retained source does not hold."""
+
+    finding: str
+    reason: Literal[
+        "anchor_commit_mismatch",
+        "anchor_path_unknown",
+        "anchor_source_unavailable",
+        "anchor_out_of_range",
+    ]
+
+class GithubDelivery(TypedDict):
+    """How far GitHub delivery of a ``pull_request`` execution's current state got.
+
+    Delivery never changes the verdict, and its failure never fails the
+    execution. ``reason`` says why a ``skipped`` or ``failed`` delivery did not
+    finish, or why a ``delivered`` Check shows no report.
+    """
+
+    status: Literal["pending", "delivered", "skipped", "failed"]
+    reason: NotRequired[
+        Literal[
+            "superseded",
+            "access_removed",
+            "github_refused",
+            "github_unavailable",
+            "report_ambiguous",
+            "report_invalid",
+        ]
+    ]
+    problems: NotRequired[list[AnchorProblem]]
+    """Findings listed in the Check summary because their anchors were refused."""
 
 ApprovalStatus: TypeAlias = Literal["pending", "approved", "rejected", "expired"]
 """Where one approval occurrence stands; ``expired`` ends with its execution."""
@@ -653,6 +738,17 @@ class ApprovalOccurrence(TypedDict):
     decided_at: str | None
     reason: str | None
 
+class InputWait(TypedDict):
+    """One declared task held before dispatch for deferred inputs not yet consumed.
+
+    ``task_id`` is a step or whole-Verifier requirement; an attached
+    requirement's inputs count for its step. No invocation exists for it yet.
+    """
+
+    task_id: str
+    slots: list[str]
+    """The missing deferred inputs it reads; never empty."""
+
 class ApprovalReceipt(TypedDict):
     """``Execution.decide()``: the durable decision of one approval occurrence."""
 
@@ -662,6 +758,59 @@ class ApprovalReceipt(TypedDict):
     decided_at: str | None
     """RFC 3339 UTC time the decision was accepted."""
     reason: str | None
+
+class ReportSource(TypedDict):
+    """The step output, and fanout item, holding a code review report."""
+
+    step: str
+    item: NotRequired[int]
+
+class CommentPlacement(TypedDict):
+    """Where GitHub delivery places one finding's comment."""
+
+    placement: Literal["inline", "summary", "refused"]
+    suggestion: NotRequired[bool]
+    """``inline`` only: whether the comment carries the suggested edit."""
+    reason: NotRequired[str]
+    """``refused`` only: why an anchor did not resolve."""
+
+class AnchorSource(TypedDict):
+    """Retained source one anchor resolves to, or why it does not."""
+
+    state: Literal["retained", "refused"]
+    step: NotRequired[str]
+    pointer: NotRequired[str]
+    """``retained`` only: JSON Pointer into ``step``'s output to the source text."""
+    first_line: NotRequired[int]
+    """``retained`` only: the line number of the text's first line."""
+    changed: NotRequired[bool]
+    """``retained`` only: whether the anchor lies inside a head-side diff hunk."""
+    reason: NotRequired[str]
+
+class AnchorInspection(TypedDict):
+    """One anchor of one finding."""
+
+    role: Literal["location", "evidence", "suggested_edit"]
+    index: int
+    source: AnchorSource
+
+class FindingInspection(TypedDict):
+    """One finding's comment placement and anchors, by report-local ID."""
+
+    id: str
+    comment: CommentPlacement
+    anchors: list[AnchorInspection]
+
+class ReviewInspection(TypedDict):
+    """``VerificationDetails["review"]``: the server's code review report selection."""
+
+    state: Literal["no_retained_envelope", "selected", "invalid", "ambiguous", "unavailable"]
+    source: NotRequired[ReportSource]
+    findings: NotRequired[list[FindingInspection]]
+    sources: NotRequired[list[ReportSource]]
+    candidates: NotRequired[int]
+    reason: NotRequired[str]
+    message: NotRequired[str]
 
 class ExecutionState(TypedDict, Generic[DataT]):
     """``Execution.status()``: the lifecycle, terminal error, visible result, and grouping."""
@@ -679,6 +828,10 @@ class ExecutionState(TypedDict, Generic[DataT]):
     """The deferred inputs a ``waiting`` execution is parked for."""
     approvals: NotRequired[list[ApprovalOccurrence]]
     """Every approval occurrence the execution reached, in step order."""
+    input_waits: NotRequired[list[InputWait]]
+    """Each task an unfinished execution holds for deferred inputs, in task order; never decides ``status``."""
+    github_delivery: NotRequired[GithubDelivery]
+    """A ``pull_request`` execution's GitHub delivery; absent for every other origin."""
 
 class EvidenceRepository(TypedDict):
     """The connected repository a publication's slug resolved to."""
@@ -1182,6 +1335,7 @@ FieldInput: TypeAlias = (
     | Prompt
     | ComparisonOperator
     | ExecutionRoute
+    | ToolSource
     | AgentRunConfig
     | ArtifactFile
     | CodeSource
@@ -1645,6 +1799,7 @@ class AgentFields(TypedDict, total=False):
     prompt: Prompt | FieldInput
     execution_route: ExecutionRoute | ExecutionRouteWire
     tool_names: Sequence[str]
+    tool_sources: Sequence[ToolSource | ToolSourceWire]
     run_config: AgentRunConfig | AgentRunConfigWire
     verified_by: Sequence[BindingInput]
 
@@ -1747,6 +1902,22 @@ class Agent:
 
     def add_tool_name(self, item: str) -> Self:
         """Append one entry to ``tool_names``; returns this value.
+
+        Args:
+            item: The entry, captured as it is now.
+        """
+        ...
+
+    def tool_sources(self, items: Iterable[ToolSource | ToolSourceWire]) -> Self:
+        """Set the whole ``tool_sources`` list, replacing every earlier entry; returns this value.
+
+        Args:
+            items: The new ``tool_sources`` entries.
+        """
+        ...
+
+    def add_tool_source(self, item: ToolSource | ToolSourceWire) -> Self:
+        """Append one entry to ``tool_sources``; returns this value.
 
         Args:
             item: The entry, captured as it is now.
@@ -2035,14 +2206,6 @@ class Artifact:
 
         Raises:
             TypeError: When no path is given.
-        """
-        ...
-
-    def extract(self, extract: bool) -> Self:
-        """Set whether publication extracts supported documents; returns this Artifact.
-
-        Args:
-            extract: Whether publication extracts supported documents.
         """
         ...
 
@@ -2483,15 +2646,11 @@ class ExperimentFields(TypedDict, total=False):
     description: JsonInput
     target_refs: Sequence[FieldInput]
     default_parameters: Mapping[str, JsonInput]
-    run_refs: Sequence[JsonInput]
-    summary_metrics: Sequence[JsonInput]
-    best_run_ref: JsonInput
     card_refs: Sequence[FieldInput]
     details: Mapping[str, JsonInput]
 
 class Experiment:
-    """An Experiment Card: the targets and parameters of a set of runs, with their summary
-    metrics and best run."""
+    """An Experiment Card: the targets and parameters of a set of Runs."""
 
     def __init__(
         self, name: str, version: str | None = None, **fields: Unpack[ExperimentFields]
@@ -2612,46 +2771,6 @@ class Experiment:
         """
         ...
 
-    def run_refs(self, items: Iterable[JsonInput]) -> Self:
-        """Set the whole ``run_refs`` list, replacing every earlier entry; returns this value.
-
-        Args:
-            items: The new ``run_refs`` entries.
-        """
-        ...
-
-    def add_run_ref(self, item: JsonInput) -> Self:
-        """Append one entry to ``run_refs``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
-        """
-        ...
-
-    def summary_metrics(self, items: Iterable[JsonInput]) -> Self:
-        """Set the whole ``summary_metrics`` list, replacing every earlier entry; returns this value.
-
-        Args:
-            items: The new ``summary_metrics`` entries.
-        """
-        ...
-
-    def add_summary_metric(self, item: JsonInput) -> Self:
-        """Append one entry to ``summary_metrics``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
-        """
-        ...
-
-    def best_run_ref(self, value: JsonInput) -> Self:
-        """Set ``best_run_ref``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``best_run_ref``.
-        """
-        ...
-
     def card_refs(self, items: Iterable[FieldInput]) -> Self:
         """Set the whole ``card_refs`` list, replacing every earlier entry; returns this value.
 
@@ -2691,14 +2810,13 @@ class McpFields(TypedDict, total=False):
     labels: Mapping[str, str]
     annotations: Mapping[str, str]
     description: JsonInput
-    server_name: JsonInput
     transport: JsonInput
-    tool_refs: Sequence[FieldInput]
+    url: JsonInput
     scopes: Sequence[JsonInput]
     details: Mapping[str, JsonInput]
 
 class Mcp:
-    """An Mcp Card: an MCP server and the tools it exposes."""
+    """An Mcp Card: one external Streamable HTTP MCP connection."""
 
     def __init__(self, name: str, version: str | None = None, **fields: Unpack[McpFields]) -> None:
         """An empty Card; nothing is validated until its graph is.
@@ -2776,14 +2894,6 @@ class Mcp:
         """
         ...
 
-    def server_name(self, value: JsonInput) -> Self:
-        """Set ``server_name``, replacing its earlier value; returns this value.
-
-        Args:
-            value: The new ``server_name``.
-        """
-        ...
-
     def transport(self, value: JsonInput) -> Self:
         """Set ``transport``, replacing its earlier value; returns this value.
 
@@ -2792,19 +2902,11 @@ class Mcp:
         """
         ...
 
-    def tool_refs(self, items: Iterable[FieldInput]) -> Self:
-        """Set the whole ``tool_refs`` list, replacing every earlier entry; returns this value.
+    def url(self, value: JsonInput) -> Self:
+        """Set ``url``, replacing its earlier value; returns this value.
 
         Args:
-            items: The new ``tool_refs`` entries.
-        """
-        ...
-
-    def add_tool_ref(self, item: FieldInput) -> Self:
-        """Append one entry to ``tool_refs``; returns this value.
-
-        Args:
-            item: The entry, captured as it is now.
+            value: The new ``url``.
         """
         ...
 
@@ -3272,6 +3374,8 @@ class CheckFields(TypedDict, total=False):
     workspace: Mapping[str, FieldInput]
     runtime: JsonInput
     response_format: JsonInput
+    verdict_transform: VerdictTransform | Mapping[str, JsonInput]
+    citations_required: bool
 
 class ArtifactFile:
     """A fixed file or directory prefix of one exact Artifact version.
@@ -3721,7 +3825,8 @@ class Check:
 
     @staticmethod
     def agent(agent: FieldInput, **fields: Unpack[CheckFields]) -> Check:
-        """Judge with ``agent``, which returns the Verdict schema.
+        """Judge with ``agent``, which returns the Verdict schema, or whose decision
+        answer ``verdict_transform`` reads into the verdict.
 
         Args:
             agent: An ``Agent``, an exact ``CardRef``, a YAML path, or an inline Agent mapping.
@@ -3802,6 +3907,33 @@ class Check:
 
         Args:
             value: The new ``response_format``.
+        """
+        ...
+
+    def verdict_transform(self, value: VerdictTransform | Mapping[str, JsonInput]) -> Self:
+        """Set ``verdict_transform``, the policy reading an Agent check's decision answer
+        into its verdict, replacing its earlier value; returns this value.
+
+        Args:
+            value: A transform model, or its canonical mapping such as
+                ``{"kind": "choice", "question": "refund_policy"}``.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` when ``value`` is no transform.
+        """
+        ...
+
+    def citations_required(self, value: bool) -> Self:
+        """Set ``citations_required``: whether a direct-Verdict Agent check needs at
+        least one accepted citation, replacing its earlier value; returns this value.
+
+        Without one accepted citation the requirement is inconclusive whatever the
+        Agent judged; rejected citations stay visible either way. It cannot be set
+        beside ``verdict_transform``, whose fixed answer carries no citations.
+
+        Args:
+            value: ``True`` to require an accepted citation; the default ``False``
+                records rejected citations without changing the judgment.
         """
         ...
 
@@ -4037,9 +4169,46 @@ class ExecutionRoute:
         """
         ...
 
+class ToolSource:
+    """A catalog of tools an Agent selects; selecting grants no permission."""
+
+    @staticmethod
+    def wyrd(*, only: Sequence[str] | None = None) -> ToolSource:
+        """Wyrd's own tools: every one except ``publish``, or exactly ``only``.
+
+        Args:
+            only: The tool names to select instead of the whole catalog.
+        """
+        ...
+
+    @staticmethod
+    def mcp(
+        name: str, *, version: str | None = None, only: Sequence[str] | None = None
+    ) -> ToolSource:
+        """The tools of the registered Mcp Card ``name``.
+
+        Args:
+            name: The Mcp Card name.
+            version: The exact Card version; ``None`` takes the latest Active
+                version as each attempt starts.
+            only: The server's tool names to select instead of all of them.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for an invalid name or version.
+        """
+        ...
+
 class AgentRunConfig:
     """An Agent's canonical run configuration; unset fields stay absent and keep the
-    runtime's defaults."""
+    runtime's defaults (``max_context_tokens=300_000``, ``context_overflow="compact"``,
+    ``compact_at_percent=90``)."""
+
+    DEFAULT_MAX_CONTEXT_TOKENS: ClassVar[int]
+    """Default maximum active context budget in tokens (``300_000``)."""
+    DEFAULT_CONTEXT_OVERFLOW: ClassVar[Literal["compact"]]
+    """Default overflow policy (``"compact"``)."""
+    DEFAULT_COMPACT_AT_PERCENT: ClassVar[int]
+    """Default compaction trigger percentage (``90``)."""
 
     def __init__(
         self,
@@ -4048,6 +4217,9 @@ class AgentRunConfig:
         tool_concurrency_cap: int | None = None,
         session_recent_limit: int | None = None,
         timeout_ms: int | None = None,
+        max_context_tokens: int | None = None,
+        context_overflow: Literal["compact", "stop"] | None = None,
+        compact_at_percent: int | None = None,
     ) -> None:
         """Set the run limits to apply; omitted ones keep the runtime's defaults.
 
@@ -4056,6 +4228,15 @@ class AgentRunConfig:
             tool_concurrency_cap: The most tool calls running at once.
             session_recent_limit: The most recent session messages carried into a run.
             timeout_ms: The run's time limit, in milliseconds.
+            max_context_tokens: Maximum active context budget in tokens (default ``300_000``).
+            context_overflow: Overflow policy: ``"compact"`` (default) or ``"stop"``.
+            compact_at_percent: Percentage of ``max_context_tokens`` (``1..=100``, default ``90``)
+                at which compaction triggers.
+
+        Raises:
+            WyrdError: ``WYRD_SPEC_400_VALIDATION`` for invalid limits, a zero
+                ``max_context_tokens``, an unknown ``context_overflow`` mode, or
+                ``compact_at_percent`` outside ``1..=100``.
         """
         ...
 
@@ -4066,6 +4247,7 @@ __all__ = [
     "Action",
     "Agent",
     "AgentRunConfig",
+    "AllTransform",
     "Artifact",
     "ArtifactFile",
     "ArtifactRef",
@@ -4073,6 +4255,7 @@ __all__ = [
     "Binding",
     "CardRef",
     "Check",
+    "ChoiceTransform",
     "CodeSource",
     "ComparisonOperator",
     "Component",
@@ -4083,18 +4266,23 @@ __all__ = [
     "Experiment",
     "File",
     "InputSlot",
+    "LeafTransform",
     "Mcp",
     "Model",
     "Operator",
+    "ProbabilityTransform",
     "Prompt",
     "Recorded",
     "Requirement",
     "ResponseFormat",
+    "ScoreTransform",
     "Service",
     "Step",
     "Table",
+    "ToolSource",
     "Trace",
     "Trigger",
+    "VerdictTransform",
     "VerificationResult",
     "Verifier",
 ]

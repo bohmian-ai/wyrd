@@ -1,0 +1,38 @@
+# A code step answers in the standard code_review format with two findings;
+# the requirement only checks that the review ran.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: reports-findings
+  version: 1.0.0
+spec:
+  description: The answer is reviewed and its findings reported.
+  inputs:
+    answer: {type: json}
+  steps:
+    - id: review
+      action:
+        kind: code
+        entrypoint: review
+        inputs: {answer: inputs.answer}
+        source:
+          inline: |
+            def review(answer):
+                return {
+                    "format": "code_review", "version": 1,
+                    "summary": "The answer is " + str(answer) + ".",
+                    "coverage": {"complete": True, "limitations": []},
+                    "findings": [{
+                        "id": "F-1", "severity": "medium", "confidence": "high",
+                        "title": "Unexplained answer", "explanation": "No working is shown.",
+                        "locations": [], "evidence": [], "remediation": None,
+                    }, {
+                        "id": "F-2", "severity": "low", "confidence": "medium",
+                        "title": "Unrounded answer", "explanation": "The answer is not rounded.",
+                        "locations": [], "evidence": [], "remediation": None,
+                    }],
+                }
+  requirements:
+    - id: reviewed
+      statement: The review covered the answer
+      check: {kind: assert, path: steps.review.output.coverage.complete, operator: equals, expected: true}

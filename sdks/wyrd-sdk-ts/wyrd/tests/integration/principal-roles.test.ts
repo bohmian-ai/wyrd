@@ -11,9 +11,12 @@ import { z } from "zod";
 
 import { Bifrost, Cards, Principals, WyrdClient, WyrdState } from "wyrd-ai";
 import type {
+  CardLookupResponse,
+  RelatedCardsResponse,
   AccessOperation,
   AccessSummary,
   CreateRoleBindingRequest,
+  PermissionScope,
   PrincipalKind,
   PrincipalSummary,
 } from "wyrd-ai";
@@ -161,6 +164,19 @@ test("a role filter pages this tenants holders with their counts", async ({ serv
   }
 });
 
+test("a role name outside the role-name rule is refused wherever a role is created", async ({ server }) => {
+  // Role names are lowercase letters, digits and underscores; a hyphen is refused with its stable code, and nothing is stored.
+  const principals = await Principals.connect();
+  await expect(principals.putRole("ledger-reader", { operations: READS })).rejects.toMatchObject({
+    code: "WYRD_SPEC_400_VALIDATION",
+  });
+  expect((await principals.list({ role: "ledger-reader" })).principals).toEqual([]);
+  // The harness seeds roles through the same rule, so it can never store one that API-key sign-in then reads as corrupt.
+  expect(() => server.scopedApiKey("ledger-reader", ["cards:read"])).toThrow(/role name must match/);
+  const key = server.scopedApiKey("ledger_reader_seeded", ["cards:read"]);
+  expect(await WyrdClient.connect({ credential: key }).accessToken()).toEqual(expect.any(String));
+});
+
 test("a role nobody holds lists no one", async () => {
   const nobody = await (await Principals.connect()).list({ role: "no_such_role" });
   expect(nobody.principals).toEqual([]);
@@ -186,6 +202,56 @@ test("a built in role refuses a new description", async () => {
   await expect(
     (await Principals.connect()).putRole("viewer", { operations: READS, description: "Mine now" }),
   ).rejects.toMatchObject({ code: "WYRD_SPEC_400_VALIDATION" });
+});
+
+test("roles page by name prefix and resolve beyond the first page", async () => {
+  const principals = await Principals.connect();
+  const names = Array.from({ length: 55 }, (_, index) => `zz_page_${String(index).padStart(2, "0")}`);
+  for (const name of names) {
+    await principals.putRole(name, { operations: READS });
+  }
+
+  const first = await principals.roles({ q: "ZZ_PAGE_" });
+  expect(first.roles).toHaveLength(50);
+  const after = first.next_cursor ?? undefined;
+  expect(after).toBeDefined();
+  const rest = await principals.roles({ q: "zz_page_", after });
+  expect([...first.roles, ...rest.roles].map((role) => role.name)).toEqual(names);
+  expect(rest.next_cursor).toBeNull();
+
+  await expect(principals.roles({ q: "zz_", after })).rejects.toMatchObject({ code: "WYRD_SPEC_400_VALIDATION" });
+
+  const exact = await principals.roles({ name: "zz_page_54" });
+  expect(exact.roles.map((role) => role.name)).toEqual(["zz_page_54"]);
+  const edited = await principals.putRole("zz_page_54", {
+    operations: READS,
+    description: "Edited beyond the first page",
+  });
+  expect(edited.description).toBe("Edited beyond the first page");
+});
+
+test("every grant page carries the complete permissions", async () => {
+  const { principal } = await issue("paged-grants");
+  const principals = await Principals.connect();
+  await principals.putRole("paged_reader", { operations: READS });
+  for (let family = 0; family < 50; family += 1) {
+    await principals.bind({
+      subject: { principal: { id: principal, kind: "service" } },
+      role: "paged_reader",
+      scope: { card: { family: { kind: "Prompt", name: `ledger-${String(family).padStart(2, "0")}` } } },
+    });
+  }
+  await principals.bind(bindAll(principal, "service", "editor"));
+
+  const page = await principals.access(principal);
+  expect(page.grants).toHaveLength(50);
+  expect(page.grants.map((grant) => grant.role)).not.toContain("editor");
+  const later = await principals.access(principal, { after: page.next_cursor ?? undefined });
+  expect(later.next_cursor).toBeNull();
+  const editor = later.grants.at(-1);
+  expect(editor?.role).toBe("editor");
+  expect(later.permissions).toEqual(page.permissions);
+  expect(page.permissions).toEqual(expect.arrayContaining([...(editor?.permissions ?? [])]));
 });
 
 test("users manage personal keys", async ({ server }) => {
@@ -334,4 +400,132 @@ test("a family bound viewer reads only that family", async ({ bundle: _ }) => {
   expect((await own.list({ kind: "Verifier" })).items.map((card) => card.name)).toEqual(["code-review"]);
   expect(await own.get(payments)).toMatchObject({ metadata: { name: "code-review" } });
   await expect(own.get(other)).rejects.toMatchObject({ code: "WYRD_REGISTRY_404_CARD_NOT_FOUND" });
+});
+
+test("the card inventory counts only readable versions", async ({ server }) => {
+  const admin = await Cards.connect();
+  const one = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review.yaml")));
+  const other = declared(await admin.declareFromPath(fixture("cards/repository_declaration/unrelated.yaml")));
+  const two = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review-2.yaml")));
+  const principals = await Principals.connect();
+  const reader = async (name: string, card: PermissionScope): Promise<Cards> => {
+    const created = await principals.createServicePrincipal({ name, assignments: [{ role: "viewer", scope: card }] });
+    return Cards.connect({ client: WyrdClient.connect({ credential: created.credential }) });
+  };
+  const uids = (cards: readonly { readonly card_uid: string }[]): string[] => cards.map((card) => card.card_uid);
+
+  const family = await (
+    await reader("inventory-family", { card: { family: { kind: "Verifier", name: "code-review" } } })
+  ).inventory();
+  expect(family.counts).toEqual([{ kind: "Verifier", count: 2 }]);
+  expect(uids(family.recent)).toEqual([two.uid, one.uid]);
+  const version = await (
+    await reader("inventory-version", { card: { version: { kind: "Verifier", name: "code-review", uid: one.uid } } })
+  ).inventory();
+  expect(version.counts).toEqual([{ kind: "Verifier", count: 1 }]);
+  expect(uids(version.recent)).toEqual([one.uid]);
+  const all = await admin.inventory();
+  const listed = await admin.list({ kind: "Verifier", include_prerelease: true, limit: 200 });
+  expect(all.counts.find((count) => count.kind === "Verifier")?.count).toBe(listed.items.length);
+  const ours = [two.uid, other.uid, one.uid];
+  expect(uids(all.recent).filter((uid) => ours.includes(uid))).toEqual(ours);
+
+  const none = await Cards.connect({
+    client: WyrdClient.connect({ credential: server.scopedApiKey("inventory_no_cards", ["executions:read"]) }),
+  });
+  await expect(none.inventory()).rejects.toMatchObject(DENIED);
+  const outsider = await (
+    await Cards.connect({
+      client: WyrdClient.connect({
+        credential: server.bootstrapServiceInTenant(server.seedTenant("inventory-other"), ["admin"], "inventory-admin"),
+      }),
+    })
+  ).inventory();
+  expect(outsider.counts.some((count) => count.kind === "Verifier")).toBe(false);
+  expect(uids(outsider.recent).filter((uid) => ours.includes(uid))).toEqual([]);
+});
+
+test("the card lookup returns only live readable cards", async ({ server }) => {
+  const admin = await Cards.connect();
+  const one = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review.yaml")));
+  const two = declared(await admin.declareFromPath(fixture("cards/repository_declaration/code-review-2.yaml")));
+  const other = declared(await admin.declareFromPath(fixture("cards/repository_declaration/unrelated.yaml")));
+  const missing = { kind: "Verifier", name: "code-review", version: "9.9.9" } as const;
+  const names = (response: CardLookupResponse | RelatedCardsResponse): string[] =>
+    response.items.map((item) => `${item.card.name}@${item.card.version}`);
+  const principals = await Principals.connect();
+  const created = await principals.createServicePrincipal({
+    name: "lookup-family",
+    assignments: [{ role: "viewer", scope: { card: { family: { kind: "Verifier", name: "code-review" } } } }],
+  });
+  const family = await Cards.connect({ client: WyrdClient.connect({ credential: created.credential }) });
+
+  const found = await family.lookup({ refs: [two, other, one, missing], include_inbound: true });
+  expect(names(found)).toEqual(["code-review@1.0.0", "code-review@2.0.0"]);
+  expect(found.items.map((item) => [item.spec, item.inbound_refs])).toEqual([
+    [undefined, []],
+    [undefined, []],
+  ]);
+
+  const byUid = { uids: [other.uid], include_spec: true };
+  const own = await admin.lookup(byUid);
+  expect(names(own)).toEqual(["unrelated-check@1.0.0"]);
+  expect(own.items[0]?.spec).toMatchObject({ description: "Lives beside wyrd.toml but no Repository selects it." });
+  await admin.delete(other);
+  expect((await admin.lookup(byUid)).items).toEqual([]);
+  expect(names(await admin.lookup({ refs: [two, other, one] }))).toEqual(["code-review@1.0.0", "code-review@2.0.0"]);
+
+  // A Prompt reader never learns the Agent that references it; an exact Prompt reader who may read Agents does.
+  const prompt = declared(await admin.declareFromPath(fixture("cards/ui_cards/support-reply-1.1.0.yaml")));
+  const agent = declared(await admin.declareFromPath(fixture("cards/ui_cards/reply-agent.yaml")));
+  const readerOf = async (name: string, scopes: PermissionScope[]) => {
+    const reader = await principals.createServicePrincipal({
+      name,
+      assignments: scopes.map((scope) => ({ role: "viewer", scope })),
+    });
+    return Cards.connect({ client: WyrdClient.connect({ credential: reader.credential }) });
+  };
+  const users = {
+    card_ref: prompt,
+    direction: "inbound",
+    kinds: [],
+    include_spec: false,
+    include_inbound: false,
+    cursor: null,
+  } as const;
+  const uses = { ...users, card_ref: agent, direction: "outbound", kinds: ["Prompt"], include_spec: true } as const;
+  const promptReader = await readerOf("lookup-prompt-family", [
+    { card: { family: { kind: "Prompt", name: "support-reply" } } },
+  ]);
+  const seen = await promptReader.lookup({ refs: [prompt], uids: [agent.uid], include_inbound: true });
+  expect(seen.items.map((item) => [item.card.name, item.inbound_refs, item.more_inbound])).toEqual([
+    ["support-reply", [], undefined],
+  ]);
+  expect((await promptReader.related(users)).items).toEqual([]);
+  expect((await promptReader.related(uses)).items).toEqual([]);
+  const exact = await readerOf("lookup-prompt-version", [
+    { card: { version: { kind: "Prompt", name: "support-reply", uid: prompt.uid } } },
+    { card: { family: { kind: "Agent", name: "reply-agent" } } },
+  ]);
+  const referred = await exact.lookup({ refs: [prompt], include_inbound: true });
+  expect(referred.items[0]?.inbound_refs?.map((source) => source.uid)).toEqual([agent.uid]);
+  const page = await exact.related(users);
+  expect([names(page), page.next_cursor]).toEqual([["reply-agent@1.0.0"], null]);
+  // A Card read names only what the Card references: the Prompt's read never lists the Agent paged above.
+  expect((await exact.get(prompt)).relationships).toEqual({});
+  expect((await exact.get(agent)).relationships?.outbound_refs?.map((edge) => edge.ref.name)).toEqual([
+    "support-reply",
+  ]);
+  const prompts = await admin.related(uses);
+  expect(names(prompts)).toEqual(["support-reply@1.1.0"]);
+  expect(prompts.items[0]?.spec).toBeTruthy();
+
+  const none = await Cards.connect({
+    client: WyrdClient.connect({ credential: server.scopedApiKey("lookup_no_cards", ["executions:read"]) }),
+  });
+  await expect(none.lookup({ refs: [one] })).rejects.toMatchObject(DENIED);
+  await expect(none.related(users)).rejects.toMatchObject(DENIED);
+  await expect(admin.lookup({ refs: Array.from({ length: 1001 }, () => one) })).rejects.toMatchObject({
+    code: "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE",
+  });
 });

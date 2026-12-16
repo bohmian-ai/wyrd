@@ -90,6 +90,7 @@ async fn journey_author_save_load_run() {
             tool_concurrency_cap: Some(2),
             session_recent_limit: Some(20),
             timeout_ms: Some(9_000),
+            ..AgentRunConfigSpec::default()
         },
     ] {
         let mut authored = card.clone();

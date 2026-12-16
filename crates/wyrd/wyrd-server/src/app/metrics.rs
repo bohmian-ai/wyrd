@@ -141,6 +141,9 @@ pub const VERIFICATION_CAPABILITY_UP: &str = "wyrd_verification_capability_up";
 /// Unexpected verification capability exits that were restarted, by `capability`.
 pub const VERIFICATION_CAPABILITY_RESTARTS_TOTAL: &str =
     "wyrd_verification_capability_restarts_total";
+/// Citation Index lookups, by `outcome`: `memory_hit`, `storage_hit`, or
+/// `extracted`.
+pub const CITATION_INDEX_LOOKUPS_TOTAL: &str = "wyrd_citation_index_lookups_total";
 /// Operator deliveries currently holding an Operator permit in this process.
 pub const OPERATOR_ACTIVE_DISPATCHES: &str = "wyrd_operator_active_dispatches";
 /// Settled Operator delivery attempts, by `outcome`.

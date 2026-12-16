@@ -274,6 +274,7 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
                     calls.insert(&call.id, &call.function.name);
                     parts.push(GooglePart::FunctionCall {
                         function_call: GoogleFunctionCall {
+                            id: None,
                             name: call.function.name.clone(),
                             args: super::arguments_value(call),
                         },
@@ -296,7 +297,12 @@ fn conversation(messages: &[OpenAiChatMessage]) -> Vec<GoogleContent> {
                 (
                     "user",
                     vec![GooglePart::FunctionResponse {
-                        function_response: GoogleFunctionResponse { name, response },
+                        function_response: GoogleFunctionResponse {
+                            id: None,
+                            name,
+                            response,
+                            parts: Vec::new(),
+                        },
                     }],
                 )
             }

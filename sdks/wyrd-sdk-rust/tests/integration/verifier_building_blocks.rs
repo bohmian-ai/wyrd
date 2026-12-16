@@ -13,8 +13,9 @@
 //! calls the Card, Bifrost, and code tools at once and then finishes. Scripted
 //! answer texts also fail the reader's provider, schema, and deadline and the
 //! code step and check; scoped and delegated principals exercise every tool
-//! grant. `handbook-desk`'s judges mount an uploaded, extracted Artifact
-//! and cite the line `fs.read` returned.
+//! grant. `handbook-desk`'s judges mount an uploaded Artifact
+//! and cite the line `fs.read` returned. `quote-desk`'s judge quotes a text
+//! file sent as a File and as a registered Artifact's file.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -49,6 +50,10 @@ const WAIT: Duration = Duration::from_secs(90);
 /// The judge's Verdict for an answer naming no scripted case: passed, citing
 /// the answer text.
 const FOLLOWS: &str = r#"{"outcome":"passed","reason":"within the policy","citations":[{"slot":"answer","locator":{"json_pointer":"/text"}}]}"#;
+
+/// [`FOLLOWS`] as the built-in `verdict` format spells it: that format
+/// requires every citation to carry `quote`, here `null` for no highlight.
+const FOLLOWS_PLAIN: &str = r#"{"outcome":"passed","reason":"within the policy","citations":[{"slot":"answer","locator":{"json_pointer":"/text"},"quote":null}]}"#;
 
 /// The judge's Verdict for an answer containing `REFUSE-POLICY`: failed,
 /// citing the answer text.
@@ -111,14 +116,16 @@ async fn fail_reader(upstream: &MockServer, marker: &str, response: ResponseTemp
         .await;
 }
 
-/// One assistant tool call of `tool` with JSON `arguments`, as the model
-/// returns it: under the provider-facing name, which spells the dotted wire
-/// name with underscores.
+/// One assistant tool call of selected `tool` with JSON `arguments`, as the
+/// model returns it: through the `wyrd_tool` control.
 pub(crate) fn tool_call(id: &str, tool: &str, arguments: &Value) -> Value {
     json!({
         "id": id,
         "type": "function",
-        "function": { "name": tool.replace('.', "_"), "arguments": arguments.to_string() },
+        "function": {
+            "name": "wyrd_tool",
+            "arguments": json!({ "tool": tool, "arguments": arguments }).to_string(),
+        },
     })
 }
 
@@ -237,22 +244,70 @@ fn notes() -> Value {
         .into()
 }
 
-/// Script both `evidence-reduction` Agents in both modes: `DIRECT` asks for
-/// one `fs.read` per note in one turn, `CODE` for one `code.run` of
-/// [`REDUCE`]; either way the tool-result turn answers [`OVER`], the step as
-/// its hits and the check as a failed Verdict citing that note with the same
-/// hits as data.
-async fn script_reduction(upstream: &MockServer) {
+/// The `evidence-reduction` check's failed Verdict once `request` carries
+/// its tool results, with [`OVER`] as data, citing by reference the evidence
+/// they returned for that note: the references the `CODE` program printed,
+/// or in `DIRECT` mode those of the evidence search's matches.
+fn cite_over_limit(request: &wiremock::Request) -> ResponseTemplate {
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+    let mut references = Vec::new();
+    for message in body["messages"].as_array().into_iter().flatten() {
+        let Some(result) = message["content"]
+            .as_str()
+            .filter(|_| message["role"] == "tool")
+            .and_then(|content| serde_json::from_str::<Value>(content).ok())
+        else {
+            continue;
+        };
+        if let Some(output) = result["output"].as_str() {
+            let printed: Value = serde_json::from_str(output).unwrap_or(Value::Null);
+            references.extend(
+                printed["references"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        let matches = result["matches"].as_array().into_iter().flatten();
+        references.extend(matches.map(|found| found["reference"].clone()));
+    }
+    let citations: Vec<Value> = references
+        .into_iter()
+        .map(|reference| json!({"reference": reference, "quote": null}))
+        .collect();
     let verdict = json!({
         "outcome": "failed", "reason": "one note is over the limit",
-        "citations": [{"slot": "notes", "locator": {"json_pointer": format!("/{OVER}")}}],
-        "data": {"hits": [OVER]},
+        "citations": citations, "data": {"hits": [OVER]},
     });
-    let finals = [
-        ("REDUCE-STEP", json!({"hits": [OVER]}).to_string()),
-        ("REDUCE-CHECK", verdict.to_string()),
-    ];
-    let reads: Vec<Value> = (1..=20)
+    completion(json!({ "role": "assistant", "content": verdict.to_string() }))
+}
+
+/// Script both `evidence-reduction` Agents in both modes: `DIRECT` asks in
+/// one turn for one `fs.read` per note and the evidence search [`REDUCE`]
+/// makes, `CODE` for one `code.run` of [`REDUCE`]; either way the tool-result turn answers
+/// [`OVER`], the step as its hits and the check through
+/// [`cite_over_limit`].
+async fn script_reduction(upstream: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("REDUCE-STEP"))
+        .and(body_string_contains(r#""role":"tool""#))
+        .respond_with(completion(
+            json!({ "role": "assistant", "content": json!({"hits": [OVER]}).to_string() }),
+        ))
+        .with_priority(1)
+        .mount(upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_string_contains("REDUCE-CHECK"))
+        .and(body_string_contains(r#""role":"tool""#))
+        .respond_with(cite_over_limit)
+        .with_priority(1)
+        .mount(upstream)
+        .await;
+    let mut reads: Vec<Value> = (1..=20)
         .map(|index| {
             tool_call(
                 &format!("call-read-{index}"),
@@ -261,22 +316,17 @@ async fn script_reduction(upstream: &MockServer) {
             )
         })
         .collect();
+    reads.push(tool_call(
+        "call-search",
+        "fs.search",
+        &json!({"query": "OVER-LIMIT", "path": format!("/inputs/notes/{OVER}.json"), "view": "evidence"}),
+    ));
     let code = [tool_call(
         "call-code",
         TOOLS[2],
         &json!({ "source": REDUCE }),
     )];
-    for (marker, content) in finals {
-        Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .and(body_string_contains(marker))
-            .and(body_string_contains(r#""role":"tool""#))
-            .respond_with(completion(
-                json!({ "role": "assistant", "content": content }),
-            ))
-            .with_priority(1)
-            .mount(upstream)
-            .await;
+    for marker in ["REDUCE-STEP", "REDUCE-CHECK"] {
         for (mode, calls) in [("DIRECT", &reads[..]), ("CODE", &code[..])] {
             Mock::given(method("POST"))
                 .and(path("/v1/chat/completions"))
@@ -314,7 +364,7 @@ static SCORED: std::sync::LazyLock<Value> =
 async fn score(upstream: &MockServer, marker: &str, data: &Value, priority: u8) {
     let verdict = json!({
         "outcome": "passed", "reason": "scored", "data": data,
-        "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}}],
+        "citations": [{"slot": "answer", "locator": {"json_pointer": "/text"}, "quote": null}],
     });
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
@@ -353,7 +403,8 @@ fn review(text: &str, refund: u32, trace: Option<&str>) -> Inputs {
 fn answer_text() -> [Citation; 1] {
     [Citation {
         slot: "answer".parse().expect("slot name"),
-        locator: Locator::JsonPointer("/text".to_owned()),
+        locator: Some(Locator::JsonPointer("/text".to_owned())),
+        quote: None,
     }]
 }
 
@@ -473,8 +524,12 @@ impl PolicyDesk {
                     "id": "call-read-policy",
                     "type": "function",
                     "function": {
-                        "name": "fs_extract",
-                        "arguments": "{\"path\":\"/inputs/policy.pdf\",\"output_path\":\"/work/policy.json\"}",
+                        "name": "wyrd_tool",
+                        "arguments": json!({
+                            "tool": "fs.extract",
+                            "arguments": {"path": "/inputs/policy.pdf", "output_path": "/work/policy.json"},
+                        })
+                        .to_string(),
                     },
                 }],
             })))
@@ -504,7 +559,7 @@ impl PolicyDesk {
         }
         script_reduction(&upstream).await;
         answer(&upstream, "Claim:", FOLLOWS, 4).await;
-        answer(&upstream, "Judge whether", FOLLOWS, 4).await;
+        answer(&upstream, "Judge whether", FOLLOWS_PLAIN, 4).await;
         score(
             &upstream,
             "BAD-DATA",
@@ -660,7 +715,7 @@ impl PolicyDesk {
         let called: Vec<Value> = investigate
             .tool_calls
             .iter()
-            .map(|call| serde_json::to_value(call.tool).expect("the tool serializes"))
+            .map(|call| serde_json::to_value(&call.tool).expect("the tool serializes"))
             .collect();
         assert_eq!(called, TOOLS.map(|tool| json!(tool)), "{question}");
         for (call, tool) in investigate.tool_calls.iter().zip(TOOLS) {
@@ -736,7 +791,7 @@ impl PolicyDesk {
                 );
                 (
                     serde_json::to_value(call.recipient).expect("the recipient serializes"),
-                    serde_json::to_value(call.tool).expect("the tool serializes"),
+                    serde_json::to_value(&call.tool).expect("the tool serializes"),
                     call.error.is_none(),
                 )
             })
@@ -809,7 +864,7 @@ async fn policy_review_runs_every_action_and_check_kind() {
     let tools: Vec<Value> = rules
         .tool_calls
         .iter()
-        .map(|call| serde_json::to_value(call.tool).expect("the tool serializes"))
+        .map(|call| serde_json::to_value(&call.tool).expect("the tool serializes"))
         .collect();
     assert_eq!(tools, [json!("fs.extract")]);
     let facts = step(&desk.deployment, &result, "answer-facts").await;
@@ -1412,41 +1467,33 @@ async fn trace_check_judges_span_order_and_attributes() {
     desk.deployment.shutdown().await;
 }
 
-/// A judge whose output is not a closed Verdict, or whose pass cites a
-/// location the original answer does not have, leaves `follows-policy`
-/// inconclusive with its reason; neither counts as a pass.
+/// A judge whose output is not a closed Verdict leaves `follows-policy`
+/// inconclusive with its reason, never a pass. A pass citing a location the
+/// original answer does not have keeps its judgment: the bad reference is
+/// rejected with its reason, visible in the result and its details, and is
+/// never accepted as evidence.
 ///
 /// # Panics
-/// Panics when a review is refused or the judged outcome differs.
+/// Panics when a review is refused, the judged outcome differs, or the
+/// rejected citation is missing or accepted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the repository-managed Postgres journey lifecycle"]
 async fn invalid_judge_verdicts_are_inconclusive() {
     let desk = PolicyDesk::start().await;
 
-    for marker in ["JUDGE-MALFORMED", "JUDGE-FOREIGN-CITE"] {
-        let result = desk
-            .review(review(
-                &format!("{marker}: refunds follow our policy."),
-                50,
-                None,
-            ))
-            .await;
-
-        let judged = requirement(&result, "follows-policy");
-        assert_eq!(
-            judged.outcome,
-            RequirementOutcome::Inconclusive,
-            "{marker}: {judged:?}"
-        );
-        assert!(!judged.reason.is_empty(), "{marker}: it says why");
-        assert_eq!(
-            result.outcome.verdict,
-            VerificationVerdict::Inconclusive,
-            "{marker}"
-        );
-    }
-    let result = desk.review(review("JUDGE-MALFORMED", 50, None)).await;
+    let result = desk
+        .review(review(
+            "JUDGE-MALFORMED: refunds follow our policy.",
+            50,
+            None,
+        ))
+        .await;
     let malformed = requirement(&result, "follows-policy");
+    assert_eq!(
+        malformed.outcome,
+        RequirementOutcome::Inconclusive,
+        "{malformed:?}"
+    );
     assert!(
         malformed
             .reason
@@ -1454,6 +1501,43 @@ async fn invalid_judge_verdicts_are_inconclusive() {
             && !malformed.reason.contains("not a verdict"),
         "{malformed:?}"
     );
+    assert_eq!(result.outcome.verdict, VerificationVerdict::Inconclusive);
+
+    let result = desk
+        .review(review(
+            "JUDGE-FOREIGN-CITE: refunds follow our policy.",
+            50,
+            None,
+        ))
+        .await;
+    let foreign = Citation {
+        slot: "answer".parse().expect("slot name"),
+        locator: Some(Locator::JsonPointer("/note".to_owned())),
+        quote: None,
+    };
+    let judged = requirement(&result, "follows-policy");
+    assert_eq!(
+        (
+            judged.outcome,
+            judged.reason.as_str(),
+            judged.citations.len()
+        ),
+        (RequirementOutcome::Passed, "see the note", 0),
+        "{judged:?}"
+    );
+    let details = desk.deployment.details(result.execution_id).await;
+    for rejected in [
+        &judged.rejected_citations,
+        &checked(&details, "follows-policy")
+            .result
+            .rejected_citations,
+    ] {
+        let [rejected] = &rejected[..] else {
+            panic!("one rejected citation: {rejected:?}");
+        };
+        assert_eq!(rejected.citation, foreign);
+        assert!(rejected.reason.contains("has no location"), "{rejected:?}");
+    }
     desk.deployment.shutdown().await;
 }
 
@@ -1495,8 +1579,9 @@ async fn judge_repairs_an_invalid_verdict() {
 }
 
 /// The code check's valid failed Verdict fails `names-the-policy` citing the
-/// answer; a malformed Verdict, a citation of a slot the Verifier declares
-/// no input for, forbidden host access, and a check outliving the code
+/// answer; a citation of a slot the Verifier declares no input for is
+/// rejected with its reason without changing the code's judgment; a
+/// malformed Verdict, forbidden host access, and a check outliving the code
 /// deadline are each inconclusive with their reason.
 ///
 /// # Panics
@@ -1514,12 +1599,22 @@ async fn code_check_fails_with_citations_and_is_inconclusive_otherwise() {
     );
     assert_eq!(failed.outcome.verdict, VerificationVerdict::Failed);
 
-    for text in [
-        "CODE-MALFORMED",
-        "CODE-FOREIGN-CITE",
-        "CODE-FORBIDDEN",
-        "CODE-SPIN",
-    ] {
+    let foreign = desk.review(review("CODE-FOREIGN-CITE", 50, None)).await;
+    let named = requirement(&foreign, "names-the-policy");
+    assert_eq!(
+        (named.outcome, named.citations.len()),
+        (RequirementOutcome::Passed, 0),
+        "{named:?}"
+    );
+    let [rejected] = &named.rejected_citations[..] else {
+        panic!("one rejected citation: {named:?}");
+    };
+    assert_eq!(
+        (rejected.citation.slot.as_str(), rejected.reason.as_str()),
+        ("receipt", "slot receipt is not evidence this check reaches")
+    );
+
+    for text in ["CODE-MALFORMED", "CODE-FORBIDDEN", "CODE-SPIN"] {
         let result = desk.review(review(text, 50, None)).await;
 
         let named = requirement(&result, "names-the-policy");
@@ -1725,7 +1820,7 @@ fn leaves(records: &[ToolCallRecord]) -> Vec<(Value, Option<String>, u64)> {
     records
         .iter()
         .filter(|record| {
-            serde_json::to_value(record.tool).expect("the tool serializes") == json!("fs.read")
+            serde_json::to_value(&record.tool).expect("the tool serializes") == json!("fs.read")
         })
         .map(|record| {
             (
@@ -1745,7 +1840,7 @@ fn tools_for(records: &[ToolCallRecord], recipient: ToolRecipient) -> Vec<Value>
     records
         .iter()
         .filter(|record| record.recipient == recipient)
-        .map(|record| serde_json::to_value(record.tool).expect("the tool serializes"))
+        .map(|record| serde_json::to_value(&record.tool).expect("the tool serializes"))
         .collect()
 }
 
@@ -1801,7 +1896,8 @@ async fn code_mode_reduces_evidence_and_preserves_citations() {
     let code = reduce(&desk, "CODE").await;
     let cited = [Citation {
         slot: "notes".parse().expect("slot name"),
-        locator: Locator::JsonPointer(format!("/{OVER}")),
+        locator: Some(Locator::JsonPointer(format!("/{OVER}"))),
+        quote: None,
     }];
     let hits = json!({"hits": [OVER]});
 
@@ -1858,7 +1954,7 @@ async fn code_mode_reduces_evidence_and_preserves_citations() {
         );
         assert_eq!(
             tools_for(direct, ToolRecipient::Model),
-            reads,
+            [reads.clone(), vec![json!("fs.search")]].concat(),
             "{position} direct"
         );
         assert_eq!(
@@ -1899,7 +1995,9 @@ async fn code_mode_reduces_evidence_and_preserves_citations() {
         .map(|request| String::from_utf8_lossy(&request.body).into_owned())
         .any(|body| body.contains(": CODE") && body.contains("kept."));
     assert!(!replayed, "no note reaches the model in code mode");
-    let printed = format!(r#"{{\\\"hits\\\": [\\\"{OVER}\\\"], \\\"matches\\\": 1}}"#);
+    let printed = format!(
+        r#"{{\\\"hits\\\": [\\\"{OVER}\\\"], \\\"matches\\\": 1, \\\"references\\\": [\\\"ref-"#
+    );
     for marker in ["REDUCE-STEP: CODE", "REDUCE-CHECK: CODE"] {
         let turn = desk
             .upstream
@@ -2794,9 +2892,9 @@ pub(crate) fn grants(tool_scope: Value) -> [Value; 5] {
     ]
 }
 
-/// The handbook judge's reply to `request`: first a `fs.read` of its mount,
-/// then, once that read is back, a pass citing the one read line that holds
-/// a `MARKER-` on the slot the read named. A missing or failed read, a wrong
+/// The handbook judge's reply to `request`: first an evidence-view `fs.read`
+/// of its mount, then, once that read is back, a pass citing by its issued
+/// reference, and quoting whole, the one unit that holds a `MARKER-`. A missing or failed read, a wrong
 /// call ID or path, or no single marked line answers no Verdict.
 fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
     let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
@@ -2805,7 +2903,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
         let call = tool_call(
             "call-handbook",
             "fs.read",
-            &json!({ "path": "/inputs/handbook.json" }),
+            &json!({ "path": "/inputs/handbook.md", "view": "evidence" }),
         );
         return completion(json!({ "role": "assistant", "content": null, "tool_calls": [call] }));
     };
@@ -2827,7 +2925,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
         output["path"].as_str(),
         &marked[..],
     ) {
-        (Some("call-handbook"), Some("/inputs/handbook.json"), [unit]) => {
+        (Some("call-handbook"), Some("/inputs/handbook.md"), [unit]) => {
             let text = unit["text"].as_str().unwrap_or_default();
             let marker = text[text.find("MARKER-").unwrap_or_default()..]
                 .trim_end_matches('.')
@@ -2835,7 +2933,7 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
             json!({
                 "outcome": "passed",
                 "reason": format!("the handbook names {marker}"),
-                "citations": [{ "slot": output["sources"][0], "locator": unit["locator"] }],
+                "citations": [{ "reference": unit["reference"], "quote": text }],
             })
             .to_string()
         }
@@ -2844,11 +2942,12 @@ fn judge_handbook(request: &wiremock::Request) -> ResponseTemplate {
     completion(json!({ "role": "assistant", "content": content }))
 }
 
-/// Python's uploaded-Artifact Service journey, from Rust: an extracted
-/// `staff-handbook` upload holds a fresh marker only in its file; both
-/// `handbook-desk` judges mount the prepared extraction, read it with
-/// `fs.read`, and pass citing the marked line on its attachment slot, with no
-/// other tool offered and the unselected file never reaching the model.
+/// Python's uploaded-Artifact Service journey, from Rust: a `staff-handbook`
+/// upload holds a fresh marker only in its file and gains no generated
+/// files; both `handbook-desk` judges mount the original Markdown, read it
+/// with `fs.read`, and pass citing the marked line on its attachment slot, with no
+/// tool offered beyond the three controls and the unselected file never
+/// reaching the model.
 ///
 /// # Panics
 /// Panics when the upload, registration, or a verification fails, or a judge
@@ -2892,19 +2991,22 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
         ..ArtifactSpec::default()
     };
     let handbook = cards
-        .upload_artifact(source.path(), metadata, spec, true)
+        .upload_artifact(source.path(), metadata, spec)
         .await
         .expect("the handbook uploads");
     let files = cards
         .list_artifacts(wyrd_ai::cards::CardSelector::exact(handbook))
         .await
         .expect("the inventory reads");
-    assert!(
-        files
-            .artifacts
-            .iter()
-            .any(|file| file.relative_path.as_str() == "extracted/handbook.md.json"),
-        "{files:?}"
+    let paths: Vec<&str> = files
+        .artifacts
+        .iter()
+        .map(|file| file.relative_path.as_str())
+        .collect();
+    assert_eq!(
+        paths,
+        ["handbook.md", "rota.txt"],
+        "only the originals are published"
     );
     let desk = declare(&cards, "cards/uploaded_artifacts/handbook-desk.yaml").await;
     let bundle = pull(&cards, &desk.root).await;
@@ -2938,9 +3040,17 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
             "{citation:?}"
         );
         assert!(
-            matches!(citation.locator, Locator::Lines { .. }),
+            matches!(citation.locator, Some(Locator::Lines { .. })),
             "{citation:?}"
         );
+        assert!(
+            citation
+                .quote
+                .as_deref()
+                .is_some_and(|quote| quote.contains(&marker)),
+            "the line the file holds once is the stored highlight: {citation:?}"
+        );
+        assert!(judged.rejected_citations.is_empty(), "{judged:?}");
     }
     let judges: Vec<Value> = upstream
         .received_requests()
@@ -2957,11 +3067,112 @@ async fn uploaded_artifacts_are_reused_by_service_judges() {
             .flatten()
             .filter_map(|tool| tool["function"]["name"].as_str())
             .collect();
-        assert_eq!(tools, ["fs_read"]);
+        assert_eq!(
+            tools,
+            ["wyrd_search_tools", "wyrd_describe_tool", "wyrd_tool"]
+        );
         assert!(!body["messages"][0].to_string().contains(&marker));
         assert!(
             !body.to_string().contains("rota"),
             "unselected files stay out"
+        );
+    }
+    deployment.shutdown().await;
+}
+
+/// The `quote-judge`'s Verdict: the notes' one unique sentence quoted from
+/// the whole file and across its first two lines, and the line the notes
+/// repeat quoted from the whole file.
+const QUOTES: &str = r#"{"outcome":"passed","reason":"the notes say so","citations":[{"slot":"notes","locator":null,"quote":"Unique sentence."},{"slot":"notes","locator":{"lines":{"start":1,"end":2}},"quote":"Unique sentence.\nRepeated line."},{"slot":"notes","locator":null,"quote":"Repeated line."}]}"#;
+
+/// A judge quotes an ordinary text file, sent once as an uploaded File and
+/// once as the same file of a registered Artifact: the stored result keeps
+/// the quote of the sentence the file holds once, from the whole file and
+/// from a line range, and records the quote of its repeated line as rejected
+/// for occurring more than once, beside the exact file it pinned.
+///
+/// # Panics
+/// Panics when a declaration or verification fails, or a stored citation or
+/// pinned file differs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn text_file_quotes_are_stored_with_the_verdict() {
+    use wyrd_ai::verify::ArtifactRef;
+
+    let upstream = MockServer::start().await;
+    answer(&upstream, "QUOTE JUDGE", QUOTES, 1).await;
+    let deployment = Deployment::start_with(
+        WyrdTestServer::builder()
+            .with_verification_runtime_for_test()
+            .with_gateway_provider_root_for_test(
+                upstream.uri().parse().expect("upstream URL parses"),
+            ),
+    )
+    .await;
+    configure_gateway(&deployment.admin()).await;
+    let cards = deployment.cards().await;
+    let notes = declare(&cards, "cards/text_quotes/quote-notes.yaml")
+        .await
+        .root;
+    let desk = declare(&cards, "cards/text_quotes/quote-desk.yaml").await;
+    let bundle = pull(&cards, &desk.root).await;
+    let state = WyrdState::from_path_with(
+        bundle.path().join("bundle"),
+        deployment.service_client(&desk.root).await,
+    )
+    .expect("bundle loads offline");
+
+    let quoted = |locator: Option<Locator>, quote: &str| Citation {
+        slot: "notes".parse().expect("slot name"),
+        locator,
+        quote: Some(quote.to_owned()),
+    };
+    let file = fixture("cards/text_quotes/notes.txt");
+    let bytes = std::fs::read(&file).expect("the notes read");
+    let uploaded = json!({
+        "kind": "file",
+        "sha256": wyrd_spec::auth::Sha256Hex::digest(&bytes).to_string(),
+        "size_bytes": bytes.len(),
+        "format": "text",
+        "filename": "notes.txt",
+    });
+    let registered = json!({ "kind": "artifact", "artifact": notes, "path": "notes.txt" });
+    for (input, pinned) in [
+        (Input::from(File::path(file)), uploaded),
+        (
+            Input::from(ArtifactRef::new(notes, Some("notes.txt".to_owned()))),
+            registered,
+        ),
+    ] {
+        let result = state
+            .run()
+            .observe()
+            .verify("quote-review", input)
+            .await
+            .expect("the judge runs");
+        let judged = requirement(&result, "notes-quoted");
+        assert_eq!(judged.outcome, RequirementOutcome::Passed, "{judged:#?}");
+        assert_eq!(
+            judged.citations,
+            [
+                quoted(None, "Unique sentence."),
+                quoted(
+                    Some(Locator::Lines { start: 1, end: 2 }),
+                    "Unique sentence.\nRepeated line."
+                ),
+            ],
+            "the quotes the file holds once are stored: {judged:#?}"
+        );
+        let [repeated] = &judged.rejected_citations[..] else {
+            panic!("one rejected citation: {judged:#?}");
+        };
+        assert_eq!(repeated.citation, quoted(None, "Repeated line."));
+        assert!(repeated.reason.contains("more than once"), "{repeated:?}");
+        let details = deployment.details(result.execution_id).await;
+        assert_eq!(
+            serde_json::to_value(&details.outcome.evidence).expect("evidence encodes"),
+            json!({ "notes": pinned }),
+            "the quoted file is the one pinned"
         );
     }
     deployment.shutdown().await;
@@ -3036,4 +3247,365 @@ async fn file_inputs_use_shared_uploads() {
         );
     }
     desk.deployment.shutdown().await;
+}
+
+/// Raw document journeys against the repository Postgres server.
+mod pg_tests {
+    use super::*;
+
+    /// Decode the tool results the PDF judge actually received, in call order.
+    ///
+    /// # Panics
+    /// Panics when a tool message does not contain structured JSON.
+    fn pdf_tool_results(body: &Value) -> Vec<Value> {
+        body["messages"]
+            .as_array()
+            .expect("the judge receives messages")
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| {
+                serde_json::from_str(message["content"].as_str().expect("tool result text"))
+                    .expect("tool result JSON")
+            })
+            .collect()
+    }
+
+    /// Request one call per turn, then cite the read unit matching the search hit.
+    /// A nested program prints that unit itself. Refusals yield no citation.
+    ///
+    /// # Panics
+    /// Panics when a judge request or a printed unit is malformed.
+    fn judge_raw_pdf(request: &wiremock::Request, calls: &[Value]) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).expect("judge request");
+        let returned = pdf_tool_results(&body);
+        if let Some(call) = calls.get(returned.len()) {
+            return completion(
+                json!({ "role": "assistant", "content": null, "tool_calls": [call] }),
+            );
+        }
+        let cite = |unit: &Value| json!({ "reference": unit["reference"], "quote": unit["text"] });
+        let citation = match &returned[..] {
+            [found, read] => read["units"].as_array().and_then(|units| {
+                units
+                    .iter()
+                    .find(|unit| unit["source"] == found["matches"][0]["source"])
+                    .map(cite)
+            }),
+            [code] => code["output"].as_str().map(|printed| {
+                cite(&serde_json::from_str(printed).expect("the program prints the matching unit"))
+            }),
+            _ => None,
+        };
+        let citations: Vec<Value> = citation.into_iter().collect();
+        let verdict =
+            json!({ "outcome": "passed", "reason": "the policy says so", "citations": citations });
+        completion(json!({ "role": "assistant", "content": verdict.to_string() }))
+    }
+
+    /// Run one raw-PDF verification and return just that judge's upstream requests.
+    ///
+    /// # Panics
+    /// Panics when the verify is refused or a request is malformed.
+    async fn verify_raw_pdf(
+        upstream: &MockServer,
+        state: &WyrdState,
+        verifier: &str,
+        policy: Input,
+        calls: Vec<Value>,
+    ) -> (VerificationResult, Vec<Value>) {
+        let judge = Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_string_contains("FS JUDGE"))
+            .respond_with(move |request: &wiremock::Request| judge_raw_pdf(request, &calls))
+            .mount_as_scoped(upstream)
+            .await;
+        let inputs = Inputs::named([("judge", Input::from(json!({}))), ("policy", policy)]);
+        let result = state
+            .run()
+            .observe()
+            .verify(verifier, inputs)
+            .await
+            .expect("the judge runs");
+        let requests = judge
+            .received_requests()
+            .await
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).expect("judge request"))
+            .collect();
+        (result, requests)
+    }
+
+    /// Python's raw-PDF journey, from Rust: an uploaded PDF holding a fresh
+    /// marker gains no generated files, and `raw-pdf-desk-check`'s judge, which
+    /// may only search and read, finds the raw `/inputs/policy.pdf` page on its
+    /// first tool call, reads it, and passes the required citation naming page 2
+    /// with the marked line quoted, whether the PDF arrives as the uploaded
+    /// Artifact or as a File. Nested calls cite the same page. Denied tools,
+    /// missing paths and undeclared tools disclose no marker or citation.
+    ///
+    /// # Panics
+    /// Panics when the upload, registration, or a verification fails, or a
+    /// judgment, tool record, or model request differs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raw_pdf_is_searched_read_and_cited_without_extraction() {
+        use std::hash::{BuildHasher as _, RandomState};
+        use wyrd_ai::cards::{ArtifactSpec, CardSelector, Metadata};
+        use wyrd_ai::verify::ArtifactRef;
+
+        let upstream = MockServer::start().await;
+        let deployment = Deployment::start_with(
+            WyrdTestServer::builder()
+                .with_verification_runtime_for_test()
+                .with_gateway_provider_root_for_test(
+                    upstream.uri().parse().expect("upstream URL parses"),
+                ),
+        )
+        .await;
+        configure_gateway(&deployment.admin()).await;
+        let cards = deployment.cards().await;
+        let marker = format!("MARKER-{:016x}", RandomState::new().hash_one(0_u8));
+        let pdf = std::fs::read_to_string(fixture("cards/artifact_workspaces/marked-policy.pdf"))
+            .expect("the marked policy is ASCII")
+            .replace("MARKER-0000000000000000", &marker);
+        let source = TempDir::new().expect("source directory creates");
+        let file = source.path().join("policy.pdf");
+        std::fs::write(&file, &pdf).expect("policy writes");
+        let metadata: Metadata =
+            serde_json::from_value(json!({ "name": "raw-policy", "version": "1.0.0" }))
+                .expect("metadata parses");
+        let spec = ArtifactSpec {
+            artifact_kind: "file".to_owned(),
+            ..ArtifactSpec::default()
+        };
+        let policy = cards
+            .upload_artifact(source.path(), metadata, spec)
+            .await
+            .expect("the policy uploads");
+        let inventory = cards
+            .list_artifacts(CardSelector::exact(policy.clone()))
+            .await
+            .expect("the inventory reads");
+        let files: Vec<(&str, i64)> = inventory
+            .artifacts
+            .iter()
+            .map(|each| (each.relative_path.as_str(), each.size_bytes))
+            .collect();
+        assert_eq!(
+            files,
+            [(
+                "policy.pdf",
+                i64::try_from(pdf.len()).expect("the size fits")
+            )],
+            "only the original"
+        );
+        let registered = cards
+            .get(CardSelector::exact(policy.clone()))
+            .await
+            .expect("the policy reads");
+        let wyrd_ai::Spec::Artifact(artifact) = registered.spec else {
+            panic!("the uploaded policy is an Artifact");
+        };
+        assert!(
+            artifact.metadata.is_empty(),
+            "no extraction report: {artifact:?}"
+        );
+        let desk = declare(&cards, "cards/artifact_workspaces/raw-pdf-desk.yaml").await;
+        let bundle = pull(&cards, &desk.root).await;
+        let state_as = |key: String| {
+            WyrdState::from_path_with(bundle.path().join("bundle"), deployment.client(&key))
+                .expect("bundle loads offline")
+        };
+        let judge = state_as(
+            deployment
+                .granted_key("raw_pdf_judge", &grants(json!("all")))
+                .await,
+        );
+        let denied = state_as(
+            deployment
+                .granted_key("raw_pdf_denied", &grants(json!({ "tool": "fs.list" })))
+                .await,
+        );
+        let search_read = |path: &str| {
+            vec![
+                tool_call(
+                    "call-search",
+                    "fs.search",
+                    &json!({ "query": "escalate", "path": path, "view": "evidence" }),
+                ),
+                tool_call(
+                    "call-read",
+                    "fs.read",
+                    &json!({ "path": path, "view": "evidence" }),
+                ),
+            ]
+        };
+        let mounted = "/inputs/policy.pdf";
+        let cited = Citation {
+            slot: "policy".parse().expect("slot name"),
+            locator: Some(Locator::Page(2)),
+            quote: Some(format!("Outages escalate with code {marker}.")),
+        };
+        let check = "raw-pdf-desk-check";
+        for input in [
+            Input::from(ArtifactRef::new(policy.clone(), None)),
+            Input::from(ArtifactRef::new(policy.clone(), None)),
+            Input::from(File::path(file.clone())),
+        ] {
+            let (result, requests) =
+                verify_raw_pdf(&upstream, &judge, check, input, search_read(mounted)).await;
+            let judged = requirement(&result, "supported");
+            assert_eq!(result.outcome.verdict, VerificationVerdict::Passed);
+            assert_eq!(judged.outcome, RequirementOutcome::Passed, "{judged:#?}");
+            assert_eq!(
+                judged.citations,
+                std::slice::from_ref(&cited),
+                "{judged:#?}"
+            );
+            assert!(judged.rejected_citations.is_empty(), "{judged:?}");
+            let details = deployment.details(result.execution_id).await;
+            assert_eq!(
+                tools_for(
+                    &checked(&details, "supported").tool_calls,
+                    ToolRecipient::Model
+                ),
+                [json!("fs.search"), json!("fs.read")]
+            );
+            let [first, searched, answered] = &requests[..] else {
+                panic!("the judge searches, reads, and answers: {requests:#?}");
+            };
+            assert!(
+                !first.to_string().contains(&marker),
+                "only a tool shows the marker"
+            );
+            let [found] = &pdf_tool_results(searched)[..] else {
+                panic!("the first tool call returned: {searched}");
+            };
+            let [hit] = &found["matches"].as_array().expect("search matches")[..] else {
+                panic!("one page matches: {found}");
+            };
+            assert_eq!(hit["path"], mounted);
+            assert_eq!(
+                hit["source"],
+                json!({ "slot": "policy", "locator": { "page": 2 } })
+            );
+            assert!(
+                hit["text"].as_str().expect("passage").contains(&marker),
+                "{hit}"
+            );
+            let [_, read] = &pdf_tool_results(answered)[..] else {
+                panic!("the second tool call returned: {answered}");
+            };
+            assert_eq!(read["units"][1]["source"], hit["source"]);
+            assert!(
+                requests
+                    .iter()
+                    .all(|body| !body.to_string().contains("fs.extract")),
+                "no extraction tool is offered or called"
+            );
+        }
+
+        let source = "import json
+path = '/inputs/policy.pdf'
+found = await call_tool('fs.search', {'query': 'escalate', 'path': path, 'view': 'evidence'})
+read = await call_tool('fs.read', {'path': path, 'view': 'evidence'})
+page = found['matches'][0]['source']
+[unit] = [unit for unit in read['units'] if unit['source'] == page]
+print(json.dumps(unit))";
+        let (result, requests) = verify_raw_pdf(
+            &upstream,
+            &judge,
+            "raw-pdf-desk-code",
+            Input::from(ArtifactRef::new(policy, None)),
+            vec![tool_call(
+                "call-code",
+                "code.run",
+                &json!({"source": source}),
+            )],
+        )
+        .await;
+        let judged = requirement(&result, "supported");
+        assert_eq!(
+            result.outcome.verdict,
+            VerificationVerdict::Passed,
+            "{judged:#?}"
+        );
+        assert_eq!(judged.citations, [cited]);
+        assert!(judged.rejected_citations.is_empty());
+        let details = deployment.details(result.execution_id).await;
+        let records = &checked(&details, "supported").tool_calls;
+        assert_eq!(
+            tools_for(records, ToolRecipient::Model),
+            [json!("code.run")]
+        );
+        assert_eq!(
+            tools_for(records, ToolRecipient::Code),
+            [json!("fs.search"), json!("fs.read")]
+        );
+        assert!(
+            records.iter().all(|call| call.error.is_none()),
+            "{records:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|body| !body.to_string().contains("fs.extract"))
+        );
+
+        for (state, calls, code, rule) in [
+            (&denied, search_read(mounted), DENIED, None),
+            (
+                &judge,
+                search_read("/inputs/missing.pdf"),
+                "WYRD_SPEC_400_VALIDATION",
+                Some("workspace_missing"),
+            ),
+            (
+                &judge,
+                vec![tool_call(
+                    "call-extract",
+                    "fs.extract",
+                    &json!({"path": mounted, "output_path": "/work/policy.json"}),
+                )],
+                "WYRD_AGENT_404_TOOL_NOT_IN_AGENT",
+                None,
+            ),
+        ] {
+            let expected = calls.len();
+            let (result, requests) = verify_raw_pdf(
+                &upstream,
+                state,
+                check,
+                Input::from(File::path(file.clone())),
+                calls,
+            )
+            .await;
+            let judged = requirement(&result, "supported");
+            assert_eq!(result.outcome.verdict, VerificationVerdict::Inconclusive);
+            assert_eq!(
+                judged.outcome,
+                RequirementOutcome::Inconclusive,
+                "{judged:#?}"
+            );
+            assert!(judged.citations.is_empty(), "{judged:?}");
+            let returned = pdf_tool_results(requests.last().expect("the judge was asked"));
+            assert_eq!(returned.len(), expected, "{returned:?}");
+            for refusal in returned {
+                assert_eq!(refusal["code"], code, "{refusal}");
+                assert_eq!(refusal["details"]["rule"].as_str(), rule, "{refusal}");
+            }
+            assert!(
+                requests
+                    .iter()
+                    .all(|body| !body.to_string().contains(&marker)),
+                "no refused path hands the marker to the model"
+            );
+            assert!(
+                !serde_json::to_string(judged)
+                    .expect("requirement serializes")
+                    .contains(&marker),
+                "no refused path hands the marker to the caller"
+            );
+        }
+        deployment.shutdown().await;
+    }
 }

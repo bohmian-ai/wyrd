@@ -52,7 +52,8 @@ mod pg_tests {
         name: &'static str,
         arguments: JsonValue,
     ) -> Result<CallToolRequestParams, McpJourneyError> {
-        Ok(CallToolRequestParams::new(name).with_arguments(
+        Ok(crate::connectivity::operation(
+            name,
             arguments
                 .as_object()
                 .ok_or("arguments are an object")?
@@ -176,8 +177,7 @@ mod pg_tests {
             Ok(result) => redacted(&result),
         };
         assert!(
-            rendered.contains("WYRD_OPERATOR_400_INVALID_CONNECTION")
-                && !rendered.contains(SECRETS[1]),
+            rendered.contains("invalid_arguments") && !rendered.contains(SECRETS[1]),
             "malformed arguments are refused without echo: {rendered}"
         );
 
@@ -257,7 +257,7 @@ mod pg_tests {
         let writer_client =
             ().serve_with_lifecycle(transport(&server, api_key(&writer)?, None)?, discover())
                 .await?;
-        let tools = writer_client.list_all_tools().await?;
+        let tools = crate::connectivity::offered(&writer_client).await?;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         assert!(names.contains(&"operator_connections.list"), "{names:?}");
         assert!(!names.contains(&"operator_connections.create"), "{names:?}");
@@ -276,8 +276,8 @@ mod pg_tests {
             }
         };
         assert!(
-            rendered.contains("WYRD_PERMISSION_403_DENIED_RBAC"),
-            "naming a write tool anyway is the stable permission refusal: {rendered}"
+            rendered.contains("operation_unavailable"),
+            "naming a write operation anyway is refused as unavailable: {rendered}"
         );
         writer_client.cancel().await?;
         Ok(())

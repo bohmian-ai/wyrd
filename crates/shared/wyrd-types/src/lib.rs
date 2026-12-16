@@ -7,6 +7,7 @@
 
 #![deny(missing_docs)]
 
+pub mod dtype;
 pub mod schema;
 pub mod timestamp;
 pub mod variant;

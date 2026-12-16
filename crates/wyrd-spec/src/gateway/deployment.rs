@@ -111,17 +111,23 @@ impl ProviderAdapter {
     /// This is the typed capability source: deployment validation, request
     /// preparation, and the published operation-support table all agree with
     /// it. `OpenAI`-protocol adapters carry every `OpenAI` operation natively;
-    /// Anthropic and Google adapters carry Chat Completions only. Jev alone
-    /// carries [`GatewayOperation::SystemOne`], plus Chat Completions as a
+    /// Anthropic and Vertex adapters carry Chat Completions only; Gemini
+    /// also carries [`GatewayOperation::Decisions`]. Jev alone carries
+    /// [`GatewayOperation::SystemOne`], plus Chat Completions as a
     /// pass-through whose last user message is the typed Jev request; it
     /// never streams, embeds, or calls tools.
     #[must_use]
     pub const fn serves(&self, operation: GatewayOperation) -> bool {
         match self {
-            Self::OpenAi | Self::OpenAiCompatible { .. } => {
-                !matches!(operation, GatewayOperation::SystemOne)
-            }
-            Self::Anthropic | Self::Gemini | Self::Vertex { .. } => {
+            Self::OpenAi | Self::OpenAiCompatible { .. } => !matches!(
+                operation,
+                GatewayOperation::SystemOne | GatewayOperation::Decisions
+            ),
+            Self::Gemini => matches!(
+                operation,
+                GatewayOperation::ChatCompletions | GatewayOperation::Decisions
+            ),
+            Self::Anthropic | Self::Vertex { .. } => {
                 matches!(operation, GatewayOperation::ChatCompletions)
             }
             Self::Jev => matches!(
@@ -612,6 +618,17 @@ mod tests {
         let jev = decode(json!({"name": "jev", "adapter": "jev", "auth": "none"}));
         assert!(jev.serves(GatewayOperation::SystemOne));
         assert!(!jev.serves(GatewayOperation::Embeddings));
+        assert!(!jev.serves(GatewayOperation::Decisions));
+        for adapter in ["openai", "anthropic"] {
+            assert_eq!(
+                with("capabilities", json!(["decisions"]), json!(adapter)),
+                Err("capabilities".to_owned()),
+                "{adapter} serves no Decisions"
+            );
+        }
+        let gemini = decode(json!({"name": "gemini", "adapter": "gemini", "auth": "none"}));
+        assert!(gemini.serves(GatewayOperation::Decisions));
+        assert!(!gemini.serves(GatewayOperation::SystemOne));
     }
 
     /// Proves credential-provider matching follows the adapter, never the

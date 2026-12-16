@@ -150,6 +150,9 @@ pub(crate) struct PreparedAppend {
     pub tenant: DataTenantId,
     pub table: TableRef,
     pub prepared_bytes: usize,
+    /// Canonical logical bytes metered on the preparation CPU lane for this
+    /// append's slices (`0` for excluded system/storage tables).
+    pub metered_bytes: u64,
     pub slices: PreparedSliceSet,
     pub reservation: InflightFrameReservation,
     pub memory: Option<ScribeMemoryLease>,
@@ -442,6 +445,9 @@ pub(crate) struct PreparedSlice {
     pub rows: RecordBatch,
     pub wal_append: PreparedWalAppend,
     pub memtable_bytes: usize,
+    /// Canonical logical usage metered once on the preparation CPU lane, or
+    /// `None` for tables excluded from ingress metering.
+    pub usage: Option<crate::usage::UsageSummary>,
 }
 
 /// Folds one Arrow array's logical bytes into `digest` and its length.
@@ -488,7 +494,8 @@ fn digest_array_data(
 }
 
 /// Reports whether `name` is a managed column a legitimate retry restamps
-/// with a fresh value: the request and ingestion-time columns.
+/// with a fresh value: the request, ingestion-time, and per-row identity
+/// columns.
 ///
 /// The managed correlation columns are not volatile: an honest retry of one
 /// accepted batch carries the same workload, subject, Run, and account pair,
@@ -719,12 +726,38 @@ pub(crate) fn prepare_append(
         },
         encoders,
     );
-    let (slices, prepared_bytes) = match slices_result {
+    let (mut slices, prepared_bytes) = match slices_result {
         Ok(result) => result,
         Err(error) => {
             notify_completion(&mut durable_ack, &error);
             return Err(error);
         }
+    };
+    let metered_bytes = if crate::usage::usage_source(tenant, &table).is_some() {
+        let PreparedSliceSet::Materialized(materialized) = &mut slices;
+        let mut total_bytes = 0_u64;
+        for slice in materialized.iter_mut() {
+            match crate::usage::meter_rows(tenant, &table, std::slice::from_ref(&slice.rows)) {
+                Ok(summary) => {
+                    if let Some(ref s) = summary {
+                        for entry in &s.entries {
+                            total_bytes = total_bytes.saturating_add(entry.bytes);
+                        }
+                    }
+                    slice.usage = summary;
+                }
+                Err(error) => {
+                    let err = ScribeError::Internal {
+                        detail: format!("meter prepared append rows: {error}"),
+                    };
+                    notify_completion(&mut durable_ack, &err);
+                    return Err(err);
+                }
+            }
+        }
+        total_bytes
+    } else {
+        0
     };
     if let Err(error) = memory.transfer_category(MemoryCategory::Prepared) {
         notify_completion(&mut durable_ack, &error);
@@ -737,6 +770,7 @@ pub(crate) fn prepare_append(
         tenant,
         table,
         prepared_bytes,
+        metered_bytes,
         slices,
         reservation,
         memory: Some(memory),
@@ -851,6 +885,7 @@ fn prepare_slice(
         rows,
         wal_append,
         memtable_bytes,
+        usage: None,
     })
 }
 thread_local! {
@@ -1388,9 +1423,9 @@ mod tests {
     /// Volatile server columns do not alter retained logical payload identity,
     /// and accepted correlation does.
     ///
-    /// A fresh request id and ingestion time keep the identity of the same
-    /// rows, while a changed user value or a changed workload is a different
-    /// batch.
+    /// A fresh request id, ingestion time, and per-row `wyrd_row_id` keep the
+    /// identity of the same rows, while a changed user value or a changed
+    /// workload is a different batch.
     ///
     /// # Panics
     ///
@@ -1400,18 +1435,30 @@ mod tests {
     fn logical_identity_ignores_server_receipt_columns_only() {
         /// One stamped row for the identity comparisons: `value` is the user
         /// payload and `workload` the stable accepted correlation, both of
-        /// which the identity binds, while `request` and `receipt` fill the
-        /// volatile `wyrd_request_id` and `wyrd_ingested_at` columns it skips.
+        /// which the identity binds, while `request`, `receipt`, and `row_id`
+        /// fill the volatile `wyrd_request_id`, `wyrd_ingested_at`, and
+        /// `wyrd_row_id` columns it skips.
         ///
         /// # Panics
         ///
         /// Panics when the arrays do not build a batch of the declared schema.
-        fn rows(value: i64, workload: &str, request: &str, receipt: i64) -> RecordBatch {
+        fn rows(
+            value: i64,
+            workload: &str,
+            request: &str,
+            receipt: i64,
+            row_id: [u8; 16],
+        ) -> RecordBatch {
             let schema = Arc::new(Schema::new(vec![
                 Field::new("value", DataType::Int64, false),
                 Field::new(WORKLOAD_CARD_UID, DataType::Utf8, true),
                 Field::new(WYRD_REQUEST_ID, DataType::Utf8, false),
                 Field::new(WYRD_INGESTED_AT, DataType::Int64, false),
+                Field::new(
+                    wyrd_spec::vala::WYRD_ROW_ID,
+                    DataType::FixedSizeBinary(16),
+                    false,
+                ),
             ]));
             RecordBatch::try_new(
                 schema,
@@ -1420,16 +1467,20 @@ mod tests {
                     Arc::new(StringArray::from(vec![workload])),
                     Arc::new(StringArray::from(vec![request])),
                     Arc::new(Int64Array::from(vec![receipt])),
+                    Arc::new(
+                        arrow::array::FixedSizeBinaryArray::try_from_iter(std::iter::once(row_id))
+                            .expect("row id array"),
+                    ),
                 ],
             )
             .expect("identity batch")
         }
 
         let identity = |rows: RecordBatch| logical_data_identity(&rows).expect("identity");
-        let first = identity(rows(7, "s1", "request-a", 10));
-        assert_eq!(first, identity(rows(7, "s1", "request-b", 20)));
-        assert_ne!(first, identity(rows(8, "s1", "request-c", 30)));
-        assert_ne!(first, identity(rows(7, "s2", "request-a", 10)));
+        let first = identity(rows(7, "s1", "request-a", 10, [1_u8; 16]));
+        assert_eq!(first, identity(rows(7, "s1", "request-b", 20, [2_u8; 16])));
+        assert_ne!(first, identity(rows(8, "s1", "request-c", 30, [3_u8; 16])));
+        assert_ne!(first, identity(rows(7, "s2", "request-a", 10, [1_u8; 16])));
     }
 
     /// The WAL payload is an Arrow stream within its bound that Arrow reads back.

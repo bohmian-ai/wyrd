@@ -317,9 +317,13 @@ async fn sandbox_reaches_only_its_mounts() {
 /// # Errors
 /// Returns the mount or sandbox [`BlockError`]; files written before a
 /// failure stay and keep counting.
-async fn write(sandbox: &Sandbox, workspace: &Workspace, source: &str) -> Result<(), BlockError> {
-    let _writer = workspace.writer().await;
-    let mounts = workspace.mounts()?;
+async fn write(
+    sandbox: &Sandbox,
+    workspace: &Arc<Workspace>,
+    source: &str,
+) -> Result<(), BlockError> {
+    let writer = workspace.writer().await;
+    let mounts = writer.mounts()?;
     sandbox
         .exec(
             DataTenantId::new_v7(),
@@ -351,17 +355,19 @@ async fn workspace_writes_share_one_budget() {
         ..HostedLimits::default()
     };
     let sandbox = start(limits).await;
-    let workspace = Workspace::materialize(
-        vec![Staged {
-            path: "/inputs/a.bin".to_owned(),
-            bytes: vec![0; 4],
-            format: None,
-            sources: std::collections::BTreeSet::new(),
-        }],
-        limits,
-        None,
-    )
-    .expect("workspace");
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![Staged {
+                path: "/inputs/a.bin".to_owned(),
+                bytes: vec![0; 4],
+                format: None,
+                sources: std::collections::BTreeSet::new(),
+            }],
+            limits,
+            None,
+        )
+        .expect("workspace"),
+    );
     let put = |name: &str, size: usize, then: &str| {
         format!("from pathlib import Path\nPath('/work/{name}').write_text('x' * {size})\n{then}")
     };
@@ -382,9 +388,7 @@ async fn workspace_writes_share_one_budget() {
         write(&sandbox, &workspace, &d),
     );
     assert_eq!(usize::from(left.is_ok()) + usize::from(right.is_ok()), 1);
-    let work = workspace.mounts().expect("mounts")[1]
-        .host_path()
-        .to_owned();
+    let work = workspace.work_dir();
     let held: u64 = std::fs::read_dir(&work)
         .expect("work")
         .map(|entry| entry.expect("entry").metadata().expect("meta").len())
@@ -396,20 +400,22 @@ async fn workspace_writes_share_one_budget() {
     );
 
     // Inputs leave 20 bytes of scratch, so /work gets 12 of its 16.
-    let tight = Workspace::materialize(
-        vec![Staged {
-            path: "/inputs/a.bin".to_owned(),
-            bytes: vec![0; 12],
-            format: None,
-            sources: std::collections::BTreeSet::new(),
-        }],
-        HostedLimits {
-            scratch_max_bytes: 24,
-            ..limits
-        },
-        None,
-    )
-    .expect("workspace");
+    let tight = Arc::new(
+        Workspace::materialize(
+            vec![Staged {
+                path: "/inputs/a.bin".to_owned(),
+                bytes: vec![0; 12],
+                format: None,
+                sources: std::collections::BTreeSet::new(),
+            }],
+            HostedLimits {
+                scratch_max_bytes: 24,
+                ..limits
+            },
+            None,
+        )
+        .expect("workspace"),
+    );
     assert!(write(&sandbox, &tight, &put("a", 13, "")).await.is_err());
     write(&sandbox, &tight, &put("a", 12, ""))
         .await
@@ -417,7 +423,7 @@ async fn workspace_writes_share_one_budget() {
 
     // A writer cancelled mid-call frees the writer lock; whatever it wrote
     // still counts, and the next writer gets only what is left.
-    let fresh = Workspace::materialize(Vec::new(), limits, None).expect("workspace");
+    let fresh = Arc::new(Workspace::materialize(Vec::new(), limits, None).expect("workspace"));
     let cancelled = tokio::time::timeout(
         Duration::from_secs(3),
         Box::pin(write(
@@ -1222,4 +1228,365 @@ async fn prewarmed_workers_are_charged_and_reaped_under_pressure() {
         (idle.len() == 2 && idle.iter().all(|pid| !warm.contains(pid))).then_some(())
     })
     .await;
+}
+
+/// Dropping a sandbox operation while Monty's real blocking mount worker is
+/// paused inside host I/O keeps the exclusive `/work` lock and prevents root
+/// recycling until the blocking worker finishes, while leaving the single CPU
+/// lane free for other Python operations; resuming the worker completes
+/// cleanup and allows safe root reuse.
+///
+/// # Panics
+/// Panics when the single CPU lane is blocked during mount servicing, a queued
+/// writer overtakes the cancelled mount job, the root recycles early, or
+/// cleanup and reuse fail after resuming.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn cancelled_mount_write_holds_workspace_and_frees_cpu_lane() {
+    use futures_util::FutureExt as _;
+
+    let limits = HostedLimits {
+        monty_min_workers: 0,
+        work_write_max_bytes: 128,
+        scratch_max_bytes: 256,
+        ..HostedLimits::default()
+    };
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let process = ProcessResources::new(NonZeroUsize::MIN, 16 << 30, 16 << 30);
+    let scratch = process.scratch().clone();
+    let pool = Workspaces::new(limits, &process, scratch_dir.path().to_owned());
+    let sandbox = Sandbox::start(worker(), limits, &process)
+        .await
+        .expect("pool starts");
+    assert_eq!(sandbox.runnable_turns(), 1);
+
+    let workspace = Arc::new(pool.open_empty_for_test().expect("workspace opens"));
+    let first_root = workspace
+        .work_dir()
+        .parent()
+        .expect("workspace root")
+        .to_path_buf();
+    let mounts = workspace.mounts().expect("mounts");
+
+    let (mut entered_rx, release_tx) = park_mount(&sandbox);
+    let envelopes = Envelopes::default();
+    let mut paused = Box::pin(sandbox.exec(
+        DataTenantId::new_v7(),
+        "from pathlib import Path\nPath('/work/a.txt').write_text('hello')".to_owned(),
+        Vec::new(),
+        mounts,
+        far(),
+        Some(&workspace),
+        None,
+        &envelopes,
+    ));
+
+    tokio::select! {
+        _ = &mut paused => panic!("mount write ended before barrier"),
+        entered = &mut entered_rx => entered.expect("blocking mount job entered"),
+    }
+
+    // Mount servicing holds no CPU lane: another Python operation runs on the
+    // single effective CPU while the mount job is blocked.
+    assert_eq!(sandbox.runnable_turns(), 1);
+    let other = run(&sandbox, "def f():\n    return 7", "f", json!({}))
+        .await
+        .expect("other operation uses the free CPU lane");
+    assert_eq!(other.value, json!(7));
+
+    // Queue a replacement writer, then cancel the awaiting sandbox future.
+    let mut queued_writer = Box::pin(workspace.writer());
+    assert!(
+        queued_writer.as_mut().now_or_never().is_none(),
+        "writer queues behind active mount write"
+    );
+    drop(paused);
+    assert!(
+        queued_writer.as_mut().now_or_never().is_none(),
+        "cancelled mount write still owns exclusive workspace access"
+    );
+    drop(queued_writer);
+
+    // Drop our last handle to `workspace`: only the cancelled blocking mount
+    // job still owns it, so its root cannot recycle and its 5-byte admission
+    // stays charged.
+    drop(workspace);
+    assert_eq!(scratch.used(), 5, "admitted write stays charged");
+    let separate = pool.open_empty_for_test().expect("fresh workspace opens");
+    assert_ne!(
+        separate.work_dir().parent().expect("root"),
+        first_root,
+        "paused cancelled workspace root must not recycle early"
+    );
+
+    // Release the blocking mount job: host I/O finishes, the owner drops, the
+    // root empties into the free list, and scratch returns to zero.
+    let returned = scratch.changed();
+    tokio::pin!(returned);
+    returned.as_mut().enable();
+    release_tx.send(()).expect("release mount worker");
+    tokio::time::timeout(Duration::from_secs(10), returned)
+        .await
+        .expect("workspace recycled");
+    assert_eq!(scratch.used(), 0);
+
+    // Keep `separate` alive so the free list holds only `first_root`.
+    let reused = Arc::new(pool.open_empty_for_test().expect("reused workspace opens"));
+    assert_eq!(
+        reused.work_dir().parent().expect("root"),
+        first_root,
+        "cleaned root returns to the pool for reuse"
+    );
+    assert!(
+        !reused.work_dir().join("a.txt").exists(),
+        "recycled root is empty"
+    );
+    let reused_mounts = reused.mounts().expect("reused mounts");
+    let (value, _) = sandbox
+        .exec(
+            DataTenantId::new_v7(),
+            "from pathlib import Path\nPath('/work/ok.txt').write_text('ok')\nPath('/work/ok.txt').read_text()"
+                .to_owned(),
+            Vec::new(),
+            reused_mounts,
+            far(),
+            Some(&reused),
+            None,
+            &envelopes,
+        )
+        .await
+        .expect("reused workspace serves subsequent Python writes");
+    assert_eq!(value.py_repr(), "'ok'");
+    drop(separate);
+}
+
+/// Park the next real filesystem call after it acquires workspace access.
+#[cfg(feature = "test-support")]
+fn park_mount(
+    sandbox: &Sandbox,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    sandbox.pause_next_mount_for_test(move || {
+        entered_tx.send(()).expect("test awaits mount entry");
+        release_rx.recv().expect("test releases mount worker");
+    });
+
+    (entered_rx, release_tx)
+}
+
+/// Python mutations serialize with native writers, while reads share access.
+///
+/// # Panics
+/// Panics if a native replacement can race either operation or Python observes stale bytes.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn python_mount_access_serializes_native_replacement() {
+    use futures_util::FutureExt as _;
+    let limits = HostedLimits::default();
+    let process = roomy();
+    let pool = Workspaces::new(limits, &process, std::env::temp_dir());
+    let sandbox = Sandbox::start(worker(), limits, &process)
+        .await
+        .expect("sandbox");
+    let workspace = Arc::new(pool.open_empty_for_test().expect("workspace"));
+    let envelopes = Envelopes::default();
+    sandbox
+        .exec(
+            DataTenantId::new_v7(),
+            "from pathlib import Path\nPath('/work/a.txt').write_text('old')".to_owned(),
+            Vec::new(),
+            workspace.mounts().expect("mounts"),
+            far(),
+            Some(&workspace),
+            None,
+            &envelopes,
+        )
+        .await
+        .expect("seed");
+    for (code, shared, expected) in [
+        (
+            r"from pathlib import Path
+p = Path('/work/b.txt')
+Path('/work/a.txt').rename(p)
+with open('/work/b.txt', 'a') as f:
+    f.write('!')
+before = p.read_text()
+p.write_text('x')
+before + p.read_text()",
+            false,
+            "'old!x'",
+        ),
+        (
+            "from pathlib import Path\np = Path('/work/b.txt')\ns = p.read_text()\np.unlink()\ns",
+            true,
+            "'x'",
+        ),
+    ] {
+        let (entered, release) = park_mount(&sandbox);
+        let mut execution = Box::pin(sandbox.exec(
+            DataTenantId::new_v7(),
+            code.to_owned(),
+            Vec::new(),
+            workspace.mounts().expect("mounts"),
+            far(),
+            Some(&workspace),
+            None,
+            &envelopes,
+        ));
+        tokio::select! {
+            _ = &mut execution => panic!("Python ended before mounted IO"),
+            ready = entered => ready.expect("worker entered"),
+        }
+        assert_eq!(workspace.reader().now_or_never().is_some(), shared);
+        assert!(workspace.writer().now_or_never().is_none());
+        release.send(()).expect("resume IO");
+        assert_eq!(
+            execution.await.expect("Python completes").0.py_repr(),
+            expected
+        );
+    }
+    assert!(!workspace.work_dir().join("b.txt").exists());
+    let _writer = workspace
+        .writer()
+        .now_or_never()
+        .expect("native writer proceeds");
+}
+
+/// A serviced mounted read charges its parent-held reply graph to process
+/// memory across the resume lane wait, frees workspace access before waiting,
+/// releases its charge on delivery or cancellation independently of worker PID
+/// telemetry, and stops busy without resuming Python when process memory
+/// refuses the reply.
+///
+/// # Panics
+/// Panics when workspace access stays blocked after mount I/O, reply memory is
+/// uncharged or leaked on delivery or cancellation, refusal resumes Python, or
+/// recovery fails after releasing holds.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn mounted_reply_memory_follows_resume_and_cancellation() {
+    use std::future::Future as _;
+    use std::task::Poll;
+
+    use futures_util::FutureExt as _;
+    use monty_types::{MontyObject, unstable};
+    use wyrd_runtime::resources::Workload;
+
+    let limits = HostedLimits {
+        monty_min_workers: 0,
+        ..HostedLimits::default()
+    };
+    let scratch_dir = tempfile::tempdir().expect("scratch dir");
+    let process = ProcessResources::new(NonZeroUsize::MIN, 16 << 30, 16 << 30);
+    let memory = process.memory().clone();
+    let lanes = process.workloads().lanes().clone();
+    let sandbox = Sandbox::start(worker(), limits, &process)
+        .await
+        .expect("pool starts");
+    assert_eq!(sandbox.runnable_turns(), 1);
+
+    let payload: Vec<u8> = (0u8..251).cycle().take(64 * 1024).collect();
+    let expected_value = MontyObject::bytes(payload.clone());
+    let expected_reply = u64::try_from(unstable::graph_parts(&expected_value).0.decoded_size())
+        .expect("reply footprint fits in u64");
+    let workspace = Arc::new(
+        Workspace::materialize(
+            vec![Staged {
+                path: "/inputs/blob.bin".to_owned(),
+                bytes: payload,
+                format: None,
+                sources: std::collections::BTreeSet::new(),
+            }],
+            limits,
+            ScratchRoot {
+                dir: scratch_dir.path().to_owned(),
+                ledger: process.scratch().clone(),
+            },
+        )
+        .expect("workspace"),
+    );
+
+    let non_worker_bytes = || loop {
+        let before = sandbox.worker_bytes();
+        let used = memory.used();
+        let after = sandbox.worker_bytes();
+        if before == after {
+            return used
+                .checked_sub(after)
+                .expect("process memory includes worker bytes");
+        }
+    };
+
+    let envelopes = Envelopes::default();
+    let read_code = "from pathlib import Path\nPath('/inputs/blob.bin').read_bytes()";
+    let retained = u64::try_from(read_code.len()).expect("code length fits in u64");
+    let blocker =
+        process
+            .workloads()
+            .begin(Workload::Verification, Some(DataTenantId::new_v7()), None);
+
+    let execute = |code: &str| {
+        Box::pin(sandbox.exec(
+            DataTenantId::new_v7(),
+            code.to_owned(),
+            Vec::new(),
+            workspace.mounts().expect("mounts"),
+            far(),
+            Some(&workspace),
+            None,
+            &envelopes,
+        ))
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for cancel in [false, true] {
+            let (entered, release) = park_mount(&sandbox);
+            let mut exec = execute(read_code);
+            tokio::select! {
+                ended = &mut exec => panic!("read ended before mount entry: {ended:?}"),
+                ready = entered => ready.expect("mount worker entered"),
+            }
+            let lane = lanes.acquire(blocker.context()).now_or_never().expect("CPU free during mount IO");
+            release.send(()).expect("release mount worker");
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(ended) = exec.as_mut().poll(cx) {
+                    panic!("read ended while CPU lane held: {ended:?}");
+                }
+                if lanes.waiting() == 1 { Poll::Ready(()) } else { Poll::Pending }
+            }).await;
+            assert!(workspace.writer().now_or_never().is_some(), "mount access returned before resume");
+            assert_eq!(non_worker_bytes(), retained + expected_reply);
+            if cancel {
+                drop(exec);
+                assert_eq!(lanes.waiting(), 0);
+                drop(lane);
+            } else {
+                drop(lane);
+                assert_eq!(exec.await.expect("read succeeds").0, expected_value);
+            }
+            assert_eq!(non_worker_bytes(), 0, "input and reply charges released");
+        }
+
+        // Leave less than the reply after admission. Python must not be
+        // able to catch a process refusal or execute another statement.
+        let (entered, release) = park_mount(&sandbox);
+        let mut refused = execute("from pathlib import Path\ntry:\n    Path('/inputs/blob.bin').read_bytes()\nexcept Exception:\n    pass\nPath('/work/after_refusal.txt').write_text('continued')");
+        tokio::select! {
+            ended = &mut refused => panic!("read ended before mount entry: {ended:?}"),
+            ready = entered => ready.expect("mount worker entered"),
+        }
+        let hold = memory.try_charge(memory.available() - 1).expect("reserve remaining capacity");
+        release.send(()).expect("release mount worker");
+        let outcome = refused.await;
+        assert!(matches!(&outcome, Err(BlockError::Busy { reason }) if reason.contains("mounted Python result")), "{outcome:?}");
+        assert!(!workspace.work_dir().join("after_refusal.txt").exists());
+        assert_eq!(non_worker_bytes(), hold.bytes());
+        drop(hold);
+        assert_eq!(execute(read_code).await.expect("recovered read").0, expected_value);
+        assert_eq!(lanes.waiting(),0);
+        assert_eq!(non_worker_bytes(),0);
+    }).await.expect("mount service, cancellation and retry settle");
 }

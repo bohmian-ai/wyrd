@@ -14,17 +14,20 @@
 //! and confidence are shown with each finding and never decide the Check
 //! conclusion, which follows the verdict alone.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use wyrd_spec::ids::ExecutionId;
+use wyrd_spec::verification::execution::StepResult;
 use wyrd_spec::verification::execution::{
     AnchorProblem, AnchorProblemReason, GithubDeliveryReason,
 };
 use wyrd_spec::verification::report::{
-    CodeReviewReport, Finding, ReportSelection, ReportSource, SourceAnchor,
+    AnchorInspection, AnchorRole, AnchorSource, CodeReviewReport, CommentPlacement, Finding,
+    FindingInspection, ReportSelection, ReportSource, SourceAnchor,
 };
-use wyrd_spec::verification::{VerificationExecutionStatus, VerificationVerdict};
+use wyrd_spec::verification::{TaskId, VerificationExecutionStatus, VerificationVerdict};
 
 use super::extraction::output::{ChangeSet, FileSource, Hunk, PullRequestExtraction};
 
@@ -149,6 +152,7 @@ pub(crate) struct Completed<'a> {
 }
 
 /// Where a valid anchor lands.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Placement {
     /// Inside one diff hunk of the head side: an inline comment.
     Inline,
@@ -159,15 +163,17 @@ enum Placement {
 /// One retained source range an anchor may lie in.
 struct Retained<'a> {
     /// The commit the range is read at.
-    commit: &'a str,
+    commit: Cow<'a, str>,
     /// Its repository-relative path at that commit.
-    path: &'a str,
+    path: Cow<'a, str>,
     /// Its first and last one-based lines, or `None` when the side holds no
     /// text.
     lines: Option<(u32, u32)>,
     /// The head-side hunks where an anchor becomes inline; empty on every
     /// other range.
     hunks: &'a [Hunk],
+    /// RFC 6901 pointer to the range's text in the extraction output.
+    pointer: String,
 }
 
 /// The parts of the code-review library's `ReviewContext` an anchor is
@@ -323,25 +329,8 @@ fn render_findings(
         return;
     }
     let source = extraction.map(Source::new);
-    let source = source.as_ref();
     summary.push_str("\n### Findings\n");
     for finding in &report.findings {
-        let refused = finding
-            .anchors()
-            .find_map(|anchor| place(anchor, source).err());
-        if let Some(reason) = refused {
-            problems.push(AnchorProblem {
-                finding: finding.id.clone(),
-                reason,
-            });
-            let _ = writeln!(
-                summary,
-                "- {} — not shown inline: `{}`",
-                heading(finding),
-                reason.as_str()
-            );
-            continue;
-        }
         let edit = finding
             .remediation
             .as_ref()
@@ -349,62 +338,178 @@ fn render_findings(
         let anchor = edit
             .map(|edit| &edit.location)
             .or_else(|| finding.locations.first());
-        let inline = anchor.filter(|anchor| matches!(place(anchor, source), Ok(Placement::Inline)));
-        if let Some(anchor) = inline {
-            let _ = writeln!(summary, "- {} — {}", heading(finding), at(anchor));
-            comments.push(comment(
-                finding,
-                anchor,
-                edit.filter(|edit| &edit.location == anchor)
-                    .map(|edit| edit.replacement.as_str()),
-            ));
-        } else {
-            let place = anchor.map_or_else(String::new, |anchor| format!(" — {}", at(anchor)));
-            let _ = writeln!(
-                summary,
-                "- {}{place}\n  {}",
-                heading(finding),
-                finding.explanation
-            );
+        match comment_placement(finding, source.as_ref()) {
+            CommentPlacement::Refused { reason } => {
+                problems.push(AnchorProblem {
+                    finding: finding.id.clone(),
+                    reason,
+                });
+                let _ = writeln!(
+                    summary,
+                    "- {} — not shown inline: `{}`",
+                    heading(finding),
+                    reason.as_str()
+                );
+            }
+            CommentPlacement::Inline { suggestion } => {
+                let Some(anchor) = anchor else { continue };
+                let _ = writeln!(summary, "- {} — {}", heading(finding), at(anchor));
+                comments.push(comment(
+                    finding,
+                    anchor,
+                    edit.filter(|_| suggestion)
+                        .map(|edit| edit.replacement.as_str()),
+                ));
+            }
+            CommentPlacement::Summary => {
+                let place = anchor.map_or_else(String::new, |anchor| format!(" — {}", at(anchor)));
+                let _ = writeln!(
+                    summary,
+                    "- {}{place}\n  {}",
+                    heading(finding),
+                    finding.explanation
+                );
+            }
         }
     }
 }
 
-/// The source a report's anchors are checked against: the extraction and
-/// its selected context, read once per report.
+/// How a `COMMENT` review prepares `finding` against `source`: refused with
+/// its first refused anchor's problem, inline when its suggested edit's
+/// range, else its first location, lies inside a head-side hunk, else in
+/// the summary only.
+fn comment_placement(finding: &Finding, source: Option<&Source<'_>>) -> CommentPlacement {
+    if let Some(reason) = finding
+        .anchors()
+        .find_map(|anchor| place(anchor, source).err())
+    {
+        return CommentPlacement::Refused { reason };
+    }
+    let edit = finding
+        .remediation
+        .as_ref()
+        .and_then(|remediation| remediation.suggested_edit.as_ref());
+    let anchor = edit
+        .map(|edit| &edit.location)
+        .or_else(|| finding.locations.first());
+    match anchor.map(|anchor| place(anchor, source)) {
+        Some(Ok((Placement::Inline, _))) => CommentPlacement::Inline {
+            suggestion: edit.is_some_and(|edit| Some(&edit.location) == anchor),
+        },
+        _ => CommentPlacement::Summary,
+    }
+}
+
+/// The pull-request extraction among `steps`, with the step whose output
+/// holds it: the source every report anchor is checked against.
+pub(crate) fn retained_extraction(
+    steps: &[StepResult],
+) -> Option<(&TaskId, PullRequestExtraction)> {
+    steps.iter().find_map(|step| {
+        let output = step.output.as_ref()?;
+        PullRequestExtraction::deserialize(output)
+            .ok()
+            .map(|extraction| (&step.id, extraction))
+    })
+}
+
+/// Each finding of `report` as `extraction`, retained by step `step`,
+/// places it: its `COMMENT` placement, as delivery prepares it, and where
+/// each anchor's lines are retained or why they are not. Without an
+/// extraction every anchor is refused as unavailable.
+pub(crate) fn inspect(
+    report: &CodeReviewReport,
+    extraction: Option<(&TaskId, &PullRequestExtraction)>,
+) -> Vec<FindingInspection> {
+    let source = extraction.map(|(_, extraction)| Source::new(extraction));
+    let source = source.as_ref();
+    report
+        .findings
+        .iter()
+        .map(|finding| {
+            let edit = finding
+                .remediation
+                .as_ref()
+                .and_then(|remediation| remediation.suggested_edit.as_ref())
+                .map(|edit| (AnchorRole::SuggestedEdit, 0, &edit.location));
+            let anchors = enumerated(AnchorRole::Location, &finding.locations)
+                .chain(enumerated(AnchorRole::Evidence, &finding.evidence))
+                .chain(edit)
+                .map(|(role, index, anchor)| AnchorInspection {
+                    role,
+                    index,
+                    source: match (place(anchor, source), extraction) {
+                        (Ok((placement, held)), Some((step, _))) => AnchorSource::Retained {
+                            step: step.clone(),
+                            pointer: held.pointer.clone(),
+                            first_line: held.lines.map_or(1, |(first, _)| first),
+                            changed: placement == Placement::Inline,
+                        },
+                        (Err(reason), _) => AnchorSource::Refused { reason },
+                        (Ok(_), None) => AnchorSource::Refused {
+                            reason: AnchorProblemReason::AnchorSourceUnavailable,
+                        },
+                    },
+                })
+                .collect();
+            FindingInspection {
+                id: finding.id.clone(),
+                comment: comment_placement(finding, source),
+                anchors,
+            }
+        })
+        .collect()
+}
+
+/// `anchors` with `role` and each one's zero-based index.
+fn enumerated(
+    role: AnchorRole,
+    anchors: &[SourceAnchor],
+) -> impl Iterator<Item = (AnchorRole, u32, &SourceAnchor)> {
+    anchors
+        .iter()
+        .enumerate()
+        .map(move |(index, anchor)| (role, u32::try_from(index).unwrap_or(u32::MAX), anchor))
+}
+
+/// The source a report's anchors are checked against: every range the
+/// extraction and its selected context retain, read once per report.
 struct Source<'a> {
-    /// The extraction among the step results.
-    extraction: &'a PullRequestExtraction,
-    /// Its selected context; `None` when the context does not decode.
-    context: Option<Context>,
+    /// Each side of every file of the full and the active comparison, a
+    /// renamed file's base side under its previous path, and each selected
+    /// context span. Only the full comparison's head side carries the hunks
+    /// inline comments land in.
+    ranges: Vec<Retained<'a>>,
 }
 
 impl<'a> Source<'a> {
     /// The source `extraction` retains.
     fn new(extraction: &'a PullRequestExtraction) -> Self {
-        Self {
-            extraction,
-            context: Context::deserialize(&extraction.context).ok(),
+        let mut ranges: Vec<Retained<'a>> =
+            sides(&extraction.review.full_pr, "/review/full_pr", true)
+                .chain(sides(&extraction.changes, "/changes", false))
+                .collect();
+        if let Ok(context) = Context::deserialize(&extraction.context) {
+            ranges.extend(
+                context
+                    .spans
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, span)| Retained {
+                        commit: Cow::Owned(context.head.clone()),
+                        path: Cow::Owned(span.path),
+                        lines: Some((span.start, span.end)),
+                        hunks: &[],
+                        pointer: format!("/context/spans/{index}/text"),
+                    }),
+            );
         }
+        Self { ranges }
     }
 
-    /// Every source range retained: each side of every file of the full and
-    /// the active comparison, a renamed file's base side under its previous
-    /// path, and each selected context span. Only the full comparison's head
-    /// side carries the hunks inline comments land in.
-    fn retained(&self) -> impl Iterator<Item = Retained<'_>> {
-        let review = &self.extraction.review;
-        let spans = self.context.iter().flat_map(|context| {
-            context.spans.iter().map(|span| Retained {
-                commit: &context.head,
-                path: &span.path,
-                lines: Some((span.start, span.end)),
-                hunks: &[],
-            })
-        });
-        sides(&review.full_pr, true)
-            .chain(sides(&self.extraction.changes, false))
-            .chain(spans)
+    /// Every source range retained.
+    fn retained(&self) -> impl Iterator<Item = &Retained<'a>> {
+        self.ranges.iter()
     }
 
     /// Where `anchor` lands in the retained source.
@@ -412,7 +517,10 @@ impl<'a> Source<'a> {
     /// # Errors
     /// Returns the most specific [`AnchorProblemReason`] across the
     /// retained ranges when none holds it.
-    fn place(&self, anchor: &SourceAnchor) -> Result<Placement, AnchorProblemReason> {
+    fn place(
+        &self,
+        anchor: &SourceAnchor,
+    ) -> Result<(Placement, &Retained<'a>), AnchorProblemReason> {
         let (start, end) = (anchor.start_line.get(), anchor.end_line.get());
         let mut refused = AnchorProblemReason::AnchorCommitMismatch;
         let mut placement = None;
@@ -433,9 +541,9 @@ impl<'a> Source<'a> {
                             && end < hunk.new_start.saturating_add(hunk.new_lines)
                     });
                     if inline {
-                        return Ok(Placement::Inline);
+                        return Ok((Placement::Inline, held));
                     }
-                    placement = Some(Placement::Summary);
+                    placement = placement.or(Some((Placement::Summary, held)));
                     continue;
                 }
             };
@@ -446,38 +554,44 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Where `anchor` lands in `source`; without one, every anchor is refused
-/// as unavailable.
+/// Where `anchor` lands in `source` and the range holding it; without a
+/// source, every anchor is refused as unavailable.
 ///
 /// # Errors
 /// Returns the [`AnchorProblemReason`] when the retained source does not
 /// hold it.
-fn place(
+fn place<'s, 'a>(
     anchor: &SourceAnchor,
-    source: Option<&Source<'_>>,
-) -> Result<Placement, AnchorProblemReason> {
+    source: Option<&'s Source<'a>>,
+) -> Result<(Placement, &'s Retained<'a>), AnchorProblemReason> {
     source.map_or(
         Err(AnchorProblemReason::AnchorSourceUnavailable),
         |source| source.place(anchor),
     )
 }
 
-/// Both sides of every file of `set`, the head side with its hunks when
-/// `full`.
-fn sides(set: &ChangeSet, full: bool) -> impl Iterator<Item = Retained<'_>> {
-    set.files.iter().flat_map(move |file| {
+/// Both sides of every file of `set`, retained under JSON pointer `at`,
+/// the head side with its hunks when `full`.
+fn sides<'a>(
+    set: &'a ChangeSet,
+    at: &'static str,
+    full: bool,
+) -> impl Iterator<Item = Retained<'a>> {
+    set.files.iter().enumerate().flat_map(move |(index, file)| {
         [
             Retained {
-                commit: &set.base,
-                path: file.previous_path.as_deref().unwrap_or(&file.path),
+                commit: Cow::Borrowed(&set.base),
+                path: Cow::Borrowed(file.previous_path.as_deref().unwrap_or(&file.path)),
                 lines: file.before.as_ref().and_then(lines),
                 hunks: &[],
+                pointer: format!("{at}/files/{index}/before/text"),
             },
             Retained {
-                commit: &set.head,
-                path: &file.path,
+                commit: Cow::Borrowed(&set.head),
+                path: Cow::Borrowed(&file.path),
                 lines: file.after.as_ref().and_then(lines),
                 hunks: if full { &file.hunks } else { &[] },
+                pointer: format!("{at}/files/{index}/after/text"),
             },
         ]
     })
@@ -688,6 +802,116 @@ mod tests {
     /// Panics when [`extraction`] does not decode.
     fn completed(verdict: VerificationVerdict, selection: &ReportSelection) -> Presentation {
         shown(verdict, selection, Some(&extraction()))
+    }
+
+    /// Inspection references the exact retained text of each anchor, with
+    /// the line its text starts at, and reports the same comment placement
+    /// delivery prepares: head-side diff lines inline with their suggestion,
+    /// a renamed file's base side and a context span in the summary, and an
+    /// anchor past the file refused. Without an extraction every anchor is
+    /// refused as unavailable.
+    ///
+    /// # Panics
+    /// Panics when an inspection differs from the retained source.
+    #[test]
+    fn inspection_references_retained_source_as_delivery_places_it() {
+        let edit = json!({"location": anchor("src/lib.rs", 2, 3), "replacement": "z\n"});
+        let ReportSelection::One { report, .. } = one(vec![
+            finding(
+                "inline",
+                "high",
+                json!([anchor("src/lib.rs", 2, 3)]),
+                Some(edit),
+            ),
+            finding(
+                "context",
+                "low",
+                json!([anchor("src/util.rs", 10, 11)]),
+                None,
+            ),
+            finding("renamed", "low", json!([base("old.rs", 1, 2)]), None),
+            finding("past", "low", json!([anchor("src/lib.rs", 9, 9)]), None),
+        ]) else {
+            unreachable!("one() selects one report");
+        };
+        let step = TaskId::new("extract").expect("step id");
+        let extraction = extraction();
+        let inspected = inspect(&report, Some((&step, &extraction)));
+        let retained = |pointer: &str, first_line, changed| AnchorSource::Retained {
+            step: step.clone(),
+            pointer: pointer.to_owned(),
+            first_line,
+            changed,
+        };
+        assert_eq!(
+            inspected[0].comment,
+            CommentPlacement::Inline { suggestion: true }
+        );
+        assert_eq!(
+            inspected[0]
+                .anchors
+                .iter()
+                .map(|anchor| (anchor.role, anchor.index, anchor.source.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    AnchorRole::Location,
+                    0,
+                    retained("/review/full_pr/files/0/after/text", 1, true)
+                ),
+                (
+                    AnchorRole::SuggestedEdit,
+                    0,
+                    retained("/review/full_pr/files/0/after/text", 1, true)
+                ),
+            ]
+        );
+        assert_eq!(inspected[1].comment, CommentPlacement::Summary);
+        assert_eq!(
+            inspected[1].anchors[0].source,
+            retained("/context/spans/0/text", 10, false)
+        );
+        assert_eq!(inspected[2].comment, CommentPlacement::Summary);
+        assert_eq!(
+            inspected[2].anchors[0].source,
+            retained("/review/full_pr/files/2/before/text", 1, false)
+        );
+        let past = AnchorProblemReason::AnchorOutOfRange;
+        assert_eq!(
+            inspected[3].comment,
+            CommentPlacement::Refused { reason: past }
+        );
+        assert_eq!(
+            inspected[3].anchors[0].source,
+            AnchorSource::Refused { reason: past }
+        );
+        let rendered = completed(
+            VerificationVerdict::Failed,
+            &one(vec![finding(
+                "past",
+                "low",
+                json!([anchor("src/lib.rs", 9, 9)]),
+                None,
+            )]),
+        );
+        assert_eq!(
+            rendered.problems[0].reason, past,
+            "delivery refuses what inspection refuses"
+        );
+
+        let unavailable = AnchorProblemReason::AnchorSourceUnavailable;
+        for finding in inspect(&report, None) {
+            assert_eq!(
+                finding.comment,
+                CommentPlacement::Refused {
+                    reason: unavailable
+                }
+            );
+            assert!(finding.anchors.iter().all(|anchor| anchor.source
+                == AnchorSource::Refused {
+                    reason: unavailable
+                }));
+        }
     }
 
     /// Every status maps to its approved conclusion; unfinished work has

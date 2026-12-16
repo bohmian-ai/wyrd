@@ -19,9 +19,11 @@ use wyrd_client::storage::WyrdStorageClient;
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
 use wyrd_client::transport::credential::ResolvedCredential;
+use wyrd_server::components::storage::inventory::ObjectInventory;
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::Sha256Hex;
+use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 use wyrd_spec::registry::{CardUploadEntry, DeclareCardResponse};
 use wyrd_spec::storage::{
@@ -210,10 +212,6 @@ fn configured_settings(kind: StorageBackendKind) -> StorageSettings {
 /// bucket across runs, so each run removes exactly the prefixes it can produce
 /// instead of accumulating 20 MiB artifacts and metadata forever.
 ///
-/// Objects are listed and deleted one at a time through the backend's own
-/// store, because `fake-gcs-server` refuses a batch delete request with HTTP
-/// 400 while real GCS accepts it.
-///
 /// # Panics
 /// Panics when the cleanup store cannot be built, a prefix cannot be listed,
 /// or an object cannot be deleted, so a lane that silently stops cleaning fails
@@ -254,9 +252,12 @@ async fn purge_journey_objects(settings: &StorageSettings, tenant: DataTenantId)
 /// single-PUT or multipart plan against [`LOW_THRESHOLD_BYTES`]), uploads and completes it through `WyrdStorageClient`, uploads and
 /// completes the same bytes as two concurrently planned verification File sessions on the
 /// same protocol, plans a download, and
-/// streams it back with digest and size verification. The server is shut down
+/// streams it back with digest and size verification. Each verified
+/// completion, single-PUT or multipart, is recorded in the object inventory
+/// once as its completed object at its full size. The server is shut down
 /// and every object the run could produce is purged *before* the download
-/// outcome is asserted, so a failed transfer still cleans shared cloud buckets.
+/// and inventory outcomes are asserted, so a failed transfer still cleans
+/// shared cloud buckets.
 ///
 /// # Panics
 /// Panics when server start, bootstrap, upload init/transfer/complete, download
@@ -368,8 +369,58 @@ async fn run_client_server_journey(
         )
         .await;
     let downloaded = tokio::fs::read(destination.path()).await;
+    // Held like the download outcome, so a failed read still cleans up.
+    let uploads = [&init.upload_id]
+        .into_iter()
+        .chain(sessions.iter().map(|file| &file.upload_id))
+        .map(|upload_id| format!("'{upload_id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let flushed = srv.flush_bifrost().await;
+    let recorded = srv
+        .retained_records(
+            tenant,
+            format!(
+                "SELECT DISTINCT intake_id, storage_path, origin, state, \
+                 CAST(size_bytes AS VARCHAR) FROM bifrost.storage.objects \
+                 WHERE intake_id IN ({uploads}) ORDER BY intake_id"
+            ),
+        )
+        .await;
     srv.shutdown().await.expect("shutdown server");
     purge_journey_objects(&settings, tenant).await;
+
+    flushed.expect("inventory rows publish");
+    let recorded = recorded.expect("the inventory reads");
+    let mut expected: Vec<_> = [(&init.upload_id, "card_file")]
+        .into_iter()
+        .chain(sessions.iter().map(|file| (&file.upload_id, "file_upload")))
+        .map(|(upload_id, origin)| {
+            vec![
+                Some(upload_id.to_string()),
+                Some(origin.to_owned()),
+                Some("completed".to_owned()),
+                Some(content_size.to_string()),
+            ]
+        })
+        .collect();
+    expected.sort();
+    let mut facts: Vec<_> = recorded
+        .iter()
+        .map(|row| {
+            [&row[0], &row[2], &row[3], &row[4]]
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    facts.sort();
+    assert_eq!(
+        facts, expected,
+        "each verified completion records its one object at its size, never its parts or URLs"
+    );
+    let paths: std::collections::BTreeSet<_> = recorded.iter().map(|row| &row[1]).collect();
+    assert_eq!(paths.len(), 3, "each upload owns its object: {recorded:?}");
 
     outcome.expect("storage client downloads and verifies artifact");
     assert_eq!(
@@ -550,6 +601,270 @@ async fn local_upload_capability_rejects_raw_paths_and_bad_bytes() {
     srv.shutdown().await.expect("test server shuts down");
 }
 
+/// Sets the fixture tenant's own resource `rules` and publishes `used_bytes`
+/// as its measured ingress and standalone object bytes.
+///
+/// # Panics
+/// Panics when the rules do not decode or the usage cannot be published.
+async fn tenant_usage(srv: &WyrdTestServer, rules: serde_json::Value, used_bytes: u64) {
+    let state = srv.state();
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            srv.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            used_bytes,
+        )
+        .await;
+}
+
+/// Asserts `error` is the object-capacity refusal of a 10-byte tenant
+/// `reject` budget measured at 10 bytes.
+///
+/// # Panics
+/// Panics when `error` is any other refusal or names other violations.
+fn assert_capacity_refusal(error: &WyrdError) {
+    let WyrdError::ResourceBudgetExceeded { details, .. } = error else {
+        panic!("a budget refusal, got {error:?}");
+    };
+    let [violation] = details["violations"]
+        .as_array()
+        .expect("violations")
+        .as_slice()
+    else {
+        panic!("one violation: {details}");
+    };
+    assert_eq!(violation["resource"], "object_storage");
+    assert_eq!(violation["origin"], "tenant");
+    assert_eq!(violation["used_bytes"], 10);
+    assert_eq!(violation["limit_bytes"], 10);
+    assert!(violation["measured_at"].is_string(), "{violation}");
+    assert!(violation.get("period").is_none(), "capacity has no period");
+}
+
+/// An exhausted object-capacity `reject` budget refuses new Card
+/// registration, upload authorization, part-URL minting and File planning,
+/// while uploads authorized before exhaustion transfer and complete, their
+/// completion records the accepted bytes in the object inventory, a
+/// completed File is still reused, and reads stay available; an exhausted
+/// `allow_and_report` budget admits the same new work.
+///
+/// # Panics
+/// Panics when new work is admitted under `reject`, refused with another
+/// code or recorded, or accepted work, reads or reported admission fail.
+#[tokio::test(flavor = "current_thread")]
+async fn exhausted_object_capacity_refuses_new_storage_and_finishes_accepted_uploads() {
+    let storage_root = tempfile::tempdir().expect("storage root creates");
+    let srv = server_from_settings(local_settings(storage_root.path())).await;
+    let token = bootstrap_service_jwt(&srv, "storage-budget").await;
+    let client = client_for(&srv, &token);
+    let storage = WyrdStorageClient::new(&client);
+    let content = b"accepted";
+    let (card_uid, declared) =
+        register_card(&client, Some(("accepted/declared.bin", content))).await;
+    let declared = declared.expect("the declared file has an upload");
+    let upload_request = |relative_path: &str| UploadInitRequest {
+        card_uid: card_uid.clone(),
+        relative_path: relative_path.to_owned(),
+        expected_sha256: sha256_b64(content),
+        expected_size_bytes: content.len() as u64,
+        content_type: None,
+    };
+    let accepted: UploadInitResponse = client
+        .submit_with_idempotency_key(
+            reqwest::Method::POST,
+            "/v1/cards/upload/init",
+            &upload_request("accepted/second.bin"),
+            "storage-budget-accepted",
+        )
+        .await
+        .expect("upload init succeeds before exhaustion");
+    let files = |content: &[u8]| EvidencePlanRequest {
+        files: vec![EvidenceFile {
+            sha256: Sha256Hex::digest(content),
+            size_bytes: content.len() as u64,
+        }],
+    };
+    let planned: EvidencePlanResponse = client
+        .request_json(
+            reqwest::Method::POST,
+            "/v1/verification/evidence",
+            Some(&files(content)),
+        )
+        .await
+        .expect("File evidence plans before exhaustion");
+    for file in &planned.uploads {
+        storage
+            .upload_artifact(
+                &file.upload_id,
+                &file.plan,
+                content.to_vec(),
+                "storage-budget-file",
+            )
+            .await
+            .expect("the File completes");
+    }
+
+    tenant_usage(
+        &srv,
+        serde_json::json!({ "object_storage": { "bytes": 10, "on_exhaustion": "reject" } }),
+        10,
+    )
+    .await;
+
+    let card = |name: &str| {
+        serde_json::json!({ "submissions": [{
+            "apiVersion": "wyrd/v1", "kind": "Service",
+            "metadata": { "name": name, "version": "1.0.0" }, "spec": {},
+        }] })
+    };
+    let refused = client
+        .submit_with_idempotency_key::<_, DeclareCardResponse>(
+            reqwest::Method::POST,
+            "/v1/cards",
+            &card("storage-budget-refused"),
+            "storage-budget-refused",
+        )
+        .await
+        .expect_err("a new Card is refused");
+    assert_capacity_refusal(&refused);
+    let missing = client
+        .request_json::<(), serde_json::Value>(
+            reqwest::Method::GET,
+            "/v1/cards/Service/storage-budget-refused/latest",
+            None,
+        )
+        .await
+        .expect_err("the refused Card was not registered");
+    assert_eq!(missing.problem().status, 404, "{missing:?}");
+    let refused = client
+        .submit_with_idempotency_key::<_, UploadInitResponse>(
+            reqwest::Method::POST,
+            "/v1/cards/upload/init",
+            &upload_request("refused/new.bin"),
+            "storage-budget-refused-upload",
+        )
+        .await
+        .expect_err("a new upload is refused");
+    assert_capacity_refusal(&refused);
+    let refused = client
+        .request_json::<_, EvidencePlanResponse>(
+            reqwest::Method::POST,
+            "/v1/verification/evidence",
+            Some(&files(b"new File")),
+        )
+        .await
+        .expect_err("a new File upload is refused");
+    assert_capacity_refusal(&refused);
+    let reused: EvidencePlanResponse = client
+        .request_json(
+            reqwest::Method::POST,
+            "/v1/verification/evidence",
+            Some(&files(content)),
+        )
+        .await
+        .expect("a completed File needs no new storage");
+    assert!(reused.uploads.is_empty(), "the completed File is reused");
+    let refused = client
+        .request_json::<(), serde_json::Value>(
+            reqwest::Method::POST,
+            &format!(
+                "/v1/cards/upload/{}/part-url?part_number=1",
+                accepted.upload_id
+            ),
+            None,
+        )
+        .await
+        .expect_err("a new part URL is new transfer authorization");
+    assert_capacity_refusal(&refused);
+
+    for (upload_id, plan, key) in [
+        (
+            &declared.upload_id,
+            &declared.plan,
+            "storage-budget-declared",
+        ),
+        (
+            &accepted.upload_id,
+            &accepted.plan,
+            "storage-budget-accepted",
+        ),
+    ] {
+        storage
+            .upload_artifact(upload_id, plan, content.to_vec(), key)
+            .await
+            .expect("an upload authorized before exhaustion completes");
+    }
+    srv.flush_bifrost().await.expect("the inventory publishes");
+    let recorded = ObjectInventory::new(srv.state())
+        .card_objects(srv.data_tenant_id(), &card_uid)
+        .await
+        .expect("the inventory reads");
+    for path in ["accepted/declared.bin", "accepted/second.bin"] {
+        let file = recorded
+            .files
+            .get(path)
+            .unwrap_or_else(|| panic!("{path} is inventoried: {:?}", recorded.files));
+        assert_eq!(
+            (file.sha256.as_str(), file.size_bytes),
+            (
+                sha256_b64(content).as_str(),
+                i64::try_from(content.len()).expect("size fits")
+            ),
+            "completion records the accepted bytes of {path}"
+        );
+    }
+    let destination = NamedTempFile::new().expect("download destination");
+    let download: DownloadInitResponse = client
+        .request_json(
+            reqwest::Method::POST,
+            "/v1/cards/download/init",
+            Some(&DownloadInitRequest {
+                card_uid: card_uid.clone(),
+                relative_path: "accepted/declared.bin".to_owned(),
+                ttl_secs: None,
+            }),
+        )
+        .await
+        .expect("reads stay available");
+    storage
+        .download_verified(
+            &download.plan,
+            destination.path(),
+            &sha256_b64(content),
+            content.len() as u64,
+        )
+        .await
+        .expect("the completed upload downloads");
+
+    tenant_usage(
+        &srv,
+        serde_json::json!({ "object_storage": { "bytes": 10, "on_exhaustion": "allow_and_report" } }),
+        10,
+    )
+    .await;
+    client
+        .submit_with_idempotency_key::<_, DeclareCardResponse>(
+            reqwest::Method::POST,
+            "/v1/cards",
+            &card("storage-budget-reported"),
+            "storage-budget-reported",
+        )
+        .await
+        .expect("a tracking budget admits a new Card");
+    client
+        .submit_with_idempotency_key::<_, UploadInitResponse>(
+            reqwest::Method::POST,
+            "/v1/cards/upload/init",
+            &upload_request("reported/new.bin"),
+            "storage-budget-reported-upload",
+        )
+        .await
+        .expect("a tracking budget admits a new upload");
+    srv.shutdown().await.expect("test server shuts down");
+}
+
 /// Multipart client/server round trip against the configured S3 or S3-compatible bucket.
 ///
 /// Selected by the owning mise task; `WYRD_STORAGE_URL` must select S3.
@@ -586,8 +901,7 @@ async fn gcs_single_put_e2e() {
 
 /// Multipart client/server round trip against the configured GCS bucket.
 ///
-/// Selected by the real-GCS mise task only: `fake-gcs-server` does not
-/// implement GCS XML multipart uploads. `WYRD_STORAGE_URL` must select GCS.
+/// Runs against Floci GCP and real GCS. `WYRD_STORAGE_URL` must select GCS.
 ///
 /// # Panics
 /// Panics when the environment selects another backend or the journey fails.
@@ -615,4 +929,212 @@ async fn azure_multipart_e2e() {
         MULTIPART_PAYLOAD_BYTES,
     )
     .await;
+}
+
+/// Plan, transfer, and complete one verification File through the public
+/// evidence route and `WyrdStorageClient`, declaring `claimed`'s digest and
+/// size but storing `stored`, and return the File's declaration.
+///
+/// # Errors
+/// Returns why planning, transfer, or completion failed.
+async fn upload_declared_file(
+    client: &WyrdClient,
+    claimed: &[u8],
+    stored: &[u8],
+) -> Result<wyrd_spec::verification::execution::InputDeclaration, String> {
+    let planned: EvidencePlanResponse = client
+        .request_json(
+            reqwest::Method::POST,
+            "/v1/verification/evidence",
+            Some(&EvidencePlanRequest {
+                files: vec![EvidenceFile {
+                    sha256: Sha256Hex::digest(claimed),
+                    size_bytes: claimed.len() as u64,
+                }],
+            }),
+        )
+        .await
+        .map_err(|error| format!("the File plans: {error}"))?;
+    let [file] = planned.uploads.as_slice() else {
+        return Err(format!("one File upload is planned: {planned:?}"));
+    };
+    WyrdStorageClient::new(client)
+        .upload_artifact(
+            &file.upload_id,
+            &file.plan,
+            stored.to_vec(),
+            &format!("citation-index-file-{}", file.upload_id),
+        )
+        .await
+        .map_err(|error| format!("the File transfers and completes: {error}"))?;
+    Ok(wyrd_spec::verification::execution::InputDeclaration::File {
+        sha256: Sha256Hex::digest(claimed),
+        size_bytes: claimed.len() as u64,
+        format: wyrd_spec::MediaFormat::Text,
+        filename: None,
+    })
+}
+
+/// What a required-citation validation of line 1 quoting `quote` makes of
+/// the `policy` File `declaration`, read through a fresh evidence reader of
+/// `srv`'s tenant over `index`.
+///
+/// # Errors
+/// Returns why the reader refused the File or could not classify.
+async fn validate_line(
+    srv: &WyrdTestServer,
+    index: &Arc<wyrd_server::verification::hosted::index::CitationIndex>,
+    declaration: wyrd_spec::verification::execution::InputDeclaration,
+    quote: &str,
+) -> Result<Vec<Option<String>>, String> {
+    use vala_verify::blocks::EvidenceReader as _;
+    use wyrd_spec::verification::execution::{Citation, Locator};
+
+    let slot = wyrd_spec::ids::SlotName::new("policy").expect("slot");
+    let evidence = wyrd_server::verification::hosted::evidence::TenantEvidence::new(
+        srv.state().clone(),
+        crate::pg_hosted_artifacts::user(srv.data_tenant_id(), []),
+        wyrd_server::verification::hosted::HostedLimits::default(),
+        wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+        Arc::clone(index),
+    );
+    // The execution owns the pinned declarations. The reader borrows them weakly.
+    let slots = Arc::new(std::collections::BTreeMap::from([(
+        slot.clone(),
+        declaration,
+    )]));
+    evidence
+        .admit(&std::collections::BTreeMap::new(), &slots)
+        .await
+        .map_err(|error| format!("admission: {error}"))?;
+    evidence
+        .validate(&[&Citation {
+            slot,
+            locator: Some(Locator::Lines { start: 1, end: 1 }),
+            quote: Some(quote.to_owned()),
+        }])
+        .await
+        .map_err(|error| format!("validation: {error:?}"))
+}
+
+/// The index objects `srv` stored for its tenant.
+///
+/// # Errors
+/// Returns why storage could not be listed.
+async fn index_objects(srv: &WyrdTestServer) -> Result<Vec<String>, String> {
+    let tenant = srv.data_tenant_id();
+    srv.state()
+        .storage
+        .list_objects(&wyrd_storage::tenant_path::ValidatedPath {
+            full: format!("{tenant}/citation-index"),
+            data_tenant_id: tenant,
+            card_uid: String::new(),
+            relative_path: "citation-index".to_owned(),
+        })
+        .await
+        .map_err(|error| format!("index objects list: {error}"))
+}
+
+/// A cloud client that stores other bytes than the digest it declared
+/// never keys the Citation Index by its claim.
+///
+/// Against GCS or Azure, whose upload completion verifies only the stored
+/// object's size, a File declared with one digest but transferred as other
+/// bytes of the same size completes through the public evidence route and
+/// `WyrdStorageClient`. Its validation is then refused by the evidence
+/// reader's own digest check of the bytes it reads back, before any index
+/// lookup, so neither the claimed nor the actual digest gets an index
+/// object. An honest File's validation builds the one index object, named
+/// by the digest of the bytes the server read. Every outcome is held until
+/// the server stops and the run's objects are purged from the shared
+/// bucket.
+///
+/// # Panics
+/// Panics when the server cannot start, the misleading File does not
+/// complete, its claim or bytes reach the index, or the honest File is not
+/// indexed by its digest.
+async fn run_misleading_hash_journey(settings: StorageSettings) {
+    let srv = server_from_settings(settings.clone()).await;
+    let tenant = srv.data_tenant_id();
+    let token = bootstrap_service_jwt(&srv, "citation-index-cloud").await;
+    let client = client_for(&srv, &token);
+    let index = Arc::new(
+        wyrd_server::verification::hosted::index::CitationIndex::new(
+            wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+            u64::MAX,
+        ),
+    );
+    let run = format!("{}", uuid::Uuid::now_v7().simple());
+    let claimed = format!("refunds within 30 days {run}");
+    let substituted = format!("refunds within 90 days {run}");
+    let honest = format!("refunds within 14 days {run}");
+
+    let misleading =
+        upload_declared_file(&client, claimed.as_bytes(), substituted.as_bytes()).await;
+    let refused = match &misleading {
+        Ok(declaration) => Some(validate_line(&srv, &index, declaration.clone(), "90 days").await),
+        Err(_) => None,
+    };
+    let after_refusal = (index.counts(), index_objects(&srv).await);
+    let truthful = upload_declared_file(&client, honest.as_bytes(), honest.as_bytes()).await;
+    let accepted = match &truthful {
+        Ok(declaration) => Some(validate_line(&srv, &index, declaration.clone(), "14 days").await),
+        Err(_) => None,
+    };
+    let after_honest = (index.counts(), index_objects(&srv).await);
+    srv.shutdown().await.expect("shutdown server");
+    purge_journey_objects(&settings, tenant).await;
+
+    misleading.expect("a size-only cloud completion accepts the misleading File");
+    assert_eq!(
+        refused.expect("the misleading File was validated"),
+        Ok(vec![Some(
+            "slot policy has no location {\"lines\":{\"start\":1,\"end\":1}}".to_owned()
+        )]),
+        "the reader refuses the substituted bytes, so they have no location"
+    );
+    let (counts, objects) = after_refusal;
+    assert_eq!(
+        counts,
+        wyrd_server::verification::hosted::index::IndexCounts::default(),
+        "no lookup ran for unverified bytes"
+    );
+    assert_eq!(objects, Ok(Vec::new()), "neither digest is indexed");
+    truthful.expect("the honest File completes");
+    assert_eq!(
+        accepted.expect("the honest File was validated"),
+        Ok(vec![None])
+    );
+    let (counts, objects) = after_honest;
+    assert_eq!(counts.extracted, 1);
+    let digest = Sha256Hex::digest(honest.as_bytes()).to_string();
+    let objects = objects.expect("index objects list");
+    assert!(
+        matches!(&objects[..], [only] if only.ends_with(&format!("/{digest}.json"))),
+        "{objects:?}"
+    );
+}
+
+/// [`run_misleading_hash_journey`] against the configured GCS bucket or
+/// emulator.
+///
+/// Selected by the owning mise task; `WYRD_STORAGE_URL` must select GCS.
+///
+/// # Panics
+/// Panics when the environment selects another backend or the journey fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn gcs_misleading_client_hash_never_keys_the_citation_index() {
+    run_misleading_hash_journey(configured_settings(StorageBackendKind::Gcs)).await;
+}
+
+/// [`run_misleading_hash_journey`] against the configured Azure container
+/// or emulator.
+///
+/// Selected by the owning mise task; `WYRD_STORAGE_URL` must select Azure.
+///
+/// # Panics
+/// Panics when the environment selects another backend or the journey fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn azure_misleading_client_hash_never_keys_the_citation_index() {
+    run_misleading_hash_journey(configured_settings(StorageBackendKind::Azure)).await;
 }

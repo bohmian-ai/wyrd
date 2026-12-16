@@ -81,7 +81,7 @@ pub struct UpdateArgs {
 pub async fn dispatch(command: OperatorConnectionCommand) -> Result<ExitCode, WyrdCliError> {
     let printed = match command {
         OperatorConnectionCommand::Create(args) => {
-            let request = read_body(&args.body_file)?;
+            let request = read_body(&args.body_file, CONNECTION_BODY)?;
             print_json(
                 &crate::client::operator_connections(args.endpoint.server.as_str())
                     .await?
@@ -102,7 +102,7 @@ pub async fn dispatch(command: OperatorConnectionCommand) -> Result<ExitCode, Wy
                 .await?,
         ),
         OperatorConnectionCommand::Update(args) => {
-            let request = read_body(&args.body.body_file)?;
+            let request = read_body(&args.body.body_file, CONNECTION_BODY)?;
             print_json(
                 &crate::client::operator_connections(args.body.endpoint.server.as_str())
                     .await?
@@ -126,15 +126,19 @@ pub async fn dispatch(command: OperatorConnectionCommand) -> Result<ExitCode, Wy
     printed.map(|()| ExitCode::SUCCESS)
 }
 
-/// Read and decode a JSON or YAML request body from `path`, or stdin for `-`.
+/// What an Operator connection body is called in a decode refusal.
+const CONNECTION_BODY: &str = "an operator connection request body";
+
+/// Read and decode a JSON or YAML request body from `path`, or stdin for `-`;
+/// `what` names the expected body in a refusal.
 ///
-/// A decode failure reports only its location, never the offending value,
-/// because the body carries a secret.
+/// A decode failure reports at most its location, never the offending value,
+/// because the body may carry a secret.
 ///
 /// # Errors
 /// Returns [`WyrdCliError::Io`] when the body cannot be read and
 /// [`WyrdCliError::InvalidArgument`] when it does not match `T`.
-fn read_body<T: DeserializeOwned>(path: &Path) -> Result<T, WyrdCliError> {
+pub(crate) fn read_body<T: DeserializeOwned>(path: &Path, what: &str) -> Result<T, WyrdCliError> {
     let mut text = String::new();
     if path.as_os_str() == "-" {
         std::io::stdin()
@@ -143,20 +147,24 @@ fn read_body<T: DeserializeOwned>(path: &Path) -> Result<T, WyrdCliError> {
     } else {
         text = std::fs::read_to_string(path).map_err(|source| WyrdCliError::Io { source })?;
     }
-    serde_yaml::from_str(&text).map_err(|error| WyrdCliError::InvalidArgument {
+    let refused = |at: Option<(usize, usize)>| WyrdCliError::InvalidArgument {
         field: "body-file".to_owned(),
         value: path.display().to_string(),
-        expected: error.location().map_or_else(
-            || "an operator connection request body".to_owned(),
-            |at| {
-                format!(
-                    "an operator connection request body (mismatch at line {} column {})",
-                    at.line(),
-                    at.column()
-                )
-            },
+        expected: at.map_or_else(
+            || what.to_owned(),
+            |(line, column)| format!("{what} (mismatch at line {line} column {column})"),
         ),
-    })
+    };
+    // JSON decodes directly so a mismatch keeps its location. YAML goes
+    // through a JSON value: serde_yaml spells externally tagged enums as
+    // YAML tags, while the wire contract spells them as one-key maps.
+    if text.trim_start().starts_with('{') {
+        return serde_json::from_str(&text)
+            .map_err(|error| refused(Some((error.line(), error.column()))));
+    }
+    let value: serde_json::Value = serde_yaml::from_str(&text)
+        .map_err(|error| refused(error.location().map(|at| (at.line(), at.column()))))?;
+    serde_json::from_value(value).map_err(|_| refused(None))
 }
 
 /// Body decoding never echoes a secret value.
@@ -177,8 +185,9 @@ mod tests {
             "provider: slack\nname: ops\nworkspace_id: T1\nbot_token: xoxb-cli-secret\nextra: xoxb-cli-secret\n",
         )
         .expect("body writes");
-        let refused = super::read_body::<CreateOperatorConnectionRequest>(&path)
-            .expect_err("an unknown field is refused");
+        let refused =
+            super::read_body::<CreateOperatorConnectionRequest>(&path, super::CONNECTION_BODY)
+                .expect_err("an unknown field is refused");
         assert!(
             !refused.to_string().contains("xoxb-cli-secret"),
             "{refused}"

@@ -71,11 +71,11 @@ Copy the named page when writing a new one of the same shape.
 
 | Shape | Sections | Copy |
 | --- | --- | --- |
-| Landing | One paragraph → one example (its program and its output) → how it fits (one diagram) → what Wyrd does not do → `## Next` | `get-started/introduction.md` |
-| Install | What you need (minimum versions table) → install, one command per language in `<LangTabs>` → start or check → `## If it fails` → `## Next` | `get-started/setup.md` |
-| Quickstart or guide | One-sentence goal → numbered `##` steps, each with its files, command, and output → `## If it fails` → `## Next` | `get-started/quickstart.md` |
-| Integration (a guide for one framework or interface, such as ASGI) | What you capture → Before you start → Install → Usage → Verify it worked → `## If it fails` → Advanced → Reference → `## Next`; Advanced and Reference only when needed | `connect/integrate-asgi.md` |
-| Concept | What it is (two sentences) → one example → behavior → links | `understand/how-verification-works.md` |
+| Landing | One paragraph → one example (its program and its output) → how it fits (one diagram) → what Wyrd does not do → `## Next` | `get-started/introduction.mdx` |
+| Install | What you need (minimum versions table) → install, one command per language in `<LangTabs>` → start or check → `## If it fails` → `## Next` | `get-started/setup.mdx` |
+| Quickstart or guide | One-sentence goal → numbered `##` steps, each with its files, command, and output → `## If it fails` → `## Next` | `get-started/quickstart.mdx` |
+| Integration (a guide for one framework or interface, such as ASGI) | What you capture → Before you start → Install → Usage → Verify it worked → `## If it fails` → Advanced → Reference → `## Next`; Advanced and Reference only when needed | `connect/integrate-asgi.mdx` |
+| Concept | What it is (two sentences) → one example → behavior → links | `understand/how-verification-works.mdx` |
 | Reference | One table or section per contract; no narrative | `reference/verifier-card.md` |
 
 ## Examples

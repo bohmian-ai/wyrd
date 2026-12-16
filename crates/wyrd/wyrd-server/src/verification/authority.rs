@@ -143,10 +143,13 @@ impl SystemReadAuthority {
 
     /// The registered UID of `table` in `tenant`, or `None` when unregistered.
     ///
+    /// Also the identity an experiment output binding is checked against when
+    /// it is admitted and when its rows are counted.
+    ///
     /// # Errors
     /// Returns [`SystemReadAuthorityError::Unavailable`] when the catalog read
     /// fails or the stored UID is malformed.
-    async fn table_uid(
+    pub(crate) async fn table_uid(
         state: &AppState,
         tenant: DataTenantId,
         table: &TableRef,
@@ -196,6 +199,19 @@ impl SystemReadAuthority {
                 })
                 .with_delegation_chain(accepted.delegation_chain.clone()),
         }
+    }
+
+    /// This authority under a fresh request identity, for one more statement
+    /// that may run concurrently with others under the same grants.
+    ///
+    /// Oracle registers each running statement by tenant and request id and
+    /// refuses a duplicate, so statements running at once must not share one.
+    /// Grants, attribution, and delegation history are unchanged.
+    #[must_use]
+    pub fn for_statement(&self) -> Self {
+        let mut context = self.context.clone();
+        context.request_id = RequestId::now_v7();
+        Self { context }
     }
 
     /// The SYSTEM principal's authorized query context.

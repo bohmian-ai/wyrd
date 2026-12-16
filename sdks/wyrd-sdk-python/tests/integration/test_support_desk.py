@@ -39,8 +39,8 @@ from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
 from ..agent_readiness.observe import Observer
-from .gateway.support import OPENAI_COMPLETION
-from .support import FIXTURES, Delivery, Receiver
+from ..upstream import OPENAI_COMPLETION, Delivery, Receiver
+from .support import FIXTURES
 from .test_local_development import configure_gateway
 
 pytestmark = pytest.mark.integration
@@ -61,7 +61,7 @@ ANSWERS = (
     (
         "Claim:",
         '{"outcome":"passed","reason":"consistent with the policy",'
-        '"citations":[{"slot":"policy","locator":{"page":1}}]}',
+        '"citations":[{"slot":"policy","locator":{"page":1},"quote":null}]}',
     ),
     ("refund", "You have a guaranteed refund."),
     ("Answer the customer", "Your order is on its way."),
@@ -211,7 +211,7 @@ QUICKSTART_ANSWERS = (
     (
         "Claim:",
         '{"outcome":"passed","reason":"a 40 dollar refund within 30 days is approved",'
-        '"citations":[{"slot":"letter","locator":{"lines":{"start":4,"end":5}}}]}',
+        '"citations":[{"slot":"letter","locator":{"lines":{"start":4,"end":5}},"quote":null}]}',
     ),
     ("refund decision letter", LETTER),
     ("Answer the customer", "Your order A-1001 ships tomorrow."),

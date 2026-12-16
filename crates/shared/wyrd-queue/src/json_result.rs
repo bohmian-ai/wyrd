@@ -161,7 +161,8 @@ impl JsonResultBuilder {
     /// The terminal is projected as the evidence a reader can act on; the
     /// Arrow end-of-stream delta and the error slot are deliberately absent
     /// because the caller has already consumed the framing and refused a
-    /// failed terminal.
+    /// failed terminal. A profiled run's executed profile is projected under
+    /// `profile` and charged against the same ceiling.
     ///
     /// # Errors
     ///
@@ -169,13 +170,18 @@ impl JsonResultBuilder {
     /// the byte ceiling, and [`WyrdError::Internal`] when it cannot be
     /// measured.
     pub fn finish(mut self, terminal: &QueryTerminalFrame) -> Result<JsonValue, WyrdError> {
-        let terminal = serde_json::json!({
+        let mut projected = serde_json::json!({
             "outcome": terminal.outcome,
             "query_class": terminal.query_class,
             "row_count": terminal.row_count,
             "warnings": terminal.warnings,
             "source_completion": terminal.source_completion,
         });
+        if let Some(profile) = &terminal.profile {
+            projected["profile"] = serde_json::to_value(profile)
+                .map_err(|error| internal(format!("could not project its profile: {error}")))?;
+        }
+        let terminal = projected;
         self.charge(&terminal)?;
         Ok(serde_json::json!({
             "columns": self.columns,

@@ -34,7 +34,7 @@ use vala_verify::blocks::{
 };
 use vala_verify::{TraceSource, TraceUnavailable};
 use wyrd_spec::auth::CardPermissionScope;
-use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute};
+use wyrd_spec::card::agent::{BuiltinTool, ExecutionRoute, McpSelection};
 use wyrd_spec::card::verifier::{Action, Check};
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
@@ -43,8 +43,10 @@ use wyrd_spec::verification::execution::{CallProvenance, Producer};
 
 use super::HostedLimits;
 use super::evidence::TenantEvidence;
+use super::index::{CitationIndex, RETAINED_MAX_BYTES};
 use super::registry::TenantRegistry;
 use super::sandbox::{CodeExecutor, Sandbox};
+use super::session::{HostedJournal, HostedSessionStore};
 use super::tools::HostedTools;
 use super::traces::CallerTraces;
 use super::workspace::Workspaces;
@@ -70,6 +72,9 @@ pub struct HostedBlocks {
     sandbox: Arc<Sandbox>,
     /// The process workspaces, charged to `resources`.
     workspaces: Arc<Workspaces>,
+    /// The process Citation Index every execution's evidence views and
+    /// citation validation share, charged to `resources`.
+    index: Arc<CitationIndex>,
     /// Model-call permits every direct and queued execution shares.
     model_calls: Arc<Semaphore>,
     /// One permit per running direct execution.
@@ -133,6 +138,10 @@ impl HostedBlocks {
         Ok(Self {
             sandbox: Arc::new(Sandbox::start(worker, limits, process).await?),
             workspaces: Arc::new(Workspaces::new(limits, process, scratch)),
+            index: Arc::new(CitationIndex::new(
+                process.memory().clone(),
+                RETAINED_MAX_BYTES,
+            )),
             model_calls: Arc::new(Semaphore::new(limits.model_calls)),
             direct_executions: Arc::new(Semaphore::new(limits.direct_executions)),
             resources: process.clone(),
@@ -162,6 +171,12 @@ impl HostedBlocks {
     #[must_use]
     pub const fn sandbox(&self) -> &Arc<Sandbox> {
         &self.sandbox
+    }
+
+    /// The process Citation Index.
+    #[must_use]
+    pub const fn index(&self) -> &Arc<CitationIndex> {
+        &self.index
     }
 
     /// The process resources the pool and workspaces charge.
@@ -218,6 +233,7 @@ impl HostedBlocks {
             caller.clone(),
             self.limits,
             self.resources.memory().clone(),
+            Arc::clone(&self.index),
         );
         let evidence = Arc::new(match &execution.execution {
             Some(state) => evidence.with_execution(Arc::clone(state)),
@@ -398,9 +414,11 @@ impl ExecutionBinding {
             .extract_pull_request(self.caller.data_tenant_id, source)
             .await?;
         Ok(ActionOutput {
-            output: serde_json::to_value(extraction).map_err(|error| BlockError::Terminal {
-                reason: format!("extraction output does not serialize: {error}"),
-            })?,
+            output: serde_json::to_value(extraction)
+                .map_err(|error| BlockError::Terminal {
+                    reason: format!("extraction output does not serialize: {error}"),
+                })?
+                .into(),
             provenance: Some(CallProvenance::Extract {
                 version: PULL_REQUEST_EXTRACT_VERSION.to_owned(),
             }),
@@ -416,7 +434,7 @@ impl ExecutionBinding {
             Some(binding.caller.clone()),
             binding.verifier.clone(),
         ));
-        AgentExecutor::new(
+        let executor = AgentExecutor::new(
             Arc::default(),
             Arc::clone(&registry) as Arc<dyn AgentCardResolver>,
             registry as Arc<dyn PromptCardResolver>,
@@ -431,6 +449,19 @@ impl ExecutionBinding {
         ))
         .with_route_overrides(binding.routes.clone())
         .with_prepared_schemas(Arc::clone(&binding.schemas))
+        .with_journal(Arc::new(HostedJournal::new(
+            binding.caller.data_tenant_id,
+            binding.execution.as_ref().map(|run| run.execution_id()),
+        )));
+        if let Some(run) = &binding.execution {
+            executor.with_session(
+                Arc::new(HostedSessionStore::for_run_state(Arc::clone(run)))
+                    as Arc<dyn skald_agent::SessionMemory>,
+                format!("{}:{}", binding.caller.data_tenant_id, run.execution_id()),
+            )
+        } else {
+            executor
+        }
     }
 
     /// The execution's built-in tools, built on first use.
@@ -466,10 +497,11 @@ impl AgentToolset for ExecutionBinding {
         workspace: &BTreeMap<String, CallInput>,
         deadline: Instant,
         tools: &[BuiltinTool],
+        sources: &[McpSelection],
         producer: Option<&Producer>,
     ) -> Result<ToolSession, BlockError> {
         self.tools()
-            .open(id, workspace, deadline, tools, producer)
+            .open(id, workspace, deadline, tools, sources, producer)
             .await
     }
 }
@@ -585,7 +617,7 @@ mod tests {
         async fn execute(&self, _call: BlockCall<'_, Action>) -> Result<ActionOutput, BlockError> {
             tokio::time::sleep(Duration::from_millis(50)).await;
             Ok(ActionOutput {
-                output: serde_json::json!({}),
+                output: serde_json::json!({}).into(),
                 provenance: None,
             })
         }
@@ -812,7 +844,8 @@ mod pg_tests {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take()
-                    .unwrap_or(Value::Null),
+                    .unwrap_or(Value::Null)
+                    .into(),
                 provenance: None,
             })
         }
@@ -968,6 +1001,7 @@ mod pg_tests {
                     caller.clone(),
                     limits,
                     wyrd_runtime::resources::ByteLedger::new(u64::MAX),
+                    crate::verification::hosted::index::CitationIndex::unbounded(),
                 )));
                 runtime.block_on(engine.run(Arc::clone(&dependent), BTreeMap::new(), deadline()))
             });

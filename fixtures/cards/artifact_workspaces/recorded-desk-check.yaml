@@ -1,0 +1,24 @@
+# Mounts recorded-notes 1.0.0 beside its declared judge script, so one judgment
+# cites a declared input, an engine-mounted attachment and prior Run outputs
+# artifacts.open showed it, each resolvable from the saved result.
+apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: recorded-desk-check
+  version: 1.0.0
+spec:
+  inputs:
+    judge: {type: json, schema: {type: object}}
+  requirements:
+    - id: supported
+      statement: The notes and opened outputs support the claim
+      check:
+        kind: agent
+        agent: ./opened-judge.yaml
+        inputs: {judge: inputs.judge}
+        citations_required: true
+        workspace:
+          /inputs/notes.txt:
+            artifact:
+              card: {kind: Artifact, name: recorded-notes, version: 1.0.0}
+              path: notes.txt

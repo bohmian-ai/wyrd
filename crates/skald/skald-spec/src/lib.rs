@@ -4,6 +4,7 @@
 
 pub mod adapter;
 pub mod authoring;
+pub mod context;
 pub mod convert;
 pub mod error;
 pub mod media;
@@ -18,6 +19,14 @@ pub use authoring::{
     AuthoredPrompt, BlockSource, ContentBlock, NamedResponseFormat, PortableContent,
     PortableMessage, PortableRole, PortableSettings, PromptFormat, ReasoningEffort, ResponseFormat,
 };
+pub use context::{
+    ANTHROPIC_IMAGE_CONSERVATIVE_TOKENS, ANTHROPIC_IMAGE_HIGH_RES_CONSERVATIVE_TOKENS,
+    AccountingMethod, ContextAccountingError, ContextUsage, DEFAULT_RESERVED_OUTPUT_TOKENS,
+    GEMINI_IMAGE_CONSERVATIVE_TOKENS, InputTokenCount, NativeCompactionResult,
+    OPENAI_IMAGE_CONSERVATIVE_TOKENS, OPENAI_IMAGE_LOW_DETAIL_TOKENS,
+    calculate_request_context_usage, calculate_request_input_tokens,
+    extract_reserved_output_tokens, request_dialect_label,
+};
 pub use convert::{ProviderMessageConversion, convert_message_dyn};
 pub use error::{SkaldError, SkaldResult};
 pub use media::{MediaFormat, MediaKind, MediaRef, MediaSource, UnknownMediaFormat};
@@ -31,6 +40,11 @@ pub use wire::anthropic_messages::{
     AnthropicMessagesSettings, AnthropicStopReason, AnthropicStreamEvent, AnthropicUsage,
 };
 pub use wire::common::{FinishReason, SharedObjectSchema, SharedSchema, TokenUsage};
+pub use wire::google_decisions::{
+    GoogleDecisionsAnswer, GoogleDecisionsContent, GoogleDecisionsInput,
+    GoogleDecisionsNoulCriteria, GoogleDecisionsQuestion, GoogleDecisionsRequest,
+    GoogleDecisionsResponse, GoogleDecisionsText, GoogleDecisionsUsage,
+};
 pub use wire::google_embeddings::{
     GoogleBatchEmbedRequest, GoogleBatchEmbedResponse, GoogleEmbedContent, GoogleEmbedPart,
     GoogleEmbedRequest, GoogleEmbedding,
@@ -50,8 +64,9 @@ pub use wire::openai_embeddings::{
     OpenAiEmbeddingVector, OpenAiEmbeddingsInput, OpenAiEmbeddingsRequest, OpenAiEmbeddingsResponse,
 };
 pub use wire::openai_responses::{
-    OpenAiResponseItem, OpenAiResponsesInput, OpenAiResponsesRequest, OpenAiResponsesResponse,
-    OpenAiResponsesSettings, OpenAiResponsesStreamEvent,
+    OpenAiResponseItem, OpenAiResponsesCompactRequest, OpenAiResponsesCompactResponse,
+    OpenAiResponsesInput, OpenAiResponsesRequest, OpenAiResponsesResponse, OpenAiResponsesSettings,
+    OpenAiResponsesStreamEvent,
 };
 pub use wire::vertex_predict::{VertexPredictRequest, VertexPredictResponse, VertexPrediction};
 
@@ -61,6 +76,7 @@ pub(crate) mod common {
     use serde_json::{Value, json};
 
     use crate::wire::anthropic_messages::*;
+    use crate::wire::google_decisions::*;
     use crate::wire::google_generate::*;
     use crate::wire::jev::*;
     use crate::wire::openai_chat::*;
@@ -265,6 +281,7 @@ pub(crate) mod common {
                         },
                         GooglePart::FunctionCall {
                             function_call: GoogleFunctionCall {
+                                id: None,
                                 name: "lookup".to_string(),
                                 args: json!({"q": "hello"}),
                             },
@@ -346,7 +363,43 @@ pub(crate) mod common {
             ProviderRequest::AnthropicMessage(anthropic_request()),
             ProviderRequest::GeminiGenerateContent(google_request()),
             ProviderRequest::JevSystemOne(jev_request()),
+            ProviderRequest::GeminiDecisions(google_decisions_request()),
         ]
+    }
+
+    /// A Decisions request asking one question of each form about a
+    /// `${reply}` placeholder input.
+    pub(crate) fn google_decisions_request() -> GoogleDecisionsRequest {
+        typed(json!({
+            "model": "gemini-decision-1",
+            "input": "${reply}",
+            "questions": {
+                "helpful": {"type": "noul", "instructions": "Does it help?",
+                            "criteria": {"true_description": "helps",
+                                         "false_description": "does not help"}},
+                "tone": {"type": "choice", "instructions": "Tone?",
+                         "criteria": {"polite": "courteous", "rude": "curt"}},
+                "quality": {"type": "score", "instructions": "Quality?",
+                            "criteria": ["poor", "great"]}
+            }
+        }))
+    }
+
+    /// The Decisions answer to [`google_decisions_request`].
+    pub(crate) fn google_decisions_response() -> GoogleDecisionsResponse {
+        typed(json!({
+            "answers": {
+                "helpful": {"type": "noul", "noul": 0.9, "confidence": 0.9},
+                "tone": {"type": "choice", "choice": "polite", "confidence": 0.8,
+                         "probabilities": {"polite": 0.8, "rude": 0.2}},
+                "quality": {"type": "score", "score": 0.7, "confidence": 0.7,
+                            "legend": {"0": "poor", "1": "great"},
+                            "probabilities": {"0": 0.3, "1": 0.7}}
+            },
+            "usage": {"total_input_tokens": 12,
+                      "input_tokens_by_modality": [{"modality": "text", "tokens": 12}],
+                      "total_output_tokens": 0, "total_tokens": 12}
+        }))
     }
 
     /// A Jev request asking one question of each form about a `${reply}`
@@ -387,6 +440,7 @@ pub(crate) mod common {
             ProviderResponse::AnthropicMessage(anthropic_response(AnthropicStopReason::EndTurn)),
             ProviderResponse::GeminiGenerateContent(google_response(GoogleFinishReason::Stop)),
             ProviderResponse::JevSystemOne(jev_response()),
+            ProviderResponse::GeminiDecisions(google_decisions_response()),
         ]
     }
 

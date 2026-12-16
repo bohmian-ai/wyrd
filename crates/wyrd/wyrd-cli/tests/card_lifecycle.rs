@@ -348,6 +348,35 @@ fn declare_check_is_local_and_returns_machine_readable_card_projection() {
     assert!(report["cards"][0].get("source_path").is_none());
 }
 
+/// `wyrd artifact upload` publishes originals only: its help names no
+/// extraction option and the removed `--extract` flag is refused before any
+/// file is read or credential resolved.
+///
+/// # Panics
+/// Panics when the help offers extraction or the removed flag still parses.
+#[test]
+fn artifact_upload_offers_no_extraction() {
+    let help = run_cli(&["artifact", "upload", "--help"]);
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("--name"), "{help}");
+    assert!(!help.contains("--extract"), "{help}");
+
+    let temp = tempfile::tempdir().expect("tempdir creates");
+    let source = temp.path().to_str().expect("source path is UTF-8");
+    let refused = run_cli(&["artifact", "upload", source, "--name", "docs", "--extract"]);
+    assert!(!refused.status.success(), "the removed flag is refused");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("--extract"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
 #[test]
 fn invalid_local_reference_returns_card_load_error_without_credentials() {
     let temp = tempfile::tempdir().expect("tempdir creates");
@@ -752,6 +781,7 @@ mod pg_tests {
     use wyrd_client::cards::CardSelector;
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{HttpTransport, ResolvedCredential};
+    use wyrd_server::components::storage::inventory::{ObjectOrigin, ObjectState};
     use wyrd_testing::Bootstrap;
     use wyrd_testing::principal::within_propagation;
 
@@ -1525,16 +1555,36 @@ mod pg_tests {
         assert!(!temp.path().join("size-mismatch").exists());
         std::fs::write(&artifact_path, b"cli-card-artifact").expect("artifact bytes restore");
 
-        // Corrupt the manifest path so it escapes its Card; a read refuses it
-        // rather than serving a path outside the Card.
-        sqlx::query(
-            "UPDATE wyrd.card_artifact_manifest SET relative_path = $1 WHERE card_uid = $2::uuid",
-        )
-        .bind("../escape")
-        .bind(&uid)
-        .execute(&superuser)
-        .await
-        .expect("manifest path corrupts");
+        // Record a completed inventory object whose path escapes its Card; a
+        // read refuses it rather than serving a path outside the Card.
+        let (acked_tx, acked_rx) = tokio::sync::oneshot::channel();
+        let fact = wyrd_spec::storage::ObjectFact {
+            storage_path: original_storage_path
+                .trim_start_matches("wyrd://")
+                .to_owned(),
+            backend: server.state().storage.backend(),
+            size_bytes: 17,
+            origin: ObjectOrigin::CardFile,
+            card_uid: Some(uid.parse().expect("the Card uid parses")),
+            relative_path: Some("../escape".to_owned()),
+            state: ObjectState::Completed,
+            recorded_at: chrono::Utc::now(),
+            detail: wyrd_spec::storage::ObjectDetail {
+                sha256: Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(sha2::Sha256::digest(b"cli-card-artifact")),
+                ),
+                ..wyrd_spec::storage::ObjectDetail::default()
+            },
+        };
+        server.state().bifrost.scribe_outbox().stage(
+            server.data_tenant_id(),
+            wyrd_server::scribe_outbox::ScribeWrite::from(wyrd_runtime::objects::StagedObject {
+                fact,
+                acked: acked_tx,
+            }),
+        );
+        acked_rx.await.expect("the escaping object records");
         let unsafe_path = run_cli_async_with_token!(
             &jwt,
             "pull",
@@ -3610,7 +3660,10 @@ mod pg_tests {
         let roles = Principals::connect_with(&WyrdClient::from_parts(auth, transport, config.grpc))
             .await
             .expect("principals connect")
-            .roles()
+            .roles(&wyrd_spec::auth::RoleQuery {
+                name: Some("cli_reader".to_owned()),
+                ..wyrd_spec::auth::RoleQuery::default()
+            })
             .await
             .expect("roles read")
             .roles;

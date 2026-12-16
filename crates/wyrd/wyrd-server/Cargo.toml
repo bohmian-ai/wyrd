@@ -12,7 +12,7 @@ authors = { workspace = true }
 # every benchmark timing, the Scribe stage/publish control, and the sampled
 # heap profile. Only `bench:build` enables it; a build without it records only
 # operational metrics and refuses `metrics.benchmark_snapshot`.
-bench = ["wyrd-benchmark/bench", "dep:nix"]
+bench = ["wyrd-benchmark/bench", "dep:nix", "dep:iceberg"]
 cloud = ["wyrd-storage/cloud", "vala-bifrost-redux/cloud"]
 storage-emulator = ["cloud", "wyrd-storage/emulator"]
 test-support = [
@@ -46,6 +46,7 @@ iceberg = { workspace = true, optional = true }
 hex = { workspace = true }
 clap = { workspace = true }
 wyrd-loader = { path = "../../shared/wyrd-loader", version = "0.4.2" }
+wyrd-extract = { workspace = true }
 wyrd-tonic = { workspace = true, features = ["server"] }
 shellexpand = { workspace = true }
 toml = { workspace = true }
@@ -55,12 +56,15 @@ bytes = { workspace = true }
 url = { workspace = true }
 axum = { workspace = true }
 ipnet = { workspace = true }
-# Streamable HTTP MCP server only: `wyrd-server` serves the protocol, it never
-# connects as an MCP client.
+# `wyrd-server` serves its own Streamable HTTP MCP surface and connects, as a
+# standard MCP client, to the external servers tenants register as Mcp Cards.
 rmcp = { workspace = true, features = [
     "server",
     "macros",
     "transport-streamable-http-server",
+    "client",
+    "transport-streamable-http-client-reqwest",
+    "auth",
 ] }
 vala-drift = { workspace = true }
 vala-verify = { workspace = true }

@@ -27,7 +27,7 @@ use super::{
 };
 use crate::auth::PrincipalId;
 use crate::auth::Sha256Hex;
-use crate::card::agent::{Authored, BuiltinTool, Compiled, ExecutionRoute, PromptForm};
+use crate::card::agent::{Authored, Compiled, ExecutionRoute, PromptForm, ToolId};
 use crate::card::verifier::{Check, CodeRuntime};
 use crate::error::WyrdError;
 use crate::ids::{ApprovalId, CardUid, EvidenceId, ExecutionId, GroupId, RepositoryId, SlotName};
@@ -36,6 +36,7 @@ use crate::reference::CardRef;
 use crate::storage::ids::UploadId;
 use crate::storage::upload::UploadPlan;
 use crate::vala::ids::{RunId, TraceId};
+use crate::verification::report::ReviewInspection;
 use crate::verification::{PublicationName, TaskId};
 
 /// `POST /v1/verification/execute` and `POST /v1/verification/enqueue`
@@ -336,6 +337,22 @@ pub struct ApprovalOccurrenceState {
     pub reason: Option<String>,
 }
 
+/// One declared step or whole-Verifier requirement held before dispatch
+/// because deferred inputs it reads directly have not been consumed. An
+/// attached requirement's inputs count for its step; a task only downstream
+/// of a waiting one is not listed. No invocation exists for it yet.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InputWait {
+    /// The waiting step or whole-Verifier requirement.
+    #[cfg_attr(feature = "server", schema(value_type = String))]
+    pub task_id: TaskId,
+    /// The missing deferred inputs it reads; never empty.
+    #[cfg_attr(feature = "server", schema(value_type = Vec<String>))]
+    pub slots: BTreeSet<SlotName>,
+}
+
 /// How to upload one missing file through the shared storage lifecycle.
 ///
 /// Transfer the bytes by `plan`, then finish with
@@ -414,6 +431,12 @@ pub struct VerificationExecutionState<T = Map<String, Value>> {
     /// decided, in step order; empty when it reached none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approvals: Vec<ApprovalOccurrenceState>,
+    /// Every declared task an unfinished execution holds because a deferred
+    /// input it reads has not been consumed, one per task in task order,
+    /// reported while independent work still runs; empty otherwise. It never
+    /// decides the status and never implies a verdict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_waits: Vec<InputWait>,
     /// How far GitHub delivery of a `pull_request` execution's current
     /// state got; absent for every other origin. Delivery never changes the
     /// verdict, and its failure never fails the execution.
@@ -533,21 +556,17 @@ pub struct PullRequestRef {
     pub sha: String,
 }
 
-/// The pull request source one queued execution was admitted for.
+/// The pull request source one queued execution was admitted for: the
+/// pins its extractor reads and deferred evidence matches.
 ///
-/// Every execution of one admission shares its `generation` and lists the
-/// generation's complete `members`, so a reader that sees fewer members'
-/// records than `members` names knows the set is not yet fully visible. A
-/// newer source of the same pull request supersedes the generation: its
-/// unfinished executions are cancelled with code `pull_request_superseded`.
-/// A close or draft conversion cancels them with `pull_request_closed` or
+/// A newer source of the same pull request supersedes the execution: an
+/// unfinished one is cancelled with code `pull_request_superseded`. A close
+/// or draft conversion cancels it with `pull_request_closed` or
 /// `pull_request_draft`, and losing the repository through removal,
 /// suspension or disconnect with `repository_access_lost`. Settled history
-/// keeps these pins.
-///
-/// A provider delivery admits a generation under its `delivery_id`; an
-/// explicit fresh-review request admits one under its `request_key`
-/// instead.
+/// keeps these pins. The review generation the execution belongs to and
+/// what admitted it are recorded on the execution's row of
+/// `bifrost.github.pull_request_reviews`, not here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
@@ -566,22 +585,6 @@ pub struct PullRequestActivation {
     /// `repository_id` for a fork and is absent once the fork is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_repository_id: Option<RepositoryId>,
-    /// Provider delivery that admitted the source, for matching the
-    /// provider's delivery log; absent for an explicit review request.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery_id: Option<String>,
-    /// Idempotency key of the explicit fresh-review request that admitted
-    /// the source; absent for a provider delivery. A retry of the same key
-    /// for the same pull request returns this generation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_key: Option<String>,
-    /// The admission every execution of this source shares.
-    pub generation: uuid::Uuid,
-    /// Every execution of the generation, refused members included, in
-    /// binding order; empty only on a generation recorded before
-    /// membership was retained.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub members: Vec<ExecutionId>,
 }
 
 /// The attributable decision of one Verifier execution.
@@ -659,6 +662,12 @@ pub struct RequirementResult<T = Map<String, Value>> {
     /// never a promise that the input body is echoed or fetchable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<Citation>,
+    /// Citations an Agent or code check supplied that were not accepted as
+    /// evidence, each with its reason; absent when none was rejected or the
+    /// result predates rejection recording, which never means a historical
+    /// citation was revalidated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_citations: Vec<RejectedCitation>,
     /// Custom data an Agent or code check returned under its declared
     /// `verdict` format; absent when none was declared or the output was
     /// rejected.
@@ -708,6 +717,12 @@ pub struct VerificationDetails<T = Map<String, Value>, F: PromptForm = Authored>
     /// Verdict, requirement and step breakdown, and evidence.
     #[cfg_attr(feature = "server", schema(value_type = OutcomeDetails))]
     pub outcome: OutcomeDetails<T, F>,
+    /// The server's inspection of the code review report `outcome.steps`
+    /// hold: which output, if any, is the report and where retained source
+    /// holds each finding anchor. Absent from a server that does not
+    /// inspect reports; a client never infers the report itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewInspection>,
 }
 
 /// Overall verdict with its full requirement and step breakdown and the
@@ -837,8 +852,13 @@ pub struct StepResult {
     pub id: TaskId,
     /// Final status, as `steps.<id>.status` reads it.
     pub status: StepStatus,
-    /// The action output, when capture permits it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The action output, when capture permits it. A captured `null` is
+    /// present as `null`; an absent field means no output was captured.
+    #[serde(
+        default,
+        deserialize_with = "crate::vala::api::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub output: Option<Value>,
     /// Attempts made, retries included; zero when skipped.
     pub attempts: u32,
@@ -1270,8 +1290,13 @@ pub struct CancelExecutionResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct ToolCallRecord {
-    /// The built-in called.
-    pub tool: BuiltinTool,
+    /// The tool called: a built-in, or an external tool by its exact `Mcp`
+    /// Card UID and upstream name.
+    pub tool: ToolId,
+    /// The pinned `Mcp` Card an external tool was called through, with its
+    /// exact version and UID; absent for a built-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_card: Option<CardRef>,
     /// Call arguments.
     pub arguments: Value,
     /// Where the output went, or would have gone: the model for a direct
@@ -1333,8 +1358,10 @@ pub struct Verdict {
     pub outcome: VerificationVerdict,
     /// Why it holds.
     pub reason: String,
-    /// Original-evidence locations supporting it; a pass without a valid
-    /// citation becomes inconclusive.
+    /// Original-evidence references supporting it, possibly none. Each is
+    /// validated on its own: a reference the check cannot reach or locate
+    /// is rejected without changing the judgment, unless the check sets
+    /// `citations_required` and no reference is accepted.
     pub citations: Vec<Citation>,
     /// Custom data the check's declared format requires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1363,6 +1390,7 @@ impl VerificationExecutionState {
             pull_request,
             waiting,
             approvals,
+            input_waits,
             github_delivery,
         } = self;
         Ok(VerificationExecutionState {
@@ -1377,6 +1405,7 @@ impl VerificationExecutionState {
             pull_request,
             waiting,
             approvals,
+            input_waits,
             github_delivery,
         })
     }
@@ -1460,6 +1489,7 @@ impl VerificationDetails {
             subject,
             deployment_environment,
             outcome,
+            review,
         } = self;
         Ok(VerificationDetails {
             execution_id,
@@ -1467,6 +1497,7 @@ impl VerificationDetails {
             verifier,
             subject,
             deployment_environment,
+            review,
             outcome: OutcomeDetails {
                 verdict: outcome.verdict,
                 requirements: outcome
@@ -1550,6 +1581,7 @@ impl RequirementResult {
             reason: self.reason,
             actual: self.actual,
             citations: self.citations,
+            rejected_citations: self.rejected_citations,
             data,
             detail: self.detail,
         })
@@ -1561,10 +1593,15 @@ impl RequirementResult {
 /// Verdict type, and every compiled Prompt and decoded inline Agent check
 /// resolves it.
 ///
+/// A citation's `locator` is required but nullable, the form strict
+/// structured-output providers accept for an optional member; `null`
+/// decodes as the absent whole-source locator.
+///
 /// # Panics
 ///
 /// Panics on first use if the generated schema is not an object declaring
-/// `properties`, an invariant of the derived schema.
+/// `properties` and a `Citation` definition, invariants of the derived
+/// schema.
 static PLAIN_VERDICT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
     let Ok(mut generated) = serde_json::to_value(crate::schema::schema_for::<Verdict>()) else {
         unreachable!("a generated root schema serializes to a JSON object");
@@ -1581,6 +1618,13 @@ static PLAIN_VERDICT: LazyLock<Map<String, Value>> = LazyLock::new(|| {
         .and_then(Value::as_object_mut)
         .expect("the generated Verdict schema declares properties")
         .remove("data");
+    schema
+        .get_mut("$defs")
+        .and_then(|defs| defs.get_mut("Citation"))
+        .and_then(|citation| citation.get_mut("required"))
+        .and_then(Value::as_array_mut)
+        .expect("the generated Citation definition requires its slot")
+        .extend([Value::from("locator"), Value::from("quote")]);
     schema
 });
 
@@ -1679,6 +1723,67 @@ impl Verdict {
         }
     }
 
+    /// Makes a resolved Verdict schema cite tool-read evidence by
+    /// server-issued reference: a citation is the closed
+    /// `{"reference": string, "quote": string | null}` an evidence tool
+    /// returned beside a passage, never a model-written locator into a
+    /// workspace file. With non-empty `slots`, the original sources bound
+    /// into the check's own prompt, a citation may instead be the declared
+    /// slot-and-locator form naming one of them.
+    ///
+    /// Hosts apply it to the per-call copy a workspace check with evidence
+    /// tools sends, then resolve each reference to its canonical
+    /// [`Citation`] before the Verdict decodes. Custom `data` is unchanged.
+    /// A schema without the generated `Citation` definition is left as is.
+    pub fn cite_by_reference(schema: &mut Value, slots: &BTreeSet<SlotName>) {
+        if let Some(citation) = schema.pointer_mut("/$defs/Citation") {
+            let reference = serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "reference": {"type": "string"},
+                    "quote": {"type": ["string", "null"]},
+                },
+                "required": ["reference", "quote"],
+                "additionalProperties": false,
+            });
+            let direct = citation.take();
+            *citation = if slots.is_empty() {
+                reference
+            } else {
+                serde_json::json!({"anyOf": [reference, direct]})
+            };
+        }
+        Self::restrict_slots(schema, slots);
+        if let Some(citations) = schema.pointer_mut("/properties/citations")
+            && let Some(citations) = citations.as_object_mut()
+        {
+            citations.insert(
+                "description".to_owned(),
+                Value::from(
+                    "Evidence supporting the judgment, possibly none: each the `reference` \
+                     fs.search or fs.read returned with a passage in its evidence view, or a \
+                     `slot` of your own prompt inputs. `quote` highlights text copied exactly \
+                     from the cited passage, where it occurs once.",
+                ),
+            );
+        }
+    }
+
+    /// Spells each canonical whole-source citation of a raw Verdict
+    /// `response`, one omitting `locator`, as the `"locator": null` the
+    /// generated schema requires, so a code check may return either form.
+    /// Anything that is not a citation object is left for validation to
+    /// judge.
+    pub fn spell_whole_source(response: &mut Value) {
+        let Some(citations) = response.get_mut("citations").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for citation in citations.iter_mut().filter_map(Value::as_object_mut) {
+            citation.entry("locator").or_insert(Value::Null);
+            citation.entry("quote").or_insert(Value::Null);
+        }
+    }
+
     /// Refuses custom `data` beyond the fixed size and depth bounds.
     ///
     /// Size is the compact UTF-8 JSON encoding of `data` alone, with only
@@ -1772,15 +1877,93 @@ pub(crate) fn portable(schema: &mut Value) {
     }
 }
 
-/// A location in an original input slot, never in scratch space.
+/// A reference to an original input slot, never to scratch space: the whole
+/// source, or one precise location in it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Citation {
     /// The original input slot.
     pub slot: SlotName,
-    /// Where in that slot.
-    pub locator: Locator,
+    /// Where in that slot; absent, or `null` in a model answer, cites the
+    /// whole source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<Locator>,
+    /// The highlighted passage: text copied exactly from the cited
+    /// location, or from the whole source when there is no locator. The
+    /// host accepts it only when it occurs there exactly once and is at
+    /// most [`Citation::MAX_QUOTE_CHARS`] long; absent, or `null` in a
+    /// model answer, highlights nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+}
+
+impl Citation {
+    /// The most Unicode scalar values a [`Citation::quote`] may hold.
+    pub const MAX_QUOTE_CHARS: usize = 1000;
+
+    /// How many times `quote` starts in `text`, the count
+    /// [`Citation::quote_rejection`] judges: every start counts, so
+    /// occurrences that overlap are repeats, and an empty quote occurs
+    /// nowhere. The match is exact: no trimming, case folding, or
+    /// normalization.
+    #[must_use]
+    pub fn occurrences(text: &str, quote: &str) -> usize {
+        let Some(first) = quote.chars().next() else {
+            return 0;
+        };
+        let mut rest = text;
+        let mut found = 0;
+        while let Some(at) = rest.find(quote) {
+            found += 1;
+            rest = &rest[at + first.len_utf8()..];
+        }
+        found
+    }
+
+    /// Why this citation's quote is refused when it occurs `occurrences`
+    /// times in the text its locator names, or `None` for no quote or an
+    /// accepted one: a quote is non-empty, within
+    /// [`Citation::MAX_QUOTE_CHARS`], and found exactly once. The reason
+    /// names the slot, never the quote, which is model output.
+    #[must_use]
+    pub fn quote_rejection(&self, occurrences: usize) -> Option<String> {
+        let quote = self.quote.as_deref()?;
+        let slot = &self.slot;
+        if quote.is_empty() {
+            return Some("the quote is empty".to_owned());
+        }
+        if quote.chars().count() > Self::MAX_QUOTE_CHARS {
+            return Some(format!(
+                "the quote is longer than {} characters",
+                Self::MAX_QUOTE_CHARS
+            ));
+        }
+        match occurrences {
+            1 => None,
+            0 => Some(format!(
+                "the quoted text is not at the cited location of slot {slot}"
+            )),
+            _ => Some(format!(
+                "the quoted text occurs more than once at the cited location of slot {slot}"
+            )),
+        }
+    }
+}
+
+/// A supplied citation the engine did not accept as evidence, with why.
+///
+/// Host-derived requirement-result metadata: a model never authors it, and
+/// it is never evidence for the judgment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RejectedCitation {
+    /// The citation exactly as supplied.
+    pub citation: Citation,
+    /// Why it was rejected, such as a source the check does not reach or a
+    /// location its evidence lacks.
+    pub reason: String,
 }
 
 /// A typed location, serialized as a one-key object such as `{"page": 7}`.
@@ -1834,6 +2017,41 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A step that captured `null` keeps it: only an omitted output means
+    /// nothing was captured, and each form reads back as itself.
+    ///
+    /// # Panics
+    /// Panics when a captured `null` reads as no output or either form does
+    /// not round-trip.
+    #[test]
+    fn a_captured_null_output_is_not_a_missing_output() {
+        let step = |output: Option<Value>| StepResult {
+            id: TaskId::new("none").expect("step id"),
+            status: StepStatus::Succeeded,
+            output,
+            attempts: 1,
+            duration_ms: 0,
+            reason: None,
+            provenance: None,
+            tool_calls: Vec::new(),
+        };
+        for (output, wire) in [
+            (
+                Some(Value::Null),
+                json!({"id": "none", "status": "succeeded", "output": null, "attempts": 1, "duration_ms": 0}),
+            ),
+            (
+                None,
+                json!({"id": "none", "status": "succeeded", "attempts": 1, "duration_ms": 0}),
+            ),
+        ] {
+            let written = serde_json::to_value(step(output.clone())).expect("a step serializes");
+            assert_eq!(written, wire);
+            let read: StepResult = serde_json::from_value(wire).expect("a step decodes");
+            assert_eq!(read.output, output);
+        }
+    }
 
     /// Exactly one verdict predicate holds for each verdict.
     ///
@@ -2270,7 +2488,9 @@ mod tests {
             let details: VerificationDetails =
                 serde_json::from_value(record.clone()).expect("details decode as recorded");
             assert_eq!(serde_json::to_value(&details).expect("serialize"), record);
-            let Check::Agent(call) = &details.outcome.requirements[0].check else {
+            let Check::Agent(crate::card::verifier::AgentCheck { call, .. }) =
+                &details.outcome.requirements[0].check
+            else {
                 panic!("an Agent check stays an Agent check");
             };
             assert_eq!(
@@ -2448,10 +2668,11 @@ mod tests {
                     "type": "object",
                     "properties": {
                         "slot": {"$ref": "#/$defs/SlotName"},
-                        "locator": {"$ref": "#/$defs/Locator"}
+                        "locator": {"anyOf": [{"$ref": "#/$defs/Locator"}, {"type": "null"}]},
+                        "quote": {"type": ["string", "null"]}
                     },
                     "additionalProperties": false,
-                    "required": ["slot", "locator"]
+                    "required": ["slot", "locator", "quote"]
                 },
                 "SlotName": {"type": "string"},
                 "Locator": {"anyOf": [
@@ -2479,8 +2700,9 @@ mod tests {
         assert_eq!(structure(&schema), target, "{schema:#}");
         portable(&schema);
         let validator = jsonschema::validator_for(&schema).expect("valid schema");
-        let verdict = |outcome: Value, locator: Value| json!({"outcome": outcome, "reason": "r", "citations": [{"slot": "order", "locator": locator}]});
+        let verdict = |outcome: Value, locator: Value| json!({"outcome": outcome, "reason": "r", "citations": [{"slot": "order", "locator": locator, "quote": null}]});
         for locator in [
+            Value::Null,
             json!({"page": 1}),
             json!({"slide": 2}),
             json!({"lines": {"start": 1, "end": 3}}),
@@ -2500,6 +2722,8 @@ mod tests {
             json!({"outcome": "passed", "reason": "r"}),
             json!({"outcome": "passed", "reason": "r", "citations": [], "extra": 1}),
             json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "order"}]}),
+            json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "order", "locator": null}]}),
+            json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "order", "locator": null, "quote": 7}]}),
         ] {
             assert!(!validator.is_valid(&value), "{value}");
         }
@@ -2580,6 +2804,159 @@ mod tests {
         for wrong in ["inputs.order", "other", ""] {
             assert!(!slot.is_valid(&json!(wrong)), "{wrong}");
         }
+    }
+
+    /// A whole-source citation decodes from an omitted or `null` locator,
+    /// serializes without one, and a code check's omitted form is spelled as
+    /// the `null` the generated schema admits.
+    ///
+    /// # Panics
+    /// Panics when either form fails to decode as the whole source or the
+    /// spelled response is refused.
+    #[test]
+    fn whole_source_citation_omits_its_locator() {
+        let whole = Citation {
+            slot: SlotName::new("answer").expect("slot"),
+            locator: None,
+            quote: None,
+        };
+        for form in [
+            json!({"slot": "answer"}),
+            json!({"slot": "answer", "locator": null}),
+            json!({"slot": "answer", "locator": null, "quote": null}),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<Citation>(form).expect("decodes"),
+                whole
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&whole).expect("encodes"),
+            json!({"slot": "answer"})
+        );
+        let schema = Value::Object(
+            Verdict::response_format(&NamedResponseFormat::Name(VERDICT_FORMAT.to_owned()))
+                .expect("resolves"),
+        );
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        let mut response =
+            json!({"outcome": "passed", "reason": "r", "citations": [{"slot": "answer"}, 3]});
+        assert!(!validator.is_valid(&response));
+        Verdict::spell_whole_source(&mut response);
+        assert_eq!(
+            response["citations"][0],
+            json!({"slot": "answer", "locator": null, "quote": null})
+        );
+        assert_eq!(
+            response["citations"][1],
+            json!(3),
+            "a non-citation is left to validation"
+        );
+        response["citations"].as_array_mut().expect("list").pop();
+        assert!(validator.is_valid(&response), "{response}");
+    }
+
+    /// A reference-citing schema admits only `{reference}` citations and
+    /// keeps the rest of the Verdict, custom data included, unchanged.
+    ///
+    /// # Panics
+    /// Panics when a reference is refused, a slot-and-locator citation is
+    /// admitted, or the data member changes.
+    #[test]
+    fn a_reference_schema_cites_only_issued_references() {
+        let format = serde_json::from_value::<NamedResponseFormat>(json!({
+            "kind": "verdict",
+            "data": {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}
+        }))
+        .expect("format");
+        let declared = Value::Object(Verdict::response_format(&format).expect("resolves"));
+        let mut schema = declared.clone();
+        Verdict::cite_by_reference(&mut schema, &BTreeSet::new());
+        assert_eq!(schema["properties"]["data"], declared["properties"]["data"]);
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        let answer = |citation: Value| json!({"outcome": "passed", "reason": "r", "citations": [citation], "data": {"n": 1}});
+        for cited in [
+            json!({"reference": "ref-a-1", "quote": null}),
+            json!({"reference": "ref-a-1", "quote": "one sentence"}),
+        ] {
+            assert!(validator.is_valid(&answer(cited.clone())), "{cited}");
+        }
+        for wrong in [
+            json!({"reference": "ref-a-1"}),
+            json!({"slot": "answer", "locator": null, "quote": null}),
+            json!({"reference": "ref-a-1", "slot": "answer"}),
+            json!({"reference": 1}),
+        ] {
+            assert!(!validator.is_valid(&answer(wrong.clone())), "{wrong}");
+        }
+    }
+
+    /// A highlight is the quoted text on a citation: it round-trips, and
+    /// a citation without one serializes as before.
+    ///
+    /// # Panics
+    /// Panics when the quote is lost or an absent one is written.
+    #[test]
+    fn a_citation_carries_its_quoted_highlight() {
+        let wire =
+            json!({"slot": "book", "locator": {"json_pointer": "/text"}, "quote": "one sentence"});
+        let cited: Citation = serde_json::from_value(wire.clone()).expect("decodes");
+        assert_eq!(cited.quote.as_deref(), Some("one sentence"));
+        assert_eq!(serde_json::to_value(&cited).expect("encodes"), wire);
+    }
+
+    /// A reference-citing schema given the check's prompt sources also
+    /// admits a direct citation of one of them, with an optional quote, and
+    /// still refuses a slot the prompt does not carry.
+    ///
+    /// # Panics
+    /// Panics when a prompt source cannot be cited directly, a reference is
+    /// refused, or another slot is admitted.
+    #[test]
+    fn a_reference_schema_also_cites_the_prompt_sources() {
+        let mut schema = Value::Object(
+            Verdict::response_format(&NamedResponseFormat::Name(VERDICT_FORMAT.to_owned()))
+                .expect("resolves"),
+        );
+        let prompt = BTreeSet::from([SlotName::new("report").expect("slot")]);
+        Verdict::cite_by_reference(&mut schema, &prompt);
+        let validator = jsonschema::validator_for(&schema).expect("valid schema");
+        let answer =
+            |citation: Value| json!({"outcome": "passed", "reason": "r", "citations": [citation]});
+        for cited in [
+            json!({"reference": "ref-a-1", "quote": null}),
+            json!({"slot": "report", "locator": {"json_pointer": "/text"}, "quote": null}),
+            json!({"slot": "report", "locator": null, "quote": "one sentence"}),
+        ] {
+            assert!(validator.is_valid(&answer(cited.clone())), "{cited}");
+        }
+        for wrong in [
+            json!({"slot": "policy", "locator": null, "quote": null}),
+            json!({"slot": "report", "reference": "ref-a-1", "locator": null, "quote": null}),
+        ] {
+            assert!(!validator.is_valid(&answer(wrong.clone())), "{wrong}");
+        }
+    }
+
+    /// A result recorded before rejected citations existed still reads: its
+    /// precise citation is kept, it has no rejections, and it is written back
+    /// unchanged rather than claiming its citations were checked again.
+    ///
+    /// # Panics
+    /// Panics when the historical result fails to decode or round-trip.
+    #[test]
+    fn a_historical_result_reads_without_rejections() {
+        let recorded = json!({
+            "id": "grounded",
+            "statement": "The answer is grounded",
+            "outcome": "passed",
+            "reason": "cited",
+            "citations": [{"slot": "answer", "locator": {"lines": {"start": 1, "end": 2}}}],
+        });
+        let result: RequirementResult = serde_json::from_value(recorded.clone()).expect("decodes");
+        assert_eq!(result.citations.len(), 1);
+        assert!(result.rejected_citations.is_empty());
+        assert_eq!(serde_json::to_value(&result).expect("encodes"), recorded);
     }
 
     /// A delayed idempotency conflict is reported with the existing stable

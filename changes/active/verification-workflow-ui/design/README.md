@@ -34,3 +34,8 @@ reads and responsive loading across all existing pages and routes after
 TASK-004A completes. [Verification](query-verification.md) uses existing tests
 and engine diagnostics, with
 unchanged analytical meaning, permissions and visual composition.
+
+[Compact MCP discovery](task-009-mcp-notes.md), its
+[implementation proposal](task-009-mcp-discovery.md) and
+[TASK-009](../tasks/TASK-009-compact-mcp-discovery.md) define the approved
+on-demand operation surface and journey-selected API/CLI/MCP/SDK coverage.

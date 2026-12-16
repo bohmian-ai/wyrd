@@ -17,6 +17,7 @@ use leadership::ForgeLeadership;
 mod clock;
 pub(crate) mod compact;
 pub(crate) mod error;
+mod expiration;
 pub(crate) mod expire;
 mod expiry_gates;
 mod expiry_policy;
@@ -243,12 +244,67 @@ pub(crate) struct ForgeCore {
     scheduler_trigger: Option<ForgeSchedulerTrigger>,
     /// Fixed-cardinality operational metric handles registered at construction.
     telemetry: Arc<ForgeTelemetry>,
+    /// Bounded table-scoped cache of pre-trained [`SharedOnPairParsers`]
+    /// keyed by `(tenant, table_ident)` so every `BinPack` plan for a table
+    /// shares byte-identical `OnPair` dictionaries across all output files.
+    table_onpair_parsers: std::sync::Mutex<
+        std::collections::HashMap<
+            (wyrd_spec::DataTenantId, String),
+            Arc<crate::vortex::SharedOnPairParsers>,
+        >,
+    >,
     /// Deterministic expiration boundaries used only by integration tests.
     #[cfg(feature = "test-support")]
     expiry_controls: expiry_gates::ExpiryTestControls,
     /// Owner-bound one-shot failure after maintenance evidence becomes Prepared.
     #[cfg(feature = "test-support")]
     fail_after_maintenance_prepared: AtomicBool,
+}
+
+/// Maximum per-table [`crate::vortex::SharedOnPairParsers`] entries retained by
+/// one [`ForgeCore`] owner.
+const MAX_TABLE_ONPAIR_PARSER_ENTRIES: usize = 64;
+
+impl ForgeCore {
+    /// Returns the cached table-scoped [`crate::vortex::SharedOnPairParsers`]
+    /// for `(tenant, table_ident)`, if already trained.
+    pub(crate) fn get_table_onpair_parsers(
+        &self,
+        tenant: wyrd_spec::DataTenantId,
+        table_ident: &str,
+    ) -> Option<Arc<crate::vortex::SharedOnPairParsers>> {
+        let guard = self
+            .table_onpair_parsers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get(&(tenant, table_ident.to_owned())).cloned()
+    }
+
+    /// Inserts `parsers` for `(tenant, table_ident)` into the bounded
+    /// table-scoped cache, returning the winning shared instance if a
+    /// concurrent plan populated the entry first.
+    pub(crate) fn insert_table_onpair_parsers(
+        &self,
+        tenant: wyrd_spec::DataTenantId,
+        table_ident: String,
+        parsers: Arc<crate::vortex::SharedOnPairParsers>,
+    ) -> Arc<crate::vortex::SharedOnPairParsers> {
+        let mut guard = self
+            .table_onpair_parsers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (tenant, table_ident);
+        if let Some(existing) = guard.get(&key) {
+            return Arc::clone(existing);
+        }
+        if guard.len() >= MAX_TABLE_ONPAIR_PARSER_ENTRIES
+            && let Some(evict_key) = guard.keys().next().cloned()
+        {
+            guard.remove(&evict_key);
+        }
+        guard.insert(key, Arc::clone(&parsers));
+        parsers
+    }
 }
 
 impl Forge {
@@ -293,6 +349,7 @@ impl Forge {
             #[cfg(feature = "test-support")]
             scheduler_trigger: build.scheduler_trigger,
             telemetry: build.telemetry,
+            table_onpair_parsers: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(feature = "test-support")]
             expiry_controls: expiry_gates::ExpiryTestControls::default(),
             #[cfg(feature = "test-support")]

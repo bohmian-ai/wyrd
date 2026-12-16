@@ -64,8 +64,13 @@ const PAGES = [
   ['repo-undeclared', '#/repositories/github/741660215'],
   ['verifier-policy', '#/cards/verifiers/policy-review@1.0.0'],
   ['settings', '#/settings/github'],
+  ['pull-57', '#/repositories/refund-worker/pulls/57'],
+  ['report-findings', '#/x/exe-c0de5703?sel=report%3A&finding=F1'],
+  ['report-incomplete', '#/x/exe-c0de5702?sel=report%3A'],
+  ['report-invalid', '#/x/exe-c0de5801?sel=report%3A'],
+  ['sweep-value', '#/x/exe-c0de5703?sel=step%3Asweep&inst=2%2F-%2F1&tab=value&ret=F1'],
 ];
-const GRAPHS = ['exe-7c1e02a4', 'exe-6c19e5f0', 'exe-4d1e9a07', 'exe-7f3a91c2', 'exe-d1f7a00e'];
+const GRAPHS = ['exe-7c1e02a4', 'exe-6c19e5f0', 'exe-4d1e9a07', 'exe-7f3a91c2', 'exe-d1f7a00e', 'exe-c0de5703'];
 
 /** Graph geometry in screen space: every arrow tip on its target's boundary, no edge through another node. */
 const geometry = (page) => page.evaluate(() => {
@@ -107,9 +112,10 @@ try {
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   const mobile = await phone.newPage();
   watch(mobile);
-  for (const [name, hash] of PAGES.filter(([n]) => ['verify', 'exec-session', 'exec-approval', 'pull-482', 'repo-payments', 'settings'].includes(n))) {
+  for (const [name, hash] of PAGES.filter(([n]) => ['verify', 'exec-session', 'exec-approval', 'pull-482', 'repo-payments', 'settings', 'pull-57', 'report-findings', 'sweep-value'].includes(n))) {
     await open(mobile, hash, 'dark');
     await shot(mobile, `${name}-mobile`);
+    if (['pull-57', 'report-findings', 'sweep-value'].includes(name)) { await open(mobile, hash, 'light'); await shot(mobile, `${name}-mobile-light`); await open(mobile, hash, 'dark'); }
     if (!only && name === 'verify') {
       await check('Repositories stays a visible primary destination on mobile', async () => {
         assert.ok(await mobile.locator('aside.nav a[data-nav=repositories]').isVisible());
@@ -121,6 +127,16 @@ try {
         assert.ok(over <= 1, `${name} overflows by ${over}px`);
       });
     }
+  }
+  // Element shots scroll the page; the sticky preview strip would otherwise sit on top of them.
+  const unstick = '.preview-strip { position: static !important; }';
+  // Severity summary and an expanded finding, wide and narrow, light and dark.
+  for (const [ctx, size] of [[desk, 'wide'], [phone, 'narrow']]) for (const mode of ['dark', 'light']) {
+    const p = await ctx.newPage(); watch(p);
+    await open(p, '#/x/exe-c0de5703?sel=report%3A&finding=F4', mode);
+    await p.locator('[data-testid=report-summary]').screenshot({ path: join(shots, `severity-summary-${size}-${mode}.png`), style: unstick });
+    await p.locator('[data-finding=F4]').screenshot({ path: join(shots, `severity-finding-${size}-${mode}.png`), style: unstick });
+    await p.close();
   }
   if (only) { console.log(`errors: ${JSON.stringify(errors)}\nescaped: ${JSON.stringify(escaped)}\nscreenshots: ${shots}`); process.exit(0); }
 
@@ -397,9 +413,9 @@ try {
 
   await check('Repositories list filters and reflects the connection', async () => {
     const p = await fresh('#/repositories');
-    assert.match(await text(p, '[data-testid=repo-count]'), /4 of 4/);
+    assert.match(await text(p, '[data-testid=repo-count]'), /5 of 5/);
     await p.fill('input.search', 'ledger');
-    assert.match(await text(p, '[data-testid=repo-count]'), /1 of 4/);
+    assert.match(await text(p, '[data-testid=repo-count]'), /1 of 5/);
     await p.click('[data-repo="acme/ledger"] a.mono');
     await p.locator('[data-testid=card-name]').waitFor();
     await p.click('[data-testid=crumbs] >> text=Repositories');
@@ -438,6 +454,356 @@ try {
     await p.click('a[href$="?tab=yaml"]');
     assert.match(await text(p, '[data-testid=yaml]'), /apiVersion: wyrd\/v1/);
     await p.close();
+  });
+  const hash = (p) => p.evaluate(() => location.hash);
+
+  await check('code review journey: PR → report → finding → source and suggestion → sweep and critic → Back', async () => {
+    const p = await fresh('#/repositories/refund-worker/pulls/57');
+    await p.click('[data-report=exe-c0de5703]');
+    await p.locator('[data-testid=report-summary]').waitFor();
+    assert.match(await hash(p), /^#\/x\/exe-c0de5703\?sel=report%3A&.*back=%23%2Frepositories%2Frefund-worker%2Fpulls%2F57$/);
+    assert.match(await text(p, '[data-testid=verdict]'), /failed/);
+    assert.match(await text(p, '[data-testid=coverage]'), /complete coverage/);
+    assert.match(await text(p, '[data-testid=delivery]'), /delivered[\s\S]*F3 · anchor_path_unknown/);
+    assert.equal(await p.locator('.fcard[data-finding][open]').count(), 0, 'no finding opens by itself');
+    // Mitari-style scannable header: severity, id, title, first location.
+    assert.match(await text(p, '[data-finding=F1] > summary'), /high[\s\S]*F1[\s\S]*permanent 4xx[\s\S]*webhooks\/retry\.py:14–17/);
+    await p.click('[data-finding=F1] > summary');
+    await p.waitForTimeout(80);
+    assert.match(await hash(p), /finding=F1/);
+    assert.match(await text(p, '[data-finding=F1] [data-anchor="loc:webhooks/retry.py:14"]'), /changed line[\s\S]*steps\.pr\.output\/review\/full_pr\/files\/0\/after\/text[\s\S]*14\s+if attempt < MAX_ATTEMPTS/);
+    assert.match(await text(p, '[data-finding=F1] [data-anchor="ev:webhooks/client.py:8"]'), /context[\s\S]*steps\.pr\.output\/context\/spans\/0\/text/);
+    await p.click('[data-finding=F1] [data-testid=suggestion] > summary');
+    assert.match(await text(p, '[data-finding=F1] [data-testid=suggestion]'), /Unapplied suggestion[\s\S]*Current lines[\s\S]*Suggested replacement[\s\S]*raise DeliveryFailed/i);
+    assert.equal(await p.getByRole('button', { name: /apply|resolve|reply|post|re-run/i }).count(), 0, 'no provider or edit actions');
+    // F3's evidence path is not in the retained extraction: no excerpt is invented.
+    await p.click('[data-finding=F3] > summary');
+    assert.match(await text(p, '[data-finding=F3] [data-anchor="ev:refunds/settings.py:40"]'), /anchor_path_unknown/);
+    assert.match(await text(p, '[data-finding=F3]'), /<img src=x onerror="alert\(3\)">/);
+    assert.equal(await p.locator('.fcards img').count(), 0);
+    assert.match(await hash(p), /finding=F3/, 'the URL holds the finding last opened');
+    await p.evaluate(() => { location.hash = location.hash.replace('finding=F3', 'finding=F1'); });
+    await p.reload();
+    await p.locator('[data-finding=F1][open]').waitFor();
+    await p.click('[data-testid=rejected] > summary');
+    assert.match(await text(p, '[data-testid=rejected]'), /needs 3[\s\S]*critic refuted/);
+    await p.click('[data-finding=F1] [data-sweep="2"]');
+    await p.locator('[data-testid=value-label]').waitFor();
+    assert.match(await hash(p), /sel=step%3Asweep&tab=value&inst=2%2F-%2F1&ret=F1/);
+    assert.match(await text(p, '[data-testid=step-value] [data-testid=preview]'), /steps\.sweep\.output\[2\][\s\S]*"key": "K1"/);
+    await p.goBack();
+    await p.locator('[data-finding=F1][open]').waitFor();
+    await p.click('[data-finding=F1] [data-trail=critic]');
+    assert.match(await text(p, '[data-testid=step-value]'), /"decision": "refuted"/);
+    await p.click('[data-testid=to-finding]');
+    await p.locator('[data-finding=F1][open]').waitFor();
+    await p.click('[data-testid=all-outputs-btn]');
+    assert.equal(await text(p, '[data-testid=insp-title]'), 'All retained outputs');
+    assert.equal(await p.locator('[data-testid=all-step-values] tbody tr').count(), 5, 'ordinary completed values remain discoverable without publications');
+    assert.match(await text(p, '[data-testid=all-step-values]'), /report[\s\S]*Available/);
+    await p.click('[data-testid=back]');
+    await p.locator('[data-testid=members]').waitFor();
+    assert.equal(await hash(p), '#/repositories/refund-worker/pulls/57');
+    await p.close();
+  });
+
+  await check('code review: a retried sweep item labels its value with the attempt that settled it, not the failed attempt', async () => {
+    const p = await fresh('#/x/exe-c0de5703?sel=step%3Asweep&inst=5%2F-%2F1&tab=value');
+    assert.match(await text(p, '[data-testid=value-label]'), /Item 5[\s\S]*attempt 2[\s\S]*This attempt failed and holds no value/);
+    await p.click('.tab >> text=Outputs');
+    assert.match(await text(p, '.tabpanel'), /published nothing[\s\S]*Step value/);
+    await p.close();
+  });
+
+  await check('code review: an earlier pinned clean set reads as no findings, never as a verdict, and Back keeps the pin', async () => {
+    const p = await fresh('#/repositories/refund-worker/pulls/57?set=rs-57-1');
+    await p.click('[data-report=exe-c0de5701]');
+    assert.match(await text(p, '[data-testid=no-findings]'), /Coverage is complete\. An empty report is review content, not a verdict/);
+    await p.click('[data-testid=back]');
+    await p.locator('[data-testid=pinned]').waitFor();
+    assert.equal(await hash(p), '#/repositories/refund-worker/pulls/57?set=rs-57-1');
+    await p.close();
+  });
+
+  await check('code review edge states: incomplete with failed delivery, malformed, ambiguous, uncaptured, missing finding, no report', async () => {
+    const p = await fresh('#/x/exe-c0de5702?sel=report%3A');
+    assert.match(await text(p, '[data-testid=coverage]'), /incomplete coverage/);
+    assert.equal(await p.locator('[data-testid=limitations] li').count(), 2);
+    assert.ok(await p.locator('[data-finding=F1]').count(), 'content stays readable after a failed delivery');
+    assert.match(await text(p, '[data-testid=delivery]'), /failed[\s\S]*github_unavailable/);
+    assert.match(await text(p, '[data-testid=verdict]'), /inconclusive/);
+    const go = async (h) => { await p.evaluate((x) => { location.hash = x; }, h); await p.waitForTimeout(80); };
+    await go('#/x/exe-c0de5801?sel=report%3A');
+    assert.match(await text(p, '[data-testid=report-invalid]'), /anchor_commit_invalid in finding F1/);
+    assert.match(await text(p, '[data-testid=delivery-reason]'), /report_invalid/);
+    await go('#/x/exe-c0de5802?sel=report%3A');
+    assert.equal(await p.locator('[data-testid=report-ambiguous] [data-source]').count(), 2);
+    assert.match(await text(p, '[data-testid=verdict]'), /passed/);
+    await p.click('[data-testid=report-ambiguous] [data-source=critic]');
+    await p.locator('[data-testid=is-ambiguous]').waitFor();
+    await go('#/x/exe-c0de5803?sel=report%3A');
+    assert.match(await text(p, '[data-testid=report-uncaptured]'), /no captured value is available for step report[\s\S]*does not mean the step returned nothing/);
+    await go('#/x/exe-c0de5803?sel=step%3Areport&tab=value');
+    await p.locator('[data-testid=no-value]').waitFor();
+    await go('#/x/exe-c0de5703?sel=report%3A&finding=F9');
+    assert.match(await text(p, '[data-testid=finding-missing]'), /F9 is not in this report/);
+    assert.equal(await p.locator('.fcard[data-finding][open]').count(), 0);
+    await go('#/x/exe-1e44c0aa?sel=report%3A');
+    await p.locator('[data-testid=report-none]').waitFor();
+    await p.close();
+  });
+
+  await check('code review: loading, refused and unavailable details never hide status, verdict or the graph', async () => {
+    const p = await fresh('#/x/exe-c0de5703?sel=report%3A');
+    for (const d of ['loading', 'refused', 'unavailable']) {
+      await p.selectOption('[data-testid=details]', d);
+      await p.locator(`[data-testid=details-${d}]`).waitFor();
+      assert.match(await text(p, '[data-testid=verdict]'), /failed/);
+      assert.ok(await p.locator('[data-testid=graph] .svelte-flow__node').first().isVisible());
+      assert.ok(await p.locator('[data-testid=delivery]').isVisible(), 'delivery is execution state, not details');
+    }
+    await p.close();
+  });
+
+  // Relative luminance and contrast of computed colours, read in the page.
+  const paint = (p, sel) => p.$$eval(sel, (els) => {
+    const rgb = (c) => c.match(/[\d.]+/g).map(Number);
+    const lum = (c) => { const [r, g, b] = rgb(c).slice(0, 3).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+    const field = (e) => { for (; e; e = e.parentElement) { const c = getComputedStyle(e).backgroundColor; if (rgb(c)[3] !== 0) return c; } return 'rgb(255,255,255)'; };
+    return els.map((e) => { const s = getComputedStyle(e); const bg = field(e); const [a, b] = [lum(s.color), lum(bg)].sort((x, y) => y - x);
+      return { text: e.textContent.trim(), bg: lum(bg), contrast: (a + 0.05) / (b + 0.05), hue: s.color, edge: s.borderTopColor, treatment: `${s.backgroundColor}|${s.borderTopWidth} ${s.borderTopStyle}|${s.fontWeight}|${s.fontSize}` }; });
+  });
+
+  await check('code surfaces are light in light mode and dark in dark mode: excerpts, suggestions, raw JSON, output previews', async () => {
+    for (const mode of ['light', 'dark']) {
+      const p = await fresh('#/x/exe-c0de5703?sel=report%3A&finding=F1', mode);
+      await p.click('[data-finding=F1] [data-testid=suggestion] > summary');
+      await p.click('[data-testid=raw] > summary');
+      const blocks = [...await paint(p, '[data-finding=F1] [data-anchor] pre.code'), ...await paint(p, '[data-finding=F1] [data-testid=suggestion] pre.code'), ...await paint(p, '[data-testid=raw] pre.code')];
+      await p.evaluate(() => { location.hash = '#/x/exe-c0de5703?sel=step%3Aconsensus&tab=value'; });
+      await p.locator('[data-testid=step-value] pre.code').waitFor();
+      blocks.push(...await paint(p, '[data-testid=step-value] pre.code'));
+      await p.evaluate(() => { location.hash = '#/x/exe-7f3a91c2?sel=step:validate&tab=outputs&out=notes.md'; });
+      await p.click('[data-testid=source]');
+      blocks.push(...await paint(p, '[data-testid=source-text]'));
+      assert.ok(blocks.length >= 6, `only ${blocks.length} code blocks`);
+      for (const b of blocks) {
+        assert.ok(mode === 'light' ? b.bg > 0.8 : b.bg < 0.05, `${mode} code block field luminance ${b.bg.toFixed(3)}: ${b.text.slice(0, 40)}`);
+        assert.ok(b.contrast >= 7, `${mode} code text contrast ${b.contrast.toFixed(1)}`);
+      }
+      await p.close();
+    }
+  });
+
+  // Per code block: its language, exact text, syntax-role colours, and the lowest token contrast against the block's
+  // composited field (line tints included).
+  const syntax = (p, sel) => p.$$eval(sel, (els) => {
+    const rgba = (c) => { const v = c.match(/[\d.]+/g).map(Number); return [v[0], v[1], v[2], v[3] ?? 1]; };
+    const lum = ([r, g, b]) => [r, g, b].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }).reduce((s, v, k) => s + v * [0.2126, 0.7152, 0.0722][k], 0);
+    const field = (e) => { const layers = []; for (; e; e = e.parentElement) { const c = rgba(getComputedStyle(e).backgroundColor); if (c[3]) layers.push(c); if (c[3] === 1) break; }
+      return layers.reverse().reduce((under, [r, g, b, a]) => [r * a + under[0] * (1 - a), g * a + under[1] * (1 - a), b * a + under[2] * (1 - a)], [255, 255, 255]); };
+    return els.map((pre) => {
+      const toks = [...pre.querySelectorAll('[class^="t-"]')];
+      const roles = {}; let min = Infinity;
+      for (const t of toks) { const c = getComputedStyle(t).color; roles[t.className] = c; const [a, b] = [lum(rgba(c)), lum(field(t))].sort((x, y) => y - x); min = Math.min(min, (a + 0.05) / (b + 0.05)); }
+      return { lang: pre.dataset.lang, text: pre.textContent, ligatures: getComputedStyle(pre).fontVariantLigatures, tokens: toks.length, roles, min, markup: pre.querySelectorAll(':not(span):not(code)').length,
+        lines: [...pre.querySelectorAll('.ln')].map((l) => [l.querySelector('.no').textContent, l.textContent.slice(l.querySelector('.no').textContent.length)]) };
+    });
+  });
+
+  await check('syntax highlighting: language from path or metadata, exact text, inert markup, distinct readable tokens in both modes', async () => {
+    const RETRY_14 = '        if attempt < MAX_ATTEMPTS:';
+    const F4_FIX = 'from time import sleep\nfrom refunds import settings\nfrom refunds.errors import DeliveryFailed';
+    for (const mode of ['light', 'dark']) {
+      const blocks = [];
+      const p = await fresh('#/x/exe-c0de5703?sel=report%3A&finding=F4', mode);
+      await p.click('[data-finding=F4] [data-testid=suggestion] > summary');
+      await p.click('[data-testid=raw] > summary');
+      // Python, chosen per anchor from its path: the changed file and the context span.
+      for (const sel of ['[data-finding=F4] [data-anchor] pre.code', '[data-finding=F4] [data-testid=suggestion] pre.code']) {
+        for (const b of await syntax(p, sel)) { assert.equal(b.lang, 'python', `${sel}: ${b.lang}`); assert.ok(b.tokens > 0, `${sel} has no tokens`); blocks.push(b); }
+      }
+      assert.ok((await p.locator('[data-finding=F4] [data-lang-label]').allTextContents()).every((t) => t === 'Python'));
+      const [fix] = await syntax(p, '[data-finding=F4] [data-testid=replacement]');
+      assert.equal(fix.lines.map(([, t]) => t.replace(/\n$/, '')).join('\n'), F4_FIX, 'replacement text changed by highlighting');
+      assert.ok(fix.lines.every(([no]) => no === '+'));
+      const [cur] = await syntax(p, '[data-finding=F4] [data-testid=current]');
+      assert.deepEqual(cur.lines.map(([no]) => no), ['2'], 'current lines keep their numbers');
+      // JSON for the raw report; its finding text with markup stays text.
+      const [raw] = await syntax(p, '[data-testid=raw] pre.code');
+      assert.equal(raw.lang, 'json');
+      assert.equal(JSON.stringify(JSON.parse(raw.text), null, 2), raw.text, 'raw JSON text or indentation changed');
+      assert.match(raw.text, /<img src=x onerror=\\"alert\(3\)\\">/);
+      assert.equal(raw.markup, 0, 'raw JSON rendered markup');
+      blocks.push(raw);
+      // F1: an excerpt keeps line numbers, indentation and the anchored lines.
+      await p.evaluate(() => { location.hash = location.hash.replace('finding=F4', 'finding=F1'); });
+      await p.locator('[data-finding=F1][open]').waitFor();
+      const [ex] = await syntax(p, '[data-finding=F1] [data-anchor="loc:webhooks/retry.py:14"] pre.code');
+      assert.deepEqual(ex.lines.map(([no]) => no), ['12', '13', '14', '15', '16', '17', '18', '19']);
+      assert.equal(ex.lines[2][1], `${RETRY_14}\n`);
+      assert.equal(await p.locator('[data-finding=F1] [data-anchor="loc:webhooks/retry.py:14"] .ln.hit').count(), 4);
+      const [comment] = await syntax(p, '[data-finding=F1] [data-anchor="ev:webhooks/client.py:8"] pre.code');
+      assert.equal(comment.lang, 'python'); assert.ok(comment.roles['t-comment'], 'Python comment not tokenized');
+      blocks.push(ex, comment);
+      // JSON for a completed step value.
+      await p.evaluate(() => { location.hash = '#/x/exe-c0de5703?sel=step%3Aconsensus&tab=value'; });
+      await p.locator('[data-testid=step-value] pre.code').waitFor();
+      const [value] = await syntax(p, '[data-testid=step-value] pre.code');
+      assert.equal(value.lang, 'json'); blocks.push(value);
+      // A JSON output, and a .txt output that stays plain text and is not guessed from its content.
+      await p.evaluate(() => { location.hash = '#/x/exe-7c1e02a4?sel=step:refund-rules&tab=outputs&out=rules.json'; });
+      await p.locator('[data-testid=preview] pre.code[data-lang=json]').waitFor();
+      blocks.push(...await syntax(p, '[data-testid=preview] pre.code'));
+      await p.evaluate(() => { location.hash = '#/x/exe-7c1e02a4?sel=step:policy-text&tab=outputs&out=policy.txt'; });
+      await p.locator('[data-testid=preview] pre.code[data-lang=text]').waitFor();
+      const [txt] = await syntax(p, '[data-testid=preview] pre.code');
+      assert.equal(txt.tokens, 0, 'plain text was tokenized');
+      assert.match(await text(p, '[data-testid=preview] [data-lang-label]'), /Plain text/);
+      // Markdown: Source is Markdown; a ```python fence in Readable is Python; stored markup stays inert.
+      await p.evaluate(() => { location.hash = '#/x/exe-5d20c8e1?sel=step:summarize&tab=outputs&out=report.md'; });
+      await p.locator('[data-testid=preview] .md pre[data-lang=python]').waitFor();
+      const [fence] = await syntax(p, '[data-testid=preview] .md pre');
+      assert.match(fence.text, /^amount = round_half_up\(request\.amount\) {10}# line 88\nminor = /);
+      assert.ok(fence.roles['t-comment'] && fence.tokens > 2, 'fence not highlighted');
+      blocks.push(fence);
+      await p.evaluate(() => { location.hash = '#/x/exe-7f3a91c2?sel=step:validate&tab=outputs&out=notes.md'; });
+      await p.click('[data-testid=source]');
+      const [md] = await syntax(p, '[data-testid=source-text]');
+      assert.equal(md.lang, 'markdown'); assert.match(md.text, /<script>alert\(2\)<\/script>/); assert.equal(md.markup, 0);
+      // Authored definitions: YAML Verifier, Card YAML and wyrd.toml.
+      await p.evaluate(() => { location.hash = '#/cards/verifiers/code-review@1.0.0?tab=yaml'; });
+      blocks.push(...await syntax(p, '[data-testid=yaml]'));
+      await p.evaluate(() => { location.hash = '#/repositories/refund-worker?tab=yaml'; });
+      await p.locator('[data-testid=decl][data-lang=yaml]').waitFor();
+      blocks.push(...await syntax(p, '[data-testid=decl]'));
+      await p.evaluate(() => { location.hash = '#/repositories/refund-worker?tab=toml'; });
+      await p.locator('[data-testid=decl][data-lang=toml]').waitFor();
+      blocks.push(...await syntax(p, '[data-testid=decl]'));
+      assert.deepEqual([...new Set(blocks.map((b) => b.lang))].sort(), ['json', 'python', 'toml', 'yaml']);
+      // Keywords, strings, numbers/functions and comments are four different colours, and every token reads.
+      const roles = Object.assign({}, ...blocks.map((b) => b.roles));
+      const four = ['t-keyword', 't-string', 't-constant', 't-comment'].map((r) => roles[r]);
+      assert.equal(new Set(four).size, 4, `${mode}: syntax roles share a colour: ${four.join(' / ')}`);
+      for (const b of blocks) assert.equal(b.ligatures, 'none', `${b.lang}: a font ligature would redraw source such as <= as one glyph`);
+      for (const b of blocks) assert.ok(b.min >= 4.5, `${mode} ${b.lang} token contrast ${b.min.toFixed(2)}: ${b.text.slice(0, 40)}`);
+      await p.close();
+    }
+  });
+
+  await check('severity: critical, high, medium and low are reachable, worded, distinct and readable, and are not the verdict', async () => {
+    for (const mode of ['light', 'dark']) {
+      const p = await fresh('#/x/exe-c0de5703?sel=report%3A', mode);
+      const badges = await paint(p, '.fcard[data-finding] > summary > .badge');
+      assert.deepEqual(badges.map((b) => b.text.replace(/\W+/g, ' ').trim()), ['critical', 'high', 'medium', 'low']);
+      const summary = await paint(p, '[data-testid=metrics] .badge');
+      assert.deepEqual(summary.map((b) => b.hue), badges.map((b) => b.hue), `${mode}: summary and finding severity hues differ`);
+      assert.equal(new Set(badges.map((b) => b.hue)).size, 4, `${mode}: two severities share one hue: ${badges.map((b) => b.hue).join(' / ')}`);
+      const all = [...badges, ...summary];
+      assert.equal(new Set(all.map((b) => b.treatment)).size, 1, `${mode}: severity treatments differ: ${all.map((b) => b.treatment).join(' / ')}`);
+      for (const b of all) assert.equal(b.edge, b.hue, `${mode} ${b.text} outline is not its hue`);
+      for (const b of all) assert.ok(b.contrast >= 4.5, `${mode} ${b.text} label contrast ${b.contrast.toFixed(2)}`);
+      assert.match(await text(p, '[data-count=critical]'), /1\s*■\s*critical/);
+      assert.match(await text(p, '[data-testid=verdict]'), /failed/);
+      assert.equal(await p.locator('[data-testid=verdict] .sev-critical, [data-testid=verdict] .sev-high').count(), 0, 'severity styling on the verdict');
+      await p.close();
+    }
+  });
+
+  await check('findings feed the GitHub COMMENT review: inline with suggestion, or Check summary with the anchor problem', async () => {
+    const p = await fresh('#/x/exe-c0de5703?sel=report%3A');
+    assert.match(await text(p, '[data-testid=feeds-github]'), /COMMENT review[\s\S]*inline PR comment[\s\S]*Check summary/);
+    assert.match(await p.locator('[data-finding=F4] [data-github]').textContent(), /Inline comment on webhooks\/retry\.py:2, with the suggested replacement as a GitHub suggestion/);
+    assert.equal(await p.getAttribute('[data-finding=F3] [data-github]', 'data-github'), 'summary');
+    assert.match(await p.locator('[data-finding=F3] [data-github]').textContent(), /Check summary only, with anchor_path_unknown/);
+    assert.match(await text(p, '[data-testid=delivery]'), /One record for this execution[\s\S]*No receipt per comment/);
+    await p.close();
+  });
+
+  await check('finding feedback: required choice, keyboard, escaped note, saved per exact finding, session only, report unchanged', async () => {
+    const p = await fresh('#/x/exe-c0de5703?sel=report%3A&finding=F1');
+    const record = async () => [await text(p, '[data-testid=verdict]'), await text(p, '[data-testid=delivery]'), await p.locator('[data-testid=raw] pre').textContent(), await text(p, '[data-testid=metrics]')];
+    const before = await record();
+    const f1 = p.locator('[data-finding=F1] [data-testid=feedback]');
+    await f1.locator('[data-testid=feedback-submit]').click();
+    assert.match(await text(p, '[data-finding=F1] [data-testid=feedback-error]'), /Choose an assessment/);
+    assert.equal(await p.evaluate(() => document.activeElement.dataset.choice), 'correct', 'focus moves to the choices');
+    assert.equal(await f1.locator('[data-testid=feedback-saved]').count(), 0, 'nothing is saved without a choice');
+    await p.keyboard.press('ArrowRight');
+    assert.equal(await p.evaluate(() => document.activeElement.dataset.choice), 'incorrect');
+    assert.ok(await f1.locator('[data-choice=incorrect]').isChecked());
+    await p.keyboard.press('Tab');
+    await p.keyboard.type('<img src=x onerror="alert(4)"> 409 is retried on purpose');
+    await p.keyboard.press('Tab');
+    await p.keyboard.press('Enter');
+    await f1.locator('[data-testid=feedback-saved]').waitFor();
+    assert.equal(await p.evaluate(() => document.activeElement.dataset.testid), 'feedback-saved', 'focus lands on the saved state');
+    assert.match(await text(p, '[data-finding=F1] [data-testid=feedback-saved]'), /saved \(simulated\)[\s\S]*Incorrect[\s\S]*not sent to a server or to GitHub/);
+    assert.equal(await f1.locator('[data-testid=feedback-note-text]').textContent(), '<img src=x onerror="alert(4)"> 409 is retried on purpose');
+    assert.equal(await p.locator('.fcards img').count(), 0);
+    assert.equal(await text(p, '[data-finding=F1] [data-testid=feedback-target]'), 'exe-c0de5703 · steps.report.output · F1');
+    assert.deepEqual(await record(), before, 'feedback changed the report, verdict, delivery or counts');
+    // Another finding of the same report, and the same finding id in another execution, hold nothing.
+    assert.equal(await p.locator('[data-finding=F2] [data-testid=feedback-saved]').count(), 0);
+    assert.ok(await p.locator('[data-finding=F2] [data-testid=feedback-form]').count());
+    await p.evaluate(() => { location.hash = '#/x/exe-c0de5702?sel=report%3A&finding=F1'; });
+    await p.locator('[data-finding=F1] [data-testid=feedback-form]').waitFor();
+    assert.equal(await p.locator('[data-testid=feedback-saved]').count(), 0, 'feedback leaked to another execution');
+    // Reopening the exact finding, by navigation or Back, shows it again; changing it keeps one assessment.
+    await p.evaluate(() => { location.hash = '#/x/exe-c0de5703?sel=step%3Areport&tab=value'; });
+    await p.locator('[data-testid=step-value]').waitFor();
+    await p.evaluate(() => { location.hash = '#/x/exe-c0de5703?sel=report%3A&finding=F1'; });
+    await p.locator('[data-finding=F1][open] [data-testid=feedback-saved]').waitFor();
+    await p.click('[data-finding=F1] [data-testid=feedback-change]');
+    assert.equal(await p.evaluate(() => document.activeElement.dataset.choice), 'incorrect');
+    await p.click('[data-finding=F1] [data-choice=not_actionable]');
+    await p.click('[data-finding=F1] [data-testid=feedback-submit]');
+    await p.locator('[data-finding=F1] [data-testid=feedback-assessment]', { hasText: 'Not actionable' }).waitFor();
+    assert.equal(await p.locator('[data-finding=F1] [data-testid=feedback-saved]').count(), 1);
+    // Viewer: reads the saved feedback, cannot give or change any.
+    await p.click('[data-testid=role-viewer]');
+    assert.equal(await p.locator('[data-testid=feedback-form], [data-testid=feedback-change], [data-testid=feedback-submit]').count(), 0);
+    assert.match(await text(p, '[data-finding=F1] [data-testid=feedback]'), /Not actionable[\s\S]*Read only/);
+    assert.match(await p.locator('[data-finding=F2] [data-testid=feedback-readonly]').textContent(), /Viewer role is read-only/);
+    await p.click('[data-testid=role-admin]');
+    // Session only, as disclosed: a reload clears it.
+    await p.reload();
+    await p.locator('[data-finding=F1][open] [data-testid=feedback-form]').waitFor();
+    assert.equal(await p.locator('[data-testid=feedback-saved]').count(), 0);
+    await p.close();
+  });
+
+  await check('screenshots: critical/high with the feedback form and saved feedback, wide and narrow, light and dark', async () => {
+    for (const [ctx, size] of [[desk, 'wide'], [phone, 'narrow']]) for (const mode of ['dark', 'light']) {
+      const p = await ctx.newPage(); watch(p);
+      await open(p, '#/x/exe-c0de5703?sel=report%3A&finding=F4', mode);
+      const list = p.locator('[data-testid=findings]');
+      await list.screenshot({ path: join(shots, `feedback-form-${size}-${mode}.png`), style: unstick });
+      await p.click('[data-finding=F4] [data-choice=correct]');
+      await p.fill('[data-finding=F4] [data-testid=feedback-note]', 'Reproduced: the first 503 crashes the worker with NameError.');
+      await p.click('[data-finding=F4] [data-testid=feedback-submit]');
+      await p.locator('[data-finding=F4] [data-testid=feedback-saved]').waitFor();
+      await p.locator('[data-finding=F4] [data-testid=feedback]').scrollIntoViewIfNeeded();
+      await p.screenshot({ path: join(shots, `feedback-saved-${size}-${mode}.png`) });
+      const over = await p.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      assert.ok(over <= 1, `${size} ${mode} feedback overflows by ${over}px`);
+      await p.close();
+    }
+  });
+
+  await check('screenshots: highlighted source and suggestion, Markdown fence and TOML, wide and narrow, light and dark', async () => {
+    for (const [ctx, size] of [[desk, 'wide'], [phone, 'narrow']]) for (const mode of ['dark', 'light']) {
+      const p = await ctx.newPage(); watch(p);
+      await open(p, '#/x/exe-c0de5703?sel=report%3A&finding=F1', mode);
+      await p.click('[data-finding=F1] [data-testid=suggestion] > summary');
+      await p.locator('[data-finding=F1] .ffield:has([data-anchor])').first().screenshot({ path: join(shots, `syntax-source-${size}-${mode}.png`), style: unstick });
+      await p.locator('[data-finding=F1] [data-testid=suggestion]').screenshot({ path: join(shots, `syntax-suggestion-${size}-${mode}.png`), style: unstick });
+      await p.evaluate(() => { location.hash = '#/x/exe-5d20c8e1?sel=step:summarize&tab=outputs&out=report.md'; });
+      await p.locator('[data-testid=preview] .md pre[data-lang=python]').screenshot({ path: join(shots, `syntax-fence-${size}-${mode}.png`), style: unstick });
+      await p.evaluate(() => { location.hash = '#/repositories/refund-worker?tab=toml'; });
+      await p.locator('[data-testid=decl][data-lang=toml]').screenshot({ path: join(shots, `syntax-toml-${size}-${mode}.png`), style: unstick });
+      await p.close();
+    }
   });
 } finally {
   await browser.close();

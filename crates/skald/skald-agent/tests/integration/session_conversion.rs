@@ -3,8 +3,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use skald_agent::{
     AgentContext, AgentError, AgentRun, CallbackOutcome, Conversation, ConversationTurn, Journal,
-    JournalError, JournalEvent, NoSession, NoopJournal, Role, SessionError, SessionId,
-    SessionMemory, SessionTurn,
+    JournalError, JournalEvent, NoSession, NoopJournal, Role, SessionError, SessionExchange,
+    SessionId, SessionMemory, SessionTurn,
 };
 use skald_spec::{
     MessageNum, OpenAiChatMessage, ProviderName, ProviderRequest, ProviderResponse,
@@ -42,6 +42,7 @@ fn conversation_serde_round_trip() {
         call_id: "call_1".to_owned(),
         ok: true,
         content: json!({ "ok": true }),
+        media: Vec::new(),
     });
 
     let json = serde_json::to_string(&conversation).expect("conversation serializes");
@@ -77,6 +78,7 @@ fn conversation_turn_tag_is_lowercase_snake_case() {
                 call_id: "call_1".to_owned(),
                 ok: true,
                 content: json!("tool"),
+                media: Vec::new(),
             },
             "tool_result",
         ),
@@ -111,6 +113,7 @@ fn agent_context_clone_is_cheap_arc() {
         session_id: Some("session".to_owned()),
         iteration: 1,
         conversation: Arc::new(conversation),
+        context_usage: None,
     };
 
     let cloned = context.clone();
@@ -135,26 +138,76 @@ fn session_turn_round_trip_all_roles() {
             role: Role::System,
             content: "system".to_owned(),
             call_id: None,
+            media: Vec::new(),
+            failed: false,
+            exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::User,
             content: "user".to_owned(),
             call_id: None,
+            media: Vec::new(),
+            failed: false,
+            exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Assistant,
             content: "assistant".to_owned(),
             call_id: None,
+            media: Vec::new(),
+            failed: false,
+            exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Tool,
             content: "tool".to_owned(),
             call_id: Some("call_1".to_owned()),
+            media: Vec::new(),
+            failed: false,
+            exchange: None,
+            compaction: None,
         },
         SessionTurn {
             role: Role::Tool,
             content: "tool".to_owned(),
             call_id: None,
+            media: Vec::new(),
+            failed: false,
+            exchange: None,
+            compaction: None,
+        },
+        SessionTurn {
+            role: Role::Assistant,
+            content: String::new(),
+            call_id: None,
+            media: Vec::new(),
+            failed: false,
+            exchange: Some(SessionExchange {
+                message: MessageNum::OpenAi(Box::new(
+                    serde_json::from_value(json!({
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1", "type": "function",
+                            "function": {"name": "chart", "arguments": "{}"},
+                        }],
+                    }))
+                    .expect("a tool-calling message decodes"),
+                )),
+                results: vec![SessionTurn {
+                    role: Role::Tool,
+                    content: "{}".to_owned(),
+                    call_id: Some("call_1".to_owned()),
+                    media: Vec::new(),
+                    failed: true,
+                    exchange: None,
+                    compaction: None,
+                }],
+            }),
+            compaction: None,
         },
     ];
 
@@ -164,6 +217,14 @@ fn session_turn_round_trip_all_roles() {
             serde_json::from_str(&json).expect("session turn deserializes");
         assert_eq!(round_tripped, turn);
     }
+
+    let stored_before_status: SessionTurn =
+        serde_json::from_value(json!({"role": "tool", "content": "{}", "call_id": "call_1"}))
+            .expect("a turn stored without a status deserializes");
+    assert!(
+        !stored_before_status.failed,
+        "a turn stored without a status succeeded"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -182,6 +243,10 @@ async fn no_session_append_returns_ok() {
         role: Role::User,
         content: "hi".to_owned(),
         call_id: None,
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: None,
     };
 
     assert!(NoSession.append(&SessionId::new("x"), turn).await.is_ok());
@@ -217,6 +282,7 @@ fn journal_event_serde_round_trip_all_variants() {
             call_id: "call_1".to_owned(),
             ok: true,
             output: json!({ "answer": "x" }),
+            media: Vec::new(),
         },
         JournalEvent::AgentFinish {
             agent_id: "agent".to_owned(),
@@ -254,6 +320,10 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::User,
         content: "hi".to_owned(),
         call_id: None,
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: None,
     });
     assert_eq!(
         user,
@@ -266,6 +336,10 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::System,
         content: "system".to_owned(),
         call_id: None,
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: None,
     });
     assert_eq!(
         system,
@@ -278,6 +352,10 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::Tool,
         content: "tool".to_owned(),
         call_id: Some("abc".to_owned()),
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: None,
     });
     assert_eq!(
         tool,
@@ -285,6 +363,7 @@ fn session_turn_into_conversation_turn_maps_roles() {
             call_id: "abc".to_owned(),
             ok: true,
             content: Value::String("tool".to_owned()),
+            media: Vec::new(),
         }
     );
 
@@ -292,6 +371,10 @@ fn session_turn_into_conversation_turn_maps_roles() {
         role: Role::Assistant,
         content: "assistant".to_owned(),
         call_id: None,
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: None,
     });
     assert!(matches!(assistant, ConversationTurn::Assistant { .. }));
 }
@@ -341,6 +424,10 @@ fn session_turn_tool_role_none_call_id_produces_empty_string() {
         role: Role::Tool,
         content: "result".to_owned(),
         call_id: None,
+        media: Vec::new(),
+        failed: false,
+        exchange: None,
+        compaction: None,
     });
     match turn {
         ConversationTurn::ToolResult { call_id, .. } => {

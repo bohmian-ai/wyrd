@@ -14,7 +14,7 @@ spec:
     messages:
       - role: user
         content: >-
-          Read /inputs/company-sharing-policy.pdf.json with fs.read. Decide whether the
+          Read /inputs/company-sharing-policy.pdf with fs.read in evidence view. Decide whether the
           company sharing policy permits sharing this report with this recipient for this
           purpose, citing the report and the policy line you apply. Purpose: {{purpose}}
           Report: {{report}} Recipient: {{recipient}}

@@ -377,7 +377,7 @@ impl OutboxSink for SubmissionSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! How submissions are spread over the writer's lanes.
 
     use std::collections::{BTreeMap, HashSet};
@@ -397,7 +397,7 @@ mod tests {
     /// # Panics
     /// Panics if a fresh `UUIDv7` is rejected as a Card UID or a request
     /// fails to canonicalize.
-    fn submissions(count: usize, keys: Option<usize>) -> Vec<Submission> {
+    pub(crate) fn submissions(count: usize, keys: Option<usize>) -> Vec<Submission> {
         let tenant = DataTenantId::new_v7();
         let caller = Principal::new(
             PrincipalId::new(Uuid::now_v7()),

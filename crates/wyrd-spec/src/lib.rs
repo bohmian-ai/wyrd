@@ -8,12 +8,16 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+pub mod accounting;
 pub mod actor;
+pub mod analytics;
 pub mod api_version;
 pub mod auth;
 pub mod card;
+pub mod discovery;
 pub mod envelope;
 pub mod error;
+pub mod experiment;
 pub mod format;
 pub mod gateway;
 /// Tenant GitHub App connection contracts.
@@ -25,21 +29,28 @@ pub mod mcp;
 pub mod metadata;
 pub mod operator_connection;
 pub mod origin;
+pub mod platform_telemetry;
 pub mod query;
 pub mod redaction;
 pub mod reference;
 pub mod refs;
 pub mod registry;
 pub mod request_id;
+pub mod rum;
 pub mod run;
 pub mod schema;
 pub mod security;
 pub mod storage;
+pub mod tenant_policy;
 pub mod trace;
+pub mod usage;
 pub mod vala;
 pub mod verification;
 
-pub use card::agent::{AgentCard, AgentRunConfigSpec, AgentSpec, ExecutionRoute};
+pub use card::agent::{
+    AgentCard, AgentRunConfigSpec, AgentSpec, ContextOverflow, DEFAULT_COMPACT_AT_PERCENT,
+    DEFAULT_CONTEXT_OVERFLOW, DEFAULT_MAX_CONTEXT_TOKENS, ExecutionRoute, ToolSource,
+};
 pub use card::data::{
     ArrowFormat, ArrowMeta, ColValue, ColorMode, CustomDataMeta, DataInterface, DataSchema,
     DataSpec, DataSplit, DataStats, HuggingfaceMeta, ImageFormat, ImageMeta, Inequality,

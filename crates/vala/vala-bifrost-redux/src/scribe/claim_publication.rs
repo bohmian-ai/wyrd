@@ -13,18 +13,15 @@
 //! members' staged bytes.
 
 use crate::scribe::hot_stage::HotStageError;
-use std::sync::Arc;
-
-use uuid::Uuid;
+use std::sync::{Arc, RwLock};
 
 use crate::catalog::TenantTableBinding;
 use crate::contracts::ScribeError;
 use crate::parquet::object_uploader::VerifiedParquetObject;
 use crate::scribe::assembly::{ScribeAssemblyKey, StagedMemberId, StagingClaim};
-use crate::scribe::claim_assembly::{AssembledClaim, ClaimRuns};
 use crate::scribe::file_list_writer::{self, FileListCommitKey};
-use crate::scribe::hot_stage::{ScribeHotStage, StagedHotSourceRecordV1, StagedMemberState};
-use crate::scribe::memory::PARQUET_TRANSFER_BUFFER_BYTES;
+use crate::scribe::hot_stage::{ClaimCommit, DirectMember, ScribeHotStage, StagedLsnRange};
+use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::persistence::{
     ScribePublicationOutcome, ScribePublicationReconciler, ScribeStageMover,
 };
@@ -34,10 +31,14 @@ use crate::scribe::stream_identity::StreamIdentity;
 pub struct PublishClaimRequest<'a> {
     /// The claim whose members produced the objects.
     pub claim: &'a StagingClaim,
-    /// Runs gathered for the claim, carrying its WAL span.
-    pub runs: &'a ClaimRuns,
+    /// Union of the members' WAL ranges, which the objects make retirable.
+    pub wal: StagedLsnRange,
     /// Sealed objects the claim produced, in publication order.
-    pub assembled: &'a AssembledClaim,
+    pub artifacts: &'a BoundedParquetArtifactSet,
+    /// The member a direct claim publishes from the memtable, which has no
+    /// run to retire and whose authority the memtable releases once its Arrow
+    /// copy is retired.
+    pub direct: Option<&'a DirectMember>,
     /// Tenant-qualified physical binding the rows are published under.
     pub binding: &'a TenantTableBinding,
     /// Iceberg sort-order id the claim's table version writes under.
@@ -50,6 +51,8 @@ pub struct PublishClaimRequest<'a> {
     /// the rows: a replacement pod publishes members it replayed under an
     /// earlier epoch.
     pub actor_stream: StreamIdentity,
+    /// Combined metered ingress across the claim's members, if any were metered.
+    pub usage: Option<&'a crate::usage::UsageSummary>,
 }
 
 /// What one committed claim publication left behind.
@@ -76,18 +79,25 @@ pub struct PublishedClaim {
 pub struct ClaimPublisher {
     /// Durable staged namespace holding the members being replaced.
     stage: Arc<ScribeHotStage>,
-    /// Local election, publication manifest, and verified upload owner.
+    /// Publication manifest and streamed-object owner.
     mover: ScribeStageMover,
     /// Fenced `file_list` transaction owner.
     reconciler: ScribePublicationReconciler,
     /// Pod authority registry whose leases cleanup waits on, when one is owned.
     hot_sources: Option<Arc<crate::scribe::hot_source::ScribeHotSourceRegistry>>,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    usage_emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+    /// When true, retiring a metered claim fails closed if `usage_emitter` is
+    /// still unbound (prevents startup recovery from dropping usage before the
+    /// process outbox emitter is attached).
+    require_usage_emitter: bool,
 }
 
 impl ClaimPublisher {
     /// Binds the publisher to the staged namespace, uploader, and fenced owner.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         stage: Arc<ScribeHotStage>,
         mover: ScribeStageMover,
         reconciler: ScribePublicationReconciler,
@@ -97,7 +107,31 @@ impl ClaimPublisher {
             mover,
             reconciler,
             hot_sources: None,
+            usage_emitter: Arc::new(RwLock::new(None)),
+            require_usage_emitter: false,
         }
+    }
+
+    /// Shares `emitter` so [`Self::retire_members`] writes published usage
+    /// summaries directly to `bifrost.system.usage_hourly` before retiring
+    /// staged records.
+    pub fn set_usage_emitter_slot(
+        &mut self,
+        emitter: Arc<RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
+        require: bool,
+    ) {
+        self.usage_emitter = emitter;
+        self.require_usage_emitter = require;
+    }
+
+    /// Returns the object storage this publisher's final objects stream into.
+    ///
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
+    #[must_use]
+    pub(crate) fn remote_objects(&self) -> crate::scribe::parquet_writer::RemoteObjects {
+        self.mover.remote_objects()
     }
 
     /// Binds the authority registry whose staged leases cleanup must respect.
@@ -352,9 +386,9 @@ impl ClaimPublisher {
 
     /// Publishes one assembled claim and retires its contributing members.
     ///
-    /// Every step before the fenced commit is repeatable: staging elects the
-    /// same local winner, upload converges the same verified object, and the
-    /// publication manifest names the same rows. An uncertain commit therefore
+    /// Every step before the fenced commit is repeatable: the objects were
+    /// streamed to their deterministic unpublished keys, which a retry writes
+    /// again, and the publication manifest names the same rows. An uncertain commit therefore
     /// leaves the members claimed and the WAL authoritative, which is what a
     /// retry needs to resume the identical publication.
     ///
@@ -379,8 +413,9 @@ impl ClaimPublisher {
     ///
     /// # Cancellation
     ///
-    /// Cancellation before the commit leaves elected stages, uploaded objects,
-    /// and a publication manifest as deterministic recovery evidence.
+    /// Cancellation before the commit leaves uploaded unpublished objects and
+    /// possibly a publication manifest, which restart discards when the rows
+    /// never committed.
     /// Cancellation after it leaves members published and their local files
     /// present; retirement is idempotent and resumes.
     pub async fn publish(
@@ -389,31 +424,14 @@ impl ClaimPublisher {
     ) -> Result<PublishedClaim, ScribeError> {
         let rows = file_list_writer::build_claim_inserts(
             request.claim.key(),
-            &request.assembled.artifacts,
+            request.artifacts,
             request.binding,
             request.sort_order_id,
-            request.runs.wal(),
+            request.wal,
         )?;
-        let operation_id = publication_operation_id(request.claim);
-        let records = self
-            .move_members(
-                request.claim,
-                StagedMemberState::Publishing {
-                    claim_id: request.claim.id().to_string(),
-                    operation_id,
-                },
-            )
-            .await?;
-        let mut chunk = vec![0_u8; PARQUET_TRANSFER_BUFFER_BYTES];
-        let (claims, verified) = self
-            .mover
-            .stage_and_upload_candidate(
-                request.object_base,
-                &request.assembled.artifacts,
-                &mut chunk,
-            )
-            .await?;
+        let verified = ScribeStageMover::streamed_objects(request.artifacts)?;
         validate_promotion_records(&rows, &verified)?;
+        let usage = request.usage;
         // The manifest records the stream that produced the rows, not the pod
         // writing it. They are the same stream for a publication this pod also
         // ingested, and they differ for members a replacement pod restored from
@@ -428,11 +446,11 @@ impl ClaimPublisher {
                     request.claim.key().writer_epoch(),
                 ),
                 &rows,
-                &claims,
+                usage,
             )
             .await?;
         self.mark_publication(&request, true)?;
-        let (outcome, ambiguity) = match self.reconciler.publish(&rows).await {
+        let (outcome, ambiguity) = match self.reconciler.publish(&rows, usage).await {
             ScribePublicationOutcome::Committed(outcome) => (outcome, None),
             ScribePublicationOutcome::KnownNotCommitted(error) => {
                 self.mark_publication(&request, false)?;
@@ -448,7 +466,7 @@ impl ClaimPublisher {
                 // rows, so running it once more settles the fact rather than
                 // guessing it. The caller still learns the publication was
                 // uncertain; only the pod's own state stops being uncertain.
-                match self.reconciler.publish(&rows).await {
+                match self.reconciler.publish(&rows, usage).await {
                     ScribePublicationOutcome::Committed(outcome) => {
                         (outcome, Some(error.to_string()))
                     }
@@ -461,9 +479,9 @@ impl ClaimPublisher {
         };
         let object_identities: Vec<String> = rows.iter().map(|row| row.file_path.clone()).collect();
         self.advance_published(&request, &object_identities, outcome.publication_revision)?;
-        self.retire_members(&request, &outcome.commit_key, &object_identities, &records)
+        self.retire_members(&request, &outcome.commit_key, &object_identities)
             .await?;
-        self.mover.cleanup_published(&claims).await?;
+        self.mover.cleanup_published(request.object_base).await?;
         Ok(PublishedClaim {
             commit_key: outcome.commit_key,
             object_identities,
@@ -472,133 +490,104 @@ impl ClaimPublisher {
         })
     }
 
-    /// Moves every member of one claim to the same next durable state.
+    /// Records the commit in the claim record, then deletes the members' runs.
     ///
-    /// Returns the members' new records in claim order; publication reads
-    /// each member's WAL range from them rather than reloading the member.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when a member's record cannot be moved
-    /// forward, which leaves the claim resumable rather than half published.
-    async fn move_members(
-        &self,
-        claim: &StagingClaim,
-        next: StagedMemberState,
-    ) -> Result<Vec<StagedHotSourceRecordV1>, ScribeError> {
-        self.move_each(
-            claim.key(),
-            claim
-                .members()
-                .iter()
-                .map(|member| (member.id(), next.clone())),
-        )
-        .await
-    }
-
-    /// Moves several members of one key to their next durable states together.
-    ///
-    /// A claim moves through each lifecycle state as one step: every member's
-    /// record is written and synced concurrently, and the step returns only
-    /// once all of them are durable, so the next step never starts while a
-    /// member still lags behind it. Records are returned in input order.
+    /// The claim record names the committed objects before any local file is
+    /// deleted, so a crash leaves a committed claim whose survivors recovery
+    /// retires, rather than runs with no claim that would publish again. After
+    /// every member's readers drain, the members are removed with one sync of
+    /// their key directory, the record is removed, and their authority is
+    /// released. A direct claim's generation keeps its `Published` authority:
+    /// its Arrow copy is still in the memtable, which releases the authority
+    /// when it retires that copy, so no reader sees the rows from both.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] for the first member whose record
-    /// cannot be moved forward.
-    ///
-    /// # Cancellation
-    ///
-    /// A failure or cancellation drops the other members' moves; each member is
-    /// left in its previous state or the new one, which is the mixed-state
-    /// shape recovery resumes per member.
-    async fn move_each(
-        &self,
-        key: &ScribeAssemblyKey,
-        moves: impl IntoIterator<Item = (StagedMemberId, StagedMemberState)>,
-    ) -> Result<Vec<StagedHotSourceRecordV1>, ScribeError> {
-        futures_util::future::try_join_all(moves.into_iter().map(|(member, next)| async move {
-            let label = next.label();
-            self.stage
-                .transition(key, member, next)
-                .await
-                .map_err(|error| ScribeError::Internal {
-                    detail: format!(
-                        "move staged member {}-{} to {label}: {error}",
-                        member.shard(),
-                        member.generation(),
-                    ),
-                })
-        }))
-        .await
-    }
-
-    /// Records the commit on every member, then deletes their local files.
-    ///
-    /// `records` are the members' `Publishing` records, which carry each
-    /// member's WAL range. The claim moves to `CleanupPending` as one step (see
-    /// [`Self::move_each`]): every member durably names the committed object
-    /// before any local file is deleted, so a crash leaves members that name
-    /// the object serving their rows, rather than rows with no authority at
-    /// all. After every member's readers drain, the members are removed
-    /// together with one sync of their key directory and their authority is
-    /// released.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when a member cannot record the commit,
-    /// its readers cannot be drained, its directory cannot be removed, or its
-    /// authority cannot be released.
+    /// Returns [`ScribeError::Internal`] when the commit cannot be recorded, a
+    /// member's readers cannot be drained, its directory cannot be removed, or
+    /// its authority cannot be released.
     async fn retire_members(
         &self,
         request: &PublishClaimRequest<'_>,
         commit_key: &FileListCommitKey,
         object_identities: &[String],
-        records: &[StagedHotSourceRecordV1],
     ) -> Result<(), ScribeError> {
         let key = request.claim.key();
-        let claim_id = request.claim.id().to_string();
-        let file_list_commit_key = format!(
-            "{}:{}:{}",
-            commit_key.node_id, commit_key.wal_lsn_min, commit_key.wal_lsn_max
-        );
-        self.move_each(
-            key,
-            records.iter().map(|record| {
-                (
-                    record.member(),
-                    StagedMemberState::CleanupPending {
-                        claim_id: claim_id.clone(),
-                        file_list_commit_key: file_list_commit_key.clone(),
-                        published_object_identities: object_identities.to_vec(),
-                        persisted_lsn_ranges: vec![record.wal_range()],
-                    },
-                )
-            }),
-        )
-        .await?;
+        let claim = request.claim.id();
+        if let Some(combined) = request.usage.filter(|summary| !summary.is_empty()) {
+            let emitter = self
+                .usage_emitter
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(emitter) = emitter {
+                let delivery_id = crate::usage::usage_delivery_id(
+                    key.tenant(),
+                    commit_key.node_id,
+                    commit_key.writer_epoch,
+                    commit_key.wal_lsn_min,
+                    commit_key.wal_lsn_max,
+                );
+                emitter
+                    .emit(key.tenant(), delivery_id, combined)
+                    .await
+                    .map_err(|error| ScribeError::Internal {
+                        detail: format!(
+                            "emit usage delivery {delivery_id} for claim {claim}: {error}"
+                        ),
+                    })?;
+            } else if self.require_usage_emitter {
+                return Err(ScribeError::Internal {
+                    detail: format!(
+                        "usage emitter is not bound yet; deferring retirement of claim {claim}"
+                    ),
+                });
+            }
+        }
+        let members: Vec<_> = request
+            .claim
+            .members()
+            .iter()
+            .map(|member| member.id())
+            .collect();
+        self.stage
+            .commit_claim(
+                key,
+                claim,
+                &members,
+                request.direct,
+                ClaimCommit {
+                    file_list_commit_key: format!(
+                        "{}:{}:{}",
+                        commit_key.node_id, commit_key.wal_lsn_min, commit_key.wal_lsn_max
+                    ),
+                    published_object_identities: object_identities.to_vec(),
+                },
+            )
+            .await
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("record the commit of claim {claim}: {error}"),
+            })?;
         #[cfg(any(test, feature = "test-support"))]
         if self.reconciler.fail_claim_retirement(&key.table().name) {
             return Err(ScribeError::Internal {
                 detail: format!(
-                    "test failure retiring claim {claim_id} after its members recorded the commit"
+                    "test failure retiring claim {claim} after its record named the commit"
                 ),
             });
         }
-        let members: Vec<_> = records
-            .iter()
-            .map(StagedHotSourceRecordV1::member)
-            .collect();
         for member in &members {
             self.await_lease_drain(key, *member).await?;
         }
         self.stage
-            .retire_all(key, &members)
+            .retire_claim(key, claim, &members, request.direct)
             .await
             .map_err(|error| ScribeError::Internal {
-                detail: format!("retire the published staged members of claim {claim_id}: {error}"),
+                detail: format!("retire the published staged members of claim {claim}: {error}"),
             })?;
+        if request.direct.is_some() {
+            return Ok(());
+        }
         for member in members {
             self.release_authority(key, member)?;
         }
@@ -607,97 +596,71 @@ impl ClaimPublisher {
 
     /// Finishes one outstanding claim whose fenced commit already landed.
     ///
-    /// A publication that fails after its members recorded the commit — a
-    /// refused `CleanupPending` move, a lease drain, a removal, an authority
-    /// release — leaves an outstanding claim with nothing left to publish.
-    /// Publishing it again would re-run a merge over members whose runs may
-    /// already be gone, so the driver of a retried claim calls this first and
-    /// publishes only when it returns `false`.
+    /// A publication that fails after its claim record named the commit — a
+    /// lease drain, a removal, an authority release — leaves an outstanding
+    /// claim with nothing left to publish. Publishing it again would re-run a
+    /// merge over members whose runs may already be gone, so the driver of a
+    /// retried claim calls this first and publishes only when it returns
+    /// `false`.
     ///
-    /// The members' durable records decide. A member whose record is gone was
-    /// removed by retirement, which starts only once every member is
-    /// `CleanupPending`; a `CleanupPending` member names the commit itself.
-    /// Either proves the claim committed, and the survivors are
-    /// then driven through the same terminal cleanup startup uses, in the
-    /// same order: `CleanupPending`, lease drain, removal, authority release.
-    /// Directories a removal left without their record are deleted, and their
-    /// authorities released if the failed attempt had not yet done so. When
-    /// every member is still before its commit, nothing is changed and the
-    /// claim publishes again under its own identity, which a replay-exact
-    /// fenced transaction recognises if the rows landed anyway.
+    /// The claim record decides. A record naming the commit, or no record
+    /// with every member already removed (retirement removes the record
+    /// last), proves the claim committed; its survivors are then drained,
+    /// removed, and released. A record without a commit, or no record with
+    /// members still staged, changes nothing and the claim publishes again
+    /// under its own identity, which a replay-exact fenced transaction
+    /// recognises if the rows landed anyway.
     ///
     /// The claim's staged candidates and publication manifest are not removed
-    /// here: they are named by the claim's WAL union, which retired members no
-    /// longer carry. Startup publication recovery replays and removes them, as
-    /// it does after a crash between the commit and that cleanup.
+    /// here; startup publication recovery replays and removes them, as it does
+    /// after a crash between the commit and that cleanup.
     ///
     /// The caller must hold the claim's exclusive drive.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when a record cannot be read, when the
-    /// survivors contradict a committed claim (a member before its commit with
-    /// no committed sibling to take facts from, or a member of another claim),
-    /// or for the first transition, lease-drain, removal, or registry refusal.
-    /// The claim stays outstanding and the next attempt resumes from whatever
-    /// the refusal left durable.
+    /// Returns [`ScribeError::Internal`] when the record cannot be read, or for
+    /// the first lease-drain, removal, or registry refusal. The claim stays
+    /// outstanding and the next attempt resumes from whatever the refusal left
+    /// durable.
     pub(crate) async fn finish_committed(&self, claim: &StagingClaim) -> Result<bool, ScribeError> {
         let key = claim.key();
-        let mut surviving = Vec::with_capacity(claim.members().len());
-        let mut retired = Vec::new();
-        for member in claim.members() {
-            let record = self
+        let members: Vec<_> = claim.members().iter().map(|member| member.id()).collect();
+        let read_failure = |error: HotStageError| ScribeError::Internal {
+            detail: format!("read claim {} before resuming it: {error}", claim.id()),
+        };
+        let committed = match self
+            .stage
+            .claim_record(key, claim.id())
+            .await
+            .map_err(read_failure)?
+        {
+            Some(record) => record.commit().is_some(),
+            None => !self
                 .stage
-                .surviving_record(key, member.id())
+                .any_member_present(key, &members)
                 .await
-                .map_err(|error| ScribeError::Internal {
-                    detail: format!(
-                        "read staged member {}-{} before resuming its claim: {error}",
-                        member.id().shard(),
-                        member.id().generation()
-                    ),
-                })?;
-            match record {
-                Some(record) => surviving.push(record),
-                None => retired.push(member.id()),
-            }
-        }
-        let recorded_commit = surviving
-            .iter()
-            .any(|record| matches!(record.state(), StagedMemberState::CleanupPending { .. }));
-        if retired.is_empty() && !recorded_commit {
+                .map_err(read_failure)?,
+        };
+        if !committed {
             return Ok(false);
-        }
-        let claim_id = claim.id().to_string();
-        if let Some(stranded) = surviving.iter().find(|record| {
-            record.state().claim_id() != Some(claim_id.as_str())
-                || match record.state() {
-                    StagedMemberState::Ready | StagedMemberState::Claimed { .. } => true,
-                    StagedMemberState::Publishing { .. } => !recorded_commit,
-                    StagedMemberState::CleanupPending { .. } => false,
-                }
-        }) {
-            return Err(ScribeError::Internal {
-                detail: format!(
-                    "staged member {}-{} is {} after claim {claim_id} committed",
-                    stranded.member().shard(),
-                    stranded.member().generation(),
-                    stranded.state().label()
-                ),
-            });
         }
         if self.missed_published_advance(claim)? {
             self.restore_publication_revisions().await?;
         }
-        let surviving = surviving.iter().collect::<Vec<_>>();
-        self.recover_terminal_members(key, &surviving).await?;
+        for member in &members {
+            self.await_lease_drain(key, *member).await?;
+        }
         self.stage
-            .retire_all(key, &retired)
+            .retire_claim(key, claim.id(), &members, None)
             .await
             .map_err(|error| ScribeError::Internal {
-                detail: format!("retire the removed members of claim {claim_id}: {error}"),
+                detail: format!(
+                    "retire the members of committed claim {}: {error}",
+                    claim.id()
+                ),
             })?;
-        for member in retired {
+        for member in members {
             self.release_retired_authority(key, member)?;
         }
         Ok(true)
@@ -735,195 +698,6 @@ impl ClaimPublisher {
             }),
         }
     }
-
-    /// Drives recovered published members through terminal cleanup.
-    ///
-    /// `Publishing` records with a committed sibling first persist the
-    /// complete `CleanupPending` facts; already-pending records continue
-    /// idempotently. In both cases the owner
-    /// prevents new leases through the restored published authority, drains
-    /// existing leases, removes member storage, and releases registry authority.
-    ///
-    /// `records` are the durable records of one key's surviving members:
-    /// every member startup recovered, or the survivors of one claim whose
-    /// retirement failed after its commit (see [`Self::finish_committed`]).
-    ///
-    /// # Errors
-    ///
-    /// Returns the first durable transition, lease, filesystem, or registry
-    /// refusal. Unprocessed records remain intact for the next attempt.
-    pub(crate) async fn recover_terminal_members(
-        &self,
-        key: &ScribeAssemblyKey,
-        records: &[&StagedHotSourceRecordV1],
-    ) -> Result<RecoveredTerminalCleanup, ScribeError> {
-        let terminal_facts = TerminalPublicationFacts::collect(records);
-        for record in records {
-            let Some(plan) = terminal_facts.plan_for(record) else {
-                continue;
-            };
-            self.retire_terminal_member(key, record.member(), plan)
-                .await?;
-        }
-        Ok(RecoveredTerminalCleanup {
-            terminal_claims: terminal_facts.claim_ids(),
-        })
-    }
-
-    /// Drives one recovered member to the end of its terminal cleanup.
-    ///
-    /// A member whose durable record does not yet name the committed
-    /// publication is first advanced to `CleanupPending` so the facts survive a
-    /// crash inside this sweep; a member already in `CleanupPending` skips
-    /// straight to draining, deletion, and authority release.
-    ///
-    /// # Errors
-    ///
-    /// Returns the first durable transition, lease-drain, filesystem, or
-    /// registry refusal. The member's record is left wherever that refusal
-    /// found it, which the next startup re-reads.
-    async fn retire_terminal_member(
-        &self,
-        key: &ScribeAssemblyKey,
-        id: StagedMemberId,
-        plan: TerminalMemberPlan,
-    ) -> Result<(), ScribeError> {
-        if plan.needs_cleanup_transition {
-            self.stage
-                .transition(
-                    key,
-                    id,
-                    StagedMemberState::CleanupPending {
-                        claim_id: plan.facts.claim_id,
-                        file_list_commit_key: plan.facts.file_list_commit_key,
-                        published_object_identities: plan.facts.published_object_identities,
-                        persisted_lsn_ranges: plan.persisted_lsn_ranges,
-                    },
-                )
-                .await
-                .map_err(transition_failure(id))?;
-        }
-        self.await_lease_drain(key, id).await?;
-        self.stage
-            .retire(key, id)
-            .await
-            .map_err(|error| ScribeError::Internal {
-                detail: format!(
-                    "retire recovered published staged member {}-{}: {error}",
-                    id.shard(),
-                    id.generation(),
-                ),
-            })?;
-        self.release_authority(key, id)
-    }
-}
-
-/// Publication facts recovered from the members whose claims already committed.
-///
-/// A claim commits for all of its members at once, so a member left in
-/// `Publishing` by a crash is terminal exactly when one of its siblings carries
-/// the committed facts. Collecting those facts once is what lets the sweep
-/// decide each member's disposition without re-scanning the cohort.
-struct TerminalPublicationFacts {
-    /// Committed facts, keyed in arrival order by their owning claim.
-    facts: Vec<PublishedFacts>,
-}
-
-/// The committed publication facts one terminal claim carries.
-#[derive(Clone)]
-struct PublishedFacts {
-    /// Deterministic identity of the claim that committed the rows.
-    claim_id: String,
-    /// Commit key of the fenced `file_list` transaction.
-    file_list_commit_key: String,
-    /// Object identities the claim published, in artifact-ordinal order.
-    published_object_identities: Vec<String>,
-    /// WAL ranges the publishing member itself recorded, when it had them.
-    persisted_lsn_ranges: Vec<crate::scribe::hot_stage::StagedLsnRange>,
-}
-
-/// One member's disposition inside a terminal-cleanup sweep.
-struct TerminalMemberPlan {
-    /// Committed facts the member's record must end up carrying.
-    facts: PublishedFacts,
-    /// WAL ranges to record, which for a resumed member are its own.
-    persisted_lsn_ranges: Vec<crate::scribe::hot_stage::StagedLsnRange>,
-    /// Whether the record still has to be advanced to `CleanupPending`.
-    needs_cleanup_transition: bool,
-}
-
-impl TerminalPublicationFacts {
-    /// Collects the committed facts every terminal claim in the cohort carries.
-    fn collect(records: &[&StagedHotSourceRecordV1]) -> Self {
-        let facts = records
-            .iter()
-            .filter_map(|record| match record.state() {
-                StagedMemberState::CleanupPending {
-                    claim_id,
-                    file_list_commit_key,
-                    published_object_identities,
-                    persisted_lsn_ranges,
-                } => Some(PublishedFacts {
-                    claim_id: claim_id.clone(),
-                    file_list_commit_key: file_list_commit_key.clone(),
-                    published_object_identities: published_object_identities.clone(),
-                    persisted_lsn_ranges: persisted_lsn_ranges.clone(),
-                }),
-                StagedMemberState::Ready
-                | StagedMemberState::Claimed { .. }
-                | StagedMemberState::Publishing { .. } => None,
-            })
-            .collect();
-        Self { facts }
-    }
-
-    /// Returns the claim identities proven terminal by durable member state.
-    fn claim_ids(&self) -> std::collections::HashSet<String> {
-        self.facts
-            .iter()
-            .map(|facts| facts.claim_id.clone())
-            .collect()
-    }
-
-    /// Decides what one member of the cohort still owes terminal cleanup.
-    ///
-    /// A `CleanupPending` member owes only the drain and deletion, and a
-    /// `Publishing` member owes the full sequence under its sibling's committed
-    /// facts — but only when such a sibling exists, because nothing else proves
-    /// its claim committed. A member is never transitioned onto the state it is
-    /// already in; the stage refuses that as a lifecycle contradiction.
-    fn plan_for(&self, record: &StagedHotSourceRecordV1) -> Option<TerminalMemberPlan> {
-        match record.state() {
-            StagedMemberState::CleanupPending { claim_id, .. } => {
-                let facts = self.facts_for(claim_id)?;
-                Some(TerminalMemberPlan {
-                    persisted_lsn_ranges: facts.persisted_lsn_ranges.clone(),
-                    facts,
-                    needs_cleanup_transition: false,
-                })
-            }
-            StagedMemberState::Publishing { claim_id, .. } => Some(TerminalMemberPlan {
-                facts: self.facts_for(claim_id)?,
-                persisted_lsn_ranges: vec![record.wal_range()],
-                needs_cleanup_transition: true,
-            }),
-            StagedMemberState::Ready | StagedMemberState::Claimed { .. } => None,
-        }
-    }
-
-    /// Returns the committed facts recorded for one claim identity.
-    fn facts_for(&self, claim_id: &str) -> Option<PublishedFacts> {
-        self.facts
-            .iter()
-            .find(|facts| facts.claim_id == claim_id)
-            .cloned()
-    }
-}
-
-/// Result of driving all surviving members of terminal claims to retirement.
-pub(crate) struct RecoveredTerminalCleanup {
-    /// Scribe claim identities proven terminal by their durable member state.
-    pub(crate) terminal_claims: std::collections::HashSet<String>,
 }
 
 impl std::fmt::Debug for ClaimPublisher {
@@ -933,32 +707,6 @@ impl std::fmt::Debug for ClaimPublisher {
             .debug_struct("ClaimPublisher")
             .field("stage", &self.stage.root())
             .finish_non_exhaustive()
-    }
-}
-
-/// Derives the publication operation identity a claim's members record when
-/// they enter `Publishing`.
-///
-/// It is a function of the claim identity alone, so every attempt at one
-/// claim — a retry in this process or a resume after a restart — writes the
-/// identical `Publishing` state, which the stage accepts as an idempotent
-/// replay instead of refusing it as a backwards move. Nothing else reads the
-/// value; Forge derives its own promotion operation identities from its
-/// tasks.
-fn publication_operation_id(claim: &StagingClaim) -> Uuid {
-    let mut bytes = [0_u8; 16];
-    bytes.copy_from_slice(&claim.id().as_bytes()[..16]);
-    uuid::Builder::from_custom_bytes(bytes).into_uuid()
-}
-
-/// Builds the failure describing one member's refused durable transition.
-fn transition_failure(member: StagedMemberId) -> impl Fn(HotStageError) -> ScribeError {
-    move |error| ScribeError::Internal {
-        detail: format!(
-            "record the publication of staged member {}-{}: {error}",
-            member.shard(),
-            member.generation()
-        ),
     }
 }
 

@@ -36,11 +36,16 @@ pub mod extract;
 pub mod pull_request;
 pub mod reference;
 mod schema_path;
+pub mod transform;
 mod validate;
 
 pub use reference::{
     OrderBy, PathSegment, Reference, ReferenceError, ReferenceRoot, SourceField, SourceReference,
     SourceText, VerdictField,
+};
+pub use transform::{
+    AgentCheck, AllTransform, ChoiceTransform, LeafTransform, ProbabilityTransform, ScoreTransform,
+    VerdictTransform,
 };
 pub use validate::ResolvedAgent;
 
@@ -128,8 +133,8 @@ impl VerifierSpec {
             calls: &mut Vec<(String, &'a AgentCall)>,
         ) {
             for (i, requirement) in requirements.iter().enumerate() {
-                if let Check::Agent(call) = &requirement.check {
-                    calls.push((format!("{prefix}[{i}].check"), call));
+                if let Check::Agent(check) = &requirement.check {
+                    calls.push((format!("{prefix}[{i}].check"), &check.call));
                 }
             }
         }
@@ -841,9 +846,10 @@ pub enum Check<F: PromptForm = Compiled> {
     },
     /// Trace assertion over a trace slot.
     Trace(TraceCheck),
-    /// An Agent, with any tools it declares, returning the Verdict schema.
-    #[cfg_attr(feature = "server", schema(value_type = AgentCall))]
-    Agent(AgentCall<F>),
+    /// An Agent, with any tools it declares, returning the Verdict schema
+    /// or a fixed decision answer its `verdict_transform` converts.
+    #[cfg_attr(feature = "server", schema(value_type = AgentCheck))]
+    Agent(AgentCheck<F>),
     /// Sandboxed code returning the Verdict schema.
     Code(CodeCheck),
     /// Statistical drift over a samples slot.
@@ -1183,6 +1189,195 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{InputSlot, VerifierSpec};
+
+    /// The wire declaration preserves the authored policy and binds one typed slot.
+    ///
+    /// # Panics
+    /// Panics if a valid policy is lost or an invalid binding is accepted.
+    #[test]
+    fn policy_binds_a_whole_typed_slot() {
+        let mut card = json!({
+            "inputs": {"transaction": {"type": "json", "schema": {
+                "type": "object", "required": ["amount"],
+                "properties": {"amount": {"type": "integer"}}
+            }}},
+            "requirements": [{"id": "limit", "statement": "Positive amount", "check": {
+                "kind": "policy", "language": "cel", "on": "inputs.transaction",
+                "source": "  transaction.amount > 0  \n"
+            }}]
+        });
+        let spec: VerifierSpec =
+            serde_json::from_value(card.clone()).expect("valid CEL declaration");
+        spec.validate().expect("whole declared JSON input");
+        let saved = serde_json::to_value(spec).expect("serializable Verifier");
+        assert_eq!(
+            saved["requirements"][0]["check"],
+            card["requirements"][0]["check"]
+        );
+        for (binding, rule) in [
+            ("inputs.transaction.amount", "policy_on"),
+            ("inputs.unknown", "unknown_reference"),
+            ("steps.read.output", "policy_on"),
+        ] {
+            if binding == "steps.read.output" {
+                card["steps"] = json!([{"id": "read", "action": {
+                    "kind": "code", "source": {"inline": "def read(x): return x"},
+                    "entrypoint": "read", "inputs": {"x": "inputs.transaction"}
+                }}]);
+            }
+            card["requirements"][0]["check"]["on"] = json!(binding);
+            let spec: VerifierSpec =
+                serde_json::from_value(card.clone()).expect("well-formed reference");
+            let error = spec
+                .validate()
+                .expect_err("policy requires one declared whole input");
+            let crate::error::WyrdError::Validation { details, .. } = error else {
+                panic!("expected validation failure: {error:?}");
+            };
+            assert_eq!(details["path"], "requirements[0].check", "{binding}");
+            assert_eq!(details["rule"], rule, "{binding}");
+        }
+    }
+
+    /// Place the same Agent check at either supported requirement boundary.
+    fn citation_card(step: bool, options: Value) -> Value {
+        let mut check = json!({"kind": "agent",
+            "agent": {"kind": "Agent", "name": "judge", "version": "1.0.0"}});
+        for (key, value) in options.as_object().expect("check options") {
+            check[key] = value.clone();
+        }
+        let rule = json!({"id": "rule", "statement": "Apply the rule", "check": check});
+        if step {
+            json!({"inputs": {"policy": {"type": "media", "formats": ["pdf"]}},
+                "steps": [{"id": "read", "action": {"kind": "extract", "from": "inputs.policy"},
+                           "requirements": [rule]}]})
+        } else {
+            json!({"requirements": [rule]})
+        }
+    }
+
+    /// Check the field reported to a caller for a known but conflicting setting.
+    ///
+    /// # Panics
+    /// Panics if the wrong declaration or path is refused.
+    fn refused_citation_field(step: bool, options: Value, field: &str) {
+        let spec: VerifierSpec = serde_json::from_value(citation_card(step, options))
+            .expect("known settings must decode before validation");
+        let error = spec.validate().expect_err("conflicting settings");
+        let crate::error::WyrdError::Validation { details, .. } = error else {
+            panic!("expected validation failure: {error:?}");
+        };
+        let prefix = if step { "steps[0]." } else { "" };
+        assert_eq!(
+            details["path"],
+            format!("{prefix}requirements[0].check.{field}")
+        );
+    }
+
+    /// An ordinary optional Agent and a transform keep their original wire shape.
+    ///
+    /// # Panics
+    /// Panics if a default is emitted or required evidence is allowed on a transform.
+    #[test]
+    fn agent_defaults_and_transforms_preserve_source_semantics() {
+        let transform = json!({"kind": "probability", "question": "decision",
+            "expected": false, "pass_at": 0.9, "fail_at": 0.1});
+        for step in [false, true] {
+            for options in [json!({}), json!({"verdict_transform": transform})] {
+                let input = citation_card(step, options);
+                let spec: VerifierSpec =
+                    serde_json::from_value(input.clone()).expect("existing check");
+                spec.validate().expect("existing check stays valid");
+                assert_eq!(serde_json::to_value(spec).expect("round trip"), input);
+            }
+            refused_citation_field(
+                step,
+                json!({"verdict_transform": transform,
+                "citations_required": true}),
+                "citations_required",
+            );
+        }
+    }
+
+    /// An unrecognized level must identify the offending setting, even in a step.
+    ///
+    /// # Panics
+    /// Panics if an unknown level is accepted or a sibling field is blamed.
+    #[test]
+    fn agent_precision_refuses_unknown_levels_at_the_check() {
+        for step in [false, true] {
+            let input = citation_card(
+                step,
+                json!({"citations_required": true,
+                "citation_precision": "sentence"}),
+            );
+            let prefix = if step { "steps[0]." } else { "" };
+            let path = format!("{prefix}requirements[0].check");
+            match serde_path_to_error::deserialize::<_, VerifierSpec>(input) {
+                Ok(spec) => {
+                    let error = spec.validate().expect_err("unknown precision");
+                    let crate::error::WyrdError::Validation { details, .. } = error else {
+                        panic!("expected validation failure: {error:?}");
+                    };
+                    assert_eq!(details["path"], format!("{path}.citation_precision"));
+                }
+                Err(error) => {
+                    let diagnostic = error.to_string();
+                    assert!(diagnostic.contains(&path), "{diagnostic}");
+                    assert!(diagnostic.contains("citation_precision"), "{diagnostic}");
+                    assert!(diagnostic.contains("sentence"), "{diagnostic}");
+                }
+            }
+        }
+    }
+
+    /// Required precision and abstention survive a round trip at both boundaries.
+    ///
+    /// # Panics
+    /// Panics on ignored settings, noncanonical defaults or an incorrect refusal.
+    #[test]
+    fn agent_precision_needs_required_citations() {
+        for step in [false, true] {
+            for required in [false, true] {
+                for level in ["source", "location", "passage"] {
+                    for waiver in [false, true] {
+                        let options = json!({"citations_required": required,
+                            "citation_precision": level, "allow_uncited_inconclusive": waiver});
+                        if !required && level != "source" && waiver {
+                            continue;
+                        }
+                        if !required && (level != "source" || waiver) {
+                            let field = if waiver {
+                                "allow_uncited_inconclusive"
+                            } else {
+                                "citation_precision"
+                            };
+                            refused_citation_field(step, options, field);
+                            continue;
+                        }
+                        let spec: VerifierSpec =
+                            serde_json::from_value(citation_card(step, options))
+                                .expect("known levels and waiver");
+                        spec.validate().expect("compatible settings");
+                        let mut expected = json!({});
+                        if required {
+                            expected["citations_required"] = json!(true);
+                        }
+                        if level != "source" {
+                            expected["citation_precision"] = json!(level);
+                        }
+                        if waiver {
+                            expected["allow_uncited_inconclusive"] = json!(true);
+                        }
+                        assert_eq!(
+                            serde_json::to_value(spec).expect("round trip"),
+                            citation_card(step, expected)
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     /// Only `json` and `media` slots decode `deferred`; `false` and an
     /// omitted flag are not deferred, and a `trace` or `samples` slot

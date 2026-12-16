@@ -3,10 +3,10 @@
 //! [`HistoryRegion::search`] consumes [`HistoryRegion::occurrences`] in a
 //! single pass, filters each occurrence before interning distinct decoded UTF-8
 //! values by exact bytes, evaluates those distinct values once via
-//! [`BatchText::bind_strs`] and [`BatchText::exact`] (or a bounded literal byte
-//! scan), and reduces matches to the winning candidate per `(field, trace_id,
-//! span_id)`. [`Candidates::merge`] combines partial results for the same
-//! request using the exact same comparator.
+//! [`PreparedText::prepare`], [`PreparedText::bind_strs`], and [`BatchText::exact`]
+//! (or a bounded literal byte scan), and reduces matches to the winning candidate
+//! per `(field, trace_id, span_id)`. [`Candidates::merge`] combines partial results
+//! for the same request using the exact same comparator.
 
 use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
@@ -15,7 +15,7 @@ use arrow::array::{Array, FixedSizeBinaryArray};
 
 use super::{HistoryError, HistoryRegion, HistoryWork, Occurrence};
 use crate::vortex::text::{
-    BatchText, ChargeKind, Charged, FieldStats, Predicate, SearchError, TextWork, WorkUnit,
+    ChargeKind, Charged, FieldStats, Predicate, PreparedText, SearchError, TextWork, WorkUnit,
 };
 
 /// Sentinel value marking an unoccupied slot in [`SlotTable`].
@@ -488,17 +488,44 @@ impl HistoryRegion {
         history: &mut HistoryWork,
         text: &mut TextWork,
     ) -> Result<Candidates, CandidateError> {
-        history.release_escapes();
-        text.check()?;
-        if let Mode::Literal(pattern) = request.mode
-            && pattern.is_empty()
-        {
-            return Err(invalid_search("literal search pattern must not be empty").into());
+        /// Validated search mode held across history reading before distinct-text binding.
+        enum PreparedMode<'a> {
+            /// Unscored lexical predicate compiled before scanning history.
+            Filter(PreparedText),
+            /// Scored lexical predicate validated with `scored = true` before scanning history.
+            Rank(PreparedText, &'a FieldStats),
+            /// Non-empty case-sensitive literal substring pattern.
+            Literal(&'a str),
         }
 
-        let ids = SpanIds::resolve(self)?;
+        history.release_escapes();
+        text.check()?;
         let field = request.field;
         let mode_kind = request.mode.kind();
+        let roles = request.roles;
+        let kinds = request.kinds;
+        let prepared = match request.mode {
+            Mode::Filter(predicate) => {
+                PreparedMode::Filter(PreparedText::prepare(predicate, false, text)?)
+            }
+            Mode::Rank(predicate, stats) => {
+                PreparedMode::Rank(PreparedText::prepare(predicate, true, text)?, stats)
+            }
+            Mode::Literal(pattern) => {
+                if pattern.is_empty() {
+                    return Err(invalid_search("literal search pattern must not be empty").into());
+                }
+                PreparedMode::Literal(pattern)
+            }
+        };
+        let filter = SearchRequest {
+            field,
+            roles,
+            kinds,
+            mode: Mode::Literal(""),
+        };
+
+        let ids = SpanIds::resolve(self)?;
 
         let winners = {
             let mut distinct = DistinctTexts::new(text);
@@ -506,7 +533,7 @@ impl HistoryRegion {
                 Charged::new(text, ChargeKind::Scratch);
             for item in self.occurrences(history)? {
                 let occurrence = item?;
-                let Some(kind) = request.admits(&occurrence) else {
+                let Some(kind) = filter.admits(&occurrence) else {
                     continue;
                 };
                 let slot = distinct.intern(occurrence.text, text)?;
@@ -523,9 +550,9 @@ impl HistoryRegion {
                 )?;
             }
 
-            match request.mode {
-                Mode::Filter(predicate) => {
-                    let bound = BatchText::bind_strs(distinct.as_slice(), predicate, text)?;
+            match prepared {
+                PreparedMode::Filter(prepared) => {
+                    let bound = prepared.bind_strs(distinct.as_slice())?;
                     let answer = bound.exact(None, text)?;
                     drop(bound);
                     reduce_matches(&distinct, &associations, &ids, text, |slot| {
@@ -535,8 +562,8 @@ impl HistoryRegion {
                         })
                     })?
                 }
-                Mode::Rank(predicate, stats) => {
-                    let bound = BatchText::bind_strs(distinct.as_slice(), predicate, text)?;
+                PreparedMode::Rank(prepared, stats) => {
+                    let bound = prepared.bind_strs(distinct.as_slice())?;
                     let answer = bound.exact(Some(stats), text)?;
                     drop(bound);
                     reduce_matches(&distinct, &associations, &ids, text, |slot| {
@@ -546,7 +573,7 @@ impl HistoryRegion {
                         })
                     })?
                 }
-                Mode::Literal(pattern) => {
+                PreparedMode::Literal(pattern) => {
                     let mut ranges: Charged<Option<(usize, usize)>> = Charged::with_capacity(
                         distinct.as_slice().len(),
                         text,
@@ -777,7 +804,7 @@ impl SlotTable {
 
 /// Distinct eligible UTF-8 strings interned by exact bytes in charged storage.
 struct DistinctTexts<'a> {
-    /// Borrowed distinct strings, passed directly to [`BatchText::bind_strs`].
+    /// Borrowed distinct strings, passed directly to [`PreparedText::bind_strs`].
     values: Charged<&'a str>,
     /// Precomputed byte hashes parallel to `values`.
     hashes: Charged<u64>,

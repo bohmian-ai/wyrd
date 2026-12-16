@@ -804,3 +804,209 @@ fn escaped_fallback_text_lives_until_reuse_or_drop() {
     drop(read);
     assert_eq!(grant.reserved(), 0);
 }
+
+/// An in-bounds empty endpoint span or zero node depth after valid rows fails decode,
+/// occurrences, and search atomically with corruption and releases all held bytes.
+#[test]
+fn in_bounds_empty_endpoints_and_zero_depth_are_corrupt() {
+    use super::search::{CandidateError, Field, Mode, SearchRequest};
+    use crate::vortex::text::{Predicate, TextWork};
+
+    let batch = histories(&["A", "BC"]);
+    let mut writer = HistoryWork::observed(16 << 20);
+    let damages: [fn(&mut HistoryRegion, usize); 2] = [
+        HistoryRegion::empty_endpoints_for_test,
+        HistoryRegion::zero_node_depth_for_test,
+    ];
+    for damage in damages {
+        let mut damaged = HistoryRegion::encode(&batch, &mut writer).expect("encode");
+        assert!(damaged.endpoint(0).is_some() && damaged.endpoint(1).is_some());
+        damage(&mut damaged, 1);
+
+        let mut read = HistoryWork::observed(16 << 20);
+        assert!(matches!(
+            damaged.decode(&mut read),
+            Err(HistoryError::Corrupt { .. })
+        ));
+        assert_eq!(read.held_bytes(), 0);
+
+        assert!(matches!(
+            read_all(&damaged, &mut read),
+            Err(HistoryError::Corrupt { .. })
+        ));
+        assert_eq!(read.held_bytes(), 0);
+
+        let mut text = TextWork::new(
+            crate::resources::bounded_memory_pool(16 << 20),
+            16 << 20,
+            CancellationToken::new(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let request = SearchRequest {
+            field: Field::Input,
+            roles: &[],
+            kinds: &[],
+            mode: Mode::Filter(Predicate::Token("a")),
+        };
+        assert!(matches!(
+            damaged.search(request, &mut read, &mut text),
+            Err(CandidateError::History(HistoryError::Corrupt { .. }))
+        ));
+        assert_eq!((read.held_bytes(), text.held_bytes()), (0, 0));
+    }
+}
+
+/// A message object without `parts` keeps its raw bytes and message ordinal while sibling
+/// messages remain searchable across JSON and native Variant in both committed and fallback forms.
+#[test]
+fn missing_parts_preserves_siblings_and_ordinals() {
+    use super::search::{Field, Mode, PartKind, SearchRequest};
+    use crate::vortex::text::{Predicate, TextWork};
+
+    let text_part = |content: &str| {
+        object(vec![
+            attribute("type", string("text")),
+            attribute("content", string(content)),
+        ])
+    };
+    let msg = |role: Option<&str>, parts: Option<Vec<Option<Value>>>| {
+        let mut fields = Vec::new();
+        if let Some(role) = role {
+            fields.push(attribute("role", string(role)));
+        }
+        if let Some(parts) = parts {
+            fields.push(attribute("parts", array(parts)));
+        }
+        Some(object(fields))
+    };
+    let native_before = array(vec![
+        msg(Some("assistant"), None),
+        msg(Some("user"), Some(vec![Some(text_part("needle"))])),
+    ]);
+    let native_after = array(vec![
+        msg(Some("user"), Some(vec![Some(text_part("needle"))])),
+        msg(Some("assistant"), None),
+    ]);
+    let json_before = string(
+        r#"[{"role":"assistant"},{"role":"user","parts":[{"type":"text","content":"needle"}]}]"#,
+    );
+    let json_after = string(
+        r#"[{"role":"user","parts":[{"type":"text","content":"needle"}]},{"role":"assistant"}]"#,
+    );
+    let malformed = string(r#"[{"role":"assistant",{"role":"user"}]"#);
+    let non_array_parts = string(
+        r#"[{"role":"assistant","parts":null},{"role":"user","parts":[{"type":"text","content":"needle"}]}]"#,
+    );
+    let non_object_msg =
+        string(r#"[123,{"role":"user","parts":[{"type":"text","content":"needle"}]}]"#);
+    let duplicate_parts = string(
+        r#"[{"role":"assistant","parts":[],"parts":[]},{"role":"user","parts":[{"type":"text","content":"needle"}]}]"#,
+    );
+
+    let batch = project(vec![
+        vec![attribute(INPUT, native_before)],
+        vec![attribute(INPUT, native_after)],
+        vec![attribute(INPUT, json_before)],
+        vec![attribute(INPUT, json_after)],
+        vec![attribute(INPUT, malformed)],
+        vec![attribute(INPUT, non_array_parts)],
+        vec![attribute(INPUT, non_object_msg)],
+        vec![attribute(INPUT, duplicate_parts)],
+    ]);
+
+    for (grant, expect_committed) in [(16 << 20, true), (0, false)] {
+        let mut work = HistoryWork::observed(grant);
+        let region = HistoryRegion::encode(&batch, &mut work).expect("encode");
+        for row in 0..4 {
+            assert_eq!(region.endpoint(row).is_some(), expect_committed);
+        }
+        for row in 4..8 {
+            assert_eq!(region.endpoint(row), None);
+        }
+
+        let mut read = HistoryWork::observed(16 << 20);
+        exact(&batch, &region, &mut read);
+        assert_eq!(
+            read_all(&region, &mut read).expect("occurrences"),
+            vec![
+                user_text(0, 1, 0, "needle"),
+                user_text(1, 0, 0, "needle"),
+                user_text(2, 1, 0, "needle"),
+                user_text(3, 0, 0, "needle"),
+            ]
+        );
+
+        let mut text = TextWork::new(
+            crate::resources::bounded_memory_pool(16 << 20),
+            16 << 20,
+            CancellationToken::new(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        let found = region
+            .search(
+                SearchRequest {
+                    field: Field::Input,
+                    roles: &[],
+                    kinds: &[],
+                    mode: Mode::Filter(Predicate::Token("needle")),
+                },
+                &mut read,
+                &mut text,
+            )
+            .expect("search");
+        let actual: Vec<_> = found
+            .iter()
+            .map(|c| {
+                (
+                    c.span_id()[0],
+                    c.role().map(str::to_owned),
+                    c.kind(),
+                    c.message(),
+                    c.part(),
+                    c.text().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                (
+                    1,
+                    Some("user".to_owned()),
+                    PartKind::Text,
+                    1,
+                    0,
+                    "needle".to_owned()
+                ),
+                (
+                    2,
+                    Some("user".to_owned()),
+                    PartKind::Text,
+                    0,
+                    0,
+                    "needle".to_owned()
+                ),
+                (
+                    3,
+                    Some("user".to_owned()),
+                    PartKind::Text,
+                    1,
+                    0,
+                    "needle".to_owned()
+                ),
+                (
+                    4,
+                    Some("user".to_owned()),
+                    PartKind::Text,
+                    0,
+                    0,
+                    "needle".to_owned()
+                ),
+            ]
+        );
+        drop(found);
+        assert_eq!(text.held_bytes(), 0);
+        drop(region);
+        assert_eq!(work.held_bytes(), 0);
+    }
+}

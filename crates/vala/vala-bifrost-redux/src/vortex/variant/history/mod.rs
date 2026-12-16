@@ -352,6 +352,29 @@ impl HistoryRegion {
         }
     }
 
+    /// Collapse the stored endpoint range of `row` to an in-bounds empty span.
+    #[cfg(test)]
+    pub fn empty_endpoints_for_test(&mut self, row: usize) {
+        for sealed in self.regions.iter_mut() {
+            sealed.store.empty_endpoints(row);
+        }
+    }
+
+    /// Set the stored depth of the input endpoint node of `row` to zero.
+    #[cfg(test)]
+    pub fn zero_node_depth_for_test(&mut self, row: usize) {
+        let Some(node) = self.endpoint(row) else {
+            return;
+        };
+        if let Some(sealed) = self
+            .regions
+            .iter_mut()
+            .find(|sealed| sealed.number == node.region)
+        {
+            sealed.store.zero_node_depth(node.index);
+        }
+    }
+
     /// Point every stored endpoint of `row` at no node.
     #[cfg(test)]
     pub fn clear_endpoint_nodes_for_test(&mut self, row: usize) {

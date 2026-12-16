@@ -815,6 +815,13 @@ fn keep_trace_and_span_pairs() {
             &filter_winners,
             "split filter",
         );
+        let (left_f, _lf) = candidates(&before(), form, filter(), &token);
+        let (right_f, _rf) = candidates(&after(), form, filter(), &token);
+        check(
+            &merged(right_f, left_f, &token),
+            &filter_winners,
+            "split filter, reversed",
+        );
     }
 }
 

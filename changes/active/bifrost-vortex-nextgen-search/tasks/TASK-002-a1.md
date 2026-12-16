@@ -154,3 +154,14 @@ Second review SHA-256
 `2df516ec973ca8f53d5ae0e5ff2e4748055d65a602d769a0053aa7421d60ed41`.
 After the [FIND-002-2 follow-up](../review/phase-1-acceptance-02/fallback-validation.md),
 the source SHA-256 is `ed6aed9d7b062111c78ecfb588bdd752ee4b53395663e603f7d8e2d7dd512be7`.
+
+## Remediation evidence (F4, F5)
+
+- **F4 (`history/region.rs`, `history/occurrences.rs`, `history/mod.rs`):**
+  - Updated `Store::endpoints_of` to reject empty endpoint ranges (`endpoints.is_empty()`) with `HistoryError::Corrupt`, `Store::node` to reject `node.depth == 0` with `HistoryError::Corrupt`, `Store::parent` to validate parent depth with `parent.depth.checked_add(1) == Some(node.depth)`, and `Committed::occurrence` to compute message ordinals via `self.node.depth.checked_sub(1)` returning `HistoryError::Corrupt`.
+  - **RED (`e10b34dc-b47b-4a92-96bf-eb927fb5bed9`):** `vortex::variant::history::tests::in_bounds_empty_endpoints_and_zero_depth_are_corrupt` failed at `tests.rs:827:9` (`damaged.decode(&mut read)` returned `Ok` on in-bounds empty endpoints).
+  - **GREEN (`f9b943db-13e6-48c3-a3ce-776ead5f1dd6`, `1313d696-959d-448b-94b8-5370d36792d4`):** `in_bounds_empty_endpoints_and_zero_depth_are_corrupt` passed (`0.029s` / `0.026s`), verifying `decode`, `occurrences`, and `HistoryRegion::search` fail atomically after valid row 0 with `HistoryError::Corrupt` and 0 held bytes.
+- **F5 (`history/json.rs`, `history/native.rs`):**
+  - Permitted valid message objects missing `parts` with zero parts while preserving `role`, exact raw bytes for `decode`, and message ordinals across sibling messages; rejected duplicate `role`/`parts` keys and non-array/non-list `parts` values as `Stop::Unsupported`. Checked `history/tests.rs` and `history/acceptance.rs` (no conflicting missing-`parts` fixtures); updated `json::tests::messages_and_parts_are_exact_ranges` to accept `[{"role":"a"}]` and reject `parts: null` / duplicate `role`.
+  - **RED (`e10b34dc-b47b-4a92-96bf-eb927fb5bed9`):** `vortex::variant::history::tests::missing_parts_preserves_siblings_and_ordinals` failed at `tests.rs:910:13` (`region.endpoint(row).is_some()` was `false` for messages missing `parts`).
+  - **GREEN (`f9b943db-13e6-48c3-a3ce-776ead5f1dd6`, `1313d696-959d-448b-94b8-5370d36792d4`):** `missing_parts_preserves_siblings_and_ordinals` (`0.029s` / `0.024s`) and `json::tests::messages_and_parts_are_exact_ranges` (`0.027s` / `0.023s`) passed across `Committed` and `Fallback` forms for JSON and native Variant, confirming lossless `decode`, preserved ordinals (`message == 1`), `occurrences()`, `HistoryRegion::search`, and opaque handling of malformed/non-array/non-object/duplicate inputs.

@@ -461,10 +461,13 @@ impl Cursor<'_> {
 
     /// Fill `plan` with the message object at the cursor.
     ///
+    /// A well-formed message object missing `parts` is accepted with zero parts while preserving
+    /// any `role`; non-array `parts` values or repeated `role`/`parts` keys remain unsupported.
+    ///
     /// # Errors
     ///
-    /// Returns [`Stop::Unsupported`] when the message is malformed, has no `parts` or repeats a key
-    /// the model reads, and [`Stop::Refused`] when scratch cannot be admitted.
+    /// Returns [`Stop::Unsupported`] when the message is malformed, has non-array `parts`, or
+    /// repeats a key the model reads, and [`Stop::Refused`] when scratch cannot be admitted.
     fn message(&mut self, plan: &mut Plan) -> Result<(), Stop> {
         let (mut role, mut parts) = (None, false);
         self.object(plan, |cursor, plan, key| {
@@ -482,9 +485,6 @@ impl Cursor<'_> {
             }
             Ok(())
         })?;
-        if !parts {
-            return Err(UNSUPPORTED);
-        }
         plan.role = role.flatten();
         Ok(())
     }
@@ -684,9 +684,20 @@ mod tests {
         assert!(!messages.next(&mut plan).expect("end"));
         assert_eq!(&text[messages.tail()], b" ] ");
 
+        let missing_parts = br#"[{"role":"a"}]"#;
+        let mut messages = JsonMessages::open(missing_parts, 0..missing_parts.len()).expect("open");
+        plan.clear();
+        assert!(messages.next(&mut plan).expect("missing parts accepted"));
+        let role = plan.role.expect("role");
+        assert_eq!(&missing_parts[role.range()], b"a");
+        assert!(plan.parts.is_empty());
+        plan.clear();
+        assert!(!messages.next(&mut plan).expect("end"));
+
         for bad in [
             &b"[]"[..],
-            b"[{\"role\":\"a\"}]",
+            b"[{\"role\":\"a\",\"parts\":null}]",
+            b"[{\"role\":\"a\",\"role\":\"b\",\"parts\":[]}]",
             b"[{\"parts\":[],\"parts\":[]}]",
             b"[{\"parts\":[]}] x",
         ] {

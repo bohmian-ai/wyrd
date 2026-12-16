@@ -348,7 +348,48 @@ fn discard_results_on_failure() {
         Err(CandidateError::Search(SearchError::Resource { .. }))
     ));
     assert_eq!(small.held_bytes(), 0);
-    assert_eq!(read.held_bytes(), loan, "only the actual loan remains");
+    assert_eq!(
+        read.held_bytes(),
+        0,
+        "pre-scan compile refusal releases the prior escape loan"
+    );
+
+    let reacquired = escaped
+        .search(request(Mode::Filter(Token("needle"))), &mut read, &mut text)
+        .expect("re-acquire escape loan");
+    assert_eq!(read.held_bytes(), loan);
+    drop(reacquired);
+    let mut small_lit = text_work(0, &live);
+    let refused_lit = escaped.search(request(Mode::Literal("needle")), &mut read, &mut small_lit);
+    assert!(matches!(
+        refused_lit,
+        Err(CandidateError::Search(SearchError::Resource { .. }))
+    ));
+    assert_eq!(small_lit.held_bytes(), 0);
+    assert_eq!(
+        read.held_bytes(),
+        loan,
+        "post-occurrences literal refusal preserves the active escape loan"
+    );
+
+    let mut denied_out = text_work(64 << 20, &live);
+    denied_out.refuse_next_output_reservation_for_test();
+    let refused_out = escaped.search(
+        request(Mode::Filter(Token("needle"))),
+        &mut read,
+        &mut denied_out,
+    );
+    assert!(matches!(
+        refused_out,
+        Err(CandidateError::Search(SearchError::Resource { .. }))
+    ));
+    assert_eq!(denied_out.held_bytes(), 0);
+    assert_eq!(
+        read.held_bytes(),
+        loan,
+        "post-occurrences output refusal preserves the active escape loan"
+    );
+
     let found = escaped
         .search(request(Mode::Filter(Token("needle"))), &mut read, &mut text)
         .expect("retry after the refusal");
@@ -857,6 +898,43 @@ fn merge_candidates_from_both_inputs() {
         ),
         (0, 0, 0)
     );
+
+    let stop_right = CancellationToken::new();
+    let empty_left_region = encode(
+        &project(&[row(0, Some(parts(&["zz"])), None)]),
+        Form::Committed,
+        &stop_right,
+    );
+    let mut empty_left_read = read_work(&stop_right);
+    let mut empty_left_text = text_work(64 << 20, &stop_right);
+    let empty_left = empty_left_region
+        .search(rank(), &mut empty_left_read, &mut empty_left_text)
+        .expect("empty left");
+    let mut right_read = read_work(&stop_right);
+    let mut right_text = text_work(64 << 20, &stop_right);
+    let heavy_right = losing
+        .search(rank(), &mut right_read, &mut right_text)
+        .expect("heavy right");
+    let mut right_worker = text_work(64 << 20, &stop_right);
+    right_worker.cancel_after_first_unit_for_test(WorkUnit::Candidates);
+    let right_broken = empty_left.merge(heavy_right, &mut right_worker);
+    assert!(matches!(
+        right_broken,
+        Err(CandidateError::Search(SearchError::Cancelled { .. }))
+    ));
+    let right_done = observed(&right_worker).completed_units(WorkUnit::Candidates);
+    assert!(
+        (1..=WorkUnit::Candidates.limit()).contains(&right_done),
+        "{right_done}"
+    );
+    assert_eq!(
+        (
+            right_worker.held_bytes(),
+            empty_left_text.held_bytes(),
+            right_text.held_bytes()
+        ),
+        (0, 0, 0)
+    );
 }
 
 /// Repeated distinct text across many spans is still bounded during candidate reduction, and a
@@ -1154,4 +1232,81 @@ fn long_literal_pattern_stays_within_input_byte_bound() {
             .all(|n| *n <= WorkUnit::InputBytes.limit())
     );
     assert_eq!(scan_expiring.held_bytes(), 0);
+}
+
+/// Invalid lexical predicates (reversed proximity gaps and negative-only ranked queries) fail
+/// before reading any history, leaving zero read activity and zero held bytes.
+#[test]
+fn invalid_lexical_predicates_fail_before_reading_history() {
+    use Predicate::{Not, Proximity, Token};
+
+    let live = CancellationToken::new();
+    let batch = project(&[row(0, Some(ESCAPED.to_owned()), None)]);
+    let fallback = encode(&batch, Form::Fallback, &live);
+    let population = FieldStats::try_new(1, 1, &[("x", 1)]).expect("population");
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+
+    for (label, mode) in [
+        (
+            "invalid proximity",
+            Mode::Filter(Proximity("failed order", 2, 1)),
+        ),
+        (
+            "negative-only ranked",
+            Mode::Rank(Not(Box::new(Token("x"))), &population),
+        ),
+    ] {
+        // 0-grant fallback HistoryWork would fail with Resource if occurrences() ran.
+        let mut zero_read = HistoryWork::observed_with(0, 0, live.clone());
+        let mut text = text_work(64 << 20, &live);
+        let outcome = fallback.search(
+            SearchRequest {
+                field: Field::Input,
+                roles: &[],
+                kinds: &[],
+                mode: match &mode {
+                    Mode::Filter(p) => Mode::Filter(p.clone()),
+                    Mode::Rank(p, s) => Mode::Rank(p.clone(), s),
+                    Mode::Literal(s) => Mode::Literal(s),
+                },
+            },
+            &mut zero_read,
+            &mut text,
+        );
+        assert!(
+            matches!(
+                outcome,
+                Err(CandidateError::Search(SearchError::Invalid { .. }))
+            ),
+            "{label} zero-grant control"
+        );
+        assert_eq!(
+            zero_read.observations().expect("read probe").peak_bytes,
+            0,
+            "{label}: history read must not run"
+        );
+        assert_eq!((zero_read.held_bytes(), text.held_bytes()), (0, 0));
+
+        // Cancelled HistoryWork would fail with Cancelled if occurrences() ran.
+        let mut cancelled_read = HistoryWork::observed_with(16 << 20, 0, cancelled.clone());
+        let outcome = fallback.search(request(mode), &mut cancelled_read, &mut text);
+        assert!(
+            matches!(
+                outcome,
+                Err(CandidateError::Search(SearchError::Invalid { .. }))
+            ),
+            "{label} cancelled-read control"
+        );
+        assert_eq!(
+            cancelled_read
+                .observations()
+                .expect("read probe")
+                .peak_bytes,
+            0,
+            "{label}: cancelled history read must not run"
+        );
+        assert_eq!((cancelled_read.held_bytes(), text.held_bytes()), (0, 0));
+    }
 }

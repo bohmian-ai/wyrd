@@ -782,12 +782,16 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when no such node exists.
+    /// Returns [`HistoryError::Corrupt`] when no such node exists or its stored depth is zero.
     pub(super) fn node(&self, region: usize, id: u32) -> Result<&Node, HistoryError> {
-        self.nodes.get(id as usize).ok_or(HistoryError::Corrupt {
+        let node = self.nodes.get(id as usize).ok_or(HistoryError::Corrupt {
             region,
             detail: "missing node",
-        })
+        })?;
+        if node.depth == 0 {
+            return Err(corrupt(region, "node depth"));
+        }
+        Ok(node)
     }
 
     /// The validated parent of node `id`, or `None` at a history's first message.
@@ -808,7 +812,7 @@ impl Store {
         }
         let parent = self.node(region, node.parent)?;
         let consistent = node.parent < id
-            && parent.depth + 1 == node.depth
+            && parent.depth.checked_add(1) == Some(node.depth)
             && parent.prefix_len.checked_add(chunk) == Some(node.prefix_len);
         consistent
             .then_some(Some(node.parent))
@@ -885,13 +889,17 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when the row's endpoint range is damaged.
+    /// Returns [`HistoryError::Corrupt`] when the row's endpoint range is damaged or empty.
     pub(super) fn endpoints_of(
         &self,
         region: usize,
         row: &Row,
     ) -> Result<&[Endpoint], HistoryError> {
-        row.endpoints.of(&self.endpoints, region, "endpoints")
+        let endpoints = row.endpoints.of(&self.endpoints, region, "endpoints")?;
+        if endpoints.is_empty() {
+            return Err(corrupt(region, "empty endpoints"));
+        }
+        Ok(endpoints)
     }
 
     /// The metadata bytes of `row`.
@@ -1068,6 +1076,22 @@ impl Store {
                 start: record.endpoints.start,
                 end: past,
             };
+        }
+    }
+
+    /// Collapse the endpoint range of the committed record of `row` to an in-bounds empty span.
+    #[cfg(test)]
+    pub(super) fn empty_endpoints(&mut self, row: usize) {
+        if let Some(record) = self.rows.iter_mut().find(|record| record.index == row) {
+            record.endpoints.end = record.endpoints.start;
+        }
+    }
+
+    /// Set the stored depth of node `id` to zero.
+    #[cfg(test)]
+    pub(super) fn zero_node_depth(&mut self, id: u32) {
+        if let Some(node) = self.nodes.get_mut(id as usize) {
+            node.depth = 0;
         }
     }
 

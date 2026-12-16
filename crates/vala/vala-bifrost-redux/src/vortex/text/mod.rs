@@ -140,24 +140,6 @@ impl<'a> BatchText<'a> {
         })
     }
 
-    /// Binds `predicate` to a borrowed slice of non-null UTF-8 values without
-    /// allocating an Arrow batch.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SearchError::Profile`] when the linked Unicode data differs
-    /// from the analyzer profile, [`SearchError::Invalid`] when `values`
-    /// exceeds `u32` coordinates or `predicate` is invalid,
-    /// [`SearchError::Resource`] when compilation is refused, and
-    /// interruptions observed at the entry check.
-    pub(in crate::vortex) fn bind_strs(
-        values: &'a [&'a str],
-        predicate: Predicate<'_>,
-        work: &mut TextWork,
-    ) -> Result<Self, SearchError> {
-        PreparedText::prepare(predicate, false, work)?.bind_strs(values)
-    }
-
     /// Indexes every value of the bound field in supplied order,
     /// independent of the predicate.
     ///

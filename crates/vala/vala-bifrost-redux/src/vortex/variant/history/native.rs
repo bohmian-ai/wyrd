@@ -44,10 +44,14 @@ impl<'s> NativeMessages<'s> {
 
     /// Fill `plan` with the next message; `false` after the last one.
     ///
+    /// A well-formed object missing `parts` is accepted with zero parts while preserving any
+    /// `role`; non-list `parts` values or repeated `role`/`parts` keys remain unsupported.
+    ///
     /// # Errors
     ///
-    /// Returns [`Stop::Unsupported`] when the message is not a well-formed object with `parts`,
-    /// and [`Stop::Refused`] when scratch cannot be admitted.
+    /// Returns [`Stop::Unsupported`] when the message is not a well-formed object, has non-list
+    /// `parts`, or repeats `role` or `parts`, and [`Stop::Refused`] when scratch cannot be
+    /// admitted.
     pub(super) fn next(&mut self, plan: &mut Plan) -> Result<bool, Stop> {
         if self.next == self.list.count {
             return Ok(false);
@@ -57,21 +61,32 @@ impl<'s> NativeMessages<'s> {
         let message = Container::object(&self.source[chunk.clone()])
             .filter(|_| super::variant::value_len(&self.source[chunk.clone()]) == Some(chunk.len()))
             .ok_or(Stop::Unsupported)?;
-        let mut parts = None;
+        let (mut role_seen, mut parts) = (false, None);
         for index in 0..message.count {
             let (id, range) = message.field(index).ok_or(Stop::Unsupported)?;
             let range = chunk.start + range.start..chunk.start + range.end;
             match self.metadata.name(id).ok_or(Stop::Unsupported)? {
-                b"role" => plan.role = self.text(range.start, range.end),
-                b"parts" => parts = Some(range),
+                b"role" => {
+                    if std::mem::replace(&mut role_seen, true) {
+                        return Err(Stop::Unsupported);
+                    }
+                    plan.role = self.text(range.start, range.end);
+                }
+                b"parts" => {
+                    if parts.is_some() {
+                        return Err(Stop::Unsupported);
+                    }
+                    parts = Some(range);
+                }
                 _ => {}
             }
         }
-        let parts = parts.ok_or(Stop::Unsupported)?;
-        let list = Container::list(&self.source[parts.clone()]).ok_or(Stop::Unsupported)?;
-        for index in 0..list.count {
-            let part = list.element(index).ok_or(Stop::Unsupported)?;
-            self.part(plan, parts.start + part.start, parts.start + part.end)?;
+        if let Some(parts) = parts {
+            let list = Container::list(&self.source[parts.clone()]).ok_or(Stop::Unsupported)?;
+            for index in 0..list.count {
+                let part = list.element(index).ok_or(Stop::Unsupported)?;
+                self.part(plan, parts.start + part.start, parts.start + part.end)?;
+            }
         }
         plan.chunk = chunk;
         Ok(true)

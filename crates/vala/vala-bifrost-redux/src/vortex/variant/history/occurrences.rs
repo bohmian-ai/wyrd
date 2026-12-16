@@ -420,7 +420,7 @@ impl<'a> Committed<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`HistoryError::Corrupt`] when the field or a stored text is invalid.
+    /// Returns [`HistoryError::Corrupt`] when the field, node depth, or stored text is invalid.
     fn occurrence(&self, slot: usize, span: Span) -> Result<Occurrence<'a>, HistoryError> {
         let (store, region) = (&self.sealed.store, self.sealed.number);
         Ok(Occurrence {
@@ -437,7 +437,14 @@ impl<'a> Committed<'a> {
                 .map(|role| store.text(region, role))
                 .transpose()?,
             kind: self.part.kind.name(),
-            message: self.node.depth - 1,
+            message: self
+                .node
+                .depth
+                .checked_sub(1)
+                .ok_or(HistoryError::Corrupt {
+                    region,
+                    detail: "node depth",
+                })?,
             part: slot,
             text: store.text(region, span)?,
         })

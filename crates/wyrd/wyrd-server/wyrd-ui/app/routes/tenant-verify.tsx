@@ -7,6 +7,7 @@ import {
   columnLabel,
   inputProblem,
   loadPanel,
+  shownColumns,
   validatePanel,
   type ChartProps,
   type FacetRailProps,
@@ -25,7 +26,7 @@ import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordTable } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
-import { Filter } from 'lucide-react';
+import { Filter, RotateCcw, Waypoints, X } from 'lucide-react';
 import { cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
 import { OWN_FRAME, ShellFrame } from '~/components/Shell';
@@ -172,15 +173,39 @@ export default function TenantVerify() {
   const charts = support.value?.charts;
   const facetProblems = [support.problem, ...Object.values(extras.reads).map((read) => read.problem)].filter((p) => p !== undefined);
 
+  /** A Service the list is scoped to, as a Service's Verify link applies it: one plain equality filter. */
+  const scope = current.where.find((w) => w.column === 'service_name' && !w.not && typeof w.value === 'string');
+  const unscoped = scope && href({ ...current, where: current.where.filter((w) => w !== scope) });
+  // Scoped to one Service, every row names it, so only that column is hidden; the reader's own column choices stay with the table.
+  const scoped = Boolean(scope);
+  const table = useMemo(() => {
+    const list = data.list;
+    if (!list || !scoped || !('signal' in list.input)) return list;
+    return { ...list, input: { ...list.input, columns: shownColumns(list.input).filter((c) => c !== 'service_name') } };
+  }, [data.list, scoped]);
+
   const loaded = data.list?.result.state === 'populated' ? data.list.result.data.rows.rows.length : undefined;
   const tool = 'inline-flex h-[26px] items-center rounded-[2px] border-0 bg-[var(--surface-2)] px-2 text-[12.5px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
 
   return (
     <ShellFrame
       crumbs={[{ label: 'Verify', to: `${base}/verify` }, { label: 'Executions' }]}
-      status={loaded === undefined ? undefined : `${loaded.toLocaleString('en-US')} executions loaded`}
+      status={
+        loaded === undefined
+          ? undefined
+          : `${loaded.toLocaleString('en-US')} executions loaded${totalExecutions === undefined ? '' : ` · ${totalExecutions.toLocaleString('en-US')} in range`}`
+      }
       tools={
         <>
+          {scope && unscoped && (
+            <span className="inline-flex h-6 items-center gap-1.5 rounded-[2px] bg-[var(--declare-soft)] px-1.5 text-[12px] text-[var(--declare)]" data-scope="service">
+              <Waypoints className="h-3 w-3" aria-hidden="true" />
+              service <b className="font-medium text-[var(--text)]">{String(scope.value)}</b>
+              <Link to={unscoped} aria-label={`Remove Service scope ${String(scope.value)}`} className="inline-flex text-[var(--muted)] no-underline hover:text-[var(--text)]">
+                <X className="h-3 w-3" aria-hidden="true" />
+              </Link>
+            </span>
+          )}
           <span className="inline-flex gap-px">
             <button type="button" aria-label="Zoom out" disabled={!data.range} onClick={() => zoom(2)} className={cn(tool, 'w-[26px] justify-center')}>
               −
@@ -189,6 +214,16 @@ export default function TenantVerify() {
               +
             </button>
           </span>
+          <button
+            type="button"
+            aria-label="Reset zoom"
+            title="Drag across either chart to zoom both"
+            disabled={!current.from}
+            onClick={() => go({ ...current, from: undefined, to: undefined })}
+            className={cn(tool, 'w-[26px] justify-center')}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
           <TimePicker
             range={appliedRange(current)}
             zone={current.tz}
@@ -202,12 +237,9 @@ export default function TenantVerify() {
         </>
       }
     >
-      <div className="flex items-baseline gap-2.5 px-4 pt-3.5 pb-3">
-        <h1 className="m-0 text-[17px] font-semibold tracking-[-0.02em]">Executions</h1>
-        {totalExecutions !== undefined && <span className="font-mono text-[12px] text-[var(--muted)]">{totalExecutions.toLocaleString('en-US')} in range</span>}
-      </div>
-
-      <div className="flex min-h-[36px] items-center gap-2 border-y border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1 text-[12px] text-[var(--muted)]">
+      <h1 className="sr-only">Executions</h1>
+      {/* One toolbar: the applied filters, each removable, and Clear. */}
+      <div className="flex min-h-[36px] items-center gap-2 border-b border-[var(--border-soft)] bg-[var(--surface-2)] px-4 py-1 text-[12px] text-[var(--muted)]">
         <Filter className="h-3 w-3 flex-none" aria-hidden="true" />
         <span className="text-[12px]">Filters</span>
         {current.where.length === 0 ? (
@@ -219,9 +251,10 @@ export default function TenantVerify() {
                 <Link
                   key={`${f.column}-${idx}`}
                   to={href({ ...current, where: current.where.filter((_, i) => i !== idx) })}
+                  aria-label={`Remove ${columnLabel(f.column)} filter ${String(f.value)}`}
                   className="inline-flex h-5 items-center gap-1 rounded-[2px] bg-[var(--surface-hover)] px-1.5 font-mono text-[11.5px] text-[var(--text)] no-underline hover:text-[var(--declare)]"
                 >
-                  {f.column} = {String(f.value)} ×
+                  {columnLabel(f.column)} {f.not ? '≠' : '='} {String(f.value)} ×
                 </Link>
               ))}
             </span>
@@ -238,26 +271,12 @@ export default function TenantVerify() {
         </div>
       ) : (
         <>
-          {(charts || current.from) && (
+          {charts && (
             <section className="border-b border-[var(--border-soft)]" aria-label="Timelines" aria-busy={support.pending}>
-              {charts && (
-                <div className="grid grid-cols-2 divide-x divide-[var(--border-soft)]">
-                  <WyrdChart flat chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
-                  <WyrdChart flat chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
-                </div>
-              )}
-              <p className="m-0 flex items-center gap-3 border-t border-[var(--border-soft)] px-4 py-1 font-mono text-[11px] text-[var(--muted)]">
-                Drag across either chart to zoom both
-                {current.from && (
-                  <button
-                    type="button"
-                    onClick={() => go({ ...current, from: undefined, to: undefined })}
-                    className="border-0 bg-transparent p-0 font-mono text-[11px] text-[var(--declare)] hover:underline cursor-pointer"
-                  >
-                    Reset zoom
-                  </button>
-                )}
-              </p>
+              <div className="grid grid-cols-2 divide-x divide-[var(--border-soft)]">
+                <WyrdChart flat chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
+                <WyrdChart flat chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
+              </div>
             </section>
           )}
           {!charts && !support.problem && counts && (
@@ -271,7 +290,7 @@ export default function TenantVerify() {
             </p>
           ))}
 
-          <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[184px_minmax(0,1fr)]' : 'grid-cols-1')}>
+          <div className={cn('grid items-stretch', filtersOpen ? 'grid-cols-[196px_minmax(0,1fr)]' : 'grid-cols-1')}>
             <div className="min-w-0 border-r border-[var(--border-soft)] px-3 py-3" hidden={!filtersOpen}>
               {combinedRail && <LiveFacetRail rail={combinedRail} labels={labels} onFilter={toggleWhere} />}
               <ul className="m-0 mt-3 flex list-none flex-col gap-0.5 p-0" aria-label="More facets">
@@ -325,9 +344,9 @@ export default function TenantVerify() {
                 </button>
               </div>
 
-              {data.list && (
+              {table && (
                 <LiveRecordTable
-                  table={data.list}
+                  table={table}
                   labels={labels}
                   dense
                   flush

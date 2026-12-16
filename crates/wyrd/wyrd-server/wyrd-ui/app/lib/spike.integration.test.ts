@@ -732,23 +732,27 @@ const descendantsOf = (lines: PlanLine[], at: number) => {
 test.skipIf(!live)('completed PR feedback and verify explain control', async () => {
   const session = await signedIn();
   const { page, context, requests } = session;
-  const note = `spike feedback ${randomUUID().slice(0, 8)}`;
+  const tag = randomUUID().slice(0, 8);
+  const note = `spike feedback ${tag}`;
+  const name = `spike-pr-review-${tag}`;
   try {
-    // dev:full's own review of #1 is the pull request's first generation; wait for its member to settle.
-    let history: Record<string, unknown>[] = [];
-    await ready(async () => (history = await rows(context, "SELECT generation, execution_id, observed_at FROM bifrost.github.pull_request_reviews WHERE full_name = 'bohmian-ai/wyrd-example-py' ORDER BY observed_at")).length).toBeGreaterThan(0);
-    const generation = String(history[0].generation);
-    const membersOf = history.filter((row) => row.generation === generation);
-    expect(membersOf).toHaveLength(1);
-    const execution = String(membersOf[0].execution_id);
+    // A fresh review of #1 by the two-finding pull request reviewer, its report step named `report`.
+    const template = await readFile(join(ROOT, 'fixtures/cards/repository_declaration/pull-request-review.yaml'), 'utf8');
+    const verifier = template.replace('name: pull-request-review\n', `name: ${name}\n`).replace('    - id: review\n', '    - id: report\n');
+    expect(verifier).toContain(`name: ${name}\n`);
+    expect(verifier).toContain('    - id: report\n');
+    const setup = await python<Setup>('setup', [], { files: { [`${name}.yaml`]: verifier }, verifiers: [`${name}.yaml`], idempotency_key: `spike-pr-${tag}` });
+    expect(setup.executions).toHaveLength(1);
+    const { generation } = setup;
+    const [execution] = setup.executions;
+    await ready(async () => (await rows(context, 'SELECT DISTINCT execution_id FROM bifrost.github.pull_request_reviews WHERE generation = $1', [generation])).map((row) => String(row.execution_id))).toEqual([execution]);
     await ready(async () => TERMINAL.includes((await status(execution)).status)).toBe(true);
     const settled = await status(execution);
     expect(settled.status).toBe('completed');
     const verdict = settled.result?.outcome.verdict;
     expect(verdict).toBeTruthy();
-    const [selected] = await rows(context, `SELECT result_id FROM ${executionsById('$1')}`, [execution]);
-    const resultId = String(selected?.result_id ?? '');
-    expect(resultId).toBeTruthy();
+    let resultId = '';
+    await ready(async () => (resultId = String((await rows(context, `SELECT result_id FROM ${executionsById('$1')}`, [execution]))[0]?.result_id ?? ''))).toBeTruthy();
     console.info(`spike PR control: generation ${generation}, execution ${execution}, result ${resultId}, verdict ${verdict}`);
 
     // The real pull link: preview the member's report (one explicit report read, one details call), then close (nothing).

@@ -434,9 +434,9 @@ impl Cursor {
             self.previous = Some(row);
         }
         let first = self.next;
-        self.next += take;
         work.record(|probe| &mut probe.postings_read, take);
         work.advance(WorkUnit::Postings, take)?;
+        self.next += take;
         Ok(Some(first))
     }
 }
@@ -457,6 +457,9 @@ pub struct PostingReader<'p, 'w> {
 impl PostingReader<'_, '_> {
     /// Returns the next block of ascending row ids, or `None` when done.
     ///
+    /// Any decode error is terminal: the reader clears its cursor and releases
+    /// its block scratch immediately, so subsequent calls return `Ok(None)`.
+    ///
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] for an invalid stored row and
@@ -465,8 +468,87 @@ impl PostingReader<'_, '_> {
         let Some(cursor) = self.cursor.as_mut() else {
             return Ok(None);
         };
-        Ok(cursor
-            .decode(self.postings, &mut self.block, self.work)?
-            .map(|_| &*self.block))
+        match cursor.decode(self.postings, &mut self.block, self.work) {
+            Ok(Some(_)) => Ok(Some(&self.block)),
+            Ok(None) => {
+                self.cursor = None;
+                Ok(None)
+            }
+            Err(error) => {
+                self.cursor = None;
+                self.block = Charged::new(self.work, ChargeKind::Scratch);
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, StringArray};
+    use arrow::record_batch::RecordBatch;
+
+    use crate::vortex::text::{BatchText, Predicate, SearchError, TextWork, WorkUnit};
+
+    /// Builds postings over `rows` identical `"dense"` values.
+    fn dense_postings(rows: usize) -> super::Postings {
+        let column: ArrayRef = Arc::new(StringArray::from(vec!["dense"; rows]));
+        let batch = RecordBatch::try_from_iter([("detail", column)]).expect("one column");
+        let mut work = TextWork::bounded(64 << 20);
+        let query =
+            BatchText::bind(&batch, "detail", Predicate::Token("dense"), &mut work).expect("bind");
+        query.build(&mut work).expect("postings")
+    }
+
+    /// A decode error from cancellation, deadline expiry, or corruption makes
+    /// `PostingReader` terminal (`Ok(None)` afterwards) and releases its block
+    /// scratch immediately without waiting for drop.
+    #[test]
+    fn posting_reader_is_terminal_and_releases_block_on_decode_error() {
+        let mut postings = dense_postings(8_320);
+
+        for deadline in [false, true] {
+            let mut work = TextWork::observed(1 << 20);
+            if deadline {
+                work.expire_after_first_unit_for_test(WorkUnit::Postings);
+            } else {
+                work.cancel_after_first_unit_for_test(WorkUnit::Postings);
+            }
+            let mut reader = postings.reader("dense", &mut work).expect("reader");
+            assert!(reader.work.scratch_held_bytes() > 0);
+            let mut interrupted = None;
+            while let Some(block) = match reader.next_block() {
+                Ok(block) => block,
+                Err(error) => {
+                    interrupted = Some(error);
+                    None
+                }
+            } {
+                assert!(!block.is_empty());
+            }
+            match interrupted {
+                Some(SearchError::Deadline { .. }) if deadline => {}
+                Some(SearchError::Cancelled { .. }) if !deadline => {}
+                other => panic!("expected interruption, got {other:?}"),
+            }
+            assert!(matches!(reader.next_block(), Ok(None)));
+            assert_eq!(work.scratch_held_bytes(), 0);
+            assert_eq!(work.held_bytes(), 0);
+        }
+
+        // Corrupt the first posting delta so it exceeds `postings.rows`.
+        postings.deltas[0] = postings.rows;
+        let mut work = TextWork::observed(1 << 20);
+        let mut reader = postings.reader("dense", &mut work).expect("reader");
+        assert!(reader.work.scratch_held_bytes() > 0);
+        assert!(matches!(
+            reader.next_block(),
+            Err(SearchError::Corrupt { .. })
+        ));
+        assert!(matches!(reader.next_block(), Ok(None)));
+        assert_eq!(work.scratch_held_bytes(), 0);
+        assert_eq!(work.held_bytes(), 0);
     }
 }

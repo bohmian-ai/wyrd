@@ -50,6 +50,59 @@ pub(crate) use probe::{
 use column::TextColumn;
 use query::Query;
 
+/// A validated, compiled lexical query awaiting attachment to a borrowed
+/// column of UTF-8 values.
+///
+/// Holds its compiled query reservations until attached to [`BatchText`] or
+/// dropped.
+#[derive(Debug)]
+pub(in crate::vortex) struct PreparedText {
+    /// The compiled predicate.
+    query: Query,
+}
+
+impl PreparedText {
+    /// Verifies the analyzer profile, checks work limits, validates and
+    /// compiles `predicate`, and checks scorable-clause rules before any text
+    /// column is attached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Profile`] when the linked Unicode data differs
+    /// from the analyzer profile, [`SearchError::Invalid`] for an invalid
+    /// predicate or a negative-only predicate when `scored` is true,
+    /// [`SearchError::Resource`] when compilation is refused, and
+    /// interruptions observed at the entry or analysis check.
+    pub(in crate::vortex) fn prepare(
+        predicate: Predicate<'_>,
+        scored: bool,
+        work: &mut TextWork,
+    ) -> Result<Self, SearchError> {
+        analyzer::verify_profile()?;
+        work.check()?;
+        let query = Query::compile(&predicate, work)?;
+        query.require_scorable(scored)?;
+        Ok(Self { query })
+    }
+
+    /// Attaches a borrowed slice of non-null UTF-8 values to this compiled
+    /// query without allocating an Arrow batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Invalid`] when `values` exceeds `u32`
+    /// coordinates.
+    pub(in crate::vortex) fn bind_strs<'a>(
+        self,
+        values: &'a [&'a str],
+    ) -> Result<BatchText<'a>, SearchError> {
+        Ok(BatchText {
+            column: TextColumn::from_strs(values)?,
+            query: self.query,
+        })
+    }
+}
+
 /// A validated predicate bound to one text field of one batch.
 ///
 /// Holds its compiled query reservations until dropped. The bound field is
@@ -79,7 +132,12 @@ impl<'a> BatchText<'a> {
         predicate: Predicate<'_>,
         work: &mut TextWork,
     ) -> Result<Self, SearchError> {
-        Self::bind_with(predicate, work, || TextColumn::resolve(batch, field))
+        let prepared = PreparedText::prepare(predicate, false, work)?;
+        let column = TextColumn::resolve(batch, field)?;
+        Ok(BatchText {
+            column,
+            query: prepared.query,
+        })
     }
 
     /// Binds `predicate` to a borrowed slice of non-null UTF-8 values without
@@ -97,26 +155,7 @@ impl<'a> BatchText<'a> {
         predicate: Predicate<'_>,
         work: &mut TextWork,
     ) -> Result<Self, SearchError> {
-        Self::bind_with(predicate, work, || TextColumn::from_strs(values))
-    }
-
-    /// Verifies the analyzer profile, checks work limits, resolves `column`,
-    /// and compiles `predicate`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates profile, input, resource, and interruption failures from the
-    /// shared bind stages.
-    fn bind_with(
-        predicate: Predicate<'_>,
-        work: &mut TextWork,
-        column: impl FnOnce() -> Result<TextColumn<'a>, SearchError>,
-    ) -> Result<Self, SearchError> {
-        analyzer::verify_profile()?;
-        work.check()?;
-        let column = column()?;
-        let query = Query::compile(&predicate, work)?;
-        Ok(Self { column, query })
+        PreparedText::prepare(predicate, false, work)?.bind_strs(values)
     }
 
     /// Indexes every value of the bound field in supplied order,
@@ -165,5 +204,37 @@ impl<'a> BatchText<'a> {
         work: &mut TextWork,
     ) -> Result<Answer, SearchError> {
         indexed::evaluate(self.column.len(), postings, &self.query, stats, work)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FieldStats, Predicate, PreparedText, SearchError, TextWork};
+
+    /// `PreparedText::prepare` rejects negative-only scored queries before any
+    /// column exists and releases reservations, while valid prepared queries
+    /// hold compile bytes until attached to borrowed values and dropped.
+    #[test]
+    fn prepared_text_validates_scoring_and_binds_borrowed_strs() {
+        let mut work = TextWork::observed(1 << 20);
+        let negative = Predicate::Not(Box::new(Predicate::Token("a")));
+        assert!(matches!(
+            PreparedText::prepare(negative, true, &mut work),
+            Err(SearchError::Invalid { .. })
+        ));
+        assert_eq!(work.held_bytes(), 0);
+
+        let prepared =
+            PreparedText::prepare(Predicate::Token("café"), true, &mut work).expect("prepare");
+        assert!(work.held_bytes() > 0);
+        let bound = prepared
+            .bind_strs(&["cafe\u{301}", "other"])
+            .expect("bind strs");
+        let stats = FieldStats::try_new(2, 2, &[("café", 1)]).expect("stats");
+        let answer = bound.exact(Some(&stats), &mut work).expect("exact");
+        assert_eq!(answer.truth(), &[Some(true), Some(false)]);
+        assert!(answer.scores().expect("scores")[0].is_some());
+        drop((answer, bound));
+        assert_eq!(work.held_bytes(), 0);
     }
 }

@@ -10767,6 +10767,7 @@ dependencies = [
  "iceberg-compaction-core",
  "iceberg-datafusion",
  "icu_casemap",
+ "icu_properties",
  "lru",
  "metrics",
  "mini-moka",

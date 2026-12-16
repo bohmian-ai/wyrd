@@ -102,6 +102,7 @@ regex = { workspace = true }
 unicode-normalization = { workspace = true }
 unicode-segmentation = { workspace = true }
 icu_casemap = { workspace = true }
+icu_properties = { workspace = true }
 
 [dev-dependencies]
 workspace-hack.workspace = true

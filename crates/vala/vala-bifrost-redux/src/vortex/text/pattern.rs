@@ -294,8 +294,9 @@ impl Matching {
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] when `key` is not UTF-8 and
-    /// [`SearchError::Resource`] when fuzzy scratch is refused.
+    /// Returns [`SearchError::Corrupt`] when `key` is not UTF-8,
+    /// [`SearchError::Resource`] when fuzzy scratch is refused, and
+    /// interruptions observed while metering fuzzy input bytes.
     ///
     /// # Panics
     ///
@@ -373,12 +374,14 @@ fn like(items: &[Wild], text: &str) -> bool {
 }
 
 /// Returns whether `text` is within `distance` Levenshtein edits of
-/// `operand`, stopping once every alignment exceeds the distance.
+/// `operand`, banding DP columns around the diagonal and metering input bytes
+/// through `work`.
 ///
 /// # Errors
 ///
 /// Returns [`SearchError::Resource`] when `row` growth is refused or a
-/// length exceeds `u32::MAX`.
+/// length exceeds `u32::MAX`, and [`SearchError::Cancelled`] or
+/// [`SearchError::Deadline`] observed at an input work check.
 fn within(
     operand: &[char],
     text: &str,
@@ -386,30 +389,70 @@ fn within(
     row: &mut Charged<u32>,
     work: &mut TextWork,
 ) -> Result<bool, SearchError> {
-    if text.chars().count().abs_diff(operand.len()) > distance as usize {
+    let d = distance as usize;
+    let max_chars = operand.len().saturating_add(d);
+    let min_chars = operand.len().saturating_sub(d);
+    if text.len() < min_chars || text.len() > max_chars.saturating_mul(4) {
         return Ok(false);
     }
+    let band = d.saturating_mul(2).saturating_add(1).min(operand.len() + 1);
+    let inf = distance.saturating_add(1);
     row.clear();
-    row.reserve_exact(operand.len() + 1, work)?;
-    for cost in 0..=operand.len() {
+    row.reserve_exact(band, work)?;
+    for cost in 0..=d.min(operand.len()) {
         row.push(super::error::coordinate(cost, "fuzzy operand")?, work)?;
     }
+    while row.len() < band {
+        row.push(inf, work)?;
+    }
+    let mut prev_col_end = d.min(operand.len());
+    let mut base = 0_usize;
+    let mut count = 0_usize;
     for (index, c) in text.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = super::error::coordinate(index + 1, "fuzzy candidate")?;
-        let mut best = row[0];
-        for column in 1..row.len() {
-            let above = row[column];
-            let substitution = diagonal + u32::from(operand[column - 1] != c);
-            row[column] = substitution.min(above + 1).min(row[column - 1] + 1);
+        work.consume_input(c.len_utf8())?;
+        let i = index + 1;
+        count = i;
+        if i > max_chars {
+            return Ok(false);
+        }
+        let col_start = i.saturating_sub(d).max(1);
+        let col_end = i.saturating_add(d).min(operand.len());
+        let new_base = i.saturating_sub(d);
+        let (mut diagonal, mut left) = if i <= d {
+            let diag = row[0];
+            let boundary = super::error::coordinate(i, "fuzzy candidate")?;
+            row[0] = boundary;
+            (diag, boundary)
+        } else {
+            (row[0], inf)
+        };
+        let mut best = if i <= d { row[0] } else { inf };
+        for col in col_start..=col_end {
+            let k = col - new_base;
+            let above = if col <= prev_col_end {
+                row[col - base]
+            } else {
+                inf
+            };
+            let substitution = diagonal.saturating_add(u32::from(operand[col - 1] != c));
+            let cell = substitution
+                .min(above.saturating_add(1))
+                .min(left.saturating_add(1));
+            row[k] = cell;
             diagonal = above;
-            best = best.min(row[column]);
+            left = cell;
+            best = best.min(cell);
         }
         if best > distance {
             return Ok(false);
         }
+        prev_col_end = col_end;
+        base = new_base;
     }
-    Ok(row[operand.len()] <= distance)
+    if count < min_chars {
+        return Ok(false);
+    }
+    Ok(row[operand.len() - base] <= distance)
 }
 
 #[cfg(test)]
@@ -608,6 +651,88 @@ mod tests {
                 }
                 (_, other) => panic!("grant {grant}: unexpected {other:?}"),
             }
+        }
+    }
+
+    /// Banded fuzzy matching handles edits at distance 0..=2, rejects distance 3,
+    /// finishes 70,000-scalar inputs quickly, and observes cancellation and
+    /// deadline expiry inside a long key.
+    #[test]
+    fn fuzzy_within_is_banded_and_interruptible() {
+        use super::within;
+        use crate::vortex::text::work::{ChargeKind, Charged, WorkUnit};
+
+        let mut work = TextWork::observed(1 << 20);
+        let mut row = Charged::new(&work, ChargeKind::Scratch);
+        let abc: Vec<char> = "abc".chars().collect();
+        assert!(within(&abc, "abc", 1, &mut row, &mut work).expect("d0"));
+        assert!(within(&abc, "axc", 1, &mut row, &mut work).expect("sub1"));
+        assert!(within(&abc, "abxc", 1, &mut row, &mut work).expect("ins1"));
+        assert!(within(&abc, "ac", 1, &mut row, &mut work).expect("del1"));
+        assert!(within(&abc, "bc", 1, &mut row, &mut work).expect("head del1"));
+        assert!(!within(&abc, "bac", 1, &mut row, &mut work).expect("swap needs 2"));
+        assert!(within(&abc, "bac", 2, &mut row, &mut work).expect("swap d2"));
+        assert!(within(&abc, "axbcy", 2, &mut row, &mut work).expect("2 ins"));
+        assert!(within(&abc, "c", 2, &mut row, &mut work).expect("2 del"));
+        assert!(!within(&abc, "xyz", 2, &mut row, &mut work).expect("d3 miss"));
+        assert!(!within(&abc, "abcdef", 2, &mut row, &mut work).expect("len3 miss"));
+
+        let long: Vec<char> = vec!['a'; 70_000];
+        let same = "a".repeat(70_000);
+        let two_edits = format!("{}bb", "a".repeat(69_998));
+        let three_edits = format!("{}bbb", "a".repeat(69_997));
+        assert!(within(&long, &same, 2, &mut row, &mut work).expect("70k identical"));
+        assert!(within(&long, &two_edits, 2, &mut row, &mut work).expect("70k 2 edits"));
+        assert!(!within(&long, &three_edits, 2, &mut row, &mut work).expect("70k 3 edits"));
+
+        let column: ArrayRef = Arc::new(StringArray::from(vec![
+            same.as_str(),
+            two_edits.as_str(),
+            three_edits.as_str(),
+        ]));
+        let batch = RecordBatch::try_from_iter([("detail", column)]).expect("one column");
+        let mut batch_work = TextWork::observed(64 << 20);
+        let query = BatchText::bind(
+            &batch,
+            "detail",
+            Predicate::Fuzzy(&same, 2),
+            &mut batch_work,
+        )
+        .expect("bind 70k fuzzy");
+        let postings = query.build(&mut batch_work).expect("build 70k fuzzy");
+        let exact = query.exact(None, &mut batch_work).expect("exact 70k fuzzy");
+        let indexed = query
+            .indexed(&postings, None, &mut batch_work)
+            .expect("indexed 70k fuzzy");
+        assert_eq!(exact.truth(), &[Some(true), Some(true), Some(false)]);
+        assert_eq!(indexed.truth(), exact.truth());
+        drop((exact, indexed, postings, query));
+        assert_eq!(batch_work.held_bytes(), 0);
+        drop(row);
+        assert_eq!(work.held_bytes(), 0);
+
+        for deadline in [false, true] {
+            let mut work = TextWork::observed(1 << 20);
+            let mut row = Charged::new(&work, ChargeKind::Scratch);
+            if deadline {
+                work.expire_after_first_unit_for_test(WorkUnit::InputBytes);
+            } else {
+                work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+            }
+            let result = within(&long, &same, 2, &mut row, &mut work);
+            match result {
+                Err(SearchError::Deadline { .. }) if deadline => {}
+                Err(SearchError::Cancelled { .. }) if !deadline => {}
+                other => panic!("expected interruption, got {other:?}"),
+            }
+            let probe = work.observations().expect("probe");
+            assert!(
+                probe.completed_units(WorkUnit::InputBytes) <= WorkUnit::InputBytes.limit(),
+                "exceeded input bound: {}",
+                probe.completed_units(WorkUnit::InputBytes)
+            );
+            drop(row);
+            assert_eq!(work.held_bytes(), 0);
         }
     }
 }

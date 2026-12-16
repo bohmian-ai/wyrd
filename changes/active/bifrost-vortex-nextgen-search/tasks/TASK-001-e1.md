@@ -177,3 +177,25 @@ For [A2](TASK-003-a2.md), obtain independent acceptance review of the new
 operation’s scenarios before implementation. L1 case 2 still requires
 independent acceptance review of its tests. Component results cannot certify integrated
 callers or authorize benchmarks.
+
+## Remediation evidence (F1–F3, fuzzy DP banding, F6 prep seam)
+
+- **F1 (`text/analyzer.rs`, `Cargo.toml`, `crates/vala/vala-bifrost-redux/Cargo.toml`, `Cargo.lock`):**
+  - Replaced `unicode_words()` fallback in `alphanumeric(c)` with `icu_properties::CodePointMapData::<GeneralCategory>::new().get(c)` (plus ASCII fast path `c.is_ascii_alphanumeric()`), admitting only `GeneralCategoryGroup::Letter` (`Lu | Ll | Lt | Lm | Lo`) and `GeneralCategory::DecimalNumber` (`Nd`). Added Unicode 17.0.0 `GeneralCategory` checks (`\u{A7CE}`, `\u{16EA0}`, `\u{0345}`, `\u{00B2}`, `\u{0660}`) to `check_profile()`, updated `reference()` in `analyzer::tests`, and consumed pending ASCII bytes before `self.emit()` in `Tokenizer::ascii`.
+  - **RED (`17185144-49c4-4f4c-ad4a-32733c626637`):** `vortex::text::analyzer::tests::standalone_marks_and_nondecimal_numbers_are_excluded` failed at `analyzer.rs:1358:9` (`assertion failed: analyze("\u{0345}", WorkUnit::InputBytes.limit()).is_empty()`).
+  - **GREEN (`a978edbe-e7ae-4990-a08b-25119909cdbb`):** `vortex::text::analyzer::tests::standalone_marks_and_nondecimal_numbers_are_excluded` passed (`0.033s`), verifying standalone `\u{0345}` and `\u{00B2}` yield 0 tokens, attached `α\u{0345}` yields `αι`, Arabic-Indic `٠١٢` yields `٠١٢`, and `BatchText::exact` / `BatchText::indexed` agree on membership, positions, and document lengths (`postings.length` and BM25 scores).
+- **F2 (`text/index.rs`):**
+  - Updated `Cursor::decode` to advance `self.next` only after `work.advance(WorkUnit::Postings, take)?` succeeds, and updated `PostingReader::next_block` so any decode error clears `self.cursor = None` and replaces `self.block` with an empty `Charged::new(self.work, ChargeKind::Scratch)` immediately.
+  - **RED (`17185144-49c4-4f4c-ad4a-32733c626637`):** `vortex::text::index::tests::posting_reader_is_terminal_and_releases_block_on_decode_error` failed at `index.rs:524:13` (`assertion failed: matches!(reader.next_block(), Ok(None))`).
+  - **GREEN (`a978edbe-e7ae-4990-a08b-25119909cdbb`):** `vortex::text::index::tests::posting_reader_is_terminal_and_releases_block_on_decode_error` passed (`0.038s`), verifying terminal `Ok(None)` and immediate `scratch_held_bytes() == 0` / `held_bytes() == 0` after cancellation, deadline expiry, and corruption.
+- **F3 (`text/work.rs`):**
+  - Updated `Charged::grow_to` to admit `wanted` bytes on top of `self.charge.bytes()` before `Vec::reserve_exact` and release the prior reservation via `TextWork::release` once reallocation finishes.
+  - **RED (`17185144-49c4-4f4c-ad4a-32733c626637`):** `vortex::text::work::tests::grow_to_covers_moving_reallocation_peak` failed at `work.rs:878:14` (`128-byte grant cannot cover 64 + 128 moving peak: ()`).
+  - **GREEN (`a978edbe-e7ae-4990-a08b-25119909cdbb`):** `vortex::text::work::tests::grow_to_covers_moving_reallocation_peak` passed (`0.033s`), verifying refusal under a 128-byte grant (`refused_growths == 0`, capacity `64`, `held_bytes() == 64`) and success under a 192-byte grant (`peak_bytes >= 192`, settled `held_bytes() == 128`).
+- **Fuzzy DP banding & interruption (`text/pattern.rs`):**
+  - Replaced unbanded $O(m \cdot n)$ DP in `within()` with diagonal-banded DP of width `2 * d + 1` (`O(d)` per scalar) and `work.consume_input(c.len_utf8())?` metering per scalar.
+  - **RED (`a03bb924-46c5-408f-a40b-e09a193a923d`):** `vortex::text::pattern::tests::fuzzy_within_is_banded_and_interruptible` hung past 60s on the 70,000-scalar tokens under unbanded DP without input metering.
+  - **GREEN (`a978edbe-e7ae-4990-a08b-25119909cdbb`):** `vortex::text::pattern::tests::fuzzy_within_is_banded_and_interruptible` passed in `0.169s`, covering distance 0–2 hits, distance 3 misses, 70,000-scalar direct and `BatchText::exact`/`indexed` runs, and cancellation/deadline interruption within `WorkUnit::InputBytes`.
+- **F6 preparation seam (`text/mod.rs`):**
+  - Added `pub(in crate::vortex) struct PreparedText` with `prepare(Predicate<'_>, bool, &mut TextWork)` (verifying profile, checking work, compiling `Query`, and calling `require_scorable`) and `bind_strs(&'a [&'a str])`, with `BatchText::bind` and `BatchText::bind_strs` sharing `PreparedText::prepare`.
+  - **GREEN (`a978edbe-e7ae-4990-a08b-25119909cdbb`):** `vortex::text::tests::prepared_text_validates_scoring_and_binds_borrowed_strs` passed (`0.032s`).

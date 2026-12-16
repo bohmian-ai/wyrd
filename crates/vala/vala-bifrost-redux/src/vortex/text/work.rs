@@ -103,8 +103,10 @@ impl ChargeKind {
 
 /// One live reservation against the operation's grant and the caller's pool.
 ///
-/// Dropping it returns its bytes to both. A charge never shrinks while its
-/// buffer lives, so the bytes it reports always cover the buffer's capacity.
+/// Dropping it returns its bytes to both. Moving reallocation admits the new
+/// capacity while the prior reservation is still held and releases the prior
+/// capacity once the copy finishes, so the live charge always covers the
+/// buffer's capacity.
 #[derive(Debug)]
 pub(crate) struct Charge {
     /// Pool reservation; freed by its own drop.
@@ -215,8 +217,9 @@ impl<T> Charged<T> {
         self.grow_to(needed, work)
     }
 
-    /// Charges the bytes for `target` elements, grows, then reports the
-    /// actual capacity change to the probe.
+    /// Charges the new buffer bytes on top of any live capacity so moving
+    /// reallocation is covered at its peak, grows, releases the prior charge,
+    /// then reports the actual capacity change to the probe.
     ///
     /// # Errors
     ///
@@ -224,15 +227,16 @@ impl<T> Charged<T> {
     /// grant or pool refuses the growth; the buffer is unchanged in that case.
     fn grow_to(&mut self, target: usize, work: &mut TextWork) -> Result<(), SearchError> {
         let before = self.capacity_bytes();
+        let previous = self.charge.bytes();
         let wanted = target
             .checked_mul(size_of::<T>())
             .ok_or_else(|| SearchError::resource("buffer bytes overflow usize"))?;
-        let additional = wanted.saturating_sub(self.charge.bytes());
-        if let Err(error) = work.grow(&mut self.charge, additional) {
+        if let Err(error) = work.grow(&mut self.charge, wanted) {
             work.observe_refused_capacity(before, self.capacity_bytes());
             return Err(error);
         }
         self.items.reserve_exact(target - self.items.len());
+        work.release(&mut self.charge, previous);
         work.observe_capacity(before, self.capacity_bytes(), self.charge.bytes());
         Ok(())
     }
@@ -509,6 +513,27 @@ impl TextWork {
             probe.admitted(total);
         }
         Ok(())
+    }
+
+    /// Releases `bytes` from `charge` back to this operation's held total and
+    /// pool reservation after a moving reallocation drops its prior buffer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `charge` was created by a different [`TextWork`].
+    fn release(&mut self, charge: &mut Charge, bytes: usize) {
+        assert!(
+            Arc::ptr_eq(&charge.held, &self.held),
+            "cannot release a charge under a different TextWork"
+        );
+        let released = bytes.min(charge.reservation.size());
+        if released == 0 {
+            return;
+        }
+        charge.reservation.shrink(released);
+        #[cfg(test)]
+        charge.by_kind[charge.kind.index()].fetch_sub(released, Ordering::AcqRel);
+        self.held.fetch_sub(released, Ordering::AcqRel);
     }
 
     /// Records one refusal and builds its error.
@@ -859,5 +884,41 @@ mod tests {
             .expect("below bound");
         work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
         assert_eq!(work.input_room(4).expect("early check resets room"), 4);
+    }
+
+    /// Growing a non-empty [`Charged`] buffer admits `before + wanted` bytes
+    /// across the moving reallocation peak and releases `before` once done.
+    #[test]
+    fn grow_to_covers_moving_reallocation_peak() {
+        let mut work = TextWork::observed(128);
+        let mut buf: super::Charged<u8> =
+            super::Charged::with_capacity(64, &mut work, super::ChargeKind::Scratch)
+                .expect("initial 64");
+        buf.push(b'x', &mut work).expect("within 64");
+        assert_eq!(work.held_bytes(), 64);
+        work.reset_observations();
+
+        let err = buf
+            .reserve_exact(127, &mut work)
+            .expect_err("128-byte grant cannot cover 64 + 128 moving peak");
+        assert!(matches!(err, SearchError::Resource { .. }));
+        assert_eq!(work.observations().expect("probe").refused_growths, 0);
+        assert_eq!(buf.capacity_bytes(), 64);
+        assert_eq!(work.held_bytes(), 64);
+        drop(buf);
+        assert_eq!(work.held_bytes(), 0);
+
+        let mut work = TextWork::observed(192);
+        let mut buf: super::Charged<u8> =
+            super::Charged::with_capacity(64, &mut work, super::ChargeKind::Scratch)
+                .expect("initial 64");
+        buf.push(b'x', &mut work).expect("within 64");
+        buf.reserve_exact(127, &mut work)
+            .expect("192-byte grant covers 64 + 128 moving peak");
+        assert!(work.observations().expect("probe").peak_bytes >= 192);
+        assert_eq!(work.held_bytes(), 128);
+        assert_eq!(buf.capacity_bytes(), 128);
+        drop(buf);
+        assert_eq!(work.held_bytes(), 0);
     }
 }

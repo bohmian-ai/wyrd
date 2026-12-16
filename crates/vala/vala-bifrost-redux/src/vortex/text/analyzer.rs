@@ -12,9 +12,9 @@
 //! the UAX #29 joiners `'`, `:`, `,`, `;` and `"` separates words and never
 //! belongs to one, so underscores, periods, slashes and hyphens split words
 //! even between digits. Text between those separators is segmented by UAX #29;
-//! a segment containing a letter or digit is a word. Each word advances the
-//! position by one, separators add none, and every word keeps its original
-//! UTF-8 byte range.
+//! a segment containing a Unicode letter or decimal digit is a word. Each word
+//! advances the position by one, separators add none, and every word keeps its
+//! original UTF-8 byte range.
 //!
 //! Pure ASCII runs take a byte loop with identical boundaries and no
 //! temporary strings. A run that meets a non-ASCII character is handed to the
@@ -40,6 +40,8 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use icu_casemap::CaseMapper;
+use icu_properties::CodePointMapData;
+use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use unicode_normalization::char::{canonical_combining_class, compose, decompose_canonical};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -117,6 +119,21 @@ fn check_profile() -> Result<(), String> {
     for (source, folded) in FOLD_SENTINELS {
         if mapper.fold_string(source) != folded {
             return Err(format!("case folding of {source:?} is not {folded:?}"));
+        }
+    }
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    for (character, expected) in [
+        ('\u{A7CE}', GeneralCategory::UppercaseLetter),
+        ('\u{16EA0}', GeneralCategory::UppercaseLetter),
+        ('\u{0345}', GeneralCategory::NonspacingMark),
+        ('\u{00B2}', GeneralCategory::OtherNumber),
+        ('\u{0660}', GeneralCategory::DecimalNumber),
+    ] {
+        let actual = categories.get(character);
+        if actual != expected {
+            return Err(format!(
+                "general category of {character:?} is {actual:?}, expected {expected:?}"
+            ));
         }
     }
     Ok(())
@@ -264,13 +281,14 @@ fn utf8_window<'b>(
         .ok_or_else(|| SearchError::corrupt("canonical decomposition produced invalid UTF-8"))
 }
 
-/// Returns whether the segmenter counts `c` as a letter or digit.
-///
-/// A one-character string is one segment, so `unicode_words` answers with
-/// the pinned segmenter's own alphanumeric table.
+/// Returns whether `c` is a Unicode letter or decimal digit under the pinned
+/// Unicode 17.0.0 profile.
 fn alphanumeric(c: char) -> bool {
-    let mut bytes = [0_u8; 4];
-    c.is_ascii_alphanumeric() || c.encode_utf8(&mut bytes).unicode_words().next().is_some()
+    if c.is_ascii_alphanumeric() {
+        return true;
+    }
+    let category = CodePointMapData::<GeneralCategory>::new().get(c);
+    GeneralCategoryGroup::Letter.contains(category) || category == GeneralCategory::DecimalNumber
 }
 
 /// Returns whether `segment` contains a letter or digit, metering the bytes
@@ -604,7 +622,7 @@ impl Tokenizer {
         let mut metered = start;
         let mut at = start;
         loop {
-            if at - metered == work.room(WorkUnit::InputBytes) {
+            if at - metered >= work.room(WorkUnit::InputBytes) {
                 Self::consume(at - metered, work)?;
                 metered = at;
             }
@@ -640,6 +658,10 @@ impl Tokenizer {
                         return Ok(begin);
                     }
                     Join::No => {
+                        if at > metered {
+                            Self::consume(at - metered, work)?;
+                            metered = at;
+                        }
                         self.emit(begin..at, position, out, work)?;
                         word = None;
                     }
@@ -861,6 +883,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use icu_casemap::CaseMapper;
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
     use tokio_util::sync::CancellationToken;
     use unicode_normalization::UnicodeNormalization;
     use unicode_segmentation::UnicodeSegmentation;
@@ -930,10 +954,14 @@ mod tests {
         let mut position = 0;
         let mut start = 0;
         let bytes = text.as_bytes();
+        let categories = CodePointMapData::<GeneralCategory>::new();
         for end in (0..=bytes.len()).filter(|&at| at == bytes.len() || is_separator(bytes[at])) {
             for (offset, segment) in text[start..end].split_word_bound_indices() {
-                let wordlike = segment.bytes().any(|byte| byte.is_ascii_alphanumeric())
-                    || segment.unicode_words().next().is_some();
+                let wordlike = segment.chars().any(|c| {
+                    c.is_ascii_alphanumeric()
+                        || GeneralCategoryGroup::Letter.contains(categories.get(c))
+                        || categories.get(c) == GeneralCategory::DecimalNumber
+                });
                 if wordlike {
                     let source = start + offset..start + offset + segment.len();
                     words.push((key(segment), source, position));
@@ -1341,5 +1369,113 @@ mod tests {
         assert_eq!(analyze(&text, limit), reference(&text));
         assert_eq!(analyze(&text, 7), reference(&text));
         interrupted_within_one_interval(&text);
+    }
+
+    /// Standalone combining marks and nondecimal numbers produce no tokens,
+    /// while attached combining marks on letters and non-ASCII decimal digits
+    /// remain eligible across both exact evaluation and postings.
+    #[test]
+    fn standalone_marks_and_nondecimal_numbers_are_excluded() {
+        use std::sync::Arc;
+
+        use arrow::array::{ArrayRef, StringArray};
+        use arrow::record_batch::RecordBatch;
+
+        use crate::vortex::text::{BatchText, FieldStats, Predicate};
+
+        assert!(analyze("\u{0345}", WorkUnit::InputBytes.limit()).is_empty());
+        assert!(analyze("\u{00B2}", WorkUnit::InputBytes.limit()).is_empty());
+
+        let attached = analyze("α\u{0345}", WorkUnit::InputBytes.limit());
+        assert_eq!(attached, [("αι".to_owned(), 0.."α\u{0345}".len(), 0)]);
+
+        let digits = analyze("٠١٢", WorkUnit::InputBytes.limit());
+        assert_eq!(digits, [("٠١٢".to_owned(), 0.."٠١٢".len(), 0)]);
+
+        let values = [
+            Some("\u{0345}"),
+            Some("α\u{0345}"),
+            Some("\u{00B2}"),
+            Some("٠١٢"),
+            Some("α\u{0345} \u{0345} \u{00B2}"),
+        ];
+        let column: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
+        let batch = RecordBatch::try_from_iter([("detail", column)]).expect("one column");
+        let mut work = TextWork::bounded(1 << 20);
+        let postings = BatchText::bind(&batch, "detail", Predicate::Token("αι"), &mut work)
+            .expect("bind")
+            .build(&mut work)
+            .expect("build");
+        assert_eq!(postings.length(0), 0);
+        assert_eq!(postings.length(1), 1);
+        assert_eq!(postings.length(2), 0);
+        assert_eq!(postings.length(3), 1);
+        assert_eq!(postings.length(4), 1);
+
+        let stats = FieldStats::try_new(3, 3, &[("αι", 2), ("٠١٢", 1)]).expect("stats");
+        for (predicate, expected_truth, expected_pos_row) in [
+            (
+                Predicate::Token("ι"),
+                [
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                ],
+                None,
+            ),
+            (
+                Predicate::Token("αι"),
+                [
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                ],
+                Some(1),
+            ),
+            (
+                Predicate::Token("٠١٢"),
+                [
+                    Some(false),
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                ],
+                Some(3),
+            ),
+            (
+                Predicate::Like("%"),
+                [Some(false), Some(true), Some(false), Some(true), Some(true)],
+                Some(1),
+            ),
+        ] {
+            let query = BatchText::bind(&batch, "detail", predicate, &mut work).expect("bind");
+            let exact = query.exact(Some(&stats), &mut work).expect("exact");
+            let indexed = query
+                .indexed(&postings, Some(&stats), &mut work)
+                .expect("indexed");
+            assert_eq!(exact.truth(), expected_truth);
+            assert_eq!(indexed.truth(), expected_truth);
+            assert_eq!(exact.scores(), indexed.scores());
+            if let Some(row) = expected_pos_row {
+                assert_eq!(exact.positions(row), &[0]);
+                assert_eq!(indexed.positions(row), &[0]);
+            }
+        }
+        // Row 4 has one eligible word ("α\u{0345}"), so its score must equal row 1's (L = 1).
+        let query =
+            BatchText::bind(&batch, "detail", Predicate::Token("αι"), &mut work).expect("bind");
+        let exact = query.exact(Some(&stats), &mut work).expect("exact");
+        let indexed = query
+            .indexed(&postings, Some(&stats), &mut work)
+            .expect("indexed");
+        let exact_scores = exact.scores().expect("exact scores");
+        let indexed_scores = indexed.scores().expect("indexed scores");
+        assert_eq!(exact_scores[1], exact_scores[4]);
+        assert_eq!(indexed_scores[1], indexed_scores[4]);
     }
 }

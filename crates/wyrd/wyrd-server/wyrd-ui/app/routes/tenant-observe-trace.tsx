@@ -4,7 +4,7 @@
  * `RecordDetail` for `?span=`) over the fixed bounds the link carries, and
  * `back` is the exact Observe list it was opened from. The URL's span is the
  * one selection; choosing another reads only its record, through
- * `observe/span`.
+ * `observe/span`, and clearing it shows the trace's own facts.
  */
 import { useEffect, useMemo, useState } from 'react';
 import { useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
@@ -12,7 +12,7 @@ import type { LoaderFunctionArgs } from 'react-router';
 import { RangeSchema, cellText, inputProblem, loadPanel, spanTree, type LoadContext, type Problem, type RecordDetailProps, type TraceWaterfallProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtCount, fmtDuration, fmtShortId } from 'wyrd-ai-ui/format';
-import { appliedRange, closed, moved, readState, spanLogs, stateRange, traceHref, writeState, type ObserveState } from '$lib/observe-host';
+import { appliedRange, closed, moved, readState, spanLogs, stateRange, traceHref, withClause, writeState, type ObserveState } from '$lib/observe-host';
 import { requireTenantSession } from '~/server/session';
 import { boardRevalidation } from '~/lib/revalidate';
 import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
@@ -97,6 +97,11 @@ export default function TenantObserveTrace() {
   const fetched = requested === spanHref && spanFetcher.state === 'idle' ? spanFetcher.data?.record : undefined;
   const shownRecord = initial ?? fetched;
   const spanPending = Boolean(selectedSpanId) && !shownRecord;
+  const clearSpan = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('span');
+    setSearchParams(next, { preventScrollReset: true });
+  };
   const selectSpan = (spanId: string) => {
     if (spanId === selectedSpanId) return;
     const next = new URLSearchParams(searchParams);
@@ -105,7 +110,7 @@ export default function TenantObserveTrace() {
   };
 
   const onFilterAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
-    if (act === 'include' || act === 'exclude') observe({ ...state, signal: 'traces', where: [...state.where, { column: 'name', value: val, ...(act === 'exclude' ? { not: true } : {}) }] });
+    if (act === 'include' || act === 'exclude') observe(withClause({ ...state, signal: 'traces' }, { column: 'name', value: val, ...(act === 'exclude' ? { not: true } : {}) }));
     else if (act === 'logs') observe(spanLogs(state, data.traceId, val));
     else if (data.range) navigate(traceHref(base, val, data.range, back));
   };
@@ -184,6 +189,7 @@ export default function TenantObserveTrace() {
             selectedSpanId={selectedSpanId}
             selectFirst={false}
             onSelectSpan={selectSpan}
+            onClearSpan={clearSpan}
             onFilterAction={onFilterAction}
             detail={
               !selectedSpanId ? (

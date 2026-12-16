@@ -159,6 +159,26 @@ test('metrics isolates workspace and late replies', async () => {
   expect(container.querySelector('ul[aria-label="Metric names"]')?.textContent).toContain('beta.audit');
 });
 
+test('another workspace shows neither the outgoing filters nor its WHERE draft', async () => {
+  const where = encodeURIComponent(JSON.stringify([{ column: 'metric_name', value: 'alpha.audit' }]));
+  const { container, router } = await render(`/t/a/observe?signal=metrics&where=${where}`);
+  expect(container.textContent).toContain('metric_name = "alpha.audit"');
+  const draft = container.querySelector<HTMLInputElement>('#where_sql')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(draft, "service_name = 'alpha'");
+    draft.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+
+  let release!: () => void;
+  held.b = new Promise((resolve) => (release = resolve));
+  await act(async () => void router.navigate('/t/b/observe?signal=metrics'));
+  expect(container.textContent).not.toContain('alpha.audit');
+  await act(async () => release());
+  await settle();
+  expect(container.textContent).not.toContain('alpha.audit');
+  expect(container.querySelector<HTMLInputElement>('#where_sql')!.value).toBe('');
+});
+
 test('a late names answer from the previous workspace never lands', async () => {
   const { container, router } = await render('/t/a/observe?signal=metrics');
   const late = metricNames('a')[0];

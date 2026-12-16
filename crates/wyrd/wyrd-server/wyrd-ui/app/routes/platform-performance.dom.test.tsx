@@ -150,3 +150,20 @@ test('replica changes reload metrics alone', async () => {
     { path: '/telemetry/metrics/query', replica: 'r1' },
   ]);
 });
+
+test('back to the page’s own replica selection rereads its metrics at once', async () => {
+  const router = createMemoryRouter([{ path: '/platform/ui/performance', Component: PlatformPerformance, loader, shouldRevalidate }], { initialEntries: ['/platform/ui/performance?section=memory'] });
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  mounted.push(root);
+  await act(async () => root.render(<RouterProvider router={router} />));
+  await settle();
+  await act(async () => void router.navigate('/platform/ui/performance?section=memory&replica=r1'));
+  await settle();
+
+  calls = [];
+  await act(async () => void router.navigate(-1));
+  await settle();
+  expect(calls).toEqual([{ path: '/telemetry/metrics/query', replica: null }]);
+  expect([...container.querySelectorAll('ul[aria-label="Managed memory in use"] li')].map((line) => line.textContent)).toEqual(['r1=1', 'r2=2']);
+});

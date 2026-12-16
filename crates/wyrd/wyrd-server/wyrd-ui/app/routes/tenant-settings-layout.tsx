@@ -7,6 +7,8 @@ import { requireTenantSession } from '~/server/session';
 
 /** The submissions that change no access: one more page of Gateway's selects, and an expiration policy Set or Clear. */
 const QUIET: Readonly<Record<string, readonly string[]>> = { gateway: ['more'], expiration: ['set', 'clear'] };
+/** A path without its trailing slashes: `/settings/account/` is Account too. */
+const bare = (path: string) => path.replace(/\/+$/, '');
 
 /**
  * The counts change with an access action or another section, never with a
@@ -14,10 +16,11 @@ const QUIET: Readonly<Record<string, readonly string[]>> = { gateway: ['more'], 
  * posted to the section shown. Every other submission reads them again.
  */
 export function shouldRevalidate({ currentUrl, nextUrl, formMethod, formAction, formData, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
-  if (!formMethod) return currentUrl.pathname === nextUrl.pathname ? false : defaultShouldRevalidate;
-  const posted = formAction ? new URL(formAction, currentUrl).pathname : currentUrl.pathname;
+  const current = bare(currentUrl.pathname);
+  if (!formMethod) return current === bare(nextUrl.pathname) ? false : defaultShouldRevalidate;
+  const posted = formAction ? bare(new URL(formAction, currentUrl).pathname) : current;
   const section = posted.split('/').pop() ?? '';
-  return posted === currentUrl.pathname && QUIET[section]?.includes(String(formData?.get('intent'))) ? false : defaultShouldRevalidate;
+  return posted === current && QUIET[section]?.includes(String(formData?.get('intent'))) ? false : defaultShouldRevalidate;
 }
 
 /**
@@ -30,7 +33,7 @@ export function shouldRevalidate({ currentUrl, nextUrl, formMethod, formAction, 
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(params.tenantKey ?? '', request);
   const shown = (counts: SectionCounts) => ({ tenantKey: session.tenantKey, counts });
-  if (url.pathname.endsWith('/settings/account')) return shown(null);
+  if (bare(url.pathname).endsWith('/settings/account')) return shown(null);
   try {
     const counts = await read<CardTypes.AccessCounts>(session, '/access/counts');
     const total = ({ active, suspended }: CardTypes.PrincipalStatusCounts) => active + suspended;

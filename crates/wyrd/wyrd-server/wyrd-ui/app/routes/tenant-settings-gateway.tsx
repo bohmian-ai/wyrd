@@ -120,23 +120,20 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     // The deployment filter is a bound parameter; a name no deployment has matches no call.
     const deployment = url.searchParams.get('deployment') || null;
     // Every read starts now, over the one window and deployment; only the administration view gates the page.
-    const panels = loadPanels(executor(), range, window, deployment, request.signal);
-    const models = modelsPage(session, window, url, request.signal).then((page) => page.models);
-    const overview = await settle(read<CardTypes.GatewayOverviewView>(session, '/admin/gateway/views/overview'));
+    // Each is settled as it starts, so one cancelled while the view is read never rejects unobserved.
+    const gated = new AbortController();
+    const signal = AbortSignal.any([request.signal, gated.signal]);
+    const panels = loadPanels(executor(), range, window, deployment, signal);
+    const reads = { tiles: panel(panels.tiles), costs: panel(panels.costs), outcomes: panel(panels.outcomes), latency: panel(panels.latency) };
+    const models = modelsPage(session, window, url, signal).then((page) => page.models);
+    const overview = await settle(read<CardTypes.GatewayOverviewView>(session, '/admin/gateway/views/overview')).catch((cause: unknown) => {
+      gated.abort();
+      throw cause;
+    });
+    // A refused view shows none of them, so the reads it gates stop.
+    if ('problem' in overview) gated.abort();
     // Each panel and the model page stream as their own settled promise, so a slow or refused one holds no sibling.
-    return {
-      ...shown,
-      tab: 'overview' as const,
-      range,
-      deployment,
-      view: overview,
-      modelsKey: modelsKey(url.searchParams),
-      models,
-      tiles: panel(panels.tiles),
-      costs: panel(panels.costs),
-      outcomes: panel(panels.outcomes),
-      latency: panel(panels.latency),
-    };
+    return { ...shown, tab: 'overview' as const, range, deployment, view: overview, modelsKey: modelsKey(url.searchParams), models, ...reads };
   }
   if (tab === 'deployments') return { ...shown, tab: 'deployments' as const, view: await view<CardTypes.GatewayDeploymentsView>(session, tab, url, ['after']) };
   if (tab === 'controls') {
@@ -369,7 +366,7 @@ export default function TenantSettingsGateway() {
       <Tabs className="px-6" aria-label="LLM Gateway" tabs={TABS} value={data.tab} onChange={(tab) => void navigate(to('gateway', tab === 'overview' ? {} : { tab }))} />
       <div className={BODY}>
         {data.tab === 'overview' ? (
-          <Overview data={data} here={here} to={to} />
+          <Overview key={data.tenant.key} data={data} here={here} to={to} />
         ) : data.tab === 'deployments' ? (
           <Deployments data={data} here={here} to={to} />
         ) : data.tab === 'controls' ? (

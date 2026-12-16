@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Suspense, useEffect, useState, type ReactNode } from 'react';
 import { Await, Link, useFetcher, useLocation, useNavigate } from 'react-router';
 import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds, fmtWhen, type Counts, type ModelKey, type RangeKey, type Read } from '$lib/gateway';
 import { Seg } from '~/components/observe/Console';
@@ -15,6 +15,8 @@ type Data = Extract<GatewayData, { tab: 'overview' }>;
 
 /** What one model-table page was read for: the frozen window, the deployment and the cursor, as the URL spells them. */
 export const modelsKey = (search: URLSearchParams) => ['range', 'at', 'deployment', 'after', 'before'].map((name) => search.get(name) ?? '').join('\n');
+/** Whether two model page keys read the same window and deployment, whatever their cursors. */
+const sameWindow = (a: string, b: string) => a.split('\n').slice(0, 3).join('\n') === b.split('\n').slice(0, 3).join('\n');
 
 const TOKENS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens'] as const;
 const seconds = (value: number) => fmtSeconds(value);
@@ -61,29 +63,32 @@ function Panel<T>({ read, what, testid, className, children }: { read: Promise<R
 
 /** Once both settle, the page's known cost in each currency and its unpriced calls; nothing while either is read or failed. */
 function CostNote({ data, to }: { data: Data; to: (path: string, params?: Record<string, string>) => string }) {
-  // One promise per load: a new one each render would suspend again forever.
-  const both = useMemo(() => Promise.all([data.tiles, data.costs]), [data.tiles, data.costs]);
+  // Nested on the loader's own promises: one built here would be rebuilt by every render a navigation retries, and never settle.
   return (
     <Suspense fallback={null}>
-      <Await resolve={both}>
-        {([tiles, costs]) =>
-          tiles.value &&
-          costs.value && (
-            <span>
-              Known cost: {costs.value.map((c) => `${fmtMoney(c.amount, c.currency)} ${c.currency}`).join(' · ') || 'none'}. Currencies are not combined.
-              {tiles.value.unpriced > 0 && (
-                <>
-                  {' '}
-                  {fmtInt(tiles.value.unpriced)} calls have no usable price; see{' '}
-                  <Link className={LINK} to={to('gateway', { tab: 'pricing' })}>
-                    Pricing
-                  </Link>
-                  .
-                </>
-              )}
-            </span>
-          )
-        }
+      <Await resolve={data.tiles}>
+        {(tiles) => (
+          <Await resolve={data.costs}>
+            {(costs) =>
+              tiles.value &&
+              costs.value && (
+                <span>
+                  Known cost: {costs.value.map((c) => `${fmtMoney(c.amount, c.currency)} ${c.currency}`).join(' · ') || 'none'}. Currencies are not combined.
+                  {tiles.value.unpriced > 0 && (
+                    <>
+                      {' '}
+                      {fmtInt(tiles.value.unpriced)} calls have no usable price; see{' '}
+                      <Link className={LINK} to={to('gateway', { tab: 'pricing' })}>
+                        Pricing
+                      </Link>
+                      .
+                    </>
+                  )}
+                </span>
+              )
+            }
+          </Await>
+        )}
       </Await>
     </Suspense>
   );
@@ -112,8 +117,8 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
   }, [urlKey, data.modelsKey]);
   /** The model page the URL names: the page loader's, or the one paging read; absent while that is read. */
   const settled = urlKey === data.modelsKey ? data.models : paging.data?.key === urlKey ? paging.data.models : undefined;
-  /** While the URL's page is read, the last one shown stays, dimmed. */
-  const table = settled ?? paging.data?.models ?? data.models;
+  /** While the URL's page is read, the last page of this window and deployment stays, dimmed; another one's page never stands in. */
+  const table = settled ?? (paging.data && sameWindow(paging.data.key, urlKey) ? paging.data.models : undefined) ?? data.models;
   const listed = 'problem' in data.view ? null : data.view;
   /** The deployment names More appended to the view's first page, until the view is read again. */
   const [appended, setAppended] = useState<{ on: unknown; names: string[]; next: string | null } | null>(null);

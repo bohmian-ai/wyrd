@@ -81,6 +81,16 @@ export function latestReviewHref(base: string, { first, history: _history, ...li
   return pullHref(base, { ...link, generation: first }).replace('?', '?index&');
 }
 
+/**
+ * What a pull request page shows while the review its link names is read:
+ * the review shown last only when it is that same review, `scope` naming the
+ * pull request, history page and generation, as while its next member page
+ * is read. Another review's members and cursor never stand in.
+ */
+export function heldReview<T>(last: { readonly scope: string; readonly value: T } | undefined, scope: string | undefined): T | undefined {
+  return scope !== undefined && last?.scope === scope ? last.value : undefined;
+}
+
 /** A page cursor a URL holds under `name`: the JSON array of one row's cursor values, else undefined. */
 export function readCursor(params: URLSearchParams, name: string): QueryParam[] | undefined {
   try {

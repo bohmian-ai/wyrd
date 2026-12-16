@@ -11,6 +11,8 @@ export function exceptParams(...overlays: string[]) {
     const rest = (url: URL) => {
       const params = new URLSearchParams(url.search);
       for (const name of overlays) params.delete(name);
+      // Equal params in another order name the same read.
+      params.sort();
       return params.toString();
     };
     return rest(currentUrl) === rest(nextUrl) ? false : defaultShouldRevalidate;

@@ -16,7 +16,7 @@ import { validateIntent, validatePanel, type CardRef, type ExecutionInput, type 
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { writeDetail } from '$lib/cards-host';
 import { pullHref } from '$lib/repositories-host';
-import { executionFacts, executionLoad, executionReads, readExecution, writeExecution, type ExecutionFacts } from '$lib/verify-host';
+import { executionFacts, executionLoad, executionReads, executionShown, executionTraceHref, readExecution, writeExecution, type ExecutionFacts } from '$lib/verify-host';
 import { ActionButton, ActionNote, EmptyState } from '~/components/verify/parts';
 import { VerificationExecution, type ExecutionSelection, type ExecutionTab, type InspectorView } from '~/components/verify/VerificationExecution';
 import { requireTenantSession } from '~/server/session';
@@ -243,7 +243,7 @@ export default function TenantVerifyExecution() {
       case 'pull_request.open':
         return void navigate(valid.name, pullHref(base, input as unknown as PullRequestRef), true);
       case 'record.open':
-        return void navigate(valid.name, `${base}/observe?${new URLSearchParams({ trace: input.trace_id as string, ...(input.span_id ? { span: input.span_id as string } : {}) })}`, true);
+        return void navigate(valid.name, executionTraceHref(base, input.trace_id as string, Date.now(), input.span_id as string | undefined), true);
       case 'execution.cancel':
         return void cancel();
       case 'approval.decide':
@@ -279,7 +279,7 @@ export default function TenantVerifyExecution() {
     <VerificationExecution
       executionId={data.executionId}
       base={here}
-      result={data.result}
+      result={data.result.state === 'populated' ? { ...data.result, data: executionShown(data.result.data, selection.details) } : data.result}
       selection={selection}
       detailsOff={selection.details === false}
       actions={actions}

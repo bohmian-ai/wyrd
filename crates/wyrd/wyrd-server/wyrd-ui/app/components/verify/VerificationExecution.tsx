@@ -87,6 +87,9 @@ const WORDS = { input: 'Input', step: 'Step', req: 'Requirement', task: 'Task' }
 /** Recorded values that count as a failure when choosing where the pipeline opens. */
 const FAILED = ['failed', 'errored', 'timed_out'];
 
+/** A publication as a list draws it: its summary, or what its own read says of one the shown page lacks. */
+type Shown = Pick<CardTypes.PublicationSummary, 'kind' | 'name' | 'producer'> & Partial<Pick<CardTypes.PublicationSummary, 'speculation'>>;
+
 const where = (producer: Producer) =>
   [producer.item_index == null ? '' : `item ${producer.item_index}`, producer.iteration_index == null ? '' : `iteration ${producer.iteration_index}`, `attempt ${producer.attempt}`].filter(Boolean).join(' · ');
 const recorded = (each: CardTypes.ExecutionInvocation) => (each.state === 'action' ? each.status : each.state === 'requirement' ? each.outcome.replace('_', ' ') : 'started');
@@ -343,7 +346,18 @@ export function VerificationExecution({ executionId, base, result, selection, de
 
   const attempts = type === 'step' ? attemptsOf(items, id) : [];
   const attempt = attempts.find((each) => selection.producer && sameProducer(each.producer, selection.producer)) ?? attempts.at(-1);
-  const produced = attempt ? outputs.filter((each) => sameProducer(each.producer, attempt.producer)) : [];
+  /** The invocation whose outputs the step shows: the one the link names, even when its record is on another invocation page, else the shown attempt. */
+  const producer = type === 'step' ? (selection.producer ? { ...selection.producer, step_id: id } : attempt?.producer) : undefined;
+  /** The publication the link names on this step: its summary on the shown publication page, else its own read, so no page hides it. */
+  const chosen: Shown | undefined =
+    type === 'step' && selection.output && selection.producer
+      ? (outputs.find((each) => each.name === selection.output && sameProducer(each.producer, { ...selection.producer!, step_id: id })) ??
+        (data.publication?.state === 'populated' ? { kind: data.publication.data.kind, name: data.publication.data.name, producer: data.publication.data.producer } : undefined))
+      : undefined;
+  /** `list` with the chosen publication, which it lacks when another page holds it. */
+  const listed = (list: readonly Shown[]): readonly Shown[] => (!chosen || list.some((each) => each.name === chosen.name && sameProducer(each.producer, chosen.producer)) ? list : [...list, chosen]);
+  const produced = producer ? listed(outputs.filter((each) => sameProducer(each.producer, producer))) : [];
+  const artifacts = listed(outputs);
   const judgments = type === 'req' ? judgedAll.filter((each) => each.id === id) : [];
   /** Without a judgment in the result, the requirement's settled invocations are what was recorded of it. */
   const progress = type === 'req' && !judgments.length ? requirementAttempts(items, id) : [];
@@ -459,14 +473,14 @@ export function VerificationExecution({ executionId, base, result, selection, de
   }
 
   /** One retained publication: what it is, where it came from, and its click-to-load preview. `linked` adds the way to its producing step. */
-  const artifact = (each: CardTypes.PublicationSummary, linked: boolean) => {
+  const artifact = (each: Shown, linked: boolean) => {
     const named = selection.output === each.name && selection.node === `step:${each.producer.step_id}` && (!selection.producer || sameProducer(each.producer, selection.producer));
     return (
       <div key={`${each.producer.step_id}/${where(each.producer)}/${each.name}`} className="artifact" data-artifact={each.name}>
         <div className="artifact-head">
           <b className="mono">{each.name}</b>
           <span className="tag">{each.kind}</span>
-          {each.speculation !== 'none' && <span className="tag">{each.speculation}</span>}
+          {each.speculation && each.speculation !== 'none' && <span className="tag">{each.speculation}</span>}
           <span className="muted mono small">
             {each.producer.step_id} · {where(each.producer)}
           </span>
@@ -1177,8 +1191,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
       {tab === 'artifacts' && (
         <>
           <Panel title="Retained artifacts" note="Every publication, with the invocation that produced it. Previews load when asked for.">
-            {outputs.length ? (
-              outputs.map((each) => artifact(each, true))
+            {artifacts.length ? (
+              artifacts.map((each) => artifact(each, true))
             ) : data.publications?.state === 'populated' ? (
               <p className="hint">No artifact is retained for this execution.</p>
             ) : data.publications ? (

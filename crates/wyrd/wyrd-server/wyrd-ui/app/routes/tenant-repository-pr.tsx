@@ -13,7 +13,7 @@ import { loadReview, loadReviewHistory, resolveRepository, reviewSets, validateI
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { requestable } from '$lib/access';
 import { writeDetail } from '$lib/cards-host';
-import { latestReviewHref, pullHref, readCursor, sameCursor } from '$lib/repositories-host';
+import { heldReview, latestReviewHref, pullHref, readCursor, sameCursor } from '$lib/repositories-host';
 import { writeExecution } from '$lib/verify-host';
 import type { loader as reviewLoader } from './tenant-repository-pr-review';
 import { AccessRequest } from '~/components/AccessRequest';
@@ -100,10 +100,11 @@ export default function TenantRepositoryPr() {
   // A reply for another generation or member page than the link now names is dropped.
   const reply = latestHref && latest.data && latest.data.generation === first && sameCursor(latest.data.membersCursor, members) ? latest.data : undefined;
   const current = set ? pinned : first ? (latestHref ? reply : data.reviews?.latest) : undefined;
-  // While the latest review's next page is read, the page shown last stays.
-  const last = useRef(current);
-  if (current) last.current = current;
-  const shown = current ?? (latestHref ? last.current : undefined);
+  // While the latest review's next page is read, the page shown last stays, only when it is that same review.
+  const scope = identity && JSON.stringify([data.name, data.number, identity.host, identity.repository_id, data.reviews?.historyCursor ?? null, set ?? first ?? null]);
+  const last = useRef<{ scope: string; value: NonNullable<typeof current> }>(undefined);
+  if (current && scope) last.current = { scope, value: current };
+  const shown = current ?? (latestHref ? heldReview(last.current, scope) : undefined);
   const view =
     data.reviews &&
     reviewSets(

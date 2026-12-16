@@ -24,6 +24,7 @@ import {
   FACETS,
   PRESETS,
   appliedRange,
+  clauseLabel,
   closed,
   groupColumns,
   listInputs,
@@ -34,6 +35,7 @@ import {
   readState,
   stateRange,
   traceHref,
+  withClause,
   writeState,
   zoomed,
   type ObserveState,
@@ -75,6 +77,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if (!applied.success) {
     return {
       tenantKey,
+      principal: session.principalId,
       state: asked,
       range: undefined,
       problem: inputProblem('Observe', applied.error.issues[0]),
@@ -98,6 +101,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('code' in rail) {
     return {
       tenantKey,
+      principal: session.principalId,
       state: listState,
       range,
       problem: rail,
@@ -111,6 +115,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('code' in listed) {
     return {
       tenantKey,
+      principal: session.principalId,
       state: listState,
       range,
       problem: listed,
@@ -135,7 +140,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     inputs.series ? loadMetric(inputs.series, context) : undefined,
   ]);
 
-  return { tenantKey, state: listState, range, problem: undefined, list, series, record, openLogKey: log };
+  return { tenantKey, principal: session.principalId, state: listState, range, problem: undefined, list, series, record, openLogKey: log };
 }
 
 export async function action({ params, request }: ActionFunctionArgs) {
@@ -168,7 +173,7 @@ export default function TenantObserve() {
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
   const navigation = useNavigation();
-  /** A navigation to another workspace is under way, whose explorer this one must not stand in for. */
+  /** A navigation to another workspace is under way, whose explorer and filters this one must not stand in for. */
   const leaving = navigation.state === 'loading' && !navigation.location.pathname.startsWith(`/t/${encodeURIComponent(data.tenantKey)}/`);
   const logFetcher = useFetcher<typeof spanLoader>();
 
@@ -190,7 +195,7 @@ export default function TenantObserve() {
     return `${base}/observe/support?${search}`;
   };
   const board = useBoard<Awaited<ReturnType<typeof observeSupport>>, FacetRailProps>({
-    scope: counts && !data.problem && !metrics ? `${data.tenantKey}\n${counts}` : undefined,
+    scope: counts && !data.problem && !metrics ? `${data.tenantKey}\n${data.principal}\n${counts}` : undefined,
     support: () => supportHref(),
     facet: (column) => supportHref(column),
     facets: activeFacets,
@@ -215,7 +220,7 @@ export default function TenantObserve() {
   const detailOpen = Boolean(selectedLog);
   const hold = useLiveHold(data.list, {
     live: current.live,
-    scope: `${data.tenantKey}\n${writeState({ ...current, at: undefined, live: false })}`,
+    scope: `${data.tenantKey}\n${data.principal}\n${writeState({ ...current, at: undefined, live: false })}`,
     opened: detailOpen,
     keys: (list) => {
       if (list?.result.state !== 'populated') return [];
@@ -254,10 +259,11 @@ export default function TenantObserve() {
 
   const toggleWhere = (column: string, value: string | number | boolean | null, not = false) => {
     const exists = current.where.some((w) => w.column === column && w.value === value && Boolean(w.not) === not);
-    const nextWhere = exists
-      ? current.where.filter((w) => !(w.column === column && w.value === value && Boolean(w.not) === not))
-      : [...current.where, { column, value, ...(not ? { not: true } : {}) }];
-    go({ ...closed(current), where: nextWhere });
+    go(
+      exists
+        ? { ...closed(current), where: current.where.filter((w) => !(w.column === column && w.value === value && Boolean(w.not) === not)) }
+        : withClause(current, { column, value, ...(not ? { not: true } : {}) }),
+    );
   };
 
   const zoom = (factor: number) => {
@@ -384,7 +390,8 @@ export default function TenantObserve() {
   );
 
   return (
-    <div>
+    // One surface per workspace: another tenant mounts its own, so no draft, chip or pane choice crosses over.
+    <div key={data.tenantKey}>
       {/* 58px Top Bar — 1:1 with Svelte observe/+layout.svelte */}
       <h1 className="sr-only">Observe · {label}</h1>
       <ObserveTop
@@ -478,16 +485,14 @@ export default function TenantObserve() {
           </p>
         )}
 
-        {current.where.length > 0 && (
+        {!leaving && current.where.length > 0 && (
           <ul className="m-0 flex flex-wrap gap-1.5 p-0 list-none">
             {current.where.map((clause, idx) => (
               <li
-                key={`${clause.column}-${idx}`}
+                key={idx}
                 className="inline-flex items-center gap-1.5 rounded-[2px] border border-[var(--selected-border)] bg-[var(--declare-soft)] px-2 py-0.5 font-mono text-[12px] text-[var(--text)]"
               >
-                <code>
-                  {clause.column} {clause.not ? '≠' : '='} {JSON.stringify(clause.value)}
-                </code>
+                <code>{clauseLabel(clause)}</code>
                 <Link
                   to={buildUrl({ ...closed(current), where: current.where.filter((_, i) => i !== idx) })}
                   className="text-[var(--muted)] no-underline hover:text-[var(--text)]"

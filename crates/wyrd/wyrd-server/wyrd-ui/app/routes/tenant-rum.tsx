@@ -9,6 +9,7 @@ import { ObserveTop, ProblemNotice, Seg, UrlDrawer, type ShownProblem } from '~/
 import { BODY, DataTable, LINK, NUM, TD } from '~/components/repositories/parts';
 import { VitalTrend } from '~/components/rum/VitalTrend';
 import { Badge, Button, EmptyState, MetricCard, Notice, PageHeader, Section, Select, Tabs, cn } from '~/components/ui/primitives';
+import { observedTraceHref } from '$lib/observe-host';
 import { requireTenantSession } from '~/server/session';
 
 /**
@@ -219,8 +220,8 @@ function Explorer({ data }: { data: ReturnType<typeof useLoaderData<typeof loade
     const range = next.range ?? view.range;
     void navigate(rumHref(base, { app, tab: view.tab, page: view.page, ...next, range, ...rumWindow(range, Date.now()) }));
   };
-  /** The Observe trace a correlated resource request continued. */
-  const traceHref = (trace: string) => `${base}/observe?${new URLSearchParams({ trace, from: window.from, to: window.to })}`;
+  /** The tenant trace page of the trace a correlated resource request continued, over this window, returning to Observe's list of it. */
+  const traceLink = (trace: string) => observedTraceHref(base, trace, window);
 
   // Selector pages the reader asked for after the first; the first page stays the server's.
   const [extra, setExtra] = useState<CardTypes.RumApplication[]>([]);
@@ -583,7 +584,7 @@ function Explorer({ data }: { data: ReturnType<typeof useLoaderData<typeof loade
                             <>
                               {' '}
                               ·{' '}
-                              <Link className={cn(LINK, 'text-[12px]')} to={traceHref(event.resource.trace_id)}>
+                              <Link className={cn(LINK, 'text-[12px]')} to={traceLink(event.resource.trace_id)}>
                                 Trace {fmtShortId(event.resource.trace_id)}
                               </Link>
                             </>

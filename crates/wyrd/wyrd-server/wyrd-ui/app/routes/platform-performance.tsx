@@ -297,14 +297,18 @@ export default function PlatformPerformance() {
   /** Whether a metrics-only read is running, read by the tick, which outlives renders. */
   const reading = useRef(false);
   reading.current = refresh.state !== 'idle';
+  /** The view and page read shown before: a view chosen since, without the page reading again, is read at once. */
+  const shown = useRef({ view, now: data.metrics.now });
 
   useEffect(() => {
+    const chosen = shown.current.view !== view && shown.current.now === data.metrics.now;
+    shown.current = { view, now: data.metrics.now };
     if (!charted) return;
     const params = new URLSearchParams(search);
     params.set('only', 'metrics');
     const reread = () => void refresh.load(`${pathname}?${params}`);
-    // A replica the page did not read is read at once; a newer load replaces any still running for an older view.
-    if (!loaded) reread();
+    // Back to the page's own view rereads it too, as that read may be long stale; a newer load replaces any still running for an older view.
+    if (chosen) reread();
     const tick = () => {
       if (document.visibilityState === 'visible' && !reading.current) reread();
     };

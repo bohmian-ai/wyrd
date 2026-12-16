@@ -115,3 +115,13 @@ test('member pagers keep the latest review unpinned and a pinned one pinned', as
   for (const each of pagers(draw(GEN_NEW))) expect(each, 'pinned').toContain(`set=${GEN_NEW}`);
   expect(pagers(draw())).toHaveLength(2);
 });
+
+test('following the latest review never shows another review while it is read', async () => {
+  const { heldReview } = await import('$lib/repositories-host');
+  const scope = (generation: string) => JSON.stringify(['repo', 7, 'github.com', 'r-1', null, generation]);
+  const pinned = { scope: scope('gen-old'), value: { generation: 'gen-old', membersCursor: ['m-2'] } };
+  expect(heldReview(pinned, scope('gen-new'))).toBeUndefined();
+  expect(heldReview(pinned, undefined)).toBeUndefined();
+  // The same review's next member page keeps the page shown last while it is read.
+  expect(heldReview(pinned, scope('gen-old'))).toBe(pinned.value);
+});

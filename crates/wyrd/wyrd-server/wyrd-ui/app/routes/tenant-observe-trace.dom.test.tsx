@@ -49,8 +49,8 @@ afterEach(() => {
 
 const RANGE = { from: '2026-12-16T08:00:00.000Z', to: '2026-12-16T09:01:00.000Z' };
 const SPAN_COLUMNS = ['span_id', 'parent_span_id', 'name', 'service_name', 'start_time_unix_nano', 'duration_nano', 'status_code'];
-const waterfall = (traceId: string) => ({
-  input: { traceId },
+const waterfall = (traceId: string, spanId?: string | null) => ({
+  input: { traceId, ...(spanId ? { spanId } : {}) },
   result: {
     state: 'populated',
     data: {
@@ -79,7 +79,7 @@ async function render(path: string) {
           traces.push(`${url.pathname}${url.search}`);
           const spanId = url.searchParams.get('span');
           const state = readState(url.searchParams);
-          return { tenantKey: params.tenantKey!, traceId: params.traceId!, spanId, range: { from: state.from!, to: state.to! }, problem: undefined, waterfall: waterfall(params.traceId!), record: spanId ? spanRecord(params.traceId!, spanId) : undefined };
+          return { tenantKey: params.tenantKey!, traceId: params.traceId!, spanId, range: { from: state.from!, to: state.to! }, problem: undefined, waterfall: waterfall(params.traceId!, spanId), record: spanId ? spanRecord(params.traceId!, spanId) : undefined };
         },
       },
       {
@@ -195,4 +195,16 @@ test('history to a span the page is not showing reads that span', async () => {
   expect(spans.map((each) => each.url.searchParams.get('span'))).toEqual(['child', 'root', 'child']);
   expect(container.textContent).toContain('record of t1/child');
   expect(traces).toHaveLength(1);
+});
+
+test('clearing a deep-linked span shows the trace facts, and nothing brings the first span back', async () => {
+  const { container, router } = await render(traceHref('/t/a', 't1', RANGE, LIST, 'root'));
+  expect(selected(container).some((text) => text?.includes('GET /'))).toBe(true);
+  await act(async () => [...container.querySelectorAll('button')].find((b) => b.textContent === 'Clear selection')!.click());
+  await settle();
+  expect(router.state.location.search).not.toContain('span=');
+  expect(selected(container)).toEqual([]);
+  expect(container.textContent).toContain('Select a span to read its record.');
+  expect([...container.querySelectorAll('button')].some((b) => b.textContent === 'Clear selection')).toBe(false);
+  expect([traces.length, spans.length]).toEqual([1, 0]);
 });

@@ -26,6 +26,7 @@ test('each operator family binds its literals in order from fixed operators', ()
     params: ['2026-12-01T00:00:00Z', '2026-12-01 00:00:00.123456+00:00', '2026-12-02T00:00:00-05:00']
   });
   expect(sql("window_start IN ('2026-12-01T00:00:00Z')")?.sql).toBe('window_start IN ($1::timestamptz)');
+  expect(sql("ended_at = '2028-02-29 23:59:59.123456789+05:30'")?.sql).toBe('ended_at = $1::timestamptz');
 });
 
 test('NOT binds tighter than AND, AND tighter than OR, and parentheses group', () => {
@@ -61,6 +62,11 @@ test('statements, subqueries, comments, parameters, functions and malformed inpu
     ['status = NULL', 'IS NULL'],
     ["recorded_at = 'yesterday'", 'with a zone'],
     ["recorded_at = '2026-12-01T00:00:00'", 'with a zone'],
+    ["recorded_at = '2026-02-30T00:00:00Z'", 'with a zone'],
+    ["recorded_at = '2026-13-01T00:00:00Z'", 'with a zone'],
+    ["recorded_at = '2026-12-01T24:00:00Z'", 'with a zone'],
+    ["recorded_at = '2026-12-01T00:60:00Z'", 'with a zone'],
+    ["recorded_at = '2026-12-01T00:00:00+16:00'", 'with a zone'],
     ["started_at LIKE '2026%'", 'patterns match text'],
     ["status = 'a' status = 'b'", 'after a complete test'],
     ["status = 'a' AND", 'ends before'],

@@ -136,3 +136,15 @@ test('home retries selection without duplicating creation', async () => {
     ['DELETE', '/analytics/home', undefined],
   ]);
 });
+
+test('a lost selection answer keeps the created dashboard for a retry of the selection alone', async () => {
+  const { HttpError } = await import('$lib/server/http');
+  const starters = JSON.stringify({ default_range: { last: '6h' }, panels: [{ id: 'outcomes' }] });
+  answers['POST /analytics/assets'] = () => Response.json({ summary: { id: 'dash-2' }, revision: 1, title: 'Home' });
+  answers['PUT /analytics/home'] = () => {
+    throw new HttpError(502, { code: 'WYRD_UI_502_UPSTREAM' });
+  };
+  expect(await post({ intent: 'layout', definition: starters })).toMatchObject({ unselected: 'dash-2', problem: expect.any(Object) });
+  expect(await post({ intent: 'select', dashboard_id: 'dash-2' })).toMatchObject({ unselected: 'dash-2' });
+  expect(recorded.api.filter(({ path }) => path === '/analytics/assets')).toHaveLength(1);
+});

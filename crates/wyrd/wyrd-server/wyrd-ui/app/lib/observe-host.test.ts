@@ -1,6 +1,6 @@
 /** Observe handoffs: a span's logs and the one tenant trace path. */
 import { expect, test } from 'vitest';
-import { readState, spanLogs, step, traceHref, type ObserveState } from './observe-host';
+import { clauseLabel, observedTraceHref, readState, spanLogs, step, traceHref, withClause, type HostFilter, type ObserveState } from './observe-host';
 
 const list: ObserveState = {
   ...readState(new URLSearchParams()),
@@ -42,4 +42,25 @@ test('every trace intent opens one encoded tenant path over fixed bounds returni
   expect(url.pathname).toBe('/t/acme%20co/observe/traces/ab%2Fcd');
   expect(Object.fromEntries(url.searchParams)).toEqual({ from: '2026-12-16T03:00:00.000Z', to: '2026-12-16T09:00:00.000Z', back, span: 's1' });
   expect(new URL(traceHref('/t/a', 't', { from: 'f', to: 't' }, '/t/a/observe'), 'http://ui').searchParams.has('span')).toBe(false);
+});
+
+test('excluding a value already included replaces it, so one value is never both kept and excluded', () => {
+  const kept = withClause(list, { column: 'service_name', value: 'api', not: true });
+  expect(kept.where.filter((each) => each.column === 'service_name')).toEqual([{ column: 'service_name', value: 'api', not: true }]);
+  expect(withClause(kept, { column: 'service_name', value: 'api' }).where.filter((each) => each.column === 'service_name')).toEqual([{ column: 'service_name', value: 'api' }]);
+  const stepped = step(list, { name: 'facet.filter', input: { column: 'service_name', value: 'api', not: true } } as never, '');
+  expect('state' in stepped && stepped.state.where).toEqual(kept.where);
+});
+
+test('a malformed WHERE clause still renders as its own text', () => {
+  expect(clauseLabel({ column: 'status', value: 'ok' })).toBe('status = "ok"');
+  expect(clauseLabel({ column: 'status', value: 'ok', not: true })).toBe('status ≠ "ok"');
+  expect(clauseLabel(null as unknown as HostFilter)).toBe('null');
+});
+
+test('a trace link from outside Observe opens the tenant trace page over its bounds and returns to that list', () => {
+  const bounds = { from: '2026-12-16T08:00:00.000Z', to: '2026-12-16T09:00:00.000Z' };
+  const href = new URL(observedTraceHref('/t/a', 't/1', bounds, 's1'), 'http://ui');
+  expect(href.pathname).toBe('/t/a/observe/traces/t%2F1');
+  expect(Object.fromEntries(href.searchParams)).toEqual({ ...bounds, back: `/t/a/observe?from=${encodeURIComponent(bounds.from)}&to=${encodeURIComponent(bounds.to)}`, span: 's1' });
 });

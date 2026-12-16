@@ -19,7 +19,7 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { verifySupport, type VerifyCharts, type VerifyFacets } from '$lib/server/support';
-import { PRESETS, appliedRange, moved, population, readState, stateRange, writeState, zoomed, type ObserveState } from '$lib/observe-host';
+import { PRESETS, appliedRange, clauseLabel, moved, population, readState, stateRange, writeState, zoomed, type ObserveState } from '$lib/observe-host';
 import { pullHref } from '$lib/repositories-host';
 import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs, verifyRails, verifyWhereProblem } from '$lib/verify-host';
 import { boardRevalidation } from '~/lib/revalidate';
@@ -76,7 +76,8 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
   const asked = readState(url.searchParams);
-  const refused = (problem: Problem, range?: AbsoluteRange, state: ObserveState = asked) => ({ tenantKey, state, range, problem, list: undefined, support: undefined });
+  const principal = session.principalId;
+  const refused = (problem: Problem, range?: AbsoluteRange, state: ObserveState = asked) => ({ tenantKey, principal, state, range, problem, list: undefined, support: undefined });
   const unparsed = verifyWhereProblem(url.searchParams);
   if (unparsed) return refused(unparsed);
   const applied = RangeSchema.safeParse(appliedRange(asked));
@@ -98,7 +99,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
         () => ({ problem: wyrdProblem('upstream', 'The section could not be read.') }),
       )
     : undefined;
-  return { tenantKey, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps, support };
+  return { tenantKey, principal, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps, support };
 }
 
 export default function TenantVerify() {
@@ -135,7 +136,7 @@ export default function TenantVerify() {
     return `${base}/verify/support?${search}`;
   };
   const board = useBoard<VerifyFacets & { charts: VerifyCharts }, VerifyFacets>({
-    scope: counts && !data.problem ? `${data.tenantKey}\n${counts}` : undefined,
+    scope: counts && !data.problem ? `${data.tenantKey}\n${data.principal}\n${counts}` : undefined,
     support: () => supportHref(),
     facet: (column) => supportHref(column),
     facets: openedExtras,
@@ -147,9 +148,14 @@ export default function TenantVerify() {
   const support = { value: board.support?.value, problem: board.support?.problem, pending: board.pending };
   const extras = { reads: board.facets };
 
+  // A toggle edits `facets` alone on the URL as it stands, so the list's params keep their order and no loader reruns.
   const toggleExtraFacet = (col: string) => {
-    const open = openFacets.includes(col);
-    navigate(href(current, open ? openFacets.filter((c) => c !== col) : [...openFacets, col]), { replace: true, preventScrollReset: true });
+    const extras: readonly string[] = openedExtras;
+    const opened = extras.includes(col) ? extras.filter((c) => c !== col) : [...extras, col];
+    const next = new URLSearchParams(search);
+    if (opened.length) next.set('facets', opened.join(','));
+    else next.delete('facets');
+    navigate({ search: next.size ? `?${next}` : '' }, { replace: true, preventScrollReset: true });
   };
 
   const zoom = (factor: number) => {
@@ -191,7 +197,7 @@ export default function TenantVerify() {
   // Live holds the list while its reader works with it, keyed by execution; another tenant, population or list choice shows its own.
   const hold = useLiveHold(data.list, {
     live: current.live && !data.problem,
-    scope: `${data.tenantKey}\n${writeState({ ...current, at: undefined, live: false })}`,
+    scope: `${data.tenantKey}\n${data.principal}\n${writeState({ ...current, at: undefined, live: false })}`,
     opened: false,
     keys: (list) => {
       if (list?.result.state !== 'populated') return [];
@@ -211,7 +217,9 @@ export default function TenantVerify() {
   const applyDraft = () => {
     const problem = executionWhereProblem(draft);
     if (problem) return setDraftProblem(problem);
-    go({ ...current, where_sql: draft.trim() });
+    // Applying, even the SQL already applied, clears the last refusal and returns to the first page.
+    setDraftProblem(undefined);
+    go({ ...current, where_sql: draft.trim(), page: undefined });
   };
 
   const totalExecutions = useMemo(() => {
@@ -320,11 +328,11 @@ export default function TenantVerify() {
             <span className="flex flex-1 flex-wrap gap-1.5">
               {current.where.map((f, idx) => (
                 <Link
-                  key={`${f.column}-${idx}`}
+                  key={idx}
                   to={href({ ...current, where: current.where.filter((_, i) => i !== idx) })}
                   className="inline-flex h-5 items-center gap-1 rounded-[2px] bg-[var(--surface-hover)] px-1.5 font-mono text-[11.5px] text-[var(--text)] no-underline hover:text-[var(--declare)]"
                 >
-                  {f.column} = {String(f.value)} ×
+                  {clauseLabel(f)} ×
                 </Link>
               ))}
             </span>

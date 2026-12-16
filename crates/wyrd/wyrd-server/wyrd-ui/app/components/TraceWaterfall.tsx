@@ -14,6 +14,8 @@ interface LiveTraceWaterfallProps {
   pending?: boolean;
   selectedSpanId?: string;
   onSelectSpan: (spanId: string) => void;
+  /** Clear the selected span; given, the toolbar offers it while a span is selected. */
+  onClearSpan?: () => void;
   onFilterAction?: (action: 'include' | 'exclude' | 'logs' | 'trace', value: string) => void;
   /** The detail pane of a host whose spans have no record to read; it replaces the record. */
   detail?: ReactNode;
@@ -82,6 +84,7 @@ export function LiveTraceWaterfall({
   pending = false,
   selectedSpanId,
   onSelectSpan,
+  onClearSpan,
   onFilterAction,
   detail,
   selectFirst = true,
@@ -105,7 +108,8 @@ export function LiveTraceWaterfall({
   const crosshair = useRef<HTMLElement>(null);
   const crossLabel = useRef<HTMLSpanElement>(null);
 
-  const activeSpanId = selectedSpanId ?? waterfall.input.spanId ?? (selectFirst ? spans[0]?.spanId : undefined);
+  // The host's selection is the only one: the span a trace was first read with never returns once cleared.
+  const activeSpanId = selectedSpanId ?? (selectFirst ? spans[0]?.spanId : undefined);
   /** Each span's service, so a row names its service only where it changes from its parent's. */
   const serviceOf = useMemo(() => new Map(spans.map((s) => [s.spanId, s.service])), [spans]);
 
@@ -287,6 +291,15 @@ export function LiveTraceWaterfall({
             </button>
           ))}
         </span>
+        {onClearSpan && selectedSpanId && (
+          <button
+            type="button"
+            onClick={onClearSpan}
+            className={cn(TOOL, 'border-[var(--border)] bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-hover)]')}
+          >
+            Clear selection
+          </button>
+        )}
         <button
           type="button"
           aria-pressed={allOpen}

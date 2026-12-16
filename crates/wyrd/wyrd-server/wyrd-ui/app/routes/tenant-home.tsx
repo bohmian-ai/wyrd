@@ -14,9 +14,9 @@ import {
 import { CARD_KINDS } from 'wyrd-ai-ui/schemas';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { Sparkline } from 'wyrd-ai-ui';
-import { fmtAgo, fmtDuration, fmtNumber, parseInstant } from 'wyrd-ai-ui/format';
+import { fmtAgo, fmtDuration, fmtNumber, fmtShortId, parseInstant } from 'wyrd-ai-ui/format';
 import type { AnalyticsAsset, AnalyticsHome, CardTypes, DashboardExecution } from 'wyrd-ai';
-import { HOME_FAILURES, HOME_RANGE, HOME_STARTERS, keyed, queryHref, readServices, readTrends } from '$lib/overview';
+import { HOME_FAILURES, HOME_RANGE, HOME_SERVICES, HOME_STARTERS, keyed, queryHref, readServices, readTrends } from '$lib/overview';
 import { writeDetail, writeInventory } from '$lib/cards-host';
 import { RANGES, dashboardOf, type Dashboard } from '$lib/dashboards-host';
 import { without } from '$lib/service-charts';
@@ -131,11 +131,15 @@ type Acted = {
 /** A refused Home change: its safe problem under its status, and what the page keeps. */
 const refused = (problem: ShownProblem, kept: Omit<Acted, 'problem'> = {}) => answer<Acted>({ problem, ...kept }, { status: problem.status ?? 400 });
 
-/** Select `dashboard` as Home; a refusal keeps its ID so the page retries this selection alone. */
+/** Select `dashboard` as Home; a refusal or a lost answer keeps its ID so the page retries this selection alone. */
 async function selectHome(session: BrowserSession, dashboard: string) {
-  const response = await session.api('PUT', '/analytics/home', { dashboard_id: dashboard });
-  if (response.ok) return { done: 'Saved your Home charts.' };
-  return refused(await upstreamProblem(response), { unselected: dashboard });
+  try {
+    const response = await session.api('PUT', '/analytics/home', { dashboard_id: dashboard });
+    if (response.ok) return { done: 'Saved your Home charts.' };
+    return refused(await upstreamProblem(response), { unselected: dashboard });
+  } catch (cause) {
+    return refused(safeProblem(cause) as ShownProblem, { unselected: dashboard });
+  }
 }
 
 /**
@@ -239,8 +243,10 @@ export default function TenantHome() {
                   const result = failures.table.result;
                   if (result.state === 'denied' || result.state === 'error' || result.state === 'loading') return <>Failed verifications are unavailable</>;
                   const shown = result.state === 'populated' ? Math.min(result.data.rows.rows.length, HOME_FAILURES) : 0;
+                  // A full sample is the newest failures, not their total, and says so.
                   return shown > 0 ? (
                     <>
+                      {shown === HOME_FAILURES ? 'Latest ' : ''}
                       <span className="text-[var(--danger-text)]">{shown}</span> failed verification{shown === 1 ? '' : 's'} in the last {data.last}
                     </>
                   ) : (
@@ -258,6 +264,7 @@ export default function TenantHome() {
                   const erroring = summary.data.filter((s) => s.errors > 0).length;
                   return (
                     <>
+                      {summary.data.length === HOME_SERVICES ? 'Top ' : ''}
                       {summary.data.length} observed service{summary.data.length === 1 ? '' : 's'}
                       {erroring > 0 ? ` (${erroring} reporting errors)` : ''}
                     </>
@@ -381,27 +388,29 @@ function Failures({ base, failures }: { base: string; failures: Awaited<HomeData
   if (result.state === 'denied' || result.state === 'error') return <Unloaded read={result} />;
   const rows = result.state === 'populated' ? keyed(result.data.rows).slice(0, HOME_FAILURES) : [];
   if (!rows.length) return <Said>No failed verifications recorded in this window.</Said>;
-  const groups = new Map<string, { row: Record<string, unknown>; verifier: string; count: number }>();
+  // Each group keeps every execution it holds, newest first, so each still opens on its own.
+  const groups = new Map<string, { row: Record<string, unknown>; verifier: string; executions: string[] }>();
   for (const row of rows) {
     const verifier = failures.labels[String(row.verifier_card_uid)] ?? String(row.verifier_card_uid);
     const key = [row.service_name, verifier, row.subject_kind, row.subject_name, row.subject_version].map((part) => String(part ?? '')).join('\u0000');
     const hit = groups.get(key);
-    if (hit) hit.count += 1;
-    else groups.set(key, { row, verifier, count: 1 });
+    if (hit) hit.executions.push(String(row.execution_id));
+    else groups.set(key, { row, verifier, executions: [String(row.execution_id)] });
   }
+  const open = (execution: string) => `${base}/verify/executions/${encodeURIComponent(execution)}`;
   return (
     <ul className="m-0 list-none divide-y divide-[var(--border-soft)] p-0" aria-label="Failed executions">
-      {[...groups.values()].map(({ row, verifier, count }) => (
-        <li key={String(row.execution_id)}>
+      {[...groups.values()].map(({ row, verifier, executions: [newest, ...older] }) => (
+        <li key={newest}>
           <Link
-            to={`${base}/verify/executions/${encodeURIComponent(String(row.execution_id))}`}
+            to={open(newest)}
             className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-4 px-4 py-3 text-[var(--text)] no-underline transition-colors hover:bg-[var(--surface-hover)]"
           >
             <div className="min-w-0 space-y-0.5">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge tone="danger">✕ failed</Badge>
                 <span className="text-[13.5px] font-medium text-[var(--text)]">{verifier}</span>
-                {count > 1 && <Badge tone="neutral">{count}×</Badge>}
+                {older.length > 0 && <Badge tone="neutral">{older.length + 1}×</Badge>}
               </div>
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-[var(--muted)]">
                 <span>{String(row.service_name ?? 'unattributed')}</span>
@@ -414,6 +423,16 @@ function Failures({ base, failures }: { base: string; failures: Awaited<HomeData
             </div>
             <span className="font-mono text-[11.5px] tabular-nums text-[var(--muted)]">{fmtAgo(parseInstant(String(row.recorded_at)))}</span>
           </Link>
+          {older.length > 0 && (
+            <p className="m-0 flex flex-wrap gap-2 px-4 pb-3 font-mono text-[11.5px] text-[var(--muted)]">
+              Also
+              {older.map((execution) => (
+                <Link key={execution} to={open(execution)} title={execution} className={TOOL}>
+                  {fmtShortId(execution)}
+                </Link>
+              ))}
+            </p>
+          )}
         </li>
       ))}
     </ul>
@@ -580,6 +599,8 @@ function HomeCharts({ base, charts }: { base: string; charts: Charts }) {
   const selected = 'problem' in charts.selected ? null : charts.selected;
   const asset = selected?.dashboard ?? null;
   const layout: Dashboard = asset ? (dashboardOf(asset) ?? { default_range: HOME_STARTERS.default_range, panels: [] }) : HOME_STARTERS;
+  /** A dashboard created but not selected: until it is selected or Home is reset, no form creates another. */
+  const recovering = Boolean(acted?.unselected);
   /** The conflict still standing: a reload that read a newer revision clears it. */
   const conflict = acted?.conflict && asset && acted.conflict.base === asset.revision ? acted.conflict : undefined;
   const chartQuery = (sql: string, params: readonly unknown[]) => `${base}/query?${new URLSearchParams({ sql, params: JSON.stringify(params), back: base })}`;
@@ -612,7 +633,7 @@ function HomeCharts({ base, charts }: { base: string; charts: Charts }) {
                   <input type="hidden" name="title" value={asset.title} />
                 </>
               )}
-              <Button type="submit" size="xs" disabled={busy || !!conflict} aria-label={`Remove ${panel.title ?? panel.id}`}>
+              <Button type="submit" size="xs" disabled={busy || !!conflict || recovering} aria-label={`Remove ${panel.title ?? panel.id}`}>
                 Remove {panel.title ?? panel.id}
               </Button>
             </fetcher.Form>

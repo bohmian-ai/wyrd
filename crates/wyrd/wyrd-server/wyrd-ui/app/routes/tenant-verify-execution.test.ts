@@ -150,7 +150,7 @@ test('execution selections fetch their first missing part', async () => {
   answers['verification.get_execution_details'] = () => refused(403, 'WYRD_AUTH_403_FORBIDDEN');
   const denied = await load('?details=1');
   expect(denied.data.result?.state === 'populated' && denied.data.result.data.details?.state).toBe('denied');
-  expect(await rereads('?details=1', '?details=1&tab=artifacts')).toBe(false);
+  expect(await rereads('?details=1', '?details=1&tab=requirements')).toBe(false);
 
   // Without a readable definition the recorded progress names the steps.
   answers['cards.get_by_ref'] = () => refused(404, 'WYRD_CARDS_404_CARD_NOT_FOUND');
@@ -186,4 +186,21 @@ test('details=0 survives both codecs', async () => {
   expect(read).toEqual({ executionId: ID, node: 'step:a', details: false });
   expect(writeExecution(read as never)).toBe('?node=step%3Aa&details=0');
   expect(readExecution(ID, new URLSearchParams('details=1')).details).toBe(true);
+});
+
+test('a link to the Artifacts tab reads the retained outputs at once', async () => {
+  expect((await load('?tab=artifacts')).reads).toEqual(['verification.list_publications']);
+  expect((await load('?tab=artifacts&node=step:draft')).reads).toEqual(['verification.list_invocations', 'verification.list_publications']);
+  expect(await rereads('', '?tab=artifacts')).toBe(true);
+  expect(await rereads('?node=outputs', '?tab=artifacts')).toBe(false);
+});
+
+test('Back to details=0 hides the details an earlier link read', async () => {
+  const { executionShown } = await import('$lib/verify-host');
+  const { data } = await load('?details=1');
+  expect(await rereads('?details=1', '?details=0')).toBe(false);
+  const read = data.result?.state === 'populated' ? data.result.data : undefined;
+  expect(read?.details).toBeDefined();
+  expect(executionShown(read!, false).details).toBeUndefined();
+  expect(executionShown(read!, undefined)).toBe(read);
 });

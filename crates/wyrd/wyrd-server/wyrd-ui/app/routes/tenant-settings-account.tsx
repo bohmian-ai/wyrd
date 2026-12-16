@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
+import { Form, Link, Navigate, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
 import { isHttpError } from '$lib/server/http';
 import type { CredentialList } from 'wyrd-ai';
 import { call, id, read, settle } from '$lib/server/admin';
@@ -119,8 +119,18 @@ const STAMP = cn(TD, 'whitespace-nowrap font-mono text-[12px] text-[var(--muted)
 /** Your account: how you sign in, your password, recovery email and own API keys, and this browser's session. */
 export default function TenantSettingsAccount() {
   const loaded = useLoaderData<typeof loader>();
-  // Only the keys-only fetch answers a bare page; the route's own load always reads the whole account.
-  const data = loaded as Exclude<typeof loaded, { page: unknown }>;
+  const { pathname, search } = useLocation();
+  if ('page' in loaded) {
+    // A link or reload naming the keys-only read lands on the whole account at the same key page.
+    const query = new URLSearchParams(search);
+    query.delete(KEYS_ONLY);
+    return <Navigate replace to={`${pathname}${query.size ? `?${query}` : ''}`} />;
+  }
+  return <Account data={loaded} />;
+}
+
+/** The whole account page, from the route's own load. */
+function Account({ data }: { data: Exclude<ReturnType<typeof useLoaderData<typeof loader>>, { page: unknown }> }) {
   const form = useActionData<typeof action>() as Acted | undefined;
   const { pathname, search } = useLocation();
   const navigation = useNavigation();

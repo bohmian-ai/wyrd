@@ -149,6 +149,17 @@ export function readState(params: Params): ObserveState {
   };
 }
 
+/**
+ * A WHERE chip's text: the column, `=` or `≠` for an exclusion, and the JSON
+ * value. A malformed clause, which every panel schema refuses, shows as its
+ * own JSON, so a refused URL still renders the filters it named.
+ */
+export function clauseLabel(clause: HostFilter): string {
+  const each: unknown = clause;
+  if (typeof each !== 'object' || each === null) return JSON.stringify(each) ?? String(each);
+  return `${clause.column} ${clause.not ? '≠' : '='} ${JSON.stringify(clause.value)}`;
+}
+
 /** Write the state as search params, omitting defaults so links stay short. */
 export function writeState(state: ObserveState): URLSearchParams {
   const params = new URLSearchParams();
@@ -299,6 +310,15 @@ export function zoomed(state: ObserveState, from: number, to: number): ObserveSt
   return { ...closed(state), from: new Date(from).toISOString(), to: new Date(to).toISOString() };
 }
 
+/**
+ * `state` with nothing open and `clause` applied last: a clause on the same
+ * column and value, included or excluded, is replaced, so a value is never
+ * both kept and excluded.
+ */
+export function withClause(state: ObserveState, clause: HostFilter): ObserveState {
+  return { ...closed(state), where: [...state.where.filter((each) => each.column !== clause.column || each.value !== clause.value), clause] };
+}
+
 /** Where an intent leads: the next Observe state, or the Query inspector's search params. */
 export type HostStep = { readonly state: ObserveState } | { readonly query: URLSearchParams } | { readonly unavailable: string };
 
@@ -314,9 +334,7 @@ export function step(state: ObserveState, intent: ActionIntent, back: string): H
   switch (intent.name) {
     case 'facet.filter':
     case 'record.filter': {
-      const clause: HostFilter = { column: String(input.column), value: input.value as QueryParam, ...(input.not ? { not: true } : {}) };
-      const where = [...state.where.filter((each) => each.column !== clause.column || each.value !== clause.value), clause];
-      return { state: { ...closed(state), where } };
+      return { state: withClause(state, { column: String(input.column), value: input.value as QueryParam, ...(input.not ? { not: true } : {}) }) };
     }
     case 'chart.range':
       return { state: zoomed(state, Date.parse(String(input.from)), Date.parse(String(input.to))) };
@@ -376,6 +394,11 @@ export function traceHref(base: string, traceId: string, bounds: { readonly from
   const params = new URLSearchParams({ from: bounds.from, to: bounds.to, back });
   if (span) params.set('span', span);
   return `${base}/observe/traces/${encodeURIComponent(traceId)}?${params}`;
+}
+
+/** The tenant trace page over `bounds` for a link from outside Observe: it returns to Observe's trace list over the same bounds. */
+export function observedTraceHref(base: string, traceId: string, bounds: { readonly from: string; readonly to: string }, span?: string): string {
+  return traceHref(base, traceId, bounds, `${base}/observe?${new URLSearchParams({ from: bounds.from, to: bounds.to })}`, span);
 }
 
 /** The log key a `log` search param names, as the record read validates it: its JSON, else the raw text. */

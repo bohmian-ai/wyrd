@@ -38,6 +38,7 @@ beforeEach(() => {
 
 test('account reads no access counts', async () => {
   expect(await layout.loader(args('/t/acme/settings/account'))).toEqual({ tenantKey: 'acme', counts: null });
+  expect(await layout.loader(args('/t/acme/settings/account/'))).toEqual({ tenantKey: 'acme', counts: null });
   expect(reads).toEqual([]);
   expect(await layout.loader(args('/t/acme/settings/people'))).toEqual({ tenantKey: 'acme', counts: { people: 3, services: 1, roles: 4 } });
   expect(reads).toEqual(['/access/counts']);
@@ -54,6 +55,7 @@ test('gateway paging and expiration changes keep the counts', () => {
   expect(revalidates('/t/acme/settings/gateway', posted('/t/acme/settings/gateway?tab=controls', 'more'))).toBe(false);
   expect(revalidates('/t/acme/settings/expiration', posted('/t/acme/settings/expiration', 'set'))).toBe(false);
   expect(revalidates('/t/acme/settings/expiration', posted('/t/acme/settings/expiration', 'clear'))).toBe(false);
+  expect(revalidates('/t/acme/settings/expiration/', posted('/t/acme/settings/expiration/', 'clear'))).toBe(false);
   expect(revalidates('/t/acme/settings/gateway', posted('/t/acme/settings/gateway', 'limits'))).toBe(true);
   expect(revalidates('/t/acme/settings/people', posted('/t/acme/settings/people', 'more'))).toBe(true);
   expect(revalidates('/t/acme/settings/gateway', { nextUrl: new URL('http://ui.test/t/acme/settings/gateway?tab=controls') })).toBe(false);

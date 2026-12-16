@@ -13,9 +13,12 @@ import { frozenWindow, loadModels, loadPanels, rangeOf, type ModelKey, type Mode
 
 vi.mock('$lib/gateway', async (original) => ({ ...(await original<typeof import('$lib/gateway')>()), loadPanels: vi.fn(), loadModels: vi.fn() }));
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => ({}) }));
+/** The administration view the next Overview load reads; a test holds or refuses it. */
+let overviewView: () => Promise<unknown>;
+const VIEW = { recording: { staged: 0, dropped: 0, last_staged_at: null, last_dropped_at: null, last_drop_reason: null }, deployments: [], next: null };
 vi.mock('$lib/server/admin', async (original) => ({
   ...(await original<typeof import('$lib/server/admin')>()),
-  read: async () => ({ recording: { staged: 0, dropped: 0, last_staged_at: null, last_dropped_at: null, last_drop_reason: null }, deployments: [], next: null }),
+  read: () => overviewView(),
 }));
 vi.mock('~/server/session', () => ({
   requireTenantSession: async (_tenant: string, request: Request) => ({ session: { tenantKey: 'a', tenantName: 'A', client: () => ({}), api: () => undefined }, url: new URL(request.url) }),
@@ -43,7 +46,7 @@ const pageOf = (cursor: { after: ModelKey } | { before: ModelKey } | null): Mode
     : { rows: Array.from({ length: 50 }, (_, i) => row(i)), next: ['d', 'm49'], previous: null, tokens: null, costs: null };
 
 /** What each Overview load and each model-page read was asked for. */
-let panelReads: { window: Window; deployment: string | null }[] = [];
+let panelReads: { window: Window; deployment: string | null; signal?: AbortSignal }[] = [];
 let modelReads: { window: Window; deployment: string | null; cursor: unknown }[] = [];
 /** The panels and model page the next loads answer; each test holds or refuses some. */
 let panels: () => ReturnType<typeof loadPanels>;
@@ -52,8 +55,9 @@ let models: (cursor: { after: ModelKey } | { before: ModelKey } | null) => Promi
 beforeEach(() => {
   panelReads = [];
   modelReads = [];
-  vi.mocked(loadPanels).mockImplementation((_executor, _range, window, deployment) => {
-    panelReads.push({ window, deployment });
+  overviewView = async () => VIEW;
+  vi.mocked(loadPanels).mockImplementation((_executor, _range, window, deployment, signal) => {
+    panelReads.push({ window, deployment, signal });
     return panels();
   });
   vi.mocked(loadModels).mockImplementation((_executor, window, deployment, cursor) => {
@@ -118,7 +122,7 @@ test('gateway streams siblings and pages a frozen window', async () => {
   const at = router.state.location.search.match(/at=(\d+)/)?.[1];
   expect(at).toBeDefined();
   const window = frozenWindow(rangeOf(null), at!);
-  expect(panelReads).toEqual([{ window, deployment: null }]);
+  expect(panelReads).toEqual([{ window, deployment: null, signal: expect.any(AbortSignal) }]);
   expect(modelReads).toEqual([{ window, deployment: null, cursor: null }]);
 
   // Costs are held: tiles, outcomes, latency and models are already drawn, and costs alone are pending.
@@ -176,4 +180,57 @@ test('one refused or failed panel leaves its siblings', async () => {
   expect(has('models-pending')).toBe(false);
   expect(shown()).toHaveLength(50);
   expect(text('outcomes-problem')).toContain("You can't read Gateway calls");
+});
+
+test('panels cancelled while the administration view is read never reject unobserved, and a refused view stops them', async () => {
+  const { HttpError } = await import('$lib/server/http');
+  const unobserved: unknown[] = [];
+  const listen = (reason: unknown) => unobserved.push(reason);
+  process.on('unhandledRejection', listen);
+  try {
+    const view = held<unknown>();
+    overviewView = () => view.promise;
+    const aborted = () => Promise.reject(new DOMException('aborted', 'AbortError'));
+    panels = () => ({ tiles: aborted(), costs: aborted(), outcomes: aborted(), latency: aborted() });
+    models = () => ok(pageOf(null));
+    const args = { params: { tenantKey: 'a' }, request: new Request(`http://ui/t/a/settings/gateway?at=${Date.now()}`, { signal: new AbortController().signal }), context: {} } as never;
+    const loading = loader(args);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    view.release(VIEW);
+    const data = (await loading) as { tiles: Promise<Read<unknown>> };
+    expect((await data.tiles).problem).not.toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(unobserved).toEqual([]);
+
+    overviewView = () => Promise.reject(new HttpError(403, { code: 'WYRD_AUTHZ_403_FORBIDDEN' }));
+    panels = () => ({ tiles: ok({ requests: 0, failed: 0, refused: 0, unpriced: 0 }), costs: ok([]), outcomes: ok(timeline), latency: ok(timeline) });
+    await loader(args);
+    expect(panelReads.at(-1)?.signal?.aborted).toBe(true);
+  } finally {
+    process.off('unhandledRejection', listen);
+  }
+});
+
+test('paging another window never shows the last window’s model page', async () => {
+  panels = () => ({ tiles: ok({ requests: 51, failed: 0, refused: 0, unpriced: 0 }), costs: ok([]), outcomes: ok(timeline), latency: ok(timeline) });
+  const next = held<Read<ModelPage>>();
+  models = (cursor) => ok(pageOf(cursor));
+  const at = Date.now();
+  const { router, container, shown } = await open(`/t/a/settings/gateway?at=${at}`);
+  await act(async () => (container.querySelector('[data-testid="models-next"]') as HTMLAnchorElement).click());
+  await settle();
+  expect(shown()).toEqual(['m50']);
+
+  await act(async () => void router.navigate(`/t/a/settings/gateway?at=${at - 60_000}`));
+  await settle();
+  expect(shown()).toHaveLength(50);
+  models = (cursor) => (cursor ? next.promise : ok(pageOf(cursor)));
+  await act(async () => (container.querySelector('[data-testid="models-next"]') as HTMLAnchorElement).click());
+  await settle();
+  // This window's next page is read: its first page stays, dimmed, and the last window's page never stands in.
+  expect(shown()).toHaveLength(50);
+  expect(container.querySelector('[data-testid="models"]')?.getAttribute('aria-busy')).toBe('true');
+  await act(async () => next.release({ value: { ...pageOf({ after: ['d', 'm49'] }), rows: [row(77)] }, problem: null }));
+  await settle();
+  expect(shown()).toEqual(['m77']);
 });

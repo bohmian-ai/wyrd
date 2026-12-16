@@ -25,8 +25,11 @@ const answer = (rows: number): QueryResult =>
   }) as never;
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => executor }));
 vi.mock('$lib/server/auth/browser-sessions', () => ({
-  browserSessions: { read: async () => ({ tenantKey: 'acme', tenantName: 'Acme', client: () => ({}), api: async () => Response.json({ items: [] }) }) }
+  browserSessions: { read: async () => ({ tenantKey: 'acme', tenantName: 'Acme', principalId: reader.id, client: () => ({}), api: async () => Response.json({ items: [] }) }) }
 }));
+
+/** The signed-in principal the mocked session answers as. */
+const reader = { id: 'principal-a' };
 
 const PAGE = 'http://ui.test/t/acme/verify';
 const args = (url: string) => ({ params: { tenantKey: 'acme' }, request: new Request(url) }) as never;
@@ -120,4 +123,41 @@ test('selecting a span or opening an Observe facet reruns no loader; a new page 
   expect(revalidates('?signal=logs', '?signal=logs&facets=event_name')).toBe(false);
   expect(revalidates('?trace=t-1', '?trace=t-1&span=s-2')).toBe(false);
   expect(revalidates('?signal=logs', '?signal=logs&after=%5B%22x%22%5D')).toBe(true);
+});
+
+test('the support route validates the population whatever facets it is asked for, before any read', async () => {
+  const where = (clauses: unknown) => `where=${encodeURIComponent(JSON.stringify(clauses))}`;
+  const injected = where([{ column: 'status IS NULL OR true OR status', value: null }]);
+  for (const search of [`${injected}&facets=`, `${injected}&facets=not_a_facet&charts=0`, `${where([null])}&facets=`, `${where([null])}`]) {
+    batches.length = 0;
+    const refused = (await supportLoader(args(`${PAGE}/support?last=1h&${search}`))) as Response;
+    expect(refused.status, search).toBe(400);
+    expect(batches, search).toEqual([]);
+  }
+});
+
+test('a Verify list over a malformed WHERE is refused with its filters intact and reads nothing', async () => {
+  batches.length = 0;
+  const refused = (await loader(args(`${PAGE}?where=${encodeURIComponent('[null]')}`))) as { problem?: { code: string }; state: { where: readonly unknown[] } };
+  expect(refused.problem?.code).toBeDefined();
+  expect(refused.state.where).toEqual([null]);
+  expect(batches).toEqual([]);
+});
+
+test('Verify and Observe name the signed-in principal, so another reader’s board answers never show', async () => {
+  for (const read of [() => loader(args(PAGE)), () => observeLoader(args(OBSERVE))]) {
+    reader.id = 'principal-a';
+    const first = (await read()) as { principal: string };
+    reader.id = 'principal-b';
+    const second = (await read()) as { principal: string };
+    expect([first.principal, second.principal]).toEqual(['principal-a', 'principal-b']);
+  }
+  reader.id = 'principal-a';
+});
+
+test('equal params in another order rerun no loader, so a facet toggle never rereads the list', () => {
+  const revalidates = (from: string, to: string) =>
+    shouldRevalidate({ currentUrl: new URL(`${PAGE}${from}`), nextUrl: new URL(`${PAGE}${to}`), defaultShouldRevalidate: true } as never);
+  expect(revalidates('?last=6h&at=2026-11-24T13%3A00%3A00.000Z&group=run_id', '?group=run_id&last=6h&at=2026-11-24T13%3A00%3A00.000Z&facets=run_id')).toBe(false);
+  expect(revalidates('?last=6h&group=run_id', '?group=subject_name&last=6h')).toBe(true);
 });

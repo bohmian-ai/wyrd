@@ -8,7 +8,7 @@
 import type { ActionIntent } from 'wyrd-ai-ui';
 import type { ExecutionData } from 'wyrd-ai-ui/execution';
 import { SIGNALS, executionWhereProblem, inputProblem, sortColumns, validatePanel, type ExecutionInput, type FacetRailInput, type Problem, type PullRequestRef } from 'wyrd-ai-ui/loaders';
-import { step, type HostStep, type ObserveState } from './observe-host';
+import { observedTraceHref, step, type HostStep, type ObserveState } from './observe-host';
 import { pullHref } from './repositories-host';
 
 /** The columns the Verify rail counts, in rail order. */
@@ -62,10 +62,18 @@ export function verifyWhereProblem(search: URLSearchParams): Problem | undefined
   return message ? inputProblem('Verify', { path: ['where_sql'], message }) : undefined;
 }
 
-/** The facet inputs `verifyInputs` names, each passed through its catalog schema, or the first refusal. */
+/**
+ * The facet inputs `verifyInputs` names, each passed through its catalog
+ * schema, or the first refusal. The population's WHERE clauses and expression
+ * are validated first, whichever facets are asked for, so no facet list,
+ * however empty or unknown, lets an unchecked filter reach a read.
+ */
 export function verifyRails(state: ObserveState, facets?: readonly string[]): FacetRailInput[] | Problem {
+  const inputs = verifyInputs(state, facets);
+  const checked = validatePanel('FacetRail', { signal: 'executions', facets: [VERIFY_OPEN[0]], ...inputs.filter });
+  if ('code' in checked) return checked;
   const rails: FacetRailInput[] = [];
-  for (const facet of verifyInputs(state, facets).facets) {
+  for (const facet of inputs.facets) {
     const rail = validatePanel('FacetRail', facet);
     if ('code' in rail) return rail;
     rails.push(rail.input as FacetRailInput);
@@ -82,6 +90,18 @@ export function verifyStep(state: ObserveState, intent: ActionIntent, back: stri
   const applied = state.where.filter((clause) => clause.column !== input.column || clause.value !== input.value || clause.not);
   if (intent.name === 'facet.filter' && applied.length < state.where.length) return { state: { ...state, where: applied } };
   return step(state, intent, back);
+}
+
+/** How far back an execution's trace link reads: an execution records no times, so its trace is read over Observe's widest preset. */
+const EXECUTION_TRACE_MS = 30 * 24 * 60 * 60 * 1000;
+
+/**
+ * The tenant trace page for a trace an execution names, selecting `span` when
+ * given, over the 30 days ending `now`.
+ */
+// ponytail: fixed 30-day window; bound it by the execution's own times once its status records them.
+export function executionTraceHref(base: string, traceId: string, now: number, span?: string): string {
+  return observedTraceHref(base, traceId, { from: new Date(now - EXECUTION_TRACE_MS).toISOString(), to: new Date(now).toISOString() }, span);
 }
 
 const index = (value: string | null) => (value === null ? null : Number(value));
@@ -129,14 +149,27 @@ export function writeExecution(input: Omit<ExecutionInput, 'executionId'>): stri
  * What the execution page loads for a URL: its selection without the open
  * finding and feedback cursor, which the report reads on its own, and whether
  * a judged pull request execution may open on its report. `details=0` wins
- * over a conflicting `node=report`, and an explicit tab other than Review
- * keeps the report closed.
+ * over a conflicting `node=report`, an explicit tab other than Review
+ * keeps the report closed, and the Artifacts tab reads the retained outputs.
  */
 export function executionLoad(executionId: string, params: URLSearchParams): { input: Record<string, unknown>; report: boolean } {
   const { finding: _finding, feedback: _feedback, ...input } = readExecution(executionId, params);
   if (input.details === false && input.node === 'report') delete input.node;
   const tab = params.get('tab');
+  // The Artifacts tab draws the retained outputs, so a link to it reads their page; a step's selection reads it already.
+  if (tab === 'artifacts' && !String(input.node ?? '').startsWith('step:')) input.node = 'outputs';
   return { input, report: input.details !== false && (tab === null || tab === 'review') };
+}
+
+/**
+ * `data` as a link shows it: `details=0` hides the completed details and
+ * feedback the page read for an earlier link, which Back to it reads nothing
+ * to replace.
+ */
+export function executionShown(data: ExecutionData, details: boolean | undefined): ExecutionData {
+  if (details !== false) return data;
+  const { details: _details, feedback: _feedback, ...shown } = data;
+  return shown;
 }
 
 /** What one loaded execution says about the reads a selection of it makes. */

@@ -1755,9 +1755,9 @@ test('home streams independent results and links exact records', async () => {
     // One section fails at a time; it names its own problem, its summary never reads as healthy, and its siblings stay.
     const failures = (sql: string) => /\bverdict\b/.test(sql) && !sql.includes('date_bin');
     const cases = [
-      { name: 'inventory', status: 403, refuses: (method: string, path: string) => method === 'GET' && inventoryPath.test(path), shows: 'Cards unavailable', never: /\d+ registered cards/, keeps: ['aria-label="Failed executions"', 'aria-label="Observed services"'] },
-      { name: 'services', status: 403, refuses: (_: string, path: string, sql: string) => path.startsWith('/v1/query') && sql.includes(S7_SERVICES), shows: 'Services unavailable', never: /\d+ observed services?/, keeps: ['aria-label="Failed executions"', 'aria-label="Cards by kind"'] },
-      { name: 'failures', status: 500, refuses: (_: string, path: string, sql: string) => path.startsWith('/v1/query') && failures(sql), shows: 'Failed verifications are unavailable', never: /No failed verifications|failed verifications? in the last/, keeps: ['aria-label="Observed services"', 'aria-label="Cards by kind"'] },
+      { name: 'inventory', status: 403, refuses: (method: string, path: string) => method === 'GET' && inventoryPath.test(path), shows: 'No access to Cards', never: /\d+ registered cards/, keeps: ['aria-label="Failed executions"', 'aria-label="Observed services"'] },
+      { name: 'services', status: 403, refuses: (_: string, path: string, sql: string) => path.startsWith('/v1/query') && sql.includes(S7_SERVICES), shows: 'No access to Services', never: /\d+ observed services?/, keeps: ['aria-label="Failed executions"', 'aria-label="Cards by kind"'] },
+      { name: 'failures', status: 500, refuses: (_: string, path: string, sql: string) => path.startsWith('/v1/query') && failures(sql), shows: 'Failed verifications could not be read', never: /No failed verifications|failed verifications? in the last/, keeps: ['aria-label="Observed services"', 'aria-label="Cards by kind"'] },
       { name: 'selection', status: 403, refuses: (method: string, path: string) => method === 'GET' && selection.test(path), shows: 'Reset to starters', never: /Service operations · per bucket/, keeps: ['aria-label="Failed executions"', 'aria-label="Observed services"', 'aria-label="Cards by kind"'] },
     ];
     for (const each of cases) {

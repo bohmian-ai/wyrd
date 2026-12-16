@@ -211,8 +211,12 @@ export default function TenantVerify() {
   // Back and Forward restore the entry's applied SQL, even when it equals the last one; Live's in-place refreshes keep the edit.
   const [draft, setDraft] = useState(current.where_sql);
   const [draftProblem, setDraftProblem] = useState<string>();
+  // Counts history restores: a POP onto a new entry bumps it, an in-place replace only records the entry.
   const { key: entry } = useLocation();
-  const restored = useNavigationType() === 'POP' ? entry : undefined;
+  const popped = useNavigationType() === 'POP';
+  const [seen, setSeen] = useState({ entry, restored: 0 });
+  if (seen.entry !== entry) setSeen({ entry, restored: seen.restored + (popped ? 1 : 0) });
+  const restored = seen.restored;
   useEffect(() => {
     setDraft(current.where_sql);
     setDraftProblem(undefined);

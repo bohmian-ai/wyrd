@@ -50,7 +50,7 @@ let fixtureDir: string;
  * Verifier files, the next Repository revision bound to exactly those on
  * `pull_request`, checks the selected version and bound UIDs, then reviews
  * local pull request #1 under a fresh key. The other commands are independent
- * server reads of one execution.
+ * server reads of one execution; `viewer` creates a tenant-wide viewer User.
  */
 const FIXTURE = String.raw`
 import json
@@ -59,6 +59,7 @@ import tempfile
 from pathlib import Path
 
 from wyrd.cards import Cards
+from wyrd.client import WyrdClient
 from wyrd.github import GithubConnection
 from wyrd.verify import Execution
 
@@ -114,9 +115,27 @@ def setup(spec):
     }
 
 
+def viewer(username, password):
+    import urllib.request
+    import uuid
+
+    client = WyrdClient()
+    body = {"username": username, "password": password, "assignments": [{"role": "viewer", "scope": "all"}]}
+    request = urllib.request.Request(
+        f"{client.server_url}/v1/principals/users",
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"content-type": "application/json", "x-wyrd-access-token": f"Bearer {client.access_token()}", "idempotency-key": str(uuid.uuid4())},
+    )
+    with urllib.request.urlopen(request) as reply:
+        return json.load(reply)
+
+
 command, *arguments = sys.argv[1:]
 if command == "setup":
     out = setup(json.load(sys.stdin))
+elif command == "viewer":
+    out = viewer(arguments[0], arguments[1])
 elif command == "status":
     out = Execution.connect(arguments[0]).status()
 elif command == "invocations":
@@ -176,13 +195,13 @@ afterAll(async () => {
 /** A page signed in to the dev tenant as its development User, recording BFF data requests; `idle` waits for half a second with nothing in flight. */
 type Session = { context: BrowserContext; page: Page; requests: string[]; idle: () => Promise<void> };
 
-async function signedIn(): Promise<Session> {
+async function signedIn(username = 'development', password = 'development-local'): Promise<Session> {
   const context = await chrome.newContext(browserContext);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   await page.goto(`${ORIGIN}/t/${TENANT}/login`, { waitUntil: 'networkidle' });
-  await page.getByLabel('Username').fill('development');
-  await page.getByLabel('Password').fill('development-local');
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(password);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.waitForURL((url) => url.pathname === `/t/${TENANT}`);
   const requests: string[] = [];
@@ -446,7 +465,25 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
     release();
     await ready(async () => (await publications(execution)).items.map((each) => each.name)).toContain('report');
     await session.idle();
+
+    // A tenant viewer's decision on the same occurrence is refused upstream and changes nothing.
+    const viewerName = `spike-viewer-${tag}`;
+    const viewerPassword = `spike-viewer-${randomUUID()}`;
+    await python('viewer', [viewerName, viewerPassword]);
+    const viewer = await signedIn(viewerName, viewerPassword);
     let mark = proxy.seen.length;
+    try {
+      const refused = await post(viewer.context, `${base}/approvals/${encodeURIComponent(occurrence.approval_id)}`, JSON.stringify({ decision: 'approved', reason }));
+      expect(refused.status, refused.text).toBe(403);
+      const tried = since(mark).filter((entry) => entry.method === 'POST' && entry.path.includes('/approvals/'));
+      expect(tried.map((entry) => [entry.path, entry.status])).toEqual([[`/v1/verification/executions/${execution}/approvals/${occurrence.approval_id}`, 403]]);
+    } finally {
+      await viewer.context.close();
+    }
+    const untouched = (await status(execution)).approvals!.filter((each) => each.approval_id === occurrence.approval_id);
+    expect(untouched.map((each) => [each.status, each.reason, each.actor_id])).toEqual([['pending', null, null]]);
+
+    mark = proxy.seen.length;
     await approval.getByLabel('Reason (optional)').fill(reason);
     await approval.getByRole('button', { name: 'Approve' }).click();
     await ready(async () => (await status(execution)).approvals?.find((each) => each.approval_id === occurrence.approval_id)?.status).toBe('approved');
@@ -496,7 +533,9 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
     const invocationsPath = new RegExp(`^/v1/verification/executions/${execution}/invocations\\?`);
     proxy.rewrite = (path) => (invocationsPath.test(path) ? path.replace(/([?&])limit=200(?=&|$)/, '$1limit=1') : path);
     try {
-      const [first] = (await invocations(execution, 1)).items;
+      const firstPage = await invocations(execution, 1);
+      expect(firstPage.next_cursor).toBeTruthy();
+      const [first] = firstPage.items;
       const firstNode = `${first.state === 'requirement' ? 'req' : 'step'}:${first.producer.step_id}`;
       const declaration = (step: string) => page.getByRole('tablist', { name: `Step ${step}`, exact: true }).getByRole('tab', { name: 'Declaration' });
       const row = (step: string, producer: Producer) => page.getByRole('region', { name: `Invocations of ${step}`, exact: true }).locator(`tr[data-producer="${where(producer)}"]`);
@@ -516,6 +555,7 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
       await page.getByRole('button', { name: 'Next page of recorded progress' }).click();
       await eventually(() => new URL(page.url()).searchParams.get('invocations')).toBeTruthy();
       const cursor = new URL(page.url()).searchParams.get('invocations')!;
+      expect(cursor).toBe(firstPage.next_cursor);
       await session.idle();
       const paged = page.url();
       expect(since(mark).some((entry) => invocationsPath.test(entry.path) && new URLSearchParams(entry.forwarded!.split('?')[1]).get('cursor') === cursor)).toBe(true);
@@ -547,11 +587,9 @@ test.skipIf(!live)('running approval publication and cursor', async () => {
     await page.goto(`${ORIGIN}${base}?node=step:draft`, { waitUntil: 'load' });
     await session.idle();
     const normal = since(mark).filter((entry) => invocationsPath.test(entry.path));
-    expect(normal.length).toBeGreaterThan(0);
-    for (const entry of normal) {
-      expect(entry.forwarded).toBeUndefined();
-      expect(new URLSearchParams(entry.path.split('?')[1]).get('limit')).toBe('200');
-    }
+    expect(normal).toHaveLength(1);
+    expect(normal[0].forwarded).toBeUndefined();
+    expect(new URLSearchParams(normal[0].path.split('?')[1]).get('limit')).toBe('200');
     expect(await page.getByRole('button', { name: 'Next page of recorded progress' }).count()).toBe(0);
   } finally {
     release();
@@ -631,7 +669,14 @@ test.skipIf(!live)('latest and pinned member cursors', async () => {
       await session.idle();
       expect(since(mark).filter(isHistory)).toEqual([]);
       expect(new URL(page.url()).searchParams.get('set')).toBe(expectedSet);
-      for (const read of childReads(from)) expect(read.get('members')).toBeNull();
+      // The latest review reuses the document's first page; the pinned one reads exactly its first member batch.
+      const firstAgain = childReads(from);
+      if (!pinned) expect(firstAgain).toEqual([]);
+      else {
+        expect(firstAgain).toHaveLength(1);
+        expect(firstAgain[0].get('set')).toBe(setup.generation);
+        expect(firstAgain[0].get('members')).toBeNull();
+      }
     }
   } finally {
     proxy.releaseAll();
@@ -694,7 +739,7 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     expect(feedbackQuery.get('finding')).toBe(openFinding);
     expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toHaveLength(1);
     expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(1);
-    expect(since(mark).filter((entry) => /\/publications\b/.test(entry.path))).toEqual([]);
+    expect(since(mark).filter((entry) => /\/(invocations|publications)\b/.test(entry.path))).toEqual([]);
     mark = proxy.seen.length;
     requests.length = 0;
     await drawer.getByRole('button', { name: 'Close' }).click();
@@ -703,18 +748,29 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     expect(requests).toEqual([]);
     expect(since(mark)).toEqual([]);
 
-    // The execution page's report: select the first finding and save feedback once; it persists across reload.
-    mark = proxy.seen.length;
+    // The execution page's report: one feedback read for the finding it opens on, one more per finding the reader
+    // then selects, and no invocation or publication read; then save feedback once; it persists across reload.
+    const feedbackFor = () => requests.filter((path) => path.startsWith(`/t/${TENANT}/verify/executions/${execution}/feedback.data?`)).map((path) => new URLSearchParams(path.split('?')[1]).get('finding'));
+    const reportMark = proxy.seen.length;
+    mark = reportMark;
+    requests.length = 0;
     await member.getByRole('link', { name: 'Open review report' }).click();
     await eventually(() => new URL(page.url()).searchParams.get('node')).toBe('report');
     expect(new URL(page.url()).pathname).toBe(`/t/${TENANT}/verify/executions/${execution}`);
     await session.idle();
     expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toHaveLength(1);
-    const finding = page.getByRole('navigation', { name: 'Findings' }).locator('[data-finding]').first();
+    const findings = page.getByRole('navigation', { name: 'Findings' });
+    const opened = await findings.locator("[data-finding][aria-current='true']").getAttribute('data-finding');
+    expect(opened).toBeTruthy();
+    expect(feedbackFor()).toEqual([opened]);
+    const finding = findings.locator('[data-finding]').first();
     const findingId = (await finding.getAttribute('data-finding'))!;
     await finding.click();
     await eventually(() => new URL(page.url()).searchParams.get('finding')).toBe(findingId);
     await session.idle();
+    expect(feedbackFor()).toEqual(findingId === opened ? [opened] : [opened, findingId]);
+    expect(calls(since(reportMark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/feedback`))).toHaveLength(feedbackFor().length);
+    expect(since(reportMark).filter((entry) => /\/(invocations|publications)\b/.test(entry.path))).toEqual([]);
     const form = page.locator('[data-feedback-form]');
     const change = page.getByRole('button', { name: 'Change feedback' });
     await eventually(() => form.or(change).count()).toBe(1);
@@ -755,7 +811,10 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     await eventually(() => new URL(page.url()).searchParams.get('group')).toBe('pull_request');
     await session.idle();
     const grouped = queries(mark).filter((entry) => !kind(entry).startsWith('facet:'));
-    expect(grouped.length).toBeGreaterThan(0);
+    expect(grouped.filter((entry) => kind(entry) === 'list')).toHaveLength(1);
+    // The pull request group, read independently of the board: this one pull request, holding exactly this one execution.
+    const [pr] = await rows(context, 'SELECT full_name, pr_number, count(DISTINCT execution_id) AS members FROM bifrost.github.pull_request_reviews WHERE execution_id = $1 GROUP BY full_name, pr_number', [execution]);
+    expect([pr.full_name, Number(pr.pr_number), Number(pr.members)]).toEqual(['bohmian-ai/wyrd-example-py', 1, 1]);
     const plans = [...filtered.map((entry) => ({ label: kind(entry), entry })), ...grouped.map((entry) => ({ label: 'group', entry }))];
     expect(plans.map((each) => each.label).filter((label) => label === 'chart')).toHaveLength(2);
     expect(plans.map((each) => each.label)).toEqual(expect.arrayContaining(['list', 'facet:verdict', 'group']));
@@ -788,23 +847,26 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
       }
       if (label === 'facet:verdict') expect(answer.map((row) => [row.value, Number(Object.values(row)[1])])).toEqual([[verdict, 1]]);
       if (label === 'chart') expect(answer.reduce((sum, row) => sum + Number(row.executions ?? 0), 0)).toBe(1);
+      if (label === 'group' && kind(entry) === 'list') expect(answer.map((row) => [row.execution_id, Number(row.pr_number)]), 'the pull request group holds exactly this execution').toEqual([[execution, Number(pr.pr_number)]]);
     }
 
-    // EXPLAIN each filtered SELECT beside its unfiltered counterpart, outside every counted interval.
+    // EXPLAIN each filtered and grouped SELECT beside its unfiltered counterpart, outside every counted interval: every
+    // scan is bounded, the selected checkpoint joins by result_id, and the expression is applied at a filter or scan.
     const planKey = (entry: Upstream) => {
       const label = kind(entry);
       if (label !== 'chart') return label;
       return entry.sql!.includes('AS place') ? 'chart:verifier' : 'chart:verdict';
     };
     const sorts = (plan: string) => (plan.match(/\b(?:Sort|SortExec|SortPreservingMergeExec):/g) ?? []).length;
-    for (const { label, entry } of plans.filter((each) => each.label !== 'group')) {
+    for (const { label, entry } of plans) {
       const plain = unfiltered.find((each) => planKey(each) === planKey(entry));
       expect(plain, `${label} has an unfiltered counterpart`).toBeTruthy();
       const [narrow, wide] = await Promise.all([rows(context, `EXPLAIN ${entry.sql}`, entry.params ?? []), rows(context, `EXPLAIN ${plain!.sql}`, plain!.params ?? [])]);
       const [narrowPlan, widePlan] = [planOf(narrow), planOf(wide)];
       console.info(`spike EXPLAIN ${label} filtered:\n${narrowPlan}\nunfiltered:\n${widePlan}`);
-      expect(narrowPlan, `${label}: the expression reaches the plan`).toMatch(/execution_id/);
-      for (const bound of ['occurred_at', 'ended_at']) expect(narrowPlan, `${label}: bounded ${bound}`).toContain(bound);
+      expect(narrowPlan, `${label}: the expression is applied at a filter or scan`).toMatch(/(?:predicate=|FilterExec:|Filter:)[^\n]*execution_id/);
+      expect(narrowPlan, `${label}: the selected checkpoint joins by result_id`).toMatch(/(?:Join|Filter)[^\n]*result_id/);
+      for (const bound of ['recorded_at', 'occurred_at', 'ended_at']) expect(narrowPlan, `${label}: bounded ${bound}`).toContain(bound);
       expect(sorts(narrowPlan), `${label}: no added sort`).toBeLessThanOrEqual(sorts(widePlan));
     }
   } finally {

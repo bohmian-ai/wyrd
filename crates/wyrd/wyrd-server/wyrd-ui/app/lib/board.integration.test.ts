@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { pullHref } from '$lib/repositories-host';
 import { LIVE_MS } from './board';
 import { browserContext, kind, launch, userAgent, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
 
@@ -1260,6 +1261,7 @@ test('review opens explicit report and reuses history', async () => {
     await page.goto(`${fixture.origin}/t/${B.key}/repositories/policy/pulls/7`, { waitUntil: 'load' });
     await eventually(() => new URL(page.url()).searchParams.get('repository_id')).toBe('4242');
     await eventually(() => reviews.getByRole('link').count()).toBe(2);
+    const identity = { host: new URL(page.url()).searchParams.get('host')!, repository_id: '4242' };
     requests.length = 0;
     await board.idle();
     expect(proxy.seen.slice(mark).filter(s3History)).toHaveLength(1);
@@ -1329,6 +1331,23 @@ test('review opens explicit report and reuses history', async () => {
     const page2 = proxy.seen.slice(mark);
     expect(page2.filter((entry) => /\/(details|feedback|publications)\b/.test(entry.path))).toEqual([]);
     expect(page2.filter(s3History)).toEqual([]);
+
+    // Continue the history after the newest of the two reviews, by the history cursor codec: one history read, and only the earlier head.
+    const [newest] = await s5Rows(
+      context,
+      B,
+      'SELECT generation, observed_at FROM bifrost.github.pull_request_reviews WHERE host = $1 AND repository_id = $2 AND pr_number = $3 GROUP BY generation, observed_at ORDER BY observed_at DESC, generation DESC LIMIT 1',
+      [identity.host, identity.repository_id, 7],
+    );
+    expect(String(newest.generation)).toBe(latest);
+    const continued = pullHref(`/t/${B.key}`, { repository: 'policy', number: 7, ...identity, history: [newest.observed_at as string, String(newest.generation)] });
+    mark = proxy.seen.length;
+    await open(board, continued);
+    await eventually(() => reviews.getByRole('link').count()).toBe(1);
+    await board.idle();
+    expect(proxy.seen.slice(mark).filter(s3History)).toHaveLength(1);
+    expect(await reviews.getByRole('link').first().innerText()).toContain(fixture.pullHeads[0].slice(0, 7));
+    expect(await reviews.getByRole('link').first().locator('span[title]').first().getAttribute('title')).toBe(older);
   } finally {
     proxy.releaseAll();
     await context.close();
@@ -1394,6 +1413,15 @@ test('board support streams once and preserves facet errors', async () => {
     await eventually(() => page.locator('main').innerText()).toContain('alpha-prompt');
     expect(await page.locator('main').innerText()).toContain('Reading timelines…');
     expect(requests.filter((path) => path.includes('/verify/support'))).toEqual([]);
+    // React is live before support is released: the Filters toggle collapses and reopens the rail in client state alone.
+    const filters = page.getByRole('button', { name: /^Filters\b/ });
+    const toggled = requests.length;
+    await filters.click();
+    await eventually(() => filters.getAttribute('aria-expanded')).toBe('false');
+    await filters.click();
+    await eventually(() => filters.getAttribute('aria-expanded')).toBe('true');
+    expect(await page.locator('main').innerText()).toContain('Reading timelines…');
+    expect(requests.slice(toggled)).toEqual([]);
     proxy.releaseAll();
     await eventually(() => page.locator('main').innerText()).toContain('70 in range');
     await board.idle();

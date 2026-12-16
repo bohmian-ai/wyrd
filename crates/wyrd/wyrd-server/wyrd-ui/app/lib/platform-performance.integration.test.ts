@@ -271,6 +271,19 @@ test.skipIf(!live)(
     await page.waitForTimeout(REFRESH_MS + 2_000);
     expect(proxy.seen.slice(idle).map((entry) => entry.path)).toEqual([]);
     expect(backend.queries.length).toBe(asked);
+
+    // Another replica in the same document, then Back: still no telemetry read.
+    const moved = proxy.seen.length;
+    await page.waitForFunction(() => '__reactRouterDataRouter' in globalThis);
+    await page.evaluate((to) => (globalThis as unknown as { __reactRouterDataRouter: { navigate: (to: string) => Promise<void> } }).__reactRouterDataRouter.navigate(to), `${PAGE}&replica=replica-b`);
+    await page.waitForURL((url) => url.searchParams.get('replica') === 'replica-b');
+    await page.getByTestId('perf-unconfigured').waitFor();
+    await page.goBack();
+    await page.waitForURL((url) => !url.searchParams.has('replica'));
+    await page.getByTestId('perf-unconfigured').waitFor();
+    await eventually(() => settled(moved)).toBe(true);
+    expect(telemetry(moved)).toEqual({ status: 0, metrics: 0, traces: 0 });
+    expect(backend.queries.length).toBe(asked);
   },
   120_000
 );

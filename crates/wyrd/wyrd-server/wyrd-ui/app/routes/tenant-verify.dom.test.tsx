@@ -127,6 +127,30 @@ test("Back restores the entry's applied SQL over an invalid draft, and a Live re
   expect(container.querySelector('#verify-where-error')).toBeNull();
 });
 
+test('after Back to a pinned Live window, an invalid draft survives the Live tick and the next pin', async () => {
+  const sql = "verdict = 'failed'";
+  const pinned = `/t/a/verify?where_sql=${encodeURIComponent(sql)}&last=1h&at=2026-12-16T09%3A00%3A00.000Z`;
+  const { container, router } = await render(pinned);
+  const input = () => container.querySelector<HTMLInputElement>('#verify-where')!;
+  await act(async () => router.navigate(`/t/a/verify?where_sql=${encodeURIComponent(sql)}&last=6h`));
+  await settle();
+  await act(async () => router.navigate(-1));
+  await settle();
+  expect(router.state.historyAction).toBe('POP');
+
+  await typeWhere(container, 'verdict =');
+  await act(async () => button(container, 'Apply').click());
+  expect(container.querySelector('#verify-where-error')).not.toBeNull();
+
+  // The Live tick unpins in place, then the next window pins in place: neither is a history restore.
+  await act(async () => router.navigate(`/t/a/verify?where_sql=${encodeURIComponent(sql)}&last=1h`, { replace: true }));
+  await settle();
+  await act(async () => router.navigate(`/t/a/verify?where_sql=${encodeURIComponent(sql)}&last=1h&at=2026-12-16T09%3A01%3A00.000Z`, { replace: true }));
+  await settle();
+  expect(input().value).toBe('verdict =');
+  expect(container.querySelector('#verify-where-error')).not.toBeNull();
+});
+
 test('opening and closing a facet edits only `facets`, keeping the list params in place, and rereads no list', async () => {
   const { container, router } = await render('/t/a/verify?group=run_id&last=6h&at=2026-12-16T09%3A00%3A00.000Z');
   expect(lists).toHaveLength(1);

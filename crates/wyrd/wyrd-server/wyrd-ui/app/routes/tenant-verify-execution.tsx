@@ -1,21 +1,22 @@
 /**
  * One exact verification execution: breadcrumb, refresh, copy link and
- * cancel, then the workbench. The loader reads the execution once, completed
- * details included. The link holds the tab, the selected node, invocation
- * attempt, output and finding, so reload, a copied link and Back restore the
- * same view; changing the selection only navigates and reads nothing again.
- * Refresh rereads recorded state and keeps the view where it is.
+ * cancel, then the workbench. The loader reads the compact status and exact
+ * definition, then only the parts the link selects. The link holds the tab,
+ * the selected node, invocation attempt, output, finding and page cursors, so
+ * reload, a copied link and Back restore the same view. A selection change
+ * reads again only for a part the page has not read yet; Refresh rereads
+ * recorded state and keeps the view where it is.
  */
 import { useRef, useState, type ReactNode } from 'react';
 import { useLoaderData, useNavigate, useRevalidator, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
-import { failed, type ActionIntent, type ActionState } from 'wyrd-ai-ui/contract';
-import { EXECUTION_PAGE, settled } from 'wyrd-ai-ui/execution';
-import { loadPanel, validateIntent, type CardRef, type ExecutionInput, type Problem, type PullRequestRef, type VerificationExecutionProps } from 'wyrd-ai-ui/loaders';
+import type { ActionIntent, ActionState } from 'wyrd-ai-ui/contract';
+import { loadExecution, settled } from 'wyrd-ai-ui/execution';
+import { validateIntent, validatePanel, type CardRef, type ExecutionInput, type Problem, type PullRequestRef } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { writeDetail } from '$lib/cards-host';
 import { pullHref } from '$lib/repositories-host';
-import { readExecution, writeExecution } from '$lib/verify-host';
+import { executionFacts, executionLoad, executionReads, readExecution, writeExecution, type ExecutionFacts } from '$lib/verify-host';
 import { ActionButton, ActionNote, EmptyState } from '~/components/verify/parts';
 import { VerificationExecution, type ExecutionSelection, type ExecutionTab, type InspectorView } from '~/components/verify/VerificationExecution';
 import { requireTenantSession } from '~/server/session';
@@ -25,39 +26,50 @@ import { fmtShortId } from 'wyrd-ai-ui/format';
 /** This page supplies its own breadcrumb, actions and status line. */
 export const handle = OWN_FRAME;
 
-/** The server's answer for an execution that ran directly: it has a result and no queued record, so no recorded progress. */
-const NOT_QUEUED = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
-/** The link parameters that change what the loader reads; every other one only selects what is drawn. */
-const READS = ['invocations', 'publications', 'details'] as const;
-
 /**
- * Read the execution once: status, definition, publications, completed
- * details (unless the link says `details=0`), and recorded progress. The
- * shared loader skips progress for a judged execution, so one further read
- * adds it: the pipeline marks every step and lists its attempts wherever the
- * reader lands. Nothing here depends on the selected node, tab or finding.
+ * Read the execution once through the shared loader: the compact status
+ * first, then the exact definition and whatever the link's selection names.
+ * With no node a judged execution opens on its first failed requirement, or
+ * a pull request execution on its report unless the link chose another tab
+ * or `details=0`. The open finding's feedback is the report's own read.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const executionId = params.executionId ?? '';
   const { session, url } = await requireTenantSession(tenantKey, request);
+  const { input, report } = executionLoad(executionId, url.searchParams);
+  const valid = validatePanel('VerificationExecution', input);
+  if ('code' in valid) return { tenantKey, executionId, problem: valid, result: undefined, input: undefined, report };
   const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
-  const page = Object.fromEntries(['invocations', 'publications'].flatMap((name) => (url.searchParams.get(name) ? [[name, url.searchParams.get(name)]] : [])));
-  const loaded = await loadPanel('VerificationExecution', { executionId, node: 'outputs', ...(url.searchParams.get('details') === '0' ? {} : { details: true }), ...page }, { executor, signal: request.signal });
-  if ('code' in loaded) return { tenantKey, executionId, problem: loaded as Problem, result: undefined };
-  let result = (loaded as VerificationExecutionProps).result;
-  if (result.state === 'populated' && !result.data.invocations) {
-    const [read] = await executor.run([{ op: 'verification.list_invocations', execution_id: executionId, limit: EXECUTION_PAGE }], request.signal);
-    if (read.ok) result = { ...result, data: { ...result.data, invocations: { state: 'populated', data: read.value } } };
-    else if (read.problem.code !== NOT_QUEUED) result = { ...result, data: { ...result.data, invocations: failed(read.problem) } };
-  }
-  return { tenantKey, executionId, problem: undefined, result };
+  const loaded = await loadExecution(valid.input as ExecutionInput, { executor, signal: request.signal, report });
+  return { tenantKey, executionId, problem: undefined, result: loaded.result, input: loaded.input, report };
 }
 
-/** A selection change reads nothing again; a page cursor, an explicit refresh and a write do. */
+/** The facts and parts of the execution the page draws, so a selection change can tell whether it needs a read. */
+let shown: { readonly facts: ExecutionFacts; readonly reads: ReadonlySet<string> } | undefined;
+
+/** Note what `data` read: the page calls this as it draws the loader's answer. */
+export function rememberExecution(data: Awaited<ReturnType<typeof loader>>) {
+  if (data.result?.state !== 'populated' || !data.input) return void (shown = undefined);
+  const facts = executionFacts(data.result.data);
+  shown = { facts, reads: new Set(executionReads(data.input, data.report, facts)) };
+}
+
+/**
+ * Reread only for a part the next selection needs and the page has not read:
+ * a node's first selection, a page cursor, details asked for. A tab, view,
+ * finding or a part already read, including a refused or empty one, reads
+ * nothing again. A write, Refresh and another execution keep the default.
+ */
 export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
   if (formMethod || currentUrl.pathname !== nextUrl.pathname || currentUrl.search === nextUrl.search) return defaultShouldRevalidate;
-  return READS.some((name) => currentUrl.searchParams.get(name) !== nextUrl.searchParams.get(name));
+  const id = decodeURIComponent(nextUrl.pathname.split('/').at(-1) ?? '');
+  if (!shown || shown.facts.executionId !== id) return defaultShouldRevalidate;
+  const { input, report } = executionLoad(id, nextUrl.searchParams);
+  const valid = validatePanel('VerificationExecution', input);
+  if ('code' in valid) return defaultShouldRevalidate;
+  const { reads } = shown;
+  return executionReads(valid.input as ExecutionInput, report, shown.facts).some((read) => !reads.has(read));
 }
 
 const TABS: readonly ExecutionTab[] = ['review', 'pipeline', 'requirements', 'artifacts'];
@@ -68,20 +80,22 @@ export const meta = ({ params }: { params: { executionId?: string } }) => [{ tit
 
 export default function TenantVerifyExecution() {
   const data = useLoaderData<typeof loader>();
+  // Only the browser revalidates; a server render keeps no reader's facts.
+  if (typeof document !== 'undefined') rememberExecution(data);
   const routerNavigate = useNavigate();
   const revalidator = useRevalidator();
   const [params] = useSearchParams();
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const here = `${base}/verify/executions/${encodeURIComponent(data.executionId)}`;
-  /** What the link selects, read from the link alone: the loader never sees it. */
-  const { executionId: _id, details: _details, invocations, publications, ...chosen } = readExecution(data.executionId, params) as unknown as ExecutionInput;
+  /** What the link selects; the tab and view are the host's alone and never reach the loader. */
+  const { executionId: _id, invocations, publications, ...chosen } = readExecution(data.executionId, params) as unknown as ExecutionInput;
   const selection: ExecutionSelection = { ...chosen, tab: among(TABS, params.get('tab')), view: among(VIEWS, params.get('view')) };
-  /** The link for `next`, keeping the page cursors and a `details=0` the reader asked for. */
+  /** The link for `next`, keeping the page cursors and the reader's details choice; an explicit report link drops `details=0`. */
   function linkTo({ tab, view, ...next }: ExecutionSelection, page: Pick<ExecutionInput, 'invocations' | 'publications'> = {}): string {
-    const search = new URLSearchParams(writeExecution({ ...next, invocations, publications, ...page }));
+    const details = 'details' in next ? next.details : selection.details;
+    const search = new URLSearchParams(writeExecution({ ...next, details: next.node === 'report' && details === false ? undefined : details, invocations, publications, ...page }));
     if (tab) search.set('tab', tab);
     if (view) search.set('view', view);
-    if (params.get('details') === '0') search.set('details', '0');
     return search.size ? `${here}?${search}` : here;
   }
   const [actions, setActions] = useState<Record<string, ActionState>>({});
@@ -267,7 +281,7 @@ export default function TenantVerifyExecution() {
       base={here}
       result={data.result}
       selection={selection}
-      detailsOff={params.get('details') === '0'}
+      detailsOff={selection.details === false}
       actions={actions}
       onaction={onaction}
       onselect={(next) => void routerNavigate(linkTo(next), { preventScrollReset: true })}

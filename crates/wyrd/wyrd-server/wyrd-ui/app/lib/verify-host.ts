@@ -6,6 +6,7 @@
  * same exact selection.
  */
 import type { ActionIntent } from 'wyrd-ai-ui';
+import type { ExecutionData } from 'wyrd-ai-ui/execution';
 import { SIGNALS, sortColumns, type ExecutionInput, type PullRequestRef } from 'wyrd-ai-ui/loaders';
 import { step, type HostStep, type ObserveState } from './observe-host';
 import { pullHref } from './repositories-host';
@@ -78,7 +79,7 @@ export function readExecution(executionId: string, params: URLSearchParams): Rec
       node: params.get('node') ?? undefined,
       producer: attempt === null ? undefined : { item_index: index(params.get('item')), iteration_index: index(params.get('iteration')), attempt: Number(attempt) },
       output: params.get('output') ?? undefined,
-      details: params.get('details') === '1' ? true : undefined,
+      details: params.get('details') === '1' ? true : params.get('details') === '0' ? false : undefined,
       finding: params.get('finding') ?? undefined,
       invocations: params.get('invocations') ?? undefined,
       publications: params.get('publications') ?? undefined,
@@ -98,7 +99,7 @@ export function writeExecution(input: Omit<ExecutionInput, 'executionId'>): stri
     params.set('attempt', String(input.producer.attempt));
   }
   if (input.output) params.set('output', input.output);
-  if (input.details) params.set('details', '1');
+  if (input.details !== undefined) params.set('details', input.details ? '1' : '0');
   if (input.finding) params.set('finding', input.finding);
   if (input.invocations) params.set('invocations', input.invocations);
   if (input.publications) params.set('publications', input.publications);
@@ -106,4 +107,67 @@ export function writeExecution(input: Omit<ExecutionInput, 'executionId'>): stri
   if (input.members) params.set('members', String(input.members));
   const search = params.toString();
   return search ? `?${search}` : '';
+}
+
+/**
+ * What the execution page loads for a URL: its selection without the open
+ * finding and feedback cursor, which the report reads on its own, and whether
+ * a judged pull request execution may open on its report. `details=0` wins
+ * over a conflicting `node=report`, and an explicit tab other than Review
+ * keeps the report closed.
+ */
+export function executionLoad(executionId: string, params: URLSearchParams): { input: Record<string, unknown>; report: boolean } {
+  const { finding: _finding, feedback: _feedback, ...input } = readExecution(executionId, params);
+  if (input.details === false && input.node === 'report') delete input.node;
+  const tab = params.get('tab');
+  return { input, report: input.details !== false && (tab === null || tab === 'review') };
+}
+
+/** What one loaded execution says about the reads a selection of it makes. */
+export interface ExecutionFacts {
+  readonly executionId: string;
+  readonly result: boolean;
+  readonly defined: boolean;
+  readonly pull: boolean;
+  /** The first failed requirement, where a link without a node opens. */
+  readonly failed?: string;
+  readonly drift: readonly string[];
+  readonly slots: readonly string[];
+}
+
+/** The facts of `data`, read from its compact status and definition alone. */
+export function executionFacts(data: ExecutionData): ExecutionFacts {
+  const requirements = data.status.result?.outcome.requirements ?? [];
+  const failed = requirements.find((each) => each.outcome === 'failed')?.id;
+  return {
+    executionId: data.status.execution_id,
+    result: Boolean(data.status.result),
+    defined: data.definition.state === 'populated',
+    pull: Boolean(data.status.pull_request),
+    ...(failed ? { failed } : {}),
+    drift: requirements.filter((each) => each.detail?.drift).map((each) => each.id),
+    slots: Object.keys(data.status.group?.sources ?? {}),
+  };
+}
+
+/**
+ * The parts the shared execution loader reads for `input` beyond the status,
+ * definition and review row, one key each with its cursor or exact selector.
+ * Two selections with the same keys read the same data, so moving between
+ * them reads nothing; a key the page has not read yet is its first missing part.
+ */
+export function executionReads(input: ExecutionInput, report: boolean, facts: ExecutionFacts): string[] {
+  const node = input.node ?? (report && facts.pull && facts.result ? 'report' : facts.failed && `req:${facts.failed}`);
+  const [type, id] = (node ?? '').split(/:(.*)/s);
+  const reads: string[] = [];
+  if (!facts.result || type === 'step' || input.invocations || !facts.defined) reads.push(`invocations:${input.invocations ?? ''}`);
+  if (type === 'outputs' || type === 'step') reads.push(`publications:${input.publications ?? ''}`);
+  if (facts.result && (input.details || type === 'report')) reads.push('details');
+  if (type === 'step' && input.producer && input.output) {
+    const { item_index, iteration_index, attempt } = input.producer;
+    reads.push(`publication:${JSON.stringify([id, item_index ?? null, iteration_index ?? null, attempt, input.output])}`);
+  }
+  if (type === 'input') reads.push(facts.slots.includes(id) ? `members:${id}:${input.members ?? 0}` : `inputs:${id}`);
+  if (type === 'req' && facts.drift.includes(id)) reads.push(`drift:${id}`);
+  return reads;
 }

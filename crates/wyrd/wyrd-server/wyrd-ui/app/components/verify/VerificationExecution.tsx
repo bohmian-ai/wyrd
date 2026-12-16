@@ -8,11 +8,11 @@
  * the execution retained. Every part renders or refuses on its own; a refused
  * part never hides another.
  *
- * The page loads the execution once. What the reader selects lives in the
- * link and only chooses what is drawn; the few reads a selection needs on its
- * own (a publication, an input's accepted value, a drift history, a
- * finding's feedback) are fetched on demand and cached by `useResource`.
- * Selection, paging, opening and cancelling are host actions.
+ * The host loads the compact execution and the parts the link selects, and
+ * passes each read part here, read, empty or refused; a part it read is never
+ * read again here. A part the link did not select is read on demand through
+ * `useResource` (a publication preview, a finding's feedback), or by selecting
+ * what needs it. Selection, paging, opening and cancelling are host actions.
  */
 import { useEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from 'react';
 import type { CardTypes } from 'wyrd-ai';
@@ -46,7 +46,7 @@ export type ExecutionTab = 'review' | 'pipeline' | 'requirements' | 'artifacts';
 /** The inspector's tabs. An input and a requirement use `output` (their value or judgment) and `declaration` only. */
 export type InspectorView = 'output' | 'inputs' | 'artifacts' | 'declaration';
 /** What the link selects. Every field is optional; an absent one takes the page's default. */
-export interface ExecutionSelection extends Pick<ExecutionInput, 'node' | 'producer' | 'output' | 'finding' | 'feedback' | 'members'> {
+export interface ExecutionSelection extends Pick<ExecutionInput, 'node' | 'producer' | 'output' | 'details' | 'finding' | 'feedback' | 'members'> {
   readonly tab?: ExecutionTab;
   readonly view?: InspectorView;
 }
@@ -172,6 +172,11 @@ const nodeHref = (base: string, node: string, members?: number) => `${base}/node
 /** What an input node reads on its own: a session source's pinned members, or the accepted value when completed details do not carry it. */
 function FetchedInput({ base, slot, members: offset, final, actions = {}, onaction }: { base: string; slot: string; members?: number; final: boolean } & ActionProps) {
   const { data } = useResource<NodeRead>(nodeHref(base, `input:${slot}`, offset), { keep: (read) => final && !read.problem, auto: true });
+  return <InputRead base={base} slot={slot} data={data} actions={actions} onaction={onaction} />;
+}
+
+/** An input node's own read, from the host's load or {@link FetchedInput}; pending until it arrives. */
+function InputRead({ base, slot, data, actions = {}, onaction }: { base: string; slot: string; data: NodeRead | undefined } & ActionProps) {
   const off = (name: string) => !onaction || actions[name]?.state === 'pending' || actions[name]?.state === 'unavailable';
   if (!data)
     return (
@@ -303,7 +308,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
   /** Where the pipeline opens: the first failed node, else the first step, else the first requirement. The inspector is never empty. */
   const failing = states ? order.find((key) => FAILED.includes(states[key]?.value ?? '')) : judgedAll.find((each) => each.outcome === 'failed') && `req:${judgedAll.find((each) => each.outcome === 'failed')?.id}`;
   const opening = failing ?? order.find((key) => key.startsWith('step:')) ?? order.find((key) => key.startsWith('req:')) ?? order[0];
-  const node = selection.node?.includes(':') ? selection.node : (opening ?? '');
+  // `none` is an explicit deselection: no node opens in its place.
+  const node = selection.node === 'none' ? '' : selection.node?.includes(':') ? selection.node : (opening ?? '');
   const [type, id] = node.split(/:(.*)/s) as [keyof typeof WORDS | '', string];
 
   const review = details?.review ?? undefined;
@@ -471,18 +477,27 @@ export function VerificationExecution({ executionId, base, result, selection, de
             </button>
           )}
         </div>
-        <PublicationPreview base={base} summary={each} open={named} />
+        {named && data.publication && (data.publication.state !== 'populated' || data.publication.data.kind === 'json') ? (
+          (refused(data.publication, 'Output') ?? <PayloadView value={data.publication.state === 'populated' && data.publication.data.kind === 'json' ? data.publication.data.value : null} />)
+        ) : (
+          <PublicationPreview base={base} summary={each} open={named && !data.publication} />
+        )}
       </div>
     );
   };
 
   /** What completed details say when they hold nothing to draw here. */
-  const noDetails = detailsOff ? (
-    <p className="hint">Completed details are turned off for this link (details=0).</p>
-  ) : data.details ? (
+  const readDetails = status.result ? (
+    <button type="button" className="open" onClick={() => onselect({ ...selection, details: true })}>
+      Read completed details
+    </button>
+  ) : null;
+  const noDetails = data.details ? (
     refused(data.details, 'Completed details')
+  ) : detailsOff ? (
+    <p className="hint">Completed details are turned off for this link (details=0). {readDetails}</p>
   ) : (
-    <p className="hint">Completed details were not read.</p>
+    <p className="hint">Completed details were not read. {readDetails}</p>
   );
 
   const kind = type === 'input' ? 'input' : type === 'step' ? (graph?.steps.find((each) => each.key === node)?.kind ?? 'step') : type === 'req' ? (requirementRows.find((each) => each.key === node)?.kind || 'requirement') : 'task';
@@ -503,6 +518,12 @@ export function VerificationExecution({ executionId, base, result, selection, de
   const view = views.some((each) => each.id === wantedView) ? wantedView : 'output';
   const declaration = block !== undefined ? <Code text={fmtYaml(block)} language="yaml" label="Declaration" /> : <p className="hint">{definition ? 'The Verifier declares nothing under this name.' : 'The declaration needs the Verifier definition, which is not available.'}</p>;
 
+  /** A step the link does not name yet: selecting it reads its attempts and retained outputs. */
+  const readStep = (
+    <button type="button" className="open" onClick={() => select({ node })}>
+      Read this step's invocations and outputs
+    </button>
+  );
   let content: ReactNode = null;
   if (type === 'step') {
     const record = completed?.steps.find((each) => each.id === id);
@@ -601,7 +622,9 @@ export function VerificationExecution({ executionId, base, result, selection, de
           <p className="hint">{attempt ? 'This invocation retained no artifact. Its returned value is under Output.' : 'No invocation of this step is recorded, so it retained no artifact.'}</p>
         ) : data.publications ? (
           refused(data.publications, 'Retained outputs')
-        ) : null
+        ) : (
+          readStep
+        )
       ) : (
         <>
           {declaration}
@@ -634,8 +657,10 @@ export function VerificationExecution({ executionId, base, result, selection, de
                   </tbody>
                 </table>
               </div>
+            ) : !data.invocations ? (
+              readStep
             ) : (
-              data.invocations?.state !== 'error' && data.invocations?.state !== 'denied' && <p className="hint">{final ? 'No invocation of this step was recorded.' : 'No invocation of this step is recorded yet.'}</p>
+              data.invocations.state === 'populated' && <p className="hint">{final ? 'No invocation of this step was recorded.' : 'No invocation of this step is recorded yet.'}</p>
             )}
           </div>
           {record?.provenance && (
@@ -719,7 +744,12 @@ export function VerificationExecution({ executionId, base, result, selection, de
                       </ul>
                     </div>
                   )}
-                  {each.detail?.drift && <DriftEvidence base={base} requirement={each.id} final={final} report={each.detail.drift} executionId={executionId} />}
+                  {each.detail?.drift &&
+                    (data.drift ? (
+                      <DriftView report={each.detail.drift} context={data.drift} executionId={executionId} />
+                    ) : (
+                      <DriftEvidence base={base} requirement={each.id} final={final} report={each.detail.drift} executionId={executionId} />
+                    ))}
                 </div>
               );
             })
@@ -745,6 +775,8 @@ export function VerificationExecution({ executionId, base, result, selection, de
   } else if (type === 'input') {
     const readers = [...waits].filter(([, slots]) => slots.includes(id)).map(([task]) => (graph?.requirements.some((each) => each.id === task) ? `${task} is judged` : `${task} starts`));
     const source = status.group?.sources?.[id] !== undefined;
+    /** The host already read this input: its member page, or its accepted value. */
+    const loadedInput: NodeRead | undefined = source ? data.members && { members: data.members } : data.inputs && { inputs: data.inputs };
     content =
       view === 'declaration' ? (
         declaration
@@ -758,7 +790,12 @@ export function VerificationExecution({ executionId, base, result, selection, de
           {!source && completed?.evidence[id] !== undefined ? (
             <AcceptedInput base={base} slot={id} value={completed.evidence[id]} actions={actions} onaction={onaction} />
           ) : (
-            !missing.includes(id) && <FetchedInput key={`${id}/${selection.members ?? 0}`} base={base} slot={id} members={selection.members} final={final} actions={actions} onaction={onaction} />
+            !missing.includes(id) &&
+            (loadedInput ? (
+              <InputRead base={base} slot={id} data={loadedInput} actions={actions} onaction={onaction} />
+            ) : (
+              <FetchedInput key={`${id}/${selection.members ?? 0}`} base={base} slot={id} members={selection.members} final={final} actions={actions} onaction={onaction} />
+            ))
           )}
         </>
       );
@@ -988,7 +1025,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
         </p>
       ) : null}
 
-      <Tabs label="Execution views" tabs={tabs} value={tab} onChange={(next) => onselect({ ...selection, tab: next })} />
+      <Tabs label="Execution views" tabs={tabs} value={tab} onChange={(next) => onselect({ ...selection, tab: next, ...(next === 'artifacts' && !data.publications ? { node: 'outputs' } : {}) })} />
 
       {tab === 'review' && details && (
         <CodeReviewReport
@@ -1146,7 +1183,11 @@ export function VerificationExecution({ executionId, base, result, selection, de
               <p className="hint">No artifact is retained for this execution.</p>
             ) : data.publications ? (
               refused(data.publications, 'Retained outputs')
-            ) : null}
+            ) : (
+              <button type="button" className="open" onClick={() => onselect({ ...selection, tab: 'artifacts', node: 'outputs' })}>
+                Read retained outputs
+              </button>
+            )}
             {data.publications?.state === 'populated' && data.publications.data.next_cursor && (
               <button type="button" className="open more" disabled={off('execution.page')} onClick={() => onaction?.({ name: 'execution.page', input: { publications: data.publications?.state === 'populated' ? data.publications.data.next_cursor : undefined } })}>
                 Next page of artifacts

@@ -5,8 +5,8 @@
  * view; the plain link follows the latest review. A member opens its exact
  * execution page, where its review report is read.
  */
-import { useState } from 'react';
-import { Outlet, redirect, useLoaderData, useNavigate, useRouteLoaderData } from 'react-router';
+import { useEffect, useState } from 'react';
+import { Outlet, redirect, useLoaderData, useNavigate, useRevalidator, useRouteLoaderData } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import type { ActionIntent, ActionState, CardRef, QueryParam } from 'wyrd-ai-ui/contract';
 import { loadReview, loadReviewHistory, resolveRepository, reviewSets, validateIntent, validatePanel, type ReviewSetsInput } from 'wyrd-ai-ui/loaders';
@@ -76,6 +76,17 @@ export const meta = ({ params }: { params: { name?: string; number?: string } })
 export default function TenantRepositoryPr() {
   const data = useLoaderData<typeof loader>();
   const pinned = useRouteLoaderData<typeof reviewLoader>('routes/tenant-repository-pr-review') ?? undefined;
+  /**
+   * Either route is held while the other rereads, so after another tab signs
+   * in as someone else the history and the pinned review can name different
+   * viewers. Neither is shown beside the other then: the page draws no
+   * reviews until both are read again as the session's viewer.
+   */
+  const mixed = Boolean(pinned) && pinned?.viewer !== data.viewer;
+  const revalidator = useRevalidator();
+  useEffect(() => {
+    if (mixed) void revalidator.revalidate();
+  }, [mixed]);
   const navigate = useNavigate();
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const [actions, setActions] = useState<Record<string, ActionState>>({});
@@ -83,6 +94,7 @@ export default function TenantRepositoryPr() {
   // The pinned review, else the latest one the history selected.
   const shown = pinned ?? data.reviews?.latest;
   const view =
+    !mixed &&
     data.reviews &&
     reviewSets(
       {

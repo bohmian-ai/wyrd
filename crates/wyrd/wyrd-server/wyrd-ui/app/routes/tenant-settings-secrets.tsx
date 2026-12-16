@@ -190,6 +190,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   ]);
   return {
     tenant: { key: session.tenantKey, name: session.tenantName },
+    viewer: session.principalId,
     secrets: results.flatMap((result) => result.rows),
     next: paging,
     problems: results.flatMap(({ owner, problem }) => (problem ? [{ owner, label: OWNERS[owner], problem }] : [])),

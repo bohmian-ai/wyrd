@@ -10,13 +10,15 @@ import { Form, Outlet, RouterProvider, createMemoryRouter, redirect, useOutletCo
 import { afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import * as loaders from 'wyrd-ai-ui/loaders';
 import type { ShellContext } from '~/components/Shell';
-import TenantLayout from './tenant-layout';
+import TenantLayout, { shouldRevalidate as shellRevalidates } from './tenant-layout';
 import { shouldRevalidate as cardsRevalidates } from './tenant-cards-detail';
 import { shouldRevalidate as pullRevalidates } from './tenant-repository-pr';
 import { shouldRevalidate as pinnedRevalidates } from './tenant-repository-pr-review';
 import { shouldRevalidate as settingsRevalidates } from './tenant-settings-layout';
 import { loader as pinnedLoader } from './tenant-repository-pr-review';
 import { loader as accountLoader } from './tenant-settings-account';
+import { loader as peopleLoader } from './tenant-settings-people';
+import { loader as rolesLoader } from './tenant-settings-roles';
 import { loader as verifyLoader } from './tenant-verify';
 
 /** Who the session cookie signs in as; the real page loaders under test read it through the session. */
@@ -158,6 +160,8 @@ async function mount(path: string, viewer = 'principal-1') {
       {
         path: '/t/:tenantKey',
         Component: TenantLayout,
+        // The shell's own read stays settled within a tenant, as the real route's does.
+        shouldRevalidate: shellRevalidates,
         loader: ({ params }) => ({ tenant: { key: params.tenantKey, name: TENANTS[params.tenantKey ?? ''] }, me: { name: 'Ada Lovelace', detail: null }, principalId: session.viewer }),
         children: [
           ...RECORDS.map(({ path, loader, shouldRevalidate, children }) => ({
@@ -187,6 +191,8 @@ async function mount(path: string, viewer = 'principal-1') {
                 Component: AccountSession,
               },
               { path: 'gateway', loader: reading(() => ({})) as never, Component: () => null },
+              { path: 'people', loader: peopleLoader as never, Component: () => null },
+              { path: 'roles', loader: rolesLoader as never, Component: () => null },
               { path: '*', Component: () => null },
             ],
           },
@@ -478,9 +484,11 @@ test("a Run loaded for one viewer never enters another viewer's Recent", async (
   expect(tab.recent()).toEqual(['churn@1 · Run r1']);
 });
 
-test('paging Account or changing a Gateway tab under the held Settings read reconciles the viewer', async () => {
+test('paging Account, People or Roles or changing a Gateway tab under the held Settings read reconciles the viewer', async () => {
   for (const [first, next] of [
     ['/t/acme/settings/account', '/t/acme/settings/account?after=k1'],
+    ['/t/acme/settings/people', '/t/acme/settings/people?after=p1'],
+    ['/t/acme/settings/roles', '/t/acme/settings/roles?after=r1'],
     ['/t/acme/settings/gateway?tab=overview', '/t/acme/settings/gateway?tab=controls'],
   ]) {
     const tab = await mount(`/t/acme/verify/executions/${EXECUTION}`);

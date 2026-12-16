@@ -32,10 +32,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       read<CardTypes.PrincipalPage>(session, `/principals?kind=service&limit=100${after ? `&after=${encodeURIComponent(after)}` : ''}`),
       person ? account(session, person, url.searchParams.get('grants')) : null,
     ]);
-    return { tenant: session.tenantName, services: { ...page, selected }, problem: null };
+    return { tenant: session.tenantName, viewer: session.principalId, services: { ...page, selected }, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant: session.tenantName, services: null, problem: safeProblem(cause) as ShownProblem };
+    return { tenant: session.tenantName, viewer: session.principalId, services: null, problem: safeProblem(cause) as ShownProblem };
   }
 }
 

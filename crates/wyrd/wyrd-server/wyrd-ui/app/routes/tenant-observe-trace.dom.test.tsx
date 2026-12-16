@@ -128,6 +128,7 @@ async function mount(search: string, refused: string[] = []) {
         children: [
           { path: 'observe/traces/:traceId', loader: traceRead, shouldRevalidate, Component: TenantObserveTrace },
           { path: 'observe/span', loader: spanRead },
+          { path: 'observe', Component: () => null },
         ],
       },
     ],
@@ -135,9 +136,12 @@ async function mount(search: string, refused: string[] = []) {
   );
   const root = createRoot(document.body.appendChild(document.createElement('div')));
   mounted.push(root);
-  /** What every committed render showed: whether the trace's inspector was drawn, and what Recent listed. */
-  const renders: { inspector: boolean; recent: (string | null)[] }[] = [];
-  const commit = () => renders.push({ inspector: Boolean(document.querySelector('[aria-label="Inspector"]')), recent: recent() });
+  /** What every committed render showed: the trace's inspector and its text, and what Recent listed. */
+  const renders: { inspector: boolean; detail: string; recent: (string | null)[] }[] = [];
+  const commit = () => {
+    const shown = document.querySelector('[aria-label="Inspector"]');
+    renders.push({ inspector: Boolean(shown), detail: shown?.textContent ?? '', recent: recent() });
+  };
   await act(async () =>
     root.render(
       <Profiler id="shell" onRender={commit}>
@@ -153,7 +157,9 @@ async function mount(search: string, refused: string[] = []) {
     held = new Promise<void>((resolve) => (release = resolve));
     return () => act(async () => release());
   };
-  return { router, traceRead, spanRead, signInElsewhere, holdTraceReads, renders };
+  /** The session's viewer is refused every span from now on. */
+  const refuse = () => void refused.push(session.viewer);
+  return { router, traceRead, spanRead, signInElsewhere, holdTraceReads, refuse, renders };
 }
 
 /** The labels the shell's Recent lists. */
@@ -249,6 +255,22 @@ test("no render shows the previous viewer's Recent once a span read names the ne
   expect(answered).toBeGreaterThanOrEqual(0);
   // That render, and every one after it, lists nothing of the first viewer's.
   expect(after.slice(answered).flatMap((each) => each.recent)).toEqual([]);
+});
+
+test("a span record kept from an earlier visit never covers the trace's fresh refusal when the trace is reopened", async () => {
+  const trace = `/t/acme/observe/traces/${TRACE}?last=15m`;
+  const page = await mount(`last=15m&span=${ROOT}`);
+  // Selecting another span reads it through the shared span fetcher.
+  await act(async () => page.router.navigate(`${trace}&span=${TOOL}`));
+  expect(inspector().textContent).toContain(`span ${TOOL}`);
+
+  // Leave the trace, lose access, and reopen the same span: the trace's own read refuses it.
+  await act(async () => page.router.navigate('/t/acme/observe?last=15m'));
+  page.refuse();
+  const before = page.renders.length;
+  await act(async () => page.router.navigate(`${trace}&span=${TOOL}`));
+  expect(inspector().textContent).toContain(REFUSED.title);
+  expect(page.renders.slice(before).filter((each) => each.detail.includes(`span ${TOOL}`))).toEqual([]);
 });
 
 test('Thread follows Attributes and links over the fixed window the trace was read in', async () => {

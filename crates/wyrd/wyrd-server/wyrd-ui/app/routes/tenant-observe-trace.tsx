@@ -115,8 +115,16 @@ export default function TenantObserveTrace() {
     next.set('span', spanId);
     setSearchParams(next, { replace: true, preventScrollReset: true });
   };
-  /** A record answered for this trace as this viewer, so one read for another trace or viewer never shows here. */
-  const fetched = spanFetcher.data?.traceId === data.traceId && spanFetcher.data.viewer === viewer ? spanFetcher.data : undefined;
+  /**
+   * The shared span fetcher outlives this page, so it can still hold an
+   * answer from an earlier visit to this trace. Only a span read during this
+   * visit is shown: the trace's fresh read, a refusal included, is never
+   * covered by an older visit's record.
+   */
+  const [earlier] = useState(spanFetcher.data);
+  const visited = spanFetcher.data === earlier ? undefined : spanFetcher.data;
+  /** A record answered during this visit for this trace as this viewer, so one read for another trace or viewer never shows here. */
+  const fetched = visited?.traceId === data.traceId && visited.viewer === viewer ? visited : undefined;
   const loaded = data.viewer === viewer ? data.record : undefined;
   const spanRecord = (fetched?.spanId === selectedSpanId ? fetched?.record : undefined) ?? (data.spanId === selectedSpanId ? loaded : undefined);
   const spanPending = Boolean(selectedSpanId) && !spanRecord;

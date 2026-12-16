@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import type { Executor, QueryParam, WireRequest } from './contract.js';
 import { loadPanel, type LoadContext } from './loaders.js';
-import { loadExecutionCharts, loadExecutionDiscovery } from './observe.js';
+import { loadExecutionCharts, loadExecutionDiscovery, loadRecordTable } from './observe.js';
 
 const RANGE = { from: '2026-12-01T00:00:00.000Z', to: '2026-12-02T00:00:00.000Z' };
 const SERVICE = { column: 'service_name', value: 'support-desk' };
@@ -84,4 +84,24 @@ test('an invalid execution expression is refused before any read, at every entry
   const discovery = await loadExecutionDiscovery({ signal: 'executions', where_sql: bad, facets: ['status'] }, context);
   expect([discovery.facets.result.state, discovery.charts.verdicts.result.state]).toEqual(['error', 'error']);
   expect(sent).toEqual([]);
+});
+
+test('an exactly full first page reached backward reads once, newest first, with no newer page', async () => {
+  // The read runs backward, oldest first: 50 rows from 00:01 to 00:50, none past the page.
+  const minute = (n: number) => `2026-12-01T00:${String(n).padStart(2, '0')}:00.000Z`;
+  const rows = Array.from({ length: 50 }, (_, index) => [minute(index + 1), `e${index + 1}`]);
+  const sent: WireRequest[] = [];
+  const executor: Executor = {
+    run: (async (requests: readonly WireRequest[]) => {
+      sent.push(...requests);
+      return requests.map(() => ({ ok: true, value: { columns: [{ name: 'recorded_at' }, { name: 'execution_id' }], rows, terminal: {} } }));
+    }) as Executor['run']
+  };
+
+  const loaded = await loadRecordTable({ signal: 'executions', before: [minute(51), 'e51'] }, { executor, range: RANGE });
+
+  expect(queries(sent)).toHaveLength(1);
+  if (loaded.result.state !== 'populated') throw new Error(`expected a populated page, got ${loaded.result.state}`);
+  expect(loaded.result.data.rows.rows.map((row) => row[1])).toEqual(Array.from({ length: 50 }, (_, index) => `e${50 - index}`));
+  expect(loaded.result.data.page).toEqual({ older: [minute(1), 'e1'], newer: undefined });
 });

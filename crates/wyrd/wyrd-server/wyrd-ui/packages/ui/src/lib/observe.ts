@@ -2103,12 +2103,12 @@ export async function loadRecordTable(input: RecordTableInput, context: LoadCont
   if ('signal' in input) {
     const limit = input.limit ?? LIST_LIMIT;
     const more = rows.rows.length > limit;
-    // The first page reached backward reads again forward, so it is full.
-    if (input.before && !more) return loadRecordTable({ ...input, before: undefined }, context);
+    // An underfilled first page reached backward reads again forward, so it is full.
+    if (input.before && rows.rows.length < limit) return loadRecordTable({ ...input, before: undefined }, context);
     const at = (row: readonly unknown[] | undefined) => (row ? cursorColumns(input.signal, input.sort).map((column) => row[columnIndex(rows, column)] as QueryParam) : undefined);
     const kept = rows.rows.slice(0, limit);
     rows = { ...rows, rows: input.before ? kept.reverse() : kept };
-    page = { older: more || input.before ? at(rows.rows.at(-1)) : undefined, newer: input.after || input.before ? at(rows.rows[0]) : undefined };
+    page = { older: more || input.before ? at(rows.rows.at(-1)) : undefined, newer: input.after || (input.before && more) ? at(rows.rows[0]) : undefined };
   }
   if (rows.rows.length === 0) {
     const reason = 'sql' in input ? 'The SQL returned no rows in this range.' : emptyList(input.signal, input.where);

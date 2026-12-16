@@ -1770,6 +1770,7 @@ async function s5ScopedViewer() {
     more.searchParams.set('facets', 'verifier_card_uid,subject_name,service_name');
     await route(page, more.pathname + more.search);
     await eventually(() => support.held.length).toBe(1);
+    await support.stop();
 
     // The viewer, by a fresh password sign-in in the same tab.
     await s5SignIn(page, B, username, at);
@@ -1792,7 +1793,6 @@ async function s5ScopedViewer() {
     await viewerSees();
 
     // The full reader's late answer never becomes the viewer's.
-    await support.stop();
     await support.release(0);
     await board.idle();
     await viewerSees();
@@ -2539,6 +2539,7 @@ test('gateway streams siblings and pages a frozen window', async () => {
   const enter = () => page.goto(`${fixture.origin}${overview}`, { waitUntil: 'commit' });
   try {
     // Entering without `at` redirects to one frozen window; the redirect reads no panel, view or model page.
+    await board.idle();
     let mark = proxy.seen.length;
     expect((await send(context, 'GET', fixture.origin, overview)).status).toBe(303);
     const redirected = calls(mark);

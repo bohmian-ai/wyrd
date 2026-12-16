@@ -2866,3 +2866,567 @@ test('verify holds distinct live arrivals', async () => {
     await context.close();
   }
 }, 8 * timeout);
+
+// TASK-002 journeys. They run after every journey above and seed only their own uniquely named records.
+
+/** A tenant's session cookie name; tests read cookie names only, never values. */
+const t2Cookie = (tenant: Tenant) => `wyrd_session_${tenant.key}`;
+
+/** The names of the session cookies `context` holds for this origin. */
+const t2CookieNames = (context: BrowserContext) => context.cookies(fixture.origin).then((cookies) => cookies.map(({ name }) => name).filter((name) => name.startsWith('wyrd_session_')));
+
+/** Sign `page` in to `tenant` with its admin API key, landing on its Home. */
+async function t2ApiKey(page: Page, tenant: Tenant) {
+  await page.goto(`${fixture.origin}/t/${tenant.key}/login/api-key`, { waitUntil: 'networkidle' });
+  await page.getByLabel('API key').fill(tenant.adminKey);
+  await page.getByRole('button', { name: 'Sign in with API key' }).click();
+  await page.waitForURL(`${fixture.origin}/t/${tenant.key}`);
+}
+
+/** The visible current-tenant name in the shell: exactly one plain text element titled with the tenant key, outside any control. */
+async function t2TenantText(page: Page, tenant: Tenant) {
+  const shown = page.locator(`span[title="${tenant.key}"]`).filter({ visible: true });
+  await eventually(() => shown.count()).toBe(1);
+  expect(await shown.evaluate((element) => element.children.length === 0 && element.closest('a, button, select, form, [role="button"], [role="combobox"], [role="menu"], [role="listbox"]') === null)).toBe(true);
+  const name = (await shown.innerText()).trim();
+  expect(name.length).toBeGreaterThan(0);
+  return name;
+}
+
+/** Fail if the page offers any workspace switch: a switch form, a tenant choice, or the Switch workspace row. */
+async function t2NoSwitch(page: Page) {
+  expect(await page.locator('input[name="intent"][value="switch"]').count()).toBe(0);
+  expect(await page.locator('button[name="tenantKey"]').count()).toBe(0);
+  expect(await page.getByText('Switch workspace').count()).toBe(0);
+}
+
+/**
+ * Load `tenant`'s Home as a new document at `width` with navigation closed and
+ * require one selected session lookup, no unscoped session enumeration, the
+ * tenant's name as static text and no switch control in the shell or its
+ * identity menu. `absent` names other tenants that must not appear. Returns
+ * the shown tenant name.
+ */
+async function t2Home(page: Page, tenant: Tenant, width: number, absent: readonly string[] = []) {
+  await page.setViewportSize({ width, height: 900 });
+  const mark = proxy.seen.length;
+  await page.goto(`${fixture.origin}/t/${tenant.key}`, { waitUntil: 'networkidle' });
+  expect(new URL(page.url()).pathname).toBe(`/t/${tenant.key}`);
+  const upstream = calls(mark);
+  expect(count(upstream, `GET /auth/browser/session?tenant=${tenant.key}`), `${width}px: ${upstream.join(', ')}`).toBe(1);
+  expect(count(upstream, 'GET /auth/browser/session'), `${width}px: ${upstream.join(', ')}`).toBe(0);
+  const name = await t2TenantText(page, tenant);
+  await t2NoSwitch(page);
+  for (const other of absent) expect(await page.getByText(other, { exact: true }).count(), `${width}px shows ${other}`).toBe(0);
+  if (width < 768) {
+    const toggle = page.getByRole('button', { name: 'Navigation' });
+    expect(await toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(await page.locator('#tenant-nav').isVisible()).toBe(false);
+  } else {
+    // The identity menu holds Account, theme and Sign out, and no workspace choice.
+    await page.getByRole('button', { name: /^Signed in as / }).click();
+    const menu = page.getByRole('dialog');
+    await eventually(() => menu.count()).toBe(1);
+    const items = await menu.locator('a, button').allInnerTexts();
+    expect(items.map((each) => each.trim())).toEqual(['Account', expect.stringMatching(/^Switch to (dark|light) mode$/), 'Sign out']);
+    await t2NoSwitch(page);
+    for (const other of absent) expect(await menu.getByText(other, { exact: true }).count()).toBe(0);
+    await page.keyboard.press('Escape');
+    await eventually(() => menu.count()).toBe(0);
+  }
+  return name;
+}
+
+/** Load `tenant`'s Account as a new document and return the upstream calls its loaders made. */
+async function t2Account(page: Page, tenant: Tenant) {
+  const mark = proxy.seen.length;
+  await page.goto(`${fixture.origin}/t/${tenant.key}/settings/account`, { waitUntil: 'networkidle' });
+  expect(new URL(page.url()).pathname).toBe(`/t/${tenant.key}/settings/account`);
+  return calls(mark);
+}
+
+/** Whether `request` is a form POST to `tenant`'s Account action, as a document or React Router data request. */
+const t2AccountPost = (tenant: Tenant) => (request: Request) => request.method() === 'POST' && new URL(request.url()).pathname.replace(/\.data$/, '') === `/t/${tenant.key}/settings/account`;
+
+test('only Account switches live workspaces', async () => {
+  const context = await chrome.newContext(browserContext);
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  const selectedA = `GET /auth/browser/session?tenant=${A.key}`;
+  const selectedB = `GET /auth/browser/session?tenant=${B.key}`;
+  const enumerate = 'GET /auth/browser/session';
+  try {
+    // Only the A human is signed in.
+    await s5SignIn(page, A, `${A.service}-human`, `/t/${A.key}`);
+    expect(await t2CookieNames(context)).toEqual([t2Cookie(A)]);
+    const nameA = await t2Home(page, A, 1440);
+    expect(await t2Home(page, A, 390)).toBe(nameA);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    let upstream = await t2Account(page, A);
+    expect(count(upstream, enumerate), upstream.join(', ')).toBe(1);
+    expect(count(upstream, selectedA), upstream.join(', ')).toBe(1);
+    await t2NoSwitch(page);
+
+    // Add B with its API key; A's Home still reads only its own session and offers no switch.
+    await t2ApiKey(page, B);
+    const nameB = await t2TenantText(page, B);
+    expect(nameB).not.toBe(nameA);
+    expect((await t2CookieNames(context)).sort()).toEqual([t2Cookie(A), t2Cookie(B)].sort());
+    expect(await t2Home(page, A, 1440, [nameB])).toBe(nameA);
+    expect(await t2Home(page, A, 390, [nameB])).toBe(nameA);
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // Control: a switch posted from another origin is refused before any session read.
+    let mark = proxy.seen.length;
+    const foreign = await send(context, 'POST', 'https://elsewhere.example', `/t/${A.key}/settings/account`, JSON.stringify({ intent: 'switch', tenantKey: B.key }));
+    expect(foreign.status).toBe(403);
+    expect(calls(mark)).toEqual([]);
+
+    // A second tab on A's Home.
+    const other = await context.newPage();
+    other.setDefaultTimeout(15_000);
+    await other.goto(`${fixture.origin}/t/${A.key}`, { waitUntil: 'networkidle' });
+    const otherUrl = other.url();
+    const identity = await other.getByRole('button', { name: /^Signed in as / }).getAttribute('aria-label');
+    expect(identity).toBe(`Signed in as ${A.service}-human`);
+
+    // From A's Account, B: one protected Account POST naming switch and B, then B's Home.
+    upstream = await t2Account(page, A);
+    expect(count(upstream, enumerate)).toBe(1);
+    expect(await page.locator('button[name="tenantKey"]').evaluateAll((buttons) => buttons.map((button) => (button as HTMLButtonElement).value).sort())).toEqual([A.key, B.key].sort());
+    const posts: Request[] = [];
+    const onPost = (request: Request) => void (t2AccountPost(A)(request) && posts.push(request));
+    page.on('request', onPost);
+    mark = proxy.seen.length;
+    const switching = page.waitForRequest(t2AccountPost(A));
+    await page.locator(`button[name="tenantKey"][value="${B.key}"]`).click();
+    const posted = await switching;
+    await page.waitForURL(`${fixture.origin}/t/${B.key}`);
+    await page.waitForLoadState('networkidle');
+    page.off('request', onPost);
+    expect(posts).toHaveLength(1);
+    const fields = new URLSearchParams(posted.postData() ?? '');
+    expect([fields.get('intent'), fields.get('tenantKey')]).toEqual(['switch', B.key]);
+    expect((await posted.allHeaders()).origin).toBe(fixture.origin);
+    expect(calls(mark).slice(0, 2)).toEqual([selectedA, selectedB]);
+    expect(proxy.seen.slice(mark).find((entry) => `${entry.method} ${entry.path}` === selectedB)?.status).toBe(200);
+    expect(await t2TenantText(page, B)).toBe(nameB);
+    // The other tab still shows A, as the same User, at the same URL.
+    expect(other.url()).toBe(otherUrl);
+    expect(await other.getByRole('button', { name: /^Signed in as / }).getAttribute('aria-label')).toBe(identity);
+    expect(await t2TenantText(other, A)).toBe(nameA);
+
+    // A's Account stays open in the other tab with B as a choice.
+    await t2Account(other, A);
+    const staleChoice = other.locator(`button[name="tenantKey"][value="${B.key}"]`);
+    expect(await staleChoice.count()).toBe(1);
+
+    // An isolated copy of this browser, held in memory only, signs out of B through Account.
+    const copy = await chrome.newContext({ ...browserContext, storageState: await context.storageState() });
+    try {
+      const signedOut = await copy.newPage();
+      signedOut.setDefaultTimeout(15_000);
+      await signedOut.goto(`${fixture.origin}/t/${B.key}/settings/account`, { waitUntil: 'networkidle' });
+      await signedOut.locator('main').getByRole('button', { name: 'Sign out', exact: true }).click();
+      await signedOut.waitForURL(`${fixture.origin}/t/${B.key}/login`);
+    } finally {
+      await copy.close();
+    }
+    // The original still presents B's now-revoked cookie.
+    expect(await t2CookieNames(context)).toContain(t2Cookie(B));
+
+    // The stale choice: the action asks the server for B's session, is refused, and lands on B's sign-in.
+    mark = proxy.seen.length;
+    const answered = other.waitForResponse((response) => t2AccountPost(A)(response.request()));
+    const stale = other.waitForRequest(t2AccountPost(A));
+    await staleChoice.click();
+    const staleFields = new URLSearchParams((await stale).postData() ?? '');
+    expect([staleFields.get('intent'), staleFields.get('tenantKey')]).toEqual(['switch', B.key]);
+    await answered;
+    const atAnswer = proxy.seen.length;
+    await other.waitForURL(`${fixture.origin}/t/${B.key}/login`);
+    await other.waitForLoadState('networkidle');
+    expect(calls(mark).slice(0, 2)).toEqual([selectedA, selectedB]);
+    const readsOfB = proxy.seen.slice(mark).filter((entry) => `${entry.method} ${entry.path}` === selectedB);
+    expect(readsOfB).toHaveLength(1);
+    expect(readsOfB[0].status).toBe(401);
+    expect(proxy.seen.indexOf(readsOfB[0])).toBeLessThan(atAnswer);
+    expect(await t2CookieNames(context)).toEqual([t2Cookie(A)]);
+    const login = await other.locator('body').innerText();
+    expect(login).not.toContain(B.verifier);
+    expect(login).not.toContain(`${B.service}-`);
+    expect(await other.getByRole('button', { name: /^Signed in as / }).count()).toBe(0);
+
+    // A is still signed in, and its Account no longer offers B.
+    await other.goto(`${fixture.origin}/t/${A.key}`, { waitUntil: 'networkidle' });
+    expect(other.url()).toBe(otherUrl);
+    expect(await other.getByRole('button', { name: /^Signed in as / }).getAttribute('aria-label')).toBe(identity);
+    upstream = await t2Account(other, A);
+    expect(count(upstream, enumerate)).toBe(1);
+    await t2NoSwitch(other);
+    expect(await other.getByText(nameB, { exact: true }).count()).toBe(0);
+  } finally {
+    await context.close();
+  }
+}, 2 * timeout);
+
+/** The hrefs the shell's Recent shows, in order; empty when it shows none. */
+const t2Recents = (page: Page) =>
+  page
+    .getByRole('navigation', { name: 'Recent' })
+    .getByRole('link')
+    .evaluateAll((links) => links.map((link) => link.getAttribute('href') ?? ''));
+
+/** Require the shell to show no Recent section at all: no navigation, heading or entry. */
+async function t2NoRecent(page: Page) {
+  expect(await page.getByRole('navigation', { name: 'Recent' }).count()).toBe(0);
+  expect(await page.getByRole('heading', { name: 'Recent', exact: true }).count()).toBe(0);
+  expect(await page.getByText('Recent', { exact: true }).count()).toBe(0);
+}
+
+/** Open `tenant`'s newest execution from Verify in this tab and return the href it is open at. */
+async function t2OpenExecution(page: Page, tenant: Tenant) {
+  await page.goto(`${fixture.origin}${verify(tenant)}`, { waitUntil: 'networkidle' });
+  await page.locator('main tbody tr').first().locator('td').first().click();
+  await eventually(() => new URL(page.url()).pathname).toMatch(new RegExp(`^/t/${tenant.key}/verify/executions/[^/]+$`));
+  await page.waitForLoadState('networkidle');
+  const { pathname, search } = new URL(page.url());
+  return pathname + search;
+}
+
+/** Switch this tab from `from` to `to` through `from`'s Account, landing on `to`'s Home. */
+async function t2Switch(page: Page, from: Tenant, to: Tenant) {
+  await page.goto(`${fixture.origin}/t/${from.key}/settings/account`, { waitUntil: 'networkidle' });
+  await page.locator(`button[name="tenantKey"][value="${to.key}"]`).click();
+  await page.waitForURL(`${fixture.origin}/t/${to.key}`);
+  await page.waitForLoadState('networkidle');
+}
+
+test('either sign out clears all tab recents', async () => {
+  const trials: { name: string; signOut: (page: Page) => Promise<unknown> }[] = [
+    {
+      name: 'identity menu',
+      signOut: async (page) => {
+        await page.getByRole('button', { name: /^Signed in as / }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Sign out', exact: true }).click();
+      },
+    },
+    {
+      name: 'Account Session',
+      signOut: async (page) => {
+        await page.goto(`${fixture.origin}/t/${A.key}/settings/account`, { waitUntil: 'networkidle' });
+        await page.locator('main').getByRole('button', { name: 'Sign out', exact: true }).click();
+      },
+    },
+  ];
+  for (const trial of trials) {
+    const { context, page } = await humanInA();
+    try {
+      // One real execution per tenant in this tab, then back to A.
+      const inA = await t2OpenExecution(page, A);
+      await eventually(() => t2Recents(page)).toEqual([inA]);
+      const inB = await t2OpenExecution(page, B);
+      await eventually(() => t2Recents(page)).toEqual([inB]);
+      // Ordinary switches show each scope's own retained entry in turn, without signing out.
+      await t2Switch(page, B, A);
+      await eventually(() => t2Recents(page), { timeout: 5_000 }).toEqual([inA]);
+      await t2Switch(page, A, B);
+      await eventually(() => t2Recents(page), { timeout: 5_000 }).toEqual([inB]);
+      await t2Switch(page, B, A);
+      await eventually(() => t2Recents(page), { timeout: 5_000 }).toEqual([inA]);
+      // The identity menu signs out from A's open record, so the outgoing record must not return.
+      if (trial.name === 'identity menu') {
+        await page.getByRole('navigation', { name: 'Recent' }).getByRole('link').first().click();
+        await eventually(() => { const { pathname, search } = new URL(page.url()); return pathname + search; }).toBe(inA);
+        await page.waitForLoadState('networkidle');
+      }
+
+      // The trial's form posts intent=logout to A's Account once, and lands on A's sign-in.
+      const posts: Request[] = [];
+      page.on('request', (request) => void (t2AccountPost(A)(request) && posts.push(request)));
+      await trial.signOut(page);
+      await page.waitForURL(`${fixture.origin}/t/${A.key}/login`);
+      await page.waitForLoadState('networkidle');
+      expect(posts, trial.name).toHaveLength(1);
+      expect(new URLSearchParams(posts[0].postData() ?? '').get('intent'), trial.name).toBe('logout');
+      expect(await t2CookieNames(context), trial.name).toEqual([t2Cookie(B)]);
+
+      // The same A User signs in again in the same tab: no Recent in A, nor in the still-live B.
+      await page.getByLabel('Username').fill(`${A.service}-human`);
+      await page.getByLabel('Password').fill(fixture.humanPassword);
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+      await page.waitForURL(`${fixture.origin}/t/${A.key}`);
+      await page.waitForLoadState('networkidle');
+      await t2NoRecent(page);
+      await t2Switch(page, A, B);
+      await t2NoRecent(page);
+      expect(posts, trial.name).toHaveLength(1);
+    } finally {
+      await context.close();
+    }
+  }
+}, 4 * timeout);
+
+test('service scope hides only the Verify service column', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  const base = `/t/${A.key}`;
+  // A Service name no execution records, so the scoped read is an empty match.
+  const service = `${s6Tag()}-svc`;
+  const from = new Date(Number(BigInt(fixture.seededAt) / 1_000_000n) - 3_600_000).toISOString();
+  const to = new Date(Date.now() + 300_000).toISOString();
+  // The exact link a Service's Overview writes.
+  const scoped = `${base}/verify?${new URLSearchParams({ from, to, where: JSON.stringify([{ column: 'service_name', value: service }]) })}`;
+  const rail = `${base}/verify?${new URLSearchParams({ from, to })}`;
+  const chip = page.locator('main [data-scope="service"]');
+  const remove = page.getByRole('link', { name: `Remove Service scope ${service}` });
+  const serviceHeader = page.locator('main th[title="service_name"]');
+  const lists = (mark: number) => proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query') && kind(entry) === 'list');
+  try {
+    // Scoped: the named chip, the scope applied to the list read, an empty match and no Service column.
+    let mark = proxy.seen.length;
+    await open(board, scoped);
+    expect(await chip.count()).toBe(1);
+    expect(await chip.getAttribute('title')).toBe(`Service ${service}`);
+    expect((await chip.locator('b').innerText()).trim()).toBe(service);
+    expect(await remove.count()).toBe(1);
+    // The scope is the chip alone, never also a removable filter.
+    expect(await page.getByRole('link', { name: /^Remove Service filter / }).count()).toBe(0);
+    let read = lists(mark);
+    expect(read).toHaveLength(1);
+    expect(JSON.stringify(read[0].params)).toContain(JSON.stringify(service));
+    expect(await page.getByText('No executions recorded in this range.').count()).toBe(1);
+    expect(await executionTimes(page)).toEqual([]);
+    expect(await serviceHeader.count()).toBe(0);
+
+    // Remove the chip by keyboard: only the Service constraint leaves the URL; the fixed window stays.
+    mark = proxy.seen.length;
+    await remove.focus();
+    await page.keyboard.press('Enter');
+    await eventually(() => new URL(page.url()).searchParams.get('where')).toBeNull();
+    await board.idle();
+    const removed = new URL(page.url());
+    expect(removed.pathname).toBe(`${base}/verify`);
+    expect(Object.fromEntries(removed.searchParams)).toEqual({ from, to });
+    expect([...removed.searchParams.keys()].sort()).toEqual(['from', 'to']);
+    expect(await chip.count()).toBe(0);
+    read = lists(mark);
+    expect(read).toHaveLength(1);
+    expect(JSON.stringify(read[0].params)).not.toContain(service);
+    // A populated page with the Service column visible again.
+    await eventually(() => executionTimes(page).then((rows) => rows.length)).toBe(50);
+    expect(await serviceHeader.count()).toBe(1);
+    expect(await serviceHeader.isVisible()).toBe(true);
+    expect((await serviceHeader.innerText()).trim()).toBe('Service');
+    const rows = await executionTimes(page);
+    const headers = await s6Headers(page.locator('main'));
+    expect(headers).toContain('service_name');
+
+    // The same as entering Verify's unfiltered list directly over the same window.
+    await open(board, rail);
+    expect(new URL(page.url()).pathname).toBe(removed.pathname);
+    expect(Object.fromEntries(new URL(page.url()).searchParams)).toEqual({ from, to });
+    expect(await chip.count()).toBe(0);
+    expect(await executionTimes(page)).toEqual(rows);
+    expect(await s6Headers(page.locator('main'))).toEqual(headers);
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+/** A positive span ID as OTLP writes it: 16 hex digits, zero-padded. */
+const t2Id = (n: number) => n.toString(16).padStart(16, '0');
+
+/** The trace page's waterfall read, as `waterfallQuery` writes it. */
+const T2_WATERFALL =
+  "SELECT encode(span_id, 'hex') AS span_id, encode(parent_span_id, 'hex') AS parent_span_id, name, service_name, " +
+  "start_time_unix_nano, duration_nano, status_code FROM bifrost.traces.spans WHERE trace_id = decode($1, 'hex') ORDER BY start_time_unix_nano, span_id";
+
+/**
+ * The span graph as drawn: the IDs of every rendered node and of those fully
+ * inside the graph region, and for every rendered edge its ID and the
+ * `source->target` its path geometry connects: it starts at the right edge
+ * of its source node and ends at the left edge of its target, each at the
+ * node's vertical middle, within the handle's few pixels.
+ */
+const t2Graph = (page: Page) =>
+  page.getByRole('region', { name: 'Span graph' }).evaluate((region) => {
+    const box = region.getBoundingClientRect();
+    const nodes = [...region.querySelectorAll<HTMLElement>('.react-flow__node')].map((element) => {
+      const rect = element.getBoundingClientRect();
+      const [x, y] = (/translate\(\s*(-?[\d.]+)px,\s*(-?[\d.]+)px\)/.exec(element.style.transform) ?? ['', 'NaN', 'NaN']).slice(1).map(Number);
+      const inside = rect.width > 0 && rect.height > 0 && rect.left >= box.left - 1 && rect.right <= box.right + 1 && rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1;
+      return { id: element.dataset.id ?? '', x, y, w: element.offsetWidth, h: element.offsetHeight, visible: inside && getComputedStyle(element).visibility !== 'hidden' };
+    });
+    const near = (a: number, b: number) => Math.abs(a - b) <= 4;
+    const edges = [...region.querySelectorAll<SVGGElement>('.react-flow__edge')].map((edge) => {
+      const numbers = (edge.querySelector('path.react-flow__edge-path')?.getAttribute('d')?.match(/-?\d+(?:\.\d+)?/g) ?? []).map(Number);
+      const [sx, sy, tx, ty] = [numbers[0], numbers[1], numbers[numbers.length - 2], numbers[numbers.length - 1]];
+      const source = nodes.filter((node) => near(node.x + node.w, sx) && near(node.y + node.h / 2, sy)).map((node) => node.id);
+      const target = nodes.filter((node) => near(node.x, tx) && near(node.y + node.h / 2, ty)).map((node) => node.id);
+      return { id: edge.dataset.id ?? '', drawn: `${source.join('|')}->${target.join('|')}` };
+    });
+    return {
+      nodes: nodes.map((node) => node.id).sort(),
+      visible: nodes.filter((node) => node.visible).map((node) => node.id).sort(),
+      edges: edges.map((edge) => edge.id).sort(),
+      drawn: edges.map((edge) => edge.drawn).sort(),
+    };
+  });
+
+test('graph keeps directed parents orphans and cycles', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  const tag = s6Tag();
+  const services = { a: `${tag}-a`, b: `${tag}-b`, c: `${tag}-c` };
+  const ids = Array.from({ length: 10 }, (_, at) => t2Id(at + 1));
+  // Spans 3–7 share one name and Service, so the waterfall groups them; the graph must not.
+  const nameOf = (n: number) => (n >= 3 && n <= 7 ? `${tag}-call` : `${tag}-span-${n}`);
+  const serviceOf = (n: number) => (n <= 2 ? services.a : n <= 7 ? services.b : services.c);
+  const fixtures = {
+    A: { trace: s6Hex(32), parents: [[1, 2], [1, 3], [1, 4], [1, 5], [1, 6], [1, 7], [2, 8], [2, 9], [3, 10]] as [number, number][] },
+    B: { trace: s6Hex(32), parents: [[1, 2], [1, 3], [1, 4], [1, 5], [1, 6], [1, 7], [99, 8], [10, 9], [9, 10]] as [number, number][] },
+  };
+  const expectedEdges = {
+    A: ['1->2', '1->3', '1->4', '1->5', '1->6', '1->7', '2->8', '2->9', '3->10'],
+    B: ['1->2', '1->3', '1->4', '1->5', '1->6', '1->7', '9->10', '10->9'],
+  };
+  const edgeIds = (pairs: string[]) => pairs.map((pair) => pair.split('->').map((n) => t2Id(Number(n))).join('->')).sort();
+  // The root starts two minutes ago, inside the fixed window; each span starts 1ms after the previous and ends within the root.
+  const origin = BigInt(Date.now() - 120_000) * 1_000_000n;
+  const window = { from: new Date(Date.now() - 3_600_000).toISOString(), to: new Date(Date.now() + 300_000).toISOString() };
+  for (const { trace, parents } of Object.values(fixtures)) {
+    const parentOf = new Map(parents.map(([parent, child]) => [child, parent]));
+    const span = (n: number) => ({
+      traceId: trace,
+      spanId: t2Id(n),
+      ...(parentOf.has(n) ? { parentSpanId: t2Id(parentOf.get(n)!) } : {}),
+      name: nameOf(n),
+      kind: 1,
+      startTimeUnixNano: String(origin + BigInt(n - 1) * 1_000_000n),
+      endTimeUnixNano: String(n === 1 ? origin + 50_000_000n : origin + BigInt(n - 1) * 1_000_000n + 10_000_000n),
+      status: { code: 1 },
+    });
+    const numbers = Array.from({ length: 10 }, (_, at) => at + 1);
+    await s6Otlp(A, 'traces', {
+      resourceSpans: Object.values(services).map((name) => ({
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: name } }] },
+        scopeSpans: [{ scope: { name: 'board' }, spans: numbers.filter((n) => serviceOf(n) === name).map(span) }],
+      })),
+    });
+  }
+
+  const opened = s6RecordRequests(page);
+  const graph = page.getByRole('region', { name: 'Span graph' });
+  const inspector = page.getByRole('region', { name: 'Inspector' });
+  const viewButton = (mode: 'waterfall' | 'tree' | 'graph') => page.getByRole('group', { name: 'View' }).getByRole('button', { name: new RegExp(`^${mode}$`, 'i') });
+  const spanParam = () => new URL(page.url()).searchParams.get('span');
+  const detailReads = (mark: number) => proxy.seen.slice(mark).filter((entry) => entry.path.startsWith('/v1/query') && (entry.sql ?? '').startsWith('SELECT * FROM bifrost.traces.spans'));
+  /** Run `act` until `until` and the page settle; return the browser's trace and data requests and every upstream call it caused. */
+  const counted = async (act: () => Promise<unknown>, until: () => Promise<unknown>) => {
+    const mark = proxy.seen.length;
+    opened.length = 0;
+    board.requests.length = 0;
+    await act();
+    await until();
+    await board.idle();
+    return { browser: [...opened], data: [...board.requests], upstream: calls(mark), reads: s6Reads(mark), details: detailReads(mark) };
+  };
+  /** Switch the trace view to `mode`: it costs no browser request and no upstream call, and keeps the URL's span. */
+  const switchTo = async (mode: 'waterfall' | 'tree' | 'graph') => {
+    const before = page.url();
+    const switched = await counted(() => viewButton(mode).click(), () => eventually(() => viewButton(mode).getAttribute('aria-pressed')).toBe('true'));
+    expect(switched.browser, mode).toEqual([]);
+    expect(switched.data, mode).toEqual([]);
+    expect(switched.upstream, mode).toEqual([]);
+    expect(page.url()).toBe(before);
+  };
+  /** The span IDs the current list view (waterfall or tree) marks selected. */
+  const listSelected = () => page.getByRole('tree', { name: 'Spans' }).locator('[aria-selected="true"]').evaluateAll((rows) => rows.map((row) => row.getAttribute('data-span')));
+  const graphSelected = () => graph.locator('button[data-span][aria-pressed="true"]').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-span')));
+  /** The inspector shows exactly span `n`'s record. */
+  const inspecting = async (n: number) => {
+    await eventually(() => inspector.innerText()).toContain(`span ${t2Id(n)}`);
+    expect(await inspector.getByRole('heading', { level: 3 }).allInnerTexts()).toEqual([nameOf(n)]);
+  };
+
+  try {
+    for (const [which, { trace, parents }] of Object.entries(fixtures) as ['A' | 'B', (typeof fixtures)['A']][]) {
+      // The authorized waterfall read returns all ten spans with every recorded parent, including the absent 99.
+      const expectedParents = Object.fromEntries(ids.map((id) => [id, null as string | null]));
+      for (const [parent, child] of parents) expectedParents[t2Id(child)] = t2Id(parent);
+      await eventually(
+        () => s5Rows(context, A, T2_WATERFALL, [trace]).then((rows) => Object.fromEntries(rows.map((row) => [String(row.span_id), row.parent_span_id === null ? null : String(row.parent_span_id)]))),
+        { timeout: 30_000 },
+      ).toEqual(expectedParents);
+
+      // The dedicated trace URL, directly: its waterfall is this exact read.
+      const mark = proxy.seen.length;
+      await open(board, `/t/${A.key}/observe/traces/${trace}?${new URLSearchParams(window)}`);
+      const waterfalls = proxy.seen.slice(mark).filter((entry) => entry.sql === T2_WATERFALL);
+      expect(waterfalls, which).toHaveLength(1);
+      expect(waterfalls[0].params).toEqual([trace]);
+      expect(waterfalls[0].status).toBe(200);
+      expect(spanParam()).toBeNull();
+
+      // The graph draws every span once, by its real ID, and each recorded link between loaded spans in its recorded direction.
+      await switchTo('graph');
+      await eventually(() => t2Graph(page).then((drawn) => drawn.edges)).toEqual(edgeIds(expectedEdges[which]));
+      const drawn = await t2Graph(page);
+      expect(drawn.nodes, which).toEqual([...ids].sort());
+      expect(drawn.visible, which).toEqual([...ids].sort());
+      expect(drawn.drawn, which).toEqual(edgeIds(expectedEdges[which]));
+      if (which === 'B') {
+        expect(drawn.edges.filter((edge) => edge.split('->').includes(t2Id(8)))).toEqual([]);
+        expect(drawn.nodes).not.toContain(t2Id(99));
+        expect(drawn.edges.filter((edge) => edge.split('->').includes(t2Id(99)))).toEqual([]);
+      }
+    }
+
+    // On B's trace: select the cycle member 9, the orphan 8 and the grouped call 5 from the graph.
+    for (const n of [9, 8, 5]) {
+      const id = t2Id(n);
+      const selected = await counted(() => graph.locator(`button[data-span="${id}"]`).click(), () => inspecting(n));
+      expect(spanParam()).toBe(id);
+      expect(selected.reads).toEqual({ waterfall: 0, span: 1, log: 0, list: 0 });
+      expect(selected.details).toHaveLength(1);
+      expect(JSON.stringify(selected.details[0].params)).toContain(id);
+      expect(selected.browser).toEqual([expect.stringMatching(/\/observe\/span(\.data)?\?/)]);
+      expect(new URLSearchParams(selected.browser[0].split('?')[1]).get('span')).toBe(id);
+      expect(await graphSelected()).toEqual([id]);
+      await switchTo('tree');
+      expect(await listSelected()).toEqual([id]);
+      await inspecting(n);
+      await switchTo('waterfall');
+      expect(await listSelected()).toEqual([id]);
+      await inspecting(n);
+      await switchTo('graph');
+      expect(await graphSelected()).toEqual([id]);
+      await inspecting(n);
+    }
+
+    // Back walks the selections in reverse: each restored span shows in the graph and inspector, and the trace is never read again.
+    for (const n of [8, 9]) {
+      const id = t2Id(n);
+      const back = await counted(() => page.goBack(), () => inspecting(n));
+      expect(spanParam()).toBe(id);
+      expect(back.reads.waterfall).toBe(0);
+      expect(back.reads.list).toBe(0);
+      expect(back.details).toHaveLength(1);
+      expect(back.browser).toEqual([expect.stringMatching(/\/observe\/span(\.data)?\?/)]);
+      expect(new URLSearchParams(back.browser[0].split('?')[1]).get('span')).toBe(id);
+      expect(JSON.stringify(back.details[0].params)).toContain(id);
+      expect(await graphSelected()).toEqual([id]);
+      await switchTo('tree');
+      expect(await listSelected()).toEqual([id]);
+      await switchTo('graph');
+    }
+    const cleared = await counted(() => page.goBack(), () => eventually(spanParam).toBeNull());
+    expect(cleared.upstream).toEqual([]);
+    expect(cleared.browser).toEqual([]);
+    expect(await graphSelected()).toEqual([]);
+    expect((await t2Graph(page)).edges).toEqual(edgeIds(expectedEdges.B));
+  } finally {
+    await context.close();
+  }
+}, 2 * timeout);

@@ -10,7 +10,7 @@
  * list and then its support on a serialized cadence; leaving cancels what is
  * in flight.
  */
-import { useEffect, useRef, useState, type FocusEvent, type UIEvent } from 'react';
+import { useEffect, useRef, useState, type FocusEvent, type PointerEvent, type UIEvent } from 'react';
 import { useRevalidator, useSearchParams } from 'react-router';
 import { wyrdProblem, type FacetRailProps, type Problem } from 'wyrd-ai-ui/loaders';
 import { pinWindow } from './revalidate';
@@ -216,7 +216,11 @@ const IDLE: Reading = { pointer: false, focus: false, scroll: false };
  * distinct arrivals the held rows lack, each once across refreshes. Each
  * reason is tracked apart, so one ending never releases another; the last
  * release shows the latest rows. A new tenant, population or list choice
- * (`scope`) shows its own rows at once and ends every hold.
+ * (`scope`) shows its own rows at once and ends every hold. Only the pointer
+ * moving ends its hold: when the page's layout moves the list from under a
+ * still pointer (a chart above it re-reading), the browser reports a leave at
+ * the pointer's last position, and the hold stays until the pointer itself
+ * moves somewhere outside the list.
  */
 export function useLiveHold<T>(latest: T, { live, scope, opened, keys }: { live: boolean; scope: string; opened: boolean; keys: (value: T) => readonly string[] }) {
   const [reading, setReading] = useState<Reading & { readonly scope: string }>({ ...IDLE, scope });
@@ -224,6 +228,9 @@ export function useLiveHold<T>(latest: T, { live, scope, opened, keys }: { live:
   const [kept, setKept] = useState(opened ? scope : undefined);
   const [wasOpened, setWasOpened] = useState(opened);
   const [held, setHeld] = useState<{ scope: string; value: T; latest: T; arrived: ReadonlySet<string> }>();
+  /** Where the pointer last was over the list. */
+  const pointerAt = useRef<{ x: number; y: number }>(undefined);
+  const track = (event: PointerEvent<HTMLElement>) => void (pointerAt.current = { x: event.clientX, y: event.clientY });
   if (opened !== wasOpened) {
     setWasOpened(opened);
     if (opened) setKept(scope);
@@ -254,8 +261,18 @@ export function useLiveHold<T>(latest: T, { live, scope, opened, keys }: { live:
     },
     /** Handlers for the list's scrolling region. */
     region: {
-      onPointerEnter: () => reason({ pointer: true }),
-      onPointerLeave: () => reason({ pointer: false }),
+      onPointerEnter: (event: PointerEvent<HTMLElement>) => {
+        track(event);
+        reason({ pointer: true });
+      },
+      onPointerMove: track,
+      onPointerLeave: (event: PointerEvent<HTMLElement>) => {
+        const still = pointerAt.current?.x === event.clientX && pointerAt.current?.y === event.clientY;
+        if (!still) return reason({ pointer: false });
+        // The list moved, not the pointer: the reader's next move says whether it is still over the list.
+        const region = event.currentTarget;
+        region.ownerDocument.addEventListener('pointermove', (move) => reason({ pointer: region.contains(move.target as Node) }), { once: true });
+      },
       onFocus: () => reason({ focus: true }),
       onBlur: (event: FocusEvent<HTMLElement>) => reason({ focus: event.currentTarget.contains(event.relatedTarget as Node | null) }),
       onScroll: (event: UIEvent<HTMLElement>) => reason({ scroll: scrolled(event.currentTarget) }),

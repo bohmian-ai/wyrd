@@ -155,10 +155,13 @@ export default function RecordDetail({ input, result, actions = {}, onaction }: 
 
         {isLog ? (
           <>
-            {at('body') === null || at('body') === undefined ? (
-              <EmptyState state="empty" title="No body recorded" detail="Recorded in the body column." />
-            ) : (
+            {/* A string body is recorded as `body_text`; `body` holds any other value. */}
+            {at('body') !== null && at('body') !== undefined ? (
               <pre className="wyrd-record-detail-pre wyrd-record-detail-body">{json(at('body'))}</pre>
+            ) : at('body_text') !== null && at('body_text') !== undefined ? (
+              <pre className="wyrd-record-detail-pre wyrd-record-detail-body">{String(at('body_text'))}</pre>
+            ) : (
+              <EmptyState state="empty" title="No body recorded" detail="Recorded in the body column." />
             )}
             <h4 className="wyrd-record-detail-heading">Attributes</h4>
             {attributeList(Object.entries(attributes))}

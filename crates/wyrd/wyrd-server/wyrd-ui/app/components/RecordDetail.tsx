@@ -358,9 +358,10 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
           {meta}
         </header>
         {exceptionNote}
-        {present('body') ? (
+        {/* A string body is recorded as `body_text`; `body` holds any other value. */}
+        {present('body') || present('body_text') ? (
           <pre className="m-0 border border-[var(--border)] bg-[var(--bg)] p-2.5 font-mono text-[13px] leading-[1.5] whitespace-pre-wrap text-[var(--text)] [overflow-wrap:anywhere]">
-            {asJson(at('body'))}
+            {present('body') ? asJson(at('body')) : text('body_text')}
           </pre>
         ) : (
           <Empty title="No body recorded" detail="Recorded in the body column." />

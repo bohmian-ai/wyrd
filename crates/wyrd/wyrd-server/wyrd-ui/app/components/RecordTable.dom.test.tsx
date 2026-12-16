@@ -153,3 +153,17 @@ test('a Live hold watches its notice with the list: moving onto the notice keeps
   expect(notice()).toBeUndefined();
   expect(container.querySelector('tbody')!.textContent).toContain('third');
 });
+
+test('a column choice shows checked at once, while the host reads the list for it', async () => {
+  const onColumns = vi.fn();
+  const container = await render({ table: logs(), onColumns });
+  await act(async () => [...container.querySelectorAll('button')].find((button) => button.textContent === 'Columns')!.click());
+  const box = (name: string) => [...container.querySelectorAll('label')].find((label) => label.textContent === name)!.querySelector('input')!;
+  await act(async () => box('Exception').click());
+  expect(onColumns).toHaveBeenLastCalledWith(['time_unix_nano', 'severity_text', 'service_name', 'body_text']);
+  expect(box('Exception').checked).toBe(false);
+  // A second toggle composes with the first, though the list has not answered yet.
+  await act(async () => box('Message').click());
+  expect(onColumns).toHaveBeenLastCalledWith(['time_unix_nano', 'severity_text', 'service_name']);
+  expect(box('Exception').checked).toBe(false);
+});

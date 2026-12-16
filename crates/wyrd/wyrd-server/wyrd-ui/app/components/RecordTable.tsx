@@ -226,10 +226,15 @@ export function LiveRecordTable({
   };
 
   const offeredColumns = onColumns && signal ? signalColumns(signal) : columns;
+  /** The columns the reader last asked the host for, shown checked until the list read for them replaces `input`. */
+  const [asked, setAsked] = useState<{ readonly input: typeof input; readonly columns: readonly string[] }>();
+  const checked = asked?.input === input ? asked.columns : visible;
   const toggleCol = (col: string) => {
     if (onColumns && signal) {
-      const next = offeredColumns.filter((c) => (c === col ? !visible.includes(c) : visible.includes(c)));
-      if (next.length) onColumns(next);
+      const next = offeredColumns.filter((c) => (c === col ? !checked.includes(c) : checked.includes(c)));
+      if (!next.length) return;
+      setAsked({ input, columns: next });
+      onColumns(next);
       return;
     }
     if (visible.length > 1 || !visible.includes(col)) setChosen(new Map(chosen).set(col, !visible.includes(col)));
@@ -580,7 +585,7 @@ export function LiveRecordTable({
           <div className="space-y-1">
             {offeredColumns.map((col) => (
               <label key={col} className="flex items-center gap-2 font-sans text-[12px] text-[var(--text)] cursor-pointer">
-                <input type="checkbox" checked={visible.includes(col)} onChange={() => toggleCol(col)} />
+                <input type="checkbox" checked={checked.includes(col)} onChange={() => toggleCol(col)} />
                 <span>{heading(col)}</span>
               </label>
             ))}

@@ -196,6 +196,8 @@ async function signedIn(): Promise<Board> {
   const flying = new Set<Request>();
   let last = Date.now();
   context.on('request', (request) => {
+    // A new document abandons its frame's requests, which Chromium may never report ended; none can change the new document.
+    if (request.isNavigationRequest()) for (const each of flying) if (each.frame() === request.frame()) flying.delete(each);
     // Route discovery's manifest fetch and a static asset (a font Chromium stops wanting) may never report their end; neither reads data.
     const { pathname } = new URL(request.url());
     if (!pathname.startsWith('/__manifest') && !pathname.startsWith('/assets/')) flying.add(request);
@@ -1486,9 +1488,10 @@ const s4Row = (text: string) => new RegExp(`<tr[^>]*>(?:(?!</tr>)[\\s\\S])*${tex
  * beside every other facet's real count.
  */
 function s4FailFacet(facet: string) {
+  // The client rebuilds an uncatalogued code as an upstream failure under its own title, keeping the server's detail.
   const failed = proxy.gate((entry) => entry.path.startsWith('/v1/query') && kind(entry) === `facet:${facet}`, {
     status: 500,
-    body: { type: 'about:blank', code: 'WYRD_VALA_500_QUERY_FAILED', title: 'Facet read failed in s4', status: 500, detail: 'the facet query failed' },
+    body: { type: 'about:blank', code: 'WYRD_VALA_500_QUERY_FAILED', title: 'Query failed', status: 500, detail: 'Facet read failed in s4' },
   });
   failed.release();
   return failed;
@@ -1631,9 +1634,11 @@ test('verify searches all panels and restores applied SQL', async () => {
     expect(seeded).toHaveLength(70);
     const verifiers = [...new Set(seeded.map((row) => String(row.verifier_card_uid)))];
     expect(verifiers).toHaveLength(1);
+    expect(new Set(seeded.map((row) => String(row.execution_id))).size).toBe(70);
     const known = String(seeded[0].execution_id);
+    // Recorded instants, as the list shows them to the millisecond: executions seeded in one burst may share one.
     const expected = seeded.filter((row) => row.execution_id !== known).map((row) => s5Instant(row.recorded_at));
-    expect(new Set(expected).size).toBe(69);
+    expect(expected).toHaveLength(69);
 
     // The exact Verifier facet and the expression together: 69 rows, 50 then 19, and every panel counts the same 69.
     await open(board, verify(A, `?${facet(verifiers[0])}&facets=verifier_card_uid${window}`));
@@ -2730,10 +2735,13 @@ test('account pages keys without rediscovery or unrelated counts', async () => {
     expect(count(calls(mark), 'GET /v1/access/counts')).toBe(0);
 
     // An access change does read the counts again, and the identity: a new Service account is counted.
-    await open(admin, `/t/${B.key}/settings/service-accounts?drawer=new`);
+    // The section count is read before the drawer opens: its modal hides the rest of the page, the section list too.
+    await open(admin, `/t/${B.key}/settings/service-accounts`);
     const services = settings.getByRole('navigation', { name: 'Settings' }).getByRole('link', { name: /^Service accounts/ });
     const before = Number(/(\d+)\s*$/.exec(await services.innerText())?.[1]);
     expect(Number.isInteger(before)).toBe(true);
+    await settings.getByRole('link', { name: 'New service account' }).click();
+    await eventually(() => new URL(settings.url()).searchParams.get('drawer')).toBe('new');
     mark = proxy.seen.length;
     await settings.getByRole('form', { name: 'Create a Service account' }).getByLabel('Name').fill(`s9-service-${tag}`);
     await settings.getByRole('button', { name: 'Create service account' }).click();

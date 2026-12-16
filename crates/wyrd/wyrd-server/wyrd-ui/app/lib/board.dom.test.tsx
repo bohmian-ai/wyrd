@@ -325,8 +325,9 @@ test('pointer, focus and scroll each hold until the last releases; arrivals coun
   const shown = () => JSON.parse(host.querySelector('output')!.textContent!);
   const region = () => host.querySelector<HTMLElement>('[data-region]')!;
   const outside = () => host.querySelector<HTMLElement>('a[href="#outside"]')!;
-  // The pointer arrives from and leaves to outside the page, as React derives enter and leave.
-  const pointer = (type: 'pointerover' | 'pointerout') => act(() => region().dispatchEvent(new PointerEvent(type, { bubbles: true, relatedTarget: null })));
+  // The pointer arrives from and leaves to outside the page, as React derives enter and leave; it moves between the two unless `still`.
+  const pointer = (type: 'pointerover' | 'pointerout', still = false) =>
+    act(() => region().dispatchEvent(new PointerEvent(type, { bubbles: true, relatedTarget: null, clientX: type === 'pointerover' || still ? 10 : 400, clientY: 10 })));
   const scroll = (top: number) =>
     act(() => {
       region().scrollTop = top;
@@ -367,12 +368,20 @@ test('pointer, focus and scroll each hold until the last releases; arrivals coun
   act(() => host.querySelector('button')!.click());
   expect(shown()).toEqual({ shown: ['f', 'e', 'd'], holding: false, fresh: 0 });
 
+  // The layout moves the list from under a still pointer: the leave it reports keeps the hold and its count until the pointer moves outside.
+  pointer('pointerover');
+  render(['g', 'f', 'e']);
+  pointer('pointerout', true);
+  expect(shown()).toEqual({ shown: ['f', 'e', 'd'], holding: true, fresh: 1 });
+  act(() => outside().dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 400, clientY: 10 })));
+  expect(shown()).toEqual({ shown: ['g', 'f', 'e'], holding: false, fresh: 0 });
+
   // A scope change during overlapping holds shows its own rows, and its next refresh shows at once.
   pointer('pointerover');
   act(() => link.focus());
   scroll(10);
-  render(['g', 'f', 'e']);
-  expect(shown()).toMatchObject({ shown: ['f', 'e', 'd'], holding: true });
+  render(['h', 'g', 'f']);
+  expect(shown()).toMatchObject({ shown: ['g', 'f', 'e'], holding: true });
   render(['x'], 'acme-errors');
   expect(shown()).toEqual({ shown: ['x'], holding: false, fresh: 0 });
   render(['y', 'x'], 'acme-errors');

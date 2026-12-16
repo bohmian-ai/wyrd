@@ -794,6 +794,10 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     const window = `from=${new Date(Date.parse(String(input.recorded_at)) - 3_600_000).toISOString()}&to=${new Date(Date.now() + 300_000).toISOString()}`;
     const queries = (from: number) => since(from).filter((entry) => entry.path.startsWith('/v1/query') && entry.status === 200);
     mark = proxy.seen.length;
+    await page.goto(`${ORIGIN}/t/${TENANT}/verify?${window}&group=pull_request`, { waitUntil: 'load' });
+    await session.idle();
+    const unfilteredGrouped = queries(mark);
+    mark = proxy.seen.length;
     await page.goto(`${ORIGIN}/t/${TENANT}/verify?${window}`, { waitUntil: 'load' });
     await session.idle();
     const unfiltered = queries(mark);
@@ -859,7 +863,8 @@ test.skipIf(!live)('completed PR feedback and verify explain control', async () 
     };
     const sorts = (plan: string) => (plan.match(/\b(?:Sort|SortExec|SortPreservingMergeExec):/g) ?? []).length;
     for (const { label, entry } of plans) {
-      const plain = unfiltered.find((each) => planKey(each) === planKey(entry));
+      const baseline = label === 'group' ? unfilteredGrouped : unfiltered;
+      const plain = baseline.find((each) => planKey(each) === planKey(entry));
       expect(plain, `${label} has an unfiltered counterpart`).toBeTruthy();
       const [narrow, wide] = await Promise.all([rows(context, `EXPLAIN ${entry.sql}`, entry.params ?? []), rows(context, `EXPLAIN ${plain!.sql}`, plain!.params ?? [])]);
       const [narrowPlan, widePlan] = [planOf(narrow), planOf(wide)];

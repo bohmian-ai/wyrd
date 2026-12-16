@@ -489,6 +489,297 @@ export const FilterSchema = z.object({ column: z.string().min(1), value: queryPa
 /** Clauses ANDed into every read of one signal. */
 const where = z.array(FilterSchema).max(32);
 
+/*
+ * The Verify search grammar: one SQL WHERE expression over the derived
+ * execution population. No server table validates that population's rows,
+ * so only this closed grammar over its fixed fields is accepted, and the SQL
+ * emitted is assembled from fixed identifier and operator tables with every
+ * literal a typed bind. No token text ever reaches SQL. It lives beside the
+ * population it reads because the catalog generator loads this module alone.
+ */
+/** The fields an execution expression may name: the population's own columns, computed status and nullable verdict included. */
+export const EXECUTION_FIELDS = [
+  'execution_id', 'recorded_at', 'verifier_card_uid', 'binding_id', 'group_id', 'origin', 'run_id', 'subject_kind', 'subject_name',
+  'subject_version', 'subject_card_uid', 'workload_card_uid', 'repository', 'service_name', 'service_version', 'deployment_environment',
+  'result_id', 'verdict', 'started_at', 'ended_at', 'window_start', 'window_end', 'status'
+] as const;
+
+/** The fields holding instants: their literals are timestamps with a zone, bound as `timestamptz`. */
+const TIME_FIELDS: readonly string[] = ['recorded_at', 'started_at', 'ended_at', 'window_start', 'window_end'];
+
+/** The most UTF-8 bytes an expression may hold, counted before trimming. */
+export const EXECUTION_WHERE_BYTES = 8192;
+
+/** Comparison operators as written, and the SQL each emits. */
+const COMPARE: Readonly<Record<string, string>> = { '=': '=', '!=': '<>', '<>': '<>', '<': '<', '<=': '<=', '>': '>', '>=': '>=' };
+
+type Token =
+  | { readonly kind: 'word'; readonly text: string }
+  | { readonly kind: 'string'; readonly text: string }
+  | { readonly kind: 'number' }
+  | { readonly kind: 'symbol'; readonly text: string };
+
+/** One parsed field test; `field` is an {@link EXECUTION_FIELDS} entry and `values` the literals in source order. */
+type Test =
+  | { readonly test: 'compare'; readonly field: string; readonly op: string; readonly values: readonly [string] }
+  | { readonly test: 'null'; readonly field: string; readonly not: boolean; readonly values: readonly [] }
+  | { readonly test: 'in'; readonly field: string; readonly not: boolean; readonly values: readonly string[] }
+  | { readonly test: 'between'; readonly field: string; readonly not: boolean; readonly values: readonly [string, string] }
+  | { readonly test: 'like'; readonly field: string; readonly not: boolean; readonly op: 'LIKE' | 'ILIKE'; readonly values: readonly [string] };
+
+/** The expression in postfix order: tests and the connectives over them, so neither parsing nor emitting recurses. */
+type Step = Test | 'AND' | 'OR' | 'NOT';
+
+/** A parsed, typed execution expression; only {@link executionSql} turns it into SQL. */
+export interface ExecutionWhere {
+  readonly steps: readonly Step[];
+}
+
+/** Why an expression is refused, as a field message. */
+export class ExecutionWhereError extends Error {}
+
+function refuse(message: string): never {
+  throw new ExecutionWhereError(message);
+}
+
+const WORD = /[A-Za-z_][A-Za-z0-9_]*/y;
+const NUMBER = /[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?/y;
+const SYMBOL = /<=|>=|<>|!=|[=<>(),]/y;
+
+/** Split `text` into tokens once, refusing comments, delimiters, parameters, quoted or qualified names and anything unrecognised. */
+function tokenize(text: string): Token[] {
+  const tokens: Token[] = [];
+  let at = 0;
+  const match = (pattern: RegExp) => {
+    pattern.lastIndex = at;
+    return pattern.exec(text)?.[0];
+  };
+  while (at < text.length) {
+    const char = text[at];
+    if (/\s/.test(char)) {
+      at += 1;
+      continue;
+    }
+    if (text.startsWith('--', at) || text.startsWith('/*', at)) refuse('comments are not allowed');
+    if (char === ';') refuse('one expression only: statement delimiters are not allowed');
+    if (char === '$' || char === '?' || char === ':') refuse('supplied parameters are not allowed; write literal values');
+    if (char === '"' || char === '`' || char === '[') refuse('quoted names are not allowed');
+    if (char === '.') refuse('qualified names are not allowed');
+    if (char === "'") {
+      let value = '';
+      let end = at + 1;
+      for (;;) {
+        const quote = text.indexOf("'", end);
+        if (quote < 0) refuse('a quoted value is not closed');
+        value += text.slice(end, quote);
+        if (text[quote + 1] !== "'") {
+          end = quote + 1;
+          break;
+        }
+        value += "'";
+        end = quote + 2;
+      }
+      tokens.push({ kind: 'string', text: value });
+      at = end;
+      continue;
+    }
+    const word = match(WORD);
+    if (word) {
+      if (text[at + word.length] === '.') refuse('qualified names are not allowed');
+      tokens.push({ kind: 'word', text: word.toLowerCase() });
+      at += word.length;
+      continue;
+    }
+    const number = match(NUMBER);
+    if (number) {
+      tokens.push({ kind: 'number' });
+      at += number.length;
+      continue;
+    }
+    const symbol = match(SYMBOL);
+    if (symbol) {
+      tokens.push({ kind: 'symbol', text: symbol });
+      at += symbol.length;
+      continue;
+    }
+    refuse(`unsupported syntax at ${JSON.stringify(text.slice(at, at + 12))}`);
+  }
+  return tokens;
+}
+
+const KEYWORDS = new Set(['and', 'or', 'not', 'is', 'null', 'in', 'between', 'like', 'ilike', 'true', 'false']);
+const ZONED = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?(Z|[+-]\d{2}(:?\d{2})?)$/i;
+
+/** Whether `value` is a timestamp with a zone that the server's `timestamptz` cast reads. */
+function zoned(value: string): boolean {
+  return ZONED.test(value) && !Number.isNaN(Date.parse(value.replace(' ', 'T').replace(/(\.\d{3})\d+/, '$1')));
+}
+
+/** A recursive-free reader of one expression's tokens. */
+class Reader {
+  at = 0;
+  readonly tokens: readonly Token[];
+  constructor(tokens: readonly Token[]) {
+    this.tokens = tokens;
+  }
+
+  peek(offset = 0): Token | undefined {
+    return this.tokens[this.at + offset];
+  }
+
+  /** Whether the next token is the keyword or symbol `text`; consumed when it is. */
+  take(text: string): boolean {
+    const next = this.peek();
+    if (next && (next.kind === 'word' || next.kind === 'symbol') && next.text === text) {
+      this.at += 1;
+      return true;
+    }
+    return false;
+  }
+
+  expect(text: string, what: string): void {
+    if (!this.take(text)) refuse(`expected ${what}`);
+  }
+
+  /** One literal for `field`: quoted text, or for a time field a quoted timestamp with a zone. */
+  literal(field: string): string {
+    const next = this.peek();
+    if (next?.kind === 'word' && next.text === 'select') refuse('subqueries are not allowed');
+    if (next?.kind === 'word' && next.text === 'null') refuse(`compare ${field} with NULL using IS NULL or IS NOT NULL`);
+    if (next?.kind !== 'string') refuse(`${field} compares with a quoted ${TIME_FIELDS.includes(field) ? 'timestamp' : 'text value'}`);
+    this.at += 1;
+    const value = (next as { text: string }).text;
+    if (TIME_FIELDS.includes(field) && !zoned(value)) refuse(`${field} compares with a timestamp with a zone, such as '2026-12-01T00:00:00Z'`);
+    return value;
+  }
+
+  /** One field test, the field name already next. */
+  test(): Test {
+    const name = this.peek() as Extract<Token, { kind: 'word' }>;
+    this.at += 1;
+    if (this.peek()?.kind === 'symbol' && (this.peek() as { text: string }).text === '(') refuse(`functions are not allowed: ${name.text}`);
+    const field = EXECUTION_FIELDS.find((each) => each === name.text);
+    if (!field) refuse(KEYWORDS.has(name.text) || name.text === 'select' ? `unexpected ${name.text.toUpperCase()}` : `${name.text} is not an execution field`);
+    const fieldName = field as string;
+    const op = this.peek();
+    if (op?.kind === 'symbol' && COMPARE[op.text]) {
+      this.at += 1;
+      return { test: 'compare', field: fieldName, op: COMPARE[op.text], values: [this.literal(fieldName)] };
+    }
+    if (this.take('is')) {
+      const not = this.take('not');
+      this.expect('null', 'NULL after IS');
+      return { test: 'null', field: fieldName, not, values: [] };
+    }
+    const not = this.take('not');
+    if (this.take('in')) {
+      this.expect('(', '( after IN');
+      const values = [this.literal(fieldName)];
+      while (this.take(',')) values.push(this.literal(fieldName));
+      this.expect(')', ') closing IN');
+      return { test: 'in', field: fieldName, not, values };
+    }
+    if (this.take('between')) {
+      const low = this.literal(fieldName);
+      this.expect('and', 'AND in BETWEEN');
+      return { test: 'between', field: fieldName, not, values: [low, this.literal(fieldName)] };
+    }
+    const like = this.take('like') ? 'LIKE' : this.take('ilike') ? 'ILIKE' : undefined;
+    if (like) {
+      if (TIME_FIELDS.includes(fieldName)) refuse(`${like} patterns match text, and ${fieldName} is a timestamp`);
+      return { test: 'like', field: fieldName, not, op: like, values: [this.literal(fieldName)] };
+    }
+    return refuse(`expected a comparison after ${fieldName}`);
+  }
+}
+
+/** Connective precedence: NOT binds tightest, then AND, then OR. */
+const PRECEDENCE = { NOT: 3, AND: 2, OR: 1 } as const;
+
+/**
+ * Parse one execution expression: blank (after trimming) is none, anything
+ * longer than {@link EXECUTION_WHERE_BYTES} UTF-8 bytes before trimming is
+ * refused, and every token must be consumed. Nested expressions are read with
+ * an explicit operator stack, so depth costs no call stack.
+ *
+ * # Errors
+ * Throws {@link ExecutionWhereError} naming why the expression is refused.
+ */
+export function parseExecutionWhere(text: string): ExecutionWhere | undefined {
+  if (new TextEncoder().encode(text).length > EXECUTION_WHERE_BYTES) refuse(`at most ${EXECUTION_WHERE_BYTES} UTF-8 bytes`);
+  if (!text.trim()) return undefined;
+  const reader = new Reader(tokenize(text));
+  const steps: Step[] = [];
+  const stack: ('AND' | 'OR' | 'NOT' | '(')[] = [];
+  let operand = true;
+  while (reader.peek()) {
+    const next = reader.peek()!;
+    if (operand) {
+      if (reader.take('not')) stack.push('NOT');
+      else if (reader.take('(')) stack.push('(');
+      else if (next.kind === 'word' && next.text === 'select') refuse('subqueries are not allowed');
+      else if (next.kind === 'word') {
+        steps.push(reader.test());
+        operand = false;
+      } else refuse('expected a field test');
+      continue;
+    }
+    const connective = reader.take('and') ? 'AND' : reader.take('or') ? 'OR' : undefined;
+    if (connective) {
+      while (stack.length && stack.at(-1) !== '(' && PRECEDENCE[stack.at(-1) as 'AND'] >= PRECEDENCE[connective]) steps.push(stack.pop() as Step);
+      stack.push(connective);
+      operand = true;
+    } else if (reader.take(')')) {
+      while (stack.length && stack.at(-1) !== '(') steps.push(stack.pop() as Step);
+      if (!stack.pop()) refuse('unbalanced )');
+    } else refuse('unexpected text after a complete test');
+  }
+  if (operand) refuse('the expression ends before its last test');
+  while (stack.length) {
+    const top = stack.pop()!;
+    if (top === '(') refuse('unbalanced (');
+    steps.push(top);
+  }
+  return { steps };
+}
+
+/** The refusal message of `text`, or `undefined` when it parses. */
+export function executionWhereProblem(text: string | undefined): string | undefined {
+  try {
+    if (text !== undefined) parseExecutionWhere(text);
+    return undefined;
+  } catch (error) {
+    if (error instanceof ExecutionWhereError) return error.message;
+    throw error;
+  }
+}
+
+/**
+ * The SQL of a parsed expression, every literal bound through `bind` in
+ * source order and a time field's cast to `timestamptz`. Identifiers and
+ * operators come from fixed tables. Built from postfix steps with an
+ * explicit stack.
+ */
+export function executionSql(where: ExecutionWhere, bind: (value: string) => string): string {
+  const stack: string[] = [];
+  for (const step of where.steps) {
+    if (step === 'NOT') stack.push(`NOT (${stack.pop()})`);
+    else if (step === 'AND' || step === 'OR') {
+      const right = stack.pop();
+      stack.push(`(${stack.pop()} ${step} ${right})`);
+    } else {
+      const value = (literal: string) => (TIME_FIELDS.includes(step.field) ? `${bind(literal)}::timestamptz` : bind(literal));
+      const not = 'not' in step && step.not ? 'NOT ' : '';
+      if (step.test === 'compare') stack.push(`${step.field} ${step.op} ${value(step.values[0])}`);
+      else if (step.test === 'null') stack.push(`${step.field} IS ${not}NULL`);
+      else if (step.test === 'in') stack.push(`${step.field} ${not}IN (${step.values.map(value).join(', ')})`);
+      else if (step.test === 'between') stack.push(`${step.field} ${not}BETWEEN ${value(step.values[0])} AND ${value(step.values[1])}`);
+      else stack.push(`${step.field} ${not}${step.op} ${value(step.values[0])}`);
+    }
+  }
+  return stack[0];
+}
+
 /**
  * One SQL predicate over the signal table's own columns, ANDed with `where`.
  * The server validates and normalizes it before any read that uses it; blank
@@ -496,10 +787,14 @@ const where = z.array(FilterSchema).max(32);
  */
 const whereSql = z.string().max(8192);
 
-/** Refuse a predicate over `executions`: its rows are derived, so no table validates one. */
-function noPredicate(input: { readonly signal: Signal; readonly where_sql?: string }, context: z.RefinementCtx) {
-  if (input.signal === 'executions' && input.where_sql?.trim())
-    context.addIssue({ code: 'custom', path: ['where_sql'], message: 'executions filter by where clauses only' });
+/**
+ * Check a predicate over `executions` against the execution grammar: its rows
+ * are derived, so no server table validates one. Other signals' predicates
+ * stay the server's to validate.
+ */
+function executionPredicate(input: { readonly signal: Signal; readonly where_sql?: string }, context: z.RefinementCtx) {
+  const problem = input.signal === 'executions' ? executionWhereProblem(input.where_sql) : undefined;
+  if (problem) context.addIssue({ code: 'custom', path: ['where_sql'], message: problem });
 }
 
 /** Refuse a column the signal does not offer, naming the field. */
@@ -524,7 +819,7 @@ export const FacetRailInputSchema = z
   })
   .strict()
   .superRefine((input, context) => {
-    noPredicate(input, context);
+    executionPredicate(input, context);
     knownColumns(input.signal, input.facets, SIGNALS[input.signal].filters, ['facets'], context);
     knownColumns(input.signal, (input.where ?? []).map((each) => each.column), SIGNALS[input.signal].filters, ['where'], context);
   });
@@ -555,7 +850,7 @@ export const RecordTableInputSchema = z.union([
     })
     .strict()
     .superRefine((input, context) => {
-      noPredicate(input, context);
+      executionPredicate(input, context);
       const columns = signalColumns(input.signal);
       if (input.sort) knownColumns(input.signal, [input.sort.column], sortColumns(input.signal), ['sort', 'column'], context);
       if (input.after && input.before) context.addIssue({ code: 'custom', path: ['before'], message: 'a page reads after or before one row, not both' });

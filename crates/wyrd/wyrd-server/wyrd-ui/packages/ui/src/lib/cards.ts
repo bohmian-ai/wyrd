@@ -182,15 +182,25 @@ export async function readRelated(request: CardTypes.RelatedCardsRequest, contex
 export const relatedRef = (card: CardSummary): CardRef => ({ kind: card.kind, name: card.name, version: card.version });
 
 /**
- * Name the Verifiers behind exact Card UIDs as `name@version`, from one
+ * The exact Verifier references behind Card UIDs, by UID, from one
  * `cards.lookup` of the distinct UIDs. A UID the lookup omits, or every UID
- * when it is refused, stays unnamed so its row shows the exact UID.
+ * when it is refused, has no reference, so its row shows the exact UID and
+ * links nowhere.
  */
-export async function verifierLabels(uids: Iterable<unknown>, context: Context): Promise<Record<string, string>> {
+export async function verifierRefs(uids: Iterable<unknown>, context: Context): Promise<Record<string, CardRef & { readonly uid: string }>> {
   const wanted = [...new Set([...uids].filter((uid): uid is string => typeof uid === 'string' && uid.length > 0))].slice(0, LOOKUP_LIMIT);
   if (wanted.length === 0) return {};
   const [answer] = await context.executor.run([{ op: 'cards.lookup', uids: wanted }], context.signal);
-  return answer.ok ? Object.fromEntries(answer.value.items.map(({ card }) => [card.card_uid, `${card.name}@${card.version}`])) : {};
+  if (!answer.ok) return {};
+  return Object.fromEntries(answer.value.items.map(({ card }) => [card.card_uid, { kind: 'Verifier', name: card.name, version: card.version, uid: card.card_uid }]));
+}
+
+/** A Verifier reference as its display label, `name@version`. */
+export const verifierLabel = (ref: CardRef): string => `${ref.name}@${ref.version}`;
+
+/** Name the Verifiers behind exact Card UIDs as `name@version`, from the one lookup of {@link verifierRefs}. */
+export async function verifierLabels(uids: Iterable<unknown>, context: Context): Promise<Record<string, string>> {
+  return Object.fromEntries(Object.entries(await verifierRefs(uids, context)).map(([uid, ref]) => [uid, verifierLabel(ref)]));
 }
 
 /** Props of `CardFacts`. */

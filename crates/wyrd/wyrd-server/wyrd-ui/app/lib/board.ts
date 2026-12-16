@@ -58,6 +58,12 @@ export interface BoardOptions {
   readonly data: unknown;
   /** The resolved end of the displayed relative window, which the URL records; absent for an absolute range. */
   readonly at: string | undefined;
+  /**
+   * The support answer the route loader started beside this `data`'s list, as
+   * an initial document does: it answers the displayed scope's first read in
+   * place of fetching it, once, and never lands once that read is superseded.
+   */
+  readonly seed?: Promise<Settled<unknown>>;
 }
 
 /**
@@ -75,7 +81,7 @@ export interface BoardOptions {
  * of the last refresh, so slow reads never overlap; pausing or leaving
  * stops the next one.
  */
-export function useBoard<S, F>({ scope, support: supportHref, facet: facetHref, facets, live, data, at }: BoardOptions) {
+export function useBoard<S, F>({ scope, support: supportHref, facet: facetHref, facets, live, data, at, seed }: BoardOptions) {
   const revalidator = useRevalidator();
   const [search, setSearch] = useSearchParams();
 
@@ -84,8 +90,10 @@ export function useBoard<S, F>({ scope, support: supportHref, facet: facetHref, 
   if (refresh.current.data !== data) refresh.current = { data, asked: false, count: refresh.current.count + (refresh.current.asked ? 1 : 0) };
   const key = scope === undefined ? undefined : `${scope}#${refresh.current.count}`;
 
-  const latest = useRef({ supportHref, facetHref, facets, scope, key });
-  latest.current = { supportHref, facetHref, facets, scope, key };
+  const latest = useRef({ supportHref, facetHref, facets, scope, key, seed });
+  latest.current = { supportHref, facetHref, facets, scope, key, seed };
+  /** Seeds already used: each answers one read only. */
+  const seeded = useRef(new WeakSet<Promise<Settled<unknown>>>());
 
   const [support, setSupport] = useState<Read<S>>();
   const [facetReads, setFacetReads] = useState<Readonly<Record<string, Read<F>>>>({});
@@ -97,7 +105,12 @@ export function useBoard<S, F>({ scope, support: supportHref, facet: facetHref, 
   useEffect(() => {
     if (key === undefined || scope === undefined || supported.current === key) return;
     const controller = new AbortController();
-    inflight.current = settle<S>(latest.current.supportHref(), controller.signal, (settled) => setSupport({ ...settled, scope, key }));
+    const keep = (settled: Settled<S>) => setSupport({ ...settled, scope, key });
+    const started = latest.current.seed;
+    if (started && !seeded.current.has(started)) {
+      seeded.current.add(started);
+      inflight.current = started.then((settled) => void (controller.signal.aborted || keep(settled as Settled<S>)));
+    } else inflight.current = settle<S>(latest.current.supportHref(), controller.signal, keep);
     return () => controller.abort();
   }, [key]);
 
@@ -187,50 +200,75 @@ export function useBoard<S, F>({ scope, support: supportHref, facet: facetHref, 
   };
 }
 
+/** What keeps a Live list held while its reader works with it; each starts and ends on its own. */
+interface Reading {
+  readonly pointer: boolean;
+  readonly focus: boolean;
+  readonly scroll: boolean;
+}
+const IDLE: Reading = { pointer: false, focus: false, scroll: false };
+
 /**
  * Keep a Live list's rows still while its reader works with them. While
- * `live` and the reader hovers, focuses or scrolls the list, or after a
- * record opens until Resume, the list shows the rows it held when the hold
- * began; Live keeps reading, and `fresh` counts the distinct arrivals the
- * held rows lack. A new tenant, population or list choice (`scope`) shows
- * its own rows at once and ends a hold an opened record started.
+ * `live` and the pointer is over the list, focus is within it, or it is
+ * scrolled, or after a record opens until Resume, the list shows the rows it
+ * held when the hold began; Live keeps reading, and `fresh` counts the
+ * distinct arrivals the held rows lack, each once across refreshes. Each
+ * reason is tracked apart, so one ending never releases another; the last
+ * release shows the latest rows. A new tenant, population or list choice
+ * (`scope`) shows its own rows at once and ends every hold.
  */
 export function useLiveHold<T>(latest: T, { live, scope, opened, keys }: { live: boolean; scope: string; opened: boolean; keys: (value: T) => readonly string[] }) {
-  const [reading, setReading] = useState(false);
+  const [reading, setReading] = useState<Reading & { readonly scope: string }>({ ...IDLE, scope });
   /** The scope a record was opened in while Live: it holds until Resume or another scope. */
   const [kept, setKept] = useState(opened ? scope : undefined);
   const [wasOpened, setWasOpened] = useState(opened);
-  const [held, setHeld] = useState<{ scope: string; value: T }>();
+  const [held, setHeld] = useState<{ scope: string; value: T; latest: T; arrived: ReadonlySet<string> }>();
   if (opened !== wasOpened) {
     setWasOpened(opened);
     if (opened) setKept(scope);
   }
-  const holding = live && (reading || kept === scope);
+  const reasons = reading.scope === scope ? reading : IDLE;
+  if (reading.scope !== scope) setReading({ ...IDLE, scope });
+  const holding = live && (reasons.pointer || reasons.focus || reasons.scroll || kept === scope);
+  let arrived = held?.arrived ?? new Set<string>();
   if (!holding && held) setHeld(undefined);
-  else if (holding && held?.scope !== scope) setHeld({ scope, value: latest });
+  else if (holding && held?.scope !== scope) setHeld({ scope, value: latest, latest, arrived: new Set() });
+  else if (holding && held && held.latest !== latest) {
+    const seen = new Set(keys(held.value));
+    arrived = new Set([...held.arrived, ...keys(latest).filter((key) => !seen.has(key))]);
+    setHeld({ ...held, latest, arrived });
+  }
   const shown = holding && held?.scope === scope ? held.value : latest;
-  const seen = new Set(keys(shown));
-  const fresh = shown === latest ? 0 : keys(latest).filter((key) => !seen.has(key)).length;
-  const still = (element: HTMLElement) => element.scrollTop > 0 || element.scrollLeft > 0;
+  const reason = (change: Partial<Reading>) => setReading((now) => ({ ...(now.scope === scope ? now : { ...IDLE, scope }), ...change }));
+  const scrolled = (element: HTMLElement) => element.scrollTop > 0 || element.scrollLeft > 0;
   return {
     shown,
     holding,
-    fresh,
-    /** Release the hold and show the latest rows. */
+    fresh: shown === latest ? 0 : arrived.size,
+    /** Release every hold and show the latest rows. */
     resume: () => {
-      setReading(false);
+      setReading({ ...IDLE, scope });
       setKept(undefined);
       setHeld(undefined);
     },
     /** Handlers for the list's scrolling region. */
     region: {
-      onPointerEnter: () => setReading(true),
-      onPointerLeave: (event: { currentTarget: HTMLElement }) => setReading(still(event.currentTarget)),
-      onFocus: () => setReading(true),
-      onBlur: (event: FocusEvent<HTMLElement>) => setReading(event.currentTarget.contains(event.relatedTarget as Node | null) || still(event.currentTarget)),
-      onScroll: (event: UIEvent<HTMLElement>) => setReading(still(event.currentTarget) || event.currentTarget.matches(':hover')),
+      onPointerEnter: () => reason({ pointer: true }),
+      onPointerLeave: () => reason({ pointer: false }),
+      onFocus: () => reason({ focus: true }),
+      onBlur: (event: FocusEvent<HTMLElement>) => reason({ focus: event.currentTarget.contains(event.relatedTarget as Node | null) }),
+      onScroll: (event: UIEvent<HTMLElement>) => reason({ scroll: scrolled(event.currentTarget) }),
     },
   };
+}
+
+/** Each facet of `columns` whose own read was refused or failed, though its envelope succeeded, with its problem: shown beside its counted siblings, never dropped. */
+export function failedRails(columns: readonly string[], read: Readonly<Record<string, FacetRailProps | undefined>>): { readonly column: string; readonly problem: Problem }[] {
+  return columns.flatMap((column) => {
+    const result = read[column]?.result;
+    return result?.state === 'error' || result?.state === 'denied' ? [{ column, problem: result.problem }] : [];
+  });
 }
 
 /** One rail of the facets read apart, in `columns` order; none when nothing has been counted yet. */

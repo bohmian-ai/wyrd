@@ -13,12 +13,16 @@ import {
   REVIEW_COLUMNS,
   SIGNALS,
   cursorColumns,
+  executionSql,
   executionsById,
+  ExecutionWhereError,
+  parseExecutionWhere,
   withReviews,
   listSort,
   logStats,
   type AbsoluteRange,
   type ChartInput,
+  type ExecutionWhere,
   type FacetRailInput,
   type Filter,
   type Range,
@@ -123,9 +127,14 @@ class Binds {
     return binds;
   }
 
-  /** AND one server-normalized predicate; it binds nothing and names only the table's own columns. */
-  predicate(sql: string | undefined): this {
-    if (sql) this.clauses.push(`(${sql})`);
+  /**
+   * AND one predicate: a server-normalized one, which binds nothing and names
+   * only the table's own columns, or a parsed execution expression, whose
+   * literals bind after every earlier bind.
+   */
+  predicate(predicate: Predicate | undefined): this {
+    if (typeof predicate === 'string') this.clauses.push(`(${predicate})`);
+    else if (predicate) this.clauses.push(`(${executionSql(predicate, (value) => this.bind(value))})`);
     return this;
   }
 
@@ -180,6 +189,30 @@ async function predicateFor(table: string, whereSql: string | undefined, context
   const shared = memo.get(key) ?? validatePredicate(table, whereSql, context);
   memo.set(key, shared);
   return shared;
+}
+
+/** A read's predicate: server-normalized SQL, or a parsed execution expression. */
+type Predicate = string | ExecutionWhere;
+
+/**
+ * The predicate of a read of `signal`: an execution expression is parsed
+ * against the execution grammar here, with no server round trip; any other
+ * signal's is validated by {@link predicateFor}. A refusal stops the read.
+ */
+async function conditionFor(signal: Signal, whereSql: string | undefined, context: LoadContext): Promise<{ predicate?: Predicate } | Loaded<never>> {
+  if (signal === 'executions') return executionCondition(whereSql);
+  const checked = await predicateFor(SIGNALS[signal].table, whereSql, context);
+  return 'state' in checked ? checked : { predicate: checked.sql };
+}
+
+/** A parsed execution expression, none for blank, or the validation refusal that stops its read. */
+function executionCondition(whereSql: string | undefined): { predicate?: ExecutionWhere } | ReturnType<typeof failed> {
+  try {
+    return { predicate: whereSql === undefined ? undefined : parseExecutionWhere(whereSql) };
+  } catch (error) {
+    if (error instanceof ExecutionWhereError) return failed(inputProblem('Verify', { path: ['where_sql'], message: error.message }));
+    throw error;
+  }
 }
 
 /** Each load context's predicate validations, by table and expression. */
@@ -324,7 +357,7 @@ function emptyList(signal: Signal, where: readonly Filter[] = []): string {
  * also reads the highest severity number recorded with it, so its level
  * comes from the number.
  */
-export function facetQuery(column: string, input: FacetRailInput, range: AbsoluteRange, predicate?: string): Executed {
+export function facetQuery(column: string, input: FacetRailInput, range: AbsoluteRange, predicate?: Predicate): Executed {
   const binds = Binds.over(SIGNALS[input.signal].time, range).where(input.where).predicate(predicate);
   const n = input.signal === 'traces' ? 'approx_distinct(trace_id)' : 'count(*)';
   const level = input.signal === 'logs' && column === 'severity_text' ? ', max(severity_number) AS severity_number' : '';
@@ -339,10 +372,10 @@ export function facetQuery(column: string, input: FacetRailInput, range: Absolut
 export async function loadFacetRail(input: FacetRailInput, context: LoadContext): Promise<FacetRailProps> {
   const range = rangeOf(input.range, context);
   if ('code' in range) return { input, result: { state: 'error', problem: range } };
-  const predicate = await predicateFor(SIGNALS[input.signal].table, input.where_sql, context);
-  if ('state' in predicate) return { input, result: predicate };
+  const condition = await conditionFor(input.signal, input.where_sql, context);
+  if ('state' in condition) return { input, result: condition };
   const columns = [...new Set(input.facets)];
-  const plans = columns.map((column) => facetQuery(column, input, range, predicate.sql));
+  const plans = columns.map((column) => facetQuery(column, input, range, condition.predicate));
   const reads = await context.executor.run(plans.map((plan) => query(plan.sql, plan.params, FACET_VALUES + 1)), context.signal);
   const failure = firstFailure(reads);
   if (failure) return { input, result: failure };
@@ -439,7 +472,7 @@ function beyond(binds: Binds, keys: readonly OrderKey[], values: readonly QueryP
  * cursor columns, ids as lowercase hex. Every list reads in its sort order
  * one row past the page, which says whether another page follows.
  */
-export function listQuery(input: Extract<RecordTableInput, { signal: Signal }>, range: AbsoluteRange, predicate?: string): Executed {
+export function listQuery(input: Extract<RecordTableInput, { signal: Signal }>, range: AbsoluteRange, predicate?: Predicate): Executed {
   const signal = SIGNALS[input.signal];
   const binds = Binds.over(signal.time, range);
   binds.where(input.where).predicate(predicate);
@@ -1731,14 +1764,14 @@ function executionBucket(range: AbsoluteRange): number {
   return Math.max(1, Math.ceil(span / EXECUTION_BUCKETS / 1000)) * 1000;
 }
 
-/** Executions by verdict or Verifier, under the list's range and WHERE. Only the Verifier chart ranks series to keep its three named Verifiers and one other series. */
-function executionsBy(series: 'verdict' | 'verifier', input: { readonly where?: readonly Filter[] }, range: AbsoluteRange): Executed {
+/** Executions by verdict or Verifier, under the list's range, WHERE and expression. Only the Verifier chart ranks series to keep its three named Verifiers and one other series. */
+function executionsBy(series: 'verdict' | 'verifier', input: { readonly where?: readonly Filter[] }, range: AbsoluteRange, predicate?: ExecutionWhere): Executed {
   const time = SIGNALS.executions.time;
   const table = sourceOf('executions', whereColumns(input.where));
   const binds = Binds.over(time, range);
   // Bars start at the range start, so the range never draws an extra partial bar before it.
   const bin = `date_bin(${binds.bind(`${executionBucket(range) / 1000} seconds`)}::interval, ${time}, $1::timestamptz)`;
-  binds.where(input.where);
+  binds.where(input.where).predicate(predicate);
   if (series === 'verdict') return {
     sql: `SELECT ${bin} AS at, coalesce(verdict, '${NO_VERDICT}') AS verdict, count(*) AS executions FROM ${table} WHERE ${binds.sql} GROUP BY 1, 2 ORDER BY at, verdict`,
     params: binds.params
@@ -1763,13 +1796,18 @@ function executionsBy(series: 'verdict' | 'verifier', input: { readonly where?: 
   };
 }
 
-/** Load the two execution charts over the list's population, each its own read; a failed chart leaves the other readable. */
-export async function loadExecutionCharts(input: { readonly where?: readonly Filter[]; readonly range?: Range }, context: LoadContext): Promise<ExecutionChartsProps> {
+/**
+ * Load the two execution charts over the list's population, each its own
+ * read; a failed chart leaves the other readable. The expression is parsed
+ * here, as no catalog schema guards this entry: a refused one reads nothing.
+ */
+export async function loadExecutionCharts(input: { readonly where?: readonly Filter[]; readonly where_sql?: string; readonly range?: Range }, context: LoadContext): Promise<ExecutionChartsProps> {
   const range = rangeOf(input.range, context);
+  const condition = executionCondition(input.where_sql);
   const chart = async (title: string, series: 'verdict' | 'verifier'): Promise<ChartProps> => {
-    const plan = 'code' in range ? undefined : executionsBy(series, input, range);
+    const plan = 'code' in range || 'state' in condition ? undefined : executionsBy(series, input, range, condition.predicate);
     const chartInput: ChartInput = { type: 'timeseries', title, sql: plan?.sql ?? '-', x: 'at', y: ['executions'], series, ...('code' in range ? {} : { range }) };
-    if (!plan) return { input: chartInput, result: { state: 'error', problem: range as Problem } };
+    if (!plan) return { input: chartInput, result: { state: 'error', problem: 'code' in range ? range : (condition as ReturnType<typeof failed>).problem } };
     const [read] = await context.executor.run([query(plan.sql, plan.params)], context.signal);
     return { input: chartInput, executed: plan, result: read.ok ? shapeChart(chartInput, read.value as QueryResult) : failed(read.problem) };
   };
@@ -2054,9 +2092,9 @@ export async function loadRecordTable(input: RecordTableInput, context: LoadCont
   } else {
     const range = rangeOf(input.range, context);
     if ('code' in range) return { input, result: { state: 'error', problem: range } };
-    const predicate = await predicateFor(SIGNALS[input.signal].table, input.where_sql, context);
-    if ('state' in predicate) return { input, result: predicate };
-    executed = listQuery(input, range, predicate.sql);
+    const condition = await conditionFor(input.signal, input.where_sql, context);
+    if ('state' in condition) return { input, result: condition };
+    executed = listQuery(input, range, condition.predicate);
   }
   const [read] = await context.executor.run([query(executed.sql, executed.params, 'sql' in input ? (input.limit ?? 500) : undefined)], context.signal);
   if (!read.ok) return { input, executed, result: failed(read.problem) };

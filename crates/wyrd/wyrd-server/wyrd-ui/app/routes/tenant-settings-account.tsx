@@ -1,8 +1,8 @@
-import { useState } from 'react';
-import { Form, Link, redirect, useActionData, useLoaderData, useSearchParams, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
+import { useEffect, useState } from 'react';
+import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
 import { isHttpError } from '$lib/server/http';
 import type { CredentialList } from 'wyrd-ai';
-import { call, id, read } from '$lib/server/admin';
+import { call, id, read, settle } from '$lib/server/admin';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
 import { field } from '$lib/server/form';
@@ -14,10 +14,17 @@ import { IssuedKey } from '~/components/settings/Outcome';
 import { RecoveryEmail } from '~/components/settings/RecoveryEmail';
 import { HINT, PasswordInput, Pill, ROWS, Row, keyState } from '~/components/settings/parts';
 import { Button, Checkbox, EmptyState, Field, Input, Notice, PageHeader, Section, cn } from '~/components/ui/primitives';
+import { exceptParams } from '~/lib/revalidate';
 import { requireTenantSession, tenantAction } from '~/server/session';
 
 /** The longest User key lifetime the server accepts, in days. */
 const MAX_DAYS = 365;
+
+/** One page of the session principal's own key metadata, from `after` or the newest. */
+const keysPath = (session: BrowserSession, after: string | null) => `/principals/${id(session.principalId)}/credentials?limit=50${after ? `&cursor=${id(after)}` : ''}`;
+
+/** The search param that asks the loader for one key page alone. */
+const KEYS_ONLY = 'only';
 
 /**
  * The calling User's profile and one page of their own key metadata, both for
@@ -25,12 +32,15 @@ const MAX_DAYS = 365;
  * never taken from the page. No key secret is ever part of this page load.
  * The Recovery email section shows only when the server offers email
  * discovery, which needs a mail relay. `tenants` are the workspaces this
- * browser is signed in to.
+ * browser is signed in to. With `only=keys` it reads just the key page
+ * `after` names, for the page's Older and Newest links, answering the tenant
+ * and cursor it read so the page shows it only for that URL.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url, jar } = await requireTenantSession(params.tenantKey ?? '', request);
   const tenant = { key: session.tenantKey, name: session.tenantName };
   const after = url.searchParams.get('after');
+  if (url.searchParams.get(KEYS_ONLY) === 'keys') return { page: { tenant: tenant.key, after, keys: await settle(read<CredentialList>(session, keysPath(session, after))) } };
   const tenants = browserSessions.metadata(session, url, jar.cookies).then(
     (metadata) => metadata.tenants,
     () => [tenant],
@@ -39,15 +49,22 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     // The session already names its principal, so the key page does not wait for the profile.
     const [profile, keys, methods] = await Promise.all([
       currentProfile(session).then((read) => (read.ok ? read.profile : reject(read.problem))),
-      read<CredentialList>(session, `/principals/${id(session.principalId)}/credentials?limit=50${after ? `&cursor=${id(after)}` : ''}`),
+      read<CredentialList>(session, keysPath(session, after)),
       browserSessions.methods(session.tenantKey, url),
     ]);
-    return { tenant, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
+    return { tenant, after, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return { tenant, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
+    return { tenant, after, tenants: await tenants, profile: null, keys: null, recovery: false, problem: safeProblem(cause) as ShownProblem };
   }
 }
+
+/**
+ * Older and Newest keys change only `after`: the page keeps its profile,
+ * methods and workspaces, and reads that key page alone through `only=keys`.
+ * Every other navigation and every submission reads the page again.
+ */
+export const shouldRevalidate = exceptParams('after');
 
 /** What one account action answers; a key's secret exists only in this answer. */
 type Acted = { issued?: { id: string; credential: string }; revoked?: string; problem?: ShownProblem };
@@ -101,12 +118,29 @@ const STAMP = cn(TD, 'whitespace-nowrap font-mono text-[12px] text-[var(--muted)
 
 /** Your account: how you sign in, your password, recovery email and own API keys, and this browser's session. */
 export default function TenantSettingsAccount() {
-  const data = useLoaderData<typeof loader>();
+  const loaded = useLoaderData<typeof loader>();
+  // Only the keys-only fetch answers a bare page; the route's own load always reads the whole account.
+  const data = loaded as Exclude<typeof loaded, { page: unknown }>;
   const form = useActionData<typeof action>() as Acted | undefined;
-  const [search] = useSearchParams();
+  const { pathname, search } = useLocation();
+  const navigation = useNavigation();
+  const after = new URLSearchParams(search).get('after');
+  // A submission from this page drops any key page read beside it, before the page reads its own again.
+  const submitting = navigation.state === 'submitting' && new URL(navigation.formAction ?? pathname, 'http://page').pathname === pathname;
+  const pager = useFetcher<typeof loader>(submitting ? undefined : { key: `account-keys:${data.tenant.key}` });
+  /** Whether the page's own read is of the URL's key page; otherwise the keys-only read supplies it. */
+  const own = data.after === after;
+  useEffect(() => {
+    if (!own && data.profile) void pager.load(`${pathname}?${new URLSearchParams({ [KEYS_ONLY]: 'keys', ...(after ? { after } : {}) })}`);
+  }, [own, after, data.tenant.key]);
+  const answered = pager.data && 'page' in pager.data ? pager.data.page : undefined;
+  const page = answered?.tenant === data.tenant.key && answered.after === after ? answered : undefined;
   const [dismissed, setDismissed] = useState<string>();
   const issued = form?.issued && form.issued.id !== dismissed ? form.issued : undefined;
-  const { profile, keys } = data;
+  const { profile } = data;
+  /** The URL's key page: the page's own, or the one read beside it; absent while that is read. */
+  const keys = own ? data.keys : page && !('problem' in page.keys) ? page.keys : null;
+  const keysProblem = !own && page && 'problem' in page.keys ? (page.keys.problem as ShownProblem) : null;
 
   return (
     <>
@@ -117,7 +151,7 @@ export default function TenantSettingsAccount() {
 
         {data.problem?.status === 403 ? (
           <Notice tone="warn" title="Account settings are for Users" detail="This session belongs to a Service account; manage its keys from tenant administration." code={data.problem.code} />
-        ) : data.problem || !profile || !keys ? (
+        ) : data.problem || !profile || !data.keys ? (
           <Notice tone="danger" title="Account settings are unavailable" detail={data.problem?.remediation ?? 'Please try again later.'} code={data.problem?.code} />
         ) : (
           <>
@@ -183,7 +217,13 @@ export default function TenantSettingsAccount() {
                 </div>
               </Form>
               <div className="border-t border-[var(--border-soft)]">
-                {keys.credentials.length ? (
+                {keysProblem ? (
+                  <div className="p-4">
+                    <ProblemNotice problem={keysProblem} />
+                  </div>
+                ) : !keys ? (
+                  <EmptyState title="Reading keys…" />
+                ) : keys.credentials.length ? (
                   <DataTable label="API keys" columns={['Name', 'Prefix', 'Permissions', 'Created', 'Expires', 'Last used', 'Status', '']} className="min-w-[860px]">
                     {keys.credentials.map((key) => (
                       <tr key={key.id}>
@@ -214,14 +254,14 @@ export default function TenantSettingsAccount() {
                   <EmptyState title="No keys yet" />
                 )}
               </div>
-              {(search.has('after') || keys.next_cursor) && (
+              {(after !== null || keys?.next_cursor) && (
                 <div className="flex gap-4 border-t border-[var(--border-soft)] px-4 py-3">
-                  {search.has('after') && (
+                  {after !== null && (
                     <Link className={LINK} to="?">
                       Newest keys
                     </Link>
                   )}
-                  {keys.next_cursor && (
+                  {keys?.next_cursor && (
                     <Link className={LINK} to={`?after=${encodeURIComponent(keys.next_cursor)}`}>
                       Older keys
                     </Link>

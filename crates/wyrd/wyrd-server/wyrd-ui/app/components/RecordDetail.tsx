@@ -170,8 +170,6 @@ interface Strand {
   readonly product: string;
   readonly label?: string;
   readonly href?: string;
-  /** A span of this same trace: following it selects the span in place, as a row does. */
-  readonly span?: string;
 }
 
 const PRODUCTS = { Declared: 'Cards', Observed: 'Observe', Called: 'Gateway', Judged: 'Verify', Retained: 'Bifrost' } as const;
@@ -204,7 +202,6 @@ function threadOf(at: (name: string) => unknown, links: ThreadLinks): Strand[] |
         product: PRODUCTS.Observed,
         label: `${named ? `${named} · ` : ''}span ${spanId}`,
         href: links.span(traceId, spanId, named),
-        ...(traceId === at('trace_id') ? { span: spanId } : {}),
       },
     ];
   });
@@ -220,8 +217,11 @@ const GLYPH: Record<Strand['role'], string> = {
   Retained: 'rotate-45 scale-[0.86] bg-[var(--observe)]',
 };
 
-/** The cross-product relationship list: a recorded relationship links to its exact record; a missing one does not. */
-function Thread({ strands, onSelectSpan }: { strands: readonly Strand[]; onSelectSpan?: (spanId: string) => void }) {
+/**
+ * The cross-product relationship list: a recorded relationship links to its exact record; a missing one does not.
+ * Every link opens its full URL, a span of this same trace included, so it keeps the Service and window the relationship names.
+ */
+function Thread({ strands }: { strands: readonly Strand[] }) {
   const line = 'grid h-[30px] grid-cols-[16px_62px_minmax(0,1fr)_auto] items-center gap-2 rounded-[2px] px-1.5 text-[12.5px]';
   return (
     <section aria-label="Wyrd lineage" className="flex flex-col gap-1">
@@ -246,12 +246,6 @@ function Thread({ strands, onSelectSpan }: { strands: readonly Strand[]; onSelec
               {strand.href ? (
                 <Link
                   to={strand.href}
-                  onClick={(event) => {
-                    // A plain click on a span of this trace selects it through the host; a modified click still opens the link.
-                    if (!strand.span || !onSelectSpan || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                    event.preventDefault();
-                    onSelectSpan(strand.span);
-                  }}
                   className={cn(line, 'no-underline hover:bg-[var(--surface-hover)]')}
                 >
                   {body}
@@ -614,7 +608,7 @@ export function LiveRecordDetail({ record, ancestors = [], onSelectSpan, onFilte
             <h4 className={H4}>Attributes</h4>
             <AttributeList entries={rest} tree />
             {/* The Thread ends the record: it leads out of this span to the records it relates to. */}
-            {thread && <Thread strands={thread} onSelectSpan={onSelectSpan} />}
+            {thread && <Thread strands={thread} />}
           </>
         )}
 

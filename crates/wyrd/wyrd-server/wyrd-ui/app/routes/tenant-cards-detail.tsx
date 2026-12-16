@@ -519,6 +519,8 @@ export default function TenantCardsDetail() {
     const expHref = (patch: Parameters<typeof nextExperimentState>[1]) => `${here.pathname}${writeExperimentState(nextExperimentState(expState, patch), search)}`;
     body = (
       <ExperimentWorkspace
+        // A Run read as one viewer is never shown, or reported to Recent, as another.
+        key={data.viewer}
         experiment={{ kind: 'Experiment', name: cardRef.name, version: cardRef.version, uid }}
         state={expState}
         executor={expExecutor}

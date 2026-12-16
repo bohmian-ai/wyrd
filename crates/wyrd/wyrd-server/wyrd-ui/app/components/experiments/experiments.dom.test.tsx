@@ -9,11 +9,11 @@
  */
 import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeAll, expect, test } from 'vitest';
+import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 import type { CardTypes } from 'wyrd-ai';
 import type { ExperimentRead } from 'wyrd-ai-ui/loaders';
 import { nextExperimentState, readExperimentState, writeExperimentState, type ExperimentReadResult, type ExperimentUrlState } from '~/lib/experiment-host';
-import { ExperimentWorkspace } from './ExperimentWorkspace';
+import { ExperimentWorkspace, type ExperimentWorkspaceProps } from './ExperimentWorkspace';
 import { LineChart, type ChartSeries } from './LineChart';
 import type { ExperimentCard } from './types';
 
@@ -139,7 +139,17 @@ function recorder(hold: (reads: readonly ExperimentRead[]) => boolean = () => fa
   return { calls, executor, sent };
 }
 
-function Harness({ initial, executor, experiment = EXP }: { initial: string; executor: ReturnType<typeof recorder>['executor']; experiment?: ExperimentCard }) {
+function Harness({
+  initial,
+  executor,
+  experiment = EXP,
+  onRunOpened,
+}: {
+  initial: string;
+  executor: ReturnType<typeof recorder>['executor'];
+  experiment?: ExperimentCard;
+  onRunOpened?: ExperimentWorkspaceProps['onRunOpened'];
+}) {
   const [state, setState] = useState<ExperimentUrlState>(readExperimentState(new URLSearchParams(initial)));
   return (
     <ExperimentWorkspace
@@ -149,6 +159,7 @@ function Harness({ initial, executor, experiment = EXP }: { initial: string; exe
       href={(patch) => writeExperimentState(nextExperimentState(state, patch)) || '?'}
       go={(patch) => setState((current) => nextExperimentState(current, patch))}
       artifactHref={(uid, path, inline) => `/artifact?uid=${uid}&path=${encodeURIComponent(path)}${inline ? '&inline=1' : ''}`}
+      onRunOpened={onRunOpened}
     />
   );
 }
@@ -314,6 +325,14 @@ test('a comparison link reads only its Runs; one Run is no comparison, and a ref
 
   const missing = await mount(<Harness initial="cmp=r1&cmp=gone" executor={recorder().executor} />);
   expect(q(missing, '[data-state="error"]').dataset.code).toBe('WYRD_SPEC_404_NOT_FOUND');
+});
+
+test('the workspace reports its loaded Run and withdraws it when it leaves', async () => {
+  const reported = vi.fn();
+  await mount(<Harness initial="run=r1" executor={recorder().executor} onRunOpened={reported} />);
+  expect(reported).toHaveBeenLastCalledWith(expect.objectContaining({ run: 'r1' }));
+  act(() => mounted.pop()!.unmount());
+  expect(reported).toHaveBeenLastCalledWith(null);
 });
 
 test('another Experiment version starts clean: its selection, Runs and reads are its own, and a late refusal for the previous one is discarded', async () => {

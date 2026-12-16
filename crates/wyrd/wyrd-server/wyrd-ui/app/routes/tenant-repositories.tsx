@@ -26,7 +26,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(tenantKey, request);
   const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal };
   const index = (await loadPanel('RepositoryIndex', readIndex(url.searchParams), context)) as RepositoryIndexProps | Problem;
-  return { tenantKey, tenantName: session.context().tenant.name, search: url.search, index };
+  return { tenantKey, viewer: session.principalId, tenantName: session.context().tenant.name, search: url.search, index };
 }
 
 export const meta = ({ data }: { data?: { tenantName: string } }) => [{ title: `Repositories · ${data?.tenantName ?? ''} · Wyrd` }];

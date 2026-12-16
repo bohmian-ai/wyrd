@@ -58,9 +58,9 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     }),
   );
   const loaded = 'problem' in execution ? await settle(read<AnalyticsAsset>(session, `/analytics/assets/${asset}`)) : execution.asset;
-  const missing = { tenant, problem: safeProblem({ code: 'WYRD_ANALYTICS_404_ASSET_NOT_FOUND' }) as ShownProblem };
+  const missing = { tenant, viewer, problem: safeProblem({ code: 'WYRD_ANALYTICS_404_ASSET_NOT_FOUND' }) as ShownProblem };
   if (!loaded) return missing;
-  if ('problem' in loaded) return { tenant, problem: loaded.problem as ShownProblem };
+  if ('problem' in loaded) return { tenant, viewer, problem: loaded.problem as ShownProblem };
   const dashboard = dashboardOf(loaded);
   if (!dashboard) return missing;
   return { tenant, viewer, asset: loaded, dashboard, execution, ran: ranWith(search) };

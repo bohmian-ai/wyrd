@@ -73,12 +73,14 @@ const LEVELS = {
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
+  const viewer = session.principalId;
   const asked = closed(readState(url.searchParams));
   const signal = asked.signal;
   const applied = RangeSchema.safeParse(appliedRange(asked));
   if (!applied.success) {
     return {
       tenantKey,
+      viewer,
       state: asked,
       range: undefined,
       problem: inputProblem('Observe', applied.error.issues[0]),
@@ -105,6 +107,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('code' in rail) {
     return {
       tenantKey,
+      viewer,
       state: listState,
       range,
       problem: rail,
@@ -121,6 +124,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('code' in listed) {
     return {
       tenantKey,
+      viewer,
       state: listState,
       range,
       problem: listed,
@@ -178,6 +182,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 
   return {
     tenantKey,
+    viewer,
     state: listState,
     range,
     problem: undefined,

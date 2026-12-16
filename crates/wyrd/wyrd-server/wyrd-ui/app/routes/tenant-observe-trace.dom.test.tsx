@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 /**
- * The trace page as a reader moves through one trace: a same-trace Thread
- * link and a span-only URL change each select in place and read only the new
- * span's record, Thread destinations carry the fixed window the trace was
- * read in, and the status line names the keyboard shortcuts.
+ * The trace page as a reader moves through one trace: a span-only URL change
+ * selects in place and reads only the new span's record, a same-trace Thread
+ * link opens its full URL with its Service and fixed window, a record read as
+ * a previous viewer never returns once another viewer's read is refused, and
+ * the status line names the keyboard shortcuts.
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -73,10 +74,10 @@ const WATERFALL = {
   },
 } as unknown as TraceWaterfallProps;
 
-/** A span's record; the root's links name the load span in this same trace. */
+/** A span's record; the root's links name the load span in this same trace, in the `billing` Service. */
 function record(spanId: string): RecordDetailProps {
   const [, , name] = SPANS.find((s) => s[0] === spanId)!;
-  const links = spanId === ROOT ? [{ trace_id: TRACE, span_id: LOAD }] : [];
+  const links = spanId === ROOT ? [{ trace_id: TRACE, span_id: LOAD, attributes: { 'service.name': 'billing' } }] : [];
   return {
     input: { traceId: TRACE, spanId },
     result: {
@@ -89,17 +90,23 @@ function record(spanId: string): RecordDetailProps {
   } as unknown as RecordDetailProps;
 }
 
-/** The trace read as the real loader shapes it: a relative range resolved once to fixed bounds. */
-function traceLoader({ params, request }: LoaderFunctionArgs) {
-  const spanId = new URL(request.url).searchParams.get('span');
-  return { tenantKey: 'acme', viewer: 'principal-1', traceId: params.traceId!, spanId, problem: undefined, waterfall: WATERFALL, record: spanId ? record(spanId) : undefined, bounds: BOUNDS };
-}
+const REFUSED = { code: 'WYRD_AUTH_403_FORBIDDEN', status: 403, title: 'Not allowed to read this span' };
 
-async function mount(search: string) {
-  const traceRead = vi.fn(traceLoader);
+/**
+ * Mount the trace page at `search`. Both loaders read as the session's
+ * viewer, as the real ones do; `refused` viewers are refused every span.
+ */
+async function mount(search: string, refused: string[] = []) {
+  const session = { viewer: 'principal-1' };
+  const spanOf = (spanId: string) => (refused.includes(session.viewer) ? REFUSED : record(spanId));
+  // The trace read as the real loader shapes it: a relative range resolved once to fixed bounds.
+  const traceRead = vi.fn(({ params, request }: LoaderFunctionArgs) => {
+    const spanId = new URL(request.url).searchParams.get('span');
+    return { tenantKey: 'acme', viewer: session.viewer, traceId: params.traceId!, spanId, problem: undefined, waterfall: WATERFALL, record: spanId ? spanOf(spanId) : undefined, bounds: BOUNDS };
+  });
   const spanRead = vi.fn(({ request }: LoaderFunctionArgs) => {
     const asked = new URL(request.url).searchParams;
-    return { traceId: asked.get('trace')!, spanId: asked.get('span')!, record: record(asked.get('span')!) };
+    return { viewer: session.viewer, traceId: asked.get('trace')!, spanId: asked.get('span')!, record: spanOf(asked.get('span')!) };
   });
   const router = createMemoryRouter(
     [
@@ -111,29 +118,61 @@ async function mount(search: string) {
   const root = createRoot(document.body.appendChild(document.createElement('div')));
   mounted.push(root);
   await act(async () => root.render(<RouterProvider router={router} />));
-  return { router, traceRead, spanRead };
+  /** Another tab signs out and back in as `principal`; this page is not read again. */
+  const signInElsewhere = (principal: string) => void (session.viewer = principal);
+  return { router, traceRead, spanRead, signInElsewhere };
 }
 
 const inspector = () => document.querySelector<HTMLElement>('[aria-label="Inspector"]')!;
 const observed = () => document.querySelector<HTMLAnchorElement>('[aria-label="Thread"] li[data-role="Observed"] a');
 
-test('a same-trace Thread link and a span-only URL change each read only the new span', async () => {
+const click = (link: HTMLAnchorElement) => act(async () => link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })));
+
+test('a span-only URL change reads only the new span', async () => {
   const page = await mount(`last=15m&span=${ROOT}`);
   expect(page.traceRead).toHaveBeenCalledTimes(1);
   expect(inspector().textContent).toContain(`span ${ROOT}`);
 
-  await act(async () => observed()!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })));
-  expect(page.router.state.location.pathname).toBe(`/t/acme/observe/traces/${TRACE}`);
-  expect(new URLSearchParams(page.router.state.location.search).get('span')).toBe(LOAD);
-  expect(page.spanRead).toHaveBeenCalledTimes(1);
-  expect(inspector().textContent).toContain(`span ${LOAD}`);
-  expect(inspector().textContent).not.toContain(`span ${ROOT}`);
-
   await act(async () => page.router.navigate(`/t/acme/observe/traces/${TRACE}?last=15m&span=${TOOL}`));
-  expect(page.spanRead).toHaveBeenCalledTimes(2);
-  const read = new URL(page.spanRead.mock.calls[1][0].request.url).searchParams;
+  expect(page.spanRead).toHaveBeenCalledTimes(1);
+  const read = new URL(page.spanRead.mock.calls[0][0].request.url).searchParams;
   expect([read.get('trace'), read.get('span'), read.get('from'), read.get('to')]).toEqual([TRACE, TOOL, BOUNDS.from, BOUNDS.to]);
   expect(inspector().textContent).toContain(`span ${TOOL}`);
+  expect(inspector().textContent).not.toContain(`span ${ROOT}`);
+  expect(page.traceRead).toHaveBeenCalledTimes(1);
+});
+
+test('a plain click on a same-trace Thread link opens its full URL with its Service and fixed window', async () => {
+  const page = await mount(`last=15m&where=${encodeURIComponent(JSON.stringify([{ column: 'name', value: 'desk.request' }]))}&span=${ROOT}`);
+  const target = observed()!.getAttribute('href')!;
+  await click(observed()!);
+
+  // The page is at the link's own URL, not the originating filters with only the span changed.
+  expect(page.router.state.location.pathname + page.router.state.location.search).toBe(target);
+  const at = new URLSearchParams(page.router.state.location.search);
+  expect([at.get('span'), at.get('from'), at.get('to')]).toEqual([LOAD, BOUNDS.from, BOUNDS.to]);
+  expect(at.get('where')).toContain('billing');
+  expect(at.get('where')).not.toContain('desk.request');
+  // The selection and inspector follow: the linked span is selected and shown, the previous one is not.
+  expect(document.querySelector('[aria-selected="true"]')?.textContent).toContain('load_context');
+  expect(inspector().textContent).toContain(`span ${LOAD}`);
+  expect(inspector().textContent).not.toContain(`span ${ROOT}`);
+});
+
+test('a previous viewer\'s span record never returns after the new viewer is refused', async () => {
+  const page = await mount(`last=15m&span=${ROOT}`, ['principal-2']);
+  expect(inspector().textContent).toContain(`span ${ROOT}`);
+
+  page.signInElsewhere('principal-2');
+  await act(async () => page.router.navigate(`/t/acme/observe/traces/${TRACE}?last=15m&span=${TOOL}`));
+  expect(inspector().textContent).toContain(REFUSED.title);
+
+  // Reselecting the span the first viewer read reads it again as the new viewer instead of showing the first viewer's record.
+  await act(async () => page.router.navigate(`/t/acme/observe/traces/${TRACE}?last=15m&span=${ROOT}`));
+  expect(page.spanRead).toHaveBeenCalledTimes(2);
+  expect(new URL(page.spanRead.mock.calls[1][0].request.url).searchParams.get('span')).toBe(ROOT);
+  expect(inspector().textContent).toContain(REFUSED.title);
+  expect(inspector().textContent).not.toContain(`span ${ROOT}`);
   expect(page.traceRead).toHaveBeenCalledTimes(1);
 });
 

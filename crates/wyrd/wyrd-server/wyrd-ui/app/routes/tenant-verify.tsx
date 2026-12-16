@@ -70,16 +70,17 @@ export const shouldRevalidate = boardRevalidation('facets');
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
+  const viewer = session.principalId;
   const asked = readState(url.searchParams);
   const applied = RangeSchema.safeParse(appliedRange(asked));
-  if (!applied.success) return { tenantKey, state: asked, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
+  if (!applied.success) return { tenantKey, viewer, state: asked, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
   const range = stateRange(asked, applied.data);
   // The state names the window its relative range resolved to, which paging and sorting keep.
   const state = { ...asked, at: asked.from === undefined ? range.to : undefined };
   const listed = validatePanel('RecordTable', verifyInputs(state).list);
-  if ('code' in listed) return { tenantKey, state, range, problem: listed, list: undefined };
+  if ('code' in listed) return { tenantKey, viewer, state, range, problem: listed, list: undefined };
   const context: LoadContext = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), range, signal: request.signal };
-  return { tenantKey, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps };
+  return { tenantKey, viewer, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps };
 }
 
 export default function TenantVerify() {

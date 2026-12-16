@@ -19,7 +19,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session, url } = await requireTenantSession(tenantKey, request);
   const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal };
   const declare = (await loadPanel('RepositoryDeclare', { repositoryId: params.repositoryId }, context)) as RepositoryDeclareProps | Problem;
-  return { tenantKey, back: readBack(url.searchParams), declare };
+  return { tenantKey, viewer: session.principalId, back: readBack(url.searchParams), declare };
 }
 
 const nameOf = (declare: RepositoryDeclareProps | Problem | undefined) => (declare && !('code' in declare) && declare.result.state === 'populated' ? declare.result.data.fullName : 'GitHub repository');

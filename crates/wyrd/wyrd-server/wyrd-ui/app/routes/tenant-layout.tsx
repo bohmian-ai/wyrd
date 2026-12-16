@@ -92,8 +92,8 @@ type Destination = { label: string; to: string; icon: LucideIcon; current: (at: 
 type Product = { id: ProductId; label: string; icon: LucideIcon; to: string; owns: (at: Place) => boolean; groups: { heading?: string; items: Destination[] }[] };
 /** One Recent entry: the record's identity under the tenant, the last full href it was open at, and its loaded name. */
 type Recent = { key: string; href: string; label: string };
-/** A Run the Experiment workspace reported loaded, by its id, with its name. */
-type OpenedRun = { run: string; label: string };
+/** A Run the Experiment workspace reported loaded, by the Recent scope (tenant and viewer) it was reported in, its id, and its name. */
+type OpenedRun = { scope: string; run: string; label: string };
 
 const under = (path: string, prefix: string) => path === prefix || path.startsWith(`${prefix}/`);
 const REGISTRY_KINDS = ['Service', 'Experiment', 'Verifier'];
@@ -169,7 +169,8 @@ function recordOf(path: string, search: URLSearchParams, data: unknown, run: Ope
   }
   const name = text(field(data, 'name'));
   if (!name) return null;
-  if (path.includes('/pulls/')) return field(data, 'reviews') ? { key, label: `${name} #${String(field(data, 'number'))}` } : null;
+  // A pull request opened only once its review history read returned reviews; a refused or empty history is not a record.
+  if (path.includes('/pulls/')) return opened(field(data, 'reviews', 'history')) ? { key, label: `${name} #${String(field(data, 'number'))}` } : null;
   const policy = field(data, 'policy');
   return !field(policy, 'code') && opened(field(policy, 'result')) ? { key, label: `${name}@${search.get('version')}` } : null;
 }
@@ -240,9 +241,14 @@ export default function TenantLayout() {
   }
   const navToggle = useRef<HTMLButtonElement>(null);
   const navPanel = useRef<HTMLDivElement>(null);
-  /** The Run an Experiment page reported loaded; Recent admits a Run only then. */
+  /**
+   * The Run an Experiment page reported loaded; Recent admits a Run only
+   * then, and only in the scope it was reported in, so another viewer's or
+   * tenant's Run never enters this one's Recent.
+   */
   const [openedRun, setOpenedRun] = useState<OpenedRun | null>(null);
-  const shell = useMemo<ShellContext>(() => ({ runOpened: setOpenedRun }), []);
+  const scopeAt = useRef('');
+  const shell = useMemo<ShellContext>(() => ({ runOpened: (run) => setOpenedRun(run && { scope: scopeAt.current, ...run }) }), []);
 
   const base = `/t/${encodeURIComponent(tenant.key)}`;
   /** The path under the tenant, without a leading slash. */
@@ -276,7 +282,9 @@ export default function TenantLayout() {
   /**
    * The viewer Recent is kept for. The shell's own read settles with the
    * tenant, so after another tab signs in as someone else, the pages' own
-   * authenticated reads name the new viewer first; once one does, this
+   * authenticated reads name the new viewer first: every page loader under
+   * the tenant reports its session's principal as `viewer`, so any
+   * navigation reconciles, not only a record page. Once one does, this
    * shell keeps that viewer until its own read runs again.
    */
   const childViewer = matches.map((match) => text(field(match.data, 'viewer'))).findLast(Boolean);
@@ -284,14 +292,17 @@ export default function TenantLayout() {
   if (reported.shell !== principalId || (childViewer && childViewer !== reported.viewer)) setReported({ shell: principalId, viewer: childViewer ?? principalId });
   const viewer = childViewer ?? (reported.shell === principalId ? reported.viewer : principalId);
   const scope = recentScope(viewer, tenant.key);
+  scopeAt.current = scope;
+  if (openedRun && openedRun.scope !== scope) setOpenedRun(null);
+  const run = openedRun?.scope === scope ? openedRun : null;
   /** The record is the deepest match whose data opened one: a pull request's record is its page's, not its pinned review's index child. */
   const record = useMemo(() => {
     for (const match of [...matches].reverse()) {
-      const found = recordOf(path, new URLSearchParams(location.search), match.data, openedRun);
+      const found = recordOf(path, new URLSearchParams(location.search), match.data, run);
       if (found) return found;
     }
     return null;
-  }, [matches, path, location.search, openedRun]);
+  }, [matches, path, location.search, run]);
   const href = location.pathname + location.search;
   /** Either sign-out form (the identity menu's or Account's Session) posting intent=logout to this tenant's Account. */
   const signingOut =

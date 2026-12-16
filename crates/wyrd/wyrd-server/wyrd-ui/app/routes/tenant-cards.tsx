@@ -26,7 +26,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
   const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal };
-  return { tenantKey, inventory: (await loadPanel('CardInventory', readInventory(url.searchParams), context)) as CardInventoryProps | Problem };
+  return { tenantKey, viewer: session.principalId, inventory: (await loadPanel('CardInventory', readInventory(url.searchParams), context)) as CardInventoryProps | Problem };
 }
 
 export const meta = () => [{ title: 'Cards · Wyrd' }];

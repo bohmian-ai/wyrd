@@ -35,7 +35,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       : undefined;
   const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
   const [saved, opened, workbench] = await Promise.all([saving, opening ?? state, loadWorkbench(executor, state, request.signal, opening)]);
-  return { tenant: { key: tenantKey, name: session.context().tenant.name }, state: opened, saved, ...workbench };
+  return { tenant: { key: tenantKey, name: session.context().tenant.name }, viewer: session.principalId, state: opened, saved, ...workbench };
 }
 
 export const meta = ({ data }: { data?: { tenant: { name: string } } }) => [{ title: `Query · ${data?.tenant.name ?? ''} · Wyrd` }];

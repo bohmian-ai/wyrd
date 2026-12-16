@@ -18,7 +18,7 @@ export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShoul
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const { session } = await requireTenantSession(params.tenantKey ?? '', request);
-  const shown = (counts: SectionCounts) => ({ tenantKey: session.tenantKey, counts });
+  const shown = (counts: SectionCounts) => ({ tenantKey: session.tenantKey, viewer: session.principalId, counts });
   try {
     const counts = await read<CardTypes.AccessCounts>(session, '/access/counts');
     const total = ({ active, suspended }: CardTypes.PrincipalStatusCounts) => active + suspended;

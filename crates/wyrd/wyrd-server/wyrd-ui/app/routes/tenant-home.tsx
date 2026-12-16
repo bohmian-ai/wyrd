@@ -69,6 +69,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 
   return {
     tenantKey,
+    viewer: session.principalId,
     range,
     last,
     checked: new Date(now).toISOString(),

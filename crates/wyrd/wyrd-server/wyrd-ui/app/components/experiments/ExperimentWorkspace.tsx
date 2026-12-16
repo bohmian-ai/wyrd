@@ -123,6 +123,8 @@ function Workspace(props: ExperimentWorkspaceProps) {
   const { onRunOpened } = props;
   useEffect(() => {
     onRunOpened?.(openedRun && openedLabel ? { run: openedRun.run_id, label: openedLabel } : null);
+    // Leaving the page withdraws the report, so a Run never outlives the workspace that read it.
+    return () => onRunOpened?.(null);
   }, [onRunOpened, openedRun?.run_id, openedLabel]);
 
   let body;

@@ -4,9 +4,10 @@
  * made (`TraceWaterfall`, then `RecordDetail` for `?span=`) over the range the
  * Observe list was read with, which the link carries. Selecting a span reads
  * only its record, through the same `observe/span` resource route, over the
- * window the trace was read in.
+ * window the trace was read in. A Thread link, a span of this trace included,
+ * opens its full URL with the Service and window it names.
  */
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import { RangeSchema, cellText, inputProblem, loadPanel, spanTree, type LoadContext, type Problem, type RecordDetailProps, type TraceWaterfallProps } from 'wyrd-ai-ui/loaders';
@@ -95,25 +96,38 @@ export default function TenantObserveTrace() {
     next.set('span', spanId);
     setSearchParams(next, { replace: true, preventScrollReset: true });
   };
-  /** A record answered for this trace, so one read for another trace never shows here. */
-  const fetched = spanFetcher.data?.traceId === data.traceId ? spanFetcher.data : undefined;
-  const spanRecord = (fetched?.spanId === selectedSpanId ? fetched?.record : undefined) ?? (data.spanId === selectedSpanId ? data.record : undefined);
+  /**
+   * The viewer the newest answer, the trace's or a span's, was read as. After
+   * another tab signs in as someone else, a span read names the new viewer
+   * before this page's trace is read again; every record read as anyone else
+   * is then dropped, so a refusal is never undone by a previous viewer's
+   * record on reselection.
+   */
+  const [latest, setLatest] = useState({ loaded: data, fetched: spanFetcher.data, viewer: data.viewer });
+  const answered = latest.loaded !== data || latest.fetched !== spanFetcher.data;
+  const viewer = answered ? (latest.fetched !== spanFetcher.data && spanFetcher.data ? spanFetcher.data.viewer : data.viewer) : latest.viewer;
+  if (answered) setLatest({ loaded: data, fetched: spanFetcher.data, viewer });
+  /** A record answered for this trace as this viewer, so one read for another trace or viewer never shows here. */
+  const fetched = spanFetcher.data?.traceId === data.traceId && spanFetcher.data.viewer === viewer ? spanFetcher.data : undefined;
+  const loaded = data.viewer === viewer ? data.record : undefined;
+  const spanRecord = (fetched?.spanId === selectedSpanId ? fetched?.record : undefined) ?? (data.spanId === selectedSpanId ? loaded : undefined);
   const spanPending = Boolean(selectedSpanId) && !spanRecord;
   // While the selected span's record is read, the last one shown stays, dimmed.
-  const shownRecord = selectedSpanId ? (spanRecord ?? fetched?.record ?? data.record) : undefined;
+  const shownRecord = selectedSpanId ? (spanRecord ?? fetched?.record ?? loaded) : undefined;
   /**
    * Whatever changed the span (a row, a same-trace Thread link, Back), a span
-   * whose record this page has not read is read once, by trace and span.
+   * whose record this page has not read as this viewer is read once, by
+   * viewer, trace and span.
    */
   const asked = useRef<string | undefined>(undefined);
   useEffect(() => {
-    const key = `${data.traceId}/${selectedSpanId}`;
+    const key = `${viewer}/${data.traceId}/${selectedSpanId}`;
     if (!selectedSpanId || spanRecord || asked.current === key) return;
     asked.current = key;
     const read = writeState({ ...fixed, span: selectedSpanId });
     read.set('trace', data.traceId);
     spanFetcher.load(`${base}/observe/span?${read}`);
-  }, [data.traceId, selectedSpanId, spanRecord]);
+  }, [viewer, data.traceId, selectedSpanId, spanRecord]);
 
   const onFilterAction = (act: 'include' | 'exclude' | 'logs' | 'trace', val: string) => {
     if (act === 'include' || act === 'exclude') observe({ ...state, signal: 'traces', where: [...state.where, { column: 'name', value: val, ...(act === 'exclude' ? { not: true } : {}) }] });

@@ -10,7 +10,7 @@
  */
 import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { createServer, request as forward, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
+import { createServer, request as forward, type OutgoingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { LIVE_MS } from './board';
+import { browserContext, kind, launch, userAgent, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
 
 type Tenant = { key: string; service: string; verifier: string; records: number; adminKey: string; prompt: string; dashboard: string };
 type Fixture = { origin: string; server: string; seededAt: string; humanPassword: string; pullHeads: [string, string]; tenants: [Tenant, Tenant] };
@@ -26,157 +27,15 @@ const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
 const [A, B] = fixture?.tenants ?? [];
 const timeout = 120_000;
 
-/**
- * A desktop Chrome's user agent. React Router renders a whole document before sending it to a crawler, and
- * `isbot` counts headless Chromium's own agent as one, so every page and document here presents this agent and
- * streams as it does for a person.
- */
-const userAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
-const browserContext = { viewport: { width: 1440, height: 900 }, userAgent };
-
 /** Poll `read` until its assertion passes, for longer than a navigation that discovers routes first takes. */
 const eventually = <T>(read: () => T | Promise<T>, options?: { timeout?: number }) => expect.poll(read, { timeout: 15_000, interval: 100, ...options });
 
-/**
- * One upstream request the BFF made: its start sequence, method, path with
- * query, for a query its SQL and ordered typed binds, and once answered its
- * status and finish sequence. Start and finish share one counter, so two
- * entries' order and overlap read directly.
- */
-type Upstream = { seq: number; method: string; path: string; sql?: string; params?: unknown[]; status?: number; done?: number };
-
-/**
- * A held upstream answer: `arrived` resolves with the first matching entry once its reply is in; `release` lets
- * it through, or sends `answer` in its place, so a scenario can refuse one read inside an otherwise real answer.
- */
-type Gate = { matches: (entry: Upstream) => boolean; answer?: Answer; arrived: Promise<Upstream>; release: () => void; open: (entry: Upstream) => Promise<void> };
-
-/** A problem answer a gate sends instead of the server's reply. */
-type Answer = { status: number; body: unknown };
-
-/**
- * A reverse proxy in front of the Wyrd server that records every request
- * the BFF sends upstream, with each query's SQL and binds, and holds the
- * reply of a request a scenario `gate`s until it is released. A held reply
- * is piped intact once released, so a streamed body keeps its framing.
- */
-function recordingProxy() {
-  const seen: Upstream[] = [];
-  const gates = new Set<Gate>();
-  const made: Gate[] = [];
-  let clock = 0;
-  const target = new URL(fixture.server);
-  const server = createServer((incoming: IncomingMessage, outgoing: ServerResponse) => {
-    const path = incoming.url ?? '/';
-    const entry: Upstream = { seq: ++clock, method: incoming.method ?? 'GET', path };
-    seen.push(entry);
-    const body = new Promise<void>((resolve) => {
-      if (!path.startsWith('/v1/query')) return resolve();
-      const chunks: Buffer[] = [];
-      incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
-      incoming.on('end', () => {
-        const query = JSON.parse(Buffer.concat(chunks).toString() || '{}') as { sql?: string; params?: unknown[] };
-        entry.sql = query.sql;
-        entry.params = query.params ?? [];
-        resolve();
-      });
-    });
-    const out = forward({ host: target.hostname, port: target.port, method: incoming.method, path, headers: { ...incoming.headers, host: target.host } }, async (reply) => {
-      entry.status = reply.statusCode ?? 502;
-      await body;
-      const gate = [...gates].find((each) => each.matches(entry));
-      if (gate) {
-        gates.delete(gate);
-        await gate.open(entry);
-        if (gate.answer) {
-          reply.resume();
-          entry.status = gate.answer.status;
-          outgoing.writeHead(gate.answer.status, { 'content-type': 'application/problem+json' });
-          outgoing.end(JSON.stringify(gate.answer.body));
-          entry.done = ++clock;
-          return;
-        }
-      }
-      reply.on('end', () => (entry.done = ++clock));
-      outgoing.writeHead(entry.status, reply.headers);
-      reply.pipe(outgoing);
-    });
-    out.on('error', () => outgoing.destroy());
-    incoming.pipe(out);
-  });
-  /**
-   * Hold the reply of the next request `matches` accepts, answering `answer` in its place when given. Pair every gate
-   * with `releaseAll` in a `finally`, so a failed scenario never leaves a
-   * reply held for the next one.
-   */
-  const gate = (matches: (entry: Upstream) => boolean, answer?: Answer) => {
-    let release!: () => void;
-    let arrive!: (entry: Upstream) => void;
-    const released = new Promise<void>((resolve) => (release = resolve));
-    const arrived = new Promise<Upstream>((resolve) => (arrive = resolve));
-    const held: Gate = {
-      matches,
-      answer,
-      arrived,
-      release,
-      open: (entry) => {
-        arrive(entry);
-        return released;
-      },
-    };
-    gates.add(held);
-    made.push(held);
-    return held;
-  };
-  /** Release every held reply and drop every gate still waiting for its request. */
-  const releaseAll = () => {
-    for (const each of made.splice(0)) each.release();
-    gates.clear();
-  };
-  return { seen, server, gate, releaseAll };
-}
-
-let proxy: ReturnType<typeof recordingProxy>;
-let bff: { url: string; stop: () => void };
+let proxy: RecordingProxy;
+let bff: Bff;
 let chrome: Browser;
 
 beforeAll(async () => {
-  proxy = recordingProxy();
-  await new Promise<void>((resolve) => proxy.server.listen(0, '127.0.0.1', resolve));
-  const upstream = `http://127.0.0.1:${(proxy.server.address() as AddressInfo).port}`;
-  const port = await new Promise<number>((resolve) => {
-    const probe = createServer().listen(0, '127.0.0.1', () => {
-      const { port } = probe.address() as AddressInfo;
-      probe.close(() => resolve(port));
-    });
-  });
-  const child = spawn('node', ['build/index.js'], {
-    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), ORIGIN: fixture.origin, WYRD_SERVER_URL: upstream },
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  let listening = false;
-  let stopping = false;
-  child.once('exit', (code, signal) => {
-    // An exit after startup that this suite did not ask for takes every later journey with it; name it where it happened.
-    if (listening && !stopping) console.error(`the BFF (pid ${child.pid}) exited unexpectedly after startup: code ${code}, signal ${signal}`);
-  });
-  bff = {
-    url: await new Promise<string>((resolve, reject) => {
-      child.stdout.on('data', (chunk: Buffer) => {
-        process.stdout.write(chunk);
-        if (/listening on/i.test(chunk.toString())) {
-          listening = true;
-          resolve(`http://127.0.0.1:${port}`);
-        }
-      });
-      child.once('exit', (code) => reject(new Error(`the BFF exited with ${code} before listening`)));
-    }),
-    stop: () => {
-      stopping = true;
-      child.kill();
-    },
-  };
-  chrome = await chromium.launch({ args: [`--host-rules=MAP ${new URL(fixture.origin).host} ${new URL(bff.url).host}`] });
+  ({ proxy, bff, chrome } = await launch({ server: fixture.server, origin: fixture.origin }));
 }, timeout);
 
 afterAll(async () => {
@@ -229,16 +88,6 @@ async function signedIn(): Promise<Board> {
       .toEqual([])
       .then(() => undefined);
   return { context, page, requests, held, idle, forget: (request) => void flying.delete(request) };
-}
-
-/** What one upstream query reads: the list, one facet's counts, or a chart. */
-function kind(entry: Upstream): string {
-  const sql = entry.sql ?? '';
-  const facet = /^SELECT (\w+) AS value, count\(\*\)/.exec(sql);
-  if (facet) return `facet:${facet[1]}`;
-  // Verify's derived `executions` relation groups inside; only the outer statement's grouping makes a chart.
-  const outer = sql.slice(sql.lastIndexOf(') AS ') + 1);
-  return / LIMIT 51$/.test(sql) && !/GROUP BY/.test(outer) ? 'list' : 'chart';
 }
 
 /** The upstream queries, by `kind`, since `mark`. */

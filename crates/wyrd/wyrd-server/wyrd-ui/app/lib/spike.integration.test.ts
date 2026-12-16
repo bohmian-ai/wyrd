@@ -1,0 +1,780 @@
+/**
+ * Worker-backed journeys on a running `mise run dev:full`: its wyrd-server on
+ * 127.0.0.1:8080 with verification workers, its local GitHub App serving pull
+ * request #1, and its MockServer on 127.0.0.1:1080. This file never starts
+ * that stack. It starts the production BFF behind the board's recording proxy
+ * to that server, maps Chromium's `127.0.0.1:3000` (the printed UI origin) to
+ * it, and signs in through the development User form. Setup runs a temporary
+ * Python fixture over the public SDK with the stack's development credential.
+ *
+ * Skipped unless `WYRD_UI_INTEGRATION=1`; run one title at a time on a fresh stack:
+ *
+ *     WYRD_UI_INTEGRATION=1 mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec vitest run app/lib/spike.integration.test.ts -t '^running approval publication and cursor$'
+ */
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { request as forward } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Browser, BrowserContext, Page, Request } from 'playwright';
+import { afterAll, beforeAll, expect, test } from 'vitest';
+import { browserContext, kind, launch, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
+
+const live = process.env.WYRD_UI_INTEGRATION === '1';
+const SERVER = 'http://127.0.0.1:8080';
+const ORIGIN = 'http://127.0.0.1:3000';
+const MOCKSERVER = 'http://127.0.0.1:1080';
+const TENANT = 'dev';
+const REPOSITORY = 'wyrd-example-py';
+/** Readiness waits: workers, the local GitHub App and Bifrost settle on their own time. */
+const READY = 300_000;
+const timeout = 2 * READY + 120_000;
+const ROOT = fileURLToPath(new URL('../../../../../../', import.meta.url));
+const PYTHON = 'target/dev/wyrd-example-py-venv/bin/python';
+
+/** Poll `read` until its assertion passes, for longer than a navigation that discovers routes first takes. */
+const eventually = <T>(read: () => T | Promise<T>, options?: { timeout?: number }) => expect.poll(read, { timeout: 30_000, interval: 200, ...options });
+/** Poll a worker-backed readiness condition, outside any counted interval. */
+const ready = <T>(read: () => T | Promise<T>) => expect.poll(read, { timeout: READY, interval: 1_000 });
+
+let proxy: RecordingProxy;
+let bff: Bff;
+let chrome: Browser;
+let fixtureDir: string;
+
+/**
+ * The setup and read fixture over the public SDK. `setup` declares the given
+ * Verifier files, the next Repository revision bound to exactly those on
+ * `pull_request`, checks the selected version and bound UIDs, then reviews
+ * local pull request #1 under a fresh key. The other commands are independent
+ * server reads of one execution.
+ */
+const FIXTURE = String.raw`
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+from wyrd.cards import Cards
+from wyrd.github import GithubConnection
+from wyrd.verify import Execution
+
+REPOSITORY = "bohmian-ai/wyrd-example-py"
+
+
+def setup(spec):
+    github = GithubConnection()
+    view = github.get()
+    entry = next(e for e in view["repositories"] if e["full_name"].lower() == REPOSITORY)
+    cards = Cards()
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        for name, text in spec["files"].items():
+            (folder / name).write_text(text)
+        verifiers = [cards.get(cards.declare_from_path(folder / name).root).card_ref for name in spec["verifiers"]]
+        card = {
+            "apiVersion": "wyrd/v1",
+            "kind": "Repository",
+            "metadata": {"name": "wyrd-example-py"},
+            "spec": {
+                "host": view["host"],
+                "repository_id": entry["repository_id"],
+                "verified_by": [
+                    {"verifier": {"kind": "Verifier", "name": v.name, "version": v.version}, "runs_on": {"kind": "pull_request"}}
+                    for v in verifiers
+                ],
+            },
+        }
+        (folder / "repository.yaml").write_text(json.dumps(card))
+        root = cards.declare_from_path(folder / "repository.yaml").root
+    declared = cards.get(root)
+    selection = (declared.status or {}).get("repository") or {}
+    uids = {(v.name, v.version): v.uid for v in verifiers}
+    bound = sorted(
+        (b["verifier"].get("name"), b["verifier"].get("version"), b["verifier"].get("uid", uids.get((b["verifier"].get("name"), b["verifier"].get("version")))))
+        for b in declared.spec.get("verified_by", [])
+        if b.get("runs_on") == {"kind": "pull_request"}
+    )
+    expected = sorted((v.name, v.version, v.uid) for v in verifiers)
+    if selection.get("selected") is not True or selection.get("selected_version") != root.version or bound != expected:
+        raise RuntimeError(f"{root} is not selected with exactly the declared Verifiers: {selection} {bound}")
+    answer = github.review_pull_request(
+        host=view["host"], repository_id=str(entry["repository_id"]), number=1, idempotency_key=spec["idempotency_key"]
+    )
+    return {
+        "host": view["host"],
+        "repository_id": str(entry["repository_id"]),
+        "repository_version": root.version,
+        "generation": answer["generation"],
+        "executions": answer["executions"],
+        "verifiers": [{"kind": "Verifier", "name": v.name, "version": v.version, "uid": v.uid} for v in verifiers],
+    }
+
+
+command, *arguments = sys.argv[1:]
+if command == "setup":
+    out = setup(json.load(sys.stdin))
+elif command == "status":
+    out = Execution.connect(arguments[0]).status()
+elif command == "invocations":
+    out = Execution.connect(arguments[0]).invocations(int(arguments[1]), arguments[2] if len(arguments) > 2 else None)
+elif command == "publications":
+    out = Execution.connect(arguments[0]).publications(200)
+elif command == "publication":
+    out = Execution.connect(arguments[0]).publication(json.loads(arguments[1]), arguments[2])
+else:
+    raise SystemExit(f"unknown command {command}")
+print(json.dumps(out, default=str))
+`;
+
+/** Run the SDK fixture's `command` from the repository root under mise; its last stdout line is the JSON answer. */
+function python<T>(command: string, args: readonly string[] = [], input?: unknown): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('mise', ['exec', '--', PYTHON, join(fixtureDir, 'fixture.py'), command, ...args], { cwd: ROOT, stdio: ['pipe', 'pipe', 'inherit'] });
+    const chunks: Buffer[] = [];
+    child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    child.once('error', reject);
+    child.once('exit', (code) => {
+      const lines = Buffer.concat(chunks).toString().trim().split('\n');
+      if (code !== 0) return reject(new Error(`the SDK fixture's ${command} exited with ${code}`));
+      resolve(JSON.parse(lines.at(-1) ?? 'null') as T);
+    });
+    child.stdin.end(input === undefined ? '' : JSON.stringify(input));
+  });
+}
+
+type Producer = { step_id: string; item_index?: number | null; iteration_index?: number | null; attempt: number };
+type Approval = { approval_id: string; step_id: string; status: string; reason: string | null; actor_id: string | null };
+type Status = { execution_id: string; status: string; result?: { verdict?: string; result_id?: string }; approvals?: Approval[] };
+type Invocation = { producer: Producer; state: string };
+type Page_<T> = { items: T[]; next_cursor: string | null };
+type Publication = { name: string; kind: string; producer: Producer; manifest?: { files: { path: string; sha256: string; size_bytes: number }[] } };
+type Setup = { host: string; repository_id: string; repository_version: string; generation: string; executions: string[]; verifiers: { kind: 'Verifier'; name: string; version: string; uid: string }[] };
+
+const status = (id: string) => python<Status>('status', [id]);
+const invocations = (id: string, limit: number, cursor?: string) => python<Page_<Invocation>>('invocations', [id, String(limit), ...(cursor ? [cursor] : [])]);
+const publications = (id: string) => python<Page_<Publication>>('publications', [id]);
+const TERMINAL = ['completed', 'cancelled', 'timed_out', 'errored'];
+
+beforeAll(async () => {
+  if (!live) return;
+  fixtureDir = await mkdtemp(join(tmpdir(), 'wyrd-spike-'));
+  await writeFile(join(fixtureDir, 'fixture.py'), FIXTURE);
+  ({ proxy, bff, chrome } = await launch({ server: SERVER, origin: ORIGIN }));
+}, 120_000);
+
+afterAll(async () => {
+  await chrome?.close();
+  bff?.stop();
+  proxy?.server.close();
+  if (fixtureDir) await rm(fixtureDir, { recursive: true, force: true });
+});
+
+/** A page signed in to the dev tenant as its development User, recording BFF data requests; `idle` waits for half a second with nothing in flight. */
+type Session = { context: BrowserContext; page: Page; requests: string[]; idle: () => Promise<void> };
+
+async function signedIn(): Promise<Session> {
+  const context = await chrome.newContext(browserContext);
+  const page = await context.newPage();
+  page.setDefaultTimeout(30_000);
+  await page.goto(`${ORIGIN}/t/${TENANT}/login`, { waitUntil: 'networkidle' });
+  await page.getByLabel('Username').fill('development');
+  await page.getByLabel('Password').fill('development-local');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.waitForURL((url) => url.pathname === `/t/${TENANT}`);
+  const requests: string[] = [];
+  const flying = new Set<Request>();
+  let last = Date.now();
+  context.on('request', (request) => {
+    if (request.isNavigationRequest()) for (const each of flying) if (each.frame() === request.frame()) flying.delete(each);
+    const url = new URL(request.url());
+    if (!url.pathname.startsWith('/__manifest') && !url.pathname.startsWith('/assets/')) flying.add(request);
+    last = Date.now();
+    if (url.origin === ORIGIN && (url.pathname.endsWith('.data') || url.pathname.endsWith('/support'))) requests.push(url.pathname + url.search);
+  });
+  const done = (request: Request) => {
+    flying.delete(request);
+    last = Date.now();
+  };
+  context.on('requestfinished', done);
+  context.on('requestfailed', done);
+  const idle = () =>
+    expect
+      .poll(() => (Date.now() - last >= 500 ? [...flying].map((request) => request.url()) : ['busy']), { timeout: 30_000, interval: 100 })
+      .toEqual([])
+      .then(() => undefined);
+  return { context, page, requests, idle };
+}
+
+/** POST `body` to the BFF at `path` with `context`'s cookies from the public origin. */
+async function post(context: BrowserContext, path: string, body: string) {
+  const cookie = (await context.cookies(ORIGIN)).map(({ name, value }) => `${name}=${value}`).join('; ');
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const sent = forward(`${bff.url}${path}`, { method: 'POST', headers: { host: new URL(ORIGIN).host, origin: ORIGIN, cookie, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) } }, (reply) => {
+      const chunks: Buffer[] = [];
+      reply.on('data', (chunk: Buffer) => chunks.push(chunk));
+      reply.on('end', () => resolve({ status: reply.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
+    });
+    sent.on('error', reject);
+    sent.end(body);
+  });
+}
+
+/** Run `sql` with `params` through the Query workbench's authorized run operation, outside any counted interval: its rows by column name. */
+async function rows(context: BrowserContext, sql: string, params: readonly unknown[] = []) {
+  const { status: code, text } = await post(context, `/t/${TENANT}/query/api/run`, JSON.stringify({ sql, params: JSON.stringify(params), limit: '1000' }));
+  expect(code, text).toBe(200);
+  const { result } = JSON.parse(text) as { result: { columns: { name: string }[]; rows: unknown[][] } };
+  return result.rows.map((row) => Object.fromEntries(result.columns.map((column, index) => [column.name, row[index]])));
+}
+
+const since = (mark: number) => proxy.seen.slice(mark);
+const calls = (entries: readonly Upstream[]) => entries.map((entry) => `${entry.method} ${entry.path}`);
+const where = (producer: Producer) => [producer.item_index == null ? '' : `item ${producer.item_index}`, producer.iteration_index == null ? '' : `iteration ${producer.iteration_index}`, `attempt ${producer.attempt}`].filter(Boolean).join(' · ');
+const sha256 = (bytes: Buffer) => ({ hex: createHash('sha256').update(bytes).digest('hex'), base64: createHash('sha256').update(bytes).digest('base64') });
+
+// ---------------------------------------------------------------------------
+// MockServer: one marker-specific OpenAI chat expectation answered by a test callback.
+// ---------------------------------------------------------------------------
+
+type MockRequest = { headers?: Record<string, string[]> | { name: string; values: string[] }[]; body?: unknown };
+type ChatRequest = { messages: { role: string; content?: unknown; tool_call_id?: string }[]; tools?: { function?: { name?: string } }[] };
+
+const headerOf = (request: MockRequest, name: string) => {
+  const headers = request.headers ?? {};
+  const values = Array.isArray(headers) ? headers.find((each) => each.name.toLowerCase() === name.toLowerCase())?.values : Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1];
+  return values?.[0];
+};
+
+const chatOf = (body: unknown): ChatRequest => {
+  if (typeof body === 'string') return JSON.parse(body) as ChatRequest;
+  const typed = body as { json?: unknown; string?: string };
+  if (typed.json !== undefined) return (typeof typed.json === 'string' ? JSON.parse(typed.json) : typed.json) as ChatRequest;
+  return JSON.parse(typed.string ?? '{}') as ChatRequest;
+};
+
+/**
+ * Register a priority-100 expectation for chat requests whose user message
+ * names `marker`, answered over MockServer's callback WebSocket by `answer`.
+ * `clear` removes only this expectation and closes the socket.
+ */
+async function mockChat(marker: string, answer: (chat: ChatRequest) => Promise<unknown>) {
+  const socket = new WebSocket(`${MOCKSERVER.replace(/^http/, 'ws')}/_mockserver_callback_websocket`);
+  const clientId = await new Promise<string>((resolve, reject) => {
+    socket.addEventListener('error', () => reject(new Error('the MockServer callback socket failed')));
+    socket.addEventListener('message', (event) => {
+      const message = JSON.parse(String(event.data)) as { type: string; value: string };
+      if (message.type.endsWith('WebSocketClientIdDTO')) return resolve((JSON.parse(message.value) as { clientId: string }).clientId);
+      if (!message.type.endsWith('HttpRequest')) return;
+      const request = JSON.parse(message.value) as MockRequest;
+      void answer(chatOf(request.body)).then((body) => {
+        const headers: Record<string, string[]> = { 'content-type': ['application/json'] };
+        const correlation = headerOf(request, 'WebSocketCorrelationId');
+        if (correlation) headers.WebSocketCorrelationId = [correlation];
+        socket.send(JSON.stringify({ type: 'org.mockserver.model.HttpResponse', value: JSON.stringify({ statusCode: 200, headers, body: JSON.stringify(body) }) }));
+      });
+    });
+  });
+  const id = `spike-${marker}`;
+  const expectation = {
+    id,
+    priority: 100,
+    httpRequest: {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      body: { type: 'JSON', json: { model: 'gpt-4o', messages: [{ role: 'user', content: `\${json-unit.regex}(?s).*${marker}.*` }] }, matchType: 'ONLY_MATCHING_FIELDS' },
+    },
+    httpResponseObjectCallback: { clientId },
+  };
+  const put = await fetch(`${MOCKSERVER}/mockserver/expectation`, { method: 'PUT', body: JSON.stringify([expectation]) });
+  expect(put.status, await put.text()).toBe(201);
+  return {
+    clear: async () => {
+      await fetch(`${MOCKSERVER}/mockserver/clear?type=EXPECTATIONS`, { method: 'PUT', body: JSON.stringify({ id }) });
+      socket.close();
+    },
+  };
+}
+
+/** One chat completion in the installed fixtures' envelope: a final text, or tool calls. */
+function completion(content: string | null, calls: { id: string; name: string; arguments: unknown }[] = []) {
+  return {
+    id: 'chatcmpl-spike',
+    object: 'chat.completion',
+    created: 1,
+    model: 'gpt-4o',
+    choices: [
+      {
+        index: 0,
+        finish_reason: calls.length ? 'tool_calls' : 'stop',
+        message: { role: 'assistant', content, ...(calls.length ? { tool_calls: calls.map((call) => ({ id: call.id, type: 'function', function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) } : {}) },
+      },
+    ],
+    usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+  };
+}
+
+/** A tool call as the request's tool list offers it: Wyrd's one `wyrd_tool` envelope, else the named function itself. */
+function toolCall(chat: ChatRequest, id: string, tool: string, args: unknown) {
+  const offered = (chat.tools ?? []).map((each) => each.function?.name ?? '');
+  if (offered.includes('wyrd_tool')) return { id, name: 'wyrd_tool', arguments: { tool, arguments: args } };
+  return { id, name: offered.find((name) => name.replace(/[^a-z]/gi, '') === tool.replace(/[^a-z]/gi, '')) ?? tool, arguments: args };
+}
+
+// ---------------------------------------------------------------------------
+// Verifier and Agent YAML.
+// ---------------------------------------------------------------------------
+
+const APPROVED = `    - id: approved
+      statement: A person approved the change
+      check: {kind: assert, path: steps.signoff.output.status, operator: equals, expected: approved}
+`;
+
+const drafter = (name: string, marker: string) => `apiVersion: wyrd/v1
+kind: Agent
+metadata:
+  name: ${name}
+  version: 1.0.0
+spec:
+  execution_route: {kind: wyrd_gateway, deployment: openai}
+  tool_names: [fs.write, publish]
+  prompt:
+    provider: openai
+    model: gpt-4o
+    messages:
+      - role: user
+        content: |
+          ${marker}
+          {{pr}}
+`;
+
+const signedDraft = (name: string, agentFile: string) => `apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: ${name}
+  version: 1.0.0
+spec:
+  description: The pull request changes source, an Agent drafts a report, and a person signs off.
+  steps:
+    - id: pr
+      action: {kind: extract, extractor: pull_request}
+    - id: signoff
+      action: {kind: approval, message: Ship this change?}
+    - id: draft
+      depends_on: [pr]
+      action:
+        kind: agent
+        agent: ./${agentFile}
+        inputs: {pr: steps.pr.output.pr}
+  requirements:
+    - id: changes
+      statement: The reviewed change touches a file
+      check: {kind: assert, path: steps.pr.output.changes.files, operator: is_non_empty}
+${APPROVED}`;
+
+const signoffOnly = (name: string) => `apiVersion: wyrd/v1
+kind: Verifier
+metadata:
+  name: ${name}
+  version: 1.0.0
+spec:
+  description: A person signs off.
+  steps:
+    - id: signoff
+      action: {kind: approval, message: Ship this change?}
+  requirements:
+${APPROVED}`;
+
+// ---------------------------------------------------------------------------
+// FIND-TASK-001-1
+// ---------------------------------------------------------------------------
+
+test.skipIf(!live)('running approval publication and cursor', async () => {
+  const tag = randomUUID().slice(0, 8);
+  const marker = `SPIKE-DRAFT-${tag}`;
+  const name = `spike-run-${tag}`;
+  const reason = `spike approval ${tag}`;
+  const report = Buffer.from('spike-report', 'utf8');
+  const ids = { write: `call_${tag}_write`, publish: `call_${tag}_publish` };
+  let arrive!: () => void;
+  let release!: () => void;
+  const arrived = new Promise<void>((resolve) => (arrive = resolve));
+  const released = new Promise<void>((resolve) => (release = resolve));
+  // Sequenced by the tool results the request carries, so a retried request gets the same answer by its tool call IDs.
+  const mock = await mockChat(marker, async (chat) => {
+    const answered = new Set(chat.messages.filter((message) => message.role === 'tool').map((message) => message.tool_call_id));
+    if (!answered.has(ids.write)) {
+      arrive();
+      await released;
+      return completion(null, [toolCall(chat, ids.write, 'fs.write', { path: '/work/report.md', content: report.toString('utf8') })]);
+    }
+    if (!answered.has(ids.publish)) return completion(null, [toolCall(chat, ids.publish, 'publish', { name: 'report', path: '/work/report.md' })]);
+    return completion('{}');
+  });
+  const session = await signedIn();
+  const { page, context } = session;
+  try {
+    const setup = await python<Setup>('setup', [], { files: { [`${name}-drafter.yaml`]: drafter(`${name}-drafter`, marker), [`${name}.yaml`]: signedDraft(name, `${name}-drafter.yaml`) }, verifiers: [`${name}.yaml`], idempotency_key: `spike-run-${tag}` });
+    console.info(`spike run: repository ${setup.repository_id}@${setup.host} version ${setup.repository_version}, generation ${setup.generation}, executions ${setup.executions.join(', ')}, verifiers ${setup.verifiers.map((each) => `${each.name}@${each.version}#${each.uid}`).join(', ')}`);
+    expect(setup.executions).toHaveLength(1);
+    const [execution] = setup.executions;
+    const base = `/t/${TENANT}/verify/executions/${execution}`;
+
+    // Draft's first model call is held, so the execution is running with signoff pending.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([arrived, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error('draft never called the model')), READY)))]).finally(() => clearTimeout(timer));
+    await ready(async () => {
+      const now = await status(execution);
+      return [now.status, now.approvals?.filter((each) => each.step_id === 'signoff').map((each) => each.status)];
+    }).toEqual(['running', ['pending']]);
+    const occurrence = (await status(execution)).approvals!.find((each) => each.step_id === 'signoff')!;
+
+    await page.goto(`${ORIGIN}${base}`, { waitUntil: 'load' });
+    await eventually(() => page.getByRole('region', { name: 'Execution', exact: true }).innerText()).toContain('running');
+    const list = page.getByRole('tablist', { name: 'Pipeline view' }).getByRole('tab', { name: 'List' });
+    if (await list.count()) await list.click();
+    await page.getByRole('listbox', { name: 'Pipeline nodes' }).getByRole('option', { name: /^signoff\b/ }).click();
+    const approval = page.locator(`[data-approval="${occurrence.approval_id}"]`);
+    await eventually(() => approval.count()).toBe(1);
+    expect(await page.locator('[data-approval]').evaluateAll((all) => all.map((each) => each.getAttribute('data-approval')))).toEqual([occurrence.approval_id]);
+    expect(await approval.locator('[data-approval-status]').innerText()).toContain('pending');
+
+    // Release draft; wait for its real retained report, then approve once with a unique reason.
+    release();
+    await ready(async () => (await publications(execution)).items.map((each) => each.name)).toContain('report');
+    await session.idle();
+    let mark = proxy.seen.length;
+    await approval.getByLabel('Reason (optional)').fill(reason);
+    await approval.getByRole('button', { name: 'Approve' }).click();
+    await ready(async () => (await status(execution)).approvals?.find((each) => each.approval_id === occurrence.approval_id)?.status).toBe('approved');
+    await session.idle();
+    const decisions = calls(since(mark)).filter((call) => call.startsWith('POST ') && call.includes('/approvals/'));
+    expect(decisions).toEqual([`POST /v1/verification/executions/${execution}/approvals/${occurrence.approval_id}`]);
+    await page.reload({ waitUntil: 'load' });
+    await session.idle();
+    expect(new URL(page.url()).pathname).toBe(base);
+    const decided = (await status(execution)).approvals!.filter((each) => each.approval_id === occurrence.approval_id);
+    expect(decided.map((each) => [each.status, each.reason])).toEqual([['approved', reason]]);
+    await eventually(() => page.locator(`[data-approval="${occurrence.approval_id}"]`).innerText()).toContain(reason);
+    expect(await page.locator(`[data-approval="${occurrence.approval_id}"] [data-approval-status]`).innerText()).toContain('approved');
+
+    // Artifacts & Outputs: follow report to its producer, which names the actual publication's exact attempt.
+    const [published] = (await publications(execution)).items.filter((each) => each.name === 'report');
+    await page.getByRole('tab', { name: /^Artifacts & Outputs/ }).click();
+    const artifact = page.locator('[data-artifact="report"]').first();
+    await eventually(() => artifact.count()).toBe(1);
+    await artifact.getByRole('button', { name: 'Producer step →' }).click();
+    await eventually(() => new URL(page.url()).searchParams.get('output')).toBe('report');
+    const producerUrl = new URL(page.url());
+    expect(producerUrl.pathname).toBe(base);
+    expect(Object.fromEntries(['node', 'item', 'iteration', 'attempt', 'output'].map((key) => [key, producerUrl.searchParams.get(key)]))).toEqual({
+      node: `step:${published.producer.step_id}`,
+      item: published.producer.item_index == null ? null : String(published.producer.item_index),
+      iteration: published.producer.iteration_index == null ? null : String(published.producer.iteration_index),
+      attempt: String(published.producer.attempt),
+      output: 'report',
+    });
+    expect(published.producer.step_id).toBe('draft');
+
+    // Reload that URL and download through the real file link: the exact UTF-8 bytes and their digest.
+    await page.reload({ waitUntil: 'load' });
+    await session.idle();
+    const file = page.locator('[data-file]').first();
+    await eventually(() => file.count()).toBe(1);
+    const [download] = await Promise.all([page.waitForEvent('download'), file.getByRole('link', { name: 'Download' }).click()]);
+    const bytes = await readFile((await download.path())!);
+    expect(bytes.equals(report)).toBe(true);
+    const digest = sha256(bytes);
+    const manifest = await python<Publication>('publication', [execution, JSON.stringify(published.producer), 'report']);
+    expect(manifest.manifest?.files.map((each) => [each.size_bytes, [digest.hex, digest.base64].includes(each.sha256)])).toEqual([[report.length, true]]);
+    expect([digest.hex, digest.base64]).toContain(await file.locator('.filecard-head span[title]').last().getAttribute('title'));
+
+    // Continuation only: the BFF asks for 200 invocations, every page of this execution is forwarded at 1.
+    const invocationsPath = new RegExp(`^/v1/verification/executions/${execution}/invocations\\?`);
+    proxy.rewrite = (path) => (invocationsPath.test(path) ? path.replace(/([?&])limit=200(?=&|$)/, '$1limit=1') : path);
+    try {
+      const [first] = (await invocations(execution, 1)).items;
+      const firstNode = `${first.state === 'requirement' ? 'req' : 'step'}:${first.producer.step_id}`;
+      const declaration = (step: string) => page.getByRole('tablist', { name: `Step ${step}`, exact: true }).getByRole('tab', { name: 'Declaration' });
+      const row = (step: string, producer: Producer) => page.getByRole('region', { name: `Invocations of ${step}`, exact: true }).locator(`tr[data-producer="${where(producer)}"]`);
+      mark = proxy.seen.length;
+      await page.goto(`${ORIGIN}${base}?node=${encodeURIComponent(firstNode)}`, { waitUntil: 'load' });
+      await session.idle();
+      await declaration(first.producer.step_id).click();
+      await eventually(() => row(first.producer.step_id, first.producer).count()).toBe(1);
+      const narrowed = since(mark).filter((entry) => invocationsPath.test(entry.path));
+      expect(narrowed.length).toBeGreaterThan(0);
+      for (const entry of narrowed) {
+        expect(new URLSearchParams(entry.path.split('?')[1]).get('limit')).toBe('200');
+        expect(new URLSearchParams(entry.forwarded!.split('?')[1]).get('limit')).toBe('1');
+      }
+      const original = page.url();
+
+      await page.getByRole('button', { name: 'Next page of recorded progress' }).click();
+      await eventually(() => new URL(page.url()).searchParams.get('invocations')).toBeTruthy();
+      const cursor = new URL(page.url()).searchParams.get('invocations')!;
+      await session.idle();
+      expect(since(mark).some((entry) => invocationsPath.test(entry.path) && new URLSearchParams(entry.forwarded!.split('?')[1]).get('cursor') === cursor)).toBe(true);
+      const [next] = (await invocations(execution, 1, cursor)).items;
+      expect(next).toBeTruthy();
+      await page.getByRole('listbox', { name: 'Pipeline nodes' }).getByRole('option', { name: new RegExp(`^${next.producer.step_id}\\b`) }).click();
+      await declaration(next.producer.step_id).click();
+      await eventually(() => row(next.producer.step_id, next.producer).count()).toBe(1);
+      expect(new URL(page.url()).searchParams.get('invocations')).toBe(cursor);
+
+      await page.goBack();
+      await page.goBack();
+      await eventually(() => page.url()).toBe(original);
+      await declaration(first.producer.step_id).click();
+      await eventually(() => row(first.producer.step_id, first.producer).count()).toBe(1);
+    } finally {
+      proxy.rewrite = undefined;
+    }
+
+    // Normal budget: one page of 200 forwarded as asked, holding every invocation, so no continuation is offered.
+    mark = proxy.seen.length;
+    await page.goto(`${ORIGIN}${base}?node=step:draft`, { waitUntil: 'load' });
+    await session.idle();
+    const normal = since(mark).filter((entry) => invocationsPath.test(entry.path));
+    expect(normal.length).toBeGreaterThan(0);
+    for (const entry of normal) {
+      expect(entry.forwarded).toBeUndefined();
+      expect(new URLSearchParams(entry.path.split('?')[1]).get('limit')).toBe('200');
+    }
+    expect(await page.getByRole('button', { name: 'Next page of recorded progress' }).count()).toBe(0);
+  } finally {
+    release();
+    proxy.rewrite = undefined;
+    proxy.releaseAll();
+    await mock.clear();
+    await context.close();
+  }
+}, timeout);
+
+// ---------------------------------------------------------------------------
+// FIND-TASK-001-2
+// ---------------------------------------------------------------------------
+
+/** Whether `entry` is the pull request's review history query. */
+const isHistory = (entry: Upstream) => entry.path.startsWith('/v1/query') && (entry.sql ?? '').startsWith('SELECT generation, observed_at, head_sha, title, full_name, admission_cause FROM bifrost.github.pull_request_reviews');
+
+test.skipIf(!live)('latest and pinned member cursors', async () => {
+  const names = Array.from({ length: 51 }, (_, index) => `review-page-${String(index + 1).padStart(2, '0')}`);
+  const session = await signedIn();
+  const { page, context, requests } = session;
+  try {
+    const setup = await python<Setup>('setup', [], { files: Object.fromEntries(names.map((name) => [`${name}.yaml`, signoffOnly(name)])), verifiers: names.map((name) => `${name}.yaml`), idempotency_key: `spike-page-${randomUUID()}` });
+    console.info(`spike paging: repository ${setup.repository_id}@${setup.host} version ${setup.repository_version}, generation ${setup.generation}, ${setup.executions.length} executions`);
+    expect(new Set(setup.executions).size).toBe(51);
+    expect(setup.verifiers.map((each) => each.name).sort()).toEqual(names);
+    const all = new Set(setup.executions);
+    const placeholders = setup.executions.map((_, index) => `$${index + 1}`).join(', ');
+    await ready(async () => (await rows(context, `SELECT DISTINCT execution_id FROM bifrost.verification.execution_inputs WHERE execution_id IN (${placeholders})`, setup.executions)).length).toBe(51);
+
+    const pull = `/t/${TENANT}/repositories/${REPOSITORY}/pulls/1?host=${encodeURIComponent(setup.host)}&repository_id=${encodeURIComponent(setup.repository_id)}`;
+    const reviews = page.getByRole('navigation', { name: 'Reviews of #1' });
+    const members = page.getByRole('region', { name: /^Members of review / });
+    const shown = () => members.locator('tbody tr td:first-child a[title]').evaluateAll((links) => links.map((link) => link.getAttribute('title') ?? ''));
+    const childReads = (from: number) => requests.slice(from).filter((path) => /\/pulls\/1\.data\?/.test(path)).map((path) => new URLSearchParams(path.split('?')[1]));
+
+    for (const pinned of [false, true]) {
+      const url = pinned ? `${pull}&set=${encodeURIComponent(setup.generation)}` : pull;
+      await page.goto(`${ORIGIN}${url}`, { waitUntil: 'load' });
+      await session.idle();
+      expect(await reviews.getByRole('link').first().locator('span[title]').first().getAttribute('title')).toBe(setup.generation);
+      await eventually(() => shown().then((ids) => ids.length)).toBe(50);
+      const first = await shown();
+      expect(new Set(first).size).toBe(50);
+      for (const id of first) expect(all.has(id)).toBe(true);
+      const expectedSet = pinned ? setup.generation : null;
+      expect(new URL(page.url()).searchParams.get('set')).toBe(expectedSet);
+
+      // The cursor is the last shown row's [Verifier name, version, UID, execution ID].
+      const lastRow = members.locator('tbody tr').nth(49);
+      const lastName = (await lastRow.innerText()).match(/review-page-\d{2}/)?.[0];
+      const lastVerifier = setup.verifiers.find((each) => each.name === lastName)!;
+      expect(lastVerifier).toBeTruthy();
+
+      let mark = proxy.seen.length;
+      let from = requests.length;
+      await page.getByRole('link', { name: 'More members' }).click();
+      await eventually(shown).toEqual([...all].filter((id) => !first.includes(id)));
+      await session.idle();
+      expect(since(mark).filter(isHistory)).toEqual([]);
+      expect(new URL(page.url()).searchParams.get('set')).toBe(expectedSet);
+      const more = childReads(from);
+      expect(more).toHaveLength(1);
+      expect(more[0].get('set')).toBe(setup.generation);
+      expect(JSON.parse(more[0].get('members') ?? 'null')).toEqual([lastVerifier.name, lastVerifier.version, lastVerifier.uid, first[49]]);
+
+      mark = proxy.seen.length;
+      from = requests.length;
+      await page.getByRole('link', { name: 'First members' }).click();
+      await eventually(shown).toEqual(first);
+      await session.idle();
+      expect(since(mark).filter(isHistory)).toEqual([]);
+      expect(new URL(page.url()).searchParams.get('set')).toBe(expectedSet);
+      for (const read of childReads(from)) expect(read.get('members')).toBeNull();
+    }
+  } finally {
+    proxy.releaseAll();
+    await context.close();
+  }
+}, timeout);
+
+// ---------------------------------------------------------------------------
+// TASK-001 steps 3 and 5: dev:full's completed pull request, its feedback, and Verify's plans.
+// ---------------------------------------------------------------------------
+
+/** Answer rows as sorted JSON, for statements whose row order is not part of the answer. */
+const unordered = (answer: Record<string, unknown>[]) => answer.map((row) => JSON.stringify(row)).sort();
+
+/** The plan text of an EXPLAIN answer. */
+const planOf = (answer: Record<string, unknown>[]) => answer.map((row) => Object.values(row).join(' ')).join('\n');
+
+test.skipIf(!live)('completed PR feedback and verify explain control', async () => {
+  const session = await signedIn();
+  const { page, context, requests } = session;
+  const note = `spike feedback ${randomUUID().slice(0, 8)}`;
+  try {
+    // dev:full's own review of #1 is the pull request's first generation; wait for its member to settle.
+    let history: Record<string, unknown>[] = [];
+    await ready(async () => (history = await rows(context, "SELECT generation, execution_id, observed_at FROM bifrost.github.pull_request_reviews WHERE full_name = 'bohmian-ai/wyrd-example-py' ORDER BY observed_at")).length).toBeGreaterThan(0);
+    const generation = String(history[0].generation);
+    const membersOf = history.filter((row) => row.generation === generation);
+    expect(membersOf).toHaveLength(1);
+    const execution = String(membersOf[0].execution_id);
+    await ready(async () => TERMINAL.includes((await status(execution)).status)).toBe(true);
+    const settled = await status(execution);
+    expect(settled.status).toBe('completed');
+    const verdict = settled.result?.verdict;
+    expect(verdict).toBeTruthy();
+    console.info(`spike PR control: generation ${generation}, execution ${execution}, result ${settled.result?.result_id}, verdict ${verdict}`);
+
+    // The real pull link: preview the member's report (one explicit report read, one details call), then close (nothing).
+    await page.goto(`${ORIGIN}/t/${TENANT}/repositories/${REPOSITORY}/pulls/1?set=${encodeURIComponent(generation)}`, { waitUntil: 'load' });
+    await session.idle();
+    const members = page.getByRole('region', { name: /^Members of review / });
+    const member = members.locator('tbody tr', { has: page.locator(`a[title="${execution}"]`) });
+    await eventually(() => member.count()).toBe(1);
+    let mark = proxy.seen.length;
+    requests.length = 0;
+    await member.getByRole('button', { name: 'Preview report' }).click();
+    const drawer = page.getByRole('dialog', { name: 'Review report' });
+    await eventually(() => drawer.locator('[data-finding]').count()).toBeGreaterThan(0);
+    await session.idle();
+    expect(requests).toEqual([expect.stringMatching(new RegExp(`^/t/${TENANT}/verify/executions/${execution}\\.data\\?.*\\bnode=report\\b`))]);
+    expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toHaveLength(1);
+    expect(since(mark).filter((entry) => /\/publications\b/.test(entry.path))).toEqual([]);
+    mark = proxy.seen.length;
+    requests.length = 0;
+    await drawer.getByRole('button', { name: 'Close' }).click();
+    await eventually(() => drawer.count()).toBe(0);
+    await session.idle();
+    expect(requests).toEqual([]);
+    expect(since(mark)).toEqual([]);
+
+    // The execution page's report: select the first finding and save feedback once; it persists across reload.
+    mark = proxy.seen.length;
+    await member.getByRole('link', { name: 'Open review report' }).click();
+    await eventually(() => new URL(page.url()).searchParams.get('node')).toBe('report');
+    expect(new URL(page.url()).pathname).toBe(`/t/${TENANT}/verify/executions/${execution}`);
+    await session.idle();
+    expect(calls(since(mark)).filter((call) => call.startsWith(`GET /v1/verification/executions/${execution}/details`))).toHaveLength(1);
+    const finding = page.getByRole('navigation', { name: 'Findings' }).locator('[data-finding]').first();
+    const findingId = (await finding.getAttribute('data-finding'))!;
+    await finding.click();
+    await eventually(() => new URL(page.url()).searchParams.get('finding')).toBe(findingId);
+    await session.idle();
+    const form = page.locator('[data-feedback-form]');
+    await eventually(() => form.count()).toBe(1);
+    await form.locator('input[type="radio"]').first().check();
+    await form.getByLabel('Note (optional)').fill(note);
+    mark = proxy.seen.length;
+    await form.getByRole('button', { name: 'Submit feedback' }).click();
+    await eventually(() => page.locator('[data-feedback-saved] [data-feedback-note]').innerText()).toBe(note);
+    await session.idle();
+    expect(calls(since(mark)).filter((call) => call.startsWith('POST ') && call.includes('/feedback'))).toEqual([expect.stringMatching(new RegExp(`^POST /v1/verification/executions/${execution}/feedback`))]);
+    await page.reload({ waitUntil: 'load' });
+    await session.idle();
+    expect(new URL(page.url()).searchParams.get('finding')).toBe(findingId);
+    await eventually(() => page.locator('[data-feedback-saved] [data-feedback-note]').innerText()).toBe(note);
+    console.info(`spike PR control: finding ${findingId} feedback saved and reloaded`);
+
+    // Verify at a fixed range covering that execution: unfiltered, then filtered to its ID, then grouped.
+    const [input] = await rows(context, 'SELECT recorded_at FROM bifrost.verification.execution_inputs WHERE execution_id = $1', [execution]);
+    const window = `from=${new Date(Date.parse(String(input.recorded_at)) - 3_600_000).toISOString()}&to=${new Date(Date.now() + 300_000).toISOString()}`;
+    const queries = (from: number) => since(from).filter((entry) => entry.path.startsWith('/v1/query') && entry.status === 200);
+    mark = proxy.seen.length;
+    await page.goto(`${ORIGIN}/t/${TENANT}/verify?${window}`, { waitUntil: 'load' });
+    await session.idle();
+    const unfiltered = queries(mark);
+    const expression = `execution_id = '${execution}'`;
+    mark = proxy.seen.length;
+    await page.getByLabel('WHERE').fill(expression);
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    await eventually(() => new URL(page.url()).searchParams.get('where_sql')).toBe(expression);
+    await eventually(() => page.locator('main tbody tr').count()).toBe(1);
+    await session.idle();
+    const filtered = queries(mark);
+    expect(await page.locator('main tbody tr').first().innerText()).toContain(verdict!);
+    mark = proxy.seen.length;
+    await page.getByRole('group', { name: 'Group by' }).getByRole('button', { name: 'pull request', exact: true }).click();
+    await eventually(() => new URL(page.url()).searchParams.get('group')).toBe('pull_request');
+    await session.idle();
+    const grouped = queries(mark).filter((entry) => !kind(entry).startsWith('facet:'));
+    expect(grouped.length).toBeGreaterThan(0);
+    const plans = [...filtered.map((entry) => ({ label: kind(entry), entry })), ...grouped.map((entry) => ({ label: 'group', entry }))];
+    expect(plans.map((each) => each.label).filter((label) => label === 'chart')).toHaveLength(2);
+    expect(plans.map((each) => each.label)).toEqual(expect.arrayContaining(['list', 'facet:verdict', 'group']));
+    for (const { entry } of plans) {
+      expect(entry.sql).not.toContain(execution);
+      expect(entry.params).toContain(execution);
+    }
+
+    // Replay each generated plan; then with a newer opposite-verdict copy of the selected result beside it.
+    const opposite = verdict === 'passed' ? 'failed' : 'passed';
+    const resultId = String(settled.result?.result_id ?? '');
+    expect(resultId).toBeTruthy();
+    const RESULTS = 'LEFT JOIN bifrost.verification.results r ON';
+    const CHECKPOINT = "(i.origin = 'direct' OR r.result_id = s.result_id)";
+    const decoy = `decoy-${randomUUID()}`;
+    const withDecoy = (sql: string, params: readonly unknown[]) => {
+      const at = params.length;
+      const union = `LEFT JOIN (SELECT execution_id, result_id, verdict, started_at, ended_at, window_start, window_end FROM bifrost.verification.results UNION ALL SELECT execution_id, $${at + 1} AS result_id, $${at + 2} AS verdict, started_at, ended_at + INTERVAL '1 minute' AS ended_at, window_start, window_end FROM bifrost.verification.results WHERE result_id = $${at + 3}) r ON`;
+      return { sql: sql.replaceAll(RESULTS, union), params: [...params, decoy, opposite, resultId] };
+    };
+    const candidates = withDecoy(`SELECT r.result_id, r.verdict FROM bifrost.verification.execution_inputs i ${RESULTS} r.execution_id = i.execution_id WHERE i.execution_id = $1`, [execution]);
+    expect((await rows(context, candidates.sql, candidates.params)).map((row) => [row.result_id, row.verdict]).sort()).toEqual([[decoy, opposite], [resultId, verdict]].sort());
+    for (const { label, entry } of plans) {
+      expect(entry.sql!.includes(RESULTS), label).toBe(true);
+      const answer = await rows(context, entry.sql!, entry.params ?? []);
+      const replay = withDecoy(entry.sql!, entry.params ?? []);
+      expect(unordered(await rows(context, replay.sql, replay.params)), `${label}: the unselected newer result never counts`).toEqual(unordered(answer));
+      if (label === 'list') {
+        expect(answer.map((row) => [row.execution_id, row.verdict])).toEqual([[execution, verdict]]);
+        const unjoined = withDecoy(entry.sql!.replaceAll(CHECKPOINT, 'TRUE'), entry.params ?? []);
+        expect(unordered(await rows(context, unjoined.sql, unjoined.params)), 'removing the checkpoint join admits the decoy').not.toEqual(unordered(answer));
+      }
+      if (label === 'facet:verdict') expect(answer.map((row) => [row.value, Number(Object.values(row)[1])])).toEqual([[verdict, 1]]);
+      if (label === 'chart') expect(answer.reduce((sum, row) => sum + Number(row.executions ?? 0), 0)).toBe(1);
+    }
+
+    // EXPLAIN each filtered SELECT beside its unfiltered counterpart, outside every counted interval.
+    for (const { label, entry } of plans.filter((each) => each.label !== 'group')) {
+      const plain = unfiltered.find((each) => kind(each) === label);
+      expect(plain, `${label} has an unfiltered counterpart`).toBeTruthy();
+      const [narrow, wide] = await Promise.all([rows(context, `EXPLAIN ${entry.sql}`, entry.params ?? []), rows(context, `EXPLAIN ${plain!.sql}`, plain!.params ?? [])]);
+      const [narrowPlan, widePlan] = [planOf(narrow), planOf(wide)];
+      console.info(`spike EXPLAIN ${label} filtered:\n${narrowPlan}\nunfiltered:\n${widePlan}`);
+      expect(narrowPlan, `${label}: the expression reaches the plan`).toMatch(/execution_id/);
+      for (const bound of ['occurred_at', 'ended_at']) expect(narrowPlan, `${label}: bounded ${bound}`).toContain(bound);
+      expect((narrowPlan.match(/Sort/g) ?? []).length, `${label}: no added sort`).toBeLessThanOrEqual((widePlan.match(/Sort/g) ?? []).length);
+    }
+  } finally {
+    proxy.releaseAll();
+    await context.close();
+  }
+}, timeout);

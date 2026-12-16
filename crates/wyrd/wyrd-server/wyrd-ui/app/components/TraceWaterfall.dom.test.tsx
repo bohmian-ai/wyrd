@@ -176,6 +176,7 @@ const waterfallOf = (container: ParentNode) => $(container, '[role="region"][ari
 const bar = (container: ParentNode, spanId: string) => $(row(container, spanId)!, '[data-bar]');
 const filter = (container: ParentNode) => $<HTMLInputElement>(container, 'input[aria-label="Filter spans"]')!;
 
+// Each bar carries its duration at its end, flipped inward near the right edge; no Duration column.
 test('waterfall a', () => {
   const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
   click(button(view.container, 'Expand all'));
@@ -193,6 +194,7 @@ test('waterfall a', () => {
   expect($(row(view.container, 'load')!, '[data-duration]')!.textContent).toBe('10ms');
 });
 
+// A Service is named beside the root and wherever it changes from the parent; no Service column.
 test('waterfall b', () => {
   const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
   click(button(view.container, 'Expand all'));
@@ -201,6 +203,7 @@ test('waterfall b', () => {
   expect(['root', 'load', 'agent', 'cache', 'gw', 'r1'].map(service)).toEqual(['desk', null, 'agent', null, 'gateway', null]);
 });
 
+// Rows are 26px, leaf bars 12px, a 0.01ms bar keeps a 2px minimum, and connectors meet the row middle.
 test('waterfall c', () => {
   const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
   click(button(view.container, 'Expand all'));
@@ -213,6 +216,7 @@ test('waterfall c', () => {
   expect(elbow.style.top).toBe('13px');
 });
 
+// Search marks a folded match, opens only its ancestors, and clearing it restores the reader's folds.
 test('waterfall d', () => {
   const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
   click(button(row(view.container, 'agent')!, 'Expand support-agent'));
@@ -230,6 +234,7 @@ test('waterfall d', () => {
   expect(row(view.container, 'agent')!.getAttribute('aria-expanded')).toBe('true');
 });
 
+// Arrow keys move one roving focus in visible order, separately from selection; Enter selects once.
 test('waterfall e', () => {
   const onSelectSpan = vi.fn();
   const view = mount({ waterfall: WATERFALL, onSelectSpan, selectFirst: false });
@@ -263,6 +268,7 @@ function zoomTo(container: ParentNode, from: number, to: number) {
   pointer(minimap, 'pointerup', to * 2);
 }
 
+// Brushing the minimap 25→75ms hides bars outside, clips crossing bars, and Reset zoom restores all.
 test('waterfall f', () => {
   const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
   click(button(view.container, 'Expand all'));
@@ -283,6 +289,7 @@ test('waterfall f', () => {
   expect(button(view.container, 'Reset zoom')).toBeNull();
 });
 
+// Hovering a clipped bar shows its exact recorded start, end and duration; leaving clears it.
 test('waterfall g', () => {
   const view = mount({ waterfall: WATERFALL, onSelectSpan: vi.fn() });
   zoomTo(view.container, 25, 75);
@@ -293,6 +300,7 @@ test('waterfall g', () => {
   expect($(view.container, '[role="tooltip"]')).toBeNull();
 });
 
+// Five repeated sibling calls fold into one row with five segments; four stay apart; never across parents.
 test('waterfall h', () => {
   const onSelectSpan = vi.fn();
   const view = mount({ waterfall: WATERFALL, onSelectSpan, selectFirst: false });

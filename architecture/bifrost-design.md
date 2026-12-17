@@ -40,21 +40,25 @@ has no storage-format selector.
 
 ### Vortex write editions
 
-The shared Scribe, BulkIngest and Forge writer selects the edition from
-the pinned [table definition](#table-versions-and-publication). Editions
-are immutable. Preserve these read and write boundaries.
+Scribe, BulkIngest and Forge use one shared Vortex writer with one
+current write edition for every table. The edition defines the supported
+encodings. The pinned [table definition](#table-versions-and-publication)
+selects which optional encodings to emit. Neither table policy nor an
+optional encoding falling back to canonical data selects another edition.
 
-| Edition | Use |
-|---|---|
-| `WYRD_2026_11_0` | Retain backward reads. |
-| `WYRD_2026_12_0` | Retain reads and normal writes without the optional layouts below, including `vortex.sum_v2` granule and file statistics and two-layer compression. |
-| `WYRD_2026_12_1` | Add optional positional text postings, [shared Variant histories](#variant-shredding) and exact identifier lookups together. Use this edition only when the definition selects one or more of these layouts. |
+Keep `WYRD_2026_12_0` as the sole write edition until the reader rollout
+is complete. Confirm `WYRD_2026_12_1` is unused on the integrated baseline
+before registration. A collision requires a new approved ID. Freeze
+positional text postings, [shared Variant histories](#variant-shredding)
+and exact identifier lookups together in that edition. Enable both read
+paths on every writer, query worker and maintenance node before cutover.
 
-Confirm the new ID is unused on the integrated baseline before registration.
-A collision requires a new approved ID. Enable both read paths on every
-writer, query worker and maintenance node before publishing any new-edition
-file. A reader without a required edition refuses the file. The rollout
-does not rewrite existing files or change a pinned definition.
+After cutover, every newly encoded file uses `WYRD_2026_12_1`, including
+ordinary OLAP files and Forge rewrites. Retain existing granule and file
+statistics and two-layer compression. Keep `WYRD_2026_11_0` and
+`WYRD_2026_12_0` frozen for backward reads only. A reader without a
+required edition refuses the file. The switch neither rewrites existing
+objects nor changes pinned table definitions.
 
 Resolve eligible fields by stable ID and type before writing or scanning.
 For nested Variant values, retain the containing field ID, path and

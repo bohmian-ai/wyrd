@@ -210,28 +210,23 @@ fn assert_tail_split_scheduler_small_tail(source: &Arc<VortexSource>) {
     assert_eq!(pool_small.reserved(), 0);
 }
 
-/// Asserts every retired and active tail block in `scatter` has fixed `expected_block_elems` capacity.
+/// Asserts every retired and active tail block span in `scatter` has fixed
+/// `expected_block_elems` capacity and filled retired spans.
 ///
 /// # Panics
 ///
-/// Panics if any retired block is under-filled or any block capacity differs.
+/// Panics if any retired span is under-filled or any block capacity differs.
 fn assert_scatter_block_capacities(scatter: &Pass1PrimScatter<i64>, expected_block_elems: usize) {
     for shard in &scatter.shards {
-        for block in &shard.full {
+        for &span in &shard.full {
             assert_eq!(
-                block.capacity(),
-                expected_block_elems,
-                "every retired block must be fixed 32 KiB (4,096 u64s) for 4 partitions"
-            );
-            assert_eq!(
-                block.len(),
-                expected_block_elems,
-                "retired blocks must be completely filled before chaining"
+                span.len as usize, expected_block_elems,
+                "retired spans must be completely filled before chaining"
             );
         }
-        if !shard.cur.is_empty() {
+        if shard.cur_len > 0 {
             assert_eq!(
-                shard.cur.capacity(),
+                usize::from(shard.cur_cap),
                 expected_block_elems,
                 "active tail block must be fixed 32 KiB (4,096 u64s) for 4 partitions"
             );
@@ -239,18 +234,16 @@ fn assert_scatter_block_capacities(scatter: &Pass1PrimScatter<i64>, expected_blo
     }
 }
 
-/// Verifies `Pass1PrimScatter` chains fixed 32 KiB blocks with pointer stability,
-/// admits repeated + NULL keys, settles to 0, and parks consumed blocks in `oracle_region_depot`.
+/// Verifies `Pass1PrimScatter` subdivides worker slabs into fixed 32 KiB blocks
+/// with pointer stability, admits repeated + NULL keys, settles to 0, and
+/// parks consumed slabs in `oracle_region_depot`.
 ///
 /// # Panics
 ///
 /// Panics if block sizing, pointer stability, admission, settlement, or depot reuse fails.
 async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
     let expected_block_elems = pass1_scatter_block_elems(4);
-    assert_eq!(
-        expected_block_elems, PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS,
-        "4 partitions must select 32 KiB (4,096 u64) blocks"
-    );
+    assert_eq!(expected_block_elems, PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS);
     let scatter_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
     let mut scatter = Pass1PrimScatter::<i64>::try_new(
         4,
@@ -270,8 +263,9 @@ async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
         .shards
         .iter()
         .position(|s| !s.full.is_empty())
-        .expect("24,000 keys across 4 partitions must chain multiple 32 KiB blocks");
-    let first_block_ptr = scatter.shards[first_chained_part].full[0].as_ptr();
+        .expect("24,000 keys across 4 partitions must chain blocks");
+    let first_span = scatter.shards[first_chained_part].full[0];
+    let first_block_ptr = scatter.slabs.span_slice(first_span).as_ptr();
     assert_scatter_block_capacities(&scatter, expected_block_elems);
 
     for k in 24_000..28_000_i64 {
@@ -280,9 +274,9 @@ async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
             .expect("record extra run");
     }
     assert_eq!(
-        scatter.shards[first_chained_part].full[0].as_ptr(),
+        scatter.slabs.span_slice(first_span).as_ptr(),
         first_block_ptr,
-        "retired block must never be reallocated or copied on further pushes"
+        "retired block must stay pointer-stable across further pushes"
     );
 
     let admission_spec =
@@ -299,26 +293,12 @@ async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
     .await
     .expect("finalize pass1 scatter");
     for k in 0..10_i64 {
-        assert!(
-            admit_set.is_admitted(k.cast_unsigned()),
-            "repeated key {k} must be admitted"
-        );
+        assert!(admit_set.is_admitted(k.cast_unsigned()));
     }
-    assert_eq!(
-        admit_set.admitted_key_count(),
-        11,
-        "10 repeated keys + 1 NULL must be admitted (top-8 floor overlaps 0..8)"
-    );
+    assert_eq!(admit_set.admitted_key_count(), 11);
     drop(admit_set);
-    assert_eq!(
-        scatter_pool.reserved(),
-        0,
-        "scatter pool must settle to 0 after finalize + drop"
-    );
-    assert!(
-        oracle_region_depot().parked_bytes() >= expected_block_elems * size_of::<u64>(),
-        "merge workers must return consumed adaptive blocks to oracle_region_depot"
-    );
+    assert_eq!(scatter_pool.reserved(), 0);
+    assert!(oracle_region_depot().parked_bytes() >= expected_block_elems * size_of::<u64>());
 }
 
 /// Verifies tight-pool OOM refuses `Pass1PrimScatter` block leases before allocation and settles to 0.
@@ -700,27 +680,21 @@ fn assert_adaptive_block_turnover(
     let mut fixed_4k_blocks = 0usize;
     let mut retired_blocks = 0usize;
     for shard in &scatter.shards {
-        for block in &shard.full {
+        for &span in &shard.full {
             assert_eq!(
-                block.capacity(),
-                expected_elems,
-                "retired block capacity mismatch for num_partitions={num_partitions}"
-            );
-            assert_eq!(
-                block.len(),
-                expected_elems,
+                span.len as usize, expected_elems,
                 "retired block must be completely filled for num_partitions={num_partitions}"
             );
             retired_blocks += 1;
         }
-        if !shard.cur.is_empty() {
+        if shard.cur_len > 0 {
             assert_eq!(
-                shard.cur.capacity(),
+                usize::from(shard.cur_cap),
                 expected_elems,
                 "active tail block capacity mismatch for num_partitions={num_partitions}"
             );
         }
-        actual_blocks += shard.full.len() + usize::from(shard.cur.capacity() > 0);
+        actual_blocks += shard.full.len() + usize::from(shard.cur_cap > 0);
         fixed_4k_blocks += shard.total_len().div_ceil(FIXED_4K_ELEMS);
     }
     assert!(
@@ -824,13 +798,15 @@ async fn assert_straddling_duplicate_fills_retired_block() {
         .record_run(straddle_key, straddle_key, true)
         .expect("straddling duplicate run");
     assert_eq!(scatter.shards[0].full.len(), 1);
-    assert_eq!(scatter.shards[0].full[0].len(), block_elems);
+    let retired = scatter.shards[0].full[0];
+    let retired_slice = scatter.slabs.span_slice(retired);
+    assert_eq!(retired_slice.len(), block_elems);
     assert_eq!(
-        scatter.shards[0].full[0][block_elems - 1],
+        retired_slice[block_elems - 1],
         straddle_key,
         "first copy of straddling duplicate must fill last slot of retired block"
     );
-    assert_eq!(scatter.shards[0].cur.as_slice(), &[straddle_key]);
+    assert_eq!(scatter.shard_cur_slice(0), &[straddle_key]);
     assert_eq!(scatter.shards[0].total_len(), block_elems + 1);
 
     let admission_spec =
@@ -1082,4 +1058,112 @@ async fn pass1_prim_scatter_adaptive_block_sizing_reduces_turnover_and_preserves
     for num_partitions in [64_usize, 256_usize, 1_024_usize] {
         assert_adaptive_blocks_oom_for_partitions(num_partitions);
     }
+}
+
+/// Verifies worker-owned scatter slabs subdivide across multiple partitions
+/// with disjoint spans and `PooledInitializedU64` settles to 0 on tight OOM.
+#[test]
+fn scatter_region_subdivision_and_tight_oom_cleanup() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let mut scatter = Pass1PrimScatter::<i64>::try_new(
+        8,
+        4,
+        SecondaryScalarOrder::Asc { nulls_first: false },
+        &pool,
+    )
+    .expect("scatter init");
+    for k in 0..40_000_i64 {
+        scatter
+            .record_run(k, k.cast_unsigned(), k % 17 == 0)
+            .expect("record run");
+    }
+    let total_blocks: usize = scatter
+        .shards
+        .iter()
+        .map(|s| s.full.len() + usize::from(s.cur_cap > 0))
+        .sum();
+    assert!(total_blocks >= 8);
+    assert!(
+        scatter.slabs.slabs.len() < total_blocks,
+        "slabs ({}) must be subdivided across multiple partition blocks ({total_blocks})",
+        scatter.slabs.slabs.len()
+    );
+    drop(scatter);
+    assert_eq!(pool.reserved(), 0);
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+    let err = crate::oracle::memory::PooledInitializedU64::try_take(4_096, "tight_t1", &tight)
+        .err()
+        .expect("32 KiB checkout must fail under 4 KiB limit");
+    assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(tight.reserved(), 0);
+
+    let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (gov_depot, gov_pool) = RegionDepot::for_pool(raw);
+    gov_depot.put_initialized_u64_vec(vec![7_u64; 1_024]);
+    gov_depot.put_vec(Vec::<u64>::with_capacity(1_024));
+    let mut gov_res = FusedReservation::new("gov_u64", &gov_pool);
+    let popped = gov_depot
+        .try_take_initialized_u64_vec(1_024, &mut gov_res)
+        .expect("lazy checkout from governed depot");
+    assert_eq!(popped.len(), 1_024);
+    assert_eq!(gov_depot.parked_bytes(), 8_192);
+    drop((popped, gov_res));
+    assert_eq!(gov_depot.trim_to(0), 8_192);
+    assert_eq!(gov_pool.reserved(), 0);
+}
+
+/// Verifies recycled `t1_storage` preserves stale non-zero tail words without
+/// full-buffer `memset(0)` while `T1::try_open` produces exact group sums.
+#[test]
+fn recycled_t1_storage_stale_data_safety() {
+    use crate::oracle::engine::block_store::BlockStore;
+    use crate::oracle::engine::owner::PartitionInput;
+    use crate::oracle::engine::{RecordDesc, SlotKind};
+
+    let depot = crate::oracle::memory::oracle_region_depot();
+    let parked_words = 8_192_usize;
+    let t1_words = 6_144_usize;
+    let stale_word = 0xDEAD_BEEF_CAFE_BABE_u64;
+    let stale_vec = vec![stale_word; parked_words];
+    let stale_ptr = stale_vec.as_ptr() as usize;
+    depot.put_initialized_u64_vec(stale_vec);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut storage =
+        crate::oracle::memory::PooledInitializedU64::try_take(t1_words, "stale_t1", &pool)
+            .expect("checkout recycled t1_storage");
+    assert_eq!(storage.buf.as_ptr() as usize, stale_ptr);
+    assert_eq!(storage.buf[t1_words - 1], stale_word);
+
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    let plan = T1Plan {
+        pinned_partition_bits: Some(4),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut storage.buf[..t1_words], &desc, plan).expect("t1 open");
+    let num_parts = 16_usize;
+    let mut store = BlockStore::new(num_parts, desc.words(), FusedReservation::new("bs", &pool))
+        .expect("store");
+    for g in 0..32_u64 {
+        t1.push(&[g, 1], &mut store).expect("push 1");
+        t1.push(&[g, 2], &mut store).expect("push 2");
+    }
+    t1.finish(&mut store).expect("finish");
+    let total_count: u64 = (0..u32::try_from(num_parts).expect("parts fit u32"))
+        .map(|p| {
+            let mut sum = 0_u64;
+            let _ = store.visit_partition(p, &mut |chunk| {
+                for rec in chunk.chunks_exact(desc.words()) {
+                    sum += rec[1];
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            });
+            sum
+        })
+        .sum();
+    assert_eq!(total_count, 32 * 3);
+    drop(storage);
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
 }

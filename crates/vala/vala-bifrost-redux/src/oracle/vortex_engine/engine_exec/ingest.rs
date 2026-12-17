@@ -34,7 +34,7 @@ use crate::oracle::engine::t1::{PARTITION_MIN_BITS, T1, T1PhasePlan, T1Plan, T1S
 use crate::oracle::fused::distinct_exec::ingest::peel_single_field_span;
 use crate::oracle::fused::distinct_exec::plan::{TextPart, WorkerTextRegistry};
 use crate::oracle::fused::memory::{FusedReservation, abort_and_drain_join_set};
-use crate::oracle::memory::TrackedReservation;
+use crate::oracle::memory::{TrackedReservation, oracle_region_depot};
 use crate::oracle::profile::work_diagnostics_enabled;
 use crate::oracle::vortex_engine::agg_state::AggKind;
 use crate::oracle::vortex_engine::dict_eval::{
@@ -492,10 +492,26 @@ struct WorkerLaunchCtx {
     shared_eval: Arc<SharedDictEvalRegistry>,
 }
 
+/// Guarded `T1` backing storage that returns its buffer to
+/// [`oracle_region_depot`] after releasing its reservation on drop.
+struct T1StorageGuard {
+    res: TrackedReservation,
+    buf: Vec<u64>,
+}
+
+impl Drop for T1StorageGuard {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let buf = std::mem::take(&mut self.buf);
+            let _ = self.res.sync_exact(0);
+            oracle_region_depot().put_initialized_u64_vec(buf);
+        }
+    }
+}
+
 /// Lazily initialized worker `T1` allocation and backing `BlockStore`.
 struct LazyT1Runtime {
-    t1_res: FusedReservation,
-    t1_storage: Vec<u64>,
+    t1_buf: T1StorageGuard,
     t1_state: Option<T1State>,
     store: crate::oracle::engine::block_store::BlockStore,
 }
@@ -663,29 +679,37 @@ impl WorkerLaunchCtx {
             .min(target)
             .max(MIN_T1_STORAGE_BYTES);
         t1_bytes = (t1_bytes / 8 * 8).max(MIN_T1_STORAGE_BYTES);
-        let mut t1_res = FusedReservation::new("VortexAggregateExec[T1]", &self.pool);
-        loop {
-            match t1_res.sync_exact(t1_bytes) {
-                Ok(()) => break,
+        let mut t1_res = TrackedReservation::new("VortexAggregateExec[T1]", &self.pool);
+        let (words, mut t1_storage) = loop {
+            let words = t1_bytes / 8;
+            let max_bytes = crate::oracle::memory::RegionDepot::region_bytes(t1_bytes);
+            match t1_res.sync_exact(max_bytes) {
+                Ok(()) => {
+                    let v =
+                        oracle_region_depot().try_take_initialized_u64_bounded(words, max_bytes)?;
+                    break (words, v);
+                }
                 Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > MIN_T1_STORAGE_BYTES => {
                     let next = (t1_bytes / 2).max(MIN_T1_STORAGE_BYTES);
                     t1_bytes = (next.div_ceil(8) * 8).max(MIN_T1_STORAGE_BYTES);
                 }
                 Err(err) => return Err(err),
             }
-        }
-        let mut t1_storage = vec![0_u64; t1_bytes / 8];
+        };
+        t1_storage.truncate(words);
         let t1 = T1::try_open(&mut t1_storage, &self.plan.record, self.phase_plan.t1_plan)?;
         let t1_state = t1.suspend();
-        let store = crate::oracle::engine::block_store::BlockStore::new(
+        let store = crate::oracle::engine::block_store::BlockStore::with_region_depot(
             1_usize << self.phase_plan.common_pbits,
             self.plan.record.words(),
             TrackedReservation::new("VortexAggregateExec[store]", &self.pool),
         )?;
         worker.bufs.carry_rec = vec![0_u64; self.plan.record.words()];
         Ok(LazyT1Runtime {
-            t1_res,
-            t1_storage,
+            t1_buf: T1StorageGuard {
+                res: t1_res,
+                buf: t1_storage,
+            },
             t1_state: Some(t1_state),
             store,
         })
@@ -752,7 +776,7 @@ impl WorkerLaunchCtx {
                     };
                     let mut sink = WorkerT1Sink {
                         t1_state: &mut rt.t1_state,
-                        t1_storage: &mut rt.t1_storage,
+                        t1_storage: &mut rt.t1_buf.buf,
                         store: &mut rt.store,
                     };
                     self.ingest_one_batch(batch, &mut worker, &mut worker_ctx, &mut sink)?;
@@ -769,14 +793,14 @@ impl WorkerLaunchCtx {
                 .t1_state
                 .take()
                 .ok_or_else(|| DataFusionError::Internal("missing T1 state".to_owned()))?;
-            let mut t1 = T1::resume(&mut rt.t1_storage, &self.plan.record, state)?;
+            let mut t1 = T1::resume(&mut rt.t1_buf.buf, &self.plan.record, state)?;
             if worker.bufs.carry_open {
                 t1.push(&worker.bufs.carry_rec, &mut rt.store)?;
                 worker.bufs.hashes += 1;
                 worker.bufs.carry_open = false;
             }
             t1.flush_and_drain_with_cancel(&mut rt.store, &self.cancel)?;
-            drop(rt.t1_res);
+            drop(rt.t1_buf);
             Some(rt.store)
         } else {
             None
@@ -1188,6 +1212,10 @@ impl EngineWorkerState {
         store: &mut crate::oracle::engine::block_store::BlockStore,
     ) -> DataFusionResult<()> {
         let mut ancestor_valid = [true; TILE_ROWS];
+        let has_nullable_ancestors = ancestors.is_some_and(|ancs| {
+            ancs.iter()
+                .any(|v| !matches!(v, Validity::NonNullable | Validity::AllValid))
+        });
         let mut tile_off = 0_usize;
         while tile_off < len {
             if tile_off > 0 && tile_off.is_multiple_of(8 * TILE_ROWS) && self.cancel.is_cancelled()
@@ -1198,15 +1226,13 @@ impl EngineWorkerState {
             }
             let tile_end = (tile_off + TILE_ROWS).min(len);
             let tile_len = tile_end - tile_off;
-            if let Some(ancs) = ancestors {
+            if has_nullable_ancestors && let Some(ancs) = ancestors {
                 compute_ancestor_valid_slice(
                     ancs,
                     tile_off..tile_end,
                     &mut ancestor_valid[..tile_len],
                     ctx,
                 )?;
-            } else {
-                ancestor_valid[..tile_len].fill(true);
             }
             self.ingest_tile(
                 cols,
@@ -1234,36 +1260,50 @@ impl EngineWorkerState {
         t1: &mut T1<'_>,
         store: &mut crate::oracle::engine::block_store::BlockStore,
     ) -> DataFusionResult<()> {
+        const DUMMY_TILE_COL: TileCol<'static> = TileCol::RunEnd {
+            bits: &[],
+            valid: &[],
+            ptype: PType::U64,
+        };
         let tile_len = rows.len();
         let mut storages_vec = std::mem::take(&mut self.col_storages);
         let mut run_end_bufs_vec = std::mem::take(&mut self.run_end_bufs);
-        let res = {
-            let mut tile_cols = Vec::with_capacity(cols.len());
-            let mut open_res = Ok(());
-            for (col, (storage_opt, re_buf_opt)) in cols
-                .iter()
-                .zip(storages_vec.iter_mut().zip(run_end_bufs_vec.iter_mut()))
-            {
-                match open_tile_col(col, rows.clone(), ancestor_valid, storage_opt, re_buf_opt) {
-                    Ok(tc) => tile_cols.push(tc),
-                    Err(e) => {
-                        open_res = Err(e);
-                        break;
-                    }
+        let mut stack_cols = [DUMMY_TILE_COL; 16];
+        let mut heap_cols = if cols.len() > stack_cols.len() {
+            vec![DUMMY_TILE_COL; cols.len()]
+        } else {
+            Vec::new()
+        };
+        let tile_cols_buf = if cols.len() <= stack_cols.len() {
+            &mut stack_cols[..cols.len()]
+        } else {
+            &mut heap_cols[..cols.len()]
+        };
+        let mut open_res = Ok(());
+        for (idx, (col, (storage_opt, re_buf_opt))) in cols
+            .iter()
+            .zip(storages_vec.iter_mut().zip(run_end_bufs_vec.iter_mut()))
+            .enumerate()
+        {
+            match open_tile_col(col, rows.clone(), ancestor_valid, storage_opt, re_buf_opt) {
+                Ok(tc) => tile_cols_buf[idx] = tc,
+                Err(e) => {
+                    open_res = Err(e);
+                    break;
                 }
             }
-            match open_res {
-                Ok(()) => push_decoded_tile_fast(
-                    &self.plan,
-                    &self.spec.aggs,
-                    &tile_cols,
-                    tile_len,
-                    &mut self.bufs,
-                    ctx,
-                    TileSink { t1, store },
-                ),
-                Err(e) => Err(e),
-            }
+        }
+        let res = match open_res {
+            Ok(()) => push_decoded_tile_fast(
+                &self.plan,
+                &self.spec.aggs,
+                tile_cols_buf,
+                tile_len,
+                &mut self.bufs,
+                ctx,
+                TileSink { t1, store },
+            ),
+            Err(e) => Err(e),
         };
         self.col_storages = storages_vec;
         self.run_end_bufs = run_end_bufs_vec;
@@ -2003,7 +2043,7 @@ mod t1_phase_tests {
         };
         let (pco_res, wctx, mut worker) = ctx.open_light_state();
         let rt = ctx.open_t1_runtime(8_192, &mut worker).expect("open_t1");
-        assert!(rt.t1_storage.len() * 8 <= (1 << 20));
+        assert!(rt.t1_buf.buf.len() * 8 <= (1 << 20));
         let state = rt.t1_state.expect("state");
         assert_eq!(state.geo.pbits, phase_plan.common_pbits);
         drop((rt, worker, wctx, pco_res));

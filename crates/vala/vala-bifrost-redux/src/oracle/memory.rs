@@ -74,6 +74,12 @@ struct RegionDepotState {
     aligned_kind_mask: u16,
     /// Fallback size-classed typed `Vec<T>` buckets for exotic alignments/sizes.
     typed_buckets: HashMap<(TypeId, usize), VecDeque<(u64, TypedParkedBuf)>>,
+    /// Size-classed initialized `Vec<u64>` buckets preserving `len` across
+    /// checkouts so callers that overwrite active words skip full-buffer zeroing.
+    initialized_u64: [VecDeque<(u64, Vec<u64>)>; REGION_CLASSES],
+    /// Bitmask of non-empty initialized-`u64` buckets (`bit k` set iff
+    /// `!initialized_u64[k].is_empty()`).
+    initialized_u64_mask: u32,
 }
 
 impl RegionDepotState {
@@ -88,6 +94,8 @@ impl RegionDepotState {
             aligned_nonempty_mask: [0; ALIGNED_CARRIER_KINDS],
             aligned_kind_mask: 0,
             typed_buckets: HashMap::new(),
+            initialized_u64: std::array::from_fn(|_| VecDeque::new()),
+            initialized_u64_mask: 0,
         }
     }
 
@@ -134,6 +142,22 @@ impl RegionDepotState {
             if self.aligned_nonempty_mask[kind] == 0 {
                 self.aligned_kind_mask &= !(1u16 << kind);
             }
+        }
+    }
+
+    /// Parks an initialized `Vec<u64>` in floor class `class` preserving `len`.
+    #[inline]
+    fn push_initialized_u64(&mut self, class: usize, buf: Vec<u64>) {
+        let stamp = self.next_stamp();
+        self.initialized_u64[class].push_back((stamp, buf));
+        self.initialized_u64_mask |= 1u32 << class;
+    }
+
+    /// Clears the non-empty bit for `initialized_u64[class]` when empty.
+    #[inline]
+    fn sync_initialized_u64_empty(&mut self, class: usize) {
+        if self.initialized_u64[class].is_empty() {
+            self.initialized_u64_mask &= !(1u32 << class);
         }
     }
 }
@@ -1125,6 +1149,18 @@ impl RegionDepot {
                     queue.clear();
                 }
             }
+            let mut init_mask = state.initialized_u64_mask;
+            while init_mask != 0 {
+                let k = init_mask.trailing_zeros() as usize;
+                init_mask &= init_mask - 1;
+                let queue = &mut state.initialized_u64[k];
+                for (_, buf) in queue.iter() {
+                    freed = freed.saturating_add(buf.capacity().saturating_mul(size_of::<u64>()));
+                    removed += 1;
+                }
+                queue.clear();
+            }
+            state.initialized_u64_mask = 0;
             if freed > 0 {
                 self.parked_bytes.fetch_sub(freed, AtomicOrdering::Relaxed);
                 state.shrink_reservation(freed);
@@ -1382,6 +1418,248 @@ impl RegionDepot {
         reservation.sync_exact(target_bytes)?;
         self.record_miss(want);
         Ok(Vec::with_capacity(target_elems))
+    }
+
+    /// Ensures `vec.len() >= len` without truncating larger initialized prefixes
+    /// or re-zeroing already-initialized elements (`0..vec.len()`).
+    #[inline]
+    fn ensure_u64_len(mut vec: Vec<u64>, len: usize) -> Vec<u64> {
+        if vec.len() < len {
+            vec.resize(len, 0);
+        }
+        vec
+    }
+
+    fn alloc_initialized_u64(cap_elems: usize, len: usize) -> DataFusionResult<Vec<u64>> {
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(cap_elems).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("depot u64 alloc failed: {e}"))
+        })?;
+        vec.resize(len, 0);
+        Ok(vec)
+    }
+
+    /// Pops the smallest parked initialized `Vec<u64>` satisfying
+    /// `capacity * 8 in [min_bytes, max_bytes]` without clearing `len`.
+    fn pop_initialized_u64_deferred(
+        &self,
+        min_elems: usize,
+        max_bytes: usize,
+        release_immediately: bool,
+    ) -> Option<(Vec<u64>, usize)> {
+        let elem_size = size_of::<u64>();
+        if min_elems == 0 || self.entries.load(AtomicOrdering::Acquire) == 0 {
+            return None;
+        }
+        let min_bytes = min_elems.checked_mul(elem_size)?;
+        if min_bytes < REGION_MIN || min_bytes > max_bytes {
+            return None;
+        }
+        let (lo, hi, upper) = Self::checkout_bounds(min_bytes, max_bytes);
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
+        let mut state = self.state.lock().ok()?;
+        let mut best: Option<(usize, usize, usize)> = None;
+        'search: for k in lo..=hi {
+            if (state.initialized_u64_mask & (1u32 << k)) == 0 {
+                continue;
+            }
+            let floor_cap = min_bytes.max(Self::class_min_bytes(k));
+            for (i, (_, b)) in state.initialized_u64[k].iter().enumerate().rev() {
+                #[cfg(test)]
+                self.record_lookup_probe();
+                let cap = b.capacity().saturating_mul(elem_size);
+                if cap >= min_bytes && cap <= upper && best.is_none_or(|prev| cap < prev.0) {
+                    best = Some((cap, k, i));
+                    if cap == floor_cap {
+                        break 'search;
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        let (_, k, i) = best?;
+        let (_, buf) = Self::pop_deque_at(&mut state.initialized_u64[k], i)?;
+        state.sync_initialized_u64_empty(k);
+        let charged = buf.capacity().saturating_mul(elem_size);
+        self.parked_bytes
+            .fetch_sub(charged, AtomicOrdering::Relaxed);
+        self.entries.fetch_sub(1, AtomicOrdering::Release);
+        if release_immediately {
+            state.shrink_reservation(charged);
+        }
+        self.takes.fetch_add(1, AtomicOrdering::Relaxed);
+        Some((buf, charged))
+    }
+
+    /// Attempts to admit a parked initialized or aligned `Vec<u64>` matching
+    /// `[min_elems * 8, cover_max]` into `reservation` before releasing the
+    /// depot's charge, falling back cleanly on oversized OOM races.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` refuses
+    /// an exact-size (`<= target_bytes`) parked hit.
+    fn try_admit_parked_u64(
+        &self,
+        min_elems: usize,
+        target_bytes: usize,
+        cover_max: usize,
+        reservation: &mut TrackedReservation,
+    ) -> DataFusionResult<Option<Vec<u64>>> {
+        let elem_size = size_of::<u64>();
+        for from_init in [true, false] {
+            let popped = if from_init {
+                self.pop_initialized_u64_deferred(min_elems, cover_max, false)
+            } else {
+                self.pop_parked_vec_deferred::<u64>(min_elems, cover_max, false)
+            };
+            let Some((vec, charged)) = popped else {
+                continue;
+            };
+            let actual = vec.capacity().saturating_mul(elem_size);
+            if let Err(err) = reservation.sync_exact(actual) {
+                drop(vec);
+                self.release_checkout_charge(charged);
+                if actual <= target_bytes {
+                    return Err(err);
+                }
+                continue;
+            }
+            self.release_checkout_charge(charged);
+            return Ok(Some(Self::ensure_u64_len(vec, min_elems)));
+        }
+        Ok(None)
+    }
+
+    /// Checks out an initialized `Vec<u64>` with `len() >= min_words` (reusing
+    /// parked initialized `u64` buffers up to `2x` covering capacity without
+    /// full-buffer zeroing, then parked aligned `u64` buffers), admitting full
+    /// `capacity() * 8` into `reservation` before releasing depot charge or
+    /// allocating. Callers slice `&mut buf[..min_words]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admission or
+    /// allocation fails.
+    pub(crate) fn try_take_initialized_u64_vec(
+        &self,
+        min_words: usize,
+        reservation: &mut TrackedReservation,
+    ) -> DataFusionResult<Vec<u64>> {
+        let elem_size = size_of::<u64>();
+        if min_words == 0 {
+            reservation.sync_exact(0)?;
+            return Ok(Vec::new());
+        }
+        let min_bytes = min_words.checked_mul(elem_size).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("depot u64 byte capacity overflow".to_owned())
+        })?;
+        if min_bytes < REGION_MIN {
+            self.bypasses.fetch_add(1, AtomicOrdering::Relaxed);
+            reservation.sync_exact(min_bytes)?;
+            return Self::alloc_initialized_u64(min_words, min_words);
+        }
+        let want = Self::region_bytes(min_bytes);
+        let target_elems = want.div_ceil(elem_size).max(min_words);
+        let target_bytes = target_elems.saturating_mul(elem_size);
+        let cover_max = target_bytes.saturating_mul(2).max(target_bytes);
+        if let Some(vec) =
+            self.try_admit_parked_u64(min_words, target_bytes, cover_max, reservation)?
+        {
+            return Ok(vec);
+        }
+        reservation.sync_exact(target_bytes)?;
+        self.record_miss(want);
+        let vec = Self::alloc_initialized_u64(target_elems, min_words)?;
+        let actual = vec.capacity().saturating_mul(elem_size);
+        if actual > reservation.reserved() {
+            reservation.sync_exact(actual)?;
+        }
+        Ok(vec)
+    }
+
+    /// Checks out an initialized `Vec<u64>` of length `>= min_elems` within
+    /// `max_bytes` for callers whose outer `TrackedReservation` pre-admitted it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if allocation fails.
+    pub(crate) fn try_take_initialized_u64_bounded(
+        &self,
+        min_elems: usize,
+        max_bytes: usize,
+    ) -> DataFusionResult<Vec<u64>> {
+        let elem_size = size_of::<u64>();
+        if min_elems == 0 {
+            return Ok(Vec::new());
+        }
+        let min_bytes = min_elems.checked_mul(elem_size).ok_or_else(|| {
+            DataFusionError::ResourcesExhausted("depot u64 byte capacity overflow".to_owned())
+        })?;
+        if min_bytes < REGION_MIN || Self::pooled_vec_capacity_bytes::<u64>(min_elems) > max_bytes {
+            self.bypasses.fetch_add(1, AtomicOrdering::Relaxed);
+            return Self::alloc_initialized_u64(min_elems, min_elems);
+        }
+        let want = Self::region_bytes(min_bytes);
+        let target_elems = want.div_ceil(elem_size).max(min_elems);
+        if let Some((vec, _)) = self
+            .pop_initialized_u64_deferred(min_elems, max_bytes, true)
+            .or_else(|| self.pop_parked_vec_deferred::<u64>(min_elems, max_bytes, true))
+        {
+            return Ok(Self::ensure_u64_len(vec, min_elems));
+        }
+        self.record_miss(want);
+        Self::alloc_initialized_u64(target_elems, min_elems)
+    }
+
+    /// Parks an initialized `Vec<u64>` without clearing `len` so subsequent
+    /// checkouts reuse faulted pages and avoid redundant full-buffer zeroing.
+    pub(crate) fn put_initialized_u64_vec(&self, buf: Vec<u64>) {
+        self.put_initialized_u64s(std::iter::once(buf));
+    }
+
+    /// Parks a batch of initialized `Vec<u64>` buffers without clearing `len`
+    /// under a single depot lock acquisition, dropping evicted or rejected
+    /// buffers outside the lock.
+    pub(crate) fn put_initialized_u64s(&self, vecs: impl IntoIterator<Item = Vec<u64>>) {
+        let elem_size = size_of::<u64>();
+        let mut staged: Vec<(usize, usize, Vec<u64>)> = Vec::new();
+        for buf in vecs {
+            let cap_bytes = buf.capacity().saturating_mul(elem_size);
+            if cap_bytes < REGION_MIN {
+                continue;
+            }
+            staged.push((Self::park_class_of(cap_bytes), cap_bytes, buf));
+        }
+        if staged.is_empty() {
+            return;
+        }
+        let mut evicted = EvictedBuffers::default();
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
+        if let Ok(mut state) = self.state.lock() {
+            for (class, cap_bytes, mut buf) in staged {
+                if self.admit_park_locked(&mut state, cap_bytes, &mut evicted) {
+                    state.push_initialized_u64(class, buf);
+                    self.parked_bytes
+                        .fetch_add(cap_bytes, AtomicOrdering::Relaxed);
+                    self.returned_bytes.fetch_add(
+                        u64::try_from(cap_bytes).unwrap_or(u64::MAX),
+                        AtomicOrdering::Relaxed,
+                    );
+                    self.entries.fetch_add(1, AtomicOrdering::Release);
+                    self.enforce_soft_cap_locked(&mut state, &mut evicted);
+                } else {
+                    self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+                    buf.clear();
+                    evicted.push_aligned(ParkedAlignedBuf::U64(buf));
+                }
+            }
+        }
+        drop(evicted);
     }
 
     /// Pops the smallest compatible resident `Vec<T>` with
@@ -1726,13 +2004,16 @@ impl RegionDepot {
             Aligned(usize, usize, u64),
             /// Oldest entry lives in a fallback typed `Vec<T>` class queue.
             Typed((TypeId, usize), u64),
+            /// Oldest entry lives in an initialized `Vec<u64>` class queue.
+            InitializedU64(usize, u64),
         }
 
         let mut oldest: Option<OldestEntry> = None;
         let stamp_of = |e: &OldestEntry| match *e {
-            OldestEntry::Bytes(_, s) | OldestEntry::Aligned(_, _, s) | OldestEntry::Typed(_, s) => {
-                s
-            }
+            OldestEntry::Bytes(_, s)
+            | OldestEntry::Aligned(_, _, s)
+            | OldestEntry::Typed(_, s)
+            | OldestEntry::InitializedU64(_, s) => s,
         };
         let mut mask = state.byte_nonempty_mask;
         while mask != 0 {
@@ -1766,6 +2047,16 @@ impl RegionDepot {
                 oldest = Some(OldestEntry::Typed(key, stamp));
             }
         }
+        let mut init_mask = state.initialized_u64_mask;
+        while init_mask != 0 {
+            let class = init_mask.trailing_zeros() as usize;
+            init_mask &= init_mask - 1;
+            if let Some(&(stamp, _)) = state.initialized_u64[class].front()
+                && oldest.as_ref().is_none_or(|prev| stamp < stamp_of(prev))
+            {
+                oldest = Some(OldestEntry::InitializedU64(class, stamp));
+            }
+        }
         let freed = match oldest? {
             OldestEntry::Bytes(class, _) => {
                 let (_, buf, charged) = state.buckets[class].pop_front()?;
@@ -1790,6 +2081,14 @@ impl RegionDepot {
                 if queue.is_empty() {
                     state.typed_buckets.remove(&key);
                 }
+                freed
+            }
+            OldestEntry::InitializedU64(class, _) => {
+                let (_, mut buf) = state.initialized_u64[class].pop_front()?;
+                state.sync_initialized_u64_empty(class);
+                let freed = buf.capacity().saturating_mul(size_of::<u64>());
+                buf.clear();
+                evicted.push_aligned(ParkedAlignedBuf::U64(buf));
                 freed
             }
         };
@@ -1818,6 +2117,45 @@ impl RegionDepot {
             };
             cur_parked = cur_parked.saturating_sub(freed);
         }
+    }
+}
+
+/// RAII initialized `Vec<u64>` leased from [`oracle_region_depot`] and
+/// governed by [`TrackedReservation`], parking initialized pages before
+/// releasing the reservation on drop.
+pub(crate) struct PooledInitializedU64 {
+    /// Backing initialized `u64` buffer returned without clearing on drop.
+    pub(crate) buf: Vec<u64>,
+    /// Query-owned reservation dropped after parking [`Self::buf`].
+    res: TrackedReservation,
+}
+
+impl PooledInitializedU64 {
+    /// Leases an initialized `Vec<u64>` with `len() >= min_words` from
+    /// [`oracle_region_depot`], admitting full backing capacity on `pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admission or
+    /// allocation fails.
+    pub(crate) fn try_take(
+        min_words: usize,
+        name: impl Into<String>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Self> {
+        let mut res = TrackedReservation::new(name, pool);
+        let buf = oracle_region_depot().try_take_initialized_u64_vec(min_words, &mut res)?;
+        Ok(Self { buf, res })
+    }
+}
+
+impl Drop for PooledInitializedU64 {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if !std::thread::panicking() && buf.capacity() > 0 {
+            oracle_region_depot().put_initialized_u64_vec(buf);
+        }
+        let _ = &self.res;
     }
 }
 

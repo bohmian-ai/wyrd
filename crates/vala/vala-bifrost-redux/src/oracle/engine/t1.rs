@@ -490,6 +490,28 @@ pub(crate) trait BlockSink {
     ///
     /// Propagates any write, spill, or reservation error immediately.
     fn flush_block(&mut self, part: u32, records: &[u64], count: usize) -> DataFusionResult<()>;
+
+    /// Appends one `record` (`desc.words()` words) directly into `part`'s
+    /// admitted sink storage when supported, returning `Ok(false)` to fall
+    /// back to [`T1`] pool buffering.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any validation or sink reservation error.
+    fn try_append_direct(&mut self, _part: u32, _record: &[u64]) -> DataFusionResult<bool> {
+        Ok(false)
+    }
+
+    /// Appends a sorted slice of `(part, [u64; 4])` records directly into
+    /// admitted sink storage when supported, returning `Ok(false)` to fall back
+    /// to [`T1`] pool buffering.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any validation or sink reservation error.
+    fn try_append_direct_4w_batch(&mut self, _batch: &[(u32, [u64; 4])]) -> DataFusionResult<bool> {
+        Ok(false)
+    }
 }
 
 /// Safe-Rust block geometry computed during [`T1::try_open`].
@@ -957,11 +979,11 @@ impl<'a> T1View<'a> {
 /// intermediate heap allocations.
 pub(super) struct T1PoolRef<'a, 'b> {
     pub(super) geo: &'a T1Geometry,
-    meta_words: &'a mut [u64],
-    pool_words: &'a mut [u64],
-    next_block: &'a mut u32,
-    buffered: &'a mut u64,
-    flushes: &'a mut u64,
+    pub(super) meta_words: &'a mut [u64],
+    pub(super) pool_words: &'a mut [u64],
+    pub(super) next_block: &'a mut u32,
+    pub(super) buffered: &'a mut u64,
+    pub(super) flushes: &'a mut u64,
     _marker: std::marker::PhantomData<&'b ()>,
 }
 
@@ -969,7 +991,7 @@ impl T1PoolRef<'_, '_> {
     /// Reserves one `rw`-word slot in `part`'s block chain and returns its
     /// starting word offset inside `self.pool_words`, or `None` if full.
     #[inline]
-    fn reserve_slot(&mut self, part: u32) -> Option<(u32, u32, usize)> {
+    pub(super) fn reserve_slot(&mut self, part: u32) -> Option<(u32, u32, usize)> {
         let part_idx = part as usize;
         let hdr_words = T1_HDR_BYTES / 8;
         let chain_base = hdr_words + self.geo.parts;
@@ -1047,13 +1069,15 @@ impl T1PoolRef<'_, '_> {
 
     /// Appends `src` (`rw` words) to `part`'s block chain; returns `false` if full.
     #[inline]
-    fn try_append(&mut self, rw: usize, part: u32, src: &[u64]) -> bool {
+    pub(super) fn try_append(&mut self, rw: usize, part: u32, src: &[u64]) -> bool {
         match rw {
             2 => self.try_append_fixed::<2>(part, src),
             3 => self.try_append_fixed::<3>(part, src),
             4 => self.try_append_fixed::<4>(part, src),
             5 => self.try_append_fixed::<5>(part, src),
             6 => self.try_append_fixed::<6>(part, src),
+            7 => self.try_append_fixed::<7>(part, src),
+            8 => self.try_append_fixed::<8>(part, src),
             _ => self.try_append_dyn(rw, part, src),
         }
     }
@@ -1080,30 +1104,6 @@ impl T1PoolRef<'_, '_> {
         self.meta_words[hdr_words + (part as usize)] = T1::pack_head(block_idx, recs_used + 1);
         *self.buffered += 1;
         Ok(true)
-    }
-
-    /// Appends `(part, [u64; 4])` records into `pool_words`, coalescing
-    /// same-partition runs and updating `buffered` once; returns written count.
-    #[inline]
-    pub(super) fn try_append_4w_batch(&mut self, batch: &[(u32, [u64; 4])]) -> usize {
-        let (hdr, brecs, mut idx) = (T1_HDR_BYTES / 8, self.geo.block_recs, 0);
-        while idx < batch.len() {
-            let part = batch[idx].0;
-            let Some((b, u, base)) = self.reserve_slot(part) else {
-                break;
-            };
-            let (u_us, room, mut run) = (u as usize, brecs - (u as usize), 0);
-            while run < room && idx + run < batch.len() && batch[idx + run].0 == part {
-                let off = base + (u_us + run) * 4;
-                self.pool_words[off..off + 4].copy_from_slice(&batch[idx + run].1);
-                run += 1;
-            }
-            self.meta_words[hdr + (part as usize)] =
-                T1::pack_head(b, u + u32::try_from(run).unwrap_or(u32::MAX));
-            idx += run;
-        }
-        *self.buffered += idx as u64;
-        idx
     }
 
     /// Flushes every buffered partition chain to `sink`, unlinking each block
@@ -1166,32 +1166,6 @@ impl T1PoolRef<'_, '_> {
         *self.flushes += 1;
         Ok(())
     }
-
-    /// Appends `src` (`rw` words), flushing and retrying once if the pool fills.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if flushing fails or the pool remains full.
-    #[cfg(test)]
-    fn append_with_flush(
-        &mut self,
-        rw: usize,
-        part: u32,
-        src: &[u64],
-        sink: &mut impl BlockSink,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<()> {
-        if self.try_append(rw, part, src) {
-            return Ok(());
-        }
-        self.flush_pool(rw, sink, cancel)?;
-        if self.try_append(rw, part, src) {
-            return Ok(());
-        }
-        Err(DataFusionError::ResourcesExhausted(
-            "T1 block pool exhausted even after flush".to_owned(),
-        ))
-    }
 }
 
 /// Safe-Rust phase-1 table (`T1`) operating exclusively over a caller-owned
@@ -1215,10 +1189,10 @@ pub(crate) struct T1<'a> {
     pub(super) len: usize,
     next_block: u32,
     opened: u32,
-    buffered: u64,
+    pub(super) buffered: u64,
     pub(super) inserts: u64,
     evictions: u64,
-    flushes: u64,
+    pub(super) flushes: u64,
     win_at: u64,
     win_ev: u64,
     /// Diagnostic count of run-carry key comparisons.
@@ -1247,6 +1221,24 @@ impl<'a> T1<'a> {
         desc: &'a RecordDesc,
         plan: T1Plan,
     ) -> DataFusionResult<Self> {
+        Self::try_open_impl(storage, desc, plan, false)
+    }
+
+    /// Opens a [`T1`] over caller-owned `storage`, skipping `table_words` and
+    /// `side_words` clearing when `already_zeroed` is `true` or `T1` opens in
+    /// bypass mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `storage` is too small
+    /// to hold metadata, table slots, side arrays, carry scratch, and at least
+    /// one pool block.
+    pub(super) fn try_open_impl(
+        storage: &'a mut [u64],
+        desc: &'a RecordDesc,
+        plan: T1Plan,
+        already_zeroed: bool,
+    ) -> DataFusionResult<Self> {
         let limit = storage.len().checked_mul(8).ok_or_else(|| {
             DataFusionError::ResourcesExhausted("T1 storage byte length overflow".to_owned())
         })?;
@@ -1263,10 +1255,14 @@ impl<'a> T1<'a> {
         let (carry_words_slice, rest) = rest.split_at_mut(carry_words_len);
         let (pool_words, _) = rest.split_at_mut(pool_words_len);
 
-        table_words.fill(0);
-        side_words.fill(0);
+        if !already_zeroed && (geo.flags & T1_FLAG_BYPASS) == 0 {
+            table_words.fill(0);
+            side_words.fill(0);
+        }
         #[cfg(test)]
-        carry_words_slice.fill(0);
+        if !already_zeroed {
+            carry_words_slice.fill(0);
+        }
         #[cfg(not(test))]
         let _ = carry_words_slice;
         let mut t = Self {
@@ -1396,7 +1392,7 @@ impl<'a> T1<'a> {
 
     /// Packs `(block_idx, recs_used)` into a little-endian `u64` write-head word.
     #[inline]
-    fn pack_head(block_idx: u32, recs_used: u32) -> u64 {
+    pub(super) fn pack_head(block_idx: u32, recs_used: u32) -> u64 {
         (u64::from(block_idx) << 32) | u64::from(recs_used)
     }
 
@@ -1529,7 +1525,7 @@ impl<'a> T1<'a> {
 
     /// Appends `src` (`desc.words()` words) to partition `part`'s block chain;
     /// returns `false` when the block pool is exhausted.
-    fn try_append_record(&mut self, part: u32, src: &[u64]) -> bool {
+    pub(super) fn try_append_record(&mut self, part: u32, src: &[u64]) -> bool {
         let rw = self.desc.words();
         self.pool_ref().try_append(rw, part, src)
     }
@@ -1576,30 +1572,6 @@ impl<'a> T1<'a> {
     #[cfg(test)]
     pub(crate) fn flush_pool_only(&mut self, sink: &mut impl BlockSink) -> DataFusionResult<()> {
         self.flush_pool(sink, None)
-    }
-
-    /// Appends `record` in bypass mode, flushing and retrying once if the pool fills.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if flushing fails or the pool remains unable
-    /// to accept `record`.
-    pub(super) fn append_with_flush(
-        &mut self,
-        part: u32,
-        record: &[u64],
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        if self.try_append_record(part, record) {
-            return Ok(());
-        }
-        self.flush_pool(sink, None)?;
-        if self.try_append_record(part, record) {
-            return Ok(());
-        }
-        Err(DataFusionError::ResourcesExhausted(
-            "T1 block pool exhausted even after flush".to_owned(),
-        ))
     }
 
     /// Drains all live table slots directly into partition buffers, flushing on

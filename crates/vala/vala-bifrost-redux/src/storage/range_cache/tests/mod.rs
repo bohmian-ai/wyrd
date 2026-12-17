@@ -312,12 +312,17 @@ fn range_cache_prepare_segment_read_zero_copy_shared_lifetime_and_subslice_isola
         orig_ptr,
         "prepare_segment_read must be zero-copy"
     );
-    assert_eq!(used(), idle + cap, "staged read charges backing capacity");
+    let staged_charge = used() - idle;
+    assert!(
+        (512..=cap + 382).contains(&staged_charge),
+        "staged read charges post-shrink retained bound ({staged_charge} not in 512..={})",
+        cap + 382
+    );
 
     cache.put_segment_buffer(&path, 7, held.clone());
     assert_eq!(
         used(),
-        idle + cap,
+        idle + staged_charge,
         "admitting staged segment must share the reservation, never double-charge"
     );
     let (cached, alignment) = cache.peek_segment(&path, 7).expect("segment cached");
@@ -332,13 +337,13 @@ fn range_cache_prepare_segment_read_zero_copy_shared_lifetime_and_subslice_isola
     cache.invalidate_for_test(&path, Span::Segment(7));
     assert_eq!(
         used(),
-        idle + cap,
+        idle + staged_charge,
         "eviction must not release charge while scan still holds buffer"
     );
     drop(cached);
     assert_eq!(
         used(),
-        idle + cap,
+        idle + staged_charge,
         "charge must remain until the original scan handle also drops"
     );
     drop(held);
@@ -745,4 +750,178 @@ fn segment_cache_adoption_copy_budget() {
 #[test]
 fn g4_range_cache_aligned_adoption_and_copy_budget() {
     flat_dict_and_adoption::g4_range_cache_aligned_adoption_and_copy_budget();
+}
+
+/// Builds a sealed Vortex payload whose data segments are >= 256 bytes for
+/// zero-copy local cold-read tests.
+fn sealed_vortex_fixture_bytes() -> Vec<u8> {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let values: Vec<i64> = (0..4_096_i64)
+        .map(|i| i.wrapping_mul(2_654_435_761) ^ (i << 13))
+        .collect();
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))])
+        .expect("fixture batch");
+    crate::vortex::tests::write_sealed(&batch, &[], wyrd_spec::DataTenantId::new_v7())
+}
+
+/// Verifies (a) a real cold Vortex scan over `LocalFileSystem` (`LimitStore`)
+/// via `StaleMarkingReads` + `ObjectStoreReadAt` + `CachedSegments` disables
+/// coalescing and admits segments zero-copy (`aligned_copy_count() == 0`) with
+/// exact ledger return on clear, and (b) a uniquely owned large-prefix `Bytes`
+/// suffix slice cannot adopt with an uncharged prefix.
+#[tokio::test]
+async fn local_cold_vortex_read_admits_zero_copy_and_large_prefix_bytes_never_pins_prefix() {
+    use futures_util::TryStreamExt as _;
+    use object_store::ObjectStoreExt as _;
+    use object_store::{limit::LimitStore, local::LocalFileSystem};
+    use vortex::file::OpenOptionsSessionExt as _;
+    use vortex::io::VortexReadAt as _;
+    use vortex::io::session::RuntimeSessionExt as _;
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || oracle.snapshot().expect("snap").oracle_memory_used_bytes;
+    let idle = used();
+    let cache = Arc::new(RangeCache::new(4 << 20, oracle.metadata()));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(LimitStore::new(
+        LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+        32,
+    ));
+    let path = Path::from("tenant/local_cold_zero_copy.vortex");
+    let raw = sealed_vortex_fixture_bytes();
+    let size = u64::try_from(raw.len()).expect("len fits u64");
+    store
+        .put(&path, Bytes::from(raw).into())
+        .await
+        .expect("put");
+
+    let session = crate::vortex::bifrost_process_session();
+    let opened = session
+        .open_options()
+        .include_metadata()
+        .with_file_size(size)
+        .open_object_store(&store, path.clone())
+        .await
+        .expect("open footer");
+    let reads = Arc::new(crate::oracle::vortex_scan::StaleMarkingReads::for_store(
+        Arc::clone(&store),
+        &path,
+        session.handle(),
+        Some(Arc::clone(&cache)),
+        true,
+        None,
+    ));
+    assert!(reads.coalesce_config().is_none());
+    let mut opts = session
+        .open_options()
+        .with_file_size(size)
+        .with_footer(opened.footer().clone())
+        .with_segment_cache(crate::oracle::vortex_scan::cached_segments_for_test(
+            Arc::clone(&cache),
+            &path,
+        ));
+    if let Some(meta) = opened.loaded_metadata() {
+        opts = opts.with_metadata(meta.clone());
+    }
+    let batches: Vec<_> = opts
+        .open_read(reads)
+        .await
+        .expect("open")
+        .scan()
+        .expect("scan")
+        .into_array_stream()
+        .expect("stream")
+        .try_collect()
+        .await
+        .expect("collect");
+    drop(batches);
+    assert!(cache.total_bytes() > 0);
+    assert_eq!(cache.aligned_copy_count(), 0);
+    cache.clear_for_test();
+    assert_eq!(used(), idle);
+}
+
+/// Verifies uniquely owned end-of-allocation suffixes (`capacity() <= 2 * len`)
+/// never pin an uncharged prefix for either `Bytes` or native Vortex
+/// `ByteBuffer` backings (including through `prepare_segment_read`).
+#[test]
+fn end_of_allocation_suffix_never_pins_uncharged_prefix() {
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || oracle.snapshot().expect("snap").oracle_memory_used_bytes;
+    let idle = used();
+    let cache = RangeCache::new(4 << 20, oracle.metadata());
+    let key: Arc<str> = Arc::from("tenant/suffix_accounting.vortex");
+
+    let big = Bytes::from(vec![0xAB_u8; 64 * 1024]);
+    let off = (62 * 1024) + big[62 * 1024..].as_ptr().align_offset(64);
+    let end = (off + 2 * 1024).min(big.len());
+    let suffix = big.slice(off..end);
+    let suffix_ptr = suffix.as_ptr();
+    drop(big);
+    let suffix_buf = ByteBuffer::from_bytes_aligned(suffix, vortex::buffer::Alignment::new(64));
+    cache.put_segment_buffer_arc(&key, 999, suffix_buf);
+    assert_eq!(cache.aligned_copy_count(), 1);
+    let (hit, _, _) = cache.get_segment_arc(&key, 999).expect("bytes suffix");
+    assert_ne!(hit.as_ptr(), suffix_ptr);
+    assert!(cache.total_bytes() < 4 * 1024);
+    drop(hit);
+
+    let mut native_mut = vortex::buffer::ByteBufferMut::with_capacity_aligned(
+        64 * 1024,
+        vortex::buffer::Alignment::new(64),
+    );
+    native_mut.push_n(0xCD_u8, 64 * 1024);
+    let native_frozen = native_mut.freeze();
+    let native_suffix = native_frozen.slice(62 * 1024..64 * 1024);
+    drop(native_frozen);
+    let native_ptr = native_suffix.as_ptr();
+    cache.put_segment_buffer_arc(&key, 1000, native_suffix);
+    let (hit2, _, _) = cache.get_segment_arc(&key, 1000).expect("native suffix");
+    assert_ne!(hit2.as_ptr(), native_ptr);
+    assert!(cache.total_bytes() < 8 * 1024);
+    drop(hit2);
+
+    let mut staged_mut = vortex::buffer::ByteBufferMut::with_capacity_aligned(
+        64 * 1024,
+        vortex::buffer::Alignment::new(64),
+    );
+    staged_mut.push_n(0xEF_u8, 64 * 1024);
+    let staged_frozen = staged_mut.freeze();
+    let staged_suffix = staged_frozen.slice(62 * 1024..64 * 1024);
+    drop(staged_frozen);
+    let staged_ptr = staged_suffix.as_ptr();
+    let prepared = cache.prepare_segment_read(staged_suffix);
+    assert_ne!(prepared.as_ptr(), staged_ptr);
+    drop(prepared);
+
+    // Small-prefix + trailing-slack moving-shrink bound (offset <= max_offset
+    // plus <= (align - 1) realignment shift at align 256): charge covers >= 2,751
+    // bytes on both native adoption paths.
+    let align_256 = vortex::buffer::Alignment::new(256);
+    let mut small_put = vortex::buffer::ByteBufferMut::with_capacity_aligned(3_072, align_256);
+    small_put.push_n(0x42_u8, 2_304);
+    let small_put_frozen = small_put.freeze();
+    let small_put_slice = small_put_frozen.slice_with_alignment(256..2_304, align_256);
+    drop(small_put_frozen);
+    let before_put = used();
+    cache.put_segment_buffer_arc(&key, 1001, small_put_slice);
+    assert_eq!(cache.aligned_copy_count(), 1);
+    assert!(used() - before_put >= 2_751);
+
+    let mut small_stage = vortex::buffer::ByteBufferMut::with_capacity_aligned(3_072, align_256);
+    small_stage.push_n(0x43_u8, 2_304);
+    let small_stage_frozen = small_stage.freeze();
+    let small_stage_slice = small_stage_frozen.slice_with_alignment(256..2_304, align_256);
+    drop(small_stage_frozen);
+    let before_stage = used();
+    let prepared_small = cache.prepare_segment_read(small_stage_slice);
+    assert!(used() - before_stage >= 2_751);
+    drop(prepared_small);
+
+    cache.clear_for_test();
+    assert_eq!(used(), idle);
 }

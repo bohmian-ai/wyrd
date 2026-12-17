@@ -1568,7 +1568,7 @@ impl Drop for T1StorageBuf {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.0);
         if buf.capacity() > 0 {
-            crate::oracle::memory::oracle_region_depot().put_vec(buf);
+            crate::oracle::memory::oracle_region_depot().put_initialized_u64_vec(buf);
         }
     }
 }

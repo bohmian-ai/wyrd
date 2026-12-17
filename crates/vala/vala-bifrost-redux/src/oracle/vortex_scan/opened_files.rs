@@ -2131,20 +2131,14 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         // node-wide `RangeCache`, so allocate them from the static/global
         // allocator rather than the per-query decode `RecyclingBufferAllocator`
         // (preventing cached segments from pinning a finished query's recycler).
-        let inner = Arc::new(ObjectStoreReadAt::new_with_allocator(
+        Ok(Arc::new(StaleMarkingReads::for_store(
             Arc::clone(&self.store),
-            file.path().clone(),
+            file.path(),
             session.handle(),
-            vortex::array::memory::BufferAllocatorRef::statically_allocated(),
-        ));
-        let path_hash = *blake3::hash(file.path().as_ref().as_bytes()).as_bytes();
-        Ok(Arc::new(StaleMarkingReads {
-            inner,
-            ranges: self.ranges.clone(),
-            cache_writes: self.cache_writes,
-            path_hash,
-            counters: Some(Arc::clone(&self.counters)),
-        }))
+            self.ranges.clone(),
+            self.cache_writes,
+            Some(Arc::clone(&self.counters)),
+        )))
     }
 
     /// The node's byte cache for `file`'s segments when the leaf reads

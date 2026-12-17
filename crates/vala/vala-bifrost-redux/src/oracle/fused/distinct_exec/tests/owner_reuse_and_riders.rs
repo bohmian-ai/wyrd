@@ -2088,3 +2088,203 @@ async fn sd02_q09_100k_span_separated_riders_sql_parity() {
     assert_eq!(got, exp);
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Verifies `R1PairProbe` single-`MinCode` specialization and `R2AccumulatorSink`
+/// Q13 conversion fold duplicates, smaller `MinCode` reps, NULL args, and
+/// `null_seen` cleanly while settling `pool.reserved() == 0`.
+#[test]
+fn w8b_q13_mincode_pair_probe_and_r2_convert_parity() {
+    use super::super::plan::DistinctEngineLayout;
+    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+    use crate::oracle::engine::owner::PartitionInput as _;
+    use crate::oracle::fused::spec::AggregateOutputMode;
+
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+    let mut input =
+        crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+    input.push_block(0, vec![101, 202, 7, 0, 30, 1, 1, 101, 202, 7, 0, 15, 1, 1]);
+    input.push_block(
+        0,
+        vec![101, 202, 8, 0, 40, 1, 1, 101, 202, 0, 0b10, 5, 1, 1],
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (store, stats) = super::super::r1_convert::fold_and_convert_owner_r1(
+        &layout,
+        (2, 1),
+        &input,
+        &[0],
+        (3, 8),
+        &pool,
+        &cancel,
+    )
+    .expect("q13 r1 convert");
+    assert_eq!((stats.groups_folded, stats.records_folded), (3, 4));
+    let store = store.expect("store");
+    let mut accs = Vec::new();
+    for p in 0..8_u32 {
+        store
+            .visit_partition(p, &mut |blk| {
+                accs.extend_from_slice(blk);
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .expect("visit");
+    }
+    assert_eq!(accs, vec![101, 202, 0, 1, 2, 5, 7]);
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds a sliced, nullable-ancestor Vortex chunk mixing `RunEnd` and `Dict` ints.
+fn build_dict_runend_chunk(
+    session: &VortexSession,
+) -> (
+    vortex::array::ArrayRef,
+    vortex::array::ExecutionCtx,
+    Arc<super::super::plan::DistinctEngineLayout>,
+) {
+    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
+    use crate::oracle::fused::merge::RiderKind;
+    use crate::oracle::fused::spec::AggregateOutputMode;
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, RunEnd, StructArray as VStruct};
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::dtype::FieldNames;
+
+    let mut ctx = session.create_execution_ctx();
+    let p_u32 =
+        |v: &[u32]| PrimitiveArray::new(Buffer::copy_from(v), Validity::NonNullable).into_array();
+    let p_i32 =
+        |v: &[i32]| PrimitiveArray::new(Buffer::copy_from(v), Validity::NonNullable).into_array();
+    let reg = RunEnd::try_new(p_u32(&[4, 8, 12]), p_i32(&[10, 20, 10]), &mut ctx)
+        .expect("reg")
+        .into_array();
+    let adv_v = PrimitiveArray::new(
+        Buffer::copy_from([3_i16, 0]),
+        Validity::from_iter([true, false]),
+    )
+    .into_array();
+    let adv = RunEnd::try_new(p_u32(&[6, 12]), adv_v, &mut ctx)
+        .expect("adv")
+        .into_array();
+    let uid_v = PrimitiveArray::new(
+        Buffer::copy_from([100_i64, 200, 0]),
+        Validity::from_iter([true, true, false]),
+    )
+    .into_array();
+    let uid = DictArray::try_new(p_u32(&[0, 1, 0, 2, 1, 1, 0, 2, 0, 1, 0, 2]), uid_v)
+        .expect("uid")
+        .into_array();
+    let st_val = Validity::from_iter((0..12).map(|i| i != 2 && i != 5));
+    let st = VStruct::try_new(
+        FieldNames::from(["reg", "adv", "uid"]),
+        vec![reg, adv, uid],
+        12,
+        st_val,
+    )
+    .expect("struct")
+    .into_array()
+    .slice(1..11)
+    .expect("slice");
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int32)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 2,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: vec![RiderColSpec {
+            col_idx: Some(1),
+            kind: RiderKind::Sum {
+                input_type: DataType::Int16,
+                output_type: DataType::Int64,
+            },
+        }],
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(
+        super::super::plan::DistinctEngineLayout::try_new_with_rider_mode(&spec, None, true, true)
+            .expect("layout"),
+    );
+    (st, ctx, layout)
+}
+
+/// Verifies sliced, nullable-ancestor Vortex `Dict<Int64>` and `RunEnd<Int32/Int16>`
+/// spans ingest via `SpanCol::Primitive` (`generic_decode_spans == 0`) with exact SQL output.
+#[tokio::test]
+async fn w8b_vortex_dict_and_runend_int_ingest_zero_generic_spans() {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let (st, mut ctx, layout) = build_dict_runend_chunk(&session);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut worker = super::super::ingest::EngineIngestWorker::try_new(
+        Arc::clone(&layout),
+        0,
+        16,
+        10,
+        1,
+        &pool,
+        cancel.clone(),
+    )
+    .expect("worker");
+    worker
+        .consume_vortex_chunk(st, &session, &mut ctx)
+        .expect("consume");
+    assert_eq!(worker.generic_decode_spans, 0);
+    let res = worker.finish().expect("finish");
+    let (b, out_res) = super::super::merge::execute_engine_merge(
+        layout,
+        vec![res],
+        1,
+        Arc::clone(&pool),
+        cancel,
+        None,
+    )
+    .await
+    .expect("merge");
+    let g = b
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("g");
+    let dc = b
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("dc");
+    let sm = b
+        .column(2)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("sm");
+    let got: BTreeMap<Option<i32>, (i64, Option<i64>)> = (0..b.num_rows())
+        .map(|r| {
+            (
+                (!g.is_null(r)).then(|| g.value(r)),
+                (dc.value(r), (!sm.is_null(r)).then(|| sm.value(r))),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        BTreeMap::from([
+            (None, (0, None)),
+            (Some(10), (2, Some(6))),
+            (Some(20), (2, Some(3)))
+        ])
+    );
+    drop((b, out_res));
+    assert_eq!(pool.reserved(), 0);
+}

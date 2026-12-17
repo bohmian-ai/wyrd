@@ -291,13 +291,11 @@ impl EngineIngestWorker {
         let mut t1_res = TrackedReservation::new(format!("DistinctT1[{worker_idx}]"), pool);
         let mut buf = loop {
             let words = t1_bytes / 8;
-            match oracle_region_depot().try_take_vec_admitting::<u64>(words, &mut t1_res) {
-                Ok(v) => {
-                    let cap_bytes = v.capacity().saturating_mul(std::mem::size_of::<u64>());
-                    if cap_bytes > t1_res.reserved() {
-                        t1_res.sync_exact(cap_bytes)?;
-                    }
-                    break v;
+            let max_bytes = crate::oracle::memory::RegionDepot::region_bytes(t1_bytes);
+            match t1_res.sync_exact(max_bytes) {
+                Ok(()) => {
+                    break oracle_region_depot()
+                        .try_take_initialized_u64_bounded(words, max_bytes)?;
                 }
                 Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > T1_PHASE_MIN_BYTES => {
                     let next = DistinctEngineLayout::align_u64_words_len(
@@ -312,7 +310,7 @@ impl EngineIngestWorker {
                 Err(err) => return Err(err),
             }
         };
-        buf.resize(t1_bytes / 8, 0);
+        buf.truncate(t1_bytes / 8);
         let mut t1_storage = super::plan::T1StorageBuf(buf);
         let t1_plan = T1Plan {
             machine: DistinctEngineLayout::machine_facts(),
@@ -348,6 +346,9 @@ impl EngineIngestWorker {
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
         let pbits = t1_budget.0;
+        let num_parts = 1_usize << pbits;
+        let bs_tracked = TrackedReservation::new(format!("DistinctBlockStore[{worker_idx}]"), pool);
+        let block_store = BlockStore::new(num_parts, layout.fold.record.words(), bs_tracked)?;
         let (t1_storage, t1_res, t1_state) = Self::open_worker_t1(
             &layout,
             worker_idx,
@@ -356,10 +357,6 @@ impl EngineIngestWorker {
             t1_budget,
             pool,
         )?;
-
-        let num_parts = 1_usize << pbits;
-        let bs_tracked = TrackedReservation::new(format!("DistinctBlockStore[{worker_idx}]"), pool);
-        let block_store = BlockStore::new(num_parts, layout.fold.record.words(), bs_tracked)?;
         let est_rows = layout
             .est_rows
             .unwrap_or_else(|| est_groups.saturating_mul(4));
@@ -754,11 +751,26 @@ impl EngineIngestWorker {
             return Ok(dict_col);
         }
 
-        if let DType::Primitive(_, _) = field_arr.dtype()
-            && let Some(prim) = PreparedPrimitiveAny::try_open(field_arr.clone(), ancestors, ctx)
+        let unwrapped = crate::oracle::vortex_engine::vector::unwrap_prim_extension(
+            crate::oracle::vortex_engine::vector::unwrap_shared(field_arr.clone()),
+        );
+        if let DType::Primitive(ptype, _) = unwrapped.dtype() {
+            if let Some(prim) = PreparedPrimitiveAny::try_open(unwrapped.clone(), ancestors, ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
-        {
-            return Ok(SpanCol::Primitive(prim));
+            {
+                return Ok(SpanCol::Primitive(prim));
+            }
+            if ptype.is_int() {
+                let prim_arr = unwrapped
+                    .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if let Some(prim) =
+                    PreparedPrimitiveAny::try_open(prim_arr.into_array(), ancestors, ctx)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?
+                {
+                    return Ok(SpanCol::Primitive(prim));
+                }
+            }
         }
 
         self.generic_decode_spans += 1;
@@ -1173,45 +1185,44 @@ fn emit_row_to_t1(
         null_seen: rider_null_seen,
     };
     let num_distincts = arg_meta.len();
-    if num_distincts <= 8 {
-        let mut stack_args = [const {
-            DistinctArg {
-                words: &[],
-                is_null: true,
-            }
-        }; 8];
+    let mut stack_args = [const {
+        DistinctArg {
+            words: &[],
+            is_null: true,
+        }
+    }; 8];
+    let heap_args: Vec<DistinctArg<'_>>;
+    let args: &[DistinctArg<'_>] = if num_distincts == 1 {
+        let (word_count, is_null) = arg_meta[0];
+        stack_args[0] = DistinctArg {
+            words: &sink.scratch_args[0][..word_count],
+            is_null,
+        };
+        &stack_args[..1]
+    } else if num_distincts <= 8 {
         for (d_idx, &(word_count, is_null)) in arg_meta.iter().enumerate() {
             stack_args[d_idx] = DistinctArg {
                 words: &sink.scratch_args[d_idx][..word_count],
                 is_null,
             };
         }
-        return emit_distinct_pairs_prechecked(
-            &sink.layout.fold,
-            sink.scratch_group,
-            group_flags,
-            &stack_args[..num_distincts],
-            &rider_in,
-            sink.scratch_pair,
-            |rec| {
-                *sink.emitted_pairs += 1;
-                t1.push(rec, sink.block_store)
-            },
-        );
-    }
-    let heap_args: Vec<DistinctArg<'_>> = arg_meta
-        .iter()
-        .enumerate()
-        .map(|(d_idx, &(word_count, is_null))| DistinctArg {
-            words: &sink.scratch_args[d_idx][..word_count],
-            is_null,
-        })
-        .collect();
+        &stack_args[..num_distincts]
+    } else {
+        heap_args = arg_meta
+            .iter()
+            .enumerate()
+            .map(|(d_idx, &(word_count, is_null))| DistinctArg {
+                words: &sink.scratch_args[d_idx][..word_count],
+                is_null,
+            })
+            .collect();
+        &heap_args
+    };
     emit_distinct_pairs_prechecked(
         &sink.layout.fold,
         sink.scratch_group,
         group_flags,
-        &heap_args,
+        args,
         &rider_in,
         sink.scratch_pair,
         |rec| {
@@ -1297,99 +1308,48 @@ fn push_global_int_all_valid(
     t1: &mut T1<'_>,
     block_store: &mut BlockStore,
 ) -> DataFusionResult<bool> {
-    if signed {
-        match values {
-            ResolvedNumSlice::I8(s) => {
-                push_collapsed_u64_slice(
-                    s,
-                    tile_len,
-                    |v| i64::from(v).cast_unsigned(),
-                    t1,
-                    block_store,
-                )?;
-            }
-            ResolvedNumSlice::I16(s) => {
-                push_collapsed_u64_slice(
-                    s,
-                    tile_len,
-                    |v| i64::from(v).cast_unsigned(),
-                    t1,
-                    block_store,
-                )?;
-            }
-            ResolvedNumSlice::I32(s) => {
-                push_collapsed_u64_slice(
-                    s,
-                    tile_len,
-                    |v| i64::from(v).cast_unsigned(),
-                    t1,
-                    block_store,
-                )?;
-            }
-            ResolvedNumSlice::I64(s) => {
-                push_collapsed_u64_slice(s, tile_len, i64::cast_unsigned, t1, block_store)?;
-            }
-            ResolvedNumSlice::U8(s) => {
-                push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-            }
-            ResolvedNumSlice::U16(s) => {
-                push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-            }
-            ResolvedNumSlice::U32(s) => {
-                push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-            }
-            ResolvedNumSlice::PrimU64(s) => {
-                push_collapsed_prim_u64_signed(s, tile_len, t1, block_store)?;
-            }
-            ResolvedNumSlice::ArrowU64(_) | ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => {
-                return Ok(false);
-            }
+    let s_u64 = |v: i32| i64::from(v).cast_unsigned();
+    match values {
+        ResolvedNumSlice::I8(s) => push_collapsed_u64_slice(
+            s,
+            tile_len,
+            |v| i64::from(v).cast_unsigned(),
+            t1,
+            block_store,
+        )?,
+        ResolvedNumSlice::I16(s) => push_collapsed_u64_slice(
+            s,
+            tile_len,
+            |v| i64::from(v).cast_unsigned(),
+            t1,
+            block_store,
+        )?,
+        ResolvedNumSlice::I32(s) => {
+            push_collapsed_u64_slice(s, tile_len, s_u64, t1, block_store)?;
         }
-    } else {
-        match values {
-            ResolvedNumSlice::U8(s) => {
-                push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-            }
-            ResolvedNumSlice::U16(s) => {
-                push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-            }
-            ResolvedNumSlice::U32(s) => {
-                push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-            }
-            ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => {
-                push_collapsed_u64_slice(s, tile_len, |v| v, t1, block_store)?;
-            }
-            ResolvedNumSlice::I8(s) => {
-                push_collapsed_u64_slice(
-                    s,
-                    tile_len,
-                    |v| i64::from(v).cast_unsigned(),
-                    t1,
-                    block_store,
-                )?;
-            }
-            ResolvedNumSlice::I16(s) => {
-                push_collapsed_u64_slice(
-                    s,
-                    tile_len,
-                    |v| i64::from(v).cast_unsigned(),
-                    t1,
-                    block_store,
-                )?;
-            }
-            ResolvedNumSlice::I32(s) => {
-                push_collapsed_u64_slice(
-                    s,
-                    tile_len,
-                    |v| i64::from(v).cast_unsigned(),
-                    t1,
-                    block_store,
-                )?;
-            }
-            ResolvedNumSlice::I64(s) => {
-                push_collapsed_u64_slice(s, tile_len, i64::cast_unsigned, t1, block_store)?;
-            }
-            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => return Ok(false),
+        ResolvedNumSlice::I64(s) => {
+            push_collapsed_u64_slice(s, tile_len, i64::cast_unsigned, t1, block_store)?;
+        }
+        ResolvedNumSlice::U8(s) => {
+            push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
+        }
+        ResolvedNumSlice::U16(s) => {
+            push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
+        }
+        ResolvedNumSlice::U32(s) => {
+            push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
+        }
+        ResolvedNumSlice::PrimU64(s) if signed => {
+            push_collapsed_prim_u64_signed(s, tile_len, t1, block_store)?;
+        }
+        ResolvedNumSlice::PrimU64(s) => {
+            push_collapsed_u64_slice(s, tile_len, |v| v, t1, block_store)?;
+        }
+        ResolvedNumSlice::ArrowU64(s) if !signed => {
+            push_collapsed_u64_slice(s, tile_len, |v| v, t1, block_store)?;
+        }
+        ResolvedNumSlice::ArrowU64(_) | ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -1405,6 +1365,12 @@ fn push_global_int_masked(
     t1: &mut T1<'_>,
     block_store: &mut BlockStore,
 ) -> DataFusionResult<bool> {
+    let signed_prim_u64 = match values {
+        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => return Ok(false),
+        ResolvedNumSlice::ArrowU64(_) if signed => return Ok(false),
+        ResolvedNumSlice::PrimU64(_) if signed => true,
+        _ => false,
+    };
     let mut buf = [0_u64; 1024];
     let mut out_len = 0_usize;
     let mut prev: Option<u64> = None;
@@ -1417,32 +1383,13 @@ fn push_global_int_masked(
             }
             continue;
         }
-        let val = if signed {
-            match values {
-                ResolvedNumSlice::I8(s) => Some(i64::from(s[row]).cast_unsigned()),
-                ResolvedNumSlice::I16(s) => Some(i64::from(s[row]).cast_unsigned()),
-                ResolvedNumSlice::I32(s) => Some(i64::from(s[row]).cast_unsigned()),
-                ResolvedNumSlice::I64(s) => Some(s[row].cast_unsigned()),
-                ResolvedNumSlice::U8(s) => Some(u64::from(s[row])),
-                ResolvedNumSlice::U16(s) => Some(u64::from(s[row])),
-                ResolvedNumSlice::U32(s) => Some(u64::from(s[row])),
-                ResolvedNumSlice::PrimU64(s) => i64::try_from(s[row]).ok().map(i64::cast_unsigned),
-                ResolvedNumSlice::ArrowU64(_)
-                | ResolvedNumSlice::F32(_)
-                | ResolvedNumSlice::F64(_) => return Ok(false),
-            }
+        let val = if signed_prim_u64 {
+            let ResolvedNumSlice::PrimU64(s) = values else {
+                unreachable!()
+            };
+            i64::try_from(s[row]).ok().map(i64::cast_unsigned)
         } else {
-            match values {
-                ResolvedNumSlice::U8(s) => Some(u64::from(s[row])),
-                ResolvedNumSlice::U16(s) => Some(u64::from(s[row])),
-                ResolvedNumSlice::U32(s) => Some(u64::from(s[row])),
-                ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => Some(s[row]),
-                ResolvedNumSlice::I8(s) => Some(i64::from(s[row]).cast_unsigned()),
-                ResolvedNumSlice::I16(s) => Some(i64::from(s[row]).cast_unsigned()),
-                ResolvedNumSlice::I32(s) => Some(i64::from(s[row]).cast_unsigned()),
-                ResolvedNumSlice::I64(s) => Some(s[row].cast_unsigned()),
-                ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => return Ok(false),
-            }
+            Some(read_int_slice_word(values, row, signed))
         };
         match val {
             Some(u) => {
@@ -1803,6 +1750,82 @@ fn read_grouped_int_keys(
     (g, d, u64::from(!gv) | (u64::from(!dv) << 1))
 }
 
+/// Pushes an all-valid `(group, distinct)` typed slice pair into `t1` with
+/// adjacent duplicate collapse and zero per-row slice enum dispatch.
+fn push_grouped_int_all_valid_slices<G: Copy, D: Copy>(
+    g_slice: &[G],
+    d_slice: &[D],
+    tile_len: usize,
+    to_g: impl Fn(G) -> u64,
+    to_d: impl Fn(D) -> u64,
+    t1: &mut T1<'_>,
+    block_store: &mut BlockStore,
+) -> DataFusionResult<()> {
+    let mut prev: Option<(u64, u64)> = None;
+    for (&gr, &dr) in g_slice[..tile_len].iter().zip(&d_slice[..tile_len]) {
+        let g = to_g(gr);
+        let d = to_d(dr);
+        if prev == Some((g, d)) {
+            continue;
+        }
+        prev = Some((g, d));
+        t1.push(&[g, d, 0, 1], block_store)?;
+    }
+    Ok(())
+}
+
+type GroupedIntLane<'a> = (ResolvedNumSlice<'a>, ResolvedValidity<'a>, bool);
+
+/// Resolves single-int group and single-int distinct numeric lanes if eligible.
+fn resolve_grouped_int_lanes<'a>(
+    sink: &TileIngestSink<'_>,
+    resolved: &'a ResolvedTileCols<'a>,
+) -> Option<(GroupedIntLane<'a>, GroupedIntLane<'a>)> {
+    if sink.layout.group_cols.len() != 1
+        || sink.layout.group_words != 1
+        || sink.layout.spec.distincts.len() != 1
+    {
+        return None;
+    }
+    let g_signed = match sink.layout.group_cols[0] {
+        super::plan::GroupColRep::SignedI64 { .. } => true,
+        super::plan::GroupColRep::UnsignedU64 { .. } => false,
+        _ => return None,
+    };
+    let d_signed = match sink.layout.spec.distincts[0].val_kind {
+        DistinctValKind::I32 | DistinctValKind::I64 => true,
+        DistinctValKind::U64 => false,
+        DistinctValKind::Bytes => return None,
+    };
+    let pair_desc = &sink.layout.fold.record;
+    let distinct = sink.layout.fold.distinct.as_ref()?;
+    if pair_desc.key_words != 3
+        || distinct.flags_word != Some(2)
+        || distinct.null_argument_bit != Some(1)
+        || pair_desc.words() > 16
+    {
+        return None;
+    }
+    let ResolvedTileCol::Numeric {
+        values: g_vals,
+        validity: g_val,
+    } = *resolved.get(sink.group_v_pos[0])
+    else {
+        return None;
+    };
+    let ResolvedTileCol::Numeric {
+        values: d_vals,
+        validity: d_val,
+    } = *resolved.get(sink.distinct_v_pos[0])
+    else {
+        return None;
+    };
+    if !is_int_num_slice(g_vals, g_signed) || !is_int_num_slice(d_vals, d_signed) {
+        return None;
+    }
+    Some(((g_vals, g_val, g_signed), (d_vals, d_val, d_signed)))
+}
+
 /// Direct fixed-width tile loop for single integer group + single integer
 /// `COUNT(DISTINCT)` (both rider-free and rider-bearing), bypassing generic
 /// `resolved_col_rows_equal` and `ExtractCtx` setup on numeric tiles.
@@ -1812,81 +1835,51 @@ fn try_ingest_grouped_int_distinct_tile(
     tile_len: usize,
     t1: &mut T1<'_>,
 ) -> DataFusionResult<bool> {
-    if sink.layout.group_cols.len() != 1
-        || sink.layout.group_words != 1
-        || sink.layout.spec.distincts.len() != 1
-    {
+    let Some((group_lane, distinct_lane)) = resolve_grouped_int_lanes(sink, resolved) else {
         flush_carried_pair(sink, t1)?;
         return Ok(false);
-    }
-    let g_signed = match sink.layout.group_cols[0] {
-        super::plan::GroupColRep::SignedI64 { .. } => true,
-        super::plan::GroupColRep::UnsignedU64 { .. } => false,
-        _ => {
-            flush_carried_pair(sink, t1)?;
-            return Ok(false);
-        }
     };
-    let d_signed = match sink.layout.spec.distincts[0].val_kind {
-        DistinctValKind::I32 | DistinctValKind::I64 => true,
-        DistinctValKind::U64 => false,
-        DistinctValKind::Bytes => {
-            flush_carried_pair(sink, t1)?;
-            return Ok(false);
-        }
-    };
+    let (g_vals, g_val, g_signed) = group_lane;
+    let (d_vals, d_val, d_signed) = distinct_lane;
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
-    let Some(distinct) = sink.layout.fold.distinct.as_ref() else {
-        flush_carried_pair(sink, t1)?;
-        return Ok(false);
-    };
-    if pair_desc.key_words != 3
-        || distinct.flags_word != Some(2)
-        || distinct.null_argument_bit != Some(1)
-        || pair_rw > 16
-    {
-        flush_carried_pair(sink, t1)?;
-        return Ok(false);
-    }
-    let ResolvedTileCol::Numeric {
-        values: g_vals,
-        validity: g_val,
-    } = *resolved.get(sink.group_v_pos[0])
-    else {
-        flush_carried_pair(sink, t1)?;
-        return Ok(false);
-    };
-    let ResolvedTileCol::Numeric {
-        values: d_vals,
-        validity: d_val,
-    } = *resolved.get(sink.distinct_v_pos[0])
-    else {
-        flush_carried_pair(sink, t1)?;
-        return Ok(false);
-    };
-    if !is_int_num_slice(g_vals, g_signed) || !is_int_num_slice(d_vals, d_signed) {
-        flush_carried_pair(sink, t1)?;
-        return Ok(false);
-    }
-
     let num_riders = sink.layout.carried_riders().len();
-    if num_riders == 0
-        && pair_rw == 4
-        && pair_desc.sentinel() == 3
-        && matches!(g_val, ResolvedValidity::AllValid)
-        && matches!(d_val, ResolvedValidity::AllValid)
-    {
+    if num_riders == 0 && pair_rw == 4 && pair_desc.sentinel() == 3 {
         flush_carried_pair(sink, t1)?;
-        let mut prev: Option<(u64, u64)> = None;
-        for row in 0..tile_len {
-            let g = read_int_slice_word(g_vals, row, g_signed);
-            let d = read_int_slice_word(d_vals, row, d_signed);
-            if prev == Some((g, d)) {
-                continue;
+        let all_valid = matches!(g_val, ResolvedValidity::AllValid)
+            && matches!(d_val, ResolvedValidity::AllValid);
+        if all_valid {
+            let s32 = |v: i32| i64::from(v).cast_unsigned();
+            let s64 = i64::cast_unsigned;
+            let bs = &mut *sink.block_store;
+            match (g_vals, d_vals) {
+                (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) => {
+                    push_grouped_int_all_valid_slices(g, d, tile_len, s32, s64, t1, bs)?;
+                }
+                (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) => {
+                    push_grouped_int_all_valid_slices(g, d, tile_len, s64, s64, t1, bs)?;
+                }
+                _ => {
+                    let mut prev: Option<(u64, u64)> = None;
+                    for row in 0..tile_len {
+                        let g = read_int_slice_word(g_vals, row, g_signed);
+                        let d = read_int_slice_word(d_vals, row, d_signed);
+                        if prev != Some((g, d)) {
+                            prev = Some((g, d));
+                            t1.push(&[g, d, 0, 1], bs)?;
+                        }
+                    }
+                }
             }
-            prev = Some((g, d));
-            t1.push(&[g, d, 0, 1], sink.block_store)?;
+        } else {
+            let mut prev: Option<(u64, u64, u64)> = None;
+            for row in 0..tile_len {
+                let k = read_grouped_int_keys(group_lane, distinct_lane, row, false);
+                if prev != Some(k) {
+                    prev = Some(k);
+                    t1.push(&[k.0, k.1, k.2, 1], sink.block_store)?;
+                }
+            }
         }
         *sink.input_rows += tile_len;
         *sink.qualifying_rows += tile_len;
@@ -2138,7 +2131,9 @@ fn ingest_tile_rows(
         return Ok(());
     }
     let resolved = ResolvedTileCols::resolve(views, tile_len);
-    ingest_separated_group_riders(sink, &resolved, tile_len)?;
+    if sink.group_riders.is_some() {
+        ingest_separated_group_riders(sink, &resolved, tile_len)?;
+    }
     if try_ingest_grouped_int_distinct_tile(sink, &resolved, tile_len, t1)? {
         return Ok(());
     }

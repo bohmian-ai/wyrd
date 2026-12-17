@@ -22,7 +22,7 @@ use crate::oracle::fused::distinct_exec::merge::CombinedBlockStores;
 use crate::oracle::fused::distinct_exec::plan::{
     TextPart, WorkerTextRegistry, with_resolved_rep_bytes,
 };
-use crate::oracle::memory::TrackedReservation;
+use crate::oracle::memory::{PooledInitializedU64, TrackedReservation};
 use crate::oracle::vortex_scan::extract_front_coded_fingerprints;
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding;
 
@@ -1575,20 +1575,26 @@ async fn run_engine_pass2_scan_worker(
     let num_parts = 1_usize << phase_plan.common_pbits;
     let t1_bytes = phase_plan.worker_storage_bytes;
     let t1_words = t1_bytes / size_of::<u64>();
-    let mut t1_res = FusedReservation::new(format!("FusedTwoPassTopK::t1[{worker_idx}]"), &cfg.pool);
-    t1_res.sync_exact(t1_bytes)?;
-    let mut t1_storage = Vec::new();
-    t1_storage
-        .try_reserve_exact(t1_words)
-        .map_err(|e| DataFusionError::ResourcesExhausted(format!("T1 alloc failed: {e}")))?;
-    t1_storage.resize(t1_words, 0);
+    let mut t1_storage = PooledInitializedU64::try_take(
+        t1_words,
+        format!("FusedTwoPassTopK::t1[{worker_idx}]"),
+        &cfg.pool,
+    )?;
 
     #[cfg(test)]
     let mut t1 = crate::oracle::fused::test_support::run_in_worker_setup_scope(|| {
-        T1::try_open(&mut t1_storage, &cfg.layout.record_desc, phase_plan.t1_plan)
+        T1::try_open(
+            &mut t1_storage.buf[..t1_words],
+            &cfg.layout.record_desc,
+            phase_plan.t1_plan,
+        )
     })?;
     #[cfg(not(test))]
-    let mut t1 = T1::try_open(&mut t1_storage, &cfg.layout.record_desc, phase_plan.t1_plan)?;
+    let mut t1 = T1::try_open(
+        &mut t1_storage.buf[..t1_words],
+        &cfg.layout.record_desc,
+        phase_plan.t1_plan,
+    )?;
 
     let bs_tracked = TrackedReservation::new(
         format!("FusedTwoPassTopK::block_store[{worker_idx}]"),
@@ -1635,7 +1641,6 @@ async fn run_engine_pass2_scan_worker(
 
     t1.finish(&mut block_store)?;
     drop(t1_storage);
-    drop(t1_res);
 
     let sub = &cfg.substrate;
     sub.files_opened.add(w_files_opened);

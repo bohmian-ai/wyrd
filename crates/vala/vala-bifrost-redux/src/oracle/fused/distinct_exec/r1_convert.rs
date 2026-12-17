@@ -392,23 +392,38 @@ impl R1PairProbe<'_> {
         let kw = self.desc.key_words;
         if pure_dedup {
             return match kw {
-                1 => self.visit_block_spec::<1, true>(block),
-                2 => self.visit_block_spec::<2, true>(block),
-                3 => self.visit_block_spec::<3, true>(block),
-                4 => self.visit_block_spec::<4, true>(block),
+                1 => self.visit_block_spec::<1, 0>(block),
+                2 => self.visit_block_spec::<2, 0>(block),
+                3 => self.visit_block_spec::<3, 0>(block),
+                4 => self.visit_block_spec::<4, 0>(block),
                 _ => self.visit_block_generic::<true>(block),
             };
         }
+        let single_mincode = self.desc.implicit_count
+            && self.desc.riding_slots() == 1
+            && self.desc.slots.len() == 2
+            && self.desc.slots[0].kind == SlotKind::MinCode
+            && self.desc.validity.is_some();
+        if single_mincode {
+            return match kw {
+                1 => self.visit_block_spec::<1, 1>(block),
+                2 => self.visit_block_spec::<2, 1>(block),
+                3 => self.visit_block_spec::<3, 1>(block),
+                4 => self.visit_block_spec::<4, 1>(block),
+                _ => self.visit_block_generic::<false>(block),
+            };
+        }
         match kw {
-            1 => self.visit_block_spec::<1, false>(block),
-            2 => self.visit_block_spec::<2, false>(block),
-            3 => self.visit_block_spec::<3, false>(block),
-            4 => self.visit_block_spec::<4, false>(block),
+            1 => self.visit_block_spec::<1, 2>(block),
+            2 => self.visit_block_spec::<2, 2>(block),
+            3 => self.visit_block_spec::<3, 2>(block),
+            4 => self.visit_block_spec::<4, 2>(block),
             _ => self.visit_block_generic::<false>(block),
         }
     }
 
-    fn visit_block_spec<const KW: usize, const PURE_DEDUP: bool>(
+    /// Specialization `FOLD_MODE`: `0` = pure dedup, `1` = single `MinCode` rep, `2` = generic `fold_record`.
+    fn visit_block_spec<const KW: usize, const FOLD_MODE: u8>(
         &mut self,
         block: &[u64],
     ) -> DataFusionResult<ControlFlow<()>> {
@@ -418,6 +433,16 @@ impl R1PairProbe<'_> {
         let mask = cap - 1;
         let sentinel = self.desc.sentinel();
         let full_at = self.full_at;
+        let mincode_off = if FOLD_MODE == 1 {
+            self.desc.slots[0].offset
+        } else {
+            0
+        };
+        let v_off = if FOLD_MODE == 1 {
+            self.desc.validity.unwrap_or(0)
+        } else {
+            0
+        };
 
         for rec in block.chunks_exact(rw) {
             if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
@@ -447,7 +472,24 @@ impl R1PairProbe<'_> {
                     break;
                 }
                 if keys_equal::<KW>(&self.table[off..off + KW], rec) {
-                    if !PURE_DEDUP || rec[sentinel] != 1 {
+                    if FOLD_MODE == 0 {
+                        if rec[sentinel] != 1 {
+                            fold_record(self.desc, &mut self.table[off..off + rw], rec)?;
+                        }
+                    } else if FOLD_MODE == 1 {
+                        let sv = rec[v_off];
+                        if (sv & 1) != 0 {
+                            let dv = self.table[off + v_off];
+                            let s_code = rec[mincode_off];
+                            if (dv & 1) == 0 || s_code < self.table[off + mincode_off] {
+                                self.table[off + mincode_off] = s_code;
+                                self.table[off + v_off] = dv | 1;
+                            }
+                        }
+                        if (sv & 0xff00) != 0 {
+                            self.table[off + v_off] |= 0x0100;
+                        }
+                    } else {
                         fold_record(self.desc, &mut self.table[off..off + rw], rec)?;
                     }
                     self.observed_n += 1;
@@ -637,6 +679,57 @@ impl TentativeDenseTarget<'_> {
         }
     }
 
+    /// Rider-free single-group accumulator update for 4-word dense accumulators
+    /// (`[group, group_flags, sentinel=1, distinct_count]`).
+    #[inline]
+    fn note_pair_rider_free(
+        &mut self,
+        ri: usize,
+        pair: &[u64],
+        distinct: &DistinctDesc,
+        is_new_pair: bool,
+    ) {
+        let slot_1based = self.read_slot(ri);
+        if slot_1based == 0 {
+            let g_flags = match (distinct.flags_word, distinct.null_argument_bit) {
+                (Some(fw), Some(bit)) => pair[fw] & !(1_u64 << bit),
+                (Some(fw), None) => pair[fw],
+                _ => 0,
+            };
+            let words = [pair[0], g_flags, 1, u64::from(is_new_pair)];
+            match self {
+                Self::Owned { slots, accs } => {
+                    let next_g = accs.len() / 4 + 1;
+                    accs.extend_from_slice(&words);
+                    slots[ri] = u32::try_from(next_g).unwrap_or(u32::MAX);
+                }
+                Self::TableTail {
+                    slots_words,
+                    accs,
+                    groups,
+                } => {
+                    let start = *groups * 4;
+                    *groups += 1;
+                    T1::write_u32(
+                        slots_words,
+                        0,
+                        ri,
+                        u32::try_from(*groups).unwrap_or(u32::MAX),
+                    );
+                    accs[start..start + 4].copy_from_slice(&words);
+                }
+            }
+            return;
+        }
+        if is_new_pair {
+            let off = (slot_1based as usize - 1) * 4 + 3;
+            match self {
+                Self::Owned { accs, .. } => accs[off] = accs[off].wrapping_add(1),
+                Self::TableTail { accs, .. } => accs[off] = accs[off].wrapping_add(1),
+            }
+        }
+    }
+
     fn note_pair(
         &mut self,
         ri: usize,
@@ -645,8 +738,17 @@ impl TentativeDenseTarget<'_> {
         distinct: &DistinctDesc,
         is_new_pair: bool,
     ) -> DataFusionResult<()> {
-        let acc_desc = &fold.accumulator;
         let pair_desc = &fold.record;
+        let acc_desc = &fold.accumulator;
+        if pair_desc.riding_slots() == 0
+            && distinct.tags == 1
+            && acc_desc.validity.is_none()
+            && acc_desc.key_words == 2
+            && acc_desc.words() == 4
+        {
+            self.note_pair_rider_free(ri, pair, distinct, is_new_pair);
+            return Ok(());
+        }
         let acc_rw = acc_desc.words();
         let mut slot_1based = self.read_slot(ri);
         if slot_1based == 0 {
@@ -761,6 +863,11 @@ impl R1DenseIdentProbe<'_> {
         let cap_bits = cap.trailing_zeros();
         let mask = cap - 1;
         let full_at = self.full_at;
+        let rider_free = self.fold.record.riding_slots() == 0
+            && self.distinct.tags == 1
+            && self.fold.accumulator.validity.is_none()
+            && self.fold.accumulator.key_words == 2
+            && self.fold.accumulator.words() == 4;
 
         for rec in block.chunks_exact(pair_rw) {
             if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
@@ -792,8 +899,15 @@ impl R1DenseIdentProbe<'_> {
             };
             if flagged {
                 self.observed_n += 1;
-                self.tent
-                    .note_pair(ri, rec, self.fold, self.distinct, false)?;
+                if rider_free {
+                    if self.tent.read_slot(ri) == 0 {
+                        self.tent
+                            .note_pair_rider_free(ri, rec, self.distinct, false);
+                    }
+                } else {
+                    self.tent
+                        .note_pair(ri, rec, self.fold, self.distinct, false)?;
+                }
                 continue;
             }
             let id = (ri as u64) + 1;
@@ -813,14 +927,20 @@ impl R1DenseIdentProbe<'_> {
                     self.ident_table[off + 1] = rec[1];
                     self.table_len += 1;
                     self.observed_n += 1;
-                    self.tent
-                        .note_pair(ri, rec, self.fold, self.distinct, true)?;
+                    if rider_free {
+                        self.tent.note_pair_rider_free(ri, rec, self.distinct, true);
+                    } else {
+                        self.tent
+                            .note_pair(ri, rec, self.fold, self.distinct, true)?;
+                    }
                     break;
                 }
                 if self.ident_table[off] == id && self.ident_table[off + 1] == rec[1] {
                     self.observed_n += 1;
-                    self.tent
-                        .note_pair(ri, rec, self.fold, self.distinct, false)?;
+                    if !rider_free {
+                        self.tent
+                            .note_pair(ri, rec, self.fold, self.distinct, false)?;
+                    }
                     break;
                 }
                 slot = (slot + 1) & mask;
@@ -1496,6 +1616,11 @@ impl R2DenseSink {
         let sentinel = pair_desc.sentinel();
         let acc_rw = acc_desc.words();
         let has_group_flags = self.layout.has_group_flags;
+        let rider_free_4w = pair_desc.riding_slots() == 0
+            && distinct.tags == 1
+            && acc_desc.validity.is_none()
+            && acc_desc.key_words == 2
+            && acc_rw == 4;
         let mut miss_slot = None;
 
         for (slot_idx, pair) in table[..cap * pair_rw].chunks_exact(pair_rw).enumerate() {
@@ -1512,6 +1637,27 @@ impl R2DenseSink {
                 break;
             };
             let s = self.slots[ri];
+            if rider_free_4w {
+                let flagged = match (distinct.flags_word, distinct.null_argument_bit) {
+                    (Some(fw), Some(bit)) => ((pair[fw] >> bit) & 1) != 0,
+                    _ => false,
+                };
+                if s == 0 {
+                    let g_flags = match (distinct.flags_word, distinct.null_argument_bit) {
+                        (Some(fw), Some(bit)) => pair[fw] & !(1_u64 << bit),
+                        (Some(fw), None) => pair[fw],
+                        _ => 0,
+                    };
+                    let next_idx = self.accs.len() / 4;
+                    self.accs
+                        .extend_from_slice(&[pair[0], g_flags, 1, u64::from(!flagged)]);
+                    self.slots[ri] = u32::try_from(next_idx + 1).unwrap_or(u32::MAX);
+                } else if !flagged {
+                    let off = (s as usize - 1) * 4 + 3;
+                    self.accs[off] = self.accs[off].wrapping_add(1);
+                }
+                continue;
+            }
             if s == 0 {
                 let next_idx = self.accs.len() / acc_rw;
                 let start = self.accs.len();

@@ -316,83 +316,189 @@ const fn pass1_scatter_block_elems(num_partitions: usize) -> usize {
     }
 }
 
-/// One radix partition's fixed-size block chain inside [`Pass1PrimScatter`].
+/// One `block_elems`-sized sub-slice inside a worker-owned [`Pass1SlabPool`].
+#[derive(Clone, Copy, Debug)]
+struct Pass1BlockSpan {
+    /// Index of the owning slab inside [`Pass1SlabPool::slabs`].
+    slab_idx: u32,
+    /// Starting word offset inside `slabs[slab_idx]`.
+    start: u32,
+    /// Number of valid `u64` keys written into this block span (`<= block_elems`).
+    len: u32,
+}
+
+/// Worker-owned reservation-backed slab pool subdivided into `block_elems`
+/// partition blocks for [`Pass1PrimScatter`].
 ///
-/// Keys append directly into [`Self::cur`] with zero reallocation until it
-/// fills to the scatter's adaptive [`pass1_scatter_block_elems`] capacity
-/// (`32 KiB`, `16 KiB`, or `8 KiB`), at which point the filled block moves into
-/// [`Self::full`] and a fresh resident block of the same size class is leased
-/// from [`oracle_region_depot`]. Dropping returns any remaining blocks back to
-/// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
-#[derive(Default)]
+/// Slabs are leased from [`oracle_region_depot`] via
+/// [`RegionDepot::try_take_initialized_u64_bounded`] with progressive sizing
+/// (`4 -> 8 -> 16 -> ...` blocks up to `1 MiB` per slab) so small scans keep
+/// capacity proportional to touched partitions while large scans amortize
+/// allocation and depot lock overhead across up to 128 blocks per slab.
+struct Pass1SlabPool {
+    /// Worker-owned initialized slabs (`Vec<u64>`), returned via
+    /// [`RegionDepot::put_initialized_u64s`] on drop.
+    slabs: Vec<Vec<u64>>,
+    /// Partition block capacity in `u64` elements (`4_096`, `2_048`, or `1_024`).
+    block_elems: usize,
+    /// Next unallocated `block_elems`-aligned word offset inside the active slab.
+    cursor_words: usize,
+    /// Usable `block_elems`-multiple word capacity of the active slab.
+    active_cap_words: usize,
+    /// Sum of `slab.capacity()` (in `u64` elements) across [`Self::slabs`].
+    total_slab_cap: usize,
+}
+
+impl Pass1SlabPool {
+    /// Maximum target byte size (`1 MiB`) for a single Pass-1 scatter slab.
+    const MAX_SLAB_BYTES: usize = 1 << 20;
+
+    /// Creates an empty slab pool subdividing into `block_elems`-word blocks.
+    #[inline]
+    fn new(block_elems: usize) -> Self {
+        Self {
+            slabs: Vec::new(),
+            block_elems,
+            cursor_words: 0,
+            active_cap_words: 0,
+            total_slab_cap: 0,
+        }
+    }
+
+    /// Returns exact heap bytes held by [`Self::slabs`] and their backing storage.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.slabs
+            .capacity()
+            .saturating_mul(size_of::<Vec<u64>>())
+            .saturating_add(self.total_slab_cap.saturating_mul(size_of::<u64>()))
+    }
+
+    /// Returns `true` when the active slab has room for another `block_elems` block.
+    #[inline]
+    fn has_free_block(&self) -> bool {
+        self.cursor_words.saturating_add(self.block_elems) <= self.active_cap_words
+    }
+
+    /// Subdivides and returns the next `(slab_idx, start_word)` block from the
+    /// active slab (caller must verify [`Self::has_free_block`]).
+    #[inline]
+    fn bump_block(&mut self) -> (u32, u32) {
+        let slab_idx = u32::try_from(self.slabs.len() - 1).expect("slab idx fits in u32");
+        let start = u32::try_from(self.cursor_words).expect("slab offset fits in u32");
+        self.cursor_words = self.cursor_words.saturating_add(self.block_elems);
+        (slab_idx, start)
+    }
+
+    /// Returns the target block count for the next slab allocation (`4..=128`,
+    /// capped at [`Self::MAX_SLAB_BYTES`]).
+    #[inline]
+    fn next_slab_blocks(&self) -> usize {
+        let max_blocks =
+            (Self::MAX_SLAB_BYTES / (self.block_elems.saturating_mul(size_of::<u64>()))).max(1);
+        let shift = u32::try_from(self.slabs.len().min(5)).unwrap_or(5);
+        (4_usize << shift).min(max_blocks)
+    }
+
+    /// Appends `slab` and updates active cursor bounds and [`Self::total_slab_cap`].
+    #[inline]
+    fn push_slab(&mut self, slab: Vec<u64>) {
+        let usable = (slab.len() / self.block_elems).saturating_mul(self.block_elems);
+        self.total_slab_cap = self.total_slab_cap.saturating_add(slab.capacity());
+        self.slabs.push(slab);
+        self.cursor_words = 0;
+        self.active_cap_words = usable;
+    }
+
+    /// Returns a slice view over `span`.
+    #[cfg(test)]
+    #[inline]
+    fn span_slice(&self, span: Pass1BlockSpan) -> &[u64] {
+        let s = span.start as usize;
+        &self.slabs[span.slab_idx as usize][s..s + span.len as usize]
+    }
+}
+
+impl Drop for Pass1SlabPool {
+    /// Returns all worker-owned slabs back to [`oracle_region_depot`] via a
+    /// single batched [`RegionDepot::put_initialized_u64s`] call on drop.
+    fn drop(&mut self) {
+        if !self.slabs.is_empty() {
+            oracle_region_depot().put_initialized_u64s(std::mem::take(&mut self.slabs));
+        }
+    }
+}
+
+/// One radix partition's fixed-size block chain inside [`Pass1PrimScatter`],
+/// storing lightweight spans into the worker's [`Pass1SlabPool`].
 struct Pass1PrimShard {
-    /// Active tail block currently accepting writes (capacity `0` or `block_elems`).
-    cur: Vec<u64>,
-    /// Completed depot-sized blocks previously filled for this partition.
-    full: Vec<Vec<u64>>,
+    /// Index of the slab holding the active tail block (`u32::MAX` when unset).
+    cur_slab: u32,
+    /// Word offset inside `slabs[cur_slab]` where the active tail block starts.
+    cur_start: u32,
+    /// Number of valid `u64` keys currently in the active tail block (`<= cur_cap`).
+    cur_len: u16,
+    /// Capacity of the active tail block in `u64` elements (`0` or `block_elems`).
+    cur_cap: u16,
+    /// Completed `block_elems`-sized spans previously filled for this partition.
+    full: Vec<Pass1BlockSpan>,
+}
+
+impl Default for Pass1PrimShard {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            cur_slab: u32::MAX,
+            cur_start: 0,
+            cur_len: 0,
+            cur_cap: 0,
+            full: Vec::new(),
+        }
+    }
 }
 
 impl Pass1PrimShard {
-    /// Returns the number of non-empty blocks currently held by this shard.
+    /// Returns the number of non-empty block spans currently held by this shard.
     #[inline]
     fn non_empty_block_count(&self) -> usize {
-        self.full
-            .len()
-            .saturating_add(usize::from(!self.cur.is_empty()))
+        self.full.len().saturating_add(usize::from(self.cur_len > 0))
     }
 
-    /// Returns total scattered key count across [`Self::full`] and [`Self::cur`].
+    /// Returns total scattered key count across [`Self::full`] and the active tail.
     #[cfg(test)]
     #[inline]
     fn total_len(&self) -> usize {
         self.full
             .iter()
-            .map(Vec::len)
-            .fold(self.cur.len(), usize::saturating_add)
+            .map(|s| s.len as usize)
+            .fold(usize::from(self.cur_len), usize::saturating_add)
     }
 
-    /// Moves all non-empty blocks from this shard into `bucket` and returns any
-    /// empty allocated blocks back to [`oracle_region_depot`] in one batch.
-    fn drain_into_bucket(&mut self, bucket: &mut Pass1PrimBucket) {
+    /// Moves all non-empty block spans from this shard for `worker_idx` into `bucket`.
+    fn drain_into_bucket(&mut self, worker_idx: u32, bucket: &mut Pass1PrimBucket) {
         let full = std::mem::take(&mut self.full);
-        let cur = std::mem::take(&mut self.cur);
-        let mut empty_blocks = Vec::new();
-        for block in full {
-            if block.is_empty() {
-                if block.capacity() > 0 {
-                    empty_blocks.push(block);
-                }
-            } else {
-                bucket.push_chunk(block);
+        for span in full {
+            if span.len > 0 {
+                bucket.push_span(Pass1BucketSpan {
+                    worker_idx,
+                    slab_idx: span.slab_idx,
+                    start: span.start,
+                    len: span.len,
+                });
             }
         }
-        if !cur.is_empty() {
-            bucket.push_chunk(cur);
-        } else if cur.capacity() > 0 {
-            empty_blocks.push(cur);
+        if self.cur_len > 0 {
+            bucket.push_span(Pass1BucketSpan {
+                worker_idx,
+                slab_idx: self.cur_slab,
+                start: self.cur_start,
+                len: u32::from(self.cur_len),
+            });
         }
-        if !empty_blocks.is_empty() {
-            oracle_region_depot().put_vecs(empty_blocks);
-        }
-    }
-}
-
-impl Drop for Pass1PrimShard {
-    /// Returns the active tail block and all retired blocks back to
-    /// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`]
-    /// call on drop.
-    ///
-    /// Callers must ensure the owning [`FusedReservation`] outlives this shard
-    /// (for example by declaring `shards` before `reservation` in
-    /// [`Pass1PrimScatter`]) so leased pages are parked before memory-pool
-    /// accounting settles.
-    fn drop(&mut self) {
-        let cur = std::mem::take(&mut self.cur);
-        let full = std::mem::take(&mut self.full);
-        if cur.capacity() == 0 && full.is_empty() {
-            return;
-        }
-        oracle_region_depot().put_vecs(full.into_iter().chain(std::iter::once(cur)));
+        self.cur_slab = u32::MAX;
+        self.cur_start = 0;
+        self.cur_len = 0;
+        self.cur_cap = 0;
     }
 }
 
@@ -401,23 +507,17 @@ impl Drop for Pass1PrimShard {
 ///
 /// Workers collapse consecutive identical scalar runs in a register and emit
 /// the raw 8-byte `u64` key ONCE for `run_len == 1` or TWICE for
-/// `run_len >= 2` directly into L2-sized radix partitions backed by
-/// partition-count-adaptive [`oracle_region_depot`] blocks (`32 KiB`, `16 KiB`,
-/// or `8 KiB`; zero geometric doubling/copying, zero hash vector, zero
-/// duplicate bitmap, zero worker hash table), while maintaining a bounded
-/// [`Pass1TopKFloor<T>`] for tie-break-safe singleton admission.
+/// `run_len >= 2` directly into L2-sized radix partitions subdivided out of
+/// worker-owned reservation-backed [`Pass1SlabPool`] regions (`32 KiB`, `16 KiB`,
+/// or `8 KiB` blocks; zero per-block heap allocations, zero geometric
+/// doubling/copying, zero hash vector, zero duplicate bitmap), while maintaining
+/// a bounded [`Pass1TopKFloor<T>`] for tie-break-safe singleton admission.
 struct Pass1PrimScatter<T: Pass1ScalarKey> {
-    /// Per-partition fixed-size block chains (`shards.len() == num_partitions`).
-    /// Declared before [`Self::reservation`] so on early drop all leased blocks
-    /// are returned to [`oracle_region_depot`] while the reservation is still live.
+    /// Per-partition block-span chains (`shards.len() == num_partitions`).
     shards: Vec<Pass1PrimShard>,
-    /// Partition-count-adaptive [`RegionDepot`] block length in `u64` elements
-    /// (`4_096`, `2_048`, or `1_024`).
+    /// Partition-count-adaptive block length in `u64` elements (`4_096`, `2_048`, or `1_024`).
     block_elems: usize,
-    /// Sum of `block.capacity()` (in `u64` elements) across all live blocks in
-    /// [`Self::shards`].
-    total_block_cap: usize,
-    /// Sum of `shard.full.capacity()` (in `Vec<u64>` slots) across [`Self::shards`].
+    /// Sum of `shard.full.capacity()` (in [`Pass1BlockSpan`] slots) across [`Self::shards`].
     total_full_spine_cap: usize,
     /// Power-of-two partition mask (`shards.len() - 1`).
     part_mask: usize,
@@ -425,14 +525,18 @@ struct Pass1PrimScatter<T: Pass1ScalarKey> {
     floor: Pass1TopKFloor<T>,
     /// `true` if this worker observed at least one SQL `NULL` scalar key.
     has_null: bool,
-    /// Query memory-pool reservation governing [`Self::shards`] and [`Self::floor`].
+    /// Query memory-pool reservation governing [`Self::shards`], [`Self::slabs`],
+    /// and [`Self::floor`]. Declared BEFORE [`Self::slabs`] so on early drop
+    /// pool charges settle strictly before slabs return to `oracle_region_depot`.
     reservation: FusedReservation,
+    /// Worker-owned reservation-backed slabs subdivided into [`Self::block_elems`] blocks.
+    slabs: Pass1SlabPool,
 }
 
 impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
     /// Creates an empty bare scatter state with `num_partitions` radix shards
-    /// and partition-count-adaptive [`oracle_region_depot`] block sizing,
-    /// pre-admitting the outer shard header vector against `pool`.
+    /// and partition-count-adaptive block sizing, pre-admitting the outer shard
+    /// header vector against `pool`.
     ///
     /// # Errors
     ///
@@ -454,16 +558,16 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
         Ok(Self {
             shards,
             block_elems,
-            total_block_cap: 0,
             total_full_spine_cap: 0,
             part_mask: p - 1,
             floor: Pass1TopKFloor::new(retention_bound, order),
             has_null: false,
             reservation,
+            slabs: Pass1SlabPool::new(block_elems),
         })
     }
 
-    /// Returns exact shard header + block-list spine + block payload bytes
+    /// Returns exact shard header + span-list spine + slab payload bytes
     /// (excluding [`Self::floor`]).
     #[inline]
     fn shards_bytes(&self) -> usize {
@@ -472,31 +576,16 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
             .saturating_mul(size_of::<Pass1PrimShard>())
             .saturating_add(
                 self.total_full_spine_cap
-                    .saturating_mul(size_of::<Vec<u64>>()),
+                    .saturating_mul(size_of::<Pass1BlockSpan>()),
             )
-            .saturating_add(self.total_block_cap.saturating_mul(size_of::<u64>()))
-    }
-
-    /// Returns fixed non-block-payload bytes owned by this scatter state
-    /// (outer shard headers, per-shard `full` block-list spines, and bounded
-    /// top-`K` floor).
-    #[inline]
-    fn base_bytes(&self) -> usize {
-        self.shards
-            .capacity()
-            .saturating_mul(size_of::<Pass1PrimShard>())
-            .saturating_add(
-                self.total_full_spine_cap
-                    .saturating_mul(size_of::<Vec<u64>>()),
-            )
-            .saturating_add(self.floor.allocated_bytes())
+            .saturating_add(self.slabs.allocated_bytes())
     }
 
     /// Returns exact live allocated bytes governed by [`Self::reservation`].
     #[inline]
     fn allocated_bytes(&self) -> usize {
-        self.base_bytes()
-            .saturating_add(self.total_block_cap.saturating_mul(size_of::<u64>()))
+        self.shards_bytes()
+            .saturating_add(self.floor.allocated_bytes())
     }
 
     /// Records one collapsed scalar run `(val, raw, is_dup)`, updating the
@@ -506,7 +595,7 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new block
+    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new slab
     /// or growing the floor exceeds the memory pool.
     #[inline]
     fn record_run(&mut self, val: T, raw: u64, is_dup: bool) -> DataFusionResult<()> {
@@ -515,10 +604,16 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
         }
         let part = partition_for_raw_key(raw, self.part_mask);
         let need = 1 + usize::from(is_dup);
-        let cur = &mut self.shards[part].cur;
-        if cur.len() + need <= cur.capacity() {
-            let pair = [raw, raw];
-            cur.extend_from_slice(&pair[..need]);
+        let shard = &mut self.shards[part];
+        let cur_len = usize::from(shard.cur_len);
+        if cur_len + need <= usize::from(shard.cur_cap) {
+            let off = (shard.cur_start as usize).saturating_add(cur_len);
+            let slab = &mut self.slabs.slabs[shard.cur_slab as usize];
+            slab[off] = raw;
+            if is_dup {
+                slab[off + 1] = raw;
+            }
+            shard.cur_len = u16::try_from(cur_len + need).expect("cur_len fits in u16");
             return Ok(());
         }
         self.rollover_and_record_run(part, raw, is_dup)
@@ -538,14 +633,15 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
             .try_insert(val, &mut self.reservation, base_bytes)
     }
 
-    /// Cold rollover path when `shards[part].cur` lacks room for `1 + is_dup`
+    /// Cold rollover path when `shards[part]` lacks room for `1 + is_dup`
     /// raw keys: fills any remaining single tail slot so every retired block is
-    /// completely full, leases a fresh [`Self::block_elems`] block from
-    /// [`oracle_region_depot`], and writes the remaining key(s).
+    /// completely full, subdivides a fresh [`Self::block_elems`] block from
+    /// [`Self::slabs`] (leasing a new worker slab on exhaustion), and writes
+    /// the remaining key(s).
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new block
+    /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new slab
     /// or growing `shards[part].full` exceeds the memory pool.
     #[cold]
     #[inline(never)]
@@ -555,34 +651,37 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
         raw: u64,
         is_dup: bool,
     ) -> DataFusionResult<()> {
-        let cur = &mut self.shards[part].cur;
-        if cur.len() < cur.capacity() {
-            cur.push(raw);
+        let shard = &mut self.shards[part];
+        if shard.cur_len < shard.cur_cap {
+            let off = (shard.cur_start as usize).saturating_add(usize::from(shard.cur_len));
+            self.slabs.slabs[shard.cur_slab as usize][off] = raw;
+            shard.cur_len += 1;
             return self.alloc_block_and_push(part, raw);
         }
         self.alloc_block_and_push(part, raw)?;
         if is_dup {
-            self.shards[part].cur.push(raw);
+            let shard = &mut self.shards[part];
+            let off = (shard.cur_start as usize).saturating_add(usize::from(shard.cur_len));
+            self.slabs.slabs[shard.cur_slab as usize][off] = raw;
+            shard.cur_len += 1;
         }
         Ok(())
     }
 
-    /// Pre-admits one [`Self::block_elems`]-element [`oracle_region_depot`]
-    /// block (plus any outer `full` block-list spine growth), retires the
-    /// filled `cur` block without copying its elements, leases a fresh block of
-    /// the same power-of-two class, pushes `raw`, and reconciles exact live
-    /// bytes.
+    /// Ensures [`Self::slabs`] has a free `block_elems` block (pre-admitting
+    /// any new worker slab and spine growth before leasing from
+    /// [`oracle_region_depot`]), retires `shards[part]`'s filled block span,
+    /// assigns a fresh subdivided block, pushes `raw`, and reconciles live bytes.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
-    /// refuses the projected block or block-list spine growth.
+    /// refuses projected slab or spine growth.
     #[cold]
     #[inline(never)]
     fn alloc_block_and_push(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
         let block_elems = self.block_elems;
-        let block_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(block_elems);
-        let cur_non_empty = !self.shards[part].cur.is_empty();
+        let cur_non_empty = self.shards[part].cur_len > 0;
         let old_full_cap = self.shards[part].full.capacity();
         let need_full_grow = cur_non_empty && self.shards[part].full.len() == old_full_cap;
         let new_full_cap = if need_full_grow {
@@ -595,15 +694,65 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
             old_full_cap
         };
         let full_growth_peak = if need_full_grow {
-            new_full_cap.saturating_mul(size_of::<Vec<u64>>())
+            new_full_cap.saturating_mul(size_of::<Pass1BlockSpan>())
         } else {
             0
         };
-        let peak_bytes = self
+
+        let need_new_slab = !self.slabs.has_free_block();
+        let old_slabs_cap = self.slabs.slabs.capacity();
+        let need_slabs_spine = need_new_slab && self.slabs.slabs.len() == old_slabs_cap;
+        let new_slabs_cap = if need_slabs_spine {
+            if old_slabs_cap == 0 {
+                4
+            } else {
+                old_slabs_cap.saturating_mul(2)
+            }
+        } else {
+            old_slabs_cap
+        };
+        let slabs_spine_peak = if need_slabs_spine {
+            new_slabs_cap.saturating_mul(size_of::<Vec<u64>>())
+        } else {
+            0
+        };
+
+        let base_peak = self
             .allocated_bytes()
-            .saturating_add(block_bytes)
-            .saturating_add(full_growth_peak);
-        self.reservation.sync(peak_bytes)?;
+            .saturating_add(full_growth_peak)
+            .saturating_add(slabs_spine_peak);
+
+        let chosen_slab = if need_new_slab {
+            let mut blocks = self.slabs.next_slab_blocks();
+            let admitted_elems = loop {
+                let need_elems = blocks.saturating_mul(block_elems);
+                let slab_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(need_elems);
+                match self.reservation.sync(base_peak.saturating_add(slab_bytes)) {
+                    Ok(()) => break (need_elems, slab_bytes),
+                    Err(_) if blocks > 1 => {
+                        blocks /= 2;
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            let slab = oracle_region_depot()
+                .try_take_initialized_u64_bounded(admitted_elems.0, admitted_elems.1)?;
+            Some(slab)
+        } else {
+            if full_growth_peak > 0 {
+                self.reservation.sync(base_peak)?;
+            }
+            None
+        };
+
+        if let Some(slab) = chosen_slab {
+            if need_slabs_spine {
+                self.slabs
+                    .slabs
+                    .reserve_exact(new_slabs_cap.saturating_sub(self.slabs.slabs.len()));
+            }
+            self.slabs.push_slab(slab);
+        }
 
         let shard = &mut self.shards[part];
         if need_full_grow {
@@ -617,27 +766,34 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
                 .saturating_add(actual_full_cap);
         }
 
-        let mut next_block = oracle_region_depot().take_vec_bounded::<u64>(block_elems, block_bytes);
-        let next_cap = next_block.capacity();
-        next_block.push(raw);
-
-        let prev = std::mem::replace(&mut shard.cur, next_block);
-        if prev.is_empty() {
-            let prev_cap = prev.capacity();
-            if prev_cap > 0 {
-                oracle_region_depot().put_vec(prev);
-            }
-            self.total_block_cap = self
-                .total_block_cap
-                .saturating_sub(prev_cap)
-                .saturating_add(next_cap);
-        } else {
-            shard.full.push(prev);
-            self.total_block_cap = self.total_block_cap.saturating_add(next_cap);
+        if shard.cur_len > 0 {
+            shard.full.push(Pass1BlockSpan {
+                slab_idx: shard.cur_slab,
+                start: shard.cur_start,
+                len: u32::from(shard.cur_len),
+            });
         }
+        let (slab_idx, start) = self.slabs.bump_block();
+        self.slabs.slabs[slab_idx as usize][start as usize] = raw;
+        shard.cur_slab = slab_idx;
+        shard.cur_start = start;
+        shard.cur_len = 1;
+        shard.cur_cap = u16::try_from(block_elems).expect("block_elems fits in u16");
 
         self.reservation.sync_exact(self.allocated_bytes())?;
         Ok(())
+    }
+
+    /// Returns a read-only slice over the active tail of partition `part`.
+    #[cfg(test)]
+    #[inline]
+    fn shard_cur_slice(&self, part: usize) -> &[u64] {
+        let shard = &self.shards[part];
+        if shard.cur_len == 0 {
+            return &[];
+        }
+        let s = shard.cur_start as usize;
+        &self.slabs.slabs[shard.cur_slab as usize][s..s + usize::from(shard.cur_len)]
     }
 
     /// Records that at least one `NULL` scalar key was observed.
@@ -647,47 +803,51 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
     }
 }
 
-/// One L2-sized radix partition's scattered raw 8-byte key chunks collected
+/// One scattered block span inside [`Pass1PrimBucket`] referencing a specific
+/// scan worker's [`Pass1SlabPool`].
+#[derive(Clone, Copy, Debug)]
+struct Pass1BucketSpan {
+    /// Index into `worker_slabs`.
+    worker_idx: u32,
+    /// Index into `worker_slabs[worker_idx].slabs`.
+    slab_idx: u32,
+    /// Word offset inside the slab.
+    start: u32,
+    /// Number of valid `u64` keys in this span.
+    len: u32,
+}
+
+/// One L2-sized radix partition's scattered raw 8-byte key spans collected
 /// across all Pass-1 scan workers (plus any injected global floor keys).
-///
-/// Dropping returns any remaining depot-sized scatter blocks back to
-/// [`oracle_region_depot`] via a single batched [`RegionDepot::put_vecs`] call.
 #[derive(Default)]
 struct Pass1PrimBucket {
-    /// Non-empty raw 8-byte key vectors routed to this partition.
-    chunks: Vec<Vec<u64>>,
-    /// Total scattered key count across [`Self::chunks`].
+    /// Non-empty slab spans routed to this partition.
+    spans: Vec<Pass1BucketSpan>,
+    /// Optional injected global top-`K` floor keys (two entries per key).
+    floor_keys: Vec<u64>,
+    /// Total scattered key count across [`Self::spans`] and [`Self::floor_keys`].
     total_len: usize,
 }
 
-impl Drop for Pass1PrimBucket {
-    /// Returns any remaining depot-sized scatter blocks in [`Self::chunks`]
-    /// back to [`oracle_region_depot`] via a single batched
-    /// [`RegionDepot::put_vecs`] call on drop (smaller non-depot floor chunks
-    /// are dropped normally outside the depot lock).
-    ///
-    /// Callers must ensure the governing scan and floor [`FusedReservation`]s
-    /// drop strictly **before** this bucket parks blocks in
-    /// [`oracle_region_depot`] (for example via [`Pass1MergeShared`]'s forward
-    /// struct-field drop order) so no buffer is parked in the depot while still
-    /// charged to an active reservation.
-    fn drop(&mut self) {
-        if self.chunks.is_empty() {
-            return;
-        }
-        oracle_region_depot().put_vecs(std::mem::take(&mut self.chunks));
-    }
-}
-
 impl Pass1PrimBucket {
-    /// Appends a non-empty raw 8-byte key chunk to this partition bucket.
+    /// Appends a non-empty slab span to this partition bucket.
     #[inline]
-    fn push_chunk(&mut self, chunk: Vec<u64>) {
-        if chunk.is_empty() {
+    fn push_span(&mut self, span: Pass1BucketSpan) {
+        if span.len == 0 {
             return;
         }
-        self.total_len = self.total_len.saturating_add(chunk.len());
-        self.chunks.push(chunk);
+        self.total_len = self.total_len.saturating_add(span.len as usize);
+        self.spans.push(span);
+    }
+
+    /// Appends injected floor keys into this partition bucket.
+    #[inline]
+    fn extend_floor_keys(&mut self, keys: &[u64]) {
+        if keys.is_empty() {
+            return;
+        }
+        self.total_len = self.total_len.saturating_add(keys.len());
+        self.floor_keys.extend_from_slice(keys);
     }
 }
 
@@ -886,16 +1046,13 @@ fn grow_pass1_admitted(
 /// single pre-sized [`ReusableU64DupSet`], emitting only keys seen `>= 2`
 /// times into a compact `Vec<u64>` while polling `cancel` every 4,096 keys.
 ///
-/// Callers retain ownership of `buckets` so they can release scan/floor
-/// [`FusedReservation`]s **before** returning consumed blocks to
-/// [`oracle_region_depot`] via [`RegionDepot::put_vecs`].
-///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] on memory exhaustion or
 /// [`DataFusionError::Execution`] on cancellation.
 fn merge_pass1_u64_buckets(
     buckets: &[Pass1PrimBucket],
+    worker_slabs: &[Pass1SlabPool],
     pool: &Arc<dyn MemoryPool>,
     hash_fn: impl Fn(u64) -> u64,
     cancel: &CancellationToken,
@@ -933,22 +1090,31 @@ fn merge_pass1_u64_buckets(
             continue;
         }
         dup_set.reset_for_partition(bucket.total_len);
-        for chunk in &bucket.chunks {
-            for sub in chunk.chunks(CANCEL_POLL_MASK + 1) {
-                if keys_since_cancel_poll > CANCEL_POLL_MASK {
-                    check_cancelled(Some(cancel))?;
-                    keys_since_cancel_poll = 0;
-                }
-                for &key in sub {
-                    if dup_set.insert_with_hash(key, &hash_fn) {
-                        if admitted.len() == admitted.capacity() {
-                            grow_pass1_admitted(&mut admitted, table_bytes, &mut merge_res)?;
-                        }
-                        admitted.push(key);
-                    }
-                }
-                keys_since_cancel_poll = keys_since_cancel_poll.saturating_add(sub.len());
-            }
+        for span in &bucket.spans {
+            let start = span.start as usize;
+            let end = start.saturating_add(span.len as usize);
+            let slice =
+                &worker_slabs[span.worker_idx as usize].slabs[span.slab_idx as usize][start..end];
+            merge_pass1_u64_slice(
+                slice,
+                &mut dup_set,
+                &mut admitted,
+                table_bytes,
+                &mut merge_res,
+                &hash_fn,
+                (cancel, &mut keys_since_cancel_poll),
+            )?;
+        }
+        if !bucket.floor_keys.is_empty() {
+            merge_pass1_u64_slice(
+                &bucket.floor_keys,
+                &mut dup_set,
+                &mut admitted,
+                table_bytes,
+                &mut merge_res,
+                &hash_fn,
+                (cancel, &mut keys_since_cancel_poll),
+            )?;
         }
         eliminated_rows = eliminated_rows.saturating_add(dup_set.eliminated_singletons());
     }
@@ -960,6 +1126,35 @@ fn merge_pass1_u64_buckets(
         eliminated_rows,
         reservation: merge_res,
     })
+}
+
+/// Inserts one contiguous `u64` slice into `dup_set`, pushing newly promoted
+/// duplicates into `admitted` while polling `cancel` every 4,096 keys.
+fn merge_pass1_u64_slice(
+    slice: &[u64],
+    dup_set: &mut ReusableU64DupSet,
+    admitted: &mut Vec<u64>,
+    table_bytes: usize,
+    merge_res: &mut FusedReservation,
+    hash_fn: &impl Fn(u64) -> u64,
+    (cancel, keys_since_cancel_poll): (&CancellationToken, &mut usize),
+) -> DataFusionResult<()> {
+    for sub in slice.chunks(CANCEL_POLL_MASK + 1) {
+        if *keys_since_cancel_poll > CANCEL_POLL_MASK {
+            check_cancelled(Some(cancel))?;
+            *keys_since_cancel_poll = 0;
+        }
+        for &key in sub {
+            if dup_set.insert_with_hash(key, hash_fn) {
+                if admitted.len() == admitted.capacity() {
+                    grow_pass1_admitted(admitted, table_bytes, merge_res)?;
+                }
+                admitted.push(key);
+            }
+        }
+        *keys_since_cancel_poll = keys_since_cancel_poll.saturating_add(sub.len());
+    }
+    Ok(())
 }
 
 /// Combines disjoint Pass-1 primitive merge-worker outputs into the final

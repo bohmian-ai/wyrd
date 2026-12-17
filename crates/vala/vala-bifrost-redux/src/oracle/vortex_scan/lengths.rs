@@ -689,61 +689,6 @@ fn make_length_view(len: u32) -> vortex::array::arrays::varbinview::BinaryView {
     }
 }
 
-/// Stages `values` as a canonical `VarBinViewArray` for front-coded length
-/// decoding, pre-admitting staging memory against `attempt` when `values` is
-/// compressed.
-///
-/// # Errors
-///
-/// Returns `FrontCodedDecodeErr::Vortex` on memory-pool refusal or
-/// decompression failure.
-fn stage_front_coded_lengths_vbv(
-    values: &vortex::array::ArrayRef,
-    exec_ctx: &mut vortex::array::ExecutionCtx,
-    attempt: &VortexAttemptContext,
-) -> Result<
-    (
-        vortex::array::arrays::VarBinViewArray,
-        Option<MemoryReservation>,
-    ),
-    FrontCodedDecodeErr,
-> {
-    use vortex::array::arrays::{VarBinView, VarBinViewArray};
-
-    if let Some(existing) = values.as_opt::<VarBinView>() {
-        return Ok((existing.into_owned(), None));
-    }
-    let n = values.len();
-    let staging_est = usize::try_from(values.nbytes())
-        .unwrap_or(0)
-        .max(n.saturating_mul(std::mem::size_of::<u128>()));
-    let mut staging_res = reserve_execution_before_alloc(
-        attempt,
-        "bifrost-vortex-front-coded-lengths-staging",
-        staging_est,
-        "staging compressed front-coded dictionary for lengths",
-    )
-    .map_err(FrontCodedDecodeErr::Vortex)?;
-    let vbv = values
-        .clone()
-        .execute::<VarBinViewArray>(exec_ctx)
-        .map_err(FrontCodedDecodeErr::Vortex)?;
-    let actual_staging = usize::try_from(vbv.nbytes()).unwrap_or(staging_est);
-    if let Some(ref mut res) = staging_res {
-        let current = res.size();
-        if actual_staging > current {
-            res.try_grow(actual_staging - current).map_err(|err| {
-                FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
-                    "query memory pool exhausted staging compressed front-coded dictionary for lengths: {err}"
-                ))
-            })?;
-        } else if actual_staging < current {
-            res.shrink(current - actual_staging);
-        }
-    }
-    Ok((vbv, staging_res))
-}
-
 /// Summary produced by the single-pass byte-length scan over front-coded
 /// dictionary entries.
 struct FrontCodedByteLengthScan {
@@ -759,31 +704,17 @@ struct FrontCodedByteLengthScan {
     max_entry_len: usize,
 }
 
-/// Resolves the raw encoded bytes of a single `VarBinView` entry.
-#[inline]
-fn encoded_view_bytes<'a>(
-    view: &'a vortex::array::arrays::varbinview::BinaryView,
-    buffers: &'a [&'a [u8]],
-) -> &'a [u8] {
-    if view.is_inlined() {
-        view.as_inlined().value()
-    } else {
-        let vref = view.as_view();
-        &buffers[vref.buffer_index as usize][vref.as_range()]
-    }
-}
-
-/// Walks front-coded `src_views` once to compute byte lengths, emptiness
-/// counts, ASCII fast-path eligibility, and maximum entry length without
-/// expanding strings.
+/// Walks front-coded `cursor` once to compute byte lengths, emptiness counts,
+/// ASCII fast-path eligibility, and maximum entry length without expanding
+/// strings.
 ///
 /// # Errors
 ///
 /// Returns `FrontCodedDecodeErr::FallbackToDefault` if any entry overflows
 /// `u32`, or `FrontCodedDecodeErr::Vortex` on corrupt prefix headers.
 fn scan_front_coded_byte_lengths(
-    src_views: &[vortex::array::arrays::varbinview::BinaryView],
-    buffers: &[&[u8]],
+    cursor: &FrontCodedSliceCursor<'_>,
+    n: usize,
     mask: &vortex::mask::Mask,
     all_valid: bool,
     collect_lengths: bool,
@@ -791,7 +722,7 @@ fn scan_front_coded_byte_lengths(
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
     let mut byte_lengths = if collect_lengths {
-        Vec::with_capacity(src_views.len())
+        Vec::with_capacity(n)
     } else {
         Vec::new()
     };
@@ -801,7 +732,7 @@ fn scan_front_coded_byte_lengths(
     let mut all_ascii = true;
     let mut max_entry_len = 0_usize;
 
-    for (idx, view) in src_views.iter().enumerate() {
+    for idx in 0..n {
         if !all_valid && !mask.value(idx) {
             if collect_lengths {
                 byte_lengths.push(0);
@@ -809,7 +740,11 @@ fn scan_front_coded_byte_lengths(
             prev_len = 0;
             continue;
         }
-        let encoded = encoded_view_bytes(view, buffers);
+        let encoded = cursor.encoded_slice(idx).ok_or_else(|| {
+            FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                "corrupt front-coded dictionary entry at index {idx}"
+            ))
+        })?;
         let (cur_len, payload_for_ascii) = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
             (encoded.len(), encoded)
         } else {
@@ -854,8 +789,8 @@ fn scan_front_coded_byte_lengths(
 /// overflows `u32`, or `FrontCodedDecodeErr::Vortex` on memory-pool refusal or
 /// corrupt prefix headers.
 fn scan_front_coded_char_lengths(
-    src_views: &[vortex::array::arrays::varbinview::BinaryView],
-    buffers: &[&[u8]],
+    cursor: &FrontCodedSliceCursor<'_>,
+    n: usize,
     mask: &vortex::mask::Mask,
     all_valid: bool,
     max_entry_len: usize,
@@ -863,7 +798,6 @@ fn scan_front_coded_char_lengths(
 ) -> Result<Arc<[u32]>, FrontCodedDecodeErr> {
     use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 
-    let n = src_views.len();
     let len_bytes = n.saturating_mul(std::mem::size_of::<u32>());
     let char_alloc_bytes = len_bytes.saturating_add(max_entry_len);
     if let Some(res) = reservation.as_mut() {
@@ -877,14 +811,18 @@ fn scan_front_coded_char_lengths(
     let mut prev_buf = Vec::<u8>::with_capacity(max_entry_len);
     let mut prev_char_len = 0_usize;
 
-    for (idx, view) in src_views.iter().enumerate() {
+    for idx in 0..n {
         if !all_valid && !mask.value(idx) {
             chars.push(0);
             prev_buf.clear();
             prev_char_len = 0;
             continue;
         }
-        let encoded = encoded_view_bytes(view, buffers);
+        let encoded = cursor.encoded_slice(idx).ok_or_else(|| {
+            FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+                "corrupt front-coded dictionary entry at index {idx}"
+            ))
+        })?;
         let cur_chars = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
             prev_buf.clear();
             prev_buf.extend_from_slice(encoded);
@@ -1006,7 +944,7 @@ fn reserve_front_coded_lengths_initial(
 /// `u32` byte length, or `FrontCodedDecodeErr::Vortex` on memory-pool refusal,
 /// decompression failure, or corrupt front-coded stream data.
 fn build_front_coded_lengths(
-    values: &vortex::array::ArrayRef,
+    source: &FrontCodedEncodedSource,
     dtype: &vortex::array::dtype::DType,
     demand: FrontCodedLengthDemand,
     exec_ctx: &mut vortex::array::ExecutionCtx,
@@ -1015,8 +953,7 @@ fn build_front_coded_lengths(
 ) -> Result<CachedFrontCodedLengthsEntry, FrontCodedDecodeErr> {
     use vortex::array::dtype::DType;
 
-    let n = values.len();
-    let (vbv, _staging_res) = stage_front_coded_lengths_vbv(values, exec_ctx, attempt)?;
+    let n = source.len();
     let shared_byte_lengths = existing_byte_lengths.filter(|lens| lens.len() == n);
     let lengths_res = if shared_byte_lengths.is_some() {
         None
@@ -1031,27 +968,22 @@ fn build_front_coded_lengths(
     };
     let (mut reservation, mask_bytes) = reserve_front_coded_lengths_initial(attempt, n)?;
 
-    let mask = vbv
-        .validity()
-        .map_err(FrontCodedDecodeErr::Vortex)?
-        .execute_mask(n, exec_ctx)
+    let mask = source
+        .validity_mask(exec_ctx)
         .map_err(FrontCodedDecodeErr::Vortex)?;
     let all_valid = mask.all_true();
     if all_valid && let Some(ref mut res) = reservation {
         res.shrink(mask_bytes.min(res.size()));
     }
 
-    let src_views = vbv.views();
-    let host_buffers: Vec<_> = vbv
-        .data_buffers()
-        .iter()
-        .map(BufferHandle::as_host)
-        .collect();
-    let buffer_slices: Vec<&[u8]> = host_buffers.iter().map(AsRef::as_ref).collect();
-
+    let cursor = source.cursor().ok_or_else(|| {
+        FrontCodedDecodeErr::Vortex(vortex::error::vortex_err!(
+            "unsupported front-coded offset encoding"
+        ))
+    })?;
     let scan = scan_front_coded_byte_lengths(
-        src_views,
-        &buffer_slices,
+        &cursor,
+        n,
         &mask,
         all_valid,
         shared_byte_lengths.is_none(),
@@ -1063,8 +995,8 @@ fn build_front_coded_lengths(
     };
     let char_lengths = if !scan.all_ascii && matches!(dtype, DType::Utf8(_)) {
         Some(scan_front_coded_char_lengths(
-            src_views,
-            &buffer_slices,
+            &cursor,
+            n,
             &mask,
             all_valid,
             scan.max_entry_len,

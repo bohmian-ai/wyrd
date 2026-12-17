@@ -808,23 +808,36 @@ fn populate_pass1_i64_scatter_workers(
 fn drain_pass1_i64_workers_to_buckets(
     workers: Vec<Pass1WorkerState>,
     num_partitions: usize,
-) -> (Vec<Pass1PrimBucket>, Vec<FusedReservation>, usize) {
+) -> (
+    Vec<Pass1PrimBucket>,
+    Vec<Pass1SlabPool>,
+    Vec<FusedReservation>,
+    usize,
+) {
     let mut buckets: Vec<Pass1PrimBucket> = (0..num_partitions)
         .map(|_| Pass1PrimBucket::default())
         .collect();
+    let mut worker_slabs = Vec::with_capacity(workers.len());
     let mut scan_reservations = Vec::with_capacity(workers.len());
     let mut total_scattered_entries = 0usize;
-    for ws in workers {
+    for (w_idx, ws) in workers.into_iter().enumerate() {
         let Pass1WorkerState::I64(scatter) = ws else {
             panic!("expected Pass1WorkerState::I64");
         };
+        let w_u32 = u32::try_from(w_idx).expect("worker idx fits in u32");
         for (p, mut shard) in scatter.shards.into_iter().enumerate() {
             total_scattered_entries += shard.total_len();
-            shard.drain_into_bucket(&mut buckets[p]);
+            shard.drain_into_bucket(w_u32, &mut buckets[p]);
         }
+        worker_slabs.push(scatter.slabs);
         scan_reservations.push(scatter.reservation);
     }
-    (buckets, scan_reservations, total_scattered_entries)
+    (
+        buckets,
+        worker_slabs,
+        scan_reservations,
+        total_scattered_entries,
+    )
 }
 
 /// Non-cheatable proof for Requirement 5(b): Pass-1 raw key-word scatter
@@ -835,7 +848,7 @@ fn drain_pass1_i64_workers_to_buckets(
 fn pass1_raw_scatter_single_owner_hash() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
     let (workers, total_expected_entries) = populate_pass1_i64_scatter_workers(4, 4, &pool);
-    let (buckets, scan_reservations, total_scattered_entries) =
+    let (buckets, worker_slabs, scan_reservations, total_scattered_entries) =
         drain_pass1_i64_workers_to_buckets(workers, 4);
     assert_eq!(
         total_scattered_entries, total_expected_entries,
@@ -847,6 +860,7 @@ fn pass1_raw_scatter_single_owner_hash() {
     let non_empty: Vec<Pass1PrimBucket> = buckets.into_iter().filter(|b| b.total_len > 0).collect();
     let out = merge_pass1_u64_buckets(
         &non_empty,
+        &worker_slabs,
         &pool,
         |v: u64| {
             actual_hash_invocations.fetch_add(1, AtomicOrdering::Relaxed);
@@ -856,11 +870,7 @@ fn pass1_raw_scatter_single_owner_hash() {
     )
     .expect("merge worker");
     drop(scan_reservations);
-    oracle_region_depot().put_vecs(
-        non_empty
-            .into_iter()
-            .flat_map(|mut b| std::mem::take(&mut b.chunks)),
-    );
+    drop(worker_slabs);
     // Key `0` is tracked out-of-band without hashing, so `mix_u64` is
     // invoked once per non-zero scattered entry (zero resize recomputation).
     assert!(

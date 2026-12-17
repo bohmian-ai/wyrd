@@ -387,10 +387,11 @@ impl<'a> OwnerFold<'a> {
             key_lo: i64::MAX,
             key_hi: i64::MIN,
         };
-        let table_dirty_words = if table_dirty || region.take_table_needs_zero() {
-            usize::MAX
+        let region_dirty = region.take_table_dirty_words();
+        let table_dirty_words = if table_dirty {
+            region.initialized_table_words()
         } else {
-            0
+            region_dirty
         };
 
         let (dense, round2_t1, round2_pbits) = if plan.is_two_round() && !group_colocated {
@@ -403,6 +404,9 @@ impl<'a> OwnerFold<'a> {
             let state = open_round2_t1(slices.round2, &plan, layout.round2_hot_bytes())?;
             let pbits = state.geo.pbits;
             (dense, Some(state), pbits)
+        } else if layout.table_byte_offset() == layout.result_bytes() {
+            header.write_to(region.header_slice_mut());
+            (None, None, 0)
         } else {
             let slices = region.split_active_round1(0);
             header.write_to(slices.result);
@@ -640,36 +644,40 @@ impl<'a> OwnerFold<'a> {
         #[cfg(test)]
         poll.set_trip_after_polls(self.exec.sort_trip_polls);
 
-        let used_words = {
-            let slices = self.exec.region.split_active_round1(0);
-            let key_cmp = &self.exec.key_tie_cmp;
-            self.exec.header.write_to(slices.result);
-            match self.plan.result {
-                ResultForm::Runs => {
-                    if self.exec.header.total_bytes == 0 {
-                        OWNER_HDR_BYTES / 8
-                    } else {
-                        (RUN_OFF + usize::try_from(self.exec.header.total_bytes).unwrap_or(0)) / 8
-                    }
+        let used_words = match self.plan.result {
+            ResultForm::Runs => {
+                self.exec
+                    .header
+                    .write_to(self.exec.region.header_slice_mut());
+                if self.exec.header.total_bytes == 0 {
+                    OWNER_HDR_BYTES / 8
+                } else {
+                    (RUN_OFF + usize::try_from(self.exec.header.total_bytes).unwrap_or(0)) / 8
                 }
-                ResultForm::CountTopK { count_slot, .. } => {
-                    let cfg = CountTopConfig {
-                        desc: acc_desc,
-                        count_slot,
-                        key_cmp,
-                    };
-                    sort_count_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
-                    OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
-                }
-                #[cfg(test)]
-                ResultForm::KeyTopK { .. } => {
-                    let cfg = KeyTopConfig {
-                        desc: acc_desc,
-                        key_cmp,
-                    };
-                    sort_key_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
-                    OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
-                }
+            }
+            ResultForm::CountTopK { count_slot, .. } => {
+                let slices = self.exec.region.split_active_round1(0);
+                let key_cmp = &self.exec.key_tie_cmp;
+                self.exec.header.write_to(slices.result);
+                let cfg = CountTopConfig {
+                    desc: acc_desc,
+                    count_slot,
+                    key_cmp,
+                };
+                sort_count_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
+                OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
+            }
+            #[cfg(test)]
+            ResultForm::KeyTopK { .. } => {
+                let slices = self.exec.region.split_active_round1(0);
+                let key_cmp = &self.exec.key_tie_cmp;
+                self.exec.header.write_to(slices.result);
+                let cfg = KeyTopConfig {
+                    desc: acc_desc,
+                    key_cmp,
+                };
+                sort_key_topk(slices.result, self.exec.header.len as usize, cfg, &mut poll)?;
+                OWNER_HDR_BYTES / 8 + (self.exec.header.len as usize) * rw
             }
         };
         #[cfg(test)]
@@ -2251,11 +2259,19 @@ fn acquire_recovery_region<I>(
     plan: &OwnerPlan,
     region_bytes: &mut usize,
     floor_bytes: usize,
+    max_share: usize,
 ) -> DataFusionResult<(OwnerRegion, bool)> {
-    if let Some(prev) = ctx.reusable_region.borrow_mut().take()
-        && let Ok(reused) = prev.try_reopen_reusing(*region_bytes, plan)
-    {
-        return Ok((reused, true));
+    if let Some(prev) = ctx.reusable_region.borrow_mut().take() {
+        let reopen_bytes =
+            if *region_bytes > prev.reserved_bytes() && !matches!(plan.result, ResultForm::Runs) {
+                (*region_bytes).max(prev.reserved_bytes().saturating_mul(2).min(max_share))
+            } else {
+                *region_bytes
+            };
+        if let Ok(reused) = prev.try_reopen_reusing(reopen_bytes, plan) {
+            *region_bytes = reopen_bytes;
+            return Ok((reused, true));
+        }
     }
     let region = open_recovery_region(ctx.label, plan, region_bytes, floor_bytes, ctx.pool)?;
     Ok((region, false))
@@ -2397,7 +2413,7 @@ fn fold_batch_with_recovery<I: PartitionInput>(
     loop {
         check_cancel(ctx.cancel)?;
         let (region, reused) =
-            match acquire_recovery_region(ctx, plan, &mut region_bytes, floor_bytes) {
+            match acquire_recovery_region(ctx, plan, &mut region_bytes, floor_bytes, share) {
                 Ok(pair) => pair,
                 Err(DataFusionError::ResourcesExhausted(msg)) => {
                     if parts.len() > 1 {

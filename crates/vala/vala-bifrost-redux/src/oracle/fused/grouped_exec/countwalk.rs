@@ -243,6 +243,7 @@ struct LocalCodeCounter {
     id_key: (u8, usize, usize),
     dict_len: usize,
     is_dense: bool,
+    sparse_flush_codes: usize,
     touched: Vec<u32>,
     sparse_counts: HashMap<u32, u64, std::hash::BuildHasherDefault<CodeMixHasher>>,
     dense_counts: Vec<u64>,
@@ -255,6 +256,7 @@ impl LocalCodeCounter {
             id_key: (u8::MAX, 0, 0),
             dict_len: 0,
             is_dense: false,
+            sparse_flush_codes: COUNTWALK_SPARSE_FLUSH_CODES,
             touched: Vec::new(),
             sparse_counts: HashMap::with_hasher(std::hash::BuildHasherDefault::default()),
             dense_counts: Vec::new(),
@@ -281,6 +283,7 @@ impl LocalCodeCounter {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `derived_res` refuses
     /// buffer growth.
+    #[cfg(test)]
     fn reset_for_dict(
         &mut self,
         id_key: (u8, usize, usize),
@@ -646,7 +649,7 @@ impl CountWalkWorkerState<'_> {
         if let Some(existing) = self.seen_dicts.get(&id_key) {
             return Ok(Some((id_key, existing.clone())));
         }
-        let allow_fp_only = self.shared.spec.key_expr.is_none();
+        let allow_fp_only = true;
         let Some(dict_slice) = resolve_dict_values_slice(
             values,
             &mut self.ctx,
@@ -840,9 +843,7 @@ impl CountWalkWorkerState<'_> {
                     ancestors,
                 } => {
                     if !self.try_consume_dict_span(&values, codes_span.clone(), &ancestors)? {
-                        let real_values =
-                            crate::oracle::vortex_scan::extract_front_coded_fingerprints(&values)
-                                .map_or(values, |fp_entry| fp_entry.raw_encoded().clone());
+                        let real_values = decode_fp_entry_for_arrow(values, &mut self.ctx)?;
                         let fallback_arr = DictArray::try_new(codes_span, real_values)
                             .map_err(|e| DataFusionError::External(Box::new(e)))?
                             .into_array();
@@ -852,9 +853,7 @@ impl CountWalkWorkerState<'_> {
                 UnwrappedDictLeaf::NonDict { leaf, ancestors } => {
                     self.decline_counts
                         .record(CountWalkDeclineReason::UnsupportedEncoding);
-                    let real_leaf =
-                        crate::oracle::vortex_scan::extract_front_coded_fingerprints(&leaf)
-                            .map_or(leaf, |fp_entry| fp_entry.raw_encoded().clone());
+                    let real_leaf = decode_fp_entry_for_arrow(leaf, &mut self.ctx)?;
                     self.consume_arrow_column_from_vortex(real_leaf, &ancestors)?;
                 }
             }
@@ -1171,6 +1170,11 @@ impl CountWalkWorkerState<'_> {
             check_cw_cancel(self.shared.cancel.as_ref())?;
             if use_borrowed {
                 self.flush_borrowed_live_code_chunk(id_key, entry, live, pred, has_derived)?;
+                entry.flushes_done = self
+                    .seen_dicts
+                    .get(&id_key)
+                    .map_or(entry.flushes_done, |s| s.flushes_done)
+                    .max(1);
                 continue;
             }
             let cur_flushes = self.seen_dicts.get(&id_key).map_or(entry.flushes_done, |s| s.flushes_done);

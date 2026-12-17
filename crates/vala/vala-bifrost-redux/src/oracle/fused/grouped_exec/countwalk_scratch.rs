@@ -1553,38 +1553,19 @@ fn flush_derived_buckets(
     Ok(())
 }
 
-/// One locally collapsed fingerprint group record waiting to enter `T1`.
-#[derive(Clone, Copy)]
-struct LocalFpEntry {
-    fp: [u64; 2],
-    part_id: u32,
-    code: u32,
-    count: u64,
-}
-
 /// Worker-local scratch buffer for [`FrontLightWorkerState`] local code draining.
 struct LocalFrontLightFpFold {
-    rows: Vec<LocalFpEntry>,
     tmp_buf: Vec<u8>,
 }
 
 impl LocalFrontLightFpFold {
     /// Creates an empty [`LocalFrontLightFpFold`].
     fn new() -> Self {
-        Self {
-            rows: Vec::new(),
-            tmp_buf: Vec::new(),
-        }
-    }
-
-    /// Clears rows while retaining backing capacity.
-    fn clear(&mut self) {
-        self.rows.clear();
+        Self { tmp_buf: Vec::new() }
     }
 
     /// Releases all retained memory.
     fn release(&mut self) {
-        self.rows = Vec::new();
         self.tmp_buf = Vec::new();
     }
 }
@@ -1624,9 +1605,9 @@ impl DerivedCodeCacheEntry {
 }
 
 /// Sparse page-table per dictionary allocating `16 KiB` pages lazily only for
-/// touched `512`-code ranges, avoiding per-code hashing and rehashing.
+/// touched `512`-code ranges, backed by [`RegionDepot`] reusable slabs.
 struct PagedSparseDictTable {
-    pages: Vec<Option<Box<[DerivedCodeCacheEntry]>>>,
+    pages: Vec<Option<Vec<DerivedCodeCacheEntry>>>,
     allocated_pages: usize,
     frozen: bool,
 }
@@ -1656,7 +1637,13 @@ impl PagedSparseDictTable {
         self.frozen
     }
 
-    /// Cold page allocation and insertion governed by `budget`.
+    /// Drains all allocated `16 KiB` slabs into `out` for [`RegionDepot`] reuse.
+    fn drain_pages_into(&mut self, out: &mut Vec<Vec<DerivedCodeCacheEntry>>) {
+        out.extend(self.pages.iter_mut().filter_map(Option::take));
+        self.allocated_pages = 0;
+    }
+
+    /// Cold page checkout/allocation and insertion governed by `budget`.
     #[cold]
     #[inline(never)]
     fn insert_alloc_page(
@@ -1684,15 +1671,11 @@ impl PagedSparseDictTable {
             self.frozen = true;
             return;
         }
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(SPARSE_PAGE_LEN).is_err() {
-            budget.sync();
-            self.frozen = true;
-            return;
-        }
+        let mut buf = crate::oracle::memory::oracle_region_depot()
+            .take_vec_bounded::<DerivedCodeCacheEntry>(SPARSE_PAGE_LEN, SPARSE_PAGE_BYTES);
         buf.resize(SPARSE_PAGE_LEN, DerivedCodeCacheEntry::EMPTY);
         buf[entry.rep_code as usize & SPARSE_PAGE_MASK] = entry;
-        self.pages[page_idx] = Some(buf.into_boxed_slice());
+        self.pages[page_idx] = Some(buf);
         self.allocated_pages = self.allocated_pages.saturating_add(1);
         budget.slots_bytes = budget.slots_bytes.saturating_add(SPARSE_PAGE_BYTES);
         budget.sync();
@@ -1702,7 +1685,7 @@ impl PagedSparseDictTable {
         let dir = self
             .pages
             .capacity()
-            .saturating_mul(size_of::<Option<Box<[DerivedCodeCacheEntry]>>>());
+            .saturating_mul(size_of::<Option<Vec<DerivedCodeCacheEntry>>>());
         (dir, self.allocated_pages.saturating_mul(SPARSE_PAGE_BYTES))
     }
 }
@@ -1730,18 +1713,26 @@ impl DerivedCacheBudget {
 /// Dictionary cache key including `VarBinView` validity and backing-buffer identity.
 type DictCacheKey = (u8, usize, usize, usize);
 
-/// Drops inactive cached dictionaries to reclaim budget for the active dictionary.
+/// Parks drained `16 KiB` page slabs back into [`RegionDepot`].
+fn park_recycled_pages(recycled: Vec<Vec<DerivedCodeCacheEntry>>) {
+    if !recycled.is_empty() {
+        crate::oracle::memory::oracle_region_depot().put_vecs(recycled);
+    }
+}
+
+/// Drops inactive cached dictionaries, returning slabs to [`RegionDepot`].
 fn evict_inactive_dicts(
     inactive: &mut HashMap<DictCacheKey, PagedSparseDictTable>,
     budget: &mut DerivedCacheBudget,
 ) {
-    let (mut freed_dir, mut freed_slots) = (0_usize, 0_usize);
-    for t in inactive.values() {
+    let (mut freed_dir, mut freed_slots, mut recycled) = (0_usize, 0_usize, Vec::new());
+    for mut t in inactive.drain().map(|(_, v)| v) {
         let (d, s) = t.byte_sizes();
         freed_dir = freed_dir.saturating_add(d);
         freed_slots = freed_slots.saturating_add(s);
+        t.drain_pages_into(&mut recycled);
     }
-    inactive.clear();
+    park_recycled_pages(recycled);
     inactive.shrink_to_fit();
     budget.dir_bytes = budget.dir_bytes.saturating_sub(freed_dir);
     budget.slots_bytes = budget.slots_bytes.saturating_sub(freed_slots);
@@ -1794,7 +1785,7 @@ impl DerivedDictCodeCache {
     }
 
     fn stash_active(&mut self) {
-        let Some((old_key, old_table)) = self.active.take() else {
+        let Some((old_key, mut old_table)) = self.active.take() else {
             return;
         };
         if self.dicts.len() >= self.dicts.capacity() {
@@ -1811,6 +1802,9 @@ impl DerivedDictCodeCache {
                 || self.dicts.try_reserve(1).is_err()
             {
                 let (d, s) = old_table.byte_sizes();
+                let mut recycled = Vec::new();
+                old_table.drain_pages_into(&mut recycled);
+                park_recycled_pages(recycled);
                 self.budget.dir_bytes = self.budget.dir_bytes.saturating_sub(d);
                 self.budget.slots_bytes = self.budget.slots_bytes.saturating_sub(s);
                 self.budget.sync();
@@ -1829,61 +1823,51 @@ impl DerivedDictCodeCache {
         id_key: DictCacheKey,
         dict_len: usize,
     ) -> Option<ActiveDictCacheHandle<'_>> {
+        use crate::oracle::memory::{REGION_MIN, RegionDepot, oracle_region_depot};
+
         if dict_len == 0 {
             return None;
         }
-        let is_active = self.active.as_ref().is_some_and(|(k, _)| *k == id_key);
-        if !is_active {
+        if self.active.as_ref().is_none_or(|(k, _)| *k != id_key) {
             self.stash_active();
             if let Some(existing) = self.dicts.remove(&id_key) {
                 self.active = Some((id_key, existing));
             } else {
                 let num_pages = dict_len.div_ceil(SPARSE_PAGE_LEN);
-                let dir_bytes = num_pages
-                    .saturating_mul(size_of::<Option<Box<[DerivedCodeCacheEntry]>>>());
+                let dir_bytes = num_pages.saturating_mul(size_of::<Option<Vec<DerivedCodeCacheEntry>>>());
                 if dir_bytes > MAX_SPARSE_DIR_BYTES {
                     return None;
                 }
-                if self.budget.current_bytes().saturating_add(dir_bytes)
-                    > MAX_DERIVED_DICT_CACHE_BYTES
+                let dir_admit = if dir_bytes >= REGION_MIN { RegionDepot::region_bytes(dir_bytes) } else { dir_bytes };
+                if self.budget.current_bytes().saturating_add(dir_admit) > MAX_DERIVED_DICT_CACHE_BYTES
                     && !self.dicts.is_empty()
                 {
                     evict_inactive_dicts(&mut self.dicts, &mut self.budget);
                 }
-                let est_total = self.budget.current_bytes().saturating_add(dir_bytes);
-                if est_total > MAX_DERIVED_DICT_CACHE_BYTES
-                    || self.budget.res.try_grow_to(est_total).is_err()
-                {
+                let est_total = self.budget.current_bytes().saturating_add(dir_admit);
+                if est_total > MAX_DERIVED_DICT_CACHE_BYTES || self.budget.res.try_grow_to(est_total).is_err() {
                     self.budget.sync();
                     return None;
                 }
-                let mut pages = Vec::new();
-                if pages.try_reserve_exact(num_pages).is_err() {
-                    self.budget.sync();
-                    return None;
-                }
+                let mut pages = if dir_bytes >= REGION_MIN {
+                    oracle_region_depot().take_vec_bounded(num_pages, dir_admit)
+                } else {
+                    let mut v = Vec::new();
+                    if v.try_reserve_exact(num_pages).is_err() {
+                        self.budget.sync();
+                        return None;
+                    }
+                    v
+                };
                 pages.resize_with(num_pages, || None);
-                let actual_dir = pages
-                    .capacity()
-                    .saturating_mul(size_of::<Option<Box<[DerivedCodeCacheEntry]>>>());
+                let actual_dir = pages.capacity().saturating_mul(size_of::<Option<Vec<DerivedCodeCacheEntry>>>());
                 self.budget.dir_bytes = self.budget.dir_bytes.saturating_add(actual_dir);
                 self.budget.sync();
-                self.active = Some((
-                    id_key,
-                    PagedSparseDictTable {
-                        pages,
-                        allocated_pages: 0,
-                        frozen: false,
-                    },
-                ));
+                self.active = Some((id_key, PagedSparseDictTable { pages, allocated_pages: 0, frozen: false }));
             }
         }
         let active_table = &mut self.active.as_mut()?.1;
-        Some(ActiveDictCacheHandle {
-            table: active_table,
-            budget: &mut self.budget,
-            inactive: &mut self.dicts,
-        })
+        Some(ActiveDictCacheHandle { table: active_table, budget: &mut self.budget, inactive: &mut self.dicts })
     }
 
     #[cfg(test)]
@@ -1907,13 +1891,23 @@ impl DerivedDictCodeCache {
     }
 
     fn clear(&mut self) {
-        self.active = None;
-        self.dicts.clear();
+        let mut recycled = Vec::new();
+        if let Some((_, mut active)) = self.active.take() {
+            active.drain_pages_into(&mut recycled);
+        }
+        for mut t in self.dicts.drain().map(|(_, v)| v) {
+            t.drain_pages_into(&mut recycled);
+        }
+        park_recycled_pages(recycled);
         self.dicts.shrink_to_fit();
-        self.budget.dir_bytes = 0;
-        self.budget.slots_bytes = 0;
-        self.budget.map_bytes = 0;
+        (self.budget.dir_bytes, self.budget.slots_bytes, self.budget.map_bytes) = (0, 0, 0);
         self.budget.sync();
+    }
+}
+
+impl Drop for DerivedDictCodeCache {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -1924,9 +1918,7 @@ fn cache_insert_active(active: &mut Option<ActiveDictCacheHandle<'_>>, entry: De
         return;
     };
     if !handle.table.try_insert_hot(entry) {
-        handle
-            .table
-            .insert_alloc_page(entry, handle.budget, handle.inactive);
+        handle.table.insert_alloc_page(entry, handle.budget, handle.inactive);
     }
 }
 
@@ -1957,15 +1949,8 @@ fn cache_miss_valid(
     if active_cache.is_some()
         && let Ok(orig_len_u32) = u32::try_from(code_len)
     {
-        cache_insert_active(
-            active_cache,
-            DerivedCodeCacheEntry {
-                fp,
-                orig_len_u32,
-                rep_code: code,
-                predicate_pass: DerivedCodeCacheEntry::STATE_VALID,
-            },
-        );
+        let entry = DerivedCodeCacheEntry { fp, orig_len_u32, rep_code: code, predicate_pass: DerivedCodeCacheEntry::STATE_VALID };
+        cache_insert_active(active_cache, entry);
     }
 }
 
@@ -2148,6 +2133,31 @@ impl LocalCodeCounter {
         live_bytes: usize,
         derived_res: &mut FusedReservation,
     ) -> DataFusionResult<()> {
+        self.reset_for_dict_inner(id_key, dict_len, COUNTWALK_SPARSE_FLUSH_CODES, live_bytes, derived_res)
+    }
+
+    /// Prepares [`LocalCodeCounter`] for `(id_key, dict_len)`, expanding sparse
+    /// capacity up to `preferred_sparse` when admitted, or falling back to
+    /// [`COUNTWALK_SPARSE_FLUSH_CODES`] under memory pressure.
+    fn reset_for_dict_with_sparse_cap(
+        &mut self,
+        id_key: (u8, usize, usize),
+        dict_len: usize,
+        preferred_sparse: usize,
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<()> {
+        self.reset_for_dict_inner(id_key, dict_len, preferred_sparse, 0, res)
+    }
+
+    /// Shared dictionary reset charging `dense_counts`, `touched`, and `sparse_counts`.
+    fn reset_for_dict_inner(
+        &mut self,
+        id_key: (u8, usize, usize),
+        dict_len: usize,
+        preferred_sparse: usize,
+        live_bytes: usize,
+        derived_res: &mut FusedReservation,
+    ) -> DataFusionResult<()> {
         use crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN;
 
         self.id_key = id_key;
@@ -2156,70 +2166,57 @@ impl LocalCodeCounter {
         let cur_sparse = crate::oracle::fused::grouped_exec::hash_map_cap_bytes(&self.sparse_counts);
         if self.is_dense && (self.dense_counts.len() < dict_len || self.touched.capacity() < dict_len)
         {
-            let need_dense = self
-                .dense_counts
-                .capacity()
-                .max(dict_len)
-                .saturating_mul(size_of::<u64>());
-            let need_touched = self
-                .touched
-                .capacity()
-                .max(dict_len)
-                .saturating_mul(size_of::<u32>());
-            let need_total = need_dense
-                .saturating_add(need_touched)
-                .saturating_add(cur_sparse)
-                .saturating_add(live_bytes);
+            let need_dense = self.dense_counts.capacity().max(dict_len).saturating_mul(size_of::<u64>());
+            let need_touched = self.touched.capacity().max(dict_len).saturating_mul(size_of::<u32>());
+            let need_total = need_dense.saturating_add(need_touched).saturating_add(cur_sparse).saturating_add(live_bytes);
             derived_res.try_grow_to(need_total)?;
             if self.dense_counts.len() < dict_len {
-                self.dense_counts
-                    .try_reserve_exact(dict_len - self.dense_counts.len())
-                    .map_err(|e| {
-                        DataFusionError::ResourcesExhausted(format!(
-                            "dense code counter alloc failed: {e}"
-                        ))
-                    })?;
+                self.dense_counts.try_reserve_exact(dict_len - self.dense_counts.len()).map_err(|e| {
+                    DataFusionError::ResourcesExhausted(format!("dense code counter alloc failed: {e}"))
+                })?;
                 self.dense_counts.resize(dict_len, 0);
             }
             if self.touched.capacity() < dict_len {
-                self.touched
-                    .try_reserve_exact(dict_len - self.touched.len())
-                    .map_err(|e| {
-                        DataFusionError::ResourcesExhausted(format!(
-                            "dense touched counter alloc failed: {e}"
-                        ))
-                    })?;
+                self.touched.try_reserve_exact(dict_len - self.touched.len()).map_err(|e| {
+                    DataFusionError::ResourcesExhausted(format!("dense touched counter alloc failed: {e}"))
+                })?;
             }
             let actual = self.counter_backing_bytes().saturating_add(live_bytes);
             derived_res.sync_exact(actual)?;
-        } else if !self.is_dense && self.sparse_counts.capacity() == 0 {
-            let est_buckets = COUNTWALK_SPARSE_FLUSH_CODES
-                .saturating_mul(8)
-                .div_ceil(7)
-                .next_power_of_two()
-                .max(8);
-            let est_sparse = est_buckets.saturating_mul(size_of::<(u32, u64)>().saturating_add(1));
-            let cur_dense_touched = self
-                .dense_counts
-                .capacity()
-                .saturating_mul(size_of::<u64>())
-                .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()));
-            derived_res.try_grow_to(
-                cur_dense_touched
-                    .saturating_add(est_sparse)
-                    .saturating_add(live_bytes),
-            )?;
-            self.sparse_counts
-                .try_reserve(COUNTWALK_SPARSE_FLUSH_CODES)
-                .map_err(|e| {
-                    DataFusionError::ResourcesExhausted(format!(
-                        "sparse code counter alloc failed: {e}"
-                    ))
-                })?;
-            let actual = self.counter_backing_bytes().saturating_add(live_bytes);
-            derived_res.sync_exact(actual)?;
+        } else if !self.is_dense {
+            let target = preferred_sparse.max(COUNTWALK_SPARSE_FLUSH_CODES);
+            if self.sparse_counts.capacity() >= target
+                || (target > COUNTWALK_SPARSE_FLUSH_CODES
+                    && self
+                        .reserve_sparse_codes(target, live_bytes, derived_res)
+                        .is_ok())
+            {
+                self.sparse_flush_codes = target;
+            } else if self.sparse_counts.capacity() == 0 {
+                self.reserve_sparse_codes(COUNTWALK_SPARSE_FLUSH_CODES, live_bytes, derived_res)?;
+                self.sparse_flush_codes = COUNTWALK_SPARSE_FLUSH_CODES;
+            }
         }
         Ok(())
+    }
+
+    /// Reserves `sparse_counts` for `target_codes` live entries under `derived_res`.
+    fn reserve_sparse_codes(
+        &mut self,
+        target_codes: usize,
+        live_bytes: usize,
+        derived_res: &mut FusedReservation,
+    ) -> DataFusionResult<()> {
+        let est_buckets = target_codes.saturating_mul(8).div_ceil(7).next_power_of_two().max(8);
+        let est_sparse = est_buckets.saturating_mul(size_of::<(u32, u64)>().saturating_add(1));
+        let cur_dt = self.dense_counts.capacity().saturating_mul(size_of::<u64>())
+            .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()));
+        derived_res.try_grow_to(cur_dt.saturating_add(est_sparse).saturating_add(live_bytes))?;
+        self.sparse_counts.try_reserve(target_codes.saturating_sub(self.sparse_counts.len())).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("sparse code counter alloc failed: {e}"))
+        })?;
+        let actual = self.counter_backing_bytes().saturating_add(live_bytes);
+        derived_res.sync_exact(actual)
     }
 
     /// Initializes a bounded streaming drain cursor over live entries.

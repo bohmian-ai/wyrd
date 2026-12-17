@@ -472,18 +472,14 @@ fn build_cold_segment_zero_copy_adapter(
     }
 
     let session = bifrost_session(laned_vortex_runtime());
-    let reads: Arc<dyn VortexReadAt> = Arc::new(StaleMarkingReads {
-        inner: Arc::new(ObjectStoreReadAt::new_with_allocator(
-            store,
-            path.clone(),
-            session.handle(),
-            session.allocator(),
-        )),
-        ranges: Some(Arc::clone(&cache)),
-        cache_writes: true,
-        path_hash: *blake3::hash(path.as_ref().as_bytes()).as_bytes(),
-        counters: None,
-    });
+    let reads: Arc<dyn VortexReadAt> = Arc::new(StaleMarkingReads::for_store(
+        store,
+        path,
+        session.handle(),
+        Some(Arc::clone(&cache)),
+        true,
+        None,
+    ));
 
     Arc::new(SegmentCacheSourceAdapter::new(
         Arc::new(CachedSegments {
@@ -1786,4 +1782,78 @@ async fn prepared_index_ptype_dispatch_and_unsigned_sum_exceeding_i64_max() {
         Some(i128::from(u64::MAX) + 15),
         "u64 sum exceeding u64::MAX must extract exact i128 via sum_i128"
     );
+}
+
+/// Verifies `StaleMarkingReads` disables coalescing for local filesystem
+/// stores (including wrapped stores) while keeping `CoalesceConfig::object_storage()`
+/// intact for stream-backed remote stores (`InMemory`), and verifies both
+/// uncoalesced zero-copy admission and coalesced sub-slice isolation over
+/// `GetResultPayload::Stream`.
+#[tokio::test]
+async fn stale_marking_reads_coalesce_policy_by_backend_and_stream_adoption() {
+    use object_store::limit::LimitStore;
+    use object_store::local::LocalFileSystem;
+    use object_store::memory::InMemory;
+    use vortex::io::CoalesceConfig;
+    use vortex::io::segments::{FileSegmentSource, RequestMetrics, SegmentLocation};
+    use vortex::layout::segments::SegmentCacheSourceAdapter;
+    use vortex::metrics::DefaultMetricsRegistry;
+
+    let session = bifrost_session(laned_vortex_runtime());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let local_raw: Arc<dyn ObjectStore> =
+        Arc::new(LocalFileSystem::new_with_prefix(dir.path()).expect("local"));
+    let local_limited: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(
+        LocalFileSystem::new_with_prefix(dir.path()).expect("local"),
+        16,
+    ));
+    let local_logged: Arc<dyn ObjectStore> = Arc::new(LoggedStore {
+        inner: Arc::clone(&local_limited),
+        log: Arc::new(ReadLog::default()),
+    });
+    let path = Path::from("tenant/policy_check.vortex");
+    for store in [local_raw, local_limited, local_logged] {
+        let reads = StaleMarkingReads::for_store(store, &path, session.handle(), None, false, None);
+        assert!(reads.coalesce_config().is_none());
+    }
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let cache = Arc::new(RangeCache::new(1 << 20, oracle.metadata()));
+    let mem: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(InMemory::new(), 16));
+    let payload = vec![0x3C_u8; 16 * 1024];
+    mem.put(&path, Bytes::from(payload).into()).await.expect("put");
+    let mem_reads = StaleMarkingReads::for_store(
+        Arc::clone(&mem),
+        &path,
+        session.handle(),
+        Some(Arc::clone(&cache)),
+        true,
+        None,
+    );
+    let expected = CoalesceConfig::object_storage();
+    let actual = mem_reads.coalesce_config().expect("stream store coalesces");
+    assert_eq!((actual.distance, actual.max_size), (expected.distance, expected.max_size));
+
+    let seg_src = Arc::new(SegmentCacheSourceAdapter::new(
+        cached_segments_for_test(Arc::clone(&cache), &path),
+        Arc::new(FileSegmentSource::open(
+            Arc::from([
+                SegmentLocation { offset: 0, length: 512, alignment: Alignment::new(64) },
+                SegmentLocation { offset: 8_192, length: 512, alignment: Alignment::new(64) },
+                SegmentLocation { offset: 12_288, length: 4_096, alignment: Alignment::new(64) },
+            ]),
+            Arc::new(mem_reads),
+            session.handle(),
+            RequestMetrics::new(&DefaultMetricsRegistry::default(), Vec::new()),
+        )),
+    ));
+    let (r0, r1) = tokio::join!(seg_src.request(SegmentId::from(0)), seg_src.request(SegmentId::from(1)));
+    assert_eq!((r0.expect("seg 0").len(), r1.expect("seg 1").len()), (512, 512));
+    assert_eq!(cache.aligned_copy_count(), 2);
+    let r2 = seg_src.request(SegmentId::from(2)).await.expect("seg 2");
+    assert_eq!(r2.len(), 4_096);
+    assert_eq!(cache.aligned_copy_count(), 2);
+    assert!(cache.total_bytes() <= 512 + 512 + 4_096 + 1_024);
+    drop((r2, seg_src));
+    cache.clear_for_test();
 }

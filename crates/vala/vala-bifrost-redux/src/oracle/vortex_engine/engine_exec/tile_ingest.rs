@@ -59,6 +59,7 @@ impl Default for RunEndTileBuf {
 }
 
 /// Per-tile decoded column view across `[0..tile_len)`.
+#[derive(Clone, Copy)]
 pub(super) enum TileCol<'a> {
     Primitive(PreparedPrimitiveTile<'a>),
     RunEnd {
@@ -145,9 +146,88 @@ pub(super) struct TileSink<'a, 'b> {
 /// Plan and tile column slice bundle passed to general row ingestion.
 struct TileInputs<'a> {
     plan: &'a EngineAggPlan,
-    aggs: &'a [AggKind],
     tile_cols: &'a [TileCol<'a>],
+    agg_ops: &'a [PreparedAggOp<'a>],
     tile_len: usize,
+}
+
+/// Hoisted per-tile validity view for `COUNT(col)`.
+#[derive(Clone, Copy)]
+enum PreparedColValidity<'a> {
+    AllValid,
+    AllNull,
+    Mask(&'a [bool]),
+    Tile(TileCol<'a>),
+}
+
+impl PreparedColValidity<'_> {
+    #[inline]
+    fn is_valid(&self, r: usize) -> bool {
+        match self {
+            Self::AllValid => true,
+            Self::AllNull => false,
+            Self::Mask(m) => m[r],
+            Self::Tile(col) => col.is_valid(r),
+        }
+    }
+}
+
+/// Hoisted per-tile numeric primitive slice for `SUM`/`MIN`/`MAX`.
+#[derive(Clone, Copy)]
+enum PrimNumTile<'a> {
+    I8(&'a [i8], TileValidity<'a>),
+    I16(&'a [i16], TileValidity<'a>),
+    I32(&'a [i32], TileValidity<'a>),
+    I64(&'a [i64], TileValidity<'a>),
+    U8(&'a [u8], TileValidity<'a>),
+    U16(&'a [u16], TileValidity<'a>),
+    U32(&'a [u32], TileValidity<'a>),
+    U64(&'a [u64], TileValidity<'a>),
+    Fallback {
+        col: TileCol<'a>,
+        in_dt: &'a DataType,
+        out_dt: &'a DataType,
+    },
+}
+
+/// Hoisted per-tile aggregate operation resolved once per 1,024-row tile.
+#[derive(Clone, Copy)]
+enum PreparedAggOp<'a> {
+    CountStar {
+        off: usize,
+        slot_idx: usize,
+    },
+    CountValid {
+        validity: PreparedColValidity<'a>,
+        off: usize,
+        slot_idx: usize,
+    },
+    SumI64 {
+        src: PrimNumTile<'a>,
+        off: usize,
+        slot_idx: usize,
+        has_val: bool,
+    },
+    SumU64 {
+        src: PrimNumTile<'a>,
+        mask: u64,
+        off: usize,
+        slot_idx: usize,
+        has_val: bool,
+    },
+    ExtremumInt {
+        src: PrimNumTile<'a>,
+        unsigned: bool,
+        mask: u64,
+        kind: SlotKind,
+        off: usize,
+        slot_idx: usize,
+    },
+    Fallback {
+        agg: &'a AggKind,
+        off: usize,
+        slot_idx: usize,
+    },
 }
 
 /// Hoisted per-tile view for a single-column plain-integer `Primitive` key.
@@ -240,6 +320,10 @@ pub(super) fn push_decoded_tile_fast(
     ctx: &mut ExecutionCtx,
     mut sink: TileSink<'_, '_>,
 ) -> DataFusionResult<()> {
+    const DUMMY_AGG_OP: PreparedAggOp<'static> = PreparedAggOp::CountStar {
+        off: 0,
+        slot_idx: 0,
+    };
     if tile_len == 0 {
         return Ok(());
     }
@@ -258,10 +342,22 @@ pub(super) fn push_decoded_tile_fast(
         fixed: prepare_fixed_access(plan, tile_cols, tile_len, bufs, ctx)?,
         str_access: prepare_str_access(plan, tile_cols)?,
     };
+    let mut stack_ops = [DUMMY_AGG_OP; 8];
+    let mut heap_ops = if aggs.len() > stack_ops.len() {
+        vec![DUMMY_AGG_OP; aggs.len()]
+    } else {
+        Vec::new()
+    };
+    let agg_ops_buf = if aggs.len() <= stack_ops.len() {
+        &mut stack_ops[..aggs.len()]
+    } else {
+        &mut heap_ops[..aggs.len()]
+    };
+    prepare_agg_ops(plan, aggs, tile_cols, agg_ops_buf);
     let inputs = TileInputs {
         plan,
-        aggs,
         tile_cols,
+        agg_ops: agg_ops_buf,
         tile_len,
     };
     push_general_tile_rows(&inputs, &keys, bufs, &mut sink)
@@ -770,19 +866,271 @@ fn open_carry_row(
     if plan.record.implicit_count {
         bufs.carry_rec[plan.record.sentinel] = 1;
     }
-    for (agg_idx, agg) in inputs.aggs.iter().enumerate() {
-        let slot_idx = plan.agg_slot_indices[agg_idx];
-        encode_agg_slot(
-            &plan.record,
-            slot_idx,
-            agg,
-            r,
-            inputs.tile_cols,
-            &mut bufs.carry_rec,
-        )?;
+    for op in inputs.agg_ops {
+        encode_prepared_agg_op(&plan.record, op, r, inputs.tile_cols, &mut bufs.carry_rec)?;
     }
     bufs.carry_open = true;
     Ok(())
+}
+
+/// Resolves hoisted per-tile aggregate operations once per 1,024-row tile.
+fn prepare_agg_ops<'a>(
+    plan: &'a EngineAggPlan,
+    aggs: &'a [AggKind],
+    tile_cols: &[TileCol<'a>],
+    out: &mut [PreparedAggOp<'a>],
+) {
+    let desc = &plan.record;
+    let has_val = desc.validity.is_some();
+    for (agg_idx, agg) in aggs.iter().enumerate() {
+        let slot_idx = plan.agg_slot_indices[agg_idx];
+        let slot = &desc.slots[slot_idx];
+        let off = slot.offset;
+        out[agg_idx] = match agg {
+            AggKind::CountStar => PreparedAggOp::CountStar { off, slot_idx },
+            AggKind::Count { proj_col, .. } => {
+                let col = tile_cols[*proj_col];
+                let validity = match col {
+                    TileCol::Primitive(tile) => match tile_validity_of(&tile) {
+                        TileValidity::AllValid => PreparedColValidity::AllValid,
+                        TileValidity::AllNull => PreparedColValidity::AllNull,
+                        TileValidity::Mask(m) => PreparedColValidity::Mask(m),
+                    },
+                    TileCol::Dict { tile, .. } => match tile.validity {
+                        TileValidity::AllValid => PreparedColValidity::AllValid,
+                        TileValidity::AllNull => PreparedColValidity::AllNull,
+                        TileValidity::Mask(m) => PreparedColValidity::Mask(m),
+                    },
+                    _ => PreparedColValidity::Tile(col),
+                };
+                PreparedAggOp::CountValid {
+                    validity,
+                    off,
+                    slot_idx,
+                }
+            }
+            AggKind::Sum {
+                proj_col,
+                input_type,
+                output_type,
+                ..
+            } => match slot.kind {
+                SlotKind::SumI64 => PreparedAggOp::SumI64 {
+                    src: open_prim_num_tile(tile_cols[*proj_col], input_type, output_type),
+                    off,
+                    slot_idx,
+                    has_val,
+                },
+                SlotKind::SumU64 => PreparedAggOp::SumU64 {
+                    src: open_prim_num_tile(tile_cols[*proj_col], input_type, output_type),
+                    mask: unsigned_input_mask(input_type),
+                    off,
+                    slot_idx,
+                    has_val,
+                },
+                _ => PreparedAggOp::Fallback { agg, off, slot_idx },
+            },
+            AggKind::Min {
+                proj_col,
+                data_type,
+                ..
+            }
+            | AggKind::Max {
+                proj_col,
+                data_type,
+                ..
+            } if matches!(
+                slot.kind,
+                SlotKind::MinI64 | SlotKind::MaxI64 | SlotKind::MinU64 | SlotKind::MaxU64
+            ) =>
+            {
+                PreparedAggOp::ExtremumInt {
+                    src: open_prim_num_tile(tile_cols[*proj_col], data_type, data_type),
+                    unsigned: matches!(slot.kind, SlotKind::MinU64 | SlotKind::MaxU64),
+                    mask: unsigned_input_mask(data_type),
+                    kind: slot.kind,
+                    off,
+                    slot_idx,
+                }
+            }
+            _ => PreparedAggOp::Fallback { agg, off, slot_idx },
+        };
+    }
+}
+
+#[inline]
+fn tile_validity_of<'a>(tile: &PreparedPrimitiveTile<'a>) -> TileValidity<'a> {
+    match tile {
+        PreparedPrimitiveTile::I8(t) => t.validity,
+        PreparedPrimitiveTile::I16(t) => t.validity,
+        PreparedPrimitiveTile::I32(t) => t.validity,
+        PreparedPrimitiveTile::I64(t) => t.validity,
+        PreparedPrimitiveTile::U8(t) => t.validity,
+        PreparedPrimitiveTile::U16(t) => t.validity,
+        PreparedPrimitiveTile::U32(t) => t.validity,
+        PreparedPrimitiveTile::U64(t) => t.validity,
+    }
+}
+
+#[inline]
+fn open_prim_num_tile<'a>(
+    col: TileCol<'a>,
+    in_dt: &'a DataType,
+    out_dt: &'a DataType,
+) -> PrimNumTile<'a> {
+    if let TileCol::Primitive(tile) = col {
+        return match tile {
+            PreparedPrimitiveTile::I8(t) => PrimNumTile::I8(t.values, t.validity),
+            PreparedPrimitiveTile::I16(t) => PrimNumTile::I16(t.values, t.validity),
+            PreparedPrimitiveTile::I32(t) => PrimNumTile::I32(t.values, t.validity),
+            PreparedPrimitiveTile::I64(t) => PrimNumTile::I64(t.values, t.validity),
+            PreparedPrimitiveTile::U8(t) => PrimNumTile::U8(t.values, t.validity),
+            PreparedPrimitiveTile::U16(t) => PrimNumTile::U16(t.values, t.validity),
+            PreparedPrimitiveTile::U32(t) => PrimNumTile::U32(t.values, t.validity),
+            PreparedPrimitiveTile::U64(t) => PrimNumTile::U64(t.values, t.validity),
+        };
+    }
+    PrimNumTile::Fallback { col, in_dt, out_dt }
+}
+
+#[inline]
+const fn unsigned_input_mask(in_dt: &DataType) -> u64 {
+    match in_dt {
+        DataType::UInt8 => 0xff,
+        DataType::UInt16 => 0xffff,
+        DataType::UInt32 => 0xffff_ffff,
+        _ => u64::MAX,
+    }
+}
+
+#[inline]
+fn read_prim_signed_bits(src: &PrimNumTile<'_>, r: usize) -> DataFusionResult<Option<u64>> {
+    match src {
+        PrimNumTile::I8(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
+        }
+        PrimNumTile::I16(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
+        }
+        PrimNumTile::I32(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
+        }
+        PrimNumTile::I64(v, val) => Ok(tile_row_valid(*val, r).then(|| v[r].cast_unsigned())),
+        PrimNumTile::U8(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
+        }
+        PrimNumTile::U16(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
+        }
+        PrimNumTile::U32(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
+        }
+        PrimNumTile::U64(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::try_from(v[r]).unwrap_or(0).cast_unsigned()))
+        }
+        PrimNumTile::Fallback { col, in_dt, out_dt } => {
+            extract_numeric_slot_bits(col, r, in_dt, out_dt)
+        }
+    }
+}
+
+#[inline]
+fn read_prim_unsigned_bits(
+    src: &PrimNumTile<'_>,
+    mask: u64,
+    r: usize,
+) -> DataFusionResult<Option<u64>> {
+    match src {
+        PrimNumTile::U8(v, val) => Ok(tile_row_valid(*val, r).then(|| u64::from(v[r]) & mask)),
+        PrimNumTile::U16(v, val) => Ok(tile_row_valid(*val, r).then(|| u64::from(v[r]) & mask)),
+        PrimNumTile::U32(v, val) => Ok(tile_row_valid(*val, r).then(|| u64::from(v[r]) & mask)),
+        PrimNumTile::U64(v, val) => Ok(tile_row_valid(*val, r).then(|| v[r] & mask)),
+        PrimNumTile::I8(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned() & mask))
+        }
+        PrimNumTile::I16(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned() & mask))
+        }
+        PrimNumTile::I32(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned() & mask))
+        }
+        PrimNumTile::I64(v, val) => {
+            Ok(tile_row_valid(*val, r).then(|| v[r].cast_unsigned() & mask))
+        }
+        PrimNumTile::Fallback { col, in_dt, out_dt } => {
+            extract_numeric_slot_bits(col, r, in_dt, out_dt)
+        }
+    }
+}
+
+#[inline]
+fn encode_prepared_agg_op(
+    desc: &RecordDesc,
+    op: &PreparedAggOp<'_>,
+    r: usize,
+    tile_cols: &[TileCol<'_>],
+    rec: &mut [u64],
+) -> DataFusionResult<()> {
+    match *op {
+        PreparedAggOp::CountStar { off, slot_idx } => {
+            rec[off] = 1;
+            set_record_valid(desc, rec, slot_idx);
+            Ok(())
+        }
+        PreparedAggOp::CountValid {
+            validity,
+            off,
+            slot_idx,
+        } => {
+            rec[off] = u64::from(validity.is_valid(r));
+            set_record_valid(desc, rec, slot_idx);
+            Ok(())
+        }
+        PreparedAggOp::SumI64 {
+            src, off, slot_idx, ..
+        } => {
+            if let Some(val) = read_prim_signed_bits(&src, r)? {
+                rec[off] = val;
+                set_record_valid(desc, rec, slot_idx);
+            }
+            Ok(())
+        }
+        PreparedAggOp::SumU64 {
+            src,
+            mask,
+            off,
+            slot_idx,
+            ..
+        } => {
+            if let Some(val) = read_prim_unsigned_bits(&src, mask, r)? {
+                rec[off] = val;
+                set_record_valid(desc, rec, slot_idx);
+            }
+            Ok(())
+        }
+        PreparedAggOp::ExtremumInt {
+            src,
+            unsigned,
+            mask,
+            off,
+            slot_idx,
+            ..
+        } => {
+            let val_opt = if unsigned {
+                read_prim_unsigned_bits(&src, mask, r)?
+            } else {
+                read_prim_signed_bits(&src, r)?
+            };
+            if let Some(val) = val_opt {
+                rec[off] = val;
+                set_record_valid(desc, rec, slot_idx);
+            }
+            Ok(())
+        }
+        PreparedAggOp::Fallback { agg, slot_idx, .. } => {
+            encode_agg_slot(desc, slot_idx, agg, r, tile_cols, rec)
+        }
+    }
 }
 
 /// Writes fixed-key words into `rec` and returns the ending word offset.
@@ -880,73 +1228,153 @@ fn fold_aggs_into_carry(
     carry_rec: &mut [u64],
 ) -> DataFusionResult<()> {
     let desc = &inputs.plan.record;
-    for (agg_idx, agg) in inputs.aggs.iter().enumerate() {
-        let slot_idx = inputs.plan.agg_slot_indices[agg_idx];
-        let off = desc.slots[slot_idx].offset;
-        match agg {
-            AggKind::CountStar => {
+    for op in inputs.agg_ops {
+        match *op {
+            PreparedAggOp::CountStar { off, .. } => {
                 carry_rec[off] = carry_rec[off].wrapping_add(1);
             }
-            AggKind::Count { proj_col, .. } => {
-                if inputs.tile_cols[*proj_col].is_valid(r) {
+            PreparedAggOp::CountValid { validity, off, .. } => {
+                if validity.is_valid(r) {
                     carry_rec[off] = carry_rec[off].wrapping_add(1);
                 }
             }
-            AggKind::Sum {
-                proj_col,
-                input_type,
-                output_type,
-                ..
+            PreparedAggOp::SumI64 {
+                src,
+                off,
+                slot_idx,
+                has_val,
             } => {
-                if let Some(val) = extract_numeric_slot_bits(
-                    &inputs.tile_cols[*proj_col],
-                    r,
-                    input_type,
-                    output_type,
-                )? {
-                    fold_sum_slot(desc, slot_idx, off, val, carry_rec)?;
-                }
-            }
-            AggKind::Avg {
-                proj_col,
-                input_type,
-                ..
-            } => {
-                if let Some(f) = extract_f64_value(&inputs.tile_cols[*proj_col], r, input_type)? {
-                    if record_valid(desc, carry_rec, slot_idx) {
-                        carry_rec[off] = (f64::from_bits(carry_rec[off]) + f).to_bits();
-                        carry_rec[off + 1] = carry_rec[off + 1].wrapping_add(1);
-                    } else {
-                        carry_rec[off] = f.to_bits();
-                        carry_rec[off + 1] = 1;
+                if let Some(val) = read_prim_signed_bits(&src, r)? {
+                    if has_val && !record_valid(desc, carry_rec, slot_idx) {
+                        carry_rec[off] = val;
                         set_record_valid(desc, carry_rec, slot_idx);
+                    } else {
+                        let cur = carry_rec[off].cast_signed();
+                        carry_rec[off] = cur.wrapping_add(val.cast_signed()).cast_unsigned();
+                        if has_val {
+                            set_record_valid(desc, carry_rec, slot_idx);
+                        }
                     }
                 }
             }
-            AggKind::Min {
-                proj_col,
-                data_type,
-                ..
-            }
-            | AggKind::Max {
-                proj_col,
-                data_type,
-                ..
+            PreparedAggOp::SumU64 {
+                src,
+                mask,
+                off,
+                slot_idx,
+                has_val,
             } => {
-                if let Some(val) = extract_numeric_slot_bits(
-                    &inputs.tile_cols[*proj_col],
-                    r,
-                    data_type,
-                    data_type,
-                )? {
-                    fold_extremum_slot(desc, slot_idx, off, val, carry_rec);
+                if let Some(val) = read_prim_unsigned_bits(&src, mask, r)? {
+                    if has_val && !record_valid(desc, carry_rec, slot_idx) {
+                        carry_rec[off] = val;
+                        set_record_valid(desc, carry_rec, slot_idx);
+                    } else {
+                        carry_rec[off] = carry_rec[off].wrapping_add(val);
+                        if has_val {
+                            set_record_valid(desc, carry_rec, slot_idx);
+                        }
+                    }
                 }
             }
-            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
-                return Err(DataFusionError::Internal(
-                    "MinBytes/MaxBytes not admitted on engine_exec".to_owned(),
-                ));
+            PreparedAggOp::ExtremumInt {
+                src,
+                unsigned,
+                mask,
+                kind,
+                off,
+                slot_idx,
+            } => {
+                let val_opt = if unsigned {
+                    read_prim_unsigned_bits(&src, mask, r)?
+                } else {
+                    read_prim_signed_bits(&src, r)?
+                };
+                if let Some(val) = val_opt {
+                    let take = if record_valid(desc, carry_rec, slot_idx) {
+                        match kind {
+                            SlotKind::MinI64 => val.cast_signed() < carry_rec[off].cast_signed(),
+                            SlotKind::MaxI64 => val.cast_signed() > carry_rec[off].cast_signed(),
+                            SlotKind::MinU64 => val < carry_rec[off],
+                            SlotKind::MaxU64 => val > carry_rec[off],
+                            _ => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if take {
+                        carry_rec[off] = val;
+                    }
+                    set_record_valid(desc, carry_rec, slot_idx);
+                }
             }
+            PreparedAggOp::Fallback { agg, slot_idx, off } => {
+                fold_fallback_agg_into_carry(inputs, agg, slot_idx, off, r, carry_rec)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fallback per-row fold for float `SUM`/`AVG`/`MIN`/`MAX` aggregates.
+fn fold_fallback_agg_into_carry(
+    inputs: &TileInputs<'_>,
+    agg: &AggKind,
+    slot_idx: usize,
+    off: usize,
+    r: usize,
+    carry_rec: &mut [u64],
+) -> DataFusionResult<()> {
+    let desc = &inputs.plan.record;
+    match agg {
+        AggKind::Sum {
+            proj_col,
+            input_type,
+            output_type,
+            ..
+        } => {
+            if let Some(val) =
+                extract_numeric_slot_bits(&inputs.tile_cols[*proj_col], r, input_type, output_type)?
+            {
+                fold_sum_slot(desc, slot_idx, off, val, carry_rec)?;
+            }
+        }
+        AggKind::Avg {
+            proj_col,
+            input_type,
+            ..
+        } => {
+            if let Some(f) = extract_f64_value(&inputs.tile_cols[*proj_col], r, input_type)? {
+                if record_valid(desc, carry_rec, slot_idx) {
+                    carry_rec[off] = (f64::from_bits(carry_rec[off]) + f).to_bits();
+                    carry_rec[off + 1] = carry_rec[off + 1].wrapping_add(1);
+                } else {
+                    carry_rec[off] = f.to_bits();
+                    carry_rec[off + 1] = 1;
+                    set_record_valid(desc, carry_rec, slot_idx);
+                }
+            }
+        }
+        AggKind::Min {
+            proj_col,
+            data_type,
+            ..
+        }
+        | AggKind::Max {
+            proj_col,
+            data_type,
+            ..
+        } => {
+            if let Some(val) =
+                extract_numeric_slot_bits(&inputs.tile_cols[*proj_col], r, data_type, data_type)?
+            {
+                fold_extremum_slot(desc, slot_idx, off, val, carry_rec);
+            }
+        }
+        AggKind::CountStar | AggKind::Count { .. } => {}
+        AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+            return Err(DataFusionError::Internal(
+                "MinBytes/MaxBytes not admitted on engine_exec".to_owned(),
+            ));
         }
     }
     Ok(())

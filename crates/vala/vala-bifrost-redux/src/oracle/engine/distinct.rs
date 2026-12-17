@@ -197,6 +197,26 @@ fn emit_distinct_pairs_inner(
         .as_ref()
         .ok_or_else(|| DataFusionError::Plan("emit_distinct_pairs requires distinct".to_owned()))?;
     let pair_desc = &fold.record;
+    if args.len() == 1 && distinct.tags == 1 {
+        let arg = args[0];
+        let gw = distinct.group_words;
+        if gw == 1 {
+            scratch_pair[0] = group[0];
+        } else if gw == 2 {
+            scratch_pair[0] = group[0];
+            scratch_pair[1] = group[1];
+        } else if gw > 0 {
+            scratch_pair[..gw].copy_from_slice(group);
+        }
+        let expected_kw = gw + distinct.argument_words + usize::from(distinct.flags_word.is_some());
+        if pair_desc.key_words > expected_kw {
+            scratch_pair[gw + distinct.argument_words..pair_desc.key_words].fill(0);
+        }
+        write_tag0_riders(pair_desc, riders, scratch_pair);
+        scratch_pair[pair_desc.sentinel()] = 1;
+        write_distinct_arg(distinct, gw, arg, group_flags, scratch_pair)?;
+        return emit(scratch_pair);
+    }
     let tag_words = usize::from(distinct.tags > 1);
     let arg_off = distinct.group_words + tag_words;
     let sentinel = pair_desc.sentinel();
@@ -391,6 +411,49 @@ fn acc_key_word_at(pair: &[u64], distinct: &DistinctDesc, idx: usize) -> u64 {
     0
 }
 
+/// Returns `(flags_word_value_with_null_arg_cleared)` for `pair`.
+#[inline]
+#[must_use]
+fn carried_flags_word(pair: &[u64], distinct: &DistinctDesc, fw: usize) -> u64 {
+    match distinct.null_argument_bit {
+        Some(bit) => pair[fw] & !(1_u64 << bit),
+        None => pair[fw],
+    }
+}
+
+/// Returns `true` when `pair` carries a flagged (`NULL`) single-tag distinct argument.
+#[inline]
+#[must_use]
+fn pair_null_arg_flagged(pair: &[u64], distinct: &DistinctDesc) -> bool {
+    match (distinct.flags_word, distinct.null_argument_bit) {
+        (Some(fw), Some(bit)) => ((pair[fw] >> bit) & 1) != 0,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `pair_desc` and `acc_desc` match the single-tag
+/// `MinCode`-representative-only layout (`1..=4` `MinCode` slots, single validity word).
+#[inline]
+#[must_use]
+fn is_mincode_only_distinct(
+    pair_desc: &RecordDesc,
+    acc_desc: &RecordDesc,
+    distinct: &DistinctDesc,
+) -> bool {
+    let riders = pair_desc.riding_slots();
+    distinct.tags == 1
+        && riders > 0
+        && riders <= 4
+        && pair_desc.implicit_count
+        && pair_desc.validity.is_some()
+        && acc_desc.validity.is_some()
+        && pair_desc.slots.len() == riders + 1
+        && acc_desc.slots.len() == 2 + riders
+        && pair_desc.slots[..riders]
+            .iter()
+            .all(|s| s.kind == SlotKind::MinCode)
+}
+
 /// Computes `(route_hash, full_hash)` of `pair`'s projected Round-2
 /// accumulator key without copying or allocating an intermediate key buffer.
 #[inline]
@@ -402,6 +465,35 @@ pub(crate) fn acc_key_hashes(
 ) -> (KeyHash, KeyHash) {
     let kw = acc_desc.key_words;
     let rw = acc_desc.route_words.min(kw);
+    if rw >= kw {
+        if kw == 0 {
+            let h = KeyHashStream::new(0).finish();
+            return (h, h);
+        }
+        if let Some(fw) = distinct.flags_word {
+            if distinct.group_words == 1 && kw == 2 {
+                let mut s = KeyHashStream::new(2);
+                s.push(pair[0]);
+                s.push(carried_flags_word(pair, distinct, fw));
+                let h = s.finish();
+                return (h, h);
+            }
+            if distinct.group_words == 2 && kw == 3 {
+                let mut s = KeyHashStream::new(3);
+                s.push(pair[0]);
+                s.push(pair[1]);
+                s.push(carried_flags_word(pair, distinct, fw));
+                let h = s.finish();
+                return (h, h);
+            }
+        }
+        let mut full = KeyHashStream::new(kw);
+        for i in 0..kw {
+            full.push(acc_key_word_at(pair, distinct, i));
+        }
+        let h = full.finish();
+        return (h, h);
+    }
     let mut full = KeyHashStream::new(kw);
     let mut route = KeyHashStream::new(rw);
     for i in 0..kw {
@@ -411,9 +503,7 @@ pub(crate) fn acc_key_hashes(
             route.push(w);
         }
     }
-    let full_h = full.finish();
-    let route_h = if rw >= kw { full_h } else { route.finish() };
-    (route_h, full_h)
+    (route.finish(), full.finish())
 }
 
 /// Returns `true` when `acc_key[..acc_desc.key_words]` equals the projected
@@ -427,6 +517,16 @@ pub(crate) fn acc_key_eq(
     distinct: &DistinctDesc,
 ) -> bool {
     let kw = acc_desc.key_words;
+    if let Some(fw) = distinct.flags_word {
+        if distinct.group_words == 1 && kw == 2 {
+            return acc_key[0] == pair[0] && acc_key[1] == carried_flags_word(pair, distinct, fw);
+        }
+        if distinct.group_words == 2 && kw == 3 {
+            return acc_key[0] == pair[0]
+                && acc_key[1] == pair[1]
+                && acc_key[2] == carried_flags_word(pair, distinct, fw);
+        }
+    }
     if acc_key[..distinct.group_words] != pair[..distinct.group_words] {
         return false;
     }
@@ -452,6 +552,19 @@ pub(crate) fn copy_accumulator_key_words(
     distinct: &DistinctDesc,
     key_buf: &mut [u64],
 ) {
+    if let Some(fw) = distinct.flags_word {
+        if distinct.group_words == 1 && acc_desc.key_words == 2 {
+            key_buf[0] = pair[0];
+            key_buf[1] = carried_flags_word(pair, distinct, fw);
+            return;
+        }
+        if distinct.group_words == 2 && acc_desc.key_words == 3 {
+            key_buf[0] = pair[0];
+            key_buf[1] = pair[1];
+            key_buf[2] = carried_flags_word(pair, distinct, fw);
+            return;
+        }
+    }
     key_buf[..distinct.group_words].copy_from_slice(&pair[..distinct.group_words]);
     if let Some(fw) = distinct.flags_word {
         let carried_words = acc_desc.key_words - distinct.group_words;
@@ -479,6 +592,41 @@ pub(crate) fn init_distinct_accumulator_in_place(
     distinct: &DistinctDesc,
     acc_dst: &mut [u64],
 ) -> DataFusionResult<()> {
+    if distinct.tags == 1 && pair_desc.riding_slots() == 0 {
+        let flagged = pair_null_arg_flagged(pair, distinct);
+        let acc_kw = acc_desc.key_words;
+        copy_accumulator_key_words(pair, acc_desc, distinct, &mut acc_dst[..acc_kw]);
+        acc_dst[acc_kw] = 1;
+        acc_dst[acc_kw + 1] = u64::from(!flagged);
+        if let Some(v_off) = acc_desc.validity {
+            acc_dst[acc_kw + 2..].fill(0);
+            acc_dst[v_off] = 1 | (u64::from(!flagged) << 1);
+        }
+        return Ok(());
+    }
+    if is_mincode_only_distinct(pair_desc, acc_desc, distinct)
+        && let (Some(pv_off), Some(av_off)) = (pair_desc.validity, acc_desc.validity)
+    {
+        let flagged = pair_null_arg_flagged(pair, distinct);
+        let acc_kw = acc_desc.key_words;
+        copy_accumulator_key_words(pair, acc_desc, distinct, &mut acc_dst[..acc_kw]);
+        acc_dst[acc_kw] = 1;
+        acc_dst[acc_kw + 1] = u64::from(!flagged);
+        let pv = pair[pv_off];
+        let mut av =
+            1_u64 | (u64::from(!flagged) << 1) | if (pv & 0xff00) != 0 { 0x0100 } else { 0 };
+        for j in 0..pair_desc.riding_slots() {
+            let d_off = acc_desc.slots[2 + j].offset;
+            if (pv & (1_u64 << j)) != 0 {
+                acc_dst[d_off] = pair[pair_desc.slots[j].offset];
+                av |= 1_u64 << (2 + j);
+            } else {
+                acc_dst[d_off] = 0;
+            }
+        }
+        acc_dst[av_off] = av;
+        return Ok(());
+    }
     acc_dst.fill(0);
     copy_accumulator_key_words(pair, acc_desc, distinct, &mut acc_dst[..acc_desc.key_words]);
     if acc_desc.validity.is_none() {
@@ -507,6 +655,43 @@ pub(crate) fn fold_pair_into_distinct_accumulator(
     distinct: &DistinctDesc,
     acc_dst: &mut [u64],
 ) -> DataFusionResult<()> {
+    if distinct.tags == 1 && pair_desc.riding_slots() == 0 {
+        if !pair_null_arg_flagged(pair, distinct) {
+            let c_off = acc_desc.slots[1].offset;
+            acc_dst[c_off] = acc_dst[c_off].wrapping_add(1);
+            if acc_desc.validity.is_some() {
+                set_record_valid(acc_desc, acc_dst, 1);
+            }
+        }
+        return Ok(());
+    }
+    if is_mincode_only_distinct(pair_desc, acc_desc, distinct)
+        && let (Some(pv_off), Some(av_off)) = (pair_desc.validity, acc_desc.validity)
+    {
+        let pv = pair[pv_off];
+        let mut av = acc_dst[av_off];
+        if !pair_null_arg_flagged(pair, distinct) {
+            let c_off = acc_desc.slots[1].offset;
+            acc_dst[c_off] = acc_dst[c_off].wrapping_add(1);
+            av |= 2;
+        }
+        for j in 0..pair_desc.riding_slots() {
+            if (pv & (1_u64 << j)) != 0 {
+                let p_rep = pair[pair_desc.slots[j].offset];
+                let d_off = acc_desc.slots[2 + j].offset;
+                let bit = 1_u64 << (2 + j);
+                if (av & bit) == 0 || p_rep < acc_dst[d_off] {
+                    acc_dst[d_off] = p_rep;
+                    av |= bit;
+                }
+            }
+        }
+        if (pv & 0xff00) != 0 {
+            av |= 0x0100;
+        }
+        acc_dst[av_off] = av;
+        return Ok(());
+    }
     let (tag, flagged) = extract_pair_tag_and_flag(pair, distinct)?;
     if !flagged {
         let count_slot = distinct.count_slots[tag];
@@ -762,5 +947,81 @@ impl super::owner::PartitionInput for InMemoryPartitionInput {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::oracle::engine::SlotKind;
+
+    #[test]
+    fn distinct_fast_paths_match_generic_rider_free_and_mincode() {
+        let rf_pair = RecordDesc::try_new(3, 3, &[], None, false).expect("rf pair");
+        let rf_acc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::Count], Some(0), false)
+            .expect("rf acc");
+        let rf_dist = DistinctDesc {
+            group_words: 1,
+            argument_words: 1,
+            tags: 1,
+            flags_word: Some(2),
+            null_argument_bit: Some(1),
+            count_slots: Arc::from([1]),
+        };
+        let mut dst = vec![0_u64; rf_acc.words()];
+        init_distinct_accumulator_in_place(
+            &[7, 10, 0b10, 1],
+            &rf_pair,
+            &rf_acc,
+            &rf_dist,
+            &mut dst,
+        )
+        .expect("init null arg");
+        assert_eq!(dst, vec![7, 0, 1, 0]);
+        fold_pair_into_distinct_accumulator(&[7, 42, 0, 1], &rf_pair, &rf_acc, &rf_dist, &mut dst)
+            .expect("fold valid");
+        assert_eq!(dst, vec![7, 0, 1, 1]);
+        assert!(acc_key_eq(&dst[..2], &[7, 99, 0b10, 1], &rf_acc, &rf_dist));
+        assert_eq!(
+            acc_key_hashes(&[7, 42, 0, 1], &rf_acc, &rf_dist),
+            acc_key_hashes(&[7, 99, 0b10, 1], &rf_acc, &rf_dist)
+        );
+
+        let mc_pair = RecordDesc::try_new(4, 2, &[SlotKind::MinCode], None, true).expect("mc pair");
+        let mc_acc = RecordDesc::try_new(
+            3,
+            3,
+            &[SlotKind::Count, SlotKind::Count, SlotKind::MinCode],
+            Some(0),
+            true,
+        )
+        .expect("mc acc");
+        let mc_dist = DistinctDesc {
+            group_words: 2,
+            argument_words: 1,
+            tags: 1,
+            flags_word: Some(3),
+            null_argument_bit: Some(1),
+            count_slots: Arc::from([1]),
+        };
+        let mut mc_dst = vec![0_u64; mc_acc.words()];
+        assert!(is_mincode_only_distinct(&mc_pair, &mc_acc, &mc_dist));
+        assert!(!is_mincode_only_distinct(&rf_pair, &rf_acc, &rf_dist));
+        init_distinct_accumulator_in_place(
+            &[11, 22, 0, 0b10, 0, 1, 0x0100],
+            &mc_pair,
+            &mc_acc,
+            &mc_dist,
+            &mut mc_dst,
+        )
+        .expect("init mincode null");
+        assert_eq!(mc_dst, vec![11, 22, 0, 1, 0, 0, 0x0101]);
+        for pair in [&[11, 22, 99, 0, 50, 1, 1], &[11, 22, 100, 0, 12, 1, 1]] {
+            fold_pair_into_distinct_accumulator(pair, &mc_pair, &mc_acc, &mc_dist, &mut mc_dst)
+                .expect("fold mincode");
+        }
+        assert_eq!(mc_dst, vec![11, 22, 0, 1, 2, 12, 0x0107]);
     }
 }

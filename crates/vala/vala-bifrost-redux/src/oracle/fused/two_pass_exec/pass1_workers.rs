@@ -21,21 +21,23 @@ struct Pass1WorkerConfig {
 }
 
 /// Shared Pass-1 merge state tying scan/floor/meta reservations to the
-/// worker bucket batches in one `Arc` so Rust's guaranteed forward struct
-/// field drop order releases reservations (field 0) strictly before any
-/// bucket blocks park in [`oracle_region_depot`] (field 1), even on early
-/// cancellation, error, or unstarted-closure drop.
+/// worker scatter slabs and bucket spans in one `Arc` so Rust's guaranteed
+/// forward struct field drop order releases reservations (field 0) strictly
+/// before worker slabs park in [`oracle_region_depot`] (field 1), even on
+/// early cancellation, error, or unstarted-closure drop.
 struct Pass1MergeShared {
-    /// Reservations drop FIRST (field 0) before any bucket blocks park in `RegionDepot`.
+    /// Reservations drop FIRST (field 0) before any slabs park in `RegionDepot`.
     retained_reservations: (Vec<FusedReservation>, FusedReservation, FusedReservation),
-    /// Consumed Pass-1 buckets drop SECOND (field 1).
+    /// Worker-owned scatter slabs drop SECOND (field 1), parking in `RegionDepot`.
+    worker_slabs: Vec<Pass1SlabPool>,
+    /// Consumed Pass-1 buckets referencing [`Self::worker_slabs`].
     worker_batches: Vec<Vec<Pass1PrimBucket>>,
 }
 
 /// Injects the global top-`K` Pass-1 floor keys twice into their radix
 /// partitions so singleton candidates are guaranteed to appear in the duplicate
 /// output set even when fewer than `retention_bound` true duplicates exist.
-/// Returns total live bytes allocated in floor chunks.
+/// Returns total live bytes allocated in floor buffers.
 ///
 /// # Errors
 ///
@@ -70,7 +72,6 @@ fn inject_pass1_prim_floor_keys<T: Pass1ScalarKey>(
     floor_pairs.sort_unstable_by_key(|&(part, _)| part);
 
     let mut floor_live_bytes = 0usize;
-    let mut floor_extra_spine_bytes = 0usize;
     let mut i = 0usize;
     while i < floor_pairs.len() {
         let part = floor_pairs[i].0;
@@ -79,41 +80,41 @@ fn inject_pass1_prim_floor_keys<T: Pass1ScalarKey>(
             j += 1;
         }
         let bucket = &mut buckets[part];
-        if bucket.chunks.len() == bucket.chunks.capacity() {
-            let old_cap = bucket.chunks.capacity();
-            let new_cap = old_cap.saturating_add(1);
-            let spine_overlap_bytes = old_cap
-                .saturating_add(new_cap)
-                .saturating_mul(size_of::<Vec<u64>>());
-            let peak_floor_bytes = staging_bytes
-                .saturating_add(payload_bytes)
-                .saturating_add(floor_extra_spine_bytes)
-                .saturating_add(spine_overlap_bytes);
-            floor_res.sync(peak_floor_bytes)?;
-            bucket.chunks.reserve_exact(1);
-            let actual_added = bucket.chunks.capacity().saturating_sub(old_cap);
-            floor_extra_spine_bytes = floor_extra_spine_bytes
-                .saturating_add(actual_added.saturating_mul(size_of::<Vec<u64>>()));
-        }
-        let mut chunk = Vec::with_capacity((j - i).saturating_mul(2));
+        let add_elems = (j - i).saturating_mul(2);
+        let old_cap = bucket.floor_keys.capacity();
+        let need_bytes = old_cap
+            .saturating_add(add_elems)
+            .saturating_mul(size_of::<u64>());
+        let overlap_extra = old_cap.saturating_mul(size_of::<u64>());
+        let live_after_part = floor_live_bytes
+            .saturating_sub(overlap_extra)
+            .saturating_add(need_bytes);
+        let peak_floor_bytes = staging_bytes
+            .saturating_add(payload_bytes.max(live_after_part))
+            .saturating_add(overlap_extra);
+        floor_res.sync(peak_floor_bytes)?;
+        bucket.floor_keys.reserve_exact(add_elems);
         for &(_, raw) in &floor_pairs[i..j] {
-            chunk.push(raw);
-            chunk.push(raw);
+            bucket.extend_floor_keys(&[raw, raw]);
         }
-        floor_live_bytes =
-            floor_live_bytes.saturating_add(chunk.capacity().saturating_mul(size_of::<u64>()));
-        bucket.push_chunk(chunk);
+        floor_live_bytes = floor_live_bytes.saturating_add(
+            bucket
+                .floor_keys
+                .capacity()
+                .saturating_sub(old_cap)
+                .saturating_mul(size_of::<u64>()),
+        );
         i = j;
     }
     drop(floor_pairs);
-    floor_res.sync_exact(floor_live_bytes.saturating_add(floor_extra_spine_bytes))?;
+    floor_res.sync_exact(floor_live_bytes)?;
     Ok(floor_live_bytes)
 }
 
 /// Distributes non-empty Pass-1 primitive buckets round-robin across
-/// `num_merge_workers` and bundles them with all retained reservations inside
-/// [`Pass1MergeShared`]. Parameter order guarantees reservations drop before
-/// `buckets` on any early error.
+/// `num_merge_workers` and bundles them with `worker_slabs` and all retained
+/// reservations inside [`Pass1MergeShared`]. Parameter order guarantees
+/// reservations drop before `worker_slabs` on any early error.
 ///
 /// # Errors
 ///
@@ -121,9 +122,12 @@ fn inject_pass1_prim_floor_keys<T: Pass1ScalarKey>(
 /// fails.
 fn build_pass1_prim_merge_shared(
     buckets: Vec<Pass1PrimBucket>,
-    scan_reservations: Vec<FusedReservation>,
-    mut floor_res: FusedReservation,
-    mut meta_res: FusedReservation,
+    worker_slabs: Vec<Pass1SlabPool>,
+    (scan_reservations, mut floor_res, mut meta_res): (
+        Vec<FusedReservation>,
+        FusedReservation,
+        FusedReservation,
+    ),
     floor_live_bytes: usize,
     non_empty_count: usize,
     num_merge_workers: usize,
@@ -131,14 +135,14 @@ fn build_pass1_prim_merge_shared(
     let batch_meta_bytes = num_merge_workers
         .saturating_mul(size_of::<Vec<Pass1PrimBucket>>())
         .saturating_add(non_empty_count.saturating_mul(size_of::<Pass1PrimBucket>()));
-    let live_chunk_headers_bytes: usize = buckets
+    let live_span_headers_bytes: usize = buckets
         .iter()
-        .map(|b| b.chunks.capacity().saturating_mul(size_of::<Vec<u64>>()))
+        .map(|b| b.spans.capacity().saturating_mul(size_of::<Pass1BucketSpan>()))
         .sum();
     let peak_meta_bytes = meta_res
         .reserved()
         .saturating_add(batch_meta_bytes)
-        .saturating_add(live_chunk_headers_bytes);
+        .saturating_add(live_span_headers_bytes);
     meta_res.sync(peak_meta_bytes)?;
 
     let mut worker_batches: Vec<Vec<Pass1PrimBucket>> = (0..num_merge_workers)
@@ -161,11 +165,16 @@ fn build_pass1_prim_merge_shared(
                 .map(|wb| wb.capacity().saturating_mul(size_of::<Pass1PrimBucket>()))
                 .sum::<usize>(),
         )
-        .saturating_add(live_chunk_headers_bytes)
+        .saturating_add(live_span_headers_bytes)
         .saturating_add(
             scan_reservations
                 .capacity()
                 .saturating_mul(size_of::<FusedReservation>()),
+        )
+        .saturating_add(
+            worker_slabs
+                .capacity()
+                .saturating_mul(size_of::<Pass1SlabPool>()),
         );
     meta_res.sync_exact(settled_meta_bytes)?;
     if floor_live_bytes > 0 {
@@ -174,13 +183,14 @@ fn build_pass1_prim_merge_shared(
 
     Ok(Arc::new(Pass1MergeShared {
         retained_reservations: (scan_reservations, floor_res, meta_res),
+        worker_slabs,
         worker_batches,
     }))
 }
 
-/// Pre-admits and counts per-partition scatter chunk headers and worker floor
+/// Pre-admits and counts per-partition scatter span headers and worker floor
 /// totals before allocating Pass-1 primitive merge buckets. Returns
-/// `(part_chunk_counts, global_floor_cap, buckets_meta_bytes)`.
+/// `(part_span_counts, global_floor_cap, buckets_meta_bytes)`.
 ///
 /// # Errors
 ///
@@ -194,30 +204,34 @@ fn pre_admit_pass1_prim_buckets<T: Pass1ScalarKey>(
 ) -> DataFusionResult<(Vec<usize>, usize, usize)> {
     let counts_bytes = p.saturating_mul(size_of::<usize>());
     meta_res.sync_exact(counts_bytes)?;
-    let mut part_chunk_counts = vec![0usize; p];
+    let mut part_span_counts = vec![0usize; p];
     let mut total_worker_floor_keys = 0usize;
     for s in scatters {
         total_worker_floor_keys = total_worker_floor_keys.saturating_add(s.floor.len());
         for (part, shard) in s.shards.iter().enumerate() {
             let cnt = shard.non_empty_block_count();
             if cnt > 0 {
-                part_chunk_counts[part] = part_chunk_counts[part].saturating_add(cnt);
+                part_span_counts[part] = part_span_counts[part].saturating_add(cnt);
             }
         }
     }
     let global_floor_cap = retention_bound.min(total_worker_floor_keys);
-    let total_chunk_headers: usize = part_chunk_counts.iter().copied().sum();
+    let total_span_headers: usize = part_span_counts.iter().copied().sum();
     let buckets_meta_bytes = p
         .saturating_mul(size_of::<Pass1PrimBucket>())
-        .saturating_add(total_chunk_headers.saturating_mul(size_of::<Vec<u64>>()))
-        .saturating_add(scatters.len().saturating_mul(size_of::<FusedReservation>()))
+        .saturating_add(total_span_headers.saturating_mul(size_of::<Pass1BucketSpan>()))
+        .saturating_add(
+            scatters
+                .len()
+                .saturating_mul(size_of::<FusedReservation>() + size_of::<Pass1SlabPool>()),
+        )
         .saturating_add(global_floor_cap.saturating_mul(size_of::<T>()));
     meta_res.sync_exact(counts_bytes.saturating_add(buckets_meta_bytes))?;
-    Ok((part_chunk_counts, global_floor_cap, buckets_meta_bytes))
+    Ok((part_span_counts, global_floor_cap, buckets_meta_bytes))
 }
 
 /// Runs parallel Pass-1 primitive owner merge tasks over `shared`, releases all
-/// retained reservations strictly before parking consumed blocks back into
+/// retained reservations strictly before parking consumed slabs back into
 /// [`oracle_region_depot`], and combines the disjoint outputs.
 ///
 /// # Errors
@@ -238,6 +252,7 @@ async fn execute_pass1_prim_owner_merge(
             move |tok: CancellationToken| {
                 merge_pass1_u64_buckets(
                     &shared.worker_batches[worker_idx],
+                    &shared.worker_slabs,
                     &pool_clone,
                     mix_u64,
                     &tok,
@@ -249,15 +264,16 @@ async fn execute_pass1_prim_owner_merge(
     let merge_outputs = run_parallel_owner_tasks(owner_tasks, num_merge_workers, cancel).await?;
     if let Ok(Pass1MergeShared {
         retained_reservations,
+        worker_slabs,
         worker_batches,
     }) = Arc::try_unwrap(shared)
     {
         drop(retained_reservations);
-        oracle_region_depot().put_vecs(
-            worker_batches
+        drop(worker_batches);
+        oracle_region_depot().put_initialized_u64s(
+            worker_slabs
                 .into_iter()
-                .flatten()
-                .flat_map(|mut b| std::mem::take(&mut b.chunks)),
+                .flat_map(|mut slab_pool| std::mem::take(&mut slab_pool.slabs)),
         );
     }
     combine_pass1_u64_merge_outputs(merge_outputs, admit_null, pool, cancel)
@@ -270,10 +286,10 @@ async fn execute_pass1_prim_owner_merge(
 /// allocating ONE reusable inline `u64` duplicate table), and combines their
 /// disjoint admitted outputs into [`FlatU64AdmitSet`].
 ///
-/// Retains all scan-worker reservations, floor-chunk reservations, and merge
+/// Retains all scan-worker reservations, floor-buffer reservations, and merge
 /// metadata reservations continuously while `run_parallel_owner_tasks` reads
-/// scattered chunks, and releases those reservations strictly before parking
-/// consumed chunks back into [`oracle_region_depot`] (via [`Pass1MergeShared`]).
+/// scattered spans, and releases those reservations strictly before parking
+/// consumed slabs back into [`oracle_region_depot`] (via [`Pass1MergeShared`]).
 ///
 /// # Errors
 ///
@@ -296,17 +312,19 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     let order = admission_spec.secondary_order();
 
     let mut meta_res = FusedReservation::new("FusedTwoPassTopK::pass1_merge_meta", pool);
-    let (part_chunk_counts, global_floor_cap, buckets_meta_bytes) =
+    let (part_span_counts, global_floor_cap, buckets_meta_bytes) =
         pre_admit_pass1_prim_buckets(&scatters, p, retention_bound, &mut meta_res)?;
 
-    // Declare `buckets` BEFORE `scan_reservations` and `floor_res` so on any
-    // pre-merge early return (OOM or cancellation), `floor_res` and
-    // `scan_reservations` drop FIRST (releasing charges) and `buckets` drops
-    // SECOND (parking blocks in `oracle_region_depot`).
-    let mut buckets: Vec<Pass1PrimBucket> = part_chunk_counts
+    // Declare `worker_slabs` AFTER `scan_reservations` and `floor_res`? No —
+    // declare `worker_slabs` BEFORE reservations so reverse-order local drop on
+    // early return drops `floor_res` and `scan_reservations` FIRST, then
+    // `worker_slabs` SECOND (parking slabs in `oracle_region_depot`).
+    let mut worker_slabs: Vec<Pass1SlabPool> = Vec::with_capacity(scatters.len());
+    let mut buckets: Vec<Pass1PrimBucket> = part_span_counts
         .into_iter()
         .map(|cnt| Pass1PrimBucket {
-            chunks: Vec::with_capacity(cnt),
+            spans: Vec::with_capacity(cnt),
+            floor_keys: Vec::new(),
             total_len: 0,
         })
         .collect();
@@ -316,7 +334,8 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     let mut admit_null = false;
     let mut global_floor = Pass1TopKFloor::with_capacity(retention_bound, global_floor_cap, order);
 
-    for scatter in scatters {
+    for (worker_idx, scatter) in scatters.into_iter().enumerate() {
+        let w_u32 = u32::try_from(worker_idx).expect("worker idx fits in u32");
         admit_null |= scatter.has_null;
         for (idx, val) in scatter.floor.into_iter().enumerate() {
             if (idx & CANCEL_POLL_MASK) == 0 {
@@ -325,8 +344,9 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
             global_floor.insert_preallocated(val);
         }
         for (part, mut shard) in scatter.shards.into_iter().enumerate() {
-            shard.drain_into_bucket(&mut buckets[part]);
+            shard.drain_into_bucket(w_u32, &mut buckets[part]);
         }
+        worker_slabs.push(scatter.slabs);
         scan_reservations.push(scatter.reservation);
     }
 
@@ -341,10 +361,11 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
 
     let non_empty_count = buckets.iter().filter(|b| b.total_len > 0).count();
     if non_empty_count == 0 {
-        drop(buckets);
         drop(meta_res);
         drop(floor_res);
         drop(scan_reservations);
+        drop(buckets);
+        drop(worker_slabs);
         return FlatU64AdmitSet::try_from_keys(
             Vec::new(),
             admit_null,
@@ -357,9 +378,8 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     let num_merge_workers = target_partitions.max(1).min(non_empty_count);
     let shared = build_pass1_prim_merge_shared(
         buckets,
-        scan_reservations,
-        floor_res,
-        meta_res,
+        worker_slabs,
+        (scan_reservations, floor_res, meta_res),
         floor_live_bytes,
         non_empty_count,
         num_merge_workers,

@@ -729,23 +729,24 @@ impl FrontCodedDictCache {
             LengthsFlightAcquire::Leader(guard) => guard,
         };
         let existing_lengths = self.existing_byte_lengths_from_fingerprints(key, values.len());
-        let entry = Arc::new(
-            match build_front_coded_lengths(
-                &values,
-                &dtype,
-                demand,
-                exec_ctx,
-                &self.attempt,
-                existing_lengths,
-            ) {
-                Ok(entry) => entry,
-                Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                    self.immutable_file_cache.record_legacy_dict_fallback();
-                    return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
-                }
-                Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
-            },
+        let staged = self.stage_encoded_values(&values, exec_ctx)?;
+        let built = build_front_coded_lengths(
+            &staged.source,
+            &dtype,
+            demand,
+            exec_ctx,
+            &self.attempt,
+            existing_lengths,
         );
+        drop(staged);
+        let entry = Arc::new(match built {
+            Ok(entry) => entry,
+            Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                self.immutable_file_cache.record_legacy_dict_fallback();
+                return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
+            }
+            Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
+        });
         self.lengths_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -786,27 +787,28 @@ impl FrontCodedDictCache {
         };
         let existing_lengths = self.existing_byte_lengths_from_fingerprints(key, values.len());
         let mut exec_ctx = session.create_execution_ctx();
-        let entry = Arc::new(
-            match build_front_coded_lengths(
-                &values,
-                &dtype,
-                demand,
-                &mut exec_ctx,
-                &self.attempt,
-                existing_lengths,
-            ) {
-                Ok(entry) => entry,
-                Err(FrontCodedDecodeErr::FallbackToDefault) => {
-                    self.immutable_file_cache.record_legacy_dict_fallback();
-                    return decode_front_coded_default_charged(
-                        values,
-                        &mut exec_ctx,
-                        &self.attempt,
-                    );
-                }
-                Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
-            },
+        let staged = self.stage_encoded_values(&values, &mut exec_ctx)?;
+        let built = build_front_coded_lengths(
+            &staged.source,
+            &dtype,
+            demand,
+            &mut exec_ctx,
+            &self.attempt,
+            existing_lengths,
         );
+        drop(staged);
+        let entry = Arc::new(match built {
+            Ok(entry) => entry,
+            Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                self.immutable_file_cache.record_legacy_dict_fallback();
+                return decode_front_coded_default_charged(
+                    values,
+                    &mut exec_ctx,
+                    &self.attempt,
+                );
+            }
+            Err(FrontCodedDecodeErr::Vortex(err)) => return Err(err),
+        });
         self.lengths_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1496,6 +1498,36 @@ impl FrontCodedDictCache {
         let mut fallback_ctx = session.create_execution_ctx();
         self.resolve_front_coded_result(result, values, &mut fallback_ctx)
     }
+
+    /// Expands a front-coded `values` array into an owned UTF-8 flat or nullable
+    /// dictionary through `ImmutableFileCache` and `self.attempt`'s pool.
+    fn decode_front_coded_expanded_sync(
+        &self,
+        key: FlatDictKey,
+        dtype: vortex::array::dtype::DType,
+        values: vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        let cancel = self.attempt.cancellation_token();
+        let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
+            ColdFlightAcquire::Cached(retained) => {
+                return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
+            }
+            ColdFlightAcquire::Leader(guard) => guard,
+        };
+        let est = match self.estimate_cold_miss(&values, exec_ctx)? {
+            FrontCodedEstimate::Ready(est) => est,
+            FrontCodedEstimate::FallbackToDefault => {
+                self.immutable_file_cache.record_legacy_dict_fallback();
+                return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
+            }
+        };
+        if est.has_nulls {
+            self.admit_nullable_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
+        } else {
+            self.admit_flat_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
+        }
+    }
 }
 
 impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache {
@@ -1534,25 +1566,7 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                 &self.attempt,
             );
         }
-        let cancel = self.attempt.cancellation_token();
-        let _leader_guard = match self.acquire_cold_flight_sync(key, &cancel)? {
-            ColdFlightAcquire::Cached(retained) => {
-                return Ok(varbin_array_from_retained_flat_dict(retained, dtype));
-            }
-            ColdFlightAcquire::Leader(guard) => guard,
-        };
-        let est = match self.estimate_cold_miss(&values, exec_ctx)? {
-            FrontCodedEstimate::Ready(est) => est,
-            FrontCodedEstimate::FallbackToDefault => {
-                self.immutable_file_cache.record_legacy_dict_fallback();
-                return decode_front_coded_default_charged(values, exec_ctx, &self.attempt);
-            }
-        };
-        if est.has_nulls {
-            self.admit_nullable_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
-        } else {
-            self.admit_flat_cold_miss_sync(key, dtype, values, est, &cancel, exec_ctx)
-        }
+        self.decode_front_coded_expanded_sync(key, dtype, values, exec_ctx)
     }
 
     /// Asynchronously decodes a front-coded dictionary values array using
@@ -1625,6 +1639,74 @@ impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache 
                     .await
             }
         })
+    }
+}
+
+/// Expands deferred front-coded `values` (`HashOnly` or `EmptinessOnly`) into
+/// true decoded UTF-8 values under governed pool admission before Arrow fallback.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on pool refusal,
+/// [`DataFusionError::Execution`] on cancellation, or
+/// [`DataFusionError::External`] on decode failures.
+pub(crate) fn expand_front_coded_values_for_arrow(
+    values: vortex::array::ArrayRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<vortex::array::ArrayRef> {
+    use vortex::session::SessionExt as _;
+    let map_err = |err: vortex::error::VortexError| {
+        let msg = err.to_string();
+        if msg.contains("ResourcesExhausted")
+            || msg.contains("memory pool exhausted")
+            || msg.contains("Failed to allocate additional")
+        {
+            DataFusionError::ResourcesExhausted(msg)
+        } else if msg.contains("cancelled") {
+            DataFusionError::Execution(msg)
+        } else {
+            DataFusionError::External(Box::new(err))
+        }
+    };
+    let fc_cache = exec_ctx
+        .session()
+        .get_opt::<VortexFrontCodedCacheSession>()
+        .map(|v| Arc::clone(&v.0));
+    if let Some(fc) = fc_cache {
+        if let Some(fp_entry) = extract_front_coded_fingerprints(&values) {
+            let raw = fp_entry.raw_encoded().clone();
+            let dtype = raw.dtype().clone();
+            return match extract_segment_identity_from_array(&raw) {
+                Some(id) => {
+                    let (key, _) = fc.resolve_key_mapped(id);
+                    fc.decode_front_coded_expanded_sync(key, dtype, raw, exec_ctx)
+                }
+                None => decode_front_coded_default_charged(raw, exec_ctx, &fc.attempt),
+            }
+            .map_err(map_err);
+        }
+        if let Some(id) = extract_segment_identity_from_array(&values) {
+            let (key, is_mapped) = fc.resolve_key_mapped(id);
+            if is_mapped && fc.attempt.is_hash_only_col(key.col_id) && fc.is_hash_only_front_coded_key(&key) {
+                return fc.decode_front_coded_expanded_sync(key, values.dtype().clone(), values, exec_ctx).map_err(map_err);
+            }
+        }
+        return Ok(values);
+    }
+    let Some(fp_entry) = extract_front_coded_fingerprints(&values) else {
+        return Ok(values);
+    };
+    let raw = fp_entry.raw_encoded().clone();
+    if raw.dtype().is_utf8() {
+        use vortex::array::{IntoArray as _, arrays::{VarBinView, VarBinViewArray}};
+        let fc_vbv = if raw.as_opt::<VarBinView>().is_some() {
+            raw
+        } else {
+            raw.execute::<VarBinViewArray>(exec_ctx).map_err(map_err)?.into_array()
+        };
+        vortex::layout::layouts::dict::decode_front_coded_utf8_default(fc_vbv, exec_ctx).map_err(map_err)
+    } else {
+        Ok(raw)
     }
 }
 
@@ -2355,6 +2437,63 @@ mod onpair_dict_cache_tests {
                     0,
                     "refused compressible OnPair decode must settle pool.reserved() to 0"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn onpair_lengths_decode_skips_varbinview_staging_and_releases_pool() {
+        let base_session = oracle_vortex_session();
+        let entries: Vec<Option<&[u8]>> = vec![
+            Some(b""),
+            Some("https://αβ.example/p0".as_bytes()),
+            Some("https://αβ.example/p0/long".as_bytes()),
+            None,
+            Some("é".as_bytes()),
+        ];
+        let mut expected_bytes: Vec<Option<u64>> = Vec::with_capacity(entries.len());
+        let mut expected_chars: Vec<Option<u64>> = Vec::with_capacity(entries.len());
+        for val in &entries {
+            expected_bytes.push(val.map(|b| u64::try_from(b.len()).expect("u64")));
+            expected_chars.push(val.map(|b| u64::try_from(std::str::from_utf8(b).expect("utf8").chars().count()).expect("u64")));
+        }
+        let persisted = persist_tagged_onpair_front_coded(
+            &base_session, &entries, false, false, "lens/fc.vortex", 91,
+        )
+        .await;
+        for (demand, expected) in [
+            (FrontCodedLengthDemand::ByteLengthsAndEmptiness, &expected_bytes),
+            (FrontCodedLengthDemand::CharLengthsAndEmptiness, &expected_chars),
+        ] {
+            for is_async in [false, true] {
+                let (file_cache, pool, fc_cache) =
+                    make_cache_fixture(16 << 20, 4 << 20, CancellationToken::new());
+                fc_cache
+                    .dict_slices
+                    .write()
+                    .expect("lock")
+                    .insert((ObjectIdentity::from_path("lens/fc.vortex", None), 91), (701, 0));
+                fc_cache.attempt.bind_length_only_cols([(701, demand)]);
+                let decoded =
+                    run_dict_cache_decode(&fc_cache, &base_session, persisted.clone(), is_async)
+                        .await
+                        .expect("decode lengths");
+                assert_eq!(file_cache.dict_hot_path_stats().staged_varbinview_copies, 0);
+                assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds, 0);
+                let cached = crate::oracle::vortex_scan::extract_front_coded_lengths(&decoded)
+                    .expect("FrontCodedLengthsOwner");
+                assert_eq!(cached.len(), entries.len());
+                for (i, exp) in expected.iter().enumerate() {
+                    let valid = cached.validity().is_none_or(|m| m.value(i));
+                    let got = valid.then(|| match demand {
+                        FrontCodedLengthDemand::ByteLengthsAndEmptiness => u64::from(cached.byte_lengths()[i]),
+                        FrontCodedLengthDemand::CharLengthsAndEmptiness => u64::from(cached.char_lengths()[i]),
+                    });
+                    assert_eq!(got, *exp, "mismatch at code {i} ({demand:?})");
+                }
+                drop((decoded, cached));
+                drop((fc_cache, file_cache));
+                assert_eq!(pool.reserved(), 0, "pool must settle to 0");
             }
         }
     }

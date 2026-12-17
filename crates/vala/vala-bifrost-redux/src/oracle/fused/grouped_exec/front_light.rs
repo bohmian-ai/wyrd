@@ -503,9 +503,7 @@ impl FrontLightWorkerState<'_> {
                     ancestors,
                 } => {
                     if !self.try_consume_single_dict_leaf(&values, codes_span.clone(), &ancestors)? {
-                        let real_values =
-                            crate::oracle::vortex_scan::extract_front_coded_fingerprints(&values)
-                                .map_or(values, |fp_entry| fp_entry.raw_encoded().clone());
+                        let real_values = decode_fp_entry_for_arrow(values, &mut self.ctx)?;
                         let arr = DictArray::try_new(codes_span, real_values)
                             .map_err(|e| DataFusionError::External(Box::new(e)))?
                             .into_array();
@@ -517,9 +515,7 @@ impl FrontLightWorkerState<'_> {
                     }
                 }
                 UnwrappedDictLeaf::NonDict { leaf, ancestors } => {
-                    let real_leaf =
-                        crate::oracle::vortex_scan::extract_front_coded_fingerprints(&leaf)
-                            .map_or(leaf, |fp_entry| fp_entry.raw_encoded().clone());
+                    let real_leaf = decode_fp_entry_for_arrow(leaf, &mut self.ctx)?;
                     let mask = conjoin_ancestors_mask(&ancestors, real_leaf.len(), &mut self.ctx)?;
                     let arrow_col = real_leaf
                         .execute_arrow(Some(self.shared.key_fields[0].as_ref()), &mut self.ctx)
@@ -630,7 +626,7 @@ impl FrontLightWorkerState<'_> {
                 self.drain_local_code_counter_to_fp_fold()?;
             }
             self.fl_code_counter
-                .reset_for_dict(id_key, dict_len, &mut self.fl_counter_res)?;
+                .reset_for_dict_with_sparse_cap(id_key, dict_len, 65_536, &mut self.fl_counter_res)?;
         }
         let (span_len, mut off) = (prep.len(), start_off);
         while off < span_len {
@@ -661,7 +657,7 @@ impl FrontLightWorkerState<'_> {
                 diag.code_domain_rows.add(valid_rows);
             }
             if !self.fl_code_counter.is_dense
-                && self.fl_code_counter.live_len() >= COUNTWALK_SPARSE_FLUSH_CODES
+                && self.fl_code_counter.live_len() >= self.fl_code_counter.sparse_flush_codes
             {
                 self.drain_local_code_counter_to_fp_fold()?;
             }
@@ -721,6 +717,26 @@ impl FrontLightWorkerState<'_> {
         let (cancel, mut null_rows) = (self.shared.cancel.as_ref(), 0_u64);
         let (fl_cc, t1, store) = (&mut self.fl_code_counter, &mut self.t1, &mut self.store);
         let (fold, fc) = (&mut self.local_fp_fold, &mut self.fc_scratch);
+        if is_compact_4w
+            && dict_mask.is_none()
+            && let Some(fps) = fps_slice
+            && fps.len() >= cached.dict_len
+            && let Ok(writer) = t1.open_bypass_4w_or_general()
+        {
+            let nulls = drain_fl_bypass4_fps(
+                fl_cc,
+                writer,
+                store,
+                (part_id, binding, fps),
+                cancel,
+                #[cfg(test)]
+                obs,
+            )?;
+            if nulls > 0 {
+                self.null_rows = self.null_rows.saturating_add(nulls);
+            }
+            return Ok(());
+        }
         let mut bypass_batch = crate::oracle::engine::t1_batch::T1Bypass4Batch::new();
         let mut target = Some(if is_compact_4w {
             match t1.open_bypass_4w_or_general() {
@@ -770,36 +786,9 @@ impl FrontLightWorkerState<'_> {
         Ok(())
     }
 
-    /// Emits all collapsed fingerprint group records from [`Self::local_fp_fold`]
-    /// into `T1` and clears the fold table while retaining its backing buffers.
-    fn flush_local_fp_fold_to_t1(&mut self) -> DataFusionResult<()> {
-        if self.local_fp_fold.rows.is_empty() {
-            return Ok(());
-        }
-        let (mut keys, mut row_codes) = ([0_u64; 3], [0_u32; 1]);
-        for (idx, entry) in self.local_fp_fold.rows.iter().enumerate() {
-            if idx.trailing_zeros() >= 10 {
-                check_cw_cancel(self.shared.cancel.as_ref())?;
-            }
-            (keys[0], keys[1], keys[2], row_codes[0]) =
-                (entry.fp[0], entry.fp[1], 0, entry.code);
-            let rec = EngineRowWrite {
-                part_id: entry.part_id,
-                keys: &keys[..self.shared.layout.desc.key_words],
-                null_bits: 0,
-                codes: &row_codes,
-                count: entry.count,
-            };
-            push_engine_row_rec(&self.shared.layout, &rec, &mut self.t1, &mut self.store)?;
-        }
-        self.local_fp_fold.clear();
-        Ok(())
-    }
-
-    /// Drains [`Self::fl_code_counter`] and [`Self::local_fp_fold`] into `T1`.
+    /// Drains [`Self::fl_code_counter`] into `T1`.
     fn flush_local_code_counter(&mut self) -> DataFusionResult<()> {
-        self.drain_local_code_counter_to_fp_fold()?;
-        self.flush_local_fp_fold_to_t1()
+        self.drain_local_code_counter_to_fp_fold()
     }
 
     /// Prepares code lanes, dictionary bindings, and shared `part_id` for `key_slices`.
@@ -2458,7 +2447,13 @@ mod fl_drain_tests {
         let mut w = FrontLightWorkerState {
             shared: &shared, t1: T1::try_open(&mut t1_buf, &lay.desc, t1_plan).expect("t1"),
             front: FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
-            store: BlockStore::new(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool)).expect("bs"),
+            store: BlockStore::with_depot(
+                FRONT_LIGHT_PARTS,
+                lay.desc.words,
+                FusedReservation::new("b", &pool),
+                Some(Arc::clone(&shared.slab_depot)),
+            )
+            .expect("bs"),
             lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
             ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
             dict_cache: HashMap::new(), tuple_part_cache: HashMap::new(), local_parts: Vec::new(),
@@ -2476,7 +2471,7 @@ mod fl_drain_tests {
         assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));
         let mut obs = (0_usize, 0_usize, 0_usize);
         w.drain_local_code_counter_inner(&mut obs).expect("drain");
-        assert!(obs.2 == 1 && obs.0 > 0 && obs.1 > obs.0 && obs.0 + obs.1 == 8_192 && w.t1.is_bypass_4w_eligible());
+        assert!(obs.2 == 1 && obs.0 > 0 && obs.1 > obs.0 && obs.0 + obs.1 == 8_192 && w.t1.is_bypass_4w_eligible() && w.store.direct_append_active());
         let binding = &w.dict_cache.values().next().expect("d").binding;
         for c in 0..8_192_u32 {
             let fp = binding.fingerprint(c).expect("fp");

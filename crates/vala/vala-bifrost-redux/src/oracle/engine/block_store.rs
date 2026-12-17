@@ -17,8 +17,20 @@ const INITIAL_CHUNK_WORDS: usize = 8_192;
 /// Maximum chunk target (`1 MiB` in `u64` words) for scaled bump storage.
 const MAX_CHUNK_WORDS: usize = 131_072;
 
+/// Maximum slab cap retained in a query-scoped [`SlabDepot`] (`32 MiB`).
+const SLAB_DEPOT_MAX_SLAB_WORDS: usize = 4_194_304;
+
 /// Maximum total bytes retained in a query-scoped slab depot (`64 MiB`).
 const SLAB_DEPOT_MAX_BYTES: usize = 64 << 20;
+
+/// Minimum capacity (`4 KiB` in `u64` words) pooled in the process-wide region depot.
+const DEPOT_MIN_WORDS: usize = crate::oracle::memory::REGION_MIN / size_of::<u64>();
+
+/// Initial per-partition direct-append chunk size (`4 KiB` in `u64` words).
+const DIRECT_PART_INITIAL_WORDS: usize = DEPOT_MIN_WORDS;
+
+/// Maximum partition count eligible for per-partition direct-append chunks.
+const DIRECT_MAX_PARTS: usize = 256;
 
 /// Entry held in [`SlabDepot`] pairing a recycled `Vec<u64>` with the live
 /// [`TrackedReservation`] covering its exact `capacity() * size_of::<u64>()` bytes.
@@ -123,11 +135,21 @@ impl SlabDepot {
         let mut res = TrackedReservation::new(res_label, pool);
         let bytes = words.saturating_mul(size_of::<u64>());
         res.sync_exact(bytes)?;
-        let buf = vec![0_u64; words];
+        let mut buf = if bytes >= crate::oracle::memory::REGION_MIN {
+            crate::oracle::memory::oracle_region_depot()
+                .try_take_vec_admitting::<u64>(words, &mut res)?
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(words).map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!("slab scratch alloc failed: {e}"))
+            })?;
+            v
+        };
         let actual_bytes = buf.capacity().saturating_mul(size_of::<u64>());
         if actual_bytes > res.reserved() {
             res.sync_exact(actual_bytes)?;
         }
+        buf.resize(words, 0);
         Ok((buf, res))
     }
 
@@ -135,7 +157,7 @@ impl SlabDepot {
     /// reuse; drops both immediately if the depot cap is reached.
     pub(crate) fn checkin(&self, buf: Vec<u64>, mut res: TrackedReservation) {
         let cap = buf.capacity();
-        if cap < INITIAL_CHUNK_WORDS || cap > MAX_CHUNK_WORDS.saturating_mul(4) {
+        if !(INITIAL_CHUNK_WORDS..=SLAB_DEPOT_MAX_SLAB_WORDS).contains(&cap) {
             return;
         }
         let cap_bytes = cap.saturating_mul(size_of::<u64>());
@@ -192,6 +214,27 @@ impl SlabDepot {
     }
 }
 
+impl Drop for SlabDepot {
+    fn drop(&mut self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.dir_res.take();
+        if !inner.slabs.is_empty() {
+            let parked: Vec<Vec<u64>> = inner
+                .slabs
+                .drain(..)
+                .map(|entry| {
+                    drop(entry.res);
+                    entry.buf
+                })
+                .collect();
+            drop(inner);
+            crate::oracle::memory::oracle_region_depot().put_vecs(parked);
+        }
+    }
+}
+
 /// Owned backing slab paired with its live [`TrackedReservation`].
 struct BlockChunk {
     buf: Vec<u64>,
@@ -206,14 +249,16 @@ struct SlabSpan {
     len_words: u32,
 }
 
-/// Per-partition span directory and record count.
+/// Per-partition span directory, record count, and exclusive active chunk index.
 #[derive(Default)]
 struct PartSlabs {
     spans: Vec<SlabSpan>,
     records: usize,
+    active_chunk: Option<u32>,
 }
 
-/// Bounded production block store backed by shared, pre-admitted bump chunks.
+/// Bounded production block store backed by shared or per-partition admitted
+/// chunks.
 ///
 /// Every directory, per-partition span list, and backing chunk allocation is
 /// admitted through [`TrackedReservation`] before allocation and released
@@ -223,9 +268,32 @@ pub(crate) struct BlockStore {
     num_parts: usize,
     parts: Vec<PartSlabs>,
     chunks: Vec<BlockChunk>,
+    shared_chunk: Option<u32>,
+    direct_disabled: bool,
+    use_region_depot: bool,
     reservation: TrackedReservation,
     total_records: usize,
     depot: Option<Arc<SlabDepot>>,
+}
+
+/// Appends `src` into `buf` using register-sized copies for `1..=8`-word records.
+#[inline]
+fn extend_t1_words(buf: &mut Vec<u64>, src: &[u64]) {
+    match src {
+        [s0] => buf.push(*s0),
+        [s0, s1] => buf.extend_from_slice(&[*s0, *s1]),
+        [s0, s1, s2] => buf.extend_from_slice(&[*s0, *s1, *s2]),
+        [s0, s1, s2, s3] => buf.extend_from_slice(&[*s0, *s1, *s2, *s3]),
+        [s0, s1, s2, s3, s4] => buf.extend_from_slice(&[*s0, *s1, *s2, *s3, *s4]),
+        [s0, s1, s2, s3, s4, s5] => buf.extend_from_slice(&[*s0, *s1, *s2, *s3, *s4, *s5]),
+        [s0, s1, s2, s3, s4, s5, s6] => {
+            buf.extend_from_slice(&[*s0, *s1, *s2, *s3, *s4, *s5, *s6]);
+        }
+        [s0, s1, s2, s3, s4, s5, s6, s7] => {
+            buf.extend_from_slice(&[*s0, *s1, *s2, *s3, *s4, *s5, *s6, *s7]);
+        }
+        other => buf.extend_from_slice(other),
+    }
 }
 
 impl BlockStore {
@@ -240,7 +308,21 @@ impl BlockStore {
         rec_words: usize,
         reservation: TrackedReservation,
     ) -> DataFusionResult<Self> {
-        Self::with_depot(num_parts, rec_words, reservation, None)
+        Self::with_options(num_parts, rec_words, reservation, None, false)
+    }
+
+    /// Creates an empty [`BlockStore`] whose chunks are checked out from and
+    /// returned to the process-wide [`oracle_region_depot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if `num_parts == 0` or `rec_words == 0`.
+    pub(crate) fn with_region_depot(
+        num_parts: usize,
+        rec_words: usize,
+        reservation: TrackedReservation,
+    ) -> DataFusionResult<Self> {
+        Self::with_options(num_parts, rec_words, reservation, None, true)
     }
 
     /// Creates an empty [`BlockStore`] optionally backed by a query-scoped
@@ -255,6 +337,16 @@ impl BlockStore {
         reservation: TrackedReservation,
         depot: Option<Arc<SlabDepot>>,
     ) -> DataFusionResult<Self> {
+        Self::with_options(num_parts, rec_words, reservation, depot, false)
+    }
+
+    fn with_options(
+        num_parts: usize,
+        rec_words: usize,
+        reservation: TrackedReservation,
+        depot: Option<Arc<SlabDepot>>,
+        use_region_depot: bool,
+    ) -> DataFusionResult<Self> {
         if num_parts == 0 || rec_words == 0 {
             return Err(DataFusionError::Plan(format!(
                 "invalid BlockStore dimensions: parts={num_parts}, rec_words={rec_words}"
@@ -265,6 +357,9 @@ impl BlockStore {
             num_parts,
             parts: Vec::new(),
             chunks: Vec::new(),
+            shared_chunk: None,
+            direct_disabled: !use_region_depot && depot.is_none(),
+            use_region_depot,
             reservation,
             total_records: 0,
             depot,
@@ -283,6 +378,14 @@ impl BlockStore {
     #[must_use]
     pub(crate) fn reserved_bytes(&self) -> usize {
         self.reservation.reserved() + self.chunks.iter().map(|c| c.res.reserved()).sum::<usize>()
+    }
+
+    /// Returns `true` when direct per-partition append is active and at least
+    /// one partition owns a direct append head chunk.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn direct_append_active(&self) -> bool {
+        !self.direct_disabled && self.parts.iter().any(|p| p.active_chunk.is_some())
     }
 
     /// Lazily admits and allocates the per-partition directory on first flush.
@@ -350,19 +453,16 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Allocates and admits a new backing chunk sized to fit at least
-    /// `min_words`, scaling up toward `MAX_CHUNK_WORDS` with halving backoff
-    /// under tight memory pools.
+    /// Allocates and admits a new backing chunk sized between `min_words` and
+    /// `desired_words` (backing off by halves under tight memory pools),
+    /// reusing `self.depot` or [`oracle_region_depot`] when eligible.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if pool admission or
     /// allocation fails even at `min_words`.
-    fn push_new_chunk(&mut self, min_words: usize) -> DataFusionResult<()> {
-        let shift = self.chunks.len().min(4);
-        let scaled = (INITIAL_CHUNK_WORDS << shift).min(MAX_CHUNK_WORDS);
-        let desired_words = ((scaled / self.rec_words).max(1) * self.rec_words).max(min_words);
-
+    fn alloc_chunk(&mut self, min_words: usize, desired_words: usize) -> DataFusionResult<usize> {
+        let desired_words = desired_words.max(min_words);
         let chunk_list_add = if self.chunks.len() == self.chunks.capacity() {
             self.chunks.len().max(4)
         } else {
@@ -397,16 +497,22 @@ impl BlockStore {
             .and_then(|d| d.checkout_empty(desired_words, desired_words.saturating_mul(2)))
         {
             self.chunks.push(BlockChunk { buf, res });
-            return Ok(());
+            return Ok(self.chunks.len() - 1);
         }
 
         let mut chunk_res = self.reservation.new_empty();
         let mut candidate_words = desired_words;
         loop {
-            let chunk_bytes = candidate_words.checked_mul(8).ok_or_else(|| {
+            let raw_bytes = candidate_words.checked_mul(8).ok_or_else(|| {
                 DataFusionError::ResourcesExhausted("block store chunk byte overflow".to_owned())
             })?;
-            match chunk_res.try_grow(chunk_bytes) {
+            let admit_bytes =
+                if self.use_region_depot && raw_bytes >= crate::oracle::memory::REGION_MIN {
+                    crate::oracle::memory::RegionDepot::region_bytes(raw_bytes)
+                } else {
+                    raw_bytes
+                };
+            match chunk_res.try_grow(admit_bytes) {
                 Ok(()) => break,
                 Err(err) => {
                     if candidate_words <= min_words {
@@ -417,22 +523,133 @@ impl BlockStore {
                 }
             }
         }
-        let mut fresh = Vec::new();
-        fresh.try_reserve_exact(candidate_words).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("block store chunk alloc failed: {e}"))
-        })?;
-        let extra_cap = fresh
-            .capacity()
-            .saturating_sub(candidate_words)
-            .saturating_mul(8);
-        if extra_cap > 0 {
-            chunk_res.try_grow(extra_cap)?;
-        }
+        let fresh = if self.use_region_depot && candidate_words >= DEPOT_MIN_WORDS {
+            let buf = crate::oracle::memory::oracle_region_depot()
+                .try_take_vec_admitting::<u64>(candidate_words, &mut chunk_res)?;
+            let actual_bytes = buf.capacity().saturating_mul(8);
+            if actual_bytes > chunk_res.reserved() {
+                chunk_res.sync_exact(actual_bytes)?;
+            }
+            buf
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(candidate_words).map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!("block store chunk alloc failed: {e}"))
+            })?;
+            let extra_cap = v
+                .capacity()
+                .saturating_sub(candidate_words)
+                .saturating_mul(8);
+            if extra_cap > 0 {
+                chunk_res.try_grow(extra_cap)?;
+            }
+            v
+        };
         self.chunks.push(BlockChunk {
             buf: fresh,
             res: chunk_res,
         });
-        Ok(())
+        Ok(self.chunks.len() - 1)
+    }
+
+    /// Allocates and admits a new shared chunk for `flush_block`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if pool admission or
+    /// allocation fails even at `min_words`.
+    fn push_new_shared_chunk(&mut self, min_words: usize) -> DataFusionResult<usize> {
+        let shift = self.chunks.len().min(4);
+        let scaled = (INITIAL_CHUNK_WORDS << shift).min(MAX_CHUNK_WORDS);
+        let desired_words = ((scaled / self.rec_words).max(1) * self.rec_words).max(min_words);
+        let idx = self.alloc_chunk(min_words, desired_words)?;
+        self.shared_chunk = Some(u32::try_from(idx).map_err(|_| {
+            DataFusionError::ResourcesExhausted("block store chunk index overflow".to_owned())
+        })?);
+        Ok(idx)
+    }
+
+    /// Allocates an exclusive active chunk for `part_idx` sized progressively
+    /// from `4 KiB` up to `1 MiB`, disabling direct append gracefully if tight
+    /// pool admission refuses `4 KiB`.
+    fn open_part_direct_chunk(&mut self, part_idx: usize) -> DataFusionResult<Option<u32>> {
+        let part_spans = self.parts[part_idx].spans.len();
+        let target_words = match part_spans {
+            0 => DIRECT_PART_INITIAL_WORDS,
+            1 => 2_048,
+            2 => INITIAL_CHUNK_WORDS,
+            3 => 32_768,
+            _ => MAX_CHUNK_WORDS,
+        };
+        let min_words = DIRECT_PART_INITIAL_WORDS.max(self.rec_words);
+        let desired_words =
+            ((target_words / self.rec_words).max(1) * self.rec_words).max(min_words);
+        if !self.chunks.is_empty() || self.num_parts > 4 {
+            let min_headroom = min_words.saturating_mul(8).saturating_add(64 << 10);
+            let mut headroom_probe = self.reservation.new_empty();
+            if headroom_probe.try_grow(min_headroom).is_err() {
+                self.direct_disabled = true;
+                return Ok(None);
+            }
+        }
+        self.ensure_part_span_slot(part_idx)?;
+        let cidx = match self.alloc_chunk(min_words, desired_words) {
+            Ok(idx) => idx,
+            Err(DataFusionError::ResourcesExhausted(_)) => {
+                self.direct_disabled = true;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let chunk_u32 = u32::try_from(cidx).map_err(|_| {
+            DataFusionError::ResourcesExhausted("block store chunk index overflow".to_owned())
+        })?;
+        self.parts[part_idx].spans.push(SlabSpan {
+            chunk_idx: chunk_u32,
+            start_word: 0,
+            len_words: 0,
+        });
+        self.parts[part_idx].active_chunk = Some(chunk_u32);
+        Ok(Some(chunk_u32))
+    }
+
+    /// Appends one `record` into `part_idx`'s active chunk, allocating a new
+    /// per-partition chunk if needed; returns `Ok(false)` on tight-pool fallback.
+    fn append_part_direct_record(
+        &mut self,
+        part_idx: usize,
+        record: &[u64],
+    ) -> DataFusionResult<bool> {
+        let rw = self.rec_words;
+        let len_u32 = u32::try_from(rw).map_err(|_| {
+            DataFusionError::ResourcesExhausted("block store span length overflow".to_owned())
+        })?;
+        if let Some(cidx) = self.parts[part_idx].active_chunk {
+            let chunk = &mut self.chunks[cidx as usize];
+            if chunk.buf.len() + rw <= chunk.buf.capacity() {
+                extend_t1_words(&mut chunk.buf, record);
+                if let Some(last) = self.parts[part_idx].spans.last_mut() {
+                    last.len_words = last.len_words.checked_add(len_u32).ok_or_else(|| {
+                        DataFusionError::ResourcesExhausted(
+                            "block store direct span overflow".to_owned(),
+                        )
+                    })?;
+                }
+                self.parts[part_idx].records += 1;
+                self.total_records += 1;
+                return Ok(true);
+            }
+        }
+        let Some(cidx) = self.open_part_direct_chunk(part_idx)? else {
+            return Ok(false);
+        };
+        extend_t1_words(&mut self.chunks[cidx as usize].buf, record);
+        if let Some(last) = self.parts[part_idx].spans.last_mut() {
+            last.len_words = len_u32;
+        }
+        self.parts[part_idx].records += 1;
+        self.total_records += 1;
+        Ok(true)
     }
 
     /// Appends `slice` to `self.chunks[chunk_idx]` and either coalesces into the
@@ -482,6 +699,9 @@ impl BlockStore {
                 len_words: len_u32,
             });
         }
+        // Invalidate any exclusive direct-append chunk for this partition since
+        // `spans.last()` now points into a shared chunk.
+        self.parts[part_idx].active_chunk = None;
         Ok(())
     }
 }
@@ -521,25 +741,134 @@ impl BlockSink for BlockStore {
         }
 
         self.ensure_directory()?;
-        let slack_recs = self.chunks.last().map_or(0, |last| {
-            (last.buf.capacity() - last.buf.len()) / self.rec_words
-        });
+        let slack_recs = self
+            .shared_chunk
+            .and_then(|idx| self.chunks.get(idx as usize))
+            .map_or(0, |last| {
+                (last.buf.capacity() - last.buf.len()) / self.rec_words
+            });
         let fit_recs = slack_recs.min(count);
         let fit_words = fit_recs * self.rec_words;
         let rem_records = &records[fit_words..];
 
-        if fit_words > 0 {
-            let last_idx = self.chunks.len() - 1;
-            self.append_to_chunk(part_idx, last_idx, &records[..fit_words])?;
+        if fit_words > 0
+            && let Some(shared_idx) = self.shared_chunk
+        {
+            self.append_to_chunk(part_idx, shared_idx as usize, &records[..fit_words])?;
         }
         if !rem_records.is_empty() {
-            self.push_new_chunk(rem_records.len())?;
-            let new_idx = self.chunks.len() - 1;
+            let new_idx = self.push_new_shared_chunk(rem_records.len())?;
             self.append_to_chunk(part_idx, new_idx, rem_records)?;
         }
         self.parts[part_idx].records += count;
         self.total_records += count;
         Ok(())
+    }
+
+    /// Appends one `record` directly into `part`'s admitted active chunk
+    /// without intermediate [`T1`] pool buffering when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if `part` is out of bounds or
+    /// `record.len() != self.rec_words`, and propagates reservation overflow.
+    fn try_append_direct(&mut self, part: u32, record: &[u64]) -> DataFusionResult<bool> {
+        if self.direct_disabled || self.num_parts > DIRECT_MAX_PARTS {
+            return Ok(false);
+        }
+        let part_idx = usize::try_from(part)
+            .map_err(|_| DataFusionError::Plan(format!("partition {part} exceeds usize range")))?;
+        if part_idx >= self.num_parts {
+            return Err(DataFusionError::Plan(format!(
+                "partition {part_idx} out of range for {} partitions",
+                self.num_parts
+            )));
+        }
+        if record.len() != self.rec_words {
+            return Err(DataFusionError::Plan(format!(
+                "direct record length {} does not match {}",
+                record.len(),
+                self.rec_words
+            )));
+        }
+        self.ensure_directory()?;
+        self.append_part_direct_record(part_idx, record)
+    }
+
+    /// Appends a sorted slice of `(part, [u64; 4])` records directly into
+    /// per-partition admitted chunks, grouping runs of identical partitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if any partition exceeds `num_parts`
+    /// or `rec_words != 4`, and propagates flush or reservation errors.
+    fn try_append_direct_4w_batch(&mut self, batch: &[(u32, [u64; 4])]) -> DataFusionResult<bool> {
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        if self.direct_disabled || self.num_parts > DIRECT_MAX_PARTS || self.rec_words != 4 {
+            return Ok(false);
+        }
+        self.ensure_directory()?;
+        let mut idx = 0_usize;
+        while idx < batch.len() {
+            let part = batch[idx].0;
+            let part_idx = usize::try_from(part).map_err(|_| {
+                DataFusionError::Plan(format!("partition {part} exceeds usize range"))
+            })?;
+            if part_idx >= self.num_parts {
+                return Err(DataFusionError::Plan(format!(
+                    "partition {part_idx} out of range for {} partitions",
+                    self.num_parts
+                )));
+            }
+            if self.direct_disabled {
+                self.flush_block(part, &batch[idx].1, 1)?;
+                idx += 1;
+                continue;
+            }
+            let cidx = match self.parts[part_idx].active_chunk {
+                Some(c)
+                    if self.chunks[c as usize].buf.len() + 4
+                        <= self.chunks[c as usize].buf.capacity() =>
+                {
+                    c
+                }
+                _ => {
+                    if let Some(c) = self.open_part_direct_chunk(part_idx)? {
+                        c
+                    } else {
+                        if idx == 0 {
+                            return Ok(false);
+                        }
+                        self.flush_block(part, &batch[idx].1, 1)?;
+                        idx += 1;
+                        continue;
+                    }
+                }
+            };
+            let chunk = &mut self.chunks[cidx as usize];
+            let room_recs = (chunk.buf.capacity() - chunk.buf.len()) / 4;
+            let mut run = 0_usize;
+            while run < room_recs && idx + run < batch.len() && batch[idx + run].0 == part {
+                chunk.buf.extend_from_slice(&batch[idx + run].1);
+                run += 1;
+            }
+            let added_words = u32::try_from(run * 4).map_err(|_| {
+                DataFusionError::ResourcesExhausted("block store direct span overflow".to_owned())
+            })?;
+            if let Some(last) = self.parts[part_idx].spans.last_mut() {
+                last.len_words = last.len_words.checked_add(added_words).ok_or_else(|| {
+                    DataFusionError::ResourcesExhausted(
+                        "block store direct span overflow".to_owned(),
+                    )
+                })?;
+            }
+            self.parts[part_idx].records += run;
+            self.total_records += run;
+            idx += run;
+        }
+        Ok(true)
     }
 }
 
@@ -549,6 +878,13 @@ impl Drop for BlockStore {
             for chunk in self.chunks.drain(..) {
                 depot.checkin(chunk.buf, chunk.res);
             }
+        } else if self.use_region_depot && !self.chunks.is_empty() {
+            crate::oracle::memory::oracle_region_depot().put_vecs(self.chunks.drain(..).map(
+                |chunk| {
+                    drop(chunk.res);
+                    chunk.buf
+                },
+            ));
         }
     }
 }
@@ -671,6 +1007,98 @@ mod tests {
         assert!(pool.reserved() <= (512 << 10));
         drop(store2);
         drop(depot);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn direct_append_scales_chunks_through_depot_and_settles_zero() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mut store =
+            BlockStore::with_region_depot(4, 4, TrackedReservation::new("bs_dir", &pool))
+                .expect("store");
+        for i in 0..300_u64 {
+            assert!(
+                store
+                    .try_append_direct(0, &[i, i + 1, i + 2, i + 3])
+                    .expect("d0")
+            );
+        }
+        let batch = [
+            (1_u32, [10, 20, 30, 40]),
+            (1, [50, 60, 70, 80]),
+            (2, [90, 91, 92, 93]),
+        ];
+        assert!(store.try_append_direct_4w_batch(&batch).expect("batch"));
+        assert_eq!(store.estimated_records(0), 300);
+        assert_eq!(store.estimated_records(1), 2);
+        assert_eq!(store.total_records(), 303);
+        let mut p0 = Vec::new();
+        store
+            .visit_partition(0, &mut |s| {
+                p0.extend_from_slice(s);
+                Ok(ControlFlow::Continue(()))
+            })
+            .expect("v0");
+        assert_eq!(p0.len(), 1_200);
+        assert_eq!(&p0[1_196..1_200], &[299, 300, 301, 302]);
+        drop(store);
+        assert_eq!(pool.reserved(), 0);
+        assert!(crate::oracle::memory::oracle_region_depot().parked_bytes() >= 4_096);
+    }
+
+    #[test]
+    fn direct_append_disables_gracefully_under_tight_pool() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(5 << 10));
+        let mut store =
+            BlockStore::with_region_depot(4, 4, TrackedReservation::new("bs_tight_dir", &pool))
+                .expect("store");
+        assert!(store.try_append_direct(0, &[1, 2, 3, 4]).expect("p0 fits"));
+        assert!(
+            !store
+                .try_append_direct(1, &[5, 6, 7, 8])
+                .expect("p1 falls back")
+        );
+        assert!(store.direct_disabled);
+        store
+            .flush_block(1, &[5, 6, 7, 8], 1)
+            .expect("shared flush fits");
+        assert_eq!(store.total_records(), 2);
+        drop(store);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn mixed_direct_and_shared_flush_preserves_partition_order() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mut store =
+            BlockStore::with_region_depot(4, 4, TrackedReservation::new("bs_mix", &pool))
+                .expect("store");
+        assert!(store.try_append_direct(0, &[1, 1, 1, 1]).expect("d0"));
+        assert!(store.try_append_direct(1, &[9, 9, 9, 9]).expect("d1"));
+        store.flush_block(0, &[2, 2, 2, 2], 1).expect("shared p0");
+        assert!(store.try_append_direct(0, &[3, 3, 3, 3]).expect("d0_after"));
+        assert!(
+            store
+                .try_append_direct_4w_batch(&[(0, [4, 4, 4, 4])])
+                .expect("b0")
+        );
+        let mut got0 = Vec::new();
+        store
+            .visit_partition(0, &mut |s| {
+                got0.extend_from_slice(s);
+                Ok(ControlFlow::Continue(()))
+            })
+            .expect("v0");
+        assert_eq!(got0, [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]);
+        let mut got1 = Vec::new();
+        store
+            .visit_partition(1, &mut |s| {
+                got1.extend_from_slice(s);
+                Ok(ControlFlow::Continue(()))
+            })
+            .expect("v1");
+        assert_eq!(got1, [9, 9, 9, 9]);
+        drop(store);
         assert_eq!(pool.reserved(), 0);
     }
 }

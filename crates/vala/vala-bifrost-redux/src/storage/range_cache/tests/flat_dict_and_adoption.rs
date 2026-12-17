@@ -350,6 +350,8 @@ fn assert_padded_slice_duplicate_and_pinned_readoption(
     let padded_cap = padded_raw.capacity();
     padded_raw.extend_from_slice(&[0x44_u8; 4_096]);
     let padded_staged = cache.prepare_segment_read(padded_raw.freeze());
+    let padded_charged = used() - base_charged;
+    assert!((4_096..=padded_cap + 382).contains(&padded_charged));
     let padded_base_ptr = padded_staged.as_ptr();
     let padded_tagged = ByteBuffer::from_external_owner(
         SegmentExternalOwner::from_byte_buffer(
@@ -379,13 +381,13 @@ fn assert_padded_slice_duplicate_and_pinned_readoption(
     assert_eq!(cache.aligned_copy_count(), 0);
     let (dup_hit, _, _) = cache.get_segment_arc(path, 3).expect("seg 3 still cached");
     assert_eq!(dup_hit.as_ptr(), staged_ptr);
-    assert_eq!(used(), base_charged + padded_cap);
+    assert_eq!(used(), base_charged + padded_charged);
     drop(dup_hit);
 
     let path_obj = object_store::path::Path::from(path.as_ref());
     cache.invalidate_for_test(&path_obj, Span::Segment(3));
     assert!(cache.peek_segment_arc(path, 3).is_none());
-    assert_eq!(used(), base_charged + padded_cap);
+    assert_eq!(used(), base_charged + padded_charged);
     drop(hit3);
     cache.put_segment_buffer_arc(path, 3, held_staged);
     assert_eq!(cache.aligned_copy_count(), 0);
@@ -427,7 +429,8 @@ fn assert_zero_copy_segment_adoption_cases(
     assert_eq!(align1, 64);
     assert_eq!(hit1.as_ptr().align_offset(64), 0);
     assert_eq!(hit1.as_ref(), &[0x11_u8; 1_024]);
-    assert_eq!(used(), idle + unique_cap);
+    let unique_charged = used() - idle;
+    assert!((1_024..=unique_cap + 382).contains(&unique_charged));
     drop(hit1);
 
     // 1b. Staged/shared charged segment wrapped in nested SegmentExternalOwner.
@@ -464,7 +467,9 @@ fn assert_zero_copy_segment_adoption_cases(
     assert_eq!(hit3.as_ptr(), staged_ptr);
     assert_eq!(align3, 64);
     assert_eq!(origin3, Some((path_hash, 8_192)));
-    let base_charged = idle + unique_cap + staged_cap;
+    let staged_charged = used() - idle - unique_charged;
+    assert!((2_048..=staged_cap + 382).contains(&staged_charged));
+    let base_charged = idle + unique_charged + staged_charged;
     assert_eq!(used(), base_charged);
 
     assert_padded_slice_duplicate_and_pinned_readoption(
@@ -629,7 +634,8 @@ pub(super) fn segment_cache_adoption_copy_budget() {
     let cancel_cap = cancel_raw.capacity();
     cancel_raw.extend_from_slice(&[0x88_u8; 2_048]);
     let cancelled = cache.prepare_segment_read(cancel_raw.freeze());
-    assert_eq!(used(), before_cancel + cancel_cap);
+    let cancel_charged = used() - before_cancel;
+    assert!((2_048..=cancel_cap + 382).contains(&cancel_charged));
     drop(cancelled);
     assert_eq!(used(), before_cancel);
 
@@ -776,7 +782,8 @@ pub(super) fn g4_range_cache_aligned_adoption_and_copy_budget() {
     assert_eq!(hit1.as_ptr(), ptr1);
     assert_eq!(align1, 64);
     assert_eq!(hit1.as_ref(), &[0xA1_u8; 2_048]);
-    assert_eq!(used(), idle + cap1);
+    let charged1 = used() - idle;
+    assert!((2_048..=cap1 + 382).contains(&charged1));
 
     // Row 2 & Row 6: Staged same-owner adoption (zero copies) + duplicate no-op.
     let mut raw2 = BufferMut::<u8>::with_capacity_aligned(2_048, Alignment::new(64));
@@ -806,7 +813,8 @@ pub(super) fn g4_range_cache_aligned_adoption_and_copy_budget() {
     assert_eq!(hit2b.as_ptr(), orig_ptr2);
     assert_eq!(align2, 64);
     assert_eq!(origin2, Some((path_hash, 4_096)));
-    assert_eq!(used(), idle + cap1 + cap2);
+    let charged2 = used() - idle - charged1;
+    assert!((2_048..=cap2 + 382).contains(&charged2));
 
     assert_range_cache_copy_and_refusal_rows(&cache, &other_cache, &oracle, &path, path_hash);
 
@@ -818,7 +826,7 @@ pub(super) fn g4_range_cache_aligned_adoption_and_copy_budget() {
     }
     assert!(cache.peek_segment_arc(&path, 1).is_none());
     assert!(cache.total_bytes() <= 16 * 1024);
-    assert!(used() >= idle + cache.total_bytes() + cap1 + cap2);
+    assert!(used() >= idle + cache.total_bytes() + charged1 + charged2);
 
     let before_cancel = used();
     let mut cancel_raw = BufferMut::<u8>::with_capacity_aligned(2_048, Alignment::new(64));
@@ -830,11 +838,11 @@ pub(super) fn g4_range_cache_aligned_adoption_and_copy_budget() {
 
     cache.clear_for_test();
     assert_eq!(cache.total_bytes(), 0);
-    assert_eq!(used(), idle + cap1 + cap2);
+    assert_eq!(used(), idle + charged1 + charged2);
     drop(hit2a);
-    assert_eq!(used(), idle + cap1 + cap2);
+    assert_eq!(used(), idle + charged1 + charged2);
     drop(hit2b);
-    assert_eq!(used(), idle + cap1);
+    assert_eq!(used(), idle + charged1);
     drop(hit1);
     drop(cache);
     drop(other_cache);

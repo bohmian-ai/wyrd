@@ -1,3 +1,38 @@
+/// Returns `true` when `store` reads from a local filesystem backend where
+/// request coalescing adds unnecessary buffer slicing and copies rather than
+/// saving network round-trips.
+///
+/// Unwraps standard wrapper layers (`LimitStore`, `ThrottledStore`,
+/// `ChunkedStore`, and test `LoggedStore`) so both production `BifrostStorage`
+/// stores and test wrappers over `LocalFileSystem` disable coalescing portably
+/// while remote backends (`AmazonS3`, `GoogleCloudStorage`, `MicrosoftAzure`,
+/// `InMemory`, etc.) retain [`CoalesceConfig::object_storage`].
+#[must_use]
+pub(crate) fn is_local_filesystem_store(store: &dyn ObjectStore) -> bool {
+    let desc = store.to_string();
+    let mut rest = desc.as_str();
+    loop {
+        if rest.starts_with("LocalFileSystem(") {
+            return true;
+        }
+        if let Some(after) = rest.strip_prefix("LimitStore(")
+            && let Some((_, inner)) = after.split_once(", ")
+        {
+            rest = inner;
+            continue;
+        }
+        if let Some(inner) = rest
+            .strip_prefix("LoggedStore(")
+            .or_else(|| rest.strip_prefix("ThrottledStore("))
+            .or_else(|| rest.strip_prefix("ChunkedStore("))
+        {
+            rest = inner;
+            continue;
+        }
+        return false;
+    }
+}
+
 /// One object's Vortex reads, failing as stale when the object is gone and
 /// staging eligible segment reads in [`RangeCache`] for zero-copy admission.
 ///
@@ -7,13 +42,19 @@
 /// attached and `cache_writes` is enabled, uniquely owned host read buffers
 /// are wrapped in a shared ledger-charged backing so [`CachedSegments::put`]
 /// can admit them zero-copy while Vortex's cache adapter retains its handle.
-struct StaleMarkingReads {
+pub(crate) struct StaleMarkingReads {
     /// The store reads.
     inner: Arc<dyn VortexReadAt>,
     /// Optional node byte cache for zero-copy staged segment charging.
     ranges: Option<Arc<RangeCache>>,
     /// Whether newly read segments should be staged for cache admission.
     cache_writes: bool,
+    /// Whether nearby reads may be coalesced across segment boundaries.
+    ///
+    /// Local filesystem stores disable coalescing so cold reads allocate
+    /// exact aligned per-segment buffers adopted zero-copy by [`RangeCache`],
+    /// while remote object stores retain [`CoalesceConfig::object_storage`].
+    coalesce: bool,
     /// Precomputed BLAKE3 digest of the warehouse object path for O(1)
     /// [`StorageOrigin`] provenance tagging on every host read.
     path_hash: [u8; 32],
@@ -22,6 +63,35 @@ struct StaleMarkingReads {
 }
 
 impl StaleMarkingReads {
+    /// Constructs a [`StaleMarkingReads`] adapter over `store` for `path`,
+    /// disabling read coalescing when `store` is a local filesystem backend and
+    /// preserving [`CoalesceConfig::object_storage`] for remote object stores.
+    #[must_use]
+    pub(crate) fn for_store(
+        store: Arc<dyn ObjectStore>,
+        path: &Path,
+        handle: vortex::io::runtime::Handle,
+        ranges: Option<Arc<RangeCache>>,
+        cache_writes: bool,
+        counters: Option<Arc<ScanLifecycleCounters>>,
+    ) -> Self {
+        let coalesce = !is_local_filesystem_store(store.as_ref());
+        let inner = Arc::new(ObjectStoreReadAt::new_with_allocator(
+            store,
+            path.clone(),
+            handle,
+            vortex::array::memory::BufferAllocatorRef::statically_allocated(),
+        ));
+        let path_hash = *blake3::hash(path.as_ref().as_bytes()).as_bytes();
+        Self {
+            inner,
+            ranges,
+            cache_writes,
+            coalesce,
+            path_hash,
+            counters,
+        }
+    }
     /// Stages a freshly read host buffer for zero-copy cache admission when
     /// `ranges` is attached and `cache_writes` is enabled, records actual
     /// bytes read into `counters`, and tags every non-empty host buffer with
@@ -71,7 +141,9 @@ impl VortexReadAt for StaleMarkingReads {
     }
 
     fn coalesce_config(&self) -> Option<CoalesceConfig> {
-        self.inner.coalesce_config()
+        self.coalesce
+            .then(|| self.inner.coalesce_config())
+            .flatten()
     }
 
     fn concurrency(&self) -> usize {
@@ -156,6 +228,24 @@ impl VortexReadAt for StaleMarkingReads {
             })
             .boxed()
     }
+}
+
+/// Opens a [`VortexFile`] through the production [`StaleMarkingReads`] +
+/// [`CachedSegments`] stack over `store` and `cache` for tests.
+#[cfg(test)]
+pub(crate) fn cached_segments_for_test(
+    cache: Arc<RangeCache>,
+    path: &Path,
+) -> Arc<dyn SegmentCache> {
+    let path_str = path.as_ref();
+    Arc::new(CachedSegments {
+        cache: Some(cache),
+        immutable_file_cache: None,
+        tenant: None,
+        object: ObjectIdentity::from_path(path_str, None),
+        path: Arc::from(path_str),
+        cache_writes: true,
+    })
 }
 
 /// One warehouse object's Vortex segments in the node's byte cache.

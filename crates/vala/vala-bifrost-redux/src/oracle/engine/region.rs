@@ -1143,9 +1143,37 @@ pub(crate) struct OwnerRegion {
     reservation: TrackedReservation,
     /// Checked slice offsets within [`Self::words`].
     layout: RegionLayout,
-    /// Whether `table` words already within `words.len()` came from a reused
-    /// region and therefore require explicit zeroing before probing.
-    table_needs_zero: bool,
+    /// Count of leading `table` words already present in [`Self::words`] from a
+    /// reused region that require explicit zeroing before probing.
+    table_dirty_words: usize,
+}
+
+/// Admits `total_words * 8` bytes into `reservation` and allocates an exact
+/// uninitialized `Vec<u64>` backing buffer without copying prior contents.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] on arithmetic overflow,
+/// reservation refusal, fallible allocation failure, or allocator slack
+/// exceeding `reservation`.
+fn alloc_exact_region_words(
+    reservation: &mut TrackedReservation,
+    total_words: usize,
+) -> DataFusionResult<Vec<u64>> {
+    let admit_bytes = total_words.checked_mul(8).ok_or_else(overflow_err)?;
+    reservation.try_grow_to(admit_bytes)?;
+    let mut words = Vec::new();
+    words.try_reserve_exact(total_words).map_err(|e| {
+        DataFusionError::ResourcesExhausted(format!("owner region allocation failed: {e}"))
+    })?;
+    let actual_cap_bytes = words.capacity().checked_mul(8).ok_or_else(overflow_err)?;
+    if actual_cap_bytes > reservation.reserved() {
+        return Err(DataFusionError::ResourcesExhausted(format!(
+            "owner region capacity {actual_cap_bytes} exceeds admitted {}",
+            reservation.reserved()
+        )));
+    }
+    Ok(words)
 }
 
 impl OwnerRegion {
@@ -1167,28 +1195,14 @@ impl OwnerRegion {
         plan: &OwnerPlan,
     ) -> DataFusionResult<Self> {
         let layout = RegionLayout::try_new(bytes, plan)?;
-        let total_words = layout.total_words();
-        let admit_bytes = total_words.checked_mul(8).ok_or_else(overflow_err)?;
-        reservation.try_grow_to(admit_bytes)?;
-
-        let mut words = Vec::new();
-        words.try_reserve_exact(total_words).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("owner region allocation failed: {e}"))
-        })?;
-        let actual_cap_bytes = words.capacity().checked_mul(8).ok_or_else(overflow_err)?;
-        if actual_cap_bytes > reservation.reserved() {
-            return Err(DataFusionError::ResourcesExhausted(format!(
-                "owner region capacity {actual_cap_bytes} exceeds admitted {}",
-                reservation.reserved()
-            )));
-        }
+        let mut words = alloc_exact_region_words(&mut reservation, layout.total_words())?;
         let init_words = (OWNER_HDR_BYTES / 8).min(layout.result_words);
         words.resize(init_words, 0);
         Ok(Self {
             words,
             reservation,
             layout,
-            table_needs_zero: false,
+            table_dirty_words: 0,
         })
     }
 
@@ -1224,10 +1238,31 @@ impl OwnerRegion {
         self.words.len()
     }
 
-    /// Consumes and clears the `table_needs_zero` flag after a region reopen.
+    /// Consumes and clears the count of leading `table` words already present
+    /// in backing storage after a region reopen that require zeroing before
+    /// probing.
     #[inline]
-    pub(crate) fn take_table_needs_zero(&mut self) -> bool {
-        core::mem::take(&mut self.table_needs_zero)
+    pub(crate) fn take_table_dirty_words(&mut self) -> usize {
+        core::mem::take(&mut self.table_dirty_words)
+    }
+
+    /// Returns the count of `table` words currently present in initialized
+    /// backing storage.
+    #[inline]
+    #[must_use]
+    pub(crate) fn initialized_table_words(&self) -> usize {
+        self.words
+            .len()
+            .saturating_sub(self.layout.table_byte_offset() / 8)
+    }
+
+    /// Ensures the leading [`OWNER_HDR_BYTES`] result header words exist and
+    /// returns a mutable slice to them without zeroing trailing `result` slack.
+    #[inline]
+    pub(crate) fn header_slice_mut(&mut self) -> &mut [u64] {
+        let hdr_words = (OWNER_HDR_BYTES / 8).min(self.layout.result_words);
+        self.ensure_words_len(hdr_words);
+        &mut self.words[..hdr_words]
     }
 
     /// Ensures `self.words` is initialized with zeros up to `target_words`
@@ -1296,8 +1331,8 @@ impl OwnerRegion {
     }
 
     /// Reopens an existing [`OwnerRegion`] at `bytes` for `plan`, reusing its
-    /// backing `Vec<u64>` when capacity permits and resetting only minimal header
-    /// and marker metadata instead of zeroing the entire allocation.
+    /// backing `Vec<u64>` and initialized capacity when capacity permits, and
+    /// reallocating without copying stale data when growth is required.
     ///
     /// # Errors
     ///
@@ -1312,23 +1347,10 @@ impl OwnerRegion {
         let new_layout = RegionLayout::try_new(bytes, plan)?;
         let new_words = new_layout.total_words();
         if new_words > self.words.capacity() {
-            let admit_bytes = new_words.checked_mul(8).ok_or_else(overflow_err)?;
-            self.reservation.try_grow_to(admit_bytes)?;
-            let extra = new_words.saturating_sub(self.words.len());
-            self.words.try_reserve_exact(extra).map_err(|e| {
-                DataFusionError::ResourcesExhausted(format!("owner region reserve failed: {e}"))
-            })?;
-            let actual_cap_bytes = self
-                .words
-                .capacity()
-                .checked_mul(8)
-                .ok_or_else(overflow_err)?;
-            if actual_cap_bytes > self.reservation.reserved() {
-                return Err(DataFusionError::ResourcesExhausted(format!(
-                    "owner region capacity {actual_cap_bytes} exceeds admitted {}",
-                    self.reservation.reserved()
-                )));
-            }
+            // Release stale backing storage before growing so allocation never
+            // copies discarded words via `realloc`.
+            self.words = Vec::new();
+            self.words = alloc_exact_region_words(&mut self.reservation, new_words)?;
         }
         let hdr_words = (OWNER_HDR_BYTES / 8).min(new_layout.result_words);
         if self.words.len() < hdr_words {
@@ -1340,7 +1362,8 @@ impl OwnerRegion {
         if new_layout.marker_words > 0 && self.words.len() >= marker_end {
             self.words[marker_off..marker_end].fill(0);
         }
-        self.table_needs_zero = true;
+        let table_off_words = new_layout.table_byte_offset() / 8;
+        self.table_dirty_words = self.words.len().saturating_sub(table_off_words);
         self.layout = new_layout;
         Ok(self)
     }
@@ -1892,8 +1915,32 @@ mod tests;
 mod execution_sizing_tests {
     use std::sync::Arc;
 
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use tokio_util::sync::CancellationToken;
+
+    use super::super::distinct::InMemoryPartitionInput;
+    use super::super::owner::{fold_one_round_with_recovery_reusing, owned_result_records};
     use super::*;
     use crate::oracle::engine::{FoldDesc, RecordDesc, SlotKind};
+
+    fn test_topk_plan(groups: usize) -> OwnerPlan {
+        let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+        OwnerPlan {
+            fold: FoldDesc::ordinary(desc),
+            group_key: GroupKeyKind::SignedInt,
+            groups,
+            rows: None,
+            pbits: 3,
+            result: ResultForm::CountTopK {
+                k: 16,
+                count_slot: 0,
+            },
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: None,
+        }
+    }
 
     #[test]
     fn execution_bytes_funds_both_output_and_largest_partition_table() {
@@ -2003,6 +2050,59 @@ mod execution_sizing_tests {
         assert_eq!(reopened.reservation.reserved(), reserved_before);
         assert_eq!(reopened.split().result[0], 0);
         drop((compact, reopened));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn reused_region_clears_exact_dirty_prefix_and_grows_without_stale_keys() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let plan = test_topk_plan(64);
+        let mut reg =
+            OwnerRegion::try_open(TrackedReservation::new("dirty", &pool), 32 << 10, &plan)
+                .expect("open");
+        let init_words = {
+            reg.split_active_round1(1024)
+                .table
+                .fill(0xDEAD_BEEF_CAFE_0001);
+            reg.initialized_words()
+        };
+        let reopened = reg.try_reopen_reusing(32 << 10, &plan).expect("reopen");
+        assert_eq!(reopened.initialized_words(), init_words);
+        assert_eq!(reopened.table_dirty_words, 1024);
+        let cap_before = reopened.words.capacity() * 8;
+
+        let mut input = InMemoryPartitionInput::new(2);
+        input.push_block(0, (1..=40_u64).flat_map(|k| [k, 1]).collect());
+        input.push_block(1, (1_000..=20_999_u64).flat_map(|k| [k, 2]).collect());
+        let mut reusable = Some(reopened);
+        let mut run = |p: u32, p_plan: &OwnerPlan, expected_cnt: u64, lo: u64, hi: u64| {
+            let mut out = Vec::new();
+            fold_one_round_with_recovery_reusing(
+                "dirty_reuse",
+                p_plan,
+                &input,
+                &[p],
+                (&pool, &CancellationToken::new()),
+                &mut reusable,
+                |words| {
+                    out.extend_from_slice(owned_result_records(words, p_plan.result, 2).0);
+                    Ok(())
+                },
+            )
+            .expect("fold reuse");
+            assert!(
+                out.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|r| r[1] == expected_cnt && (lo..=hi).contains(&r[0]))
+            );
+            out.len()
+        };
+        assert_eq!(run(0, &plan, 1, 1, 40), 32);
+        assert_eq!(run(1, &test_topk_plan(20_000), 2, 1_000, 20_999), 32);
+        let grown = reusable.as_ref().expect("reused");
+        assert!(grown.words.capacity() * 8 > cap_before && grown.reserved_bytes() > 32 << 10);
+        drop(reusable);
         assert_eq!(pool.reserved(), 0);
     }
 }

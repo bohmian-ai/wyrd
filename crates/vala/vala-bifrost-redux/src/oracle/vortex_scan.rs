@@ -1291,18 +1291,14 @@ pub(super) async fn cache_footer(
                 .map(|cached| (cached.footer().clone(), cached.metadata().cloned()))
         });
     let session = oracle_vortex_session();
-    let path_hash = *blake3::hash(meta.location.as_ref().as_bytes()).as_bytes();
-    let reads = Arc::new(StaleMarkingReads {
-        inner: Arc::new(ObjectStoreReadAt::new(
-            Arc::clone(store),
-            meta.location.clone(),
-            session.handle(),
-        )),
-        ranges: ranges.cloned(),
-        cache_writes: true,
-        path_hash,
-        counters: None,
-    });
+    let reads = Arc::new(StaleMarkingReads::for_store(
+        Arc::clone(store),
+        &meta.location,
+        session.handle(),
+        ranges.cloned(),
+        true,
+        None,
+    ));
     let mut options = session.open_options().with_file_size(size);
     if let Some(ranges) = ranges {
         let path_str = meta.location.as_ref();

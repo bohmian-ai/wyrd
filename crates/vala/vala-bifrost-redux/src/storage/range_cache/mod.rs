@@ -14,7 +14,9 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(test)]
+use bytes::BytesMut;
 use lru::LruCache;
 #[cfg(test)]
 use object_store::path::Path;
@@ -132,6 +134,7 @@ struct Entry {
 }
 
 /// One cached range backed by a uniquely owned [`BytesMut`] and its charge.
+#[cfg(test)]
 struct ChargedBytesMut {
     /// The cached range bytes.
     bytes: BytesMut,
@@ -139,6 +142,7 @@ struct ChargedBytesMut {
     _reservation: MetadataReservation,
 }
 
+#[cfg(test)]
 impl AsRef<[u8]> for ChargedBytesMut {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
@@ -522,6 +526,21 @@ impl RangeCache {
         MAX_CACHED_RANGE_BYTES.min(proportional)
     }
 
+    /// Upper bound on retained backing allocation bytes for a `ByteBufferMut`
+    /// after [`vortex::buffer::ByteBufferMut::shrink_to_fit`], accounting for
+    /// both Vortex's `max_offset` (`max(DEFAULT_ALIGNMENT, align) + (align - 1)`)
+    /// and a moving-shrink realignment shift (`<= align - 1`, `buffer_mut.rs:552`)
+    /// so reservations never under-charge retained memory.
+    #[inline]
+    fn retained_byte_buffer_charge(mut_buf: &vortex::buffer::ByteBufferMut) -> usize {
+        let buf_align = usize::from(mut_buf.alignment()).max(1);
+        let default_align = usize::from(vortex::buffer::Alignment::DEFAULT_ALIGNMENT);
+        let max_prefix = buf_align
+            .max(default_align)
+            .saturating_add(buf_align.saturating_sub(1).saturating_mul(2));
+        mut_buf.capacity().saturating_add(max_prefix)
+    }
+
     /// Wraps a newly read, uniquely owned Vortex [`ByteBuffer`] in a shared
     /// ledger-charged external owner ([`SharedChargedSegment`]) so the active
     /// scan, any nested [`SegmentExternalOwner`] provenance wrappers, and
@@ -542,12 +561,21 @@ impl RangeCache {
         let alignment = buffer.alignment();
         let align_bytes = usize::from(alignment).max(1);
         match buffer.try_into_mut() {
-            Ok(mut_buf)
+            Ok(mut mut_buf)
                 if mut_buf.as_ptr().align_offset(align_bytes) == 0
                     && mut_buf.capacity() <= len.saturating_mul(2)
                     && mut_buf.capacity() <= max_entry =>
             {
-                let charge = mut_buf.capacity();
+                // Reclaim any hidden prefix retained by slicing a larger
+                // ByteBuffer (no-op for exact un-sliced reads).
+                mut_buf.shrink_to_fit();
+                let charge = Self::retained_byte_buffer_charge(&mut_buf);
+                if mut_buf.as_ptr().align_offset(align_bytes) != 0
+                    || mut_buf.capacity() > len.saturating_mul(2)
+                    || charge > max_entry
+                {
+                    return mut_buf.freeze();
+                }
                 let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
                     return mut_buf.freeze();
                 };
@@ -597,16 +625,17 @@ impl RangeCache {
 
     /// Caches `buffer` as Vortex segment `segment` of `path`, transferring
     /// ownership without copying when `buffer` was staged by
-    /// [`Self::prepare_segment_read`] or is uniquely owned (including when
-    /// wrapped in [`SegmentExternalOwner`]), aligned to its declared alignment,
-    /// and its backing capacity is within `2 * len`, [`MAX_CACHED_RANGE_BYTES`],
-    /// and [`Self::limit_bytes`].
+    /// [`Self::prepare_segment_read`] or is uniquely owned as a Vortex
+    /// [`ByteBuffer`] (including when wrapped in [`SegmentExternalOwner`]),
+    /// aligned to its declared alignment, and its backing capacity is within
+    /// `2 * len`, [`MAX_CACHED_RANGE_BYTES`], and [`Self::limit_bytes`].
     ///
-    /// Shared slices with oversized parent backing or incompatible alignment
-    /// are copied at most once into an exact-sized aligned allocation so a
-    /// small segment never pins a larger read. Segments above
-    /// [`MAX_CACHED_RANGE_BYTES`] or [`Self::limit_bytes`] are skipped without
-    /// allocating; memory refusals count in
+    /// Shared slices, `Bytes`-backed buffers (which cannot prove zero
+    /// uncharged prefix), oversized parent backings, or incompatible
+    /// alignments are copied at most once into an exact-sized aligned
+    /// allocation so a small segment never pins a larger or uncharged parent
+    /// read. Segments above [`MAX_CACHED_RANGE_BYTES`] or [`Self::limit_bytes`]
+    /// are skipped without allocating; memory refusals count in
     /// `bifrost_range_cache_refusals_total`.
     #[cfg(test)]
     pub(crate) fn put_segment_buffer(&self, path: &Path, segment: u32, buffer: ByteBuffer) {
@@ -631,7 +660,7 @@ impl RangeCache {
         alignment: usize,
         seg_origin: Option<SegmentOrigin>,
     ) {
-        let charge = mut_buf.capacity();
+        let charge = Self::retained_byte_buffer_charge(&mut_buf);
         let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
             metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
             return;
@@ -644,37 +673,6 @@ impl RangeCache {
             _reservation: reservation,
         });
         let cached = Bytes::from_owner(SharedChargedSegment(owner));
-        self.insert_entry(
-            Arc::clone(path),
-            Span::Segment(segment),
-            Entry {
-                bytes: cached,
-                alignment,
-                charged_bytes: charge,
-                origin: seg_origin,
-            },
-        );
-    }
-
-    /// Admits a uniquely owned, admissible, aligned [`BytesMut`] zero-copy
-    /// under its exact backing capacity.
-    fn adopt_unique_bytes_mut(
-        &self,
-        path: &Arc<str>,
-        segment: u32,
-        mut_bytes: BytesMut,
-        alignment: usize,
-        seg_origin: Option<SegmentOrigin>,
-    ) {
-        let charge = mut_bytes.capacity();
-        let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
-            metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
-            return;
-        };
-        let cached = Bytes::from_owner(ChargedBytesMut {
-            bytes: mut_bytes,
-            _reservation: reservation,
-        });
         self.insert_entry(
             Arc::clone(path),
             Span::Segment(segment),
@@ -710,7 +708,7 @@ impl RangeCache {
                 .checked_add(len)
                 .is_some_and(|end| end <= owner.bytes.len())
             && buffer.as_ptr().align_offset(alignment) == 0
-            && owner.charged_bytes <= len.saturating_mul(2)
+            && (len == owner.bytes.len() || owner.bytes.len() <= len.saturating_mul(2))
             && owner.charged_bytes <= max_entry
         {
             let charged_bytes = owner.charged_bytes;
@@ -771,12 +769,29 @@ impl RangeCache {
             return;
         }
         match buffer.try_into_mut() {
-            Ok(mut_buf)
+            Ok(mut mut_buf)
                 if mut_buf.as_ptr().align_offset(alignment) == 0
                     && mut_buf.capacity() <= len.saturating_mul(2)
                     && mut_buf.capacity() <= max_entry =>
             {
-                self.adopt_unique_byte_buffer(path, segment, mut_buf, alignment, seg_origin);
+                // Reclaim any hidden prefix retained by slicing a larger
+                // ByteBuffer (no-op for exact un-sliced reads).
+                mut_buf.shrink_to_fit();
+                let charge = Self::retained_byte_buffer_charge(&mut_buf);
+                if mut_buf.as_ptr().align_offset(alignment) == 0
+                    && mut_buf.capacity() <= len.saturating_mul(2)
+                    && charge <= max_entry
+                {
+                    self.adopt_unique_byte_buffer(path, segment, mut_buf, alignment, seg_origin);
+                } else {
+                    self.insert_aligned_copy(
+                        path,
+                        Span::Segment(segment),
+                        mut_buf.as_slice(),
+                        alignment,
+                        seg_origin,
+                    );
+                }
             }
             Ok(mut_buf) => {
                 self.insert_aligned_copy(
@@ -787,33 +802,19 @@ impl RangeCache {
                     seg_origin,
                 );
             }
-            Err(shared_buf) => match shared_buf.into_bytes().try_into_mut() {
-                Ok(mut_bytes)
-                    if mut_bytes.as_ptr().align_offset(alignment) == 0
-                        && mut_bytes.capacity() <= len.saturating_mul(2)
-                        && mut_bytes.capacity() <= max_entry =>
-                {
-                    self.adopt_unique_bytes_mut(path, segment, mut_bytes, alignment, seg_origin);
-                }
-                Ok(mut_bytes) => {
-                    self.insert_aligned_copy(
-                        path,
-                        Span::Segment(segment),
-                        mut_bytes.as_ref(),
-                        alignment,
-                        seg_origin,
-                    );
-                }
-                Err(shared_bytes) => {
-                    self.insert_aligned_copy(
-                        path,
-                        Span::Segment(segment),
-                        shared_bytes.as_ref(),
-                        alignment,
-                        seg_origin,
-                    );
-                }
-            },
+            Err(shared_buf) => {
+                // `Bytes::try_into_mut` reports `cap - prefix_offset` as
+                // `capacity()`, which hides any retained uncharged prefix in
+                // `bytes` 1.12.1. Copy to an exact aligned allocation so a
+                // suffix slice never pins an uncharged parent buffer.
+                self.insert_aligned_copy(
+                    path,
+                    Span::Segment(segment),
+                    shared_buf.as_slice(),
+                    alignment,
+                    seg_origin,
+                );
+            }
         }
     }
 

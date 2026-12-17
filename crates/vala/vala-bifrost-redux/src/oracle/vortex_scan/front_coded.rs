@@ -702,8 +702,12 @@ fn expand_front_coded_entries(
             if is_sorted && bytes[prev_start + shared..prev_end] >= *suffix {
                 is_sorted = false;
             }
-            bytes.extend_from_within(prev_start..prev_start + shared);
-            bytes.extend_from_slice(suffix);
+            if shared > 0 {
+                bytes.extend_from_within(prev_start..prev_start + shared);
+            }
+            if !suffix.is_empty() {
+                bytes.extend_from_slice(suffix);
+            }
         }
         let cur_end = bytes.len();
         if cur_start == cur_end && empty_code.is_none() {

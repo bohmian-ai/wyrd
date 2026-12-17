@@ -18,7 +18,7 @@ use super::topk::{
 };
 #[cfg(test)]
 use super::topk::{KeyTopConfig, offer_key_topk};
-use super::{DistinctDesc, FoldDesc, RecordDesc, copy_words, fold_record};
+use super::{DistinctDesc, FoldDesc, MOVING_BIT, RecordDesc, SlotKind, copy_words, fold_record};
 
 /// Cancellation check cadence inside table probing loops.
 const CANCEL_POLL_INTERVAL: usize = 1024;
@@ -91,6 +91,155 @@ fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
     }
 }
 
+/// Pre-decoded record fold specialization for non-distinct, non-implicit-sentinel
+/// tables so hot probe hits avoid repeated `RecordDesc` slot traversal.
+#[derive(Clone, Copy)]
+enum FastFoldKind {
+    CountOnly {
+        c_off: usize,
+    },
+    CountMinCode {
+        c_off: usize,
+        m_off: usize,
+    },
+    CountMinCodeVal {
+        c_off: usize,
+        m_off: usize,
+        v_off: usize,
+    },
+    CountSumI64 {
+        c_off: usize,
+        s_off: usize,
+    },
+    CountSumI64Val {
+        c_off: usize,
+        s_off: usize,
+        v_off: usize,
+    },
+    Generic,
+}
+
+impl FastFoldKind {
+    #[inline]
+    fn from_desc(desc: &RecordDesc) -> Self {
+        if desc.group_sentinel || desc.implicit_count {
+            return Self::Generic;
+        }
+        match (desc.slots.as_ref(), desc.validity) {
+            ([s0], None) if s0.kind == SlotKind::Count => Self::CountOnly { c_off: s0.offset },
+            ([s0, s1], None) if s0.kind == SlotKind::Count && s1.kind == SlotKind::MinCode => {
+                Self::CountMinCode {
+                    c_off: s0.offset,
+                    m_off: s1.offset,
+                }
+            }
+            ([s0, s1], Some(v_off))
+                if s0.kind == SlotKind::Count && s1.kind == SlotKind::MinCode =>
+            {
+                Self::CountMinCodeVal {
+                    c_off: s0.offset,
+                    m_off: s1.offset,
+                    v_off,
+                }
+            }
+            ([s0, s1], None) if s0.kind == SlotKind::Count && s1.kind == SlotKind::SumI64 => {
+                Self::CountSumI64 {
+                    c_off: s0.offset,
+                    s_off: s1.offset,
+                }
+            }
+            ([s0, s1], Some(v_off))
+                if s0.kind == SlotKind::Count && s1.kind == SlotKind::SumI64 =>
+            {
+                Self::CountSumI64Val {
+                    c_off: s0.offset,
+                    s_off: s1.offset,
+                    v_off,
+                }
+            }
+            _ => Self::Generic,
+        }
+    }
+}
+
+/// Folds `src` into `dst` using the pre-decoded [`FastFoldKind`] fast path,
+/// falling back to [`fold_record`] for general slot layouts.
+///
+/// # Errors
+///
+/// Propagates floating-point overflow errors from [`fold_record`].
+#[inline]
+fn fold_probe_record(
+    desc: &RecordDesc,
+    kind: FastFoldKind,
+    dst: &mut [u64],
+    src: &[u64],
+) -> DataFusionResult<()> {
+    match kind {
+        FastFoldKind::CountOnly { c_off } => {
+            dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
+            Ok(())
+        }
+        FastFoldKind::CountMinCode { c_off, m_off } => {
+            dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
+            if src[m_off] < dst[m_off] {
+                dst[m_off] = src[m_off];
+            }
+            Ok(())
+        }
+        FastFoldKind::CountMinCodeVal {
+            c_off,
+            m_off,
+            v_off,
+        } => {
+            let sv = src[v_off];
+            let prev_dv = dst[v_off];
+            let mut dv = prev_dv | (u64::from((sv & 0xff00) != 0) << 8);
+            if (sv & 1) != 0 {
+                dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
+                dv |= 1;
+            }
+            if (sv & 2) != 0 {
+                if (prev_dv & 2) == 0 || src[m_off] < dst[m_off] {
+                    dst[m_off] = src[m_off];
+                }
+                dv |= 2;
+            }
+            if dv != prev_dv {
+                dst[v_off] = dv;
+            }
+            Ok(())
+        }
+        FastFoldKind::CountSumI64 { c_off, s_off } => {
+            dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
+            dst[s_off] = dst[s_off].wrapping_add(src[s_off]);
+            Ok(())
+        }
+        FastFoldKind::CountSumI64Val {
+            c_off,
+            s_off,
+            v_off,
+        } => {
+            let sv = src[v_off];
+            let prev_dv = dst[v_off];
+            let mut dv = prev_dv | (u64::from((sv & 0xff00) != 0) << 8);
+            if (sv & 1) != 0 {
+                dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
+                dv |= 1;
+            }
+            if (sv & 2) != 0 {
+                dst[s_off] = dst[s_off].wrapping_add(src[s_off]);
+                dv |= 2;
+            }
+            if dv != prev_dv {
+                dst[v_off] = dv;
+            }
+            Ok(())
+        }
+        FastFoldKind::Generic => fold_record(desc, dst, src),
+    }
+}
+
 /// Immutable per-block probing geometry hoisted out of [`TableProbe`] loops.
 #[derive(Clone, Copy)]
 struct ProbeLoopParams {
@@ -105,6 +254,7 @@ struct ProbeLoopParams {
     sub: u64,
     used_bits: u32,
     full_at: usize,
+    fold_kind: FastFoldKind,
 }
 
 /// Reusable linear-probing table visitor folding blocks from [`super::owner::PartitionInput`]
@@ -161,9 +311,9 @@ impl TableProbe<'_> {
             (3, 6) => self.visit_block_spec::<3, 6, false>(block),
             (4, 5) => self.visit_block_spec::<4, 5, false>(block),
             (4, 6) => self.visit_block_spec_pipelined::<4, 6, false>(block),
-            (5, 6) => self.visit_block_spec::<5, 6, false>(block),
+            (5, 6) => self.visit_block_spec_pipelined::<5, 6, false>(block),
             (5, 7) => self.visit_block_spec_pipelined::<5, 7, false>(block),
-            (5, 8) => self.visit_block_spec::<5, 8, false>(block),
+            (5, 8) => self.visit_block_spec_pipelined::<5, 8, false>(block),
             (1, _) => self.visit_block_spec::<1, 0, false>(block),
             (2, _) => self.visit_block_spec::<2, 0, false>(block),
             (3, _) => self.visit_block_spec::<3, 0, false>(block),
@@ -188,6 +338,7 @@ impl TableProbe<'_> {
             sub: self.sub,
             used_bits: self.used_bits,
             full_at: self.full_at,
+            fold_kind: FastFoldKind::from_desc(self.desc),
         }
     }
 
@@ -239,19 +390,20 @@ impl TableProbe<'_> {
             }
             self.ops += 1;
             let off = slot * rw;
-            if self.table[off + params.sentinel] == 0 {
+            let dst = &mut self.table[off..off + rw];
+            if dst[params.sentinel] == 0 {
                 if self.table_len >= params.full_at {
                     self.filled = true;
                     return Ok(ControlFlow::Break(()));
                 }
-                copy_words(&mut self.table[off..off + rw], rec);
+                copy_words(dst, &rec[..rw]);
                 self.table_len += 1;
                 self.observed_n += 1;
                 break;
             }
-            if keys_equal::<KW>(&self.table[off..off + KW], rec) {
+            if keys_equal::<KW>(&dst[..KW], &rec[..KW]) {
                 if !PURE_DEDUP || rec[params.sentinel] != 1 {
-                    fold_record(self.desc, &mut self.table[off..off + rw], rec)?;
+                    fold_probe_record(self.desc, params.fold_kind, dst, &rec[..rw])?;
                 }
                 self.observed_n += 1;
                 break;
@@ -399,19 +551,20 @@ impl TableProbe<'_> {
                 }
                 self.ops += 1;
                 let off = slot * rw;
-                if self.table[off + sentinel] == 0 {
+                let dst = &mut self.table[off..off + rw];
+                if dst[sentinel] == 0 {
                     if self.table_len >= self.full_at {
                         self.filled = true;
                         return Ok(ControlFlow::Break(()));
                     }
-                    copy_words(&mut self.table[off..off + rw], rec);
+                    copy_words(dst, rec);
                     self.table_len += 1;
                     self.observed_n += 1;
                     break;
                 }
-                if self.table[off..off + kw] == rec[..kw] {
+                if dst[..kw] == rec[..kw] {
                     if !self.pure_dedup || rec[sentinel] != 1 {
-                        fold_record(self.desc, &mut self.table[off..off + rw], rec)?;
+                        fold_record(self.desc, dst, rec)?;
                     }
                     self.observed_n += 1;
                     break;
@@ -523,6 +676,62 @@ pub(super) struct ResultSink<'a> {
     pub(super) result: &'a mut [u64],
 }
 
+/// Width-specialized run emission loop copying live records from `src` into
+/// `sink.result` and recording the run directory entry.
+fn reduce_runs_spec<const RW: usize>(
+    runtime_rw: usize,
+    sentinel: usize,
+    cancel: &CancelFlag,
+    sink: &mut ResultSink<'_>,
+    src: &[u64],
+) -> DataFusionResult<()> {
+    let rw = if RW > 0 { RW } else { runtime_rw };
+    let run_idx = sink.header.worst as usize;
+    let off_bytes = RUN_OFF + usize::try_from(sink.header.total_bytes).unwrap_or(usize::MAX);
+    if run_idx >= MAX_RUNS {
+        *sink.last_failure = Some(OwnerFailureKind::DirectoryExhausted);
+        return Err(DataFusionError::ResourcesExhausted(
+            "owner run directory full".to_owned(),
+        ));
+    }
+    let res_words = sink.result.len();
+    let mut dst_word = off_bytes / 8;
+    let mut count = 0_usize;
+    for (i, rec) in src.chunks_exact(rw).enumerate() {
+        if i.is_multiple_of(CANCEL_POLL_INTERVAL)
+            && let Err(e) = cancel.check_hot(i)
+        {
+            sink.header.groups += count as u64;
+            return Err(e);
+        }
+        if rec[sentinel] == 0 {
+            continue;
+        }
+        if dst_word + rw > res_words {
+            sink.header.groups += count as u64;
+            *sink.last_failure = Some(OwnerFailureKind::ResultExhausted);
+            return Err(DataFusionError::ResourcesExhausted(
+                "owner runs result slice full".to_owned(),
+            ));
+        }
+        copy_words(&mut sink.result[dst_word..dst_word + rw], &rec[..rw]);
+        dst_word += rw;
+        count += 1;
+    }
+    sink.header.groups += count as u64;
+    if count > 0 {
+        let dir_word = RUN_DIR_OFF / 8 + run_idx;
+        sink.result[dir_word] = pack_u32_pair(
+            u32::try_from(off_bytes).unwrap_or(u32::MAX),
+            u32::try_from(count).unwrap_or(u32::MAX),
+        );
+        sink.header.worst += 1;
+        sink.header.total_bytes += (count * rw * 8) as u64;
+        sink.header.len += u32::try_from(count).unwrap_or(u32::MAX);
+    }
+    Ok(())
+}
+
 /// Writes live records from `src` (`chunks_exact(desc.words())`) into
 /// `sink.result`, updating `header`, `last_failure`, and `cancel_ops`.
 ///
@@ -541,66 +750,55 @@ pub(super) fn reduce_src_into_result(
     let rw = desc.words();
     let sentinel = desc.sentinel();
     let mut poll = CancelPoll::with_flag(cancel, *sink.cancel_ops);
-    let res_bytes = sink.result.len() * 8;
 
     match plan.result {
-        ResultForm::Runs => {
-            let run_idx = sink.header.worst as usize;
-            let off_bytes =
-                RUN_OFF + usize::try_from(sink.header.total_bytes).unwrap_or(usize::MAX);
-            if run_idx >= MAX_RUNS {
-                *sink.last_failure = Some(OwnerFailureKind::DirectoryExhausted);
-                return Err(DataFusionError::ResourcesExhausted(
-                    "owner run directory full".to_owned(),
-                ));
-            }
-            let mut dst_word = off_bytes / 8;
-            let mut count = 0_usize;
-            for (i, rec) in src.chunks_exact(rw).enumerate() {
-                if i.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    cancel.check_hot(i)?;
-                }
-                if rec[sentinel] == 0 {
-                    continue;
-                }
-                if (dst_word + rw) * 8 > res_bytes {
-                    *sink.last_failure = Some(OwnerFailureKind::ResultExhausted);
-                    return Err(DataFusionError::ResourcesExhausted(
-                        "owner runs result slice full".to_owned(),
-                    ));
-                }
-                copy_words(&mut sink.result[dst_word..dst_word + rw], rec);
-                dst_word += rw;
-                count += 1;
-                sink.header.groups += 1;
-            }
-            if count > 0 {
-                let dir_word = RUN_DIR_OFF / 8 + run_idx;
-                sink.result[dir_word] = pack_u32_pair(
-                    u32::try_from(off_bytes).unwrap_or(u32::MAX),
-                    u32::try_from(count).unwrap_or(u32::MAX),
-                );
-                sink.header.worst += 1;
-                sink.header.total_bytes += (count * rw * 8) as u64;
-                sink.header.len += u32::try_from(count).unwrap_or(u32::MAX);
-            }
-        }
+        ResultForm::Runs => match rw {
+            1 => reduce_runs_spec::<1>(rw, sentinel, cancel, sink, src)?,
+            2 => reduce_runs_spec::<2>(rw, sentinel, cancel, sink, src)?,
+            3 => reduce_runs_spec::<3>(rw, sentinel, cancel, sink, src)?,
+            4 => reduce_runs_spec::<4>(rw, sentinel, cancel, sink, src)?,
+            5 => reduce_runs_spec::<5>(rw, sentinel, cancel, sink, src)?,
+            6 => reduce_runs_spec::<6>(rw, sentinel, cancel, sink, src)?,
+            7 => reduce_runs_spec::<7>(rw, sentinel, cancel, sink, src)?,
+            8 => reduce_runs_spec::<8>(rw, sentinel, cancel, sink, src)?,
+            _ => reduce_runs_spec::<0>(rw, sentinel, cancel, sink, src)?,
+        },
         ResultForm::CountTopK { k, count_slot } => {
             let cfg = CountTopConfig {
                 desc,
                 count_slot,
                 key_cmp,
             };
+            let count_off = desc.slots[count_slot].offset;
+            let mut groups = 0_u64;
             for (i, rec) in src.chunks_exact(rw).enumerate() {
-                if i.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    cancel.check_hot(i)?;
+                if i.is_multiple_of(CANCEL_POLL_INTERVAL)
+                    && let Err(e) = cancel.check_hot(i)
+                {
+                    sink.header.groups += groups;
+                    return Err(e);
                 }
                 if rec[sentinel] == 0 {
                     continue;
                 }
-                sink.header.groups += 1;
-                offer_count_topk(sink.result, sink.header, k, cfg, rec, &mut poll)?;
+                groups += 1;
+                if k == 0 {
+                    continue;
+                }
+                if (sink.header.len as usize) >= k {
+                    let rec_cnt =
+                        i64::from_ne_bytes((rec[count_off] & !super::MOVING_BIT).to_ne_bytes());
+                    let thr_cnt = i64::from_ne_bytes(sink.header.thr.to_ne_bytes());
+                    if rec_cnt < thr_cnt {
+                        continue;
+                    }
+                }
+                if let Err(e) = offer_count_topk(sink.result, sink.header, k, cfg, rec, &mut poll) {
+                    sink.header.groups += groups;
+                    return Err(e);
+                }
             }
+            sink.header.groups += groups;
         }
         #[cfg(test)]
         ResultForm::KeyTopK { k } => {
@@ -660,7 +858,8 @@ mod tests {
         let mut map = BTreeMap::new();
         for slot in table.chunks_exact(rw) {
             if slot[sentinel] != 0 {
-                let prev = map.insert(slot[..kw].to_vec(), (slot[sentinel], slot[sentinel + 1]));
+                let second = slot.get(sentinel + 1).copied().unwrap_or(0);
+                let prev = map.insert(slot[..kw].to_vec(), (slot[sentinel], second));
                 assert!(prev.is_none(), "duplicate key in table");
             }
         }
@@ -715,14 +914,20 @@ mod tests {
             processed: 0,
             ops: 0,
         };
-        let cf_scal = match desc.key_words {
-            4 => p_scal
+        let cf_scal = match (desc.key_words, rw) {
+            (4, 6) => p_scal
                 .visit_block_spec::<4, 6, false>(block)
-                .expect("scalar 4"),
-            5 => p_scal
+                .expect("scalar 4x6"),
+            (5, 6) => p_scal
+                .visit_block_spec::<5, 6, false>(block)
+                .expect("scalar 5x6"),
+            (5, 7) => p_scal
                 .visit_block_spec::<5, 7, false>(block)
-                .expect("scalar 5"),
-            _ => unreachable!("unexpected test kw"),
+                .expect("scalar 5x7"),
+            (5, 8) => p_scal
+                .visit_block_spec::<5, 8, false>(block)
+                .expect("scalar 5x8"),
+            _ => unreachable!("unexpected test shape"),
         };
 
         assert_eq!(cf_pipe.is_break(), cf_scal.is_break());
@@ -735,6 +940,28 @@ mod tests {
             collect_table_map(&t_scal, desc)
         );
         assert_eq!(t_pipe, t_scal);
+
+        let mut t_gen = vec![0_u64; cap * rw];
+        let mut p_gen = TableProbe {
+            table: &mut t_gen,
+            desc,
+            cancel: &cancel,
+            cap,
+            full_at,
+            used_bits,
+            pbits,
+            depth,
+            sub,
+            pure_dedup: false,
+            table_len: 0,
+            observed_n: 0,
+            filled: false,
+            processed: 0,
+            ops: 0,
+        };
+        let cf_gen = p_gen.visit_block_generic(block).expect("generic probe");
+        assert_eq!(cf_pipe.is_break(), cf_gen.is_break());
+        assert_eq!(t_pipe, t_gen);
     }
 
     #[test]
@@ -802,5 +1029,109 @@ mod tests {
             assert_pipelined_matches_scalar(&desc, 16, 12, (2, 0, 0, 2), &block);
             assert_pipelined_matches_scalar(&desc, 32, 20, (2, 0, 0, 2), &block);
         }
+    }
+
+    #[test]
+    fn pipelined_probe_matches_scalar_for_5_8_and_5_6() {
+        let desc_5_8 =
+            RecordDesc::try_new(5, 5, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
+                .expect("5x8");
+        assert_eq!(desc_5_8.words(), 8);
+        let mut block_8 = Vec::with_capacity(64 * 8);
+        for i in 0_u64..64 {
+            let k = i % 22;
+            block_8.extend_from_slice(&[k, k * 5, k ^ 0x33, k + 1, k & 3]);
+            block_8.push((i % 3) + 1);
+            block_8.push(if i % 4 == 0 { 0 } else { 900 - i });
+            let valid = if i % 4 == 0 { 0x0101 } else { 0x0003 };
+            block_8.push(valid);
+        }
+        assert_pipelined_matches_scalar(&desc_5_8, 32, fill_threshold(32), (2, 0, 0, 2), &block_8);
+        assert_pipelined_matches_scalar(&desc_5_8, 32, fill_threshold(32), (2, 1, 3, 5), &block_8);
+        assert_pipelined_matches_scalar(&desc_5_8, 16, 12, (2, 0, 0, 2), &block_8);
+
+        let desc_5_6 = RecordDesc::try_new(5, 5, &[SlotKind::Count], Some(0), false).expect("5x6");
+        assert_eq!(desc_5_6.words(), 6);
+        let mut block_6 = Vec::with_capacity(48 * 6);
+        for i in 0_u64..48 {
+            let k = i % 19;
+            block_6.extend_from_slice(&[k, k + 7, k ^ 0x1F, i & 1, k * 9, (i % 2) + 1]);
+        }
+        assert_pipelined_matches_scalar(&desc_5_6, 32, fill_threshold(32), (2, 0, 0, 2), &block_6);
+    }
+
+    #[test]
+    fn reduce_count_topk_thr_prunes_while_preserving_ties() {
+        let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+        let plan = OwnerPlan {
+            fold: FoldDesc::ordinary(desc.clone()),
+            group_key: super::super::region::GroupKeyKind::UnsignedInt,
+            groups: 16,
+            rows: None,
+            pbits: 1,
+            result: ResultForm::CountTopK {
+                k: 3,
+                count_slot: 0,
+            },
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: None,
+        };
+        let cancel = CancelFlag::new(CancellationToken::new());
+        let key_cmp = plan.resolved_key_cmp();
+        let mut header = OwnerHeader {
+            len: 0,
+            n: 3,
+            table_off: 0,
+            worst: 0,
+            round2_off: 0,
+            resume: 0,
+            total_bytes: 0,
+            groups: 0,
+            records: 0,
+            thr: 0,
+            key_lo: i64::MAX,
+            key_hi: i64::MIN,
+        };
+        let mut last_failure = None;
+        let mut cancel_ops = 0;
+        let mut result = vec![0_u64; 32];
+        let src = [
+            10_u64, 5, // count 5
+            20, 5, // tie count 5
+            30, 1, // below thr
+            0, 0, // vacant
+            5, 5, // tie count 5, smaller key wins tie-break
+            40, 2, // below thr
+            50, 9, // beats count 5
+        ];
+        let mut sink = ResultSink {
+            header: &mut header,
+            last_failure: &mut last_failure,
+            cancel_ops: &mut cancel_ops,
+            result: &mut result,
+        };
+        reduce_src_into_result(&plan, &desc, &cancel, &key_cmp, &mut sink, &src).expect("reduce");
+        assert_eq!(header.groups, 6);
+        assert_eq!(header.len, 3);
+        let mut poll = CancelPoll::with_flag(&cancel, 0);
+        super::super::topk::sort_count_topk(
+            &mut result,
+            header.len as usize,
+            CountTopConfig {
+                desc: &desc,
+                count_slot: 0,
+                key_cmp: &key_cmp,
+            },
+            &mut poll,
+        )
+        .expect("sort");
+        let base = super::super::region::OWNER_HDR_BYTES / 8;
+        assert_eq!(
+            &result[base..base + 6],
+            &[50, 9, 5, 5, 10, 5],
+            "top-k must keep 50(9), 5(5), 10(5) and drop 20(5) on ascending key tie-break"
+        );
     }
 }

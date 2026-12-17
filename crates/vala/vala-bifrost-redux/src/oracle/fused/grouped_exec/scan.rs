@@ -1291,6 +1291,57 @@ async fn try_execute_engine_group(
     Ok(None)
 }
 
+/// Decodes an unexpanded [`FrontCodedFingerprintsOwner`] array into owned UTF-8
+/// values before Arrow fallback execution, or returns `arr` unchanged when it
+/// is already directly decodable.
+///
+/// # Errors
+///
+/// Propagates front-coded UTF-8 decoding errors when fallback expansion fails.
+fn decode_fp_entry_for_arrow(
+    arr: vortex::array::ArrayRef,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<vortex::array::ArrayRef> {
+    crate::oracle::vortex_scan::expand_front_coded_values_for_arrow(arr, ctx)
+}
+
+/// Fast-path drain of precomputed fingerprints directly into a 4-word bypass
+/// [`T1Bypass4Writer`](crate::oracle::engine::t1::T1Bypass4Writer), returning
+/// accumulated NULL rows.
+#[inline]
+fn drain_fl_bypass4_fps(
+    fl_cc: &mut LocalCodeCounter,
+    mut writer: crate::oracle::engine::t1::T1Bypass4Writer<'_, '_>,
+    store: &mut crate::oracle::engine::block_store::BlockStore,
+    (part_id, binding, fps): (
+        u32,
+        &crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding,
+        &[[u64; 2]],
+    ),
+    cancel: Option<&CancellationToken>,
+    #[cfg(test)] obs: &mut (usize, usize, usize),
+) -> DataFusionResult<u64> {
+    let mut batch = crate::oracle::engine::t1_batch::T1Bypass4Batch::new();
+    let mut null_rows = 0_u64;
+    let drain_res = fl_cc.for_each_live_and_clear(Some(fps), cancel, |code, count| {
+        #[cfg(test)]
+        {
+            obs.1 += 1;
+        }
+        if !binding.is_valid(code) {
+            null_rows = null_rows.saturating_add(count);
+            return Ok(());
+        }
+        let fp = fps[code as usize];
+        let rep = crate::oracle::engine::key::CodeRepresentative::new(part_id, code).word();
+        writer.stage(&mut batch, (fp[0], fp[1], count, rep), store)
+    });
+    let flush_res = writer.flush(&mut batch, store);
+    drain_res?;
+    flush_res?;
+    Ok(null_rows)
+}
+
 /// Unwraps `vortex.shared` and full-length `vortex.slice` shells around a
 /// dictionary `values` array so zero-copy [`RetainedFlatDict`] and cached
 /// front-coded handles remain directly recognizable.
@@ -1643,4 +1694,382 @@ fn unwrap_filtered_chunked_dict(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod scan_track2_tests {
+    use super::*;
+    use crate::oracle::BifrostIcebergStorage;
+    use crate::oracle::engine::countwalk::CountWalkDeclineCounts;
+    use crate::oracle::exec::HotObjects;
+    use crate::oracle::fused::dictionary::countwalk::LengthMetric;
+    use crate::oracle::fused::grouped_exec::{
+        CompactFrontCodedBinding, bind_compact_front_coded_guard, prove_compact_front_coded_binding,
+    };
+    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::BifrostStorage;
+    use crate::storage::file_cache::DictFingerprintTable;
+    use arrow::array::{Array as _, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::catalog::{CatalogProvider as _, CatalogProviderList as _, SchemaProvider as _};
+    use datafusion::common::ScalarValue;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::object_store::ObjectStoreUrl;
+    use datafusion::datasource::physical_plan::FileScanConfigBuilder;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+    use datafusion::physical_plan::collect;
+    use datafusion::prelude::SessionContext;
+
+    fn write_fc_track2_file(dir: &std::path::Path) -> (SchemaRef, u64) {
+        let field_key = Field::new("referer", DataType::Utf8, true).with_metadata(HashMap::from([(
+            crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+            "20".to_owned(),
+        )]));
+        let schema = Arc::new(Schema::new(vec![field_key]));
+        let rows: Vec<Option<String>> = (0..8_192_usize)
+            .map(|i| match i % 19 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => {
+                    let k_idx = if i % 5 == 0 { i % 4 } else { i % 128 };
+                    Some(format!("https://www.host{}.example/org-01/shard-{:02}/asset-path-entry-{k_idx:05}", k_idx % 6, k_idx / 16))
+                }
+            })
+            .collect();
+        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(rows))])
+            .expect("record batch");
+        let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
+        let mut w = crate::vortex::BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            rb.schema_ref(),
+            "track2_fc.vortex",
+            crate::vortex::VortexWriterOptions {
+                two_layer_compact: true,
+                ..crate::vortex::VortexWriterOptions::default()
+            },
+        )
+        .expect("writer");
+        w.write(&rb).expect("write");
+        let bytes = w.finish(tenant, None).expect("seal").2;
+        std::fs::write(dir.join("track2_fc.vortex"), &bytes).expect("write file");
+        (schema, u64::try_from(bytes.len()).expect("u64"))
+    }
+
+    fn open_track2_source(
+        with_not_empty_pred: bool,
+    ) -> (tempfile::TempDir, Arc<BifrostStorage>, SchemaRef, FileScanConfig, Arc<VortexSource>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (schema, file_size) = write_fc_track2_file(dir.path());
+        let storage = BifrostStorage::for_test(dir.path(), true);
+        let wh = Arc::new(BifrostIcebergStorage::new(
+            Arc::clone(&storage),
+            &format!("file://{}", dir.path().display()),
+        ));
+        let mut src = crate::oracle::vortex_scan::vortex_source(
+            &HotObjects::Warehouse(wh),
+            *crate::oracle::exec::tests::FIXTURE_TENANT,
+            &schema,
+        );
+        if with_not_empty_pred {
+            let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("referer", 0)),
+                Operator::NotEq,
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
+            ));
+            src = datafusion::datasource::physical_plan::FileSource::try_pushdown_filters(
+                src.as_ref(),
+                vec![pred],
+                &datafusion::config::ConfigOptions::default(),
+            )
+            .expect("pushdown")
+            .updated_node
+            .expect("accepted");
+        }
+        let vx_src = Arc::new(src.downcast_ref::<VortexSource>().expect("vx").clone());
+        let fsc = FileScanConfigBuilder::new(
+            ObjectStoreUrl::parse("memory://track2/").expect("url"),
+            Arc::clone(&vx_src) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+        )
+        .with_file(PartitionedFile::new("track2_fc.vortex", file_size))
+        .build();
+        (dir, storage, schema, fsc, vx_src)
+    }
+
+    fn q28_track2_regex() -> Arc<dyn PhysicalExpr> {
+        Arc::new(ScalarFunctionExpr::new(
+            "regexp_replace",
+            datafusion::functions::regex::regexp_replace(),
+            vec![
+                Arc::new(Column::new("referer", 0)),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(r"^https?://(?:www\.)?([^/]+)/.*$".to_owned())))),
+                Arc::new(Literal::new(ScalarValue::Utf8(Some(r"\1".to_owned())))),
+            ],
+            Arc::new(Field::new("k", DataType::Utf8View, true)),
+            Arc::new(datafusion::config::ConfigOptions::default()),
+        ))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn q28_derived_front_coded_emptiness_guard_skips_flat_dict() {
+        let (_dir, storage, schema, fsc, pushed_src) = open_track2_source(true);
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("l", DataType::Float64, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("mn", DataType::Utf8, true),
+        ]));
+        let spec = FusedDictGroupSpec {
+            file_scan_config: fsc,
+            vortex_source: pushed_src,
+            source_scan_col: 0,
+            source_field: Arc::clone(&schema.fields()[0]),
+            key_expr: Some(q28_track2_regex()),
+            key_output_type: DataType::Utf8,
+            aggs: vec![
+                DictGroupAggKind::AvgLengthSameCol { metric: LengthMetric::CharLength },
+                DictGroupAggKind::CountStar,
+                DictGroupAggKind::MinSameCol { data_type: DataType::Utf8 },
+            ],
+            output_mode: AggregateOutputMode::Single,
+            output_schema: out_schema,
+            has_filter: true,
+        };
+        assert_eq!(prove_compact_front_coded_binding(&spec, true), Some(CompactFrontCodedBinding::EmptinessOnly(20)));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let rt = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool)).build_arc().expect("rt");
+        rt.register_object_store(&url::Url::parse("memory://track2/").expect("u"), Arc::clone(storage.objects()));
+        let df_ctx = SessionContext::new_with_state(SessionStateBuilder::new().with_default_features().with_runtime_env(rt).build());
+        let batches = collect(Arc::new(FusedDictGroupExec::from_spec(spec)), df_ctx.task_ctx()).await.expect("collect");
+        let total_c: i64 = batches.iter().flat_map(|b| {
+            let arr = b.column(2).as_any().downcast_ref::<Int64Array>().expect("i64");
+            (0..arr.len()).map(|i| arr.value(i)).collect::<Vec<_>>()
+        }).sum();
+        assert_eq!(
+            total_c,
+            i64::try_from((0..8_192_usize).filter(|i| i % 19 > 1).count()).expect("i64")
+        );
+        drop(batches);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn q34_constant_plus_url_groupby_eliminates_constant_and_admits_front_light() {
+        let (_dir, storage, schema, fsc, vx_src) = open_track2_source(false);
+        let mem_tbl = datafusion::datasource::MemTable::try_new(
+            Arc::clone(&schema),
+            vec![vec![RecordBatch::new_empty(Arc::clone(&schema))]],
+        )
+        .expect("mem");
+        let cats = Arc::new(datafusion::catalog::MemoryCatalogProviderList::new());
+        let cat = Arc::new(datafusion::catalog::MemoryCatalogProvider::new());
+        let sch = Arc::new(datafusion::catalog::MemorySchemaProvider::new());
+        sch.register_table("hits".to_owned(), Arc::new(mem_tbl)).expect("reg");
+        cat.register_schema("public", sch).expect("reg");
+        cats.register_catalog("datafusion".to_owned(), cat);
+        let opt_state = crate::oracle::session::OracleSessionTemplate::shared()
+            .session_with_catalog(datafusion::prelude::SessionConfig::new(), cats);
+        let opt_ctx = SessionContext::new_with_state(opt_state);
+        let plan = opt_ctx
+            .sql("SELECT 1, referer, COUNT(*) AS c FROM hits GROUP BY 1, referer ORDER BY c DESC LIMIT 5")
+            .await.expect("sql").into_optimized_plan().expect("opt");
+        let plan_str = format!("{}", plan.display_indent());
+        assert!(plan_str.contains("Aggregate: groupBy=[[hits.referer]]"), "Q34 constant must fold: {plan_str}");
+        let spec = FusedDictGroupSpec {
+            file_scan_config: fsc,
+            vortex_source: vx_src,
+            source_scan_col: 0,
+            source_field: Arc::clone(&schema.fields()[0]),
+            key_expr: None,
+            key_output_type: DataType::Utf8,
+            aggs: vec![DictGroupAggKind::CountStar],
+            output_mode: AggregateOutputMode::Single,
+            output_schema: Arc::new(Schema::new(vec![
+                Field::new("referer", DataType::Utf8, true),
+                Field::new("c", DataType::Int64, false),
+            ])),
+            has_filter: false,
+        };
+        let top_k = Some(DictTopKSpec { limit: 5, count_agg_idx: 0, key_tie_break: Some((false, false)) });
+        assert!(is_front_light_engine_eligible(&spec, top_k, None));
+        let (_g, allow_fp_only) = bind_compact_front_coded_guard(&spec, false);
+        assert!(allow_fp_only);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let rt = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool)).build_arc().expect("rt");
+        rt.register_object_store(&url::Url::parse("memory://track2/").expect("u"), Arc::clone(storage.objects()));
+        let exec = FusedDictGroupExec::from_spec(spec).with_top_k(top_k);
+        let df_ctx = SessionContext::new_with_state(SessionStateBuilder::new().with_default_features().with_runtime_env(rt).build());
+        let batches = collect(Arc::new(exec), df_ctx.task_ctx()).await.expect("collect");
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
+        drop(batches);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    fn build_sparse_cw_shared(pool: &Arc<dyn MemoryPool>) -> Arc<CountWalkScanShared> {
+        let (_dir, _storage, schema, fsc, vx_src) = open_track2_source(false);
+        let spec = Arc::new(FusedDictGroupSpec {
+            file_scan_config: fsc,
+            vortex_source: vx_src,
+            source_scan_col: 0,
+            source_field: Arc::clone(&schema.fields()[0]),
+            key_expr: Some(q28_track2_regex()),
+            key_output_type: DataType::Utf8,
+            aggs: vec![DictGroupAggKind::CountStar],
+            output_mode: AggregateOutputMode::Single,
+            output_schema: Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Utf8, true),
+                Field::new("c", DataType::Int64, false),
+            ])),
+            has_filter: false,
+        });
+        let cancel = CancellationToken::new();
+        let mut lay = EngineCountWalkLayout::try_new(&spec, None, cancel.clone()).expect("lay");
+        lay.native_prefix_pattern = Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern { strip_www: true });
+        let cw_words = crate::oracle::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
+        Arc::new(CountWalkScanShared {
+            scheduler: Arc::new(crate::oracle::vortex_engine::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
+            scan_pool: Arc::new(SharedFileScanPool::empty()),
+            parallel_row_range: false,
+            spec,
+            layout: Arc::new(lay),
+            object_store: Arc::new(object_store::memory::InMemory::new()),
+            cancel: Some(cancel),
+            work_diag: None,
+            substrate: DictGroupSubstrateMetrics {
+                files_opened: datafusion::physical_plan::metrics::Count::new(),
+                scans_built: datafusion::physical_plan::metrics::Count::new(),
+                segments_scanned: datafusion::physical_plan::metrics::Count::new(),
+                bytes_read: datafusion::physical_plan::metrics::Count::new(),
+                input_rows: datafusion::physical_plan::metrics::Count::new(),
+            },
+            pool: Arc::clone(pool),
+            next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+            worker_count: 1,
+            t1_words: 16_384,
+            cw_words,
+            worker_barrier: None,
+            active_workers: None,
+        })
+    }
+
+    #[test]
+    fn countwalk_large_sparse_dict_caches_across_flushes_and_releases_depot() {
+        use crate::oracle::engine::block_store::BlockStore;
+        use crate::oracle::engine::countwalk::CountWalk;
+        use crate::oracle::engine::key::fp128_bytes;
+        use crate::oracle::engine::t1::{T1, T1Plan};
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinViewArray;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+        let shared = build_sparse_cw_shared(&pool);
+        let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
+        let t1 = T1::try_open(&mut t1_buf, &shared.layout.desc, T1Plan { groups: 16_385, width: 8, pinned_partition_bits: Some(FRONT_LIGHT_PBITS), ..T1Plan::default() }).expect("t1");
+        let cw = CountWalk::try_open(&mut cw_buf, shared.layout.cw_plan.clone()).expect("cw");
+        let dict_len = 200_000_usize;
+        let fps = vec![fp128_bytes(b"https://host.example/path"); dict_len].into_boxed_slice();
+        let enc: Vec<&[u8]> = vec![b"\0https://host.example/path"; dict_len];
+        let vals = VarBinViewArray::from_iter_bin(enc).into_array();
+        let fp_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
+            DictFingerprintTable { fingerprints: fps, validity: None },
+            vals,
+        ));
+        let dict_slice = DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry));
+        let k = dict_slice.identity_key();
+        let id_key = (k.0, k.1, k.2, 0);
+        let mut entry = RetainedCountWalkDict {
+            _source: VarBinViewArray::from_iter_str(["x"]).into_array(),
+            dict_slice, dict_len, is_sorted: false, has_newline: false, base_part_id: 0, flushes_done: 0,
+        };
+        let mut w = CountWalkWorkerState {
+            shared: &shared, t1, cw,
+            store: BlockStore::new(1 << FRONT_LIGHT_PBITS, shared.layout.desc.words, FusedReservation::new("b", &pool)).expect("bs"),
+            lane: crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
+            ctx: shared.spec.vortex_source.vortex_session().create_execution_ctx(),
+            derived_res: FusedReservation::new("d", &pool),
+            derived_caches: DerivedDictCodeCache::new(&pool),
+            seen_dicts: HashMap::from([(id_key, entry.clone())]),
+            code_counter: LocalCodeCounter::new(), active_cw_dict_key: id_key,
+            decline_counts: CountWalkDeclineCounts::default(), local_parts: Vec::new(),
+            null_group: NullGroupState::with_pool("null", &pool), scan_counts: WorkerScanCounts::default(),
+            segments_scanned: 0, input_rows: 0, fc_scratch: None, live_scratch: Vec::new(),
+            chunk_scratch: CountWalkChunkScratch::new(&pool), active_borrowed: None, miss_buf: Vec::new(),
+        };
+        fp_entry.reset_resolve_block_calls();
+        w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 2), (600, 3)], None, true).expect("c0");
+        assert!(w.derived_caches.get(id_key, 10).is_none(), "single-flush large dict must bypass cache on flushes_done == 0");
+        entry.flushes_done = 1;
+        fp_entry.reset_resolve_block_calls();
+        w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 2), (600, 3)], None, true).expect("c1");
+        assert_eq!(fp_entry.resolve_block_calls(), 2);
+        w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 5), (1_200, 1)], None, true).expect("c2");
+        assert_eq!(fp_entry.resolve_block_calls(), 3, "reused sparse dict must hit cache across flushes");
+        assert!(w.derived_caches.get(id_key, 10).is_some() && w.derived_caches.get(id_key, 1_200).is_some());
+        w.flush_active_borrowed().expect("flush");
+        w.clear_segment_derived_state();
+        drop(w);
+        drop((shared, fp_entry));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn hash_only_and_emptiness_only_arrow_fallback_decodes_exact_utf8() {
+        use crate::oracle::vortex_scan::{
+            FrontCodedDictCache, VortexAttemptContext, oracle_vortex_session,
+            with_session_front_coded_cache_for_test,
+        };
+        use crate::storage::file_cache::ObjectIdentity;
+        use crate::storage::{SegmentExternalOwner, SegmentIdentity};
+        use futures_util::TryStreamExt as _;
+        use vortex::array::IntoArray as _;
+        use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _};
+        use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+        let (_dir, storage, schema, _fsc, _vx_src) = open_track2_source(false);
+        let file_cache = storage.immutable_file_cache().expect("fc");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let attempt = Arc::new(VortexAttemptContext::new());
+        attempt.bind(None, Some(Arc::clone(&pool)));
+        let dict_slices = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let obj = ObjectIdentity::from_path("arrow_fb/fc.vortex", None);
+        dict_slices.write().expect("w").insert((obj, 7), (701, 0));
+        let fc_cache = Arc::new(FrontCodedDictCache::new(Arc::clone(file_cache), Arc::clone(&attempt), dict_slices));
+        let vx_sess = with_session_front_coded_cache_for_test(oracle_vortex_session(), Arc::clone(&fc_cache));
+        let raw_urls = ["https://www.alpha.example/a", "https://www.alpha.example/b", "https://www.alpha.example/c"];
+        let mut prev = "";
+        let enc: Vec<Vec<u8>> = raw_urls.iter().enumerate().map(|(i, s)| {
+            let res = if i % 32 == 0 {
+                s.as_bytes().to_vec()
+            } else {
+                let sh = s.bytes().zip(prev.bytes()).take_while(|(a, b)| a == b).count().min(127);
+                [&[u8::try_from(sh).expect("u8")][..], &s.as_bytes()[sh..]].concat()
+            };
+            prev = s;
+            res
+        }).collect();
+        let fc_arr = vortex::array::arrays::VarBinViewArray::from_iter_str(enc.iter().map(|v| std::str::from_utf8(v).expect("utf8"))).into_array();
+        let mut buf = Vec::new();
+        vx_sess.write_options().with_strategy(Arc::new(FlatLayoutStrategy::default())).write(&mut buf, fc_arr.clone().to_array_stream()).await.expect("write");
+        let tagged = SegmentExternalOwner::tag_buffer(vortex::buffer::ByteBuffer::from(buf), SegmentIdentity { tenant_id: *crate::oracle::exec::tests::FIXTURE_TENANT, object: obj, segment_id: 7 }, *blake3::hash(b"k").as_bytes());
+        let raw_seg = vx_sess.open_options().open_buffer(tagged).expect("open").scan().expect("scan").into_array_stream().expect("st").try_next().await.expect("nx").expect("arr");
+        let guard = crate::oracle::vortex_scan::scoped_hash_only_guard_from_session(&vx_sess);
+        attempt.bind_hash_only_cols([701]);
+        let mut ctx = vx_sess.create_execution_ctx();
+        let hash_only_val = fc_cache.decode_front_coded(raw_seg, &mut ctx).expect("hash_only");
+        let expanded_ho = decode_fp_entry_for_arrow(hash_only_val, &mut ctx).expect("expand ho");
+        let arrow_ho = vortex::arrow::ExecuteArrowExt::execute_arrow(expanded_ho.clone(), Some(schema.field(0)), &mut ctx).expect("arrow ho");
+        assert_eq!(arrow_ho.as_any().downcast_ref::<StringArray>().expect("s").iter().flatten().collect::<Vec<_>>(), raw_urls);
+        let fp_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(DictFingerprintTable { fingerprints: vec![[1, 2]; 3].into_boxed_slice(), validity: None }, fc_arr.clone()));
+        let emp_arr = crate::oracle::vortex_scan::varbinview_from_front_coded_fingerprints_emptiness_for_test(&fp_entry, fc_arr.dtype().clone(), &attempt).expect("emp");
+        let expanded_emp = decode_fp_entry_for_arrow(emp_arr, &mut ctx).expect("expand emp");
+        let arrow_emp = vortex::arrow::ExecuteArrowExt::execute_arrow(expanded_emp.clone(), Some(schema.field(0)), &mut ctx).expect("arrow emp");
+        assert_eq!(arrow_emp.as_any().downcast_ref::<StringArray>().expect("s").iter().flatten().collect::<Vec<_>>(), raw_urls);
+        drop((guard, arrow_ho, arrow_emp, expanded_ho, expanded_emp, fp_entry, ctx, vx_sess, fc_cache, file_cache, attempt));
+        assert_eq!(pool.reserved(), 0);
+    }
 }

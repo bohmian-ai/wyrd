@@ -1,8 +1,8 @@
 //! Shared fixtures and verification helpers for detached history acceptance suites.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use arrow::array::{ArrayData, ArrayRef, AsArray, ListArray, RecordBatch, new_null_array};
+use arrow::array::{Array, ArrayData, ArrayRef, AsArray, ListArray, RecordBatch, new_null_array};
 use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use parquet_variant::Variant;
@@ -211,11 +211,14 @@ fn build_bulk_canonical_batch(rows: &[Vec<KeyValue>]) -> RecordBatch {
 }
 
 /// Independent snapshot of a `RecordBatch` captured before dropping the source batch and writer.
+///
+/// Retains only cloned non-`attributes` columns and owned `attributes` bytes/JSON values so that
+/// dropping the source `RecordBatch` frees the original `attributes` Arrow array.
 pub(super) struct OriginalBatchSnapshot {
     /// Original Arrow schema.
     schema: SchemaRef,
-    /// Cloned columns in schema order.
-    columns: Vec<ArrayRef>,
+    /// Cloned non-`attributes` columns paired with their schema index.
+    unrelated_columns: Vec<(usize, ArrayRef)>,
     /// Index of `attributes` in `schema`.
     attr_index: usize,
     /// Cloned `attributes` Variant `metadata` bytes per row.
@@ -226,9 +229,63 @@ pub(super) struct OriginalBatchSnapshot {
     attr_json: Vec<serde_json::Value>,
 }
 
+/// Weak references to a source batch's `attributes` column and its `metadata`/`value` child arrays.
+pub(super) struct DroppedAttributesWatch {
+    /// Weak reference to the outer `attributes` struct array.
+    outer: Weak<dyn Array>,
+    /// Weak reference to the `metadata` child binary array.
+    metadata: Weak<dyn Array>,
+    /// Weak reference to the `value` child binary array.
+    value: Weak<dyn Array>,
+}
+
+/// Operations for observing drop of the source `attributes` column.
+impl DroppedAttributesWatch {
+    /// Capture weak references to `batch`'s `attributes` array and its binary child arrays.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `batch` has no `attributes` struct column or lacks both child arrays.
+    pub(super) fn of(batch: &RecordBatch) -> Self {
+        let attr_idx = batch
+            .schema()
+            .index_of("attributes")
+            .expect("attributes column");
+        let outer_ref = batch.column(attr_idx);
+        let attr_struct = outer_ref.as_struct();
+        Self {
+            outer: Arc::downgrade(outer_ref),
+            metadata: Arc::downgrade(attr_struct.column(0)),
+            value: Arc::downgrade(attr_struct.column(1)),
+        }
+    }
+
+    /// Assert the original `attributes` column and both child arrays have already been dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any strong reference to the original `attributes` column or its child buffers
+    /// remains alive.
+    pub(super) fn assert_dropped(&self) {
+        assert!(
+            self.outer.upgrade().is_none(),
+            "original attributes array must be dropped before detached reopen"
+        );
+        assert!(
+            self.metadata.upgrade().is_none(),
+            "original attributes metadata array must be dropped before detached reopen"
+        );
+        assert!(
+            self.value.upgrade().is_none(),
+            "original attributes value array must be dropped before detached reopen"
+        );
+    }
+}
+
+/// Capture and verbatim comparison methods for independent original batch verification.
 impl OriginalBatchSnapshot {
-    /// Capture independent cloned columns, Variant byte slices, and JSON representations from
-    /// `batch` before `batch` is dropped.
+    /// Capture independent cloned non-`attributes` columns, `attributes` Variant byte slices, and
+    /// JSON representations from `batch` before `batch` is dropped, without retaining `attributes`.
     ///
     /// # Panics
     ///
@@ -255,9 +312,16 @@ impl OriginalBatchSnapshot {
                 variant_cell_to_json(batch.column(attr_index).as_ref(), row).expect("variant json"),
             );
         }
+        let unrelated_columns = batch
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| idx != attr_index)
+            .map(|(idx, col)| (idx, Arc::clone(col)))
+            .collect();
         Self {
             schema,
-            columns: batch.columns().to_vec(),
+            unrelated_columns,
             attr_index,
             attr_meta,
             attr_value,
@@ -326,9 +390,14 @@ impl OriginalBatchSnapshot {
                     );
                 }
             } else {
+                let (_, expected_col) = self
+                    .unrelated_columns
+                    .iter()
+                    .find(|(col_idx, _)| *col_idx == idx)
+                    .expect("unrelated column present");
                 assert_eq!(
                     decoded.column(idx).as_ref(),
-                    self.columns[idx].as_ref(),
+                    expected_col.as_ref(),
                     "unrelated column {} drifted",
                     field.name()
                 );
@@ -490,6 +559,10 @@ pub(super) fn build_dual_binding_fixture(shape: InputShape) -> DualBindingFixtur
     let b2_out_row3_unknown =
         r#"[{"role":"user","parts":[{"type":"opaque_part","content":"hiddenunknown"}]}]"#;
 
+    // Reciprocal missing-Output rows, each with a two-part message exercising part ordinal 1.
+    let b2_out_row5_two_parts = r#"[{"role":"assistant","parts":[{"type":"text","content":"b2outwhenb1missing"},{"type":"text","content":"b2secondpart"}]}]"#;
+    let b1_out_row6_two_parts = r#"[{"role":"assistant","parts":[{"type":"text","content":"b1outwhenb2missing"},{"type":"text","content":"b1secondpart"}]}]"#;
+
     let native_msg = |role: &str, text: &str| {
         obj_val(vec![
             kv("role", str_val(role)),
@@ -563,6 +636,10 @@ pub(super) fn build_dual_binding_fixture(shape: InputShape) -> DualBindingFixtur
                 Some(arr_val(vec![native_msg("assistant", "b2-native-out")])),
             ),
         ],
+        // Row 5: binding 1 Output MISSING while binding 2 Output IS present with 2 parts.
+        vec![alt_obj(None, Some(str_val(b2_out_row5_two_parts)))],
+        // Row 6: binding 2 Output MISSING while binding 1 Output IS present with 2 parts.
+        vec![kv("gen_ai.output.messages", str_val(b1_out_row6_two_parts))],
     ];
 
     let batch = build_spans_batch(shape, &rows);
@@ -596,6 +673,16 @@ pub(super) fn build_dual_binding_fixture(shape: InputShape) -> DualBindingFixtur
         (3, inp, Some("user"), "text", 0, 0, "b1onlywhenb2missing"),
         (4, inp, Some("user"), "text", 0, 0, "b1-native-in"),
         (4, out, Some("assistant"), "text", 0, 0, "b1-native-out"),
+        (
+            6,
+            out,
+            Some("assistant"),
+            "text",
+            0,
+            0,
+            "b1outwhenb2missing",
+        ),
+        (6, out, Some("assistant"), "text", 0, 1, "b1secondpart"),
     ];
 
     let expected_b2 = vec![
@@ -633,6 +720,16 @@ pub(super) fn build_dual_binding_fixture(shape: InputShape) -> DualBindingFixtur
         ),
         (4, inp, Some("user"), "text", 0, 0, "b2-native-in"),
         (4, out, Some("assistant"), "text", 0, 0, "b2-native-out"),
+        (
+            5,
+            out,
+            Some("assistant"),
+            "text",
+            0,
+            0,
+            "b2outwhenb1missing",
+        ),
+        (5, out, Some("assistant"), "text", 0, 1, "b2secondpart"),
     ];
 
     DualBindingFixture {

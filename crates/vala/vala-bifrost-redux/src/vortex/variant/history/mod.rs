@@ -21,6 +21,8 @@
 
 #[cfg(test)]
 mod acceptance;
+#[cfg(test)]
+mod acceptance_fixtures;
 pub mod archive;
 pub mod binding;
 mod decode;

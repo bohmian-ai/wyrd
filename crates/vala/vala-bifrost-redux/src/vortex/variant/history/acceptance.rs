@@ -1,6 +1,21 @@
 //! Lossless local history coding from the shipped OTLP projection.
-use super::{HistoryError, HistoryRegion, HistoryWork};
+use super::acceptance_fixtures::{
+    INPUT_SHAPES, OriginalBatchSnapshot, arr_val, assert_accounting, assert_occurrences_multiset,
+    assert_shared_parent_after_reopen, assert_unrelated_excludes_attributes,
+    build_dual_binding_fixture, build_spans_batch, dual_trace_bindings, f64_val, int_val, kv,
+    kv_null, msgs_json_labeled, obj_val, str_val,
+};
+use super::{
+    EncodedHistory, HistoryError, HistoryRegion, HistoryWork, LogicalField, PartId, RegionSection,
+    ReopenedHistory, ReopenedRegion, UnrelatedColumns,
+};
+use crate::tables::traces::default_span_history_binding;
+use crate::vortex::text::{Predicate, PreparedText, TextWork};
+use arrow::array::AsArray;
 use arrow::record_batch::RecordBatch;
+use parquet_variant::Variant;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 use wyrd_queue::variant::variant_cell_to_json;
 use wyrd_tonic::otlp::common::v1::{
     AnyValue, ArrayValue, KeyValue, KeyValueList, any_value::Value,
@@ -472,4 +487,1272 @@ fn region_admission_and_recovery() {
     drop((valid, corrupt));
     assert_eq!(writer.held_bytes(), 0);
     interrupted_history();
+}
+
+/// Recover full evidence across both OTLP projected and bulk canonical span batches from
+/// detached archive bytes after dropping all encoder, input, and write-work owners, verifying
+/// unrelated columns, missing vs explicit null, redactions, typed numbers (`Variant::try_new`),
+/// byte-exact JSON with escapes/whitespace/key order, unknown/malformed preservation, and tool
+/// restrictions.
+///
+/// # Panics
+///
+/// Panics if encoding, detached reopen, decoding, Variant type checks, or occurrence checks
+/// fail.
+#[test]
+fn detached_evidence_recovery_across_otlp_and_bulk_shapes() {
+    let binding = default_span_history_binding();
+    let native_msg = obj_val(vec![
+        kv("role", str_val("user")),
+        kv(
+            "parts",
+            arr_val(vec![obj_val(vec![
+                kv("type", str_val("text")),
+                kv("content", str_val("native-alpha")),
+            ])]),
+        ),
+    ]);
+    let exact_escaped_json = r#"[ { "role" : "user", "parts" : [ { "content" : "\u0041\n\"quoted\"  tail", "type" : "text" } ] } ]"#;
+    let unknown_part_json =
+        r#"[{"role":"user","parts":[{"type":"unknown_opaque","content":"hidden-secret"}]}]"#;
+    let malformed_output = "not JSON { [ broken";
+    let tool_input_json = r#"[{"role":"tool","parts":[{"type":"tool_call_response","id":"call-1","response":"tool-secret"}]}]"#;
+    let nested_tool_output_json = r#"[{"role":"tool","parts":[{"type":"tool_call_response","id":"call-2","response":[{"type":"text","content":"nested-tool-secret"}]}]}]"#;
+
+    let rows = vec![
+        vec![
+            kv_null("opt.nullable"),
+            kv("redacted", str_val("[REDACTED]")),
+            kv("typed.pos_i64", int_val(9_000_000_000_001)),
+            kv("typed.neg_i64", int_val(-9_000_000_000_002)),
+            kv("typed.pos_f64", f64_val(3.25)),
+            kv("typed.neg_f64", f64_val(-12.5)),
+            kv("gen_ai.input.messages", arr_val(vec![native_msg])),
+        ],
+        vec![
+            kv("redacted", str_val("")),
+            kv("gen_ai.input.messages", str_val(exact_escaped_json)),
+        ],
+        vec![
+            kv("gen_ai.input.messages", str_val(unknown_part_json)),
+            kv("gen_ai.output.messages", str_val(malformed_output)),
+        ],
+        vec![
+            kv("gen_ai.input.messages", str_val(tool_input_json)),
+            kv("gen_ai.output.messages", str_val(nested_tool_output_json)),
+        ],
+    ];
+
+    for shape in INPUT_SHAPES {
+        let batch = build_spans_batch(shape, &rows);
+        let snapshot = OriginalBatchSnapshot::capture(&batch);
+        let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
+        assert_unrelated_excludes_attributes(&unrelated, &batch, &binding);
+
+        let mut write_work = HistoryWork::observed(16 << 20);
+        let encoded = EncodedHistory::encode(&batch, &binding, &mut write_work).expect("encode");
+        assert!(write_work.retained_bytes() > 0);
+        let raw = encoded.into_raw_bytes();
+        assert_eq!(write_work.retained_bytes(), 0);
+        drop(batch);
+        drop(write_work);
+
+        let mut read_work = HistoryWork::observed(16 << 20);
+        let reopened = ReopenedHistory::open(&raw, &binding, &mut read_work).expect("open");
+        let decoded = reopened.decode(&unrelated, &mut read_work).expect("decode");
+        snapshot.assert_decoded_matches(&decoded);
+
+        let attr = decoded
+            .column_by_name("attributes")
+            .expect("attributes")
+            .as_struct();
+        let meta = attr.column(0).as_binary_opt::<i32>().expect("meta");
+        let val = attr.column(1).as_binary_opt::<i32>().expect("val");
+
+        let v0 = Variant::try_new(meta.value(0), val.value(0)).expect("row 0 variant");
+        let o0 = v0.as_object().expect("row 0 object");
+        assert_eq!(o0.get("opt.nullable"), Some(Variant::Null));
+        assert_eq!(o0.get("redacted"), Some(Variant::from("[REDACTED]")));
+        assert_eq!(
+            o0.get("typed.pos_i64"),
+            Some(Variant::Int64(9_000_000_000_001))
+        );
+        assert_eq!(
+            o0.get("typed.neg_i64"),
+            Some(Variant::Int64(-9_000_000_000_002))
+        );
+        assert_eq!(o0.get("typed.pos_f64"), Some(Variant::Double(3.25)));
+        assert_eq!(o0.get("typed.neg_f64"), Some(Variant::Double(-12.5)));
+
+        let v1 = Variant::try_new(meta.value(1), val.value(1)).expect("row 1 variant");
+        let o1 = v1.as_object().expect("row 1 object");
+        assert_eq!(o1.get("opt.nullable"), None);
+        assert_eq!(o1.get("redacted"), Some(Variant::from("")));
+        assert_eq!(
+            o1.get("gen_ai.input.messages"),
+            Some(Variant::from(exact_escaped_json))
+        );
+
+        let v2 = Variant::try_new(meta.value(2), val.value(2)).expect("row 2 variant");
+        let o2 = v2.as_object().expect("row 2 object");
+        assert_eq!(
+            o2.get("gen_ai.input.messages"),
+            Some(Variant::from(unknown_part_json))
+        );
+        assert_eq!(
+            o2.get("gen_ai.output.messages"),
+            Some(Variant::from(malformed_output))
+        );
+
+        let inp = "gen_ai.input.messages";
+        let out = "gen_ai.output.messages";
+        assert_occurrences_multiset(
+            reopened.occurrences(&mut read_work).expect("occurrences"),
+            &[
+                (0, inp, Some("user"), "text", 0, 0, "native-alpha"),
+                (1, inp, Some("user"), "text", 0, 0, "A\n\"quoted\"  tail"),
+                (
+                    3,
+                    inp,
+                    Some("tool"),
+                    "tool_call_response",
+                    0,
+                    0,
+                    "tool-secret",
+                ),
+                (
+                    3,
+                    out,
+                    Some("tool"),
+                    "tool_call_response",
+                    0,
+                    0,
+                    "nested-tool-secret",
+                ),
+            ],
+        );
+        drop(reopened);
+        assert_eq!(read_work.held_bytes(), 0);
+    }
+}
+
+/// Under forced hash collisions, sealing `A`, `AB`, `ABC`, `ABD`, `BD`, retry `AB`, and `ABB`
+/// into one detached region produces four non-overlapping physical part payloads, shares every `B`
+/// slot (including both in `ABB`) at one `PartId` and payload range, preserves prefix parent
+/// links, distinguishes retry `AB` by row in occurrences, and stores only cut residuals without
+/// duplicating part payloads or flat part lists.
+///
+/// # Panics
+///
+/// Panics if collision, physical section inspection, topology, occurrence, or decode assertions
+/// fail.
+#[test]
+fn sealed_prefix_topology_and_physical_part_uniqueness_under_collisions() {
+    const PART_A: &str = "PART-ALPHA-UNIQUE-0001";
+    const PART_B: &str = "PART-BETA-UNIQUE-0002";
+    const PART_C: &str = "PART-GAMMA-UNIQUE-0003";
+    const PART_D: &str = "PART-DELTA-UNIQUE-0004";
+
+    let binding = default_span_history_binding();
+    let seqs: [(&str, &[&str]); 7] = [
+        ("A", &[PART_A]),
+        ("AB", &[PART_A, PART_B]),
+        ("ABC", &[PART_A, PART_B, PART_C]),
+        ("ABD", &[PART_A, PART_B, PART_D]),
+        ("BD", &[PART_B, PART_D]),
+        ("AB", &[PART_A, PART_B]),
+        ("ABB", &[PART_A, PART_B, PART_B]),
+    ];
+    let rows: Vec<Vec<KeyValue>> = seqs
+        .iter()
+        .map(|(_, parts)| {
+            vec![kv(
+                "gen_ai.input.messages",
+                str_val(&msgs_json_labeled(parts)),
+            )]
+        })
+        .collect();
+
+    for shape in INPUT_SHAPES {
+        let batch = build_spans_batch(shape, &rows);
+        let snapshot = OriginalBatchSnapshot::capture(&batch);
+        let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
+
+        let mut write_work = HistoryWork::observed(16 << 20);
+        write_work.force_hash_collisions_for_test();
+        let encoded = EncodedHistory::encode(&batch, &binding, &mut write_work).expect("encode");
+        let obs = write_work.observations().expect("collision observations");
+        assert!(obs.byte_comparisons > 0);
+        assert_eq!(encoded.region_count(), 1);
+        let raw = encoded.into_raw_bytes();
+        drop(batch);
+        drop(write_work);
+
+        let mut read_work = HistoryWork::observed(16 << 20);
+        let reopened = ReopenedHistory::open(&raw, &binding, &mut read_work).expect("open");
+        assert_eq!(reopened.region_count(), 1);
+        assert_eq!(reopened.distinct_parts(), 4);
+        assert_eq!(reopened.residual_shared_part_bytes().expect("residual"), 0);
+
+        let region = reopened.region(0).expect("region 0");
+        assert_eq!(region.distinct_parts(), 4);
+        let region_num = region.region_number();
+        let payloads_section = region.section_range(RegionSection::PartPayloads);
+        let residuals_section = region.section_range(RegionSection::RowResiduals);
+
+        let mut part_ranges = Vec::new();
+        let mut stored_texts = Vec::new();
+        for idx in 0..4_u32 {
+            let pid = PartId {
+                region: region_num,
+                index: idx,
+            };
+            let local_range = region.part_payload_range(pid).expect("local payload range");
+            assert!(
+                local_range.start >= payloads_section.start
+                    && local_range.end <= payloads_section.end,
+                "part {idx} range {local_range:?} outside PartPayloads {payloads_section:?}"
+            );
+            let payload = region.part_payload(pid).expect("local part payload");
+            assert_eq!(payload, &region.as_bytes()[local_range.clone()]);
+            assert_eq!(
+                payload,
+                reopened.part_payload(pid).expect("archive payload")
+            );
+            stored_texts.push(
+                reopened
+                    .part_text(pid)
+                    .expect("part text")
+                    .expect("non-empty text"),
+            );
+            part_ranges.push(local_range);
+        }
+        part_ranges.sort_by_key(|r| r.start);
+        for pair in part_ranges.windows(2) {
+            assert!(
+                pair[0].end <= pair[1].start,
+                "part payload ranges overlap: {pair:?}"
+            );
+        }
+        stored_texts.sort_unstable();
+        let mut expected_stored = vec![PART_A, PART_B, PART_C, PART_D];
+        expected_stored.sort_unstable();
+        assert_eq!(stored_texts, expected_stored);
+
+        let a = reopened
+            .endpoint(0, LogicalField::Input)
+            .expect("ep0")
+            .expect("A");
+        let ab = reopened
+            .endpoint(1, LogicalField::Input)
+            .expect("ep1")
+            .expect("AB");
+        let abc = reopened
+            .endpoint(2, LogicalField::Input)
+            .expect("ep2")
+            .expect("ABC");
+        let abd = reopened
+            .endpoint(3, LogicalField::Input)
+            .expect("ep3")
+            .expect("ABD");
+        let bd = reopened
+            .endpoint(4, LogicalField::Input)
+            .expect("ep4")
+            .expect("BD");
+        let retry_ab = reopened
+            .endpoint(5, LogicalField::Input)
+            .expect("ep5")
+            .expect("retry AB");
+        let abb = reopened
+            .endpoint(6, LogicalField::Input)
+            .expect("ep6")
+            .expect("ABB");
+
+        assert_eq!(reopened.parent(a).expect("parent A"), None);
+        assert_eq!(reopened.parent(ab).expect("parent AB"), Some(a));
+        assert_eq!(reopened.parent(abc).expect("parent ABC"), Some(ab));
+        assert_eq!(reopened.parent(abd).expect("parent ABD"), Some(ab));
+        assert_eq!(reopened.parent(abb).expect("parent ABB"), Some(ab));
+        assert_ne!(abc, abd);
+        assert_ne!(abc, abb);
+        assert_ne!(abd, abb);
+        assert_eq!(retry_ab, ab);
+        assert_ne!(reopened.parent(bd).expect("parent BD"), Some(ab));
+        let bd_root = reopened.parent(bd).expect("parent BD").expect("B root");
+        assert_eq!(reopened.parent(bd_root).expect("parent B root"), None);
+
+        // Single-slot per-message nodes link via parent rather than flat part lists.
+        for node in [a, ab, abc, abd, bd_root, bd, abb] {
+            assert!(
+                reopened
+                    .node_part_target(node, 0)
+                    .expect("slot 0")
+                    .is_some()
+            );
+            assert_eq!(reopened.node_part_target(node, 1).expect("slot 1"), None);
+        }
+
+        // Every B position across AB, ABC, ABD, BD, retry AB, and BOTH positions of ABB resolves
+        // to the exact same PartId and physical payload range.
+        let b_positions = [
+            reopened.node_part_target(ab, 0).expect("AB B"),
+            reopened
+                .node_part_target(reopened.parent(abc).expect("p").expect("ab"), 0)
+                .expect("ABC B"),
+            reopened
+                .node_part_target(reopened.parent(abd).expect("p").expect("ab"), 0)
+                .expect("ABD B"),
+            reopened.node_part_target(bd_root, 0).expect("BD B"),
+            reopened.node_part_target(retry_ab, 0).expect("retry AB B"),
+            reopened
+                .node_part_target(reopened.parent(abb).expect("p").expect("ab"), 0)
+                .expect("ABB msg1 B"),
+            reopened.node_part_target(abb, 0).expect("ABB msg2 B"),
+        ];
+        let canonical_b = b_positions[0].expect("B part id");
+        let canonical_b_archive_range = reopened.part_payload_range(canonical_b).expect("b range");
+        let canonical_b_region_range = region
+            .part_payload_range(canonical_b)
+            .expect("b local range");
+        assert_eq!(
+            reopened.part_text(canonical_b).expect("b text"),
+            Some(PART_B)
+        );
+        for b_opt in b_positions {
+            let pid = b_opt.expect("B part present");
+            assert_eq!(pid, canonical_b);
+            assert_eq!(
+                reopened.part_payload_range(pid).expect("range"),
+                canonical_b_archive_range
+            );
+            assert_eq!(
+                region.part_payload_range(pid).expect("local range"),
+                canonical_b_region_range
+            );
+        }
+
+        // Physical RowResiduals must not contain shared part payloads or a second full copy.
+        let residuals_bytes = &region.as_bytes()[residuals_section];
+        for idx in 0..4_u32 {
+            let payload = region
+                .part_payload(PartId {
+                    region: region_num,
+                    index: idx,
+                })
+                .expect("payload");
+            assert!(
+                !residuals_bytes
+                    .windows(payload.len())
+                    .any(|window| window == payload),
+                "RowResiduals leaked full part payload {idx}"
+            );
+        }
+        for marker in [PART_A, PART_B, PART_C, PART_D] {
+            assert!(
+                !residuals_bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker.as_bytes()),
+                "RowResiduals leaked part text {marker}"
+            );
+        }
+        assert!(
+            residuals_bytes.len() < snapshot.total_attr_value_bytes(),
+            "RowResiduals ({}) must be smaller than canonical values ({})",
+            residuals_bytes.len(),
+            snapshot.total_attr_value_bytes()
+        );
+
+        let mut expected = Vec::new();
+        for (row, (_, parts)) in seqs.iter().enumerate() {
+            for (msg_idx, text) in parts.iter().enumerate() {
+                expected.push((
+                    row,
+                    "gen_ai.input.messages",
+                    Some("user"),
+                    "text",
+                    msg_idx,
+                    0,
+                    *text,
+                ));
+            }
+        }
+        assert_occurrences_multiset(
+            reopened.occurrences(&mut read_work).expect("occurrences"),
+            &expected,
+        );
+        let decoded = reopened.decode(&unrelated, &mut read_work).expect("decode");
+        snapshot.assert_decoded_matches(&decoded);
+        drop(reopened);
+        assert_eq!(read_work.held_bytes(), 0);
+    }
+}
+
+/// Switching between two trace-owner bindings isolates unselected candidate paths even when the
+/// selected key is missing, retains sharing on eligible rows, reopens earlier bytes with their
+/// original binding after switching, and preserves both source spellings and tool restrictions.
+///
+/// # Panics
+///
+/// Panics if binding isolation, sharing, cross-binding rejection, occurrence multiset, or decode
+/// assertions fail.
+#[test]
+fn dual_trace_owner_bindings_switch_and_independent_reopen() {
+    let (binding_1, binding_2) = dual_trace_bindings();
+
+    for shape in INPUT_SHAPES {
+        let fixture = build_dual_binding_fixture(shape);
+        let snapshot = OriginalBatchSnapshot::capture(&fixture.batch);
+        let unrelated_1 =
+            UnrelatedColumns::from_batch_without(&fixture.batch, &binding_1).expect("unrelated 1");
+        let unrelated_2 =
+            UnrelatedColumns::from_batch_without(&fixture.batch, &binding_2).expect("unrelated 2");
+        assert_unrelated_excludes_attributes(&unrelated_1, &fixture.batch, &binding_1);
+        assert_unrelated_excludes_attributes(&unrelated_2, &fixture.batch, &binding_2);
+
+        let mut w1 = HistoryWork::observed(16 << 20);
+        let enc_1 = EncodedHistory::encode(&fixture.batch, &binding_1, &mut w1).expect("enc 1");
+        assert!(enc_1.region_count() >= 1);
+        let raw_1 = enc_1.into_raw_bytes();
+        assert_shared_parent_after_reopen(&raw_1, &binding_1, 0, 1, LogicalField::Input);
+        assert_shared_parent_after_reopen(&raw_1, &binding_1, 0, 1, LogicalField::Output);
+
+        // Switch to binding 2 and encode the exact same batch.
+        let mut w2 = HistoryWork::observed(16 << 20);
+        let enc_2 = EncodedHistory::encode(&fixture.batch, &binding_2, &mut w2).expect("enc 2");
+        assert!(enc_2.region_count() >= 1);
+        let raw_2 = enc_2.into_raw_bytes();
+        assert_shared_parent_after_reopen(&raw_2, &binding_2, 0, 1, LogicalField::Input);
+        assert_shared_parent_after_reopen(&raw_2, &binding_2, 0, 1, LogicalField::Output);
+
+        drop(fixture.batch);
+        drop(w1);
+        drop(w2);
+
+        // After switching bindings, reopen binding 1's earlier bytes using binding 1, and verify
+        // cross-binding mismatch fails cleanly.
+        let mut reader = HistoryWork::observed(16 << 20);
+        assert!(matches!(
+            ReopenedHistory::open(&raw_1, &binding_2, &mut reader),
+            Err(HistoryError::Input { .. })
+        ));
+        assert!(matches!(
+            ReopenedHistory::open(&raw_2, &binding_1, &mut reader),
+            Err(HistoryError::Input { .. })
+        ));
+
+        let reopened_1 = ReopenedHistory::open(&raw_1, &binding_1, &mut reader).expect("reopen 1");
+        assert_eq!(
+            reopened_1
+                .endpoint(2, LogicalField::Input)
+                .expect("row 2 b1 input"),
+            None
+        );
+        assert_occurrences_multiset(
+            reopened_1.occurrences(&mut reader).expect("occs 1"),
+            &fixture.expected_b1,
+        );
+        let decoded_1 = reopened_1.decode(&unrelated_1, &mut reader).expect("dec 1");
+        snapshot.assert_decoded_matches(&decoded_1);
+        drop(reopened_1);
+        assert_eq!(reader.held_bytes(), 0);
+
+        let reopened_2 = ReopenedHistory::open(&raw_2, &binding_2, &mut reader).expect("reopen 2");
+        assert_eq!(
+            reopened_2
+                .endpoint(3, LogicalField::Input)
+                .expect("row 3 b2 input"),
+            None
+        );
+        assert_occurrences_multiset(
+            reopened_2.occurrences(&mut reader).expect("occs 2"),
+            &fixture.expected_b2,
+        );
+        let decoded_2 = reopened_2.decode(&unrelated_2, &mut reader).expect("dec 2");
+        snapshot.assert_decoded_matches(&decoded_2);
+        drop(reopened_2);
+        assert_eq!(reader.held_bytes(), 0);
+    }
+}
+
+/// Exercise writer admission boundaries (`peak`, `peak - 1`, `0`, oversized history), forced
+/// collisions, refused finalization, rollover, single retry in an empty region, and independent
+/// single-region reopen via `ReopenedRegion::open` without neighbor regions.
+///
+/// # Panics
+///
+/// Panics if writer admission accounting, rollover/retry probes, standalone region reopen,
+/// `decode_committed`, or occurrence checks fail.
+#[test]
+fn writer_admission_rollover_retry_and_standalone_region_reopen() {
+    let binding = default_span_history_binding();
+    let measure_cost = |label: &str| -> usize {
+        let batch = build_spans_batch(
+            super::acceptance_fixtures::InputShape::OtlpProjected,
+            &[vec![kv(
+                "gen_ai.input.messages",
+                str_val(&msgs_json_labeled(&[label])),
+            )]],
+        );
+        let mut work = HistoryWork::observed(32 << 20);
+        let encoded = EncodedHistory::encode(&batch, &binding, &mut work).expect("preflight");
+        assert_eq!(encoded.region_count(), 1);
+        let peak = work.observations().expect("obs").peak_bytes;
+        assert_accounting(&work, 32 << 20, true);
+        drop(encoded);
+        assert_eq!(work.held_bytes(), 0);
+        peak
+    };
+
+    let p_a = "region-alpha-";
+    let p_b = "region-beta-";
+    let p_c = "region-gamma-";
+    let p_d = "region-delta-";
+
+    let row_ab = vec![kv(
+        "gen_ai.input.messages",
+        str_val(&msgs_json_labeled(&[p_a, p_b])),
+    )];
+    let batch_ab = build_spans_batch(
+        super::acceptance_fixtures::InputShape::OtlpProjected,
+        std::slice::from_ref(&row_ab),
+    );
+    let mut probe_ab = HistoryWork::observed(32 << 20);
+    probe_ab.force_hash_collisions_for_test();
+    let enc_ab = EncodedHistory::encode(&batch_ab, &binding, &mut probe_ab).expect("probe AB");
+    assert_eq!(enc_ab.region_count(), 1);
+    let peak_ab = probe_ab.observations().expect("obs AB").peak_bytes;
+    drop(enc_ab);
+    assert_eq!(probe_ab.held_bytes(), 0);
+
+    // Exact fit (`peak_ab`), `peak_ab - 1`, and `0` optional grant.
+    for grant in [peak_ab, peak_ab - 1, 0] {
+        let mut work = HistoryWork::observed(grant);
+        work.force_hash_collisions_for_test();
+        let encoded = EncodedHistory::encode(&batch_ab, &binding, &mut work).expect("encode");
+        assert_accounting(&work, grant, grant == peak_ab);
+        if grant == peak_ab {
+            assert_eq!(encoded.region_count(), 1);
+        } else {
+            let obs = work.observations().expect("refusal obs");
+            assert!(obs.refusals > 0);
+            if grant == 0 {
+                assert_eq!(obs.peak_bytes, 0);
+            }
+            assert_eq!(encoded.region_count(), 0);
+        }
+        drop(encoded);
+        assert_eq!(work.held_bytes(), 0);
+    }
+
+    // Rollover, single retry in an empty region, refused finalization, and oversized history.
+    let grant = peak_ab.max(measure_cost(p_c));
+    let two_rows = vec![
+        row_ab.clone(),
+        vec![kv(
+            "gen_ai.input.messages",
+            str_val(&msgs_json_labeled(&[p_c, p_d])),
+        )],
+    ];
+    let rollover_batch = build_spans_batch(
+        super::acceptance_fixtures::InputShape::OtlpProjected,
+        &two_rows,
+    );
+    let snapshot_rollover = OriginalBatchSnapshot::capture(&rollover_batch);
+
+    let mut w_split = HistoryWork::observed(grant);
+    let encoded_split =
+        EncodedHistory::encode(&rollover_batch, &binding, &mut w_split).expect("split");
+    assert_accounting(&w_split, grant, true);
+    let split_obs = w_split.observations().expect("split obs");
+    assert_eq!(split_obs.retries_for_row(0), 0);
+    assert_eq!(split_obs.retries_for_row(1), 1);
+    assert!(split_obs.overflowed_in(1, 0));
+    assert_eq!(split_obs.histories_before_retry(1), 0);
+    assert_eq!(encoded_split.region_count(), 2);
+
+    // Extract each region's standalone bytes, drop archive/input/write-work, reopen each region
+    // independently without neighbors.
+    let standalone_regions: Vec<Vec<u8>> = (0..encoded_split.region_count())
+        .map(|i| {
+            encoded_split
+                .region_bytes(i)
+                .expect("region bytes")
+                .to_vec()
+        })
+        .collect();
+    drop(encoded_split);
+    drop(rollover_batch);
+    drop(w_split);
+
+    let expected_per_region = [
+        vec![
+            (0, "gen_ai.input.messages", Some("user"), "text", 0, 0, p_a),
+            (0, "gen_ai.input.messages", Some("user"), "text", 1, 0, p_b),
+        ],
+        vec![
+            (1, "gen_ai.input.messages", Some("user"), "text", 0, 0, p_c),
+            (1, "gen_ai.input.messages", Some("user"), "text", 1, 0, p_d),
+        ],
+    ];
+    let mut read_work = HistoryWork::observed(32 << 20);
+    for (idx, region_raw) in standalone_regions.iter().enumerate() {
+        let standalone =
+            ReopenedRegion::open(region_raw, &binding, &mut read_work).expect("standalone open");
+        assert_eq!(standalone.row_count(), 1);
+        let decoded_reg = standalone
+            .decode_committed(&mut read_work)
+            .expect("decode committed");
+        assert_eq!(decoded_reg.row_indices(), &[idx]);
+        let (exp_meta, exp_val) = snapshot_rollover.row_attr_bytes(idx);
+        assert_eq!(decoded_reg.metadata().value(0), exp_meta);
+        assert_eq!(decoded_reg.value().value(0), exp_val);
+        assert_occurrences_multiset(
+            standalone
+                .occurrences(&mut read_work)
+                .expect("standalone occurrences"),
+            &expected_per_region[idx],
+        );
+        assert_eq!(read_work.held_bytes(), 0);
+    }
+
+    // Refused finalization on retry falls back to canonical cleanly.
+    let mut w_refused = HistoryWork::observed(grant);
+    w_refused.refuse_finalization_for_test(1);
+    let batch_refused = build_spans_batch(
+        super::acceptance_fixtures::InputShape::OtlpProjected,
+        &two_rows,
+    );
+    let enc_refused =
+        EncodedHistory::encode(&batch_refused, &binding, &mut w_refused).expect("refused");
+    assert_accounting(&w_refused, grant, true);
+    let ref_obs = w_refused.observations().expect("refused obs");
+    assert_eq!(ref_obs.retries_for_row(1), 1);
+    assert!(ref_obs.staged_parts_before_final_refusal(1) > 0);
+    assert_eq!(ref_obs.finalization_refusals_for_row(1), 1);
+    assert_eq!(enc_refused.region_count(), 1);
+    drop(enc_refused);
+    assert_eq!(w_refused.held_bytes(), 0);
+
+    // Oversized single history exceeds grant -> row 1 retries in empty region and falls back.
+    let oversized_text = "OVERSIZED-".repeat(256);
+    assert!(measure_cost(&oversized_text) > grant);
+    let oversized_batch = build_spans_batch(
+        super::acceptance_fixtures::InputShape::OtlpProjected,
+        &[
+            row_ab,
+            vec![kv(
+                "gen_ai.input.messages",
+                str_val(&msgs_json_labeled(&[&oversized_text])),
+            )],
+        ],
+    );
+    let mut w_over = HistoryWork::observed(grant);
+    let enc_over =
+        EncodedHistory::encode(&oversized_batch, &binding, &mut w_over).expect("oversized");
+    assert_accounting(&w_over, grant, true);
+    let over_obs = w_over.observations().expect("oversized obs");
+    assert_eq!(over_obs.retries_for_row(1), 1);
+    assert_eq!(over_obs.histories_before_retry(1), 0);
+    assert_eq!(enc_over.region_count(), 1);
+    drop(enc_over);
+    assert_eq!(w_over.held_bytes(), 0);
+}
+
+/// Force canonical fallback (zero optional grant and refused finalization) on both trace-owner
+/// bindings from Case 1, verify zero partial references, repeat full original-value,
+/// tool-restriction, and occurrence checks, and prove recognizable text stays exactly searchable
+/// while malformed/unknown values yield no inferred matches.
+///
+/// # Panics
+///
+/// Panics if fallback encoding, zero-reference checks, occurrence checks, decode checks, or exact
+/// text evaluation fail.
+#[test]
+fn forced_canonical_fallback_on_dual_bindings_and_exact_text_search() {
+    let (binding_1, binding_2) = dual_trace_bindings();
+    let fixture = build_dual_binding_fixture(super::acceptance_fixtures::InputShape::OtlpProjected);
+    let snapshot = OriginalBatchSnapshot::capture(&fixture.batch);
+    let unrelated_1 =
+        UnrelatedColumns::from_batch_without(&fixture.batch, &binding_1).expect("unrelated 1");
+    let unrelated_2 =
+        UnrelatedColumns::from_batch_without(&fixture.batch, &binding_2).expect("unrelated 2");
+
+    for (binding, unrelated, expected_occs, hit_token, miss_tokens) in [
+        (
+            &binding_1,
+            &unrelated_1,
+            &fixture.expected_b1,
+            "b1toolsecret",
+            vec!["b2nestedtool", "b2row2nested", "broken", "hiddenunknown"],
+        ),
+        (
+            &binding_2,
+            &unrelated_2,
+            &fixture.expected_b2,
+            "b2nestedtool",
+            vec![
+                "b1toolsecret",
+                "b1onlywhenb2missing",
+                "broken",
+                "hiddenunknown",
+            ],
+        ),
+    ] {
+        // 1. Zero optional grant forces canonical fallback for every row.
+        let mut zero_opt = HistoryWork::observed_with(0, 16 << 20, CancellationToken::new());
+        let encoded =
+            EncodedHistory::encode(&fixture.batch, binding, &mut zero_opt).expect("zero opt");
+        assert_eq!(encoded.region_count(), 0);
+        let raw = encoded.into_raw_bytes();
+        assert_eq!(zero_opt.held_bytes(), 0);
+
+        let mut reader = HistoryWork::observed(16 << 20);
+        let reopened = ReopenedHistory::open(&raw, binding, &mut reader).expect("reopen fallback");
+        assert_eq!(reopened.region_count(), 0);
+        for row in 0..reopened.row_count() {
+            assert_eq!(
+                reopened
+                    .endpoint(row, LogicalField::Input)
+                    .expect("ep check"),
+                None
+            );
+            assert_eq!(
+                reopened
+                    .endpoint(row, LogicalField::Output)
+                    .expect("ep check"),
+                None
+            );
+        }
+
+        let occ_items: Vec<_> = reopened
+            .occurrences(&mut reader)
+            .expect("fallback occurrences")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("complete fallback occurrences");
+        assert_occurrences_multiset(occ_items.iter().copied().map(Ok), expected_occs);
+
+        // Verify recognizable text remains exactly searchable via E1 PreparedText::exact while
+        // unselected, malformed, and unknown values yield zero inferred matches.
+        let texts: Vec<&str> = occ_items.iter().map(|o| o.text).collect();
+        let expected_hit_idx = texts
+            .iter()
+            .position(|text| *text == hit_token)
+            .expect("expected hit text present");
+
+        let mut tw = TextWork::new(
+            crate::resources::bounded_memory_pool(16 << 20),
+            16 << 20,
+            CancellationToken::new(),
+            Instant::now() + Duration::from_secs(60),
+        );
+        let hit_answer = PreparedText::prepare(Predicate::Token(hit_token), false, &mut tw)
+            .expect("prepare hit")
+            .bind_strs(&texts)
+            .expect("bind strs")
+            .exact(None, &mut tw)
+            .expect("exact hit");
+        assert_eq!(hit_answer.truth()[expected_hit_idx], Some(true));
+        drop(hit_answer);
+
+        if binding == &binding_2 {
+            let escaped_idx = texts
+                .iter()
+                .position(|text| *text == "B2-only-escaped\n\"ok\"")
+                .expect("escaped fallback occurrence present");
+            let esc_answer = PreparedText::prepare(Predicate::Token("escaped"), false, &mut tw)
+                .expect("prepare escaped")
+                .bind_strs(&texts)
+                .expect("bind strs")
+                .exact(None, &mut tw)
+                .expect("exact escaped");
+            assert_eq!(esc_answer.truth()[escaped_idx], Some(true));
+        }
+
+        for miss in miss_tokens {
+            let miss_answer = PreparedText::prepare(Predicate::Token(miss), false, &mut tw)
+                .expect("prepare miss")
+                .bind_strs(&texts)
+                .expect("bind strs")
+                .exact(None, &mut tw)
+                .expect("exact miss");
+            assert!(
+                miss_answer
+                    .truth()
+                    .iter()
+                    .all(|truth| *truth == Some(false)),
+                "unselected or malformed token {miss} must not match"
+            );
+        }
+        drop(occ_items);
+
+        let decoded = reopened.decode(unrelated, &mut reader).expect("decode");
+        snapshot.assert_decoded_matches(&decoded);
+        drop(reopened);
+        assert_eq!(reader.held_bytes(), 0);
+    }
+
+    // 2. Refused finalization on row 0 also forces canonical fallback cleanly on BOTH bindings.
+    let single_row = fixture.batch.slice(0, 1);
+    for (binding, expected_texts) in [
+        (&binding_1, vec!["b1-in-shared", "b1-out-shared"]),
+        (&binding_2, vec!["b2-in-shared", "b2-out-shared"]),
+    ] {
+        let mut work = HistoryWork::observed(16 << 20);
+        work.refuse_finalization_for_test(0);
+        let enc = EncodedHistory::encode(&single_row, binding, &mut work).expect("refused");
+        assert_eq!(enc.region_count(), 0);
+        let obs = work.observations().expect("obs");
+        assert_eq!(obs.finalization_refusals_for_row(0), 1);
+        let raw = enc.into_raw_bytes();
+        drop(work);
+
+        let mut reader = HistoryWork::observed(16 << 20);
+        let reopened = ReopenedHistory::open(&raw, binding, &mut reader).expect("open");
+        assert_eq!(reopened.region_count(), 0);
+        assert_eq!(
+            reopened.endpoint(0, LogicalField::Input).expect("ep in"),
+            None
+        );
+        assert_eq!(
+            reopened.endpoint(0, LogicalField::Output).expect("ep out"),
+            None
+        );
+        let mut actual_texts: Vec<String> = reopened
+            .occurrences(&mut reader)
+            .expect("occs")
+            .map(|item| item.expect("occ").text.to_owned())
+            .collect();
+        actual_texts.sort();
+        let mut expected_sorted: Vec<String> =
+            expected_texts.into_iter().map(str::to_owned).collect();
+        expected_sorted.sort();
+        assert_eq!(actual_texts, expected_sorted);
+        drop(reopened);
+        assert_eq!(reader.held_bytes(), 0);
+    }
+}
+
+/// Cancellation stops encode and read/decode work cleanly with `HistoryError::Cancelled` and zero
+/// leaked charges, while separate required write-output exhaustion (`C - 1` vs optional `P - 1`)
+/// returns `HistoryError::Resource` and releases both working and output charges.
+///
+/// # Panics
+///
+/// Panics if cancellation bounds, output budget fallback/exhaustion, or charge release assertions
+/// fail.
+#[test]
+fn cancellation_and_separate_required_write_output_exhaustion() {
+    let binding = default_span_history_binding();
+    let long_parts: Vec<String> = (0..128).map(|i| format!("cancel-part-{i:04}")).collect();
+    let long_refs: Vec<&str> = long_parts.iter().map(String::as_str).collect();
+    let batch = build_spans_batch(
+        super::acceptance_fixtures::InputShape::OtlpProjected,
+        &[
+            vec![kv(
+                "gen_ai.input.messages",
+                str_val(&msgs_json_labeled(&long_refs)),
+            )],
+            vec![kv(
+                "gen_ai.input.messages",
+                str_val(&msgs_json_labeled(&["second-row-alpha", "second-row-beta"])),
+            )],
+        ],
+    );
+    let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
+
+    // Control encode to measure total processed parts and peak retained output P.
+    let mut ctrl_work = HistoryWork::observed(32 << 20);
+    let ctrl_enc = EncodedHistory::encode(&batch, &binding, &mut ctrl_work).expect("control");
+    assert!(ctrl_enc.region_count() >= 1);
+    let ctrl_obs = ctrl_work.observations().expect("control obs");
+    let total_parts = ctrl_obs.parts_processed;
+    let peak_p = ctrl_obs.peak_retained_bytes;
+    assert_eq!(total_parts, long_refs.len() + 2);
+    let ctrl_raw = ctrl_enc.into_raw_bytes();
+    drop(ctrl_work);
+
+    // 1. Cancel during encode (mid-part, on seal, canonical measure, and archive assembly).
+    let mut cancel_mid = HistoryWork::observed(32 << 20);
+    cancel_mid.cancel_after_first_part_for_test();
+    assert!(matches!(
+        EncodedHistory::encode(&batch, &binding, &mut cancel_mid),
+        Err(HistoryError::Cancelled { .. })
+    ));
+    let mid_obs = cancel_mid.observations().expect("mid cancel obs");
+    assert_eq!(mid_obs.parts_at_injection, Some(1));
+    assert!((1..total_parts).contains(&mid_obs.parts_processed));
+    assert_accounting(&cancel_mid, 32 << 20, true);
+    assert_eq!(cancel_mid.held_bytes(), 0);
+    assert_eq!(cancel_mid.retained_bytes(), 0);
+
+    for hook in [
+        HistoryWork::cancel_on_seal_for_test,
+        HistoryWork::cancel_on_canonical_measure_for_test,
+        HistoryWork::cancel_on_archive_assembly_for_test,
+    ] {
+        let mut cw = HistoryWork::observed(32 << 20);
+        hook(&mut cw);
+        assert!(matches!(
+            EncodedHistory::encode(&batch, &binding, &mut cw),
+            Err(HistoryError::Cancelled { .. })
+        ));
+        assert_eq!(cw.held_bytes(), 0);
+        assert_eq!(cw.retained_bytes(), 0);
+    }
+
+    // 2. Cancel during read/decode and canonical/committed occurrences.
+    let token = CancellationToken::new();
+    token.cancel();
+    let mut cancelled_read = HistoryWork::observed_with(32 << 20, 0, token);
+    assert!(matches!(
+        ReopenedHistory::open(&ctrl_raw, &binding, &mut cancelled_read),
+        Err(HistoryError::Cancelled { .. })
+    ));
+    assert_eq!(cancelled_read.held_bytes(), 0);
+
+    let live_token = CancellationToken::new();
+    let mut decode_cancel_work = HistoryWork::observed_with(32 << 20, 0, live_token.clone());
+    let reopened_for_cancel =
+        ReopenedHistory::open(&ctrl_raw, &binding, &mut decode_cancel_work).expect("open");
+    live_token.cancel();
+    assert!(matches!(
+        reopened_for_cancel.decode(&unrelated, &mut decode_cancel_work),
+        Err(HistoryError::Cancelled { .. })
+    ));
+    drop(reopened_for_cancel);
+    assert_eq!(decode_cancel_work.held_bytes(), 0);
+
+    // 3. Separate optional finalization fallback (`P - 1`) vs required output exhaustion (`C - 1`, `0`).
+    let mut zero_opt = HistoryWork::observed_with(0, 32 << 20, CancellationToken::new());
+    let canon_only = EncodedHistory::encode(&batch, &binding, &mut zero_opt).expect("canonical");
+    assert_eq!(canon_only.region_count(), 0);
+    let cost_c = canon_only.as_bytes().len();
+    assert!(cost_c < peak_p - 1);
+    let canon_raw = canon_only.into_raw_bytes();
+    assert_eq!(zero_opt.held_bytes(), 0);
+
+    // Canonical occurrence cancellation mid-read.
+    let mut occ_cancel_work = HistoryWork::observed(32 << 20);
+    occ_cancel_work.cancel_at_canonical_row_for_test(0);
+    let reopened_canon =
+        ReopenedHistory::open(&canon_raw, &binding, &mut occ_cancel_work).expect("open canon");
+    assert!(matches!(
+        reopened_canon.occurrences(&mut occ_cancel_work),
+        Err(HistoryError::Cancelled { .. })
+    ));
+    drop(reopened_canon);
+    assert_eq!(occ_cancel_work.held_bytes(), 0);
+
+    // `P - 1` drops optional regions and recovers canonical archive cleanly.
+    let mut p_minus_1 = HistoryWork::observed_with(32 << 20, peak_p - 1, CancellationToken::new());
+    let recovered =
+        EncodedHistory::encode(&batch, &binding, &mut p_minus_1).expect("fallback at P - 1");
+    assert_eq!(recovered.region_count(), 0);
+    drop(recovered);
+    assert_eq!(p_minus_1.held_bytes(), 0);
+    assert_eq!(p_minus_1.retained_bytes(), 0);
+
+    // `C - 1` and `0` fail required output admission with Resource and release all charges.
+    for out_budget in [cost_c - 1, 0] {
+        let mut short_out =
+            HistoryWork::observed_with(32 << 20, out_budget, CancellationToken::new());
+        assert!(matches!(
+            EncodedHistory::encode(&batch, &binding, &mut short_out),
+            Err(HistoryError::Resource { .. })
+        ));
+        assert_eq!(short_out.held_bytes(), 0);
+        assert_eq!(short_out.retained_bytes(), 0);
+    }
+}
+
+/// Keep a nonempty sealed `EncodedHistory` live on `work`, measure required read peak `P > 0`,
+/// refuse reopen+decode at `P - 1` without disturbing `work.retained_bytes()`, recover the same
+/// live bytes once the read grant is restored, and release retained output to `0` on drop.
+///
+/// # Panics
+///
+/// Panics if retained charge tracking, 1-byte-short refusal, retry recovery, or drop release
+/// assertions fail.
+#[test]
+fn live_sealed_region_required_read_admission_and_retained_charge_lifetime() {
+    let binding = default_span_history_binding();
+    let m1 = msgs_json_labeled(&["live-part-1"]);
+    let m2 = msgs_json_labeled(&["live-part-1", "live-part-2"]);
+    let m3 = msgs_json_labeled(&["live-part-1", "live-part-2", "live-part-3"]);
+    let batch = build_spans_batch(
+        super::acceptance_fixtures::InputShape::OtlpProjected,
+        &[
+            vec![kv("gen_ai.input.messages", str_val(&m1))],
+            vec![kv("gen_ai.input.messages", str_val(&m2))],
+            vec![kv("gen_ai.input.messages", str_val(&m3))],
+        ],
+    );
+    let snapshot = OriginalBatchSnapshot::capture(&batch);
+    let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
+    drop(batch);
+
+    let grant = 16 << 20;
+    let mut work = HistoryWork::observed_with(grant, 16 << 20, CancellationToken::new());
+    let encoded = EncodedHistory::encode(
+        &build_spans_batch(
+            super::acceptance_fixtures::InputShape::OtlpProjected,
+            &[
+                vec![kv("gen_ai.input.messages", str_val(&m1))],
+                vec![kv("gen_ai.input.messages", str_val(&m2))],
+                vec![kv("gen_ai.input.messages", str_val(&m3))],
+            ],
+        ),
+        &binding,
+        &mut work,
+    )
+    .expect("encode");
+    assert!(encoded.region_count() >= 1);
+    let retained = work.retained_bytes();
+    assert!(retained > 0);
+    assert_eq!(work.held_bytes(), retained);
+
+    // Measure positive required read peak `P > 0` while `encoded` stays live.
+    work.reset_observations();
+    let reopened = ReopenedHistory::open(encoded.as_bytes(), &binding, &mut work).expect("open");
+    let decoded = reopened.decode(&unrelated, &mut work).expect("decode");
+    snapshot.assert_decoded_matches(&decoded);
+    let read_peak = work.observations().expect("read obs").peak_bytes;
+    assert!(read_peak > 0);
+    assert_eq!(work.retained_bytes(), retained);
+    drop(reopened);
+    assert_eq!(work.held_bytes(), retained);
+
+    // Leave read grant one byte short (`P - 1`) with output budget untouched.
+    work.reset_observations();
+    let competing_bytes = grant - read_peak + 1;
+    let competing = work.reserve_for_test(competing_bytes).expect("reserve");
+    assert_eq!(work.held_bytes(), competing_bytes + retained);
+    assert_eq!(work.retained_bytes(), retained);
+
+    let refused = (|| -> Result<RecordBatch, HistoryError> {
+        let r = ReopenedHistory::open(encoded.as_bytes(), &binding, &mut work)?;
+        r.decode(&unrelated, &mut work)
+    })();
+    assert!(matches!(refused, Err(HistoryError::Resource { .. })));
+    let obs = work.observations().expect("refusal obs");
+    assert!(obs.refusals > 0);
+    assert_eq!(obs.unadmitted_growths, 0);
+    assert_eq!(obs.refused_growths, 0);
+    assert_eq!(work.retained_bytes(), retained);
+    assert_eq!(work.held_bytes(), competing_bytes + retained);
+
+    // Restore read grant and recover the exact same live bytes.
+    drop(competing);
+    assert_eq!(work.held_bytes(), retained);
+    let reopened_retry =
+        ReopenedHistory::open(encoded.as_bytes(), &binding, &mut work).expect("retry open");
+    let decoded_retry = reopened_retry
+        .decode(&unrelated, &mut work)
+        .expect("retry decode");
+    snapshot.assert_decoded_matches(&decoded_retry);
+    assert_eq!(work.retained_bytes(), retained);
+    drop(reopened_retry);
+    assert_eq!(work.held_bytes(), retained);
+
+    drop(encoded);
+    assert_eq!(work.retained_bytes(), 0);
+    assert_eq!(work.held_bytes(), 0);
+}
+
+/// Undamaged sealed bytes succeed on archive and standalone region readers; separately damaging a
+/// required parent link or a required part payload range (both equal-width aliasing and out of
+/// bounds) fails with `HistoryError::Corrupt`, never an empty history, with temporary read
+/// charges released.
+///
+/// # Panics
+///
+/// Panics if undamaged verification, corruption mutation, error variant, or charge release
+/// assertions fail.
+#[test]
+fn separate_parent_link_and_part_range_corruption_rejected() {
+    let binding = default_span_history_binding();
+    let p0_text = "PART-EQ-0001";
+    let p1_text = "PART-EQ-0002";
+    assert_eq!(p0_text.len(), p1_text.len());
+    let batch = build_spans_batch(
+        super::acceptance_fixtures::InputShape::OtlpProjected,
+        &[
+            vec![kv(
+                "gen_ai.input.messages",
+                str_val(&msgs_json_labeled(&[p0_text])),
+            )],
+            vec![kv(
+                "gen_ai.input.messages",
+                str_val(&msgs_json_labeled(&[p0_text, p1_text])),
+            )],
+        ],
+    );
+    let snapshot = OriginalBatchSnapshot::capture(&batch);
+    let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
+
+    let mut writer = HistoryWork::observed(16 << 20);
+    let encoded = EncodedHistory::encode(&batch, &binding, &mut writer).expect("encode");
+    assert_eq!(encoded.region_count(), 1);
+    let region_raw = encoded.region_bytes(0).expect("region 0").to_vec();
+    let archive_raw = encoded.into_raw_bytes();
+    drop(batch);
+    drop(writer);
+
+    // 1. Prove undamaged bytes succeed on archive and standalone region readers.
+    let mut reader = HistoryWork::observed(16 << 20);
+    let ok_arch = ReopenedHistory::open(&archive_raw, &binding, &mut reader).expect("ok archive");
+    snapshot.assert_decoded_matches(&ok_arch.decode(&unrelated, &mut reader).expect("ok decode"));
+    assert_occurrences_multiset(
+        ok_arch.occurrences(&mut reader).expect("ok occs"),
+        &[
+            (
+                0,
+                "gen_ai.input.messages",
+                Some("user"),
+                "text",
+                0,
+                0,
+                p0_text,
+            ),
+            (
+                1,
+                "gen_ai.input.messages",
+                Some("user"),
+                "text",
+                0,
+                0,
+                p0_text,
+            ),
+            (
+                1,
+                "gen_ai.input.messages",
+                Some("user"),
+                "text",
+                1,
+                0,
+                p1_text,
+            ),
+        ],
+    );
+    let ep1 = ok_arch
+        .endpoint(1, LogicalField::Input)
+        .expect("ep1")
+        .expect("committed");
+    let ep0 = ok_arch
+        .endpoint(0, LogicalField::Input)
+        .expect("ep0")
+        .expect("committed");
+    let part_0 = ok_arch.node_part_target(ep0, 0).expect("slot").expect("p0");
+    let part_1 = ok_arch.node_part_target(ep1, 0).expect("slot").expect("p1");
+    assert_ne!(part_0, part_1);
+
+    let arch_parent_range = ok_arch
+        .node_parent_field_range(ep1)
+        .expect("arch parent range");
+    let arch_part0_range = ok_arch
+        .part_payload_field_range(part_0)
+        .expect("arch part0 range");
+    let arch_part1_range = ok_arch
+        .part_payload_field_range(part_1)
+        .expect("arch part1 range");
+    drop(ok_arch);
+    assert_eq!(reader.held_bytes(), 0);
+
+    let ok_reg = ReopenedRegion::open(&region_raw, &binding, &mut reader).expect("ok region");
+    assert_eq!(
+        ok_reg
+            .decode_committed(&mut reader)
+            .expect("ok reg decode")
+            .row_indices(),
+        &[0, 1]
+    );
+    assert_eq!(
+        ok_reg
+            .occurrences(&mut reader)
+            .expect("ok reg occs")
+            .count(),
+        3
+    );
+    let reg_parent_range = ok_reg
+        .node_parent_field_range(ep1)
+        .expect("reg parent range");
+    let reg_part0_range = ok_reg
+        .part_payload_field_range(part_0)
+        .expect("reg part0 range");
+    let reg_part1_range = ok_reg
+        .part_payload_field_range(part_1)
+        .expect("reg part1 range");
+    assert_eq!(reader.held_bytes(), 0);
+
+    // 2. Separately damage a required parent link (self-loop and cleared NONE at depth 2).
+    for bad_parent_bytes in [ep1.index.to_le_bytes(), u32::MAX.to_le_bytes()] {
+        let mut corrupt_arch = archive_raw.clone();
+        corrupt_arch[arch_parent_range.clone()].copy_from_slice(&bad_parent_bytes);
+        let opened = ReopenedHistory::open(&corrupt_arch, &binding, &mut reader).expect("open");
+        assert!(matches!(
+            opened.decode(&unrelated, &mut reader),
+            Err(HistoryError::Corrupt { .. })
+        ));
+        let occ_res: Result<Vec<_>, _> =
+            opened.occurrences(&mut reader).expect("occ iter").collect();
+        assert!(matches!(occ_res, Err(HistoryError::Corrupt { .. })));
+        drop(opened);
+        assert_eq!(reader.held_bytes(), 0);
+
+        let mut corrupt_reg = region_raw.clone();
+        corrupt_reg[reg_parent_range.clone()].copy_from_slice(&bad_parent_bytes);
+        let reg_opened = ReopenedRegion::open(&corrupt_reg, &binding, &mut reader).expect("open");
+        assert!(matches!(
+            reg_opened.decode_committed(&mut reader),
+            Err(HistoryError::Corrupt { .. })
+        ));
+        let reg_occ_res: Result<Vec<_>, _> = reg_opened
+            .occurrences(&mut reader)
+            .expect("reg occ iter")
+            .collect();
+        assert!(matches!(reg_occ_res, Err(HistoryError::Corrupt { .. })));
+        assert_eq!(reader.held_bytes(), 0);
+    }
+
+    // 3. Separately damage a required part payload range (equal-width aliasing and OOB).
+    let mut alias_arch = archive_raw.clone();
+    let p1_desc = archive_raw[arch_part1_range.clone()].to_vec();
+    alias_arch[arch_part0_range.clone()].copy_from_slice(&p1_desc);
+    assert!(matches!(
+        ReopenedHistory::open(&alias_arch, &binding, &mut reader),
+        Err(HistoryError::Corrupt { .. })
+    ));
+    assert_eq!(reader.held_bytes(), 0);
+
+    let mut alias_reg = region_raw.clone();
+    let reg_p1_desc = region_raw[reg_part1_range].to_vec();
+    alias_reg[reg_part0_range.clone()].copy_from_slice(&reg_p1_desc);
+    assert!(matches!(
+        ReopenedRegion::open(&alias_reg, &binding, &mut reader),
+        Err(HistoryError::Corrupt { .. })
+    ));
+    assert_eq!(reader.held_bytes(), 0);
+
+    let mut oob_arch = archive_raw;
+    oob_arch[arch_part0_range.start..arch_part0_range.start + 4]
+        .copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        ReopenedHistory::open(&oob_arch, &binding, &mut reader),
+        Err(HistoryError::Corrupt { .. })
+    ));
+    assert_eq!(reader.held_bytes(), 0);
+
+    let mut oob_reg = region_raw;
+    let orig_len = u32::from_le_bytes(
+        oob_reg[reg_part0_range.start + 4..reg_part0_range.end]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    oob_reg[reg_part0_range.start + 4..reg_part0_range.end]
+        .copy_from_slice(&(orig_len + 1).to_le_bytes());
+    assert!(matches!(
+        ReopenedRegion::open(&oob_reg, &binding, &mut reader),
+        Err(HistoryError::Corrupt { .. })
+    ));
+    assert_eq!(reader.held_bytes(), 0);
 }

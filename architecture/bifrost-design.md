@@ -38,6 +38,42 @@ Tenant and schema identity, Variant semantics, declared pruning, resource
 bounds, durability and fenced publication apply to every edition. The caller
 has no storage-format selector.
 
+### Vortex write editions
+
+The shared Scribe, BulkIngest and Forge writer selects the edition from
+the pinned [table definition](#table-versions-and-publication). Editions
+are immutable. Preserve these read and write boundaries.
+
+| Edition | Use |
+|---|---|
+| `WYRD_2026_11_0` | Retain backward reads. |
+| `WYRD_2026_12_0` | Retain reads and normal writes without the optional layouts below, including `vortex.sum_v2` granule and file statistics and two-layer compression. |
+| `WYRD_2026_12_1` | Add optional positional text postings, [shared Variant histories](#variant-shredding) and exact identifier lookups together. Use this edition only when the definition selects one or more of these layouts. |
+
+Confirm the new ID is unused on the integrated baseline before registration.
+A collision requires a new approved ID. Enable both read paths on every
+writer, query worker and maintenance node before publishing any new-edition
+file. A reader without a required edition refuses the file. The rollout
+does not rewrite existing files or change a pinned definition.
+
+Resolve eligible fields by stable ID and type before writing or scanning.
+For nested Variant values, retain the containing field ID, path and
+supported shape with the definition. Source owners supply the mapping.
+A rename retains the field ID. A policy change applies to new writes
+and rewrites under that version. It cannot reinterpret old files, enable
+capture or widen access. Fields without policy add no search bytes,
+reservations or inner-loop work.
+
+Build file-local coordinates after final row ordering within the existing
+writer budget, including finalization. Keep index ranges, coverage and
+field and analyzer identity in the same immutable object as the data.
+Preserve one object per direct Scribe claim and the existing append
+acknowledgment. If an optional index cannot fit, omit it for the affected
+field before emitting its bytes. Oracle evaluates uncovered or incompatible
+data exactly under the pinned view, including live and hot inputs. A
+corrupt range or failed read is an error. Forge rebuilds local references
+and coverage from surviving rows on rewrite.
+
 ## System boundary
 
 `wyrd-server` is the only network-serving surface. It owns listeners, TLS,
@@ -141,8 +177,9 @@ agent traces `started_at`, Drift observations and
 A physical layout is that required UTC hour or day time partition plus at most
 two declared extra dimensions, each an Iceberg `identity`, `bucket`, or
 `truncate` transform of an eligible scalar column, and bounded scalar sort and
-Bloom declarations; one validator in `catalog::layout` resolves every
-declaration and refuses anything else with no registration residue. A row's
+Bloom declarations, plus optional [indexed layouts](#vortex-write-editions).
+The `catalog::layout` validator resolves the complete declaration and
+refuses invalid combinations without registration residue. A row's
 physical partition is its complete typed tuple — partition spec id, time
 partition, then each extra value — and a null value is a distinct partition,
 never an alias of a literal, another type, or another spec. Every storage tier
@@ -186,8 +223,9 @@ Old spellings are not accepted aliases.
 The Iceberg property `wyrd.bifrost.table-version` and complete definition edits
 commit in the same native metadata commit. Native metadata owns schema/spec/
 order facts; Wyrd table properties own settings with no native equivalent,
-including Blooms. Resolve writer defaults into that definition; a deployment
-default cannot silently change an existing version's writer policy.
+including Blooms and indexed field policies. Resolve writer defaults into
+that definition. A deployment default cannot silently change an existing
+version's writer policy.
 
 `BifrostCatalog` owns resolution and the retained
 `(immutable table identity, table_version) -> native metadata location`
@@ -230,9 +268,8 @@ independently sorted immutable Vortex parts — with zero local `/tmp` spill and
 one Vortex encode pass — whose key ranges may overlap across sibling parts,
 atomically committed and stamped with the pinned Iceberg `sort_order_id`.
 Cross-part consolidation is independent Forge maintenance, never a synchronous
-bulk-ingest rewrite. New Vortex writes target immutable edition
-`WYRD_2026_12_0` (adding `vortex.sum_v2` granule/file stats and two-layer disk
-compression) while keeping `WYRD_2026_11_0` frozen for backward reads.
+bulk-ingest rewrite. Scribe, BulkIngest and Forge follow the same
+[Vortex edition rules](#vortex-write-editions).
 
 This is an in-baseline persisted-contract replacement with no release
 migration, backfill, compatibility alias, automatic reset or dual authority.
@@ -637,15 +674,36 @@ typed columns:
 
 ### Variant shredding
 
-Every Variant field — a table column, a Struct child, or a child of a List
-element's Struct — uses the Variant shredded layout in Vortex:
-`metadata`, a residual `value`, and `typed_value` leaves for the keys the file
-chose. The footer records that file-specific shredding result; Wyrd keeps no
-parallel shredding recipe blob. Files with different adaptive results can
-share one table version when produced under the same definition/policy. Values
-that do not fit the layout stay in the residual `value`,
-so the layout changes performance only, never a result. Both readers unshred
-at any depth before rows leave the scan.
+At every nesting depth, the base Vortex representation of a Variant
+uses `metadata`, a residual `value` and the file's selected `typed_value`
+leaves. The footer records the file-specific shredding result. Files
+with different adaptive results can share one definition and policy.
+Keep no parallel shredding recipe. Values outside the selected leaves
+remain in the residual, subject to the following lossless encoding.
+
+In `WYRD_2026_12_1` the final writer may replace supported, selected
+message histories with local references. Store identical parts once
+within a bounded region of one tenant and one file. Share equal ordered
+prefixes and retain each history endpoint, occurrence, role, ordinal and
+original envelope. Do not keep a second complete residual copy, infer
+history from ancestry or reference another file. Keep unsupported values
+in their ordinary representation. These references belong to the file,
+never to the WAL, learned ingest layout or logical Arrow schema.
+
+Reserve construction and finalization before growth. If a complete history
+will not fit, close the region and retry once in an empty region. If it
+still cannot fit or optional finalization is refused, retain canonical
+values for the uncommitted input and release optional reservations.
+Never publish partial references. A required operation that cannot fit
+fails through the existing resource error path.
+
+Both readers resolve references and unshred projected Variant values before
+they leave the scan, without depending on search postings. Restore native
+types, order, missing versus null values and byte-exact JSON strings,
+including escapes and separators. A missing or corrupt required reference
+fails the read. Metadata-only projections skip history reconstruction.
+Rewrites decode with the source definition and encode with the pinned
+output definition, preserving the original evidence.
 
 - **Scribe** keeps one logical schema per table version and may retain rows
   in a physical layout. Each final hot object's

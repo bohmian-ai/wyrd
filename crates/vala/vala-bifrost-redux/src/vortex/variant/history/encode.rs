@@ -14,74 +14,19 @@
 
 use std::ops::Range;
 
-use arrow::array::{Array, AsArray, BinaryArray, RecordBatch, StructArray};
+use arrow::array::{Array, RecordBatch};
 
-use super::plan::{Form, Messages, Plan, Stop, history_fields};
+use super::binding::{BoundColumn, HistoryBinding};
+use super::plan::{Form, Messages, Plan, Stop, history_fields_for};
 use super::region::{Arena, Hole, NONE, Repr};
 use super::work::{Charge, Event, HistoryWork, Refused, TrackedVec};
 use super::{Columns, HistoryError, HistoryRegion, Sealed};
 
-/// Name of the Variant column whose histories are coded.
-const ATTRIBUTES: &str = "attributes";
-
-/// The history fields of one row, by field index.
+/// The history fields of one row, indexed by [`LogicalField`] tag.
 type Fields = [Option<(Range<usize>, Form)>; 2];
 
 /// A staged row: its metadata id and its cut histories in value order.
 type Staged = (u32, [Option<Hole>; 2]);
-
-/// The coded Variant column of a batch.
-pub(super) struct Attributes<'b> {
-    /// Column index in the batch.
-    pub(super) index: usize,
-    /// The Variant storage struct.
-    pub(super) column: &'b StructArray,
-    /// Per-row metadata bytes.
-    pub(super) metadata: &'b BinaryArray,
-    /// Per-row value bytes.
-    pub(super) value: &'b BinaryArray,
-}
-
-impl<'b> Attributes<'b> {
-    /// The canonical Variant `attributes` column of `batch`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HistoryError::Input`] when the column is missing or is not non-null Binary
-    /// `metadata` and `value` children, in that order.
-    pub(super) fn of(batch: &'b RecordBatch) -> Result<Self, HistoryError> {
-        let input = |detail| HistoryError::Input { detail };
-        let index = batch
-            .schema()
-            .index_of(ATTRIBUTES)
-            .map_err(|_| input("batch has no attributes column"))?;
-        let column = batch
-            .column(index)
-            .as_struct_opt()
-            .ok_or(input("attributes is not Variant storage"))?;
-        let storage = column
-            .fields()
-            .iter()
-            .map(|field| field.name().as_str())
-            .eq(["metadata", "value"]);
-        if !storage {
-            return Err(input("attributes is not Variant storage"));
-        }
-        let child = |at: usize| {
-            column
-                .column(at)
-                .as_binary_opt::<i32>()
-                .filter(|child| child.null_count() == 0)
-                .ok_or(input("attributes children are not non-null Binary"))
-        };
-        Ok(Self {
-            index,
-            column,
-            metadata: child(0)?,
-            value: child(1)?,
-        })
-    }
-}
 
 /// What one attempt to commit a row did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +43,7 @@ enum Attempt {
 }
 
 /// The open region and its scratch.
-struct Builder {
+pub(super) struct Builder {
     /// Region number within this encoding.
     number: usize,
     /// The region content.
@@ -210,6 +155,11 @@ impl Builder {
         {
             holes.swap(0, 1);
         }
+        if let [Some(first), Some(second)] = &holes
+            && first.range.end > second.range.start
+        {
+            return Err(Stop::Unsupported);
+        }
         Ok(holes
             .iter()
             .any(Option::is_some)
@@ -292,13 +242,8 @@ impl Builder {
             .map_err(Stop::Refused)
     }
 
-    /// Seal the region: free its lookups and scratch and retain its exact content as output.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Refused`] when the output budget cannot retain the content; every byte of the
-    /// region is then released.
-    fn seal(self, work: &HistoryWork) -> Result<Sealed, Refused> {
+    /// Unpack the region number and arena, dropping the message scratch immediately.
+    pub(super) fn into_parts(self) -> (usize, Arena) {
         let Self {
             number,
             arena,
@@ -306,6 +251,17 @@ impl Builder {
             ..
         } = self;
         drop(plan);
+        (number, arena)
+    }
+
+    /// Seal the region: free its lookups and scratch and retain its exact content as output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Refused`] when the output budget cannot retain the content; every byte of the
+    /// region is then released.
+    fn seal(self, work: &HistoryWork) -> Result<Sealed, Refused> {
+        let (number, arena) = self.into_parts();
         let (mut working, mut store) = arena.into_store();
         let mut retained = work.output_charge(&format!("history sealed region {number}"));
         store.compact(&mut working, &mut retained)?;
@@ -315,6 +271,100 @@ impl Builder {
             _charge: retained,
         })
     }
+}
+
+/// Output of the shared region-building loop before retaining the container.
+pub(super) struct EncodedRegions<'b, R> {
+    /// Resolved bound Variant column.
+    pub(super) bound: BoundColumn<'b>,
+    /// Sealed regions in strictly increasing row order.
+    pub(super) regions: TrackedVec<R>,
+    /// Output charge covering `regions`.
+    pub(super) directory: Charge,
+    /// Whether any row kept canonical fallback form.
+    pub(super) canonical: bool,
+}
+
+/// Drive the row-by-row [`Builder`] loop, sealing completed regions via `seal_region`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Input`] when `binding` fails to resolve on `batch`, and
+/// [`HistoryError::Cancelled`] when the caller's token fires.
+pub(super) fn encode_regions<'b, R>(
+    batch: &'b RecordBatch,
+    binding: &HistoryBinding,
+    work: &mut HistoryWork,
+    mut seal_region: impl FnMut(
+        Builder,
+        &HistoryBinding,
+        &mut HistoryWork,
+        &mut TrackedVec<R>,
+        &mut Charge,
+    ) -> bool,
+) -> Result<EncodedRegions<'b, R>, HistoryError> {
+    work.release_escapes();
+    work.check_cancelled(0)?;
+    let bound = binding.resolve_column(batch)?;
+    let mut directory = work.output_charge("history regions");
+    let mut regions = TrackedVec::new();
+    let mut builder = Builder::new(work, 0);
+    let (mut parts, mut canonical) = (0, false);
+    for row in 0..batch.num_rows() {
+        work.check_cancelled(parts)?;
+        let (meta, value) = (bound.metadata.value(row), bound.value.value(row));
+        let fields = history_fields_for(meta, value, binding);
+        let attempt = if fields.iter().all(Option::is_none) {
+            Attempt::Canonical
+        } else {
+            builder.attempt(work, row, meta, value, &fields, &mut parts)?
+        };
+        let committed = match attempt {
+            Attempt::Committed => true,
+            Attempt::Canonical => false,
+            Attempt::Overflow if builder.committed > 0 => {
+                let number = builder.number;
+                work.record(|observed| {
+                    observed.push(Event::Overflow {
+                        row,
+                        region: number,
+                    });
+                });
+                let full = std::mem::replace(&mut builder, Builder::new(work, number + 1));
+                canonical |= !seal_region(full, binding, work, &mut regions, &mut directory);
+                let (region, occupied) = (builder.number, builder.committed);
+                work.record(|observed| {
+                    observed.push(Event::Retry {
+                        row,
+                        region,
+                        committed: occupied,
+                    });
+                });
+                let retried = builder.attempt(work, row, meta, value, &fields, &mut parts)?;
+                if retried != Attempt::Committed {
+                    builder = Builder::new(work, region);
+                }
+                retried == Attempt::Committed
+            }
+            Attempt::FinalRefused if builder.committed > 0 => false,
+            Attempt::Overflow | Attempt::FinalRefused => {
+                builder = Builder::new(work, builder.number);
+                false
+            }
+        };
+        canonical |= !committed;
+    }
+    if builder.committed > 0 {
+        canonical |= !seal_region(builder, binding, work, &mut regions, &mut directory);
+    } else {
+        drop(builder);
+    }
+    Ok(EncodedRegions {
+        bound,
+        regions,
+        directory,
+        canonical,
+    })
 }
 
 /// Seal `builder` into `regions`, admitting its content and then its directory slot.
@@ -333,7 +383,7 @@ fn retain(
 }
 
 impl HistoryRegion {
-    /// Share the histories of the trace batch `batch` within regions under `work`'s grant.
+    /// Share the histories of the trace batch `batch` under the default OTel `GenAI` binding.
     ///
     /// Rows without a supported history, rows that do not fit, and rows of a region the output
     /// budget cannot retain keep their canonical bytes; the result then retains the input column
@@ -343,74 +393,49 @@ impl HistoryRegion {
     ///
     /// Returns [`HistoryError::Input`] when `batch` has no Variant `attributes` column,
     /// [`HistoryError::Resource`] when a schema wider than the inline column slots cannot retain
-    /// its remaining column handles against the output budget, and [`HistoryError::Cancelled`] when the caller cancels, checked before the first row, before
-    /// every row and after every part whether or not it was admitted; every charge is released
-    /// on error.
+    /// its remaining column handles against the output budget, and [`HistoryError::Cancelled`] when
+    /// the caller cancels, checked before the first row, before every row and after every part
+    /// whether or not it was admitted; every charge is released on error.
     pub fn encode(batch: &RecordBatch, work: &mut HistoryWork) -> Result<Self, HistoryError> {
-        work.release_escapes();
-        work.check_cancelled(0)?;
-        let attributes = Attributes::of(batch)?;
-        let mut directory = work.output_charge("history regions");
-        let mut regions = TrackedVec::new();
-        let mut builder = Builder::new(work, 0);
-        let (mut parts, mut canonical) = (0, false);
-        for row in 0..batch.num_rows() {
-            work.check_cancelled(parts)?;
-            let (meta, value) = (attributes.metadata.value(row), attributes.value.value(row));
-            let fields = history_fields(meta, value);
-            let attempt = if fields.iter().all(Option::is_none) {
-                Attempt::Canonical
-            } else {
-                builder.attempt(work, row, meta, value, &fields, &mut parts)?
-            };
-            let committed = match attempt {
-                Attempt::Committed => true,
-                Attempt::Canonical => false,
-                Attempt::Overflow if builder.committed > 0 => {
-                    let number = builder.number;
-                    work.record(|observed| {
-                        observed.push(Event::Overflow {
-                            row,
-                            region: number,
-                        });
-                    });
-                    let full = std::mem::replace(&mut builder, Builder::new(work, number + 1));
-                    canonical |= !retain(full, work, &mut regions, &mut directory);
-                    let (region, occupied) = (builder.number, builder.committed);
-                    work.record(|observed| {
-                        observed.push(Event::Retry {
-                            row,
-                            region,
-                            committed: occupied,
-                        });
-                    });
-                    let retried = builder.attempt(work, row, meta, value, &fields, &mut parts)?;
-                    if retried != Attempt::Committed {
-                        builder = Builder::new(work, region);
-                    }
-                    retried == Attempt::Committed
-                }
-                Attempt::FinalRefused if builder.committed > 0 => false,
-                Attempt::Overflow | Attempt::FinalRefused => {
-                    builder = Builder::new(work, builder.number);
-                    false
-                }
-            };
-            canonical |= !committed;
-        }
-        if builder.committed > 0 {
-            canonical |= !retain(builder, work, &mut regions, &mut directory);
-        } else {
-            drop(builder);
-        }
+        Self::encode_with_binding(
+            batch,
+            crate::tables::traces::history::default_span_history_binding(),
+            work,
+        )
+    }
+
+    /// Share the histories of `batch` using an explicit [`HistoryBinding`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when `binding` does not resolve to a Variant storage column
+    /// in `batch`, [`HistoryError::Resource`] when column handle overflow cannot be retained, and
+    /// [`HistoryError::Cancelled`] when cancelled.
+    pub fn encode_with_binding(
+        batch: &RecordBatch,
+        binding: HistoryBinding,
+        work: &mut HistoryWork,
+    ) -> Result<Self, HistoryError> {
+        let EncodedRegions {
+            bound,
+            regions,
+            directory,
+            canonical,
+        } = encode_regions(
+            batch,
+            &binding,
+            work,
+            |builder, _, work, regions, directory| retain(builder, work, regions, directory),
+        )?;
         Ok(Self {
             schema: batch.schema(),
-            attributes: attributes.index,
-            rest: Columns::retain(batch, attributes.index, work)?,
-            fields: attributes.column.fields().clone(),
-            nulls: attributes.column.nulls().cloned(),
-            input: canonical.then(|| (attributes.metadata.clone(), attributes.value.clone())),
+            attributes: bound.index,
+            rest: Columns::retain(batch, bound.index, work)?,
+            fields: bound.column.fields().clone(),
+            nulls: bound.column.nulls().cloned(),
+            input: canonical.then(|| (bound.metadata.clone(), bound.value.clone())),
             rows: batch.num_rows(),
+            binding,
             regions,
             _directory: directory,
         })

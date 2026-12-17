@@ -9,6 +9,7 @@
 use std::ops::Range;
 
 use super::HistoryError;
+use super::binding::{HistoryBinding, HistoryShape};
 use super::json::JsonMessages;
 use super::native::{Frame, NativeMessages};
 use super::variant::{Container, Metadata, is_list, value_len};
@@ -41,6 +42,25 @@ impl Kind {
             b"text" => Self::Text,
             b"tool_call_response" => Self::ToolResponse,
             _ => Self::Other,
+        }
+    }
+
+    /// Stable binary tag for this part kind.
+    pub(super) const fn tag(self) -> u8 {
+        match self {
+            Self::Text => 0,
+            Self::ToolResponse => 1,
+            Self::Other => 2,
+        }
+    }
+
+    /// Decode a part kind from its binary tag.
+    pub(super) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Text),
+            1 => Some(Self::ToolResponse),
+            2 => Some(Self::Other),
+            _ => None,
         }
     }
 }
@@ -180,9 +200,6 @@ impl From<HistoryError> for Stop {
     }
 }
 
-/// Names of the history fields of a row, in field-index order: input, then output.
-pub(super) const FIELDS: [&str; 2] = ["gen_ai.input.messages", "gen_ai.output.messages"];
-
 /// How a history field is recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Form {
@@ -192,25 +209,58 @@ pub(super) enum Form {
     Native,
 }
 
-/// The exact value range and form of each history field in the row `value`, by field index.
+/// Resolve an explicit key path `path` through nested Variant objects in `value`.
+fn resolve_path(dictionary: &Metadata<'_>, value: &[u8], path: &[String]) -> Option<Range<usize>> {
+    let mut range = 0..value.len();
+    for segment in path {
+        let slice = value.get(range.clone())?;
+        let object = Container::object(slice).filter(|_| value_len(slice) == Some(slice.len()))?;
+        let sub = object.find(dictionary, segment.as_bytes())?;
+        range = range.start + sub.start..range.start + sub.end;
+    }
+    Some(range)
+}
+
+/// The exact value range and form of each bound history field in `value`, indexed by
+/// [`LogicalField`] tag (`0` = input, `1` = output).
 ///
-/// The row must be one well-formed Variant object under `metadata`; anything else has no history.
-pub(super) fn history_fields(metadata: &[u8], value: &[u8]) -> [Option<(Range<usize>, Form)>; 2] {
-    let (Some(dictionary), Some(object)) = (
+/// The row must be one well-formed Variant object under `metadata`; unbound logical fields and
+/// missing paths stay `None`.
+pub(super) fn history_fields_for(
+    metadata: &[u8],
+    value: &[u8],
+    binding: &HistoryBinding,
+) -> [Option<(Range<usize>, Form)>; 2] {
+    let (Some(dictionary), Some(_)) = (
         Metadata::new(metadata),
         Container::object(value).filter(|_| value_len(value) == Some(value.len())),
     ) else {
         return [None, None];
     };
-    FIELDS.map(|name| {
-        let range = object.find(&dictionary, name.as_bytes())?;
+    let mut found = [None, None];
+    for field in binding.fields() {
+        let HistoryShape::GenAiMessages = field.shape();
+        let Some(range) = resolve_path(&dictionary, value, field.path()) else {
+            continue;
+        };
         let form = if is_list(&value[range.clone()]) {
             Form::Native
         } else {
             Form::Json
         };
-        Some((range, form))
-    })
+        found[usize::from(field.logical_field().tag())] = Some((range, form));
+    }
+    found
+}
+
+/// Default OTel `GenAI` field extraction helper for existing unit tests.
+#[cfg(test)]
+pub(super) fn history_fields(metadata: &[u8], value: &[u8]) -> [Option<(Range<usize>, Form)>; 2] {
+    history_fields_for(
+        metadata,
+        value,
+        &crate::tables::traces::history::default_span_history_binding(),
+    )
 }
 
 /// The messages of one recorded history, parsed one at a time.

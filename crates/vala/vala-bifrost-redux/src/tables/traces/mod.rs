@@ -1,9 +1,11 @@
 //! Canonical trace-signal table definitions and their table-owned projection.
 
+pub mod history;
 pub mod input;
 pub mod projection;
 pub mod spans;
 
+pub use history::{default_span_history_binding, span_history_binding};
 pub use input::TraceInput;
 pub use projection::{
     SpanOutputWidths, canonical_span_schema, project_resource_spans, project_trace_input,

@@ -16,11 +16,11 @@ use super::work::{Charge, HistoryWork, TrackedVec};
 use super::{HistoryError, HistoryRegion};
 
 /// Exact output buffers of one rebuilt Binary column.
-struct Output {
+pub(super) struct Output {
     /// Row offsets, starting at zero.
     offsets: TrackedVec<i32>,
     /// Row bytes.
-    bytes: TrackedVec<u8>,
+    pub(super) bytes: TrackedVec<u8>,
 }
 
 impl Output {
@@ -29,7 +29,11 @@ impl Output {
     /// # Errors
     ///
     /// Returns [`HistoryError::Resource`] when the grant cannot cover the buffers.
-    fn new(charge: &mut Charge, rows: usize, total: usize) -> Result<Self, HistoryError> {
+    pub(super) fn new(
+        charge: &mut Charge,
+        rows: usize,
+        total: usize,
+    ) -> Result<Self, HistoryError> {
         let mut output = Self {
             offsets: TrackedVec::new(),
             bytes: TrackedVec::new(),
@@ -46,7 +50,7 @@ impl Output {
     ///
     /// Returns [`HistoryError::Corrupt`] when the column outgrows Binary offsets, and
     /// [`HistoryError::Resource`] when the offset cannot be admitted.
-    fn end_row(&mut self, charge: &mut Charge) -> Result<(), HistoryError> {
+    pub(super) fn end_row(&mut self, charge: &mut Charge) -> Result<(), HistoryError> {
         let offset = i32::try_from(self.bytes.len()).map_err(|_| HistoryError::Corrupt {
             region: 0,
             detail: "rebuilt column exceeds Binary offsets",
@@ -61,7 +65,7 @@ impl Output {
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when Arrow rejects the column.
-    fn finish(self) -> Result<ArrayRef, HistoryError> {
+    pub(super) fn finish(self) -> Result<ArrayRef, HistoryError> {
         let offsets = OffsetBuffer::new(ScalarBuffer::from(self.offsets.into_output()));
         let bytes = Buffer::from_vec(self.bytes.into_output());
         BinaryArray::try_new(offsets, bytes, None)

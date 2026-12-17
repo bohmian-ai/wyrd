@@ -21,8 +21,11 @@
 
 #[cfg(test)]
 mod acceptance;
+pub mod archive;
+pub mod binding;
 mod decode;
 mod encode;
+pub mod format;
 mod index;
 mod json;
 mod native;
@@ -47,6 +50,9 @@ use arrow::array::{Array, ArrayRef, BinaryArray, RecordBatch};
 use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Fields, SchemaRef};
 
+pub use archive::{EncodedHistory, ReopenedHistory, ReopenedOccurrences, UnrelatedColumns};
+pub use binding::{FieldBinding, HistoryBinding, HistoryShape, LogicalField};
+pub use format::{DecodedRegion, RegionOccurrences, RegionSection, ReopenedRegion};
 pub use occurrences::{Occurrence, Occurrences};
 use region::{Row, Store};
 use work::{Charge, TrackedVec};
@@ -183,6 +189,8 @@ pub struct HistoryRegion {
     input: Option<(BinaryArray, BinaryArray)>,
     /// Input rows.
     rows: usize,
+    /// Binding governing extracted fields and occurrences.
+    binding: HistoryBinding,
     /// Sealed regions in row order.
     regions: TrackedVec<Sealed>,
     /// Output charge covering the `regions` directory.
@@ -190,6 +198,12 @@ pub struct HistoryRegion {
 }
 
 impl HistoryRegion {
+    /// Binding used when encoding this region.
+    #[must_use]
+    pub const fn binding(&self) -> &HistoryBinding {
+        &self.binding
+    }
+
     /// The sealed region numbered `number`.
     fn sealed(&self, number: usize) -> Option<&Sealed> {
         self.regions.iter().find(|sealed| sealed.number == number)

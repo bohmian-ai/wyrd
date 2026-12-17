@@ -12,8 +12,9 @@
 //! charged and counted in [`HistoryWork::held_bytes`] until the work's next exclusive use — an
 //! encode, decode or occurrence read — or until the work drops.
 
+use super::binding::{HistoryBinding, LogicalField};
 use super::json::Unescape;
-use super::plan::{FIELDS, Kind, Messages, Plan, Stop, TextRef, history_fields};
+use super::plan::{Kind, Messages, Plan, Stop, TextRef, history_fields_for};
 use super::region::{Endpoint, Node, Part, Row, Span};
 use super::work::{Charge, HistoryWork, TrackedVec};
 use super::{HistoryError, HistoryRegion, Sealed};
@@ -51,8 +52,8 @@ enum Loc {
 struct Hit {
     /// Input row.
     row: usize,
-    /// History field index.
-    field: usize,
+    /// History logical field.
+    field: LogicalField,
     /// The message role.
     role: Option<Loc>,
     /// The part type.
@@ -140,10 +141,20 @@ impl HistoryRegion {
             for row in (0..self.rows).filter(|row| self.coded(*row).is_none()) {
                 read.work.before_canonical_row(row, *read.parts)?;
                 let (meta, value) = (metadata.value(row), values.value(row));
-                for (field, found) in history_fields(meta, value).into_iter().enumerate() {
-                    let Some((range, form)) = found else {
+                for (field_tag, found) in history_fields_for(meta, value, &self.binding)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let Some(range_and_form) = found else {
                         continue;
                     };
+                    let Some(field) = u8::try_from(field_tag)
+                        .ok()
+                        .and_then(LogicalField::from_tag)
+                    else {
+                        continue;
+                    };
+                    let (range, form) = range_and_form;
                     let (first, decoded) = (read.hits.len(), read.text.len());
                     match read.field(row, field, form, meta, value, range.start..range.end) {
                         Ok(()) => {}
@@ -199,7 +210,7 @@ impl Read<'_> {
     fn field(
         &mut self,
         row: usize,
-        field: usize,
+        field: LogicalField,
         form: super::plan::Form,
         meta: &[u8],
         value: &[u8],
@@ -322,6 +333,7 @@ impl<'a> Occurrences<'a> {
                 if let Some(span) = texts.get(self.walk.text) {
                     self.walk.text += 1;
                     let text = Committed {
+                        binding: &history.binding,
                         sealed,
                         row,
                         endpoint,
@@ -388,7 +400,7 @@ impl<'a> Occurrences<'a> {
     fn hit(&self, hit: Hit) -> Result<Occurrence<'a>, HistoryError> {
         Ok(Occurrence {
             row: hit.row,
-            field: FIELDS[hit.field],
+            field: hit.field.name(),
             role: hit
                 .role
                 .map(|role| self.resolve(hit.row, role))
@@ -403,6 +415,8 @@ impl<'a> Occurrences<'a> {
 
 /// One committed part with eligible text, and where it was reached.
 struct Committed<'a> {
+    /// Binding governing the region.
+    binding: &'a HistoryBinding,
     /// The part's region.
     sealed: &'a Sealed,
     /// The committed row.
@@ -423,14 +437,17 @@ impl<'a> Committed<'a> {
     /// Returns [`HistoryError::Corrupt`] when the field, node depth, or stored text is invalid.
     fn occurrence(&self, slot: usize, span: Span) -> Result<Occurrence<'a>, HistoryError> {
         let (store, region) = (&self.sealed.store, self.sealed.number);
+        let logical_field = u8::try_from(self.endpoint.field)
+            .ok()
+            .and_then(LogicalField::from_tag)
+            .filter(|field| self.binding.contains_logical_field(*field))
+            .ok_or(HistoryError::Corrupt {
+                region,
+                detail: "field",
+            })?;
         Ok(Occurrence {
             row: self.row.index,
-            field: FIELDS
-                .get(self.endpoint.field)
-                .ok_or(HistoryError::Corrupt {
-                    region,
-                    detail: "field",
-                })?,
+            field: logical_field.name(),
             role: self
                 .node
                 .role

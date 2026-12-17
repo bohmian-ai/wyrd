@@ -153,11 +153,11 @@ pub(super) struct Part {
     /// The part's exact recorded bytes.
     pub(super) bytes: Span,
     /// [`JSON`] or the metadata id the native bytes are read under.
-    repr: u32,
+    pub(super) repr: u32,
     /// Recorded part type.
     pub(super) kind: Kind,
     /// The part's eligible texts in [`Store::texts`].
-    texts: Span,
+    pub(super) texts: Span,
     /// Content hash.
     hash: u64,
 }
@@ -168,15 +168,15 @@ pub(super) struct Node {
     /// The previous message's node, or [`NONE`].
     pub(super) parent: u32,
     /// [`JSON`] or the metadata id the native bytes are read under.
-    repr: u32,
+    pub(super) repr: u32,
     /// Messages up to and including this one.
     pub(super) depth: usize,
     /// Bytes of every message up to and including this one.
     pub(super) prefix_len: usize,
     /// The message's bytes with its parts cut out.
-    lits: Span,
+    pub(super) lits: Span,
     /// The message's parts in [`Store::slots`].
-    slots: Span,
+    pub(super) slots: Span,
     /// The message role's text, when it is a string.
     pub(super) role: Option<Span>,
     /// Content hash.
@@ -187,16 +187,16 @@ pub(super) struct Node {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Slot {
     /// Literal bytes of the node before this part.
-    at: usize,
+    pub(super) at: usize,
     /// The part's id.
     pub(super) part: u32,
 }
 
 /// One interned metadata dictionary.
 #[derive(Clone, Copy, Debug)]
-struct Meta {
+pub(super) struct Meta {
     /// The exact metadata bytes.
-    bytes: Span,
+    pub(super) bytes: Span,
     /// Content hash.
     hash: u64,
 }
@@ -207,11 +207,11 @@ pub(super) struct Row {
     /// Input row index.
     pub(super) index: usize,
     /// The row's metadata dictionary id.
-    meta: u32,
+    pub(super) meta: u32,
     /// The row value with every history's message bytes cut out.
-    residual: Span,
+    pub(super) residual: Span,
     /// The row's endpoints in [`Store::endpoints`], in value order.
-    endpoints: Span,
+    pub(super) endpoints: Span,
 }
 
 /// One committed history: where it was cut from its row and its last node.
@@ -222,7 +222,7 @@ pub(super) struct Endpoint {
     /// The history's last message.
     pub(super) node: u32,
     /// Residual bytes of the row before the cut.
-    at: usize,
+    pub(super) at: usize,
 }
 
 /// A cut history field of a staged row.
@@ -776,6 +776,41 @@ impl Store {
     /// Interned parts.
     pub(super) fn part_count(&self) -> usize {
         self.parts.len()
+    }
+
+    /// Arena byte slice.
+    pub(super) fn bytes_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Interned parts slice.
+    pub(super) fn parts_slice(&self) -> &[Part] {
+        &self.parts
+    }
+
+    /// Eligible text spans slice.
+    pub(super) fn texts_slice(&self) -> &[Span] {
+        &self.texts
+    }
+
+    /// Prefix nodes slice.
+    pub(super) fn nodes_slice(&self) -> &[Node] {
+        &self.nodes
+    }
+
+    /// Node slots slice.
+    pub(super) fn slots_slice(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// Interned metadata dictionaries slice.
+    pub(super) fn metas_slice(&self) -> &[Meta] {
+        &self.metas
+    }
+
+    /// Row endpoints slice.
+    pub(super) fn endpoints_slice(&self) -> &[Endpoint] {
+        &self.endpoints
     }
 
     /// Node `id`.

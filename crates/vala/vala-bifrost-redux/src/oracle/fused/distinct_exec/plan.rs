@@ -26,8 +26,8 @@ use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictOptions;
 use crate::storage::file_cache::RetainedFlatDict;
 
 use super::extract::{
-    ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, build_hoisted_riders,
-    fold_hoisted_riders_row, fold_resolved_rider_in_place, is_int_num_slice, read_int_slice_word,
+    ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, RunRiders,
+    fold_resolved_rider_in_place, is_int_num_slice, read_int_slice_word,
 };
 use super::spec::{DistinctValKind, FusedDistinctSpec, is_str_group_type};
 
@@ -1029,8 +1029,6 @@ pub(crate) struct GroupRiderTable {
     group_col: GroupColRep,
     rw: usize,
     sentinel: usize,
-    v_off: usize,
-    null_seen_mask: u64,
     pool: Arc<dyn MemoryPool>,
     storage: GroupRiderStorage,
     res: FusedReservation,
@@ -1063,11 +1061,6 @@ impl GroupRiderTable {
         let group_col = layout.group_cols[0];
         let rw = plan.rider_desc.words();
         let sentinel = plan.rider_desc.sentinel();
-        let v_off = plan.rider_desc.validity.ok_or_else(|| {
-            DataFusionError::Internal("group rider desc missing validity".to_owned())
-        })?;
-        let byte_idx = plan.rider_desc.slots.len().div_ceil(8);
-        let null_seen_mask = 1_u64 << ((byte_idx % 8) * 8);
 
         let mut res = FusedReservation::new(format!("DistinctGroupRiders[{worker_idx}]"), pool);
         let storage = if let Some(dense) = Self::try_open_dense(
@@ -1088,8 +1081,6 @@ impl GroupRiderTable {
             group_col,
             rw,
             sentinel,
-            v_off,
-            null_seen_mask,
             pool: Arc::clone(pool),
             storage,
             res,
@@ -1407,27 +1398,24 @@ impl GroupRiderTable {
         tile_len: usize,
         fallback_group_key: &mut impl FnMut(usize) -> DataFusionResult<(u64, u64)>,
     ) -> DataFusionResult<()> {
-        let num_riders = self.plan.riders.len();
         let signed = matches!(self.group_col, GroupColRep::SignedI64 { .. });
         if let ResolvedTileCol::Numeric { values, validity } = *resolved.get(group_v_pos)
             && is_int_num_slice(values, signed)
-            && num_riders <= 8
         {
-            return self.ingest_tile_int_hoisted(
-                values,
-                validity,
-                signed,
-                resolved,
-                rider_v_pos,
-                tile_len,
-            );
+            let plan = Arc::clone(&self.plan);
+            let col_at = |pos| resolved.get(pos);
+            if let Some(riders) =
+                RunRiders::bind(&plan.riders, rider_v_pos, col_at, &plan.rider_desc)
+            {
+                return self.ingest_tile_int_runs(values, validity, &riders, tile_len);
+            }
         }
         let rw = self.rw;
         for row in 0..tile_len {
             let (g_word, g_flag) =
                 if let ResolvedTileCol::Numeric { values, validity } = *resolved.get(group_v_pos) {
                     if validity.is_valid(row) {
-                        (read_int_slice_word(values, row, signed), 0_u64)
+                        (read_int_slice_word(values, row), 0_u64)
                     } else {
                         (0_u64, 1_u64)
                     }
@@ -1442,57 +1430,38 @@ impl GroupRiderTable {
         Ok(())
     }
 
-    /// Fast hoisted tile loop for integer group columns with `<= 8` riders.
-    fn ingest_tile_int_hoisted(
+    /// Integer group tile loop over runs of equal group keys: each run
+    /// resolves its group slot once and folds every row of the run into that
+    /// slot through `riders` (typed singleton fold or range fold).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on rider fold failure or pool exhaustion.
+    fn ingest_tile_int_runs(
         &mut self,
         values: ResolvedNumSlice<'_>,
         validity: ResolvedValidity<'_>,
-        signed: bool,
-        resolved: &ResolvedTileCols<'_>,
-        rider_v_pos: &[Option<usize>],
+        riders: &RunRiders<'_>,
         tile_len: usize,
     ) -> DataFusionResult<()> {
-        let plan = Arc::clone(&self.plan);
-        let num_riders = plan.riders.len();
-        let (hoisted, _) =
-            build_hoisted_riders(&plan.riders, rider_v_pos, |pos| resolved.get(pos), 2);
         let rw = self.rw;
-        let v_off = self.v_off;
-        let null_seen_mask = self.null_seen_mask;
         let all_valid = matches!(validity, ResolvedValidity::AllValid);
-        let mut last_key: Option<(u64, u64)> = None;
-        let mut last_off = 0_usize;
-
-        for row in 0..tile_len {
-            let (g_word, g_flag) = if all_valid || validity.is_valid(row) {
-                (read_int_slice_word(values, row, signed), 0_u64)
+        let key_at = |row| {
+            if all_valid || validity.is_valid(row) {
+                (read_int_slice_word(values, row), 0_u64)
             } else {
                 (0_u64, 1_u64)
-            };
-            let (off, is_new) = if last_key == Some((g_word, g_flag)) {
-                (last_off, false)
-            } else {
-                let (slot_off, new_slot, _) = self.slot_mut_for(g_word, g_flag)?;
-                last_key = Some((g_word, g_flag));
-                last_off = slot_off;
-                (slot_off, new_slot)
-            };
-            let dst = &mut self.storage.slots_mut()[off..off + rw];
-            let mut valid_bits = if is_new {
-                0
-            } else {
-                dst[v_off] & !null_seen_mask
-            };
-            let mut null_seen = !is_new && (dst[v_off] & null_seen_mask) != 0;
-            fold_hoisted_riders_row(
-                &hoisted[..num_riders],
-                row,
-                dst,
-                &mut valid_bits,
-                &mut null_seen,
-                !is_new,
-            )?;
-            dst[v_off] = valid_bits | if null_seen { null_seen_mask } else { 0 };
+            }
+        };
+        let mut row = 0;
+        while row < tile_len {
+            let key = key_at(row);
+            let end = (row + 1..tile_len)
+                .find(|&r| key_at(r) != key)
+                .unwrap_or(tile_len);
+            let (off, _, _) = self.slot_mut_for(key.0, key.1)?;
+            riders.fold_run(row..end, &mut self.storage.slots_mut()[off..off + rw])?;
+            row = end;
         }
         Ok(())
     }

@@ -1368,6 +1368,10 @@ fn push_global_int_all_valid(
 
 /// Pushes a partially-valid numeric slice of global integer distinct values into
 /// `t1` with adjacent duplicate collapse and at-most-once null emission.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion or `block_store` allocation fails.
 fn push_global_int_masked(
     values: ResolvedNumSlice<'_>,
     validity: ResolvedValidity<'_>,
@@ -1400,7 +1404,7 @@ fn push_global_int_masked(
             };
             i64::try_from(s[row]).ok().map(i64::cast_unsigned)
         } else {
-            Some(read_int_slice_word(values, row, signed))
+            Some(read_int_slice_word(values, row))
         };
         match val {
             Some(u) => {
@@ -1732,29 +1736,29 @@ fn flush_carried_pair(sink: &mut TileIngestSink<'_>, t1: &mut T1<'_>) -> DataFus
 /// Reads canonical `(group, distinct, flags)` words for one integer-keyed tile row.
 #[inline]
 fn read_grouped_int_keys(
-    group_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
-    distinct_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    group_lane: GroupedIntLane<'_>,
+    distinct_lane: GroupedIntLane<'_>,
     row: usize,
     all_valid: bool,
 ) -> (u64, u64, u64) {
-    let (g_vals, g_val, g_signed) = group_lane;
-    let (d_vals, d_val, d_signed) = distinct_lane;
+    let (g_vals, g_val) = group_lane;
+    let (d_vals, d_val) = distinct_lane;
     if all_valid {
         return (
-            read_int_slice_word(g_vals, row, g_signed),
-            read_int_slice_word(d_vals, row, d_signed),
+            read_int_slice_word(g_vals, row),
+            read_int_slice_word(d_vals, row),
             0,
         );
     }
     let gv = g_val.is_valid(row);
     let dv = d_val.is_valid(row);
     let g = if gv {
-        read_int_slice_word(g_vals, row, g_signed)
+        read_int_slice_word(g_vals, row)
     } else {
         0
     };
     let d = if dv {
-        read_int_slice_word(d_vals, row, d_signed)
+        read_int_slice_word(d_vals, row)
     } else {
         0
     };
@@ -1785,7 +1789,8 @@ fn push_grouped_int_all_valid_slices<G: Copy, D: Copy>(
     Ok(())
 }
 
-type GroupedIntLane<'a> = (ResolvedNumSlice<'a>, ResolvedValidity<'a>, bool);
+/// One integer lane of the grouped integer distinct tile: values + validity.
+type GroupedIntLane<'a> = (ResolvedNumSlice<'a>, ResolvedValidity<'a>);
 
 /// Resolves single-int group and single-int distinct numeric lanes if eligible.
 fn resolve_grouped_int_lanes<'a>(
@@ -1834,12 +1839,15 @@ fn resolve_grouped_int_lanes<'a>(
     if !is_int_num_slice(g_vals, g_signed) || !is_int_num_slice(d_vals, d_signed) {
         return None;
     }
-    Some(((g_vals, g_val, g_signed), (d_vals, d_val, d_signed)))
+    Some(((g_vals, g_val), (d_vals, d_val)))
 }
 
-/// Direct fixed-width tile loop for single integer group + single integer
-/// `COUNT(DISTINCT)` (both rider-free and rider-bearing), bypassing generic
-/// `resolved_col_rows_equal` and `ExtractCtx` setup on numeric tiles.
+/// Direct fixed-width tile loop for single integer group + single integer `COUNT(DISTINCT)`
+/// with or without riders, bypassing `resolved_col_rows_equal` and `ExtractCtx` setup.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if carried-pair flush, rider folding, or `t1` insertion fails.
 fn try_ingest_grouped_int_distinct_tile(
     sink: &mut TileIngestSink<'_>,
     resolved: &ResolvedTileCols<'_>,
@@ -1850,8 +1858,8 @@ fn try_ingest_grouped_int_distinct_tile(
         flush_carried_pair(sink, t1)?;
         return Ok(false);
     };
-    let (g_vals, g_val, g_signed) = group_lane;
-    let (d_vals, d_val, d_signed) = distinct_lane;
+    let (g_vals, g_val) = group_lane;
+    let (d_vals, d_val) = distinct_lane;
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
     let num_riders = sink.layout.carried_riders().len();
@@ -1873,8 +1881,8 @@ fn try_ingest_grouped_int_distinct_tile(
                 _ => {
                     let mut prev: Option<(u64, u64)> = None;
                     for row in 0..tile_len {
-                        let g = read_int_slice_word(g_vals, row, g_signed);
-                        let d = read_int_slice_word(d_vals, row, d_signed);
+                        let g = read_int_slice_word(g_vals, row);
+                        let d = read_int_slice_word(d_vals, row);
                         if prev != Some((g, d)) {
                             prev = Some((g, d));
                             t1.push(&[g, d, 0, 1], bs)?;
@@ -1902,14 +1910,7 @@ fn try_ingest_grouped_int_distinct_tile(
         flush_carried_pair(sink, t1)?;
         return Ok(false);
     }
-    ingest_grouped_int_with_riders(
-        sink,
-        resolved,
-        (g_vals, g_val, g_signed),
-        (d_vals, d_val, d_signed),
-        tile_len,
-        t1,
-    )?;
+    ingest_grouped_int_with_riders(sink, resolved, group_lane, distinct_lane, tile_len, t1)?;
     Ok(true)
 }
 
@@ -1953,14 +1954,17 @@ fn ingest_grouped_int_runs(
     Ok(())
 }
 
-/// Ingests a single-int group + single-int distinct tile with riders directly
-/// into `t1`, folding adjacent identical `(group, distinct, flags)` pairs in place
-/// and carrying active runs across tile boundaries.
+/// Ingests a single-int group + single-int distinct tile with riders directly into `t1`,
+/// folding adjacent `(group, distinct, flags)` pairs in place and carrying runs across tiles.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if rider folding, carried-pair flush, or `t1` insertion fails.
 fn ingest_grouped_int_with_riders(
     sink: &mut TileIngestSink<'_>,
     resolved: &ResolvedTileCols<'_>,
-    group_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
-    distinct_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    group_lane: GroupedIntLane<'_>,
+    distinct_lane: GroupedIntLane<'_>,
     tile_len: usize,
     t1: &mut T1<'_>,
 ) -> DataFusionResult<()> {

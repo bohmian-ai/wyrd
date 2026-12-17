@@ -567,6 +567,11 @@ struct FrontLightScanReq {
 }
 
 /// Reserves scheduler / pool state and claims initial per-worker [`GroupedWorkerSeed`]s.
+///
+/// # Errors
+///
+/// Propagates scheduler, scan-pool, and reservation failures from
+/// [`PreparedGroupedScan::try_new`] and `T1` plan-sizing errors.
 fn prepare_front_light_seeds(
     filtered_config: &FileScanConfig,
     vortex_source: &VortexSource,
@@ -579,7 +584,8 @@ fn prepare_front_light_seeds(
     use crate::oracle::engine::front_light::{LIGHT_MIN_CODES, detect_host_machine_facts};
     use crate::oracle::engine::t1::T1Plan;
 
-    let per_worker_min = (MIN_T1_WORDS + LIGHT_MIN_CODES) * size_of::<u64>();
+    let per_worker_min =
+        (MIN_T1_WORDS + active_front_words(&layout.front_plan, LIGHT_MIN_CODES)) * size_of::<u64>();
     let Some(PreparedGroupedScan {
         scheduler,
         scan_pool,
@@ -598,7 +604,8 @@ fn prepare_front_light_seeds(
     else {
         return Ok(None);
     };
-    let (_, front_words) = choose_engine_worker_words(filtered_config, seeds.len(), pool);
+    let (_, planned_front_words) = choose_engine_worker_words(filtered_config, seeds.len(), pool);
+    let front_words = active_front_words(&layout.front_plan, planned_front_words);
     let (t1_plan, t1_words, pbits) = if use_plan_phase {
         plan_front_light_t1_budget(
             &layout.desc,
@@ -695,6 +702,17 @@ fn plan_front_light_t1_budget(
         t1_words,
         phase_plan.common_pbits,
     ))
+}
+
+/// Returns the per-worker [`FrontLight`] storage words `plan` can touch.
+///
+/// A [`FrontPlan::is_bypass_only`](crate::oracle::engine::front_light::FrontPlan::is_bypass_only)
+/// plan latches decline when [`FrontLight`] opens, so every window bypasses it
+/// and its counters are never written: such work requests `0` words, reserving
+/// and zeroing no [`FrontLight`] storage. Plans that can admit windows keep
+/// `planned`, so transitions between [`FrontLight`] and bypass are unchanged.
+fn active_front_words(plan: &crate::oracle::engine::front_light::FrontPlan, planned: usize) -> usize {
+    if plan.is_bypass_only() { 0 } else { planned }
 }
 
 /// Chooses bounded per-worker `T1` and [`FrontLight`] word sizes based on
@@ -1340,6 +1358,7 @@ fn drain_fl_bypass4_fps(
         let rep = crate::oracle::engine::key::CodeRepresentative::new(part_id, code).word();
         writer.append([fp[0], fp[1], count, rep], store)
     })?;
+    writer.finish();
     Ok(null_rows)
 }
 
@@ -2002,13 +2021,13 @@ mod scan_track2_tests {
         };
         fp_entry.reset_resolve_block_calls();
         w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 2), (600, 3)], None, true).expect("c0");
-        assert!(w.derived_caches.get(id_key, 10).is_none(), "single-flush large dict must bypass cache on flushes_done == 0");
+        assert_eq!(fp_entry.resolve_block_calls(), 2, "oversized dict populates sparse cache on first flush");
+        assert!(w.derived_caches.get(id_key, 10).is_some() && w.derived_caches.get(id_key, 600).is_some());
         entry.flushes_done = 1;
-        fp_entry.reset_resolve_block_calls();
         w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 2), (600, 3)], None, true).expect("c1");
-        assert_eq!(fp_entry.resolve_block_calls(), 2);
+        assert_eq!(fp_entry.resolve_block_calls(), 2, "repeated codes hit prepared cache without re-resolving");
         w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 5), (1_200, 1)], None, true).expect("c2");
-        assert_eq!(fp_entry.resolve_block_calls(), 3, "reused sparse dict must hit cache across flushes");
+        assert_eq!(fp_entry.resolve_block_calls(), 3, "only unseen code resolves across flushes");
         assert!(w.derived_caches.get(id_key, 10).is_some() && w.derived_caches.get(id_key, 1_200).is_some());
         w.flush_active_borrowed().expect("flush");
         w.clear_segment_derived_state();
@@ -2075,6 +2094,43 @@ mod scan_track2_tests {
     }
 }
 
+/// Pins [`active_front_words`] sizing against [`FrontLight`]'s open-time
+/// decline latch, so bypass-only plans reserve no [`FrontLight`] storage.
+#[cfg(test)]
+mod scan_front_words_tests {
+    use super::active_front_words;
+    use crate::oracle::engine::front_light::{
+        FrontCostFacts, FrontKeyDesc, FrontLight, FrontPlan, LIGHT_KEYS_MAX_GROUPS,
+    };
+    use crate::oracle::engine::{RecordDesc, SlotKind};
+
+    /// Bypass-only plans request zero storage and still open declined over it,
+    /// agreeing with [`FrontLight`]'s latch; admitting plans keep planned storage.
+    #[test]
+    fn bypass_only_front_plan_requests_no_storage() {
+        let planned = 65_536;
+        let key = |rep| FrontKeyDesc { rep_slot: Some(rep), nonnull_count_slot: None, nullable: true };
+        let two_key = |groups| {
+            let slots = [SlotKind::Count, SlotKind::MinCode, SlotKind::MinCode];
+            let desc = RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("desc");
+            FrontPlan::try_new(desc, 0, &[key(1), key(2)], groups, FrontCostFacts::reference()).expect("plan")
+        };
+        let desc_1k = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false).expect("1k");
+        let single = FrontPlan::single_str(desc_1k, 0, Some(1), None, false, u64::MAX, FrontCostFacts::reference()).expect("single");
+        for (plan, bypass_only) in [
+            (two_key(LIGHT_KEYS_MAX_GROUPS + 1), true),
+            (two_key(LIGHT_KEYS_MAX_GROUPS), false),
+            (single, false),
+        ] {
+            let words = active_front_words(&plan, planned);
+            assert_eq!(words, if bypass_only { 0 } else { planned });
+            let mut storage = vec![0_u64; words];
+            let front = FrontLight::try_open(&mut storage, plan).expect("open");
+            assert_eq!(front.is_declined(), bypass_only, "sizing matches FrontLight's latch");
+        }
+    }
+}
+
 #[cfg(test)]
 mod front_light_direct_drain_tests {
     use super::*;
@@ -2088,9 +2144,9 @@ mod front_light_direct_drain_tests {
     use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
     use vortex::encodings::fastlanes::TileValidity;
 
-    /// Drains `codes` through the retained direct writer, returning NULL rows,
-    /// sorted per-partition records, and whether the drain flushed into direct
-    /// partition chunks.
+    /// Drains `codes` through the retained writer, returning NULL rows, sorted
+    /// per-partition records, and whether the drain flushed partition runs
+    /// from an exhausted pool before finishing.
     fn drain(binding: &PreparedDictBinding, codes: &[u32], pool: &Arc<dyn MemoryPool>) -> (u64, Vec<Vec<[u64; 4]>>, bool) {
         let fps = binding.fingerprints_slice().expect("fps");
         let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false).expect("4w");
@@ -2105,7 +2161,7 @@ mod front_light_direct_drain_tests {
         let mut store = BlockStore::with_depot(8, 4, FusedReservation::new("bs", pool), Some(SlabDepot::new())).expect("bs");
         let writer = t1.open_bypass_4w_or_general().ok().expect("4w writer");
         let nulls = drain_fl_bypass4_fps(&mut cc, writer, &mut store, (9, binding, fps), None, &mut (0, 0, 0)).expect("direct");
-        let direct_active = t1.flushes() > 0 && store.direct_append_active();
+        let flushed_runs = t1.flushes() > 0;
         t1.finish(&mut store).expect("finish");
         let parts = (0..8_u32).map(|p| {
             let mut recs = Vec::new();
@@ -2113,13 +2169,14 @@ mod front_light_direct_drain_tests {
             recs.sort_unstable();
             recs
         }).collect();
-        (nulls, parts, direct_active)
+        (nulls, parts, flushed_runs)
     }
 
-    /// Direct retained-writer fingerprint drains count NULL rows and store
-    /// exactly one `[fp, count, representative]` record per valid code.
+    /// Retained-writer fingerprint drains count NULL rows and store exactly
+    /// one `[fp, count, representative]` record per valid code, delivered as
+    /// flushed partition runs.
     #[test]
-    fn direct_fp_drain_counts_nulls_and_representatives() {
+    fn retained_fp_drain_counts_nulls_and_representatives() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
         let entries: Vec<Option<String>> = (0..6_000).map(|i| (i % 7 != 3).then(|| format!("https://ex.test/p/{i}"))).collect();
         let vals = VarBinViewArray::from_iter_nullable_str(entries.iter().map(Option::as_deref)).into_array();
@@ -2127,9 +2184,9 @@ mod front_light_direct_drain_tests {
         let opts = PreparedDictOptions::new(FingerprintKeys::process(), true, false, false);
         let binding = PreparedDictBinding::from_values_array(&vals, opts, &mut ctx).expect("binding");
         let codes: Vec<u32> = (0..6_000).chain((0..6_000).step_by(5)).collect();
-        let (direct_nulls, direct, direct_active) = drain(&binding, &codes, &pool);
+        let (direct_nulls, direct, flushed_runs) = drain(&binding, &codes, &pool);
         let expect_nulls = codes.iter().filter(|&&c| c % 7 == 3).count() as u64;
-        assert!(direct_active, "direct drain must flush into direct partition chunks");
+        assert!(flushed_runs, "records must reach the store as flushed partition runs");
         assert_eq!(direct_nulls, expect_nulls);
         let records: Vec<[u64; 4]> = direct.into_iter().flatten().collect();
         assert_eq!(records.len() as u64, 6_000 - (0..6_000_u32).filter(|c| c % 7 == 3).count() as u64);

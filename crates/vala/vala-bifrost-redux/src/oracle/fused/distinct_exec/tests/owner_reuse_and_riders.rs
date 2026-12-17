@@ -29,9 +29,18 @@ use vortex::io::object_store::ObjectStoreWrite;
 use vortex::session::VortexSession;
 use vortex_datafusion::VortexFormat;
 
+use super::super::ingest::EngineIngestWorker;
+use super::super::merge::execute_engine_merge;
+use super::super::plan::DistinctEngineLayout;
+use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
 use super::super::{FusedDistinctRidersExec, ParallelScanProbe};
+use crate::oracle::fused::merge::RiderKind;
 use crate::oracle::fused::planner::fuse_vortex_plans;
+use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
+use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
+use crate::vortex::bifrost_session;
+use vortex::io::runtime::tokio::TokioRuntime;
 
 /// Recursively locates the first [`FusedDistinctRidersExec`] node in `plan`.
 fn find_distinct_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
@@ -122,6 +131,46 @@ async fn plan_fused_distinct(
     (fused, exec)
 }
 
+/// Downcasts column `idx` of `batch` to the Arrow array type `A`.
+///
+/// # Panics
+///
+/// Panics if `idx` is out of bounds or the column is not an `A`.
+fn col<A: 'static>(batch: &RecordBatch, idx: usize) -> &A {
+    batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<A>()
+        .expect("column array type")
+}
+
+/// Wraps a `limit`-byte greedy pool with peak-reservation tracking.
+fn peak_pool(limit: usize) -> Arc<PeakTrackingPool> {
+    Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        limit,
+    ))))
+}
+
+/// Reads row `r` of an `Int32` or `Int64` group column as an optional `i64`.
+///
+/// # Panics
+///
+/// Panics if `r` is out of bounds or `g` is neither `Int32Array` nor `Int64Array`.
+fn int_key(g: &arrow::array::ArrayRef, r: usize) -> Option<i64> {
+    if g.is_null(r) {
+        return None;
+    }
+    Some(g.as_any().downcast_ref::<Int32Array>().map_or_else(
+        || {
+            g.as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64 key")
+                .value(r)
+        },
+        |a| i64::from(a.value(r)),
+    ))
+}
+
 /// Downcasts an [`ExecutionPlan`] node to [`FusedDistinctRidersExec`].
 fn as_distinct_exec(node: &Arc<dyn ExecutionPlan>) -> &FusedDistinctRidersExec {
     node.downcast_ref::<FusedDistinctRidersExec>()
@@ -133,24 +182,9 @@ fn collect_i64_count_map(batches: &[RecordBatch]) -> BTreeMap<Option<i64>, i64> 
     let mut map = BTreeMap::new();
     for b in batches {
         let g = b.column(0);
-        let c = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("count col");
+        let c = col::<Int64Array>(b, 1);
         for r in 0..b.num_rows() {
-            let key = if g.is_null(r) {
-                None
-            } else if let Some(a) = g.as_any().downcast_ref::<Int32Array>() {
-                Some(i64::from(a.value(r)))
-            } else {
-                Some(
-                    g.as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("i64 key")
-                        .value(r),
-                )
-            };
+            let key = int_key(g, r);
             map.insert(key, c.value(r));
         }
     }
@@ -302,8 +336,7 @@ async fn verify_q09_wide_owner_reuse(
 /// Runs the Q08/Q09 narrow & wide key owner-reuse, repeated-pair suppression,
 /// composite Q11, and forced-collision SQL verification suite.
 pub(super) async fn run_q08_q09_owner_reuse_suite() {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let (store, schema, non_null_rows) = build_q08_q09_fixture(&session).await;
 
     let sql_narrow = "SELECT g_narrow, COUNT(DISTINCT v_narrow) AS u FROM t GROUP BY g_narrow";
@@ -322,9 +355,7 @@ pub(super) async fn run_q08_q09_owner_reuse_suite() {
             .expect("collect ref"),
     );
 
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        128 << 20,
-    ))));
+    let pool = peak_pool(128 << 20);
     let ctx = make_sql_ctx(
         Arc::clone(&store),
         &session,
@@ -414,9 +445,7 @@ async fn run_constrained_unequal_mixed_sql(
 
     let sibling_hold = 64 << 10;
     let pool_cap = sibling_hold + old_inflated - 1;
-    let constrained_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        pool_cap,
-    ))));
+    let constrained_pool = peak_pool(pool_cap);
     let mut sibling_res = TrackedReservation::new(
         "unequal_mixed_layout_live_sibling",
         &(Arc::clone(&constrained_pool) as Arc<dyn MemoryPool>),
@@ -497,13 +526,6 @@ async fn run_constrained_unequal_mixed_sql(
 /// reservation constrains pool headroom below the old inflated bound, and
 /// asserts exact SQL parity and complete settlement.
 async fn verify_unequal_mixed_layout_sizing_and_narrow_keys(session: &VortexSession) {
-    use crate::oracle::fused::distinct_exec::plan::DistinctEngineLayout;
-    use crate::oracle::fused::distinct_exec::spec::{
-        DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec,
-    };
-    use crate::oracle::fused::merge::RiderKind;
-    use crate::oracle::fused::spec::AggregateOutputMode;
-
     let (store, schema, rows) = build_unequal_mixed_fixture(session).await;
     let make_layout = |dt: DataType| {
         let spec = FusedDistinctSpec {
@@ -546,29 +568,10 @@ fn collect_mixed_two_count_map(batches: &[RecordBatch]) -> BTreeMap<Option<i64>,
     let mut map = BTreeMap::new();
     for b in batches {
         let g = b.column(0);
-        let c1 = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c_i32");
-        let c2 = b
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c_str");
+        let c1 = col::<Int64Array>(b, 1);
+        let c2 = col::<Int64Array>(b, 2);
         for r in 0..b.num_rows() {
-            let key = if g.is_null(r) {
-                None
-            } else if let Some(a) = g.as_any().downcast_ref::<Int32Array>() {
-                Some(i64::from(a.value(r)))
-            } else {
-                Some(
-                    g.as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("i64 key")
-                        .value(r),
-                )
-            };
+            let key = int_key(g, r);
             map.insert(key, (c1.value(r), c2.value(r)));
         }
     }
@@ -579,21 +582,9 @@ fn collect_mixed_two_count_map(batches: &[RecordBatch]) -> BTreeMap<Option<i64>,
 fn extract_q11_triples(batches: &[RecordBatch]) -> Vec<(Option<i32>, Option<String>, i64)> {
     let mut rows = Vec::new();
     for b in batches {
-        let c0 = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("c0");
-        let c1 = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("c1");
-        let c2 = b
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c2");
+        let c0 = col::<Int32Array>(b, 0);
+        let c1 = col::<StringArray>(b, 1);
+        let c2 = col::<Int64Array>(b, 2);
         for r in 0..b.num_rows() {
             rows.push((
                 (!c0.is_null(r)).then(|| c0.value(r)),
@@ -665,9 +656,7 @@ async fn run_rider_budget_limit(
     ref_rows: &RiderRowMap,
     limit: usize,
 ) -> Option<bool> {
-    let tight = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        limit,
-    ))));
+    let tight = peak_pool(limit);
     let tight_ctx = make_sql_ctx(
         Arc::clone(store),
         session,
@@ -780,9 +769,7 @@ async fn assert_rider_active_stream_cancellation(
             release_rx,
         ),
     );
-    let cancel_pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        128 << 20,
-    ))));
+    let cancel_pool = peak_pool(128 << 20);
     let cancel_ctx = make_sql_ctx(
         Arc::clone(&controlled) as Arc<dyn ObjectStore>,
         session,
@@ -819,8 +806,7 @@ async fn assert_rider_active_stream_cancellation(
 /// and active-stream cancellation settlement suite.
 pub(super) async fn run_rider_multiplicity_and_pressure_suite() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Int64, true),
         Field::new("dist_v", DataType::Int64, true),
@@ -851,9 +837,7 @@ pub(super) async fn run_rider_multiplicity_and_pressure_suite() {
     assert_eq!(g999.0, 0);
     assert_eq!(g999.1, 64);
 
-    let generous = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        128 << 20,
-    ))));
+    let generous = peak_pool(128 << 20);
     let ctx = make_sql_ctx(
         Arc::clone(&store),
         &session,
@@ -895,36 +879,12 @@ type RiderRowMap = BTreeMap<Option<i64>, (i64, i64, i64, Option<i64>, Option<u64
 fn collect_rider_rows(batches: &[RecordBatch]) -> RiderRowMap {
     let mut out = BTreeMap::new();
     for b in batches {
-        let g = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("grp");
-        let dc = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("dc");
-        let ca = b
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c_all");
-        let cx = b
-            .column(3)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("c_x");
-        let sx = b
-            .column(4)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("s_x");
-        let ax = b
-            .column(5)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("a_x");
+        let g = col::<Int64Array>(b, 0);
+        let dc = col::<Int64Array>(b, 1);
+        let ca = col::<Int64Array>(b, 2);
+        let cx = col::<Int64Array>(b, 3);
+        let sx = col::<Int64Array>(b, 4);
+        let ax = col::<Float64Array>(b, 5);
         for r in 0..b.num_rows() {
             let key = (!g.is_null(r)).then(|| g.value(r));
             let s = (!sx.is_null(r)).then(|| sx.value(r));
@@ -939,8 +899,7 @@ fn collect_rider_rows(batches: &[RecordBatch]) -> RiderRowMap {
 /// on skewed multi-file inputs and preserves exact SQL parity and zero leak.
 pub(super) async fn run_q09_descending_count_rider_routing_and_skew_parity() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let schema = Arc::new(Schema::new(vec![
         Field::new("RegionID", DataType::Int32, true),
         Field::new("AdvEngineID", DataType::Int32, true),
@@ -975,9 +934,7 @@ pub(super) async fn run_q09_descending_count_rider_routing_and_skew_parity() {
         .expect("rb");
         write_vortex_file(&store, &session, &format!("q09/p-{f}.vortex"), &rb).await;
     }
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 << 20,
-    ))));
+    let pool = peak_pool(64 << 20);
     let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
     let ctx = make_sql_ctx(store, &session, &schema, "q09", pool_dyn, 4);
     for sql in [
@@ -1023,8 +980,7 @@ pub(super) async fn run_q09_descending_count_rider_routing_and_skew_parity() {
 /// with `COUNT(*)` + `SUM` riders and NULLs matches SQL baseline exactly.
 pub(super) async fn run_adjacent_duplicate_collapse_rider_multiplicity_parity() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Utf8, true),
         Field::new("uid", DataType::Int32, true),
@@ -1060,9 +1016,7 @@ pub(super) async fn run_adjacent_duplicate_collapse_rider_multiplicity_parity() 
     )
     .expect("rb");
     write_vortex_file(&store, &session, "adj/p-0.vortex", &rb).await;
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        32 << 20,
-    ))));
+    let pool = peak_pool(32 << 20);
     let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
     let ctx = make_sql_ctx(store, &session, &schema, "adj", pool_dyn, 2);
     for sql in [
@@ -1138,12 +1092,9 @@ async fn build_q08_heavy_region_fixture(
 /// Verifies Q08 dense integer `ORDER BY COUNT(DISTINCT) DESC LIMIT 10` selects
 /// pair routing before ingest and avoids subdivision on heavy groups.
 pub(super) async fn run_q08_dense_pair_routing_and_heavy_group_skew() {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let (store, schema) = build_q08_heavy_region_fixture(&session).await;
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 << 20,
-    ))));
+    let pool = peak_pool(64 << 20);
     let ctx = make_sql_ctx(
         store,
         &session,
@@ -1177,8 +1128,7 @@ pub(super) async fn run_q08_dense_pair_routing_and_heavy_group_skew() {
 /// Verifies lowered `resplit_skewed_group_stores` triggers below 50% total
 /// rows when one group-routed partition exceeds owner table capacity and 2x avg.
 pub(super) async fn run_skewed_group_resplit_below_fifty_percent() {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Utf8, false),
@@ -1206,9 +1156,7 @@ pub(super) async fn run_skewed_group_resplit_below_fifty_percent() {
         .expect("skew rb");
         write_vortex_file(&store, &session, &format!("resplit/p-{f}.vortex"), &rb).await;
     }
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        128 << 20,
-    ))));
+    let pool = peak_pool(128 << 20);
     let ctx = make_sql_ctx(
         store,
         &session,
@@ -1240,8 +1188,7 @@ pub(super) async fn run_skewed_group_resplit_below_fifty_percent() {
 /// pre-commits `Route::Pair`, while filtered high-row scans allow `Route::Group`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sd04_top_q16_skew_precommits_pair_while_filtered_allows_group() {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Utf8, true),
@@ -1363,12 +1310,9 @@ async fn build_q09_mixed_riders_fixture(
 /// Verifies direct carried construction + in-place adjacent rider folding for
 /// `Int32` (`R2DenseSink`) and `Utf8` (`R2AccumulatorSink`) groups and mixed riders.
 pub(super) async fn run_q09_direct_carried_and_mixed_riders_parity() {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let (store, schema) = build_q09_mixed_riders_fixture(&session).await;
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 << 20,
-    ))));
+    let pool = peak_pool(64 << 20);
     let ctx = make_sql_ctx(
         store,
         &session,
@@ -1400,8 +1344,7 @@ pub(super) async fn run_q09_direct_carried_and_mixed_riders_parity() {
 /// records, route selection, and retry counters on `FusedDistinctRidersExec`.
 pub(super) async fn run_distinct_work_diagnostics_counters() {
     let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let (store, schema) = build_q08_heavy_region_fixture(&session).await;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let ctx = make_sql_ctx(store, &session, &schema, "q08_skew", pool, 4);
@@ -1434,8 +1377,7 @@ pub(super) async fn run_cross_dict_equal_strings_and_skewed_groups() {
     use vortex::buffer::Buffer;
     use vortex::dtype::FieldNames;
 
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let schema = Arc::new(Schema::new(vec![
         Field::new("sp", DataType::Utf8, true),
@@ -1496,9 +1438,7 @@ pub(super) async fn run_cross_dict_equal_strings_and_skewed_groups() {
             .await
             .expect("shutdown");
     }
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 << 20,
-    ))));
+    let pool = peak_pool(64 << 20);
     let ctx = make_sql_ctx(
         store,
         &session,
@@ -1528,11 +1468,7 @@ pub(super) async fn run_cross_dict_equal_strings_and_skewed_groups() {
 }
 
 /// Builds a Q09-style spec (`SUM`, `COUNT(*)`, `COUNT(col)`, `AVG`, `COUNT(DISTINCT)`).
-fn build_q09_sep_spec() -> super::super::spec::FusedDistinctSpec {
-    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
-    use crate::oracle::fused::merge::RiderKind;
-    use crate::oracle::fused::spec::AggregateOutputMode;
-
+fn build_q09_sep_spec() -> FusedDistinctSpec {
     FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int32)],
         distincts: vec![DistinctColSpec {
@@ -1599,36 +1535,12 @@ type SepRiderEntry = (i64, Option<i64>, i64, i64, Option<u64>);
 /// Decodes separated-rider output columns into `(grp -> (dc, sum, cnt_all, cnt_s, avg_bits))`.
 fn decode_sep_rider_map(out: &RecordBatch) -> BTreeMap<Option<i32>, SepRiderEntry> {
     let mut got = BTreeMap::new();
-    let g = out
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("g");
-    let dc = out
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("dc");
-    let sum = out
-        .column(2)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("sum");
-    let ca = out
-        .column(3)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("ca");
-    let cs = out
-        .column(4)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("cs");
-    let avg = out
-        .column(5)
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .expect("avg");
+    let g = col::<Int32Array>(out, 0);
+    let dc = col::<Int64Array>(out, 1);
+    let sum = col::<Int64Array>(out, 2);
+    let ca = col::<Int64Array>(out, 3);
+    let cs = col::<Int64Array>(out, 4);
+    let avg = col::<Float64Array>(out, 5);
     for r in 0..out.num_rows() {
         let key = (!g.is_null(r)).then(|| g.value(r));
         let s_v = (!sum.is_null(r)).then(|| sum.value(r));
@@ -1642,10 +1554,6 @@ fn decode_sep_rider_map(out: &RecordBatch) -> BTreeMap<Option<i32>, SepRiderEntr
 /// duplicate pairs, NULL groups, and multi-worker merging with 4-word pairs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sd02a_separated_group_local_riders_nulls_dups_and_merge() {
-    use super::super::ingest::EngineIngestWorker;
-    use super::super::merge::execute_engine_merge;
-    use super::super::plan::DistinctEngineLayout;
-
     let spec = build_q09_sep_spec();
     let layout = Arc::new(
         DistinctEngineLayout::try_new_with_rider_mode(&spec, None, false, true)
@@ -1707,7 +1615,7 @@ async fn sd02a_separated_group_local_riders_nulls_dups_and_merge() {
 
 /// Builds a 100k-span `InMemoryPartitionInput` for SD-02b dense conversion tests.
 fn build_large_domain_r1_input(
-    layout: &super::super::plan::DistinctEngineLayout,
+    layout: &DistinctEngineLayout,
 ) -> crate::oracle::engine::owner::InMemoryPartitionInput {
     let rw = layout.fold.record.words();
     let desc = &layout.fold.record;
@@ -1736,7 +1644,6 @@ fn build_large_domain_r1_input(
 /// domain (> 4 MiB) when pool headroom permits, and backs off on tight pool.
 #[test]
 fn sd02b_large_domain_grant_aware_dense_conversion_fires_and_backs_off() {
-    use super::super::plan::DistinctEngineLayout;
     use super::super::r1_convert::fold_and_convert_owner_r1;
 
     let spec = build_q09_sep_spec();
@@ -1776,11 +1683,8 @@ fn sd02b_large_domain_grant_aware_dense_conversion_fires_and_backs_off() {
 /// Verifies SD-04 retains `resplit_skewed_group_stores` recovery on runtime skew.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sd04_unexpected_runtime_skew_triggers_resplit_recovery() {
-    use super::super::{
-        ingest::EngineIngestWorker, merge::execute_engine_merge_with_stats,
-        metrics::DistinctExecutionMetrics, plan::DistinctEngineLayout, spec::*,
-    };
-    use crate::oracle::fused::spec::AggregateOutputMode;
+    use super::super::merge::execute_engine_merge_with_stats;
+    use super::super::metrics::DistinctExecutionMetrics;
 
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
@@ -1849,12 +1753,10 @@ async fn sd04_unexpected_runtime_skew_triggers_resplit_recovery() {
 
 /// Runs multi-worker separated group-rider ingestion + merge on `layout`.
 async fn run_sep_rider_batches(
-    layout: Arc<super::super::plan::DistinctEngineLayout>,
+    layout: Arc<DistinctEngineLayout>,
     batches: &[RecordBatch],
     pool: &Arc<dyn MemoryPool>,
 ) -> BTreeMap<Option<i32>, SepRiderEntry> {
-    use super::super::{ingest::EngineIngestWorker, merge::execute_engine_merge};
-
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut workers = Vec::with_capacity(batches.len());
     for (idx, rb) in batches.iter().enumerate() {
@@ -1883,8 +1785,6 @@ async fn run_sep_rider_batches(
 /// including when every distinct arg across the entire input is NULL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sd02a_rider_only_all_null_distinct_groups_preserved() {
-    use super::super::plan::DistinctEngineLayout;
-
     let layout = Arc::new(
         DistinctEngineLayout::try_new_with_rider_mode(&build_q09_sep_spec(), None, false, true)
             .expect("layout")
@@ -1929,10 +1829,6 @@ async fn sd02a_rider_only_all_null_distinct_groups_preserved() {
 /// group keys and merges cleanly across spilled and unspilled workers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sd02a_separated_group_riders_spill_to_hash_and_merge() {
-    use super::super::{
-        ingest::EngineIngestWorker, merge::execute_engine_merge, plan::DistinctEngineLayout,
-    };
-
     let layout = Arc::new(
         DistinctEngineLayout::try_new_with_rider_mode(&build_q09_sep_spec(), None, false, true)
             .expect("layout")
@@ -2058,12 +1954,9 @@ async fn write_100k_q09_sql_fixture(session: &VortexSession) -> (Arc<dyn ObjectS
 /// exercising separated group-local riders and grant-aware dense conversion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sd02_q09_100k_span_separated_riders_sql_parity() {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let (store, schema) = write_100k_q09_sql_fixture(&session).await;
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 << 20,
-    ))));
+    let pool = peak_pool(64 << 20);
     let ctx = make_sql_ctx(
         store,
         &session,
@@ -2094,10 +1987,7 @@ async fn sd02_q09_100k_span_separated_riders_sql_parity() {
 /// `null_seen` cleanly while settling `pool.reserved() == 0`.
 #[test]
 fn w8b_q13_mincode_pair_probe_and_r2_convert_parity() {
-    use super::super::plan::DistinctEngineLayout;
-    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
     use crate::oracle::engine::owner::PartitionInput as _;
-    use crate::oracle::fused::spec::AggregateOutputMode;
 
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
@@ -2151,11 +2041,8 @@ fn build_dict_runend_chunk(
 ) -> (
     vortex::array::ArrayRef,
     vortex::array::ExecutionCtx,
-    Arc<super::super::plan::DistinctEngineLayout>,
+    Arc<DistinctEngineLayout>,
 ) {
-    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
-    use crate::oracle::fused::merge::RiderKind;
-    use crate::oracle::fused::spec::AggregateOutputMode;
     use vortex::array::VortexSessionExecute as _;
     use vortex::array::arrays::{DictArray, PrimitiveArray, RunEnd, StructArray as VStruct};
     use vortex::array::validity::Validity;
@@ -2214,8 +2101,7 @@ fn build_dict_runend_chunk(
         output_mode: AggregateOutputMode::Single,
     };
     let layout = Arc::new(
-        super::super::plan::DistinctEngineLayout::try_new_with_rider_mode(&spec, None, true, true)
-            .expect("layout"),
+        DistinctEngineLayout::try_new_with_rider_mode(&spec, None, true, true).expect("layout"),
     );
     (st, ctx, layout)
 }
@@ -2224,51 +2110,24 @@ fn build_dict_runend_chunk(
 /// spans ingest via `SpanCol::Primitive` (`generic_decode_spans == 0`) with exact SQL output.
 #[tokio::test]
 async fn w8b_vortex_dict_and_runend_int_ingest_zero_generic_spans() {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let (st, mut ctx, layout) = build_dict_runend_chunk(&session);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
     let cancel = tokio_util::sync::CancellationToken::new();
-    let mut worker = super::super::ingest::EngineIngestWorker::try_new(
-        Arc::clone(&layout),
-        0,
-        16,
-        10,
-        1,
-        &pool,
-        cancel.clone(),
-    )
-    .expect("worker");
+    let mut worker =
+        EngineIngestWorker::try_new(Arc::clone(&layout), 0, 16, 10, 1, &pool, cancel.clone())
+            .expect("worker");
     worker
         .consume_vortex_chunk(st, &session, &mut ctx)
         .expect("consume");
     assert_eq!(worker.generic_decode_spans, 0);
     let res = worker.finish().expect("finish");
-    let (b, out_res) = super::super::merge::execute_engine_merge(
-        layout,
-        vec![res],
-        1,
-        Arc::clone(&pool),
-        cancel,
-        None,
-    )
-    .await
-    .expect("merge");
-    let g = b
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("g");
-    let dc = b
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("dc");
-    let sm = b
-        .column(2)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("sm");
+    let (b, out_res) = execute_engine_merge(layout, vec![res], 1, Arc::clone(&pool), cancel, None)
+        .await
+        .expect("merge");
+    let g = col::<Int32Array>(&b, 0);
+    let dc = col::<Int64Array>(&b, 1);
+    let sm = col::<Int64Array>(&b, 2);
     let got: BTreeMap<Option<i32>, (i64, Option<i64>)> = (0..b.num_rows())
         .map(|r| {
             (
@@ -2292,15 +2151,12 @@ async fn w8b_vortex_dict_and_runend_int_ingest_zero_generic_spans() {
 /// Writes `files` under `prefix` and asserts the fused plan (optionally with a
 /// forced composite hash) matches DataFusion after sorting, with zero residual.
 async fn assert_sorted_sql_parity(files: &[RecordBatch], prefix: &str, sql: &str, forced: bool) {
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     for (i, rb) in files.iter().enumerate() {
         write_vortex_file(&store, &session, &format!("{prefix}/p-{i}.vortex"), rb).await;
     }
-    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 << 20,
-    ))));
+    let pool = peak_pool(64 << 20);
     let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
     let ctx = make_sql_ctx(store, &session, &files[0].schema(), prefix, pool_dyn, 4);
     let base = ctx.sql(sql).await.expect("sql");
@@ -2381,17 +2237,23 @@ async fn w8c_q13_dict_pairs_across_parts_sql_parity() {
     assert_sorted_sql_parity(&files, "w8c_q13w", filtered, false).await;
 }
 
-/// Builds a sliced Vortex `Dict<Utf8>`/`Int64` chunk and its Arrow twin.
-fn build_w8c_dict_chunk(words: [&str; 3], skip: usize) -> (vortex::array::ArrayRef, RecordBatch) {
+/// Builds a sliced Vortex `Dict<Utf8>`/`Int64` chunk and its Arrow twin whose
+/// group codes repeat in runs of `run` rows over signed distinct arguments
+/// that change every two rows.
+fn build_w8c_dict_chunk(
+    words: [&str; 3],
+    skip: usize,
+    run: usize,
+) -> (vortex::array::ArrayRef, RecordBatch) {
     use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
     use vortex::array::validity::Validity;
 
     let rows = 1_500_usize;
     let codes: Vec<Option<u32>> = (0..rows)
-        .map(|i| (i % 10 != 7).then_some(u32::try_from((i / 4) % 3).expect("code")))
+        .map(|i| (i % 10 != 7).then_some(u32::try_from((i / run) % 3).expect("code")))
         .collect();
     let uid: Vec<Option<i64>> = (0..rows)
-        .map(|i| (i % 9 != 2).then_some(i64::try_from((i / 8) % 50).expect("uid")))
+        .map(|i| (i % 9 != 2).then_some(i64::try_from((i / 2) % 50).expect("uid") - 25))
         .collect();
     let dict = DictArray::try_new(
         PrimitiveArray::from_option_iter(codes.clone()).into_array(),
@@ -2426,16 +2288,15 @@ fn build_w8c_dict_chunk(words: [&str; 3], skip: usize) -> (vortex::array::ArrayR
     (st, rb)
 }
 
-/// Verifies specialized dictionary pair ingest over two parts, unaligned tiles,
-/// and forced routing collisions matches generic Arrow ingest exactly.
+/// Verifies specialized dictionary pair ingest over three parts with changing
+/// dictionaries, adjacent repeated pairs, NULL and signed arguments, runs
+/// crossing unaligned tiles, and forced routing collisions matches generic
+/// Arrow ingest exactly.
 #[tokio::test]
 async fn w8c_dict_pair_tile_matches_generic_ingest() {
-    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
-    use crate::oracle::fused::spec::AggregateOutputMode;
     use vortex::array::VortexSessionExecute as _;
 
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let session = bifrost_session(TokioRuntime::current());
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],
         distincts: vec![DistinctColSpec {
@@ -2446,17 +2307,17 @@ async fn w8c_dict_pair_tile_matches_generic_ingest() {
         riders: Vec::new(),
         output_mode: AggregateOutputMode::Single,
     };
-    let layout =
-        Arc::new(super::super::plan::DistinctEngineLayout::try_new(&spec, None, false).expect("l"));
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("l"));
     let chunks = [
-        build_w8c_dict_chunk(["alpha", "", "beta"], 0),
-        build_w8c_dict_chunk(["beta", "alpha", ""], 3),
+        build_w8c_dict_chunk(["alpha", "", "beta"], 0, 4),
+        build_w8c_dict_chunk(["beta", "alpha", ""], 3, 4),
+        build_w8c_dict_chunk(["gamma", "alpha", "beta"], 1, 700),
     ];
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
     let mut outputs = Vec::new();
     for (vortex_path, forced) in [(true, None), (true, Some(0xDEAD_BEEF)), (false, None)] {
         let cancel = tokio_util::sync::CancellationToken::new();
-        let mut w = super::super::ingest::EngineIngestWorker::try_new(
+        let mut w = EngineIngestWorker::try_new(
             Arc::clone(&layout),
             0,
             16,
@@ -2479,7 +2340,7 @@ async fn w8c_dict_pair_tile_matches_generic_ingest() {
         assert_eq!(w.dict_pair_rows > 0, vortex_path);
         let res = w.finish().expect("finish");
         assert_eq!(res.forced_composite_hash_hits > 0, forced.is_some());
-        let (b, out_res) = super::super::merge::execute_engine_merge(
+        let (b, out_res) = execute_engine_merge(
             Arc::clone(&layout),
             vec![res],
             1,
@@ -2495,6 +2356,136 @@ async fn w8c_dict_pair_tile_matches_generic_ingest() {
         outputs.push(rows);
     }
     assert!(outputs.iter().all(|rows| *rows == outputs[2]));
-    assert_eq!(outputs[2].len(), 4);
+    assert_eq!(outputs[2].len(), 5);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds a Q09 file whose leading rows change group every row and whose later
+/// signed group runs span two-thirds of a tile and can cross tile boundaries,
+/// with wrapping `Int64` sums, NULL groups, riders, and arguments, and repeated pairs.
+fn build_w8d_q09_file(scale: i64) -> RecordBatch {
+    let run = i64::try_from(TILE_ROWS * 2 / 3).expect("run");
+    let rows = i64::try_from(3 * TILE_ROWS + 77).expect("rows");
+    let grp: Int32Array = (0..rows)
+        .map(|i| {
+            let r = if i < run { 1 } else { run };
+            (i % 1_900 < 1_800).then(|| i32::try_from(i / r % 5).expect("g") - 2)
+        })
+        .collect();
+    let uid: Int64Array = (0..rows)
+        .map(|i| (i % 17 != 4).then_some((i / 3) % 60 - 30 + scale))
+        .collect();
+    let sum_in: Int64Array = (0..rows)
+        .map(|i| (i % 11 != 0).then(|| if i % 3 == 0 { i64::MAX - i } else { -i * scale }))
+        .collect();
+    let avg_in: arrow::array::Int16Array = (0..rows)
+        .map(|i| (i % 7 != 1).then(|| i16::try_from(i % 23).expect("a") - 11))
+        .collect();
+    RecordBatch::try_from_iter_with_nullable([
+        ("g", Arc::new(grp) as arrow::array::ArrayRef, true),
+        ("u", Arc::new(uid) as _, true),
+        ("s", Arc::new(sum_in) as _, true),
+        ("a", Arc::new(avg_in) as _, true),
+    ])
+    .expect("w8d q09 rb")
+}
+
+/// Verifies typed Q09 rider runs crossing tile boundaries, signed values,
+/// wrapping `Int64` sums, NULL riders, and repeated pairs match DataFusion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w8d_q09_typed_rider_runs_cross_tiles_and_wrap_sql_parity() {
+    let files = [build_w8d_q09_file(1), build_w8d_q09_file(-2)];
+    let sql = "SELECT g, SUM(s), COUNT(*), COUNT(s), AVG(a), MIN(s), MAX(a), COUNT(DISTINCT u) \
+               FROM t GROUP BY g";
+    assert_sorted_sql_parity(&files, "w8d_q09", sql, false).await;
+    let q09 = "SELECT g, SUM(a), COUNT(*) AS c, AVG(a), COUNT(DISTINCT u) FROM t GROUP BY g";
+    assert_sorted_sql_parity(&files, "w8d_q09s", q09, false).await;
+}
+
+/// Columns `(g, u, s, a)` of one [`build_q09_sep_spec`] batch.
+type SepRiderCols = (
+    Vec<Option<i32>>,
+    Vec<Option<i64>>,
+    Vec<Option<i32>>,
+    Vec<Option<i16>>,
+);
+
+/// Builds separated-rider columns whose first tile changes group every row
+/// (singleton folds) and whose later tiles hold runs crossing tile boundaries.
+fn build_w8d_sep_rider_cols(part: i32) -> SepRiderCols {
+    let rows = i32::try_from(3 * TILE_ROWS + 5).expect("rows");
+    let tile = i32::try_from(TILE_ROWS).expect("tile");
+    let g = (0..rows)
+        .map(|i| {
+            let run = if i < tile { 1 } else { tile / 2 + 3 };
+            (i % 97 != 13).then_some((i / run + part) % 4 - 1)
+        })
+        .collect();
+    let u = (0..rows)
+        .map(|i| (i % 11 != 3).then_some(i64::from((i / 2) % 9 - 4)))
+        .collect();
+    let s = (0..rows)
+        .map(|i| (i % 5 != 2).then_some(i % 13 - 6))
+        .collect();
+    let a = (0..rows)
+        .map(|i| (i % 7 != 0).then(|| i16::try_from(i % 17 - 8).expect("a")))
+        .collect();
+    (g, u, s, a)
+}
+
+/// Folds `cols` row at a time into `(dc, sum, count_all, count_s, avg_bits)`.
+fn sep_rider_reference(cols: &[SepRiderCols]) -> BTreeMap<Option<i32>, SepRiderEntry> {
+    /// Per-group reference state: distinct `u` set, nullable `s` sum, `COUNT(*)`,
+    /// `COUNT(s)`, `a` sum, and non-NULL `a` count.
+    type Acc = (
+        std::collections::BTreeSet<i64>,
+        Option<i64>,
+        i64,
+        i64,
+        f64,
+        i32,
+    );
+    let mut acc: BTreeMap<Option<i32>, Acc> = BTreeMap::new();
+    for (g, u, s, a) in cols {
+        for i in 0..g.len() {
+            let e = acc.entry(g[i]).or_default();
+            e.0.extend(u[i]);
+            e.2 += 1;
+            if let Some(v) = s[i] {
+                (e.1, e.3) = (Some(e.1.unwrap_or(0) + i64::from(v)), e.3 + 1);
+            }
+            if let Some(v) = a[i] {
+                (e.4, e.5) = (e.4 + f64::from(v), e.5 + 1);
+            }
+        }
+    }
+    acc.into_iter()
+        .map(|(k, (d, sum, ca, cs, a_sum, a_n))| {
+            let avg = (a_n > 0).then(|| (a_sum / f64::from(a_n)).to_bits());
+            (k, (i64::try_from(d.len()).expect("dc"), sum, ca, cs, avg))
+        })
+        .collect()
+}
+
+/// Verifies separated group riders count every qualifying row once through
+/// typed singleton folds and tile-crossing runs, while repeated `(group, arg)`
+/// pairs count once toward `COUNT(DISTINCT)`, on dense and hash storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w8d_separated_rider_runs_match_row_reference() {
+    let cols = [build_w8d_sep_rider_cols(0), build_w8d_sep_rider_cols(1)];
+    let batches: Vec<RecordBatch> = cols
+        .iter()
+        .map(|(g, u, s, a)| build_sep_rider_batch(g.clone(), u.clone(), s.clone(), a.clone()))
+        .collect();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let spec = build_q09_sep_spec();
+    for dense in [Some((-1, 4)), None] {
+        let layout = DistinctEngineLayout::try_new_with_rider_mode(&spec, None, false, true)
+            .expect("layout")
+            .with_domain_hints(Some(8), dense);
+        assert!(layout.group_rider_plan.is_some());
+        let got = run_sep_rider_batches(Arc::new(layout), &batches, &pool).await;
+        assert_eq!(got, sep_rider_reference(&cols));
+    }
     assert_eq!(pool.reserved(), 0);
 }

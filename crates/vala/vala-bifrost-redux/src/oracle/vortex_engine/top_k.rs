@@ -923,13 +923,40 @@ mod tests {
 
     use super::*;
 
+    /// Wraps `raw` as a two-code front-coded fingerprint dictionary whose
+    /// comparison scratch charges `scratch`.
+    fn front_coded_pair_dict(
+        raw: vortex::array::ArrayRef,
+        scratch: &Arc<dyn MemoryPool>,
+    ) -> super::super::german_str::BorrowedDict {
+        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::file_cache::DictFingerprintTable;
+
+        let table = DictFingerprintTable {
+            fingerprints: Box::new([[1, 1], [2, 2]]),
+            validity: None,
+        };
+        let entry = CachedFrontCodedFingerprintsEntry::new_for_test(table, raw)
+            .with_pool_for_test(Arc::clone(scratch));
+        super::super::german_str::BorrowedDict::FrontCodedFingerprints(Arc::new(entry))
+    }
+
+    /// Resolves `s` alone with fresh scratch and returns its byte length.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the single resolution fails.
+    fn decoded_len(store: &StrStore<'_>, s: GermanStr) -> Option<usize> {
+        let mut scratch = store.resolution_scratch();
+        store
+            .try_with_bytes(s, &mut scratch, |v| v.map(<[u8]>::len))
+            .expect("one decode")
+    }
+
     /// Both fixed-plus-string keys resolve alone, but ordering needs two live decodes.
     #[test]
     fn lazy_fixed_plus_str_comparison_respects_scratch_limit() {
-        use super::super::german_str::BorrowedDict;
         use super::super::key_layout::CompactFixed64StrKey;
-        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
-        use crate::storage::file_cache::DictFingerprintTable;
         use vortex::array::IntoArray as _;
         use vortex::array::arrays::VarBinArray;
         use vortex::array::dtype::{DType, Nullability};
@@ -952,15 +979,7 @@ mod tests {
         for buffers in [1, 2] {
             let scratch: Arc<dyn MemoryPool> =
                 Arc::new(GreedyMemoryPool::new(buffers * first.len()));
-            let entry = CachedFrontCodedFingerprintsEntry::new_for_test(
-                DictFingerprintTable {
-                    fingerprints: Box::new([[1, 1], [2, 2]]),
-                    validity: None,
-                },
-                raw.clone(),
-            )
-            .with_pool_for_test(Arc::clone(&scratch));
-            let dicts = [BorrowedDict::FrontCodedFingerprints(Arc::new(entry))];
+            let dicts = [front_coded_pair_dict(raw.clone(), &scratch)];
             let store = StrStore::new(&dicts, &[]);
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
             let mut tracked = TrackedReservation::new("selector", &pool);
@@ -973,15 +992,7 @@ mod tests {
                     GermanStr::from_fp128_dict_entry(0, code, id),
                     id,
                 );
-                {
-                    let mut one_scratch = store.resolution_scratch();
-                    assert_eq!(
-                        store
-                            .try_with_bytes(key.str, &mut one_scratch, |v| v.map(<[u8]>::len))
-                            .expect("one decode"),
-                        Some(first.len())
-                    );
-                }
+                assert_eq!(decoded_len(&store, key.str), Some(first.len()));
                 let result = selector.push_candidate(
                     key,
                     &[AccSlot { lo: 1, hi: 0 }],

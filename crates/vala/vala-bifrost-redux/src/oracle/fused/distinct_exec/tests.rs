@@ -778,10 +778,6 @@ fn find_fused_distinct(
     None
 }
 
-/// Proves [`FusedDistinctRidersExec::with_top_k`] (and `with_top_k_cloned`,
-/// `top_k`, `spec`) emits `output_rows == limit` in exact ordering and
-/// tie-break order over real Vortex files (covering specialized primitive
-/// `Int32`/`Int64` keys, `COUNT(*)`/`SUM`/`AVG` riders, and `OFFSET`).
 /// Writes the 4-part Int32-grouped Top-K fixture covering 200 groups.
 async fn write_topk_int32_fixture(
     store: &Arc<dyn object_store::ObjectStore>,
@@ -824,20 +820,22 @@ async fn write_topk_int32_fixture(
     }
 }
 
+/// Proves [`FusedDistinctRidersExec::with_top_k`] (and `with_top_k_cloned`,
+/// `top_k`, `spec`) emits `output_rows == limit` in exact ordering and
+/// tie-break order over real Vortex files (covering specialized primitive
+/// `Int32`/`Int64` keys, `COUNT(*)`/`SUM`/`AVG` riders, and `OFFSET`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_order() {
-    use arrow::array::Int32Array;
+    use arrow::array::AsArray as _;
+    use arrow::datatypes::{Int32Type, Int64Type};
     use datafusion::physical_plan::{ExecutionPlan, collect};
-    use object_store::ObjectStore;
-    use object_store::memory::InMemory;
 
     use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec};
-    use crate::oracle::fused::planner::fuse_vortex_plans;
     use crate::oracle::fused::test_support::PeakTrackingPool;
 
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let schema = Arc::new(Schema::new(vec![
         Field::new("grp", DataType::Int32, false),
         Field::new("uid", DataType::Int64, false),
@@ -846,7 +844,7 @@ async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_o
     write_topk_int32_fixture(&store, &session, &schema).await;
 
     let tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 * 1024 * 1024,
+        64 << 20,
     ))));
     let pool: Arc<dyn MemoryPool> = tracker.clone();
     let ctx = make_vortex_listing_ctx(
@@ -858,14 +856,12 @@ async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_o
         4,
         Arc::clone(&pool),
     );
-    let plan = ctx
-        .sql("SELECT grp, COUNT(DISTINCT uid) AS d, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a FROM t GROUP BY grp")
-        .await
-        .expect("sql")
-        .create_physical_plan()
-        .await
-        .expect("plan");
-    let fused = fuse_vortex_plans(plan);
+    let sql = "SELECT grp, COUNT(DISTINCT uid) AS d, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a \
+               FROM t GROUP BY grp";
+    let plan = ctx.sql(sql).await.expect("sql");
+    let fused = crate::oracle::fused::planner::fuse_vortex_plans(
+        plan.create_physical_plan().await.expect("plan"),
+    );
     let exec = find_fused_distinct(&fused).expect("fused into FusedDistinctRidersExec");
     assert!(exec.top_k().is_none());
     assert_eq!(exec.spec().distinct_spec.distincts.len(), 1);
@@ -888,21 +884,9 @@ async fn fused_distinct_riders_exec_with_top_k_emits_exact_limit_and_preserves_o
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 5);
 
     let batch = &batches[0];
-    let g_col = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .expect("grp");
-    let d_col = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("distinct");
-    let c_col = batch
-        .column(3)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("count(*)");
+    let g_col = batch.column(0).as_primitive::<Int32Type>();
+    let d_col = batch.column(1).as_primitive::<Int64Type>();
+    let c_col = batch.column(3).as_primitive::<Int64Type>();
     let got_groups: Vec<i32> = (0..5).map(|r| g_col.value(r)).collect();
     assert_eq!(got_groups, vec![38, 51, 64, 77, 90]);
     for r in 0..5 {
@@ -1814,7 +1798,9 @@ async fn distinct_work_diagnostics_counters_emitted() {
 }
 
 /// Builds a grouped integer distinct layout with `SUM`, `COUNT(*)`, and `AVG` riders.
-fn build_r1_rider_pair_layout(dense_domain: Option<(i64, u32)>) -> Arc<DistinctEngineLayout> {
+pub(super) fn build_r1_rider_pair_layout(
+    dense_domain: Option<(i64, u32)>,
+) -> Arc<DistinctEngineLayout> {
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Int32)],
         distincts: vec![DistinctColSpec {
@@ -1851,7 +1837,7 @@ fn build_r1_rider_pair_layout(dense_domain: Option<(i64, u32)>) -> Arc<DistinctE
 }
 
 /// Encodes one Round-1 pair record matching [`build_r1_rider_pair_layout`].
-fn encode_r1_rider_pair(
+pub(super) fn encode_r1_rider_pair(
     layout: &DistinctEngineLayout,
     grp: Option<i32>,
     uid: Option<i64>,
@@ -2280,6 +2266,9 @@ fn r1_convert_declines_separate_tentative_above_4mib_combined_ceiling() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Verifies an owner whose joint direct table cannot hold 50 unique pairs
+/// keeps its ordinary pair capacity and folds them without subdivision,
+/// releasing every reservation.
 #[test]
 fn b2_failed_joint_admission_retains_ordinary_pair_capacity() {
     use crate::oracle::engine::owner::{OwnerFold, PartitionEntry};
@@ -2313,18 +2302,13 @@ fn b2_failed_joint_admission_retains_ordinary_pair_capacity() {
     };
     let rw = plan.fold.record.words();
     let mut input = crate::oracle::engine::owner::InMemoryPartitionInput::new(rw);
-    let mut blk = Vec::new();
     // 50 unique pairs fits ord_fit=64 (full_at=56), but fails joint_fit=32 (full_at=28).
-    for i in 0..50_u64 {
+    let blk = (0..50_u64).flat_map(|i| {
         let mut rec = vec![0_u64; rw];
-        rec[0] = (i % 5) + 1;
-        rec[1] = 1;
-        rec[2] = i;
-        rec[4] = 1;
-        rec[5] = 1;
-        blk.extend_from_slice(&rec);
-    }
-    input.push_block(0, blk);
+        rec[..6].copy_from_slice(&[(i % 5) + 1, 1, i, 0, 1, 1]);
+        rec
+    });
+    input.push_block(0, blk.collect());
     // table_bytes ~3072 B -> ord_fit=64 (rw=6 -> 48B*64=3072B).
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
     let reg = OwnerRegion::try_open(
@@ -2357,4 +2341,124 @@ fn b2_failed_joint_admission_retains_ordinary_pair_capacity() {
     assert_eq!(subs.load(std::sync::atomic::Ordering::Relaxed), 0);
     drop(fold.finish().expect("finish"));
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Writes `files` Vortex parts of 50,000 `(grp, uid)` rows from `row(file, i)`,
+/// runs `sql` on `width` partitions over a `pool_bytes` pool, asserts fused
+/// output matches SQL with zero leaked reservations, and returns the fused
+/// distinct metrics.
+///
+/// # Panics
+///
+/// Panics if writing, planning, or executing fails, if fused output differs
+/// from SQL, if no fused distinct node is planned, or if reservations leak.
+async fn run_grouped_distinct_fixture(
+    (files, width, pool_bytes): (i64, usize, usize),
+    sql: &str,
+    row: impl Fn(i64, i64) -> (Option<String>, i64),
+) -> super::metrics::DistinctMetricsSnapshot {
+    use datafusion::physical_plan::collect;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("grp", DataType::Utf8, true),
+        Field::new("uid", DataType::Int64, false),
+    ]));
+    for f in 0..files {
+        let (g, u): (Vec<_>, Vec<_>) = (0..50_000_i64).map(|i| row(f, i)).unzip();
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from(g)),
+            Arc::new(Int64Array::from(u)),
+        ];
+        let rb = RecordBatch::try_new(Arc::clone(&schema), cols).expect("rb");
+        write_vortex_batch_to_store(&store, &session, &format!("hh/p-{f}.vortex"), &rb).await;
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+    let (url, table) = ("memory://hh/", "memory://hh/hh/");
+    let ctx = make_vortex_listing_ctx(
+        store,
+        &session,
+        schema,
+        url,
+        table,
+        width,
+        Arc::clone(&pool),
+    );
+    let plan = ctx.sql(sql).await.expect("sql");
+    let base = plan.create_physical_plan().await.expect("plan");
+    let fused = crate::oracle::fused::planner::fuse_vortex_plans(Arc::clone(&base));
+    let fmt = |b: Vec<RecordBatch>| arrow::util::pretty::pretty_format_batches(&b).expect("fmt");
+    let exp = fmt(collect(base, ctx.task_ctx()).await.expect("base")).to_string();
+    let got = fmt(collect(Arc::clone(&fused), ctx.task_ctx())
+        .await
+        .expect("fused"))
+    .to_string();
+    assert_eq!(got, exp, "fused output mismatch for: {sql}");
+    let m = find_fused_distinct(&fused)
+        .expect("fused")
+        .distinct_metrics();
+    drop(fused);
+    assert_eq!(pool.reserved(), 0);
+    m
+}
+
+/// Grouped distinct query filtered on the distinct column only, so a heavy
+/// group value survives the filter.
+const UNRELATED_FILTER_SQL: &str = "SELECT grp, COUNT(DISTINCT uid) AS u FROM t \
+     WHERE uid <> 5 GROUP BY grp ORDER BY u DESC, grp ASC";
+
+/// Row generator keeping `"hot"` on 60% of rows with distinct `uid`s and
+/// spreading the rest over 400 groups of three `uid`s each.
+fn retained_heavy_hitter_row(f: i64, i: i64) -> (Option<String>, i64) {
+    if i % 5 < 3 {
+        (Some("hot".to_owned()), f * 50_000 + i)
+    } else {
+        (Some(format!("g-{:04}", i % 1_000)), i % 3)
+    }
+}
+
+/// Verifies a filter dropping a dominant pre-filter value (`WHERE grp IS NOT
+/// NULL` over 99% NULLs) keeps evenly spread groups group-routed without
+/// resplit, matching SQL with zero leaked reservations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn filtered_heavy_hitter_keeps_even_groups_group_routed() {
+    let sql = "SELECT grp, COUNT(DISTINCT uid) AS u FROM t WHERE grp IS NOT NULL \
+               GROUP BY grp ORDER BY u DESC, grp ASC LIMIT 10";
+    let m = run_grouped_distinct_fixture((4, 4, 64 << 20), sql, |f, i| {
+        let g = (i % 100 == 0).then(|| format!("g-{:04}", (f * 500 + i / 100) % 1_000));
+        (g, f * 7 + i % 3)
+    })
+    .await;
+    assert_eq!((m.group_routed, m.resplit_triggered), (1, 0));
+}
+
+/// Verifies a heavy hitter retained under an unrelated filter is detected at
+/// merge time across four worker stores and re-split across owners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_heavy_hitter_under_unrelated_filter_resplits() {
+    let sql = format!("{UNRELATED_FILTER_SQL} LIMIT 10");
+    let m = run_grouped_distinct_fixture((4, 4, 64 << 20), &sql, retained_heavy_hitter_row).await;
+    assert_eq!((m.group_routed, m.resplit_triggered), (1, 1));
+    assert!(m.max_partition_records > 100_000);
+}
+
+/// Verifies a single-store retained heavy hitter stays group-routed (re-split
+/// shards by worker store, so one store gains nothing) and folds through owner
+/// subdivision recovery, at the default pool and under a 16 MiB pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_store_retained_heavy_hitter_recovers_on_its_owner() {
+    for pool_bytes in [64 << 20, 16 << 20] {
+        let shape = (4, 1, pool_bytes);
+        let m =
+            run_grouped_distinct_fixture(shape, UNRELATED_FILTER_SQL, retained_heavy_hitter_row)
+                .await;
+        assert_eq!(
+            (m.group_routed, m.resplit_triggered),
+            (1, 0),
+            "{pool_bytes}"
+        );
+        assert!(m.subdivision_retries > 0, "{pool_bytes}");
+    }
 }

@@ -88,7 +88,8 @@ enum MergeAdmissionState {
 /// One phase grant retained until its last worker starts. Active workers then
 /// own its lifetime independently of the cached ingest result.
 pub(super) struct MergeAdmission {
-    /// Largest physical input across all leaves of any one selector.
+    /// Largest physical input across all partitions of any one owner stripe,
+    /// which bounds that owner's [`OwnerTopK`] selector.
     selector_rows: usize,
     /// Independent physical bound for the composite empty-string selector.
     empty_selector_rows: usize,
@@ -310,6 +311,10 @@ fn input_rows<K: GroupKey>(part_idx: usize, input: &PartitionInput<K>) -> usize 
 
 /// Counts physical keys and records actual per-partition byte weights without
 /// replaying source rows or locking unpublished slots.
+///
+/// The table is sized by the largest partition, while the Top-K selector is
+/// bounded by the largest owner stripe because one [`OwnerTopK`] spans every
+/// partition its owner merges.
 fn lane_bytes<K: GroupKey>(
     parts: &mut [PartitionSlot<K>],
     populated: &mut [bool],
@@ -322,6 +327,8 @@ fn lane_bytes<K: GroupKey>(
         part_bytes.resize(parts.len(), 0);
     }
     let mut rows = 0;
+    // One selector spans every partition of an owner stripe.
+    let mut owner_rows = vec![0usize; populated.len()];
     for (index, slot) in parts.iter_mut().enumerate() {
         let Some(input) = slot
             .get_mut()
@@ -330,7 +337,9 @@ fn lane_bytes<K: GroupKey>(
             continue;
         };
         let count = input_rows(index, input);
-        populated[index % populated.len()] |= count > 0;
+        let owner = index % populated.len();
+        populated[owner] |= count > 0;
+        owner_rows[owner] = owner_rows[owner].saturating_add(count);
         if count > 0 {
             let bounded = top.map(|spec| spec.bounded(count));
             let est = working_bytes::<K>(count, aggs, bounded.as_deref()) as u64;
@@ -338,11 +347,11 @@ fn lane_bytes<K: GroupKey>(
         }
         rows = rows.max(count);
     }
-    *selector_rows = rows;
+    *selector_rows = owner_rows.into_iter().max().unwrap_or(0);
     if rows == 0 {
         return 0;
     }
-    let bounded = top.map(|spec| spec.bounded(rows));
+    let bounded = top.map(|spec| spec.bounded(*selector_rows));
     working_bytes::<K>(rows.max(64), aggs, bounded.as_deref())
 }
 
@@ -878,17 +887,19 @@ fn drain_empty_selector_parts<K: GroupKey>(
 
 /// Executes one packed `[batch_start, batch_end)` merge batch on `out_part`,
 /// releasing its reusable table, scratch, and reservation before returning.
+/// The owner's [`OwnerTopK`] in `sink` is created on its first populated
+/// partition and outlives the batch, so unpopulated owners never charge it.
 ///
 /// # Errors
 ///
 /// Propagates cancellation, allocation, slot acquisition, and emission errors.
-fn run_merge_single_batch<K: GroupKey>(
+fn run_merge_single_batch<'c, K: GroupKey>(
     parts: &[PartitionSlot<K>],
     range_and_slice: ((u32, u32), &MergePartSlice<'_>),
     limits: (usize, u32, Option<&CancellationToken>),
-    ctx: &MergeContext<'_>,
+    ctx: &MergeContext<'c>,
     output: &mut MemoryReservation,
-    out: &mut Vec<RecordBatch>,
+    sink: (&mut Vec<RecordBatch>, &mut Option<OwnerTopK<'c, K>>),
     callbacks: (
         &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
         &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
@@ -896,6 +907,7 @@ fn run_merge_single_batch<K: GroupKey>(
 ) -> DataFusionResult<()> {
     let ((batch_start, batch_end), part_slice) = range_and_slice;
     let (max_groups, radix_shift, cancel) = limits;
+    let (out, topk) = sink;
     let mut batch_inputs = (batch_start as usize..batch_end as usize)
         .filter(|&p| p % part_slice.num_out_parts == part_slice.out_part)
         .filter_map(|p| {
@@ -917,6 +929,16 @@ fn run_merge_single_batch<K: GroupKey>(
     let Some(first) = batch_inputs.next().transpose()? else {
         return Ok(());
     };
+    // Owners without populated partitions never charge a selector.
+    if topk.is_none()
+        && let Some(spec) = ctx.top_k
+    {
+        *topk = Some(OwnerTopK::try_new(
+            ctx,
+            spec,
+            TrackedReservation::within_grant(Arc::clone(part_slice.grant)),
+        )?);
+    }
     let mut tracked = TrackedReservation::within_grant(Arc::clone(part_slice.grant));
     tracked.sync_exact(
         ctx.aggs
@@ -952,6 +974,7 @@ fn run_merge_single_batch<K: GroupKey>(
                 radix_shift,
                 cancel,
             },
+            topk.as_mut(),
             callbacks,
         )?;
         out.append(&mut batch_out);
@@ -961,6 +984,23 @@ fn run_merge_single_batch<K: GroupKey>(
     tracked.sync_exact(0)
 }
 
+/// Merges every radix partition owned by `part_slice.out_part` and returns the
+/// owner's output batches.
+///
+/// Owner-wide workflow:
+/// 1. An owner whose stripe holds no rows drains its slots and returns empty.
+/// 2. Top-K is bounded by `selector_rows`, the largest owner stripe, so one
+///    selector can hold every candidate the owner sees.
+/// 3. Packed merge batches run in order; each folds its partitions into a
+///    reusable table released before the next batch. With Top-K, the owner's
+///    [`OwnerTopK`] is created on its first populated partition and fed by
+///    every leaf fold, and no partition renders on its own.
+/// 4. After the last batch the selector renders its survivors once. Radix
+///    partitions are disjoint, so these are exactly the owner's `fetch + skip`
+///    winners; `OFFSET` is applied once by the global limit above.
+///
+/// On any error the selector and per-batch reservations drop with this call,
+/// returning their charges to the phase grant.
 ///
 /// # Errors
 ///
@@ -1003,6 +1043,7 @@ fn run_merge_parts<K: GroupKey>(
         })?;
     let root_split = part_slice.plan.root_sub_split();
     let mut out = Vec::new();
+    let mut topk = None;
     for &batch_range in part_slice.batches {
         run_merge_single_batch(
             parts,
@@ -1010,64 +1051,128 @@ fn run_merge_parts<K: GroupKey>(
             (max_groups, root_split.base_shift, cancel),
             ctx,
             output,
-            &mut out,
+            (&mut out, &mut topk),
             (&key_sort_val, &decode_keys),
         )?;
+    }
+    if let Some(topk) = topk {
+        out.extend(topk.finish(ctx, Some(output), &decode_keys)?);
     }
     Ok(out)
 }
 
+/// One output owner's bounded Top-K selection across every radix partition
+/// the owner merges.
+///
+/// Radix partitions hold disjoint groups, so a single owner-wide selector
+/// keeps composite string handles and fixed words through selection and
+/// renders only the owner's survivors once, instead of rendering every
+/// partition's local winners. `OFFSET` stays outside: the selector keeps
+/// `fetch + skip` rows and the global limit above the aggregate skips once.
+struct OwnerTopK<'a, K: GroupKey> {
+    /// Bounded selector fed by every leaf fold of this owner.
+    heap: StreamingTopK<'a, Option<K>>,
+    /// Selector charge held across merge batches, apart from per-batch table charges.
+    tracked: TrackedReservation,
+}
+
+impl<'a, K: GroupKey> OwnerTopK<'a, K> {
+    /// Admits the initial selector storage for `spec` against `tracked`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `tracked` refuses the
+    /// initial heap capacity.
+    fn try_new(
+        ctx: &MergeContext<'a>,
+        spec: &TopKSpec,
+        mut tracked: TrackedReservation,
+    ) -> DataFusionResult<Self> {
+        let heap =
+            StreamingTopK::try_new(spec, ctx.num_key_cols, ctx.aggs, ctx.store, &mut tracked, 0)?;
+        Ok(Self { heap, tracked })
+    }
+
+    /// Offers one finalized group to the selector without resolving its strings
+    /// unless a string sort column requires it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates admission and lazy dictionary-resolution failures.
+    fn push(
+        &mut self,
+        key: Option<K>,
+        slots: &[AccSlot],
+        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'a>,
+    ) -> DataFusionResult<()> {
+        self.heap
+            .push_candidate(key, slots, key_sort_val, &mut self.tracked, 0)
+    }
+
+    /// Renders the selected survivors once, in sort order, and releases the
+    /// selector charge.
+    ///
+    /// # Errors
+    ///
+    /// Propagates admission, decoding and batch construction failures.
+    fn finish(
+        self,
+        ctx: &MergeContext<'_>,
+        output: Option<&MemoryReservation>,
+        decode: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
+    ) -> DataFusionResult<Vec<RecordBatch>> {
+        let Self { heap, mut tracked } = self;
+        let (keys, slots) = heap.finish(&mut tracked, 0)?;
+        emit_groups(output, ctx, &keys, &slots, decode)
+    }
+}
+
+/// Admits and renders `keys` with their row-major accumulator `slots`.
+///
+/// # Errors
+///
+/// Propagates admission, decoding and batch construction failures.
+fn emit_groups<K: GroupKey>(
+    output: Option<&MemoryReservation>,
+    ctx: &MergeContext<'_>,
+    keys: &[Option<K>],
+    slots: &[AccSlot],
+    decode: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    emit_admitted(
+        output,
+        ctx,
+        keys.len(),
+        keys.iter().flatten().filter_map(|k| k.output_string()),
+        slots,
+        || {
+            build_output_batches(
+                ctx.output_schema,
+                decode(keys)?,
+                ctx.aggs,
+                ctx.mode,
+                slots,
+                keys.len(),
+                ctx.store,
+            )
+        },
+    )
+}
+
 /// Retained per-partition fold executor borrowing the worker's reusable
-/// [`MergeTable`] and owning the optional [`StreamingTopK`] heap and output batches.
+/// [`MergeTable`] and the owner's optional [`OwnerTopK`] selector.
 struct LeafBucketExecutor<'a, 't, K: GroupKey> {
     /// Reusable L2-resident hash table cleared per leaf fold and retained across partitions.
     table: &'t mut MergeTable<K>,
-    /// Optional local Top-K selector fed across all leaf folds.
-    topk_heap: Option<StreamingTopK<'a, Option<K>>>,
+    /// Optional owner-wide Top-K selector fed across all leaf folds.
+    topk: Option<&'t mut OwnerTopK<'a, K>>,
     /// Accumulated output batches when Top-K is inactive.
     out_batches: Vec<RecordBatch>,
     /// Independent output charge, absent for direct table tests.
     output: Option<&'t mut MemoryReservation>,
 }
 
-impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
-    /// Creates a new [`LeafBucketExecutor`] borrowing `table` for `ctx`,
-    /// pre-admitting any initial [`StreamingTopK`] heap capacity against
-    /// `tracked` before allocating.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving initial
-    /// Top-K heap capacity exceeds the task memory pool limit.
-    fn try_new(
-        ctx: &MergeContext<'a>,
-        table: &'t mut MergeTable<K>,
-        output: Option<&'t mut MemoryReservation>,
-        input_rows: usize,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
-    ) -> DataFusionResult<Self> {
-        let topk_heap = ctx
-            .top_k
-            .map(|spec| {
-                StreamingTopK::<Option<K>>::try_new(
-                    &spec.bounded(input_rows),
-                    ctx.num_key_cols,
-                    ctx.aggs,
-                    ctx.store,
-                    tracked,
-                    base_bytes,
-                )
-            })
-            .transpose()?;
-        Ok(Self {
-            table,
-            topk_heap,
-            out_batches: Vec::new(),
-            output,
-        })
-    }
-
+impl<K: GroupKey> LeafBucketExecutor<'_, '_, K> {
     /// Admits the selected keys and accumulators before invoking the decoder.
     ///
     /// # Errors
@@ -1079,38 +1184,13 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
         slots: &[AccSlot],
         decode: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
     ) -> DataFusionResult<()> {
-        let batches = emit_admitted(
-            self.output.as_deref(),
-            ctx,
-            keys.len(),
-            keys.iter().flatten().filter_map(|k| k.output_string()),
-            slots,
-            || {
-                build_output_batches(
-                    ctx.output_schema,
-                    decode(keys)?,
-                    ctx.aggs,
-                    ctx.mode,
-                    slots,
-                    keys.len(),
-                    ctx.store,
-                )
-            },
-        )?;
+        let batches = emit_groups(self.output.as_deref(), ctx, keys, slots, decode)?;
         self.out_batches.extend(batches);
         Ok(())
     }
 
-    /// Returns heap bytes currently retained by [`Self::topk_heap`].
-    #[inline]
-    fn topk_bytes(&self) -> usize {
-        self.topk_heap
-            .as_ref()
-            .map_or(0, StreamingTopK::allocated_bytes)
-    }
-
     /// Pushes all groups in [`Self::table`] that satisfy `HAVING` into
-    /// [`Self::topk_heap`], applying primary-word gating and cancellation checks.
+    /// [`Self::topk`], applying primary-word gating and cancellation checks.
     ///
     /// # Errors
     ///
@@ -1120,17 +1200,15 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
         &mut self,
         row_scratch: &mut Vec<AccSlot>,
         ctx: &MergeContext<'_>,
-        tracked: &mut TrackedReservation,
-        merge_table_base: usize,
         cancel: Option<&CancellationToken>,
         key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
     ) -> DataFusionResult<()> {
-        let Some(heap) = self.topk_heap.as_mut() else {
+        let Some(topk) = self.topk.as_deref_mut() else {
             return Ok(());
         };
         let MergeContext { aggs, having, .. } = *ctx;
         let stride = self.table.word_layout.stride;
-        let mut primary_gate = heap.primary_word_threshold();
+        let mut primary_gate = topk.heap.primary_word_threshold();
         for (gi, &k) in self.table.keys.iter().enumerate() {
             if gi.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -1149,14 +1227,8 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
             if !having.is_empty() && !matches_all_having(having, row_scratch, aggs) {
                 continue;
             }
-            heap.push_candidate(
-                Some(k),
-                row_scratch,
-                |ci| key_sort_val(Some(k), ci),
-                tracked,
-                merge_table_base,
-            )?;
-            primary_gate = heap.primary_word_threshold();
+            topk.push(Some(k), row_scratch, |ci| key_sort_val(Some(k), ci))?;
+            primary_gate = topk.heap.primary_word_threshold();
         }
         Ok(())
     }
@@ -1187,15 +1259,8 @@ impl<'a, 't, K: GroupKey> LeafBucketExecutor<'a, 't, K> {
         let MergeContext { aggs, having, .. } = *ctx;
         let merge_table_base = retained_bytes.saturating_add(self.table.allocated_bytes());
         let stride = self.table.word_layout.stride;
-        if self.topk_heap.is_some() {
-            return self.push_current_table_to_topk(
-                row_scratch,
-                ctx,
-                tracked,
-                merge_table_base,
-                cancel,
-                key_sort_val,
-            );
+        if self.topk.is_some() {
+            return self.push_current_table_to_topk(row_scratch, ctx, cancel, key_sort_val);
         }
         if having.is_empty() && cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -1844,8 +1909,7 @@ fn fold_source_runs_subsplit<K: GroupKey>(
     }
 
     executor.table.clear();
-    let topk_bytes = executor.topk_bytes();
-    let merge_base = retained_bytes.saturating_add(topk_bytes);
+    let merge_base = retained_bytes;
     reserve_subsplit_table_initial(
         executor.table,
         &sources,
@@ -1912,7 +1976,7 @@ fn fold_source_runs_subsplit<K: GroupKey>(
 
     record_direct_source_fold_pass(false);
     let merge_table_base = retained_bytes.saturating_add(executor.table.allocated_bytes());
-    tracked.sync(merge_table_base.saturating_add(topk_bytes))?;
+    tracked.sync(merge_table_base)?;
     if !executor.table.keys.is_empty() {
         executor.emit_current_table(
             row_scratch,
@@ -1973,7 +2037,7 @@ pub(crate) fn execute_merge_partition_at_with_max_groups<K: GroupKey>(
     let mut scratch = MergeScratch::new(ctx.aggs.len());
     let mut reusable_table = MergeTable::<K>::new(ctx.aggs);
     tracked.sync_exact(scratch.allocated_bytes())?;
-    let res = execute_merge_partition_at(
+    let res = execute_partition_with_own_topk(
         part_idx,
         inp,
         ctx,
@@ -1997,6 +2061,10 @@ pub(crate) fn execute_merge_partition_at_with_max_groups<K: GroupKey>(
 }
 
 /// Convenience entry point for single-partition merge tests (`part_idx = 0`).
+///
+/// # Errors
+///
+/// Propagates every [`execute_partition_with_own_topk`] failure.
 #[cfg(test)]
 fn execute_merge_partition_inner<K: GroupKey>(
     input: PartitionInput<K>,
@@ -2008,24 +2076,80 @@ fn execute_merge_partition_inner<K: GroupKey>(
         &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
     ),
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    execute_merge_partition_at(0, input, ctx, tracked, state, callbacks)
+    execute_partition_with_own_topk(0, input, ctx, tracked, state, callbacks)
 }
 
-/// Core single-engine merge partition execution folding source runs directly
-/// through [`fold_source_runs_subsplit`] into `state.reusable_table` with
-/// bounded owner-region capacity and 8-way [`SubSplitFilter`] subdivision on
-/// overflow.
+/// Merges one partition as its own owner: a selector bounded by this
+/// partition's rows is created, fed, and rendered within the call.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] if cancellation fires, or if memory
-/// reservation, key decoding, or batch construction fails.
-fn execute_merge_partition_at<K: GroupKey>(
+/// Propagates selector admission and every [`execute_merge_partition_at`] failure.
+#[cfg(test)]
+fn execute_partition_with_own_topk<K: GroupKey>(
     part_idx: usize,
     input: PartitionInput<K>,
     ctx: &MergeContext<'_>,
     tracked: &mut TrackedReservation,
     state: MergeWorkerState<'_, K>,
+    callbacks: (
+        &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
+        &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
+    ),
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let rows = input_rows(part_idx, &input);
+    let mut topk = ctx
+        .top_k
+        .map(|spec| OwnerTopK::try_new(ctx, &spec.bounded(rows), tracked.new_empty()))
+        .transpose()?;
+    let MergeWorkerState {
+        mut output,
+        scratch,
+        reusable_table,
+        max_groups,
+        radix_shift,
+        cancel,
+    } = state;
+    let state = MergeWorkerState {
+        output: output.as_deref_mut(),
+        scratch,
+        reusable_table,
+        max_groups,
+        radix_shift,
+        cancel,
+    };
+    let mut out = execute_merge_partition_at(
+        part_idx,
+        input,
+        ctx,
+        tracked,
+        state,
+        topk.as_mut(),
+        callbacks,
+    )?;
+    if let Some(topk) = topk {
+        out.extend(topk.finish(ctx, output.as_deref(), callbacks.1)?);
+    }
+    Ok(out)
+}
+
+/// Core single-engine merge partition execution folding source runs directly
+/// through [`fold_source_runs_subsplit`] into `state.reusable_table` with
+/// bounded owner-region capacity and 8-way [`SubSplitFilter`] subdivision on
+/// overflow. With `topk`, groups feed the owner selector and nothing renders
+/// here; the owner renders its survivors once after its last partition.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if cancellation fires, or if memory
+/// reservation, key decoding, or batch construction fails.
+fn execute_merge_partition_at<'c, K: GroupKey>(
+    part_idx: usize,
+    input: PartitionInput<K>,
+    ctx: &MergeContext<'c>,
+    tracked: &mut TrackedReservation,
+    state: MergeWorkerState<'_, K>,
+    topk: Option<&mut OwnerTopK<'c, K>>,
     callbacks: (
         &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
         &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
@@ -2065,29 +2189,16 @@ fn execute_merge_partition_at<K: GroupKey>(
         .filter(|null_accs| matches_all_having(having, null_accs, aggs));
 
     reusable_table.clear();
-    let executor_base = scratch
-        .allocated_bytes()
-        .saturating_add(reusable_table.allocated_bytes());
-    let mut executor = LeafBucketExecutor::<K>::try_new(
-        ctx,
-        reusable_table,
+    let mut executor = LeafBucketExecutor {
+        table: reusable_table,
+        topk,
+        out_batches: Vec::new(),
         output,
-        total_rows.saturating_add(usize::from(null_group.is_some())),
-        tracked,
-        executor_base,
-    )?;
+    };
 
     if let Some(null_accs) = null_group {
-        if let Some(heap) = executor.topk_heap.as_mut() {
-            heap.push_candidate(
-                None,
-                &null_accs,
-                |ci| key_sort_val(None, ci),
-                tracked,
-                scratch
-                    .allocated_bytes()
-                    .saturating_add(executor.table.allocated_bytes()),
-            )?;
+        if let Some(topk) = executor.topk.as_deref_mut() {
+            topk.push(None, &null_accs, |ci| key_sort_val(None, ci))?;
         } else {
             executor.emit(ctx, &[None], &null_accs, decode_keys)?;
         }
@@ -2115,14 +2226,7 @@ fn execute_merge_partition_at<K: GroupKey>(
     let worker_end_bytes = scratch
         .allocated_bytes()
         .saturating_add(executor.table.allocated_bytes());
-    if let Some(heap) = executor.topk_heap.take() {
-        tracked.sync_exact(heap.allocated_bytes().saturating_add(worker_end_bytes))?;
-        let (top_keys, top_accs) = heap.finish(tracked, worker_end_bytes)?;
-        executor.emit(ctx, &top_keys, &top_accs, decode_keys)?;
-        tracked.sync_exact(worker_end_bytes)?;
-    } else {
-        tracked.sync_exact(worker_end_bytes)?;
-    }
+    tracked.sync_exact(worker_end_bytes)?;
     Ok(executor.out_batches)
 }
 

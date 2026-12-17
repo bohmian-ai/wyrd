@@ -614,6 +614,16 @@ impl FrontPlan {
         })
     }
 
+    /// Returns whether [`FrontLight`] latches decline at open for this plan: a
+    /// multi-key plan whose group estimate exceeds [`LIGHT_KEYS_MAX_GROUPS`]
+    /// bypasses every window and never touches counter storage, so callers
+    /// size such bypass-only work with zero [`FrontLight`] words.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_bypass_only(&self) -> bool {
+        self.keys.len() > 1 && self.groups > LIGHT_KEYS_MAX_GROUPS
+    }
+
     /// Attaches an optional cooperative [`CancellationToken`] polled on entry
     /// and within every `<= 1,024` visited codes during accumulation/conversion.
     #[inline]
@@ -840,16 +850,18 @@ impl<'a> FrontLight<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `storage.len()` is
-    /// smaller than [`LIGHT_MIN_CODES`] `u64` words (`8 KiB`).
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `plan` can admit
+    /// windows and `storage.len()` is smaller than [`LIGHT_MIN_CODES`] `u64`
+    /// words (`8 KiB`). A [`FrontPlan::is_bypass_only`] plan opens declined
+    /// over any `storage`, including an empty slice, because it never writes it.
     pub(crate) fn try_open(storage: &'a mut [u64], plan: FrontPlan) -> DataFusionResult<Self> {
-        if storage.len() < LIGHT_MIN_CODES {
+        let declined = plan.is_bypass_only();
+        if !declined && storage.len() < LIGHT_MIN_CODES {
             return Err(DataFusionError::ResourcesExhausted(format!(
                 "front light storage words {} below minimum {LIGHT_MIN_CODES}",
                 storage.len()
             )));
         }
-        let declined = plan.keys.len() > 1 && plan.groups > LIGHT_KEYS_MAX_GROUPS;
         Ok(Self {
             storage,
             plan,

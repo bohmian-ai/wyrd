@@ -666,6 +666,12 @@ impl FrontLightWorkerState<'_> {
     }
 
     /// Inner implementation of [`Self::drain_local_code_counter_to_fp_fold`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] if the counter's dictionary is
+    /// not cached, and propagates tuple-part registration, cancellation,
+    /// `T1` append, and reservation errors from the drain.
     fn drain_local_code_counter_inner(
         &mut self,
         #[cfg(test)] obs: &mut (usize, usize, usize),
@@ -758,6 +764,7 @@ impl FrontLightWorkerState<'_> {
                 obs,
             )
         })?;
+        drop(target);
         if null_rows > 0 {
             if self.shared.layout.desc.key_words == 2 {
                 self.null_rows = self.null_rows.saturating_add(null_rows);
@@ -1210,14 +1217,26 @@ fn push_declined_window_rows(
 
 /// Worker-local pre-allocated `T1`, [`FrontLight`], lane, and [`BlockStore`] state.
 struct WorkerEngineScratch {
-    reservations: [FusedReservation; 2],
-    t1_buf: Vec<u64>,
-    front_buf: Vec<u64>,
+    /// Reservation charged to `buf`'s exact capacity.
+    reservation: FusedReservation,
+    /// One dirty slab holding `T1` storage (`[..t1_words]`) followed by
+    /// [`FrontLight`] storage (`[t1_words..t1_words + front_words]`).
+    buf: Vec<u64>,
     lane: crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage,
     store: crate::oracle::engine::block_store::BlockStore,
 }
 
 /// Reserves worker-local `T1`, [`FrontLight`], lane, and [`BlockStore`] buffers.
+///
+/// The slab spans `shared.t1_words + shared.front_words`, where `front_words`
+/// is already sized to the active plan by [`active_front_words`], so
+/// bypass-only plans never reserve or zero-fill untouchable counter storage.
+/// `T1` and [`FrontLight`] share one slab checked out through the admitted
+/// query depot: neither reads storage it has not written (`T1` initializes its
+/// metadata and, outside bypass, its table; [`FrontLight`] zeroes counters on
+/// first use), so a warm slab is reused without zero-filling, and a worker
+/// whose codes all bypass [`FrontLight`] pays one depot round trip and one
+/// reservation instead of two.
 ///
 /// # Errors
 ///
@@ -1229,14 +1248,9 @@ fn alloc_worker_engine_scratch(
     use crate::oracle::engine::block_store::BlockStore;
     use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
 
-    let (t1_buf, t1_res) = shared.slab_depot.checkout_scratch(
-        shared.t1_words,
-        &format!("FusedDictGroupExec[t1:{worker_idx}]"),
-        &shared.pool,
-    )?;
-    let (front_buf, front_res) = shared.slab_depot.checkout_scratch(
-        shared.front_words,
-        &format!("FusedDictGroupExec[front:{worker_idx}]"),
+    let (buf, reservation) = shared.slab_depot.checkout_scratch(
+        shared.t1_words + shared.front_words,
+        &format!("FusedDictGroupExec[engine:{worker_idx}]"),
         &shared.pool,
     )?;
 
@@ -1253,9 +1267,8 @@ fn alloc_worker_engine_scratch(
         Some(Arc::clone(&shared.slab_depot)),
     )?;
     Ok(WorkerEngineScratch {
-        reservations: [t1_res, front_res],
-        t1_buf,
-        front_buf,
+        reservation,
+        buf,
         lane,
         store,
     })
@@ -1284,8 +1297,9 @@ async fn run_front_light_scan_worker(
         wait_worker_barrier(barrier, shared.cancel.as_ref()).await?;
     }
 
-    let t1 = T1::try_open(&mut scratch.t1_buf[..shared.t1_words], &shared.layout.desc, shared.t1_plan)?;
-    let front = FrontLight::try_open(&mut scratch.front_buf[..shared.front_words], shared.layout.front_plan.clone())?;
+    let (t1_storage, front_storage) = scratch.buf[..shared.t1_words + shared.front_words].split_at_mut(shared.t1_words);
+    let t1 = T1::try_open(t1_storage, &shared.layout.desc, shared.t1_plan)?;
+    let front = FrontLight::try_open(front_storage, shared.layout.front_plan.clone())?;
     let ctx = shared.vortex_source.vortex_session().create_execution_ctx();
     let nkeys = shared.key_scan_cols.len();
     let mut worker = FrontLightWorkerState {
@@ -1353,9 +1367,7 @@ async fn run_front_light_scan_worker(
     drop(fl_counter_res);
     front.finish(&mut t1, &mut store)?;
     t1.finish(&mut store)?;
-    let [t1_res, front_res] = scratch.reservations;
-    shared.slab_depot.checkin(scratch.front_buf, front_res);
-    shared.slab_depot.checkin(scratch.t1_buf, t1_res);
+    shared.slab_depot.checkin(scratch.buf, scratch.reservation);
     Ok(FrontLightWorkerOutput {
         store,
         parts: local_parts,
@@ -2395,6 +2407,10 @@ async fn execute_front_light_count_group(
 mod fl_drain_tests {
     use super::*;
 
+    /// A FrontLight drain whose general-mode `T1` enters 4-word bypass
+    /// mid-drain switches once to the retained bypass writer, stores exactly
+    /// the records a hosted reference `T1` produces per partition, flushes
+    /// partition runs from the exhausted pool, and settles every reservation.
     #[test]
     fn test_fl_mid_drain_transition_to_bypass_4w_preserves_records_and_settles_zero() {
         use crate::oracle::engine::{block_store::{BlockStore, SlabDepot}, front_light::FrontLight, key::CodeRepresentative, owner::PartitionInput as _, t1::{T1, T1BypassPolicy, T1Plan}};
@@ -2429,13 +2445,7 @@ mod fl_drain_tests {
         let mut w = FrontLightWorkerState {
             shared: &shared, t1: T1::try_open(&mut t1_buf, &lay.desc, t1_plan).expect("t1"),
             front: FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
-            store: BlockStore::with_depot(
-                FRONT_LIGHT_PARTS,
-                lay.desc.words,
-                FusedReservation::new("b", &pool),
-                Some(Arc::clone(&shared.slab_depot)),
-            )
-            .expect("bs"),
+            store: BlockStore::with_depot(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool), Some(Arc::clone(&shared.slab_depot))).expect("bs"),
             lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
             ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
             dict_cache: HashMap::new(), tuple_part_cache: HashMap::new(), local_parts: Vec::new(),
@@ -2453,7 +2463,7 @@ mod fl_drain_tests {
         assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));
         let mut obs = (0_usize, 0_usize, 0_usize);
         w.drain_local_code_counter_inner(&mut obs).expect("drain");
-        assert!(obs.2 == 1 && obs.0 > 0 && obs.1 > obs.0 && obs.0 + obs.1 == 8_192 && w.t1.is_bypass_4w_eligible() && w.store.direct_append_active());
+        assert!(obs.2 == 1 && obs.0 > 0 && obs.1 > obs.0 && obs.0 + obs.1 == 8_192 && w.t1.is_bypass_4w_eligible() && w.t1.flushes() > 0);
         let binding = &w.dict_cache.values().next().expect("d").binding;
         for c in 0..8_192_u32 {
             let fp = binding.fingerprint(c).expect("fp");
@@ -2463,11 +2473,9 @@ mod fl_drain_tests {
         w.t1.finish(&mut st).expect("fin");
         t1_ref.finish(&mut st_ref).expect("rfin");
         assert_eq!(st.total_records(), 8_192);
+        let sorted = |s: &BlockStore, p| { let mut v = Vec::new(); s.visit_partition(p, &mut |sl| { v.extend_from_slice(sl.as_chunks::<4>().0); Ok(std::ops::ControlFlow::Continue(())) }).expect("vp"); v.sort_unstable(); v };
         for p in 0..u32::try_from(FRONT_LIGHT_PARTS).expect("u32") {
-            let (mut a, mut b) = (Vec::new(), Vec::new());
-            st.visit_partition(p, &mut |sl| { a.extend_from_slice(sl.as_chunks::<4>().0); Ok(std::ops::ControlFlow::Continue(())) }).expect("vp");
-            st_ref.visit_partition(p, &mut |sl| { b.extend_from_slice(sl.as_chunks::<4>().0); Ok(std::ops::ControlFlow::Continue(())) }).expect("vp");
-            a.sort_unstable(); b.sort_unstable(); assert_eq!(a, b);
+            assert_eq!(sorted(&st, p), sorted(&st_ref, p));
         }
         w.local_fp_fold.release();
         let _ = w.fl_counter_res.sync_exact(0);

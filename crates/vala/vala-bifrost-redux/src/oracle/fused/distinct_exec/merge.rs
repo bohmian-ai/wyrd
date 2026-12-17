@@ -983,8 +983,45 @@ pub(crate) async fn execute_engine_merge_with_stats(
     Ok((batch, out_res, probe_stats))
 }
 
+/// Decides whether group-routed partition loads `part_recs` (assigned to
+/// `owners` round-robin, `p % owners`) are skewed enough to re-split pairs by
+/// pair hash instead of folding each group whole on its owner.
+///
+/// Skew holds when one partition carries at least half of all records, or when
+/// some partition overflows one owner table (`table_cap` records) while its
+/// own owner carries more than twice the mean owner load. Each oversized
+/// partition is judged against the owner that folds it: an overloaded owner
+/// holding only table-sized partitions folds them in turn, and an oversized
+/// partition on a lightly loaded owner is subdivided by group hash there, so
+/// neither re-splits.
+fn group_partitions_skewed(part_recs: &[usize], owners: usize, table_cap: usize) -> bool {
+    let total: usize = part_recs.iter().sum();
+    let max_part = part_recs.iter().copied().max().unwrap_or(0);
+    if owners < 2 || total < 16_384 || max_part < 8_192 {
+        return false;
+    }
+    if max_part.saturating_mul(2) >= total {
+        return true;
+    }
+    let mut owner_load = vec![0_usize; owners];
+    for (p, &recs) in part_recs.iter().enumerate() {
+        owner_load[p % owners] += recs;
+    }
+    let hot_load = total.saturating_mul(2);
+    part_recs.iter().enumerate().any(|(p, &recs)| {
+        recs > table_cap && owner_load[p % owners].saturating_mul(owners) > hot_load
+    })
+}
+
 /// Dispatches final (`Single`/`Final`) owner merging across two-round or
 /// pair-routed two-stage paths.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) when
+/// two-round owner folding, skewed-store resplit, or pair-routed two-stage
+/// merging fails, including query cancellation, spill failure, or a memory
+/// pool that cannot satisfy a reservation.
 async fn dispatch_final_merge_owners(
     layout: &Arc<DistinctEngineLayout>,
     stores: Vec<BlockStore>,
@@ -996,28 +1033,27 @@ async fn dispatch_final_merge_owners(
 ) -> DataFusionResult<(Vec<OwnedOutput>, ResultForm, OwnerFoldStats, usize)> {
     let is_group_routed =
         layout.group_words > 0 && layout.fold.record.route_words == layout.group_words;
-    let mut skewed_group_partitions = false;
-    let mut max_part_recs = 0_usize;
-    let mut total_recs = 0_usize;
-    if shape.num_parts > 0 && !stores.is_empty() {
-        for p in 0..shape.num_parts {
-            let p_u32 = u32::try_from(p).unwrap_or(0);
-            let recs: usize = stores.iter().map(|s| s.estimated_records(p_u32)).sum();
-            total_recs += recs;
-            max_part_recs = max_part_recs.max(recs);
-        }
-    }
-    if is_group_routed
-        && shape.owners > 1
-        && stores.len() > 1
-        && total_recs >= 16_384
-        && max_part_recs >= 8_192
-    {
-        let avg_part_recs = (total_recs / shape.num_parts.max(1)).max(1);
-        let owner_table_cap = ((1_usize << 20) / layout.fold.record.bytes().max(8)).max(8_192);
-        skewed_group_partitions = max_part_recs * 2 >= total_recs
-            || (max_part_recs > owner_table_cap && max_part_recs > avg_part_recs.saturating_mul(2));
-    }
+    let part_recs = (0..shape.num_parts).map(|p| {
+        let p_u32 = u32::try_from(p).unwrap_or(0);
+        stores
+            .iter()
+            .map(|s| s.estimated_records(p_u32))
+            .sum::<usize>()
+    });
+    // Re-split shards by worker store, so one store gains no parallelism and its
+    // heavy partition folds through owner subdivision recovery instead. Only
+    // that check needs per-partition loads; other shapes keep just the maximum.
+    let (max_part_recs, skewed_group_partitions) =
+        if is_group_routed && stores.len() > 1 && shape.owners > 1 {
+            let loads: Vec<usize> = part_recs.collect();
+            let owner_table_cap = ((1_usize << 20) / layout.fold.record.bytes().max(8)).max(8_192);
+            (
+                loads.iter().copied().max().unwrap_or(0),
+                group_partitions_skewed(&loads, shape.owners, owner_table_cap),
+            )
+        } else {
+            (part_recs.max().unwrap_or(0), false)
+        };
     if let Some(m) = metrics {
         m.record_route_shape(is_group_routed, skewed_group_partitions, max_part_recs);
     }
@@ -1892,13 +1928,24 @@ impl ResplitPartBatcher {
         Ok(())
     }
 
-    pub(super) fn flush_all(&mut self, out: &mut BlockStore) -> DataFusionResult<()> {
+    /// Flushes every partially filled partition batch into `out`, checking
+    /// `cancel` before each partition flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation or when `out` cannot grow.
+    pub(super) fn flush_all(
+        &mut self,
+        out: &mut BlockStore,
+        cancel: &CancellationToken,
+    ) -> DataFusionResult<()> {
         if self.batch_words == 0 {
             return Ok(());
         }
         for (p_idx, slot_len) in self.lens.iter_mut().enumerate() {
             let len = usize::from(*slot_len);
             if len > 0 {
+                check_cancel(cancel)?;
                 let base = p_idx * self.batch_words;
                 let n = len / self.pair_rw;
                 out.flush_block(
@@ -1991,7 +2038,7 @@ async fn resplit_skewed_group_stores(
                     )
                 },
             )?;
-            batcher.flush_all(&mut out_store)?;
+            batcher.flush_all(&mut out_store, &cancel_o)?;
             Ok((out_store, stats))
         });
     }
@@ -2321,7 +2368,9 @@ mod c3_tests {
                 .expect("push");
             assert!(pool.reserved() <= (512 << 10));
         }
-        batcher.flush_all(&mut store).expect("flush");
+        batcher
+            .flush_all(&mut store, &CancellationToken::new())
+            .expect("flush");
         drop(batcher);
         assert_eq!(store.total_records(), 4_000);
         drop(store);
@@ -2353,10 +2402,64 @@ mod c3_tests {
         batcher.push(1, &[5, 6, 0, 1], &mut store).expect("p1_b");
         batcher.push(1, &[7, 8, 0, 1], &mut store).expect("p1_c");
         drop(hold);
-        batcher.flush_all(&mut store).expect("flush");
+        batcher
+            .flush_all(&mut store, &CancellationToken::new())
+            .expect("flush");
         drop(batcher);
         assert_eq!(store.total_records(), 7);
         drop(store);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies the owner-load skew gate keeps evenly spread and moderately
+    /// skewed group partitions colocated and re-splits only one dominant
+    /// partition or an oversized partition whose own owner exceeds twice the
+    /// mean owner load.
+    #[test]
+    fn group_partition_skew_tracks_owner_load_not_partition_mean() {
+        let even = vec![4_096_usize; 256];
+        assert!(!group_partitions_skewed(&even, 16, 32_768));
+
+        let mut moderate = even.clone();
+        moderate[7] = 40_000;
+        assert!(!group_partitions_skewed(&moderate, 16, 32_768));
+
+        let mut dominant = vec![100_usize; 64];
+        dominant[3] = 20_000;
+        assert!(group_partitions_skewed(&dominant, 4, 32_768));
+
+        let mut hot_owner = vec![4_500_usize; 8];
+        hot_owner[1] = 26_000;
+        assert!(group_partitions_skewed(&hot_owner, 4, 8_192));
+        assert!(!group_partitions_skewed(&hot_owner, 1, 8_192));
+        assert!(group_partitions_skewed(&[8_192, 8_192], 2, 32_768));
+    }
+
+    /// Verifies the gate correlates each oversized partition with its own
+    /// owner: independent partition and owner maxima on different owners stay
+    /// colocated, and the strict table-capacity and twice-mean owner-load
+    /// boundaries each flip the decision by one record.
+    #[test]
+    fn group_partition_skew_correlates_oversized_partition_with_its_owner() {
+        // Owner 0 holds four table-sized partitions (32,000); owner 1 holds the
+        // only oversized partition (9,000) at below-mean load.
+        let mut split = vec![0_usize; 13];
+        split[1] = 9_000;
+        for p in [0, 4, 8, 12] {
+            split[p] = 8_000;
+        }
+        assert!(!group_partitions_skewed(&split, 4, 8_192));
+
+        // Owner 0 = parts 0 and 4; 2 * owner load vs total meets at a = 3,000.
+        let with_owner_peer = |a: usize| {
+            let mut v = vec![2_000_usize; 8];
+            v[0] = 9_000;
+            v[4] = a;
+            v
+        };
+        assert!(!group_partitions_skewed(&with_owner_peer(3_000), 4, 8_192));
+        assert!(group_partitions_skewed(&with_owner_peer(3_001), 4, 8_192));
+        assert!(group_partitions_skewed(&with_owner_peer(3_001), 4, 8_999));
+        assert!(!group_partitions_skewed(&with_owner_peer(3_001), 4, 9_000));
     }
 }

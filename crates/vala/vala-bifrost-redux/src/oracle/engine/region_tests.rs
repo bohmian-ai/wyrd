@@ -17,29 +17,30 @@ use crate::oracle::engine::owner::{
 use crate::oracle::engine::topk::unpack_u32_pair;
 use crate::oracle::engine::{DistinctDesc, RecordDesc, SlotKind};
 
+/// Single-key distinct fold whose pair carries one `rider` slot and whose
+/// accumulator holds two counts plus that rider, with `validity` words when set.
+///
+/// # Panics
+///
+/// Panics if the descriptors or the distinct fold are rejected.
+fn distinct_fold(rider: SlotKind, validity: bool) -> FoldDesc {
+    let pair = RecordDesc::try_new(2, 1, &[rider], None, validity).expect("pair");
+    let acc_slots = [SlotKind::Count, SlotKind::Count, rider];
+    let acc = RecordDesc::try_new(1, 1, &acc_slots, Some(0), validity).expect("acc");
+    let distinct = DistinctDesc {
+        group_words: 1,
+        argument_words: 1,
+        tags: 1,
+        flags_word: None,
+        null_argument_bit: None,
+        count_slots: Arc::from([1]),
+    };
+    FoldDesc::try_distinct(pair, acc, distinct).expect("fold")
+}
+
+/// Single-key `SUM(i64)` distinct [`OwnerPlan`] over `groups` with optional `dense` admission.
 fn distinct_plan(dense: Option<DensePlan>, groups: usize) -> OwnerPlan {
-    let pair = RecordDesc::try_new(2, 1, &[SlotKind::SumI64], None, false).expect("pair");
-    let acc = RecordDesc::try_new(
-        1,
-        1,
-        &[SlotKind::Count, SlotKind::Count, SlotKind::SumI64],
-        Some(0),
-        false,
-    )
-    .expect("acc");
-    let fold = FoldDesc::try_distinct(
-        pair,
-        acc,
-        DistinctDesc {
-            group_words: 1,
-            argument_words: 1,
-            tags: 1,
-            flags_word: None,
-            null_argument_bit: None,
-            count_slots: Arc::from([1]),
-        },
-    )
-    .expect("fold");
+    let fold = distinct_fold(SlotKind::SumI64, false);
     OwnerPlan {
         fold,
         group_key: GroupKeyKind::SignedInt,
@@ -311,6 +312,8 @@ fn prepared_output_layout_rejects_mismatches_and_unpopulated_columns() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Verifies dense admission rejects every span, `lo`, key-kind, rider, and
+/// memory boundary violation and accepts the in-bound edges.
 #[test]
 fn dense_eligibility_enforces_every_boundary() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
@@ -351,54 +354,12 @@ fn dense_eligibility_enforces_every_boundary() {
     assert!(!open(&plan));
     plan.group_key = GroupKeyKind::SignedInt;
 
-    let v_pair = RecordDesc::try_new(2, 1, &[SlotKind::AvgF64], None, true).expect("vp");
-    let v_acc = RecordDesc::try_new(
-        1,
-        1,
-        &[SlotKind::Count, SlotKind::Count, SlotKind::AvgF64],
-        Some(0),
-        true,
-    )
-    .expect("va");
     let mut v_plan = plan.clone();
-    v_plan.fold = FoldDesc::try_distinct(
-        v_pair,
-        v_acc,
-        DistinctDesc {
-            group_words: 1,
-            argument_words: 1,
-            tags: 1,
-            flags_word: None,
-            null_argument_bit: None,
-            count_slots: Arc::from([1]),
-        },
-    )
-    .expect("vf");
+    v_plan.fold = distinct_fold(SlotKind::AvgF64, true);
     assert!(open(&v_plan));
 
-    let f_pair = RecordDesc::try_new(2, 1, &[SlotKind::SumF64], None, false).expect("fp");
-    let f_acc = RecordDesc::try_new(
-        1,
-        1,
-        &[SlotKind::Count, SlotKind::Count, SlotKind::SumF64],
-        Some(0),
-        false,
-    )
-    .expect("fa");
     let mut f_plan = plan.clone();
-    f_plan.fold = FoldDesc::try_distinct(
-        f_pair,
-        f_acc,
-        DistinctDesc {
-            group_words: 1,
-            argument_words: 1,
-            tags: 1,
-            flags_word: None,
-            null_argument_bit: None,
-            count_slots: Arc::from([1]),
-        },
-    )
-    .expect("ff");
+    f_plan.fold = distinct_fold(SlotKind::SumF64, false);
     assert!(!open(&f_plan));
 
     plan.dense = mk_dense(0, u32::try_from(DENSE_SPAN_MAX + 1).expect("fits"));
@@ -547,21 +508,34 @@ fn count_topk_candidates_match_brute_force_and_scrub_recycled_storage() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Partition input whose eight-record estimate undersizes every table, forcing
+/// table-full subdivision recovery.
+struct UnderEst(InMemoryPartitionInput);
+
+/// Reports a fixed undersized estimate and delegates visits to the wrapped input.
+impl PartitionInput for UnderEst {
+    /// Returns eight records regardless of partition, undersizing the table.
+    fn estimated_records(&self, _: u32) -> usize {
+        8
+    }
+    /// Visits the wrapped in-memory partition unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the wrapped input's visitor or cancellation error.
+    fn visit_partition(
+        &self,
+        p: u32,
+        v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+    ) -> DataFusionResult<()> {
+        self.0.visit_partition(p, v)
+    }
+}
+
+/// Count Top-K candidate memory must be released when a fold is cancelled,
+/// and table-full subdivision recovery must still produce the exact Top-K.
 #[test]
 fn count_topk_candidates_release_on_cancel_and_subdivision_recovery() {
-    struct UnderEst(InMemoryPartitionInput);
-    impl PartitionInput for UnderEst {
-        fn estimated_records(&self, _: u32) -> usize {
-            8
-        }
-        fn visit_partition(
-            &self,
-            p: u32,
-            v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
-        ) -> DataFusionResult<()> {
-            self.0.visit_partition(p, v)
-        }
-    }
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
     let (mut input, mut counts) = (InMemoryPartitionInput::new(2), BTreeMap::new());
     push_rows(&mut input, &mut counts, 0, (0..8).map(|k| (k, 2)));
@@ -615,5 +589,60 @@ fn count_topk_candidates_release_on_cancel_and_subdivision_recovery() {
         brute_topk(tops, 4),
         brute_topk(counts.iter().map(|(&k, &c)| [k, c]), 4)
     );
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A composite 5x8 count/representative Top-K fold that overflows its table
+/// must recover through subdivision with exact counts and minimum codes.
+#[test]
+fn count_rep_5x8_topk_recovers_from_table_full_subdivision() {
+    let slots = [SlotKind::Count, SlotKind::MinCode];
+    let desc = RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("5x8");
+    let plan = OwnerPlan {
+        fold: FoldDesc::ordinary(desc),
+        group_key: GroupKeyKind::Composite,
+        ..count_topk_plan(4)
+    };
+    let (mut input, mut want) = (InMemoryPartitionInput::new(8), BTreeMap::new());
+    for (p, step) in [(0_u32, 1_usize), (1, 1), (1, 3)] {
+        let mut block = Vec::new();
+        for k in (0_u64..2500).step_by(step) {
+            // Keys 0..4 lead with distinct counts; codes fold to the minimum.
+            let count = if k < 4 {
+                400 + 10 * k + u64::from(p)
+            } else {
+                k % 5 + 1
+            };
+            let code = (k * 7 + step as u64 * 13 + u64::from(p)) % 1000;
+            block.extend([k, k >> 3, !k, k ^ 0x55, u64::from(p), count, code, 3]);
+            let e = want.entry([k, k >> 3, !k, k ^ 0x55, u64::from(p)]);
+            let (c, m) = e.or_insert((0, u64::MAX));
+            (*c, *m) = (*c + count, (*m).min(code));
+        }
+        input.push_block(p, block);
+    }
+    let (pool, token) = (
+        Arc::new(GreedyMemoryPool::new(16 << 20)) as Arc<dyn MemoryPool>,
+        CancellationToken::new(),
+    );
+    let (mut groups, mut tops) = (0, Vec::<[u64; 8]>::new());
+    let under = UnderEst(input);
+    fold_one_round_with_recovery("rep", &plan, &under, &[0, 1], &pool, &token, |out| {
+        let words = out.words();
+        let len = unpack_u32_pair(words[0]).0 as usize;
+        tops.extend(words[OWNER_HDR_BYTES / 8..][..len * 8].as_chunks::<8>().0);
+        groups += words[4];
+        Ok(())
+    })
+    .expect("recovery");
+    tops.sort_by_key(|r| std::cmp::Reverse(r[5]));
+    tops.truncate(4);
+    let mut best: Vec<_> = want
+        .iter()
+        .map(|(&[a, b, c, d, e], &(n, m))| [a, b, c, d, e, n, m, 3])
+        .collect();
+    best.sort_by_key(|r| std::cmp::Reverse(r[5]));
+    best.truncate(4);
+    assert_eq!((groups, tops), (want.len() as u64, best));
     assert_eq!(pool.reserved(), 0);
 }

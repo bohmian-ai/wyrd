@@ -192,22 +192,7 @@ fn fold_probe_record(
             m_off,
             v_off,
         } => {
-            let sv = src[v_off];
-            let prev_dv = dst[v_off];
-            let mut dv = prev_dv | (u64::from((sv & 0xff00) != 0) << 8);
-            if (sv & 1) != 0 {
-                dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
-                dv |= 1;
-            }
-            if (sv & 2) != 0 {
-                if (prev_dv & 2) == 0 || src[m_off] < dst[m_off] {
-                    dst[m_off] = src[m_off];
-                }
-                dv |= 2;
-            }
-            if dv != prev_dv {
-                dst[v_off] = dv;
-            }
+            fold_count_rep(dst, src, (c_off, m_off, v_off));
             Ok(())
         }
         FastFoldKind::CountSumI64 { c_off, s_off } => {
@@ -238,6 +223,43 @@ fn fold_probe_record(
         }
         FastFoldKind::Generic => fold_record(desc, dst, src),
     }
+}
+
+/// Folds a `Count` + `MinCode` record with a validity word at
+/// `(c_off, m_off, v_off)`: adds the valid count without its moving bit, keeps
+/// the lower valid representative, and merges validity and `null_seen` bits,
+/// storing the validity word only when it changes.
+#[inline]
+fn fold_count_rep(dst: &mut [u64], src: &[u64], (c_off, m_off, v_off): (usize, usize, usize)) {
+    let sv = src[v_off];
+    let prev_dv = dst[v_off];
+    let mut dv = prev_dv | (u64::from((sv & 0xff00) != 0) << 8);
+    if (sv & 1) != 0 {
+        dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
+        dv |= 1;
+    }
+    if (sv & 2) != 0 {
+        if (prev_dv & 2) == 0 || src[m_off] < dst[m_off] {
+            dst[m_off] = src[m_off];
+        }
+        dv |= 2;
+    }
+    if dv != prev_dv {
+        dst[v_off] = dv;
+    }
+}
+
+/// Returns whether `desc` records are `[key][Count sentinel][MinCode][validity]`
+/// with the count right after the key words, the layout
+/// [`TableProbe::probe_count_rep`] folds with compile-time offsets.
+fn is_count_rep_layout(desc: &RecordDesc) -> bool {
+    let kw = desc.key_words;
+    desc.sentinel() == kw
+        && matches!(
+            FastFoldKind::from_desc(desc),
+            FastFoldKind::CountMinCodeVal { c_off, m_off, v_off }
+                if (c_off, m_off, v_off) == (kw, kw + 1, kw + 2)
+        )
 }
 
 /// Immutable per-block probing geometry hoisted out of [`TableProbe`] loops.
@@ -442,6 +464,9 @@ impl TableProbe<'_> {
             (4, 6) => self.visit_block_spec_pipelined::<4, 6, false>(block),
             (5, 6) => self.visit_block_spec_pipelined::<5, 6, false>(block),
             (5, 7) => self.visit_block_spec_pipelined::<5, 7, false>(block),
+            (5, 8) if is_count_rep_layout(self.desc) => {
+                self.run_probe_ring::<5, 8>(block, Self::probe_count_rep::<5, 8>)
+            }
             (5, 8) => self.visit_block_spec_pipelined::<5, 8, false>(block),
             (1, _) => self.visit_block_spec::<1, 0, false>(block),
             (2, _) => self.visit_block_spec::<2, 0, false>(block),
@@ -545,11 +570,76 @@ impl TableProbe<'_> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Software-pipelined fixed-width probe loop using a stack-resident
-    /// 16-entry `(rec_off, home_slot)` prefetch ring in strict input order.
+    /// Software-pipelined fixed-width probe loop folding through
+    /// [`Self::probe_one_slot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation or a failed record fold.
     fn visit_block_spec_pipelined<const KW: usize, const RW: usize, const PURE_DEDUP: bool>(
         &mut self,
         block: &[u64],
+    ) -> DataFusionResult<ControlFlow<()>> {
+        self.run_probe_ring::<KW, RW>(block, Self::probe_one_slot::<KW, RW, PURE_DEDUP>)
+    }
+
+    /// Probe step for `[key; KW][Count][MinCode][validity]` records whose
+    /// sentinel and fold offsets are compile-time constants: inserts into a
+    /// vacant slot or folds count and representative on a key hit, notifying
+    /// count Top-K candidates exactly as [`Self::probe_one_slot`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation.
+    #[inline]
+    fn probe_count_rep<const KW: usize, const RW: usize>(
+        &mut self,
+        rec: &[u64],
+        home_slot: usize,
+        params: ProbeLoopParams,
+    ) -> DataFusionResult<ControlFlow<()>> {
+        let offs = (KW, KW + 1, KW + 2);
+        let mut slot = home_slot;
+        for _ in 0..params.cap {
+            if self.ops.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                self.cancel.check_hot(self.ops)?;
+            }
+            self.ops += 1;
+            let dst = &mut self.table[slot * RW..(slot + 1) * RW];
+            if dst[offs.0] == 0 {
+                if self.table_len >= params.full_at {
+                    self.filled = true;
+                    return Ok(ControlFlow::Break(()));
+                }
+                copy_words(dst, &rec[..RW]);
+                self.table_len += 1;
+                self.observed_n += 1;
+                self.cand.note(slot, true, dst);
+                break;
+            }
+            if keys_equal::<KW>(dst, rec) {
+                let was_below = self.cand.below(dst);
+                fold_count_rep(dst, rec, offs);
+                self.observed_n += 1;
+                self.cand.note(slot, was_below, dst);
+                break;
+            }
+            slot = (slot + 1) & params.mask;
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
+    /// Software-pipelined fixed-width probe loop using a stack-resident
+    /// 16-entry `(rec_off, home_slot)` prefetch ring, calling `probe` on each
+    /// eligible record in strict input order.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `probe` and cancellation errors.
+    fn run_probe_ring<const KW: usize, const RW: usize>(
+        &mut self,
+        block: &[u64],
+        probe: impl Fn(&mut Self, &[u64], usize, ProbeLoopParams) -> DataFusionResult<ControlFlow<()>>,
     ) -> DataFusionResult<ControlFlow<()>> {
         let params = self.loop_params::<RW>();
         let rw = params.rw;
@@ -590,14 +680,7 @@ impl TableProbe<'_> {
             if head < tail {
                 let (old_off, old_slot) = ring[head & PROBE_RING_MASK];
                 head += 1;
-                if self
-                    .probe_one_slot::<KW, RW, PURE_DEDUP>(
-                        &block[old_off..old_off + rw],
-                        old_slot,
-                        params,
-                    )?
-                    .is_break()
-                {
+                if probe(self, &block[old_off..old_off + rw], old_slot, params)?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             }
@@ -608,14 +691,7 @@ impl TableProbe<'_> {
         while head < tail {
             let (old_off, old_slot) = ring[head & PROBE_RING_MASK];
             head += 1;
-            if self
-                .probe_one_slot::<KW, RW, PURE_DEDUP>(
-                    &block[old_off..old_off + rw],
-                    old_slot,
-                    params,
-                )?
-                .is_break()
-            {
+            if probe(self, &block[old_off..old_off + rw], old_slot, params)?.is_break() {
                 return Ok(ControlFlow::Break(()));
             }
         }
@@ -1256,6 +1332,97 @@ mod tests {
             block_6.extend_from_slice(&[k, k + 7, k ^ 0x1F, i & 1, k * 9, (i % 2) + 1]);
         }
         assert_pipelined_matches_scalar(&desc_5_6, 32, fill_threshold(32), (2, 0, 0, 2), &block_6);
+    }
+
+    /// Folds `block` into a fresh 5x8 `cap`-slot table with a count Top-K
+    /// candidate list at `thr`, via `visit_block` or the scalar loop, returning
+    /// `(table, break, filled, ops, observed, candidate ids)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the probe returns an error.
+    fn probe_5_8(
+        desc: &RecordDesc,
+        (cap, full_at, thr): (usize, usize, u64),
+        block: &[u64],
+        scalar: bool,
+    ) -> (Vec<u64>, bool, bool, usize, usize, Option<Vec<u64>>) {
+        let cancel = CancelFlag::new(CancellationToken::new());
+        let form = ResultForm::CountTopK {
+            k: 1,
+            count_slot: 0,
+        };
+        let mut words = vec![0_u64; cap * 9];
+        let (table, ids) = words.split_at_mut(cap * 8);
+        let mut probe = TableProbe {
+            table,
+            desc,
+            cancel: &cancel,
+            cap,
+            full_at,
+            used_bits: 0,
+            pbits: 0,
+            depth: 0,
+            sub: 0,
+            pure_dedup: false,
+            table_len: 0,
+            observed_n: 0,
+            filled: false,
+            processed: 0,
+            ops: 0,
+            cand: CountCandidates::open(form, desc, &topk_header(1, thr), ids),
+        };
+        let flow = if scalar {
+            probe.visit_block_spec::<5, 8, false>(block)
+        } else {
+            probe.visit_block(block)
+        };
+        let (brk, filled) = (flow.expect("probe").is_break(), probe.filled);
+        let (ops, observed) = (probe.ops, probe.observed_n);
+        let cands = probe.cand.finish(probe.table_len);
+        let ids = cands.map(|c| words[cap * 8..][..c.ids].to_vec());
+        (words[..cap * 8].to_vec(), brk, filled, ops, observed, ids)
+    }
+
+    /// The specialized 5x8 count/representative probe must match the scalar
+    /// loop word-for-word across collisions, count ties at each candidate
+    /// threshold, NULL-seen rows, and a table that fills mid-block.
+    #[test]
+    fn count_rep_probe_matches_scalar_on_collisions_ties_and_table_full() {
+        let slots = [SlotKind::Count, SlotKind::MinCode];
+        let desc = RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("5x8");
+        assert!(is_count_rep_layout(&desc));
+        let sum = [SlotKind::Count, SlotKind::SumI64];
+        let sum_desc = RecordDesc::try_new(5, 5, &sum, Some(0), true).expect("sum");
+        assert!(!is_count_rep_layout(&sum_desc) && !is_count_rep_layout(&make_q18_test_desc(5)));
+        // 30 keys over 96 records: moving-bit counts, NULL-seen rows without a
+        // representative, and equal counts that tie at each threshold.
+        let mut block = Vec::with_capacity(96 * 8);
+        for i in 0_u64..96 {
+            let k = i % 30;
+            let count = ((i % 3) + 1) | if i % 7 == 0 { MOVING_BIT } else { 0 };
+            let (code, valid) = if i % 4 == 0 {
+                (0, 0x0101)
+            } else {
+                (900 - i, 0x0003)
+            };
+            block.extend_from_slice(&[k, k * 5, k ^ 0x33, k + 1, k & 3, count, code, valid]);
+        }
+        let full = fill_threshold(32);
+        for geometry in [
+            (64, fill_threshold(64), 0),
+            (64, 56, 4),
+            (64, 56, 6),
+            (32, full, 4),
+        ] {
+            let spec = probe_5_8(&desc, geometry, &block, false);
+            assert_eq!(
+                spec,
+                probe_5_8(&desc, geometry, &block, true),
+                "{geometry:?}"
+            );
+            assert_eq!(spec.1, geometry.0 == 32, "only the 32-slot table fills");
+        }
     }
 
     #[test]

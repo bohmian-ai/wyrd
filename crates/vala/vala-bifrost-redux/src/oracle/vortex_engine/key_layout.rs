@@ -1190,6 +1190,10 @@ impl CompositeDictKeySchema {
 /// Decodes one string column from composite [`GermanStr`] records into an Arrow
 /// string/binary array matching `dt`.
 ///
+/// Consecutive rows sharing one [`DictHandle`] (a constant conditional key or
+/// a shared dictionary entry) reuse the previously resolved and validated
+/// string instead of resolving and validating it again.
+///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] on invalid UTF-8 or unsupported output type.
@@ -1200,7 +1204,7 @@ fn decode_composite_str_col(
     store: &StrStore<'_>,
 ) -> DataFusionResult<ArrayRef> {
     let (fixed_bytes, valid_bytes, s_idx, handle_off) = offsets;
-    let resolve_opt = |k: GermanStr| -> Option<&[u8]> {
+    let handle_of = |k: GermanStr| -> Option<DictHandle> {
         let rec = store.resolve_out_of_line(k);
         let valid_mask = if valid_bytes == 1 {
             u64::from(rec[fixed_bytes])
@@ -1219,7 +1223,7 @@ fn decode_composite_str_col(
         if ((valid_mask >> s_idx) & 1) == 0 {
             return None;
         }
-        let handle = DictHandle::from_le_bytes([
+        Some(DictHandle::from_le_bytes([
             rec[handle_off],
             rec[handle_off + 1],
             rec[handle_off + 2],
@@ -1228,9 +1232,9 @@ fn decode_composite_str_col(
             rec[handle_off + 5],
             rec[handle_off + 6],
             rec[handle_off + 7],
-        ]);
-        Some(store.dict_handle_bytes(handle))
+        ]))
     };
+    let resolve_opt = |k: GermanStr| handle_of(k).map(|h| store.dict_handle_bytes(h));
 
     let payload = || {
         keys.iter()
@@ -1241,15 +1245,23 @@ fn decode_composite_str_col(
     macro_rules! build_utf8 {
         ($builder:expr) => {{
             let mut b = $builder;
+            let mut last: Option<(DictHandle, &str)> = None;
             for &k in keys {
-                if let Some(bytes) = resolve_opt(k) {
-                    let s = std::str::from_utf8(bytes).map_err(|e| {
-                        DataFusionError::Execution(format!("invalid UTF-8 string key: {e}"))
-                    })?;
-                    b.append_value(s);
-                } else {
+                let Some(h) = handle_of(k) else {
                     b.append_null();
-                }
+                    continue;
+                };
+                let s = match last {
+                    Some((prev, s)) if prev == h => s,
+                    _ => {
+                        let s = std::str::from_utf8(store.dict_handle_bytes(h)).map_err(|e| {
+                            DataFusionError::Execution(format!("invalid UTF-8 string key: {e}"))
+                        })?;
+                        last = Some((h, s));
+                        s
+                    }
+                };
+                b.append_value(s);
             }
             Ok(Arc::new(b.finish()))
         }};

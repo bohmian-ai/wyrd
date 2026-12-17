@@ -1255,7 +1255,12 @@ fn read_num_i64(
     }
 }
 
-/// Reads unsigned `u64` at `row` from a resolved numeric slice + validity.
+/// Reads unsigned `u64` at `row` from a resolved numeric slice + validity,
+/// using the canonical word of [`read_int_slice_word`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Plan`] for a float lane.
 #[inline]
 fn read_num_u64(
     values: ResolvedNumSlice<'_>,
@@ -1265,19 +1270,12 @@ fn read_num_u64(
     if !validity.is_valid(row) {
         return Ok(None);
     }
-    match values {
-        ResolvedNumSlice::U8(s) => Ok(Some(u64::from(s[row]))),
-        ResolvedNumSlice::U16(s) => Ok(Some(u64::from(s[row]))),
-        ResolvedNumSlice::U32(s) => Ok(Some(u64::from(s[row]))),
-        ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => Ok(Some(s[row])),
-        ResolvedNumSlice::I8(s) => Ok(Some(i64::from(s[row]).cast_unsigned())),
-        ResolvedNumSlice::I16(s) => Ok(Some(i64::from(s[row]).cast_unsigned())),
-        ResolvedNumSlice::I32(s) => Ok(Some(i64::from(s[row]).cast_unsigned())),
-        ResolvedNumSlice::I64(s) => Ok(Some(s[row].cast_unsigned())),
-        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => Err(DataFusionError::Plan(
+    if let ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) = values {
+        return Err(DataFusionError::Plan(
             "expected integer array, got float".to_owned(),
-        )),
+        ));
     }
+    Ok(Some(read_int_slice_word(values, row)))
 }
 
 /// Reads `f64` at `row` from a resolved numeric slice + validity.
@@ -1795,6 +1793,38 @@ fn fold_num_extreme_in_place(
     }
 }
 
+/// Folds one numeric `AVG` row into `dst[0]` (`f64` numerator) and `dst[1]`
+/// (denominator), returning `true` when the row is non-null.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] when an integer lane cannot be read as `i64`.
+#[inline]
+fn fold_avg_row(
+    values: ResolvedNumSlice<'_>,
+    validity: ResolvedValidity<'_>,
+    row: usize,
+    dst: &mut [u64],
+    d_valid: bool,
+) -> DataFusionResult<bool> {
+    let val = match values {
+        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) | ResolvedNumSlice::ArrowU64(_) => {
+            read_num_f64(values, validity, row)
+        }
+        _ => read_num_i64(values, validity, row)?.map(|x| x as f64),
+    };
+    let Some(v) = val else {
+        return Ok(false);
+    };
+    if d_valid {
+        dst[0] = (f64::from_bits(dst[0]) + v).to_bits();
+        dst[1] = dst[1].wrapping_add(1);
+    } else {
+        (dst[0], dst[1]) = (v.to_bits(), 1);
+    }
+    Ok(true)
+}
+
 /// Folds an ordinary rider value at `row` directly into `dst` in place,
 /// returning `true` when non-null (`false` on SQL `NULL`).
 ///
@@ -1837,24 +1867,7 @@ pub(super) fn fold_resolved_rider_in_place(
             Some(ResolvedTileCol::Numeric { values, validity }),
         ) => fold_num_extreme_in_place(slot_kind, *values, *validity, row, dst, d_valid),
         (RiderKind::Avg { .. }, Some(ResolvedTileCol::Numeric { values, validity })) => {
-            let val = match values {
-                ResolvedNumSlice::F32(_)
-                | ResolvedNumSlice::F64(_)
-                | ResolvedNumSlice::ArrowU64(_) => read_num_f64(*values, *validity, row),
-                _ => read_num_i64(*values, *validity, row)?.map(|x| x as f64),
-            };
-            if let Some(v) = val {
-                if d_valid {
-                    dst[0] = (f64::from_bits(dst[0]) + v).to_bits();
-                    dst[1] = dst[1].wrapping_add(1);
-                } else {
-                    dst[0] = v.to_bits();
-                    dst[1] = 1;
-                }
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            fold_avg_row(*values, *validity, row, dst, d_valid)
         }
         (_, Some(ResolvedTileCol::Fallback(view))) => {
             let mut tmp = [0_u64; 2];
@@ -1882,12 +1895,12 @@ pub(super) struct HoistedRider<'a> {
 
 /// Resolves up to 8 riders once per tile outside the inner row loop.
 #[inline]
-pub(super) fn build_hoisted_riders<'a>(
+fn build_hoisted_riders<'a>(
     riders: &'a [RiderPlan],
     rider_v_pos: &[Option<usize>],
     col_at: impl Fn(usize) -> &'a ResolvedTileCol<'a>,
     key_words: usize,
-) -> ([Option<HoistedRider<'a>>; 8], bool) {
+) -> [Option<HoistedRider<'a>>; 8] {
     let mut out: [Option<HoistedRider<'a>>; 8] = [None; 8];
     for ((rider, pos), dst) in riders.iter().zip(rider_v_pos).zip(&mut out) {
         let col = pos.map(&col_at);
@@ -1917,36 +1930,7 @@ pub(super) fn build_hoisted_riders<'a>(
             v_bit_mask: 1_u64 << rider.valid_bit,
         });
     }
-    let all_count_star = riders
-        .iter()
-        .all(|r| matches!(r.kind, RiderKind::CountStar));
-    (out, all_count_star)
-}
-
-/// Folds one row of hoisted riders into `carried`, preserving sum, AVG
-/// denominator, and validity across initial and continuation rows.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] on lane/type mismatch or floating-point overflow.
-#[inline]
-pub(super) fn fold_hoisted_riders_row(
-    hoisted: &[Option<HoistedRider<'_>>],
-    row: usize,
-    carried: &mut [u64],
-    carried_valid: &mut u64,
-    carried_null_seen: &mut bool,
-    is_continuation: bool,
-) -> DataFusionResult<()> {
-    for hr in hoisted.iter().flatten() {
-        let was_valid = is_continuation && (*carried_valid & hr.v_bit_mask) != 0;
-        let (valid, nulls) = hr.fold_rows(row..row + 1, carried, was_valid)?;
-        if valid {
-            *carried_valid |= hr.v_bit_mask;
-        }
-        *carried_null_seen |= nulls;
-    }
-    Ok(())
+    out
 }
 
 /// Borrowed view list supporting stack-resident tiles (`<= 8` columns) with
@@ -2071,34 +2055,21 @@ pub(super) fn resolved_col_rows_equal(
     }
 }
 
-/// Reads an integer lane element as a canonical `u64` word (`i64::cast_unsigned`
-/// when `signed`, zero-extended `u64` otherwise).
+/// Reads an integer lane element as a canonical `u64` word: signed lanes
+/// sign-extend through `i64::cast_unsigned`, unsigned lanes zero-extend, and
+/// float lanes (never admitted by [`is_int_num_slice`]) read `0`.
 #[inline]
-pub(super) fn read_int_slice_word(values: ResolvedNumSlice<'_>, row: usize, signed: bool) -> u64 {
-    if signed {
-        match values {
-            ResolvedNumSlice::I8(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I16(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I32(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I64(s) => s[row].cast_unsigned(),
-            ResolvedNumSlice::U8(s) => u64::from(s[row]),
-            ResolvedNumSlice::U16(s) => u64::from(s[row]),
-            ResolvedNumSlice::U32(s) => u64::from(s[row]),
-            ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[row],
-            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => 0,
-        }
-    } else {
-        match values {
-            ResolvedNumSlice::U8(s) => u64::from(s[row]),
-            ResolvedNumSlice::U16(s) => u64::from(s[row]),
-            ResolvedNumSlice::U32(s) => u64::from(s[row]),
-            ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[row],
-            ResolvedNumSlice::I8(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I16(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I32(s) => i64::from(s[row]).cast_unsigned(),
-            ResolvedNumSlice::I64(s) => s[row].cast_unsigned(),
-            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => 0,
-        }
+pub(super) fn read_int_slice_word(values: ResolvedNumSlice<'_>, row: usize) -> u64 {
+    match values {
+        ResolvedNumSlice::I8(s) => i64::from(s[row]).cast_unsigned(),
+        ResolvedNumSlice::I16(s) => i64::from(s[row]).cast_unsigned(),
+        ResolvedNumSlice::I32(s) => i64::from(s[row]).cast_unsigned(),
+        ResolvedNumSlice::I64(s) => s[row].cast_unsigned(),
+        ResolvedNumSlice::U8(s) => u64::from(s[row]),
+        ResolvedNumSlice::U16(s) => u64::from(s[row]),
+        ResolvedNumSlice::U32(s) => u64::from(s[row]),
+        ResolvedNumSlice::PrimU64(s) | ResolvedNumSlice::ArrowU64(s) => s[row],
+        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => 0,
     }
 }
 
@@ -2218,6 +2189,41 @@ enum RunFold<'a> {
 }
 
 impl HoistedRider<'_> {
+    /// Folds the single row `row` into this rider's words of `carried` with one
+    /// typed step, where `was_valid` is the rider's current validity; returns
+    /// `true` when the row is non-null. Equals `fold_rows(row..row + 1)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on lane/type mismatch or floating-point overflow.
+    #[inline]
+    fn fold_row(&self, row: usize, carried: &mut [u64], was_valid: bool) -> DataFusionResult<bool> {
+        let dst = &mut carried[self.dst_off..self.dst_off + self.word_len];
+        match self.fold {
+            RunFold::CountStar => {
+                dst[0] = if was_valid { dst[0].wrapping_add(1) } else { 1 };
+                Ok(true)
+            }
+            RunFold::Count(validity) => {
+                let valid = validity.is_valid(row);
+                dst[0] = dst[0].wrapping_add(u64::from(valid));
+                Ok(valid)
+            }
+            RunFold::Num(
+                slot @ (SlotKind::SumI64 | SlotKind::SumU64 | SlotKind::SumF64 | SlotKind::SumF32),
+                values,
+                validity,
+            ) => fold_num_sum_in_place(slot, values, validity, row, dst, was_valid),
+            RunFold::Num(slot, values, validity) => {
+                fold_num_extreme_in_place(slot, values, validity, row, dst, was_valid)
+            }
+            RunFold::Avg(values, validity) => fold_avg_row(values, validity, row, dst, was_valid),
+            RunFold::Row(kind, slot, col) => {
+                fold_resolved_rider_in_place(kind, slot, col, row, dst, was_valid)
+            }
+        }
+    }
+
     /// Folds every row of `rows` into this rider's words of `carried`, where
     /// `was_valid` is the rider's current validity; returns `(valid, saw_null)`.
     ///
@@ -2254,34 +2260,10 @@ impl HoistedRider<'_> {
                 &mut carried[d],
                 was_valid,
             )?,
-            RunFold::Avg(values, validity) => {
-                let float = matches!(
-                    values,
-                    ResolvedNumSlice::F32(_)
-                        | ResolvedNumSlice::F64(_)
-                        | ResolvedNumSlice::ArrowU64(_)
-                );
-                let read = |row| {
-                    let v = if float {
-                        read_num_f64(values, validity, row)
-                    } else {
-                        read_num_i64(values, validity, row)?.map(|x| x as f64)
-                    };
-                    Ok(v.map(|v| (v, 1_u64)))
-                };
-                let acc = was_valid.then_some((f64::from_bits(carried[d]), carried[d + 1]));
-                let add = |a: (f64, u64), v: (f64, u64)| Ok((a.0 + v.0, a.1.wrapping_add(1)));
-                let (out, nulls) = fold_lane_run(rows.clone(), read, acc, add, |a| a)?;
-                if let Some((sum, n)) = out {
-                    (carried[d], carried[d + 1]) = (sum.to_bits(), n);
-                }
-                (out.is_some(), nulls)
-            }
-            RunFold::Row(kind, slot, col) => {
+            RunFold::Avg(..) | RunFold::Row(..) => {
                 let (mut valid, mut nulls) = (was_valid, false);
-                for row in rows.clone() {
-                    let dst = &mut carried[d..d + self.word_len];
-                    if fold_resolved_rider_in_place(kind, slot, col, row, dst, valid)? {
+                for row in rows {
+                    if self.fold_row(row, carried, valid)? {
                         valid = true;
                     } else {
                         nulls = true;
@@ -2293,9 +2275,10 @@ impl HoistedRider<'_> {
     }
 }
 
-/// Up to eight carried riders of one tile bound for run-at-a-time folding into a
-/// pair whose validity bitmap and `null_seen` byte share one word. Every row of
-/// a run contributes to every rider, so repeated pairs keep rider multiplicity.
+/// Up to eight riders of one tile bound for run-at-a-time folding into a pair
+/// or group-rider record whose validity bitmap and `null_seen` byte share one
+/// word. Every row of a run contributes to every rider, so repeated pairs keep
+/// rider multiplicity; single-row runs take the typed singleton fold.
 pub(super) struct RunRiders<'a> {
     riders: [Option<HoistedRider<'a>>; 8],
     v_off: usize,
@@ -2303,8 +2286,9 @@ pub(super) struct RunRiders<'a> {
 }
 
 impl<'a> RunRiders<'a> {
-    /// Binds `riders` against this tile's resolved columns, or returns `None`
-    /// when there are more than eight riders or validity spans several words.
+    /// Binds `riders` against this tile's resolved columns for records shaped
+    /// by `pair_desc`, or returns `None` when there are more than eight riders
+    /// or validity spans several words.
     pub(super) fn bind(
         riders: &'a [RiderPlan],
         rider_v_pos: &[Option<usize>],
@@ -2315,7 +2299,7 @@ impl<'a> RunRiders<'a> {
         if riders.len() > 8 || pair_desc.words() != v_off + 1 {
             return None;
         }
-        let (out, _) = build_hoisted_riders(riders, rider_v_pos, col_at, pair_desc.key_words);
+        let out = build_hoisted_riders(riders, rider_v_pos, col_at, pair_desc.key_words);
         let byte_idx = pair_desc.slots.len().div_ceil(8);
         Some(Self {
             riders: out,
@@ -2324,7 +2308,9 @@ impl<'a> RunRiders<'a> {
         })
     }
 
-    /// Folds every row of `rows` (one run of identical pair keys) into `pair`.
+    /// Folds every row of `rows` (one run of identical record keys) into `pair`:
+    /// a single row through the typed [`HoistedRider::fold_row`], an actual run
+    /// through the range fold [`HoistedRider::fold_rows`].
     ///
     /// # Errors
     ///
@@ -2333,8 +2319,15 @@ impl<'a> RunRiders<'a> {
     pub(super) fn fold_run(&self, rows: Range<usize>, pair: &mut [u64]) -> DataFusionResult<()> {
         let mut valid_word = pair[self.v_off];
         let mut saw_null = false;
+        let single = rows.len() == 1;
         for r in self.riders.iter().flatten() {
-            let (valid, nulls) = r.fold_rows(rows.clone(), pair, valid_word & r.v_bit_mask != 0)?;
+            let was_valid = valid_word & r.v_bit_mask != 0;
+            let (valid, nulls) = if single {
+                let row_valid = r.fold_row(rows.start, pair, was_valid)?;
+                (was_valid || row_valid, !row_valid)
+            } else {
+                r.fold_rows(rows.clone(), pair, was_valid)?
+            };
             if valid {
                 valid_word |= r.v_bit_mask;
             }
@@ -2351,8 +2344,8 @@ impl<'a> RunRiders<'a> {
 /// Distinct argument lane of a [`DictGroupPairTile`].
 #[derive(Clone, Copy)]
 enum DictPairArg<'a> {
-    /// Integer argument read as one canonical word (`true` when signed).
-    Int(ResolvedNumSlice<'a>, bool),
+    /// Integer argument read as one canonical word.
+    Int(ResolvedNumSlice<'a>),
     /// Dictionary argument read as its 128-bit fingerprint.
     Fingerprints(&'a [[u64; 2]]),
 }
@@ -2422,7 +2415,7 @@ impl<'a> DictGroupPairTile<'a> {
                 {
                     return None;
                 }
-                (DictPairArg::Int(values, signed), validity)
+                (DictPairArg::Int(values), validity)
             }
             (
                 DistinctValKind::Bytes,
@@ -2450,8 +2443,9 @@ impl<'a> DictGroupPairTile<'a> {
     }
 
     /// Writes one pair per row of `0..tile_len` into `push`, skipping a row
-    /// whose representative and argument equal the previous row's (its pair
-    /// is identical, so `T1` would absorb it).
+    /// whose raw group code and argument equal the previous row's before any
+    /// fingerprint lookup or pair construction (its pair is identical, so `T1`
+    /// would absorb it).
     ///
     /// # Errors
     ///
@@ -2463,10 +2457,19 @@ impl<'a> DictGroupPairTile<'a> {
         mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
         let mut pair = self.pair.template();
+        let arg_len = 1 + usize::from(matches!(self.arg, DictPairArg::Fingerprints(_)));
         let mut prev = None;
         for row in 0..tile_len {
-            let (group, flags, rep) = if self.validity.is_valid(row) {
-                let code = self.codes[row];
+            let code = self.validity.is_valid(row).then(|| self.codes[row]);
+            let arg = self.arg_validity.is_valid(row).then(|| match self.arg {
+                DictPairArg::Int(values) => [read_int_slice_word(values, row), 0],
+                DictPairArg::Fingerprints(fps) => fps[row],
+            });
+            if prev == Some((code, arg)) {
+                continue;
+            }
+            prev = Some((code, arg));
+            let (group, flags, rep) = if let Some(code) = code {
                 let fp = self.lane.binding().fingerprint(code).ok_or_else(|| {
                     DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
                 })?;
@@ -2481,15 +2484,6 @@ impl<'a> DictGroupPairTile<'a> {
             } else {
                 ([0, 0], 1, MINCODE_NONE)
             };
-            let arg = self.arg_validity.is_valid(row).then(|| match self.arg {
-                DictPairArg::Int(values, signed) => [read_int_slice_word(values, row, signed), 0],
-                DictPairArg::Fingerprints(fps) => fps[row],
-            });
-            if prev == Some((rep, arg)) {
-                continue;
-            }
-            prev = Some((rep, arg));
-            let arg_len = 1 + usize::from(matches!(self.arg, DictPairArg::Fingerprints(_)));
             let arg_words = arg.as_ref().map(|w| &w[..arg_len]);
             self.pair
                 .write(&mut pair, &group, flags, arg_words, &[rep], flags ^ 1);

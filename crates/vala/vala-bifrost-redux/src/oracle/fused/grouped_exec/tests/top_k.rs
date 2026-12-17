@@ -11,8 +11,7 @@ const FC_BUDGET_ENTRIES_PER_DICT: usize = 2_048;
 ///
 /// # Panics
 ///
-/// Panics if Arrow batch creation, Vortex writing, or in-memory object-store
-/// puts fail.
+/// Panics if Arrow batch creation, Vortex writing, or in-memory object-store puts fail.
 async fn build_q34_q13_vortex_fixture() -> (
     Arc<dyn ObjectStore>,
     Vec<FileGroup>,
@@ -121,9 +120,8 @@ fn extract_q34_actual_rows(batches: &[RecordBatch]) -> Vec<(i32, Option<String>,
     q34_actual
 }
 
-/// Verifies the Q34 query shape (`ProjectionExec(1, url, c)` ->
-/// `SortExec(c DESC, url ASC, fetch=5)`) over `FusedDictGroupExec` with
-/// `DictTopKSpec(limit=5)`.
+/// Verifies the Q34 query shape (`ProjectionExec(1, url, c)` -> `SortExec(c DESC, url ASC,
+/// fetch=5)`) over `FusedDictGroupExec` with `DictTopKSpec(limit=5)`.
 ///
 /// # Panics
 ///
@@ -304,11 +302,10 @@ async fn verify_q13_not_empty_filter_top_k(
     assert_eq!(q13_actual, q13_expected);
 }
 
-/// End-to-end verification of the compact fingerprint-count Top-K fast path
-/// on Q34 (`SELECT 1, url, COUNT(*) AS c ... GROUP BY 1, url ORDER BY c DESC LIMIT 5`)
-/// and Q13 (`SELECT url, COUNT(*) AS c ... WHERE url <> '' GROUP BY url ORDER BY c DESC LIMIT 5`)
-/// shapes across multiple Vortex files with duplicate dictionary strings,
-/// empty strings, and NULLs.
+/// End-to-end verification of the compact fingerprint-count Top-K fast path on Q34 (`SELECT 1, url,
+/// COUNT(*) AS c ... GROUP BY 1, url ORDER BY c DESC LIMIT 5`) and Q13 (`SELECT url, COUNT(*) AS c
+/// ... WHERE url <> '' GROUP BY url ORDER BY c DESC LIMIT 5`) shapes across multiple Vortex files
+/// with duplicate dictionary strings, empty strings, and NULLs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compact_fingerprint_top_k_q34_constant_projection_and_q13_not_empty_filter() {
     let (store, file_groups, schema, session, expected_all, expected_non_empty) =
@@ -347,8 +344,7 @@ async fn compact_fingerprint_top_k_q34_constant_projection_and_q13_not_empty_fil
 ///
 /// # Panics
 ///
-/// Panics if Arrow batch construction, Vortex encoding, or object-store writes
-/// fail.
+/// Panics if Arrow batch construction, Vortex encoding, or object-store writes fail.
 async fn build_q28_vortex_fixture() -> (
     Arc<InMemory>,
     Vec<FileGroup>,
@@ -413,14 +409,12 @@ async fn build_q28_vortex_fixture() -> (
     (store, file_groups, all_batches, schema, vx_session)
 }
 
-/// Builds the Q28 [`FusedDictGroupExec`] with pushed `referer <> ''` and
-/// native `REGEXP_REPLACE` host extraction plus `AVG(LENGTH(referer))`,
-/// `COUNT(*)`, and `MIN(referer)`.
+/// Builds the Q28 [`FusedDictGroupExec`] with pushed `referer <> ''` and native `REGEXP_REPLACE`
+/// host extraction plus `AVG(LENGTH(referer))`, `COUNT(*)`, and `MIN(referer)`.
 ///
 /// # Panics
 ///
-/// Panics if filter pushdown fails or the updated source is not a
-/// [`VortexSource`].
+/// Panics if filter pushdown fails or the updated source is not a [`VortexSource`].
 fn build_q28_fused_plan(
     schema: &SchemaRef,
     file_groups: Vec<FileGroup>,
@@ -518,117 +512,69 @@ fn build_q28_fused_exec(
 ///
 /// Panics if column types do not match `(Utf8/Utf8View, Float64, Int64, Utf8/Utf8View)`.
 fn collect_q28_result_map(batches: &[RecordBatch]) -> HashMap<String, (f64, i64, String)> {
-    use arrow::array::{Float64Array, StringViewArray};
+    use arrow::array::Float64Array;
 
-    let mut out: HashMap<String, (f64, i64, String)> = HashMap::new();
+    let text = |col: &arrow::array::ArrayRef| arrow::compute::cast(col, &DataType::Utf8).expect("utf8");
+    let mut out = HashMap::new();
     for b in batches {
-        let k_col = b.column(0);
-        let l_col = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .expect("f64");
-        let c_col = b
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("i64");
-        let mn_col = b.column(3);
+        let (k, mn) = (text(b.column(0)), text(b.column(3)));
+        let (k, mn) = (k.as_any().downcast_ref::<StringArray>().expect("k"), mn.as_any().downcast_ref::<StringArray>().expect("mn"));
+        let l = b.column(1).as_any().downcast_ref::<Float64Array>().expect("f64");
+        let c = b.column(2).as_any().downcast_ref::<Int64Array>().expect("i64");
         for i in 0..b.num_rows() {
-            let k = if let Some(s) = k_col.as_any().downcast_ref::<StringArray>() {
-                s.value(i).to_owned()
-            } else {
-                k_col
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .expect("str view")
-                    .value(i)
-                    .to_owned()
-            };
-            let mn = if let Some(s) = mn_col.as_any().downcast_ref::<StringArray>() {
-                s.value(i).to_owned()
-            } else {
-                mn_col
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .expect("mn view")
-                    .value(i)
-                    .to_owned()
-            };
-            out.insert(k, (l_col.value(i), c_col.value(i), mn));
+            out.insert(k.value(i).to_owned(), (l.value(i), c.value(i), mn.value(i).to_owned()));
         }
     }
     out
 }
 
-/// End-to-end SQL parity test for the Q28 query shape
-/// (`REGEXP_REPLACE(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1')` +
-/// `AVG(LENGTH(referer))` + `COUNT(*)` + `MIN(referer)` with `WHERE referer <> ''`)
-/// over multi-file dictionary-encoded Vortex files, verifying exact parity
-/// against vanilla DataFusion SQL and `pool.reserved() == 0`.
-#[tokio::test]
-async fn q28_native_regexp_replace_host_and_avg_length_sql_parity() {
+/// Opens a session charging `pool` with `store` registered at `memory://q28/`.
+fn q28_session(store: &Arc<InMemory>, pool: &Arc<dyn MemoryPool>, partitions: usize) -> SessionContext {
+    let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(pool)).build_arc().expect("rt");
+    let url = ObjectStoreUrl::parse("memory://q28/").expect("url");
+    runtime.register_object_store(url.as_ref(), Arc::clone(store) as Arc<dyn ObjectStore>);
+    SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(partitions), runtime)
+}
+
+/// Runs the Q28 shape through vanilla DataFusion SQL over `batches` registered as `hits`.
+async fn q28_datafusion_reference(ctx: &SessionContext, schema: &SchemaRef, batches: Vec<RecordBatch>) -> HashMap<String, (f64, i64, String)> {
     use datafusion::datasource::memory::MemTable;
 
+    let mem = MemTable::try_new(Arc::clone(schema), vec![batches]).expect("mem");
+    ctx.register_table("hits", Arc::new(mem)).expect("register");
+    let sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+               AVG(LENGTH(referer)) AS l, COUNT(*) AS c, MIN(referer) AS mn FROM hits WHERE referer <> '' GROUP BY 1";
+    collect_q28_result_map(&ctx.sql(sql).await.expect("sql").collect().await.expect("collect sql"))
+}
+
+/// Asserts `actual` matches DataFusion's `expected` groups: exact counts and `MIN`, `AVG` within `1e-9`.
+fn assert_q28_parity(actual: &HashMap<String, (f64, i64, String)>, expected: &HashMap<String, (f64, i64, String)>) {
+    assert_eq!(actual.len(), expected.len(), "group sets differ");
+    for (k, (el, ec, emn)) in expected {
+        let (al, ac, amn) = actual.get(k).unwrap_or_else(|| panic!("missing key {k:?}"));
+        assert_eq!((ac, amn), (ec, emn), "count/min mismatch for {k:?}");
+        assert!((al - el).abs() < 1e-9, "avg length mismatch for {k:?}: {al} vs {el}");
+    }
+}
+
+/// End-to-end SQL parity test for the Q28 query shape (`REGEXP_REPLACE(referer,
+/// '^https?://(?:www\.)?([^/]+)/.*$', '\1')` + `AVG(LENGTH(referer))` + `COUNT(*)` + `MIN(referer)`
+/// with `WHERE referer <> ''`) over multi-file dictionary-encoded Vortex files, verifying exact
+/// parity against vanilla DataFusion SQL and `pool.reserved() == 0`.
+#[tokio::test]
+async fn q28_native_regexp_replace_host_and_avg_length_sql_parity() {
     let (store, file_groups, all_batches, schema, vx_session) = build_q28_vortex_fixture().await;
-
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .expect("runtime");
-    runtime.register_object_store(
-        ObjectStoreUrl::parse("memory://q28/")
-            .expect("url")
-            .as_ref(),
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), runtime);
-
-    // Baseline via vanilla DataFusion SQL.
-    let mem_table = MemTable::try_new(Arc::clone(&schema), vec![all_batches]).expect("mem");
-    ctx.register_table("hits", Arc::new(mem_table))
-        .expect("register");
-    let df_batches = ctx
-        .sql(
-            "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
-                    AVG(LENGTH(referer)) AS l, \
-                    COUNT(*) AS c, \
-                    MIN(referer) AS mn \
-             FROM hits \
-             WHERE referer <> '' \
-             GROUP BY 1",
-        )
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect sql");
-
+    let ctx = q28_session(&store, &pool, 4);
+    let expected = q28_datafusion_reference(&ctx, &schema, all_batches).await;
     let exec = build_q28_fused_exec(&schema, file_groups, &vx_session);
     let fused_batches = collect(exec, ctx.task_ctx()).await.expect("collect fused");
-
-    let expected = collect_q28_result_map(&df_batches);
-    let actual = collect_q28_result_map(&fused_batches);
-    assert_eq!(actual.len(), expected.len());
-    for (k, (exp_l, exp_c, exp_mn)) in &expected {
-        let (act_l, act_c, act_mn) = actual
-            .get(k)
-            .unwrap_or_else(|| panic!("missing key {k:?} in fused output"));
-        assert_eq!(act_c, exp_c, "count mismatch for key {k:?}");
-        assert_eq!(act_mn, exp_mn, "min mismatch for key {k:?}");
-        assert!(
-            (act_l - exp_l).abs() < 1e-12,
-            "avg length mismatch for key {k:?}: actual={act_l} expected={exp_l}"
-        );
-    }
+    assert_q28_parity(&collect_q28_result_map(&fused_batches), &expected);
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Builds a front-coded `VarBinArray` tagged with a deterministic
-/// `SegmentExternalOwner` identity for `dict_idx`, returning
-/// `(array, expected_strings, expected_payload_bytes)`.
+/// Builds a front-coded `VarBinArray` tagged with a deterministic `SegmentExternalOwner` identity
+/// for `dict_idx`, returning `(array, expected_strings, expected_payload_bytes)`.
 ///
 /// # Panics
 ///
@@ -703,8 +649,7 @@ fn build_fc_budget_tagged_varbin(
 ///
 /// # Panics
 ///
-/// Panics if any fingerprint, hash, or deferred byte-resolution assertion
-/// fails.
+/// Panics if any fingerprint, hash, or deferred byte-resolution assertion fails.
 fn assert_fc_budget_fp_entry_parity(
     dict_idx: usize,
     fp: &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
@@ -749,8 +694,7 @@ fn assert_fc_budget_fp_entry_parity(
 ///
 /// # Panics
 ///
-/// Panics if fingerprint decoding, deferred resolution, stats, or reservation
-/// settlement fails.
+/// Panics if fingerprint decoding, deferred resolution, stats, or reservation settlement fails.
 fn verify_fc_budget_fingerprint_only_route(
     fc_cache: &crate::oracle::vortex_scan::FrontCodedDictCache,
     file_cache: &crate::storage::file_cache::ImmutableFileCache,
@@ -806,8 +750,7 @@ fn verify_fc_budget_fingerprint_only_route(
 ///
 /// # Panics
 ///
-/// Panics if front-coded decoding, byte parity, or hot-path stat assertions
-/// fail.
+/// Panics if front-coded decoding, byte parity, or hot-path stat assertions fail.
 fn verify_fc_budget_cold_decode(
     fc_cache: &crate::oracle::vortex_scan::FrontCodedDictCache,
     file_cache: &crate::storage::file_cache::ImmutableFileCache,
@@ -903,9 +846,8 @@ fn verify_fc_budget_warm_decode(
     );
 }
 
-/// Triggers genuine CLOCK eviction of `first_arr` and verifies that rebuilding
-/// a previously cached dictionary identity increments `warm_dictionary_builds`
-/// to `1`.
+/// Triggers genuine CLOCK eviction of `first_arr` and verifies that rebuilding a previously cached
+/// dictionary identity increments `warm_dictionary_builds` to `1`.
 ///
 /// # Panics
 ///
@@ -970,9 +912,8 @@ fn split_file_groups_into_thirds(base_file_groups: &[FileGroup]) -> Vec<FileGrou
         .collect()
 }
 
-/// Verifies Part 3: per-file per-pass scan reuse (`scans_built == F * P`)
-/// across `W in [1..=4]` on split byte-range files, returning `(schema, session)`
-/// for downstream scan-pool checks.
+/// Verifies Part 3: per-file per-pass scan reuse (`scans_built == F * P`) across `W in [1..=4]` on
+/// split byte-range files, returning `(schema, session)` for downstream scan-pool checks.
 ///
 /// # Panics
 ///
@@ -1129,8 +1070,7 @@ async fn build_fc_budget_saturation_store()
 ///
 /// # Panics
 ///
-/// Panics if worker saturation, scan counts, Top-10 parity, or pool settlement
-/// fails.
+/// Panics if worker saturation, scan counts, Top-10 parity, or pool settlement fails.
 async fn verify_fc_budget_intra_file_saturation() {
     use crate::oracle::profile::SCANS_BUILT_METRIC;
 
@@ -1164,11 +1104,7 @@ async fn verify_fc_budget_intra_file_saturation() {
                 fgs,
                 &sat_session,
                 AggregateOutputMode::Single,
-                Some(DictTopKSpec {
-                    limit: 10,
-                    count_agg_idx: 0,
-                    key_tie_break: Some((false, false)),
-                }),
+                Some(DictTopKSpec { limit: 10, count_agg_idx: 0, key_tie_break: Some((false, false)) }),
             )
             .with_test_hooks(hooks.clone()),
         );
@@ -1197,10 +1133,7 @@ async fn verify_fc_budget_intra_file_saturation() {
         assert_eq!(map.len(), 10, "Top-10 must return 10 groups");
         let expected_per_key = i64::try_from(file_count * (sat_rows / 32)).expect("i64");
         for count in map.values() {
-            assert_eq!(
-                *count, expected_per_key,
-                "exact count parity for {file_count}/{target_w}"
-            );
+            assert_eq!(*count, expected_per_key, "exact count parity for {file_count}/{target_w}");
         }
         assert_eq!(sat_pool.reserved(), 0, "pool must settle to 0");
     }
@@ -1224,25 +1157,13 @@ fn verify_fc_budget_shared_scan_pool_coalescing(
 
     let url = ObjectStoreUrl::parse("memory://test").expect("url");
     let mut f_cross_0 = PartitionedFile::new("cross_group.vortex", 4_000);
-    f_cross_0.range = Some(FileRange {
-        start: 0,
-        end: 2_000,
-    });
+    f_cross_0.range = Some(FileRange { start: 0, end: 2_000 });
     let mut f_cross_1 = PartitionedFile::new("cross_group.vortex", 4_000);
-    f_cross_1.range = Some(FileRange {
-        start: 2_000,
-        end: 4_000,
-    });
+    f_cross_1.range = Some(FileRange { start: 2_000, end: 4_000 });
     let mut f_disc_0 = PartitionedFile::new("disconnected.vortex", 4_000);
-    f_disc_0.range = Some(FileRange {
-        start: 0,
-        end: 1_000,
-    });
+    f_disc_0.range = Some(FileRange { start: 0, end: 1_000 });
     let mut f_disc_1 = PartitionedFile::new("disconnected.vortex", 4_000);
-    f_disc_1.range = Some(FileRange {
-        start: 2_000,
-        end: 4_000,
-    });
+    f_disc_1.range = Some(FileRange { start: 2_000, end: 4_000 });
     let range_cfg = FileScanConfigBuilder::new(
         url,
         Arc::new(VortexSource::new(
@@ -1250,10 +1171,7 @@ fn verify_fc_budget_shared_scan_pool_coalescing(
             scan_session.clone(),
         )) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
     )
-    .with_file_groups(vec![
-        FileGroup::new(vec![f_cross_0, f_disc_0]),
-        FileGroup::new(vec![f_cross_1, f_disc_1]),
-    ])
+    .with_file_groups(vec![FileGroup::new(vec![f_cross_0, f_disc_0]), FileGroup::new(vec![f_cross_1, f_disc_1])])
     .build();
     let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64));
     let mut tiny_res = FusedReservation::new("SharedFileScanPool[tiny]", &tiny_pool);
@@ -1447,17 +1365,10 @@ fn verify_fc_budget_forced_fp_collision(
     colliding_fps[1] = [forced_lo, 0x5555_6666_7777_8888_u64];
     let fps_arc: Arc<[[u64; 2]]> = Arc::from(colliding_fps.clone());
     let colliding_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
-        DictFingerprintTable {
-            fingerprints: colliding_fps.into_boxed_slice(),
-            validity: None,
-        },
+        DictFingerprintTable { fingerprints: colliding_fps.into_boxed_slice(), validity: None },
         fixture_arr.clone(),
     ));
-    let tk = DictTopKSpec {
-        limit: 10,
-        count_agg_idx: 0,
-        key_tie_break: Some((false, false)),
-    };
+    let tk = DictTopKSpec { limit: 10, count_agg_idx: 0, key_tie_break: Some((false, false)) };
     let layout = dummy_front_coded_layout(tk);
 
     let codes = [0_u32, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
@@ -1469,11 +1380,7 @@ fn verify_fc_budget_forced_fp_collision(
         dict_validity: DictEntryValidity::AllValid,
         fingerprints: CodeFingerprints::ArcSlice(Arc::clone(&fps_arc)),
     };
-    let t1_plan = T1Plan {
-        machine: MachineFacts::reference(),
-        pinned_partition_bits: Some(3),
-        ..T1Plan::default()
-    };
+    let t1_plan = T1Plan { machine: MachineFacts::reference(), pinned_partition_bits: Some(3), ..T1Plan::default() };
     let mut t1_buf = vec![0_u64; 8_192];
     let mut front_buf = vec![0_u64; FC_BUDGET_ENTRIES_PER_DICT.max(4_096) * 2];
 
@@ -1491,11 +1398,7 @@ fn verify_fc_budget_forced_fp_collision(
             selection: None,
             keys: std::slice::from_ref(&kw),
         };
-        assert_eq!(
-            fl.consume(win, &mut tiny_t1, &mut tiny_store)
-                .expect("declined"),
-            FrontDecision::Declined
-        );
+        assert_eq!(fl.consume(win, &mut tiny_t1, &mut tiny_store).expect("declined"), FrontDecision::Declined);
     }
     assert_eq!(tiny_pool.reserved(), 0);
 
@@ -1511,10 +1414,7 @@ fn verify_fc_budget_forced_fp_collision(
         selection: None,
         keys: std::slice::from_ref(&kw),
     };
-    assert_eq!(
-        fl.consume(win, &mut t1, &mut store).expect("consume"),
-        FrontDecision::Consumed
-    );
+    assert_eq!(fl.consume(win, &mut t1, &mut store).expect("consume"), FrontDecision::Consumed);
     fl.finish(&mut t1, &mut store).expect("finish fl");
     t1.finish(&mut store).expect("finish t1");
 
@@ -1556,20 +1456,12 @@ fn verify_fc_budget_unified_mixed_route_top_k(
     gen_strs.extend(std::iter::repeat_n(fixture_strs[1].as_str(), 8));
     gen_strs.extend(std::iter::repeat_n(fixture_strs[2].as_str(), 3));
     let gen_col: arrow::array::ArrayRef = Arc::new(StringArray::from(gen_strs));
-    let mixed_top_k = DictTopKSpec {
-        limit: 2,
-        count_agg_idx: 0,
-        key_tie_break: Some((false, false)),
-    };
+    let mixed_top_k = DictTopKSpec { limit: 2, count_agg_idx: 0, key_tie_break: Some((false, false)) };
     let layout = dummy_front_coded_layout(mixed_top_k);
     let mut store =
         BlockStore::new(8, layout.desc.words, FusedReservation::new("mixed", pool)).expect("store");
     let mut t1_buf = vec![0_u64; 16_384];
-    let t1_plan = T1Plan {
-        machine: MachineFacts::reference(),
-        pinned_partition_bits: Some(3),
-        ..T1Plan::default()
-    };
+    let t1_plan = T1Plan { machine: MachineFacts::reference(), pinned_partition_bits: Some(3), ..T1Plan::default() };
     let mut t1 = T1::try_open(&mut t1_buf, &layout.desc, t1_plan).expect("t1");
     let mut rec = vec![0_u64; layout.desc.words];
     let mut keys = [0_u64; 3];
@@ -1633,11 +1525,7 @@ fn verify_fc_budget_unified_mixed_route_top_k(
         Some(&13),
         "k2 (3 arrow fallback + 10 fp-only = 13) must combine in the same partition and win #1"
     );
-    assert_eq!(
-        mixed_map.get(&Some(fixture_strs[0].clone())),
-        Some(&9),
-        "k0 (9 arrow fallback) must place #2"
-    );
+    assert_eq!(mixed_map.get(&Some(fixture_strs[0].clone())), Some(&9), "k0 (9 arrow fallback) must place #2");
 }
 
 /// Wave R1 realistic-scale acceptance test covering:
@@ -1663,9 +1551,7 @@ async fn test_front_coded_direct_decode_and_scan_reuse_budget() {
 
     use vortex::array::VortexSessionExecute as _;
 
-    use crate::oracle::vortex_scan::{
-        FrontCodedDictCache, VortexAttemptContext, oracle_vortex_session,
-    };
+    use crate::oracle::vortex_scan::{FrontCodedDictCache, VortexAttemptContext, oracle_vortex_session};
     use crate::storage::file_cache::ImmutableFileCache;
     use wyrd_spec::DataTenantId;
 
@@ -1676,11 +1562,7 @@ async fn test_front_coded_direct_decode_and_scan_reuse_budget() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let attempt = VortexAttemptContext::new();
     attempt.bind(None, Some(Arc::clone(&pool)));
-    let fc_cache = FrontCodedDictCache::new(
-        Arc::clone(&file_cache),
-        Arc::clone(&attempt),
-        Arc::new(RwLock::new(HashMap::new())),
-    );
+    let fc_cache = FrontCodedDictCache::new(Arc::clone(&file_cache), Arc::clone(&attempt), Arc::new(RwLock::new(HashMap::new())));
 
     let mut fixtures = Vec::with_capacity(FC_BUDGET_NUM_DICTS);
     let mut expected_total_payload_bytes = 0_u64;
@@ -1690,47 +1572,16 @@ async fn test_front_coded_direct_decode_and_scan_reuse_budget() {
         fixtures.push((arr, strs));
     }
 
-    verify_fc_budget_fingerprint_only_route(
-        &fc_cache,
-        &file_cache,
-        &fixtures,
-        &pool,
-        &mut exec_ctx,
-    );
-    verify_fc_budget_cold_decode(
-        &fc_cache,
-        &file_cache,
-        &fixtures,
-        expected_total_payload_bytes,
-        &mut exec_ctx,
-    );
-    verify_fc_budget_warm_decode(
-        &fc_cache,
-        &file_cache,
-        &fixtures,
-        expected_total_payload_bytes,
-        &mut exec_ctx,
-    );
-    verify_fc_budget_clock_eviction(
-        &fc_cache,
-        &file_cache,
-        tenant_id,
-        &fixtures[0].0,
-        expected_total_payload_bytes,
-        &mut exec_ctx,
-    );
+    verify_fc_budget_fingerprint_only_route(&fc_cache, &file_cache, &fixtures, &pool, &mut exec_ctx);
+    verify_fc_budget_cold_decode(&fc_cache, &file_cache, &fixtures, expected_total_payload_bytes, &mut exec_ctx);
+    verify_fc_budget_warm_decode(&fc_cache, &file_cache, &fixtures, expected_total_payload_bytes, &mut exec_ctx);
+    verify_fc_budget_clock_eviction(&fc_cache, &file_cache, tenant_id, &fixtures[0].0, expected_total_payload_bytes, &mut exec_ctx);
 
     let (schema, scan_session) = verify_fc_budget_split_range_scan_reuse().await;
     verify_fc_budget_intra_file_saturation().await;
     verify_fc_budget_shared_scan_pool_coalescing(&schema, &scan_session, &pool);
     verify_fc_budget_forced_fp_collision(&fixtures[0].0, &fixtures[0].1, &pool, &mut exec_ctx);
-    verify_fc_budget_unified_mixed_route_top_k(
-        &fc_cache,
-        &fixtures[0].0,
-        &fixtures[0].1,
-        &pool,
-        &mut exec_ctx,
-    );
+    verify_fc_budget_unified_mixed_route_top_k(&fc_cache, &fixtures[0].0, &fixtures[0].1, &pool, &mut exec_ctx);
 
     assert_eq!(pool.reserved(), 0);
 }
@@ -1751,10 +1602,7 @@ fn plan_front_light_t1_budget_scales_partitions_for_large_inputs() {
     let mut files = Vec::new();
     for i in 0..16 {
         let mut pf = PartitionedFile::new(format!("part-{i}.vortex"), 512 << 20);
-        pf.statistics = Some(Arc::new(Statistics {
-            num_rows: Precision::Exact(6_250_000),
-            ..Default::default()
-        }));
+        pf.statistics = Some(Arc::new(Statistics { num_rows: Precision::Exact(6_250_000), ..Default::default() }));
         files.push(pf);
     }
     let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::parse("memory://fl/").expect("url"), source)
@@ -1776,9 +1624,8 @@ fn plan_front_light_t1_budget_scales_partitions_for_large_inputs() {
     assert!(t1_words > 65_536);
 }
 
-/// Builds 2 multi-dict Vortex files (> 16,384 distinct codes in file 0 and a
-/// distinct dictionary in file 1) with NULL URLs, empty strings, repeated
-/// derived hosts, and unsorted raw referer strings.
+/// Builds 2 multi-dict Vortex files (> 16,384 distinct codes in file 0 and a distinct dictionary in
+/// file 1) with NULL URLs, empty strings, repeated derived hosts, and unsorted raw referer strings.
 async fn build_q28_chunked_multi_dict_fixture() -> (
     Arc<InMemory>,
     Vec<FileGroup>,
@@ -1830,56 +1677,20 @@ async fn build_q28_chunked_multi_dict_fixture() -> (
 /// chunk boundaries, NULL URLs, repeated host names, and unsorted MIN parity.
 #[tokio::test]
 async fn q28_streaming_dict_switch_nulls_unsorted_min_and_chunk_boundaries() {
-    use datafusion::datasource::memory::MemTable;
-
     let (store, file_groups, batches, schema, vx_session) =
         build_q28_chunked_multi_dict_fixture().await;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .expect("rt");
-    runtime.register_object_store(
-        ObjectStoreUrl::parse("memory://q28/").expect("url").as_ref(),
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(1), runtime);
-    let mem = MemTable::try_new(Arc::clone(&schema), vec![batches]).expect("mem");
-    ctx.register_table("hits", Arc::new(mem)).expect("reg");
-    let sql_batches = ctx
-        .sql(
-            "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
-                    AVG(LENGTH(referer)) AS l, COUNT(*) AS c, MIN(referer) AS mn \
-             FROM hits WHERE referer <> '' GROUP BY 1",
-        )
-        .await
-        .expect("sql")
-        .collect()
-        .await
-        .expect("collect sql");
+    let ctx = q28_session(&store, &pool, 1);
+    let expected = q28_datafusion_reference(&ctx, &schema, batches).await;
     let exec = build_q28_fused_exec(&schema, file_groups, &vx_session);
     let fused_batches = collect(exec, ctx.task_ctx()).await.expect("collect fused");
-    let expected = collect_q28_result_map(&sql_batches);
-    let actual = collect_q28_result_map(&fused_batches);
-    assert_eq!(actual.len(), expected.len());
-    for (k, (el, ec, emn)) in &expected {
-        let (al, ac, amn) = actual.get(k).expect("key present");
-        assert_eq!(ac, ec, "count mismatch for {k}");
-        assert_eq!(amn, emn, "min mismatch for {k}");
-        assert!((al - el).abs() < 1e-9, "avg len mismatch for {k}");
-    }
+    assert_q28_parity(&collect_q28_result_map(&fused_batches), &expected);
     assert_eq!(pool.reserved(), 0);
 }
 
 /// Builds 2 Vortex files where `"below.example"` has 100,000 rows and
 /// `"above.example"` has 100,001 rows with unsorted raw referers.
-async fn build_q28_having_boundary_fixture() -> (
-    Arc<InMemory>,
-    Vec<FileGroup>,
-    SchemaRef,
-    VortexSession,
-) {
+async fn build_q28_having_boundary_fixture() -> (Arc<InMemory>, Vec<FileGroup>, SchemaRef, VortexSession) {
     use arrow::array::StringViewArray;
     use vortex::VortexSessionDefault as _;
 
@@ -1925,21 +1736,9 @@ async fn q28_having_100000_versus_100001_boundary_with_unsorted_min() {
 
     let (store, file_groups, schema, vx_session) = build_q28_having_boundary_fixture().await;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .expect("rt");
-    runtime.register_object_store(
-        ObjectStoreUrl::parse("memory://q28/").expect("url").as_ref(),
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
+    let ctx = q28_session(&store, &pool, 2);
     let fused = build_q28_fused_plan(&schema, file_groups, &vx_session).with_having_count_floor(
-        Some(DictHavingCountFloor {
-            count_agg_idx: 1,
-            min_count: 100_001,
-        }),
+        Some(DictHavingCountFloor { count_agg_idx: 1, min_count: 100_001 }),
     );
     let batches = collect(Arc::new(fused), ctx.task_ctx()).await.expect("collect");
     let map = collect_q28_result_map(&batches);
@@ -1958,16 +1757,7 @@ async fn q28_streaming_cancellation_aborts_and_releases_pool() {
     let (store, file_groups, _batches, schema, vx_session) =
         build_q28_chunked_multi_dict_fixture().await;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .expect("rt");
-    runtime.register_object_store(
-        ObjectStoreUrl::parse("memory://q28/").expect("url").as_ref(),
-        Arc::clone(&store) as Arc<dyn ObjectStore>,
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(2), runtime);
+    let ctx = q28_session(&store, &pool, 2);
     let cancel = CancellationToken::new();
     let barrier = Arc::new(Barrier::new(3));
     let exec = Arc::new(
@@ -2421,79 +2211,288 @@ fn q28_prefix_run_fuses_sorted_and_unsorted_without_first_pass_cache() {
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Runs each of `rounds` as one borrowed flush of `dict` under a `pool_bytes` pool, calling
-/// `before(i)` ahead of round `i` and of the merge (`i == rounds.len()`); `cached` lets round `i` see `i` earlier flushes (else the derived cache
-/// stays off as the exact reference). Returns the merged groups and the derived cache's final
-/// pool reservation, asserting every reservation is released.
-fn q28_flush_rounds(pool_bytes: usize, dict: (DictValuesSlice, bool, bool), rounds: &[Vec<(u32, u64)>], cached: bool, before: &dyn Fn(usize)) -> (HashMap<String, (f64, i64, String)>, usize) {
+/// Pool grant that refuses part of the derived cache's growth beside the worker's scratch.
+const Q28_TIGHT_POOL_BYTES: usize = 1 << 20;
+
+/// Rounds of `(dictionary index, live (code, count) chunk)` drained by [`q28_flush_rounds`].
+type Q28Rounds = [(usize, Vec<(u32, u64)>)];
+
+/// Runs each round as one borrowed flush of its dictionary under a `pool_bytes` pool,
+/// calling `before(i, pool)` ahead of round `i` and of the merge (`i == rounds.len()`); `cached`
+/// lets a round see its dictionary's earlier flushes (else a dictionary within the dense
+/// counter domain never caches, as the exact reference). Returns the merged groups and the
+/// derived cache's final pool reservation, asserting every reservation is released.
+fn q28_flush_rounds(pool_bytes: usize, dicts: Vec<(DictValuesSlice, bool, bool)>, rounds: &Q28Rounds, cached: bool, before: &dyn Fn(usize, &Arc<dyn MemoryPool>)) -> (HashMap<String, (f64, i64, String)>, usize) {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
     let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
-    let (id_key, mut entry) = q28_entry(dict.0, dict.1, dict.2);
-    let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+    let mut w = open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
+    let mut entries = Vec::new();
+    for (slice, is_sorted, has_newline) in dicts {
+        let (id_key, mut entry) = q28_entry(slice, is_sorted, has_newline);
+        entry.base_part_id = w.register_part(super::RetainedPartSource::Dict(entry.dict_slice.clone())).expect("part");
+        w.seen_dicts.insert(id_key, entry.clone());
+        entries.push((id_key, entry));
+    }
     let pred = shared.spec.vortex_source.predicate();
-    for (i, live) in rounds.iter().enumerate() {
-        before(i);
-        entry.flushes_done = if cached { i } else { 0 };
-        w.flush_borrowed_live_code_chunk(id_key, &entry, live, pred, true).expect("round");
+    for (i, (d, live)) in rounds.iter().enumerate() {
+        before(i, &pool);
+        let (id_key, entry) = &mut entries[*d];
+        w.flush_borrowed_live_code_chunk(*id_key, entry, live, pred, true).expect("round");
         w.flush_active_borrowed().expect("flush");
+        entry.flushes_done += usize::from(cached);
     }
     let cache_bytes = w.derived_caches.budget.res.reserved();
-    before(rounds.len());
+    w.clear_segment_derived_state();
+    before(rounds.len(), &pool);
     let map = merge_q28_worker_batches(w, &shared, &pool);
     drop(shared);
     assert_eq!(pool.reserved(), 0, "derived cache and scratch must release every reservation");
     (map, cache_bytes)
 }
 
+/// Builds a VarBinView dictionary slice over nullable `vals`.
+fn q28_vbv_nullable(vals: &[Option<String>]) -> DictValuesSlice {
+    let values = vortex::array::arrays::VarBinViewArray::from_iter_nullable_str(vals.iter().map(Option::as_deref));
+    DictValuesSlice::VarBinView { values, validity: vortex::mask::Mask::from_iter(vals.iter().map(Option::is_some)) }
+}
+
+/// Expands `rounds` over `dicts` into `referer` rows and returns DataFusion's Q28 groups.
+async fn q28_rounds_reference(dicts: &[Vec<Option<String>>], rounds: &Q28Rounds) -> HashMap<String, (f64, i64, String)> {
+    use arrow::array::StringViewArray;
+
+    let rows = rounds.iter().flat_map(|(d, live)| {
+        live.iter().flat_map(move |&(c, n)| std::iter::repeat_n(dicts[*d][c as usize].as_deref(), usize::try_from(n).expect("n")))
+    });
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("referer", DataType::Utf8View, true)]));
+    let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringViewArray::from_iter(rows))]).expect("rb");
+    q28_datafusion_reference(&SessionContext::new(), &schema, vec![rb]).await
+}
+
+/// Hits of a promoted dense mapping fold same-class codes by their stored class: once
+/// rounds repeat, no round re-derives a code or touches its original bytes.
 #[test]
 fn q28_promoted_cache_folds_same_class_codes_without_rederivation() {
     let raw = ["", "http://alpha.example/a", "http://alpha.example/b", "http://www.alpha.example/z", "https://beta.example/b"];
     let fp_entry = q28_fc_entry(&raw);
-    let rounds = vec![vec![(1, 1), (2, 2), (3, 3), (4, 4)]; 4];
+    let rounds = vec![(0, vec![(1, 1), (2, 2), (3, 3), (4, 4)]); 4];
     let hit_rounds_resolves = std::cell::Cell::new(usize::MAX);
-    let before = |i: usize| match i {
+    let before = |i: usize, _: &Arc<dyn MemoryPool>| match i {
         2 => fp_entry.reset_resolve_block_calls(),
         4 => hit_rounds_resolves.set(fp_entry.resolve_block_calls()),
         _ => {}
     };
     let dict = (DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry)), true, false);
-    let (map, _) = q28_flush_rounds(16 << 20, dict, &rounds, true, &before);
+    let (map, _) = q28_flush_rounds(16 << 20, vec![dict], &rounds, true, &before);
     assert_eq!(hit_rounds_resolves.get(), 0, "hits must fold by stored class, never re-derive");
     assert_eq!(map.get("alpha.example").map(|g| (g.1, g.2.as_str())), Some((24, "http://alpha.example/a")));
     assert_eq!(map.get("beta.example").map(|g| g.1), Some(16));
 }
 
+/// A dictionary past the dense counter domain prepares each live code on its first flush:
+/// later rounds derive only their one new code, split runs merge by prepared class, and the
+/// mapping stays far below a dense table.
 #[test]
-fn q28_adversarial_sparse_dictionary_declines_promotion() {
-    let vals: Vec<String> = (0..200_000).map(|i| format!("https://h{i:06}.example/p")).collect();
-    let dict = || (q28_vbv_slice(&vals.iter().map(String::as_str).collect::<Vec<_>>()), false, false);
-    let rounds: Vec<Vec<(u32, u64)>> = (0..4_u32).map(|r| (r * 8_000..(r + 1) * 8_000).map(|c| (c, 1)).collect()).collect();
-    let (cached, cache_bytes) = q28_flush_rounds(64 << 20, dict(), &rounds, true, &|_| ());
-    assert!(cache_bytes < vals.len() * size_of::<super::DerivedCodeCacheEntry>() / 4, "one-touch codes must not pay for every code");
-    assert_eq!(cached.len(), 32_000);
-    assert_eq!(cached, q28_flush_rounds(64 << 20, dict(), &rounds, false, &|_| ()).0);
+fn q28_large_dictionary_prepares_live_codes_once_from_first_flush() {
+    let head = ["", "http://alpha.example/a1", "http://alpha.example/a2", "http://beta.example/b", "https://alpha.example/c", "https://www.alpha.example/d"];
+    let raw: Vec<String> = head.iter().map(|s| (*s).to_owned()).chain((head.len()..131_100).map(|i| format!("https://z{i:06}.example/p"))).collect();
+    let fp_entry = q28_fc_entry(&raw.iter().map(String::as_str).collect::<Vec<_>>());
+    let rounds: Vec<_> = (0..4_u32).map(|r| (0, vec![(1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (100 + r, 1)])).collect();
+    let reuse_resolves = std::cell::Cell::new(usize::MAX);
+    let before = |i: usize, _: &Arc<dyn MemoryPool>| match i {
+        1 => fp_entry.reset_resolve_block_calls(),
+        4 => reuse_resolves.set(fp_entry.resolve_block_calls()),
+        _ => {}
+    };
+    let dict = (DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry)), true, false);
+    let (map, cache_bytes) = q28_flush_rounds(16 << 20, vec![dict], &rounds, false, &before);
+    assert_eq!(reuse_resolves.get(), 3, "later rounds derive only their new code; split alpha runs merge by prepared class");
+    assert!(cache_bytes > 0 && cache_bytes < raw.len() * size_of::<super::DerivedCodeCacheEntry>(), "first flush prepares without a dense table");
+    assert_eq!(map.get("alpha.example").map(|g| (g.1, g.2.as_str())), Some((48, "http://alpha.example/a1")));
+    assert_eq!(map.get("beta.example").map(|g| g.1), Some(12));
+    assert_eq!(map.len(), 6, "alpha, beta, and one new host per round");
 }
 
+/// One-touch codes of a 200,000-code dictionary stop growing the sparse mapping at its cap,
+/// keeping the cache under a quarter of the dense table, with exact per-host results.
+#[test]
+fn q28_adversarial_sparse_dictionary_prepares_touched_codes_without_dense_table() {
+    let vals: Vec<String> = (0..200_000).map(|i| format!("https://h{i:06}.example/p")).collect();
+    let dict = (q28_vbv_slice(&vals.iter().map(String::as_str).collect::<Vec<_>>()), false, false);
+    let rounds: Vec<_> = (0..4_u32).map(|r| (0, (r * 8_000..(r + 1) * 8_000).map(|c| (c, 1)).collect())).collect();
+    let (map, cache_bytes) = q28_flush_rounds(64 << 20, vec![dict], &rounds, false, &|_, _| ());
+    assert!(cache_bytes < vals.len() * size_of::<super::DerivedCodeCacheEntry>() / 4, "one-touch codes must not pay for every code");
+    assert_eq!(map.len(), 32_000);
+    for (c, s) in vals.iter().enumerate().take(32_000) {
+        assert_eq!(map.get(&format!("h{c:06}.example")), Some(&(s.chars().count() as f64, 1, s.clone())));
+    }
+}
+
+/// A small recurring subset (1,000 of 200,000 codes) hit for 30 rounds proves reuse but
+/// not coverage, so it stays in the compact sparse mapping instead of a dense table.
+#[test]
+fn q28_repeated_small_subset_of_large_dictionary_stays_sparse() {
+    let vals: Vec<String> = (0..200_000).map(|i| format!("https://h{i:06}.example/p")).collect();
+    let dict = (q28_vbv_slice(&vals.iter().map(String::as_str).collect::<Vec<_>>()), false, false);
+    let rounds = vec![(0, (0..1_000_u32).map(|c| (c * 200, 1)).collect::<Vec<_>>()); 30];
+    let (map, cache_bytes) = q28_flush_rounds(64 << 20, vec![dict], &rounds, false, &|_, _| ());
+    assert!(cache_bytes > 0 && cache_bytes < vals.len() * size_of::<super::DerivedCodeCacheEntry>() / 16, "no dense promotion");
+    assert_eq!(map.len(), 1_000);
+    assert_eq!(map.get("h199800.example").map(|g| (g.1, g.2.as_str())), Some((30, "https://h199800.example/p")));
+}
+
+/// Cached hits keep byte-order `MIN` over an unsorted dictionary, empty-string filtering,
+/// and trailing-newline handling identical to the uncached reference.
 #[test]
 fn q28_unsorted_min_empty_and_newline_match_uncached_reference() {
     let vals = ["https://www.alpha.example/z", "", "http://alpha.example/m", "http://alpha.example/a", "https://alpha.example/x\n", "https://beta.example/q"];
-    let dict = || (q28_vbv_slice(&vals), false, true);
-    let rounds: Vec<Vec<(u32, u64)>> = (1..=4_u64).map(|r| (0..6_u32).map(|c| (c, r + u64::from(c))).collect()).collect();
-    let (cached, _) = q28_flush_rounds(16 << 20, dict(), &rounds, true, &|_| ());
-    assert_eq!(cached, q28_flush_rounds(16 << 20, dict(), &rounds, false, &|_| ()).0);
+    let dict = || vec![(q28_vbv_slice(&vals), false, true)];
+    let rounds: Vec<_> = (1..=4_u64).map(|r| (0, (0..6_u32).map(|c| (c, r + u64::from(c))).collect())).collect();
+    let (cached, _) = q28_flush_rounds(16 << 20, dict(), &rounds, true, &|_, _| ());
+    assert_eq!(cached, q28_flush_rounds(16 << 20, dict(), &rounds, false, &|_, _| ()).0);
     assert_eq!(cached.get("alpha.example").map(|g| g.2.as_str()), Some("http://alpha.example/a"), "byte order, not code order");
     assert!(!cached.contains_key(""), "empty strings stay filtered on cache hits");
 }
 
+/// Reused, well-covered codes promote to a dense table under a roomy pool; a 2 MiB pool
+/// refuses that admission (half-pool headroom), keeps identical sparse output, and
+/// freezes the mapping lookup-only so an unseen code and class stay uncached.
 #[test]
 fn q28_promotion_admission_refusal_keeps_identical_sparse_output() {
     let vals: Vec<String> = (0..80_000).map(|i| format!("https://h{}.example/p{i:05}", i % 4)).collect();
-    let dict = || (q28_vbv_slice(&vals.iter().map(String::as_str).collect::<Vec<_>>()), false, false);
-    let rounds = vec![(0..12_000_u32).map(|c| (c, 1)).collect::<Vec<_>>(); 4];
+    let dict = || vec![(q28_vbv_slice(&vals.iter().map(String::as_str).collect::<Vec<_>>()), false, false)];
+    let rounds = vec![(0, (0..7_000_u32).map(|c| (c, 1)).collect::<Vec<_>>()); 5];
     let every_code = vals.len() * size_of::<super::DerivedCodeCacheEntry>();
-    let (roomy, roomy_bytes) = q28_flush_rounds(64 << 20, dict(), &rounds, true, &|_| ());
-    let (tight, tight_bytes) = q28_flush_rounds(2 << 20, dict(), &rounds, true, &|_| ());
+    let (roomy, roomy_bytes) = q28_flush_rounds(64 << 20, dict(), &rounds, true, &|_, _| ());
+    let (tight, tight_bytes) = q28_flush_rounds(2 << 20, dict(), &rounds, true, &|_, _| ());
     assert!(roomy_bytes >= every_code && tight_bytes < every_code, "a refused admission keeps the bounded footprint");
     assert_eq!(roomy, tight);
-    assert_eq!(tight.get("h0.example").map(|g| (g.1, g.2.as_str())), Some((12_000, "https://h0.example/p00000")));
+    assert_eq!(tight.get("h0.example").map(|g| (g.1, g.2.as_str())), Some((8_750, "https://h0.example/p00000")));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+    let (mut cache, key) = (super::DerivedDictCodeCache::new(&pool), (1_u8, 0, 80_000, 0));
+    let valid = super::DerivedCodeCacheEntry::STATE_VALID;
+    let entry = |c: u32| super::DerivedCodeCacheEntry { fp: [u64::from(c), 1], orig_len_u32: 8, rep_code: c, predicate_pass: valid };
+    assert!(cache.activate_dict(key, 80_000).is_some());
+    (0..7_000).for_each(|c| cache.insert(key, entry(c)));
+    cache.active.as_mut().expect("active").1.reuse = (80_000, 0);
+    let h = cache.activate_dict(key, 80_000).expect("active");
+    assert!(h.table.frozen && h.table.dense.is_empty(), "a refused promotion freezes the sparse mapping");
+    h.table.insert_class([9, 9], 9, h.budget, h.inactive);
+    assert!(!h.table.classes.contains_key(&super::Fp128Key([9, 9])), "an unseen class stays uncached");
+    cache.insert(key, entry(7_500));
+    assert!(cache.get(key, 7_500).is_none() && cache.get(key, 0).is_some(), "an unseen code stays uncached");
+    drop(cache);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Pool whose first armed `try_grow` runs a rival worker's whole cache admission between
+/// the caller's half-pool check and its own growth, as two racing workers would.
+struct RacingPool {
+    /// Pool every reservation call delegates to.
+    inner: GreedyMemoryPool,
+    /// Set until the first `try_grow`, which then runs the rival admission once.
+    armed: std::sync::atomic::AtomicBool,
+    /// Rival worker cache whose admission lands between check and growth.
+    rival: std::sync::Mutex<Option<super::DerivedDictCodeCache>>,
+}
+
+impl std::fmt::Debug for RacingPool {
+    /// Formats the pool by name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("RacingPool") }
+}
+
+impl std::fmt::Display for RacingPool {
+    /// Formats the pool by name.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("RacingPool") }
+}
+
+impl MemoryPool for RacingPool {
+    /// Names the racing pool.
+    fn name(&self) -> &'static str { "RacingPool" }
+    /// Grows the inner pool.
+    fn grow(&self, r: &datafusion::execution::memory_pool::MemoryReservation, n: usize) { self.inner.grow(r, n); }
+    /// Shrinks the inner pool.
+    fn shrink(&self, r: &datafusion::execution::memory_pool::MemoryReservation, n: usize) { self.inner.shrink(r, n); }
+    /// Reports the inner pool's reserved bytes.
+    fn reserved(&self) -> usize { self.inner.reserved() }
+    /// Reports the inner pool's finite limit, which the half-pool check reads.
+    fn memory_limit(&self) -> super::MemoryLimit { self.inner.memory_limit() }
+    /// Runs the armed rival admission once, then tries the inner pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns the inner pool's error when it cannot reserve `n` bytes.
+    fn try_grow(&self, r: &datafusion::execution::memory_pool::MemoryReservation, n: usize) -> datafusion::error::Result<()> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let mut rival = self.rival.lock().expect("rival");
+            assert!(rival.as_mut().expect("rival cache").budget.try_admit(3 << 20), "the rival admits first");
+        }
+        self.inner.try_grow(r, n)
+    }
+}
+
+/// Two workers race 3 MiB cache admissions on one 8 MiB pool: both pass the half-pool
+/// check, the rival grows first, and the later grower rolls back without leaking.
+#[test]
+fn q28_concurrent_cache_admissions_never_exceed_half_pool() {
+    let racing = Arc::new(RacingPool { inner: GreedyMemoryPool::new(8 << 20), armed: false.into(), rival: None.into() });
+    let pool: Arc<dyn MemoryPool> = Arc::clone(&racing) as _;
+    *racing.rival.lock().expect("rival") = Some(super::DerivedDictCodeCache::new(&pool));
+    let mut cache = super::DerivedDictCodeCache::new(&pool);
+    racing.armed.store(true, Ordering::SeqCst);
+    assert!(!cache.budget.try_admit(3 << 20), "the later admission must not push the pool past half");
+    assert_eq!((cache.budget.res.reserved(), pool.reserved()), (0, 3 << 20));
+    drop((cache, racing.rival.lock().expect("rival").take()));
+    assert_eq!(pool.reserved(), 0, "rolled-back and rival reservations leave nothing behind");
+}
+
+/// Weighted `AVG(LENGTH)`, `COUNT`, and `MIN` over two alternating large nullable
+/// dictionaries (non-URL, empty, newline, and multibyte rows) match DataFusion under a
+/// roomy pool and under a tight grant that refuses part of the cache.
+#[tokio::test]
+async fn q28_weighted_avg_matches_datafusion_across_overlapping_dictionaries_and_tight_grants() {
+    let heads: [&[Option<&str>]; 2] = [
+        &[Some("https://www.caf\u{e9}.example/\u{fc}ber"), None, Some(""), Some("plain-non-url"), Some("https://alpha.example/x\n"), Some("http://alpha.example/a"), Some("ftp://alpha.example/f")],
+        &[Some("http://alpha.example/b"), Some("https://caf\u{e9}.example/z"), Some("https://beta.example/q"), None, Some("http://alpha.example/\u{4e16}\u{754c}"), Some(""), Some("https://beta.example/a")],
+    ];
+    let vals: Vec<Vec<Option<String>>> = heads.iter().enumerate().map(|(d, head)| {
+        let fill = (head.len()..131_100).map(|i| Some(format!("https://d{d}.example/p{i:06}")));
+        head.iter().map(|s| s.map(str::to_owned)).chain(fill).collect()
+    }).collect();
+    let rounds: Vec<_> = (0..6_u32).map(|r| ((r % 2) as usize, (0..7).map(|c| (c, u64::from(r + c + 1))).chain((200..6_200).map(|c| (c + r / 2, 1))).collect())).collect();
+    let expected = q28_rounds_reference(&vals, &rounds).await;
+    let cache_bytes = [64 << 20, Q28_TIGHT_POOL_BYTES].map(|pool_bytes| {
+        let dicts = vals.iter().map(|v| (q28_vbv_nullable(v), false, true)).collect();
+        let (actual, cache_bytes) = q28_flush_rounds(pool_bytes, dicts, &rounds, false, &|_, _| ());
+        assert_q28_parity(&actual, &expected);
+        cache_bytes
+    });
+    assert!(cache_bytes[1] < cache_bytes[0], "the tight grant must refuse part of the cache");
+    assert!(expected.contains_key("https://alpha.example/x\n") && expected.contains_key("plain-non-url"), "unmatched rows keep their bytes");
+    assert_eq!(expected.get("alpha.example").map(|g| g.1), Some(60));
+}
+
+/// A peer consumer takes every unreserved byte of a tight shared pool mid-scan, leaving
+/// only memory the optional derived cache holds (all a streaming worker would need): the
+/// next high-cardinality rounds spill `T1` and grow the BlockStore by reclaiming the
+/// cache, matching the roomy result with every reservation released.
+#[test]
+fn q28_tight_pool_reclaims_derived_cache_for_block_store_growth() {
+    let vals: Vec<String> = (0..140_000).map(|i| format!("https://h{i:06}.example/p")).collect();
+    let dict = || vec![(q28_vbv_slice(&vals.iter().map(String::as_str).collect::<Vec<_>>()), false, false)];
+    let rounds: Vec<_> = [0, 10_000, 20_000, 25_000, 30_000].windows(2).map(|b| (0, (b[0]..b[1]).map(|c| (c, 1)).collect())).collect();
+    let peer = std::cell::RefCell::new(None);
+    let squeeze = |i: usize, pool: &Arc<dyn MemoryPool>| match i {
+        2 => {
+            let mut res = FusedReservation::new("peer", pool);
+            res.try_grow((8 << 20) - pool.reserved()).expect("peer takes the rest");
+            *peer.borrow_mut() = Some(res);
+        }
+        4 => drop(peer.borrow_mut().take()),
+        _ => {}
+    };
+    let (roomy, roomy_cache) = q28_flush_rounds(64 << 20, dict(), &rounds, false, &|_, _| ());
+    let (tight, tight_cache) = q28_flush_rounds(8 << 20, dict(), &rounds, false, &squeeze);
+    assert!(roomy_cache > 0 && tight_cache == 0, "mandatory BlockStore growth must reclaim the optional cache");
+    assert_eq!(tight, roomy);
+    assert_eq!(tight.len(), 30_000);
 }

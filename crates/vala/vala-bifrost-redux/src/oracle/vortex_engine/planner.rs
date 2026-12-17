@@ -2131,6 +2131,27 @@ mod tests {
         .await;
     }
 
+    /// Casts schema column `name` at `index` to `to`.
+    fn str_cast(name: &str, index: usize, to: DataType) -> Arc<dyn PhysicalExpr> {
+        Arc::new(CastExpr::new(Arc::new(Column::new(name, index)), to, None))
+    }
+
+    /// Builds `CASE WHEN pred THEN then ELSE else_ END`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if DataFusion rejects the CASE expression.
+    fn case_then_else(
+        pred: &Arc<dyn PhysicalExpr>,
+        then: Arc<dyn PhysicalExpr>,
+        else_: Arc<dyn PhysicalExpr>,
+    ) -> Arc<dyn PhysicalExpr> {
+        Arc::new(
+            CaseExpr::try_new(None, vec![(Arc::clone(pred), then)], Some(else_))
+                .expect("case expr"),
+        )
+    }
+
     /// Verifies that `peel_same_family_str_cast` and `try_match_case_dict_key`
     /// never peel fallible `Binary* -> Utf8*` casts or offset-narrowing casts
     /// (`LargeUtf8 -> Utf8`), while still peeling strictly non-narrowing
@@ -2152,24 +2173,13 @@ mod tests {
             Arc::new(Literal::new(ScalarValue::Utf8View(Some(String::new()))));
 
         // Fallible Binary -> Utf8View cast MUST NOT be peeled or matched.
-        let bin_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
-            Arc::new(Column::new("bin_col", 1)),
-            DataType::Utf8View,
-            None,
-        ));
+        let bin_cast = str_cast("bin_col", 1, DataType::Utf8View);
         let peeled_bin = peel_same_family_str_cast(&bin_cast, &schema);
         assert!(
             Arc::ptr_eq(peeled_bin, &bin_cast),
             "Binary -> Utf8View cast must not be peeled"
         );
-        let case_bin: Arc<dyn PhysicalExpr> = Arc::new(
-            CaseExpr::try_new(
-                None,
-                vec![(Arc::clone(&pred), bin_cast)],
-                Some(Arc::clone(&else_empty)),
-            )
-            .expect("case expr"),
-        );
+        let case_bin = case_then_else(&pred, bin_cast, Arc::clone(&else_empty));
         let mut builder = ColBuilder::new();
         assert!(
             try_match_case_dict_key(&case_bin, &schema, &mut builder, Some("s")).is_none(),
@@ -2177,11 +2187,7 @@ mod tests {
         );
 
         // Offset-narrowing LargeUtf8 -> Utf8 cast MUST NOT be peeled or matched.
-        let narrowing_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
-            Arc::new(Column::new("large_utf8_col", 3)),
-            DataType::Utf8,
-            None,
-        ));
+        let narrowing_cast = str_cast("large_utf8_col", 3, DataType::Utf8);
         let peeled_narrow = peel_same_family_str_cast(&narrowing_cast, &schema);
         assert!(
             Arc::ptr_eq(peeled_narrow, &narrowing_cast),
@@ -2189,14 +2195,7 @@ mod tests {
         );
         let else_utf8: Arc<dyn PhysicalExpr> =
             Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new()))));
-        let case_narrow: Arc<dyn PhysicalExpr> = Arc::new(
-            CaseExpr::try_new(
-                None,
-                vec![(Arc::clone(&pred), narrowing_cast)],
-                Some(else_utf8),
-            )
-            .expect("case expr"),
-        );
+        let case_narrow = case_then_else(&pred, narrowing_cast, else_utf8);
         assert!(
             try_match_case_dict_key(&case_narrow, &schema, &mut builder, Some("s")).is_none(),
             "CASE with LargeUtf8 -> Utf8 cast must decline native DictHandle interception"
@@ -2207,17 +2206,145 @@ mod tests {
         );
 
         // Lossless non-narrowing Utf8 -> Utf8View cast MUST be peeled and matched.
-        let utf8_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
-            Arc::new(Column::new("utf8_col", 2)),
-            DataType::Utf8View,
-            None,
-        ));
-        let case_utf8: Arc<dyn PhysicalExpr> = Arc::new(
-            CaseExpr::try_new(None, vec![(pred, utf8_cast)], Some(else_empty)).expect("case expr"),
+        let case_utf8 = case_then_else(
+            &pred,
+            str_cast("utf8_col", 2, DataType::Utf8View),
+            else_empty,
         );
         assert!(
             try_match_case_dict_key(&case_utf8, &schema, &mut builder, Some("s")).is_some(),
             "CASE with lossless Utf8 -> Utf8View cast must match"
         );
+    }
+
+    /// Rows per Q39 group `g`. Groups below 1,000 rank strictly above the
+    /// ten-group `OFFSET 1000` window `1000..1010`, which ranks strictly above
+    /// the rest, so the window holds exactly those groups whatever ties break.
+    fn q39_count(g: u32) -> u32 {
+        match g {
+            0..1_000 => g % 40 + 3,
+            1_000..1_010 => 2,
+            _ => 1,
+        }
+    }
+
+    /// Expected `src` of group `g`: a NULL `search_engine_id` (every fourth
+    /// group) or a nonzero one selects `''`; otherwise the referer, NULL on
+    /// every third group.
+    fn q39_src(g: u32) -> Option<String> {
+        if g % 4 == 2 {
+            (!g.is_multiple_of(3)).then(|| format!("https://r.example/{}", g % 5))
+        } else {
+            Some(String::new())
+        }
+    }
+
+    /// Builds Q39-shaped rows: 1,500 groups keyed by a unique URL, group `g`
+    /// repeated [`q39_count`] times, with NULL CASE conditions and NULL referers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a small id overflows `i16` or the batch is malformed.
+    fn q39_offset_batch() -> RecordBatch {
+        use arrow::array::{ArrayRef, Int16Array, StringArray};
+
+        let rows: Vec<u32> = (0..1_500u32)
+            .flat_map(|g| std::iter::repeat_n(g, q39_count(g) as usize))
+            .collect();
+        let small = |f: fn(u32) -> Option<u32>| -> ArrayRef {
+            Arc::new(Int16Array::from_iter(
+                rows.iter()
+                    .map(|&g| f(g).map(|v| i16::try_from(v).expect("small"))),
+            ))
+        };
+        RecordBatch::try_from_iter([
+            ("trafic_source_id", small(|g| Some(g % 3))),
+            (
+                "search_engine_id",
+                small(|g| (!g.is_multiple_of(4)).then_some(g % 2)),
+            ),
+            ("adv_engine_id", small(|_| Some(0))),
+            (
+                "referer",
+                Arc::new(StringArray::from_iter(rows.iter().map(|g| {
+                    (!g.is_multiple_of(3)).then(|| format!("https://r.example/{}", g % 5))
+                }))),
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from_iter_values(
+                    rows.iter().map(|g| format!("https://u.example/{g}")),
+                )),
+            ),
+        ])
+        .expect("batch")
+    }
+
+    /// `LIMIT 10 OFFSET 1000` reaches the composite aggregate through the
+    /// projection and sort as one `fetch + skip = 1010` selector, while the
+    /// global limit above still skips exactly once. The window is exactly
+    /// groups `1000..1010`, and every row matches its group's truth across a
+    /// NULL CASE condition, a nonzero condition, a NULL referer, and a
+    /// nonempty referer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if planning, limit propagation, execution, or row truth diverges.
+    #[tokio::test]
+    async fn q39_limit_offset_pushes_fetch_plus_skip_and_skips_once() {
+        use arrow::array::{Array as _, AsArray as _};
+        use arrow::datatypes::Int64Type;
+
+        let ctx = super::super::tests::setup_vortex_table(&[q39_offset_batch()], 4, None).await;
+        let sql = "SELECT trafic_source_id, search_engine_id, adv_engine_id, \
+                   CASE WHEN (search_engine_id = 0 AND adv_engine_id = 0) THEN referer ELSE '' END AS src, \
+                   url AS dst, COUNT(*) AS page_views FROM t \
+                   GROUP BY trafic_source_id, search_engine_id, adv_engine_id, src, dst \
+                   ORDER BY page_views DESC LIMIT 10 OFFSET 1000";
+        let plan = || async {
+            ctx.sql(sql)
+                .await
+                .expect("SQL")
+                .create_physical_plan()
+                .await
+        };
+        let baseline = plan().await.expect("baseline plan");
+        let fused = crate::oracle::fused::fuse_vortex_plans(plan().await.expect("plan"));
+        let explain = displayable(fused.as_ref()).indent(true).to_string();
+        let agg = find_vortex_agg(&fused).expect("aggregate");
+        assert_eq!(
+            agg.spec.top_k.as_ref().map(|t| t.limit),
+            Some(1_010),
+            "{explain}"
+        );
+        assert!(explain.contains("CompositeDict"), "{explain}");
+        assert!(explain.contains("skip=1000, fetch=10"), "{explain}");
+        let base = collect(baseline, ctx.task_ctx()).await.expect("baseline");
+        let rows = collect(fused, ctx.task_ctx()).await.expect("fused");
+        let result = concat_batches(&rows[0].schema(), &rows).expect("concatenate");
+        let expected = concat_batches(&base[0].schema(), &base).expect("concatenate");
+        assert_eq!(result.num_rows(), 10);
+        let text = |i| arrow::compute::cast(result.column(i), &DataType::Utf8).expect("cast");
+        let (src, dst) = (text(3), text(4));
+        let (src, dst) = (src.as_string::<i32>(), dst.as_string::<i32>());
+        let counts = result.column(5).as_primitive::<Int64Type>();
+        let mut window = Vec::new();
+        for row in 0..10 {
+            let id = dst.value(row).rsplit('/').next().expect("id");
+            let g: u32 = id.parse().expect("id");
+            let actual = src.is_valid(row).then(|| src.value(row).to_owned());
+            assert_eq!(actual, q39_src(g), "group {g}");
+            assert_eq!(counts.value(row), i64::from(q39_count(g)), "group {g}");
+            window.push((g, actual));
+        }
+        window.sort_unstable();
+        assert!(window.iter().map(|w| w.0).eq(1_000..1_010), "{window:?}");
+        for src in [None, Some(""), Some("https://r.example/1")] {
+            let present = window.iter().any(|w| w.1.as_deref() == src);
+            assert!(present, "{src:?} missing from {window:?}");
+        }
+        assert_eq!(counts, expected.column(5).as_primitive::<Int64Type>());
+        drop((result, expected, rows, base));
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
     }
 }

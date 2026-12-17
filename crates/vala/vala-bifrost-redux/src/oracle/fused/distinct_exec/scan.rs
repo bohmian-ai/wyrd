@@ -2042,7 +2042,9 @@ fn emit_empty_global_distinct_batch(
 
 /// Estimates `(groups, top_group_share_q16, dense_domain)` from scan
 /// statistics for cardinality- and skew-aware pair routing and guarded dense
-/// folding.
+/// folding. Under a filter the top share is unknown (`0`) unless the column
+/// holds at most one value, because unfiltered heavy-hitter shares overstate
+/// skew when the filter removes the heavy value.
 fn estimate_group_shape_for_spec(
     spec: &FusedDistinctRidersSpec,
     est_rows: u64,
@@ -2112,26 +2114,30 @@ fn estimate_group_shape_for_spec(
     let top_q16 = if est_rows > 0 && group_cols.len() == 1 {
         let col_idx = group_cols[0].0;
         let col_stats = stats.column_statistics.get(col_idx);
-        let stat_top_q16 = if col_stats
+        if col_stats
             .and_then(|c| c.distinct_count.get_value().copied())
             .is_some_and(|n| n <= 1)
         {
             1 << 16
-        } else if let Some(nc) = col_stats
-            .and_then(|c| c.null_count.get_value().copied())
-            .filter(|&nc| nc > 0)
-        {
-            let scaled = (u128::from(u64::try_from(nc).unwrap_or(u64::MAX)) << 16)
-                / u128::from(est_rows);
-            u32::try_from(scaled.clamp(1, 1 << 16)).unwrap_or(1 << 16)
-        } else {
+        } else if spec.has_filter {
+            // Null and footer shares describe the unfiltered file; a filter on
+            // the group column (`c <> ''`, `c IS NOT NULL`) drops that value
+            // whole, so post-filter skew is left to the merge-time owner check.
             0
-        };
-        let footer_top_q16 = crate::oracle::vortex_scan::session_column_top_q16(
-            spec.vortex_source.vortex_session(),
-            spec.raw_schema.field(col_idx).name(),
-        );
-        stat_top_q16.max(footer_top_q16)
+        } else {
+            let null_top_q16 = col_stats
+                .and_then(|c| c.null_count.get_value().copied())
+                .filter(|&nc| nc > 0)
+                .map_or(0, |nc| {
+                    let scaled = (u128::from(u64::try_from(nc).unwrap_or(u64::MAX)) << 16)
+                        / u128::from(est_rows);
+                    u32::try_from(scaled.clamp(1, 1 << 16)).unwrap_or(1 << 16)
+                });
+            null_top_q16.max(crate::oracle::vortex_scan::session_column_top_q16(
+                spec.vortex_source.vortex_session(),
+                spec.raw_schema.field(col_idx).name(),
+            ))
+        }
     } else {
         0
     };

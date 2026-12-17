@@ -209,9 +209,23 @@ struct RetainedCountWalkDict {
     flushes_done: usize,
 }
 
+impl RetainedCountWalkDict {
+    /// Returns `true` when live codes are expected to recur in later drains: after a
+    /// first flush, or for a dictionary past the dense counter domain, whose sparse
+    /// counter drains every [`COUNTWALK_SPARSE_FLUSH_CODES`] live codes.
+    fn expects_code_reuse(&self) -> bool {
+        self.flushes_done > 0 || self.dict_len > crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN
+    }
+}
+
 /// Sparse live-code flush threshold so oversized dictionaries (`> 131,072`) stay
 /// strictly bounded in worker-local evaluation memory.
 const COUNTWALK_SPARSE_FLUSH_CODES: usize = 16_384;
+
+/// Live codes looked up ahead of their fold, so the prepared mapping decides which
+/// source dictionary entries (misses only) are prefetched. Entries stay valid until
+/// folded because a drain's codes are distinct and mid-drain inserts touch other codes.
+const COUNTWALK_LOOKAHEAD: usize = 16;
 
 /// Fast Fibonacci-mix hasher for `u32` dictionary codes in [`LocalCodeCounter`].
 #[derive(Default)]
@@ -813,7 +827,7 @@ impl CountWalkWorkerState<'_> {
         set_record_valid(&l.desc, slice, l.count_slot);
         slice[l.desc.slots[l.min_code_slot].offset] = CodeRepresentative::new(u32::MAX, 0).word();
         set_record_valid(&l.desc, slice, l.min_code_slot);
-        self.t1.push(slice, &mut self.store)
+        self.t1.push(slice, &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches })
     }
 
     /// Consumes one leaf array, preserving dictionary identity through nested
@@ -955,7 +969,7 @@ impl CountWalkWorkerState<'_> {
             total_source_nulls = total_source_nulls.saturating_add(null_rows as u64);
             if !q27.selected_codes.is_empty() {
                 dispatch_q27_tile(
-                    (&mut self.cw, &mut self.t1, &mut self.store, self.shared),
+                    (&mut self.cw, &mut self.t1, &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches }, self.shared),
                     (part_id, dict_len, fps, lens, &slice),
                     (q27.selected_codes, q27.selected_lengths),
                 )?;
@@ -1074,11 +1088,17 @@ impl CountWalkWorkerState<'_> {
     }
 
     /// Flushes any active borrowed derived run and bucket table to `T1`.
+    ///
+    /// # Errors
+    /// Returns [`DataFusionError::ResourcesExhausted`] when `T1` or BlockStore admission fails.
     fn flush_active_borrowed(&mut self) -> DataFusionResult<()> {
         self.flush_active_borrowed_buckets(true)
     }
 
     /// Flushes `chunk_scratch.table` (and optionally `carried`) to `T1`.
+    ///
+    /// # Errors
+    /// Returns [`DataFusionError`] when the retained dictionary is missing or `T1`/BlockStore admission fails.
     fn flush_active_borrowed_buckets(&mut self, flush_carried: bool) -> DataFusionResult<()> {
         let Some((id_key, has_derived)) = self.active_borrowed else {
             return Ok(());
@@ -1120,7 +1140,7 @@ impl CountWalkWorkerState<'_> {
             lay,
             part_id,
             &mut self.chunk_scratch,
-            (&mut self.t1, &mut self.store),
+            (&mut self.t1, &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches }),
             self.shared.cancel.as_ref(),
         )
     }
@@ -1234,7 +1254,7 @@ impl CountWalkWorkerState<'_> {
                 (count, code_len.saturating_mul(count), code_len, code_len),
                 (code, code),
                 &mut rec[..rw],
-                (&mut self.t1, &mut self.store),
+                (&mut self.t1, &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches }),
             )?;
         }
         Ok(())
@@ -1333,15 +1353,17 @@ impl CountWalkWorkerState<'_> {
             lay,
             part_id,
             &mut self.chunk_scratch,
-            (&mut self.t1, &mut self.store),
+            (&mut self.t1, &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches }),
             self.shared.cancel.as_ref(),
         )
     }
 
     /// Evaluates inline predicates, lengths, and native derived keys directly
     /// on borrowed dictionary entry slices, carrying active runs across chunks.
-    /// From the second flush of a dictionary, hits fold from the dictionary-scope
-    /// derived cache and the observed hit/miss counts drive its dense promotion.
+    /// When [`RetainedCountWalkDict::expects_code_reuse`], each live code is prepared
+    /// once into the dictionary-scope mapping and later hits fold from it without
+    /// touching original bytes; a lookahead ring prefetches source entries only for
+    /// codes that will miss, and hit/miss counts drive dense promotion.
     ///
     /// # Errors
     ///
@@ -1365,7 +1387,7 @@ impl CountWalkWorkerState<'_> {
                 .prepare_for_borrowed_chunk(live_chunk.len())?;
             self.active_borrowed = Some((id_key, has_derived));
         }
-        let mut active_cache = if entry.flushes_done > 0 {
+        let mut active_cache = if entry.expects_code_reuse() {
             self.derived_caches.activate_dict(id_key, entry.dict_len)
         } else {
             None
@@ -1374,21 +1396,27 @@ impl CountWalkWorkerState<'_> {
         let (mut source_nulls, mut hits, mut misses) = (0_u64, 0_u64, 0_u64);
         let mut prev_prefix_fp: Option<[u64; 2]> = None;
         let shape = (lay.as_ref(), entry.is_sorted, has_derived);
-        let live_len = live_chunk.len();
+        let mut ahead = [None; COUNTWALK_LOOKAHEAD];
+        let peek = |cache: &Option<ActiveDictCacheHandle<'_>>, code: u32| {
+            let hit = cache.as_ref().and_then(|h| h.table.get(code));
+            if hit.is_none() {
+                entry.dict_slice.prefetch_code(code);
+            }
+            hit
+        };
+        for (slot, &(code, _)) in ahead.iter_mut().zip(live_chunk) {
+            *slot = peek(&active_cache, code);
+        }
         for (idx, &(code, count)) in live_chunk.iter().enumerate() {
-            if idx + 16 < live_len {
-                let ahead = live_chunk[idx + 16].0;
-                entry.dict_slice.prefetch_code(ahead);
-                if let Some(handle) = &active_cache {
-                    handle.table.prefetch(ahead);
-                }
+            let ring = idx % COUNTWALK_LOOKAHEAD;
+            let prepared = ahead[ring];
+            if let Some(&(next, _)) = live_chunk.get(idx + COUNTWALK_LOOKAHEAD) {
+                ahead[ring] = peek(&active_cache, next);
             }
             if idx.trailing_zeros() >= 10 {
                 check_cw_cancel(self.shared.cancel.as_ref())?;
             }
-            if let Some(ref handle) = active_cache
-                && let Some(slot) = handle.table.get(code)
-            {
+            if let Some(slot) = prepared {
                 (prev_prefix_fp, hits) = (None, hits + 1);
                 let mut ctx = BorrowedDerivedCtx {
                     dict_slice: &entry.dict_slice,
@@ -1553,7 +1581,7 @@ impl CountWalkWorkerState<'_> {
                     )?;
                 } else {
                     write_countwalk_row_record(lay, part_id, fp, row_len, rep, &mut rec[..rw]);
-                    self.t1.push(&rec[..rw], &mut self.store)?;
+                    self.t1.push(&rec[..rw], &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches })?;
                 }
             }
             start += chunk_len;
@@ -1566,7 +1594,7 @@ impl CountWalkWorkerState<'_> {
                 lay,
                 part_id,
                 groups,
-                (&mut self.t1, &mut self.store),
+                (&mut self.t1, &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches }),
                 self.shared.cancel.as_ref(),
             )?;
         }
@@ -1952,40 +1980,6 @@ fn extract_u32_slice_opt<'a>(
     })
 }
 
-/// Invokes `f` with directly borrowed dictionary entry bytes (`Option<&[u8]>`)
-/// without copying into an intermediate scratch vector.
-///
-/// # Errors
-///
-/// Propagates dictionary resolution or decode errors.
-fn with_dict_code_opt_bytes<R>(
-    dict_slice: &DictValuesSlice,
-    code: u32,
-    fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    f: impl FnOnce(Option<&[u8]>) -> DataFusionResult<R>,
-) -> DataFusionResult<R> {
-    if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-        let sc = fc_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-        return fp_entry.with_resolved_entry_bytes(code, sc, f)?;
-    }
-    f(dict_slice.get_opt_bytes(code)?)
-}
-
-/// Resolves raw dictionary bytes for `code` into `scratch_buf` when needed
-/// (e.g. front-coded dictionaries), or borrows directly from `dict_slice`.
-///
-/// # Errors
-///
-/// Propagates dictionary resolution or decode errors.
-fn resolve_dict_code_opt_bytes<'a>(
-    dict_slice: &'a DictValuesSlice,
-    code: u32,
-    scratch_buf: &'a mut Vec<u8>,
-    fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-) -> DataFusionResult<Option<&'a [u8]>> {
-    resolve_dict_code_opt_bytes_opt(dict_slice, code, scratch_buf, fc_scratch, None)
-}
-
 /// Evaluates an arbitrary single-column `expr` on `col` into an Arrow array.
 ///
 /// # Errors
@@ -2139,7 +2133,7 @@ fn dispatch_q27_tile(
     (cw, t1, store, shared): (
         &mut crate::oracle::engine::countwalk::CountWalk<'_>,
         &mut crate::oracle::engine::t1::T1<'_>,
-        &mut crate::oracle::engine::block_store::BlockStore,
+        &mut impl crate::oracle::engine::t1::BlockSink,
         &CountWalkScanShared,
     ),
     (part_id, ncodes, fps, byte_lens, dict_slice): (

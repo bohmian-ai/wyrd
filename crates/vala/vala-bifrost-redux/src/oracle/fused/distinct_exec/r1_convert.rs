@@ -1254,7 +1254,7 @@ fn fold_r1_pair_sub<P: PartitionInput>(
             if matches!(ctx.sink, Some(R2StageSink::Dense(_)))
                 && let Some(R2StageSink::Dense(dense)) = ctx.sink.take()
             {
-                let ord = dense.into_ordinary()?;
+                let ord = dense.into_ordinary(ctx.cancel)?;
                 *ctx.sink = Some(R2StageSink::Ordinary(Box::new(ord)));
             }
             fold_r1_pair_sub_ordinary(ctx, sub)
@@ -1408,6 +1408,13 @@ impl R2StageSink {
         )?)))
     }
 
+    /// Folds live Round-1 slots of `table[..cap]` into the active sink,
+    /// replacing a dense sink with its ordinary replay on an out-of-domain key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, float overflow, spill
+    /// failure, or memory exhaustion.
     fn push_dedup_table(
         &mut self,
         table: &[u64],
@@ -1425,10 +1432,17 @@ impl R2StageSink {
         }
     }
 
+    /// Finishes the active sink into its Round-2 [`BlockStore`], polling the
+    /// query `cancel` through every final drain and flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, spill failure, or memory
+    /// exhaustion.
     fn finish(self, cancel: &CancelFlag) -> DataFusionResult<BlockStore> {
         match self {
             Self::Dense(dense) => dense.finish(cancel),
-            Self::Ordinary(ord) => ord.finish(cancel.token()),
+            Self::Ordinary(ord) => ord.finish(cancel),
         }
     }
 }
@@ -1575,7 +1589,14 @@ impl R2DenseSink {
         Ok(())
     }
 
-    fn drain_to_ordinary(&mut self) -> DataFusionResult<R2AccumulatorSink> {
+    /// Moves the dense accumulators into a fresh [`R2AccumulatorSink`],
+    /// replaying them under `cancel` and releasing the dense reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, memory exhaustion, or a
+    /// replay failure.
+    fn drain_to_ordinary(&mut self, cancel: &CancelFlag) -> DataFusionResult<R2AccumulatorSink> {
         let acc_rw = self.layout.fold.accumulator.words();
         let accs = core::mem::take(&mut self.accs);
         let accs_bytes = accs.capacity().saturating_mul(size_of::<u64>());
@@ -1590,14 +1611,19 @@ impl R2DenseSink {
             self.owners,
             &self.pool,
         )?;
-        ord.push_raw_accs(&accs)?;
+        ord.push_raw_accs(&accs, cancel)?;
         drop(accs);
         self.res.sync_exact(0)?;
         Ok(ord)
     }
 
-    fn into_ordinary(mut self) -> DataFusionResult<R2AccumulatorSink> {
-        self.drain_to_ordinary()
+    /// Consumes `self` into an ordinary sink via [`Self::drain_to_ordinary`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::drain_to_ordinary`] failures.
+    fn into_ordinary(mut self, cancel: &CancelFlag) -> DataFusionResult<R2AccumulatorSink> {
+        self.drain_to_ordinary(cancel)
     }
 
     /// Consumes deduplicated pairs directly from `table[..cap * pair_rw]`, or
@@ -1686,7 +1712,7 @@ impl R2DenseSink {
             return Ok(None);
         };
 
-        let mut ord = self.drain_to_ordinary()?;
+        let mut ord = self.drain_to_ordinary(cancel)?;
         ord.push_dedup_table_from(table, cap, skip_slot, cancel)?;
         Ok(Some(ord))
     }
@@ -1714,7 +1740,7 @@ impl R2DenseSink {
             };
             batcher.push(part, acc, &mut r2_store)?;
         }
-        batcher.flush_all(&mut r2_store)?;
+        batcher.flush_all(&mut r2_store, cancel.token())?;
         drop(batcher);
         Ok(r2_store)
     }
@@ -1722,16 +1748,31 @@ impl R2DenseSink {
 
 /// Owner-local Round-2 accumulator [`T1`] + partitioned [`BlockStore`] sink
 /// consuming deduplicated Round-1 owner-table slots directly in place.
+///
+/// The sink holds no cancellation state: every push, flush, and drain polls the
+/// caller's query [`CancelFlag`] and hands its [`CancellationToken`] to `T1`.
 struct R2AccumulatorSink {
+    /// Shared layout supplying the Round-1 pair and Round-2 accumulator descriptors.
     layout: Arc<DistinctEngineLayout>,
+    /// Caller-owned word storage backing the suspended Round-2 [`T1`].
     t1_storage: Vec<u64>,
+    /// Reservation accounting for `t1_storage`, released by [`Self::finish`].
     t1_res: FusedReservation,
+    /// Suspended Round-2 [`T1`] state resumed for each push and the final drain.
     t1_state: T1State,
+    /// Partitioned Round-2 accumulator spill receiving `T1` pool flushes.
     r2_store: BlockStore,
 }
 
 impl R2AccumulatorSink {
-    /// Opens an owner-local Round-2 accumulator [`T1`] and [`BlockStore`].
+    /// Opens an owner-local Round-2 accumulator [`T1`] and [`BlockStore`],
+    /// halving the `T1` reservation toward its minimum while the pool refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when even the minimum
+    /// `T1` reservation or its allocation fails, or propagates `T1` and
+    /// [`BlockStore`] open errors.
     fn try_open(
         layout: Arc<DistinctEngineLayout>,
         r2_target: (u8, usize),
@@ -1820,6 +1861,21 @@ impl R2AccumulatorSink {
 
     /// Converts live deduplicated pairs in `table[skip_slot * pair_rw .. cap * pair_rw]`
     /// directly in place into `r2_t1` without building an intermediate `scratch_acc`.
+    ///
+    /// Checks the query token on entry, polls `cancel` through
+    /// [`CancelFlag::check_hot`] every [`CANCEL_POLL_INTERVAL`] slots (with its
+    /// periodic token fallback), and passes the query token to every `T1` push
+    /// and pool flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, float overflow, spill
+    /// failure, or a pool that stays full after one flush.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the layout carries no distinct descriptor; Round-1 pair
+    /// layouts always carry one.
     fn push_dedup_table_from(
         &mut self,
         table: &[u64],
@@ -1832,6 +1888,7 @@ impl R2AccumulatorSink {
         let distinct = self.layout.fold.distinct.as_ref().expect("distinct desc");
         let pair_rw = pair_desc.words();
         let sentinel = pair_desc.sentinel();
+        cancel.check_boundary()?;
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
         let mut res = Ok(());
 
@@ -1848,33 +1905,20 @@ impl R2AccumulatorSink {
             if pair[sentinel] == 0 {
                 continue;
             }
-            let push_step =
-                match r2_t1.try_push_distinct_pair(pair, pair_desc, distinct, cancel.token()) {
-                    Ok(T1PushOutcome::Ok) => Ok(()),
-                    Ok(T1PushOutcome::PoolFull) => {
-                        if let Err(e) =
-                            r2_t1.flush_pool_only_with_cancel(&mut self.r2_store, cancel.token())
-                        {
-                            Err(e)
-                        } else {
-                            match r2_t1.try_push_distinct_pair(
-                                pair,
-                                pair_desc,
-                                distinct,
-                                cancel.token(),
-                            ) {
-                                Ok(T1PushOutcome::Ok) => Ok(()),
-                                Ok(T1PushOutcome::PoolFull) => {
-                                    Err(DataFusionError::ResourcesExhausted(
-                                        "R2 T1 pool exhausted after flush".to_owned(),
-                                    ))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                    }
-                    Err(e) => Err(e),
-                };
+            let token = cancel.token();
+            let push_step = match r2_t1.try_push_distinct_pair(pair, pair_desc, distinct, token) {
+                Ok(T1PushOutcome::Ok) => Ok(()),
+                Ok(T1PushOutcome::PoolFull) => r2_t1
+                    .flush_pool_only_with_cancel(&mut self.r2_store, token)
+                    .and_then(|()| r2_t1.try_push_distinct_pair(pair, pair_desc, distinct, token))
+                    .and_then(|outcome| match outcome {
+                        T1PushOutcome::Ok => Ok(()),
+                        T1PushOutcome::PoolFull => Err(DataFusionError::ResourcesExhausted(
+                            "R2 T1 pool exhausted after flush".to_owned(),
+                        )),
+                    }),
+                Err(e) => Err(e),
+            };
             if let Err(e) = push_step {
                 res = Err(e);
                 break;
@@ -1885,13 +1929,27 @@ impl R2AccumulatorSink {
     }
 
     /// Pushes pre-accumulated records (used when `R2DenseSink` falls back on
-    /// an out-of-domain key).
-    fn push_raw_accs(&mut self, accs: &[u64]) -> DataFusionResult<()> {
+    /// an out-of-domain key), polling `cancel` per record interval and at
+    /// every flush, drain, and eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, float overflow, or spill
+    /// failure.
+    fn push_raw_accs(&mut self, accs: &[u64], cancel: &CancelFlag) -> DataFusionResult<()> {
         let acc_desc = &self.layout.fold.accumulator;
         let acc_rw = acc_desc.words();
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
-        for acc in accs.chunks_exact(acc_rw) {
-            if let Err(err) = r2_t1.push(acc, &mut self.r2_store) {
+        let token = Some(cancel.token());
+        for (idx, acc) in accs.chunks_exact(acc_rw).enumerate() {
+            let step = if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                cancel.check_hot(idx)
+            } else {
+                Ok(())
+            };
+            if let Err(err) =
+                step.and_then(|()| r2_t1.push_cancellable(acc, &mut self.r2_store, token))
+            {
                 self.t1_state = r2_t1.suspend();
                 return Err(err);
             }
@@ -1900,13 +1958,182 @@ impl R2AccumulatorSink {
         Ok(())
     }
 
-    /// Flushes remaining accumulator blocks into `r2_store` and releases `t1_res`.
-    fn finish(mut self, cancel: &CancellationToken) -> DataFusionResult<BlockStore> {
+    /// Drains live accumulator slots and flushes every buffered block into
+    /// `r2_store`, then releases `t1_res`; `T1` polls the query token of
+    /// `cancel` at drain-slot, partition, and block transitions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation or spill failure.
+    fn finish(mut self, cancel: &CancelFlag) -> DataFusionResult<BlockStore> {
         let acc_desc = &self.layout.fold.accumulator;
         let mut r2_t1 = T1::resume(&mut self.t1_storage, acc_desc, self.t1_state)?;
-        r2_t1.flush_and_drain_with_cancel(&mut self.r2_store, cancel)?;
+        r2_t1.flush_and_drain_with_cancel(&mut self.r2_store, cancel.token())?;
         drop(self.t1_storage);
         drop(self.t1_res);
         Ok(self.r2_store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
+
+    use super::super::tests::{build_r1_rider_pair_layout, encode_r1_rider_pair};
+
+    /// [`MemoryPool`] wrapper cancelling its token when the `DistinctR2Store`
+    /// reservation grows, i.e. while `T1` flushes a Round-2 block.
+    #[derive(Debug)]
+    struct CancelOnR2FlushPool(
+        /// Inner pool every reservation call delegates to.
+        Arc<dyn MemoryPool>,
+        /// Query token cancelled on the first Round-2 store growth.
+        tokio_util::sync::CancellationToken,
+    );
+
+    impl CancelOnR2FlushPool {
+        /// Cancels the token when `r` belongs to the Round-2 accumulator store.
+        fn trip(&self, r: &MemoryReservation) {
+            if r.consumer().name() == "DistinctR2Store" {
+                self.1.cancel();
+            }
+        }
+    }
+
+    impl std::fmt::Display for CancelOnR2FlushPool {
+        /// Formats the wrapper around the inner pool's display.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`std::fmt::Error`] when the formatter's sink fails.
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "CancelOnR2FlushPool({})", self.0)
+        }
+    }
+
+    impl MemoryPool for CancelOnR2FlushPool {
+        /// Names the wrapper pool.
+        fn name(&self) -> &'static str {
+            "CancelOnR2FlushPool"
+        }
+        /// Trips the token for Round-2 growth, then grows the inner pool.
+        fn grow(&self, r: &MemoryReservation, n: usize) {
+            self.trip(r);
+            self.0.grow(r, n);
+        }
+        /// Shrinks the inner pool without tripping the token.
+        fn shrink(&self, r: &MemoryReservation, n: usize) {
+            self.0.shrink(r, n);
+        }
+        /// Trips the token for Round-2 growth, then tries the inner pool.
+        ///
+        /// # Errors
+        ///
+        /// Returns the inner pool's error when it cannot reserve `n` bytes.
+        fn try_grow(&self, r: &MemoryReservation, n: usize) -> datafusion::error::Result<()> {
+            self.trip(r);
+            self.0.try_grow(r, n)
+        }
+        /// Reports the inner pool's reserved bytes.
+        fn reserved(&self) -> usize {
+            self.0.reserved()
+        }
+    }
+
+    /// Folds 4,000 Round-1 pairs over 97 groups through the ordinary Round-2 sink,
+    /// whose first `DistinctR2Store` growth happens inside the final `T1` drain's
+    /// pool flush, and asserts that flush observes the tripped query token and
+    /// releases every reservation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fold succeeds, fails with an error other than
+    /// cancellation, or leaves reserved bytes in the pool.
+    fn assert_r1_convert_cancel_during_r2_drain() {
+        let layout = build_r1_rider_pair_layout(None);
+        let mut input =
+            crate::oracle::engine::owner::InMemoryPartitionInput::new(layout.fold.record.words());
+        let block: Vec<u64> = (0..4_000_i64)
+            .flat_map(|i| {
+                encode_r1_rider_pair(&layout, Some((i % 97) as i32), Some(i), Some(1), Some(1))
+            })
+            .collect();
+        input.push_block(0, block);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let pool: Arc<dyn MemoryPool> = Arc::new(CancelOnR2FlushPool(inner, cancel.clone()));
+        let res =
+            super::fold_and_convert_owner_r1(&layout, (2, 1), &input, &[0], (3, 8), &pool, &cancel);
+        let Err(err) = res else {
+            panic!("Round-2 drain must observe query cancellation");
+        };
+        assert!(err.to_string().contains("query cancelled"), "{err}");
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Opens a dense Round-2 sink over groups `[0, 64)` and folds 32 distinct
+    /// in-domain pairs into it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dense sink declines to open or the fold fails.
+    fn dense_sink_with_32_groups(pool: &Arc<dyn MemoryPool>) -> super::R2DenseSink {
+        let layout = build_r1_rider_pair_layout(Some((0, 64)));
+        let mut dense = super::R2DenseSink::try_open(&layout, (3, 8), 32, 1, pool)
+            .expect("open")
+            .expect("dense sink");
+        let table: Vec<u64> = (0..32_i32)
+            .flat_map(|g| encode_r1_rider_pair(&layout, Some(g), Some(1), Some(1), Some(1)))
+            .collect();
+        let live = super::CancelFlag::new(tokio_util::sync::CancellationToken::new());
+        let fallback = dense.push_dedup_table_or_fallback(&table, 32, &live);
+        assert!(fallback.expect("fold").is_none());
+        dense
+    }
+
+    /// Verifies the dense-to-ordinary replay observes query cancellation and
+    /// releases every reservation.
+    #[test]
+    fn r1_convert_cancel_during_dense_fallback_replay_releases_reservations() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let dense = dense_sink_with_32_groups(&pool);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let Err(err) = dense.into_ordinary(&super::CancelFlag::new(cancel)) else {
+            panic!("dense fallback replay must observe query cancellation");
+        };
+        assert!(err.to_string().contains("query cancelled"), "{err}");
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies the dense final batch flush observes a query token tripped by
+    /// its first `DistinctR2Store` growth and releases every reservation.
+    #[test]
+    fn r1_convert_cancel_during_dense_final_flush_releases_reservations() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let pool: Arc<dyn MemoryPool> = Arc::new(CancelOnR2FlushPool(inner, cancel.clone()));
+        let dense = dense_sink_with_32_groups(&pool);
+        let Err(err) = dense.finish(&super::CancelFlag::new(cancel)) else {
+            panic!("dense final flush must observe query cancellation");
+        };
+        assert!(err.to_string().contains("query cancelled"), "{err}");
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies Round-2 drain cancellation without a Tokio runtime, where the
+    /// cancellation flag polls its token directly.
+    #[test]
+    fn r1_convert_cancel_during_r2_drain_releases_reservations() {
+        assert_r1_convert_cancel_during_r2_drain();
+    }
+
+    /// Verifies Round-2 drain cancellation under a Tokio runtime, where the
+    /// cancellation flag is mirrored by its watcher task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r1_convert_cancel_during_r2_drain_with_tokio_watcher() {
+        assert_r1_convert_cancel_during_r2_drain();
     }
 }

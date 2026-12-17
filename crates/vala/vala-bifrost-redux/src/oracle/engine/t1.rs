@@ -490,17 +490,6 @@ pub(crate) trait BlockSink {
     ///
     /// Propagates any write, spill, or reservation error immediately.
     fn flush_block(&mut self, part: u32, records: &[u64], count: usize) -> DataFusionResult<()>;
-
-    /// Appends one `record` (`desc.words()` words) directly into `part`'s
-    /// admitted sink storage when supported, returning `Ok(false)` to fall
-    /// back to [`T1`] pool buffering.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any validation or sink reservation error.
-    fn try_append_direct(&mut self, _part: u32, _record: &[u64]) -> DataFusionResult<bool> {
-        Ok(false)
-    }
 }
 
 /// Safe-Rust block geometry computed during [`T1::try_open`].
@@ -1402,7 +1391,7 @@ impl<'a> T1<'a> {
 
     /// Unpacks `(block_idx, recs_used)` from a `u64` write-head word.
     #[inline]
-    fn unpack_head(head: u64) -> (u32, u32) {
+    pub(super) fn unpack_head(head: u64) -> (u32, u32) {
         let bs = head.to_le_bytes();
         let recs_used = u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]);
         let block_idx = u32::from_le_bytes([bs[4], bs[5], bs[6], bs[7]]);
@@ -1743,36 +1732,54 @@ impl<'a> T1<'a> {
         record: &[u64],
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
+        self.push_cancellable(record, sink, None)
+    }
+
+    /// [`Self::push`] that polls `cancel` at every pool flush, table drain,
+    /// and eviction the insert triggers, so replaying callers stop promptly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if `cancel` triggers during a flush or
+    /// drain, or on any [`Self::push`] failure.
+    pub(crate) fn push_cancellable(
+        &mut self,
+        record: &[u64],
+        sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
         self.check_record_len(record)?;
         let kw = self.desc.key_words;
         if self.is_bypass() {
             let part = self.route_part(&record[..kw]);
-            return self.append_with_flush(part, record, sink);
+            return self.append_with_flush(part, record, sink, cancel);
         }
         let (route_hash, full_hash) = route_and_full(&record[..kw], self.desc.route_words);
-        self.push_with_hashes(record, route_hash, full_hash, sink)
+        self.push_with_hashes(record, route_hash, full_hash, sink, cancel)
     }
 
     /// Internal push accepting precomputed `(route_hash, full_hash)` so run
-    /// carry can reuse multiword image hashes without re-hashing.
+    /// carry can reuse multiword image hashes without re-hashing; `cancel` is
+    /// polled at every flush, drain, and eviction.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] on float overflow, `sink` failure, or
-    /// unrecoverable pool exhaustion.
+    /// Returns [`DataFusionError`] on cancellation, float overflow, `sink`
+    /// failure, or unrecoverable pool exhaustion.
     pub(super) fn push_with_hashes(
         &mut self,
         record: &[u64],
         route_hash: KeyHash,
         full_hash: KeyHash,
         sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         let rw = self.desc.words();
         let kw = self.desc.key_words;
         let part = route_hash.partition(u32::from(self.geo.pbits));
 
         if self.is_bypass() {
-            return self.append_with_flush(part, record, sink);
+            return self.append_with_flush(part, record, sink, cancel);
         }
 
         let cap = self.geo.cap;
@@ -1798,23 +1805,23 @@ impl<'a> T1<'a> {
         }
 
         if self.is_est() && self.evictions >= EST_CONFIRM_EVICTIONS && 2 * self.len >= cap {
-            self.drain_all(sink, None)?;
+            self.drain_all(sink, cancel)?;
             self.geo.flags = (self.geo.flags & !T1_FLAG_EST) | T1_FLAG_BYPASS;
-            return self.append_with_flush(part, record, sink);
+            return self.append_with_flush(part, record, sink, cancel);
         }
 
         // Both home and neighbor hold other keys: evict the home occupant.
         let home_off = home * rw;
         let home_part = self.part_of_slot(home);
-        self.evict_slot(home_off, home_part, sink, None)?;
+        self.evict_slot(home_off, home_part, sink, cancel)?;
 
         let can_observe =
             self.desc.bytes() <= OBSERVE_MAX_RECORD_BYTES && !self.is_est() && !self.hosted;
         self.inserts += 1;
         if can_observe && self.observe_window() {
-            self.drain_all(sink, None)?;
+            self.drain_all(sink, cancel)?;
             self.geo.flags |= T1_FLAG_BYPASS;
-            return self.append_with_flush(part, record, sink);
+            return self.append_with_flush(part, record, sink, cancel);
         }
 
         super::t1_batch::copy_t1_words(&mut self.table_words[home_off..home_off + rw], record);

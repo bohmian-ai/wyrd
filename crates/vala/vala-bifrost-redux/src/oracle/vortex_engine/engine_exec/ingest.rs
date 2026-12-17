@@ -1441,8 +1441,12 @@ fn bind_arrow_int_tile_in<'a>(
 }
 
 /// Test-only unbounded wrapper for [`bind_arrow_int_tile_in`].
+///
+/// # Panics
+///
+/// Panics if the unbounded bind returns an error.
 #[cfg(test)]
-fn bind_arrow_int_tile<'a>(
+pub(super) fn bind_arrow_int_tile<'a>(
     arr: &'a dyn arrow::array::Array,
     rows: std::ops::Range<usize>,
     ancestor_valid: &[bool],
@@ -1639,8 +1643,10 @@ fn compute_ancestor_valid_slice(
     Ok(())
 }
 
+/// `T1` phase planning and decoded-tile ingest tests, plus plan and ingest
+/// helpers shared with sibling tile-ingest tests.
 #[cfg(test)]
-mod t1_phase_tests {
+pub(super) mod t1_phase_tests {
     use super::*;
     use crate::oracle::engine::t1::{MachineFacts, PARTITION_WIDE_MIN_BITS};
     use crate::oracle::engine::{RecordDesc, SlotKind};
@@ -1704,6 +1710,8 @@ mod t1_phase_tests {
         );
     }
 
+    /// Verifies run-end decodes are cached per worker and run-end and constant
+    /// tiles extract the same slot bits and `f64` values as Arrow.
     #[test]
     fn run_end_and_constant_span_cols_cache_and_match_arrow_extraction() {
         use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -1747,6 +1755,12 @@ mod t1_phase_tests {
             extract_numeric_slot_bits(&c_tile, 2, &DataType::Int64, &DataType::Int64).expect("c"),
             Some(42)
         );
+    }
+
+    /// Verifies coalesced claims cap a morsel at [`MAX_COALESCED_AGG_ROWS`]
+    /// and uncoalesced claims keep one 8,192-unit morsel.
+    #[test]
+    fn coalesced_claim_morsels_cap_rows_and_uncoalesced_claims_do_not_merge() {
         let schema = Arc::new(arrow::datatypes::Schema::new(vec![
             arrow::datatypes::Field::new("v", DataType::Int64, false),
         ]));
@@ -1901,6 +1915,44 @@ mod t1_phase_tests {
         (plan, aggs)
     }
 
+    /// `[COUNT(*)]` plan keyed by `fixed` plus a Utf8 key projected after them,
+    /// laid out as `EngineAggPlan::try_compile` lays out that shape.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `fixed` is not a valid fixed-key schema within 128 bits.
+    pub(in super::super) fn dict_count_plan(fixed: &[(usize, DataType, bool)]) -> EngineAggPlan {
+        use crate::oracle::vortex_engine::engine_exec::FingerprintKeys;
+        use crate::oracle::vortex_engine::key_layout::FixedPlusStrOutputSlot as Slot;
+        use crate::oracle::vortex_engine::key_layout::{
+            FixedKeySchema, FixedPlusStrSchema, StrKeySchema,
+        };
+        let fixed_schema = FixedKeySchema::try_new(fixed, 128, false).expect("fixed");
+        let fixed_words = if fixed_schema.total_bits <= 64 { 1 } else { 2 };
+        let kw = fixed_words + 3;
+        let str_col = StrKeySchema {
+            proj_col: fixed.len(),
+            data_type: DataType::Utf8,
+            nullable: true,
+        };
+        let output_order = (0..fixed.len()).map(Slot::Fixed).chain([Slot::Str]);
+        let layout = KeyLayout::FixedPlusStr(FixedPlusStrSchema {
+            fixed_schema,
+            str_col,
+            output_order: output_order.collect(),
+        });
+        let slots = [SlotKind::Count, SlotKind::MinCode];
+        EngineAggPlan {
+            layout,
+            fp_keys: FingerprintKeys::process(),
+            fixed_words,
+            str_proj_col: Some(fixed.len()),
+            str_rep_slot_idx: Some(1),
+            agg_slot_indices: vec![0],
+            record: RecordDesc::try_new(kw, kw, &slots, Some(0), true).expect("desc"),
+        }
+    }
+
     fn open_register_tile_sources(
         plan: &EngineAggPlan,
         pool: &Arc<dyn MemoryPool>,
@@ -1949,13 +2001,18 @@ mod t1_phase_tests {
 
     /// Pushes `tiles` (`(columns, rows)`) through one carry and `T1`, forcing
     /// `short_runs` before each tile when `force_rows` is set, and returns the
-    /// sorted drained records.
-    fn ingest_tiles_sorted(
+    /// sorted drained records and the number of closed-run `T1` pushes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if phase planning, `T1` or store setup, any tile push, the
+    /// carry flush, or the drain fails.
+    pub(in super::super) fn ingest_tiles_sorted(
         (plan, aggs): (&EngineAggPlan, &[AggKind]),
         tiles: &[(Vec<TileCol<'_>>, usize)],
         force_rows: Option<bool>,
         pool: &Arc<dyn MemoryPool>,
-    ) -> Vec<Vec<u64>> {
+    ) -> (Vec<Vec<u64>>, usize) {
         use crate::oracle::engine::owner::PartitionInput as _;
         use vortex::array::VortexSessionExecute as _;
         let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
@@ -1998,6 +2055,7 @@ mod t1_phase_tests {
             push_decoded_tile_fast(plan, aggs, cols, *len, &mut bufs, &mut ctx, sink)
                 .expect("push");
         }
+        let hashes = bufs.hashes;
         if bufs.carry_open {
             t1.push(&bufs.carry_rec, &mut store).expect("flush carry");
         }
@@ -2013,9 +2071,11 @@ mod t1_phase_tests {
                 .expect("visit");
         }
         recs.sort_unstable();
-        recs
+        (recs, hashes)
     }
 
+    /// Register tile ingest must collapse equal dictionary codes, NULL and empty
+    /// strings into distinct valid groups and release all reserved memory.
     #[test]
     fn register_ingest_tile_collapses_dict_nulls_empty_and_riders() {
         use crate::oracle::engine::record_valid;
@@ -2044,7 +2104,7 @@ mod t1_phase_tests {
             },
             TileCol::Primitive(p_val.decode_tile(0..5, s2).expect("t2")),
         ];
-        let recs = ingest_tiles_sorted((&plan, &aggs), &[(tile_cols, 5)], None, &pool);
+        let (recs, _) = ingest_tiles_sorted((&plan, &aggs), &[(tile_cols, 5)], None, &pool);
         assert_eq!(recs.len(), 3);
         assert!(recs.iter().all(|rec| record_valid(&plan.record, rec, 0)));
         drop((st, dict_lane));
@@ -2098,6 +2158,8 @@ mod t1_phase_tests {
         (plan, aggs)
     }
 
+    /// Typed Arrow tile folds must match the generic path across key shapes, tile
+    /// boundaries, ingest modes, NULLs, and wrapping `SUM` overflow.
     #[test]
     fn typed_tile_folds_match_generic_across_key_shapes_tiles_and_overflow() {
         use arrow::array::{Float64Array, Int64Array};
@@ -2141,7 +2203,7 @@ mod t1_phase_tests {
                     })
                     .collect();
                 tiles.push((Vec::new(), 0));
-                ingest_tiles_sorted((&plan, &aggs), &tiles, force, &pool)
+                ingest_tiles_sorted((&plan, &aggs), &tiles, force, &pool).0
             };
             // Adaptive, forced per-row, and forced run-collapse modes.
             for force in [None, Some(true), Some(false)] {
@@ -2164,6 +2226,8 @@ mod t1_phase_tests {
         }
     }
 
+    /// Arrow `Int32` byte-length tiles must bind zero-copy with combined Arrow and
+    /// ancestor validity, reject non-integer arrays, and fold `AVG` exactly.
     #[test]
     fn arrow_byte_length_tile_binds_typed_and_folds_avg() {
         use crate::oracle::engine::record_valid;
@@ -2200,7 +2264,7 @@ mod t1_phase_tests {
             ancestor_valid: &anc,
         };
         let cols = vec![TileCol::Primitive(k), TileCol::Primitive(v), f];
-        let recs = ingest_tiles_sorted((&plan, &aggs), &[(cols, 6)], None, &pool);
+        let (recs, _) = ingest_tiles_sorted((&plan, &aggs), &[(cols, 6)], None, &pool);
         let [rec] = recs.as_slice() else {
             panic!("one group")
         };
@@ -2210,6 +2274,8 @@ mod t1_phase_tests {
         assert!(record_valid(&plan.record, rec, 3));
     }
 
+    /// Equal dictionary codes from different parts must group by their string
+    /// value, not their code, across a carry spanning both parts.
     #[test]
     fn equal_dict_codes_in_different_parts_resolve_by_string() {
         use crate::oracle::engine::record_valid;
@@ -2266,7 +2332,7 @@ mod t1_phase_tests {
                 (vec![bind(&ids, ib), dict, bind(&vals, vb)], 3)
             })
             .collect();
-        let recs = ingest_tiles_sorted((&plan, &aggs), &tiles, None, &pool);
+        let (recs, _) = ingest_tiles_sorted((&plan, &aggs), &tiles, None, &pool);
         let slot = |i: usize| plan.record.slots[i].offset;
         let mut groups: Vec<_> = recs
             .iter()

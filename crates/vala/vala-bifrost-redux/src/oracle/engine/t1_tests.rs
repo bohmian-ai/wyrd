@@ -913,6 +913,7 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
             .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
             .expect("ref push");
     }
+    drop(target);
     assert!(matches!(transition_at, Some(idx) if idx > 0 && idx < 9_500) && !t1_ref.is_bypass());
     t1_fast.finish(&mut sink_fast).expect("finish fast");
     t1_ref.finish(&mut sink_ref).expect("finish ref");
@@ -1013,8 +1014,8 @@ fn table_mode_over_dirty_storage_matches_zeroed_storage() {
 }
 
 /// A retained 4-word writer flushing into a refusing `BlockStore` surfaces
-/// `ResourcesExhausted` mid pool/direct transition, keeps every accepted
-/// record exactly once (stored or still buffered), and settles to zero.
+/// `ResourcesExhausted` from a refused pool flush, keeps every accepted record
+/// exactly once (stored or still buffered), and settles to zero.
 #[test]
 fn retained_4w_writer_refusal_during_transition_settles_zero() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(160 << 10));
@@ -1035,6 +1036,7 @@ fn retained_4w_writer_refusal_during_transition_settles_zero() {
         }
         accepted.push(rec);
     }
+    writer.finish();
     assert!(matches!(
         failure,
         Some(DataFusionError::ResourcesExhausted(_))
@@ -1101,4 +1103,98 @@ fn failed_init_at_block_boundary_exposes_no_dirty_records() {
     t1.flush_pool(&mut again, None).expect("reflush");
     assert_eq!(again.parts[&0].concat(), [&full[..rw], &a[..]].concat());
     assert_eq!(again.parts[&1].concat(), b);
+}
+
+/// Collects every 4-word record `store` holds across its eight partitions,
+/// sorted for multiset comparison.
+fn sorted_store_recs_4w(store: &BlockStore) -> Vec<[u64; 4]> {
+    let mut words: Vec<u64> = Vec::new();
+    for part in 0..8 {
+        store
+            .visit_partition(part, &mut |s| {
+                words.extend_from_slice(s);
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .expect("visit");
+    }
+    let mut recs = words.as_chunks::<4>().0.to_vec();
+    recs.sort_unstable();
+    recs
+}
+
+/// Differential drain: a retained 4-word writer over dirty, repeatedly
+/// exhausted pool storage routes a partition-skewed stream into a
+/// `BlockStore` that refuses admission mid-flush; a cancelled flush and a
+/// retry of the refused record then deliver exactly the input multiset once,
+/// with no reservation left behind.
+#[test]
+fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
+    let cap = 4 << 20;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
+    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("4w");
+    let mut input: Vec<[u64; 4]> = (0..60_000_u64)
+        .map(|i| {
+            [
+                i.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                i ^ 0x55,
+                i % 5 + 1,
+                i,
+            ]
+        })
+        .filter(|r| r[3] % 8 == 0 || super::super::t1_batch::hash_fp2(r[0], r[1]).partition(3) == 0)
+        .collect();
+    let mut storage = vec![0x0000_0001_0000_0001_u64; (64 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+    let depot = crate::oracle::engine::block_store::SlabDepot::new();
+    let res = TrackedReservation::new("diff_store", &pool);
+    let mut store = BlockStore::with_depot(8, 4, res, Some(depot)).expect("store");
+    let mut hog = TrackedReservation::new("diff_hog", &pool);
+    let (mut next, mut refused) = (0, None);
+    let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+    while next < input.len() {
+        if next == input.len() / 2 {
+            hog.sync_exact(cap - pool.reserved()).expect("hog");
+        }
+        match writer.append(input[next], &mut store) {
+            Ok(()) => next += 1,
+            Err(err) => {
+                refused = Some(err);
+                break;
+            }
+        }
+    }
+    writer.finish();
+    assert!(matches!(
+        refused,
+        Some(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert!(t1.flushes() > 1 && next > input.len() / 2 && next < input.len());
+    assert_eq!(store.total_records() as u64 + t1.buffered, next as u64);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        t1.flush_pool_only_with_cancel(&mut store, &cancelled)
+            .is_err()
+    );
+    assert_eq!(store.total_records() as u64 + t1.buffered, next as u64);
+    hog.sync_exact(0).expect("release hog");
+    let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+    for rec in &input[next..] {
+        writer.append(*rec, &mut store).expect("retry append");
+    }
+    writer.finish();
+    t1.finish(&mut store).expect("finish");
+    assert!(
+        store.estimated_records(0) * 2 > input.len(),
+        "partition 0 holds the skew"
+    );
+    input.sort_unstable();
+    assert_eq!(
+        sorted_store_recs_4w(&store),
+        input,
+        "exact emitted multiset"
+    );
+    drop((store, hog));
+    assert_eq!(pool.reserved(), 0, "no leaked reservation");
 }

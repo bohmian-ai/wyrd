@@ -361,6 +361,69 @@ fn preagg_assert_count_avg_min_map(
     }
 }
 
+/// Streams labelled `segs` through one [`super::ingest::PendingDictPreAgg`]
+/// into a fresh worker whose shared registry charges `pool`, then flushes and
+/// finishes it. Returns the finished parts, the local dictionaries and arena
+/// backing their strings, and the worker's allocated bytes before ingest and
+/// after each admitted segment. The shared registry drops before returning.
+///
+/// # Panics
+///
+/// Panics if any segment is refused or ingest, flush, or finish fails.
+fn preagg_pending_ingest_and_finish(
+    pool: &Arc<dyn MemoryPool>,
+    aggs: &[AggKind],
+    segs: &[(&str, &super::vector::DecodedSegment)],
+) -> (
+    super::ingest::FinishedWorkerParts<super::german_str::HashedGermanStr>,
+    Vec<super::german_str::BorrowedDict>,
+    StrArena,
+    Vec<usize>,
+) {
+    use super::ingest::{PendingDictPreAgg, WorkerKeyState};
+    use vortex::VortexSessionDefault as _;
+    use vortex::session::VortexSession;
+
+    let scatter_spec = ScatterSpec::build(aggs);
+    let shared_dicts = SharedBorrowedDictRegistry::new(pool, false);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let session = VortexSession::default();
+    let mut vx_ctx = session.create_execution_ctx();
+    let mut wks = WorkerKeyState::new(aggs, &scatter_spec);
+    let mut worker_bytes = vec![wks.allocated_bytes()];
+    let mut pending = PendingDictPreAgg::default();
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            shared_eval: None,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        for &(label, seg) in segs {
+            assert!(
+                pending
+                    .try_ingest_segment(&mut wks, 0, seg, aggs, &mut scratch)
+                    .unwrap_or_else(|e| panic!("ingest {label} failed: {e}")),
+                "{label} must be admitted by PendingDictPreAgg"
+            );
+            worker_bytes.push(wks.allocated_bytes());
+        }
+        pending
+            .flush_into(&mut wks, aggs, &mut scratch)
+            .expect("final flush");
+    }
+    drop(pending);
+    let finished = wks.finish(0, aggs).expect("finish");
+    drop(shared_dicts);
+    (finished, local_dicts, arena, worker_bytes)
+}
+
 /// Verifies that `PendingDictPreAgg` admits a `> 262,144`-entry (`300,000`-entry)
 /// sorted [`crate::storage::file_cache::FlatDict`] compacted to 100 domains with
 /// `COUNT(*)`, `AVG(octet_length)`, and `MIN(Referer)` in direct-compacted mode
@@ -369,10 +432,6 @@ fn preagg_assert_count_avg_min_map(
 /// and compact memory usage well below raw-dictionary size (`300_000 * 8 B = 2.4 MiB`).
 #[test]
 fn pending_dict_pre_agg_admits_large_compacted_sorted_flat_dict_with_exact_parity() {
-    use super::ingest::{PendingDictPreAgg, WorkerKeyState};
-    use vortex::VortexSessionDefault as _;
-    use vortex::session::VortexSession;
-
     let (seg1, seg2, expected) = preagg_build_300k_two_seg_fixture();
     let aggs = vec![
         AggKind::CountStar,
@@ -386,63 +445,23 @@ fn pending_dict_pre_agg_admits_large_compacted_sorted_flat_dict_with_exact_parit
             data_type: DataType::Utf8View,
         },
     ];
-    let scatter_spec = ScatterSpec::build(&aggs);
 
     // Tight pool (1 MiB) — strictly smaller than a raw 300,000-entry `dict_counts`
     // array (`2.4 MiB`), proving direct-compacted streaming allocates only
     // `compacted_len`-sized arrays (~6 KiB).
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
-    let mut dict_cache = DictValuesCache::default();
-    let mut local_dicts = Vec::new();
-    let mut arena = StrArena::default();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let session = VortexSession::default();
-    let mut vx_ctx = session.create_execution_ctx();
-    let mut wks = WorkerKeyState::new(&aggs, &scatter_spec);
-    let initial_wks_bytes = wks.allocated_bytes();
-    let mut pending = PendingDictPreAgg::default();
-
-    {
-        let mut scratch = WorkerScratch {
-            dict_cache: &mut dict_cache,
-            shared_dicts: &shared_dicts,
-            shared_eval: None,
-            local_dicts: &mut local_dicts,
-            arena: &mut arena,
-            hasher: &hasher,
-            ctx: &mut vx_ctx,
-        };
-        assert!(
-            pending
-                .try_ingest_segment(&mut wks, 0, &seg1, &aggs, &mut scratch)
-                .expect("ingest seg1"),
-            "PendingDictPreAgg must admit 300,000-entry compacted sorted FlatDict seg1 without fallback"
-        );
-        // Canonical FlatDict identity: seg2 uses a distinct outer ArrayRef wrapper
-        // over the same FlatDict, so seg1 must NOT have flushed into `wks` yet.
-        assert!(
-            pending
-                .try_ingest_segment(&mut wks, 0, &seg2, &aggs, &mut scratch)
-                .expect("ingest seg2"),
-            "PendingDictPreAgg must admit seg2 via canonical FlatDict identity without fallback"
-        );
-        assert_eq!(
-            wks.allocated_bytes(),
-            initial_wks_bytes,
-            "canonical FlatDict match must accumulate across seg1 and seg2 without mid-slice flush"
-        );
-        pending
-            .flush_into(&mut wks, &aggs, &mut scratch)
-            .expect("flush direct-compacted pre-agg");
-    }
-    drop(pending);
-    let finished = wks.finish(0, &aggs).expect("finish");
+    let (finished, local_dicts, arena, worker_bytes) =
+        preagg_pending_ingest_and_finish(&pool, &aggs, &[("seg1", &seg1), ("seg2", &seg2)]);
+    // Canonical FlatDict identity: seg2 uses a distinct outer ArrayRef wrapper
+    // over the same FlatDict, so seg1 must NOT have flushed into the worker yet.
+    assert_eq!(
+        worker_bytes[2], worker_bytes[0],
+        "canonical FlatDict match must accumulate across seg1 and seg2 without mid-slice flush"
+    );
     let store = StrStore::single(&local_dicts, arena.as_slice());
     let actual = preagg_collect_count_avg_min_flushed(&finished, &store, aggs.len());
     preagg_assert_count_avg_min_map(&actual, &expected);
 
-    drop(shared_dicts);
     assert_eq!(
         pool.reserved(),
         0,
@@ -860,11 +879,8 @@ fn preagg_assert_ref_agg_parity(
 /// `active_cids` or `direct_active_flags` survive across mode switches.
 #[test]
 fn pending_dict_pre_agg_fallback_compacted_to_direct_compacted_exact_parity() {
-    use super::ingest::{PendingDictPreAgg, WorkerKeyState};
     use crate::storage::file_cache::ImmutableFileCache;
     use uuid::Uuid;
-    use vortex::VortexSessionDefault as _;
-    use vortex::session::VortexSession;
     use wyrd_spec::DataTenantId;
 
     let cache = ImmutableFileCache::new(64 * 1024 * 1024, None);
@@ -894,55 +910,20 @@ fn pending_dict_pre_agg_fallback_compacted_to_direct_compacted_exact_parity() {
             data_type: DataType::Utf8View,
         },
     ];
-    let scatter_spec = ScatterSpec::build(&aggs);
-
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
-    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
-    let mut dict_cache = DictValuesCache::default();
-    let mut local_dicts = Vec::new();
-    let mut arena = StrArena::default();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let session = VortexSession::default();
-    let mut vx_ctx = session.create_execution_ctx();
-    let mut wks = WorkerKeyState::new(&aggs, &scatter_spec);
-    let mut pending = PendingDictPreAgg::default();
-
-    {
-        let mut scratch = WorkerScratch {
-            dict_cache: &mut dict_cache,
-            shared_dicts: &shared_dicts,
-            shared_eval: None,
-            local_dicts: &mut local_dicts,
-            arena: &mut arena,
-            hasher: &hasher,
-            ctx: &mut vx_ctx,
-        };
-        for (label, seg) in [
-            ("t1 fallback-compacted", &seg_t1),
-            ("t2a direct-compacted", &seg_t2_a),
-            ("t2b direct-compacted same-target", &seg_t2_b),
-            ("t3 raw uncompacted", &seg_t3),
-            ("t4 direct-compacted smaller", &seg_t4),
-        ] {
-            assert!(
-                pending
-                    .try_ingest_segment(&mut wks, 0, seg, &aggs, &mut scratch)
-                    .unwrap_or_else(|e| panic!("ingest {label} failed: {e}")),
-                "{label} must be admitted by PendingDictPreAgg"
-            );
-        }
-        pending
-            .flush_into(&mut wks, &aggs, &mut scratch)
-            .expect("final flush");
-    }
-    drop(pending);
-    let finished = wks.finish(0, &aggs).expect("finish");
+    let segs = [
+        ("t1 fallback-compacted", &seg_t1),
+        ("t2a direct-compacted", &seg_t2_a),
+        ("t2b direct-compacted same-target", &seg_t2_b),
+        ("t3 raw uncompacted", &seg_t3),
+        ("t4 direct-compacted smaller", &seg_t4),
+    ];
+    let (finished, local_dicts, arena, _) = preagg_pending_ingest_and_finish(&pool, &aggs, &segs);
 
     let store = StrStore::single(&local_dicts, arena.as_slice());
     let actual = preagg_collect_ref_agg_flushed(&finished, &store, aggs.len());
     preagg_assert_ref_agg_parity(&actual, &expected);
 
-    drop(shared_dicts);
     assert_eq!(
         pool.reserved(),
         0,

@@ -4,8 +4,7 @@ use datafusion::error::Result as DataFusionResult;
 
 use super::fold_record;
 use super::key::{KeyHash, route_and_full};
-use super::t1::{BlockSink, T1, T1PoolRef};
-#[cfg(test)]
+use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef};
 use tokio_util::sync::CancellationToken;
 
 /// Copies `src.len()` 64-bit words into `dst` via direct register moves for
@@ -102,24 +101,33 @@ pub(super) const fn hash_fp2(fp_lo: u64, fp_hi: u64) -> KeyHash {
 
 /// Scoped bypass writer for compact 4-word (`key_words == 2`,
 /// `route_words == 2`, no validity word) records `[fp_lo, fp_hi, count, rep]`,
-/// amortizing bypass-mode, descriptor, partition-shift, and pool-reservation
-/// overhead across one drain.
+/// retained across a whole code walk.
 ///
-/// The writer is retained across a whole code walk: [`Self::append`] writes
-/// each record straight into its partition's reserved pool slot (or the
-/// sink's partition chunk once the pool has drained), counting each record in
-/// `buffered` as it is published so the count is exact however the walk ends.
+/// Records stay resident in their partition's pool chain until the pool is
+/// exhausted; [`T1PoolRef::flush_pool`] then hands each partition's blocks to
+/// the sink as whole runs, so sink partition metadata changes once per block,
+/// never per record. Geometry is hoisted at open: the common case is one head
+/// load and compare, four final stores, one head advance, and one writer-local
+/// count. Published records accumulate in `pending` and settle into `T1`'s
+/// `buffered` before every flush and when the writer drops, so `T1` accounting
+/// is exact however the walk ends (finish, early return, refusal, or
+/// cancellation).
 pub(crate) struct T1Bypass4Writer<'w, 'a> {
     pool: T1PoolRef<'w, 'a>,
     pbits: u32,
-    /// `true` while the pool is drained after a flush, so records go straight
-    /// to the sink's direct partition chunks (the [`T1::append_with_flush`]
-    /// contract); cleared once the sink declines a direct append.
-    sink_direct: bool,
+    /// Records published since the last settlement into `T1`'s `buffered`.
+    pending: u64,
+    /// Word index of partition 0's packed write head inside `meta_words`.
+    heads_at: usize,
+    /// Whole records per pool block (`geo.block_recs`).
+    block_recs: usize,
+    /// Word stride of one pool block (`geo.block_words`).
+    block_words: usize,
 }
 
 impl T1PoolRef<'_, '_> {
-    /// Appends `src` (`rw` words), flushing and retrying once if the pool fills.
+    /// Appends `src` (`rw` words), flushing every pool chain and retrying once
+    /// if the pool is exhausted.
     ///
     /// # Errors
     ///
@@ -133,16 +141,10 @@ impl T1PoolRef<'_, '_> {
         sink: &mut impl BlockSink,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
-        if *self.flushes > 0 && *self.buffered == 0 && sink.try_append_direct(part, src)? {
-            return Ok(());
-        }
         if self.try_append(rw, part, src) {
             return Ok(());
         }
         self.flush_pool(rw, sink, cancel)?;
-        if *self.buffered == 0 && sink.try_append_direct(part, src)? {
-            return Ok(());
-        }
         if self.try_append(rw, part, src) {
             return Ok(());
         }
@@ -153,17 +155,19 @@ impl T1PoolRef<'_, '_> {
 }
 
 impl T1Bypass4Writer<'_, '_> {
-    /// Writes `[fp_lo, fp_hi, count, rep_word]` directly into its routed
-    /// partition slot without staging or sorting: straight into the sink's
-    /// partition chunk while the pool is drained, otherwise into the slot
-    /// reserved through the packed partition head, published only after all
-    /// four words are written.
+    /// Writes `[fp_lo, fp_hi, count, rep_word]` once, into the next slot of
+    /// its routed partition's open pool block, without staging or sorting.
+    ///
+    /// The packed head's low half holds the block's used records, so one
+    /// compare both rejects `HEAD_EMPTY` and detects a full block; the slot is
+    /// written before the advanced head is stored, so a record is never
+    /// visible half-written. Opening a block and flushing an exhausted pool
+    /// run out of line in [`Self::append_cold`].
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError`] if the sink refuses a
-    /// direct append, flushing fails, or the pool cannot accept the record
-    /// after flushing.
+    /// Returns [`datafusion::error::DataFusionError`] if flushing fails or the
+    /// drained pool cannot accept the record.
     #[inline]
     pub(crate) fn append(
         &mut self,
@@ -171,32 +175,50 @@ impl T1Bypass4Writer<'_, '_> {
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
         let part = hash_fp2(rec[0], rec[1]).partition(self.pbits);
-        if self.sink_direct {
-            if sink.try_append_direct(part, &rec)? {
-                return Ok(());
-            }
-            self.sink_direct = false;
+        let head_idx = self.heads_at + part as usize;
+        let head = self.pool.meta_words[head_idx];
+        let (block, used) = T1::unpack_head(head);
+        if used as usize >= self.block_recs {
+            return self.append_cold(part, rec, sink);
         }
-        if self.try_write_slot(part, rec) {
-            return Ok(());
-        }
-        self.flush_then_append(part, rec, sink)
+        let off = block as usize * self.block_words + used as usize * 4;
+        self.pool.pool_words[off..off + 4].copy_from_slice(&rec);
+        self.pool.meta_words[head_idx] = head + 1;
+        self.pending += 1;
+        Ok(())
     }
 
-    /// Writes `rec` into `part`'s next reserved pool slot; `false` when full.
-    #[inline]
+    /// Writes `rec` into `part`'s next reserved pool slot, linking a fresh
+    /// block when needed; `false` when the pool has no free block.
     fn try_write_slot(&mut self, part: u32, rec: [u64; 4]) -> bool {
         let Some((head, off)) = self.pool.reserve_packed(part, 4) else {
             return false;
         };
         self.pool.pool_words[off..off + 4].copy_from_slice(&rec);
         self.pool.publish_slot(part, head);
-        *self.pool.buffered += 1;
+        self.pending += 1;
         true
     }
 
-    /// Pool-exhaustion fallback for [`Self::append`]: flushes every pool chain to `sink`, then appends `rec` directly to the
-    /// sink (switching to direct mode) or retries the drained pool once.
+    /// Publishes `pending` into `T1`'s `buffered` count so a flush or the
+    /// writer's exit observes every published record exactly once.
+    #[inline]
+    fn settle(&mut self) {
+        *self.pool.buffered += self.pending;
+        self.pending = 0;
+    }
+
+    /// Ends the walk, settling every published record into `T1`'s `buffered`
+    /// count and releasing the `T1` borrow; equivalent to dropping the writer.
+    #[inline]
+    pub(crate) fn finish(self) {}
+
+    /// Block-boundary path for [`Self::append`]: links a fresh block for
+    /// `part`, or flushes every pool chain to `sink` and retries once on the
+    /// drained pool.
+    ///
+    /// A refused flush keeps every unflushed block linked and `rec` unwritten,
+    /// so the caller may retry the same record after the sink recovers.
     ///
     /// # Errors
     ///
@@ -204,17 +226,17 @@ impl T1Bypass4Writer<'_, '_> {
     /// drained pool still cannot accept `rec`.
     #[cold]
     #[inline(never)]
-    fn flush_then_append(
+    fn append_cold(
         &mut self,
         part: u32,
         rec: [u64; 4],
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
-        self.pool.flush_pool(4, sink, None)?;
-        if sink.try_append_direct(part, &rec)? {
-            self.sink_direct = true;
+        if self.try_write_slot(part, rec) {
             return Ok(());
         }
+        self.settle();
+        self.pool.flush_pool(4, sink, None)?;
         if self.try_write_slot(part, rec) {
             return Ok(());
         }
@@ -224,30 +246,35 @@ impl T1Bypass4Writer<'_, '_> {
     }
 }
 
+/// Settles the writer's `pending` records into `T1`'s `buffered` count on
+/// every exit, so dropping the writer is its finish.
+impl Drop for T1Bypass4Writer<'_, '_> {
+    /// Settles `pending` into `T1`'s `buffered` count via [`Self::settle`].
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
 impl<'a> T1<'a> {
-    /// Appends `record` in bypass mode, using direct sink append when supported
-    /// and flushing/retrying once through `pool_words` otherwise.
+    /// Appends `record` in bypass mode into `part`'s pool chain, flushing every
+    /// chain to `sink` while polling `cancel` and retrying once when the pool
+    /// is exhausted, so records reach the sink as whole partition blocks.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if flushing fails or the pool remains unable
-    /// to accept `record`.
+    /// Returns [`DataFusionError`] if `cancel` triggers, flushing fails, or the
+    /// pool remains unable to accept `record`.
     pub(super) fn append_with_flush(
         &mut self,
         part: u32,
         record: &[u64],
         sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
-        if self.flushes > 0 && self.buffered == 0 && sink.try_append_direct(part, record)? {
-            return Ok(());
-        }
         if self.try_append_record(part, record) {
             return Ok(());
         }
-        self.flush_pool(sink, None)?;
-        if self.buffered == 0 && sink.try_append_direct(part, record)? {
-            return Ok(());
-        }
+        self.flush_pool(sink, cancel)?;
         if self.try_append_record(part, record) {
             return Ok(());
         }
@@ -270,17 +297,24 @@ impl<'a> T1<'a> {
 
     /// Opens a [`T1Bypass4Writer`] once if eligible, or returns `Err(self)` so
     /// callers validate eligibility once per drain without re-checking.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(self)`, not a failure, when `T1` is not eligible for the
+    /// 4-word bypass writer, so the caller falls back to the general path.
     #[inline]
     pub(crate) fn open_bypass_4w_or_general(
         &mut self,
     ) -> Result<T1Bypass4Writer<'_, 'a>, &mut Self> {
         if self.is_bypass_4w_eligible() {
-            let pbits = u32::from(self.geo.pbits);
-            let sink_direct = self.flushes > 0 && self.buffered == 0;
+            let geo = self.geo;
             Ok(T1Bypass4Writer {
                 pool: self.pool_ref(),
-                pbits,
-                sink_direct,
+                pbits: u32::from(geo.pbits),
+                pending: 0,
+                heads_at: T1_HDR_BYTES / 8,
+                block_recs: geo.block_recs,
+                block_words: geo.block_words,
             })
         } else {
             Err(self)
@@ -302,7 +336,7 @@ impl<'a> T1<'a> {
         }
         if self.is_bypass() {
             let part = self.route_part(&record[..2]);
-            return self.append_with_flush(part, &record, sink);
+            return self.append_with_flush(part, &record, sink, None);
         }
         let (route_hash, full_hash) = route_and_full(&record[..2], self.desc.route_words);
         let part = route_hash.partition(u32::from(self.geo.pbits));
@@ -328,7 +362,7 @@ impl<'a> T1<'a> {
                 };
             }
         }
-        self.push_with_hashes(&record, route_hash, full_hash, sink)
+        self.push_with_hashes(&record, route_hash, full_hash, sink, None)
     }
 
     /// Pushes a batch of non-null `[arg, 0, 1]` 3-word distinct pair records
@@ -398,7 +432,7 @@ impl<'a> T1<'a> {
                 }
                 continue;
             }
-            self.push_with_hashes(&rec, route_hash, full_hash, sink)?;
+            self.push_with_hashes(&rec, route_hash, full_hash, sink, None)?;
         }
         Ok(())
     }

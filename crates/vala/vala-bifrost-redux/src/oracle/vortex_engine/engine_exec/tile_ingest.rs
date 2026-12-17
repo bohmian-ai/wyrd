@@ -49,6 +49,32 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 
 use super::EngineAggPlan;
 
+/// Dispatches once on a [`PreparedPrimitiveTile`] and calls
+/// `$f(values[..$len], validity, to_u64, $args..)`, `to_u64` widening the native
+/// integer to raw two's-complement key bits, so typed loops never re-dispatch.
+macro_rules! with_key_slice {
+    ($tile:expr, $len:expr, $f:ident($($arg:expr),*)) => {
+        match $tile {
+            PreparedPrimitiveTile::I8(t) => {
+                $f(&t.values[..$len], t.validity, |v| i64::from(v).cast_unsigned(), $($arg),*)
+            }
+            PreparedPrimitiveTile::I16(t) => {
+                $f(&t.values[..$len], t.validity, |v| i64::from(v).cast_unsigned(), $($arg),*)
+            }
+            PreparedPrimitiveTile::I32(t) => {
+                $f(&t.values[..$len], t.validity, |v| i64::from(v).cast_unsigned(), $($arg),*)
+            }
+            PreparedPrimitiveTile::I64(t) => {
+                $f(&t.values[..$len], t.validity, i64::cast_unsigned, $($arg),*)
+            }
+            PreparedPrimitiveTile::U8(t) => $f(&t.values[..$len], t.validity, u64::from, $($arg),*),
+            PreparedPrimitiveTile::U16(t) => $f(&t.values[..$len], t.validity, u64::from, $($arg),*),
+            PreparedPrimitiveTile::U32(t) => $f(&t.values[..$len], t.validity, u64::from, $($arg),*),
+            PreparedPrimitiveTile::U64(t) => $f(&t.values[..$len], t.validity, |v| v, $($arg),*),
+        }
+    };
+}
+
 #[cfg(test)]
 static TYPED_AVG_TILE_ROWS: AtomicUsize = AtomicUsize::new(0);
 
@@ -59,8 +85,7 @@ pub(crate) fn reset_typed_avg_tile_rows_for_test() {
     TYPED_AVG_TILE_ROWS.store(0, AtomicOrdering::Relaxed);
 }
 
-/// Returns the number of rows folded by typed `AvgF64` tile dispatch since the
-/// last reset.
+/// Returns the number of rows folded by typed `AvgF64` tile dispatch since the last reset.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn typed_avg_tile_rows_for_test() -> usize {
@@ -81,7 +106,6 @@ impl DenseTileBuf {
     /// present; `bits` remains `None` until [`Self::try_ensure_bits`] is called.
     ///
     /// # Errors
-    ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses 1 KiB.
     pub(super) fn try_new_valid(pool: Option<&Arc<dyn MemoryPool>>) -> DataFusionResult<Self> {
         let mut res = pool.map(|p| FusedReservation::new("EngineExec[dense_tile]", p));
@@ -98,7 +122,6 @@ impl DenseTileBuf {
     /// Lazily admits and allocates the 8 KiB `bits` array for `RunEnd` decoding.
     ///
     /// # Errors
-    ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses 8 KiB.
     pub(super) fn try_ensure_bits(&mut self) -> DataFusionResult<&mut [u64; TILE_ROWS]> {
         if self.bits.is_none() {
@@ -147,16 +170,7 @@ impl TileCol<'_> {
     #[inline]
     pub(super) fn is_valid(&self, tile_pos: usize) -> bool {
         match self {
-            Self::Primitive(tile) => match tile {
-                PreparedPrimitiveTile::I8(t) => tile_row_valid(t.validity, tile_pos),
-                PreparedPrimitiveTile::I16(t) => tile_row_valid(t.validity, tile_pos),
-                PreparedPrimitiveTile::I32(t) => tile_row_valid(t.validity, tile_pos),
-                PreparedPrimitiveTile::I64(t) => tile_row_valid(t.validity, tile_pos),
-                PreparedPrimitiveTile::U8(t) => tile_row_valid(t.validity, tile_pos),
-                PreparedPrimitiveTile::U16(t) => tile_row_valid(t.validity, tile_pos),
-                PreparedPrimitiveTile::U32(t) => tile_row_valid(t.validity, tile_pos),
-                PreparedPrimitiveTile::U64(t) => tile_row_valid(t.validity, tile_pos),
-            },
+            Self::Primitive(tile) => tile_row_valid(tile_validity_of(tile), tile_pos),
             Self::RunEnd { valid, .. } => valid[tile_pos],
             Self::Constant {
                 scalar,
@@ -242,6 +256,18 @@ impl PreparedColValidity<'_> {
             Self::AllNull => 0,
             Self::Mask(m) => m[rows].iter().map(|&ok| u64::from(ok)).sum(),
             Self::Tile(col) => rows.map(|r| u64::from(col.is_valid(r))).sum(),
+        }
+    }
+}
+
+/// Lifts tile-local validity into the prepared-column validity it borrows from.
+impl<'a> From<TileValidity<'a>> for PreparedColValidity<'a> {
+    /// Maps each variant to its prepared-column counterpart without copying.
+    fn from(v: TileValidity<'a>) -> Self {
+        match v {
+            TileValidity::AllValid => Self::AllValid,
+            TileValidity::AllNull => Self::AllNull,
+            TileValidity::Mask(m) => Self::Mask(m),
         }
     }
 }
@@ -393,7 +419,6 @@ enum StrKeyRow<'a> {
 /// using register-resident key comparisons and in-place carry folding.
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] on type mismatch, overflow, dictionary lookup
 /// failure, or `T1` flush failure.
 pub(super) fn push_decoded_tile_fast(
@@ -422,7 +447,36 @@ pub(super) fn push_decoded_tile_fast(
     {
         return push_single_int_count_star_tile(plan, schema, *tile, tile_len, bufs, &mut sink);
     }
-
+    if let [AggKind::CountStar] = aggs
+        && let Some(str_col) = plan.str_proj_col
+        && let TileCol::Dict {
+            tile,
+            lane,
+            part_id,
+        } = tile_cols[str_col]
+        && let Some(rep_slot) = plan.str_rep_slot_idx
+        && let Some(schema) = plan.fixed_schema()
+        && (1..=2).contains(&schema.cols.len())
+        && schema
+            .cols
+            .iter()
+            .all(|c| is_plain_int_key_type(&c.data_type))
+    {
+        prepare_fixed_tile_fast(schema, tile_cols, tile_len, bufs, ctx)?;
+        let count_slot = plan.agg_slot_indices[0];
+        let t = DictCountTile {
+            fixed: FixedTileAccess::Scratch {
+                total_bits: schema.total_bits,
+                single_col_null_side: schema.single_col_null_side,
+            },
+            codes: tile,
+            fps: lane.binding().fingerprints_slice(),
+            part_id,
+            count: (count_slot, plan.record.slots[count_slot].offset),
+            rep: (rep_slot, plan.record.slots[rep_slot].offset),
+        };
+        return push_fixed_dict_count_tile(&plan.record, &t, tile_len, bufs, &mut sink);
+    }
     let keys = TileKeyAccess {
         fixed: prepare_fixed_access(plan, tile_cols, tile_len, bufs, ctx)?,
         str_access: prepare_str_access(plan, tile_cols)?,
@@ -462,7 +516,6 @@ pub(super) fn push_decoded_tile_fast(
 /// whether the runs were too short to pay for collapsing the next tile.
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] on aggregate extraction or `T1` push failure.
 fn push_tile_runs(
     inputs: &TileInputs<'_>,
@@ -494,7 +547,168 @@ fn push_tile_runs(
     Ok(())
 }
 
+/// Hoisted per-tile inputs of [`push_fixed_dict_count_tile`].
+struct DictCountTile<'a> {
+    /// Packed fixed keys of the tile in `scratch_fixed`.
+    fixed: FixedTileAccess<'a>,
+    /// Prepared dictionary codes of the tile's string column.
+    codes: PreparedDictCodeTile<'a>,
+    /// Per-dictionary-entry string fingerprints, when precomputed.
+    fps: Option<&'a [[u64; 2]]>,
+    /// Dictionary part the codes index into.
+    part_id: u32,
+    /// `(slot_idx, offset)` of the `COUNT(*)` slot.
+    count: (usize, usize),
+    /// `(slot_idx, offset)` of the `MinCode` representative slot.
+    rep: (usize, usize),
+}
+
+/// Register-resident open run of [`push_fixed_dict_count_tile`].
+#[derive(Clone, Copy)]
+struct DictCountRun {
+    /// Fixed key of the open run.
+    fixed: FixedKeyRow,
+    /// Whether the run's string key is `NULL`.
+    null: bool,
+    /// String fingerprint, `[0, 0]` when `null`.
+    fp: [u64; 2],
+    /// Last raw `(part, code)` dictionary source folded into the run.
+    src: Option<(u32, u32)>,
+    /// Minimum representative word seen in the run.
+    rep: u64,
+    /// Rows folded into the run.
+    count: u64,
+}
+
+/// Register load, opening, and carry materialization of the open dictionary count run.
+impl DictCountRun {
+    /// Loads the open carry record left by any tile path into registers.
+    #[inline]
+    fn load(t: &DictCountTile<'_>, bufs: &TileIngestBuffers) -> Self {
+        let k = &bufs.carry_key;
+        Self {
+            fixed: FixedKeyRow {
+                lo: k.fixed_lo,
+                hi: k.fixed_hi,
+                valid: k.fixed_valid,
+            },
+            null: k.str_null,
+            fp: k.str_fp,
+            src: k.str_dict_src,
+            rep: bufs.carry_rec[t.rep.1],
+            count: bufs.carry_rec[t.count.1],
+        }
+    }
+
+    /// Opens a one-row run on `fixed` and raw source `src` (`None` is `NULL`) with fingerprint `fp`.
+    #[inline]
+    fn open(fixed: FixedKeyRow, src: Option<(u32, u32)>, fp: [u64; 2]) -> Self {
+        Self {
+            fixed,
+            null: src.is_none(),
+            fp,
+            src,
+            rep: src.map_or(MINCODE_NONE, |(p, c)| CodeRepresentative::new(p, c).word()),
+            count: 1,
+        }
+    }
+
+    /// Writes the run into `rec`, byte-identical to the record the general row
+    /// path builds for the same rows, without touching the carry key.
+    #[inline]
+    fn write_record(&self, desc: &RecordDesc, t: &DictCountTile<'_>, rec: &mut [u64]) {
+        zero_carry_words(rec);
+        let kw = write_fixed_key_words(&t.fixed, self.fixed, rec);
+        rec[kw..kw + 3].copy_from_slice(&[self.fp[0], self.fp[1], u64::from(self.null)]);
+        rec[t.rep.1] = self.rep;
+        if !self.null {
+            set_record_valid(desc, rec, t.rep.0);
+        }
+        if desc.implicit_count {
+            rec[desc.sentinel] = 1;
+        }
+        rec[t.count.1] = self.count;
+        set_record_valid(desc, rec, t.count.0);
+    }
+
+    /// Publishes the run as the open carry record and key so any next tile continues it.
+    #[inline]
+    fn publish(&self, desc: &RecordDesc, t: &DictCountTile<'_>, bufs: &mut TileIngestBuffers) {
+        self.write_record(desc, t, &mut bufs.carry_rec);
+        bufs.carry_key = CarryKey {
+            fixed_lo: self.fixed.lo,
+            fixed_hi: self.fixed.hi,
+            fixed_valid: self.fixed.valid,
+            str_fp: self.fp,
+            str_null: self.null,
+            str_dict_src: self.src,
+        };
+        bufs.carry_open = true;
+    }
+}
+
+/// Folds one `[COUNT(*)]` tile keyed by one or two fixed integer columns plus
+/// one prepared dictionary string, holding the open run in registers and
+/// materializing a record only when a run closes or the tile ends.
+///
+/// A row continues the run when its fixed key matches and its raw `(part, code)` equals the run's
+/// last source; otherwise its fingerprint is resolved and compared, so equal strings under other
+/// codes or dictionaries still join the run and lower its representative. Every tile collapses,
+/// since each extra `T1` record costs owner hashing, probing, and merging.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when a code has no fingerprint or `T1` push fails.
+fn push_fixed_dict_count_tile(
+    desc: &RecordDesc,
+    t: &DictCountTile<'_>,
+    tile_len: usize,
+    bufs: &mut TileIngestBuffers,
+    sink: &mut TileSink<'_, '_>,
+) -> DataFusionResult<()> {
+    let mut run = bufs.carry_open.then(|| DictCountRun::load(t, bufs));
+    for r in 0..tile_len {
+        let fixed = read_fixed_row(&t.fixed, bufs, r);
+        let valid = tile_row_valid(t.codes.validity, r);
+        let src = valid.then(|| (t.part_id, t.codes.codes[r]));
+        if let Some(open) = run.as_mut()
+            && open.fixed == fixed
+            && ((valid && open.src == src) || (!valid && open.null))
+        {
+            open.count += 1;
+            continue;
+        }
+        let fp = match src {
+            Some((_, code)) => dict_fingerprint_at(t.fps, code)?,
+            None => [0, 0],
+        };
+        if let Some(open) = run.as_mut()
+            && let Some((part, code)) = src
+            && open.fixed == fixed
+            && !open.null
+            && open.fp == fp
+        {
+            open.rep = open.rep.min(CodeRepresentative::new(part, code).word());
+            open.src = src;
+            open.count += 1;
+            continue;
+        }
+        if let Some(open) = run {
+            open.write_record(desc, t, &mut bufs.carry_rec);
+            sink.t1.push(&bufs.carry_rec, sink.store)?;
+            bufs.hashes += 1;
+        }
+        run = Some(DictCountRun::open(fixed, src, fp));
+    }
+    if let Some(open) = run {
+        open.publish(desc, t, bufs);
+    }
+    Ok(())
+}
+
 /// Fast specialized loop for single-column plain-integer keys with `[COUNT(*)]`.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when a `T1` push fails.
 fn push_single_int_count_star_tile(
     plan: &EngineAggPlan,
     schema: &FixedKeySchema,
@@ -508,135 +722,36 @@ fn push_single_int_count_star_tile(
     let bit_offset = col.bit_offset;
     let nb = col.null_bit.map_or(0_u64, |b| 1_u64 << b);
     let cfg = (plan, mask, bit_offset, nb, schema.single_col_null_side);
-    match tile {
-        PreparedPrimitiveTile::I8(t) => push_prim_count_slice(
-            &t.values[..tile_len],
-            t.validity,
-            cfg,
-            |v| i64::from(v).cast_unsigned(),
-            bufs,
-            sink,
-        ),
-        PreparedPrimitiveTile::I16(t) => push_prim_count_slice(
-            &t.values[..tile_len],
-            t.validity,
-            cfg,
-            |v| i64::from(v).cast_unsigned(),
-            bufs,
-            sink,
-        ),
-        PreparedPrimitiveTile::I32(t) => push_prim_count_slice(
-            &t.values[..tile_len],
-            t.validity,
-            cfg,
-            |v| i64::from(v).cast_unsigned(),
-            bufs,
-            sink,
-        ),
-        PreparedPrimitiveTile::I64(t) => push_prim_count_slice(
-            &t.values[..tile_len],
-            t.validity,
-            cfg,
-            i64::cast_unsigned,
-            bufs,
-            sink,
-        ),
-        PreparedPrimitiveTile::U8(t) => push_prim_count_slice(
-            &t.values[..tile_len],
-            t.validity,
-            cfg,
-            u64::from,
-            bufs,
-            sink,
-        ),
-        PreparedPrimitiveTile::U16(t) => push_prim_count_slice(
-            &t.values[..tile_len],
-            t.validity,
-            cfg,
-            u64::from,
-            bufs,
-            sink,
-        ),
-        PreparedPrimitiveTile::U32(t) => push_prim_count_slice(
-            &t.values[..tile_len],
-            t.validity,
-            cfg,
-            u64::from,
-            bufs,
-            sink,
-        ),
-        PreparedPrimitiveTile::U64(t) => {
-            push_prim_count_slice(&t.values[..tile_len], t.validity, cfg, |v| v, bufs, sink)
-        }
-    }
+    with_key_slice!(tile, tile_len, push_prim_count_slice(cfg, bufs, sink))
 }
 
 /// Zeroes `words` via direct register stores for `1..=8`-word carry records,
 /// avoiding dynamic `memset` calls on every new group run.
 #[inline]
 fn zero_carry_words(words: &mut [u64]) {
-    match words {
-        [] => {}
-        [w0] => *w0 = 0,
-        [w0, w1] => {
-            *w0 = 0;
-            *w1 = 0;
-        }
-        [w0, w1, w2] => {
-            *w0 = 0;
-            *w1 = 0;
-            *w2 = 0;
-        }
-        [w0, w1, w2, w3] => {
-            *w0 = 0;
-            *w1 = 0;
-            *w2 = 0;
-            *w3 = 0;
-        }
-        [w0, w1, w2, w3, w4] => {
-            *w0 = 0;
-            *w1 = 0;
-            *w2 = 0;
-            *w3 = 0;
-            *w4 = 0;
-        }
-        [w0, w1, w2, w3, w4, w5] => {
-            *w0 = 0;
-            *w1 = 0;
-            *w2 = 0;
-            *w3 = 0;
-            *w4 = 0;
-            *w5 = 0;
-        }
-        [w0, w1, w2, w3, w4, w5, w6] => {
-            *w0 = 0;
-            *w1 = 0;
-            *w2 = 0;
-            *w3 = 0;
-            *w4 = 0;
-            *w5 = 0;
-            *w6 = 0;
-        }
-        [w0, w1, w2, w3, w4, w5, w6, w7] => {
-            *w0 = 0;
-            *w1 = 0;
-            *w2 = 0;
-            *w3 = 0;
-            *w4 = 0;
-            *w5 = 0;
-            *w6 = 0;
-            *w7 = 0;
-        }
-        rest => rest.fill(0),
+    match words.len() {
+        0 => {}
+        1 => words.copy_from_slice(&[0; 1]),
+        2 => words.copy_from_slice(&[0; 2]),
+        3 => words.copy_from_slice(&[0; 3]),
+        4 => words.copy_from_slice(&[0; 4]),
+        5 => words.copy_from_slice(&[0; 5]),
+        6 => words.copy_from_slice(&[0; 6]),
+        7 => words.copy_from_slice(&[0; 7]),
+        8 => words.copy_from_slice(&[0; 8]),
+        _ => words.fill(0),
     }
 }
 
 /// Folds contiguous runs from a typed primitive slice directly into `carry_rec`.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when a `T1` push fails.
 fn push_prim_count_slice<T: Copy>(
     values: &[T],
     validity: TileValidity<'_>,
-    cfg: (&EngineAggPlan, u64, u8, u64, bool),
     to_u64: impl Fn(T) -> u64,
+    cfg: (&EngineAggPlan, u64, u8, u64, bool),
     bufs: &mut TileIngestBuffers,
     sink: &mut TileSink<'_, '_>,
 ) -> DataFusionResult<()> {
@@ -969,7 +1084,6 @@ fn open_carry_row(
     zero_carry_words(&mut bufs.carry_rec);
     let mut kw = write_fixed_key_words(fixed, f_row, &mut bufs.carry_rec);
     write_str_key_words(plan, s_row, &mut kw, bufs)?;
-
     bufs.carry_key.fixed_lo = f_row.lo;
     bufs.carry_key.fixed_hi = f_row.hi;
     bufs.carry_key.fixed_valid = f_row.valid;
@@ -1000,16 +1114,8 @@ fn prepare_agg_ops<'a>(
             AggKind::Count { proj_col, .. } => {
                 let col = tile_cols[*proj_col];
                 let validity = match col {
-                    TileCol::Primitive(tile) => match tile_validity_of(&tile) {
-                        TileValidity::AllValid => PreparedColValidity::AllValid,
-                        TileValidity::AllNull => PreparedColValidity::AllNull,
-                        TileValidity::Mask(m) => PreparedColValidity::Mask(m),
-                    },
-                    TileCol::Dict { tile, .. } => match tile.validity {
-                        TileValidity::AllValid => PreparedColValidity::AllValid,
-                        TileValidity::AllNull => PreparedColValidity::AllNull,
-                        TileValidity::Mask(m) => PreparedColValidity::Mask(m),
-                    },
+                    TileCol::Primitive(tile) => tile_validity_of(&tile).into(),
+                    TileCol::Dict { tile, .. } => tile.validity.into(),
                     TileCol::RunEnd { valid, .. } => PreparedColValidity::Mask(valid),
                     _ => PreparedColValidity::Tile(col),
                 };
@@ -1128,12 +1234,10 @@ const fn unsigned_input_mask(in_dt: &DataType) -> u64 {
 }
 
 impl PrimNumTile<'_> {
-    /// Visits the engine slot bits of every valid row in `rows`, binding the
-    /// typed slice once: sign-extended when `unsigned_mask` is `None`,
-    /// otherwise masked to the unsigned input width.
+    /// Visits the engine slot bits of every valid row in `rows`, binding the typed slice once:
+    /// sign-extended when `unsigned_mask` is `None`, otherwise masked to the unsigned input width.
     ///
     /// # Errors
-    ///
     /// Returns [`DataFusionError`] when a fallback column's array type does
     /// not match its declared input type.
     #[inline]
@@ -1180,8 +1284,7 @@ impl PrimNumTile<'_> {
     }
 }
 
-/// Calls `f(conv(v))` for every valid value of `vals[rows]` without per-row
-/// type dispatch.
+/// Calls `f(conv(v))` for every valid value of `vals[rows]` without per-row type dispatch.
 #[inline]
 fn visit_valid<T: Copy>(
     vals: &[T],
@@ -1203,11 +1306,10 @@ fn visit_valid<T: Copy>(
     }
 }
 
-/// Encodes tile row `r` into the freshly zeroed carry record; value
-/// aggregates fold their single row onto the zeroed slot.
+/// Encodes tile row `r` into the freshly zeroed carry record; value aggregates fold their single
+/// row onto the zeroed slot, whose unset validity bit makes the fold take the row's value.
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] on aggregate extraction failure.
 #[inline]
 fn encode_prepared_agg_op(
@@ -1229,9 +1331,6 @@ fn encode_prepared_agg_op(
         } => {
             rec[off] = u64::from(validity.is_valid(r));
             set_record_valid(desc, rec, slot_idx);
-        }
-        PreparedAggOp::Fallback { agg, slot_idx, .. } => {
-            return encode_agg_slot(desc, slot_idx, agg, r, inputs.tile_cols, rec);
         }
         _ => return fold_op_range(inputs, op, r..r + 1, rec),
     }
@@ -1329,7 +1428,6 @@ fn write_str_key_words(
 /// Folds tile rows `rows` of every prepared aggregate into the open carry record.
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] on aggregate extraction failure.
 fn fold_aggs_range(
     inputs: &TileInputs<'_>,
@@ -1348,7 +1446,6 @@ fn fold_aggs_range(
 /// slices once and accumulating in local registers before one slot write.
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] on aggregate extraction failure.
 fn fold_op_range(
     inputs: &TileInputs<'_>,
@@ -1424,12 +1521,10 @@ fn fold_op_range(
     Ok(())
 }
 
-/// Folds `rows` of `src` into one `AvgF64` `[sum, count]` slot at
-/// `(off, slot_idx)` in local `f64`/`u64` registers, preserving the per-row
-/// sequential `f64` addition order.
+/// Folds `rows` of `src` into one `AvgF64` `[sum, count]` slot at `(off, slot_idx)` in local
+/// `f64`/`u64` registers, preserving the per-row sequential `f64` addition order.
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] on fallback extraction failure.
 #[inline]
 fn fold_avg_range(
@@ -1628,6 +1723,9 @@ fn f64_to_f32_checked(v: f64) -> f32 {
 }
 
 /// Packs one `FixedKeySchema` tile into `scratch_fixed`/`scratch_valid` using hoisted slices.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when an Arrow fallback key column fails to pack.
 fn prepare_fixed_tile_fast(
     schema: &FixedKeySchema,
     tile_cols: &[TileCol<'_>],
@@ -1639,7 +1737,6 @@ fn prepare_fixed_tile_fast(
     bufs.scratch_fixed.resize(tile_len, 0_u128);
     bufs.scratch_valid.clear();
     bufs.scratch_valid.resize(tile_len, 1_u8);
-
     for (col_idx, col) in schema.cols.iter().enumerate() {
         match &tile_cols[col.proj_col] {
             TileCol::Primitive(tile) if is_plain_int_key_type(&col.data_type) => {
@@ -1682,37 +1779,13 @@ fn prepare_fixed_tile_fast(
                     }
                 }
             }
-            TileCol::Arrow {
-                arr,
-                offset,
-                ancestor_valid,
-            } => {
-                let slice = arr.slice(*offset, tile_len);
-                pack_arrow_fallback_col(
-                    slice,
-                    col,
-                    col_idx == 0,
-                    schema.single_col_null_side,
-                    bufs,
-                    ctx,
-                )?;
-                apply_arrow_ancestor_valid(
-                    col,
-                    &ancestor_valid[..tile_len],
-                    schema.single_col_null_side,
-                    bufs,
-                );
-            }
-            _ => {
+            other => {
                 let arr = tile_col_to_arrow(tile_cols, col.proj_col, tile_len);
-                pack_arrow_fallback_col(
-                    arr,
-                    col,
-                    col_idx == 0,
-                    schema.single_col_null_side,
-                    bufs,
-                    ctx,
-                )?;
+                let null_side = schema.single_col_null_side;
+                pack_arrow_fallback_col(arr, col, col_idx == 0, null_side, bufs, ctx)?;
+                if let TileCol::Arrow { ancestor_valid, .. } = other {
+                    apply_arrow_ancestor_valid(col, &ancestor_valid[..tile_len], null_side, bufs);
+                }
             }
         }
     }
@@ -1748,91 +1821,18 @@ fn pack_prim_fixed_col(
     scratch_fixed: &mut [u128],
     scratch_valid: &mut [u8],
 ) {
-    match tile {
-        PreparedPrimitiveTile::I8(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            |v| i64::from(v).cast_unsigned(),
-            scratch_fixed,
-            scratch_valid,
-        ),
-        PreparedPrimitiveTile::I16(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            |v| i64::from(v).cast_unsigned(),
-            scratch_fixed,
-            scratch_valid,
-        ),
-        PreparedPrimitiveTile::I32(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            |v| i64::from(v).cast_unsigned(),
-            scratch_fixed,
-            scratch_valid,
-        ),
-        PreparedPrimitiveTile::I64(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            i64::cast_unsigned,
-            scratch_fixed,
-            scratch_valid,
-        ),
-        PreparedPrimitiveTile::U8(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            u64::from,
-            scratch_fixed,
-            scratch_valid,
-        ),
-        PreparedPrimitiveTile::U16(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            u64::from,
-            scratch_fixed,
-            scratch_valid,
-        ),
-        PreparedPrimitiveTile::U32(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            u64::from,
-            scratch_fixed,
-            scratch_valid,
-        ),
-        PreparedPrimitiveTile::U64(t) => pack_prim_slice(
-            &t.values[..tile_len],
-            t.validity,
-            col,
-            single_null,
-            |v| v,
-            scratch_fixed,
-            scratch_valid,
-        ),
-    }
+    let out = (scratch_fixed, scratch_valid);
+    with_key_slice!(tile, tile_len, pack_prim_slice(col, single_null, out));
 }
 
 /// Packs one typed primitive slice into `scratch_fixed` without per-row match dispatch.
 fn pack_prim_slice<T: Copy>(
     values: &[T],
     validity: TileValidity<'_>,
+    to_u64: impl Fn(T) -> u64,
     col: &FixedKeyCol,
     single_null: bool,
-    to_u64: impl Fn(T) -> u64,
-    scratch_fixed: &mut [u128],
-    scratch_valid: &mut [u8],
+    (scratch_fixed, scratch_valid): (&mut [u128], &mut [u8]),
 ) {
     let mask = fixed_col_bit_mask(col.bit_width);
     let nb = col.null_bit.map_or(0_u128, |b| 1_u128 << b);
@@ -2003,16 +2003,13 @@ const fn is_plain_int_key_type(dt: &DataType) -> bool {
     )
 }
 
+/// Materializes projected tile column `proj_col` as a `tile_len`-row Arrow array.
 fn tile_col_to_arrow(tile_cols: &[TileCol<'_>], proj_col: usize, tile_len: usize) -> ArrayRef {
     match &tile_cols[proj_col] {
         TileCol::Arrow { arr, offset, .. } => arr.slice(*offset, tile_len),
-        TileCol::Primitive(tile) => {
-            let mut b = arrow::array::UInt64Builder::with_capacity(tile_len);
-            for r in 0..tile_len {
-                b.append_option(prim_tile_u64(tile, r));
-            }
-            std::sync::Arc::new(b.finish())
-        }
+        TileCol::Primitive(tile) => Arc::new(UInt64Array::from_iter(
+            (0..tile_len).map(|r| prim_tile_u64(tile, r)),
+        )),
         TileCol::RunEnd { bits, valid, ptype } => {
             run_end_tile_to_arrow(bits, valid, *ptype, tile_len)
         }
@@ -2021,123 +2018,59 @@ fn tile_col_to_arrow(tile_cols: &[TileCol<'_>], proj_col: usize, tile_len: usize
             ancestor_valid,
         } => constant_tile_to_arrow(scalar, ancestor_valid, tile_len),
         TileCol::Dict { tile, .. } => {
-            let mut b = arrow::array::UInt32Builder::with_capacity(tile_len);
-            for r in 0..tile_len {
-                if tile_row_valid(tile.validity, r) {
-                    b.append_value(tile.codes[r]);
-                } else {
-                    b.append_null();
-                }
-            }
-            std::sync::Arc::new(b.finish())
+            Arc::new(UInt32Array::from_iter((0..tile_len).map(|r| {
+                tile_row_valid(tile.validity, r).then(|| tile.codes[r])
+            })))
         }
     }
 }
 
+/// Rebuilds one decoded `RunEnd` tile as an Arrow array typed by `ptype`.
 fn run_end_tile_to_arrow(bits: &[u64], valid: &[bool], ptype: PType, tile_len: usize) -> ArrayRef {
-    if ptype == PType::F32 {
-        let mut b = arrow::array::Float32Builder::with_capacity(tile_len);
-        for r in 0..tile_len {
-            if valid[r] {
-                b.append_value(f32::from_bits(
-                    u32::try_from(bits[r] & 0xffff_ffff).unwrap_or(0),
-                ));
-            } else {
-                b.append_null();
-            }
+    let rows = (0..tile_len).map(|r| valid[r].then_some(bits[r]));
+    match ptype {
+        PType::F32 => Arc::new(Float32Array::from_iter(rows.map(|b| {
+            b.map(|b| f32::from_bits(u32::try_from(b & 0xffff_ffff).unwrap_or(0)))
+        }))),
+        PType::F64 => Arc::new(Float64Array::from_iter(rows.map(|b| b.map(f64::from_bits)))),
+        PType::I8 | PType::I16 | PType::I32 | PType::I64 => {
+            Arc::new(Int64Array::from_iter(rows.map(|b| b.map(u64::cast_signed))))
         }
-        return std::sync::Arc::new(b.finish());
+        _ => Arc::new(UInt64Array::from_iter(rows)),
     }
-    if ptype == PType::F64 {
-        let mut b = arrow::array::Float64Builder::with_capacity(tile_len);
-        for r in 0..tile_len {
-            if valid[r] {
-                b.append_value(f64::from_bits(bits[r]));
-            } else {
-                b.append_null();
-            }
-        }
-        return std::sync::Arc::new(b.finish());
-    }
-    if matches!(ptype, PType::I8 | PType::I16 | PType::I32 | PType::I64) {
-        let mut b = arrow::array::Int64Builder::with_capacity(tile_len);
-        for r in 0..tile_len {
-            if valid[r] {
-                b.append_value(bits[r].cast_signed());
-            } else {
-                b.append_null();
-            }
-        }
-        return std::sync::Arc::new(b.finish());
-    }
-    let mut b = arrow::array::UInt64Builder::with_capacity(tile_len);
-    for r in 0..tile_len {
-        if valid[r] {
-            b.append_value(bits[r]);
-        } else {
-            b.append_null();
-        }
-    }
-    std::sync::Arc::new(b.finish())
 }
 
+/// Rebuilds one constant tile as an Arrow array, NULL where `ancestor_valid`
+/// is unset or the scalar is NULL or non-primitive.
 fn constant_tile_to_arrow(scalar: &Scalar, ancestor_valid: &[bool], tile_len: usize) -> ArrayRef {
-    if let Some(p) = (!scalar.is_null())
-        .then(|| scalar.as_primitive_opt())
-        .flatten()
-    {
-        match p.ptype() {
-            PType::F32 => {
-                let mut b = arrow::array::Float32Builder::with_capacity(tile_len);
-                let val = p.as_::<f32>().unwrap_or(0.0);
-                for &av in &ancestor_valid[..tile_len] {
-                    if av {
-                        b.append_value(val);
-                    } else {
-                        b.append_null();
-                    }
-                }
-                return std::sync::Arc::new(b.finish());
-            }
-            PType::F64 => {
-                let mut b = arrow::array::Float64Builder::with_capacity(tile_len);
-                let val = p.as_::<f64>().unwrap_or(0.0);
-                for &av in &ancestor_valid[..tile_len] {
-                    if av {
-                        b.append_value(val);
-                    } else {
-                        b.append_null();
-                    }
-                }
-                return std::sync::Arc::new(b.finish());
-            }
-            PType::I8 | PType::I16 | PType::I32 | PType::I64 => {
-                let mut b = arrow::array::Int64Builder::with_capacity(tile_len);
-                let val = p.as_::<i64>().unwrap_or(0);
-                for &av in &ancestor_valid[..tile_len] {
-                    if av {
-                        b.append_value(val);
-                    } else {
-                        b.append_null();
-                    }
-                }
-                return std::sync::Arc::new(b.finish());
-            }
-            _ => {}
-        }
+    /// Yields `v` for each ancestor-valid row and NULL elsewhere.
+    fn fill<'a, T: Copy + 'a>(
+        anc: &'a [bool],
+        v: Option<T>,
+    ) -> impl Iterator<Item = Option<T>> + 'a {
+        anc.iter().map(move |&av| v.filter(|_| av))
     }
-    let mut b = arrow::array::UInt64Builder::with_capacity(tile_len);
-    let val = (!scalar.is_null())
+    let anc = &ancestor_valid[..tile_len];
+    let prim = (!scalar.is_null())
         .then(|| scalar.as_primitive_opt())
-        .flatten()
-        .and_then(|p| p.as_::<u64>());
-    for &av in &ancestor_valid[..tile_len] {
-        match (av, val) {
-            (true, Some(v)) => b.append_value(v),
-            _ => b.append_null(),
+        .flatten();
+    match prim.map(|p| (p.ptype(), p)) {
+        Some((PType::F32, p)) => Arc::new(Float32Array::from_iter(fill(
+            anc,
+            p.as_::<f32>().or(Some(0.0)),
+        ))),
+        Some((PType::F64, p)) => Arc::new(Float64Array::from_iter(fill(
+            anc,
+            p.as_::<f64>().or(Some(0.0)),
+        ))),
+        Some((PType::I8 | PType::I16 | PType::I32 | PType::I64, p)) => {
+            Arc::new(Int64Array::from_iter(fill(anc, p.as_::<i64>().or(Some(0)))))
         }
+        p => Arc::new(UInt64Array::from_iter(fill(
+            anc,
+            p.and_then(|(_, p)| p.as_::<u64>()),
+        ))),
     }
-    std::sync::Arc::new(b.finish())
 }
 
 fn constant_scalar_u64_opt(scalar: &Scalar, in_dt: &DataType) -> Option<u64> {
@@ -2174,79 +2107,9 @@ fn constant_scalar_f64(scalar: &Scalar) -> DataFusionResult<f64> {
         .ok_or_else(|| type_err("constant float"))
 }
 
-/// Encodes one aggregate slot in `rec` for tile row `r`.
-fn encode_agg_slot(
-    desc: &RecordDesc,
-    slot_idx: usize,
-    agg: &AggKind,
-    r: usize,
-    tile_cols: &[TileCol<'_>],
-    rec: &mut [u64],
-) -> DataFusionResult<()> {
-    let off = desc.slots[slot_idx].offset;
-    match agg {
-        AggKind::CountStar => {
-            rec[off] = 1;
-            set_record_valid(desc, rec, slot_idx);
-        }
-        AggKind::Count { proj_col, .. } => {
-            rec[off] = u64::from(tile_cols[*proj_col].is_valid(r));
-            set_record_valid(desc, rec, slot_idx);
-        }
-        AggKind::Sum {
-            proj_col,
-            input_type,
-            output_type,
-            ..
-        } => {
-            if let Some(val) =
-                extract_numeric_slot_bits(&tile_cols[*proj_col], r, input_type, output_type)?
-            {
-                rec[off] = val;
-                set_record_valid(desc, rec, slot_idx);
-            }
-        }
-        AggKind::Avg {
-            proj_col,
-            input_type,
-            ..
-        } => {
-            if let Some(f) = extract_f64_value(&tile_cols[*proj_col], r, input_type)? {
-                rec[off] = f.to_bits();
-                rec[off + 1] = 1;
-                set_record_valid(desc, rec, slot_idx);
-            }
-        }
-        AggKind::Min {
-            proj_col,
-            data_type,
-            ..
-        }
-        | AggKind::Max {
-            proj_col,
-            data_type,
-            ..
-        } => {
-            if let Some(val) =
-                extract_numeric_slot_bits(&tile_cols[*proj_col], r, data_type, data_type)?
-            {
-                rec[off] = val;
-                set_record_valid(desc, rec, slot_idx);
-            }
-        }
-        AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
-            return Err(DataFusionError::Internal(
-                "MinBytes/MaxBytes not admitted on engine_exec".to_owned(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Extracts one numeric value encoded as engine slot `u64` bits (`None` when NULL).
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] if the underlying array type does not match `in_dt`.
 pub(super) fn extract_numeric_slot_bits(
     col: &TileCol<'_>,
@@ -2302,7 +2165,6 @@ pub(super) fn extract_numeric_slot_bits(
 /// Extracts `f64` value for `AVG` / `SUM(Float)` / `MIN/MAX(Float)` (`None` when NULL).
 ///
 /// # Errors
-///
 /// Returns [`DataFusionError`] if the underlying array type does not match `in_dt`.
 pub(super) fn extract_f64_value(
     col: &TileCol<'_>,
@@ -2344,124 +2206,73 @@ fn run_end_f64(bits: u64, ptype: PType) -> f64 {
     }
 }
 
+/// Downcasts `$arr` to `$ty` and reads `$row`, or returns a type error naming `$name`.
+macro_rules! arrow_value {
+    ($arr:expr, $ty:ty, $name:literal, $row:expr) => {
+        $arr.as_any()
+            .downcast_ref::<$ty>()
+            .ok_or_else(|| type_err($name))?
+            .value($row)
+    };
+}
+
+/// Reads one signed (or widened unsigned/boolean/temporal) integer from `arr`.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when `dt` is unsupported or `arr` does not match it.
 fn extract_arrow_i64(arr: &dyn Array, row: usize, dt: &DataType) -> DataFusionResult<i64> {
-    let a = arr.as_any();
-    let v = match dt {
-        DataType::Int8 => i64::from(
-            a.downcast_ref::<Int8Array>()
-                .ok_or_else(|| type_err("Int8"))?
-                .value(row),
-        ),
-        DataType::Int16 => i64::from(
-            a.downcast_ref::<Int16Array>()
-                .ok_or_else(|| type_err("Int16"))?
-                .value(row),
-        ),
-        DataType::Int32 => i64::from(
-            a.downcast_ref::<Int32Array>()
-                .ok_or_else(|| type_err("Int32"))?
-                .value(row),
-        ),
-        DataType::Int64 => a
-            .downcast_ref::<Int64Array>()
-            .ok_or_else(|| type_err("Int64"))?
-            .value(row),
-        DataType::UInt8 => i64::from(
-            a.downcast_ref::<UInt8Array>()
-                .ok_or_else(|| type_err("UInt8"))?
-                .value(row),
-        ),
-        DataType::UInt16 => i64::from(
-            a.downcast_ref::<UInt16Array>()
-                .ok_or_else(|| type_err("UInt16"))?
-                .value(row),
-        ),
-        DataType::UInt32 => i64::from(
-            a.downcast_ref::<UInt32Array>()
-                .ok_or_else(|| type_err("UInt32"))?
-                .value(row),
-        ),
-        DataType::Date32 => i64::from(
-            a.downcast_ref::<Date32Array>()
-                .ok_or_else(|| type_err("Date32"))?
-                .value(row),
-        ),
-        DataType::Date64 => a
-            .downcast_ref::<Date64Array>()
-            .ok_or_else(|| type_err("Date64"))?
-            .value(row),
-        DataType::Timestamp(TimeUnit::Second, _) => a
-            .downcast_ref::<TimestampSecondArray>()
-            .ok_or_else(|| type_err("TsSec"))?
-            .value(row),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => a
-            .downcast_ref::<TimestampMillisecondArray>()
-            .ok_or_else(|| type_err("TsMs"))?
-            .value(row),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => a
-            .downcast_ref::<TimestampMicrosecondArray>()
-            .ok_or_else(|| type_err("TsUs"))?
-            .value(row),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => a
-            .downcast_ref::<TimestampNanosecondArray>()
-            .ok_or_else(|| type_err("TsNs"))?
-            .value(row),
-        DataType::Boolean => i64::from(
-            a.downcast_ref::<BooleanArray>()
-                .ok_or_else(|| type_err("Boolean"))?
-                .value(row),
-        ),
+    Ok(match dt {
+        DataType::Int8 => i64::from(arrow_value!(arr, Int8Array, "Int8", row)),
+        DataType::Int16 => i64::from(arrow_value!(arr, Int16Array, "Int16", row)),
+        DataType::Int32 => i64::from(arrow_value!(arr, Int32Array, "Int32", row)),
+        DataType::Int64 => arrow_value!(arr, Int64Array, "Int64", row),
+        DataType::UInt8 => i64::from(arrow_value!(arr, UInt8Array, "UInt8", row)),
+        DataType::UInt16 => i64::from(arrow_value!(arr, UInt16Array, "UInt16", row)),
+        DataType::UInt32 => i64::from(arrow_value!(arr, UInt32Array, "UInt32", row)),
+        DataType::Date32 => i64::from(arrow_value!(arr, Date32Array, "Date32", row)),
+        DataType::Date64 => arrow_value!(arr, Date64Array, "Date64", row),
+        DataType::Timestamp(TimeUnit::Second, _) => {
+            arrow_value!(arr, TimestampSecondArray, "TsSec", row)
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            arrow_value!(arr, TimestampMillisecondArray, "TsMs", row)
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            arrow_value!(arr, TimestampMicrosecondArray, "TsUs", row)
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            arrow_value!(arr, TimestampNanosecondArray, "TsNs", row)
+        }
+        DataType::Boolean => i64::from(arrow_value!(arr, BooleanArray, "Boolean", row)),
         _ => return Err(type_err("signed numeric")),
-    };
-    Ok(v)
+    })
 }
 
+/// Reads one unsigned integer from `arr`.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when `dt` is unsupported or `arr` does not match it.
 fn extract_arrow_u64(arr: &dyn Array, row: usize, dt: &DataType) -> DataFusionResult<u64> {
-    let a = arr.as_any();
-    let v = match dt {
-        DataType::UInt8 => u64::from(
-            a.downcast_ref::<UInt8Array>()
-                .ok_or_else(|| type_err("UInt8"))?
-                .value(row),
-        ),
-        DataType::UInt16 => u64::from(
-            a.downcast_ref::<UInt16Array>()
-                .ok_or_else(|| type_err("UInt16"))?
-                .value(row),
-        ),
-        DataType::UInt32 => u64::from(
-            a.downcast_ref::<UInt32Array>()
-                .ok_or_else(|| type_err("UInt32"))?
-                .value(row),
-        ),
-        DataType::UInt64 => a
-            .downcast_ref::<UInt64Array>()
-            .ok_or_else(|| type_err("UInt64"))?
-            .value(row),
+    Ok(match dt {
+        DataType::UInt8 => u64::from(arrow_value!(arr, UInt8Array, "UInt8", row)),
+        DataType::UInt16 => u64::from(arrow_value!(arr, UInt16Array, "UInt16", row)),
+        DataType::UInt32 => u64::from(arrow_value!(arr, UInt32Array, "UInt32", row)),
+        DataType::UInt64 => arrow_value!(arr, UInt64Array, "UInt64", row),
         _ => return Err(type_err("unsigned numeric")),
-    };
-    Ok(v)
+    })
 }
 
+/// Reads one numeric value from `arr` widened to `f64`.
+///
+/// # Errors
+/// Returns [`DataFusionError`] when `dt` is unsupported or `arr` does not match it.
 fn extract_arrow_f64(arr: &dyn Array, row: usize, dt: &DataType) -> DataFusionResult<f64> {
-    let a = arr.as_any();
-    let v = match dt {
-        DataType::Float32 => f64::from(
-            a.downcast_ref::<Float32Array>()
-                .ok_or_else(|| type_err("Float32"))?
-                .value(row),
-        ),
-        DataType::Float64 => a
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| type_err("Float64"))?
-            .value(row),
-        DataType::UInt64 => a
-            .downcast_ref::<UInt64Array>()
-            .ok_or_else(|| type_err("UInt64"))?
-            .value(row) as f64,
+    Ok(match dt {
+        DataType::Float32 => f64::from(arrow_value!(arr, Float32Array, "Float32", row)),
+        DataType::Float64 => arrow_value!(arr, Float64Array, "Float64", row),
+        DataType::UInt64 => arrow_value!(arr, UInt64Array, "UInt64", row) as f64,
         _ => extract_arrow_i64(arr, row, dt)? as f64,
-    };
-    Ok(v)
+    })
 }
 
 fn arrow_bytes_at(arr: &dyn Array, row: usize) -> DataFusionResult<&[u8]> {
@@ -2489,4 +2300,200 @@ fn arrow_bytes_at(arr: &dyn Array, row: usize) -> DataFusionResult<&[u8]> {
 
 fn type_err(expected: &str) -> DataFusionError {
     DataFusionError::Execution(format!("unexpected Arrow array for {expected}"))
+}
+
+/// Differential tests of the fixed-plus-dictionary `COUNT(*)` kernel.
+#[cfg(test)]
+mod tests {
+    use super::super::ingest::bind_arrow_int_tile;
+    use super::super::ingest::t1_phase_tests::{dict_count_plan, ingest_tiles_sorted};
+    use super::*;
+    use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+    use crate::oracle::vortex_scan::prepared_lanes::dict::open_prepared_dict_lane_and_part;
+    use arrow::array::{Int16Array, Int64Array};
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use std::collections::BTreeMap;
+    use tokio_util::sync::CancellationToken;
+    use vortex::array::IntoArray as _;
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::{DictArray, VarBinViewArray};
+
+    /// Per-key `(count, minimum representative)` folded from drained records.
+    type DictCountMap = BTreeMap<Vec<u64>, (u64, u64)>;
+
+    /// One dictionary count tile of the kernel parity tests.
+    struct DictTile {
+        /// Fixed-key column arrays.
+        fixed: Vec<ArrayRef>,
+        /// Dictionary values the codes index.
+        values: Vec<&'static str>,
+        /// Per-row dictionary codes; `None` is a NULL string.
+        codes: Vec<Option<u32>>,
+    }
+
+    /// Runs `tiles` (tile `i` is dictionary part `i % 2`) through the kernel with `short_runs`
+    /// forced off, forced on, and left adaptive, and through the general row path, which folds
+    /// `COUNT` of an all-valid constant into the same layout. Asserts every kernel run emits the
+    /// general path's records and `T1` push count, then returns their per-key fold.
+    ///
+    /// # Panics
+    /// Panics if lane setup or ingest fails, or any kernel run diverges from the general path.
+    fn dict_count_differential(plan: &EngineAggPlan, tiles: &[DictTile]) -> DictCountMap {
+        let session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut ctx = session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let cancel = CancellationToken::new();
+        let mut lane = |t: &DictTile| {
+            let codes = PrimitiveArray::from_option_iter(t.codes.iter().copied()).into_array();
+            let values = VarBinViewArray::from_iter_str(t.values.iter().copied()).into_array();
+            let dict = DictArray::try_new(codes, values)
+                .expect("dict")
+                .into_array();
+            let fp = plan.fp_keys;
+            open_prepared_dict_lane_and_part(&dict, &[], fp, &pool, &cancel, &session, &mut ctx)
+                .expect("open")
+                .expect("lane")
+                .0
+        };
+        let lanes: Vec<_> = tiles.iter().map(&mut lane).collect();
+        let (one, all_valid) = (Scalar::from(1_i64), [true; TILE_ROWS]);
+        let mut state: Vec<(_, Vec<_>)> = (tiles.iter())
+            .map(|t| {
+                (
+                    PreparedLaneStorage::new_unpooled(),
+                    t.fixed.iter().map(|_| None).collect(),
+                )
+            })
+            .collect();
+        let mut cols = Vec::new();
+        for (i, ((t, lane), (s, fb))) in tiles.iter().zip(&lanes).zip(&mut state).enumerate() {
+            let n = t.codes.len();
+            let mut tile: Vec<_> = (t.fixed.iter().zip(fb.iter_mut()))
+                .map(|(a, b)| bind_arrow_int_tile(a.as_ref(), 0..n, &all_valid[..n], b))
+                .map(|bound| TileCol::Primitive(bound.expect("int")))
+                .collect();
+            let codes = lane.decode_codes_tile(0..n, s).expect("codes");
+            let part_id = u32::try_from(i % 2).expect("part");
+            tile.push(TileCol::Dict {
+                tile: codes,
+                lane,
+                part_id,
+            });
+            tile.push(TileCol::Constant {
+                scalar: &one,
+                ancestor_valid: &all_valid,
+            });
+            cols.push((tile, n));
+        }
+        let d = &plan.record;
+        let fold = |recs: Vec<Vec<u64>>| {
+            recs.iter().fold(DictCountMap::new(), |mut m, rec| {
+                let e = m
+                    .entry(rec[..d.key_words].to_vec())
+                    .or_insert((0, MINCODE_NONE));
+                *e = (
+                    e.0 + rec[d.slots[0].offset],
+                    e.1.min(rec[d.slots[1].offset]),
+                );
+                m
+            })
+        };
+        let star = [AggKind::CountStar];
+        let proj_col = plan.str_proj_col.expect("str") + 1;
+        let general = [AggKind::Count {
+            proj_col,
+            input_type: DataType::Int64,
+        }];
+        let general_run = ingest_tiles_sorted((plan, &general), &cols, None, &pool);
+        // The kernel always collapses runs, whatever the string-free `short_runs` flag says.
+        for force_rows in [Some(false), Some(true), None] {
+            let kernel_run = ingest_tiles_sorted((plan, &star), &cols, force_rows, &pool);
+            assert_eq!(kernel_run, general_run, "force_rows = {force_rows:?}");
+        }
+        fold(general_run.0)
+    }
+
+    /// Builds one single-fixed-key tile from `(key, code)` rows.
+    fn single_key_tile(
+        rows: Vec<(Option<i64>, Option<u32>)>,
+        values: Vec<&'static str>,
+    ) -> DictTile {
+        DictTile {
+            fixed: vec![Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.0)))],
+            codes: rows.iter().map(|r| r.1).collect(),
+            values,
+        }
+    }
+
+    /// Kernel folds match general rows across NULLs, runs, and dictionaries.
+    #[test]
+    fn dict_count_kernel_matches_general_rows_across_nulls_runs_and_dictionaries() {
+        let plan = dict_count_plan(&[(0, DataType::Int64, true)]);
+        // Part 0: a 600-row "a" run continued under a lower duplicate "a" code, singletons,
+        // NULL keys over NULL and empty strings, then "a"; part 1 continues it via its own "a".
+        let part0 = (0..1024_i64).map(|r| match r {
+            600..700 => (Some(7), Some(1)),
+            700..900 => (Some(r), Some(u32::try_from(r % 3).expect("code"))),
+            900..1000 => (None, (r % 2 == 1).then_some(0)),
+            _ => (Some(7), Some(3)),
+        });
+        let part1 = (0..300_i64).map(|r| match r {
+            0..100 => (Some(7), Some(0)),
+            100..200 => (Some(9), None),
+            _ => (Some(r / 10), Some(u32::try_from(r % 2).expect("code"))),
+        });
+        let tiles = [
+            single_key_tile(part0.collect(), vec!["", "a", "b", "a"]),
+            single_key_tile(part1.collect(), vec!["a", ""]),
+        ];
+        let groups = dict_count_differential(&plan, &tiles);
+        let has = |g: (u64, u64)| groups.values().any(|&v| v == g);
+        let a = CodeRepresentative::new(0, 1).word();
+        assert!(has((824, a)), "one \"a\" run spans codes, tiles, and parts");
+        // NULL strings keep no representative; "" under a NULL key keeps code 0.
+        assert!(has((100, MINCODE_NONE)) && has((50, MINCODE_NONE)));
+        assert!(has((50, CodeRepresentative::new(0, 0).word())));
+        assert_eq!(groups.values().map(|g| g.0).sum::<u64>(), 1324);
+    }
+
+    /// Kernel folds on 5x8 composite keys match a row-at-a-time count model.
+    #[test]
+    fn dict_count_kernel_matches_general_rows_on_composite_minute_keys() {
+        let plan = dict_count_plan(&[(0, DataType::Int64, false), (1, DataType::Int16, false)]);
+        assert_eq!((plan.record.key_words, plan.record.words()), (5, 8));
+        let narrow = |v: i64| i16::try_from(v).expect("minute");
+        let code = |v: i64| u32::try_from(v).expect("code");
+        // 16-row runs, a singleton tile, long runs, and a run crossing into the other part.
+        let shapes: [&dyn Fn(i64) -> (i64, i16, u32); 4] = [
+            &|r| (r / 256, narrow((r / 64) % 60), code((r / 16) % 3)),
+            &|r| (r, narrow(r % 60), code(r % 2)),
+            &|r| (5, narrow(r / 128), 0),
+            &|r| (5, 7, code(r / 200)),
+        ];
+        let (values, mut model) = (["x", "y", "x"], BTreeMap::new());
+        let tiles: Vec<_> = (shapes.iter().zip([1024, 1024, 1024, 400]))
+            .map(|(shape, n)| {
+                let rows: Vec<_> = (0..n).map(shape).collect();
+                for &(u, m, c) in &rows {
+                    *model
+                        .entry((u, m, values[usize::try_from(c).expect("c")]))
+                        .or_insert(0_u64) += 1;
+                }
+                DictTile {
+                    fixed: vec![
+                        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                        Arc::new(Int16Array::from_iter_values(rows.iter().map(|r| r.1))),
+                    ],
+                    codes: rows.iter().map(|r| Some(r.2)).collect(),
+                    values: values.to_vec(),
+                }
+            })
+            .collect();
+        let groups = dict_count_differential(&plan, &tiles);
+        let mut got: Vec<_> = groups.values().map(|g| g.0).collect();
+        let mut want: Vec<_> = model.into_values().collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "group counts match a row-at-a-time model");
+    }
 }

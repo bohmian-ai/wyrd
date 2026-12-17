@@ -219,17 +219,19 @@ pub(super) fn binding_encoded_len(binding: &HistoryBinding) -> Result<usize, Ref
     Ok(len)
 }
 
-/// Serialize `binding` into `out` within pre-admitted capacity.
+/// Serialize `binding` into `out` within pre-admitted capacity, applying `field_id_override`
+/// without cloning `binding`.
 ///
 /// # Errors
 ///
 /// Returns [`Refused`] when any length exceeds `u32::MAX` or `out` cannot grow.
 pub(super) fn encode_binding_into(
     binding: &HistoryBinding,
+    field_id_override: Option<i32>,
     out: &mut TrackedVec<u8>,
     charge: &mut Charge,
 ) -> Result<(), Refused> {
-    if let Some(id) = binding.containing_field_id() {
+    if let Some(id) = field_id_override.or_else(|| binding.containing_field_id()) {
         out.push(charge, 1)?;
         out.extend_from_slice(charge, &id.to_le_bytes())?;
     } else {
@@ -457,6 +459,7 @@ pub(super) enum SealOutcome {
 pub(super) fn seal_region(
     builder: Builder,
     binding: &HistoryBinding,
+    effective_field_id: Option<i32>,
     work: &mut HistoryWork,
     parts: usize,
 ) -> Result<SealOutcome, HistoryError> {
@@ -481,6 +484,7 @@ pub(super) fn seal_region(
             number,
             &store,
             binding,
+            effective_field_id,
             &layout,
             &mut out,
             &mut output_charge,
@@ -630,6 +634,7 @@ fn write_sealed_region(
     number: usize,
     store: &super::region::Store,
     binding: &HistoryBinding,
+    effective_field_id: Option<i32>,
     layout: &SealLayout,
     out: &mut TrackedVec<u8>,
     charge: &mut Charge,
@@ -649,7 +654,7 @@ fn write_sealed_region(
         out.extend_from_slice(charge, &len.to_le_bytes())?;
     }
 
-    encode_binding_into(binding, out, charge)?;
+    encode_binding_into(binding, effective_field_id, out, charge)?;
 
     let bytes = store.bytes_slice();
     let parts = store.parts_slice();
@@ -2222,7 +2227,13 @@ pub(super) struct RegionWalk {
 }
 
 impl RegionWalk {
-    /// Yield the next occurrence from `region`, checking cancellation once per part read.
+    /// Yield the next occurrence from `region`, or `None` once all committed rows are exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Yields `Some(Err(...))` with [`HistoryError::Cancelled`] once the caller cancels (checked
+    /// once per part read) or [`HistoryError::Corrupt`] if a stored row, endpoint, node, slot,
+    /// part, role, or UTF-8 text span is invalid.
     pub(super) fn next<'a>(
         &mut self,
         region: &ReopenedRegion<'a>,

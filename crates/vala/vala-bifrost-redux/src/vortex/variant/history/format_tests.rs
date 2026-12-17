@@ -11,7 +11,8 @@ use crate::tables::fields::PARQUET_FIELD_ID;
 use crate::tables::traces::{default_span_history_binding, span_history_binding};
 use crate::vortex::variant::history::encode::encode_regions;
 use crate::vortex::variant::history::{
-    HistoryBinding, HistoryError, HistoryRegion, HistoryWork, LogicalField,
+    EncodedHistory, HistoryBinding, HistoryError, HistoryRegion, HistoryWork, LogicalField,
+    ReopenedHistory,
 };
 
 /// Build a trace batch whose `gen_ai.input.messages` rows encode the given message slices.
@@ -104,8 +105,8 @@ fn seal_single_region(batch: &RecordBatch, binding: &HistoryBinding) -> Vec<u8> 
         batch,
         binding,
         &mut work,
-        |builder, binding, work, regions, dir, parts| match seal_region(
-            builder, binding, work, parts,
+        |builder, binding, field_id, work, regions, dir, parts| match seal_region(
+            builder, binding, field_id, work, parts,
         )? {
             SealOutcome::Sealed(sealed) => Ok(regions.push(dir, sealed).is_ok()),
             SealOutcome::Refused => Ok(false),
@@ -135,8 +136,8 @@ fn sealed_region_layout_zero_text_duplication_and_single_region_reopen() {
         &batch,
         &binding,
         &mut work,
-        |builder, binding, work, regions, dir, parts| match seal_region(
-            builder, binding, work, parts,
+        |builder, binding, field_id, work, regions, dir, parts| match seal_region(
+            builder, binding, field_id, work, parts,
         )? {
             SealOutcome::Sealed(sealed) => Ok(regions.push(dir, sealed).is_ok()),
             SealOutcome::Refused => Ok(false),
@@ -262,7 +263,7 @@ fn region_binding_identity_and_zero_alloc_reopen() {
     let stamped = stamp_attributes(&unstamped, 14);
     let default_binding = default_span_history_binding();
 
-    // Unstamped A1 zero-optional-grant default path preserves unstamped behavior.
+    // Unstamped zero-optional-grant default path preserves name-based behavior.
     let mut zero_grant = HistoryWork::observed_with(0, 16 << 20, CancellationToken::new());
     let a1_region = HistoryRegion::encode(&unstamped, &mut zero_grant).expect("a1 encode");
     assert_eq!(a1_region.binding().containing_field_id(), None);
@@ -321,9 +322,14 @@ fn region_binding_identity_and_zero_alloc_reopen() {
 /// Panics if undamaged verification or corruption assertions fail.
 #[test]
 fn packed_part_aliasing_overlap_omission_and_oob_return_corrupt() {
-    let batch = project_histories(&[&["AAAA"], &["AAAA", "BBBB\n"]]);
+    let batch = project_histories(&[&["AAAA\n"], &["AAAA\n", "BBBB\n"]]);
     let binding = default_span_history_binding();
     let region_bytes = seal_single_region(&batch, &binding);
+
+    let mut writer = HistoryWork::observed(16 << 20);
+    let archive_raw = EncodedHistory::encode(&batch, &binding, &mut writer)
+        .expect("archive encode")
+        .into_raw_bytes();
 
     let mut work = HistoryWork::observed(16 << 20);
     let reopened = ReopenedRegion::open(&region_bytes, &binding, &mut work).expect("open");
@@ -350,53 +356,55 @@ fn packed_part_aliasing_overlap_omission_and_oob_return_corrupt() {
         .part_payload_field_range(p_other)
         .expect("other part field");
 
-    // Undamaged AB reconstructs cleanly.
+    // Undamaged AB reconstructs cleanly across both standalone region and archive.
     let occs: Vec<_> = reopened
         .occurrences(&mut work)
         .expect("occs")
         .map(|r| r.expect("occ").text.to_owned())
         .collect();
-    assert_eq!(occs, vec!["AAAA", "BBBB\n", "AAAA"]);
+    assert_eq!(occs, vec!["AAAA\n", "BBBB\n", "AAAA\n"]);
 
-    // 1. Equal-width in-bounds aliasing: make second part point to first part's offset+len.
-    let first_off_bytes: [u8; 4] = region_bytes[first_field.start..first_field.start + 4]
-        .try_into()
-        .expect("4 bytes");
-    let first_len_bytes: [u8; 4] = region_bytes[first_field.start + 4..first_field.start + 8]
-        .try_into()
-        .expect("4 bytes");
-    let first_off = u32::from_le_bytes(first_off_bytes);
-    let first_len = u32::from_le_bytes(first_len_bytes);
-    let second_field = if other_field.start > first_field.start {
-        &other_field
+    let archive_ok = ReopenedHistory::open(&archive_raw, &binding, &mut work).expect("archive ok");
+    let archive_occs: Vec<_> = archive_ok
+        .occurrences(&mut work)
+        .expect("archive occs")
+        .map(|r| r.expect("occ").text.to_owned())
+        .collect();
+    assert_eq!(archive_occs, vec!["AAAA\n", "BBBB\n", "AAAA\n"]);
+    let archive_region_off = archive_ok.region_byte_range(0).expect("region 0").start;
+    drop(archive_ok);
+
+    // 1. Equal-width in-bounds aliasing: verify genuine equal widths and distinct offsets,
+    // then overwrite ONLY the second part's offset to equal the first (leaving length intact).
+    let (earlier_field, second_field) = if other_field.start > first_field.start {
+        (&first_field, &other_field)
     } else {
-        &first_field
+        (&other_field, &first_field)
     };
-    let earlier_off = if other_field.start > first_field.start {
-        first_off
-    } else {
-        u32::from_le_bytes(
-            region_bytes[other_field.start..other_field.start + 4]
-                .try_into()
-                .expect("4 bytes"),
-        )
-    };
-    let earlier_len = if other_field.start > first_field.start {
-        first_len
-    } else {
-        u32::from_le_bytes(
-            region_bytes[other_field.start + 4..other_field.start + 8]
-                .try_into()
-                .expect("4 bytes"),
-        )
-    };
+    let earlier_off = u32_at(&region_bytes, earlier_field.start, 0, "earlier off").expect("off");
+    let earlier_len =
+        u32_at(&region_bytes, earlier_field.start + 4, 0, "earlier len").expect("len");
+    let second_off = u32_at(&region_bytes, second_field.start, 0, "second off").expect("off");
+    let second_len = u32_at(&region_bytes, second_field.start + 4, 0, "second len").expect("len");
+    assert_eq!(
+        earlier_len, second_len,
+        "parts must have equal encoded payload width"
+    );
+    assert_ne!(earlier_off, second_off, "parts must have distinct offsets");
 
     let mut aliased = region_bytes.clone();
     aliased[second_field.start..second_field.start + 4].copy_from_slice(&earlier_off.to_le_bytes());
-    aliased[second_field.start + 4..second_field.start + 8]
-        .copy_from_slice(&earlier_len.to_le_bytes());
     assert!(matches!(
         ReopenedRegion::open(&aliased, &binding, &mut work),
+        Err(HistoryError::Corrupt { .. })
+    ));
+    assert_eq!(work.held_bytes(), 0);
+
+    let mut aliased_archive = archive_raw;
+    let arch_field_off = archive_region_off + second_field.start;
+    aliased_archive[arch_field_off..arch_field_off + 4].copy_from_slice(&earlier_off.to_le_bytes());
+    assert!(matches!(
+        ReopenedHistory::open(&aliased_archive, &binding, &mut work),
         Err(HistoryError::Corrupt { .. })
     ));
     assert_eq!(work.held_bytes(), 0);

@@ -22,7 +22,7 @@ pub const DEFAULT_INPUT_MESSAGES_KEY: &str = "gen_ai.input.messages";
 /// Default OTel attribute key for captured output messages.
 pub const DEFAULT_OUTPUT_MESSAGES_KEY: &str = "gen_ai.output.messages";
 
-/// Shared static default span history binding reused across unstamped A1 calls.
+/// Shared static default span history binding reused across unstamped `HistoryRegion` calls.
 static DEFAULT_SPAN_HISTORY_BINDING: LazyLock<HistoryBinding> = LazyLock::new(|| {
     span_history_binding(
         None,

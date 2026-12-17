@@ -508,7 +508,7 @@ fn nested_multi_segment_path_round_trips_and_isolates_unselected() {
 
 /// Stamped `PARQUET:field_id` is retained across `EncodedHistory::encode` even when encoded with
 /// `default_span_history_binding`, rejects same-name/different-ID schemas and bindings, supports
-/// renamed columns with matching stamped ID, and preserves unstamped A1 defaults (FIND-005-C1).
+/// renamed columns with matching stamped ID, and preserves unstamped defaults.
 ///
 /// # Panics
 ///
@@ -586,7 +586,7 @@ fn stamped_field_identity_preserved_across_encode_reopen_and_decode() {
     );
     drop(reopened_renamed);
 
-    // Unstamped A1 default remains unstamped and resolves by column name.
+    // Unstamped default path remains unstamped and resolves by column name.
     let a1 = HistoryRegion::encode(&unstamped, &mut work).expect("a1");
     assert_eq!(a1.binding().containing_field_id(), None);
     let a1_batch = a1.decode(&mut work).expect("a1 decode");
@@ -595,8 +595,7 @@ fn stamped_field_identity_preserved_across_encode_reopen_and_decode() {
 
 /// Long multi-segment bindings across multiple regions charge directory allocations to
 /// `work.grant`, reject with zero heap allocations on zero-grant failures, keep live retained
-/// output charged across refusal & recovery, and keep zero-optional-grant A1 defaults working
-/// (FIND-005-C2).
+/// output charged across refusal & recovery, and keep zero-optional-grant default paths working.
 ///
 /// # Panics
 ///
@@ -732,7 +731,7 @@ fn zero_alloc_binding_validation_and_finite_grant_reopen() {
     assert_eq!(multi_work.held_bytes(), 0);
     assert_eq!(read_work.held_bytes(), 0);
 
-    // Zero-optional-grant A1 default path reuses the static binding cleanly.
+    // Zero-optional-grant default path reuses the static binding cleanly.
     let a1_batch = make_batch(&[vec![("gen_ai.input.messages", &m1)]]);
     // Warm up static LazyLock once before asserting per-call allocation invariance.
     let _warm = default_span_history_binding();
@@ -742,7 +741,7 @@ fn zero_alloc_binding_validation_and_finite_grant_reopen() {
 }
 
 /// Escaped canonical text reservations left in `HistoryWork` are released upon entering
-/// `ReopenedHistory::open` (and `ReopenedRegion::open`) so exact-fit reopens succeed (FIND-005-C3).
+/// `ReopenedHistory::open` (and `ReopenedRegion::open`) so exact-fit reopens succeed.
 ///
 /// # Panics
 ///
@@ -827,7 +826,7 @@ fn exact_fit_archive_and_region_reopen_after_escaped_canonical_walk() {
     assert_eq!(cancel_work.held_bytes(), 0);
 }
 
-/// Optional archive finalization recovery obeys the exact 5-case budget contract (FIND-005-C4).
+/// Optional archive finalization recovery obeys the exact 5-case budget contract.
 ///
 /// # Panics
 ///
@@ -898,7 +897,7 @@ fn optional_archive_finalization_fallback_five_case_table() {
 }
 
 /// Cancellation fires and propagates cleanly (without entering canonical fallback) during
-/// region sealing, canonical measurement, and final archive assembly (FIND-005-C5).
+/// region sealing, canonical measurement, and final archive assembly.
 ///
 /// # Panics
 ///
@@ -954,7 +953,7 @@ fn cancellation_propagates_across_seal_canonical_measure_and_assembly() {
 }
 
 /// Complete, disjoint `0..row_count` coverage is enforced at `ReopenedHistory::open` before any
-/// occurrence stream is opened (FIND-005-C7).
+/// occurrence stream is opened.
 ///
 /// # Panics
 ///
@@ -1062,4 +1061,242 @@ fn damaged_archive_coverage_rejected_at_open_before_occurrences() {
         Err(HistoryError::Corrupt { .. })
     ));
     assert_eq!(work.held_bytes(), 0);
+}
+
+/// Encoding a stamped column with either an inferred or explicit stamped ID performs zero
+/// path-proportional binding allocations across short and long paths, handles zero-optional-grant
+/// canonical output and required-output refusal cleanly, and preserves `HistoryRegion` retention.
+///
+/// # Panics
+///
+/// Panics if fixture construction, allocation invariance checks, or retention assertions fail.
+#[test]
+fn stamped_encode_carries_field_id_without_path_proportional_allocations() {
+    let long_path: Vec<&str> = (0..16)
+        .map(|i| match i {
+            0 => "p0",
+            1 => "p1",
+            2 => "p2",
+            3 => "p3",
+            4 => "p4",
+            5 => "p5",
+            6 => "p6",
+            7 => "p7",
+            8 => "p8",
+            9 => "p9",
+            10 => "p10",
+            11 => "p11",
+            12 => "p12",
+            13 => "p13",
+            14 => "p14",
+            _ => "p15",
+        })
+        .collect();
+    let long_fields = vec![
+        FieldBinding::new(
+            LogicalField::Input,
+            long_path.iter().map(|s| (*s).to_owned()).collect(),
+            HistoryShape::GenAiMessages,
+        )
+        .expect("long field"),
+    ];
+    let long_inferred = span_history_binding(None, "attributes", long_fields.clone()).expect("li");
+    let long_explicit = span_history_binding(Some(14), "attributes", long_fields).expect("le");
+    let short_inferred = default_span_history_binding();
+    let short_explicit =
+        span_history_binding(Some(14), "attributes", short_inferred.fields().to_vec()).expect("se");
+
+    let m = msgs_json(&["stamped-zero-clone"]);
+    let short_batch = stamp_and_rename_column(
+        &make_batch(&[vec![("gen_ai.input.messages", &m)]]),
+        "attributes",
+        "attributes",
+        14,
+    );
+    let long_batch = stamp_and_rename_column(
+        &make_nested_batch(&[(&long_path, &m)]),
+        "attributes",
+        "attributes",
+        14,
+    );
+
+    // Warm up static LazyLock and DataFusion pool state before measuring.
+    let mut warm_work = HistoryWork::observed_with(0, 16 << 20, CancellationToken::new());
+    drop(EncodedHistory::encode(&short_batch, &short_inferred, &mut warm_work).expect("warm"));
+    assert_eq!(warm_work.held_bytes(), 0);
+
+    // Zero-optional-grant canonical encode: allocation count does not scale with path length or
+    // stamped ID inference vs explicit ID.
+    let mut w_si = HistoryWork::observed_with(0, 16 << 20, CancellationToken::new());
+    let (res_si, allocs_si) = count_thread_allocations(|| {
+        EncodedHistory::encode(&short_batch, &short_inferred, &mut w_si)
+    });
+    let arc_si = res_si.expect("si");
+    assert_eq!(arc_si.region_count(), 0);
+    let mut reader = HistoryWork::observed(16 << 20);
+    assert_eq!(
+        ReopenedHistory::open(arc_si.as_bytes(), &short_inferred, &mut reader)
+            .expect("open si")
+            .containing_field_id(),
+        Some(14)
+    );
+    drop(arc_si);
+    assert_eq!(w_si.held_bytes(), 0);
+
+    let mut w_se = HistoryWork::observed_with(0, 16 << 20, CancellationToken::new());
+    let (res_se, allocs_se) = count_thread_allocations(|| {
+        EncodedHistory::encode(&short_batch, &short_explicit, &mut w_se)
+    });
+    drop(res_se.expect("se"));
+    assert_eq!(allocs_si, allocs_se);
+
+    let mut w_li = HistoryWork::observed_with(0, 16 << 20, CancellationToken::new());
+    let (res_li, allocs_li) =
+        count_thread_allocations(|| EncodedHistory::encode(&long_batch, &long_inferred, &mut w_li));
+    let arc_li = res_li.expect("li");
+    assert_eq!(
+        ReopenedHistory::open(arc_li.as_bytes(), &long_inferred, &mut reader)
+            .expect("open li")
+            .containing_field_id(),
+        Some(14)
+    );
+    drop(arc_li);
+    assert_eq!(w_li.held_bytes(), 0);
+
+    let mut w_le = HistoryWork::observed_with(0, 16 << 20, CancellationToken::new());
+    let (res_le, allocs_le) =
+        count_thread_allocations(|| EncodedHistory::encode(&long_batch, &long_explicit, &mut w_le));
+    drop(res_le.expect("le"));
+    assert_eq!(allocs_li, allocs_le);
+    assert_eq!(allocs_li, allocs_si);
+
+    // Required-output refusal releases all charges and matches short vs long allocation counts.
+    let mut w_short_refuse = HistoryWork::observed_with(0, 0, CancellationToken::new());
+    let (r_sr, sr_allocs) = count_thread_allocations(|| {
+        EncodedHistory::encode(&short_batch, &short_inferred, &mut w_short_refuse)
+    });
+    assert!(matches!(r_sr, Err(HistoryError::Resource { .. })));
+    assert_eq!(w_short_refuse.held_bytes(), 0);
+
+    let mut w_long_refuse = HistoryWork::observed_with(0, 0, CancellationToken::new());
+    let (r_lr, lr_allocs) = count_thread_allocations(|| {
+        EncodedHistory::encode(&long_batch, &long_inferred, &mut w_long_refuse)
+    });
+    assert!(matches!(r_lr, Err(HistoryError::Resource { .. })));
+    assert_eq!(w_long_refuse.held_bytes(), 0);
+    assert_eq!(lr_allocs, sr_allocs);
+
+    // Default HistoryRegion::encode on a stamped batch retains Some(14) and releases cleanly on drop.
+    let mut w_region = HistoryWork::observed(16 << 20);
+    let region = HistoryRegion::encode(&short_batch, &mut w_region).expect("region encode");
+    assert_eq!(region.containing_field_id(), Some(14));
+    assert_eq!(region.binding().containing_field_id(), None);
+    assert!(w_region.retained_bytes() > 0);
+    drop(region);
+    assert_eq!(w_region.held_bytes(), 0);
+}
+
+/// Duplicate or non-increasing region numbers are rejected with `HistoryError::Corrupt` at
+/// `ReopenedHistory::open` (releasing charges), while legitimate gaps remain valid.
+///
+/// # Panics
+///
+/// Panics if multi-region setup, payload lookup checks, or corruption/gap assertions fail.
+#[test]
+fn duplicate_and_non_increasing_region_numbers_rejected_while_gaps_succeed() {
+    let p_r0 = "region-zero-distinct-payload-".repeat(120);
+    let p_r1 = "region-one-distinct-payload-".repeat(120);
+    let m0 = msgs_json(&[&p_r0]);
+    let m1 = msgs_json(&[&p_r0, &"region-zero-extra-".repeat(120)]);
+    let m2 = msgs_json(&[&p_r1]);
+    let m3 = msgs_json(&[&p_r1, &"region-one-extra-".repeat(120)]);
+    let batch = make_batch(&[
+        vec![("gen_ai.input.messages", &m0)],
+        vec![("gen_ai.input.messages", &m1)],
+        vec![("gen_ai.input.messages", &m2)],
+        vec![("gen_ai.input.messages", &m3)],
+    ]);
+    let binding = default_span_history_binding();
+    let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
+
+    let two_rows = batch.slice(0, 2);
+    let mut probe = HistoryWork::observed(16 << 20);
+    drop(EncodedHistory::encode(&two_rows, &binding, &mut probe).expect("probe"));
+    let two_peak = probe.observations().expect("obs").peak_bytes;
+
+    let mut writer =
+        HistoryWork::observed_with(two_peak + 1024, 16 << 20, CancellationToken::new());
+    let encoded = EncodedHistory::encode(&batch, &binding, &mut writer).expect("multi encode");
+    assert!(encoded.region_count() >= 2);
+    let raw = encoded.into_raw_bytes();
+
+    // Undamaged endpoint-to-payload lookup resolves distinct payloads for rows in different regions.
+    let mut reader = HistoryWork::observed(16 << 20);
+    let reopened = ReopenedHistory::open(&raw, &binding, &mut reader).expect("open ok");
+    let ep_r0 = reopened
+        .endpoint(0, LogicalField::Input)
+        .expect("ep r0")
+        .expect("present");
+    let ep_r1 = reopened
+        .endpoint(2, LogicalField::Input)
+        .expect("ep r1")
+        .expect("present");
+    assert_ne!(ep_r0.region, ep_r1.region);
+    let part_r0 = reopened
+        .node_part_target(ep_r0, 0)
+        .expect("slot 0")
+        .expect("part");
+    let part_r1 = reopened
+        .node_part_target(ep_r1, 0)
+        .expect("slot 0")
+        .expect("part");
+    assert_eq!(
+        reopened.part_text(part_r0).expect("text r0"),
+        Some(p_r0.as_str())
+    );
+    assert_eq!(
+        reopened.part_text(part_r1).expect("text r1"),
+        Some(p_r1.as_str())
+    );
+    let r0_range = reopened.region_byte_range(0).expect("r0 range");
+    let r1_range = reopened.region_byte_range(1).expect("r1 range");
+    let r0_num = u64::from_le_bytes(
+        raw[r0_range.start + 8..r0_range.start + 16]
+            .try_into()
+            .expect("8"),
+    );
+    drop(reopened);
+    assert_eq!(reader.held_bytes(), 0);
+
+    // Mutate ONLY the second region's header bytes 8..16 to duplicate the first region's number.
+    let mut dup_num = raw.clone();
+    dup_num[r1_range.start + 8..r1_range.start + 16].copy_from_slice(&r0_num.to_le_bytes());
+    assert!(matches!(
+        ReopenedHistory::open(&dup_num, &binding, &mut reader),
+        Err(HistoryError::Corrupt { .. })
+    ));
+    assert_eq!(reader.held_bytes(), 0);
+
+    // Mutate region numbers to be strictly decreasing (e.g. r0 = 2, r1 = 1) -> Corrupt.
+    let mut decreasing = raw.clone();
+    decreasing[r0_range.start + 8..r0_range.start + 16].copy_from_slice(&2_u64.to_le_bytes());
+    decreasing[r1_range.start + 8..r1_range.start + 16].copy_from_slice(&1_u64.to_le_bytes());
+    assert!(matches!(
+        ReopenedHistory::open(&decreasing, &binding, &mut reader),
+        Err(HistoryError::Corrupt { .. })
+    ));
+    assert_eq!(reader.held_bytes(), 0);
+
+    // A legitimate region-number gap (e.g. r0 = 0, r1 = 2) opens, reads, and decodes cleanly.
+    let mut gap = raw;
+    gap[r1_range.start + 8..r1_range.start + 16].copy_from_slice(&2_u64.to_le_bytes());
+    let gap_reopened = ReopenedHistory::open(&gap, &binding, &mut reader).expect("gap opens");
+    assert_eq!(gap_reopened.region(1).expect("r1").region_number(), 2);
+    assert!(gap_reopened.occurrences(&mut reader).expect("occs").count() > 0);
+    let decoded_gap = gap_reopened
+        .decode(&unrelated, &mut reader)
+        .expect("decode gap");
+    assert_eq!(decoded_gap.num_rows(), 4);
+    drop(gap_reopened);
+    assert_eq!(reader.held_bytes(), 0);
 }

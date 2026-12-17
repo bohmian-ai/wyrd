@@ -223,27 +223,6 @@ impl HistoryBinding {
             .any(|binding| binding.logical_field == logical_field)
     }
 
-    /// Return a copy of this binding retaining `containing_field_id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HistoryError::Input`] when `containing_field_id` is non-positive.
-    pub(super) fn with_containing_field_id(
-        &self,
-        containing_field_id: Option<i32>,
-    ) -> Result<Self, HistoryError> {
-        if matches!(containing_field_id, Some(id) if id <= 0) {
-            return Err(HistoryError::Input {
-                detail: "containing field id must be positive",
-            });
-        }
-        Ok(Self {
-            containing_field_id,
-            containing_column: self.containing_column.clone(),
-            fields: self.fields.clone(),
-        })
-    }
-
     /// Resolve the containing Variant column index in `schema` and validate its storage shape.
     ///
     /// Uses `PARQUET:field_id` when field IDs are stamped on `schema` and

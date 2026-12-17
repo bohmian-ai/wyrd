@@ -172,7 +172,7 @@ impl UnrelatedColumns {
 
 /// Self-contained encoded history archive bytes retained against `HistoryWork::output`.
 ///
-/// Holds zero Arrow handles, zero `RecordBatch` references, and zero A1 `Store`/`Builder`
+/// Holds zero Arrow handles, zero `RecordBatch` references, and zero in-memory `Store`/`Builder`
 /// allocations. Dropping `EncodedHistory` (or calling [`Self::into_raw_bytes`]) releases its
 /// output budget reservation.
 #[derive(Debug)]
@@ -207,9 +207,10 @@ impl EncodedHistory {
             batch,
             binding,
             work,
-            |builder, effective_binding, work, regions, dir, parts| match seal_region(
+            |builder, region_binding, field_id, work, regions, dir, parts| match seal_region(
                 builder,
-                effective_binding,
+                region_binding,
+                field_id,
                 work,
                 parts,
             )? {
@@ -219,19 +220,28 @@ impl EncodedHistory {
         )?;
 
         let total_rows = batch.num_rows();
-        let effective_binding = encoded.resolved_binding.as_ref().unwrap_or(binding);
+        let effective_field_id = encoded.resolved_field_id;
         let parts = encoded.parts;
         let bound = encoded.bound;
         let mut regions = encoded.regions;
         let mut directory = encoded.directory;
 
         let result = if regions.is_empty() {
-            Self::assemble_archive(total_rows, &bound, effective_binding, &[], work, parts)
+            Self::assemble_archive(
+                total_rows,
+                &bound,
+                binding,
+                effective_field_id,
+                &[],
+                work,
+                parts,
+            )
         } else {
             match Self::assemble_archive(
                 total_rows,
                 &bound,
-                effective_binding,
+                binding,
+                effective_field_id,
                 &regions,
                 work,
                 parts,
@@ -242,7 +252,15 @@ impl EncodedHistory {
                     drop(directory);
                     regions = TrackedVec::new();
                     directory = work.output_charge("history regions");
-                    Self::assemble_archive(total_rows, &bound, effective_binding, &[], work, parts)
+                    Self::assemble_archive(
+                        total_rows,
+                        &bound,
+                        binding,
+                        effective_field_id,
+                        &[],
+                        work,
+                        parts,
+                    )
                 }
                 Err(other) => Err(other),
             }
@@ -263,6 +281,7 @@ impl EncodedHistory {
         total_rows: usize,
         bound: &super::binding::BoundColumn<'_>,
         binding: &HistoryBinding,
+        effective_field_id: Option<i32>,
         regions: &[SealedRegionBytes],
         work: &mut HistoryWork,
         parts: usize,
@@ -351,7 +370,7 @@ impl EncodedHistory {
         }
 
         // Write binding metadata.
-        encode_binding_into(binding, &mut out, &mut charge)?;
+        encode_binding_into(binding, effective_field_id, &mut out, &mut charge)?;
 
         // Write minimal null-validity bitmap if present.
         if let Some(nulls) = nulls {
@@ -602,6 +621,7 @@ impl<'a> ReopenedHistory<'a> {
         let mut charge = work.charge("history reopen directory");
         let mut regions = TrackedVec::new();
         regions.reserve_total(&mut charge, region_count)?;
+        let mut prev_region_number: Option<usize> = None;
         for idx in 0..region_count {
             let entry_at = ARCHIVE_HEADER_BYTES + idx * REGION_DIR_ENTRY_BYTES;
             let off = usize::try_from(u32_at(bytes, entry_at, idx, "region offset")?)
@@ -625,6 +645,14 @@ impl<'a> ReopenedHistory<'a> {
                     detail: "region field id disagrees with archive",
                 });
             }
+            let region_number = reopened.region_number();
+            if prev_region_number.is_some_and(|prev| region_number <= prev) {
+                return Err(HistoryError::Corrupt {
+                    region: idx,
+                    detail: "duplicate or non-increasing region number",
+                });
+            }
+            prev_region_number = Some(region_number);
             regions.push(&mut charge, reopened)?;
         }
 
@@ -1172,7 +1200,13 @@ pub struct ReopenedOccurrences<'a> {
 }
 
 impl<'a> ReopenedOccurrences<'a> {
-    /// Next committed occurrence from `self.history.regions`.
+    /// Yield the next committed occurrence from `self.history.regions`, or `None` once all
+    /// sealed regions are exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Some(Err(...))` with [`HistoryError::Cancelled`] or [`HistoryError::Corrupt`]
+    /// when region traversal encounters cancellation or damaged region records.
     fn next_committed(&mut self) -> Option<Result<Occurrence<'a>, HistoryError>> {
         while let Some(region) = self.history.regions.get(self.reg_idx) {
             if let Some(item) = self.walk.next(region, self.work, &mut self.parts) {
@@ -1184,7 +1218,13 @@ impl<'a> ReopenedOccurrences<'a> {
         None
     }
 
-    /// Next canonical occurrence from `self.hits`.
+    /// Yield the next canonical occurrence from `self.hits`, or `None` once all canonical hits are
+    /// exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Some(Err(...))` with [`HistoryError::Corrupt`] when resolving a text or role span
+    /// encounters invalid UTF-8 or out-of-bounds indices.
     fn next_canonical(&mut self) -> Option<Result<Occurrence<'a>, HistoryError>> {
         let hit = *self.hits.get(self.next_hit)?;
         self.next_hit += 1;

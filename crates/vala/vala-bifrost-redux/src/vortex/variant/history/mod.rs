@@ -192,6 +192,8 @@ pub struct HistoryRegion {
     rows: usize,
     /// Binding governing extracted fields and occurrences.
     binding: Cow<'static, HistoryBinding>,
+    /// Effective `PARQUET:field_id` resolved from input schema or binding, without cloning `binding`.
+    effective_field_id: Option<i32>,
     /// Sealed regions in row order.
     regions: TrackedVec<Sealed>,
     /// Output charge covering the `regions` directory.
@@ -206,6 +208,12 @@ impl HistoryRegion {
             Cow::Borrowed(binding) => binding,
             Cow::Owned(binding) => binding,
         }
+    }
+
+    /// Effective `PARQUET:field_id` retained for this region, if stamped.
+    #[must_use]
+    pub const fn containing_field_id(&self) -> Option<i32> {
+        self.effective_field_id
     }
 
     /// The sealed region numbered `number`.

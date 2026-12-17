@@ -19,15 +19,15 @@ use arrow::datatypes::SchemaRef;
 
 use super::binding::{HistoryBinding, LogicalField};
 use super::decode::Output;
-use super::encode::{EncodedRegions, encode_regions};
+use super::encode::encode_regions;
 use super::format::{
-    RegionWalk, ReopenedRegion, SealedRegionBytes, binding_encoded_len, decode_binding,
-    encode_binding_into, seal_region, u32_at, u64_at,
+    RegionWalk, ReopenedRegion, SealOutcome, SealedRegionBytes, binding_encoded_len,
+    encode_binding_into, seal_region, u32_at, u64_at, validate_encoded_binding,
 };
 use super::json::Unescape;
 use super::plan::{Form, Kind, Messages, Plan, Stop, TextRef, history_fields_for};
 use super::region::Span;
-use super::work::{Charge, HistoryWork, Refused, TrackedVec};
+use super::work::{Charge, HistoryWork, TrackedVec};
 use super::{HistoryError, NodeId, Occurrence, PartId};
 
 /// Magic header identifying an encoded history archive (`WYHA`).
@@ -117,10 +117,17 @@ impl UnrelatedColumns {
         &self.columns
     }
 
-    /// Validate `self` against `binding` and `rows`, returning `(bound_index, bound_fields)`.
+    /// Validate `self` against `binding`, `effective_field_id`, and `rows`, returning
+    /// `(bound_index, bound_fields)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when the column count, row counts, `binding` /
+    /// `effective_field_id` resolution, or column data types do not match `self.schema`.
     fn resolve_for_decode(
         &self,
         binding: &HistoryBinding,
+        effective_field_id: Option<i32>,
         rows: usize,
     ) -> Result<(usize, arrow::datatypes::Fields), HistoryError> {
         if self.columns.len() + 1 != self.schema.fields().len() {
@@ -135,7 +142,7 @@ impl UnrelatedColumns {
                 detail: "unrelated column row count does not match encoded history",
             });
         }
-        let bound_index = binding.resolve_schema_index(&self.schema)?;
+        let bound_index = binding.resolve_schema_index_with_id(&self.schema, effective_field_id)?;
         let arrow::datatypes::DataType::Struct(bound_fields) =
             self.schema.field(bound_index).data_type()
         else {
@@ -181,51 +188,87 @@ impl EncodedHistory {
     ///
     /// Completed regions are sealed into [`SealedRegionBytes`] against `work.output` as optional
     /// output; if an optional region seal is refused, that region is dropped with all charges
-    /// released and its rows fall back to canonical. The final self-contained archive (containing
-    /// only uncommitted canonical rows, the minimal null-validity bitmap, and sealed regions) is
-    /// admitted as required output on `work.output`.
+    /// released and its rows fall back to canonical. If final archive assembly hits output refusal
+    /// while optional sealed regions remain live, those optional regions are dropped and canonical
+    /// archive assembly is retried once. Only when required canonical storage itself cannot fit on
+    /// `work.output` does this fail with [`HistoryError::Resource`], leaving all charges at zero.
     ///
     /// # Errors
     ///
     /// Returns [`HistoryError::Input`] when `binding` fails to resolve on `batch`,
-    /// [`HistoryError::Cancelled`] when cancelled, and [`HistoryError::Resource`] when required
-    /// write output admission fails (releasing all optional working and output charges).
+    /// [`HistoryError::Cancelled`] when cancelled (propagated without entering canonical fallback),
+    /// and [`HistoryError::Resource`] when required canonical write output admission fails.
     pub fn encode(
         batch: &RecordBatch,
         binding: &HistoryBinding,
         work: &mut HistoryWork,
     ) -> Result<Self, HistoryError> {
-        let EncodedRegions {
-            bound,
-            regions,
-            directory,
-            ..
-        } = encode_regions(
+        let encoded = encode_regions(
             batch,
             binding,
             work,
-            |builder, binding, work, regions, dir| {
-                seal_region(builder, binding, work)
-                    .is_ok_and(|sealed| regions.push(dir, sealed).is_ok())
+            |builder, effective_binding, work, regions, dir, parts| match seal_region(
+                builder,
+                effective_binding,
+                work,
+                parts,
+            )? {
+                SealOutcome::Sealed(sealed) => Ok(regions.push(dir, sealed).is_ok()),
+                SealOutcome::Refused => Ok(false),
             },
         )?;
 
-        let result = Self::assemble_archive(batch.num_rows(), &bound, binding, &regions, work);
+        let total_rows = batch.num_rows();
+        let effective_binding = encoded.resolved_binding.as_ref().unwrap_or(binding);
+        let parts = encoded.parts;
+        let bound = encoded.bound;
+        let mut regions = encoded.regions;
+        let mut directory = encoded.directory;
+
+        let result = if regions.is_empty() {
+            Self::assemble_archive(total_rows, &bound, effective_binding, &[], work, parts)
+        } else {
+            match Self::assemble_archive(
+                total_rows,
+                &bound,
+                effective_binding,
+                &regions,
+                work,
+                parts,
+            ) {
+                Ok(archive) => Ok(archive),
+                Err(HistoryError::Resource { .. }) => {
+                    drop(regions);
+                    drop(directory);
+                    regions = TrackedVec::new();
+                    directory = work.output_charge("history regions");
+                    Self::assemble_archive(total_rows, &bound, effective_binding, &[], work, parts)
+                }
+                Err(other) => Err(other),
+            }
+        };
         drop(regions);
         drop(directory);
         result
     }
 
     /// Assemble the self-contained archive buffer from sealed regions and remaining canonical rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] when cancellation fires during measurement, assembly, or
+    /// publishing, and [`HistoryError::Resource`] when `work.output` refuses the required archive
+    /// buffer allocation or any size overflows `u32`.
     fn assemble_archive(
         total_rows: usize,
         bound: &super::binding::BoundColumn<'_>,
         binding: &HistoryBinding,
-        regions: &TrackedVec<SealedRegionBytes>,
-        work: &HistoryWork,
+        regions: &[SealedRegionBytes],
+        work: &mut HistoryWork,
+        parts: usize,
     ) -> Result<Self, HistoryError> {
         let (canonical_count, canonical_payloads_len) =
-            measure_canonical(total_rows, bound, regions)?;
+            measure_canonical(total_rows, bound, regions, work, parts)?;
 
         let binding_len = binding_encoded_len(binding).map_err(HistoryError::from)?;
         let nulls = bound.column.nulls();
@@ -277,6 +320,7 @@ impl EncodedHistory {
         let binding_off_u32 = to_u32_resource(binding_off)?;
         let binding_len_u32 = to_u32_resource(binding_len)?;
 
+        work.before_archive_assembly(parts)?;
         let mut charge = work.output_charge("history encoded archive");
         let mut out = TrackedVec::new();
         out.reserve_total(&mut charge, total_len)?;
@@ -298,7 +342,7 @@ impl EncodedHistory {
 
         // Write region directory.
         let mut region_cursor = regions_start;
-        for region in regions.iter() {
+        for region in regions {
             let off = to_u32_resource(region_cursor)?;
             let len = to_u32_resource(region.as_bytes().len())?;
             out.extend_from_slice(&mut charge, &off.to_le_bytes())?;
@@ -321,13 +365,23 @@ impl EncodedHistory {
         }
 
         // Write canonical row table, then canonical payloads (never committed rows).
-        write_canonical_sections(total_rows, bound, regions, &mut out, &mut charge)?;
+        write_canonical_sections(
+            total_rows,
+            bound,
+            regions,
+            &mut out,
+            &mut charge,
+            work,
+            parts,
+        )?;
 
         // Write sealed regions.
-        for region in regions.iter() {
+        for region in regions {
+            work.check_cancelled(parts)?;
             out.extend_from_slice(&mut charge, region.as_bytes())?;
         }
 
+        work.check_cancelled(parts)?;
         debug_assert_eq!(out.len(), total_len);
         Ok(Self {
             bytes: out,
@@ -396,6 +450,8 @@ pub struct ReopenedHistory<'a> {
     bytes: &'a [u8],
     /// Retained binding validated against the archive header.
     binding: &'a HistoryBinding,
+    /// Stamped `PARQUET:field_id` recorded in the archive header, if any.
+    recorded_field_id: Option<i32>,
     /// Total row count of the encoded batch.
     rows: usize,
     /// Whether the bound Variant column has an explicit null-validity bitmap.
@@ -417,20 +473,24 @@ pub struct ReopenedHistory<'a> {
 impl<'a> ReopenedHistory<'a> {
     /// Open an archive purely from `bytes` and its retained `binding`.
     ///
-    /// Parses the archive directory and reopens each region header into a `TrackedVec` charged to
-    /// `work.grant` (released on error or drop).
+    /// Releases any stale escaped-text allocation on `work` on entry, validates the header,
+    /// encoded binding (with zero heap allocations), contiguous section boundaries, canonical
+    /// packed payload partition, region directory, and complete disjoint `0..row_count` coverage
+    /// before exposing any reader operations.
     ///
     /// # Errors
     ///
     /// Returns [`HistoryError::Cancelled`] when cancelled, [`HistoryError::Resource`] when
     /// `work.grant` cannot admit the parsed region directory, [`HistoryError::Input`] when
     /// `binding` differs from the archive's recorded binding, and [`HistoryError::Corrupt`] when
-    /// the archive header, directory, or any region header is invalid.
+    /// the archive header, directory, any region header, packed partitions, or row coverage are
+    /// invalid.
     pub fn open(
         bytes: &'a [u8],
         binding: &'a HistoryBinding,
         work: &mut HistoryWork,
     ) -> Result<Self, HistoryError> {
+        work.release_escapes();
         work.check_cancelled(0)?;
         if bytes.len() < ARCHIVE_HEADER_BYTES {
             return Err(corrupt("truncated archive header"));
@@ -482,15 +542,11 @@ impl<'a> ReopenedHistory<'a> {
         let binding_end = binding_off
             .checked_add(binding_len)
             .ok_or_else(|| corrupt("binding overflow"))?;
-        if binding_off < dir_end || binding_end > bytes.len() {
+        if binding_off != dir_end || binding_end > bytes.len() {
             return Err(corrupt("binding bounds"));
         }
-        let archive_binding = decode_binding(&bytes[binding_off..binding_end], 0)?;
-        if &archive_binding != binding {
-            return Err(HistoryError::Input {
-                detail: "archive binding does not match caller binding",
-            });
-        }
+        let recorded_field_id =
+            validate_encoded_binding(&bytes[binding_off..binding_end], binding, 0)?;
 
         let expected_nulls_len = if has_nulls { rows.div_ceil(8) } else { 0 };
         if nulls_len != expected_nulls_len {
@@ -499,7 +555,7 @@ impl<'a> ReopenedHistory<'a> {
         let nulls_end = nulls_off
             .checked_add(nulls_len)
             .ok_or_else(|| corrupt("null bitmap overflow"))?;
-        if nulls_off < dir_end || nulls_end > bytes.len() {
+        if nulls_off != binding_end || nulls_end > bytes.len() {
             return Err(corrupt("null bitmap bounds"));
         }
 
@@ -509,15 +565,38 @@ impl<'a> ReopenedHistory<'a> {
         let canonical_table_end = canonical_table_off
             .checked_add(canonical_table_len)
             .ok_or_else(|| corrupt("canonical table overflow"))?;
-        if canonical_table_off < dir_end || canonical_table_end > bytes.len() {
+        if canonical_table_off != nulls_end || canonical_table_end > bytes.len() {
             return Err(corrupt("canonical table bounds"));
         }
 
         let canonical_payloads_end = canonical_payloads_off
             .checked_add(canonical_payloads_len)
             .ok_or_else(|| corrupt("canonical payloads overflow"))?;
-        if canonical_payloads_off < dir_end || canonical_payloads_end > bytes.len() {
+        if canonical_payloads_off != canonical_table_end || canonical_payloads_end > bytes.len() {
             return Err(corrupt("canonical payloads bounds"));
+        }
+
+        let canonical_table = &bytes[canonical_table_off..canonical_table_end];
+        let canonical_payloads = &bytes[canonical_payloads_off..canonical_payloads_end];
+        validate_canonical_partition(canonical_count, canonical_table, canonical_payloads, rows)?;
+
+        let mut region_cursor = canonical_payloads_end;
+        for idx in 0..region_count {
+            let entry_at = ARCHIVE_HEADER_BYTES + idx * REGION_DIR_ENTRY_BYTES;
+            let off = usize::try_from(u32_at(bytes, entry_at, idx, "region offset")?)
+                .map_err(|_| corrupt("region offset"))?;
+            let len = usize::try_from(u32_at(bytes, entry_at + 4, idx, "region len")?)
+                .map_err(|_| corrupt("region len"))?;
+            let end = off
+                .checked_add(len)
+                .ok_or_else(|| corrupt("region bounds overflow"))?;
+            if off != region_cursor || end > bytes.len() {
+                return Err(corrupt("region bounds"));
+            }
+            region_cursor = end;
+        }
+        if region_cursor != bytes.len() {
+            return Err(corrupt("trailing bytes after archive regions"));
         }
 
         let mut charge = work.charge("history reopen directory");
@@ -529,12 +608,7 @@ impl<'a> ReopenedHistory<'a> {
                 .map_err(|_| corrupt("region offset"))?;
             let len = usize::try_from(u32_at(bytes, entry_at + 4, idx, "region len")?)
                 .map_err(|_| corrupt("region len"))?;
-            let end = off
-                .checked_add(len)
-                .ok_or_else(|| corrupt("region bounds overflow"))?;
-            if off < dir_end || end > bytes.len() {
-                return Err(corrupt("region bounds"));
-            }
+            let end = off + len;
             let reopened = match ReopenedRegion::open(&bytes[off..end], binding, work) {
                 Ok(region) => region,
                 Err(HistoryError::Input { .. }) => {
@@ -545,21 +619,42 @@ impl<'a> ReopenedHistory<'a> {
                 }
                 Err(other) => return Err(other),
             };
+            if reopened.containing_field_id() != recorded_field_id {
+                return Err(HistoryError::Corrupt {
+                    region: idx,
+                    detail: "region field id disagrees with archive",
+                });
+            }
             regions.push(&mut charge, reopened)?;
         }
+
+        validate_archive_coverage(
+            &regions,
+            canonical_count,
+            canonical_table,
+            canonical_payloads,
+            rows,
+        )?;
 
         Ok(Self {
             bytes,
             binding,
+            recorded_field_id,
             rows,
             has_nulls,
             nulls_range: nulls_off..nulls_end,
             canonical_count,
-            canonical_table: &bytes[canonical_table_off..canonical_table_end],
-            canonical_payloads: &bytes[canonical_payloads_off..canonical_payloads_end],
+            canonical_table,
+            canonical_payloads,
             regions,
             _charge: charge,
         })
+    }
+
+    /// Stamped `PARQUET:field_id` recorded in this archive's header, if any.
+    #[must_use]
+    pub const fn containing_field_id(&self) -> Option<i32> {
+        self.recorded_field_id
     }
 
     /// Total rows in this archive.
@@ -776,7 +871,8 @@ impl<'a> ReopenedHistory<'a> {
         };
         tick(0)?;
 
-        let (bound_index, bound_fields) = unrelated.resolve_for_decode(self.binding, self.rows)?;
+        let (bound_index, bound_fields) =
+            unrelated.resolve_for_decode(self.binding, self.recorded_field_id, self.rows)?;
         let mut charge = work.charge("history archive decode");
 
         // Pass 1: validate complete 0..rows partition across regions and canonical rows, and
@@ -965,12 +1061,20 @@ impl<'a> ReopenedHistory<'a> {
     }
 
     /// Find the reopened region whose header carries `region_number`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when no region in this archive matches `region_number`.
     fn find_region(&self, region_number: usize) -> Result<&ReopenedRegion<'a>, HistoryError> {
         self.find_region_with_index(region_number)
             .map(|(_, region)| region)
     }
 
     /// Find the index and reopened region whose header carries `region_number`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when no region in this archive matches `region_number`.
     fn find_region_with_index(
         &self,
         region_number: usize,
@@ -986,63 +1090,19 @@ impl<'a> ReopenedHistory<'a> {
     }
 
     /// Decode and bounds-check canonical row record `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `index` or any field offset is out of bounds.
     fn canonical_row(&self, index: usize) -> Result<CanonicalRowRecord, HistoryError> {
-        let at = index
-            .checked_mul(CANONICAL_ROW_BYTES)
-            .ok_or_else(|| corrupt("canonical row offset"))?;
-        if at + CANONICAL_ROW_BYTES > self.canonical_table.len() {
-            return Err(corrupt("canonical row out of bounds"));
-        }
-        let row_index =
-            usize::try_from(u64_at(self.canonical_table, at, 0, "canonical row index")?)
-                .map_err(|_| corrupt("canonical row index"))?;
-        let meta_off = usize::try_from(u32_at(
-            self.canonical_table,
-            at + 8,
-            0,
-            "canonical meta off",
-        )?)
-        .map_err(|_| corrupt("canonical meta off"))?;
-        let meta_len = usize::try_from(u32_at(
-            self.canonical_table,
-            at + 12,
-            0,
-            "canonical meta len",
-        )?)
-        .map_err(|_| corrupt("canonical meta len"))?;
-        let value_off = usize::try_from(u32_at(
-            self.canonical_table,
-            at + 16,
-            0,
-            "canonical value off",
-        )?)
-        .map_err(|_| corrupt("canonical value off"))?;
-        let value_len = usize::try_from(u32_at(
-            self.canonical_table,
-            at + 20,
-            0,
-            "canonical value len",
-        )?)
-        .map_err(|_| corrupt("canonical value len"))?;
-        let meta_end = meta_off
-            .checked_add(meta_len)
-            .ok_or_else(|| corrupt("canonical meta overflow"))?;
-        let value_end = value_off
-            .checked_add(value_len)
-            .ok_or_else(|| corrupt("canonical value overflow"))?;
-        if meta_end > self.canonical_payloads.len() || value_end > self.canonical_payloads.len() {
-            return Err(corrupt("canonical payload range"));
-        }
-        Ok(CanonicalRowRecord {
-            index: row_index,
-            meta_off,
-            meta_len,
-            value_off,
-            value_len,
-        })
+        canonical_row_from_slices(self.canonical_table, self.canonical_payloads, index)
     }
 
     /// Borrow validated `(metadata, value)` slices for `rec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `rec`'s metadata or value slice is out of bounds.
     fn canonical_slices(
         &self,
         rec: CanonicalRowRecord,
@@ -1132,6 +1192,11 @@ impl<'a> ReopenedOccurrences<'a> {
     }
 
     /// Resolve `hit` into a borrowed [`Occurrence`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any text or role span is invalid UTF-8 or out of
+    /// bounds.
     fn resolve_hit(&self, hit: CanonicalHit) -> Result<Occurrence<'a>, HistoryError> {
         Ok(Occurrence {
             row: hit.row,
@@ -1145,6 +1210,10 @@ impl<'a> ReopenedOccurrences<'a> {
     }
 
     /// Resolve `loc` to valid UTF-8 `&'a str`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `loc` is out of bounds or invalid UTF-8.
     fn resolve_loc(&self, loc: CanonicalLoc) -> Result<&'a str, HistoryError> {
         let bytes = match loc {
             CanonicalLoc::Payload(span) => self.history.canonical_payloads.get(span.range()),
@@ -1174,6 +1243,11 @@ impl<'a> Iterator for ReopenedOccurrences<'a> {
 }
 
 /// Collect occurrences of one bound history field on a canonical row.
+///
+/// # Errors
+///
+/// Returns [`Stop::Unsupported`] when the canonical field is malformed or unsupported,
+/// [`Stop::Refused`] when hit or unescape admission fails, and [`Stop::Failed`] when cancelled.
 #[expect(
     clippy::too_many_arguments,
     reason = "borrows mutable pass buffers directly without extra wrapper struct"
@@ -1237,7 +1311,12 @@ fn collect_canonical_field(
 }
 
 /// Resolve `text_ref` inside `source` (starting at `field_base` inside `canonical_payloads`) or
-/// unescape into `escaped`.
+/// Resolve a canonical text or role span into `canonical_payloads` or decode escapes into
+/// `escaped`.
+///
+/// # Errors
+///
+/// Returns [`Stop::Refused`] when admitting unescaped text bytes fails.
 fn locate_canonical(
     source: &[u8],
     field_base: usize,
@@ -1276,6 +1355,10 @@ struct RegionRowCursor {
 
 impl RegionRowCursor {
     /// Initialize cursor at the first committed row of `regions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any region row record is malformed.
     fn new(regions: &[ReopenedRegion<'_>]) -> Result<Self, HistoryError> {
         let mut cursor = Self {
             reg_idx: 0,
@@ -1288,6 +1371,10 @@ impl RegionRowCursor {
     }
 
     /// Position onto the next region that has unread rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any region row record is malformed.
     fn advance_nonempty(&mut self, regions: &[ReopenedRegion<'_>]) -> Result<(), HistoryError> {
         while self.reg_idx < regions.len() {
             let count = regions[self.reg_idx].row_count();
@@ -1310,6 +1397,10 @@ impl RegionRowCursor {
     }
 
     /// Consume the current committed row and return `(region_index, row_pos)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when region rows are unsorted, overlapping, or malformed.
     fn take(&mut self, regions: &[ReopenedRegion<'_>]) -> Result<(usize, usize), HistoryError> {
         let pos = (self.reg_idx, self.row_pos);
         self.row_pos += 1;
@@ -1353,6 +1444,10 @@ struct SealedBytesRowCursor {
 
 impl SealedBytesRowCursor {
     /// Initialize cursor at the first committed row of `regions`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any sealed region header or row record is invalid.
     fn new(regions: &[SealedRegionBytes]) -> Result<Self, HistoryError> {
         let mut cursor = Self {
             reg_idx: 0,
@@ -1365,6 +1460,10 @@ impl SealedBytesRowCursor {
     }
 
     /// Advance to the next region with unread rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any sealed region header or row record is invalid.
     fn advance_nonempty(&mut self, regions: &[SealedRegionBytes]) -> Result<(), HistoryError> {
         while self.reg_idx < regions.len() {
             let count = regions[self.reg_idx].row_count()?;
@@ -1387,6 +1486,10 @@ impl SealedBytesRowCursor {
     }
 
     /// Advance past the current committed row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any sealed region header or row record is invalid.
     fn bump(&mut self, regions: &[SealedRegionBytes]) -> Result<(), HistoryError> {
         self.row_pos += 1;
         if self.row_pos < self.reg_rows {
@@ -1400,16 +1503,150 @@ impl SealedBytesRowCursor {
     }
 }
 
-/// Count canonical rows and total canonical payload bytes without allocating.
+/// Decode and validate a canonical row record directly from borrowed archive slices.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `index` or any field offset is out of bounds.
+fn canonical_row_from_slices(
+    canonical_table: &[u8],
+    canonical_payloads: &[u8],
+    index: usize,
+) -> Result<CanonicalRowRecord, HistoryError> {
+    let at = index
+        .checked_mul(CANONICAL_ROW_BYTES)
+        .ok_or_else(|| corrupt("canonical row offset"))?;
+    if at + CANONICAL_ROW_BYTES > canonical_table.len() {
+        return Err(corrupt("canonical row out of bounds"));
+    }
+    let row_index = usize::try_from(u64_at(canonical_table, at, 0, "canonical row index")?)
+        .map_err(|_| corrupt("canonical row index"))?;
+    let meta_off = usize::try_from(u32_at(canonical_table, at + 8, 0, "canonical meta off")?)
+        .map_err(|_| corrupt("canonical meta off"))?;
+    let meta_len = usize::try_from(u32_at(canonical_table, at + 12, 0, "canonical meta len")?)
+        .map_err(|_| corrupt("canonical meta len"))?;
+    let value_off = usize::try_from(u32_at(canonical_table, at + 16, 0, "canonical value off")?)
+        .map_err(|_| corrupt("canonical value off"))?;
+    let value_len = usize::try_from(u32_at(canonical_table, at + 20, 0, "canonical value len")?)
+        .map_err(|_| corrupt("canonical value len"))?;
+    let meta_end = meta_off
+        .checked_add(meta_len)
+        .ok_or_else(|| corrupt("canonical meta overflow"))?;
+    let value_end = value_off
+        .checked_add(value_len)
+        .ok_or_else(|| corrupt("canonical value overflow"))?;
+    if meta_end > canonical_payloads.len() || value_end > canonical_payloads.len() {
+        return Err(corrupt("canonical payload range"));
+    }
+    Ok(CanonicalRowRecord {
+        index: row_index,
+        meta_off,
+        meta_len,
+        value_off,
+        value_len,
+    })
+}
+
+/// Validate that `canonical_table` forms an exact contiguous partition of `canonical_payloads`
+/// with strictly increasing row indices in `0..rows`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] if canonical entries alias, overlap, omit payload bytes, or
+/// contain unsorted/out-of-range row indices.
+fn validate_canonical_partition(
+    canonical_count: usize,
+    canonical_table: &[u8],
+    canonical_payloads: &[u8],
+    rows: usize,
+) -> Result<(), HistoryError> {
+    let mut expected_off = 0_usize;
+    let mut prev_index = None;
+    for idx in 0..canonical_count {
+        let rec = canonical_row_from_slices(canonical_table, canonical_payloads, idx)?;
+        if rec.index >= rows || prev_index.is_some_and(|prev| rec.index <= prev) {
+            return Err(corrupt("unsorted or invalid canonical row index"));
+        }
+        prev_index = Some(rec.index);
+        if rec.meta_off != expected_off {
+            return Err(corrupt("non-contiguous canonical metadata range"));
+        }
+        let val_off = rec.meta_off + rec.meta_len;
+        if rec.value_off != val_off {
+            return Err(corrupt("non-contiguous canonical value range"));
+        }
+        expected_off = rec.value_off + rec.value_len;
+    }
+    if expected_off != canonical_payloads.len() {
+        return Err(corrupt("omitted or trailing canonical payload bytes"));
+    }
+    Ok(())
+}
+
+/// Validate complete, disjoint, strictly increasing coverage of `0..rows` across committed
+/// `regions` and `canonical_table`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] if any row is missing, duplicated, unsorted, or overlapping,
+/// or if any region record is malformed.
+fn validate_archive_coverage(
+    regions: &[ReopenedRegion<'_>],
+    canonical_count: usize,
+    canonical_table: &[u8],
+    canonical_payloads: &[u8],
+    rows: usize,
+) -> Result<(), HistoryError> {
+    let mut reg_cursor = RegionRowCursor::new(regions)?;
+    let mut canon_idx = 0_usize;
+    for row in 0..rows {
+        let in_region = reg_cursor.peek_row(regions) == Some(row);
+        let canonical = if canon_idx < canonical_count {
+            Some(canonical_row_from_slices(
+                canonical_table,
+                canonical_payloads,
+                canon_idx,
+            )?)
+        } else {
+            None
+        };
+        let in_canonical = canonical.is_some_and(|rec| rec.index == row);
+        if in_region && in_canonical {
+            return Err(corrupt("duplicate row in region and canonical"));
+        }
+        if in_region {
+            let _ = reg_cursor.take(regions)?;
+        } else if in_canonical {
+            canon_idx += 1;
+        } else {
+            return Err(corrupt("missing row in history archive"));
+        }
+    }
+    if !reg_cursor.is_exhausted(regions) || canon_idx != canonical_count {
+        return Err(corrupt("trailing or unsorted rows in history archive"));
+    }
+    Ok(())
+}
+
+/// Count canonical rows and total canonical payload bytes without allocating, polling cancellation.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Cancelled`] when cancelled, [`HistoryError::Resource`] when canonical
+/// payload length overflows `usize`, and [`HistoryError::Corrupt`] on invalid region row tables.
 fn measure_canonical(
     total_rows: usize,
     bound: &super::binding::BoundColumn<'_>,
     regions: &[SealedRegionBytes],
+    work: &mut HistoryWork,
+    parts: usize,
 ) -> Result<(usize, usize), HistoryError> {
+    work.before_canonical_measure(parts)?;
     let mut cursor = SealedBytesRowCursor::new(regions)?;
     let mut canonical_count = 0_usize;
     let mut payloads_len = 0_usize;
     for row in 0..total_rows {
+        work.check_cancelled(parts)?;
         if cursor.peek() == Some(row) {
             cursor.bump(regions)?;
         } else {
@@ -1423,29 +1660,38 @@ fn measure_canonical(
     Ok((canonical_count, payloads_len))
 }
 
-/// Write `canonical_table` and `canonical_payloads` for uncommitted rows only.
+/// Write `canonical_table` and `canonical_payloads` for uncommitted rows only, polling cancellation.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Cancelled`] when cancelled, [`HistoryError::Resource`] when `out`
+/// cannot grow within `charge` or sizes overflow `u32`, and [`HistoryError::Corrupt`] on invalid
+/// region row tables.
 fn write_canonical_sections(
     total_rows: usize,
     bound: &super::binding::BoundColumn<'_>,
     regions: &[SealedRegionBytes],
     out: &mut TrackedVec<u8>,
     charge: &mut Charge,
-) -> Result<(), Refused> {
-    let mut cursor = SealedBytesRowCursor::new(regions).map_err(|_| overflow_refusal())?;
+    work: &HistoryWork,
+    parts: usize,
+) -> Result<(), HistoryError> {
+    let mut cursor = SealedBytesRowCursor::new(regions)?;
     let mut payload_cursor = 0_u32;
     for row in 0..total_rows {
+        work.check_cancelled(parts)?;
         if cursor.peek() == Some(row) {
-            cursor.bump(regions).map_err(|_| overflow_refusal())?;
+            cursor.bump(regions)?;
             continue;
         }
         let meta = bound.metadata.value(row);
         let val = bound.value.value(row);
-        let meta_len = u32::try_from(meta.len()).map_err(|_| overflow_refusal())?;
-        let val_len = u32::try_from(val.len()).map_err(|_| overflow_refusal())?;
+        let meta_len = to_u32_resource(meta.len())?;
+        let val_len = to_u32_resource(val.len())?;
         let val_off = payload_cursor
             .checked_add(meta_len)
-            .ok_or(overflow_refusal())?;
-        let row_u64 = u64::try_from(row).map_err(|_| overflow_refusal())?;
+            .ok_or_else(overflow_resource)?;
+        let row_u64 = u64::try_from(row).map_err(|_| overflow_resource())?;
 
         out.extend_from_slice(charge, &row_u64.to_le_bytes())?;
         out.extend_from_slice(charge, &payload_cursor.to_le_bytes())?;
@@ -1453,13 +1699,14 @@ fn write_canonical_sections(
         out.extend_from_slice(charge, &val_off.to_le_bytes())?;
         out.extend_from_slice(charge, &val_len.to_le_bytes())?;
 
-        payload_cursor = val_off.checked_add(val_len).ok_or(overflow_refusal())?;
+        payload_cursor = val_off.checked_add(val_len).ok_or_else(overflow_resource)?;
     }
 
-    let mut cursor = SealedBytesRowCursor::new(regions).map_err(|_| overflow_refusal())?;
+    let mut cursor = SealedBytesRowCursor::new(regions)?;
     for row in 0..total_rows {
+        work.check_cancelled(parts)?;
         if cursor.peek() == Some(row) {
-            cursor.bump(regions).map_err(|_| overflow_refusal())?;
+            cursor.bump(regions)?;
             continue;
         }
         out.extend_from_slice(charge, bound.metadata.value(row))?;
@@ -1469,6 +1716,10 @@ fn write_canonical_sections(
 }
 
 /// Convert `value` to `u32` or fail with [`HistoryError::Resource`].
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Resource`] when `value > u32::MAX`.
 fn to_u32_resource(value: usize) -> Result<u32, HistoryError> {
     u32::try_from(value).map_err(|_| overflow_resource())
 }
@@ -1480,403 +1731,11 @@ const fn overflow_resource() -> HistoryError {
     }
 }
 
-/// Refusal for size overflow.
-const fn overflow_refusal() -> Refused {
-    Refused {
-        requested: usize::MAX,
-    }
-}
-
 /// Archive-level corruption error.
 const fn corrupt(detail: &'static str) -> HistoryError {
     HistoryError::Corrupt { region: 0, detail }
 }
 
 #[cfg(test)]
-mod tests {
-    use arrow::array::AsArray;
-    use arrow::record_batch::RecordBatch;
-    use serde_json::json;
-    use tokio_util::sync::CancellationToken;
-    use wyrd_queue::variant::variant_cell_to_json;
-    use wyrd_tonic::otlp::common::v1::{AnyValue, KeyValue, KeyValueList, any_value::Value};
-    use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
-
-    use super::{EncodedHistory, ReopenedHistory, UnrelatedColumns};
-    use crate::tables::traces::{default_span_history_binding, span_history_binding};
-    use crate::vortex::variant::history::{
-        FieldBinding, HistoryError, HistoryShape, HistoryWork, LogicalField,
-    };
-
-    fn make_batch(rows: &[Vec<(&str, &str)>]) -> RecordBatch {
-        let spans = rows
-            .iter()
-            .enumerate()
-            .map(|(i, attrs)| Span {
-                trace_id: vec![2; 16],
-                span_id: vec![u8::try_from(i + 1).expect("small fixture"); 8],
-                name: "chat".to_owned(),
-                kind: 3,
-                start_time_unix_nano: 1_700_000_000_000_000_000,
-                end_time_unix_nano: 1_700_000_000_000_000_500,
-                attributes: attrs
-                    .iter()
-                    .map(|(k, v)| KeyValue {
-                        key: (*k).to_owned(),
-                        value: Some(AnyValue {
-                            value: Some(Value::StringValue((*v).to_owned())),
-                        }),
-                    })
-                    .collect(),
-                ..Default::default()
-            })
-            .collect();
-        let (batch, outcome) = crate::tables::traces::project_resource_spans(
-            &[ResourceSpans {
-                scope_spans: vec![ScopeSpans {
-                    spans,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            None,
-            32 << 20,
-        )
-        .expect("projection");
-        assert_eq!(outcome.rejected_spans, 0);
-        batch
-    }
-
-    fn msgs_json(texts: &[&str]) -> String {
-        let arr: Vec<_> = texts
-            .iter()
-            .map(|t| json!({"role": "user", "parts": [{"type": "text", "content": t}]}))
-            .collect();
-        serde_json::Value::Array(arr).to_string()
-    }
-
-    /// Required write output exhaustion returns `HistoryError::Resource` and leaves
-    /// `work.held_bytes() == 0`.
-    #[test]
-    fn required_write_output_exhaustion_releases_all_charges() {
-        let m1 = msgs_json(&["first"]);
-        let m2 = msgs_json(&["first", "second"]);
-        let batch = make_batch(&[
-            vec![("gen_ai.input.messages", &m1)],
-            vec![("gen_ai.input.messages", &m2)],
-        ]);
-        let binding = default_span_history_binding();
-
-        let mut probe_work = HistoryWork::observed(16 << 20);
-        let full = EncodedHistory::encode(&batch, &binding, &mut probe_work).expect("encode");
-        let full_len = full.as_bytes().len();
-        drop(full);
-        assert_eq!(probe_work.held_bytes(), 0);
-
-        let mut zero_out = HistoryWork::observed_with(16 << 20, 0, CancellationToken::new());
-        assert!(matches!(
-            EncodedHistory::encode(&batch, &binding, &mut zero_out),
-            Err(HistoryError::Resource { .. })
-        ));
-        assert_eq!(zero_out.held_bytes(), 0);
-        assert_eq!(zero_out.retained_bytes(), 0);
-
-        let mut short_out =
-            HistoryWork::observed_with(16 << 20, full_len - 1, CancellationToken::new());
-        assert!(matches!(
-            EncodedHistory::encode(&batch, &binding, &mut short_out),
-            Err(HistoryError::Resource { .. })
-        ));
-        assert_eq!(short_out.held_bytes(), 0);
-        assert_eq!(short_out.retained_bytes(), 0);
-    }
-
-    /// Live retained output charge stays unchanged across 1-byte-short read refusal and retry,
-    /// and drops to 0 when `EncodedHistory` drops.
-    #[test]
-    fn live_retained_charge_with_one_byte_short_read_refusal_and_retry() {
-        let m1 = msgs_json(&["a"]);
-        let m2 = msgs_json(&["a", "b"]);
-        let m3 = msgs_json(&["a", "b", "c"]);
-        let batch = make_batch(&[
-            vec![("gen_ai.input.messages", &m1)],
-            vec![("gen_ai.input.messages", &m2)],
-            vec![("gen_ai.input.messages", &m3)],
-        ]);
-        let binding = default_span_history_binding();
-        let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
-
-        let grant = 16 << 20;
-        let mut work = HistoryWork::observed_with(grant, 16 << 20, CancellationToken::new());
-        let encoded = EncodedHistory::encode(&batch, &binding, &mut work).expect("encode");
-        let retained = work.retained_bytes();
-        assert!(retained > 0);
-        assert_eq!(work.held_bytes(), retained);
-        assert_eq!(encoded.region_count(), 1);
-        assert!(encoded.region_bytes(0).is_some());
-
-        work.reset_observations();
-        let reopened =
-            ReopenedHistory::open(encoded.as_bytes(), &binding, &mut work).expect("open");
-        let decoded = reopened.decode(&unrelated, &mut work).expect("decode");
-        assert_eq!(decoded.num_rows(), batch.num_rows());
-        let peak = work.observations().expect("obs").peak_bytes;
-        assert!(peak > 0);
-        assert_eq!(work.retained_bytes(), retained);
-        drop(reopened);
-        assert_eq!(work.held_bytes(), retained);
-
-        // Hold grant so only `peak - 1` bytes remain for reopen + decode.
-        work.reset_observations();
-        let competing = work.reserve_for_test(grant - (peak - 1)).expect("reserve");
-        let err = (|| -> Result<RecordBatch, HistoryError> {
-            let r = ReopenedHistory::open(encoded.as_bytes(), &binding, &mut work)?;
-            r.decode(&unrelated, &mut work)
-        })();
-        assert!(matches!(err, Err(HistoryError::Resource { .. })));
-        let obs = work.observations().expect("obs");
-        assert!(obs.refusals > 0);
-        assert_eq!(obs.unadmitted_growths, 0);
-        assert_eq!(obs.refused_growths, 0);
-        assert_eq!(work.retained_bytes(), retained);
-        assert_eq!(work.held_bytes(), retained + (grant - (peak - 1)));
-
-        // Release competing reservation and retry on the exact same live archive.
-        drop(competing);
-        let reopened =
-            ReopenedHistory::open(encoded.as_bytes(), &binding, &mut work).expect("reopen retry");
-        let decoded = reopened
-            .decode(&unrelated, &mut work)
-            .expect("decode retry");
-        for row in 0..batch.num_rows() {
-            assert_eq!(
-                variant_cell_to_json(
-                    decoded.column_by_name("attributes").expect("attr").as_ref(),
-                    row
-                )
-                .expect("actual"),
-                variant_cell_to_json(
-                    batch.column_by_name("attributes").expect("attr").as_ref(),
-                    row
-                )
-                .expect("expected")
-            );
-        }
-        drop(reopened);
-        assert_eq!(work.retained_bytes(), retained);
-        drop(encoded);
-        assert_eq!(work.retained_bytes(), 0);
-        assert_eq!(work.held_bytes(), 0);
-    }
-
-    /// Alternate bindings on `EncodedHistory` / `ReopenedHistory` isolate unselected paths even
-    /// when the selected key is missing, and `into_raw_bytes` detaches from `work.output`.
-    #[test]
-    fn detached_archive_alternate_binding_and_corruption_checks() {
-        let a = msgs_json(&["selected-only"]);
-        let decoy = msgs_json(&["unselected-decoy"]);
-        let batch = make_batch(&[
-            vec![("alt.in", &a), ("gen_ai.input.messages", &decoy)],
-            vec![("gen_ai.input.messages", &decoy)],
-        ]);
-
-        let alt_binding = span_history_binding(
-            None,
-            "attributes",
-            vec![
-                FieldBinding::new(
-                    LogicalField::Input,
-                    vec!["alt.in".to_owned()],
-                    HistoryShape::GenAiMessages,
-                )
-                .expect("field"),
-            ],
-        )
-        .expect("alt binding");
-        let unrelated =
-            UnrelatedColumns::from_batch_without(&batch, &alt_binding).expect("unrelated");
-
-        let mut writer = HistoryWork::observed(16 << 20);
-        let encoded = EncodedHistory::encode(&batch, &alt_binding, &mut writer).expect("encode");
-        assert!(writer.retained_bytes() > 0);
-        let raw = encoded.into_raw_bytes();
-        assert_eq!(writer.retained_bytes(), 0);
-        drop(writer);
-        drop(batch);
-
-        let mut reader = HistoryWork::observed(16 << 20);
-        let reopened = ReopenedHistory::open(&raw, &alt_binding, &mut reader).expect("open");
-        let occs: Vec<_> = reopened
-            .occurrences(&mut reader)
-            .expect("occs")
-            .map(|r| r.expect("occ").text.to_owned())
-            .collect();
-        assert_eq!(occs, vec!["selected-only"]);
-
-        let decoded = reopened.decode(&unrelated, &mut reader).expect("decode");
-        assert_eq!(decoded.num_rows(), 2);
-        let attr_col = decoded
-            .column_by_name("attributes")
-            .expect("attributes")
-            .as_struct();
-        assert_eq!(attr_col.num_columns(), 2);
-
-        // Corrupting a parent link or part range on the archive fails decode with Corrupt.
-        let ep0 = reopened
-            .endpoint(0, LogicalField::Input)
-            .expect("ep")
-            .expect("present");
-        let parent_range = reopened.node_parent_field_range(ep0).expect("parent field");
-        let mut corrupt_parent = raw.clone();
-        corrupt_parent[parent_range].copy_from_slice(&ep0.index.to_le_bytes());
-        let bad_parent =
-            ReopenedHistory::open(&corrupt_parent, &alt_binding, &mut reader).expect("open");
-        assert!(matches!(
-            bad_parent.decode(&unrelated, &mut reader),
-            Err(HistoryError::Corrupt { .. })
-        ));
-
-        let p0 = reopened
-            .node_part_target(ep0, 0)
-            .expect("slot")
-            .expect("part");
-        let part_range = reopened
-            .part_payload_field_range(p0)
-            .expect("part field range");
-        let mut corrupt_part = raw;
-        corrupt_part[part_range.start..part_range.start + 4]
-            .copy_from_slice(&u32::MAX.to_le_bytes());
-        let bad_part =
-            ReopenedHistory::open(&corrupt_part, &alt_binding, &mut reader).expect("open");
-        assert!(matches!(
-            bad_part.decode(&unrelated, &mut reader),
-            Err(HistoryError::Corrupt { .. })
-        ));
-    }
-
-    /// Multi-segment nested Variant paths round-trip losslessly and yield occurrences only for
-    /// the bound nested path.
-    #[test]
-    fn nested_multi_segment_path_round_trips_and_isolates_unselected() {
-        let in_msg = msgs_json(&["nested-in-1", "nested-in-2"]);
-        let out_msg = msgs_json(&["nested-out-1"]);
-        let decoy = msgs_json(&["top-level-decoy"]);
-        let span = Span {
-            trace_id: vec![9; 16],
-            span_id: vec![1; 8],
-            name: "chat".to_owned(),
-            kind: 3,
-            start_time_unix_nano: 1_700_000_000_000_000_000,
-            end_time_unix_nano: 1_700_000_000_000_000_500,
-            attributes: vec![
-                KeyValue {
-                    key: "gen_ai.input.messages".to_owned(),
-                    value: Some(AnyValue {
-                        value: Some(Value::StringValue(decoy)),
-                    }),
-                },
-                KeyValue {
-                    key: "nested".to_owned(),
-                    value: Some(AnyValue {
-                        value: Some(Value::KvlistValue(KeyValueList {
-                            values: vec![KeyValue {
-                                key: "chat".to_owned(),
-                                value: Some(AnyValue {
-                                    value: Some(Value::KvlistValue(KeyValueList {
-                                        values: vec![
-                                            KeyValue {
-                                                key: "input".to_owned(),
-                                                value: Some(AnyValue {
-                                                    value: Some(Value::StringValue(in_msg)),
-                                                }),
-                                            },
-                                            KeyValue {
-                                                key: "output".to_owned(),
-                                                value: Some(AnyValue {
-                                                    value: Some(Value::StringValue(out_msg)),
-                                                }),
-                                            },
-                                        ],
-                                    })),
-                                }),
-                            }],
-                        })),
-                    }),
-                },
-            ],
-            ..Default::default()
-        };
-        let (batch, outcome) = crate::tables::traces::project_resource_spans(
-            &[ResourceSpans {
-                scope_spans: vec![ScopeSpans {
-                    spans: vec![span],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            None,
-            32 << 20,
-        )
-        .expect("projection");
-        assert_eq!(outcome.rejected_spans, 0);
-
-        let binding = span_history_binding(
-            None,
-            "attributes",
-            vec![
-                FieldBinding::new(
-                    LogicalField::Input,
-                    vec!["nested".into(), "chat".into(), "input".into()],
-                    HistoryShape::GenAiMessages,
-                )
-                .expect("in"),
-                FieldBinding::new(
-                    LogicalField::Output,
-                    vec!["nested".into(), "chat".into(), "output".into()],
-                    HistoryShape::GenAiMessages,
-                )
-                .expect("out"),
-            ],
-        )
-        .expect("binding");
-        let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
-
-        let mut work = HistoryWork::observed(16 << 20);
-        let encoded = EncodedHistory::encode(&batch, &binding, &mut work).expect("encode");
-        let raw = encoded.into_raw_bytes();
-
-        let mut reader = HistoryWork::observed(16 << 20);
-        let reopened = ReopenedHistory::open(&raw, &binding, &mut reader).expect("open");
-        let mut occs: Vec<_> = reopened
-            .occurrences(&mut reader)
-            .expect("occs")
-            .map(|r| {
-                let o = r.expect("occ");
-                (o.field, o.message, o.text.to_owned())
-            })
-            .collect();
-        occs.sort();
-        assert_eq!(
-            occs,
-            vec![
-                ("gen_ai.input.messages", 0, "nested-in-1".to_owned()),
-                ("gen_ai.input.messages", 1, "nested-in-2".to_owned()),
-                ("gen_ai.output.messages", 0, "nested-out-1".to_owned()),
-            ]
-        );
-
-        let decoded = reopened.decode(&unrelated, &mut reader).expect("decode");
-        assert_eq!(
-            variant_cell_to_json(
-                decoded.column_by_name("attributes").expect("attr").as_ref(),
-                0
-            )
-            .expect("actual"),
-            variant_cell_to_json(
-                batch.column_by_name("attributes").expect("attr").as_ref(),
-                0
-            )
-            .expect("expected")
-        );
-    }
-}
+#[path = "archive_tests.rs"]
+mod tests;

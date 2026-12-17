@@ -221,6 +221,45 @@ impl HistoryWork {
         self.check_cancelled(parts)
     }
 
+    /// Stop when cancellation has fired, before sealing a region.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] naming `parts` once the caller's token has fired.
+    pub(super) fn before_region_seal(&mut self, parts: usize) -> Result<(), HistoryError> {
+        if self.hooks.cancel_stage == Some(CancelStage::Seal) {
+            self.hooks.cancel_stage = None;
+            self.cancel.cancel();
+        }
+        self.check_cancelled(parts)
+    }
+
+    /// Stop when cancellation has fired, before measuring canonical archive rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] naming `parts` once the caller's token has fired.
+    pub(super) fn before_canonical_measure(&mut self, parts: usize) -> Result<(), HistoryError> {
+        if self.hooks.cancel_stage == Some(CancelStage::CanonicalMeasure) {
+            self.hooks.cancel_stage = None;
+            self.cancel.cancel();
+        }
+        self.check_cancelled(parts)
+    }
+
+    /// Stop when cancellation has fired, before assembling the final encoded archive buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] naming `parts` once the caller's token has fired.
+    pub(super) fn before_archive_assembly(&mut self, parts: usize) -> Result<(), HistoryError> {
+        if self.hooks.cancel_stage == Some(CancelStage::ArchiveAssembly) {
+            self.hooks.cancel_stage = None;
+            self.cancel.cancel();
+        }
+        self.check_cancelled(parts)
+    }
+
     /// Stop when cancellation has fired.
     ///
     /// # Errors
@@ -283,6 +322,24 @@ impl HistoryWork {
         self.hooks.cancel_at_canonical_row = Some(row);
     }
 
+    /// Fire the cancellation token just before sealing a completed region.
+    #[cfg(test)]
+    pub fn cancel_on_seal_for_test(&mut self) {
+        self.hooks.cancel_stage = Some(CancelStage::Seal);
+    }
+
+    /// Fire the cancellation token just before measuring canonical archive rows.
+    #[cfg(test)]
+    pub fn cancel_on_canonical_measure_for_test(&mut self) {
+        self.hooks.cancel_stage = Some(CancelStage::CanonicalMeasure);
+    }
+
+    /// Fire the cancellation token just before assembling the final archive buffer.
+    #[cfg(test)]
+    pub fn cancel_on_archive_assembly_for_test(&mut self) {
+        self.hooks.cancel_stage = Some(CancelStage::ArchiveAssembly);
+    }
+
     /// Grow one buffer without any admission, through the same capacity observer.
     #[cfg(test)]
     pub fn exercise_uncharged_growth_for_test(&mut self) {
@@ -326,6 +383,17 @@ impl HistoryWork {
     }
 }
 
+/// Encode/archive pipeline stage where test cancellation should fire once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CancelStage {
+    /// Before sealing a completed region.
+    Seal,
+    /// Before measuring uncommitted canonical archive rows.
+    CanonicalMeasure,
+    /// Before assembling the final encoded archive buffer.
+    ArchiveAssembly,
+}
+
 /// Test perturbations applied at the production seams; all off by default.
 #[derive(Debug, Default)]
 struct Hooks {
@@ -337,6 +405,8 @@ struct Hooks {
     cancel_after_first_part: bool,
     /// Fire cancellation before this canonical row of an occurrence read.
     cancel_at_canonical_row: Option<usize>,
+    /// Fire cancellation at an encode/archive lifecycle stage.
+    cancel_stage: Option<CancelStage>,
 }
 
 /// Apply `update` to `probe` when present; a poisoned probe records nothing.

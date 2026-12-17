@@ -12,6 +12,7 @@
 //! budget cannot retain is dropped with every byte it was charged and its rows keep their
 //! canonical form.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use arrow::array::{Array, RecordBatch};
@@ -283,6 +284,10 @@ pub(super) struct EncodedRegions<'b, R> {
     pub(super) directory: Charge,
     /// Whether any row kept canonical fallback form.
     pub(super) canonical: bool,
+    /// Effective binding when the input column stamped a `PARQUET:field_id` absent from input.
+    pub(super) resolved_binding: Option<HistoryBinding>,
+    /// Total parts processed while building regions (carried into final sealing/assembly).
+    pub(super) parts: usize,
 }
 
 /// Drive the row-by-row [`Builder`] loop, sealing completed regions via `seal_region`.
@@ -290,7 +295,7 @@ pub(super) struct EncodedRegions<'b, R> {
 /// # Errors
 ///
 /// Returns [`HistoryError::Input`] when `binding` fails to resolve on `batch`, and
-/// [`HistoryError::Cancelled`] when the caller's token fires.
+/// [`HistoryError::Cancelled`] when the caller's token fires during building or sealing.
 pub(super) fn encode_regions<'b, R>(
     batch: &'b RecordBatch,
     binding: &HistoryBinding,
@@ -301,11 +306,16 @@ pub(super) fn encode_regions<'b, R>(
         &mut HistoryWork,
         &mut TrackedVec<R>,
         &mut Charge,
-    ) -> bool,
+        usize,
+    ) -> Result<bool, HistoryError>,
 ) -> Result<EncodedRegions<'b, R>, HistoryError> {
     work.release_escapes();
     work.check_cancelled(0)?;
-    let bound = binding.resolve_column(batch)?;
+    let (bound, resolved_id) = binding.resolve_column_effective(batch)?;
+    let resolved_binding = (resolved_id != binding.containing_field_id())
+        .then(|| binding.with_containing_field_id(resolved_id))
+        .transpose()?;
+    let effective_binding = resolved_binding.as_ref().unwrap_or(binding);
     let mut directory = work.output_charge("history regions");
     let mut regions = TrackedVec::new();
     let mut builder = Builder::new(work, 0);
@@ -313,7 +323,7 @@ pub(super) fn encode_regions<'b, R>(
     for row in 0..batch.num_rows() {
         work.check_cancelled(parts)?;
         let (meta, value) = (bound.metadata.value(row), bound.value.value(row));
-        let fields = history_fields_for(meta, value, binding);
+        let fields = history_fields_for(meta, value, effective_binding);
         let attempt = if fields.iter().all(Option::is_none) {
             Attempt::Canonical
         } else {
@@ -331,7 +341,14 @@ pub(super) fn encode_regions<'b, R>(
                     });
                 });
                 let full = std::mem::replace(&mut builder, Builder::new(work, number + 1));
-                canonical |= !seal_region(full, binding, work, &mut regions, &mut directory);
+                canonical |= !seal_region(
+                    full,
+                    effective_binding,
+                    work,
+                    &mut regions,
+                    &mut directory,
+                    parts,
+                )?;
                 let (region, occupied) = (builder.number, builder.committed);
                 work.record(|observed| {
                     observed.push(Event::Retry {
@@ -355,7 +372,14 @@ pub(super) fn encode_regions<'b, R>(
         canonical |= !committed;
     }
     if builder.committed > 0 {
-        canonical |= !seal_region(builder, binding, work, &mut regions, &mut directory);
+        canonical |= !seal_region(
+            builder,
+            effective_binding,
+            work,
+            &mut regions,
+            &mut directory,
+            parts,
+        )?;
     } else {
         drop(builder);
     }
@@ -364,22 +388,32 @@ pub(super) fn encode_regions<'b, R>(
         regions,
         directory,
         canonical,
+        resolved_binding,
+        parts,
     })
 }
 
 /// Seal `builder` into `regions`, admitting its content and then its directory slot.
 ///
-/// Returns `false` when the output budget cannot retain the region, which is then dropped with
+/// Returns `Ok(false)` when the output budget cannot retain the region, which is then dropped with
 /// every byte it was charged so its rows keep their canonical form.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Cancelled`] when cancellation fires before or during sealing.
 fn retain(
     builder: Builder,
-    work: &HistoryWork,
+    work: &mut HistoryWork,
     regions: &mut TrackedVec<Sealed>,
     directory: &mut Charge,
-) -> bool {
-    builder
+    parts: usize,
+) -> Result<bool, HistoryError> {
+    work.before_region_seal(parts)?;
+    let retained = builder
         .seal(work)
-        .is_ok_and(|sealed| regions.push(directory, sealed).is_ok())
+        .is_ok_and(|sealed| regions.push(directory, sealed).is_ok());
+    work.check_cancelled(parts)?;
+    Ok(retained)
 }
 
 impl HistoryRegion {
@@ -397,11 +431,8 @@ impl HistoryRegion {
     /// the caller cancels, checked before the first row, before every row and after every part
     /// whether or not it was admitted; every charge is released on error.
     pub fn encode(batch: &RecordBatch, work: &mut HistoryWork) -> Result<Self, HistoryError> {
-        Self::encode_with_binding(
-            batch,
-            crate::tables::traces::history::default_span_history_binding(),
-            work,
-        )
+        let default_binding = crate::tables::traces::history::default_span_history_binding_ref();
+        Self::encode_internal(batch, Cow::Borrowed(default_binding), work)
     }
 
     /// Share the histories of `batch` using an explicit [`HistoryBinding`].
@@ -416,17 +447,39 @@ impl HistoryRegion {
         binding: HistoryBinding,
         work: &mut HistoryWork,
     ) -> Result<Self, HistoryError> {
+        Self::encode_internal(batch, Cow::Owned(binding), work)
+    }
+
+    /// Shared encoder accepting either a static borrowed default or caller-owned binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`], [`HistoryError::Resource`], or [`HistoryError::Cancelled`]
+    /// on resolution failure, column handle retention failure, or cancellation.
+    fn encode_internal(
+        batch: &RecordBatch,
+        binding: Cow<'static, HistoryBinding>,
+        work: &mut HistoryWork,
+    ) -> Result<Self, HistoryError> {
         let EncodedRegions {
             bound,
             regions,
             directory,
             canonical,
+            resolved_binding,
+            parts: _,
         } = encode_regions(
             batch,
             &binding,
             work,
-            |builder, _, work, regions, directory| retain(builder, work, regions, directory),
+            |builder, _, work, regions, directory, parts| {
+                retain(builder, work, regions, directory, parts)
+            },
         )?;
+        let effective_binding = match resolved_binding {
+            Some(resolved) => Cow::Owned(resolved),
+            None => binding,
+        };
         Ok(Self {
             schema: batch.schema(),
             attributes: bound.index,
@@ -435,7 +488,7 @@ impl HistoryRegion {
             nulls: bound.column.nulls().cloned(),
             input: canonical.then(|| (bound.metadata.clone(), bound.value.clone())),
             rows: batch.num_rows(),
-            binding,
+            binding: effective_binding,
             regions,
             _directory: directory,
         })

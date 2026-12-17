@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use arrow::array::BinaryArray;
 
-use super::binding::{FieldBinding, HistoryBinding, HistoryShape, LogicalField};
+use super::binding::{HistoryBinding, HistoryShape, LogicalField};
 use super::decode::Output;
 use super::encode::Builder;
 use super::plan::Kind;
@@ -141,6 +141,10 @@ impl SealedRegionBytes {
     }
 
     /// Number of committed rows recorded in `rows_table`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the rows table directory entry is invalid.
     pub(super) fn row_count(&self) -> Result<usize, HistoryError> {
         let dir_at = HEADER_BYTES + (RegionSection::RowsTable as usize) * 8;
         let len = usize::try_from(u32_at(&self.bytes, dir_at + 4, self.number, "rows len")?)
@@ -149,6 +153,10 @@ impl SealedRegionBytes {
     }
 
     /// Original batch row index of committed row `row_pos` in `rows_table`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the rows directory entry or record is out of bounds.
     pub(super) fn row_index_at(&self, row_pos: usize) -> Result<usize, HistoryError> {
         let dir_at = HEADER_BYTES + (RegionSection::RowsTable as usize) * 8;
         let off = usize::try_from(u32_at(&self.bytes, dir_at, self.number, "rows off")?)
@@ -247,58 +255,176 @@ pub(super) fn encode_binding_into(
     Ok(())
 }
 
-/// Decode a serialized [`HistoryBinding`] from `bytes`, reporting corruptions under `region`.
+/// Compare two length-prefixed path payloads without allocation to detect prefix overlap.
 ///
 /// # Errors
 ///
-/// Returns [`HistoryError::Corrupt`] when `bytes` is truncated, contains invalid tags or UTF-8,
-/// or encodes an invalid binding.
-pub(super) fn decode_binding(bytes: &[u8], region: usize) -> Result<HistoryBinding, HistoryError> {
+/// Returns [`HistoryError::Corrupt`] when either segment slice is malformed.
+fn encoded_paths_overlap(
+    a_bytes: &[u8],
+    a_segs: usize,
+    b_bytes: &[u8],
+    b_segs: usize,
+    region: usize,
+) -> Result<bool, HistoryError> {
+    let mut a_at = 0_usize;
+    let mut b_at = 0_usize;
+    for _ in 0..a_segs.min(b_segs) {
+        let a_len = usize::try_from(read_u32(a_bytes, &mut a_at, region, "binding segment len")?)
+            .map_err(|_| corrupt(region, "binding segment len"))?;
+        let b_len = usize::try_from(read_u32(b_bytes, &mut b_at, region, "binding segment len")?)
+            .map_err(|_| corrupt(region, "binding segment len"))?;
+        let a_seg = read_slice(a_bytes, &mut a_at, a_len, region, "binding segment")?;
+        let b_seg = read_slice(b_bytes, &mut b_at, b_len, region, "binding segment")?;
+        if a_seg != b_seg {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Validate serialized [`HistoryBinding`] metadata in `bytes` directly against `expected` without
+/// any heap allocation, returning the recorded `containing_field_id`.
+///
+/// Structural malformations always yield [`HistoryError::Corrupt`]; valid bindings that disagree
+/// with `expected` yield [`HistoryError::Input`]. Same stamped `containing_field_id` across a
+/// renamed column is accepted.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `bytes` is truncated, malformed, or violates binding
+/// invariants, and [`HistoryError::Input`] when the structurally valid binding differs from
+/// `expected`.
+pub(super) fn validate_encoded_binding(
+    bytes: &[u8],
+    expected: &HistoryBinding,
+    region: usize,
+) -> Result<Option<i32>, HistoryError> {
     let mut at = 0_usize;
     let has_id = read_u8(bytes, &mut at, region, "binding field id flag")?;
     let raw_id = read_i32(bytes, &mut at, region, "binding field id")?;
-    let containing_field_id = match has_id {
-        0 => None,
-        1 => Some(raw_id),
+    let recorded_id = match has_id {
+        0 => {
+            if raw_id != 0 {
+                return Err(corrupt(region, "non-zero unstamped binding field id"));
+            }
+            None
+        }
+        1 => {
+            if raw_id <= 0 {
+                return Err(corrupt(region, "non-positive binding field id"));
+            }
+            Some(raw_id)
+        }
         _ => return Err(corrupt(region, "binding field id flag")),
     };
     let col_len = usize::try_from(read_u32(bytes, &mut at, region, "binding column len")?)
         .map_err(|_| corrupt(region, "binding column len"))?;
+    if col_len == 0 {
+        return Err(corrupt(region, "empty binding column name"));
+    }
     let col_bytes = read_slice(bytes, &mut at, col_len, region, "binding column name")?;
-    let containing_column = std::str::from_utf8(col_bytes)
-        .map_err(|_| corrupt(region, "binding column utf8"))?
-        .to_owned();
+    let recorded_col =
+        std::str::from_utf8(col_bytes).map_err(|_| corrupt(region, "binding column utf8"))?;
+
     let field_count = usize::try_from(read_u32(bytes, &mut at, region, "binding field count")?)
         .map_err(|_| corrupt(region, "binding field count"))?;
-    let mut fields = Vec::with_capacity(field_count.min(4));
-    for _ in 0..field_count {
+    if field_count == 0 {
+        return Err(corrupt(region, "empty binding field list"));
+    }
+
+    let mut fields_match = field_count == expected.fields().len();
+    let mut seen_logical_mask = 0_u8;
+    let mut seen_paths: [Option<(&[u8], usize)>; 2] = [None, None];
+    for field_idx in 0..field_count {
         let logical_tag = read_u8(bytes, &mut at, region, "binding logical field")?;
         let logical_field = LogicalField::from_tag(logical_tag)
             .ok_or_else(|| corrupt(region, "binding logical field"))?;
+        let bit = 1_u8 << logical_tag;
+        if (seen_logical_mask & bit) != 0 {
+            return Err(corrupt(region, "duplicate logical field in binding"));
+        }
+        seen_logical_mask |= bit;
+
         let shape_tag = read_u8(bytes, &mut at, region, "binding shape")?;
         let shape =
             HistoryShape::from_tag(shape_tag).ok_or_else(|| corrupt(region, "binding shape"))?;
         let path_len = usize::try_from(read_u32(bytes, &mut at, region, "binding path len")?)
             .map_err(|_| corrupt(region, "binding path len"))?;
-        let mut path = Vec::with_capacity(path_len.min(16));
-        for _ in 0..path_len {
+        if path_len == 0 {
+            return Err(corrupt(region, "empty binding path"));
+        }
+
+        let expected_field = expected.fields().get(field_idx);
+        if let Some(exp_field) = expected_field {
+            if exp_field.logical_field() != logical_field
+                || exp_field.shape() != shape
+                || exp_field.path().len() != path_len
+            {
+                fields_match = false;
+            }
+        } else {
+            fields_match = false;
+        }
+
+        let path_start = at;
+        for seg_idx in 0..path_len {
             let seg_len = usize::try_from(read_u32(bytes, &mut at, region, "binding segment len")?)
                 .map_err(|_| corrupt(region, "binding segment len"))?;
+            if seg_len == 0 {
+                return Err(corrupt(region, "empty binding path segment"));
+            }
             let seg_bytes = read_slice(bytes, &mut at, seg_len, region, "binding segment")?;
             let seg = std::str::from_utf8(seg_bytes)
-                .map_err(|_| corrupt(region, "binding segment utf8"))?
-                .to_owned();
-            path.push(seg);
+                .map_err(|_| corrupt(region, "binding segment utf8"))?;
+            if let Some(exp_seg) = expected_field.and_then(|f| f.path().get(seg_idx)) {
+                if exp_seg != seg {
+                    fields_match = false;
+                }
+            } else {
+                fields_match = false;
+            }
         }
-        let binding = FieldBinding::new(logical_field, path, shape)
-            .map_err(|_| corrupt(region, "invalid field binding metadata"))?;
-        fields.push(binding);
+        if field_idx < seen_paths.len() {
+            seen_paths[field_idx] = Some((&bytes[path_start..at], path_len));
+        }
+    }
+    if let [Some((a_bytes, a_segs)), Some((b_bytes, b_segs))] = seen_paths
+        && encoded_paths_overlap(a_bytes, a_segs, b_bytes, b_segs, region)?
+    {
+        return Err(corrupt(region, "overlapping binding source paths"));
     }
     if at != bytes.len() {
         return Err(corrupt(region, "trailing bytes in binding metadata"));
     }
-    HistoryBinding::new(containing_field_id, containing_column, fields)
-        .map_err(|_| corrupt(region, "invalid binding metadata"))
+
+    if !fields_match {
+        return Err(HistoryError::Input {
+            detail: "recorded binding fields do not match caller binding",
+        });
+    }
+    match (recorded_id, expected.containing_field_id()) {
+        (None | Some(_), None) => {
+            if recorded_col != expected.containing_column() {
+                return Err(HistoryError::Input {
+                    detail: "recorded binding column does not match caller binding",
+                });
+            }
+        }
+        (None, Some(_)) => {
+            return Err(HistoryError::Input {
+                detail: "recorded binding has no field id",
+            });
+        }
+        (Some(rec_id), Some(exp_id)) => {
+            if rec_id != exp_id {
+                return Err(HistoryError::Input {
+                    detail: "recorded binding field id does not match caller binding",
+                });
+            }
+        }
+    }
+    Ok(recorded_id)
 }
 
 /// Pre-computed byte offsets and lengths for sealing a region without intermediate copies.
@@ -311,40 +437,65 @@ struct SealLayout {
     total_len: usize,
 }
 
+/// Outcome of attempting an optional region seal into serialized bytes.
+pub(super) enum SealOutcome {
+    /// Region sealed successfully within the output budget.
+    Sealed(SealedRegionBytes),
+    /// Optional output admission was refused; all working and output charges were released.
+    Refused,
+}
+
 /// Seal `builder` into a self-contained [`SealedRegionBytes`], dropping `Plan`, hash lookups,
 /// and `Store` immediately so working memory returns to zero before any retry.
 ///
+/// Cancellation is checked before and after writing the region and propagates distinctly from
+/// optional output refusal.
+///
 /// # Errors
 ///
-/// Returns [`Refused`] when the exact serialized output length cannot be admitted against
-/// `work`'s output budget; every working and output charge of this region is released.
+/// Returns [`HistoryError::Cancelled`] when cancellation fires before or during sealing.
 pub(super) fn seal_region(
     builder: Builder,
     binding: &HistoryBinding,
-    work: &HistoryWork,
-) -> Result<SealedRegionBytes, Refused> {
+    work: &mut HistoryWork,
+    parts: usize,
+) -> Result<SealOutcome, HistoryError> {
     let (number, arena) = builder.into_parts();
     let (working, store) = arena.into_store();
 
-    let result = (|| -> Result<SealedRegionBytes, Refused> {
-        let layout = compute_seal_layout(&store, binding)?;
+    let result = (|| -> Result<SealOutcome, HistoryError> {
+        work.before_region_seal(parts)?;
+        let layout = match compute_seal_layout(&store, binding) {
+            Ok(layout) => layout,
+            Err(Refused { .. }) => return Ok(SealOutcome::Refused),
+        };
         let mut output_charge = work.output_charge(&format!("history sealed region {number}"));
         let mut out = TrackedVec::new();
-        out.reserve_total(&mut output_charge, layout.total_len)?;
-        write_sealed_region(
+        if out
+            .reserve_total(&mut output_charge, layout.total_len)
+            .is_err()
+        {
+            return Ok(SealOutcome::Refused);
+        }
+        if write_sealed_region(
             number,
             &store,
             binding,
             &layout,
             &mut out,
             &mut output_charge,
-        )?;
+        )
+        .is_err()
+        {
+            return Ok(SealOutcome::Refused);
+        }
+        work.check_cancelled(parts)?;
         debug_assert_eq!(out.len(), layout.total_len);
-        Ok(SealedRegionBytes {
+        Ok(SealOutcome::Sealed(SealedRegionBytes {
             number,
             bytes: out,
             _charge: output_charge,
-        })
+        }))
     })();
 
     // Drop Store and working charge unconditionally so working grant returns to 0 before retry.
@@ -354,6 +505,10 @@ pub(super) fn seal_region(
 }
 
 /// Compute exact offsets and lengths for every section of `store` and `binding`.
+///
+/// # Errors
+///
+/// Returns [`Refused`] when any section length or offset exceeds `u32::MAX`.
 fn compute_seal_layout(
     store: &super::region::Store,
     binding: &HistoryBinding,
@@ -467,6 +622,10 @@ fn compute_seal_layout(
 }
 
 /// Write the header, directory, binding metadata, and all 13 sections into `out`.
+///
+/// # Errors
+///
+/// Returns [`Refused`] when any length or offset overflows `u32` or `out` refuses admission.
 fn write_sealed_region(
     number: usize,
     store: &super::region::Store,
@@ -752,18 +911,21 @@ struct EndpointRecord {
 
 /// Borrowed view over one self-contained sealed history region.
 ///
-/// Opening checks the header, magic/version, binding compatibility, section
-/// directory bounds, and fixed-record table alignment in O(1) without touching
-/// neighbor regions. Every accessed row, endpoint, node, parent link, slot,
-/// part payload range, text span, and metadata slice is bounds- and invariant-checked.
+/// Opening validates the header, magic/version, binding compatibility without heap allocation,
+/// contiguous non-overlapping section directory bounds, fixed-record table alignment, and
+/// complete packed payload partitions without touching neighbor regions. Every accessed row,
+/// endpoint, node, parent link, slot, part payload range, text span, and metadata slice is
+/// bounds- and invariant-checked.
 #[derive(Clone, Debug)]
 pub struct ReopenedRegion<'a> {
     /// Entire serialized region bytes.
     bytes: &'a [u8],
     /// Region ordinal recorded in the header.
     region: usize,
-    /// Retained binding validated against the region header.
-    binding: HistoryBinding,
+    /// Borrowed caller binding validated against the region header.
+    binding: &'a HistoryBinding,
+    /// Stamped `PARQUET:field_id` recorded in the region header, if any.
+    recorded_field_id: Option<i32>,
     /// Exact byte ranges of each section inside `bytes`.
     section_ranges: [Range<usize>; SECTION_COUNT],
     /// `part_payloads` slice.
@@ -797,17 +959,22 @@ pub struct ReopenedRegion<'a> {
 impl<'a> ReopenedRegion<'a> {
     /// Open and validate a single sealed region from `bytes` against `binding`.
     ///
+    /// Releases any stale escaped-text allocation on `work` on entry before validating the header,
+    /// encoded binding (with zero heap allocations), contiguous section directory, and packed
+    /// payload partitions.
+    ///
     /// # Errors
     ///
     /// Returns [`HistoryError::Cancelled`] when `work` is cancelled,
     /// [`HistoryError::Input`] when the region's recorded binding differs from `binding`,
     /// and [`HistoryError::Corrupt`] when header, magic, version, binding encoding, section
-    /// bounds, or table alignments are invalid.
+    /// bounds, table alignments, or packed payload partitions are invalid.
     pub fn open(
         bytes: &'a [u8],
-        binding: &HistoryBinding,
+        binding: &'a HistoryBinding,
         work: &mut HistoryWork,
     ) -> Result<Self, HistoryError> {
+        work.release_escapes();
         work.check_cancelled(0)?;
         if bytes.len() < FIXED_PREFIX_BYTES {
             return Err(corrupt(0, "truncated region header"));
@@ -829,17 +996,14 @@ impl<'a> ReopenedRegion<'a> {
         let binding_end = binding_off
             .checked_add(binding_len)
             .ok_or_else(|| corrupt(region, "binding span overflow"))?;
-        if binding_off < FIXED_PREFIX_BYTES || binding_end > bytes.len() {
+        if binding_off != FIXED_PREFIX_BYTES || binding_end > bytes.len() {
             return Err(corrupt(region, "binding span out of bounds"));
         }
-        let recorded_binding = decode_binding(&bytes[binding_off..binding_end], region)?;
-        if &recorded_binding != binding {
-            return Err(HistoryError::Input {
-                detail: "region binding does not match caller binding",
-            });
-        }
+        let recorded_field_id =
+            validate_encoded_binding(&bytes[binding_off..binding_end], binding, region)?;
 
         let mut section_ranges = std::array::from_fn(|_| 0..0);
+        let mut cursor = binding_end;
         for (idx, section) in RegionSection::ALL.into_iter().enumerate() {
             let entry_at = HEADER_BYTES + idx * 8;
             let off = usize::try_from(u32_at(bytes, entry_at, region, "section offset")?)
@@ -849,7 +1013,7 @@ impl<'a> ReopenedRegion<'a> {
             let end = off
                 .checked_add(len)
                 .ok_or_else(|| corrupt(region, "section end overflow"))?;
-            if off < binding_end || end > bytes.len() {
+            if off != cursor || end > bytes.len() {
                 return Err(corrupt(region, "section bounds"));
             }
             if let Some(width) = section.record_bytes()
@@ -858,6 +1022,10 @@ impl<'a> ReopenedRegion<'a> {
                 return Err(corrupt(region, "misaligned section table"));
             }
             section_ranges[idx] = off..end;
+            cursor = end;
+        }
+        if cursor != bytes.len() {
+            return Err(corrupt(region, "trailing bytes after region sections"));
         }
 
         let slice = |section: RegionSection| &bytes[section_ranges[section as usize].clone()];
@@ -874,10 +1042,11 @@ impl<'a> ReopenedRegion<'a> {
         let row_residuals = slice(RegionSection::RowResiduals);
         let rows_table = slice(RegionSection::RowsTable);
         let endpoints_table = slice(RegionSection::EndpointsTable);
-        Ok(Self {
+        let reopened = Self {
             bytes,
             region,
-            binding: recorded_binding,
+            binding,
+            recorded_field_id,
             section_ranges,
             part_payloads,
             parts_table,
@@ -892,13 +1061,230 @@ impl<'a> ReopenedRegion<'a> {
             row_residuals,
             rows_table,
             endpoints_table,
-        })
+        };
+        reopened.validate_packed_sections()?;
+        Ok(reopened)
+    }
+
+    /// Borrow the caller binding validated for this region.
+    #[must_use]
+    pub const fn binding(&self) -> &'a HistoryBinding {
+        self.binding
+    }
+
+    /// Stamped `PARQUET:field_id` recorded in this region's header, if any.
+    #[must_use]
+    pub const fn containing_field_id(&self) -> Option<i32> {
+        self.recorded_field_id
     }
 
     /// Raw bytes of this reopened region.
     #[must_use]
     pub const fn as_bytes(&self) -> &'a [u8] {
         self.bytes
+    }
+
+    /// Validate that every packed table/payload pair forms an exact contiguous, ordered partition
+    /// without aliasing, overlaps, gaps, or trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] if any table entry aliases, overlaps, omits bytes, or
+    /// violates monotonicity or bounds.
+    fn validate_packed_sections(&self) -> Result<(), HistoryError> {
+        let part_count = self.parts_table.len() / PART_RECORD_BYTES;
+        let total_texts = self.texts_table.len() / TEXT_RECORD_BYTES;
+        let mut expected_payload_off = 0_usize;
+        let mut expected_texts_start = 0_usize;
+        let mut expected_escaped_off = 0_usize;
+        for part_idx in 0..part_count {
+            let id = u32::try_from(part_idx).map_err(|_| corrupt(self.region, "part count"))?;
+            let part = self.part_record(id)?;
+            if part.payload_off != expected_payload_off {
+                return Err(corrupt(self.region, "non-contiguous part payload range"));
+            }
+            expected_payload_off = part
+                .payload_off
+                .checked_add(part.payload_len)
+                .ok_or_else(|| corrupt(self.region, "part payload overflow"))?;
+            if part.texts_start != expected_texts_start {
+                return Err(corrupt(self.region, "non-contiguous part texts range"));
+            }
+            expected_texts_start = part
+                .texts_start
+                .checked_add(part.texts_len)
+                .ok_or_else(|| corrupt(self.region, "part texts overflow"))?;
+
+            for text_idx in part.texts_start..expected_texts_start {
+                let rec = self.text_record(text_idx)?;
+                let end = rec
+                    .offset
+                    .checked_add(rec.len)
+                    .ok_or_else(|| corrupt(self.region, "text overflow"))?;
+                match rec.source {
+                    TEXT_SOURCE_PART_PAYLOAD => {
+                        if rec.offset < part.payload_off || end > expected_payload_off {
+                            return Err(corrupt(self.region, "text escapes owning part payload"));
+                        }
+                    }
+                    TEXT_SOURCE_TEXT_PAYLOAD => {
+                        if rec.offset != expected_escaped_off || end > self.text_payloads.len() {
+                            return Err(corrupt(
+                                self.region,
+                                "non-contiguous escaped text payload range",
+                            ));
+                        }
+                        expected_escaped_off = end;
+                    }
+                    _ => return Err(corrupt(self.region, "text source")),
+                }
+            }
+        }
+        if expected_payload_off != self.part_payloads.len()
+            || expected_texts_start != total_texts
+            || expected_escaped_off != self.text_payloads.len()
+        {
+            return Err(corrupt(
+                self.region,
+                "omitted or trailing part/text payload bytes",
+            ));
+        }
+
+        let node_count = self.nodes_table.len() / NODE_RECORD_BYTES;
+        let total_slots = self.slots_table.len() / SLOT_RECORD_BYTES;
+        let mut expected_lits_off = 0_usize;
+        let mut expected_roles_off = 0_usize;
+        let mut expected_slots_start = 0_usize;
+        for node_idx in 0..node_count {
+            let id = u32::try_from(node_idx).map_err(|_| corrupt(self.region, "node count"))?;
+            let node = self.node_record(id)?;
+            if node.lits_off != expected_lits_off {
+                return Err(corrupt(self.region, "non-contiguous node literals range"));
+            }
+            expected_lits_off = node
+                .lits_off
+                .checked_add(node.lits_len)
+                .ok_or_else(|| corrupt(self.region, "node literals overflow"))?;
+            if node.slots_start != expected_slots_start {
+                return Err(corrupt(self.region, "non-contiguous node slots range"));
+            }
+            expected_slots_start = node
+                .slots_start
+                .checked_add(node.slots_len)
+                .ok_or_else(|| corrupt(self.region, "node slots overflow"))?;
+            if let Some((role_off, role_len)) = node.role {
+                if role_off != expected_roles_off {
+                    return Err(corrupt(self.region, "non-contiguous node role range"));
+                }
+                expected_roles_off = role_off
+                    .checked_add(role_len)
+                    .ok_or_else(|| corrupt(self.region, "node role overflow"))?;
+            }
+            let mut prev_slot_at = 0_usize;
+            for slot_idx in node.slots_start..expected_slots_start {
+                let slot = self.slot_record(slot_idx)?;
+                if slot.at < prev_slot_at || slot.at > node.lits_len {
+                    return Err(corrupt(self.region, "slot literal offset out of order"));
+                }
+                prev_slot_at = slot.at;
+                if (slot.part as usize) >= part_count {
+                    return Err(corrupt(self.region, "slot part out of bounds"));
+                }
+            }
+        }
+        if expected_lits_off != self.node_literals.len()
+            || expected_roles_off != self.node_roles.len()
+            || expected_slots_start != total_slots
+        {
+            return Err(corrupt(
+                self.region,
+                "omitted or trailing node/slot payload bytes",
+            ));
+        }
+
+        let meta_count = self.metas_table.len() / META_RECORD_BYTES;
+        let mut expected_meta_off = 0_usize;
+        for meta_id in 0..meta_count {
+            let at = meta_id * META_RECORD_BYTES;
+            let off = usize::try_from(u32_at(self.metas_table, at, self.region, "meta off")?)
+                .map_err(|_| corrupt(self.region, "meta off"))?;
+            let len = usize::try_from(u32_at(self.metas_table, at + 4, self.region, "meta len")?)
+                .map_err(|_| corrupt(self.region, "meta len"))?;
+            if off != expected_meta_off {
+                return Err(corrupt(
+                    self.region,
+                    "non-contiguous metadata payload range",
+                ));
+            }
+            expected_meta_off = off
+                .checked_add(len)
+                .ok_or_else(|| corrupt(self.region, "metadata overflow"))?;
+            if expected_meta_off > self.meta_payloads.len() {
+                return Err(corrupt(self.region, "metadata out of bounds"));
+            }
+        }
+        if expected_meta_off != self.meta_payloads.len() {
+            return Err(corrupt(self.region, "omitted or trailing metadata bytes"));
+        }
+
+        let row_count = self.row_count();
+        let total_endpoints = self.endpoints_table.len() / ENDPOINT_RECORD_BYTES;
+        let mut expected_residual_off = 0_usize;
+        let mut expected_endpoints_start = 0_usize;
+        let mut prev_row_index = None;
+        for row_pos in 0..row_count {
+            let row = self.row_record(row_pos)?;
+            if prev_row_index.is_some_and(|prev| row.index <= prev) {
+                return Err(corrupt(self.region, "unsorted or duplicate row index"));
+            }
+            prev_row_index = Some(row.index);
+            if row.meta_id >= meta_count {
+                return Err(corrupt(self.region, "row meta id out of bounds"));
+            }
+            if row.residual_off != expected_residual_off {
+                return Err(corrupt(self.region, "non-contiguous row residual range"));
+            }
+            expected_residual_off = row
+                .residual_off
+                .checked_add(row.residual_len)
+                .ok_or_else(|| corrupt(self.region, "residual overflow"))?;
+            if row.endpoints_start != expected_endpoints_start {
+                return Err(corrupt(self.region, "non-contiguous row endpoints range"));
+            }
+            expected_endpoints_start = row
+                .endpoints_start
+                .checked_add(row.endpoints_len)
+                .ok_or_else(|| corrupt(self.region, "endpoints overflow"))?;
+            let mut prev_ep_at = 0_usize;
+            let mut seen_fields_mask = 0_u8;
+            for ep_idx in row.endpoints_start..expected_endpoints_start {
+                let ep = self.endpoint_record(ep_idx)?;
+                let bit = 1_u8 << ep.field.tag();
+                if (seen_fields_mask & bit) != 0 {
+                    return Err(corrupt(self.region, "duplicate logical field endpoint"));
+                }
+                seen_fields_mask |= bit;
+                if (ep.node as usize) >= node_count {
+                    return Err(corrupt(self.region, "endpoint node out of bounds"));
+                }
+                if ep.at < prev_ep_at || ep.at > row.residual_len {
+                    return Err(corrupt(
+                        self.region,
+                        "endpoint residual offset out of order",
+                    ));
+                }
+                prev_ep_at = ep.at;
+            }
+        }
+        if expected_residual_off != self.row_residuals.len()
+            || expected_endpoints_start != total_endpoints
+        {
+            return Err(corrupt(
+                self.region,
+                "omitted or trailing row/endpoint payload bytes",
+            ));
+        }
+        Ok(())
     }
 
     /// Region number recorded in this region's header.
@@ -1241,6 +1627,10 @@ impl<'a> ReopenedRegion<'a> {
 
     /// Validate `row_pos`, its metadata, endpoints, and entire node chains, returning
     /// `(meta_len, reconstructed_value_len)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the row, metadata, endpoints, or parent chains are invalid.
     pub(super) fn row_sizes(&self, row_pos: usize) -> Result<(usize, usize), HistoryError> {
         let record = self.row_record(row_pos)?;
         let meta = self.meta_bytes(record.meta_id)?;
@@ -1262,12 +1652,22 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Read the validated Variant metadata dictionary slice of `row_pos`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `row_pos` or its metadata reference is invalid.
     pub(super) fn row_metadata(&self, row_pos: usize) -> Result<&'a [u8], HistoryError> {
         let record = self.row_record(row_pos)?;
         self.meta_bytes(record.meta_id)
     }
 
     /// Reconstruct the Variant `value` bytes of `row_pos` into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when stored links, residuals, or part payloads are invalid,
+    /// [`HistoryError::Cancelled`] when `tick` observes cancellation, and [`HistoryError::Resource`]
+    /// when `out` cannot grow within `charge`.
     pub(super) fn write_row_value(
         &self,
         row_pos: usize,
@@ -1298,6 +1698,11 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Reconstruct a history ending at `node_id` into `hole`, walking parents backward.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when parent chains, literals, slots, or part payloads are
+    /// inconsistent, and [`HistoryError::Cancelled`] when `tick` observes cancellation.
     fn fill(
         &self,
         node_id: u32,
@@ -1354,6 +1759,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate the full parent chain and every slot/part range from `node_id` back to root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any node, slot, part, or parent link is invalid.
     fn validate_chain(&self, node_id: u32) -> Result<(), HistoryError> {
         let mut current = Some(node_id);
         while let Some(id) = current {
@@ -1363,6 +1772,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate `id`'s node, slots, parts, and parent link, returning the parent index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the node or parent invariants fail.
     fn validated_parent_index(&self, id: u32) -> Result<Option<u32>, HistoryError> {
         let node = self.node_record(id)?;
         let chunk = self.chunk_len(&node)?;
@@ -1383,6 +1796,11 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Byte length of `node`'s single message chunk, validating all slots and parts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any slot offset, part id, or total length overflows
+    /// or violates bounds.
     fn chunk_len(&self, node: &NodeRecord) -> Result<usize, HistoryError> {
         let mut total = node.lits_len;
         let mut prev_at = 0_usize;
@@ -1401,6 +1819,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Binary search `rows_table` for batch row `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when any inspected row record is invalid.
     fn find_row_pos(&self, row: usize) -> Result<Option<usize>, HistoryError> {
         let count = self.row_count();
         let mut lo = 0_usize;
@@ -1418,6 +1840,11 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate and decode committed row record `row_pos`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `row_pos`, its residual slice, or endpoint slice is
+    /// invalid or empty.
     pub(super) fn row_record(&self, row_pos: usize) -> Result<RowRecord, HistoryError> {
         let at = row_pos
             .checked_mul(ROW_RECORD_BYTES)
@@ -1484,6 +1911,11 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate and decode endpoint record `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `index`, field tag, or offset is invalid or disallowed
+    /// by `self.binding`.
     fn endpoint_record(&self, index: usize) -> Result<EndpointRecord, HistoryError> {
         let at = index
             .checked_mul(ENDPOINT_RECORD_BYTES)
@@ -1510,6 +1942,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate and decode node record `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `id`, depth, literals, slots, or role UTF-8 is invalid.
     fn node_record(&self, id: u32) -> Result<NodeRecord, HistoryError> {
         let at = (id as usize)
             .checked_mul(NODE_RECORD_BYTES)
@@ -1592,6 +2028,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate and decode slot record `index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `index` is out of bounds or malformed.
     fn slot_record(&self, index: usize) -> Result<SlotRecord, HistoryError> {
         let at = index
             .checked_mul(SLOT_RECORD_BYTES)
@@ -1606,6 +2046,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Check `part_id` belongs to this region and return its validated record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `part_id` belongs to another region or is out of bounds.
     fn checked_part(&self, part_id: PartId) -> Result<PartRecord, HistoryError> {
         if part_id.region != self.region {
             return Err(corrupt(self.region, "part region mismatch"));
@@ -1614,6 +2058,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate and decode part record `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `id`, kind tag, payload range, or text span is invalid.
     fn part_record(&self, id: u32) -> Result<PartRecord, HistoryError> {
         let at = (id as usize)
             .checked_mul(PART_RECORD_BYTES)
@@ -1665,21 +2113,34 @@ impl<'a> ReopenedRegion<'a> {
         })
     }
 
-    /// Validate and resolve text record `text_index` belonging to `part` as UTF-8 `&'a str`.
-    fn text_str(&self, part: PartRecord, text_index: usize) -> Result<&'a str, HistoryError> {
+    /// Validate and decode text record `text_index`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `text_index` is out of bounds or malformed.
+    fn text_record(&self, text_index: usize) -> Result<TextRecord, HistoryError> {
         let at = text_index
             .checked_mul(TEXT_RECORD_BYTES)
             .ok_or_else(|| corrupt(self.region, "text"))?;
         if at + TEXT_RECORD_BYTES > self.texts_table.len() {
             return Err(corrupt(self.region, "text"));
         }
-        let rec = TextRecord {
+        Ok(TextRecord {
             source: self.texts_table[at],
             offset: usize::try_from(u32_at(self.texts_table, at + 1, self.region, "text off")?)
                 .map_err(|_| corrupt(self.region, "text off"))?,
             len: usize::try_from(u32_at(self.texts_table, at + 5, self.region, "text len")?)
                 .map_err(|_| corrupt(self.region, "text len"))?,
-        };
+        })
+    }
+
+    /// Validate and resolve text record `text_index` belonging to `part` as UTF-8 `&'a str`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `text_index`, source tag, byte range, or UTF-8 is invalid.
+    fn text_str(&self, part: PartRecord, text_index: usize) -> Result<&'a str, HistoryError> {
+        let rec = self.text_record(text_index)?;
         let end = rec
             .offset
             .checked_add(rec.len)
@@ -1704,6 +2165,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate and return metadata bytes `meta_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when `meta_id` or its payload range is out of bounds.
     fn meta_bytes(&self, meta_id: usize) -> Result<&'a [u8], HistoryError> {
         let at = meta_id
             .checked_mul(META_RECORD_BYTES)
@@ -1724,6 +2189,10 @@ impl<'a> ReopenedRegion<'a> {
     }
 
     /// Validate and resolve `role` of `node` as UTF-8 `&'a str`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Corrupt`] when the role byte range or UTF-8 is invalid.
     fn role_str(&self, node: &NodeRecord) -> Result<Option<&'a str>, HistoryError> {
         node.role
             .map(|(off, len)| {
@@ -1888,11 +2357,19 @@ const fn overflow_refusal() -> Refused {
 }
 
 /// Convert `value` to `u32` or return an overflow refusal.
+///
+/// # Errors
+///
+/// Returns [`Refused`] when `value > u32::MAX`.
 fn to_u32_refused(value: usize) -> Result<u32, Refused> {
     u32::try_from(value).map_err(|_| overflow_refusal())
 }
 
 /// Read a little-endian `u32` at byte offset `at`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `at..at + 4` is out of bounds.
 pub(super) fn u32_at(
     bytes: &[u8],
     at: usize,
@@ -1907,6 +2384,10 @@ pub(super) fn u32_at(
 }
 
 /// Read a little-endian `u64` at byte offset `at`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `at..at + 8` is out of bounds.
 pub(super) fn u64_at(
     bytes: &[u8],
     at: usize,
@@ -1921,6 +2402,10 @@ pub(super) fn u64_at(
 }
 
 /// Advance `at` by 1 byte.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `at` is out of bounds.
 fn read_u8(
     bytes: &[u8],
     at: &mut usize,
@@ -1933,6 +2418,10 @@ fn read_u8(
 }
 
 /// Advance `at` by 4 bytes for a little-endian `u32`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `*at..*at + 4` is out of bounds.
 fn read_u32(
     bytes: &[u8],
     at: &mut usize,
@@ -1945,6 +2434,10 @@ fn read_u32(
 }
 
 /// Advance `at` by 4 bytes for a little-endian `i32`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `*at..*at + 4` is out of bounds.
 fn read_i32(
     bytes: &[u8],
     at: &mut usize,
@@ -1960,6 +2453,10 @@ fn read_i32(
 }
 
 /// Advance `at` by `len` bytes and return the slice.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `*at..*at + len` overflows or is out of bounds.
 fn read_slice<'s>(
     bytes: &'s [u8],
     at: &mut usize,
@@ -1974,193 +2471,5 @@ fn read_slice<'s>(
 }
 
 #[cfg(test)]
-mod tests {
-    use arrow::array::Array;
-    use arrow::record_batch::RecordBatch;
-    use serde_json::json;
-    use wyrd_tonic::otlp::common::v1::{AnyValue, KeyValue, any_value::Value};
-    use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
-
-    use super::{RegionSection, ReopenedRegion, seal_region};
-    use crate::tables::traces::default_span_history_binding;
-    use crate::vortex::variant::history::encode::encode_regions;
-    use crate::vortex::variant::history::{HistoryError, HistoryWork, LogicalField};
-
-    fn project_histories(messages: &[&[&str]]) -> RecordBatch {
-        let spans = messages
-            .iter()
-            .enumerate()
-            .map(|(i, msgs)| {
-                let json_msgs: Vec<_> = msgs
-                    .iter()
-                    .map(|text| json!({"role": "user", "parts": [{"type": "text", "content": text}]}))
-                    .collect();
-                Span {
-                    trace_id: vec![1; 16],
-                    span_id: vec![u8::try_from(i + 1).expect("small fixture"); 8],
-                    name: "chat".to_owned(),
-                    kind: 3,
-                    start_time_unix_nano: 1_700_000_000_000_000_000,
-                    end_time_unix_nano: 1_700_000_000_000_000_500,
-                    attributes: vec![KeyValue {
-                        key: "gen_ai.input.messages".to_owned(),
-                        value: Some(AnyValue {
-                            value: Some(Value::StringValue(
-                                serde_json::Value::Array(json_msgs).to_string(),
-                            )),
-                        }),
-                    }],
-                    ..Default::default()
-                }
-            })
-            .collect();
-        let (batch, outcome) = crate::tables::traces::project_resource_spans(
-            &[ResourceSpans {
-                scope_spans: vec![ScopeSpans {
-                    spans,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-            None,
-            32 << 20,
-        )
-        .expect("projection");
-        assert_eq!(outcome.rejected_spans, 0);
-        batch
-    }
-
-    /// Sealing drops scratch/lookups immediately, avoids duplicating unescaped text in
-    /// `text_payloads`, and reopens independently with exact payload ranges and parent links.
-    #[test]
-    fn sealed_region_layout_zero_text_duplication_and_single_region_reopen() {
-        let batch = project_histories(&[
-            &["alpha"],
-            &["alpha", "beta\nline"],
-            &["alpha", "beta\nline", "gamma"],
-        ]);
-        let binding = default_span_history_binding();
-        let mut work = HistoryWork::observed(16 << 20);
-        let encoded = encode_regions(
-            &batch,
-            &binding,
-            &mut work,
-            |builder, binding, work, regions, dir| {
-                seal_region(builder, binding, work)
-                    .is_ok_and(|sealed| regions.push(dir, sealed).is_ok())
-            },
-        )
-        .expect("encode");
-
-        assert_eq!(encoded.regions.len(), 1);
-        assert!(!encoded.canonical);
-        // Working memory returned to 0 immediately upon sealing.
-        assert_eq!(work.held_bytes() - work.retained_bytes(), 0);
-        assert!(work.retained_bytes() > 0);
-
-        let region_bytes = encoded.regions[0].as_bytes().to_vec();
-        drop(encoded);
-        drop(batch);
-        assert_eq!(work.held_bytes(), 0);
-
-        let mut read_work = HistoryWork::observed(16 << 20);
-        let reopened =
-            ReopenedRegion::open(&region_bytes, &binding, &mut read_work).expect("reopen");
-        assert_eq!(reopened.region_number(), 0);
-        assert_eq!(reopened.row_count(), 3);
-        assert_eq!(reopened.distinct_parts(), 3);
-
-        // Unescaped parts ("alpha", "gamma") leave text_payloads empty except for "beta\nline".
-        let text_payloads = reopened.section_range(RegionSection::TextPayloads);
-        assert_eq!(
-            &region_bytes[text_payloads], b"beta\nline",
-            "only JSON-unescaped text is duplicated into text_payloads"
-        );
-
-        let ep2 = reopened
-            .endpoint(2, LogicalField::Input)
-            .expect("ep2")
-            .expect("present");
-        let ep1 = reopened
-            .endpoint(1, LogicalField::Input)
-            .expect("ep1")
-            .expect("present");
-        assert_eq!(reopened.parent(ep2).expect("parent of ep2"), Some(ep1));
-
-        let p0 = reopened
-            .node_part_target(ep1, 0)
-            .expect("slot")
-            .expect("part");
-        let p0_range = reopened.part_payload_range(p0).expect("range");
-        assert_eq!(
-            &region_bytes[p0_range],
-            reopened.part_payload(p0).expect("payload")
-        );
-        assert!(
-            reopened
-                .section_range(RegionSection::PartPayloads)
-                .contains(&reopened.part_payload_range(p0).expect("r").start)
-        );
-        assert_eq!(reopened.part_text(p0).expect("text"), Some("beta\nline"));
-
-        // Standalone single-region decode and occurrences without neighbors.
-        let decoded = reopened.decode_committed(&mut read_work).expect("decode");
-        assert_eq!(decoded.row_indices(), &[0, 1, 2]);
-        assert_eq!(decoded.value().len(), 3);
-        let occs: Vec<_> = reopened
-            .occurrences(&mut read_work)
-            .expect("occs")
-            .map(|r| r.expect("occ").text.to_owned())
-            .collect();
-        assert_eq!(
-            occs,
-            vec![
-                "alpha",
-                "beta\nline",
-                "alpha",
-                "gamma",
-                "beta\nline",
-                "alpha"
-            ]
-        );
-
-        // Wrong binding rejects with Input, corrupted parent or part range fails with Corrupt.
-        let wrong_binding = crate::tables::traces::span_history_binding(
-            None,
-            "resource_attributes",
-            binding.fields().to_vec(),
-        )
-        .expect("wrong binding");
-        assert!(matches!(
-            ReopenedRegion::open(&region_bytes, &wrong_binding, &mut read_work),
-            Err(HistoryError::Input { .. })
-        ));
-
-        let mut bad_parent = region_bytes.clone();
-        let parent_range = reopened.node_parent_field_range(ep2).expect("parent field");
-        bad_parent[parent_range].copy_from_slice(&ep2.index.to_le_bytes());
-        let damaged_parent =
-            ReopenedRegion::open(&bad_parent, &binding, &mut read_work).expect("header ok");
-        assert!(matches!(
-            damaged_parent.decode_committed(&mut read_work),
-            Err(HistoryError::Corrupt { .. })
-        ));
-        assert!(matches!(
-            damaged_parent
-                .occurrences(&mut read_work)
-                .expect("start")
-                .collect::<Result<Vec<_>, _>>(),
-            Err(HistoryError::Corrupt { .. })
-        ));
-
-        let part_range = reopened.part_payload_field_range(p0).expect("part field");
-        let mut bad_part = region_bytes;
-        bad_part[part_range.start..part_range.start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-        let damaged_part =
-            ReopenedRegion::open(&bad_part, &binding, &mut read_work).expect("header ok");
-        assert!(matches!(
-            damaged_part.decode_committed(&mut read_work),
-            Err(HistoryError::Corrupt { .. })
-        ));
-    }
-}
+#[path = "format_tests.rs"]
+mod tests;

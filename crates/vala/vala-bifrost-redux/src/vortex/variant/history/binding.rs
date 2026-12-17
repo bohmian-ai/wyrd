@@ -223,6 +223,27 @@ impl HistoryBinding {
             .any(|binding| binding.logical_field == logical_field)
     }
 
+    /// Return a copy of this binding retaining `containing_field_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when `containing_field_id` is non-positive.
+    pub(super) fn with_containing_field_id(
+        &self,
+        containing_field_id: Option<i32>,
+    ) -> Result<Self, HistoryError> {
+        if matches!(containing_field_id, Some(id) if id <= 0) {
+            return Err(HistoryError::Input {
+                detail: "containing field id must be positive",
+            });
+        }
+        Ok(Self {
+            containing_field_id,
+            containing_column: self.containing_column.clone(),
+            fields: self.fields.clone(),
+        })
+    }
+
     /// Resolve the containing Variant column index in `schema` and validate its storage shape.
     ///
     /// Uses `PARQUET:field_id` when field IDs are stamped on `schema` and
@@ -234,11 +255,28 @@ impl HistoryBinding {
     /// mismatched or invalid `PARQUET:field_id`, or lacks Variant `metadata` and `value`
     /// Binary storage children.
     pub(super) fn resolve_schema_index(&self, schema: &Schema) -> Result<usize, HistoryError> {
+        self.resolve_schema_index_with_id(schema, self.containing_field_id)
+    }
+
+    /// Resolve the containing Variant column index in `schema` using `effective_field_id` when
+    /// `schema` carries `PARQUET:field_id` metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when the column is missing, duplicated, has a
+    /// mismatched or invalid `PARQUET:field_id`, or lacks Variant `metadata` and `value`
+    /// Binary storage children.
+    pub(super) fn resolve_schema_index_with_id(
+        &self,
+        schema: &Schema,
+        effective_field_id: Option<i32>,
+    ) -> Result<usize, HistoryError> {
         let any_stamped = schema
             .fields()
             .iter()
             .any(|field| field.metadata().contains_key(PARQUET_FIELD_ID));
-        let index = if let (true, Some(expected_id)) = (any_stamped, self.containing_field_id) {
+        let target_id = self.containing_field_id.or(effective_field_id);
+        let index = if let (true, Some(expected_id)) = (any_stamped, target_id) {
             let mut matched = None;
             for (idx, field) in schema.fields().iter().enumerate() {
                 let Some(raw) = field.metadata().get(PARQUET_FIELD_ID) else {
@@ -247,6 +285,11 @@ impl HistoryBinding {
                 let parsed = raw.parse::<i32>().map_err(|_| HistoryError::Input {
                     detail: "invalid PARQUET:field_id metadata",
                 })?;
+                if parsed <= 0 {
+                    return Err(HistoryError::Input {
+                        detail: "containing PARQUET:field_id must be positive",
+                    });
+                }
                 if parsed == expected_id {
                     if matched.is_some() {
                         return Err(HistoryError::Input {
@@ -293,6 +336,60 @@ impl HistoryBinding {
             });
         }
         Ok(index)
+    }
+
+    /// Resolve the containing Variant column in `batch` and capture any stamped `PARQUET:field_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when the column cannot be resolved, has invalid/duplicate
+    /// or mismatched `PARQUET:field_id` metadata, or lacks non-null Binary children.
+    pub(super) fn resolve_column_effective<'b>(
+        &self,
+        batch: &'b RecordBatch,
+    ) -> Result<(BoundColumn<'b>, Option<i32>), HistoryError> {
+        let bound = self.resolve_column(batch)?;
+        let schema = batch.schema();
+        let effective_id =
+            if let Some(raw) = schema.field(bound.index).metadata().get(PARQUET_FIELD_ID) {
+                let parsed = raw.parse::<i32>().map_err(|_| HistoryError::Input {
+                    detail: "invalid PARQUET:field_id metadata",
+                })?;
+                if parsed <= 0 {
+                    return Err(HistoryError::Input {
+                        detail: "containing PARQUET:field_id must be positive",
+                    });
+                }
+                if self
+                    .containing_field_id
+                    .is_some_and(|expected| expected != parsed)
+                {
+                    return Err(HistoryError::Input {
+                        detail: "containing PARQUET:field_id mismatch",
+                    });
+                }
+                let duplicate = schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, _)| idx != bound.index)
+                    .any(|(_, field)| {
+                        field
+                            .metadata()
+                            .get(PARQUET_FIELD_ID)
+                            .and_then(|val| val.parse::<i32>().ok())
+                            == Some(parsed)
+                    });
+                if duplicate {
+                    return Err(HistoryError::Input {
+                        detail: "duplicate PARQUET:field_id in batch schema",
+                    });
+                }
+                Some(parsed)
+            } else {
+                self.containing_field_id
+            };
+        Ok((bound, effective_id))
     }
 
     /// Resolve and validate the containing Variant column arrays in `batch`.
@@ -366,6 +463,10 @@ mod tests {
     use crate::vortex::variant::history::HistoryError;
 
     /// Build a one-row Variant column with optional `PARQUET:field_id` metadata.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing the Variant `StructArray` fails.
     fn variant_field_and_col(
         name: &str,
         field_id: Option<&str>,
@@ -403,6 +504,11 @@ mod tests {
         (field, Arc::new(struct_arr))
     }
 
+    /// Construct a valid `FieldBinding` with `HistoryShape::GenAiMessages`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path` is empty or contains an empty segment.
     fn simple_field(logical: LogicalField, path: &[&str]) -> FieldBinding {
         FieldBinding::new(
             logical,
@@ -413,6 +519,10 @@ mod tests {
     }
 
     /// Invalid and ambiguous bindings are rejected at construction with `HistoryError::Input`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture validation or assertion checks fail.
     #[test]
     fn rejects_invalid_and_ambiguous_bindings() {
         assert!(matches!(
@@ -512,6 +622,10 @@ mod tests {
     }
 
     /// Column resolution uses `PARQUET:field_id` when stamped and falls back to name when not.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture batch construction or resolution assertions fail.
     #[test]
     fn resolves_by_field_id_when_stamped_and_by_name_when_unstamped() {
         let binding = HistoryBinding::new(

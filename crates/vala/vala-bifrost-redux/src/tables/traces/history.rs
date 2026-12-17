@@ -5,6 +5,8 @@
 //! against [`SPAN_FIELDS`] so the underlying history codec stays independent of
 //! trace-specific key spellings.
 
+use std::sync::LazyLock;
+
 use super::spans::SPAN_FIELDS;
 use crate::tables::fields::CanonicalType;
 use crate::vortex::variant::history::{
@@ -20,13 +22,8 @@ pub const DEFAULT_INPUT_MESSAGES_KEY: &str = "gen_ai.input.messages";
 /// Default OTel attribute key for captured output messages.
 pub const DEFAULT_OUTPUT_MESSAGES_KEY: &str = "gen_ai.output.messages";
 
-/// Build the default OTel `GenAI` span history binding on `attributes` (unstamped).
-///
-/// # Panics
-///
-/// Never panics: the static default column and key names satisfy [`HistoryBinding::new`].
-#[must_use]
-pub fn default_span_history_binding() -> HistoryBinding {
+/// Shared static default span history binding reused across unstamped A1 calls.
+static DEFAULT_SPAN_HISTORY_BINDING: LazyLock<HistoryBinding> = LazyLock::new(|| {
     span_history_binding(
         None,
         DEFAULT_SPAN_HISTORY_COLUMN,
@@ -46,6 +43,22 @@ pub fn default_span_history_binding() -> HistoryBinding {
         ],
     )
     .expect("default span history binding is valid against SPAN_FIELDS")
+});
+
+/// Borrow the immutable static default OTel `GenAI` span history binding without allocating.
+#[must_use]
+pub(crate) fn default_span_history_binding_ref() -> &'static HistoryBinding {
+    &DEFAULT_SPAN_HISTORY_BINDING
+}
+
+/// Build the default OTel `GenAI` span history binding on `attributes` (unstamped).
+///
+/// # Panics
+///
+/// Never panics: the static default column and key names satisfy [`HistoryBinding::new`].
+#[must_use]
+pub fn default_span_history_binding() -> HistoryBinding {
+    DEFAULT_SPAN_HISTORY_BINDING.clone()
 }
 
 /// Build and validate a span history binding against [`SPAN_FIELDS`].
@@ -82,6 +95,10 @@ mod tests {
     use crate::vortex::variant::history::{FieldBinding, HistoryError, HistoryShape, LogicalField};
 
     /// Default span binding selects OTel GenAI keys under `attributes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if binding field assertions fail.
     #[test]
     fn default_binding_maps_otel_keys() {
         let binding = default_span_history_binding();
@@ -95,6 +112,10 @@ mod tests {
     }
 
     /// Custom span bindings validate against `SPAN_FIELDS` Variant columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction or validation assertions fail.
     #[test]
     fn custom_binding_validates_variant_column_in_span_fields() {
         let fields = vec![

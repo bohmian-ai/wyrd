@@ -44,6 +44,7 @@ mod tests;
 mod variant;
 mod work;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, BinaryArray, RecordBatch};
@@ -190,7 +191,7 @@ pub struct HistoryRegion {
     /// Input rows.
     rows: usize,
     /// Binding governing extracted fields and occurrences.
-    binding: HistoryBinding,
+    binding: Cow<'static, HistoryBinding>,
     /// Sealed regions in row order.
     regions: TrackedVec<Sealed>,
     /// Output charge covering the `regions` directory.
@@ -201,7 +202,10 @@ impl HistoryRegion {
     /// Binding used when encoding this region.
     #[must_use]
     pub const fn binding(&self) -> &HistoryBinding {
-        &self.binding
+        match &self.binding {
+            Cow::Borrowed(binding) => binding,
+            Cow::Owned(binding) => binding,
+        }
     }
 
     /// The sealed region numbered `number`.

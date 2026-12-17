@@ -204,26 +204,13 @@ enum FlDrainTarget<'w, 'a> {
 }
 
 impl FlDrainTarget<'_, '_> {
-    /// Flushes any staged 4-word bypass records to `store`.
-    #[inline]
-    fn flush(
-        slot: &mut Option<Self>,
-        batch: &mut crate::oracle::engine::t1_batch::T1Bypass4Batch,
-        store: &mut crate::oracle::engine::block_store::BlockStore,
-    ) -> DataFusionResult<()> {
-        if let Some(Self::Bypass4(writer)) = slot.as_mut() {
-            writer.flush(batch, store)?;
-        }
-        Ok(())
-    }
-
     /// Emits one resolved `(fp, code, count)` entry into `T1`, transitioning
     /// immediately from general probing into [`T1Bypass4Writer`] when `T1`
-    /// enters 4-word bypass mode mid-drain.
+    /// enters 4-word bypass mode mid-drain; bypass records are written
+    /// straight into their partition slot, never staged or sorted.
     #[inline]
     fn push_entry(
         slot: &mut Option<Self>,
-        batch: &mut crate::oracle::engine::t1_batch::T1Bypass4Batch,
         lay: &EngineCountLayout,
         (is_compact_4w, is_compact_single, has_nonnull): (bool, bool, bool),
         (part_id, fp, code, count): (u32, [u64; 2], u32, u64),
@@ -239,7 +226,7 @@ impl FlDrainTarget<'_, '_> {
                     obs.1 += 1;
                 }
                 let rep = CodeRepresentative::new(part_id, code).word();
-                writer.stage(batch, (fp[0], fp[1], count, rep), store)
+                writer.append([fp[0], fp[1], count, rep], store)
             }
             Some(Self::General(t1)) => {
                 #[cfg(test)]
@@ -737,7 +724,6 @@ impl FrontLightWorkerState<'_> {
             }
             return Ok(());
         }
-        let mut bypass_batch = crate::oracle::engine::t1_batch::T1Bypass4Batch::new();
         let mut target = Some(if is_compact_4w {
             match t1.open_bypass_4w_or_general() {
                 Ok(writer) => FlDrainTarget::Bypass4(writer),
@@ -746,7 +732,7 @@ impl FrontLightWorkerState<'_> {
         } else {
             FlDrainTarget::General(t1)
         });
-        let drain_res = fl_cc.for_each_live_and_clear(fps_slice, cancel, |code, count| {
+        fl_cc.for_each_live_and_clear(fps_slice, cancel, |code, count| {
             let dict_valid = dict_mask
                 .is_none_or(|m| m.get(code as usize).copied().unwrap_or(false))
                 && binding.is_valid(code);
@@ -764,7 +750,6 @@ impl FrontLightWorkerState<'_> {
             };
             FlDrainTarget::push_entry(
                 &mut target,
-                &mut bypass_batch,
                 lay,
                 (is_compact_4w, is_compact_single, has_nonnull),
                 (part_id, fp, code, count),
@@ -772,10 +757,7 @@ impl FrontLightWorkerState<'_> {
                 #[cfg(test)]
                 obs,
             )
-        });
-        let flush_res = FlDrainTarget::flush(&mut target, &mut bypass_batch, store);
-        drain_res?;
-        flush_res?;
+        })?;
         if null_rows > 0 {
             if self.shared.layout.desc.key_words == 2 {
                 self.null_rows = self.null_rows.saturating_add(null_rows);
@@ -1302,8 +1284,8 @@ async fn run_front_light_scan_worker(
         wait_worker_barrier(barrier, shared.cancel.as_ref()).await?;
     }
 
-    let t1 = T1::try_open(&mut scratch.t1_buf, &shared.layout.desc, shared.t1_plan)?;
-    let front = FrontLight::try_open(&mut scratch.front_buf, shared.layout.front_plan.clone())?;
+    let t1 = T1::try_open(&mut scratch.t1_buf[..shared.t1_words], &shared.layout.desc, shared.t1_plan)?;
+    let front = FrontLight::try_open(&mut scratch.front_buf[..shared.front_words], shared.layout.front_plan.clone())?;
     let ctx = shared.vortex_source.vortex_session().create_execution_ctx();
     let nkeys = shared.key_scan_cols.len();
     let mut worker = FrontLightWorkerState {

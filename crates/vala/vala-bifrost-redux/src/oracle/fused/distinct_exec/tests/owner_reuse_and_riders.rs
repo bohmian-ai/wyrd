@@ -2288,3 +2288,213 @@ async fn w8b_vortex_dict_and_runend_int_ingest_zero_generic_spans() {
     drop((b, out_res));
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Writes `files` under `prefix` and asserts the fused plan (optionally with a
+/// forced composite hash) matches DataFusion after sorting, with zero residual.
+async fn assert_sorted_sql_parity(files: &[RecordBatch], prefix: &str, sql: &str, forced: bool) {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for (i, rb) in files.iter().enumerate() {
+        write_vortex_file(&store, &session, &format!("{prefix}/p-{i}.vortex"), rb).await;
+    }
+    let pool = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
+        64 << 20,
+    ))));
+    let pool_dyn = Arc::clone(&pool) as Arc<dyn MemoryPool>;
+    let ctx = make_sql_ctx(store, &session, &files[0].schema(), prefix, pool_dyn, 4);
+    let base = ctx.sql(sql).await.expect("sql");
+    let base = base.create_physical_plan().await.expect("plan");
+    let (mut fused, _) = plan_fused_distinct(&ctx, sql).await;
+    if forced {
+        let probe = Arc::new(ParallelScanProbe {
+            forced_composite_hash: Some(0xDEAD_BEEF_CAFE_1234),
+            ..ParallelScanProbe::default()
+        });
+        fused = super::attach_scan_probe(fused, &probe);
+    }
+    let mut exp = collect_q11_or_text_rows(collect(base, ctx.task_ctx()).await.expect("base"));
+    let mut got = collect_q11_or_text_rows(collect(fused, ctx.task_ctx()).await.expect("fused"));
+    exp.sort();
+    got.sort();
+    assert_eq!(got, exp);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds a Q09 file whose `(g, uid)` pairs repeat with different rider values,
+/// mixing NULL and zero groups and NULL distinct arguments with valid riders.
+fn build_w8c_q09_file(f: i32) -> RecordBatch {
+    let n = 2_500_i32;
+    build_sep_rider_batch(
+        (0..n)
+            .map(|i| (i % 13 != 5).then_some((i / 3) % 4))
+            .collect(),
+        (0..n)
+            .map(|i| (i % 11 != 3).then_some(i64::from(f * 7 + (i / 6) % 40)))
+            .collect(),
+        (0..n)
+            .map(|i| (i % 9 != 4).then_some(i % 17 - 8 + f))
+            .collect(),
+        (0..n)
+            .map(|i| (i % 7 != 1).then_some(i16::try_from(i % 23).expect("mod 23")))
+            .collect(),
+    )
+}
+
+/// Verifies hoisted Q09 riders count every qualifying row across tiles and
+/// files, including repeated pairs and forced hash collisions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w8c_q09_hoisted_riders_repeated_pairs_sql_parity() {
+    let files = [build_w8c_q09_file(0), build_w8c_q09_file(1)];
+    let sql = "SELECT g, SUM(s), COUNT(*), COUNT(s), AVG(a), MIN(s), MAX(a), COUNT(DISTINCT u) \
+               FROM t GROUP BY g";
+    assert_sorted_sql_parity(&files, "w8c_q09", sql, false).await;
+    assert_sorted_sql_parity(&files, "w8c_q09f", sql, true).await;
+}
+
+/// Builds a Q13 Utf8/Int64 file whose dictionary order depends on `f`, so equal
+/// strings land in different dictionary parts across files.
+fn build_w8c_q13_file(f: usize) -> RecordBatch {
+    let words = [["alpha", "", "beta"], ["beta", "alpha", ""]][f];
+    let s: StringArray = (0..2_500)
+        .map(|i| (i % 10 != 7).then_some(words[(i / 4) % 3]))
+        .collect();
+    let uid: Int64Array = (0..2_500_i64)
+        .map(|i| (i % 9 != 2).then_some((i / 8) % 50 + i64::try_from(f).expect("f")))
+        .collect();
+    RecordBatch::try_from_iter_with_nullable([
+        ("s", Arc::new(s) as arrow::array::ArrayRef, true),
+        ("uid", Arc::new(uid) as arrow::array::ArrayRef, true),
+    ])
+    .expect("q13 rb")
+}
+
+/// Verifies Q13 dictionary pairs keep NULL and empty groups distinct, exclude
+/// NULL arguments, and match DataFusion with and without forced collisions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn w8c_q13_dict_pairs_across_parts_sql_parity() {
+    let files = [build_w8c_q13_file(0), build_w8c_q13_file(1)];
+    let sql = "SELECT s, COUNT(DISTINCT uid) FROM t GROUP BY s";
+    assert_sorted_sql_parity(&files, "w8c_q13", sql, false).await;
+    assert_sorted_sql_parity(&files, "w8c_q13f", sql, true).await;
+    let filtered = "SELECT s, COUNT(DISTINCT uid) FROM t WHERE s <> 'beta' GROUP BY s";
+    assert_sorted_sql_parity(&files, "w8c_q13w", filtered, false).await;
+}
+
+/// Builds a sliced Vortex `Dict<Utf8>`/`Int64` chunk and its Arrow twin.
+fn build_w8c_dict_chunk(words: [&str; 3], skip: usize) -> (vortex::array::ArrayRef, RecordBatch) {
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let rows = 1_500_usize;
+    let codes: Vec<Option<u32>> = (0..rows)
+        .map(|i| (i % 10 != 7).then_some(u32::try_from((i / 4) % 3).expect("code")))
+        .collect();
+    let uid: Vec<Option<i64>> = (0..rows)
+        .map(|i| (i % 9 != 2).then_some(i64::try_from((i / 8) % 50).expect("uid")))
+        .collect();
+    let dict = DictArray::try_new(
+        PrimitiveArray::from_option_iter(codes.clone()).into_array(),
+        VarBinViewArray::from_iter_str(words).into_array(),
+    )
+    .expect("dict");
+    let names = vortex::dtype::FieldNames::from(["s", "uid"]);
+    let uid_arr = PrimitiveArray::from_option_iter(uid.clone()).into_array();
+    let st = StructArray::try_new(
+        names,
+        vec![dict.into_array(), uid_arr],
+        rows,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array()
+    .slice(skip..rows)
+    .expect("slice");
+    let s: StringArray = codes[skip..]
+        .iter()
+        .map(|c| c.map(|c| words[usize::try_from(c).expect("idx")]))
+        .collect();
+    let rb = RecordBatch::try_from_iter_with_nullable([
+        ("s", Arc::new(s) as arrow::array::ArrayRef, true),
+        (
+            "uid",
+            Arc::new(Int64Array::from(uid[skip..].to_vec())) as _,
+            true,
+        ),
+    ])
+    .expect("arrow twin");
+    (st, rb)
+}
+
+/// Verifies specialized dictionary pair ingest over two parts, unaligned tiles,
+/// and forced routing collisions matches generic Arrow ingest exactly.
+#[tokio::test]
+async fn w8c_dict_pair_tile_matches_generic_ingest() {
+    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+    use crate::oracle::fused::spec::AggregateOutputMode;
+    use vortex::array::VortexSessionExecute as _;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let spec = FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Utf8)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout =
+        Arc::new(super::super::plan::DistinctEngineLayout::try_new(&spec, None, false).expect("l"));
+    let chunks = [
+        build_w8c_dict_chunk(["alpha", "", "beta"], 0),
+        build_w8c_dict_chunk(["beta", "alpha", ""], 3),
+    ];
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let mut outputs = Vec::new();
+    for (vortex_path, forced) in [(true, None), (true, Some(0xDEAD_BEEF)), (false, None)] {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut w = super::super::ingest::EngineIngestWorker::try_new(
+            Arc::clone(&layout),
+            0,
+            16,
+            3_000,
+            1,
+            &pool,
+            cancel.clone(),
+        )
+        .expect("worker");
+        w.set_forced_composite_hash(forced);
+        for (st, rb) in &chunks {
+            if vortex_path {
+                let mut ctx = session.create_execution_ctx();
+                w.consume_vortex_chunk(st.clone(), &session, &mut ctx)
+                    .expect("vx");
+            } else {
+                w.consume_arrow_batch(rb).expect("arrow");
+            }
+        }
+        assert_eq!(w.dict_pair_rows > 0, vortex_path);
+        let res = w.finish().expect("finish");
+        assert_eq!(res.forced_composite_hash_hits > 0, forced.is_some());
+        let (b, out_res) = super::super::merge::execute_engine_merge(
+            Arc::clone(&layout),
+            vec![res],
+            1,
+            Arc::clone(&pool),
+            cancel,
+            None,
+        )
+        .await
+        .expect("merge");
+        let mut rows = collect_q11_or_text_rows(vec![b]);
+        rows.sort();
+        drop(out_res);
+        outputs.push(rows);
+    }
+    assert!(outputs.iter().all(|rows| *rows == outputs[2]));
+    assert_eq!(outputs[2].len(), 4);
+    assert_eq!(pool.reserved(), 0);
+}

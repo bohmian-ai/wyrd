@@ -1305,9 +1305,14 @@ fn decode_fp_entry_for_arrow(
     crate::oracle::vortex_scan::expand_front_coded_values_for_arrow(arr, ctx)
 }
 
-/// Fast-path drain of precomputed fingerprints directly into a 4-word bypass
-/// [`T1Bypass4Writer`](crate::oracle::engine::t1::T1Bypass4Writer), returning
-/// accumulated NULL rows.
+/// Fast-path drain of precomputed fingerprints through one retained 4-word
+/// bypass [`T1Bypass4Writer`](crate::oracle::engine::t1::T1Bypass4Writer),
+/// writing every valid `[fp_lo, fp_hi, count, rep]` record directly into its
+/// partition slot (no staging or sorting) and returning accumulated NULL rows.
+///
+/// # Errors
+///
+/// Propagates cancellation, sink, and pool-exhaustion errors.
 #[inline]
 fn drain_fl_bypass4_fps(
     fl_cc: &mut LocalCodeCounter,
@@ -1321,9 +1326,8 @@ fn drain_fl_bypass4_fps(
     cancel: Option<&CancellationToken>,
     #[cfg(test)] obs: &mut (usize, usize, usize),
 ) -> DataFusionResult<u64> {
-    let mut batch = crate::oracle::engine::t1_batch::T1Bypass4Batch::new();
     let mut null_rows = 0_u64;
-    let drain_res = fl_cc.for_each_live_and_clear(Some(fps), cancel, |code, count| {
+    fl_cc.for_each_live_and_clear(Some(fps), cancel, |code, count| {
         #[cfg(test)]
         {
             obs.1 += 1;
@@ -1334,11 +1338,8 @@ fn drain_fl_bypass4_fps(
         }
         let fp = fps[code as usize];
         let rep = crate::oracle::engine::key::CodeRepresentative::new(part_id, code).word();
-        writer.stage(&mut batch, (fp[0], fp[1], count, rep), store)
-    });
-    let flush_res = writer.flush(&mut batch, store);
-    drain_res?;
-    flush_res?;
+        writer.append([fp[0], fp[1], count, rep], store)
+    })?;
     Ok(null_rows)
 }
 
@@ -2070,6 +2071,73 @@ mod scan_track2_tests {
         let arrow_emp = vortex::arrow::ExecuteArrowExt::execute_arrow(expanded_emp.clone(), Some(schema.field(0)), &mut ctx).expect("arrow emp");
         assert_eq!(arrow_emp.as_any().downcast_ref::<StringArray>().expect("s").iter().flatten().collect::<Vec<_>>(), raw_urls);
         drop((guard, arrow_ho, arrow_emp, expanded_ho, expanded_emp, fp_entry, ctx, vx_sess, fc_cache, file_cache, attempt));
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+#[cfg(test)]
+mod front_light_direct_drain_tests {
+    use super::*;
+    use crate::oracle::engine::block_store::{BlockStore, SlabDepot};
+    use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys};
+    use crate::oracle::engine::owner::PartitionInput as _;
+    use crate::oracle::engine::t1::{T1, T1BypassPolicy, T1Plan};
+    use crate::oracle::engine::{RecordDesc, SlotKind};
+    use crate::oracle::vortex_scan::prepared_lanes::dict::{PreparedDictBinding, PreparedDictOptions};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
+    use vortex::encodings::fastlanes::TileValidity;
+
+    /// Drains `codes` through the retained direct writer, returning NULL rows,
+    /// sorted per-partition records, and whether the drain flushed into direct
+    /// partition chunks.
+    fn drain(binding: &PreparedDictBinding, codes: &[u32], pool: &Arc<dyn MemoryPool>) -> (u64, Vec<Vec<[u64; 4]>>, bool) {
+        let fps = binding.fingerprints_slice().expect("fps");
+        let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false).expect("4w");
+        let plan = T1Plan { pinned_partition_bits: Some(3), policy: T1BypassPolicy { declared_bypass: true, ..T1BypassPolicy::default() }, ..T1Plan::default() };
+        let mut cc = LocalCodeCounter::new();
+        cc.reset_for_dict((0, 1, 0), fps.len(), &mut FusedReservation::new("lcc", pool)).expect("reset");
+        for tile in codes.chunks(1_024) {
+            cc.record_tile(fps.len(), tile, TileValidity::AllValid).expect("tile");
+        }
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("t1");
+        let mut store = BlockStore::with_depot(8, 4, FusedReservation::new("bs", pool), Some(SlabDepot::new())).expect("bs");
+        let writer = t1.open_bypass_4w_or_general().ok().expect("4w writer");
+        let nulls = drain_fl_bypass4_fps(&mut cc, writer, &mut store, (9, binding, fps), None, &mut (0, 0, 0)).expect("direct");
+        let direct_active = t1.flushes() > 0 && store.direct_append_active();
+        t1.finish(&mut store).expect("finish");
+        let parts = (0..8_u32).map(|p| {
+            let mut recs = Vec::new();
+            store.visit_partition(p, &mut |sl| { recs.extend_from_slice(sl.as_chunks::<4>().0); Ok(std::ops::ControlFlow::Continue(())) }).expect("visit");
+            recs.sort_unstable();
+            recs
+        }).collect();
+        (nulls, parts, direct_active)
+    }
+
+    /// Direct retained-writer fingerprint drains count NULL rows and store
+    /// exactly one `[fp, count, representative]` record per valid code.
+    #[test]
+    fn direct_fp_drain_counts_nulls_and_representatives() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+        let entries: Vec<Option<String>> = (0..6_000).map(|i| (i % 7 != 3).then(|| format!("https://ex.test/p/{i}"))).collect();
+        let vals = VarBinViewArray::from_iter_nullable_str(entries.iter().map(Option::as_deref)).into_array();
+        let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+        let opts = PreparedDictOptions::new(FingerprintKeys::process(), true, false, false);
+        let binding = PreparedDictBinding::from_values_array(&vals, opts, &mut ctx).expect("binding");
+        let codes: Vec<u32> = (0..6_000).chain((0..6_000).step_by(5)).collect();
+        let (direct_nulls, direct, direct_active) = drain(&binding, &codes, &pool);
+        let expect_nulls = codes.iter().filter(|&&c| c % 7 == 3).count() as u64;
+        assert!(direct_active, "direct drain must flush into direct partition chunks");
+        assert_eq!(direct_nulls, expect_nulls);
+        let records: Vec<[u64; 4]> = direct.into_iter().flatten().collect();
+        assert_eq!(records.len() as u64, 6_000 - (0..6_000_u32).filter(|c| c % 7 == 3).count() as u64);
+        for [fp_lo, fp_hi, count, rep] in records {
+            let code = (0..6_000_u32).find(|&c| CodeRepresentative::new(9, c).word() == rep).expect("rep decodes");
+            assert_eq!(binding.fingerprint(code), Some([fp_lo, fp_hi]));
+            assert_eq!(count, if code % 5 == 0 { 2 } else { 1 });
+        }
         assert_eq!(pool.reserved(), 0);
     }
 }

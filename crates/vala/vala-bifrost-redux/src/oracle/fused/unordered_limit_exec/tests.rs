@@ -1460,3 +1460,343 @@ fn unordered_limit_refuses_hash_growth_before_rehash() {
     drop(reservation);
     assert_eq!(pool.reserved(), 0);
 }
+
+/// One test file: `(path, rows, access_ranges)`.
+type PhaseBFile<'a> = (&'a str, u64, Option<Vec<std::ops::Range<u64>>>);
+
+/// Builds a one-group scan config over `(path, rows, access_ranges)` files
+/// with exact row counts (`None` ranges cover the whole file), plus a
+/// production scheduler with `workers` slots.
+fn phase_b_scheduler(
+    files: &[PhaseBFile<'_>],
+    workers: usize,
+) -> (Arc<MorselScheduler>, FileScanConfig, FusedReservation) {
+    use datafusion::common::stats::{Precision, Statistics};
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    let part_files = files
+        .iter()
+        .map(|(path, rows, ranges)| {
+            let mut pf = PartitionedFile::new(*path, rows * 8);
+            pf.statistics = Some(Arc::new(Statistics {
+                num_rows: Precision::Exact(usize::try_from(*rows).expect("rows")),
+                total_byte_size: Precision::Absent,
+                column_statistics: Vec::new(),
+            }));
+            let plan = vortex_datafusion::VortexAccessPlan::default();
+            pf.extensions.insert(match ranges {
+                Some(ranges) => plan.with_row_ranges(ranges.clone()),
+                None => plan.with_row_range(0..*rows),
+            });
+            pf
+        })
+        .collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "user_id",
+        DataType::Int64,
+        true,
+    )]));
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let source = Arc::new(VortexSource::new(schema.into(), session));
+    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+        .with_file_group(FileGroup::new(part_files))
+        .build();
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(64 << 20),
+    );
+    let mut res = FusedReservation::new("phase_b_scheduler", &pool);
+    let sched = MorselScheduler::try_new_reserved(&config, workers, 0, &mut res).expect("sched");
+    (Arc::new(sched), config, res)
+}
+
+/// Drains every Phase B span worker 0 claims, as `(location, row_range)`.
+fn drain_phase_b_spans(sched: &Arc<MorselScheduler>) -> Vec<(String, std::ops::Range<u64>)> {
+    let mut claim = None;
+    let mut spans = Vec::new();
+    while let Some(m) = workers::next_phase_b_morsel(sched, 0, &mut claim) {
+        let rows = m
+            .file
+            .extensions
+            .get::<vortex_datafusion::VortexAccessPlan>()
+            .and_then(vortex_datafusion::VortexAccessPlan::row_range)
+            .expect("row-range morsel");
+        spans.push((m.file.object_meta.location.as_ref().to_owned(), rows));
+    }
+    spans
+}
+
+/// Exact `user_id` file statistics with `nulls` nulls over `[min, max]`.
+fn user_id_stats(min: i64, max: i64, nulls: Option<u32>, exact: bool) -> GranuleStats {
+    GranuleStats {
+        row_range: (0, 0),
+        min: Some(StatScalar::I64(min)),
+        max: Some(StatScalar::I64(max)),
+        non_null: None,
+        null_count: nulls,
+        nan_count: Some(0),
+        sum_i128: None,
+        sum_overflow: false,
+        dict_code_range: None,
+        exact,
+    }
+}
+
+/// Builds a single-column `user_id` matcher over `config` from `keys`.
+fn user_id_matcher(keys: &[Option<i64>], config: &FileScanConfig) -> LockedGroupMatcher {
+    let keys = keys
+        .iter()
+        .map(|k| vec![k.map_or(CompositeKeyVal::Null, CompositeKeyVal::Int64)])
+        .collect();
+    LockedGroupMatcher::new(vec![(0, DataType::Int64)], keys, config)
+}
+
+/// Phase B claims many adjacent granules of one file per open and proves the
+/// file's statistics once, where granule-at-a-time claiming opened (and
+/// re-proved) every granule.
+#[tokio::test]
+async fn phase_b_coalesces_adjacent_granules_and_proves_each_file_once() {
+    let rows = 1_048_576_u64;
+    let files = [("hits/a.vortex", rows, None)];
+    let (granule_sched, _, _res0) = phase_b_scheduler(&files, 2);
+    let mut granule_opens = 0_usize;
+    while granule_sched.next_for_worker(0).is_some() {
+        granule_opens += 1;
+    }
+    let (sched, config, _res) = phase_b_scheduler(&files, 2);
+    let spans = drain_phase_b_spans(&sched);
+    let covered: u64 = spans.iter().map(|(_, r)| r.end - r.start).sum();
+    assert_eq!(covered, rows, "every row claimed exactly once");
+    assert!(
+        spans.len() * 16 <= granule_opens,
+        "coalesced opens {} vs granule opens {granule_opens}",
+        spans.len()
+    );
+
+    let matcher = user_id_matcher(&[Some(5)], &config);
+    let stats = user_id_stats(100, 200, Some(0), true);
+    for (location, _) in &spans {
+        assert!(matcher.excludes_file(location, |f| Some(f.excludes_file_stats(&stats, rows))));
+    }
+    assert_eq!(matcher.census.evaluations.load(AtomicOrdering::Relaxed), 1);
+}
+
+/// Non-contiguous access ranges of one file are never merged across the gap.
+#[tokio::test]
+async fn phase_b_keeps_non_contiguous_ranges_separate() {
+    let ranges = vec![0..100_000_u64, 400_000..500_000];
+    let files = [("hits/b.vortex", 1_000_000, Some(ranges.clone()))];
+    let (sched, _, _res) = phase_b_scheduler(&files, 4);
+    let spans = drain_phase_b_spans(&sched);
+    for (_, span) in &spans {
+        assert!(
+            ranges
+                .iter()
+                .any(|r| r.start <= span.start && span.end <= r.end),
+            "span {span:?} crosses a gap between access ranges"
+        );
+    }
+    let covered: u64 = spans.iter().map(|(_, r)| r.end - r.start).sum();
+    assert_eq!(covered, 200_000);
+    assert!(spans.len() >= 2, "each access range yields its own span");
+}
+
+/// Unresolvable or inexact statistics retain the file; unresolved files are
+/// re-decided on the next span instead of being cached as retained.
+#[tokio::test]
+async fn phase_b_census_retains_files_without_usable_stats() {
+    let files = [("hits/c.vortex", 10_000, None)];
+    let (_, config, _res) = phase_b_scheduler(&files, 1);
+    let matcher = user_id_matcher(&[Some(5)], &config);
+    let mut attempts = 0;
+    for _ in 0..3 {
+        assert!(!matcher.excludes_file("hits/c.vortex", |_| {
+            attempts += 1;
+            None
+        }));
+    }
+    assert_eq!(attempts, 3, "unresolved files are retried");
+    assert_eq!(matcher.census.evaluations.load(AtomicOrdering::Relaxed), 0);
+
+    let filter = matcher.primary_fixed.as_ref().expect("primary filter");
+    assert!(!filter.excludes_file_stats(&user_id_stats(100, 200, Some(0), false), 10_000));
+    assert!(!filter.excludes_file_stats(&user_id_stats(100, 200, None, true), 10_000));
+    assert!(!filter.excludes_file_stats(&user_id_stats(1, 200, Some(0), true), 10_000));
+    assert!(!matcher.excludes_file("hits/unknown.vortex", |_| Some(true)));
+}
+
+/// A locked group with a `NULL` primary key retains files holding nulls and
+/// only excludes out-of-range files proven null-free.
+#[tokio::test]
+async fn phase_b_census_respects_null_locked_groups() {
+    let files = [("hits/d.vortex", 10_000, None)];
+    let (_, config, _res) = phase_b_scheduler(&files, 1);
+    let with_null = user_id_matcher(&[Some(5), None], &config);
+    let filter = with_null.primary_fixed.as_ref().expect("primary filter");
+    assert!(!filter.excludes_file_stats(&user_id_stats(100, 200, Some(3), true), 10_000));
+    assert!(filter.excludes_file_stats(&user_id_stats(100, 200, Some(0), true), 10_000));
+    assert!(!filter.excludes_file_stats(&user_id_stats(0, 0, Some(10_000), true), 10_000));
+
+    let non_null = user_id_matcher(&[Some(5)], &config);
+    let filter = non_null.primary_fixed.as_ref().expect("primary filter");
+    assert!(filter.excludes_file_stats(&user_id_stats(0, 0, Some(10_000), true), 10_000));
+    assert!(filter.excludes_file_stats(&user_id_stats(100, 200, Some(3), true), 10_000));
+}
+
+/// Decisions belong to one locked predicate: a matcher for different locked
+/// keys re-decides the same file instead of reusing the earlier exclusion.
+#[tokio::test]
+async fn phase_b_census_is_rebuilt_for_a_changed_locked_predicate() {
+    let files = [("hits/e.vortex", 10_000, None)];
+    let (_, config, _res) = phase_b_scheduler(&files, 1);
+    let stats = user_id_stats(100, 200, Some(0), true);
+    let decide = |f: &PrimaryFixedFilter| Some(f.excludes_file_stats(&stats, 10_000));
+
+    let first = user_id_matcher(&[Some(5)], &config);
+    assert!(first.excludes_file("hits/e.vortex", decide));
+    assert!(first.excludes_file("hits/e.vortex", |_| unreachable!("cached verdict")));
+
+    let changed = user_id_matcher(&[Some(150)], &config);
+    assert!(!changed.excludes_file("hits/e.vortex", decide));
+    assert_eq!(changed.census.evaluations.load(AtomicOrdering::Relaxed), 1);
+}
+
+/// Writes three `multi/part-*.vortex` files of `rows_per_file` rows where
+/// every 1000th row is `(7, "hit")`, the next is `(NULL, "hit")`, and all
+/// other rows are unique groups.
+async fn write_recurring_group_parts(
+    store: &Arc<dyn ObjectStore>,
+    session: &vortex::session::VortexSession,
+    schema: &SchemaRef,
+    rows_per_file: i64,
+) {
+    for part in 0..3_i64 {
+        let users: Vec<Option<i64>> = (0..rows_per_file)
+            .map(|i| match i % 1000 {
+                0 => Some(7),
+                1 => None,
+                _ => Some(100_000 + part * rows_per_file + i),
+            })
+            .collect();
+        let phrases: Vec<String> = (0..rows_per_file)
+            .map(|i| {
+                if i % 1000 < 2 {
+                    "hit".to_owned()
+                } else {
+                    format!("m{i}")
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(users)),
+                Arc::new(StringArray::from(phrases)),
+            ],
+        )
+        .expect("batch");
+        write_vortex_part(store, session, &format!("multi/part-{part}.vortex"), &batch).await;
+    }
+}
+
+/// Locked groups whose rows recur in every granule of every file are counted
+/// exactly once across the pilot remainder and coalesced Phase B claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase_b_counts_exactly_across_pilot_and_coalesced_claims() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("search_phrase", DataType::Utf8, false),
+    ]));
+    let rows_per_file = 5 * 8192_i64;
+    write_recurring_group_parts(&store, &session, &schema, rows_per_file).await;
+    let per_key = 3 * ((rows_per_file + 999) / 1000);
+    for width in [1_usize, 4] {
+        let ctx = register_vortex_table_ctx(
+            Arc::clone(&store),
+            session.clone(),
+            Arc::clone(&schema),
+            ("memory://multi/", "memory://multi/multi/", "hits"),
+            SessionConfig::new().with_target_partitions(width),
+            None,
+        );
+        let plan = plan_fused_unordered_limit(
+            &ctx,
+            "SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT 2",
+        )
+        .await;
+        let exec = plan
+            .downcast_ref::<FusedUnorderedLimitExec>()
+            .expect("exec");
+        let metrics = ExecutionPlanMetricsSet::new();
+        let (batch, res, _) =
+            execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
+                .await
+                .expect("execute");
+        let users = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("u");
+        let counts = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("c");
+        let mut got: Vec<(Option<i64>, i64)> = (0..batch.num_rows())
+            .map(|r| (users.is_valid(r).then(|| users.value(r)), counts.value(r)))
+            .collect();
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            vec![(None, per_key), (Some(7), per_key)],
+            "width={width}"
+        );
+        drop(res);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
+/// Builds an `Int64` field carrying Iceberg `PARQUET:field_id` `id`.
+fn field_with_id(name: &str, id: &str) -> Field {
+    Field::new(name, DataType::Int64, true).with_metadata(HashMap::from([(
+        crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+        id.to_owned(),
+    )]))
+}
+
+/// The census resolves the primary column by stable field id: a renamed
+/// column still reads its own statistics, while a file whose reused name is
+/// bound to a different field id is retained instead of pruned by that other
+/// column's statistics.
+#[tokio::test]
+async fn phase_b_census_retains_files_whose_reused_name_has_another_field_id() {
+    let table_field = field_with_id("user_id", "7");
+    let reused = Schema::new(vec![field_with_id("user_id", "3")]);
+    let renamed = Schema::new(vec![field_with_id("uid", "7")]);
+    assert_eq!(workers::file_column_name(&table_field, &reused), None);
+    assert_eq!(
+        workers::file_column_name(&table_field, &renamed),
+        Some("uid")
+    );
+    let unversioned = Field::new("user_id", DataType::Int64, true);
+    assert_eq!(
+        workers::file_column_name(&unversioned, &reused),
+        Some("user_id")
+    );
+
+    let files = [("hits/reused.vortex", 10_000, None)];
+    let (_, config, _res) = phase_b_scheduler(&files, 1);
+    let matcher = user_id_matcher(&[Some(5)], &config);
+    let filter = matcher.primary_fixed.as_ref().expect("primary filter");
+    let other_column_stats = user_id_stats(100, 200, Some(0), true);
+    assert!(filter.excludes_file_stats(&other_column_stats, 10_000));
+    assert!(!matcher.excludes_file("hits/reused.vortex", |f| {
+        workers::file_column_name(&table_field, &reused).map_or(Some(false), |_| {
+            Some(f.excludes_file_stats(&other_column_stats, 10_000))
+        })
+    }));
+}

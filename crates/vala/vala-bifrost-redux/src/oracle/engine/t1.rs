@@ -501,17 +501,6 @@ pub(crate) trait BlockSink {
     fn try_append_direct(&mut self, _part: u32, _record: &[u64]) -> DataFusionResult<bool> {
         Ok(false)
     }
-
-    /// Appends a sorted slice of `(part, [u64; 4])` records directly into
-    /// admitted sink storage when supported, returning `Ok(false)` to fall back
-    /// to [`T1`] pool buffering.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any validation or sink reservation error.
-    fn try_append_direct_4w_batch(&mut self, _batch: &[(u32, [u64; 4])]) -> DataFusionResult<bool> {
-        Ok(false)
-    }
 }
 
 /// Safe-Rust block geometry computed during [`T1::try_open`].
@@ -988,67 +977,82 @@ pub(super) struct T1PoolRef<'a, 'b> {
 }
 
 impl T1PoolRef<'_, '_> {
-    /// Reserves one `rw`-word slot in `part`'s block chain and returns its
-    /// starting word offset inside `self.pool_words`, or `None` if full.
+    /// Returns the next unlinked pool block without claiming it, or `None`
+    /// when the pool is exhausted.
     #[inline]
-    pub(super) fn reserve_slot(&mut self, part: u32) -> Option<(u32, u32, usize)> {
+    fn free_block(&self) -> Option<u32> {
+        let nb = *self.next_block;
+        ((nb as usize) < self.geo.nblocks).then_some(nb)
+    }
+
+    /// Claims free block `nb` (which must equal `next_block`) as `part`'s new
+    /// chain tail: terminates its link and attaches it to the chain root when
+    /// `part`'s head is `HEAD_EMPTY`, otherwise to the current head block.
+    #[inline]
+    fn link_block(&mut self, part: u32, nb: u32) {
         let part_idx = part as usize;
         let hdr_words = T1_HDR_BYTES / 8;
         let chain_base = hdr_words + self.geo.parts;
         let head = self.meta_words[hdr_words + part_idx];
-        let (block_idx, recs_used) = if head == HEAD_EMPTY {
-            let nb = *self.next_block;
-            if (nb as usize) >= self.geo.nblocks {
-                return None;
-            }
-            *self.next_block = nb + 1;
-            T1::write_u32(
-                self.meta_words,
-                chain_base,
-                self.geo.parts + (nb as usize),
-                NO_BLOCK,
-            );
-            T1::write_u32(self.meta_words, chain_base, part_idx, nb);
-            (nb, 0_u32)
+        debug_assert_eq!(nb, *self.next_block, "link_block claims next_block");
+        *self.next_block = nb + 1;
+        T1::write_u32(
+            self.meta_words,
+            chain_base,
+            self.geo.parts + (nb as usize),
+            NO_BLOCK,
+        );
+        let link = if head == HEAD_EMPTY {
+            part_idx
         } else {
-            let (cur_block, used) = T1::unpack_head(head);
-            if (used as usize) < self.geo.block_recs {
-                (cur_block, used)
-            } else {
-                let nb = *self.next_block;
-                if (nb as usize) >= self.geo.nblocks {
-                    return None;
-                }
-                *self.next_block = nb + 1;
-                T1::write_u32(
-                    self.meta_words,
-                    chain_base,
-                    self.geo.parts + (nb as usize),
-                    NO_BLOCK,
-                );
-                T1::write_u32(
-                    self.meta_words,
-                    chain_base,
-                    self.geo.parts + (cur_block as usize),
-                    nb,
-                );
-                (nb, 0_u32)
-            }
+            self.geo.parts + (T1::unpack_head(head).0 as usize)
         };
-        let word_off = (block_idx as usize) * self.geo.block_words;
-        Some((block_idx, recs_used, word_off))
+        T1::write_u32(self.meta_words, chain_base, link, nb);
+    }
+
+    /// Reserves the next `rw`-word slot of `part` through its packed write
+    /// head, returning the precomputed advanced head and the slot's word
+    /// offset in `pool_words`; `None` when the pool has no free block.
+    ///
+    /// An open block with room needs one compare on the head's low half
+    /// (`HEAD_EMPTY`'s `u32::MAX` never passes it) and no chain bookkeeping.
+    /// The reservation mutates nothing — not even a fresh block's chain link:
+    /// the caller initializes the slot, then publishes it with
+    /// [`Self::publish_slot`], so a failed initialization leaves the pool
+    /// exactly as it was and never exposes the slot to a flush.
+    #[inline]
+    pub(super) fn reserve_packed(&self, part: u32, rw: usize) -> Option<(u64, usize)> {
+        let head = self.meta_words[T1_HDR_BYTES / 8 + part as usize];
+        let (block, used) = match T1::unpack_head(head) {
+            (block, used) if (used as usize) < self.geo.block_recs => (block, used),
+            _ => (self.free_block()?, 0),
+        };
+        let off = (block as usize) * self.geo.block_words + (used as usize) * rw;
+        Some((T1::pack_head(block, used + 1), off))
+    }
+
+    /// Publishes an initialized slot from [`Self::reserve_packed`] by storing
+    /// its advanced write `head`, first linking the block when the slot opens
+    /// a fresh one (a published head never holds zero records); record
+    /// accounting stays with the caller so batch writers can settle
+    /// `buffered` once.
+    #[inline]
+    pub(super) fn publish_slot(&mut self, part: u32, head: u64) {
+        let (block, used) = T1::unpack_head(head);
+        if used == 1 {
+            self.link_block(part, block);
+        }
+        self.meta_words[T1_HDR_BYTES / 8 + part as usize] = head;
     }
 
     /// Appends `src` (`N` compile-time-constant words) to `part`'s block chain.
     #[inline]
     fn try_append_fixed<const N: usize>(&mut self, part: u32, src: &[u64]) -> bool {
-        let Some((block_idx, recs_used, base_off)) = self.reserve_slot(part) else {
+        let Some((head, off)) = self.reserve_packed(part, N) else {
             return false;
         };
-        let word_off = base_off + (recs_used as usize) * N;
-        super::t1_batch::copy_t1_words(&mut self.pool_words[word_off..word_off + N], &src[..N]);
-        let hdr_words = T1_HDR_BYTES / 8;
-        self.meta_words[hdr_words + (part as usize)] = T1::pack_head(block_idx, recs_used + 1);
+        super::t1_batch::copy_t1_words(&mut self.pool_words[off..off + N], &src[..N]);
+        self.publish_slot(part, head);
         *self.buffered += 1;
         true
     }
@@ -1056,13 +1060,11 @@ impl T1PoolRef<'_, '_> {
     /// Appends `src` (`rw` runtime words) to `part`'s block chain.
     #[inline]
     fn try_append_dyn(&mut self, rw: usize, part: u32, src: &[u64]) -> bool {
-        let Some((block_idx, recs_used, base_off)) = self.reserve_slot(part) else {
+        let Some((head, off)) = self.reserve_packed(part, rw) else {
             return false;
         };
-        let word_off = base_off + (recs_used as usize) * rw;
-        super::t1_batch::copy_t1_words(&mut self.pool_words[word_off..word_off + rw], &src[..rw]);
-        let hdr_words = T1_HDR_BYTES / 8;
-        self.meta_words[hdr_words + (part as usize)] = T1::pack_head(block_idx, recs_used + 1);
+        super::t1_batch::copy_t1_words(&mut self.pool_words[off..off + rw], &src[..rw]);
+        self.publish_slot(part, head);
         *self.buffered += 1;
         true
     }
@@ -1095,13 +1097,11 @@ impl T1PoolRef<'_, '_> {
         part: u32,
         init: impl FnOnce(&mut [u64]) -> DataFusionResult<()>,
     ) -> DataFusionResult<bool> {
-        let Some((block_idx, recs_used, base_off)) = self.reserve_slot(part) else {
+        let Some((head, off)) = self.reserve_packed(part, rw) else {
             return Ok(false);
         };
-        let word_off = base_off + (recs_used as usize) * rw;
-        init(&mut self.pool_words[word_off..word_off + rw])?;
-        let hdr_words = T1_HDR_BYTES / 8;
-        self.meta_words[hdr_words + (part as usize)] = T1::pack_head(block_idx, recs_used + 1);
+        init(&mut self.pool_words[off..off + rw])?;
+        self.publish_slot(part, head);
         *self.buffered += 1;
         Ok(true)
     }
@@ -1224,9 +1224,12 @@ impl<'a> T1<'a> {
         Self::try_open_impl(storage, desc, plan, false)
     }
 
-    /// Opens a [`T1`] over caller-owned `storage`, skipping `table_words` and
-    /// `side_words` clearing when `already_zeroed` is `true` or `T1` opens in
-    /// bypass mode.
+    /// Opens a [`T1`] over caller-owned, possibly dirty `storage`, initializing
+    /// only the state the opened mode reads before writing: `table_words` are
+    /// cleared unless `already_zeroed` or `T1` opens in bypass mode (bypass
+    /// never probes the table and never leaves bypass), while `side_words`
+    /// (`parts_of` and `opened_list`) are never cleared because every entry is
+    /// written when its slot is occupied or listed, before any read.
     ///
     /// # Errors
     ///
@@ -1257,7 +1260,6 @@ impl<'a> T1<'a> {
 
         if !already_zeroed && (geo.flags & T1_FLAG_BYPASS) == 0 {
             table_words.fill(0);
-            side_words.fill(0);
         }
         #[cfg(test)]
         if !already_zeroed {
@@ -1378,15 +1380,17 @@ impl<'a> T1<'a> {
         }
     }
 
-    /// Initializes partition write heads (`HEAD_EMPTY`) and chain links (`NO_BLOCK`).
+    /// Initializes partition write heads (`HEAD_EMPTY`) and chain roots
+    /// (`NO_BLOCK`).
+    ///
+    /// Per-block `next` links are write-before-read: [`T1PoolRef::link_block`]
+    /// terminates every block as it joins a chain, and chain walks only visit
+    /// linked blocks, so stale links in recycled storage are never observed.
     fn init_pool_metadata(&mut self) {
         let hdr_words = T1_HDR_BYTES / 8;
         for part in 0..self.geo.parts {
             self.meta_words[hdr_words + part] = HEAD_EMPTY;
             self.set_first(part, NO_BLOCK);
-        }
-        for b in 0..self.geo.reserved_blocks {
-            self.set_next(b, NO_BLOCK);
         }
     }
 
@@ -1453,17 +1457,6 @@ impl<'a> T1<'a> {
     fn set_first(&mut self, part: usize, block: u32) {
         let base = self.chain_base_word();
         Self::write_u32(self.meta_words, base, part, block);
-    }
-
-    /// Sets the next block index for `block`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `block >= self.geo.reserved_blocks`.
-    #[inline]
-    fn set_next(&mut self, block: usize, next_block: u32) {
-        let base = self.chain_base_word();
-        Self::write_u32(self.meta_words, base, self.geo.parts + block, next_block);
     }
 
     /// Returns the partition index recorded for occupied table `slot`.

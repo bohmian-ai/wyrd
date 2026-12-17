@@ -2359,3 +2359,60 @@ fn runtime_partition_fanout_up_to_2048_conserves_counts_and_sums() {
         assert_eq!(pool.reserved(), 0, "residual pool bytes at bits={bits}");
     }
 }
+
+/// Typed dictionary-length tile aggregation checks addressed by module path.
+mod preaggregation {
+    use super::*;
+
+    /// `AVG(LENGTH(url))`/`COUNT(*)` plus nullable numeric
+    /// `SUM`/`COUNT`, grouped by run keys spanning tile and batch boundaries
+    /// and by alternating keys, must match DataFusion exactly with empty,
+    /// NULL, and multibyte URLs and no full-string fallback.
+    #[tokio::test]
+    async fn dict_length_avg_and_count_match_across_run_and_alternating_keys() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("run_key", DataType::Int32, false),
+            Field::new("alt_key", DataType::Int32, false),
+            Field::new("v", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, true),
+        ]));
+        let urls = [
+            Some("https://example.org/ascii"),
+            Some("https://example.org/日本語"),
+            Some(""),
+            None,
+            Some("https://example.org/🚀"),
+        ];
+        let batches: Vec<RecordBatch> = (0..3_i32)
+            .map(|b| {
+                let rows = (b * 1500)..(b * 1500 + 1500);
+                let url_at = |r: i32| urls[usize::try_from(r % 5).expect("index")];
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int32Array::from_iter_values(rows.clone().map(|r| r / 1300 * 1_000_003))),
+                        Arc::new(Int32Array::from_iter_values(rows.clone().map(|r| r % 2 * 1_000_003))),
+                        Arc::new(Int64Array::from_iter(
+                            rows.clone().map(|r| (r % 7 != 0).then_some(i64::from(r) - 2000)),
+                        )),
+                        Arc::new(StringArray::from_iter(rows.map(url_at))),
+                    ],
+                )
+                .expect("batch")
+            })
+            .collect();
+        let ctx = setup_vortex_table(&batches, 2, Some(64 * 1024 * 1024)).await;
+        for key in ["run_key", "alt_key"] {
+            crate::oracle::vortex_engine::engine_exec::reset_typed_avg_tile_rows_for_test();
+            let sql = format!(
+                "SELECT {key}, AVG(LENGTH(url)) AS avg_len, COUNT(*) AS c, SUM(v) AS s, COUNT(v) AS cv \
+                 FROM t GROUP BY {key} ORDER BY {key}"
+            );
+            preagg_assert_numeric_dict_length_query(&ctx, &sql).await;
+            assert!(
+                crate::oracle::vortex_engine::engine_exec::typed_avg_tile_rows_for_test() >= 4_500,
+                "production execution must dispatch typed AvgF64 tile folding for {key}"
+            );
+        }
+    }
+}

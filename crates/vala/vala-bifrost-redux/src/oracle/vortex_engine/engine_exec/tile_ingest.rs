@@ -4,6 +4,11 @@
 //! comparisons with hoisted primitive/dictionary slices and register-level
 //! [`CarryKey`] equality checks that fold matching runs directly in place.
 
+use std::ops::Range;
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, TimestampMicrosecondArray, TimestampMillisecondArray,
@@ -13,6 +18,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, TimeUnit};
 use datafusion::common::DataFusionError;
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::memory_pool::MemoryPool;
 use num_traits::ToPrimitive as _;
 use vortex::array::ExecutionCtx;
 use vortex::array::arrays::PrimitiveArray;
@@ -29,6 +35,7 @@ use crate::oracle::engine::{
 };
 use crate::oracle::fused::distinct_exec::extract::{prim_tile_i64, prim_tile_u64};
 use crate::oracle::fused::distinct_exec::plan::WorkerTextRegistry;
+use crate::oracle::vortex_engine::FusedReservation;
 use crate::oracle::vortex_engine::agg_state::AggKind;
 use crate::oracle::vortex_engine::key_layout::{FixedKeyCol, FixedKeySchema};
 use crate::oracle::vortex_engine::vector::{
@@ -42,19 +49,71 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 
 use super::EngineAggPlan;
 
-/// Reusable per-column 1,024-row buffer for decoding `RunEnd` tiles in O(1)
-/// per row without per-tile heap allocations.
-pub(super) struct RunEndTileBuf {
-    pub(super) bits: Box<[u64; TILE_ROWS]>,
-    pub(super) valid: Box<[bool; TILE_ROWS]>,
+#[cfg(test)]
+static TYPED_AVG_TILE_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Resets the test-only counter tracking rows folded by typed `AvgF64` tile
+/// dispatch (excluding `PrimNumTile::Fallback`).
+#[cfg(test)]
+pub(crate) fn reset_typed_avg_tile_rows_for_test() {
+    TYPED_AVG_TILE_ROWS.store(0, AtomicOrdering::Relaxed);
 }
 
-impl Default for RunEndTileBuf {
-    fn default() -> Self {
-        Self {
-            bits: Box::new([0_u64; TILE_ROWS]),
-            valid: Box::new([false; TILE_ROWS]),
+/// Returns the number of rows folded by typed `AvgF64` tile dispatch since the
+/// last reset.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn typed_avg_tile_rows_for_test() -> usize {
+    TYPED_AVG_TILE_ROWS.load(AtomicOrdering::Relaxed)
+}
+
+/// Reusable per-column 1,024-row buffer holding only the 1 KiB validity mask
+/// for nullable Arrow integer tiles, and lazily allocating the 8 KiB `bits`
+/// buffer only for `RunEnd` tiles, admitted against the query memory pool.
+pub(super) struct DenseTileBuf {
+    pub(super) bits: Option<Box<[u64; TILE_ROWS]>>,
+    pub(super) valid: Box<[bool; TILE_ROWS]>,
+    res: Option<FusedReservation>,
+}
+
+impl DenseTileBuf {
+    /// Allocates the 1 KiB validity mask, admitting it against `pool` when
+    /// present; `bits` remains `None` until [`Self::try_ensure_bits`] is called.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses 1 KiB.
+    pub(super) fn try_new_valid(pool: Option<&Arc<dyn MemoryPool>>) -> DataFusionResult<Self> {
+        let mut res = pool.map(|p| FusedReservation::new("EngineExec[dense_tile]", p));
+        if let Some(r) = res.as_mut() {
+            r.try_grow(std::mem::size_of::<[bool; TILE_ROWS]>())?;
         }
+        Ok(Self {
+            bits: None,
+            valid: Box::new([false; TILE_ROWS]),
+            res,
+        })
+    }
+
+    /// Lazily admits and allocates the 8 KiB `bits` array for `RunEnd` decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses 8 KiB.
+    pub(super) fn try_ensure_bits(&mut self) -> DataFusionResult<&mut [u64; TILE_ROWS]> {
+        if self.bits.is_none() {
+            if let Some(r) = self.res.as_mut() {
+                r.try_grow(std::mem::size_of::<[u64; TILE_ROWS]>())?;
+            }
+            self.bits = Some(Box::new([0_u64; TILE_ROWS]));
+        }
+        Ok(self.bits.as_deref_mut().expect("bits initialized"))
+    }
+}
+
+impl Default for DenseTileBuf {
+    fn default() -> Self {
+        Self::try_new_valid(None).expect("unbounded test DenseTileBuf")
     }
 }
 
@@ -135,6 +194,10 @@ pub(super) struct TileIngestBuffers {
     pub(super) scratch_valid: Vec<u8>,
     pub(super) hashes: usize,
     pub(super) fallback_rows: usize,
+    /// Observed shape of the previous string-free tile: `true` when its mean
+    /// consecutive-key run was shorter than two rows, selecting per-row
+    /// emission over run collapse for the next tile.
+    pub(super) short_runs: bool,
 }
 
 /// Sink parameters for pushing completed carry records into `T1`.
@@ -170,6 +233,17 @@ impl PreparedColValidity<'_> {
             Self::Tile(col) => col.is_valid(r),
         }
     }
+
+    /// Counts valid tile rows in `rows`.
+    #[inline]
+    fn count(&self, rows: Range<usize>) -> u64 {
+        match self {
+            Self::AllValid => rows.len() as u64,
+            Self::AllNull => 0,
+            Self::Mask(m) => m[rows].iter().map(|&ok| u64::from(ok)).sum(),
+            Self::Tile(col) => rows.map(|r| u64::from(col.is_valid(r))).sum(),
+        }
+    }
 }
 
 /// Hoisted per-tile numeric primitive slice for `SUM`/`MIN`/`MAX`.
@@ -183,6 +257,11 @@ enum PrimNumTile<'a> {
     U16(&'a [u16], TileValidity<'a>),
     U32(&'a [u32], TileValidity<'a>),
     U64(&'a [u64], TileValidity<'a>),
+    RunEnd {
+        bits: &'a [u64],
+        valid: &'a [bool],
+        ptype: PType,
+    },
     Fallback {
         col: TileCol<'a>,
         in_dt: &'a DataType,
@@ -206,20 +285,26 @@ enum PreparedAggOp<'a> {
         src: PrimNumTile<'a>,
         off: usize,
         slot_idx: usize,
-        has_val: bool,
     },
     SumU64 {
         src: PrimNumTile<'a>,
         mask: u64,
         off: usize,
         slot_idx: usize,
-        has_val: bool,
     },
     ExtremumInt {
         src: PrimNumTile<'a>,
         unsigned: bool,
         mask: u64,
         kind: SlotKind,
+        off: usize,
+        slot_idx: usize,
+    },
+    /// `AVG` into an `AvgF64` `[sum, count]` slot; `signed` selects the
+    /// integer reinterpretation of primitive input bits.
+    AvgF64 {
+        src: PrimNumTile<'a>,
+        signed: bool,
         off: usize,
         slot_idx: usize,
     },
@@ -276,7 +361,7 @@ struct TileKeyAccess<'a> {
 }
 
 /// Decoded per-row fixed-key registers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FixedKeyRow {
     lo: u64,
     hi: u64,
@@ -360,7 +445,53 @@ pub(super) fn push_decoded_tile_fast(
         agg_ops: agg_ops_buf,
         tile_len,
     };
-    push_general_tile_rows(&inputs, &keys, bufs, &mut sink)
+    if !matches!(keys.str_access, StrTileAccess::None) {
+        return push_general_tile_rows(&inputs, &keys, bufs, &mut sink);
+    }
+    if !bufs.short_runs {
+        return push_tile_runs(&inputs, &keys.fixed, bufs, &mut sink);
+    }
+    let pushed_before = bufs.hashes;
+    push_general_tile_rows(&inputs, &keys, bufs, &mut sink)?;
+    bufs.short_runs = (bufs.hashes - pushed_before) * 2 > tile_len;
+    Ok(())
+}
+
+/// Collapses consecutive equal fixed keys of a string-free tile into runs and
+/// folds each run's aggregates over typed slices in one pass, recording
+/// whether the runs were too short to pay for collapsing the next tile.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on aggregate extraction or `T1` push failure.
+fn push_tile_runs(
+    inputs: &TileInputs<'_>,
+    fixed: &FixedTileAccess<'_>,
+    bufs: &mut TileIngestBuffers,
+    sink: &mut TileSink<'_, '_>,
+) -> DataFusionResult<()> {
+    let (mut start, mut runs) = (0_usize, 0_usize);
+    while start < inputs.tile_len {
+        let key = read_fixed_row(fixed, bufs, start);
+        let mut end = start + 1;
+        while end < inputs.tile_len && read_fixed_row(fixed, bufs, end) == key {
+            end += 1;
+        }
+        runs += 1;
+        if bufs.carry_open && fixed_key_matches(fixed, &bufs.carry_key, key) {
+            fold_aggs_range(inputs, start..end, &mut bufs.carry_rec)?;
+        } else {
+            if bufs.carry_open {
+                sink.t1.push(&bufs.carry_rec, sink.store)?;
+                bufs.hashes += 1;
+            }
+            open_carry_row(inputs, fixed, start, key, StrKeyRow::None, bufs)?;
+            fold_aggs_range(inputs, start + 1..end, &mut bufs.carry_rec)?;
+        }
+        start = end;
+    }
+    bufs.short_runs = runs * 2 > inputs.tile_len;
+    Ok(())
 }
 
 /// Fast specialized loop for single-column plain-integer keys with `[COUNT(*)]`.
@@ -617,7 +748,9 @@ fn prepare_str_access<'a>(
     }
 }
 
-/// Processes all rows of a general tile using register-level key checks.
+/// Processes all rows of a general tile one row at a time using register-level
+/// key checks; a dictionary row whose `(part_id, code)` already established
+/// the open key skips fingerprint resolution.
 fn push_general_tile_rows(
     inputs: &TileInputs<'_>,
     keys: &TileKeyAccess<'_>,
@@ -626,36 +759,6 @@ fn push_general_tile_rows(
 ) -> DataFusionResult<()> {
     for r in 0..inputs.tile_len {
         let f_row = read_fixed_row(&keys.fixed, bufs, r);
-        if let StrTileAccess::Dict {
-            tile,
-            fps,
-            part_id,
-            rep_slot,
-            rep_off,
-        } = &keys.str_access
-            && bufs.carry_open
-            && fixed_key_matches(&keys.fixed, &bufs.carry_key, f_row)
-            && tile_row_valid(tile.validity, r)
-        {
-            let code = tile.codes[r];
-            if bufs.carry_key.str_dict_src == Some((*part_id, code)) {
-                fold_aggs_into_carry(inputs, r, &mut bufs.carry_rec)?;
-                continue;
-            }
-            let fp = dict_fingerprint_at(*fps, code)?;
-            if !bufs.carry_key.str_null && bufs.carry_key.str_fp == fp {
-                update_min_dict_rep(
-                    &inputs.plan.record,
-                    &mut bufs.carry_rec,
-                    *rep_slot,
-                    *rep_off,
-                    *part_id,
-                    code,
-                );
-                fold_aggs_into_carry(inputs, r, &mut bufs.carry_rec)?;
-                continue;
-            }
-        }
         let s_row = read_str_row(inputs.plan, &keys.str_access, r, bufs)?;
         if bufs.carry_open && carry_matches(&keys.fixed, &bufs.carry_key, f_row, &s_row) {
             if let StrKeyRow::Dict {
@@ -665,6 +768,7 @@ fn push_general_tile_rows(
                 rep_off,
                 ..
             } = s_row
+                && bufs.carry_key.str_dict_src != Some((part_id, code))
             {
                 update_min_dict_rep(
                     &inputs.plan.record,
@@ -674,8 +778,9 @@ fn push_general_tile_rows(
                     part_id,
                     code,
                 );
+                bufs.carry_key.str_dict_src = Some((part_id, code));
             }
-            fold_aggs_into_carry(inputs, r, &mut bufs.carry_rec)?;
+            fold_aggs_range(inputs, r..r + 1, &mut bufs.carry_rec)?;
             continue;
         }
         if bufs.carry_open {
@@ -731,7 +836,8 @@ fn read_fixed_row(fixed: &FixedTileAccess<'_>, bufs: &TileIngestBuffers, r: usiz
     }
 }
 
-/// Extracts string key metadata/fingerprint for tile row `r`.
+/// Extracts string key metadata/fingerprint for tile row `r`, reusing the
+/// open key's fingerprint when `(part_id, code)` already resolved to it.
 #[inline]
 fn read_str_row<'a>(
     plan: &EngineAggPlan,
@@ -752,7 +858,11 @@ fn read_str_row<'a>(
                 return Ok(StrKeyRow::Null { rep_off: *rep_off });
             }
             let code = tile.codes[r];
-            let fp = dict_fingerprint_at(*fps, code)?;
+            let fp = if bufs.carry_key.str_dict_src == Some((*part_id, code)) {
+                bufs.carry_key.str_fp
+            } else {
+                dict_fingerprint_at(*fps, code)?
+            };
             Ok(StrKeyRow::Dict {
                 fp,
                 part_id: *part_id,
@@ -867,7 +977,7 @@ fn open_carry_row(
         bufs.carry_rec[plan.record.sentinel] = 1;
     }
     for op in inputs.agg_ops {
-        encode_prepared_agg_op(&plan.record, op, r, inputs.tile_cols, &mut bufs.carry_rec)?;
+        encode_prepared_agg_op(inputs, op, r, &mut bufs.carry_rec)?;
     }
     bufs.carry_open = true;
     Ok(())
@@ -881,7 +991,6 @@ fn prepare_agg_ops<'a>(
     out: &mut [PreparedAggOp<'a>],
 ) {
     let desc = &plan.record;
-    let has_val = desc.validity.is_some();
     for (agg_idx, agg) in aggs.iter().enumerate() {
         let slot_idx = plan.agg_slot_indices[agg_idx];
         let slot = &desc.slots[slot_idx];
@@ -901,6 +1010,7 @@ fn prepare_agg_ops<'a>(
                         TileValidity::AllNull => PreparedColValidity::AllNull,
                         TileValidity::Mask(m) => PreparedColValidity::Mask(m),
                     },
+                    TileCol::RunEnd { valid, .. } => PreparedColValidity::Mask(valid),
                     _ => PreparedColValidity::Tile(col),
                 };
                 PreparedAggOp::CountValid {
@@ -919,14 +1029,12 @@ fn prepare_agg_ops<'a>(
                     src: open_prim_num_tile(tile_cols[*proj_col], input_type, output_type),
                     off,
                     slot_idx,
-                    has_val,
                 },
                 SlotKind::SumU64 => PreparedAggOp::SumU64 {
                     src: open_prim_num_tile(tile_cols[*proj_col], input_type, output_type),
                     mask: unsigned_input_mask(input_type),
                     off,
                     slot_idx,
-                    has_val,
                 },
                 _ => PreparedAggOp::Fallback { agg, off, slot_idx },
             },
@@ -953,6 +1061,19 @@ fn prepare_agg_ops<'a>(
                     slot_idx,
                 }
             }
+            AggKind::Avg {
+                proj_col,
+                input_type,
+                ..
+            } if matches!(slot.kind, SlotKind::AvgF64) => PreparedAggOp::AvgF64 {
+                src: open_prim_num_tile(tile_cols[*proj_col], input_type, input_type),
+                signed: !matches!(
+                    input_type,
+                    DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+                ),
+                off,
+                slot_idx,
+            },
             _ => PreparedAggOp::Fallback { agg, off, slot_idx },
         };
     }
@@ -990,6 +1111,9 @@ fn open_prim_num_tile<'a>(
             PreparedPrimitiveTile::U64(t) => PrimNumTile::U64(t.values, t.validity),
         };
     }
+    if let TileCol::RunEnd { bits, valid, ptype } = col {
+        return PrimNumTile::RunEnd { bits, valid, ptype };
+    }
     PrimNumTile::Fallback { col, in_dt, out_dt }
 }
 
@@ -1003,79 +1127,100 @@ const fn unsigned_input_mask(in_dt: &DataType) -> u64 {
     }
 }
 
+impl PrimNumTile<'_> {
+    /// Visits the engine slot bits of every valid row in `rows`, binding the
+    /// typed slice once: sign-extended when `unsigned_mask` is `None`,
+    /// otherwise masked to the unsigned input width.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] when a fallback column's array type does
+    /// not match its declared input type.
+    #[inline]
+    fn visit_bits(
+        &self,
+        rows: Range<usize>,
+        unsigned_mask: Option<u64>,
+        mut f: impl FnMut(u64),
+    ) -> DataFusionResult<()> {
+        let mask = unsigned_mask.unwrap_or(u64::MAX);
+        let signed = |x: i64| x.cast_unsigned() & mask;
+        match *self {
+            Self::I8(v, val) => visit_valid(v, val, rows, |x| signed(x.into()), f),
+            Self::I16(v, val) => visit_valid(v, val, rows, |x| signed(x.into()), f),
+            Self::I32(v, val) => visit_valid(v, val, rows, |x| signed(x.into()), f),
+            Self::I64(v, val) => visit_valid(v, val, rows, signed, f),
+            Self::U8(v, val) => visit_valid(v, val, rows, |x| u64::from(x) & mask, f),
+            Self::U16(v, val) => visit_valid(v, val, rows, |x| u64::from(x) & mask, f),
+            Self::U32(v, val) => visit_valid(v, val, rows, |x| u64::from(x) & mask, f),
+            Self::U64(v, val) => visit_valid(
+                v,
+                val,
+                rows,
+                |x| {
+                    unsigned_mask
+                        .map_or_else(|| i64::try_from(x).unwrap_or(0).cast_unsigned(), |m| x & m)
+                },
+                f,
+            ),
+            Self::RunEnd { bits, valid, .. } => {
+                for r in rows.filter(|&r| valid[r]) {
+                    f(bits[r] & mask);
+                }
+            }
+            Self::Fallback { col, in_dt, out_dt } => {
+                for r in rows {
+                    if let Some(b) = extract_numeric_slot_bits(&col, r, in_dt, out_dt)? {
+                        f(b);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Calls `f(conv(v))` for every valid value of `vals[rows]` without per-row
+/// type dispatch.
 #[inline]
-fn read_prim_signed_bits(src: &PrimNumTile<'_>, r: usize) -> DataFusionResult<Option<u64>> {
-    match src {
-        PrimNumTile::I8(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
-        }
-        PrimNumTile::I16(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
-        }
-        PrimNumTile::I32(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
-        }
-        PrimNumTile::I64(v, val) => Ok(tile_row_valid(*val, r).then(|| v[r].cast_unsigned())),
-        PrimNumTile::U8(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
-        }
-        PrimNumTile::U16(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
-        }
-        PrimNumTile::U32(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned()))
-        }
-        PrimNumTile::U64(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::try_from(v[r]).unwrap_or(0).cast_unsigned()))
-        }
-        PrimNumTile::Fallback { col, in_dt, out_dt } => {
-            extract_numeric_slot_bits(col, r, in_dt, out_dt)
+fn visit_valid<T: Copy>(
+    vals: &[T],
+    validity: TileValidity<'_>,
+    rows: Range<usize>,
+    conv: impl Fn(T) -> u64,
+    mut f: impl FnMut(u64),
+) {
+    match validity {
+        TileValidity::AllValid => vals[rows].iter().for_each(|&v| f(conv(v))),
+        TileValidity::AllNull => {}
+        TileValidity::Mask(m) => {
+            for (&v, &ok) in vals[rows.clone()].iter().zip(&m[rows]) {
+                if ok {
+                    f(conv(v));
+                }
+            }
         }
     }
 }
 
-#[inline]
-fn read_prim_unsigned_bits(
-    src: &PrimNumTile<'_>,
-    mask: u64,
-    r: usize,
-) -> DataFusionResult<Option<u64>> {
-    match src {
-        PrimNumTile::U8(v, val) => Ok(tile_row_valid(*val, r).then(|| u64::from(v[r]) & mask)),
-        PrimNumTile::U16(v, val) => Ok(tile_row_valid(*val, r).then(|| u64::from(v[r]) & mask)),
-        PrimNumTile::U32(v, val) => Ok(tile_row_valid(*val, r).then(|| u64::from(v[r]) & mask)),
-        PrimNumTile::U64(v, val) => Ok(tile_row_valid(*val, r).then(|| v[r] & mask)),
-        PrimNumTile::I8(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned() & mask))
-        }
-        PrimNumTile::I16(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned() & mask))
-        }
-        PrimNumTile::I32(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| i64::from(v[r]).cast_unsigned() & mask))
-        }
-        PrimNumTile::I64(v, val) => {
-            Ok(tile_row_valid(*val, r).then(|| v[r].cast_unsigned() & mask))
-        }
-        PrimNumTile::Fallback { col, in_dt, out_dt } => {
-            extract_numeric_slot_bits(col, r, in_dt, out_dt)
-        }
-    }
-}
-
+/// Encodes tile row `r` into the freshly zeroed carry record; value
+/// aggregates fold their single row onto the zeroed slot.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on aggregate extraction failure.
 #[inline]
 fn encode_prepared_agg_op(
-    desc: &RecordDesc,
+    inputs: &TileInputs<'_>,
     op: &PreparedAggOp<'_>,
     r: usize,
-    tile_cols: &[TileCol<'_>],
     rec: &mut [u64],
 ) -> DataFusionResult<()> {
+    let desc = &inputs.plan.record;
     match *op {
         PreparedAggOp::CountStar { off, slot_idx } => {
             rec[off] = 1;
             set_record_valid(desc, rec, slot_idx);
-            Ok(())
         }
         PreparedAggOp::CountValid {
             validity,
@@ -1084,53 +1229,13 @@ fn encode_prepared_agg_op(
         } => {
             rec[off] = u64::from(validity.is_valid(r));
             set_record_valid(desc, rec, slot_idx);
-            Ok(())
-        }
-        PreparedAggOp::SumI64 {
-            src, off, slot_idx, ..
-        } => {
-            if let Some(val) = read_prim_signed_bits(&src, r)? {
-                rec[off] = val;
-                set_record_valid(desc, rec, slot_idx);
-            }
-            Ok(())
-        }
-        PreparedAggOp::SumU64 {
-            src,
-            mask,
-            off,
-            slot_idx,
-            ..
-        } => {
-            if let Some(val) = read_prim_unsigned_bits(&src, mask, r)? {
-                rec[off] = val;
-                set_record_valid(desc, rec, slot_idx);
-            }
-            Ok(())
-        }
-        PreparedAggOp::ExtremumInt {
-            src,
-            unsigned,
-            mask,
-            off,
-            slot_idx,
-            ..
-        } => {
-            let val_opt = if unsigned {
-                read_prim_unsigned_bits(&src, mask, r)?
-            } else {
-                read_prim_signed_bits(&src, r)?
-            };
-            if let Some(val) = val_opt {
-                rec[off] = val;
-                set_record_valid(desc, rec, slot_idx);
-            }
-            Ok(())
         }
         PreparedAggOp::Fallback { agg, slot_idx, .. } => {
-            encode_agg_slot(desc, slot_idx, agg, r, tile_cols, rec)
+            return encode_agg_slot(desc, slot_idx, agg, r, inputs.tile_cols, rec);
         }
+        _ => return fold_op_range(inputs, op, r..r + 1, rec),
     }
+    Ok(())
 }
 
 /// Writes fixed-key words into `rec` and returns the ending word offset.
@@ -1221,96 +1326,157 @@ fn write_str_key_words(
     Ok(())
 }
 
-/// Folds tile row `r` aggregates directly into the active `carry_rec` record.
-fn fold_aggs_into_carry(
+/// Folds tile rows `rows` of every prepared aggregate into the open carry record.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on aggregate extraction failure.
+fn fold_aggs_range(
     inputs: &TileInputs<'_>,
-    r: usize,
+    rows: Range<usize>,
     carry_rec: &mut [u64],
 ) -> DataFusionResult<()> {
+    if !rows.is_empty() {
+        for op in inputs.agg_ops {
+            fold_op_range(inputs, op, rows.clone(), carry_rec)?;
+        }
+    }
+    Ok(())
+}
+
+/// Folds tile rows `rows` of one prepared aggregate into `rec`, binding typed
+/// slices once and accumulating in local registers before one slot write.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on aggregate extraction failure.
+fn fold_op_range(
+    inputs: &TileInputs<'_>,
+    op: &PreparedAggOp<'_>,
+    rows: Range<usize>,
+    rec: &mut [u64],
+) -> DataFusionResult<()> {
     let desc = &inputs.plan.record;
-    for op in inputs.agg_ops {
-        match *op {
-            PreparedAggOp::CountStar { off, .. } => {
-                carry_rec[off] = carry_rec[off].wrapping_add(1);
-            }
-            PreparedAggOp::CountValid { validity, off, .. } => {
-                if validity.is_valid(r) {
-                    carry_rec[off] = carry_rec[off].wrapping_add(1);
-                }
-            }
-            PreparedAggOp::SumI64 {
-                src,
-                off,
-                slot_idx,
-                has_val,
-            } => {
-                if let Some(val) = read_prim_signed_bits(&src, r)? {
-                    if has_val && !record_valid(desc, carry_rec, slot_idx) {
-                        carry_rec[off] = val;
-                        set_record_valid(desc, carry_rec, slot_idx);
-                    } else {
-                        let cur = carry_rec[off].cast_signed();
-                        carry_rec[off] = cur.wrapping_add(val.cast_signed()).cast_unsigned();
-                        if has_val {
-                            set_record_valid(desc, carry_rec, slot_idx);
-                        }
-                    }
-                }
-            }
-            PreparedAggOp::SumU64 {
-                src,
-                mask,
-                off,
-                slot_idx,
-                has_val,
-            } => {
-                if let Some(val) = read_prim_unsigned_bits(&src, mask, r)? {
-                    if has_val && !record_valid(desc, carry_rec, slot_idx) {
-                        carry_rec[off] = val;
-                        set_record_valid(desc, carry_rec, slot_idx);
-                    } else {
-                        carry_rec[off] = carry_rec[off].wrapping_add(val);
-                        if has_val {
-                            set_record_valid(desc, carry_rec, slot_idx);
-                        }
-                    }
-                }
-            }
-            PreparedAggOp::ExtremumInt {
-                src,
-                unsigned,
-                mask,
-                kind,
-                off,
-                slot_idx,
-            } => {
-                let val_opt = if unsigned {
-                    read_prim_unsigned_bits(&src, mask, r)?
-                } else {
-                    read_prim_signed_bits(&src, r)?
-                };
-                if let Some(val) = val_opt {
-                    let take = if record_valid(desc, carry_rec, slot_idx) {
-                        match kind {
-                            SlotKind::MinI64 => val.cast_signed() < carry_rec[off].cast_signed(),
-                            SlotKind::MaxI64 => val.cast_signed() > carry_rec[off].cast_signed(),
-                            SlotKind::MinU64 => val < carry_rec[off],
-                            SlotKind::MaxU64 => val > carry_rec[off],
-                            _ => false,
-                        }
-                    } else {
-                        true
-                    };
-                    if take {
-                        carry_rec[off] = val;
-                    }
-                    set_record_valid(desc, carry_rec, slot_idx);
-                }
-            }
-            PreparedAggOp::Fallback { agg, slot_idx, off } => {
-                fold_fallback_agg_into_carry(inputs, agg, slot_idx, off, r, carry_rec)?;
+    match *op {
+        PreparedAggOp::CountStar { off, .. } => {
+            rec[off] = rec[off].wrapping_add(rows.len() as u64);
+        }
+        PreparedAggOp::CountValid { validity, off, .. } => {
+            rec[off] = rec[off].wrapping_add(validity.count(rows));
+        }
+        PreparedAggOp::SumI64 { src, off, slot_idx }
+        | PreparedAggOp::SumU64 {
+            src, off, slot_idx, ..
+        } => {
+            let mask = match *op {
+                PreparedAggOp::SumU64 { mask, .. } => Some(mask),
+                _ => None,
+            };
+            let (mut acc, mut any) = (rec[off], false);
+            src.visit_bits(rows, mask, |v| {
+                acc = acc.wrapping_add(v);
+                any = true;
+            })?;
+            rec[off] = acc;
+            if any {
+                set_record_valid(desc, rec, slot_idx);
             }
         }
+        PreparedAggOp::ExtremumInt {
+            src,
+            unsigned,
+            mask,
+            kind,
+            off,
+            slot_idx,
+        } => {
+            let (mut cur, mut valid) = (rec[off], record_valid(desc, rec, slot_idx));
+            src.visit_bits(rows, unsigned.then_some(mask), |v| {
+                let better = match kind {
+                    SlotKind::MinI64 => v.cast_signed() < cur.cast_signed(),
+                    SlotKind::MaxI64 => v.cast_signed() > cur.cast_signed(),
+                    SlotKind::MinU64 => v < cur,
+                    SlotKind::MaxU64 => v > cur,
+                    _ => false,
+                };
+                if !valid || better {
+                    cur = v;
+                }
+                valid = true;
+            })?;
+            rec[off] = cur;
+            if valid {
+                set_record_valid(desc, rec, slot_idx);
+            }
+        }
+        PreparedAggOp::AvgF64 {
+            src,
+            signed,
+            off,
+            slot_idx,
+        } => fold_avg_range(desc, src, signed, (off, slot_idx), rows, rec)?,
+        PreparedAggOp::Fallback { agg, slot_idx, off } => {
+            for r in rows {
+                fold_fallback_agg_into_carry(inputs, agg, slot_idx, off, r, rec)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Folds `rows` of `src` into one `AvgF64` `[sum, count]` slot at
+/// `(off, slot_idx)` in local `f64`/`u64` registers, preserving the per-row
+/// sequential `f64` addition order.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on fallback extraction failure.
+#[inline]
+fn fold_avg_range(
+    desc: &RecordDesc,
+    src: PrimNumTile<'_>,
+    signed: bool,
+    (off, slot_idx): (usize, usize),
+    rows: Range<usize>,
+    rec: &mut [u64],
+) -> DataFusionResult<()> {
+    let mut seen = record_valid(desc, rec, slot_idx);
+    let (mut sum, mut n) = (f64::from_bits(rec[off]), rec[off + 1]);
+    let mut add = |f: f64| {
+        sum = if seen { sum + f } else { f };
+        n = n.wrapping_add(1);
+        seen = true;
+    };
+    match src {
+        PrimNumTile::RunEnd { bits, valid, ptype } => {
+            #[cfg(test)]
+            TYPED_AVG_TILE_ROWS.fetch_add(rows.len(), AtomicOrdering::Relaxed);
+            for r in rows.filter(|&r| valid[r]) {
+                add(run_end_f64(bits[r], ptype));
+            }
+        }
+        PrimNumTile::Fallback { col, in_dt, .. } => {
+            for r in rows {
+                if let Some(f) = extract_f64_value(&col, r, in_dt)? {
+                    add(f);
+                }
+            }
+        }
+        typed if signed => {
+            #[cfg(test)]
+            TYPED_AVG_TILE_ROWS.fetch_add(rows.len(), AtomicOrdering::Relaxed);
+            typed.visit_bits(rows, None, |v| add(v.cast_signed() as f64))?;
+        }
+        typed => {
+            #[cfg(test)]
+            TYPED_AVG_TILE_ROWS.fetch_add(rows.len(), AtomicOrdering::Relaxed);
+            typed.visit_bits(rows, Some(u64::MAX), |v| add(v as f64))?;
+        }
+    }
+    if seen {
+        rec[off] = sum.to_bits();
+        rec[off + 1] = n;
+        set_record_valid(desc, rec, slot_idx);
     }
     Ok(())
 }
@@ -1744,7 +1910,7 @@ pub(super) fn decode_run_end_tile(
     src: (&PrimitiveArray, &PrimitiveArray, &Mask, usize),
     rows: std::ops::Range<usize>,
     ancestor_valid: &[bool],
-    buf: &mut RunEndTileBuf,
+    buf: &mut DenseTileBuf,
 ) -> DataFusionResult<()> {
     let (ends, values, values_validity, span_offset) = src;
     let ptype = values.ptype();
@@ -1754,6 +1920,8 @@ pub(super) fn decode_run_end_tile(
         ));
     }
     let tile_len = rows.len();
+    buf.try_ensure_bits()?;
+    let bits_out = buf.bits.as_deref_mut().expect("bits initialized");
     buf.valid[..tile_len].fill(false);
     let mut pos = 0_usize;
     let mut err: Option<DataFusionError> = None;
@@ -1770,7 +1938,7 @@ pub(super) fn decode_run_end_tile(
                 match read_run_end_bits(values, run_idx) {
                     Ok(bits) => {
                         buf.valid[pos..end].fill(true);
-                        buf.bits[pos..end].fill(bits);
+                        bits_out[pos..end].fill(bits);
                     }
                     Err(e) => err = Some(e),
                 }
@@ -2151,14 +2319,7 @@ pub(super) fn extract_f64_value(
             }
             _ => prim_tile_i64(tile, r).unwrap_or(0) as f64,
         },
-        TileCol::RunEnd { bits, ptype, .. } => match ptype {
-            PType::F32 => f64::from(f32::from_bits(
-                u32::try_from(bits[r] & 0xffff_ffff).unwrap_or(0),
-            )),
-            PType::F64 => f64::from_bits(bits[r]),
-            PType::U8 | PType::U16 | PType::U32 | PType::U64 => bits[r] as f64,
-            _ => (bits[r].cast_signed()) as f64,
-        },
+        TileCol::RunEnd { bits, ptype, .. } => run_end_f64(bits[r], *ptype),
         TileCol::Constant { scalar, .. } => constant_scalar_f64(scalar)?,
         TileCol::Arrow { arr, offset, .. } => extract_arrow_f64(*arr, *offset + r, in_dt)?,
         TileCol::Dict { .. } => {
@@ -2168,6 +2329,19 @@ pub(super) fn extract_f64_value(
         }
     };
     Ok(Some(val))
+}
+
+/// Converts one [`TileCol::RunEnd`] value's bits to `f64` according to `ptype`.
+#[inline]
+fn run_end_f64(bits: u64, ptype: PType) -> f64 {
+    match ptype {
+        PType::F32 => f64::from(f32::from_bits(
+            u32::try_from(bits & 0xffff_ffff).unwrap_or(0),
+        )),
+        PType::F64 => f64::from_bits(bits),
+        PType::U8 | PType::U16 | PType::U32 | PType::U64 => bits as f64,
+        _ => bits.cast_signed() as f64,
+    }
 }
 
 fn extract_arrow_i64(arr: &dyn Array, row: usize, dt: &DataType) -> DataFusionResult<i64> {

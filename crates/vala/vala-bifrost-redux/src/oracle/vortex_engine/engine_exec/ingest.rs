@@ -24,6 +24,7 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, Nullability, PType};
+use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex::session::VortexSession;
@@ -59,13 +60,13 @@ use crate::oracle::vortex_scan::prepared_lanes::dict::{
     PreparedDictLane, open_prepared_dict_lane_and_part,
 };
 use crate::oracle::vortex_scan::prepared_lanes::{
-    PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS,
+    PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS,
 };
 use crate::oracle::vortex_scan::{LiveScanRangeOpener, PreparedDecodeLane};
 
 use super::EngineAggPlan;
 use super::tile_ingest::{
-    CarryKey, RunEndTileBuf, TileCol, TileIngestBuffers, TileSink, decode_run_end_tile,
+    CarryKey, DenseTileBuf, TileCol, TileIngestBuffers, TileSink, decode_run_end_tile,
     push_decoded_tile_fast,
 };
 #[cfg(test)]
@@ -628,7 +629,7 @@ impl WorkerLaunchCtx {
             shared_eval: Arc::clone(&self.shared_eval),
             eval_cache: DictEvalCache::default(),
             run_end_cache: WorkerRunEndCache::new(&self.pool),
-            run_end_bufs: (0..col_count).map(|_| None).collect(),
+            dense_bufs: (0..col_count).map(|_| None).collect(),
             prepared_lanes: (0..self.spec.needed_scan_cols.len())
                 .map(|_| PreparedDecodeLane::new())
                 .collect(),
@@ -644,6 +645,7 @@ impl WorkerLaunchCtx {
                 scratch_valid: Vec::new(),
                 hashes: 0,
                 fallback_rows: 0,
+                short_runs: false,
             },
             rows: 0,
             segments: 0,
@@ -851,7 +853,7 @@ struct EngineWorkerState {
     shared_eval: Arc<SharedDictEvalRegistry>,
     eval_cache: DictEvalCache,
     run_end_cache: WorkerRunEndCache,
-    run_end_bufs: Vec<Option<RunEndTileBuf>>,
+    dense_bufs: Vec<Option<DenseTileBuf>>,
     prepared_lanes: Vec<PreparedDecodeLane>,
     text_res: FusedReservation,
     col_storages: Vec<Option<PreparedLaneStorage>>,
@@ -1267,7 +1269,7 @@ impl EngineWorkerState {
         };
         let tile_len = rows.len();
         let mut storages_vec = std::mem::take(&mut self.col_storages);
-        let mut run_end_bufs_vec = std::mem::take(&mut self.run_end_bufs);
+        let mut dense_bufs_vec = std::mem::take(&mut self.dense_bufs);
         let mut stack_cols = [DUMMY_TILE_COL; 16];
         let mut heap_cols = if cols.len() > stack_cols.len() {
             vec![DUMMY_TILE_COL; cols.len()]
@@ -1282,10 +1284,17 @@ impl EngineWorkerState {
         let mut open_res = Ok(());
         for (idx, (col, (storage_opt, re_buf_opt))) in cols
             .iter()
-            .zip(storages_vec.iter_mut().zip(run_end_bufs_vec.iter_mut()))
+            .zip(storages_vec.iter_mut().zip(dense_bufs_vec.iter_mut()))
             .enumerate()
         {
-            match open_tile_col(col, rows.clone(), ancestor_valid, storage_opt, re_buf_opt) {
+            match open_tile_col(
+                col,
+                rows.clone(),
+                ancestor_valid,
+                storage_opt,
+                re_buf_opt,
+                Some(&self.pool),
+            ) {
                 Ok(tc) => tile_cols_buf[idx] = tc,
                 Err(e) => {
                     open_res = Err(e);
@@ -1306,19 +1315,20 @@ impl EngineWorkerState {
             Err(e) => Err(e),
         };
         self.col_storages = storages_vec;
-        self.run_end_bufs = run_end_bufs_vec;
+        self.dense_bufs = dense_bufs_vec;
         res
     }
 }
 
-/// Decodes one [`SpanCol`] range into a borrowed [`TileCol`], lazily allocating
-/// `storage_opt` or `re_buf_opt` on demand.
+/// Decodes one [`SpanCol`] range into a borrowed [`TileCol`], lazily admitting
+/// and allocating `storage_opt` or `re_buf_opt` on demand against `pool`.
 fn open_tile_col<'a>(
     col: &'a SpanCol,
     rows: std::ops::Range<usize>,
     ancestor_valid: &'a [bool],
     storage_opt: &'a mut Option<PreparedLaneStorage>,
-    re_buf_opt: &'a mut Option<RunEndTileBuf>,
+    re_buf_opt: &'a mut Option<DenseTileBuf>,
+    pool: Option<&Arc<dyn MemoryPool>>,
 ) -> DataFusionResult<TileCol<'a>> {
     let tile_len = rows.len();
     match col {
@@ -1337,15 +1347,19 @@ fn open_tile_col<'a>(
             values_validity,
             offset,
         } => {
-            let re_buf = re_buf_opt.get_or_insert_with(RunEndTileBuf::default);
+            let re_buf = match re_buf_opt {
+                Some(b) => b,
+                None => re_buf_opt.insert(DenseTileBuf::try_new_valid(pool)?),
+            };
             decode_run_end_tile(
                 (ends, values, values_validity, *offset),
                 rows,
                 ancestor_valid,
                 re_buf,
             )?;
+            let bits = re_buf.bits.as_deref().expect("RunEnd bits initialized");
             Ok(TileCol::RunEnd {
-                bits: &re_buf.bits[..tile_len],
+                bits: &bits[..tile_len],
                 valid: &re_buf.valid[..tile_len],
                 ptype: values.ptype(),
             })
@@ -1367,12 +1381,115 @@ fn open_tile_col<'a>(
                 })
                 .map_err(|e| DataFusionError::External(Box::new(e)))
         }
-        SpanCol::Arrow(arr) => Ok(TileCol::Arrow {
-            arr: arr.as_ref(),
-            offset: rows.start,
-            ancestor_valid,
-        }),
+        SpanCol::Arrow(arr) => {
+            let arr = arr.as_ref();
+            Ok(
+                bind_arrow_int_tile_in(arr, rows.clone(), ancestor_valid, re_buf_opt, pool)?
+                    .map_or(
+                        TileCol::Arrow {
+                            arr,
+                            offset: rows.start,
+                            ancestor_valid,
+                        },
+                        TileCol::Primitive,
+                    ),
+            )
+        }
     }
+}
+
+/// Borrowed inputs for [`bind_arrow_tile`].
+struct ArrowTileBindCtx<'a, 'b> {
+    arr: &'a dyn arrow::array::Array,
+    rows: std::ops::Range<usize>,
+    ancestor_valid: &'b [bool],
+    re_buf_opt: &'a mut Option<DenseTileBuf>,
+    pool: Option<&'b Arc<dyn MemoryPool>>,
+}
+
+/// Binds one tile of a plain Arrow integer array as a typed prepared tile that
+/// borrows the Arrow values zero-copy, admitting any 1 KiB validity mask against
+/// `pool` without allocating the 8 KiB `RunEnd` value buffer.
+fn bind_arrow_int_tile_in<'a>(
+    arr: &'a dyn arrow::array::Array,
+    rows: std::ops::Range<usize>,
+    ancestor_valid: &[bool],
+    re_buf_opt: &'a mut Option<DenseTileBuf>,
+    pool: Option<&Arc<dyn MemoryPool>>,
+) -> DataFusionResult<Option<PreparedPrimitiveTile<'a>>> {
+    use arrow::datatypes::{
+        Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
+    let cx = ArrowTileBindCtx {
+        arr,
+        rows,
+        ancestor_valid,
+        re_buf_opt,
+        pool,
+    };
+    Ok(match arr.data_type() {
+        DataType::Int8 => bind_arrow_tile::<Int8Type>(cx)?.map(PreparedPrimitiveTile::I8),
+        DataType::Int16 => bind_arrow_tile::<Int16Type>(cx)?.map(PreparedPrimitiveTile::I16),
+        DataType::Int32 => bind_arrow_tile::<Int32Type>(cx)?.map(PreparedPrimitiveTile::I32),
+        DataType::Int64 => bind_arrow_tile::<Int64Type>(cx)?.map(PreparedPrimitiveTile::I64),
+        DataType::UInt8 => bind_arrow_tile::<UInt8Type>(cx)?.map(PreparedPrimitiveTile::U8),
+        DataType::UInt16 => bind_arrow_tile::<UInt16Type>(cx)?.map(PreparedPrimitiveTile::U16),
+        DataType::UInt32 => bind_arrow_tile::<UInt32Type>(cx)?.map(PreparedPrimitiveTile::U32),
+        DataType::UInt64 => bind_arrow_tile::<UInt64Type>(cx)?.map(PreparedPrimitiveTile::U64),
+        _ => None,
+    })
+}
+
+/// Test-only unbounded wrapper for [`bind_arrow_int_tile_in`].
+#[cfg(test)]
+fn bind_arrow_int_tile<'a>(
+    arr: &'a dyn arrow::array::Array,
+    rows: std::ops::Range<usize>,
+    ancestor_valid: &[bool],
+    re_buf_opt: &'a mut Option<DenseTileBuf>,
+) -> Option<PreparedPrimitiveTile<'a>> {
+    bind_arrow_int_tile_in(arr, rows, ancestor_valid, re_buf_opt, None)
+        .expect("unbounded test arrow tile bind")
+}
+
+/// Borrows `rows` of an Arrow primitive array as a [`PrimitiveTile`] whose
+/// validity is the conjunction of the Arrow null buffer and `ancestor_valid`.
+/// Returns `Ok(None)` when `arr` is not a `PrimitiveArray<T>`.
+fn bind_arrow_tile<'a, T: arrow::datatypes::ArrowPrimitiveType>(
+    cx: ArrowTileBindCtx<'a, '_>,
+) -> DataFusionResult<Option<PrimitiveTile<'a, T::Native>>> {
+    use arrow::array::{Array as _, AsArray as _};
+    let ArrowTileBindCtx {
+        arr,
+        rows,
+        ancestor_valid,
+        re_buf_opt,
+        pool,
+    } = cx;
+    let Some(prim) = arr.as_primitive_opt::<T>() else {
+        return Ok(None);
+    };
+    let values = &prim.values()[rows.clone()];
+    let nulls = prim
+        .nulls()
+        .filter(|n| n.slice(rows.start, rows.len()).null_count() > 0);
+    if nulls.is_none() && ancestor_valid.iter().all(|v| *v) {
+        return Ok(Some(PrimitiveTile {
+            values,
+            validity: TileValidity::AllValid,
+        }));
+    }
+    let buf = match re_buf_opt {
+        Some(b) => b,
+        None => re_buf_opt.insert(DenseTileBuf::try_new_valid(pool)?),
+    };
+    for (i, (dst, anc)) in buf.valid.iter_mut().zip(ancestor_valid).enumerate() {
+        *dst = *anc && nulls.is_none_or(|n| n.is_valid(rows.start + i));
+    }
+    Ok(Some(PrimitiveTile {
+        values,
+        validity: TileValidity::Mask(&buf.valid[..rows.len()]),
+    }))
 }
 
 /// Tries to adapt a non-string [`VortexColumn`] directly to [`SpanCol`]
@@ -1602,10 +1719,10 @@ mod t1_phase_tests {
         let view = ree.as_opt::<RunEnd>().expect("view");
         let (e1, v1, m1, h1) = cache.get_or_decode(&view, &mut ctx).expect("d1");
         assert!(!h1 && cache.get_or_decode(&view, &mut ctx).expect("d2").3);
-        let (mut buf, anc) = (RunEndTileBuf::default(), [true; 4]);
+        let (mut buf, anc) = (DenseTileBuf::default(), [true; 4]);
         decode_run_end_tile((&e1, &v1, &m1, 2), 0..4, &anc, &mut buf).expect("tile");
         let tile = TileCol::RunEnd {
-            bits: &buf.bits[..4],
+            bits: &buf.bits.as_deref().expect("RunEnd bits")[..4],
             valid: &buf.valid[..4],
             ptype: PType::I32,
         };
@@ -1830,51 +1947,39 @@ mod t1_phase_tests {
         (p_id, p_val, dict_lane, text_part)
     }
 
-    #[test]
-    fn register_ingest_tile_collapses_dict_nulls_empty_and_riders() {
+    /// Pushes `tiles` (`(columns, rows)`) through one carry and `T1`, forcing
+    /// `short_runs` before each tile when `force_rows` is set, and returns the
+    /// sorted drained records.
+    fn ingest_tiles_sorted(
+        (plan, aggs): (&EngineAggPlan, &[AggKind]),
+        tiles: &[(Vec<TileCol<'_>>, usize)],
+        force_rows: Option<bool>,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> Vec<Vec<u64>> {
         use crate::oracle::engine::owner::PartitionInput as _;
-        use crate::oracle::engine::record_valid;
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use std::ops::ControlFlow;
         use vortex::array::VortexSessionExecute as _;
-        let vx_session = crate::oracle::vortex_scan::oracle_vortex_session();
-        let mut ctx = vx_session.create_execution_ctx();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        let (plan, aggs) = build_register_tile_test_plan();
-        let cancel = CancellationToken::new();
-        let (p_id, p_val, dict_lane, text_part) =
-            open_register_tile_sources(&plan, &pool, &cancel, &vx_session, &mut ctx);
-        let (mut s0, mut s1, mut s2) = (
-            PreparedLaneStorage::new_unpooled(),
-            PreparedLaneStorage::new_unpooled(),
-            PreparedLaneStorage::new_unpooled(),
-        );
-        let tile_cols = vec![
-            TileCol::Primitive(p_id.decode_tile(0..5, &mut s0).expect("t0")),
-            TileCol::Dict {
-                tile: dict_lane.decode_codes_tile(0..5, &mut s1).expect("t1"),
-                lane: &dict_lane,
-                part_id: 0,
-            },
-            TileCol::Primitive(p_val.decode_tile(0..5, &mut s2).expect("t2")),
-        ];
-        let phase_plan =
-            T1Plan::plan_phase(&plan.record, 5, 3, 1, 1 << 26, MachineFacts::reference())
-                .expect("phase");
-        let mut t1_storage = vec![0_u64; phase_plan.worker_storage_bytes / 8];
-        let mut t1 = T1::try_open(&mut t1_storage, &plan.record, phase_plan.t1_plan).expect("t1");
+        let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+        let rows = tiles.iter().map(|t| t.1 as u64).sum::<u64>().max(1);
+        let phase = T1Plan::plan_phase(
+            &plan.record,
+            rows,
+            rows,
+            1,
+            1 << 26,
+            MachineFacts::reference(),
+        )
+        .expect("phase");
+        let mut t1_storage = vec![0_u64; phase.worker_storage_bytes / 8];
+        let mut t1 = T1::try_open(&mut t1_storage, &plan.record, phase.t1_plan).expect("t1");
         let mut store = crate::oracle::engine::block_store::BlockStore::new(
-            1_usize << phase_plan.common_pbits,
+            1_usize << phase.common_pbits,
             plan.record.words(),
-            TrackedReservation::new("test_store", &pool),
+            TrackedReservation::new("test_store", pool),
         )
         .expect("store");
-        let mut text_reg = WorkerTextRegistry::new(0);
-        let _ = text_reg.push_part(text_part).expect("part");
         let mut bufs = TileIngestBuffers {
-            dict_cache: DictValuesCache::new(&pool),
-            text_reg,
+            dict_cache: DictValuesCache::new(pool),
+            text_reg: WorkerTextRegistry::new(0),
             carry_rec: vec![0_u64; plan.record.words()],
             carry_key: CarryKey::default(),
             carry_open: false,
@@ -1882,39 +1987,295 @@ mod t1_phase_tests {
             scratch_valid: Vec::new(),
             hashes: 0,
             fallback_rows: 0,
+            short_runs: false,
         };
-        push_decoded_tile_fast(
-            &plan,
-            &aggs,
-            &tile_cols,
-            5,
-            &mut bufs,
-            &mut ctx,
-            TileSink {
+        for (cols, len) in tiles {
+            bufs.short_runs = force_rows.unwrap_or(bufs.short_runs);
+            let sink = TileSink {
                 t1: &mut t1,
                 store: &mut store,
-            },
-        )
-        .expect("push tile");
-        assert!(bufs.carry_open);
-        t1.push(&bufs.carry_rec, &mut store).expect("flush carry");
-        t1.flush_and_drain_with_cancel(&mut store, &cancel)
+            };
+            push_decoded_tile_fast(plan, aggs, cols, *len, &mut bufs, &mut ctx, sink)
+                .expect("push");
+        }
+        if bufs.carry_open {
+            t1.push(&bufs.carry_rec, &mut store).expect("flush carry");
+        }
+        t1.flush_and_drain_with_cancel(&mut store, &CancellationToken::new())
             .expect("drain");
-        let mut seen = 0_usize;
-        for part in 0..u32::try_from(1_usize << phase_plan.common_pbits).expect("p") {
+        let mut recs = Vec::new();
+        for part in 0..u32::try_from(1_usize << phase.common_pbits).expect("p") {
             store
                 .visit_partition(part, &mut |span| {
-                    for rec in span.chunks_exact(plan.record.words()) {
-                        seen += 1;
-                        assert!(record_valid(&plan.record, rec, 0));
-                    }
-                    Ok(ControlFlow::Continue(()))
+                    recs.extend(span.chunks_exact(plan.record.words()).map(<[u64]>::to_vec));
+                    Ok(std::ops::ControlFlow::Continue(()))
                 })
                 .expect("visit");
         }
-        assert_eq!(seen, 3);
-        drop((store, bufs, dict_lane));
+        recs.sort_unstable();
+        recs
+    }
+
+    #[test]
+    fn register_ingest_tile_collapses_dict_nulls_empty_and_riders() {
+        use crate::oracle::engine::record_valid;
+        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use vortex::array::VortexSessionExecute as _;
+        let vx_session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let (plan, aggs) = build_register_tile_test_plan();
+        let cancel = CancellationToken::new();
+        let (p_id, p_val, dict_lane, _text_part) =
+            open_register_tile_sources(&plan, &pool, &cancel, &vx_session, &mut ctx);
+        let mut st: Vec<_> = (0..3)
+            .map(|_| PreparedLaneStorage::new_unpooled())
+            .collect();
+        let [s0, s1, s2] = st.as_mut_slice() else {
+            panic!("three storages");
+        };
+        let tile_cols = vec![
+            TileCol::Primitive(p_id.decode_tile(0..5, s0).expect("t0")),
+            TileCol::Dict {
+                tile: dict_lane.decode_codes_tile(0..5, s1).expect("t1"),
+                lane: &dict_lane,
+                part_id: 0,
+            },
+            TileCol::Primitive(p_val.decode_tile(0..5, s2).expect("t2")),
+        ];
+        let recs = ingest_tiles_sorted((&plan, &aggs), &[(tile_cols, 5)], None, &pool);
+        assert_eq!(recs.len(), 3);
+        assert!(recs.iter().all(|rec| record_valid(&plan.record, rec, 0)));
+        drop((st, dict_lane));
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Builds a `FixedU64` plan over an `Int64` key (proj col 0) with
+    /// `COUNT(*)`, `COUNT`, `SUM` and `AVG` over an `Int64` value (proj col 1)
+    /// and a `Float64` `SUM` (proj col 2) that takes the generic prepared op.
+    fn build_numeric_tile_test_plan() -> (EngineAggPlan, Vec<AggKind>) {
+        use crate::oracle::vortex_engine::engine_exec::FingerprintKeys;
+        use crate::oracle::vortex_engine::key_layout::FixedKeySchema;
+        let schema =
+            FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false).expect("fixed");
+        let slots = [
+            SlotKind::Count,
+            SlotKind::Count,
+            SlotKind::SumI64,
+            SlotKind::AvgF64,
+            SlotKind::SumF64,
+        ];
+        let plan = EngineAggPlan {
+            layout: KeyLayout::FixedU64(schema),
+            fp_keys: FingerprintKeys::process(),
+            fixed_words: 1,
+            str_proj_col: None,
+            str_rep_slot_idx: None,
+            agg_slot_indices: vec![0, 1, 2, 3, 4],
+            record: RecordDesc::try_new(1, 1, &slots, Some(0), true).expect("desc"),
+        };
+        let sum = |proj_col, dt: DataType| AggKind::Sum {
+            proj_col,
+            input_type: dt.clone(),
+            output_type: dt,
+            input_nullable: true,
+        };
+        let aggs = vec![
+            AggKind::CountStar,
+            AggKind::Count {
+                proj_col: 1,
+                input_type: DataType::Int64,
+            },
+            sum(1, DataType::Int64),
+            AggKind::Avg {
+                proj_col: 1,
+                input_type: DataType::Int64,
+                input_nullable: true,
+            },
+            sum(2, DataType::Float64),
+        ];
+        (plan, aggs)
+    }
+
+    #[test]
+    fn typed_tile_folds_match_generic_across_key_shapes_tiles_and_overflow() {
+        use arrow::array::{Float64Array, Int64Array};
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let (plan, aggs) = build_numeric_tile_test_plan();
+        let n = 2500_i64;
+        let vals: Vec<Option<i64>> = (0..n)
+            .map(|r| (r % 7 != 0).then_some(if r % 11 == 0 { i64::MAX - r } else { r - 1000 }))
+            .collect();
+        let v_arrow = Int64Array::from(vals.clone());
+        let f_arrow = Float64Array::from_iter((0..n).map(|r| (r % 5 != 0).then_some(r as f64)));
+        let all_valid = vec![true; 1024];
+        let ranges = [0..1024_usize, 1024..1500, 1500..2500];
+        let key_fns: [fn(i64) -> i64; 4] = [|_| 3, |r| r / 300, |r| (r * 7919) % 1009, |r| r % 2];
+        for key_of in key_fns {
+            let k_arrow = Int64Array::from_iter_values((0..n).map(key_of));
+            let run = |typed: bool, force: Option<bool>| {
+                let mut bufs: Vec<Option<DenseTileBuf>> = (0..6).map(|_| None).collect();
+                let mut tiles: Vec<_> = ranges
+                    .iter()
+                    .zip(bufs.as_chunks_mut::<2>().0)
+                    .map(|(rows, [kb, vb])| {
+                        let anc = &all_valid[..rows.len()];
+                        let bind = |arr, buf| {
+                            TileCol::Primitive(
+                                bind_arrow_int_tile(arr, rows.clone(), anc, buf).expect("int"),
+                            )
+                        };
+                        let generic = |arr| TileCol::Arrow {
+                            arr,
+                            offset: rows.start,
+                            ancestor_valid: anc,
+                        };
+                        let v = if typed {
+                            bind(&v_arrow, vb)
+                        } else {
+                            generic(&v_arrow)
+                        };
+                        (vec![bind(&k_arrow, kb), v, generic(&f_arrow)], rows.len())
+                    })
+                    .collect();
+                tiles.push((Vec::new(), 0));
+                ingest_tiles_sorted((&plan, &aggs), &tiles, force, &pool)
+            };
+            // Adaptive, forced per-row, and forced run-collapse modes.
+            for force in [None, Some(true), Some(false)] {
+                assert_eq!(run(true, force), run(false, force));
+            }
+            let typed = run(true, None);
+            let total = |slot: usize| {
+                let off = plan.record.slots[slot].offset;
+                typed
+                    .iter()
+                    .fold(0_u64, |acc, rec| acc.wrapping_add(rec[off]))
+            };
+            assert_eq!(total(0), 2500);
+            assert_eq!(total(1), vals.iter().flatten().count() as u64);
+            let sum = vals
+                .iter()
+                .flatten()
+                .fold(0_i64, |acc, v| acc.wrapping_add(*v));
+            assert_eq!(total(2), sum.cast_unsigned());
+        }
+    }
+
+    #[test]
+    fn arrow_byte_length_tile_binds_typed_and_folds_avg() {
+        use crate::oracle::engine::record_valid;
+        use arrow::array::{Float64Array, Int32Array, Int64Array};
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        // Byte lengths of "", "ascii", a 3-char CJK string, one emoji, a NULL
+        // URL, and a row whose ancestor struct is NULL.
+        let lens = Int32Array::from(vec![Some(0), Some(5), Some(9), Some(4), None, Some(7)]);
+        let anc = [true, true, true, true, true, false];
+        let (mut buf, mut all_buf) = (None, None);
+        let bound = bind_arrow_int_tile(&lens, 0..6, &anc, &mut buf).expect("typed");
+        let PreparedPrimitiveTile::I32(t) = bound else {
+            panic!("i32 tile")
+        };
+        assert!(std::ptr::eq(t.values.as_ptr(), lens.values().as_ptr()));
+        let mask = [true, true, true, true, false, false];
+        assert_eq!(t.validity, TileValidity::Mask(&mask));
+        let all = bind_arrow_int_tile(&lens, 0..4, &anc[..4], &mut all_buf).expect("typed");
+        assert!(
+            matches!(all, PreparedPrimitiveTile::I32(t) if t.validity == TileValidity::AllValid)
+        );
+        assert!(all_buf.is_none());
+        let floats = Float64Array::from(vec![1.0; 6]);
+        assert!(bind_arrow_int_tile(&floats, 0..6, &anc, &mut None).is_none());
+        let (plan, aggs) = build_numeric_tile_test_plan();
+        let keys = Int64Array::from(vec![1_i64; 6]);
+        let (mut kb, mut vb) = (None, None);
+        let k = bind_arrow_int_tile(&keys, 0..6, &[true; 6], &mut kb).expect("k");
+        let v = bind_arrow_int_tile(&lens, 0..6, &anc, &mut vb).expect("v");
+        let f = TileCol::Arrow {
+            arr: &floats,
+            offset: 0,
+            ancestor_valid: &anc,
+        };
+        let cols = vec![TileCol::Primitive(k), TileCol::Primitive(v), f];
+        let recs = ingest_tiles_sorted((&plan, &aggs), &[(cols, 6)], None, &pool);
+        let [rec] = recs.as_slice() else {
+            panic!("one group")
+        };
+        let slot = |i: usize| plan.record.slots[i].offset;
+        assert_eq!((rec[slot(0)], rec[slot(1)], rec[slot(2)]), (6, 4, 18));
+        assert_eq!((f64::from_bits(rec[slot(3)]), rec[slot(3) + 1]), (18.0, 4));
+        assert!(record_valid(&plan.record, rec, 3));
+    }
+
+    #[test]
+    fn equal_dict_codes_in_different_parts_resolve_by_string() {
+        use crate::oracle::engine::record_valid;
+        use arrow::array::Int64Array;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::{DictArray, VarBinViewArray};
+        let vx_session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let (plan, aggs) = build_register_tile_test_plan();
+        let cancel = CancellationToken::new();
+        let mut lane = |strs: [&str; 2], codes: [u32; 3]| {
+            let vals = VarBinViewArray::from_iter_str(strs).into_array();
+            let codes = PrimitiveArray::from_iter(codes).into_array();
+            let dict = DictArray::try_new(codes, vals).expect("dict").into_array();
+            open_prepared_dict_lane_and_part(
+                &dict,
+                &[],
+                plan.fp_keys,
+                &pool,
+                &cancel,
+                &vx_session,
+                &mut ctx,
+            )
+            .expect("d")
+            .expect("lane")
+            .0
+        };
+        // Part 0 ends on code 0 = "x"; part 1 starts on code 0 = "y".
+        let lane_a = lane(["x", "y"], [1, 1, 0]);
+        let lane_b = lane(["y", "x"], [0, 0, 1]);
+        let (ids, vals) = (
+            Int64Array::from(vec![7_i64; 3]),
+            Int64Array::from(vec![1_i64, 2, 3]),
+        );
+        let mut st: Vec<_> = (0..2)
+            .map(|_| PreparedLaneStorage::new_unpooled())
+            .collect();
+        let mut bufs: Vec<Option<DenseTileBuf>> = (0..4).map(|_| None).collect();
+        let tiles: Vec<_> = [(&lane_a, 0_u32), (&lane_b, 1)]
+            .into_iter()
+            .zip(st.iter_mut().zip(bufs.as_chunks_mut::<2>().0))
+            .map(|((lane, part_id), (s, [ib, vb]))| {
+                let bind = |arr, buf| {
+                    TileCol::Primitive(bind_arrow_int_tile(arr, 0..3, &[true; 3], buf).expect("i"))
+                };
+                let tile = lane.decode_codes_tile(0..3, s).expect("codes");
+                let dict = TileCol::Dict {
+                    tile,
+                    lane,
+                    part_id,
+                };
+                (vec![bind(&ids, ib), dict, bind(&vals, vb)], 3)
+            })
+            .collect();
+        let recs = ingest_tiles_sorted((&plan, &aggs), &tiles, None, &pool);
+        let slot = |i: usize| plan.record.slots[i].offset;
+        let mut groups: Vec<_> = recs
+            .iter()
+            .map(|rec| (rec[slot(0)], rec[slot(1)]))
+            .collect();
+        groups.sort_unstable();
+        // "x": row 2 of each part (3 + 3); "y": rows 0 and 1 of each part.
+        assert_eq!(groups, [(2, 6), (4, 6)]);
+        assert!(recs.iter().all(|rec| record_valid(&plan.record, rec, 5)));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

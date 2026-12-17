@@ -2249,3 +2249,35 @@ fn region_depot_smallest_fit_oversize_alignment_and_handoff_invariants() {
     assert_depot_smallest_fit_and_oversize_policy();
     assert_depot_governed_lru_handoff_and_clear();
 }
+
+/// Empty `Vec<u64>` checkouts reuse buffers parked with an initialized
+/// length (cleared, same allocation), moving the charge from the depot to the
+/// caller's reservation without a gap and settling to zero.
+#[test]
+fn empty_u64_checkout_reuses_parked_initialized_buffer_with_exact_charge() {
+    let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (depot, pool) = RegionDepot::for_pool(raw);
+    let parked = vec![9_u64; 8_192];
+    let (ptr, cap_bytes) = (parked.as_ptr(), parked.capacity() * size_of::<u64>());
+    depot.put_initialized_u64_vec(parked);
+    assert_eq!(
+        pool.reserved(),
+        cap_bytes,
+        "parked buffer stays charged to the depot"
+    );
+    let mut res = TrackedReservation::new("u64_empty_checkout", &pool);
+    let vec = depot
+        .try_take_vec_admitting::<u64>(8_192, &mut res)
+        .expect("checkout");
+    assert_eq!(vec.as_ptr(), ptr, "initialized buffer reused");
+    assert!(vec.is_empty());
+    assert_eq!(res.reserved(), vec.capacity() * size_of::<u64>());
+    assert_eq!(
+        pool.reserved(),
+        res.reserved(),
+        "depot charge released after admission"
+    );
+    drop((vec, res));
+    depot.trim();
+    assert_eq!(pool.reserved(), 0);
+}

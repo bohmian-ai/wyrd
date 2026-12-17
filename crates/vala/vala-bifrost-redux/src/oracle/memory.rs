@@ -1300,7 +1300,8 @@ impl RegionDepot {
     /// deferring release until [`Self::release_checkout_charge`] otherwise.
     ///
     /// Oversized allocations are filtered out before removal so they remain
-    /// parked for future requests.
+    /// parked for future requests. `Vec<u64>` requests fall back to parked
+    /// initialized buffers (cleared in O(1)) so every `u64` consumer reuses them.
     fn pop_parked_vec_deferred<T: Send + 'static>(
         &self,
         min_elems: usize,
@@ -1369,6 +1370,18 @@ impl RegionDepot {
                     self.release_checkout_charge(charged);
                 }
             }
+        }
+        if TypeId::of::<T>() == TypeId::of::<u64>()
+            && let Some((mut buf, charged)) =
+                self.pop_initialized_u64_deferred(min_elems, max_bytes, release_immediately)
+        {
+            buf.clear();
+            let mut slot = Some(buf);
+            let typed = (&mut slot as &mut dyn Any).downcast_mut::<Option<Vec<T>>>();
+            return Some((
+                typed.and_then(Option::take).expect("TypeId matched u64"),
+                charged,
+            ));
         }
         None
     }

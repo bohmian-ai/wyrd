@@ -21,9 +21,9 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::{
     Array, BooleanArray, Date32Array, Date64Array, Int8Array, Int16Array, Int32Array, Int64Array,
@@ -33,7 +33,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::physical_plan::FileScanConfig;
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use datafusion::datasource::source::DataSource as _;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
@@ -66,7 +66,9 @@ use super::top_k_scan::{
 };
 use super::two_pass_exec::{CompositeKeyVal, TwoPassOutputCol, extract_composite_key_val};
 use crate::oracle::vortex_engine::dict_eval::cache::hash_map_backing_bytes;
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
+use crate::oracle::vortex_engine::morsel::{
+    Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
+};
 use crate::oracle::vortex_engine::unordered_limit::scan::VortexBatchStream;
 use crate::oracle::vortex_engine::vector::{
     DecodedSegment, VortexColumn, peel_scan_batch, read_arrow_bytes,
@@ -75,6 +77,7 @@ use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
     unwrap_shared,
 };
+use crate::storage::file_cache::{GranuleStats, StatScalar};
 
 mod execution;
 #[cfg(test)]
@@ -99,6 +102,17 @@ const PHASE_B_PUSHDOWN_MAX_KEYS: usize = 1024;
 
 /// Row interval between cooperative cancellation checks inside CPU loops.
 const CANCEL_POLL_ROW_MASK: usize = 0x3ff;
+
+/// Maximum contiguous rows one Phase B range open covers for row-range claims.
+///
+/// Each range open re-proves the locked predicate against the file's
+/// statistics, so Phase B advances its running claim in spans of up to 32
+/// granules instead of one granule per open while leaving the unstarted
+/// suffix stealable.
+const PHASE_B_CLAIM_MAX_ROWS: u64 = 262_144;
+
+/// Maximum contiguous bytes one Phase B range open covers for byte-range claims.
+const PHASE_B_CLAIM_MAX_BYTES: u64 = 64 << 20;
 
 /// Immutable physical specification of one [`FusedUnorderedLimitExec`].
 #[derive(Clone)]
@@ -474,6 +488,113 @@ impl PrimaryFixedFilter {
             Self::Signed { .. } => &[],
         }
     }
+
+    /// Returns `true` only when exact file-level `stats` over `row_count`
+    /// rows prove no row of the file can carry a locked primary value or,
+    /// when a locked group has a `NULL` primary key, a `NULL`.
+    ///
+    /// Inexact or missing bounds, unknown null counts, and bound types that do
+    /// not match this filter's width class all retain the file.
+    fn excludes_file_stats(&self, stats: &GranuleStats, row_count: u64) -> bool {
+        if !stats.exact {
+            return false;
+        }
+        let Some(nulls) = stats.null_count.map(u64::from) else {
+            return false;
+        };
+        if self.has_null() && nulls > 0 {
+            return false;
+        }
+        if nulls >= row_count {
+            return true;
+        }
+        match (self, &stats.min, &stats.max) {
+            (
+                Self::Signed { values, .. },
+                Some(StatScalar::I64(min)),
+                Some(StatScalar::I64(max)),
+            ) => !values.iter().any(|v| (min..=max).contains(&v)),
+            (
+                Self::Unsigned { values, .. },
+                Some(StatScalar::U64(min)),
+                Some(StatScalar::U64(max)),
+            ) => !values.iter().any(|v| (min..=max).contains(&v)),
+            _ => false,
+        }
+    }
+}
+
+/// Once-per-file exclusion decisions for the locked primary-key predicate of
+/// one [`LockedGroupMatcher`].
+///
+/// Phase B consults the census before opening a claimed range, so a file
+/// whose statistics prove no locked group can occur is skipped without a
+/// scan open and its statistics are evaluated once rather than once per
+/// claimed range. A verdict is recorded only after statistics resolve; a
+/// file without resolvable statistics stays undecided and is always read.
+/// The matcher owns its census, so a different locked predicate always starts
+/// from an empty census. The default census has no slots and retains every file.
+#[derive(Default)]
+struct FileExclusionCensus {
+    /// Verdict slot per file location; `Some(true)` means proven excluded.
+    decisions: HashMap<String, Mutex<Option<bool>>>,
+    /// Test-only count of resolved statistics evaluations.
+    #[cfg(test)]
+    evaluations: AtomicUsize,
+}
+
+impl FileExclusionCensus {
+    /// Bounds the census table and its owned location keys for `config`.
+    fn backing_bytes(config: &FileScanConfig) -> usize {
+        let (files, key_bytes) = config.file_groups.iter().flat_map(FileGroup::files).fold(
+            (0_usize, 0_usize),
+            |(files, bytes), file| {
+                (
+                    files.saturating_add(1),
+                    bytes.saturating_add(file.object_meta.location.as_ref().len()),
+                )
+            },
+        );
+        hash_map_backing_bytes::<String, Mutex<Option<bool>>>(files).saturating_add(key_bytes)
+    }
+
+    /// Builds one undecided slot per distinct file location in `config`.
+    fn new(config: &FileScanConfig) -> Self {
+        let files = config.file_groups.iter().flat_map(FileGroup::files);
+        let mut decisions = HashMap::with_capacity(files.clone().count());
+        for file in files {
+            decisions
+                .entry(file.object_meta.location.as_ref().to_owned())
+                .or_insert_with(|| Mutex::new(None));
+        }
+        Self {
+            decisions,
+            #[cfg(test)]
+            evaluations: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns `true` when `location` is proven to hold no locked group.
+    ///
+    /// Runs `decide` under the file's slot lock until it resolves, so
+    /// concurrent workers evaluate each file's statistics at most once. An
+    /// unresolved `decide` (`None`) retains the file and is retried on the
+    /// next claimed range, since statistics may become resident later.
+    fn excludes(&self, location: &str, decide: impl FnOnce() -> Option<bool>) -> bool {
+        let Some(slot) = self.decisions.get(location) else {
+            return false;
+        };
+        let mut verdict = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(excluded) = *verdict {
+            return excluded;
+        }
+        *verdict = decide();
+        #[cfg(test)]
+        if verdict.is_some() {
+            self.evaluations.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        verdict.unwrap_or(false)
+    }
 }
 
 /// Immutable L1-resident matcher shared across all Phase B parallel workers.
@@ -488,17 +609,21 @@ struct LockedGroupMatcher {
     secondary_positions: Vec<usize>,
     /// Raw scan column indices aligned with `secondary_positions`.
     secondary_scan_cols: Vec<usize>,
+    /// File exclusion verdicts bound to this matcher's locked primary filter;
+    /// empty when there is no primary fixed-key filter.
+    census: FileExclusionCensus,
     /// Test-only execution proof counters.
     #[cfg(test)]
     stats: PhaseBStats,
 }
 
 impl LockedGroupMatcher {
-    /// Bounds cloned column descriptors, both secondary vectors and the
-    /// primary index. Each group index belongs to exactly one list, including
+    /// Bounds cloned column descriptors, both secondary vectors, the
+    /// primary index and, with a primary filter, the file exclusion census
+    /// over `files`. Each group index belongs to exactly one list, including
     /// the null list. Four words per index cover either a singleton's minimum
     /// allocation or both generations during geometric list growth.
-    fn backing_bytes(cols: &[(usize, DataType)], groups: usize) -> usize {
+    fn backing_bytes(cols: &[(usize, DataType)], groups: usize, files: &FileScanConfig) -> usize {
         let descriptors = cols.len().saturating_mul(size_of::<(usize, DataType)>());
         let primary = select_primary_fixed_col(cols).is_some();
         let secondary = cols.len() - usize::from(primary);
@@ -507,16 +632,19 @@ impl LockedGroupMatcher {
         if primary {
             bytes = bytes
                 .saturating_add(hash_map_backing_bytes::<u64, Vec<usize>>(groups))
-                .saturating_add(groups.saturating_mul(size_of::<u64>() + 4 * size_of::<usize>()));
+                .saturating_add(groups.saturating_mul(size_of::<u64>() + 4 * size_of::<usize>()))
+                .saturating_add(FileExclusionCensus::backing_bytes(files));
         }
         bytes
     }
 
     /// Builds a [`LockedGroupMatcher`] from `group_scan_cols` and the pilot's
-    /// `locked_keys`.
+    /// `locked_keys`, with an undecided exclusion census over `files` when a
+    /// primary fixed-key filter exists.
     fn new(
         group_scan_cols: Vec<(usize, DataType)>,
         locked_keys: Vec<Vec<CompositeKeyVal>>,
+        files: &FileScanConfig,
     ) -> Self {
         let primary_pos = select_primary_fixed_col(&group_scan_cols);
         let primary_fixed = primary_pos.map(|pos| {
@@ -532,12 +660,18 @@ impl LockedGroupMatcher {
                 secondary_scan_cols.push(scan_col);
             }
         }
+        let census = if primary_fixed.is_some() {
+            FileExclusionCensus::new(files)
+        } else {
+            FileExclusionCensus::default()
+        };
         Self {
             group_scan_cols,
             locked_keys,
             primary_fixed,
             secondary_positions,
             secondary_scan_cols,
+            census,
             #[cfg(test)]
             stats: PhaseBStats::default(),
         }
@@ -547,6 +681,20 @@ impl LockedGroupMatcher {
     #[inline]
     fn num_groups(&self) -> usize {
         self.locked_keys.len()
+    }
+
+    /// Returns `true` when this matcher's locked primary filter is proven to
+    /// exclude every row of the file at `location`, evaluating `decide` at most
+    /// once per file until it resolves. Always `false` without a primary filter.
+    fn excludes_file(
+        &self,
+        location: &str,
+        decide: impl FnOnce(&PrimaryFixedFilter) -> Option<bool>,
+    ) -> bool {
+        let Some(filter) = self.primary_fixed.as_ref() else {
+            return false;
+        };
+        self.census.excludes(location, || decide(filter))
     }
 }
 

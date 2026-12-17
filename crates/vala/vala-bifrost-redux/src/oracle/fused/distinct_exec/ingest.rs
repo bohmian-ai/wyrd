@@ -36,9 +36,9 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 use crate::storage::file_cache::extract_retained_flat_dict_any;
 
 use super::extract::{
-    ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, TileColView,
-    TileViews, build_hoisted_riders, extract_resolved_distinct_arg, extract_resolved_group_value,
-    extract_resolved_rider_value, fold_hoisted_riders_row, fold_resolved_rider_in_place,
+    DictGroupPairTile, ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols,
+    ResolvedValidity, RunRiders, TileColView, TileViews, extract_resolved_distinct_arg,
+    extract_resolved_group_value, extract_resolved_rider_value, fold_resolved_rider_in_place,
     is_int_num_slice, read_int_slice_word, resolved_col_rows_equal,
 };
 use super::plan::{
@@ -139,6 +139,8 @@ struct TileIngestSink<'a> {
     pub(super) forced_composite_hash: Option<u64>,
     #[cfg(any(test, feature = "test-support"))]
     pub(super) forced_composite_hash_hits: &'a mut usize,
+    #[cfg(any(test, feature = "test-support"))]
+    dict_pair_rows: &'a mut usize,
 }
 
 macro_rules! sink_extract_ctx {
@@ -248,6 +250,9 @@ pub(crate) struct EngineIngestWorker {
     composite_front_coded_rows: usize,
     #[cfg(any(test, feature = "test-support"))]
     forced_composite_hash_hits: usize,
+    /// Rows ingested through [`DictGroupPairTile`] instead of generic extraction.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) dict_pair_rows: usize,
 }
 
 impl EngineIngestWorker {
@@ -423,6 +428,8 @@ impl EngineIngestWorker {
             composite_front_coded_rows: 0,
             #[cfg(any(test, feature = "test-support"))]
             forced_composite_hash_hits: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            dict_pair_rows: 0,
         })
     }
 
@@ -624,6 +631,8 @@ impl EngineIngestWorker {
             forced_composite_hash: self.forced_composite_hash,
             #[cfg(any(test, feature = "test-support"))]
             forced_composite_hash_hits: &mut self.forced_composite_hash_hits,
+            #[cfg(any(test, feature = "test-support"))]
+            dict_pair_rows: &mut self.dict_pair_rows,
         };
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut row_off = 0_usize;
@@ -1070,6 +1079,8 @@ impl EngineIngestWorker {
             forced_composite_hash: self.forced_composite_hash,
             #[cfg(any(test, feature = "test-support"))]
             forced_composite_hash_hits: &mut self.forced_composite_hash_hits,
+            #[cfg(any(test, feature = "test-support"))]
+            dict_pair_rows: &mut self.dict_pair_rows,
         };
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut tile_off = 0_usize;
@@ -1902,93 +1913,42 @@ fn try_ingest_grouped_int_distinct_tile(
     Ok(true)
 }
 
-/// Hoisted single-validity-word rider ingestion for grouped integer distinct tiles,
-/// carrying active runs across tile boundaries.
-fn ingest_grouped_int_hoisted(
+/// Folds grouped integer distinct tiles one run of identical
+/// `(group, distinct, flags)` keys at a time through tile-bound `riders`,
+/// carrying the open pair across tile boundaries.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on rider fold failure or `T1` insertion failure.
+fn ingest_grouped_int_runs(
     sink: &mut TileIngestSink<'_>,
-    resolved: &ResolvedTileCols<'_>,
-    group_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
-    distinct_lane: (ResolvedNumSlice<'_>, ResolvedValidity<'_>, bool),
+    riders: &RunRiders<'_>,
+    group_lane: GroupedIntLane<'_>,
+    distinct_lane: GroupedIntLane<'_>,
     tile_len: usize,
     t1: &mut T1<'_>,
 ) -> DataFusionResult<()> {
     let pair_desc = &sink.layout.fold.record;
-    let pair_rw = pair_desc.words();
-    let carried_riders = sink.layout.carried_riders();
-    let num_riders = carried_riders.len();
-    let v_off = pair_desc.validity.expect("validity when riders > 0");
-    let sentinel = pair_desc.sentinel();
+    let (pair_rw, sentinel) = (pair_desc.words(), pair_desc.sentinel());
     let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
         && matches!(distinct_lane.1, ResolvedValidity::AllValid);
-    let (hoisted, all_count_star) = build_hoisted_riders(
-        carried_riders,
-        sink.rider_v_pos,
-        |pos| resolved.get(pos),
-        pair_desc.key_words,
-    );
-    let byte_idx = pair_desc.slots.len().div_ceil(8);
-    let null_seen_mask = 1_u64 << ((byte_idx % 8) * 8);
-    let all_valid_mask = (1_u64 << num_riders) - 1;
-    let mut carried_valid = if sink.carried_key.is_some() {
-        sink.carried_pair[v_off] & !null_seen_mask
-    } else {
-        0
-    };
-    let mut carried_null_seen =
-        sink.carried_key.is_some() && (sink.carried_pair[v_off] & null_seen_mask) != 0;
-
-    for row in 0..tile_len {
-        let (g, d, flags) = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-        if *sink.carried_key == Some((g, d, flags)) {
-            if all_count_star {
-                for hr in hoisted[..num_riders].iter().flatten() {
-                    sink.carried_pair[hr.dst_off] = sink.carried_pair[hr.dst_off].wrapping_add(1);
-                }
-            } else {
-                fold_hoisted_riders_row(
-                    &hoisted[..num_riders],
-                    row,
-                    &mut sink.carried_pair[..pair_rw],
-                    &mut carried_valid,
-                    &mut carried_null_seen,
-                    true,
-                )?;
-            }
-            continue;
+    let key_at = |row| read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
+    let mut row = 0;
+    while row < tile_len {
+        let key = key_at(row);
+        let mut end = row + 1;
+        while end < tile_len && key_at(end) == key {
+            end += 1;
         }
-        if sink.carried_key.is_some() {
-            sink.carried_pair[v_off] =
-                carried_valid | if carried_null_seen { null_seen_mask } else { 0 };
-            t1.push(&sink.carried_pair[..pair_rw], sink.block_store)?;
+        if *sink.carried_key != Some(key) {
+            flush_carried_pair(sink, t1)?;
+            let carried = &mut sink.carried_pair[..pair_rw];
+            carried.fill(0);
+            (carried[0], carried[1], carried[2], carried[sentinel]) = (key.0, key.1, key.2, 1);
+            *sink.carried_key = Some(key);
         }
-        sink.carried_pair[..pair_rw].fill(0);
-        sink.carried_pair[0] = g;
-        sink.carried_pair[1] = d;
-        sink.carried_pair[2] = flags;
-        sink.carried_pair[sentinel] = 1;
-        if all_count_star {
-            for hr in hoisted[..num_riders].iter().flatten() {
-                sink.carried_pair[hr.dst_off] = 1;
-            }
-            carried_valid = all_valid_mask;
-            carried_null_seen = false;
-        } else {
-            carried_valid = 0;
-            carried_null_seen = false;
-            fold_hoisted_riders_row(
-                &hoisted[..num_riders],
-                row,
-                &mut sink.carried_pair[..pair_rw],
-                &mut carried_valid,
-                &mut carried_null_seen,
-                false,
-            )?;
-        }
-        *sink.carried_key = Some((g, d, flags));
-    }
-    if sink.carried_key.is_some() {
-        sink.carried_pair[v_off] =
-            carried_valid | if carried_null_seen { null_seen_mask } else { 0 };
+        riders.fold_run(row..end, &mut sink.carried_pair[..pair_rw])?;
+        row = end;
     }
     Ok(())
 }
@@ -2009,8 +1969,13 @@ fn ingest_grouped_int_with_riders(
     let carried_riders = sink.layout.carried_riders();
     let num_riders = carried_riders.len();
     let v_off = pair_desc.validity.expect("validity when riders > 0");
-    if pair_rw - v_off == 1 && num_riders <= 8 {
-        ingest_grouped_int_hoisted(sink, resolved, group_lane, distinct_lane, tile_len, t1)?;
+    if let Some(runs) = RunRiders::bind(
+        carried_riders,
+        sink.rider_v_pos,
+        |pos| resolved.get(pos),
+        pair_desc,
+    ) {
+        ingest_grouped_int_runs(sink, &runs, group_lane, distinct_lane, tile_len, t1)?;
     } else {
         let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
             && matches!(distinct_lane.1, ResolvedValidity::AllValid);
@@ -2114,6 +2079,43 @@ fn ingest_separated_group_riders(
     Ok(())
 }
 
+/// Pushes a [`DictGroupPairTile`]-shaped tile's pairs straight into `t1`,
+/// returning `false` (nothing ingested) when the tile does not bind.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on a missing fingerprint or `T1` insertion failure.
+fn try_ingest_dict_group_pairs(
+    sink: &mut TileIngestSink<'_>,
+    resolved: &ResolvedTileCols<'_>,
+    need_partial_rep: bool,
+    tile_len: usize,
+    t1: &mut T1<'_>,
+) -> DataFusionResult<bool> {
+    let (Some(&g), Some(&d)) = (sink.group_v_pos.first(), sink.distinct_v_pos.first()) else {
+        return Ok(false);
+    };
+    let Some(mut tile) = DictGroupPairTile::bind(sink.layout, resolved.get(g), resolved.get(d))
+        .filter(|_| !need_partial_rep)
+    else {
+        return Ok(false);
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        tile.forced_hash = sink.forced_composite_hash;
+    }
+    tile.push_pairs(tile_len, |rec| t1.push(rec, sink.block_store))?;
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        *sink.dict_pair_rows += tile_len;
+        *sink.forced_composite_hash_hits += tile.forced_hits;
+    }
+    *sink.input_rows += tile_len;
+    *sink.qualifying_rows += tile_len;
+    *sink.emitted_pairs += tile_len;
+    Ok(true)
+}
+
 /// Runs the inner per-row loop against an already-resumed [`T1`], collapsing
 /// adjacent identical group+distinct keys inside each prepared tile.
 ///
@@ -2139,6 +2141,9 @@ fn ingest_tile_rows(
     }
     let need_partial_rep =
         sink.layout.spec.output_mode.is_partial() && sink.layout.has_bytes_distinct;
+    if try_ingest_dict_group_pairs(sink, &resolved, need_partial_rep, tile_len, t1)? {
+        return Ok(());
+    }
     let num_distincts = sink.layout.spec.distincts.len();
     let mut stack_meta = [(0_usize, false); 8];
     let mut heap_meta = (num_distincts > 8).then(|| vec![(0_usize, false); num_distincts]);

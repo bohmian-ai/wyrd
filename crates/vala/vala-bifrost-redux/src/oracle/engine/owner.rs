@@ -15,7 +15,10 @@ use crate::oracle::memory::TrackedReservation;
 
 use super::dense::{DENSE_W_POS, DenseAreaMeta, DenseOutcome};
 use super::key::{MAX_ROUTE_BITS, route_and_full};
-use super::probe::{ResultSink, TableProbe, fold_pairs_direct_to_acc, reduce_src_into_result};
+use super::probe::{
+    CountCandidates, LeafCandidates, ResultSink, TableProbe, fold_pairs_direct_to_acc,
+    reduce_count_candidates, reduce_src_into_result,
+};
 use super::region::{
     OWNER_HDR_BYTES, OwnedOutput, OwnerPlan, OwnerRegion, RUN_OFF, RegionLayout, ResultForm,
     TABLE_HDR_BYTES,
@@ -872,9 +875,9 @@ impl OwnerExec<'_> {
             }
         };
 
-        let full_at = fill_threshold(cap);
-        let (filled, observed_n, table_len) =
-            self.fill_table_from_input(plan.pbits, state, cap, full_at, desc, input)?;
+        let final_result = matches!(target, Round1Target::FinalResult);
+        let (filled, observed_n, table_len, cands) =
+            self.fill_table_from_input(plan, state, cap, desc, input, final_result)?;
 
         if filled {
             if state.should_reread() {
@@ -902,7 +905,7 @@ impl OwnerExec<'_> {
         self.cancel.check_boundary()?;
         match target {
             Round1Target::FinalResult => {
-                self.reduce_final_table(plan, cap, desc)?;
+                self.reduce_final_table(plan, cap, desc, cands)?;
                 Ok(DenseOutcome::Ok)
             }
             Round1Target::Round2T1 => {
@@ -918,7 +921,13 @@ impl OwnerExec<'_> {
         }
     }
 
-    /// Probes and folds `input` records for `state` into `slices.table`.
+    /// Probes and folds `input` records for `state` into `slices.table`,
+    /// returning `(filled, observed_n, table_len, candidates)`.
+    ///
+    /// When `final_result` reduces a count Top-K leaf, slot ids that reach the
+    /// heap threshold are recorded in the spare table words after the table
+    /// (marked dirty for later tables); `candidates` is `None` when the scan
+    /// must reduce the leaf instead.
     ///
     /// # Errors
     ///
@@ -926,20 +935,21 @@ impl OwnerExec<'_> {
     /// accumulation overflow.
     fn fill_table_from_input(
         &mut self,
-        pbits: u8,
+        plan: &OwnerPlan,
         state: SubState,
         cap: usize,
-        full_at: usize,
         desc: &RecordDesc,
         input: &dyn PartitionInput,
-    ) -> DataFusionResult<(bool, usize, usize)> {
-        let used_bits = state.used_bits(pbits);
-        let rw = desc.words();
-        let need_words = cap * rw;
+        final_result: bool,
+    ) -> DataFusionResult<(bool, usize, usize, Option<LeafCandidates>)> {
+        let (used_bits, need_words) = (state.used_bits(plan.pbits), cap * desc.words());
+        let spare_words = (self.region.layout().table_bytes() / 8).saturating_sub(need_words);
+        let room = CountCandidates::room(plan.result, &self.header, cap, spare_words);
+        let room = if final_result { room } else { 0 };
         let dirty_prefix = need_words.min(self.table_dirty_words);
-        self.table_dirty_words = self.table_dirty_words.max(need_words);
-        let slices = self.region.split_active_round1(need_words);
-        let table = &mut slices.table[..need_words];
+        self.table_dirty_words = self.table_dirty_words.max(need_words + room);
+        let slices = self.region.split_active_round1(need_words + room);
+        let (table, spare) = slices.table.split_at_mut(need_words);
         if dirty_prefix > 0 {
             table[..dirty_prefix].fill(0);
         }
@@ -952,9 +962,9 @@ impl OwnerExec<'_> {
             desc,
             cancel: &self.cancel,
             cap,
-            full_at,
+            full_at: fill_threshold(cap),
             used_bits,
-            pbits,
+            pbits: plan.pbits,
             depth: state.depth,
             sub: state.sub,
             pure_dedup,
@@ -963,9 +973,11 @@ impl OwnerExec<'_> {
             filled: false,
             processed: 0,
             ops: 0,
+            cand: CountCandidates::open(plan.result, desc, &self.header, spare),
         };
         input.visit_partition(state.partition, &mut |block| probe.visit_block(block))?;
-        Ok((probe.filled, probe.observed_n, probe.table_len))
+        let cands = probe.cand.finish(probe.table_len);
+        Ok((probe.filled, probe.observed_n, probe.table_len, cands))
     }
 
     /// Dense identity-fold subdivision loop for Round 1 (`[ri + 1, arg]`).
@@ -1363,41 +1375,9 @@ impl OwnerExec<'_> {
         }
     }
 
-    /// Reduces a contiguous slice of live/vacant records (`records[..slots * rw]`)
-    /// into `slices.result`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation or run-directory/result
-    /// capacity exhaustion.
-    fn reduce_slice_to_result(
-        &mut self,
-        plan: &OwnerPlan,
-        desc: &RecordDesc,
-        use_round2_slice: bool,
-        slots: usize,
-    ) -> DataFusionResult<()> {
-        let len = slots * desc.words();
-        let slices = if use_round2_slice {
-            self.region.split()
-        } else {
-            self.region.split_active_round1(len)
-        };
-        let src = if use_round2_slice {
-            &slices.round2[..len]
-        } else {
-            &slices.table[..len]
-        };
-        let mut sink = ResultSink {
-            header: &mut self.header,
-            last_failure: &mut self.last_failure,
-            cancel_ops: &mut self.cancel_ops,
-            result: slices.result,
-        };
-        reduce_src_into_result(plan, desc, &self.cancel, &self.key_tie_cmp, &mut sink, src)
-    }
-
-    /// Reduces a folded table (`table[..cap * rw]`) into `slices.result`.
+    /// Reduces a folded table (`table[..cap * rw]`) into `slices.result`, from
+    /// the leaf's count Top-K candidate list in the words after the table when
+    /// `cands` is `Some`, else by scanning every slot.
     ///
     /// # Errors
     ///
@@ -1408,8 +1388,23 @@ impl OwnerExec<'_> {
         plan: &OwnerPlan,
         cap: usize,
         desc: &RecordDesc,
+        cands: Option<LeafCandidates>,
     ) -> DataFusionResult<()> {
-        self.reduce_slice_to_result(plan, desc, false, cap)
+        let len = cap * desc.words();
+        let ids = cands.map_or(0, |c| c.ids);
+        let slices = self.region.split_active_round1(len + ids);
+        let table = &mut slices.table[..len + ids];
+        let mut sink = ResultSink {
+            header: &mut self.header,
+            last_failure: &mut self.last_failure,
+            cancel_ops: &mut self.cancel_ops,
+            result: slices.result,
+        };
+        let (cancel, key_cmp) = (&self.cancel, &self.key_tie_cmp);
+        match cands {
+            Some(c) => reduce_count_candidates(plan, desc, cancel, key_cmp, &mut sink, table, c),
+            None => reduce_src_into_result(plan, desc, cancel, key_cmp, &mut sink, table),
+        }
     }
 
     /// Completes Round 1 (appending dense accumulators into Round-2 `T1` with
@@ -1733,6 +1728,7 @@ impl OwnerExec<'_> {
                 filled: false,
                 processed: 0,
                 ops: 0,
+                cand: CountCandidates::none(),
             };
             if self.round2_flushed {
                 let spill = self.round2_spill.as_deref().ok_or_else(|| {
@@ -1769,7 +1765,7 @@ impl OwnerExec<'_> {
             }
             return Ok(());
         }
-        self.reduce_final_table(plan, cap, acc_desc)
+        self.reduce_final_table(plan, cap, acc_desc, None)
     }
 }
 

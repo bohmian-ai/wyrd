@@ -390,6 +390,110 @@ fn write_tag0_riders(pair_desc: &RecordDesc, riders: &RiderInput<'_>, scratch_pa
     }
 }
 
+/// Maximum pair stride (in `u64` words) a [`SingleArgPairLayout`] binds.
+pub(crate) const SINGLE_ARG_PAIR_MAX_WORDS: usize = 16;
+
+/// Single-argument (`tags == 1`) distinct pair geometry resolved once from a
+/// [`FoldDesc`] so tile loops write only the per-row words of each pair.
+///
+/// Binds only records whose validity bitmap and `null_seen` byte share one
+/// word (so fewer than 56 slots), the shape [`write_tag0_riders`] writes on
+/// its single-word path. The
+/// record [`Self::write`] produces equals what [`emit_distinct_pairs`] emits
+/// for the same row when no ordinary rider was SQL `NULL`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SingleArgPairLayout {
+    words: usize,
+    group_words: usize,
+    argument_words: usize,
+    flags_word: usize,
+    null_argument_mask: u64,
+    rider_off: usize,
+    sentinel: usize,
+    validity_word: usize,
+    validity_mask: u64,
+}
+
+impl SingleArgPairLayout {
+    /// Binds `fold`'s pair geometry, or returns `None` when the pair is not a
+    /// nullable single-argument distinct record with one validity word and at
+    /// most [`SINGLE_ARG_PAIR_MAX_WORDS`] words.
+    #[must_use]
+    pub(crate) fn bind(fold: &FoldDesc) -> Option<Self> {
+        let distinct = fold.distinct.as_ref()?;
+        let pair = &fold.record;
+        let validity_word = pair.validity?;
+        let slots = pair.riding_slots();
+        if distinct.tags != 1
+            || pair.words() != validity_word + 1
+            || pair.words() > SINGLE_ARG_PAIR_MAX_WORDS
+        {
+            return None;
+        }
+        Some(Self {
+            words: pair.words(),
+            group_words: distinct.group_words,
+            argument_words: distinct.argument_words,
+            flags_word: distinct.flags_word?,
+            null_argument_mask: 1_u64 << distinct.null_argument_bit?,
+            rider_off: pair.key_words,
+            sentinel: pair.sentinel(),
+            validity_word,
+            validity_mask: (1_u64 << slots) - 1,
+        })
+    }
+
+    /// Returns the pair stride in `u64` words.
+    #[must_use]
+    pub(crate) const fn words(&self) -> usize {
+        self.words
+    }
+
+    /// Returns a zeroed pair buffer with the occupancy sentinel set, the
+    /// starting record every [`Self::write`] call overwrites in place.
+    #[must_use]
+    pub(crate) fn template(&self) -> [u64; SINGLE_ARG_PAIR_MAX_WORDS] {
+        let mut pair = [0_u64; SINGLE_ARG_PAIR_MAX_WORDS];
+        pair[self.sentinel] = 1;
+        pair
+    }
+
+    /// Writes one row's group words, argument (`None` for SQL `NULL`, zeroed
+    /// and flagged), group null `group_flags`, complete rider word region, and
+    /// rider validity bits into `pair`, a buffer obtained from
+    /// [`Self::template`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `group`, `arg`, or `riders` exceed the bound group, argument,
+    /// or rider word widths.
+    #[inline]
+    pub(crate) fn write(
+        &self,
+        pair: &mut [u64; SINGLE_ARG_PAIR_MAX_WORDS],
+        group: &[u64],
+        group_flags: u64,
+        arg: Option<&[u64]>,
+        riders: &[u64],
+        valid_bits: u64,
+    ) {
+        let gw = self.group_words;
+        pair[..gw].copy_from_slice(group);
+        let arg_words = &mut pair[gw..gw + self.argument_words];
+        let flags = if let Some(words) = arg {
+            arg_words[..words.len()].copy_from_slice(words);
+            arg_words[words.len()..].fill(0);
+            group_flags & !self.null_argument_mask
+        } else {
+            arg_words.fill(0);
+            group_flags | self.null_argument_mask
+        };
+        pair[self.flags_word] = flags;
+        pair[self.rider_off..self.rider_off + riders.len()].copy_from_slice(riders);
+        pair[self.validity_word] = valid_bits & self.validity_mask;
+    }
+}
+
 /// Returns word `idx` (`0..acc_desc.key_words`) of the projected Round-2
 /// accumulator key for `pair`, clearing `null_argument_bit` on carried flags.
 #[inline]
@@ -1023,5 +1127,69 @@ mod tests {
                 .expect("fold mincode");
         }
         assert_eq!(mc_dst, vec![11, 22, 0, 1, 2, 12, 0x0107]);
+    }
+
+    #[test]
+    fn single_arg_pair_layout_matches_generic_emit() {
+        let pair = RecordDesc::try_new(4, 2, &[SlotKind::MinCode], None, true).expect("pair");
+        let acc = RecordDesc::try_new(
+            3,
+            3,
+            &[SlotKind::Count, SlotKind::Count, SlotKind::MinCode],
+            Some(0),
+            true,
+        )
+        .expect("acc");
+        let dist = DistinctDesc {
+            group_words: 2,
+            argument_words: 1,
+            tags: 1,
+            flags_word: Some(3),
+            null_argument_bit: Some(1),
+            count_slots: Arc::from([1]),
+        };
+        let fold = FoldDesc::try_distinct(pair, acc, dist).expect("fold");
+        let layout = SingleArgPairLayout::bind(&fold).expect("bind");
+        let mut fast = layout.template();
+        let mut generic = vec![0_u64; layout.words()];
+        let rows = [
+            ([11_u64, 22], 0_u64, Some(7_u64), 30_u64, 1_u64),
+            ([0, 0], 1, Some(0), MINCODE_NONE, 0),
+            ([11, 22], 0, None, 30, 1),
+        ];
+        for (group, group_flags, arg, rep, valid) in rows {
+            let arg_words = [arg.unwrap_or(0)];
+            let args = [DistinctArg {
+                words: &arg_words,
+                is_null: arg.is_none(),
+            }];
+            let riders = RiderInput {
+                words: &[rep],
+                valid_words: &[valid],
+                null_seen: false,
+            };
+            emit_distinct_pairs(
+                &fold,
+                &group,
+                group_flags,
+                &args,
+                &riders,
+                &mut generic,
+                |rec| {
+                    let want = arg.map(|a| [a]);
+                    layout.write(
+                        &mut fast,
+                        &group,
+                        group_flags,
+                        want.as_ref().map(|w| &w[..]),
+                        &[rep],
+                        valid,
+                    );
+                    assert_eq!(&fast[..layout.words()], rec);
+                    Ok(())
+                },
+            )
+            .expect("emit");
+        }
     }
 }

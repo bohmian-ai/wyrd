@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
@@ -28,13 +29,14 @@ use super::{ActiveWorkerGuard, PhaseBStats};
 use super::{
     CANCEL_POLL_ROW_MASK, CompositeKeyVal, EscapeWorkerResult, FusedReservation,
     FusedUnorderedLimitSpec, LazySecondarySpan, LockedGroupMatcher, Morsel, MorselScheduler,
-    PrimaryFilterInt, PrimaryFixedFilter, PrimaryTileScratch, SharedProbeDictCache,
-    SpanProbeDictResolver, UnorderedLimitSubstrateMetrics, VortexBatchStream,
-    admit_and_decode_scan_batch, arrow_col_row_eq_key_val, arrow_varlen_byte_len, check_cancelled,
-    composite_key_owned_bytes, extract_composite_key_val, file_scanned_bytes,
-    hash_map_backing_bytes, peel_chunked_and_slice, peel_scan_batch, prepared_primitive_aux_bytes,
-    read_arrow_i64, read_arrow_u64, reserve_count_entry, slice_validity, unwrap_prim_extension,
-    unwrap_shared, vortex_col_row_eq_key_val,
+    PHASE_B_CLAIM_MAX_BYTES, PHASE_B_CLAIM_MAX_ROWS, PrimaryFilterInt, PrimaryFixedFilter,
+    PrimaryTileScratch, RunningClaim, SharedProbeDictCache, SpanProbeDictResolver,
+    UnorderedLimitSubstrateMetrics, VortexBatchStream, admit_and_decode_scan_batch,
+    arrow_col_row_eq_key_val, arrow_varlen_byte_len, check_cancelled, composite_key_owned_bytes,
+    extract_composite_key_val, file_scanned_bytes, hash_map_backing_bytes, peel_chunked_and_slice,
+    peel_scan_batch, prepared_primitive_aux_bytes, read_arrow_i64, read_arrow_u64,
+    reserve_count_entry, slice_validity, unwrap_prim_extension, unwrap_shared,
+    vortex_col_row_eq_key_val,
 };
 
 /// Shared immutable state owned by every spawned Phase B parallel worker.
@@ -791,11 +793,94 @@ async fn open_morsel_range_cancellable(
     result
 }
 
-/// Runs one Phase B parallel worker draining its seeded `initial_stream` /
-/// `initial_morsel` followed by stealable morsels from `shared.scheduler`.
+/// Returns the next bounded contiguous Phase B morsel for `worker_idx`,
+/// advancing `claim` by up to [`PHASE_B_CLAIM_MAX_ROWS`] rows or
+/// [`PHASE_B_CLAIM_MAX_BYTES`] bytes and replacing it through
+/// [`MorselScheduler::claim_for_worker`] once it drains.
 ///
-/// Pre-admits counter and tile-scratch backing against [`FusedReservation`]
-/// BEFORE allocating.
+/// Spans never cross a scheduler segment, so non-contiguous access ranges
+/// stay separate, and the unstarted suffix of `claim` stays stealable.
+pub(super) fn next_phase_b_morsel(
+    scheduler: &Arc<MorselScheduler>,
+    worker_idx: usize,
+    claim: &mut Option<RunningClaim>,
+) -> Option<Morsel> {
+    loop {
+        if let Some(active) = claim.as_ref()
+            && let Some(morsel) =
+                active.next_bounded_morsel(PHASE_B_CLAIM_MAX_ROWS, PHASE_B_CLAIM_MAX_BYTES)
+        {
+            return Some(morsel);
+        }
+        drop(claim.take());
+        *claim = MorselScheduler::claim_for_worker(scheduler, worker_idx);
+        claim.as_ref()?;
+    }
+}
+
+/// Decides from the validated, resident footer statistics of `file` whether
+/// `filter` excludes it, without any object-store read.
+///
+/// Returns `None` while the file, its prepared statistics, or the primary
+/// column is not resolvable, so the census retains the file and retries.
+/// Returns `Some(false)` (retain) when the file's sealed schema cannot prove
+/// the primary column's stable field identity, since that schema is immutable.
+fn decide_file_exclusion(
+    shared: &PhaseBShared,
+    filter: &PrimaryFixedFilter,
+    file: &PartitionedFile,
+) -> Option<bool> {
+    let cached = crate::oracle::vortex_scan::lookup_cached_opened_vortex_file(
+        shared.phase_b_source.vortex_session(),
+        &shared.object_store,
+        file,
+    )?;
+    let table_field = shared.spec.raw_schema.fields().get(filter.scan_col())?;
+    let Some(name) = file_column_name(table_field, cached.storage_schema()) else {
+        return Some(false);
+    };
+    let col = cached
+        .file()
+        .footer()
+        .dtype()
+        .as_struct_fields_opt()?
+        .find(name)?;
+    let index = cached.prepared_index()?.value();
+    let stats = &index.columns.get(col)?.file_stats;
+    Some(filter.excludes_file_stats(stats, index.row_count))
+}
+
+/// Resolves the file-local column name that stores `table_field` in a file
+/// sealed with `storage_schema`, so footer statistics are read for the same
+/// column the table field identifies.
+///
+/// When `table_field` carries Iceberg `PARQUET:field_id`, only the storage
+/// field with that exact id matches: a renamed column still resolves to its
+/// original name, and a reused name bound to a different id never does.
+/// Without a field id the table name is used directly. Returns `None` when
+/// identity cannot be established, and the caller must retain the file.
+pub(super) fn file_column_name<'a>(
+    table_field: &'a Field,
+    storage_schema: &'a Schema,
+) -> Option<&'a str> {
+    use crate::tables::fields::PARQUET_FIELD_ID;
+    let Some(id) = table_field.metadata().get(PARQUET_FIELD_ID) else {
+        return Some(table_field.name());
+    };
+    storage_schema
+        .fields()
+        .iter()
+        .find(|field| field.metadata().get(PARQUET_FIELD_ID) == Some(id))
+        .map(|field| field.name().as_str())
+}
+
+/// Runs one Phase B parallel worker draining its seeded `initial_stream`
+/// followed by bounded contiguous spans of `initial_claim` and later claims
+/// from `shared.scheduler`.
+///
+/// Skips every span of a file the matcher's exclusion census proves holds no
+/// locked group, without opening it. Pre-admits counter and tile-scratch
+/// backing against [`FusedReservation`] BEFORE allocating.
 ///
 /// # Errors
 ///
@@ -804,7 +889,7 @@ async fn open_morsel_range_cancellable(
 pub(super) async fn run_phase_b_worker(
     worker_idx: usize,
     mut initial_stream: Option<VortexBatchStream>,
-    mut initial_morsel: Option<Morsel>,
+    mut claim: Option<RunningClaim>,
     shared: Arc<PhaseBShared>,
 ) -> DataFusionResult<(Vec<i64>, FusedReservation)> {
     #[cfg(test)]
@@ -858,12 +943,20 @@ pub(super) async fn run_phase_b_worker(
         w_segments_scanned = w_segments_scanned.saturating_add(segs);
     }
 
-    while let Some(morsel) = initial_morsel
-        .take()
-        .or_else(|| shared.scheduler.next_for_worker(worker_idx))
-    {
+    while let Some(morsel) = next_phase_b_morsel(&shared.scheduler, worker_idx, &mut claim) {
         check_cancelled(shared.attempt_cancel.as_ref())?;
         let morsel_units = morsel.units;
+        if shared
+            .matcher
+            .excludes_file(morsel.file.object_meta.location.as_ref(), |filter| {
+                decide_file_exclusion(&shared, filter, &morsel.file)
+            })
+        {
+            shared
+                .scheduler
+                .record_skipped_for_worker(worker_idx, morsel_units);
+            continue;
+        }
         w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
         let (mut batch_stream, rebound) = open_morsel_range_cancellable(

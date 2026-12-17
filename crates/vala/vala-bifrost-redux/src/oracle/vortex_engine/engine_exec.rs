@@ -6,6 +6,8 @@
 
 pub(crate) mod ingest;
 mod tile_ingest;
+#[cfg(test)]
+pub(crate) use tile_ingest::{reset_typed_avg_tile_rows_for_test, typed_avg_tile_rows_for_test};
 
 use std::cmp::Ordering;
 use std::sync::atomic::AtomicBool;

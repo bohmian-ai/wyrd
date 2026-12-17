@@ -2,6 +2,7 @@
 //! rider words without probe-time dictionary string decoding.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
@@ -18,8 +19,9 @@ use arrow::datatypes::{
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use vortex::encodings::fastlanes::TileValidity;
 
+use crate::oracle::engine::distinct::SingleArgPairLayout;
 use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys};
-use crate::oracle::engine::{MINCODE_NONE, SlotKind, float4_pl, float8_pl};
+use crate::oracle::engine::{MINCODE_NONE, RecordDesc, SlotKind, float4_pl, float8_pl};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::merge::RiderKind;
 use crate::oracle::vortex_scan::prepared_lanes::dict::{
@@ -27,7 +29,7 @@ use crate::oracle::vortex_scan::prepared_lanes::dict::{
 };
 use crate::oracle::vortex_scan::prepared_lanes::{PreparedPrimitiveTile, tile_row_valid};
 
-use super::plan::{GroupColRep, RiderPlan, WorkerTextRegistry};
+use super::plan::{DistinctEngineLayout, GroupColRep, RiderPlan, WorkerTextRegistry};
 use super::spec::DistinctValKind;
 
 /// Decoded 1,024-row view over one column inside the current tile.
@@ -463,6 +465,19 @@ fn solve_route_collision_fp0(
     h1_pre.wrapping_mul(PHI64_INV) ^ h_prefix
 }
 
+/// Rewrites the `Bytes` fingerprint word `group[key_word]` so that a group
+/// image ending in this key routes to `forced` while `group[key_word + 1]`
+/// keeps distinct keys unequal, forcing routing (not identity) collisions.
+#[cfg(any(test, feature = "test-support"))]
+fn force_route_collision(group: &mut [u64], key_word: usize, forced: u64) {
+    let fp1 = group[key_word + 1];
+    group[key_word] = solve_route_collision_fp0(&group[..key_word], fp1, group.len(), forced);
+    debug_assert!(
+        key_word + 2 != group.len()
+            || crate::oracle::engine::key::KeyHash::of(group).bits() == forced
+    );
+}
+
 /// Extracts a `Bytes` group key into `ctx`, returning `true` if SQL `NULL`.
 fn extract_bytes_group_value(
     key_word: usize,
@@ -484,31 +499,15 @@ fn extract_bytes_group_value(
                 return Ok(true);
             }
             let code = tile.codes[row];
-            #[cfg(any(test, feature = "test-support"))]
-            let mut fp = lane.binding().fingerprint(code).ok_or_else(|| {
-                DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
-            })?;
-            #[cfg(not(any(test, feature = "test-support")))]
             let fp = lane.binding().fingerprint(code).ok_or_else(|| {
                 DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
             })?;
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(forced) = ctx.forced_composite_hash {
-                let total_words = ctx.scratch_group.len();
-                let prefix = &ctx.scratch_group[..key_word];
-                fp[0] = solve_route_collision_fp0(prefix, fp[1], total_words, forced);
-                *ctx.forced_composite_hash_hits += 1;
-            }
             ctx.scratch_group[key_word] = fp[0];
             ctx.scratch_group[key_word + 1] = fp[1];
             #[cfg(any(test, feature = "test-support"))]
-            if let Some(forced) = ctx.forced_composite_hash
-                && key_word + 2 == ctx.scratch_group.len()
-            {
-                debug_assert_eq!(
-                    crate::oracle::engine::key::KeyHash::of(ctx.scratch_group).bits(),
-                    forced
-                );
+            if let Some(forced) = ctx.forced_composite_hash {
+                force_route_collision(ctx.scratch_group, key_word, forced);
+                *ctx.forced_composite_hash_hits += 1;
             }
             ctx.scratch_rider_words[rep_word_off] = CodeRepresentative::new(*part_id, code).word();
             ctx.scratch_valid_words[rep_rider_idx / 64] |= 1_u64 << (rep_rider_idx % 64);
@@ -1871,15 +1870,14 @@ pub(super) fn fold_resolved_rider_in_place(
     }
 }
 
-/// Pre-resolved per-tile rider layout entry hoisted outside the row loop.
+/// One rider resolved once per tile into its typed fold, pair words, and
+/// validity bit, so row and run loops skip per-row kind and column dispatch.
 #[derive(Clone, Copy)]
 pub(super) struct HoistedRider<'a> {
-    pub(super) kind: &'a RiderKind,
-    pub(super) slot_kind: SlotKind,
-    pub(super) col: Option<&'a ResolvedTileCol<'a>>,
-    pub(super) dst_off: usize,
-    pub(super) word_len: usize,
-    pub(super) v_bit_mask: u64,
+    fold: RunFold<'a>,
+    dst_off: usize,
+    word_len: usize,
+    v_bit_mask: u64,
 }
 
 /// Resolves up to 8 riders once per tile outside the inner row loop.
@@ -1891,20 +1889,37 @@ pub(super) fn build_hoisted_riders<'a>(
     key_words: usize,
 ) -> ([Option<HoistedRider<'a>>; 8], bool) {
     let mut out: [Option<HoistedRider<'a>>; 8] = [None; 8];
-    let mut all_count_star = true;
-    for (idx, rider) in riders.iter().enumerate() {
-        if !matches!(rider.kind, RiderKind::CountStar) {
-            all_count_star = false;
-        }
-        out[idx] = Some(HoistedRider {
-            kind: &rider.kind,
-            slot_kind: rider.slot_kind,
-            col: rider_v_pos[idx].map(&col_at),
+    for ((rider, pos), dst) in riders.iter().zip(rider_v_pos).zip(&mut out) {
+        let col = pos.map(&col_at);
+        let fold = match (&rider.kind, col) {
+            (RiderKind::CountStar, _) => RunFold::CountStar,
+            (
+                RiderKind::Count { .. },
+                Some(
+                    ResolvedTileCol::Numeric { validity, .. }
+                    | ResolvedTileCol::DictCodes { validity, .. }
+                    | ResolvedTileCol::DictFingerprints { validity, .. },
+                ),
+            ) => RunFold::Count(*validity),
+            (
+                RiderKind::Sum { .. } | RiderKind::Min { .. } | RiderKind::Max { .. },
+                Some(ResolvedTileCol::Numeric { values, validity }),
+            ) => RunFold::Num(rider.slot_kind, *values, *validity),
+            (RiderKind::Avg { .. }, Some(ResolvedTileCol::Numeric { values, validity })) => {
+                RunFold::Avg(*values, *validity)
+            }
+            (kind, col) => RunFold::Row(kind, rider.slot_kind, col),
+        };
+        *dst = Some(HoistedRider {
+            fold,
             dst_off: key_words + rider.rider_word_off,
             word_len: rider.word_len,
             v_bit_mask: 1_u64 << rider.valid_bit,
         });
     }
+    let all_count_star = riders
+        .iter()
+        .all(|r| matches!(r.kind, RiderKind::CountStar));
     (out, all_count_star)
 }
 
@@ -1924,28 +1939,12 @@ pub(super) fn fold_hoisted_riders_row(
     is_continuation: bool,
 ) -> DataFusionResult<()> {
     for hr in hoisted.iter().flatten() {
-        if matches!(hr.kind, RiderKind::CountStar) {
-            carried[hr.dst_off] = if is_continuation {
-                carried[hr.dst_off].wrapping_add(1)
-            } else {
-                1
-            };
+        let was_valid = is_continuation && (*carried_valid & hr.v_bit_mask) != 0;
+        let (valid, nulls) = hr.fold_rows(row..row + 1, carried, was_valid)?;
+        if valid {
             *carried_valid |= hr.v_bit_mask;
-            continue;
         }
-        let d_valid = is_continuation && (*carried_valid & hr.v_bit_mask) != 0;
-        if fold_resolved_rider_in_place(
-            hr.kind,
-            hr.slot_kind,
-            hr.col,
-            row,
-            &mut carried[hr.dst_off..hr.dst_off + hr.word_len],
-            d_valid,
-        )? {
-            *carried_valid |= hr.v_bit_mask;
-        } else {
-            *carried_null_seen = true;
-        }
+        *carried_null_seen |= nulls;
     }
     Ok(())
 }
@@ -2110,5 +2109,392 @@ pub(super) const fn is_int_num_slice(values: ResolvedNumSlice<'_>, signed: bool)
         ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => false,
         ResolvedNumSlice::PrimU64(_) | ResolvedNumSlice::ArrowU64(_) if signed => false,
         _ => true,
+    }
+}
+
+/// Folds `read(row)` over `rows` into a typed accumulator (`None` until the first
+/// non-NULL value), returning the encoded accumulator and whether a NULL was seen.
+///
+/// # Errors
+///
+/// Propagates errors from `read` and `step`.
+#[inline]
+fn fold_lane_run<T: Copy, O>(
+    rows: Range<usize>,
+    read: impl Fn(usize) -> DataFusionResult<Option<T>>,
+    mut acc: Option<T>,
+    step: impl Fn(T, T) -> DataFusionResult<T>,
+    encode: impl Fn(T) -> O,
+) -> DataFusionResult<(Option<O>, bool)> {
+    let mut nulls = false;
+    for row in rows {
+        match (read(row)?, acc) {
+            (Some(v), Some(a)) => acc = Some(step(a, v)?),
+            (Some(v), None) => acc = Some(v),
+            (None, _) => nulls = true,
+        }
+    }
+    Ok((acc.map(encode), nulls))
+}
+
+/// Folds a numeric `SUM`/`MIN`/`MAX` rider over a run with the readers and
+/// arithmetic of [`fold_resolved_rider_in_place`]; returns `(valid, saw_null)`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on lane mismatch, floating-point overflow, or a
+/// non-numeric slot.
+fn fold_num_run(
+    slot: SlotKind,
+    (values, validity): (ResolvedNumSlice<'_>, ResolvedValidity<'_>),
+    rows: Range<usize>,
+    dst: &mut u64,
+    was_valid: bool,
+) -> DataFusionResult<(bool, bool)> {
+    let i64_at = |row| read_num_i64(values, validity, row);
+    let u64_at = |row| read_num_u64(values, validity, row);
+    let f64_at = |row| Ok(read_num_f64(values, validity, row));
+    let f32_at = |row| Ok(read_num_f64(values, validity, row).map(f64_to_f32_checked));
+    let (si, su) = (
+        was_valid.then_some(dst.cast_signed()),
+        was_valid.then_some(*dst),
+    );
+    let sf = was_valid.then_some(f64::from_bits(*dst));
+    let (word, nulls) = match slot {
+        SlotKind::SumI64 => fold_lane_run(
+            rows,
+            i64_at,
+            si,
+            |a, v| Ok(a.wrapping_add(v)),
+            i64::cast_unsigned,
+        )?,
+        SlotKind::MinI64 => {
+            fold_lane_run(rows, i64_at, si, |a, v| Ok(a.min(v)), i64::cast_unsigned)?
+        }
+        SlotKind::MaxI64 => {
+            fold_lane_run(rows, i64_at, si, |a, v| Ok(a.max(v)), i64::cast_unsigned)?
+        }
+        SlotKind::SumU64 => fold_lane_run(rows, u64_at, su, |a, v| Ok(a.wrapping_add(v)), |a| a)?,
+        SlotKind::MinU64 => fold_lane_run(rows, u64_at, su, |a, v| Ok(a.min(v)), |a| a)?,
+        SlotKind::MaxU64 => fold_lane_run(rows, u64_at, su, |a, v| Ok(a.max(v)), |a| a)?,
+        SlotKind::SumF64 => fold_lane_run(rows, f64_at, sf, float8_pl, f64::to_bits)?,
+        SlotKind::SumF32 => {
+            let acc = sf.map(f64_to_f32_checked);
+            fold_lane_run(rows, f32_at, acc, float4_pl, |a| f64::from(a).to_bits())?
+        }
+        SlotKind::MinF64 => {
+            let min = |a, v| Ok(std::cmp::min_by(v, a, f64::total_cmp));
+            fold_lane_run(rows, f64_at, sf, min, f64::to_bits)?
+        }
+        SlotKind::MaxF64 => {
+            let max = |a, v| Ok(std::cmp::max_by(v, a, f64::total_cmp));
+            fold_lane_run(rows, f64_at, sf, max, f64::to_bits)?
+        }
+        _ => {
+            return Err(DataFusionError::Internal(format!(
+                "mismatched slot kind {slot:?} for numeric run rider"
+            )));
+        }
+    };
+    if let Some(w) = word {
+        *dst = w;
+    }
+    Ok((word.is_some(), nulls))
+}
+
+/// Typed run fold of one carried rider, decided once per tile.
+#[derive(Clone, Copy)]
+enum RunFold<'a> {
+    /// `COUNT(*)`: adds the run length.
+    CountStar,
+    /// `COUNT(x)`: adds the run's valid rows.
+    Count(ResolvedValidity<'a>),
+    /// Numeric `SUM`/`MIN`/`MAX` folded by [`fold_num_run`].
+    Num(SlotKind, ResolvedNumSlice<'a>, ResolvedValidity<'a>),
+    /// Numeric `AVG` sum + count.
+    Avg(ResolvedNumSlice<'a>, ResolvedValidity<'a>),
+    /// Any other rider/column pairing, folded row by row.
+    Row(&'a RiderKind, SlotKind, Option<&'a ResolvedTileCol<'a>>),
+}
+
+impl HoistedRider<'_> {
+    /// Folds every row of `rows` into this rider's words of `carried`, where
+    /// `was_valid` is the rider's current validity; returns `(valid, saw_null)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on lane/type mismatch or floating-point overflow.
+    #[inline]
+    fn fold_rows(
+        &self,
+        rows: Range<usize>,
+        carried: &mut [u64],
+        was_valid: bool,
+    ) -> DataFusionResult<(bool, bool)> {
+        let d = self.dst_off;
+        Ok(match self.fold {
+            RunFold::CountStar => {
+                let n = rows.len() as u64;
+                carried[d] = if was_valid {
+                    carried[d].wrapping_add(n)
+                } else {
+                    n
+                };
+                (true, false)
+            }
+            RunFold::Count(validity) => {
+                let n = rows.clone().filter(|&row| validity.is_valid(row)).count();
+                carried[d] = carried[d].wrapping_add(n as u64);
+                (was_valid || n > 0, n < rows.len())
+            }
+            RunFold::Num(slot, values, validity) => fold_num_run(
+                slot,
+                (values, validity),
+                rows.clone(),
+                &mut carried[d],
+                was_valid,
+            )?,
+            RunFold::Avg(values, validity) => {
+                let float = matches!(
+                    values,
+                    ResolvedNumSlice::F32(_)
+                        | ResolvedNumSlice::F64(_)
+                        | ResolvedNumSlice::ArrowU64(_)
+                );
+                let read = |row| {
+                    let v = if float {
+                        read_num_f64(values, validity, row)
+                    } else {
+                        read_num_i64(values, validity, row)?.map(|x| x as f64)
+                    };
+                    Ok(v.map(|v| (v, 1_u64)))
+                };
+                let acc = was_valid.then_some((f64::from_bits(carried[d]), carried[d + 1]));
+                let add = |a: (f64, u64), v: (f64, u64)| Ok((a.0 + v.0, a.1.wrapping_add(1)));
+                let (out, nulls) = fold_lane_run(rows.clone(), read, acc, add, |a| a)?;
+                if let Some((sum, n)) = out {
+                    (carried[d], carried[d + 1]) = (sum.to_bits(), n);
+                }
+                (out.is_some(), nulls)
+            }
+            RunFold::Row(kind, slot, col) => {
+                let (mut valid, mut nulls) = (was_valid, false);
+                for row in rows.clone() {
+                    let dst = &mut carried[d..d + self.word_len];
+                    if fold_resolved_rider_in_place(kind, slot, col, row, dst, valid)? {
+                        valid = true;
+                    } else {
+                        nulls = true;
+                    }
+                }
+                (valid, nulls)
+            }
+        })
+    }
+}
+
+/// Up to eight carried riders of one tile bound for run-at-a-time folding into a
+/// pair whose validity bitmap and `null_seen` byte share one word. Every row of
+/// a run contributes to every rider, so repeated pairs keep rider multiplicity.
+pub(super) struct RunRiders<'a> {
+    riders: [Option<HoistedRider<'a>>; 8],
+    v_off: usize,
+    null_seen_mask: u64,
+}
+
+impl<'a> RunRiders<'a> {
+    /// Binds `riders` against this tile's resolved columns, or returns `None`
+    /// when there are more than eight riders or validity spans several words.
+    pub(super) fn bind(
+        riders: &'a [RiderPlan],
+        rider_v_pos: &[Option<usize>],
+        col_at: impl Fn(usize) -> &'a ResolvedTileCol<'a>,
+        pair_desc: &RecordDesc,
+    ) -> Option<Self> {
+        let v_off = pair_desc.validity?;
+        if riders.len() > 8 || pair_desc.words() != v_off + 1 {
+            return None;
+        }
+        let (out, _) = build_hoisted_riders(riders, rider_v_pos, col_at, pair_desc.key_words);
+        let byte_idx = pair_desc.slots.len().div_ceil(8);
+        Some(Self {
+            riders: out,
+            v_off,
+            null_seen_mask: 1_u64 << ((byte_idx % 8) * 8),
+        })
+    }
+
+    /// Folds every row of `rows` (one run of identical pair keys) into `pair`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on floating-point overflow or rider lane
+    /// mismatch.
+    pub(super) fn fold_run(&self, rows: Range<usize>, pair: &mut [u64]) -> DataFusionResult<()> {
+        let mut valid_word = pair[self.v_off];
+        let mut saw_null = false;
+        for r in self.riders.iter().flatten() {
+            let (valid, nulls) = r.fold_rows(rows.clone(), pair, valid_word & r.v_bit_mask != 0)?;
+            if valid {
+                valid_word |= r.v_bit_mask;
+            }
+            saw_null |= nulls;
+        }
+        if saw_null {
+            valid_word |= self.null_seen_mask;
+        }
+        pair[self.v_off] = valid_word;
+        Ok(())
+    }
+}
+
+/// Distinct argument lane of a [`DictGroupPairTile`].
+#[derive(Clone, Copy)]
+enum DictPairArg<'a> {
+    /// Integer argument read as one canonical word (`true` when signed).
+    Int(ResolvedNumSlice<'a>, bool),
+    /// Dictionary argument read as its 128-bit fingerprint.
+    Fingerprints(&'a [[u64; 2]]),
+}
+
+/// One tile of the single-argument dictionary pair shape (one `Bytes` group on
+/// prepared dictionary codes, one distinct argument, no ordinary riders) with
+/// fingerprints, part, argument lane, and pair layout bound once. A NULL group
+/// writes zero fingerprint words, its null flag, and an unset `MINCODE_NONE`
+/// representative, so it never equals `''`; a NULL argument is zeroed and flagged.
+/// Group identity is the same fingerprint image generic extraction writes.
+pub(super) struct DictGroupPairTile<'a> {
+    pair: SingleArgPairLayout,
+    codes: &'a [u32],
+    validity: ResolvedValidity<'a>,
+    lane: &'a PreparedDictLane,
+    part_id: u32,
+    arg: DictPairArg<'a>,
+    arg_validity: ResolvedValidity<'a>,
+    /// Forced routing hash applied exactly as generic `Bytes` group extraction.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) forced_hash: Option<u64>,
+    /// Valid group rows whose routing hash `forced_hash` overrode.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) forced_hits: usize,
+}
+
+impl<'a> DictGroupPairTile<'a> {
+    /// Binds the tile, or returns `None` for any other layout, a group lane
+    /// without prepared codes and fingerprints, an argument lane needing
+    /// generic extraction, or Arrow-backed (ancestor-combined) validity.
+    pub(super) fn bind(
+        layout: &DistinctEngineLayout,
+        group: &'a ResolvedTileCol<'a>,
+        arg: &'a ResolvedTileCol<'a>,
+    ) -> Option<Self> {
+        if !layout.riders.is_empty()
+            || layout.spec.distincts.len() != 1
+            || !matches!(
+                layout.group_cols[..],
+                [GroupColRep::Bytes {
+                    key_word: 0,
+                    rep_rider_idx: 0,
+                    ..
+                }]
+            )
+        {
+            return None;
+        }
+        let ResolvedTileCol::DictCodes {
+            codes,
+            validity,
+            lane,
+            part_id,
+            ..
+        } = *group
+        else {
+            return None;
+        };
+        let (arg, arg_validity) = match (layout.spec.distincts[0].val_kind, arg) {
+            (
+                kind @ (DistinctValKind::I32 | DistinctValKind::I64 | DistinctValKind::U64),
+                &ResolvedTileCol::Numeric { values, validity },
+            ) => {
+                let signed = kind != DistinctValKind::U64;
+                if !is_int_num_slice(values, signed)
+                    || matches!(validity, ResolvedValidity::Arrow { .. })
+                {
+                    return None;
+                }
+                (DictPairArg::Int(values, signed), validity)
+            }
+            (
+                DistinctValKind::Bytes,
+                &ResolvedTileCol::DictFingerprints {
+                    fingerprints,
+                    validity,
+                    ..
+                },
+            ) => (DictPairArg::Fingerprints(fingerprints), validity),
+            _ => return None,
+        };
+        Some(Self {
+            pair: SingleArgPairLayout::bind(&layout.fold)?,
+            codes,
+            validity,
+            lane: lane.binding().fingerprints_slice().map(|_| lane)?,
+            part_id,
+            arg,
+            arg_validity,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_hash: None,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_hits: 0,
+        })
+    }
+
+    /// Writes one pair per row of `0..tile_len` into `push`, skipping a row
+    /// whose representative and argument equal the previous row's (its pair
+    /// is identical, so `T1` would absorb it).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a valid code has no bound
+    /// fingerprint, and propagates errors from `push`.
+    pub(super) fn push_pairs(
+        &mut self,
+        tile_len: usize,
+        mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        let mut pair = self.pair.template();
+        let mut prev = None;
+        for row in 0..tile_len {
+            let (group, flags, rep) = if self.validity.is_valid(row) {
+                let code = self.codes[row];
+                let fp = self.lane.binding().fingerprint(code).ok_or_else(|| {
+                    DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
+                })?;
+                #[cfg(any(test, feature = "test-support"))]
+                let fp = self.forced_hash.map_or(fp, |forced| {
+                    let mut fp = fp;
+                    force_route_collision(&mut fp, 0, forced);
+                    self.forced_hits += 1;
+                    fp
+                });
+                (fp, 0, CodeRepresentative::new(self.part_id, code).word())
+            } else {
+                ([0, 0], 1, MINCODE_NONE)
+            };
+            let arg = self.arg_validity.is_valid(row).then(|| match self.arg {
+                DictPairArg::Int(values, signed) => [read_int_slice_word(values, row, signed), 0],
+                DictPairArg::Fingerprints(fps) => fps[row],
+            });
+            if prev == Some((rep, arg)) {
+                continue;
+            }
+            prev = Some((rep, arg));
+            let arg_len = 1 + usize::from(matches!(self.arg, DictPairArg::Fingerprints(_)));
+            let arg_words = arg.as_ref().map(|w| &w[..arg_len]);
+            self.pair
+                .write(&mut pair, &group, flags, arg_words, &[rep], flags ^ 1);
+            push(&pair[..self.pair.words()])?;
+        }
+        Ok(())
     }
 }

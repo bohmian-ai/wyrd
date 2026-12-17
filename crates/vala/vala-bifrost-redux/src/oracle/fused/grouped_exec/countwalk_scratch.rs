@@ -82,15 +82,9 @@ impl CountWalkBucketTable {
 
     /// Computes total allocated backing bytes across bucket containers.
     fn backing_bytes(&self) -> usize {
-        self.fp_map
-            .capacity()
-            .saturating_mul(size_of::<([u64; 2], u32)>().saturating_add(8))
-            .saturating_add(
-                self.buckets
-                    .capacity()
-                    .saturating_mul(size_of::<DerivedBucketSlot>()),
-            )
-            .saturating_add(self.bucket_bytes.capacity())
+        let map = self.fp_map.capacity().saturating_mul(size_of::<([u64; 2], u32)>().saturating_add(8));
+        let slots = self.buckets.capacity().saturating_mul(size_of::<DerivedBucketSlot>());
+        map.saturating_add(slots).saturating_add(self.bucket_bytes.capacity())
     }
 
     /// Grows [`Self::group_res`] in power-of-two batches to cover `needed_bytes`.
@@ -273,11 +267,15 @@ struct DerivedAggregateArgs<'a> {
 
 /// Reusable carried aggregate collapsing contiguous equal derived host images
 /// before inserting or folding into [`CountWalkBucketTable`].
+#[derive(Default)]
 struct CarriedDerivedAggregate {
     active: bool,
     bytes_resolved: bool,
     fp: [u64; 2],
     rep_code: u32,
+    /// Dictionary-scope derived-image class of this run (see [`DerivedCodeCacheEntry::rep_code`]):
+    /// a cached code of the same class shares the run's derived bytes without re-extraction.
+    class: u32,
     derived_bytes: Vec<u8>,
     count: u64,
     sum_len: u64,
@@ -292,21 +290,7 @@ struct CarriedDerivedAggregate {
 impl CarriedDerivedAggregate {
     /// Creates an empty [`CarriedDerivedAggregate`].
     fn new() -> Self {
-        Self {
-            active: false,
-            bytes_resolved: false,
-            fp: [0, 0],
-            rep_code: 0,
-            derived_bytes: Vec::new(),
-            count: 0,
-            sum_len: 0,
-            min_len: 0,
-            max_len: 0,
-            min_code: 0,
-            max_code: 0,
-            min_orig: Vec::new(),
-            max_orig: Vec::new(),
-        }
+        Self::default()
     }
 
     /// Computes retained heap backing bytes across carried byte buffers.
@@ -354,6 +338,13 @@ struct BorrowedDerivedCtx<'a> {
     fc_scratch: &'a mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
     pattern: Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern>,
     check_tail_newline: bool,
+}
+
+/// Returns `true` when folding a second code needs its original bytes for exact
+/// unsorted MIN/MAX selection (code order never implies byte order there).
+#[inline]
+fn needs_orig_extrema((lay, is_sorted, has_derived): (&EngineCountWalkLayout, bool, bool)) -> bool {
+    !is_sorted && has_derived && (lay.has_min_same_col || lay.max_code_slot.is_some())
 }
 
 /// Extracts derived key bytes from `orig` according to `pattern` and `check_tail_newline`.
@@ -580,21 +571,25 @@ impl CountWalkChunkScratch {
         let _ = self.table.group_res.sync_exact(0);
     }
 
-    /// Starts an unresolved lazy [`CarriedDerivedAggregate`] from a cache hit.
-    fn start_lazy_carried(&mut self, fp: [u64; 2], code: u32, count: u64, code_len: u64) {
+    /// Starts an unresolved lazy [`CarriedDerivedAggregate`] from a cache hit of `code`
+    /// whose dictionary-scope derived-image class is `class`.
+    fn start_lazy_carried(&mut self, (fp, class): ([u64; 2], u32), code: u32, count: u64, code_len: u64) {
         self.carried.active = true;
         self.carried.bytes_resolved = false;
         self.carried.fp = fp;
         self.carried.rep_code = code;
+        self.carried.class = class;
         self.carried.derived_bytes.clear();
         self.carried.min_orig.clear();
         self.carried.max_orig.clear();
-        self.carried.count = count;
-        self.carried.sum_len = code_len.saturating_mul(count);
-        self.carried.min_len = code_len;
-        self.carried.max_len = code_len;
-        self.carried.min_code = code;
-        self.carried.max_code = code;
+        self.start_carried_totals(code, count, code_len);
+    }
+
+    /// Resets [`Self::carried`] totals and extrema to the single `(code, count, code_len)`.
+    fn start_carried_totals(&mut self, code: u32, count: u64, code_len: u64) {
+        let c = &mut self.carried;
+        (c.count, c.sum_len, c.min_len, c.max_len) = (count, code_len.saturating_mul(count), code_len, code_len);
+        (c.min_code, c.max_code) = (code, code);
     }
 
     /// Materializes `derived_bytes` and unsorted extrema on [`Self::carried`] from `rep_code`.
@@ -679,20 +674,26 @@ impl CountWalkChunkScratch {
         Ok(())
     }
 
-    /// Folds `(code, count, code_len)` from a cache hit without reading original
-    /// dictionary bytes unless exact collision confirmation or representative
-    /// MIN/MAX comparison with another code is needed.
+    /// Folds `(code, count, code_len)` from a cache hit of derived-image class `class`
+    /// without reading original dictionary bytes: a same-class adjacent code folds from
+    /// the stored values, and bytes are read only for exact fingerprint-collision
+    /// confirmation (a different class) or unsorted exact MIN/MAX selection.
     fn fold_or_carry_cached(
         &mut self,
         shape: (&EngineCountWalkLayout, bool, bool),
         (code, count, code_len): (u32, u64, u64),
-        fp: [u64; 2],
+        (fp, class): ([u64; 2], u32),
         ctx: &mut BorrowedDerivedCtx<'_>,
     ) -> DataFusionResult<()> {
         if self.carried.active && self.carried.fp == fp {
+            let same_class = self.carried.class == class;
             if self.carried.rep_code == code {
                 self.carried.bump_len(count, code_len);
                 return Ok(());
+            }
+            if same_class && !needs_orig_extrema(shape) {
+                self.carried.bump_len(count, code_len);
+                return self.update_carried_extrema(shape, code, &[]);
             }
             self.materialize_carried_from_rep(shape, ctx)?;
             let matched = with_dict_code_opt_bytes(ctx.dict_slice, code, ctx.fc_scratch, |opt| {
@@ -701,8 +702,10 @@ impl CountWalkChunkScratch {
                         "cached valid code resolved to NULL".to_owned(),
                     ));
                 };
-                let derived = extract_borrowed_derived(orig, ctx.pattern, ctx.check_tail_newline);
-                if self.carried.derived_bytes.as_slice() == derived {
+                if same_class
+                    || self.carried.derived_bytes.as_slice()
+                        == extract_borrowed_derived(orig, ctx.pattern, ctx.check_tail_newline)
+                {
                     self.carried.bump_len(count, code_len);
                     self.update_carried_extrema(shape, code, orig)?;
                     Ok(true)
@@ -715,7 +718,7 @@ impl CountWalkChunkScratch {
             }
         }
         self.flush_carried_derived_with_ctx(shape, Some(ctx))?;
-        self.start_lazy_carried(fp, code, count, code_len);
+        self.start_lazy_carried((fp, class), code, count, code_len);
         Ok(())
     }
 
@@ -787,13 +790,9 @@ impl CountWalkChunkScratch {
         }
         self.carried.fp = fp;
         self.carried.rep_code = code;
+        self.carried.class = code;
         self.carried.bytes_resolved = true;
-        self.carried.count = count;
-        self.carried.sum_len = code_len.saturating_mul(count);
-        self.carried.min_len = code_len;
-        self.carried.max_len = code_len;
-        self.carried.min_code = code;
-        self.carried.max_code = code;
+        self.start_carried_totals(code, count, code_len);
         self.carried.active = true;
         Ok(())
     }
@@ -831,7 +830,7 @@ impl CountWalkChunkScratch {
                 &mut self.table,
                 arena_bytes,
                 self.carried.fp,
-                self.carried.rep_code,
+                (self.carried.rep_code, self.carried.min_code, self.carried.max_code),
                 (
                     self.carried.count,
                     self.carried.sum_len,
@@ -842,7 +841,7 @@ impl CountWalkChunkScratch {
         }
         if let Some(head_idx) = existing_head
             && !self.carried.bytes_resolved
-            && try_merge_lazy_carried_same_rep(&mut self.table, head_idx, &self.carried)
+            && try_merge_lazy_carried_same_rep(&mut self.table, head_idx, shape.1, &self.carried)
         {
             return Ok(());
         }
@@ -1097,21 +1096,12 @@ fn fold_derived_bucket(
     fold_derived_bucket_with_fp(
         table,
         arena_bytes,
-        shape_pair(lay, is_sorted, has_derived),
+        (lay, is_sorted, has_derived),
         (code, count, code_len),
         fp,
         orig,
         derived_bytes,
     )
-}
-
-#[inline]
-const fn shape_pair(
-    lay: &EngineCountWalkLayout,
-    is_sorted: bool,
-    has_derived: bool,
-) -> (&EngineCountWalkLayout, bool, bool) {
-    (lay, is_sorted, has_derived)
 }
 
 /// Folds one surviving `(code, count, code_len)` with a precomputed `fp` and
@@ -1205,11 +1195,12 @@ fn fold_derived_aggregate_with_fp(
 
 /// Inserts an unresolved lazy [`DerivedBucketSlot`] into `table` when `fp` has
 /// not been seen in `table` yet, avoiding `bucket_bytes` copies for singletons.
+/// `min_code`/`max_code` differ from `rep_code` only when no byte extrema are tracked.
 fn insert_lazy_derived_bucket(
     table: &mut CountWalkBucketTable,
     arena_bytes: usize,
     fp: [u64; 2],
-    rep_code: u32,
+    (rep_code, min_code, max_code): (u32, u32, u32),
     (count, sum_len, min_len, max_len): (u64, u64, u64, u64),
 ) -> DataFusionResult<()> {
     table.reserve_new_bucket_slot(arena_bytes)?;
@@ -1224,8 +1215,8 @@ fn insert_lazy_derived_bucket(
         sum_len,
         min_len,
         max_len,
-        min_code: rep_code,
-        max_code: rep_code,
+        min_code,
+        max_code,
         min_off: 0,
         min_len_bytes: 0,
         min_cap: 0,
@@ -1241,10 +1232,12 @@ fn insert_lazy_derived_bucket(
 }
 
 /// Merges an unresolved lazy [`CarriedDerivedAggregate`] into an existing bucket
-/// sharing the exact same `rep_code` without revisiting original bytes.
+/// sharing the exact same `rep_code` without revisiting original bytes; sorted
+/// dictionaries merge code-order extrema (a lazy run never needs byte extrema).
 fn try_merge_lazy_carried_same_rep(
     table: &mut CountWalkBucketTable,
     head_idx: u32,
+    is_sorted: bool,
     carried: &CarriedDerivedAggregate,
 ) -> bool {
     let mut cur = head_idx;
@@ -1256,6 +1249,9 @@ fn try_merge_lazy_carried_same_rep(
             slot.sum_len = slot.sum_len.saturating_add(carried.sum_len);
             slot.min_len = slot.min_len.min(carried.min_len);
             slot.max_len = slot.max_len.max(carried.max_len);
+            if is_sorted {
+                (slot.min_code, slot.max_code) = (slot.min_code.min(carried.min_code), slot.max_code.max(carried.max_code));
+            }
             return true;
         }
         if b.next_in_chain == u32::MAX {
@@ -1582,51 +1578,69 @@ const SPARSE_PAGE_LEN: usize = 1 << SPARSE_PAGE_SHIFT;
 const SPARSE_PAGE_MASK: usize = SPARSE_PAGE_LEN - 1;
 const SPARSE_PAGE_BYTES: usize = SPARSE_PAGE_LEN * size_of::<DerivedCodeCacheEntry>();
 
-/// Cached per-touched-code derived metadata (`32` bytes) stored sparsely across
-/// chunks and batches without revisiting original dictionary bytes on hits.
+/// Per-code derived metadata (`32` bytes) bound at dictionary scope: predicate
+/// outcome, derived fingerprint, original byte length, and derived-image class, so
+/// repeated flushes skip predicate evaluation, prefix extraction, and hashing.
 #[derive(Clone, Copy)]
 struct DerivedCodeCacheEntry {
     fp: [u64; 2],
     orig_len_u32: u32,
+    /// Derived-image class: a code of this dictionary proven by exact derived-byte
+    /// equality to share this code's image, so equal classes imply equal images.
     rep_code: u32,
     predicate_pass: u8,
 }
 
 impl DerivedCodeCacheEntry {
-    const EMPTY: Self = Self {
-        fp: [0, 0],
-        orig_len_u32: 0,
-        rep_code: 0,
-        predicate_pass: 0,
-    };
+    const EMPTY: Self = Self { fp: [0, 0], orig_len_u32: 0, rep_code: 0, predicate_pass: 0 };
     const STATE_NULL: u8 = 1;
     const STATE_FILTERED: u8 = 2;
     const STATE_VALID: u8 = 3;
 }
 
-/// Sparse page-table per dictionary allocating `16 KiB` pages lazily only for
-/// touched `512`-code ranges, backed by [`RegionDepot`] reusable slabs.
+/// Per-dictionary derived table: sparse `16 KiB` pages allocated lazily for touched
+/// `512`-code ranges ([`RegionDepot`] slabs), promoted to one dense per-code array
+/// once observed reuse justifies `dict_len` entries under the cache ceiling.
 struct PagedSparseDictTable {
     pages: Vec<Option<Vec<DerivedCodeCacheEntry>>>,
+    /// Promoted dense entries indexed by code (`dict_len` long); empty while sparse.
+    dense: Vec<DerivedCodeCacheEntry>,
     allocated_pages: usize,
     frozen: bool,
+    /// Observed `(hits, misses)` since caching began; drives promotion.
+    reuse: (u64, u64),
+    /// Set once promotion admission is refused; the table then stays sparse.
+    promotion_refused: bool,
 }
 
 impl PagedSparseDictTable {
-    /// Looks up `code` in `O(1)` via two direct page-table loads.
+    /// Looks up `code` in `O(1)`: one dense load once promoted, else two page-table loads.
     #[inline]
     fn get(&self, code: u32) -> Option<DerivedCodeCacheEntry> {
         let idx = code as usize;
-        let page = self.pages.get(idx >> SPARSE_PAGE_SHIFT)?.as_deref()?;
-        let slot = page[idx & SPARSE_PAGE_MASK];
+        let slot = if self.dense.is_empty() {
+            self.pages.get(idx >> SPARSE_PAGE_SHIFT)?.as_deref()?[idx & SPARSE_PAGE_MASK]
+        } else {
+            *self.dense.get(idx)?
+        };
         (slot.predicate_pass != 0).then_some(slot)
     }
 
-    /// Fast-path write into an already-allocated page; returns `false` only when
-    /// a new `16 KiB` page needs cold allocation.
+    /// Prefetches the promoted dense entry of `code`; a no-op while sparse.
     #[inline]
-    fn try_insert_hot(&mut self, entry: DerivedCodeCacheEntry) -> bool {
-        let idx = entry.rep_code as usize;
+    fn prefetch(&self, code: u32) {
+        datafusion::physical_expr_common::binary_view_map::prefetch_slice_element(&self.dense, code as usize);
+    }
+
+    /// Fast-path write of `code`'s entry into the dense array or an allocated page;
+    /// returns `false` only when a new `16 KiB` page needs cold allocation.
+    #[inline]
+    fn try_insert_hot(&mut self, code: u32, entry: DerivedCodeCacheEntry) -> bool {
+        let idx = code as usize;
+        if let Some(slot) = self.dense.get_mut(idx) {
+            *slot = entry;
+            return true;
+        }
         let Some(slot_ref) = self.pages.get_mut(idx >> SPARSE_PAGE_SHIFT) else {
             return true;
         };
@@ -1648,6 +1662,7 @@ impl PagedSparseDictTable {
     #[inline(never)]
     fn insert_alloc_page(
         &mut self,
+        code: u32,
         entry: DerivedCodeCacheEntry,
         budget: &mut DerivedCacheBudget,
         inactive: &mut HashMap<DictCacheKey, Self>,
@@ -1655,7 +1670,7 @@ impl PagedSparseDictTable {
         if self.frozen {
             return;
         }
-        let page_idx = (entry.rep_code as usize) >> SPARSE_PAGE_SHIFT;
+        let page_idx = (code as usize) >> SPARSE_PAGE_SHIFT;
         if page_idx >= self.pages.len() {
             return;
         }
@@ -1674,19 +1689,52 @@ impl PagedSparseDictTable {
         let mut buf = crate::oracle::memory::oracle_region_depot()
             .take_vec_bounded::<DerivedCodeCacheEntry>(SPARSE_PAGE_LEN, SPARSE_PAGE_BYTES);
         buf.resize(SPARSE_PAGE_LEN, DerivedCodeCacheEntry::EMPTY);
-        buf[entry.rep_code as usize & SPARSE_PAGE_MASK] = entry;
+        buf[code as usize & SPARSE_PAGE_MASK] = entry;
         self.pages[page_idx] = Some(buf);
         self.allocated_pages = self.allocated_pages.saturating_add(1);
         budget.slots_bytes = budget.slots_bytes.saturating_add(SPARSE_PAGE_BYTES);
         budget.sync();
     }
 
+    /// Returns `(directory, entry)` bytes, counting the dense array as entries.
     fn byte_sizes(&self) -> (usize, usize) {
-        let dir = self
-            .pages
-            .capacity()
-            .saturating_mul(size_of::<Option<Vec<DerivedCodeCacheEntry>>>());
-        (dir, self.allocated_pages.saturating_mul(SPARSE_PAGE_BYTES))
+        let dir = self.pages.capacity().saturating_mul(size_of::<Option<Vec<DerivedCodeCacheEntry>>>());
+        let dense = self.dense.capacity().saturating_mul(size_of::<DerivedCodeCacheEntry>());
+        (dir, self.allocated_pages.saturating_mul(SPARSE_PAGE_BYTES).saturating_add(dense))
+    }
+
+    /// Promotes the sparse pages to a dense `dict_len`-entry array once observed reuse
+    /// (`hits >= misses`, `hits >= dict_len / 8`) justifies it and `budget` admits the
+    /// peak (pages plus array) under the ceiling; a refusal keeps the pages for good.
+    #[cold]
+    fn promote_if_reused(&mut self, dict_len: usize, budget: &mut DerivedCacheBudget) {
+        let (hits, misses) = self.reuse;
+        if !self.dense.is_empty() || self.promotion_refused || hits < misses.max(1) || hits.saturating_mul(8) < dict_len as u64 {
+            return;
+        }
+        let peak = budget.current_bytes().saturating_add(dict_len.saturating_mul(size_of::<DerivedCodeCacheEntry>()));
+        let mut dense = Vec::new();
+        if peak > MAX_DERIVED_DICT_CACHE_BYTES || budget.res.try_grow_to(peak).is_err() || dense.try_reserve_exact(dict_len).is_err() {
+            self.promotion_refused = true;
+            budget.sync();
+            return;
+        }
+        dense.resize(dict_len, DerivedCodeCacheEntry::EMPTY);
+        for (p, page) in self.pages.iter().enumerate() {
+            let lo = p << SPARSE_PAGE_SHIFT;
+            if let Some(page) = page && let Some(dst) = dense.get_mut(lo..(lo + SPARSE_PAGE_LEN).min(dict_len)) {
+                dst.copy_from_slice(&page[..dst.len()]);
+            }
+        }
+        let (dir, slots) = self.byte_sizes();
+        let depot = crate::oracle::memory::oracle_region_depot();
+        for page in self.pages.drain(..).flatten() {
+            depot.put_vec(page);
+        }
+        (self.pages, self.dense) = (Vec::new(), dense);
+        budget.dir_bytes = budget.dir_bytes.saturating_sub(dir);
+        budget.slots_bytes = budget.slots_bytes.saturating_sub(slots).saturating_add(self.byte_sizes().1);
+        budget.sync();
     }
 }
 
@@ -1817,7 +1865,7 @@ impl DerivedDictCodeCache {
     }
 
     /// Activates `id_key` once per chunk with zero `HashMap` hashing on the
-    /// steady-state active dictionary.
+    /// steady-state active dictionary, promoting it to dense entries when reused.
     fn activate_dict(
         &mut self,
         id_key: DictCacheKey,
@@ -1863,10 +1911,12 @@ impl DerivedDictCodeCache {
                 let actual_dir = pages.capacity().saturating_mul(size_of::<Option<Vec<DerivedCodeCacheEntry>>>());
                 self.budget.dir_bytes = self.budget.dir_bytes.saturating_add(actual_dir);
                 self.budget.sync();
-                self.active = Some((id_key, PagedSparseDictTable { pages, allocated_pages: 0, frozen: false }));
+                let table = PagedSparseDictTable { pages, dense: Vec::new(), allocated_pages: 0, frozen: false, reuse: (0, 0), promotion_refused: false };
+                self.active = Some((id_key, table));
             }
         }
         let active_table = &mut self.active.as_mut()?.1;
+        active_table.promote_if_reused(dict_len, &mut self.budget);
         Some(ActiveDictCacheHandle { table: active_table, budget: &mut self.budget, inactive: &mut self.dicts })
     }
 
@@ -1880,13 +1930,14 @@ impl DerivedDictCodeCache {
         self.dicts.get(&id_key).and_then(|t| t.get(code))
     }
 
+    /// Test hook inserting `entry` at code `entry.rep_code` of the active `id_key`.
     #[cfg(test)]
     fn insert(&mut self, id_key: DictCacheKey, entry: DerivedCodeCacheEntry) {
         if let Some((k, t)) = &mut self.active
             && *k == id_key
-            && !t.try_insert_hot(entry)
+            && !t.try_insert_hot(entry.rep_code, entry)
         {
-            t.insert_alloc_page(entry, &mut self.budget, &mut self.dicts);
+            t.insert_alloc_page(entry.rep_code, entry, &mut self.budget, &mut self.dicts);
         }
     }
 
@@ -1911,14 +1962,14 @@ impl Drop for DerivedDictCodeCache {
     }
 }
 
-/// Inserts `entry` into active `table`, falling back to cold page allocation only once per 512 codes.
+/// Inserts `code`'s `entry` into active `table`, falling back to cold page allocation only once per 512 codes.
 #[inline]
-fn cache_insert_active(active: &mut Option<ActiveDictCacheHandle<'_>>, entry: DerivedCodeCacheEntry) {
+fn cache_insert_active(active: &mut Option<ActiveDictCacheHandle<'_>>, code: u32, entry: DerivedCodeCacheEntry) {
     let Some(handle) = active.as_mut() else {
         return;
     };
-    if !handle.table.try_insert_hot(entry) {
-        handle.table.insert_alloc_page(entry, handle.budget, handle.inactive);
+    if !handle.table.try_insert_hot(code, entry) {
+        handle.table.insert_alloc_page(code, entry, handle.budget, handle.inactive);
     }
 }
 
@@ -1938,25 +1989,22 @@ struct BorrowedMissArgs<'a> {
     source_nulls: &'a mut u64,
 }
 
-/// Populates `active_cache` for a valid cache-miss entry when caching is enabled.
+/// Populates `active_cache` for a valid cache-miss `code` of derived-image `class`
+/// (the carried run's class after the fold proved byte equality) when caching is enabled.
 #[inline]
-fn cache_miss_valid(
-    active_cache: &mut Option<ActiveDictCacheHandle<'_>>,
-    fp: [u64; 2],
-    code: u32,
-    code_len: u64,
-) {
+fn cache_miss_valid(active_cache: &mut Option<ActiveDictCacheHandle<'_>>, fp: [u64; 2], (code, class): (u32, u32), code_len: u64) {
     if active_cache.is_some()
         && let Ok(orig_len_u32) = u32::try_from(code_len)
     {
-        let entry = DerivedCodeCacheEntry { fp, orig_len_u32, rep_code: code, predicate_pass: DerivedCodeCacheEntry::STATE_VALID };
-        cache_insert_active(active_cache, entry);
+        let entry = DerivedCodeCacheEntry { fp, orig_len_u32, rep_code: class, predicate_pass: DerivedCodeCacheEntry::STATE_VALID };
+        cache_insert_active(active_cache, code, entry);
     }
 }
 
 /// Evaluates one cache-miss dictionary code on borrowed bytes, fusing consecutive
-/// prefix-matched rows directly into the active carried run and populating the
-/// sparse cache only when `active_cache` is enabled (`flushes_done > 0`).
+/// prefix-matched rows directly into the active carried run and, only when
+/// `active_cache` is enabled (`flushes_done > 0`), caching the code with the
+/// carried run's class once the fold has proven their derived bytes equal.
 #[inline]
 fn fold_borrowed_miss_code(
     chunk_scratch: &mut CountWalkChunkScratch,
@@ -1977,27 +2025,15 @@ fn fold_borrowed_miss_code(
     };
     if !pred_pass {
         *args.prev_prefix_fp = None;
-        cache_insert_active(
-            active_cache,
-            DerivedCodeCacheEntry {
-                rep_code: args.code,
-                predicate_pass: DerivedCodeCacheEntry::STATE_FILTERED,
-                ..DerivedCodeCacheEntry::EMPTY
-            },
-        );
+        let entry = DerivedCodeCacheEntry { predicate_pass: DerivedCodeCacheEntry::STATE_FILTERED, ..DerivedCodeCacheEntry::EMPTY };
+        cache_insert_active(active_cache, args.code, entry);
         return Ok(());
     }
     let Some(orig) = args.opt_orig else {
         *args.prev_prefix_fp = None;
         *args.source_nulls = args.source_nulls.saturating_add(args.count);
-        cache_insert_active(
-            active_cache,
-            DerivedCodeCacheEntry {
-                rep_code: args.code,
-                predicate_pass: DerivedCodeCacheEntry::STATE_NULL,
-                ..DerivedCodeCacheEntry::EMPTY
-            },
-        );
+        let entry = DerivedCodeCacheEntry { predicate_pass: DerivedCodeCacheEntry::STATE_NULL, ..DerivedCodeCacheEntry::EMPTY };
+        cache_insert_active(active_cache, args.code, entry);
         return Ok(());
     };
     let code_len = measure_fallback_row_len(orig, lay)?;
@@ -2008,14 +2044,9 @@ fn fold_borrowed_miss_code(
             && chunk_scratch.carried.fp == prev_fp
             && matches_prev_prefix(orig, &chunk_scratch.prefix_buf, args.has_newline)
         {
-            cache_miss_valid(active_cache, prev_fp, args.code, code_len);
-            return chunk_scratch.fold_into_carried_matched(
-                args.shape,
-                args.code,
-                args.count,
-                code_len,
-                orig,
-            );
+            chunk_scratch.fold_into_carried_matched(args.shape, args.code, args.count, code_len, orig)?;
+            cache_miss_valid(active_cache, prev_fp, (args.code, chunk_scratch.carried.class), code_len);
+            return Ok(());
         }
         let (d, matched) = extract_prefix_delim_bytes(orig, p, args.has_newline);
         let fp = fp128_bytes(d);
@@ -2032,21 +2063,16 @@ fn fold_borrowed_miss_code(
         *args.prev_prefix_fp = None;
         (orig, fp128_bytes(orig))
     };
-    cache_miss_valid(active_cache, fp, args.code, code_len);
     let mut ctx = BorrowedDerivedCtx {
         dict_slice: args.dict_slice,
         fc_scratch: args.fc_scratch,
         pattern: lay.native_prefix_pattern,
         check_tail_newline: args.has_newline,
     };
-    chunk_scratch.fold_or_carry_derived_with_ctx(
-        args.shape,
-        (args.code, args.count, code_len),
-        fp,
-        orig,
-        derived,
-        Some(&mut ctx),
-    )
+    let row = (args.code, args.count, code_len);
+    chunk_scratch.fold_or_carry_derived_with_ctx(args.shape, row, fp, orig, derived, Some(&mut ctx))?;
+    cache_miss_valid(active_cache, fp, (args.code, chunk_scratch.carried.class), code_len);
+    Ok(())
 }
 
 /// Folds `(code, count)` using a cached sparse derived entry without reading
@@ -2065,12 +2091,9 @@ fn try_fold_cached_derived_code(
             *source_nulls = source_nulls.saturating_add(count);
             Ok(())
         }
-        DerivedCodeCacheEntry::STATE_VALID => chunk_scratch.fold_or_carry_cached(
-            shape,
-            (code, count, u64::from(slot.orig_len_u32)),
-            slot.fp,
-            ctx,
-        ),
+        DerivedCodeCacheEntry::STATE_VALID => {
+            chunk_scratch.fold_or_carry_cached(shape, (code, count, u64::from(slot.orig_len_u32)), (slot.fp, slot.rep_code), ctx)
+        }
         _ => Ok(()),
     }
 }
@@ -2103,11 +2126,7 @@ fn ensure_live_scratch_reserved(
         .map_err(|e| {
             DataFusionError::ResourcesExhausted(format!("live code scratch alloc failed: {e}"))
         })?;
-    let actual = counter_bytes.saturating_add(
-        live_scratch
-            .capacity()
-            .saturating_mul(size_of::<(u32, u64)>()),
-    );
+    let actual = counter_bytes.saturating_add(live_scratch.capacity().saturating_mul(size_of::<(u32, u64)>()));
     derived_res.sync_exact(actual)
 }
 
@@ -2358,17 +2377,8 @@ struct RepCompareScratch {
 
 impl RepCompareScratch {
     /// Creates an empty [`RepCompareScratch`] charged to `pool`.
-    fn new(
-        label: impl Into<String>,
-        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    ) -> Self {
-        Self {
-            buf_a: Vec::new(),
-            buf_b: Vec::new(),
-            fc_a: None,
-            fc_b: None,
-            res: FusedReservation::new(label, pool),
-        }
+    fn new(label: impl Into<String>, pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> Self {
+        Self { buf_a: Vec::new(), buf_b: Vec::new(), fc_a: None, fc_b: None, res: FusedReservation::new(label, pool) }
     }
 
     /// Resolves and compares actual payload bytes of two [`CodeRepresentative`]s,
@@ -2383,13 +2393,7 @@ impl RepCompareScratch {
         b: crate::oracle::engine::key::CodeRepresentative,
         parts: &[Option<RetainedPartSource>],
     ) -> DataFusionResult<std::cmp::Ordering> {
-        let Self {
-            buf_a,
-            buf_b,
-            fc_a,
-            fc_b,
-            res,
-        } = self;
+        let Self { buf_a, buf_b, fc_a, fc_b, res } = self;
         let sa = resolve_rep_slot(a, parts, fc_a, buf_a, res)?;
         let sb = resolve_rep_slot(b, parts, fc_b, buf_b, res)?;
         res.sync_exact(buf_a.capacity().saturating_add(buf_b.capacity()))?;
@@ -2416,13 +2420,7 @@ impl RepCompareScratch {
         rep: crate::oracle::engine::key::CodeRepresentative,
         parts: &'a [Option<RetainedPartSource>],
     ) -> DataFusionResult<Option<&'a [u8]>> {
-        let Self {
-            buf_a,
-            buf_b,
-            fc_a,
-            res,
-            ..
-        } = self;
+        let Self { buf_a, buf_b, fc_a, res, .. } = self;
         let slot = resolve_rep_slot(rep, parts, fc_a, buf_a, res)?;
         res.sync_exact(buf_a.capacity().saturating_add(buf_b.capacity()))?;
         Ok(match slot {
@@ -2471,10 +2469,7 @@ fn resolve_dict_code_opt_bytes_opt<'a>(
                     return Ok(false);
                 };
                 if bytes.len() > scratch_buf.capacity() {
-                    let next_cap = bytes
-                        .len()
-                        .max(scratch_buf.capacity().saturating_mul(2))
-                        .max(256);
+                    let next_cap = bytes.len().max(scratch_buf.capacity().saturating_mul(2)).max(256);
                     if let Some(r) = res {
                         r.try_grow(next_cap - scratch_buf.capacity())?;
                     }

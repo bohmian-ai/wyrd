@@ -34,7 +34,7 @@ use super::{AtomicOrdering, AtomicUsize, PhaseBStats};
 use super::{
     CANCEL_POLL_ROW_MASK, CompositeKeyVal, EscapeWorkerResult, EscapeWorkerShared,
     FusedUnorderedLimitSpec, LINEAR_PRIMARY_FILTER_MAX, LockedGroupMatcher, Morsel,
-    MorselScheduler, PhaseBShared, SharedProbeDictCache, TwoPassOutputCol,
+    MorselScheduler, PhaseBShared, RunningClaim, SharedProbeDictCache, TwoPassOutputCol,
     UnorderedLimitSubstrateMetrics, admit_and_decode_scan_batch, arrow_varlen_byte_len,
     build_phase_b_primary_pushdown, check_cancelled, composite_key_owned_bytes,
     extract_composite_key_val, find_matching_group_in_rb, hash_map_backing_bytes,
@@ -568,8 +568,12 @@ const EMPTY_PHASE_B_STATS: PhaseBStatsOut = None;
 #[cfg(not(test))]
 const EMPTY_PHASE_B_STATS: PhaseBStatsOut = ();
 
-/// Seeded initial work for one parallel completion or escape worker.
+/// Seeded initial work for one parallel-escape worker.
 type WorkerSeed = (usize, Option<VortexBatchStream>, Option<Morsel>);
+
+/// Seeded initial work for one Phase B worker: the pilot remainder stream
+/// and/or a running claim it advances in bounded contiguous spans.
+type PhaseBSeed = (usize, Option<VortexBatchStream>, Option<RunningClaim>);
 
 /// Shared execution environment constructed once by
 /// [`execute_unordered_limit_inner`] and passed to pilot, escape, and Phase B
@@ -658,8 +662,9 @@ fn consume_pilot_record_batch(
 }
 
 /// Phase A (Pilot): scans pilot batches until `spec.limit` groups lock or
-/// discovery stalls, returning the discovered [`PilotGroups`], remaining worker
-/// seeds, and pilot morsel count.
+/// discovery stalls, returning the discovered [`PilotGroups`], the unread
+/// remainder of the pilot stream, and the pilot morsel count. Unclaimed
+/// morsels stay on the scheduler so the chosen completion phase seeds them.
 ///
 /// # Errors
 ///
@@ -667,7 +672,7 @@ fn consume_pilot_record_batch(
 async fn run_pilot_discovery(
     env: &UnorderedLimitRunEnv<'_>,
     reservation: &mut FusedReservation,
-) -> DataFusionResult<(PilotGroups, Vec<WorkerSeed>, usize)> {
+) -> DataFusionResult<(PilotGroups, Option<VortexBatchStream>, usize)> {
     let vx_session = env.spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
     let mut groups = PilotGroups::default();
@@ -707,12 +712,20 @@ async fn run_pilot_discovery(
     env.substrate.files_opened.add(pilot_morsels_scanned);
     env.substrate.scans_built.add(pilot_morsels_scanned);
     env.substrate.bytes_read.add(pilot.bytes_read);
-    let mut pilot_leftover_stream = pilot.into_remainder();
+    Ok((groups, pilot.into_remainder(), pilot_morsels_scanned))
+}
 
+/// Seeds parallel-escape workers: worker 0 drains the pilot remainder and
+/// every other worker starts on its next scheduler morsel. Idle workers are
+/// not seeded.
+fn escape_seeds(
+    env: &UnorderedLimitRunEnv<'_>,
+    mut pilot_leftover: Option<VortexBatchStream>,
+) -> Vec<WorkerSeed> {
     let mut seeds = Vec::with_capacity(env.target_partitions);
     for worker_idx in 0..env.target_partitions {
         let initial_stream = if worker_idx == 0 {
-            pilot_leftover_stream.take()
+            pilot_leftover.take()
         } else {
             None
         };
@@ -725,7 +738,30 @@ async fn run_pilot_discovery(
             seeds.push((worker_idx, initial_stream, initial_morsel));
         }
     }
-    Ok((groups, seeds, pilot_morsels_scanned))
+    seeds
+}
+
+/// Seeds Phase B workers after the locked predicate is established: worker 0
+/// also drains the pilot remainder, and every worker holds a running claim
+/// from [`MorselScheduler::claim_for_worker`] whose unstarted suffix peers may
+/// still split. Idle workers are not seeded.
+fn phase_b_seeds(
+    env: &UnorderedLimitRunEnv<'_>,
+    mut pilot_leftover: Option<VortexBatchStream>,
+) -> Vec<PhaseBSeed> {
+    let mut seeds = Vec::with_capacity(env.target_partitions);
+    for worker_idx in 0..env.target_partitions {
+        let initial_stream = if worker_idx == 0 {
+            pilot_leftover.take()
+        } else {
+            None
+        };
+        let claim = MorselScheduler::claim_for_worker(&env.scheduler, worker_idx);
+        if initial_stream.is_some() || claim.is_some() {
+            seeds.push((worker_idx, initial_stream, claim));
+        }
+    }
+    seeds
 }
 
 /// Joins all parallel-escape workers and merges their local count maps into
@@ -1039,7 +1075,7 @@ async fn join_phase_b_workers(
 async fn run_phase_b_fanout(
     env: UnorderedLimitRunEnv<'_>,
     groups: PilotGroups,
-    seeds: Vec<WorkerSeed>,
+    seeds: Vec<PhaseBSeed>,
     pilot_morsels_scanned: usize,
     mut reservation: FusedReservation,
 ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>, PhaseBStatsOut)> {
@@ -1068,21 +1104,25 @@ async fn run_phase_b_fanout(
         .saturating_mul(size_of::<Vec<CompositeKeyVal>>())
         .saturating_add(pilot_counts.capacity().saturating_mul(size_of::<i64>()))
         .saturating_add(locked_key_heap_bytes);
-    let est_matcher_bytes =
-        LockedGroupMatcher::backing_bytes(&env.spec.group_scan_cols, locked_groups);
+    let est_matcher_bytes = LockedGroupMatcher::backing_bytes(
+        &env.spec.group_scan_cols,
+        locked_groups,
+        &env.spec.file_scan_config,
+    );
     reservation.sync_exact(table_bytes.saturating_add(est_matcher_bytes))?;
 
     let matcher = Arc::new(LockedGroupMatcher::new(
         env.spec.group_scan_cols.clone(),
         locked_keys,
+        &env.spec.file_scan_config,
     ));
     let shared = build_phase_b_shared(&env, &matcher, pilot_morsels_scanned);
     let mut join_set: JoinSet<DataFusionResult<(Vec<i64>, FusedReservation)>> = JoinSet::new();
-    for (worker_idx, initial_stream, initial_morsel) in seeds {
+    for (worker_idx, initial_stream, initial_claim) in seeds {
         join_set.spawn(run_phase_b_worker(
             worker_idx,
             initial_stream,
-            initial_morsel,
+            initial_claim,
             Arc::clone(&shared),
         ));
     }
@@ -1200,14 +1240,20 @@ pub(super) async fn execute_unordered_limit_inner(
     };
 
     let mut reservation = FusedReservation::new("FusedUnorderedLimitExec", &pool);
-    let (groups, seeds, pilot_morsels_scanned) =
+    let (groups, pilot_leftover, pilot_morsels_scanned) =
         run_pilot_discovery(&env, &mut reservation).await?;
 
-    if groups.keys.len() < env.spec.limit && !seeds.is_empty() {
+    if groups.keys.len() < env.spec.limit {
+        let seeds = escape_seeds(&env, pilot_leftover);
+        if seeds.is_empty() {
+            return run_phase_b_fanout(env, groups, Vec::new(), pilot_morsels_scanned, reservation)
+                .await;
+        }
         return run_pilot_escape_fanout(env, groups, seeds, pilot_morsels_scanned, reservation)
             .await;
     }
 
+    let seeds = phase_b_seeds(&env, pilot_leftover);
     run_phase_b_fanout(env, groups, seeds, pilot_morsels_scanned, reservation).await
 }
 

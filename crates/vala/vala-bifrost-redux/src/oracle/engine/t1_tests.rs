@@ -822,8 +822,8 @@ fn bypass_4w_writer_rejects_ineligible_and_flushes_on_pool_full() {
                 i | (1 << 32),
             );
             writer
-                .push(fp0, fp1, cnt, rep, &mut sink_fast)
-                .expect("fast push");
+                .append([fp0, fp1, cnt, rep], &mut sink_fast)
+                .expect("fast append");
             t1_ref
                 .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
                 .expect("ref push");
@@ -887,7 +887,6 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
     assert!(!t1_fast.is_bypass() && !t1_fast.is_bypass_4w_eligible());
     let (mut sink_fast, mut sink_ref) = (VecSink::new(4), VecSink::new(4));
     let mut target = Some(t1_fast.open_bypass_4w_or_general());
-    let mut batch = crate::oracle::engine::t1_batch::T1Bypass4Batch::new();
     let mut transition_at = None;
     for i in 0..10_000_u64 {
         let (fp0, fp1) = (i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x5555_aaaa);
@@ -897,9 +896,7 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
             KeyHash::of(&[fp0, fp1])
         );
         match target.as_mut() {
-            Some(Ok(w)) => w
-                .stage(&mut batch, (fp0, fp1, cnt, rep), &mut sink_fast)
-                .expect("st"),
+            Some(Ok(w)) => w.append([fp0, fp1, cnt, rep], &mut sink_fast).expect("ap"),
             Some(Err(t1)) => {
                 t1.push(&[fp0, fp1, cnt, rep], &mut sink_fast)
                     .expect("g push");
@@ -916,9 +913,6 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
             .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
             .expect("ref push");
     }
-    if let Some(Ok(mut w)) = target.take() {
-        w.flush(&mut batch, &mut sink_fast).expect("flush staged");
-    }
     assert!(matches!(transition_at, Some(idx) if idx > 0 && idx < 9_500) && !t1_ref.is_bypass());
     t1_fast.finish(&mut sink_fast).expect("finish fast");
     t1_ref.finish(&mut sink_ref).expect("finish ref");
@@ -931,4 +925,180 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
     }
     drop((s_fast, s_ref, res));
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Bypass plan pinning eight partitions for direct pool-append tests.
+fn bypass_plan_8_parts() -> T1Plan {
+    T1Plan {
+        pinned_partition_bits: Some(3),
+        policy: T1BypassPolicy {
+            declared_bypass: true,
+            ..T1BypassPolicy::default()
+        },
+        ..T1Plan::default()
+    }
+}
+
+/// Packed-head appends of 3/4/7/8-word records cross block boundaries over
+/// dirty storage whose stale chain links look valid, and flush skips empty
+/// buckets while delivering full and partial buckets exactly once in order.
+#[test]
+fn packed_head_appends_cross_blocks_and_flush_empty_and_partial_buckets() {
+    for rw in [3_usize, 4, 7, 8] {
+        let desc =
+            RecordDesc::try_new(rw - 1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+        let mut storage = vec![0x0000_0001_0000_0001_u64; (256 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+        let brecs = t1.geometry().block_recs;
+        assert!(t1.geometry().nblocks >= 4, "rw={rw}");
+        let mut expect: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        for (part, n) in [(0_u32, 2 * brecs + brecs / 2), (5, 1)] {
+            for i in 0..n as u64 {
+                let rec: Vec<u64> = (0..rw as u64)
+                    .map(|w| (u64::from(part) << 48) | (i << 8) | w)
+                    .collect();
+                assert!(
+                    t1.try_append_record(part, &rec),
+                    "rw={rw} part={part} i={i}"
+                );
+                expect.entry(part).or_default().extend_from_slice(&rec);
+            }
+        }
+        assert_eq!(t1.buffered, (2 * brecs + brecs / 2 + 1) as u64);
+        let mut sink = VecSink::new(rw);
+        t1.flush_pool(&mut sink, None).expect("flush");
+        assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [0, 5]);
+        assert_eq!(
+            sink.flushed_blocks, 4,
+            "rw={rw}: 2 full + 1 partial + 1 single"
+        );
+        for (part, words) in &expect {
+            assert_eq!(&sink.parts[part].concat(), words, "rw={rw} part={part}");
+        }
+        assert_eq!(t1.buffered, 0);
+        assert!(
+            t1.try_append_record(5, &expect[&5]),
+            "drained heads reopen blocks"
+        );
+        let mut again = VecSink::new(rw);
+        t1.flush_pool(&mut again, None).expect("reflush");
+        assert_eq!(again.parts[&5].concat(), expect[&5]);
+    }
+}
+
+/// Table-mode `T1` opened over dirty side and pool storage aggregates exactly
+/// like one opened over zeroed storage.
+#[test]
+fn table_mode_over_dirty_storage_matches_zeroed_storage() {
+    let desc = count_desc();
+    let plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        groups: 512,
+        ..T1Plan::default()
+    };
+    let mut dirty = vec![0x0000_0001_0000_0001_u64; (256 << 10) / 8];
+    let mut zeroed = vec![0_u64; (256 << 10) / 8];
+    let (mut dirty_sink, mut zero_sink) = (VecSink::new(2), VecSink::new(2));
+    for (storage, sink) in [(&mut dirty, &mut dirty_sink), (&mut zeroed, &mut zero_sink)] {
+        let mut t1 = T1::try_open(storage, &desc, plan).expect("open");
+        assert!(!t1.is_bypass());
+        for i in 0..20_000_u64 {
+            t1.push(&[i % 1_500, 1], sink).expect("push");
+        }
+        t1.finish(sink).expect("finish");
+    }
+    let sums = zero_sink.sum_by_key();
+    assert_eq!(sums.len(), 1_500);
+    assert_eq!(dirty_sink.sum_by_key(), sums);
+}
+
+/// A retained 4-word writer flushing into a refusing `BlockStore` surfaces
+/// `ResourcesExhausted` mid pool/direct transition, keeps every accepted
+/// record exactly once (stored or still buffered), and settles to zero.
+#[test]
+fn retained_4w_writer_refusal_during_transition_settles_zero() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(160 << 10));
+    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("4w");
+    let mut storage = vec![0_u64; (64 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+    let depot = crate::oracle::engine::block_store::SlabDepot::new();
+    let res = TrackedReservation::new("refusing_store", &pool);
+    let mut store = BlockStore::with_depot(8, 4, res, Some(depot)).expect("store");
+    let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+    let (mut accepted, mut failure) = (Vec::new(), None);
+    for i in 0..40_000_u64 {
+        let rec = [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i];
+        if let Err(err) = writer.append(rec, &mut store) {
+            failure = Some(err);
+            break;
+        }
+        accepted.push(rec);
+    }
+    assert!(matches!(
+        failure,
+        Some(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert!(t1.flushes() > 0 && !accepted.is_empty());
+    assert_eq!(
+        store.total_records() as u64 + t1.buffered,
+        accepted.len() as u64
+    );
+    let mut seen: Vec<u64> = Vec::new();
+    for part in 0..8 {
+        store
+            .visit_partition(part, &mut |s| {
+                seen.extend_from_slice(s);
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .expect("visit");
+    }
+    let mut leftover = VecSink::new(4);
+    t1.flush_pool(&mut leftover, None).expect("drain T1");
+    for blocks in leftover.parts.values() {
+        seen.extend(blocks.iter().flatten());
+    }
+    let mut seen: Vec<[u64; 4]> = seen.as_chunks::<4>().0.to_vec();
+    seen.sort_unstable();
+    accepted.sort_unstable();
+    assert_eq!(seen, accepted, "every accepted record exactly once");
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A failed slot initialization that would open a fresh block (empty head or
+/// full block) leaves the chain untouched: flush delivers only published
+/// records, and the unclaimed block is reused by the next append.
+#[test]
+fn failed_init_at_block_boundary_exposes_no_dirty_records() {
+    let rw = 3_usize;
+    let desc = RecordDesc::try_new(rw - 1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    let mut storage = vec![0x0000_0001_0000_0001_u64; (256 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+    let brecs = t1.geometry().block_recs;
+    let full: Vec<u64> = (0..(brecs * rw) as u64).collect();
+    for rec in full.chunks_exact(rw) {
+        assert!(t1.try_append_record(0, rec));
+    }
+    for part in [0_u32, 1] {
+        let err = t1.pool_ref().try_append_with(rw, part, |dst| {
+            dst.fill(0xdead);
+            Err(DataFusionError::Execution("init failed".to_owned()))
+        });
+        assert!(err.is_err(), "part={part}");
+    }
+    assert_eq!(t1.buffered, brecs as u64);
+    let mut sink = VecSink::new(rw);
+    t1.flush_pool(&mut sink, None).expect("flush");
+    assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [0]);
+    assert_eq!(sink.parts[&0].concat(), full);
+
+    let (a, b) = ([7_u64, 8, 9], [4_u64, 5, 6]);
+    assert!(t1.try_append_record(0, &full[..rw]));
+    assert!(t1.try_append_record(0, &a));
+    assert!(t1.try_append_record(1, &b));
+    let mut again = VecSink::new(rw);
+    t1.flush_pool(&mut again, None).expect("reflush");
+    assert_eq!(again.parts[&0].concat(), [&full[..rw], &a[..]].concat());
+    assert_eq!(again.parts[&1].concat(), b);
 }

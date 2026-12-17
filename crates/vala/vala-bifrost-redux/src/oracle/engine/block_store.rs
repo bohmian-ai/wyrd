@@ -106,15 +106,20 @@ impl SlabDepot {
         Some((buf, res))
     }
 
-    /// Checks out a `Vec<u64>` of length `words` together with a
-    /// [`TrackedReservation`] charged to its exact `capacity() * 8` bytes,
-    /// avoiding redundant tail zero-fill when a recycled slab already has
-    /// `len >= words`.
+    /// Checks out dirty worker scratch: a `Vec<u64>` with `len() >= words`
+    /// whose contents are unspecified, plus a [`TrackedReservation`] charged
+    /// to its exact `capacity() * 8` bytes. Callers slice `[..words]`.
+    ///
+    /// Warm reuse keeps the buffer's initialized length, so a recycled slab
+    /// or parked initialized region is never re-zeroed; only the shortfall
+    /// below `words` is zero-filled (safe Rust never reads past `len()`).
+    /// Misses are admitted before allocation through
+    /// [`RegionDepot::try_take_initialized_u64_vec`](crate::oracle::memory::RegionDepot::try_take_initialized_u64_vec).
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if pool admission or
-    /// allocation fails.
+    /// allocation fails; nothing stays charged on refusal.
     pub(crate) fn checkout_scratch(
         &self,
         words: usize,
@@ -122,39 +127,27 @@ impl SlabDepot {
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> DataFusionResult<(Vec<u64>, TrackedReservation)> {
         let max_words = words.saturating_mul(2).max(INITIAL_CHUNK_WORDS);
-        if let Some((mut buf, mut res)) = self.checkout(words, max_words) {
-            if buf.len() < words {
-                buf.resize(words, 0);
-            } else {
-                buf.truncate(words);
-            }
-            let cap_bytes = buf.capacity().saturating_mul(size_of::<u64>());
-            res.sync_exact(cap_bytes)?;
-            return Ok((buf, res));
-        }
-        let mut res = TrackedReservation::new(res_label, pool);
-        let bytes = words.saturating_mul(size_of::<u64>());
-        res.sync_exact(bytes)?;
-        let mut buf = if bytes >= crate::oracle::memory::REGION_MIN {
-            crate::oracle::memory::oracle_region_depot()
-                .try_take_vec_admitting::<u64>(words, &mut res)?
+        let (mut buf, mut res) = if let Some(hit) = self.checkout(words, max_words) {
+            hit
         } else {
-            let mut v = Vec::new();
-            v.try_reserve_exact(words).map_err(|e| {
-                DataFusionError::ResourcesExhausted(format!("slab scratch alloc failed: {e}"))
-            })?;
-            v
+            let mut res = TrackedReservation::new(res_label, pool);
+            let buf = crate::oracle::memory::oracle_region_depot()
+                .try_take_initialized_u64_vec(words, &mut res)?;
+            (buf, res)
         };
-        let actual_bytes = buf.capacity().saturating_mul(size_of::<u64>());
-        if actual_bytes > res.reserved() {
-            res.sync_exact(actual_bytes)?;
+        if buf.len() < words {
+            buf.resize(words, 0);
         }
-        buf.resize(words, 0);
+        let cap_bytes = buf.capacity().saturating_mul(size_of::<u64>());
+        if res.reserved() != cap_bytes {
+            res.sync_exact(cap_bytes)?;
+        }
         Ok((buf, res))
     }
 
     /// Returns `buf` along with its [`TrackedReservation`] to this depot for
-    /// reuse; drops both immediately if the depot cap is reached.
+    /// reuse, keeping its initialized length; drops both immediately if the
+    /// depot cap is reached.
     pub(crate) fn checkin(&self, buf: Vec<u64>, mut res: TrackedReservation) {
         let cap = buf.capacity();
         if !(INITIAL_CHUNK_WORDS..=SLAB_DEPOT_MAX_SLAB_WORDS).contains(&cap) {
@@ -214,6 +207,9 @@ impl SlabDepot {
     }
 }
 
+/// Releases the depot's reservations and parks its slabs in the process
+/// region depot with their initialized length intact, so the next query's
+/// scratch checkout reuses faulted pages without zero-filling them.
 impl Drop for SlabDepot {
     fn drop(&mut self) {
         let Ok(mut inner) = self.inner.lock() else {
@@ -230,7 +226,7 @@ impl Drop for SlabDepot {
                 })
                 .collect();
             drop(inner);
-            crate::oracle::memory::oracle_region_depot().put_vecs(parked);
+            crate::oracle::memory::oracle_region_depot().put_initialized_u64s(parked);
         }
     }
 }
@@ -704,12 +700,43 @@ impl BlockStore {
         self.parts[part_idx].active_chunk = None;
         Ok(())
     }
+
+    /// Appends `records` to `part_idx`: the first `fit_words` into the
+    /// `shared` chunk's slack, the remainder into a newly admitted shared
+    /// chunk. Not atomic on its own; [`BlockSink::flush_block`] rolls back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if chunk or span-list
+    /// admission refuses, or an index exceeds `u32`.
+    fn append_shared_split(
+        &mut self,
+        part_idx: usize,
+        shared: Option<u32>,
+        fit_words: usize,
+        records: &[u64],
+    ) -> DataFusionResult<()> {
+        if fit_words > 0
+            && let Some(shared_idx) = shared
+        {
+            self.append_to_chunk(part_idx, shared_idx as usize, &records[..fit_words])?;
+        }
+        if fit_words < records.len() {
+            let new_idx = self.push_new_shared_chunk(records.len() - fit_words)?;
+            self.append_to_chunk(part_idx, new_idx, &records[fit_words..])?;
+        }
+        Ok(())
+    }
 }
 
 impl BlockSink for BlockStore {
     /// Appends `count` contiguous `rec_words`-word records to `part`'s backing
     /// chunk spans after admitting directory, span-list, and chunk capacity
     /// against [`Self::reservation`].
+    ///
+    /// All-or-nothing: on error no record of the block is visible, so the
+    /// [`T1`](super::t1::T1) caller that keeps the block can retry it without
+    /// duplication.
     ///
     /// # Errors
     ///
@@ -747,18 +774,31 @@ impl BlockSink for BlockStore {
             .map_or(0, |last| {
                 (last.buf.capacity() - last.buf.len()) / self.rec_words
             });
-        let fit_recs = slack_recs.min(count);
-        let fit_words = fit_recs * self.rec_words;
-        let rem_records = &records[fit_words..];
-
-        if fit_words > 0
-            && let Some(shared_idx) = self.shared_chunk
-        {
-            self.append_to_chunk(part_idx, shared_idx as usize, &records[..fit_words])?;
-        }
-        if !rem_records.is_empty() {
-            let new_idx = self.push_new_shared_chunk(rem_records.len())?;
-            self.append_to_chunk(part_idx, new_idx, rem_records)?;
+        let fit_words = slack_recs.min(count) * self.rec_words;
+        let shared = self.shared_chunk;
+        let part_state = &self.parts[part_idx];
+        let (spans_len, last_len, active) = (
+            part_state.spans.len(),
+            part_state.spans.last().map(|span| span.len_words),
+            part_state.active_chunk,
+        );
+        let shared_len = shared.map(|idx| self.chunks[idx as usize].buf.len());
+        if let Err(err) = self.append_shared_split(part_idx, shared, fit_words, records) {
+            // All-or-nothing: the caller keeps the whole block and retries it,
+            // so a refused remainder must not leave the fitting prefix visible.
+            let part_state = &mut self.parts[part_idx];
+            part_state.spans.truncate(spans_len);
+            if let (Some(last), Some(len)) = (part_state.spans.last_mut(), last_len) {
+                last.len_words = len;
+            }
+            part_state.active_chunk = active;
+            if let (Some(idx), Some(len)) = (shared, shared_len) {
+                self.chunks[idx as usize].buf.truncate(len);
+            }
+            if let Some(idx) = self.shared_chunk.filter(|&idx| Some(idx) != shared) {
+                self.chunks[idx as usize].buf.clear();
+            }
+            return Err(err);
         }
         self.parts[part_idx].records += count;
         self.total_records += count;
@@ -793,82 +833,6 @@ impl BlockSink for BlockStore {
         }
         self.ensure_directory()?;
         self.append_part_direct_record(part_idx, record)
-    }
-
-    /// Appends a sorted slice of `(part, [u64; 4])` records directly into
-    /// per-partition admitted chunks, grouping runs of identical partitions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Plan`] if any partition exceeds `num_parts`
-    /// or `rec_words != 4`, and propagates flush or reservation errors.
-    fn try_append_direct_4w_batch(&mut self, batch: &[(u32, [u64; 4])]) -> DataFusionResult<bool> {
-        if batch.is_empty() {
-            return Ok(true);
-        }
-        if self.direct_disabled || self.num_parts > DIRECT_MAX_PARTS || self.rec_words != 4 {
-            return Ok(false);
-        }
-        self.ensure_directory()?;
-        let mut idx = 0_usize;
-        while idx < batch.len() {
-            let part = batch[idx].0;
-            let part_idx = usize::try_from(part).map_err(|_| {
-                DataFusionError::Plan(format!("partition {part} exceeds usize range"))
-            })?;
-            if part_idx >= self.num_parts {
-                return Err(DataFusionError::Plan(format!(
-                    "partition {part_idx} out of range for {} partitions",
-                    self.num_parts
-                )));
-            }
-            if self.direct_disabled {
-                self.flush_block(part, &batch[idx].1, 1)?;
-                idx += 1;
-                continue;
-            }
-            let cidx = match self.parts[part_idx].active_chunk {
-                Some(c)
-                    if self.chunks[c as usize].buf.len() + 4
-                        <= self.chunks[c as usize].buf.capacity() =>
-                {
-                    c
-                }
-                _ => {
-                    if let Some(c) = self.open_part_direct_chunk(part_idx)? {
-                        c
-                    } else {
-                        if idx == 0 {
-                            return Ok(false);
-                        }
-                        self.flush_block(part, &batch[idx].1, 1)?;
-                        idx += 1;
-                        continue;
-                    }
-                }
-            };
-            let chunk = &mut self.chunks[cidx as usize];
-            let room_recs = (chunk.buf.capacity() - chunk.buf.len()) / 4;
-            let mut run = 0_usize;
-            while run < room_recs && idx + run < batch.len() && batch[idx + run].0 == part {
-                chunk.buf.extend_from_slice(&batch[idx + run].1);
-                run += 1;
-            }
-            let added_words = u32::try_from(run * 4).map_err(|_| {
-                DataFusionError::ResourcesExhausted("block store direct span overflow".to_owned())
-            })?;
-            if let Some(last) = self.parts[part_idx].spans.last_mut() {
-                last.len_words = last.len_words.checked_add(added_words).ok_or_else(|| {
-                    DataFusionError::ResourcesExhausted(
-                        "block store direct span overflow".to_owned(),
-                    )
-                })?;
-            }
-            self.parts[part_idx].records += run;
-            self.total_records += run;
-            idx += run;
-        }
-        Ok(true)
     }
 }
 
@@ -1023,12 +987,13 @@ mod tests {
                     .expect("d0")
             );
         }
-        let batch = [
+        for (part, rec) in [
             (1_u32, [10, 20, 30, 40]),
             (1, [50, 60, 70, 80]),
             (2, [90, 91, 92, 93]),
-        ];
-        assert!(store.try_append_direct_4w_batch(&batch).expect("batch"));
+        ] {
+            assert!(store.try_append_direct(part, &rec).expect("direct"));
+        }
         assert_eq!(store.estimated_records(0), 300);
         assert_eq!(store.estimated_records(1), 2);
         assert_eq!(store.total_records(), 303);
@@ -1077,11 +1042,7 @@ mod tests {
         assert!(store.try_append_direct(1, &[9, 9, 9, 9]).expect("d1"));
         store.flush_block(0, &[2, 2, 2, 2], 1).expect("shared p0");
         assert!(store.try_append_direct(0, &[3, 3, 3, 3]).expect("d0_after"));
-        assert!(
-            store
-                .try_append_direct_4w_batch(&[(0, [4, 4, 4, 4])])
-                .expect("b0")
-        );
+        assert!(store.try_append_direct(0, &[4, 4, 4, 4]).expect("b0"));
         let mut got0 = Vec::new();
         store
             .visit_partition(0, &mut |s| {
@@ -1100,5 +1061,102 @@ mod tests {
         assert_eq!(got1, [9, 9, 9, 9]);
         drop(store);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A flush whose remainder overflows the shared chunk's slack is refused
+    /// atomically: the fitting prefix is not left visible, and retrying the
+    /// same block after memory frees stores every record exactly once.
+    #[test]
+    fn refused_split_flush_leaves_no_prefix_and_retry_stores_once() {
+        let cap = 1 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
+        let res = TrackedReservation::new("bs_split", &pool);
+        let mut store = BlockStore::new(1, 2, res).expect("store");
+        let first: Vec<u64> = (0..20_u64).collect();
+        store.flush_block(0, &first, 10).expect("first flush");
+        let mut hog = TrackedReservation::new("hog", &pool);
+        hog.sync_exact(cap - pool.reserved()).expect("hog");
+        let big: Vec<u64> = (20..10_020_u64).collect();
+        let visible = |store: &BlockStore| {
+            let mut out = Vec::new();
+            store
+                .visit_partition(0, &mut |s| {
+                    out.extend_from_slice(s);
+                    Ok(ControlFlow::Continue(()))
+                })
+                .expect("visit");
+            out
+        };
+        let refused = store.flush_block(0, &big, 5_000);
+        assert!(matches!(
+            refused,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(visible(&store), first, "refused prefix stays hidden");
+        assert_eq!(store.total_records(), 10);
+        drop(hog);
+        store.flush_block(0, &big, 5_000).expect("retry");
+        assert_eq!(visible(&store), [first, big].concat());
+        assert_eq!(store.total_records(), 5_010);
+    }
+
+    /// Dirty scratch keeps its initialized length and contents across layouts
+    /// and queries (no zero fill), charges exact capacity, and a refused
+    /// checkout leaves nothing charged.
+    #[test]
+    fn scratch_checkout_reuses_dirty_initialized_length_across_layouts() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let exact = |buf: &Vec<u64>, res: &TrackedReservation| {
+            assert_eq!(res.reserved(), buf.capacity() * size_of::<u64>());
+        };
+        let depot = SlabDepot::new();
+        let (mut wide, res) = depot.checkout_scratch(16_384, "wide", &pool).expect("wide");
+        exact(&wide, &res);
+        assert!(wide.len() >= 16_384);
+        wide.fill(7);
+        let wide_len = wide.len();
+        depot.checkin(wide, res);
+        let (narrow, res) = depot
+            .checkout_scratch(12_000, "narrow", &pool)
+            .expect("narrow");
+        exact(&narrow, &res);
+        assert_eq!(
+            narrow.len(),
+            wide_len,
+            "narrower layout keeps initialized length"
+        );
+        assert!(
+            narrow.iter().all(|&w| w == 7),
+            "warm reuse must not zero-fill"
+        );
+        depot.checkin(narrow, res);
+        drop(depot);
+        assert_eq!(pool.reserved(), 0);
+
+        let next_query = SlabDepot::new();
+        let (warm, res) = next_query
+            .checkout_scratch(16_384, "warm", &pool)
+            .expect("warm");
+        exact(&warm, &res);
+        assert!(warm.len() >= wide_len);
+        assert!(
+            warm.iter().all(|&w| w == 7),
+            "parked initialized region is reused dirty"
+        );
+        let (fresh, fresh_res) = next_query
+            .checkout_scratch(20_000, "fresh", &pool)
+            .expect("fresh");
+        exact(&fresh, &fresh_res);
+        assert!(fresh.len() >= 20_000);
+        drop((warm, res, fresh, fresh_res, next_query));
+        assert_eq!(pool.reserved(), 0);
+
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 10));
+        let refused = SlabDepot::new().checkout_scratch(16_384, "refused", &tiny);
+        assert!(matches!(
+            refused,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(tiny.reserved(), 0);
     }
 }

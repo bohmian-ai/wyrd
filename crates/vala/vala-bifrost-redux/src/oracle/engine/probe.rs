@@ -276,6 +276,135 @@ pub(super) struct TableProbe<'a> {
     pub(super) filled: bool,
     pub(super) processed: usize,
     pub(super) ops: usize,
+    /// Count Top-K candidate list recorded while folding this table.
+    pub(super) cand: CountCandidates<'a>,
+}
+
+/// Live-group count and candidate-list length of one count Top-K leaf whose
+/// candidate list stayed complete through its fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LeafCandidates {
+    /// Exact live groups inserted into the leaf table.
+    pub(super) groups: usize,
+    /// Candidate slot ids stored in the spare words after the table.
+    pub(super) ids: usize,
+}
+
+/// Bounded list of table slot ids whose count Top-K count reached the owner's
+/// threshold snapshot while one leaf table folded.
+///
+/// The ids live in spare admitted table words past the active table prefix, so
+/// recording allocates nothing. Count slots only grow while a leaf folds, so a
+/// slot crosses the snapshot threshold at most once and is recorded once. The
+/// snapshot never exceeds the threshold at reduction time, so every record the
+/// full-table scan would offer is on the list. Running out of room, or a probe
+/// loop that does not record, deactivates the list and the leaf falls back to
+/// the full-table scan.
+pub(super) struct CountCandidates<'a> {
+    /// Spare table words holding one slot id each.
+    ids: &'a mut [u64],
+    /// Slot ids recorded so far.
+    len: usize,
+    /// Word offset of the Top-K count slot.
+    count_off: usize,
+    /// Heap threshold count when the leaf fill started.
+    thr: u64,
+    /// Whether the list is still complete.
+    active: bool,
+}
+
+impl<'a> CountCandidates<'a> {
+    /// Returns an inactive list for tables reduced by the full-table scan.
+    #[must_use]
+    pub(super) fn none() -> Self {
+        Self {
+            ids: &mut [],
+            len: 0,
+            count_off: 0,
+            thr: 0,
+            active: false,
+        }
+    }
+
+    /// Returns how many spare table words a `cap`-slot leaf reduced into `form`
+    /// reserves for candidate ids: none unless `form` is count Top-K with a full
+    /// heap (before that every group qualifies and the scan is cheaper), else
+    /// one word per slot clamped to `spare_words`.
+    #[must_use]
+    pub(super) fn room(
+        form: ResultForm,
+        header: &OwnerHeader,
+        cap: usize,
+        spare_words: usize,
+    ) -> usize {
+        match form {
+            ResultForm::CountTopK { k, .. } if k > 0 && header.len as usize >= k => {
+                cap.min(spare_words)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Opens a list over `ids` for a leaf reduced into `form` with `desc`,
+    /// snapshotting `header.thr`; an empty `ids` (no room was reserved) or a
+    /// non-count form yields an inactive list without reading `desc`.
+    #[must_use]
+    pub(super) fn open(
+        form: ResultForm,
+        desc: &RecordDesc,
+        header: &OwnerHeader,
+        ids: &'a mut [u64],
+    ) -> Self {
+        let ResultForm::CountTopK { count_slot, .. } = form else {
+            return Self::none();
+        };
+        if ids.is_empty() {
+            return Self::none();
+        }
+        Self {
+            active: true,
+            ids,
+            len: 0,
+            count_off: desc.slots[count_slot].offset,
+            thr: header.thr,
+        }
+    }
+
+    /// Returns whether the active list would record `rec` on crossing, i.e.
+    /// its count is still below the snapshot threshold.
+    #[inline]
+    fn below(&self, rec: &[u64]) -> bool {
+        self.active && (rec[self.count_off] & !MOVING_BIT) < self.thr
+    }
+
+    /// Records `slot` when `rec` was below the threshold before this fold (or
+    /// was just inserted) and now reaches it, deactivating on overflow.
+    #[inline]
+    fn note(&mut self, slot: usize, was_below: bool, rec: &[u64]) {
+        if !was_below || !self.active || (rec[self.count_off] & !MOVING_BIT) < self.thr {
+            return;
+        }
+        if self.len == self.ids.len() {
+            self.active = false;
+            return;
+        }
+        self.ids[self.len] = slot as u64;
+        self.len += 1;
+    }
+
+    /// Returns the leaf's candidates for `groups` live groups, or `None` when
+    /// the list overflowed, never opened, or was abandoned by its probe loop.
+    #[must_use]
+    pub(super) const fn finish(&self, groups: usize) -> Option<LeafCandidates> {
+        if self.active {
+            Some(LeafCandidates {
+                groups,
+                ids: self.len,
+            })
+        } else {
+            None
+        }
+    }
 }
 
 impl TableProbe<'_> {
@@ -399,13 +528,16 @@ impl TableProbe<'_> {
                 copy_words(dst, &rec[..rw]);
                 self.table_len += 1;
                 self.observed_n += 1;
+                self.cand.note(slot, true, dst);
                 break;
             }
             if keys_equal::<KW>(&dst[..KW], &rec[..KW]) {
+                let was_below = self.cand.below(dst);
                 if !PURE_DEDUP || rec[params.sentinel] != 1 {
                     fold_probe_record(self.desc, params.fold_kind, dst, &rec[..rw])?;
                 }
                 self.observed_n += 1;
+                self.cand.note(slot, was_below, dst);
                 break;
             }
             slot = (slot + 1) & params.mask;
@@ -512,8 +644,10 @@ impl TableProbe<'_> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Fallback probe loop for `key_words == 0` or `key_words > 4`.
+    /// Fallback probe loop for `key_words == 0` or `key_words > 5`; it records
+    /// no count Top-K candidates, so the leaf reduces by full-table scan.
     fn visit_block_generic(&mut self, block: &[u64]) -> DataFusionResult<ControlFlow<()>> {
+        self.cand.active = false;
         let rw = self.desc.words();
         let kw = self.desc.key_words;
         let cap_bits = self.cap.trailing_zeros();
@@ -732,6 +866,78 @@ fn reduce_runs_spec<const RW: usize>(
     Ok(())
 }
 
+/// Offers `rec` to the count Top-K heap unless the heap is full and `rec`'s
+/// count is below its current threshold (equal counts still compete on keys).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `poll` triggers cancellation.
+#[inline]
+fn offer_above_thr(
+    sink: &mut ResultSink<'_>,
+    k: usize,
+    cfg: CountTopConfig<'_>,
+    count_off: usize,
+    rec: &[u64],
+    poll: &mut CancelPoll<'_>,
+) -> DataFusionResult<()> {
+    if k == 0 || (sink.header.len as usize >= k && (rec[count_off] & !MOVING_BIT) < sink.header.thr)
+    {
+        return Ok(());
+    }
+    offer_count_topk(sink.result, sink.header, k, cfg, rec, poll)
+}
+
+/// Reduces a count Top-K leaf from its candidate list instead of scanning
+/// every slot. `table` is the leaf table followed by exactly `cands.ids`
+/// candidate slot ids. Adds the leaf's exact `cands.groups`, then rechecks
+/// each candidate against the current threshold in ascending slot order, which
+/// is the order the full-table scan offers them, so equal-count ties resolve
+/// exactly as the scan would.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Plan`] if `plan.result` is not count Top-K,
+/// [`DataFusionError::Internal`] if a candidate id falls outside the table, or
+/// [`DataFusionError`] on cancellation.
+pub(super) fn reduce_count_candidates(
+    plan: &OwnerPlan,
+    desc: &RecordDesc,
+    cancel: &CancelFlag,
+    key_cmp: &KeyTieCmp,
+    sink: &mut ResultSink<'_>,
+    table: &mut [u64],
+    cands: LeafCandidates,
+) -> DataFusionResult<()> {
+    let ResultForm::CountTopK { k, count_slot } = plan.result else {
+        return Err(DataFusionError::Plan(
+            "owner candidates require a count Top-K result".to_owned(),
+        ));
+    };
+    let cfg = CountTopConfig {
+        desc,
+        count_slot,
+        key_cmp,
+    };
+    let (rw, count_off) = (desc.words(), desc.slots[count_slot].offset);
+    let (src, ids) = table.split_at_mut(table.len().saturating_sub(cands.ids));
+    let mut poll = CancelPoll::with_flag(cancel, *sink.cancel_ops);
+    sink.header.groups += cands.groups as u64;
+    for (i, &id) in ids.iter().enumerate() {
+        if i.is_multiple_of(CANCEL_POLL_INTERVAL) {
+            cancel.check_hot(i)?;
+        }
+        let off = usize::try_from(id).unwrap_or(usize::MAX).saturating_mul(rw);
+        let rec = src.get(off..off.saturating_add(rw)).ok_or_else(|| {
+            DataFusionError::Internal("owner candidate slot outside its table".to_owned())
+        })?;
+        offer_above_thr(sink, k, cfg, count_off, rec, &mut poll)?;
+    }
+    sink.header.write_to(sink.result);
+    *sink.cancel_ops = poll.ops();
+    Ok(())
+}
+
 /// Writes live records from `src` (`chunks_exact(desc.words())`) into
 /// `sink.result`, updating `header`, `last_failure`, and `cancel_ops`.
 ///
@@ -782,18 +988,7 @@ pub(super) fn reduce_src_into_result(
                     continue;
                 }
                 groups += 1;
-                if k == 0 {
-                    continue;
-                }
-                if (sink.header.len as usize) >= k {
-                    let rec_cnt =
-                        i64::from_ne_bytes((rec[count_off] & !super::MOVING_BIT).to_ne_bytes());
-                    let thr_cnt = i64::from_ne_bytes(sink.header.thr.to_ne_bytes());
-                    if rec_cnt < thr_cnt {
-                        continue;
-                    }
-                }
-                if let Err(e) = offer_count_topk(sink.result, sink.header, k, cfg, rec, &mut poll) {
+                if let Err(e) = offer_above_thr(sink, k, cfg, count_off, rec, &mut poll) {
                     sink.header.groups += groups;
                     return Err(e);
                 }
@@ -822,7 +1017,7 @@ pub(super) fn reduce_src_into_result(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use tokio_util::sync::CancellationToken;
 
@@ -893,6 +1088,7 @@ mod tests {
             filled: false,
             processed: 0,
             ops: 0,
+            cand: CountCandidates::none(),
         };
         let cf_pipe = p_pipe.visit_block(block).expect("pipelined probe");
 
@@ -913,6 +1109,7 @@ mod tests {
             filled: false,
             processed: 0,
             ops: 0,
+            cand: CountCandidates::none(),
         };
         let cf_scal = match (desc.key_words, rw) {
             (4, 6) => p_scal
@@ -958,6 +1155,7 @@ mod tests {
             filled: false,
             processed: 0,
             ops: 0,
+            cand: CountCandidates::none(),
         };
         let cf_gen = p_gen.visit_block_generic(block).expect("generic probe");
         assert_eq!(cf_pipe.is_break(), cf_gen.is_break());
@@ -1132,6 +1330,159 @@ mod tests {
             &result[base..base + 6],
             &[50, 9, 5, 5, 10, 5],
             "top-k must keep 50(9), 5(5), 10(5) and drop 20(5) on ascending key tie-break"
+        );
+    }
+
+    /// Builds a count Top-K owner header holding `len` records at threshold `thr`.
+    fn topk_header(len: u32, thr: u64) -> OwnerHeader {
+        OwnerHeader {
+            len,
+            n: len,
+            table_off: 0,
+            worst: 0,
+            round2_off: 0,
+            resume: 0,
+            total_bytes: 0,
+            groups: 0,
+            records: 0,
+            thr,
+            key_lo: i64::MAX,
+            key_hi: i64::MIN,
+        }
+    }
+
+    /// Folds `block` into a fresh `cap`-slot table followed by `room` candidate
+    /// words at threshold `thr`, returning the words and the finished list.
+    fn probe_candidates(
+        desc: &RecordDesc,
+        cap: usize,
+        room: usize,
+        thr: u64,
+        block: &[u64],
+    ) -> (Vec<u64>, Option<LeafCandidates>) {
+        let cancel = CancelFlag::new(CancellationToken::new());
+        let form = ResultForm::CountTopK {
+            k: 1,
+            count_slot: 0,
+        };
+        let mut words = vec![0_u64; cap * desc.words() + room];
+        let (table, ids) = words.split_at_mut(cap * desc.words());
+        let mut probe = TableProbe {
+            table,
+            desc,
+            cancel: &cancel,
+            cap,
+            full_at: fill_threshold(cap),
+            used_bits: 0,
+            pbits: 0,
+            depth: 0,
+            sub: 0,
+            pure_dedup: false,
+            table_len: 0,
+            observed_n: 0,
+            filled: false,
+            processed: 0,
+            ops: 0,
+            cand: CountCandidates::open(form, desc, &topk_header(1, thr), ids),
+        };
+        assert!(probe.visit_block(block).expect("probe").is_continue());
+        let cands = probe.cand.finish(probe.table_len);
+        (words, cands)
+    }
+
+    #[test]
+    fn candidates_record_each_threshold_crossing_once() {
+        let desc = make_q18_test_desc(4);
+        let rows: Vec<_> = [(7, 1), (7, 1), (7, 1), (7, 1), (9, 5), (9, 1), (11, 1)]
+            .into_iter()
+            .map(|(k, c)| (vec![k, 0, 0, 0], c, 0))
+            .collect();
+        let block = make_block_records(4, desc.words(), &rows);
+        let cap = 64;
+        let (words, cands) = probe_candidates(&desc, cap, cap, 3, &block);
+        let cands = cands.expect("complete list");
+        assert_eq!(cands, LeafCandidates { groups: 3, ids: 2 });
+        let ids = &words[cap * desc.words()..][..cands.ids];
+        let keys: BTreeSet<_> = ids
+            .iter()
+            .map(|&id| words[usize::try_from(id).expect("slot id") * desc.words()])
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([7, 9]),
+            "each crossing key once; 11 stays below"
+        );
+    }
+
+    #[test]
+    fn candidate_overflow_and_generic_layouts_fall_back_to_scan() {
+        let desc = make_q18_test_desc(4);
+        let rows = [(vec![1, 0, 0, 0], 5, 0), (vec![2, 0, 0, 0], 5, 0)];
+        let block = make_block_records(4, desc.words(), &rows);
+        assert_eq!(probe_candidates(&desc, 64, 1, 3, &block).1, None);
+        assert!(probe_candidates(&desc, 64, 2, 3, &block).1.is_some());
+
+        let wide = make_q18_test_desc(6);
+        let rows = [(vec![1; 6], 5, 0)];
+        let block = make_block_records(6, wide.words(), &rows);
+        assert_eq!(probe_candidates(&wide, 64, 64, 3, &block).1, None);
+    }
+
+    #[test]
+    fn candidate_reduction_matches_scan_for_equal_ties_across_threshold_rises() {
+        let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+        let plan = OwnerPlan {
+            fold: FoldDesc::ordinary(desc.clone()),
+            group_key: super::super::region::GroupKeyKind::UnsignedInt,
+            groups: 16,
+            rows: None,
+            pbits: 1,
+            result: ResultForm::CountTopK {
+                k: 1,
+                count_slot: 0,
+            },
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: None,
+        };
+        // Deterministic key-0 tie-break: equal counts keep the smaller key regardless of visit order.
+        let key_cmp = KeyTieCmp::uniform(super::super::topk::KeyWordOrder::SignedI64, Some(1));
+        let cancel = CancelFlag::new(CancellationToken::new());
+        let warm = [1_u64, 5];
+        let leaf = [30_u64, 6, 0, 0, 31, 4, 32, 6];
+        let run = |cands: Option<Vec<u64>>| {
+            let (mut header, mut result) = (topk_header(0, 0), vec![0_u64; 64]);
+            let (mut last_failure, mut cancel_ops) = (None, 0);
+            let mut sink = ResultSink {
+                header: &mut header,
+                last_failure: &mut last_failure,
+                cancel_ops: &mut cancel_ops,
+                result: &mut result,
+            };
+            reduce_src_into_result(&plan, &desc, &cancel, &key_cmp, &mut sink, &warm)
+                .expect("warm");
+            match cands {
+                None => reduce_src_into_result(&plan, &desc, &cancel, &key_cmp, &mut sink, &leaf),
+                Some(ids) => {
+                    let n = ids.len();
+                    let mut table = [&leaf[..], &ids].concat();
+                    let c = LeafCandidates { groups: 3, ids: n };
+                    reduce_count_candidates(
+                        &plan, &desc, &cancel, &key_cmp, &mut sink, &mut table, c,
+                    )
+                }
+            }
+            .expect("reduce");
+            (header.groups, header.thr, result)
+        };
+        // 32 crossed before 30; the scan offers 30 first, so 30 must win the tie.
+        let scan = run(None);
+        assert_eq!(run(Some(vec![3, 0])), scan);
+        let base = super::super::region::OWNER_HDR_BYTES / 8;
+        assert_eq!(
+            (scan.0, scan.1, &scan.2[base..base + 2]),
+            (4, 6, &[30, 6][..])
         );
     }
 }

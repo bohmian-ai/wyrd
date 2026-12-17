@@ -1340,6 +1340,8 @@ impl CountWalkWorkerState<'_> {
 
     /// Evaluates inline predicates, lengths, and native derived keys directly
     /// on borrowed dictionary entry slices, carrying active runs across chunks.
+    /// From the second flush of a dictionary, hits fold from the dictionary-scope
+    /// derived cache and the observed hit/miss counts drive its dense promotion.
     ///
     /// # Errors
     ///
@@ -1369,13 +1371,17 @@ impl CountWalkWorkerState<'_> {
             None
         };
         let fast_pred = pred.and_then(|p| classify_inline_str_pred(p, col_name));
-        let mut source_nulls = 0_u64;
+        let (mut source_nulls, mut hits, mut misses) = (0_u64, 0_u64, 0_u64);
         let mut prev_prefix_fp: Option<[u64; 2]> = None;
         let shape = (lay.as_ref(), entry.is_sorted, has_derived);
         let live_len = live_chunk.len();
         for (idx, &(code, count)) in live_chunk.iter().enumerate() {
             if idx + 16 < live_len {
-                entry.dict_slice.prefetch_code(live_chunk[idx + 16].0);
+                let ahead = live_chunk[idx + 16].0;
+                entry.dict_slice.prefetch_code(ahead);
+                if let Some(handle) = &active_cache {
+                    handle.table.prefetch(ahead);
+                }
             }
             if idx.trailing_zeros() >= 10 {
                 check_cw_cancel(self.shared.cancel.as_ref())?;
@@ -1383,7 +1389,7 @@ impl CountWalkWorkerState<'_> {
             if let Some(ref handle) = active_cache
                 && let Some(slot) = handle.table.get(code)
             {
-                prev_prefix_fp = None;
+                (prev_prefix_fp, hits) = (None, hits + 1);
                 let mut ctx = BorrowedDerivedCtx {
                     dict_slice: &entry.dict_slice,
                     fc_scratch: &mut self.fc_scratch,
@@ -1400,6 +1406,7 @@ impl CountWalkWorkerState<'_> {
                 )?;
                 continue;
             }
+            misses += u64::from(active_cache.is_some());
             let opt_orig = resolve_dict_code_opt_bytes_opt(
                 &entry.dict_slice,
                 code,
@@ -1425,6 +1432,10 @@ impl CountWalkWorkerState<'_> {
                     source_nulls: &mut source_nulls,
                 },
             )?;
+        }
+        if let Some(handle) = active_cache.as_mut() {
+            let r = &mut handle.table.reuse;
+            *r = (r.0.saturating_add(hits), r.1.saturating_add(misses));
         }
         if source_nulls > 0 {
             self.consume_source_nulls(source_nulls)?;

@@ -6,8 +6,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::oracle::memory::reservation_counters::count_reservation_work;
 
+use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+
 use super::*;
-use crate::oracle::engine::owner::{DENSE_SPAN_MAX, OwnerFold};
+use crate::oracle::engine::distinct::InMemoryPartitionInput;
+use crate::oracle::engine::owner::{
+    DENSE_SPAN_MAX, OwnerFold, PartitionInput, fold_one_round_with_recovery,
+};
+use crate::oracle::engine::topk::unpack_u32_pair;
 use crate::oracle::engine::{DistinctDesc, RecordDesc, SlotKind};
 
 fn distinct_plan(dense: Option<DensePlan>, groups: usize) -> OwnerPlan {
@@ -451,4 +458,162 @@ fn count_topk_execution_bytes_scales_above_4mib_when_partition_requires() {
         "expected uncapped table >= 16 MiB, got {}",
         layout.table_bytes()
     );
+}
+
+/// Ordinary single-key `COUNT(*)` count Top-`k` plan.
+fn count_topk_plan(k: usize) -> OwnerPlan {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    OwnerPlan {
+        fold: FoldDesc::ordinary(desc),
+        group_key: GroupKeyKind::SignedInt,
+        groups: 64,
+        rows: None,
+        pbits: 3,
+        result: ResultForm::CountTopK { k, count_slot: 0 },
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    }
+}
+
+/// Returns `(groups, [key, count] records)` from count Top-K output words.
+fn topk_output(words: &[u64]) -> (u64, Vec<[u64; 2]>) {
+    let len = unpack_u32_pair(words[0]).0 as usize;
+    let base = OWNER_HDR_BYTES / 8;
+    let top = (0..len).map(|i| [words[base + 2 * i], words[base + 2 * i + 1]]);
+    (words[4], top.collect())
+}
+
+/// Returns the `k` best `[key, count]` pairs by count descending, key ascending.
+fn brute_topk(pairs: impl IntoIterator<Item = [u64; 2]>, k: usize) -> Vec<[u64; 2]> {
+    let mut all: Vec<_> = pairs.into_iter().collect();
+    all.sort_by_key(|&[key, count]| (std::cmp::Reverse(count), key));
+    all.truncate(k);
+    all
+}
+
+/// Pushes `rows` as partition `p` of `input` and adds them to `counts`.
+fn push_rows(
+    input: &mut InMemoryPartitionInput,
+    counts: &mut BTreeMap<u64, u64>,
+    p: u32,
+    rows: impl IntoIterator<Item = (u64, u64)>,
+) {
+    let mut block = Vec::new();
+    for (key, count) in rows {
+        block.extend([key, count]);
+        *counts.entry(key).or_default() += count;
+    }
+    input.push_block(p, block);
+}
+
+#[test]
+fn count_topk_candidates_match_brute_force_and_scrub_recycled_storage() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    // Room for exactly an 8192-slot table plus its header: the largest leaf
+    // has almost no spare words, so its candidates overflow and it scans.
+    let bytes = (OWNER_HDR_BYTES + 3 * 16).next_multiple_of(8) + TABLE_HDR_BYTES + 8192 * 16;
+    let region = OwnerRegion::try_open(
+        TrackedReservation::new("cand", &pool),
+        bytes,
+        &count_topk_plan(3),
+    )
+    .expect("open");
+    let mut fold =
+        OwnerFold::try_open(count_topk_plan(3), region, CancellationToken::new()).expect("fold");
+    let (mut input, mut counts) = (InMemoryPartitionInput::new(2), BTreeMap::new());
+    // Partition 0 fills the heap. Partition 1 is a small leaf whose candidate
+    // ids land in the words after its table; partition 2's larger table covers
+    // those words, falls back to the full scan, and must not read the ids back
+    // as records.
+    push_rows(&mut input, &mut counts, 0, (0..8).map(|k| (k, k + 1)));
+    push_rows(&mut input, &mut counts, 1, (100..104).map(|k| (k, 7)));
+    push_rows(
+        &mut input,
+        &mut counts,
+        2,
+        (1000..4000).map(|k| (k, k % 7 + 1)),
+    );
+    for p in 0..3 {
+        fold.fold_partition(p, &input).expect("fold");
+    }
+    let out = fold.finish().expect("finish");
+    let (groups, top) = topk_output(out.words());
+    assert_eq!(groups, counts.len() as u64);
+    assert_eq!(top, brute_topk(counts.iter().map(|(&k, &c)| [k, c]), 3));
+    assert_eq!(top, [[7, 8], [6, 7], [100, 7]]);
+    drop(out);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[test]
+fn count_topk_candidates_release_on_cancel_and_subdivision_recovery() {
+    struct UnderEst(InMemoryPartitionInput);
+    impl PartitionInput for UnderEst {
+        fn estimated_records(&self, _: u32) -> usize {
+            8
+        }
+        fn visit_partition(
+            &self,
+            p: u32,
+            v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+        ) -> DataFusionResult<()> {
+            self.0.visit_partition(p, v)
+        }
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let (mut input, mut counts) = (InMemoryPartitionInput::new(2), BTreeMap::new());
+    push_rows(&mut input, &mut counts, 0, (0..8).map(|k| (k, 2)));
+    push_rows(
+        &mut input,
+        &mut counts,
+        1,
+        (8..3000).map(|k| (k, k % 5 + 1)),
+    );
+    push_rows(
+        &mut input,
+        &mut counts,
+        1,
+        (8..3000).step_by(3).map(|k| (k, 1)),
+    );
+
+    let cancel = CancellationToken::new();
+    let region = OwnerRegion::try_open(
+        TrackedReservation::new("cancel", &pool),
+        1 << 20,
+        &count_topk_plan(4),
+    )
+    .expect("open");
+    let mut fold = OwnerFold::try_open(count_topk_plan(4), region, cancel.clone()).expect("fold");
+    fold.fold_partition(0, &input).expect("warm heap");
+    cancel.cancel();
+    assert!(fold.fold_partition(1, &input).is_err());
+    drop(fold);
+    assert_eq!(pool.reserved(), 0);
+
+    let (mut groups, mut tops) = (0, Vec::new());
+    let token = CancellationToken::new();
+    let under = UnderEst(input);
+    fold_one_round_with_recovery(
+        "cand",
+        &count_topk_plan(4),
+        &under,
+        &[0, 1],
+        &pool,
+        &token,
+        |out| {
+            let (g, top) = topk_output(out.words());
+            groups += g;
+            tops.extend(top);
+            Ok(())
+        },
+    )
+    .expect("recovery");
+    assert_eq!(groups, counts.len() as u64);
+    assert_eq!(
+        brute_topk(tops, 4),
+        brute_topk(counts.iter().map(|(&k, &c)| [k, c]), 4)
+    );
+    assert_eq!(pool.reserved(), 0);
 }

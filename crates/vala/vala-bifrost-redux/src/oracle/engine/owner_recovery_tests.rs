@@ -382,8 +382,7 @@ fn fold_one_round_with_recovery_reusing_avoids_reinit_and_grows() {
     input.push_block(0, (0..20_u64).flat_map(|k| [k, 1]).collect());
     input.push_block(1, (100..600_u64).flat_map(|k| [k, 2]).collect());
     input.push_block(2, (1_000..1_050_u64).flat_map(|k| [k, 3]).collect());
-    let mut reusable = None;
-    let mut collected = Vec::new();
+    let (mut reusable, mut collected, mut counts) = (None, Vec::new(), Vec::new());
     for p in 0..3_u32 {
         fold_one_round_with_recovery_reusing(
             "reuse_runs",
@@ -398,7 +397,14 @@ fn fold_one_round_with_recovery_reusing_avoids_reinit_and_grows() {
             },
         )
         .expect("reuse fold");
+        counts.push(reusable.as_ref().expect("reusable").init_counts());
     }
+    // The larger partition 1 regrows the region; the smaller partition 2
+    // reuses it, clearing dirty sentinels without zeroing fresh table words.
+    assert!(counts[1].reopen_grows > counts[0].reopen_grows);
+    assert_eq!(counts[2].reopen_grows, counts[1].reopen_grows);
+    assert_eq!(counts[2].table_inits, counts[1].table_inits);
+    assert!(counts[2].sentinel_clears > counts[1].sentinel_clears);
     let cap_after_p1 = reusable.as_ref().expect("reusable").reserved_bytes();
     assert!(cap_after_p1 > 0 && collected.len() == 570);
     drop(reusable);
@@ -432,5 +438,180 @@ async fn cancel_flag_aborts_owner_probe_in_tokio_runtime() {
     let err = fold.fold_partition(0, &input).expect_err("must cancel");
     assert!(matches!(err, DataFusionError::Execution(_)));
     drop(fold);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Single-key `COUNT(*)` run-result plan over eight route partitions.
+///
+/// # Panics
+///
+/// Panics if the record descriptor is rejected.
+fn count_runs_plan() -> OwnerPlan {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+    OwnerPlan {
+        fold: FoldDesc::ordinary(desc),
+        group_key: GroupKeyKind::SignedInt,
+        groups: 64,
+        rows: None,
+        pbits: 3,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    }
+}
+
+/// Fills every word of `region` with a nonzero poison, so any table slot a
+/// later fold fails to clear reads as occupied by a stale key.
+fn poison(region: &mut OwnerRegion) {
+    let s = region.split();
+    for words in [s.result, s.marker, s.dense, s.table, s.round2] {
+        words.fill(0xA5A5_A5A5_A5A5_A5A5);
+    }
+}
+
+/// Decodes `[key, count]` runs into a map, asserting each key appears once.
+///
+/// # Panics
+///
+/// Panics if `words` is not a well-formed run result or a key repeats.
+fn runs_map(words: &[u64]) -> BTreeMap<u64, u64> {
+    let mut map = BTreeMap::new();
+    for rec in decode_runs_u64(words, 2) {
+        assert!(map.insert(rec[0], rec[1]).is_none(), "duplicate {}", rec[0]);
+    }
+    map
+}
+
+/// Reopening a poisoned region at smaller, equal, larger-within-capacity, and
+/// reallocated sizes must reproduce exact runs, including an empty partition
+/// folded right after a partition that filled and subdivided its table.
+#[test]
+fn poisoned_reuse_matches_exact_runs_for_every_table_size() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let plan = count_runs_plan();
+    let mut raw = InMemoryPartitionInput::new(2);
+    raw.push_block(0, (0..3_000_u64).flat_map(|k| [k, 1 + k % 3]).collect());
+    raw.push_block(2, (5_000..5_040_u64).flat_map(|k| [k, 2]).collect());
+    let input = UnderestimatedInput {
+        inner: raw,
+        reported_est: 16,
+    };
+    let mut want: BTreeMap<u64, u64> = (0..3_000_u64).map(|k| (k, 1 + k % 3)).collect();
+    want.extend((5_000..5_040_u64).map(|k| (k, 2)));
+    let mut region =
+        OwnerRegion::try_open(TrackedReservation::new("poison", &pool), 512 << 10, &plan)
+            .expect("open");
+    for bytes in [128 << 10, 128 << 10, 512 << 10, 1 << 20] {
+        poison(&mut region);
+        let grows = region.init_counts().reopen_grows;
+        let reopened = region.try_reopen_reusing(bytes, &plan).expect("reopen");
+        // Only the size beyond the opened capacity reaches the reallocation path.
+        let realloc = reopened.init_counts().reopen_grows > grows;
+        assert_eq!(realloc, bytes > 512 << 10, "bytes {bytes}");
+        let mut fold = OwnerFold::try_open_reused(plan.clone(), reopened, CancellationToken::new())
+            .expect("fold");
+        for p in 0..3 {
+            fold.fold_partition(p, &input).expect("fold partition");
+        }
+        let used = fold.finalize_used_words().expect("used");
+        assert_eq!(
+            runs_map(fold.exec.region.active_words(used)),
+            want,
+            "bytes {bytes}"
+        );
+        region = fold.exec.region;
+    }
+    drop(region);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Run results initialize only the extent emitted runs need, yet accept
+/// records up to exactly the result capacity and report exhaustion on the
+/// first record beyond it.
+#[test]
+fn lazy_run_results_exhaust_exactly_at_result_capacity() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let plan = count_runs_plan();
+    let open = || {
+        OwnerRegion::try_open(TrackedReservation::new("cap", &pool), 128 << 10, &plan).expect("o")
+    };
+    let cap_recs = (open().layout().result_bytes() - RUN_OFF) / 16;
+    let run = |n: u64| {
+        let mut input = InMemoryPartitionInput::new(2);
+        let parts = n.div_ceil(1_000);
+        for p in 0..parts {
+            let keys = p * 1_000..n.min((p + 1) * 1_000);
+            input.push_block(
+                u32::try_from(p).expect("p"),
+                keys.flat_map(|k| [k, 1]).collect(),
+            );
+        }
+        let mut fold =
+            OwnerFold::try_open(plan.clone(), open(), CancellationToken::new()).expect("f");
+        let res =
+            (0..parts).try_for_each(|p| fold.fold_partition(u32::try_from(p).expect("p"), &input));
+        let failure = fold.exec.last_failure;
+        let region = &fold.exec.region;
+        let lazy = (
+            region.initialized_result_words(),
+            region.init_counts().result_inits,
+        );
+        (res.is_ok(), failure, lazy)
+    };
+    assert_eq!(run(10), (true, None, (RUN_OFF / 8 + 20, 1)));
+    let cap = u64::try_from(cap_recs).expect("cap");
+    assert!(matches!(run(cap), (true, None, _)));
+    let (ok, failure, _) = run(cap + 1);
+    assert!(!ok && failure == Some(OwnerFailureKind::ResultExhausted));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A poisoned reusable region that saturates on an underestimated partition
+/// must regrow through recovery and still emit every group exactly once.
+#[test]
+fn reused_recovery_regrows_after_saturation_with_exact_runs() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let plan = count_runs_plan();
+    let mut raw = InMemoryPartitionInput::new(2);
+    raw.push_block(0, (0..20_u64).flat_map(|k| [k, 1]).collect());
+    raw.push_block(1, (100..20_100_u64).flat_map(|k| [k, 1 + k % 2]).collect());
+    let input = UnderestimatedInput {
+        inner: raw,
+        reported_est: 16,
+    };
+    let (mut reusable, mut got) = (None, BTreeMap::new());
+    let mut primed = 0;
+    for p in 0..2_u32 {
+        if let Some(region) = reusable.as_mut() {
+            poison(region);
+            primed = region.reserved_bytes();
+        }
+        fold_one_round_with_recovery_reusing(
+            "regrow",
+            &plan,
+            &input,
+            &[p],
+            (&pool, &CancellationToken::new()),
+            &mut reusable,
+            |words| {
+                for (k, c) in runs_map(words) {
+                    assert!(got.insert(k, c).is_none(), "duplicate {k}");
+                }
+                Ok(())
+            },
+        )
+        .expect("recovery fold");
+    }
+    let want: BTreeMap<u64, u64> = (0..20_u64)
+        .map(|k| (k, 1))
+        .chain((100..20_100_u64).map(|k| (k, 1 + k % 2)))
+        .collect();
+    assert_eq!(got, want);
+    let c = reusable.as_ref().expect("reused").init_counts();
+    assert!(c.reopen_reuses == 1 && c.reopen_grows > 0, "{c:?}");
+    assert!(reusable.as_ref().expect("reused").reserved_bytes() > primed && primed > 0);
+    drop(reusable);
     assert_eq!(pool.reserved(), 0);
 }

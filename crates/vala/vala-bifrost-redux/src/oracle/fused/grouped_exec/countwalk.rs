@@ -312,10 +312,8 @@ impl LocalCodeCounter {
     /// returning `(null_rows, valid_rows)`.
     ///
     /// # Errors
-    ///
     /// Returns [`DataFusionError::Execution`] if any valid code `>= dict_len`, or
-    /// [`DataFusionError::Internal`] if the dense counter buffer was not sized for
-    /// `dict_len`.
+    /// [`DataFusionError::Internal`] if the dense buffer is not sized for `dict_len`.
     #[inline]
     fn record_tile(
         &mut self,
@@ -437,15 +435,11 @@ impl LocalCodeCounter {
         }
     }
 
-    /// Visits all live `(code, count)` entries directly in-place without sorting
-    /// or copying into an intermediate vector, resetting counts while retaining
-    /// allocated backing buffers.
-    ///
-    /// When `fps` is `Some`, issues `prefetch_slice_element` lookahead on dense
-    /// walks so fingerprint cache misses overlap with counter draining.
+    /// Visits each live `(code, count)` in place, retaining buffers; dense walks
+    /// prefetch `fps` ahead. A count is zeroed only once `f` accepts it, so on
+    /// `Err` the refused and unvisited entries keep theirs and a retry visits each once.
     ///
     /// # Errors
-    ///
     /// Propagates cancellation or visitor errors.
     #[inline]
     fn for_each_live_and_clear(
@@ -464,19 +458,23 @@ impl LocalCodeCounter {
                 self.for_each_dense_touched_and_clear(fps, cancel, &mut f)
             }
         } else {
-            for (idx, (code, cnt)) in self.sparse_counts.drain().enumerate() {
-                if idx > 0 && idx.trailing_zeros() >= 10 {
-                    check_cw_cancel(cancel)?;
+            let (mut idx, mut res) = (0_usize, Ok(()));
+            self.sparse_counts.retain(|&code, &mut cnt| {
+                if res.is_ok() {
+                    idx += 1;
+                    res = check_cw_cancel(cancel.filter(|_| idx.trailing_zeros() >= 10))
+                        .and_then(|()| if cnt > 0 { f(code, cnt) } else { Ok(()) });
                 }
-                if cnt > 0 {
-                    f(code, cnt)?;
-                }
-            }
-            Ok(())
+                res.is_err()
+            });
+            res
         }
     }
 
     /// Walks `dense_counts[..dict_len]` sequentially, prefetching `fps` ahead.
+    ///
+    /// # Errors
+    /// Propagates cancellation or `f` errors; unvisited counts are kept.
     #[inline]
     fn for_each_dense_seq_and_clear(
         &mut self,
@@ -502,16 +500,19 @@ impl LocalCodeCounter {
             if cnt == 0 {
                 continue;
             }
-            *slot = 0;
             let code_u32 = u32::try_from(code)
                 .map_err(|_| DataFusionError::Internal("code index exceeds u32".to_owned()))?;
             f(code_u32, cnt)?;
+            *slot = 0;
         }
         self.touched.clear();
         Ok(())
     }
 
     /// Walks `touched` directly, prefetching `dense_counts` and `fps` ahead.
+    ///
+    /// # Errors
+    /// Propagates cancellation or `f` errors; unvisited counts are kept.
     #[inline]
     fn for_each_dense_touched_and_clear(
         &mut self,
@@ -548,8 +549,8 @@ impl LocalCodeCounter {
             if cnt == 0 {
                 continue;
             }
-            dense_counts[idx] = 0;
             f(code, cnt)?;
+            dense_counts[idx] = 0;
         }
         touched.clear();
         Ok(())
@@ -1147,6 +1148,10 @@ impl CountWalkWorkerState<'_> {
 
     /// Streams bounded [`COUNTWALK_SPARSE_FLUSH_CODES`] chunks from
     /// `self.code_counter` through `live` and consumes each chunk immediately.
+    ///
+    /// # Errors
+    /// Propagates live-scratch reservation, cancellation, part registration, source decode,
+    /// null routing, and `T1` spill errors.
     fn stream_pending_counter_chunks(
         &mut self,
         id_key: DictCacheKey,
@@ -1155,21 +1160,10 @@ impl CountWalkWorkerState<'_> {
     ) -> DataFusionResult<()> {
         use crate::oracle::engine::countwalk::DerivedLengthMetric;
 
-        ensure_live_scratch_reserved(
-            live,
-            &self.code_counter,
-            self.miss_buf.capacity(),
-            &mut self.derived_res,
-        )?;
+        ensure_live_scratch_reserved(live, &self.code_counter, self.miss_buf.capacity(), &mut self.derived_res)?;
         let (spec, lay) = (&self.shared.spec, &self.shared.layout);
-        let pred = spec
-            .has_filter
-            .then(|| {
-                spec.vortex_source
-                    .predicate()
-                    .filter(|p| is_single_col_expr(p, spec.source_field.name()))
-            })
-            .flatten();
+        let single_col_pred = || spec.vortex_source.predicate().filter(|p| is_single_col_expr(p, spec.source_field.name()));
+        let pred = spec.has_filter.then(single_col_pred).flatten();
         let has_derived = spec.key_expr.is_some() || lay.native_prefix_pattern.is_some();
         let is_fc_nonderived = !has_derived
             && pred.is_none()
@@ -1182,19 +1176,13 @@ impl CountWalkWorkerState<'_> {
         if !use_borrowed {
             self.flush_active_borrowed()?;
         }
-        let distinct_per_flush = !entry.is_sorted
-            && lay.has_min_same_col
-            && spec.key_expr.is_some();
+        let distinct_per_flush = !entry.is_sorted && lay.has_min_same_col && spec.key_expr.is_some();
         let mut cursor = self.code_counter.begin_drain();
         while self.code_counter.next_live_chunk(&mut cursor, live)? {
             check_cw_cancel(self.shared.cancel.as_ref())?;
             if use_borrowed {
                 self.flush_borrowed_live_code_chunk(id_key, entry, live, pred, has_derived)?;
-                entry.flushes_done = self
-                    .seen_dicts
-                    .get(&id_key)
-                    .map_or(entry.flushes_done, |s| s.flushes_done)
-                    .max(1);
+                entry.flushes_done = self.seen_dicts.get(&id_key).map_or(entry.flushes_done, |s| s.flushes_done).max(1);
                 continue;
             }
             let cur_flushes = self.seen_dicts.get(&id_key).map_or(entry.flushes_done, |s| s.flushes_done);
@@ -1362,8 +1350,10 @@ impl CountWalkWorkerState<'_> {
     /// on borrowed dictionary entry slices, carrying active runs across chunks.
     /// When [`RetainedCountWalkDict::expects_code_reuse`], each live code is prepared
     /// once into the dictionary-scope mapping and later hits fold from it without
-    /// touching original bytes; a lookahead ring prefetches source entries only for
-    /// codes that will miss, and hit/miss counts drive dense promotion.
+    /// touching original bytes. The walk path is chosen once per chunk: an admitted
+    /// dense mapping indexes entries directly, a sparse mapping with entries probes it
+    /// through a lookahead ring, and an empty or absent mapping (no code can hit) skips
+    /// lookups; only codes that will resolve original bytes are prefetched.
     ///
     /// # Errors
     ///
@@ -1379,92 +1369,25 @@ impl CountWalkWorkerState<'_> {
         let (spec, lay) = (&self.shared.spec, &self.shared.layout);
         let col_name = spec.source_field.name();
         if self.active_borrowed == Some((id_key, has_derived)) {
-            self.chunk_scratch
-                .ensure_borrowed_table_capacity(live_chunk.len())?;
+            self.chunk_scratch.ensure_borrowed_table_capacity(live_chunk.len())?;
         } else {
             self.flush_active_borrowed()?;
-            self.chunk_scratch
-                .prepare_for_borrowed_chunk(live_chunk.len())?;
+            self.chunk_scratch.prepare_for_borrowed_chunk(live_chunk.len())?;
             self.active_borrowed = Some((id_key, has_derived));
         }
-        let mut active_cache = if entry.expects_code_reuse() {
-            self.derived_caches.activate_dict(id_key, entry.dict_len)
-        } else {
-            None
+        let mut cache = if entry.expects_code_reuse() { self.derived_caches.activate_dict(id_key, entry.dict_len) } else { None };
+        let (shape, fast_pred) = ((lay.as_ref(), entry.is_sorted, has_derived), pred.and_then(|p| classify_inline_str_pred(p, col_name)));
+        let mut walk = BorrowedCodeWalk {
+            scratch: &mut self.chunk_scratch, dict_slice: &entry.dict_slice, has_newline: entry.has_newline, col_name, pred, fast_pred, shape,
+            fc_scratch: &mut self.fc_scratch, miss_buf: &mut self.miss_buf, derived_res: &mut self.derived_res, prev_prefix_fp: None, source_nulls: 0,
         };
-        let fast_pred = pred.and_then(|p| classify_inline_str_pred(p, col_name));
-        let (mut source_nulls, mut hits, mut misses) = (0_u64, 0_u64, 0_u64);
-        let mut prev_prefix_fp: Option<[u64; 2]> = None;
-        let shape = (lay.as_ref(), entry.is_sorted, has_derived);
-        let mut ahead = [None; COUNTWALK_LOOKAHEAD];
-        let peek = |cache: &Option<ActiveDictCacheHandle<'_>>, code: u32| {
-            let hit = cache.as_ref().and_then(|h| h.table.get(code));
-            if hit.is_none() {
-                entry.dict_slice.prefetch_code(code);
-            }
-            hit
-        };
-        for (slot, &(code, _)) in ahead.iter_mut().zip(live_chunk) {
-            *slot = peek(&active_cache, code);
+        let cancel = self.shared.cancel.as_ref();
+        match cache.as_mut() {
+            Some(h) if !h.table.dense.is_empty() => walk.walk_dense(h, live_chunk, cancel)?,
+            Some(h) if !h.table.sparse.is_empty() => walk.walk_sparse(h, live_chunk, cancel)?,
+            h => walk.walk_unprepared(h, live_chunk, cancel)?,
         }
-        for (idx, &(code, count)) in live_chunk.iter().enumerate() {
-            let ring = idx % COUNTWALK_LOOKAHEAD;
-            let prepared = ahead[ring];
-            if let Some(&(next, _)) = live_chunk.get(idx + COUNTWALK_LOOKAHEAD) {
-                ahead[ring] = peek(&active_cache, next);
-            }
-            if idx.trailing_zeros() >= 10 {
-                check_cw_cancel(self.shared.cancel.as_ref())?;
-            }
-            if let Some(slot) = prepared {
-                (prev_prefix_fp, hits) = (None, hits + 1);
-                let mut ctx = BorrowedDerivedCtx {
-                    dict_slice: &entry.dict_slice,
-                    fc_scratch: &mut self.fc_scratch,
-                    pattern: lay.native_prefix_pattern,
-                    check_tail_newline: entry.has_newline,
-                };
-                try_fold_cached_derived_code(
-                    slot,
-                    &mut self.chunk_scratch,
-                    &mut ctx,
-                    shape,
-                    (code, count),
-                    &mut source_nulls,
-                )?;
-                continue;
-            }
-            misses += u64::from(active_cache.is_some());
-            let opt_orig = resolve_dict_code_opt_bytes_opt(
-                &entry.dict_slice,
-                code,
-                &mut self.miss_buf,
-                &mut self.fc_scratch,
-                Some(&mut self.derived_res),
-            )?;
-            fold_borrowed_miss_code(
-                &mut self.chunk_scratch,
-                &mut active_cache,
-                BorrowedMissArgs {
-                    dict_slice: &entry.dict_slice,
-                    has_newline: entry.has_newline,
-                    col_name,
-                    pred,
-                    fast_pred,
-                    shape,
-                    code,
-                    count,
-                    opt_orig,
-                    fc_scratch: &mut self.fc_scratch,
-                    prev_prefix_fp: &mut prev_prefix_fp,
-                    source_nulls: &mut source_nulls,
-                },
-            )?;
-        }
-        if let Some(handle) = active_cache.as_mut() {
-            let r = &mut handle.table.reuse;
-            *r = (r.0.saturating_add(hits), r.1.saturating_add(misses));
-        }
+        let source_nulls = walk.source_nulls;
         if source_nulls > 0 {
             self.consume_source_nulls(source_nulls)?;
         }
@@ -1597,6 +1520,91 @@ impl CountWalkWorkerState<'_> {
                 (&mut self.t1, &mut CacheYieldingSink { store: &mut self.store, cache: &mut self.derived_caches }),
                 self.shared.cancel.as_ref(),
             )?;
+        }
+        Ok(())
+    }
+}
+
+impl BorrowedCodeWalk<'_> {
+    /// Walks `live` through `h`'s admitted dense mapping with no map probe: each code is indexed
+    /// into `dense` once as the [`COUNTWALK_LOOKAHEAD`] lookahead (to prefetch only unprepared
+    /// codes) and once on consumption; unprepared codes are resolved, then prepared in place.
+    ///
+    /// # Errors
+    /// Propagates cancellation and [`Self::fold_unprepared`] errors.
+    fn walk_dense(&mut self, h: &mut ActiveDictCacheHandle<'_>, live: &[(u32, u64)], cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+        let unprepared = |dense: &[DerivedCodeCacheEntry], code: u32| dense.get(code as usize).is_none_or(|e| e.predicate_pass == 0);
+        live.iter().take(COUNTWALK_LOOKAHEAD).filter(|&&(c, _)| unprepared(&h.table.dense, c)).for_each(|&(c, _)| self.dict_slice.prefetch_code(c));
+        for (idx, &(code, count)) in live.iter().enumerate() {
+            if let Some(&(next, _)) = live.get(idx + COUNTWALK_LOOKAHEAD)
+                && unprepared(&h.table.dense, next)
+            {
+                self.dict_slice.prefetch_code(next);
+            }
+            if idx.trailing_zeros() >= 10 {
+                check_cw_cancel(cancel)?;
+            }
+            match h.table.dense.get(code as usize) {
+                Some(&slot) if slot.predicate_pass != 0 => self.fold_prepared(slot, code, count)?,
+                _ => self.fold_unprepared(Some(&mut *h), code, count)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Walks `live` through `h`'s sparse mapping, probing each code [`COUNTWALK_LOOKAHEAD`]
+    /// codes ahead so only misses prefetch source entries; hits feed promotion.
+    ///
+    /// # Errors
+    /// Propagates cancellation and fold errors.
+    fn walk_sparse(&mut self, h: &mut ActiveDictCacheHandle<'_>, live: &[(u32, u64)], cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+        let dict = self.dict_slice;
+        let peek = |table: &PreparedDictCodes, code: u32| {
+            let hit = table.sparse.get(&code).copied().filter(|e| e.predicate_pass != 0);
+            if hit.is_none() {
+                dict.prefetch_code(code);
+            }
+            hit
+        };
+        let (mut ahead, mut hits) = ([None; COUNTWALK_LOOKAHEAD], 0_u64);
+        for (slot, &(code, _)) in ahead.iter_mut().zip(live) {
+            *slot = peek(h.table, code);
+        }
+        for (idx, &(code, count)) in live.iter().enumerate() {
+            let ring = idx % COUNTWALK_LOOKAHEAD;
+            let prepared = ahead[ring];
+            if let Some(&(next, _)) = live.get(idx + COUNTWALK_LOOKAHEAD) {
+                ahead[ring] = peek(h.table, next);
+            }
+            if idx.trailing_zeros() >= 10 {
+                check_cw_cancel(cancel)?;
+            }
+            if let Some(slot) = prepared {
+                hits += 1;
+                self.fold_prepared(slot, code, count)?;
+            } else {
+                self.fold_unprepared(Some(&mut *h), code, count)?;
+            }
+        }
+        h.table.hits = h.table.hits.saturating_add(hits);
+        Ok(())
+    }
+
+    /// Walks `live` when no code can hit (no mapping, or one empty at chunk start; a
+    /// drain's codes are distinct), resolving every code and preparing it into `h`, if any.
+    ///
+    /// # Errors
+    /// Propagates cancellation and [`Self::fold_unprepared`] errors.
+    fn walk_unprepared(&mut self, mut h: Option<&mut ActiveDictCacheHandle<'_>>, live: &[(u32, u64)], cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+        live.iter().take(COUNTWALK_LOOKAHEAD).for_each(|&(c, _)| self.dict_slice.prefetch_code(c));
+        for (idx, &(code, count)) in live.iter().enumerate() {
+            if let Some(&(next, _)) = live.get(idx + COUNTWALK_LOOKAHEAD) {
+                self.dict_slice.prefetch_code(next);
+            }
+            if idx.trailing_zeros() >= 10 {
+                check_cw_cancel(cancel)?;
+            }
+            self.fold_unprepared(h.as_deref_mut(), code, count)?;
         }
         Ok(())
     }

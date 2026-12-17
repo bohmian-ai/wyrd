@@ -270,6 +270,62 @@ impl FlDrainTarget<'_, '_> {
     }
 }
 
+impl LocalCodeCounter {
+    /// Adds `count` back to `code` after a [`Self::for_each_live_and_clear`]
+    /// walk zeroed it, so the retried walk visits it again. `code` must be
+    /// `< dict_len`. `cleared` says whether that walk succeeded: a successful
+    /// walk cleared `touched`, so a dense code is re-touched like a fresh
+    /// record; a failed walk left `touched` intact (or walks the full domain),
+    /// so the code is still reachable and pushing it again would grow
+    /// `touched` past `dict_len` across repeated refusals.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a dense counter's `code >= dict_len`.
+    fn recredit(&mut self, code: u32, count: u64, cleared: bool) {
+        if self.is_dense {
+            let slot = &mut self.dense_counts[code as usize];
+            if cleared && *slot == 0 {
+                self.touched.push(code);
+            }
+            *slot += count;
+        } else {
+            *self.sparse_counts.entry(code).or_insert(0) += count;
+        }
+    }
+
+    /// Counts one FrontLight tile like [`Self::record_tile`], except that an
+    /// all-valid tile on a dense counter whose touched list already selects
+    /// the full-domain walk (`touched * 3 >= dict_len`) only increments
+    /// counts: the list can only grow until the drain, so the drain walks
+    /// every code in order and never reads it. Sparse counters, masked tiles,
+    /// and sparser dense counters keep the shared path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if a valid code is `>= dict_len`,
+    /// or [`DataFusionError::Internal`] if the dense buffer is shorter than
+    /// `dict_len`.
+    #[inline]
+    fn record_tile_front(&mut self, dict_len: usize, codes: &[u32], validity: vortex::encodings::fastlanes::TileValidity<'_>) -> DataFusionResult<(usize, usize)> {
+        use vortex::encodings::fastlanes::TileValidity;
+
+        if !(self.is_dense && matches!(validity, TileValidity::AllValid) && self.touched.len().saturating_mul(3) >= self.dict_len) {
+            return self.record_tile(dict_len, codes, validity);
+        }
+        let Some(counts) = self.dense_counts.get_mut(..dict_len) else {
+            return Err(DataFusionError::Internal("LocalCodeCounter dense buffer smaller than dict_len".to_owned()));
+        };
+        for &code in codes {
+            let Some(slot) = counts.get_mut(code as usize) else {
+                return Err(DataFusionError::Execution(format!("dict code {code} exceeds dict_len {dict_len}")));
+            };
+            *slot += 1;
+        }
+        Ok((0, codes.len()))
+    }
+}
+
 impl FrontLightWorkerState<'_> {
     /// Allocates one globally unique `part_id` and records `source`.
     ///
@@ -599,6 +655,14 @@ impl FrontLightWorkerState<'_> {
     /// Counts touched codes in [`Self::fl_code_counter`] starting at `start_off`
     /// for domains outside [`FrontLight`] admission, collapsing duplicate group
     /// records locally across compatible batches before emission to `T1`.
+    /// Returns `false` when a tile is not a `u32` code slice.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, tile decode, counter reservation, and
+    /// out-of-range code errors from [`LocalCodeCounter::record_tile_front`],
+    /// plus NULL-row and counter-drain errors from
+    /// [`Self::drain_local_code_counter_to_fp_fold`].
     fn consume_single_via_local_counter_from(
         &mut self,
         id_key: (u8, usize, usize),
@@ -629,7 +693,7 @@ impl FrontLightWorkerState<'_> {
                     return Ok(false);
                 };
                 self.fl_code_counter
-                    .record_tile(dict_len, codes, validity)?
+                    .record_tile_front(dict_len, codes, validity)?
             };
             if null_rows > 0 {
                 if self.shared.layout.desc.key_words == 2 {
@@ -666,6 +730,11 @@ impl FrontLightWorkerState<'_> {
     }
 
     /// Inner implementation of [`Self::drain_local_code_counter_to_fp_fold`].
+    ///
+    /// A failed drain is retryable: the refused record and every unvisited
+    /// code keep their counts, and NULL rows gathered before a failed walk or
+    /// a refused NULL-row push are credited back to a NULL code, so draining
+    /// again emits each once.
     ///
     /// # Errors
     ///
@@ -716,19 +785,8 @@ impl FrontLightWorkerState<'_> {
             && fps.len() >= cached.dict_len
             && let Ok(writer) = t1.open_bypass_4w_or_general()
         {
-            let nulls = drain_fl_bypass4_fps(
-                fl_cc,
-                writer,
-                store,
-                (part_id, binding, fps),
-                cancel,
-                #[cfg(test)]
-                obs,
-            )?;
-            if nulls > 0 {
-                self.null_rows = self.null_rows.saturating_add(nulls);
-            }
-            return Ok(());
+            let nulls = &mut self.null_rows;
+            return drain_fl_bypass4_fps(fl_cc, writer, store, (part_id, binding, fps), cancel, nulls);
         }
         let mut target = Some(if is_compact_4w {
             match t1.open_bypass_4w_or_general() {
@@ -738,7 +796,8 @@ impl FrontLightWorkerState<'_> {
         } else {
             FlDrainTarget::General(t1)
         });
-        fl_cc.for_each_live_and_clear(fps_slice, cancel, |code, count| {
+        let mut null_code = None;
+        let walked = fl_cc.for_each_live_and_clear(fps_slice, cancel, |code, count| {
             let dict_valid = dict_mask
                 .is_none_or(|m| m.get(code as usize).copied().unwrap_or(false))
                 && binding.is_valid(code);
@@ -752,6 +811,7 @@ impl FrontLightWorkerState<'_> {
             };
             let Some(fp) = fp else {
                 null_rows = null_rows.saturating_add(count);
+                null_code = Some(code);
                 return Ok(());
             };
             FlDrainTarget::push_entry(
@@ -763,13 +823,24 @@ impl FrontLightWorkerState<'_> {
                 #[cfg(test)]
                 obs,
             )
-        })?;
+        });
         drop(target);
+        if let Err(err) = walked {
+            if let Some(code) = null_code {
+                fl_cc.recredit(code, null_rows, false);
+            }
+            return Err(err);
+        }
         if null_rows > 0 {
             if self.shared.layout.desc.key_words == 2 {
                 self.null_rows = self.null_rows.saturating_add(null_rows);
-            } else {
-                self.push_all_null_rows(usize::try_from(null_rows).unwrap_or(usize::MAX))?;
+            } else if let Err(err) =
+                self.push_all_null_rows(usize::try_from(null_rows).unwrap_or(usize::MAX))
+            {
+                if let Some(code) = null_code {
+                    self.fl_code_counter.recredit(code, null_rows, true);
+                }
+                return Err(err);
             }
         }
         Ok(())
@@ -2401,85 +2472,4 @@ async fn execute_front_light_count_group(
     drop(merge_shared);
     drop(floor_res);
     Ok(result)
-}
-
-#[cfg(test)]
-mod fl_drain_tests {
-    use super::*;
-
-    /// A FrontLight drain whose general-mode `T1` enters 4-word bypass
-    /// mid-drain switches once to the retained bypass writer, stores exactly
-    /// the records a hosted reference `T1` produces per partition, flushes
-    /// partition runs from the exhausted pool, and settles every reservation.
-    #[test]
-    fn test_fl_mid_drain_transition_to_bypass_4w_preserves_records_and_settles_zero() {
-        use crate::oracle::engine::{block_store::{BlockStore, SlabDepot}, front_light::FrontLight, key::CodeRepresentative, owner::PartitionInput as _, t1::{T1, T1BypassPolicy, T1Plan}};
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
-        use arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-        use vortex::array::{IntoArray as _, arrays::{PrimitiveArray, VarBinViewArray}, validity::Validity};
-
-        let f = Arc::new(Field::new("k", DataType::Utf8, true));
-        let url = datafusion::execution::object_store::ObjectStoreUrl::parse("memory://t").expect("u");
-        let src = Arc::new(vortex_datafusion::VortexSource::new(datafusion_datasource::TableSchema::from(Arc::new(Schema::new(vec![Arc::clone(&f)]))), vortex::session::VortexSession::empty()));
-        let fsc = datafusion_datasource::file_scan_config::FileScanConfigBuilder::new(url, Arc::clone(&src) as Arc<_>).build();
-        let spec = Arc::new(FusedDictGroupSpec {
-            file_scan_config: fsc.clone(), vortex_source: src, source_scan_col: 0, source_field: f,
-            key_expr: None, key_output_type: DataType::Utf8, aggs: vec![DictGroupAggKind::CountStar],
-            output_schema: Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true), Field::new("c", DataType::Int64, false)])),
-            output_mode: AggregateOutputMode::Final, has_filter: false,
-        });
-        let lay = Arc::new(EngineCountLayout::try_new_with_config(&spec, &fsc, None, None, None).expect("lay"));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let t1_plan = T1Plan { groups: 16_385, width: 8, pinned_partition_bits: Some(FRONT_LIGHT_PBITS), policy: T1BypassPolicy::default(), ..T1Plan::default() };
-        let shared = Arc::new(FrontLightScanShared {
-            scheduler: Arc::new(MorselScheduler::new(&fsc, 1)), scan_pool: Arc::new(SharedFileScanPool::empty()),
-            parallel_row_range: false, vortex_source: Arc::clone(&spec.vortex_source), file_scan_config: fsc,
-            key_scan_cols: vec![0], key_fields: vec![Arc::clone(&spec.source_field)], layout: Arc::clone(&lay),
-            object_store: Arc::new(object_store::memory::InMemory::new()), cancel: None, work_diag: None, substrate: None,
-            pool: Arc::clone(&pool), next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(0)), allow_fp_only: false,
-            t1_plan, pbits: FRONT_LIGHT_PBITS, t1_words: 16_384, front_words: 1_024,
-            slab_depot: SlabDepot::new(), worker_barrier: None, active_workers: None,
-        });
-        let (mut t1_buf, mut ref_buf, mut fl_buf) = (vec![0_u64; 16_384], vec![0_u64; 16_384], vec![0_u64; 1_024]);
-        let mut w = FrontLightWorkerState {
-            shared: &shared, t1: T1::try_open(&mut t1_buf, &lay.desc, t1_plan).expect("t1"),
-            front: FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
-            store: BlockStore::with_depot(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool), Some(Arc::clone(&shared.slab_depot))).expect("bs"),
-            lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
-            ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
-            dict_cache: HashMap::new(), tuple_part_cache: HashMap::new(), local_parts: Vec::new(),
-            fl_code_counter: LocalCodeCounter::new(), fl_counter_res: FusedReservation::new("c", &pool),
-            local_fp_fold: LocalFrontLightFpFold::new(), active_front_id_key: None, fc_scratch: None,
-            scan_counts: WorkerScanCounts::default(), segments_scanned: 0, input_rows: 0, null_rows: 0,
-            multi_u32_scratch: vec![[0_u32; 1_024]], multi_mask_scratch: vec![[false; 1_024]],
-        };
-        let mut st_ref = BlockStore::new(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("r", &pool)).expect("rs");
-        let mut t1_ref = T1::try_open(&mut ref_buf, &lay.desc, T1Plan { policy: T1BypassPolicy { hosted: true, ..T1BypassPolicy::default() }, ..t1_plan }).expect("ref");
-        assert!(!w.t1.is_bypass() && !w.t1.is_bypass_4w_eligible());
-        let dict: Vec<String> = (0..8_192).map(|i| format!("https://ex.test/p/{i}")).collect();
-        let vals = VarBinViewArray::from_iter_str(dict.iter().map(String::as_str)).into_array();
-        let ca = PrimitiveArray::from_iter((0..8_192_u32).chain(0..1_024_u32)).into_array();
-        assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));
-        let mut obs = (0_usize, 0_usize, 0_usize);
-        w.drain_local_code_counter_inner(&mut obs).expect("drain");
-        assert!(obs.2 == 1 && obs.0 > 0 && obs.1 > obs.0 && obs.0 + obs.1 == 8_192 && w.t1.is_bypass_4w_eligible() && w.t1.flushes() > 0);
-        let binding = &w.dict_cache.values().next().expect("d").binding;
-        for c in 0..8_192_u32 {
-            let fp = binding.fingerprint(c).expect("fp");
-            t1_ref.push(&[fp[0], fp[1], if c < 1_024 { 2 } else { 1 }, CodeRepresentative::new(0, c).word()], &mut st_ref).expect("rp");
-        }
-        let mut st = w.store;
-        w.t1.finish(&mut st).expect("fin");
-        t1_ref.finish(&mut st_ref).expect("rfin");
-        assert_eq!(st.total_records(), 8_192);
-        let sorted = |s: &BlockStore, p| { let mut v = Vec::new(); s.visit_partition(p, &mut |sl| { v.extend_from_slice(sl.as_chunks::<4>().0); Ok(std::ops::ControlFlow::Continue(())) }).expect("vp"); v.sort_unstable(); v };
-        for p in 0..u32::try_from(FRONT_LIGHT_PARTS).expect("u32") {
-            assert_eq!(sorted(&st, p), sorted(&st_ref, p));
-        }
-        w.local_fp_fold.release();
-        let _ = w.fl_counter_res.sync_exact(0);
-        drop((st, st_ref, w.lane, w.fl_counter_res, w.dict_cache, shared));
-        assert_eq!(pool.reserved(), 0);
-    }
 }

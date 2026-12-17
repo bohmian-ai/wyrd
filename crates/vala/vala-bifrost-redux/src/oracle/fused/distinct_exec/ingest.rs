@@ -25,7 +25,7 @@ use crate::oracle::engine::distinct::{
     validate_distinct_emit_layout,
 };
 use crate::oracle::engine::key::FingerprintKeys;
-use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1Plan, T1State};
+use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1Plan, T1State, T1Writer};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::memory::{TrackedReservation, oracle_region_depot};
 use crate::oracle::vortex_engine::vector::peel_chunked_and_slice;
@@ -141,6 +141,41 @@ struct TileIngestSink<'a> {
     pub(super) forced_composite_hash_hits: &'a mut usize,
     #[cfg(any(test, feature = "test-support"))]
     dict_pair_rows: &'a mut usize,
+}
+
+/// Builds a [`TileIngestSink`] over disjoint field borrows of the worker `$w`.
+macro_rules! tile_ingest_sink {
+    ($w:ident) => {
+        TileIngestSink {
+            layout: &$w.layout,
+            group_v_pos: &$w.group_v_pos,
+            rider_v_pos: &$w.rider_v_pos,
+            distinct_v_pos: &$w.distinct_v_pos,
+            block_store: &mut $w.block_store,
+            group_riders: &mut $w.group_riders,
+            text_reg: &mut $w.text_reg,
+            text_res: &mut $w.text_res,
+            partial_arg_reps: &mut $w.partial_arg_reps,
+            scratch_pair: &mut $w.scratch_pair,
+            scratch_group: &mut $w.scratch_group,
+            scratch_rider_words: &mut $w.scratch_rider_words,
+            scratch_valid_words: &mut $w.scratch_valid_words,
+            scratch_args: &mut $w.scratch_args,
+            carried_pair: &mut $w.carried_pair,
+            carried_key: &mut $w.carried_key,
+            input_rows: &mut $w.input_rows,
+            qualifying_rows: &mut $w.qualifying_rows,
+            emitted_pairs: &mut $w.emitted_pairs,
+            rider_contributions: &mut $w.rider_contributions,
+            full_string_fallback_rows: &mut $w.full_string_fallback_rows,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_composite_hash: $w.forced_composite_hash,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_composite_hash_hits: &mut $w.forced_composite_hash_hits,
+            #[cfg(any(test, feature = "test-support"))]
+            dict_pair_rows: &mut $w.dict_pair_rows,
+        }
+    };
 }
 
 macro_rules! sink_extract_ctx {
@@ -521,9 +556,14 @@ impl EngineIngestWorker {
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         if self.carried_key.take().is_some() {
             let pair_rw = self.layout.fold.record.words();
-            t1.push(&self.carried_pair[..pair_rw], &mut self.block_store)?;
+            t1.push_cancellable(
+                &self.carried_pair[..pair_rw],
+                &mut self.block_store,
+                Some(&self.cancel),
+            )?;
         }
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
+            let mut t1 = t1.writer(Some(&self.cancel));
             for code in 0..dict_len {
                 if code % TILE_ROWS == 0 && self.cancel.is_cancelled() {
                     return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -605,36 +645,9 @@ impl EngineIngestWorker {
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         let ancestor_valid = [true; TILE_ROWS];
         let mut cols: Vec<TileColView<'_>> = Vec::with_capacity(self.needed_cols.len());
-        let mut sink = TileIngestSink {
-            layout: &self.layout,
-            group_v_pos: &self.group_v_pos,
-            rider_v_pos: &self.rider_v_pos,
-            distinct_v_pos: &self.distinct_v_pos,
-            block_store: &mut self.block_store,
-            group_riders: &mut self.group_riders,
-            text_reg: &mut self.text_reg,
-            text_res: &mut self.text_res,
-            partial_arg_reps: &mut self.partial_arg_reps,
-            scratch_pair: &mut self.scratch_pair,
-            scratch_group: &mut self.scratch_group,
-            scratch_rider_words: &mut self.scratch_rider_words,
-            scratch_valid_words: &mut self.scratch_valid_words,
-            scratch_args: &mut self.scratch_args,
-            carried_pair: &mut self.carried_pair,
-            carried_key: &mut self.carried_key,
-            input_rows: &mut self.input_rows,
-            qualifying_rows: &mut self.qualifying_rows,
-            emitted_pairs: &mut self.emitted_pairs,
-            rider_contributions: &mut self.rider_contributions,
-            full_string_fallback_rows: &mut self.full_string_fallback_rows,
-            #[cfg(any(test, feature = "test-support"))]
-            forced_composite_hash: self.forced_composite_hash,
-            #[cfg(any(test, feature = "test-support"))]
-            forced_composite_hash_hits: &mut self.forced_composite_hash_hits,
-            #[cfg(any(test, feature = "test-support"))]
-            dict_pair_rows: &mut self.dict_pair_rows,
-        };
+        let mut sink = tile_ingest_sink!(self);
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
+            let mut t1 = t1.writer(Some(&self.cancel));
             let mut row_off = 0_usize;
             while row_off < num_rows {
                 if self.cancel.is_cancelled() {
@@ -928,6 +941,7 @@ pub(crate) fn open_prepared_dict_lane_and_part(
 }
 
 /// Flags summarized while decoding one prepared tile across columns.
+#[derive(Default)]
 struct PreparedTileFlags {
     any_prepared: bool,
     has_dict_col: bool,
@@ -1000,11 +1014,7 @@ fn decode_prepared_cols<'a>(
     need_partial_rep: bool,
 ) -> DataFusionResult<(Vec<TileColView<'a>>, PreparedTileFlags)> {
     let mut decoded_views: Vec<TileColView<'a>> = Vec::with_capacity(prepared_cols.len());
-    let mut flags = PreparedTileFlags {
-        any_prepared: false,
-        has_dict_col: false,
-        has_front_coded_col: false,
-    };
+    let mut flags = PreparedTileFlags::default();
     let mut storages_iter = col_storages.iter_mut();
     for col in prepared_cols {
         let storage = storages_iter
@@ -1053,36 +1063,9 @@ impl EngineIngestWorker {
             .ok_or_else(|| DataFusionError::Internal("missing T1State".to_owned()))?;
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         let mut ancestor_tile_valid = [true; TILE_ROWS];
-        let mut sink = TileIngestSink {
-            layout: &self.layout,
-            group_v_pos: &self.group_v_pos,
-            rider_v_pos: &self.rider_v_pos,
-            distinct_v_pos: &self.distinct_v_pos,
-            block_store: &mut self.block_store,
-            group_riders: &mut self.group_riders,
-            text_reg: &mut self.text_reg,
-            text_res: &mut self.text_res,
-            partial_arg_reps: &mut self.partial_arg_reps,
-            scratch_pair: &mut self.scratch_pair,
-            scratch_group: &mut self.scratch_group,
-            scratch_rider_words: &mut self.scratch_rider_words,
-            scratch_valid_words: &mut self.scratch_valid_words,
-            scratch_args: &mut self.scratch_args,
-            carried_pair: &mut self.carried_pair,
-            carried_key: &mut self.carried_key,
-            input_rows: &mut self.input_rows,
-            qualifying_rows: &mut self.qualifying_rows,
-            emitted_pairs: &mut self.emitted_pairs,
-            rider_contributions: &mut self.rider_contributions,
-            full_string_fallback_rows: &mut self.full_string_fallback_rows,
-            #[cfg(any(test, feature = "test-support"))]
-            forced_composite_hash: self.forced_composite_hash,
-            #[cfg(any(test, feature = "test-support"))]
-            forced_composite_hash_hits: &mut self.forced_composite_hash_hits,
-            #[cfg(any(test, feature = "test-support"))]
-            dict_pair_rows: &mut self.dict_pair_rows,
-        };
+        let mut sink = tile_ingest_sink!(self);
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
+            let mut t1 = t1.writer(Some(&self.cancel));
             let mut tile_off = 0_usize;
             while tile_off < sub_len {
                 if self.cancel.is_cancelled() {
@@ -1142,7 +1125,11 @@ impl EngineIngestWorker {
         let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
         if self.carried_key.take().is_some() {
             let pair_rw = self.layout.fold.record.words();
-            t1.push(&self.carried_pair[..pair_rw], &mut self.block_store)?;
+            t1.push_cancellable(
+                &self.carried_pair[..pair_rw],
+                &mut self.block_store,
+                Some(&self.cancel),
+            )?;
         }
         t1.flush_and_drain_with_cancel(&mut self.block_store, &self.cancel)?;
         let _ = self.t1_res.sync_exact(0);
@@ -1188,7 +1175,7 @@ fn emit_row_to_t1(
     group_flags: u64,
     arg_meta: &[(usize, bool)],
     rider_null_seen: bool,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
     let rider_in = RiderInput {
         words: sink.scratch_rider_words,
@@ -1203,14 +1190,7 @@ fn emit_row_to_t1(
         }
     }; 8];
     let heap_args: Vec<DistinctArg<'_>>;
-    let args: &[DistinctArg<'_>] = if num_distincts == 1 {
-        let (word_count, is_null) = arg_meta[0];
-        stack_args[0] = DistinctArg {
-            words: &sink.scratch_args[0][..word_count],
-            is_null,
-        };
-        &stack_args[..1]
-    } else if num_distincts <= 8 {
+    let args: &[DistinctArg<'_>] = if num_distincts <= 8 {
         for (d_idx, &(word_count, is_null)) in arg_meta.iter().enumerate() {
             stack_args[d_idx] = DistinctArg {
                 words: &sink.scratch_args[d_idx][..word_count],
@@ -1243,126 +1223,75 @@ fn emit_row_to_t1(
     )
 }
 
-/// Pushes an all-valid numeric slice of global integer distinct values into `t1`.
-/// Collapses adjacent identical `u64` words converted by `conv` over
-/// `slice[..tile_len]` into `t1.push_fixed_3_batch`.
-fn push_collapsed_u64_slice<T: Copy>(
-    slice: &[T],
+/// Pushes `[v, 0, 1]` for each value `value_at` yields over `0..tile_len`,
+/// collapsing adjacent duplicates into [`T1Writer::push_args3`] batches; a
+/// `None` row is SQL `NULL` and emits `[0, 1, 1]` once.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails.
+fn push_collapsed_args(
     tile_len: usize,
-    conv: impl Fn(T) -> u64,
-    t1: &mut T1<'_>,
-    block_store: &mut BlockStore,
+    value_at: impl Fn(usize) -> Option<u64>,
+    t1: &mut T1Writer<'_, '_>,
+    bs: &mut BlockStore,
 ) -> DataFusionResult<()> {
-    let mut buf = [0_u64; 1024];
-    let mut out_len = 0_usize;
-    let mut prev: Option<u64> = None;
-    for &raw in &slice[..tile_len] {
-        let v = conv(raw);
-        if prev == Some(v) {
-            continue;
-        }
-        prev = Some(v);
-        buf[out_len] = v;
-        out_len += 1;
-        if out_len == buf.len() {
-            t1.push_fixed_3_batch(&buf[..out_len], block_store)?;
-            out_len = 0;
-        }
-    }
-    if out_len > 0 {
-        t1.push_fixed_3_batch(&buf[..out_len], block_store)?;
-    }
-    Ok(())
-}
-
-/// Collapses adjacent signed `PrimU64` values (mapping `> i64::MAX` to SQL `NULL`).
-fn push_collapsed_prim_u64_signed(
-    slice: &[u64],
-    tile_len: usize,
-    t1: &mut T1<'_>,
-    block_store: &mut BlockStore,
-) -> DataFusionResult<()> {
-    let mut buf = [0_u64; 1024];
-    let mut out_len = 0_usize;
-    let mut prev: Option<u64> = None;
-    let mut null_emitted = false;
-    for &v in &slice[..tile_len] {
-        if let Ok(sv) = i64::try_from(v) {
-            let u = sv.cast_unsigned();
-            if prev == Some(u) {
-                continue;
+    let mut buf = [0_u64; TILE_ROWS];
+    let (mut n, mut prev, mut null_emitted) = (0, None, false);
+    for row in 0..tile_len {
+        match value_at(row) {
+            Some(v) if prev != Some(v) => {
+                if n == buf.len() {
+                    t1.push_args3(&buf, bs)?;
+                    n = 0;
+                }
+                (prev, buf[n], n) = (Some(v), v, n + 1);
             }
-            prev = Some(u);
-            buf[out_len] = u;
-            out_len += 1;
-            if out_len == buf.len() {
-                t1.push_fixed_3_batch(&buf[..out_len], block_store)?;
-                out_len = 0;
+            None if !null_emitted => {
+                t1.push(&[0, 1, 1], bs)?;
+                null_emitted = true;
             }
-        } else if !null_emitted {
-            t1.push_fixed_3([0, 1, 1], block_store)?;
-            null_emitted = true;
+            _ => {}
         }
     }
-    if out_len > 0 {
-        t1.push_fixed_3_batch(&buf[..out_len], block_store)?;
-    }
-    Ok(())
+    t1.push_args3(&buf[..n], bs)
 }
 
 /// Pushes an all-valid numeric slice of global integer distinct values into `t1`
-/// with adjacent duplicate collapse before `T1` hashing/probing.
+/// with typed adjacent duplicate collapse; signed `PrimU64` words above
+/// `i64::MAX` are SQL `NULL`. Returns `Ok(false)` for float or out-of-domain
+/// slices so the caller falls back to general ingestion.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails.
 fn push_global_int_all_valid(
     values: ResolvedNumSlice<'_>,
     tile_len: usize,
     signed: bool,
-    t1: &mut T1<'_>,
-    block_store: &mut BlockStore,
+    t1: &mut T1Writer<'_, '_>,
+    bs: &mut BlockStore,
 ) -> DataFusionResult<bool> {
-    let s_u64 = |v: i32| i64::from(v).cast_unsigned();
+    let s = i64::cast_unsigned;
     match values {
-        ResolvedNumSlice::I8(s) => push_collapsed_u64_slice(
-            s,
-            tile_len,
-            |v| i64::from(v).cast_unsigned(),
-            t1,
-            block_store,
-        )?,
-        ResolvedNumSlice::I16(s) => push_collapsed_u64_slice(
-            s,
-            tile_len,
-            |v| i64::from(v).cast_unsigned(),
-            t1,
-            block_store,
-        )?,
-        ResolvedNumSlice::I32(s) => {
-            push_collapsed_u64_slice(s, tile_len, s_u64, t1, block_store)?;
+        ResolvedNumSlice::I8(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
+        ResolvedNumSlice::I16(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
+        ResolvedNumSlice::I32(v) => push_collapsed_args(tile_len, |r| Some(s(v[r].into())), t1, bs),
+        ResolvedNumSlice::I64(v) => push_collapsed_args(tile_len, |r| Some(s(v[r])), t1, bs),
+        ResolvedNumSlice::U8(v) => push_collapsed_args(tile_len, |r| Some(v[r].into()), t1, bs),
+        ResolvedNumSlice::U16(v) => push_collapsed_args(tile_len, |r| Some(v[r].into()), t1, bs),
+        ResolvedNumSlice::U32(v) => push_collapsed_args(tile_len, |r| Some(v[r].into()), t1, bs),
+        ResolvedNumSlice::PrimU64(v) if signed => {
+            push_collapsed_args(tile_len, |r| i64::try_from(v[r]).ok().map(s), t1, bs)
         }
-        ResolvedNumSlice::I64(s) => {
-            push_collapsed_u64_slice(s, tile_len, i64::cast_unsigned, t1, block_store)?;
-        }
-        ResolvedNumSlice::U8(s) => {
-            push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-        }
-        ResolvedNumSlice::U16(s) => {
-            push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-        }
-        ResolvedNumSlice::U32(s) => {
-            push_collapsed_u64_slice(s, tile_len, u64::from, t1, block_store)?;
-        }
-        ResolvedNumSlice::PrimU64(s) if signed => {
-            push_collapsed_prim_u64_signed(s, tile_len, t1, block_store)?;
-        }
-        ResolvedNumSlice::PrimU64(s) => {
-            push_collapsed_u64_slice(s, tile_len, |v| v, t1, block_store)?;
-        }
-        ResolvedNumSlice::ArrowU64(s) if !signed => {
-            push_collapsed_u64_slice(s, tile_len, |v| v, t1, block_store)?;
+        ResolvedNumSlice::PrimU64(v) => push_collapsed_args(tile_len, |r| Some(v[r]), t1, bs),
+        ResolvedNumSlice::ArrowU64(v) if !signed => {
+            push_collapsed_args(tile_len, |r| Some(v[r]), t1, bs)
         }
         ResolvedNumSlice::ArrowU64(_) | ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => {
             return Ok(false);
         }
-    }
+    }?;
     Ok(true)
 }
 
@@ -1377,7 +1306,7 @@ fn push_global_int_masked(
     validity: ResolvedValidity<'_>,
     tile_len: usize,
     signed: bool,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
     block_store: &mut BlockStore,
 ) -> DataFusionResult<bool> {
     let signed_prim_u64 = match values {
@@ -1386,49 +1315,11 @@ fn push_global_int_masked(
         ResolvedNumSlice::PrimU64(_) if signed => true,
         _ => false,
     };
-    let mut buf = [0_u64; 1024];
-    let mut out_len = 0_usize;
-    let mut prev: Option<u64> = None;
-    let mut null_emitted = false;
-    for row in 0..tile_len {
-        if !validity.is_valid(row) {
-            if !null_emitted {
-                t1.push_fixed_3([0, 1, 1], block_store)?;
-                null_emitted = true;
-            }
-            continue;
-        }
-        let val = if signed_prim_u64 {
-            let ResolvedNumSlice::PrimU64(s) = values else {
-                unreachable!()
-            };
-            i64::try_from(s[row]).ok().map(i64::cast_unsigned)
-        } else {
-            Some(read_int_slice_word(values, row))
-        };
-        match val {
-            Some(u) => {
-                if prev == Some(u) {
-                    continue;
-                }
-                prev = Some(u);
-                buf[out_len] = u;
-                out_len += 1;
-                if out_len == buf.len() {
-                    t1.push_fixed_3_batch(&buf[..out_len], block_store)?;
-                    out_len = 0;
-                }
-            }
-            None if !null_emitted => {
-                t1.push_fixed_3([0, 1, 1], block_store)?;
-                null_emitted = true;
-            }
-            None => {}
-        }
-    }
-    if out_len > 0 {
-        t1.push_fixed_3_batch(&buf[..out_len], block_store)?;
-    }
+    let value_at = |row| {
+        let u = read_int_slice_word(values, row);
+        (validity.is_valid(row) && !(signed_prim_u64 && i64::try_from(u).is_err())).then_some(u)
+    };
+    push_collapsed_args(tile_len, value_at, t1, block_store)?;
     Ok(true)
 }
 
@@ -1437,11 +1328,15 @@ fn push_global_int_masked(
 ///
 /// Returns `Ok(true)` if the tile was handled via the specialized path, or
 /// `Ok(false)` to fall through to general tile ingestion.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails.
 fn try_ingest_global_int_distinct_tile(
     sink: &mut TileIngestSink<'_>,
     views: TileViews<'_, '_>,
     tile_len: usize,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<bool> {
     if !sink.layout.group_cols.is_empty()
         || !sink.layout.carried_riders().is_empty()
@@ -1449,8 +1344,7 @@ fn try_ingest_global_int_distinct_tile(
     {
         return Ok(false);
     }
-    let val_kind = sink.layout.spec.distincts[0].val_kind;
-    let signed = match val_kind {
+    let signed = match sink.layout.spec.distincts[0].val_kind {
         DistinctValKind::I32 | DistinctValKind::I64 => true,
         DistinctValKind::U64 => false,
         DistinctValKind::Bytes => return Ok(false),
@@ -1479,19 +1373,18 @@ fn try_ingest_global_int_distinct_tile(
         }
         ResolvedValidity::AllNull => {
             if tile_len > 0 {
-                t1.push_fixed_3([0, 1, 1], sink.block_store)?;
+                t1.push(&[0, 1, 1], sink.block_store)?;
             }
             true
         }
         other => push_global_int_masked(values, other, tile_len, signed, t1, sink.block_store)?,
     };
-    if !handled {
-        return Ok(false);
+    if handled {
+        *sink.input_rows += tile_len;
+        *sink.qualifying_rows += tile_len;
+        *sink.emitted_pairs += tile_len;
     }
-    *sink.input_rows += tile_len;
-    *sink.qualifying_rows += tile_len;
-    *sink.emitted_pairs += tile_len;
-    Ok(true)
+    Ok(handled)
 }
 
 /// Returns `true` when every grouping and distinct column in `resolved` matches
@@ -1725,7 +1618,14 @@ fn extract_tile_row_to_scratch(
 }
 
 /// Flushes any carried grouped-integer run in `sink` to `t1`.
-fn flush_carried_pair(sink: &mut TileIngestSink<'_>, t1: &mut T1<'_>) -> DataFusionResult<()> {
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails.
+fn flush_carried_pair(
+    sink: &mut TileIngestSink<'_>,
+    t1: &mut T1Writer<'_, '_>,
+) -> DataFusionResult<()> {
     if sink.carried_key.take().is_some() {
         let pair_rw = sink.layout.fold.record.words();
         t1.push(&sink.carried_pair[..pair_rw], sink.block_store)?;
@@ -1733,7 +1633,7 @@ fn flush_carried_pair(sink: &mut TileIngestSink<'_>, t1: &mut T1<'_>) -> DataFus
     Ok(())
 }
 
-/// Reads canonical `(group, distinct, flags)` words for one integer-keyed tile row.
+/// Reads canonical `(group, distinct, flags)` words for one integer tile row, zeroing nulls.
 #[inline]
 fn read_grouped_int_keys(
     group_lane: GroupedIntLane<'_>,
@@ -1752,28 +1652,24 @@ fn read_grouped_int_keys(
     }
     let gv = g_val.is_valid(row);
     let dv = d_val.is_valid(row);
-    let g = if gv {
-        read_int_slice_word(g_vals, row)
-    } else {
-        0
-    };
-    let d = if dv {
-        read_int_slice_word(d_vals, row)
-    } else {
-        0
-    };
+    let g = read_int_slice_word(g_vals, row) * u64::from(gv);
+    let d = read_int_slice_word(d_vals, row) * u64::from(dv);
     (g, d, u64::from(!gv) | (u64::from(!dv) << 1))
 }
 
 /// Pushes an all-valid `(group, distinct)` typed slice pair into `t1` with
 /// adjacent duplicate collapse and zero per-row slice enum dispatch.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails.
 fn push_grouped_int_all_valid_slices<G: Copy, D: Copy>(
     g_slice: &[G],
     d_slice: &[D],
     tile_len: usize,
     to_g: impl Fn(G) -> u64,
     to_d: impl Fn(D) -> u64,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
     block_store: &mut BlockStore,
 ) -> DataFusionResult<()> {
     let mut prev: Option<(u64, u64)> = None;
@@ -1852,7 +1748,7 @@ fn try_ingest_grouped_int_distinct_tile(
     sink: &mut TileIngestSink<'_>,
     resolved: &ResolvedTileCols<'_>,
     tile_len: usize,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<bool> {
     let Some((group_lane, distinct_lane)) = resolve_grouped_int_lanes(sink, resolved) else {
         flush_carried_pair(sink, t1)?;
@@ -1867,36 +1763,24 @@ fn try_ingest_grouped_int_distinct_tile(
         flush_carried_pair(sink, t1)?;
         let all_valid = matches!(g_val, ResolvedValidity::AllValid)
             && matches!(d_val, ResolvedValidity::AllValid);
-        if all_valid {
-            let s32 = |v: i32| i64::from(v).cast_unsigned();
-            let s64 = i64::cast_unsigned;
-            let bs = &mut *sink.block_store;
-            match (g_vals, d_vals) {
-                (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) => {
-                    push_grouped_int_all_valid_slices(g, d, tile_len, s32, s64, t1, bs)?;
-                }
-                (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) => {
-                    push_grouped_int_all_valid_slices(g, d, tile_len, s64, s64, t1, bs)?;
-                }
-                _ => {
-                    let mut prev: Option<(u64, u64)> = None;
-                    for row in 0..tile_len {
-                        let g = read_int_slice_word(g_vals, row);
-                        let d = read_int_slice_word(d_vals, row);
-                        if prev != Some((g, d)) {
-                            prev = Some((g, d));
-                            t1.push(&[g, d, 0, 1], bs)?;
-                        }
-                    }
-                }
+        let s32 = |v: i32| i64::from(v).cast_unsigned();
+        let s64 = i64::cast_unsigned;
+        let bs = &mut *sink.block_store;
+        match (g_vals, d_vals) {
+            (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
+                push_grouped_int_all_valid_slices(g, d, tile_len, s32, s64, t1, bs)?;
             }
-        } else {
-            let mut prev: Option<(u64, u64, u64)> = None;
-            for row in 0..tile_len {
-                let k = read_grouped_int_keys(group_lane, distinct_lane, row, false);
-                if prev != Some(k) {
-                    prev = Some(k);
-                    t1.push(&[k.0, k.1, k.2, 1], sink.block_store)?;
+            (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
+                push_grouped_int_all_valid_slices(g, d, tile_len, s64, s64, t1, bs)?;
+            }
+            _ => {
+                let mut prev: Option<(u64, u64, u64)> = None;
+                for row in 0..tile_len {
+                    let k = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
+                    if prev != Some(k) {
+                        prev = Some(k);
+                        t1.push(&[k.0, k.1, k.2, 1], bs)?;
+                    }
                 }
             }
         }
@@ -1927,7 +1811,7 @@ fn ingest_grouped_int_runs(
     group_lane: GroupedIntLane<'_>,
     distinct_lane: GroupedIntLane<'_>,
     tile_len: usize,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
     let pair_desc = &sink.layout.fold.record;
     let (pair_rw, sentinel) = (pair_desc.words(), pair_desc.sentinel());
@@ -1966,7 +1850,7 @@ fn ingest_grouped_int_with_riders(
     group_lane: GroupedIntLane<'_>,
     distinct_lane: GroupedIntLane<'_>,
     tile_len: usize,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
@@ -2006,10 +1890,7 @@ fn ingest_grouped_int_with_riders(
             }
             prev = Some((g, d, flags));
             carried[..pair_rw].fill(0);
-            carried[0] = g;
-            carried[1] = d;
-            carried[2] = flags;
-            carried[sentinel] = 1;
+            (carried[0], carried[1], carried[2], carried[sentinel]) = (g, d, flags, 1);
             let mut rider_null_seen = false;
             for (r_idx, rider) in carried_riders.iter().enumerate() {
                 let dst_off = 3 + rider.rider_word_off;
@@ -2094,7 +1975,7 @@ fn try_ingest_dict_group_pairs(
     resolved: &ResolvedTileCols<'_>,
     need_partial_rep: bool,
     tile_len: usize,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<bool> {
     let (Some(&g), Some(&d)) = (sink.group_v_pos.first(), sink.distinct_v_pos.first()) else {
         return Ok(false);
@@ -2131,7 +2012,7 @@ fn ingest_tile_rows(
     sink: &mut TileIngestSink<'_>,
     views: TileViews<'_, '_>,
     tile_len: usize,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
     if try_ingest_global_int_distinct_tile(sink, views, tile_len, t1)? {
         return Ok(());
@@ -2223,6 +2104,11 @@ fn ingest_tile_rows(
 }
 
 /// Decodes one tile of `prepared_cols` and ingests it into an already-resumed `t1`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if decoding a prepared column or tile
+/// ingestion fails.
 fn decode_and_ingest_tile(
     col_storages: &mut [PreparedLaneStorage],
     prepared_cols: &[SpanCol],
@@ -2230,16 +2116,12 @@ fn decode_and_ingest_tile(
     ancestor_valid: &[bool],
     need_partial_rep: bool,
     sink: &mut TileIngestSink<'_>,
-    t1: &mut T1<'_>,
+    t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<PreparedTileFlags> {
     let tile_len = rows.len();
     let num_cols = prepared_cols.len();
     if num_cols <= 8 && col_storages.len() == num_cols {
-        let mut flags = PreparedTileFlags {
-            any_prepared: false,
-            has_dict_col: false,
-            has_front_coded_col: false,
-        };
+        let mut flags = PreparedTileFlags::default();
         let mut stack_views: [Option<TileColView<'_>>; 8] = [const { None }; 8];
         for ((storage, col), dst) in col_storages
             .iter_mut()
@@ -2429,6 +2311,11 @@ fn collect_leaf_sub_spans(
 /// # Errors
 ///
 /// Returns [`DataFusionError::External`] if Vortex slicing fails.
+///
+/// # Panics
+///
+/// Never in practice: the single-leaf `expect` runs only after checking that
+/// exactly one leaf was peeled.
 pub(crate) fn peel_single_field_span(
     field_arr: &VortexArrayRef,
     sub_off: usize,
@@ -2455,46 +2342,151 @@ pub(crate) fn peel_single_field_span(
 
 #[cfg(test)]
 mod c1_tests {
-    use arrow::array::Int32Array;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::ops::ControlFlow;
+
+    use arrow::array::{Int32Array, Int64Array, UInt64Array};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     use super::*;
+    use crate::oracle::engine::key::KeyHash;
+    use crate::oracle::engine::owner::PartitionInput as _;
     use crate::oracle::fused::distinct_exec::spec::{DistinctColSpec, FusedDistinctSpec};
     use crate::oracle::fused::spec::AggregateOutputMode;
 
-    #[test]
-    fn global_int_distinct_tile_fast_path_handles_nulls_and_duplicates() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    /// Every stored record of one finished worker, sorted within its partition.
+    type Stored = BTreeMap<u32, Vec<Vec<u64>>>;
+
+    /// Ingests `(groups, v)` batches through one worker, grouping by `groups`
+    /// only when `grouped`, and returns the full stored records by partition.
+    ///
+    /// # Panics
+    ///
+    /// Panics if setup, ingest, or finish fails, if the input row count is
+    /// wrong, if a record is stored outside its routed partition, or if
+    /// dropping the result leaves any reservation on the pool.
+    fn ingest_int_distinct(grouped: bool, batches: &[(&[Option<i32>], &ArrayRef)]) -> Stored {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let data_type = batches[0].1.data_type().clone();
         let spec = FusedDistinctSpec {
-            group_cols: Vec::new(),
+            group_cols: [(0, DataType::Int32)][..usize::from(grouped)].to_vec(),
             distincts: vec![DistinctColSpec {
-                col_idx: 0,
-                val_kind: DistinctValKind::I32,
-                data_type: DataType::Int32,
+                col_idx: 1,
+                val_kind: DistinctValKind::from_data_type(&data_type).expect("int kind"),
+                data_type: data_type.clone(),
             }],
             riders: Vec::new(),
             output_mode: AggregateOutputMode::Single,
         };
         let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
-        let cancel = CancellationToken::new();
+        let d = &layout.fold.record;
+        let (rw, route) = (d.words(), d.route_words.min(d.key_words));
         let mut worker =
-            EngineIngestWorker::try_new(layout, 0, 16, 16, 1, &pool, cancel).expect("worker");
-        let schema = Arc::new(Schema::new(vec![Field::new("uid", DataType::Int32, true)]));
-        let col = Arc::new(Int32Array::from(vec![
-            Some(10),
-            None,
-            Some(-3),
-            Some(10),
-            Some(0),
-            None,
+            EngineIngestWorker::try_new(layout, 0, 300, 0, 1, &pool, CancellationToken::new())
+                .expect("worker");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int32, true),
+            Field::new("v", data_type, true),
         ]));
-        let batch = RecordBatch::try_new(schema, vec![col]).expect("batch");
-        worker.consume_arrow_batch(&batch).expect("ingest");
+        let rows: usize = batches.iter().map(|b| b.0.len()).sum();
+        for (g, v) in batches {
+            let cols: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(g.to_vec())), Arc::clone(v)];
+            let batch = RecordBatch::try_new(Arc::clone(&schema), cols).expect("batch");
+            worker.consume_arrow_batch(&batch).expect("ingest");
+        }
         let res = worker.finish().expect("finish");
-        assert_eq!(res.input_rows, 6);
-        assert_eq!(res.qualifying_rows, 6);
-        assert_eq!(res.emitted_pairs, 4);
-        assert_eq!(res.local_duplicate_hits, 2);
+        assert_eq!(res.input_rows, rows);
+        let mut stored = Stored::new();
+        for part in 0..1_u32 << res.pbits {
+            let recs = stored.entry(part).or_default();
+            let mut f = |s: &[u64]| {
+                recs.extend(s.chunks_exact(rw).map(<[u64]>::to_vec));
+                Ok(ControlFlow::Continue(()))
+            };
+            res.block_store.visit_partition(part, &mut f).expect("v");
+            recs.sort_unstable();
+            let routed = |r: &Vec<u64>| KeyHash::of(&r[..route]).partition(res.pbits.into());
+            assert!(recs.iter().all(|r| routed(r) == part), "partition {part}");
+        }
+        drop(res);
+        assert_eq!(pool.reserved(), 0, "dropped result releases the pool");
+        stored
+    }
+
+    /// Signed `(i32 group, i64 distinct)` tiles with null groups and args,
+    /// duplicate runs, and enough unique pairs to leave table mode store
+    /// exactly the distinct `[group, distinct, flags, 1]` records.
+    #[test]
+    fn grouped_int_distinct_tiles_store_exact_records() {
+        let groups: Vec<Option<i32>> = (0..60_000)
+            .map(|i| (i % 17 != 0).then_some(i % 300 - 150))
+            .collect();
+        let d: Vec<Option<i64>> = (0..60_000)
+            .map(|i| (i % 23 != 0).then_some(i64::from(i / 2) * 7_919 - 9_000))
+            .collect();
+        let word = |x: Option<i64>| x.map_or(0, i64::cast_unsigned);
+        let mut expect = BTreeSet::new();
+        for (g, d) in groups.iter().zip(&d) {
+            for g in [Some(1), *g] {
+                let flags = u64::from(g.is_none()) | (u64::from(d.is_none()) << 1);
+                expect.insert(vec![word(g.map(i64::from)), word(*d), flags, 1]);
+            }
+        }
+        let v: ArrayRef = Arc::new(Int64Array::from(d));
+        let ones = vec![Some(1); groups.len()];
+        let got = ingest_int_distinct(true, &[(&ones, &v), (&groups, &v)]);
+        assert_eq!(got.into_values().flatten().collect::<BTreeSet<_>>(), expect);
+    }
+
+    /// Global signed and unsigned (above `i64::MAX`) integer distinct tiles
+    /// with null args and duplicate runs store exactly `[arg, null_flag, 1]`.
+    #[test]
+    fn global_int_distinct_tiles_store_exact_records() {
+        let mix = |i: u64| (i / 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let u: Vec<Option<u64>> = (0..60_000).map(|i| (i % 29 != 0).then(|| mix(i))).collect();
+        let s: Vec<Option<i64>> = u.iter().map(|x| x.map(u64::cast_signed)).collect();
+        let arrays: [ArrayRef; 2] = [
+            Arc::new(UInt64Array::from(u.clone())),
+            Arc::new(Int64Array::from(s)),
+        ];
+        let expect: BTreeSet<Vec<u64>> = u
+            .iter()
+            .map(|x| vec![x.unwrap_or(0), u64::from(x.is_none()), 1])
+            .collect();
+        assert!(expect.iter().any(|k| k[0] > i64::MAX.cast_unsigned()));
+        let nulls = vec![None; u.len()];
+        for v in &arrays {
+            let got = ingest_int_distinct(false, &[(&nulls, v), (&nulls, v)]);
+            let got: BTreeSet<_> = got.into_values().flatten().collect();
+            assert_eq!(got, expect, "{}", v.data_type());
+        }
+    }
+
+    /// All-valid grouped and global integer tiles take the all-valid fast
+    /// paths and store the same per-partition records, multiplicities, and
+    /// payloads as the masked paths, which the same rows take when one
+    /// trailing null-arg row in its own tile gives the column a null buffer;
+    /// that row adds exactly its one null record.
+    #[test]
+    fn all_valid_int_distinct_tiles_match_masked_tiles() {
+        let rows = 0..i32::try_from(60 * TILE_ROWS).expect("rows");
+        let groups: Vec<Option<i32>> = rows.clone().map(|i| Some(i % 300 - 150)).collect();
+        let d: Vec<_> = rows
+            .map(|i| Some(i64::from(i / 2) * 7_919 - 9_000))
+            .collect();
+        let masked_groups = [&groups[..], &[Some(1)]].concat();
+        let all_valid: ArrayRef = Arc::new(Int64Array::from(d.clone()));
+        let masked: ArrayRef = Arc::new(Int64Array::from([d, vec![None]].concat()));
+        for (grouped, null_rec) in [(true, vec![1, 0, 2, 1]), (false, vec![0, 1, 1])] {
+            let fast = ingest_int_distinct(grouped, &[(&groups, &all_valid)]);
+            let mut slow = ingest_int_distinct(grouped, &[(&masked_groups, &masked)]);
+            let nulls = slow.values().flatten().filter(|r| **r == null_rec).count();
+            assert_eq!(nulls, 1, "grouped={grouped}");
+            for recs in slow.values_mut() {
+                recs.retain(|r| *r != null_rec);
+            }
+            assert_eq!(slow, fast, "grouped={grouped}");
+        }
     }
 }

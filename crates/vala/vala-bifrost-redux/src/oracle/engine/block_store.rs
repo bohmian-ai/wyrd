@@ -71,39 +71,56 @@ impl SlabDepot {
         })
     }
 
+    /// Removes the retained slab best matching `[min_words, max_words]`: the
+    /// smallest capacity `>= want_words`, else the largest below it, so a
+    /// charged slab is preferred over fresh backing storage.
     fn checkout(
         &self,
         min_words: usize,
+        want_words: usize,
         max_words: usize,
     ) -> Option<(Vec<u64>, TrackedReservation)> {
         let mut inner = self.inner.lock().ok()?;
-        let mut best_idx: Option<usize> = None;
-        let mut best_cap = usize::MAX;
+        let mut best: Option<(usize, usize)> = None;
         for (idx, entry) in inner.slabs.iter().enumerate() {
             let cap = entry.buf.capacity();
-            if cap >= min_words && cap <= max_words && cap < best_cap {
-                best_idx = Some(idx);
-                best_cap = cap;
-                if cap == min_words {
+            if cap < min_words || cap > max_words {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((_, best_cap)) if best_cap >= want_words => {
+                    cap >= want_words && cap < best_cap
+                }
+                Some((_, best_cap)) => cap > best_cap,
+            };
+            if better {
+                best = Some((idx, cap));
+                if cap == want_words {
                     break;
                 }
             }
         }
-        let idx = best_idx?;
+        let (idx, _) = best?;
         let entry = inner.slabs.swap_remove(idx);
         let bytes = entry.buf.capacity().saturating_mul(size_of::<u64>());
         inner.total_bytes = inner.total_bytes.saturating_sub(bytes);
         Some((entry.buf, entry.res))
     }
 
-    /// Checks out a cleared recycled `Vec<u64>` and its [`TrackedReservation`]
-    /// if one fits `[min_words, max_words]`.
-    pub(crate) fn checkout_empty(
+    /// Checks out a cleared retained chunk slab of at least `min_words`,
+    /// preferring the smallest one `>= desired_words` (up to twice the larger
+    /// of `desired_words` and [`MAX_CHUNK_WORDS`]) and otherwise the largest
+    /// one below `desired_words`, with its [`TrackedReservation`] synced to
+    /// the slab's exact capacity. Its bytes are already charged, so a hit
+    /// adds no pool charge and no allocation.
+    fn checkout_chunk(
         &self,
         min_words: usize,
-        max_words: usize,
+        desired_words: usize,
     ) -> Option<(Vec<u64>, TrackedReservation)> {
-        let (mut buf, mut res) = self.checkout(min_words, max_words)?;
+        let max_words = desired_words.max(MAX_CHUNK_WORDS).saturating_mul(2);
+        let (mut buf, mut res) = self.checkout(min_words, desired_words, max_words)?;
         buf.clear();
         let cap_bytes = buf.capacity().saturating_mul(size_of::<u64>());
         if res.reserved() != cap_bytes && res.sync_exact(cap_bytes).is_err() {
@@ -133,7 +150,7 @@ impl SlabDepot {
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> DataFusionResult<(Vec<u64>, TrackedReservation)> {
         let max_words = words.saturating_mul(2).max(INITIAL_CHUNK_WORDS);
-        let (mut buf, mut res) = if let Some(hit) = self.checkout(words, max_words) {
+        let (mut buf, mut res) = if let Some(hit) = self.checkout(words, words, max_words) {
             hit
         } else {
             let mut res = TrackedReservation::new(res_label, pool);
@@ -289,6 +306,10 @@ pub(crate) struct BlockStore {
     reservation: TrackedReservation,
     total_records: usize,
     depot: Option<Arc<SlabDepot>>,
+    /// Words the current [`BlockSink::expect_words`] announcement still has
+    /// to deliver; while nonzero, a fresh shared chunk is capped to it so a
+    /// small final drain never opens a default-sized chunk.
+    expected_words: usize,
 }
 
 impl BlockStore {
@@ -357,6 +378,7 @@ impl BlockStore {
             reservation,
             total_records: 0,
             depot,
+            expected_words: 0,
         })
     }
 
@@ -411,8 +433,15 @@ impl BlockStore {
     }
 
     /// Allocates and admits a new backing chunk sized between `min_words` and
-    /// `desired_words` (backing off by halves under tight memory pools),
-    /// reusing `self.depot` or [`oracle_region_depot`] when eligible.
+    /// `desired_words` (backing off by halves under tight memory pools).
+    ///
+    /// A charged slab retained by `self.depot` is reused first. Otherwise
+    /// the chunk comes through the depot's process [`RegionDepot`] (or
+    /// [`oracle_region_depot`] for region-backed stores), so a warm query
+    /// reuses the faulted slabs an earlier query parked instead of
+    /// allocating fresh pages; only a region miss allocates. When the pool
+    /// refuses the page-rounded region size even at `min_words`, the chunk
+    /// is allocated at exactly `min_words` instead.
     ///
     /// # Errors
     ///
@@ -428,28 +457,41 @@ impl BlockStore {
         if let Some((buf, res)) = self
             .depot
             .as_ref()
-            .and_then(|d| d.checkout_empty(desired_words, desired_words.saturating_mul(2)))
+            .and_then(|d| d.checkout_chunk(min_words, desired_words))
         {
             self.chunks.push(BlockChunk { buf, res });
             return Ok(self.chunks.len() - 1);
         }
+        let region = match self.depot.as_ref() {
+            Some(depot) => Some(depot.region),
+            None => self
+                .use_region_depot
+                .then(crate::oracle::memory::oracle_region_depot),
+        };
 
         let mut chunk_res = self.reservation.new_empty();
         let mut candidate_words = desired_words;
+        let mut exact_fit = false;
         loop {
             let raw_bytes = candidate_words.checked_mul(8).ok_or_else(|| {
                 DataFusionError::ResourcesExhausted("block store chunk byte overflow".to_owned())
             })?;
-            let admit_bytes =
-                if self.use_region_depot && raw_bytes >= crate::oracle::memory::REGION_MIN {
-                    crate::oracle::memory::RegionDepot::region_bytes(raw_bytes)
-                } else {
-                    raw_bytes
-                };
+            let admit_bytes = if region.is_some() && raw_bytes >= crate::oracle::memory::REGION_MIN
+            {
+                crate::oracle::memory::RegionDepot::region_bytes(raw_bytes)
+            } else {
+                raw_bytes
+            };
             match chunk_res.try_grow(admit_bytes) {
                 Ok(()) => break,
                 Err(err) => {
                     if candidate_words <= min_words {
+                        // A region slab is page-rounded; a pool that only fits
+                        // the exact minimum still admits an exact allocation.
+                        if admit_bytes > raw_bytes && chunk_res.try_grow(raw_bytes).is_ok() {
+                            exact_fit = true;
+                            break;
+                        }
                         return Err(err);
                     }
                     let halved = ((candidate_words / 2) / self.rec_words) * self.rec_words;
@@ -457,9 +499,11 @@ impl BlockStore {
                 }
             }
         }
-        let fresh = if self.use_region_depot && candidate_words >= DEPOT_MIN_WORDS {
-            let buf = crate::oracle::memory::oracle_region_depot()
-                .try_take_vec_admitting::<u64>(candidate_words, &mut chunk_res)?;
+        let fresh = if let Some(region) = region
+            && !exact_fit
+            && candidate_words >= DEPOT_MIN_WORDS
+        {
+            let buf = region.try_take_vec_admitting::<u64>(candidate_words, &mut chunk_res)?;
             let actual_bytes = buf.capacity().saturating_mul(8);
             if actual_bytes > chunk_res.reserved() {
                 chunk_res.sync_exact(actual_bytes)?;
@@ -486,7 +530,9 @@ impl BlockStore {
         Ok(self.chunks.len() - 1)
     }
 
-    /// Allocates and admits a new shared chunk for `flush_block`.
+    /// Allocates and admits a new shared chunk for `flush_block`, sized by
+    /// the chunk count's scaled default, capped to any words still announced
+    /// through [`BlockSink::expect_words`], and never below `min_words`.
     ///
     /// # Errors
     ///
@@ -494,7 +540,10 @@ impl BlockStore {
     /// allocation fails even at `min_words`.
     fn push_new_shared_chunk(&mut self, min_words: usize) -> DataFusionResult<usize> {
         let shift = self.chunks.len().min(4);
-        let scaled = (INITIAL_CHUNK_WORDS << shift).min(MAX_CHUNK_WORDS);
+        let mut scaled = (INITIAL_CHUNK_WORDS << shift).min(MAX_CHUNK_WORDS);
+        if self.expected_words > 0 {
+            scaled = scaled.min(self.expected_words);
+        }
         let desired_words = ((scaled / self.rec_words).max(1) * self.rec_words).max(min_words);
         let idx = self.alloc_chunk(min_words, desired_words)?;
         self.shared_chunk = Some(u32::try_from(idx).map_err(|_| {
@@ -700,7 +749,15 @@ impl BlockSink for BlockStore {
         }
         self.parts[part_idx].records += count;
         self.total_records += count;
+        self.expected_words = self.expected_words.saturating_sub(records.len());
         Ok(())
+    }
+
+    /// Records `words` as the volume the following flushes deliver; each
+    /// accepted block counts it down, and fresh shared chunks are capped to
+    /// the remainder until it reaches zero.
+    fn expect_words(&mut self, words: usize) {
+        self.expected_words = words;
     }
 }
 
@@ -1058,5 +1115,112 @@ mod tests {
             assert_eq!((vec.capacity(), res.reserved()), (cap, charged));
             assert_eq!(pool.reserved(), charged);
         }
+    }
+
+    /// Chunk checkout prefers the smallest retained slab covering the desired
+    /// size, else the largest charged slab still covering the minimum, and
+    /// moves each slab's exact charge with it instead of allocating.
+    #[test]
+    fn chunk_checkout_prefers_covering_slab_then_largest_charged() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let depot = SlabDepot::new();
+        for words in [9_000, 20_000, 40_000] {
+            let mut res = TrackedReservation::new("slab", &pool);
+            res.sync_exact(words * size_of::<u64>()).expect("charge");
+            depot.checkin(vec![1_u64; words], res);
+        }
+        let charged = pool.reserved();
+        let cap_of = |hit: Option<(Vec<u64>, TrackedReservation)>| {
+            let (buf, res) = hit.expect("hit");
+            assert!(buf.is_empty());
+            assert_eq!(res.reserved(), buf.capacity() * size_of::<u64>());
+            buf.capacity()
+        };
+        assert_eq!(
+            cap_of(depot.checkout_chunk(100, 15_000)),
+            20_000,
+            "smallest covering slab"
+        );
+        assert_eq!(
+            cap_of(depot.checkout_chunk(100, 60_000)),
+            40_000,
+            "largest charged slab below desired"
+        );
+        assert!(
+            depot.checkout_chunk(10_000, 60_000).is_none(),
+            "below the minimum stays retained"
+        );
+        assert_eq!(cap_of(depot.checkout_chunk(100, 60_000)), 9_000);
+        assert_eq!(
+            pool.reserved(),
+            charged - 69_000 * size_of::<u64>(),
+            "dropped checkouts release charge"
+        );
+        drop(depot);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A minimum flush that fits the pool exactly is admitted even though its
+    /// page-rounded region size (600 words: 4,800 B rounded to 8,192 B) does
+    /// not, at exactly the minimum size, and releases every byte.
+    #[test]
+    fn tight_pool_admits_exact_fit_flush_when_region_rounding_refuses() {
+        let cap = 1 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
+        let depot = SlabDepot::new();
+        let res = TrackedReservation::new("bs_exact", &pool);
+        let mut store = BlockStore::with_depot(1, 4, res, Some(Arc::clone(&depot))).expect("store");
+        let mut hog = TrackedReservation::new("hog", &pool);
+        let exact = 600 * size_of::<u64>();
+        hog.sync_exact(cap - pool.reserved() - exact - 2_048)
+            .expect("hog");
+        let block: Vec<u64> = (0..600).collect();
+        store.flush_block(0, &block, 150).expect("exact-fit flush");
+        let chunk = &store.chunks[0];
+        assert_eq!((chunk.buf.capacity(), chunk.res.reserved()), (600, exact));
+        let mut read_back = Vec::new();
+        store
+            .visit_partition(0, &mut |words| {
+                read_back.extend_from_slice(words);
+                Ok(ControlFlow::Continue(()))
+            })
+            .expect("visit");
+        assert_eq!(read_back, block);
+        drop((store, depot, hog));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A warm query's store reuses the chunk an earlier query's depot parked
+    /// in the process region instead of allocating fresh backing storage,
+    /// charges its exact capacity, and leaks no reservation.
+    #[test]
+    fn warm_store_reuses_region_parked_chunk_on_depot_miss() {
+        static REGION: OnceLock<RegionDepot> = OnceLock::new();
+        let region = REGION.get_or_init(|| RegionDepot::with_max_bytes(64 << 20));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+        let block: Vec<u64> = (0..16_000).collect();
+        let flush = |label: &str| {
+            let depot = SlabDepot::parking_in(region);
+            let res = TrackedReservation::new(label, &pool);
+            let mut store = BlockStore::with_depot(4, 4, res, Some(depot)).expect("store");
+            store.flush_block(1, &block, 4_000).expect("flush");
+            let chunk = &store.chunks[0];
+            assert_eq!(
+                chunk.res.reserved(),
+                chunk.buf.capacity() * size_of::<u64>()
+            );
+            chunk.buf.as_ptr()
+        };
+        let cold = flush("cold");
+        assert_eq!(pool.reserved(), 0);
+        assert!(
+            region.parked_bytes() > 0,
+            "the cold query's chunk is parked"
+        );
+        let takes = region.takes();
+        let warm = flush("warm");
+        assert_eq!(warm, cold, "warm store reuses the parked chunk");
+        assert!(region.takes() > takes);
+        assert_eq!(pool.reserved(), 0);
     }
 }

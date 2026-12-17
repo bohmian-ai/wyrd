@@ -19,6 +19,10 @@ use crate::oracle::engine::{DistinctDesc, FoldDesc, KeyHash, RecordDesc, SlotKin
 use crate::oracle::fused::test_support::count_thread_allocations;
 use crate::oracle::memory::TrackedReservation;
 
+/// Heap allocations one [`OwnerRegion::try_open`] makes: its `result` and
+/// body storage.
+const REGION_ALLOCS: usize = 2;
+
 fn make_ordinary_plan(pbits: u8, groups: usize) -> OwnerPlan {
     let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
     OwnerPlan {
@@ -1077,7 +1081,7 @@ impl PartitionInput for PreallocatedSpill {
 }
 
 /// Verifies Round-2 shared `T1` spill overflow under an exact `8,776`-byte
-/// grant with preallocated spill, single owner allocation (`allocs == 1`),
+/// grant with preallocated spill, only the owner region's allocations,
 /// live callback reservation continuity, and exact multiplicity across all 80
 /// groups.
 #[test]
@@ -1125,7 +1129,7 @@ fn round2_shared_t1_handles_min_grant_and_spill() {
         let flushes = fold.round2_flushes();
         (fold.finish().expect("finish"), flushed, flushes)
     });
-    assert_eq!(allocs, 1);
+    assert_eq!(allocs, REGION_ALLOCS);
     assert!(flushed && flushes >= 2);
     assert!(counted.1.get().iter().all(|&c| (1..=9).contains(&c)));
     assert!(r2_store.flush_calls >= 2 && r2_store.visit_calls.get() >= 1);
@@ -1168,7 +1172,7 @@ fn verify_min_spill_all_80_groups(input: &InMemoryPartitionInput, pool: &Arc<dyn
         fold.fold_scheduled().expect("r1");
         fold.finish().expect("fin")
     });
-    assert_eq!(allocs, 1);
+    assert_eq!(allocs, REGION_ALLOCS);
     assert!(spill.min_flush_reserved >= min_bytes + spill_bytes);
     assert!(spill.min_visit_reserved.get() >= min_bytes + spill_bytes);
     let decoded = decode_runs_u64(out.words(), 4);
@@ -1574,9 +1578,9 @@ fn dense_and_ordinary_k1_and_multitag_agree() {
     assert_eq!(got_d, vec![2, 1, 1, 3, 3]);
 }
 
-/// Verifies 65+ partition dense-to-ordinary domain-miss recovery performs one
-/// single owner allocation under an exact 2 MiB grant and produces exact
-/// complete multiplicity across all 65 groups.
+/// Verifies 65+ partition dense-to-ordinary domain-miss recovery performs only
+/// the owner region's allocations under an exact 2 MiB grant and produces
+/// exact complete multiplicity across all 65 groups.
 #[test]
 fn two_round_65_plus_parts_and_recovery_zero_alloc_under_exact_grant() {
     let mut plan = make_distinct_sum_plan(7, 16, ResultForm::Runs);
@@ -1607,7 +1611,7 @@ fn two_round_65_plus_parts_and_recovery_zero_alloc_under_exact_grant() {
         fold.fold_scheduled().expect("70 parts + recovery");
         fold.finish().expect("finish")
     });
-    assert_eq!(allocs, 1);
+    assert_eq!(allocs, REGION_ALLOCS);
     let decoded = decode_runs_u64(out.words(), 4);
     assert_eq!(decoded.len(), 65);
     let by_key: BTreeMap<u64, (u64, u64, u64)> = decoded
@@ -1755,7 +1759,7 @@ fn build_dense_14k_input() -> InMemoryPartitionInput {
 }
 
 /// Executes one 14,000-group dense Round-2 overflow run under preallocated
-/// spill, asserting single owner allocation (`allocs == 1`), exact `14,000`
+/// spill, asserting only the owner region's allocations, exact `14,000`
 /// spilled records, and live callback reservation continuity.
 fn run_dense_14k_overflow(
     pool: &Arc<dyn MemoryPool>,
@@ -1778,7 +1782,7 @@ fn run_dense_14k_overflow(
         fold.fold_scheduled().expect("r1");
         fold.finish().expect("r2 finish")
     });
-    assert_eq!(allocs, 1);
+    assert_eq!(allocs, REGION_ALLOCS);
     assert_eq!(r2_spill.total_records, 14_000);
     assert!(r2_spill.flush_calls >= 1);
     assert!(r2_spill.min_flush_reserved >= region_bytes + spill_bytes);
@@ -1786,8 +1790,8 @@ fn run_dense_14k_overflow(
     (out, r2_spill)
 }
 
-/// Verifies dense Round-2 overflow under preallocated spill with single owner
-/// allocation (`allocs == 1`), live callback reservation continuity, exact
+/// Verifies dense Round-2 overflow under preallocated spill with only the owner
+/// region's allocations, live callback reservation continuity, exact
 /// `14_000` spilled records, and exact complete multiplicity across all 14,000
 /// groups.
 #[test]
@@ -2394,5 +2398,45 @@ fn validate_key_cmp_rejects_omitted_odd_width_fingerprint() {
             Err(DataFusionError::Plan(_))
         ));
     }
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A dense domain miss on a reused region whose table is poisoned must replay
+/// both partitions through ordinary Round 1 and spilled Round 2 exactly once.
+#[test]
+fn poisoned_region_dense_domain_miss_replays_through_round2_spill() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let mut input = build_dense_14k_input();
+    input.push_block(1, vec![20_000, 1, 3, 0, 0, 0, 0, 0, 1]);
+    let schedule = [0, 1].map(|partition| PartitionEntry {
+        partition,
+        input: &input,
+    });
+    let plan = dense_sum3_i128_plan(14_000, ResultForm::Runs);
+    let mut region =
+        OwnerRegion::try_open(TrackedReservation::new("pd", &pool), 4_200_000, &plan).expect("o");
+    region.split().table.fill(u64::MAX);
+    let region = region.try_reopen_reusing(4_200_000, &plan).expect("reopen");
+    let mut spill = PreallocatedSpill::try_new(16, 9, 2_048, &pool, "pds").expect("spill");
+    let mut fold = OwnerFold::try_open_two_round(
+        plan,
+        region,
+        &schedule,
+        Some(&mut spill),
+        CancellationToken::new(),
+    )
+    .expect("fold");
+    fold.fold_scheduled().expect("replay");
+    assert!(fold.dense_meta().is_none() && fold.round2_flushed());
+    let decoded = decode_runs_u64(fold.finish().expect("finish").words(), 9);
+    assert_eq!(decoded.len(), 14_001);
+    let mut seen = std::collections::BTreeSet::new();
+    for rec in decoded {
+        let cnt = if rec[0] < 8 { 11 - rec[0] } else { 1 };
+        assert_eq!(&rec[1..4], &[1, cnt, cnt * 3]);
+        assert!(seen.insert(rec[0]));
+    }
+    assert!(seen.contains(&20_000));
+    drop(spill);
     assert_eq!(pool.reserved(), 0);
 }

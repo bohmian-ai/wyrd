@@ -1761,29 +1761,18 @@ pub(super) mod t1_phase_tests {
     /// and uncoalesced claims keep one 8,192-unit morsel.
     #[test]
     fn coalesced_claim_morsels_cap_rows_and_uncoalesced_claims_do_not_merge() {
-        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-            arrow::datatypes::Field::new("v", DataType::Int64, false),
-        ]));
-        let source = Arc::new(vortex_datafusion::VortexSource::new(
-            schema.into(),
-            crate::oracle::vortex_scan::oracle_vortex_session(),
-        ));
         let mut file = datafusion::datasource::listing::PartitionedFile::new("a4.vortex", 4 << 20);
         file.extensions
             .insert(VortexAccessPlan::default().with_row_range(0..600_000));
-        let cfg = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
-            datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://a4").expect("u"),
-            source,
-        )
-        .with_file_groups(vec![datafusion::datasource::physical_plan::FileGroup::new(
+        let spec = test_agg_spec(
+            &[("v", DataType::Int64, false)],
             vec![file],
-        )])
-        .build();
-        let sched = Arc::new(MorselScheduler::new(&cfg, 2));
-        let (c0, mut hint) = (
-            MorselScheduler::claim_for_worker(&sched, 0).expect("c0"),
-            None,
+            KeyLayout::Empty,
+            (vec![], 1),
         );
+        let sched = Arc::new(MorselScheduler::new(&spec.file_scan_config, 2));
+        let c0 = MorselScheduler::claim_for_worker(&sched, 0).expect("c0");
+        let mut hint = None;
         let m1 = next_coalesced_claim_morsel(&c0, true, &mut hint).expect("m1");
         let r1 = m1
             .file
@@ -1791,31 +1780,16 @@ pub(super) mod t1_phase_tests {
             .get::<VortexAccessPlan>()
             .and_then(VortexAccessPlan::row_range)
             .expect("r");
-        assert_eq!(
-            (r1.end - r1.start, m1.units),
-            (MAX_COALESCED_AGG_ROWS, 65_536)
-        );
-        let (c1, mut no_c) = (
-            MorselScheduler::claim_for_worker(&sched, 1).expect("c1"),
-            None,
-        );
-        assert_eq!(
-            next_coalesced_claim_morsel(&c1, false, &mut no_c)
-                .expect("m2")
-                .units,
-            8_192
-        );
+        assert_eq!(r1.end - r1.start, MAX_COALESCED_AGG_ROWS);
+        assert_eq!(m1.units, 65_536);
+        let c1 = MorselScheduler::claim_for_worker(&sched, 1).expect("c1");
+        let m2 = next_coalesced_claim_morsel(&c1, false, &mut None).expect("m2");
+        assert_eq!(m2.units, 8_192);
     }
 
+    /// Row estimates use the access plan's row range, not the file's exact row statistics.
     #[test]
     fn estimate_rows_respects_vortex_access_plan_bounds() {
-        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-            arrow::datatypes::Field::new("v", DataType::Int64, false),
-        ]));
-        let source = Arc::new(vortex_datafusion::VortexSource::new(
-            Arc::clone(&schema).into(),
-            crate::oracle::vortex_scan::oracle_vortex_session(),
-        ));
         let mut f = datafusion::datasource::listing::PartitionedFile::new("bounded.vortex", 1024);
         f.statistics = Some(Arc::new(datafusion::common::Statistics {
             num_rows: datafusion::common::stats::Precision::Exact(1_000_000),
@@ -1823,53 +1797,62 @@ pub(super) mod t1_phase_tests {
         }));
         f.extensions
             .insert(VortexAccessPlan::default().with_row_range(25..125));
-        let cfg = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
-            datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://est").expect("u"),
-            Arc::clone(&source) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .with_file_groups(vec![datafusion::datasource::physical_plan::FileGroup::new(
-            vec![f],
-        )])
-        .build();
-        let aggs = vec![AggKind::CountStar];
-        let spec = crate::oracle::vortex_engine::VortexAggregateSpec {
+        let fields = [("v", DataType::Int64, false)];
+        let spec = test_agg_spec(&fields, vec![f], KeyLayout::Empty, (vec![], 1));
+        assert_eq!(estimate_rows(&spec), 100);
+    }
+
+    /// Final spec over in-memory `files` of `(name, type, nullable)` `fields`, keyed by `layout`,
+    /// that averages every field after the first as nullable `Int64`, then counts rows.
+    ///
+    /// # Panics
+    /// Panics if the in-memory store URL fails to parse.
+    fn test_agg_spec(
+        fields: &[(&str, DataType, bool)],
+        files: Vec<datafusion::datasource::listing::PartitionedFile>,
+        layout: KeyLayout,
+        (needed_scan_cols, output_partitions): (Vec<usize>, usize),
+    ) -> VortexAggregateSpec {
+        use arrow::datatypes::{Field, Schema};
+        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+        use vortex_datafusion::VortexSource;
+        let field = |(n, dt, null): &(&str, DataType, bool)| Field::new(*n, dt.clone(), *null);
+        let schema = Arc::new(Schema::new(fields.iter().map(field).collect::<Vec<_>>()));
+        let session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let source = Arc::new(VortexSource::new(Arc::clone(&schema).into(), session));
+        let url = datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://t");
+        let cfg = FileScanConfigBuilder::new(url.expect("url"), Arc::clone(&source) as _)
+            .with_file_groups(vec![FileGroup::new(files)])
+            .build();
+        let aggs = (1..schema.fields().len()).map(|proj_col| AggKind::Avg {
+            proj_col,
+            input_type: DataType::Int64,
+            input_nullable: true,
+        });
+        let aggs: Vec<_> = aggs.chain([AggKind::CountStar]).collect();
+        VortexAggregateSpec {
             file_scan_config: cfg,
             vortex_source: source,
-            needed_scan_cols: vec![],
+            needed_scan_cols,
             computed_cols: vec![],
-            layout: KeyLayout::Empty,
+            layout,
             scatter_spec: crate::oracle::vortex_engine::agg_state::ScatterSpec::build(&aggs),
             aggs,
             output_mode: crate::oracle::vortex_engine::agg_state::AggregateOutputMode::Final,
             having: vec![],
             top_k: None,
             unordered_limit: None,
-            output_partitions: 1,
-            output_schema: Arc::clone(&schema),
-        };
-        assert_eq!(estimate_rows(&spec), 100);
+            output_partitions,
+            output_schema: schema,
+        }
     }
 
+    /// Fixed-plus-string plan over a nullable `Int64` key and a Utf8 key with `COUNT(*)`, then
+    /// `SUM`, `AVG`, `MIN`, and `MAX` riders over an `Int64` value (proj col 2).
+    ///
+    /// # Panics
+    /// Panics if the six-slot record layout is invalid.
     fn build_register_tile_test_plan() -> (EngineAggPlan, Vec<AggKind>) {
-        use crate::oracle::engine::{RecordDesc, SlotKind};
-        use crate::oracle::vortex_engine::engine_exec::FingerprintKeys;
-        use crate::oracle::vortex_engine::key_layout::{
-            FixedKeySchema, FixedPlusStrOutputSlot, FixedPlusStrSchema, StrKeySchema,
-        };
-        let fixed_schema =
-            FixedKeySchema::try_new(&[(0, DataType::Int64, true)], 128, false).expect("fixed");
-        let layout = KeyLayout::FixedPlusStr(FixedPlusStrSchema {
-            fixed_schema,
-            str_col: StrKeySchema {
-                proj_col: 1,
-                data_type: DataType::Utf8,
-                nullable: true,
-            },
-            output_order: vec![
-                FixedPlusStrOutputSlot::Fixed(0),
-                FixedPlusStrOutputSlot::Str,
-            ],
-        });
         let slots = [
             SlotKind::Count,
             SlotKind::SumI64,
@@ -1878,15 +1861,11 @@ pub(super) mod t1_phase_tests {
             SlotKind::MaxI64,
             SlotKind::MinCode,
         ];
-        let record = RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("desc");
         let plan = EngineAggPlan {
-            layout,
-            fp_keys: FingerprintKeys::process(),
-            fixed_words: 2,
-            str_proj_col: Some(1),
             str_rep_slot_idx: Some(5),
             agg_slot_indices: vec![0, 1, 2, 3, 4],
-            record,
+            record: RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("desc"),
+            ..dict_count_plan(&[(0, DataType::Int64, true)])
         };
         let aggs = vec![
             AggKind::CountStar,
@@ -1953,6 +1932,11 @@ pub(super) mod t1_phase_tests {
         }
     }
 
+    /// Opens the five-row nullable id, dictionary (`""`, `"a"`, NULL), and value lanes of the
+    /// register tile test.
+    ///
+    /// # Panics
+    /// Panics if any lane fails to open.
     fn open_register_tile_sources(
         plan: &EngineAggPlan,
         pool: &Arc<dyn MemoryPool>,
@@ -1999,35 +1983,31 @@ pub(super) mod t1_phase_tests {
         (p_id, p_val, dict_lane, text_part)
     }
 
-    /// Pushes `tiles` (`(columns, rows)`) through one carry and `T1`, forcing
-    /// `short_runs` before each tile when `force_rows` is set, and returns the
-    /// sorted drained records and the number of closed-run `T1` pushes.
+    /// Pushes `tiles` (`(columns, rows)`) through one dirty-started carry and `T1`, forcing
+    /// `short_runs` before each tile when `force_rows` is set, and returns the drained records
+    /// (sorted, or with `bypass` every unmerged pushed record in push order per partition),
+    /// closed-run `T1` pushes, and the open carry record after each tile.
     ///
     /// # Panics
-    ///
     /// Panics if phase planning, `T1` or store setup, any tile push, the
     /// carry flush, or the drain fails.
     pub(in super::super) fn ingest_tiles_sorted(
         (plan, aggs): (&EngineAggPlan, &[AggKind]),
         tiles: &[(Vec<TileCol<'_>>, usize)],
-        force_rows: Option<bool>,
+        (force_rows, bypass): (Option<bool>, bool),
         pool: &Arc<dyn MemoryPool>,
-    ) -> (Vec<Vec<u64>>, usize) {
+    ) -> (Vec<Vec<u64>>, usize, Vec<Vec<u64>>) {
         use crate::oracle::engine::owner::PartitionInput as _;
         use vortex::array::VortexSessionExecute as _;
         let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
         let rows = tiles.iter().map(|t| t.1 as u64).sum::<u64>().max(1);
-        let phase = T1Plan::plan_phase(
-            &plan.record,
-            rows,
-            rows,
-            1,
-            1 << 26,
-            MachineFacts::reference(),
-        )
-        .expect("phase");
+        let facts = MachineFacts::reference();
+        let mut phase =
+            T1Plan::plan_phase(&plan.record, rows, rows, 1, 1 << 26, facts).expect("phase");
+        phase.t1_plan.policy.declared_bypass = bypass;
         let mut t1_storage = vec![0_u64; phase.worker_storage_bytes / 8];
         let mut t1 = T1::try_open(&mut t1_storage, &plan.record, phase.t1_plan).expect("t1");
+        assert_eq!(t1.is_bypass(), bypass, "declared bypass opens T1 in bypass");
         let mut store = crate::oracle::engine::block_store::BlockStore::new(
             1_usize << phase.common_pbits,
             plan.record.words(),
@@ -2037,7 +2017,7 @@ pub(super) mod t1_phase_tests {
         let mut bufs = TileIngestBuffers {
             dict_cache: DictValuesCache::new(pool),
             text_reg: WorkerTextRegistry::new(0),
-            carry_rec: vec![0_u64; plan.record.words()],
+            carry_rec: vec![u64::MAX; plan.record.words()],
             carry_key: CarryKey::default(),
             carry_open: false,
             scratch_fixed: Vec::new(),
@@ -2046,6 +2026,7 @@ pub(super) mod t1_phase_tests {
             fallback_rows: 0,
             short_runs: false,
         };
+        let mut carries = Vec::new();
         for (cols, len) in tiles {
             bufs.short_runs = force_rows.unwrap_or(bufs.short_runs);
             let sink = TileSink {
@@ -2054,6 +2035,7 @@ pub(super) mod t1_phase_tests {
             };
             push_decoded_tile_fast(plan, aggs, cols, *len, &mut bufs, &mut ctx, sink)
                 .expect("push");
+            carries.extend(bufs.carry_open.then(|| bufs.carry_rec.clone()));
         }
         let hashes = bufs.hashes;
         if bufs.carry_open {
@@ -2070,8 +2052,107 @@ pub(super) mod t1_phase_tests {
                 })
                 .expect("visit");
         }
-        recs.sort_unstable();
-        (recs, hashes)
+        let flushed = hashes + usize::from(bufs.carry_open);
+        assert!(
+            !bypass || recs.len() == flushed,
+            "bypass keeps every pushed record"
+        );
+        if !bypass {
+            recs.sort_unstable();
+        }
+        (recs, hashes, carries)
+    }
+
+    /// One dictionary count tile of the kernel parity tests.
+    #[derive(Clone)]
+    pub(in super::super) struct DictTile {
+        /// Fixed-key column arrays.
+        pub(in super::super) fixed: Vec<ArrayRef>,
+        /// Dictionary values the codes index.
+        pub(in super::super) dict: Vec<&'static str>,
+        /// Per-row dictionary codes; `None` is a NULL string.
+        pub(in super::super) codes: Vec<Option<u32>>,
+    }
+
+    /// Runs `tiles` (tile `i` is part `i % 2`; an empty tile follows the first) through the
+    /// `[COUNT(*)]` kernel with `short_runs` off, on, and adaptive, and through the general row
+    /// path folding `COUNT` of an all-valid constant into the same layout, all through bypass
+    /// `T1`. Asserts each kernel run emits the general path's closed records word for word in
+    /// push order, the same `T1` push count, and the same carry record after every tile, and
+    /// returns their per-key `(count, minimum representative)` fold and closed-run `T1` pushes.
+    ///
+    /// # Panics
+    /// Panics if lane setup or ingest fails, or any kernel run diverges from the general path.
+    pub(in super::super) fn dict_count_differential(
+        plan: &EngineAggPlan,
+        tiles: &[DictTile],
+    ) -> (std::collections::BTreeMap<Vec<u64>, (u64, u64)>, usize) {
+        use crate::oracle::engine::MINCODE_NONE;
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::{DictArray, VarBinViewArray};
+        let session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut ctx = session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let cancel = CancellationToken::new();
+        let mut lane = |t: &DictTile| {
+            let codes = PrimitiveArray::from_option_iter(t.codes.iter().copied()).into_array();
+            let values = VarBinViewArray::from_iter_str(t.dict.iter().copied()).into_array();
+            let dict = DictArray::try_new(codes, values).expect("dict");
+            let (fp, dict) = (plan.fp_keys, dict.into_array());
+            open_prepared_dict_lane_and_part(&dict, &[], fp, &pool, &cancel, &session, &mut ctx)
+                .expect("open")
+                .expect("lane")
+                .0
+        };
+        let lanes: Vec<_> = tiles.iter().map(&mut lane).collect();
+        let (one, ancestor_valid) = (Scalar::from(1_i64), [true; TILE_ROWS]);
+        let mut storages = Vec::new();
+        storages.resize_with(tiles.len(), PreparedLaneStorage::new_unpooled);
+        let mut int_bufs: Vec<Vec<_>> = (tiles.iter())
+            .map(|t| t.fixed.iter().map(|_| None).collect())
+            .collect();
+        let (mut cols, slots) = (Vec::new(), storages.iter_mut().zip(&mut int_bufs));
+        for (i, (t, (s, fb))) in tiles.iter().zip(slots).enumerate() {
+            let n = t.codes.len();
+            let mut tile: Vec<_> = (t.fixed.iter().zip(fb.iter_mut()))
+                .map(|(a, b)| bind_arrow_int_tile(a.as_ref(), 0..n, &ancestor_valid[..n], b))
+                .map(|bound| TileCol::Primitive(bound.expect("int")))
+                .collect();
+            let (lane, part_id) = (&lanes[i], u32::try_from(i % 2).expect("part"));
+            let codes = lane.decode_codes_tile(0..n, s).expect("codes");
+            tile.push(TileCol::Dict {
+                tile: codes,
+                lane,
+                part_id,
+            });
+            tile.push(TileCol::Constant {
+                scalar: &one,
+                ancestor_valid: &ancestor_valid,
+            });
+            cols.push((tile, n));
+        }
+        cols.insert(1, (cols[0].0.clone(), 0));
+        let proj_col = plan.str_proj_col.expect("str") + 1;
+        let general = [AggKind::Count {
+            proj_col,
+            input_type: DataType::Int64,
+        }];
+        let general_run = ingest_tiles_sorted((plan, &general), &cols, (None, true), &pool);
+        // The kernel always collapses runs, whatever the string-free `short_runs` flag says.
+        for f in [Some(false), Some(true), None] {
+            let kernel =
+                ingest_tiles_sorted((plan, &[AggKind::CountStar]), &cols, (f, true), &pool);
+            assert_eq!(kernel, general_run, "force_rows = {f:?}");
+        }
+        let (d, mut groups) = (&plan.record, std::collections::BTreeMap::new());
+        let (count, rep) = (d.slots[0].offset, d.slots[1].offset);
+        for rec in general_run.0 {
+            let key = rec[..d.key_words].to_vec();
+            let e = groups.entry(key).or_insert((0, MINCODE_NONE));
+            *e = (e.0 + rec[count], e.1.min(rec[rep]));
+        }
+        (groups, general_run.1)
     }
 
     /// Register tile ingest must collapse equal dictionary codes, NULL and empty
@@ -2089,12 +2170,8 @@ pub(super) mod t1_phase_tests {
         let cancel = CancellationToken::new();
         let (p_id, p_val, dict_lane, _text_part) =
             open_register_tile_sources(&plan, &pool, &cancel, &vx_session, &mut ctx);
-        let mut st: Vec<_> = (0..3)
-            .map(|_| PreparedLaneStorage::new_unpooled())
-            .collect();
-        let [s0, s1, s2] = st.as_mut_slice() else {
-            panic!("three storages");
-        };
+        let mut st = [(); 3].map(|()| PreparedLaneStorage::new_unpooled());
+        let [s0, s1, s2] = &mut st;
         let tile_cols = vec![
             TileCol::Primitive(p_id.decode_tile(0..5, s0).expect("t0")),
             TileCol::Dict {
@@ -2104,7 +2181,8 @@ pub(super) mod t1_phase_tests {
             },
             TileCol::Primitive(p_val.decode_tile(0..5, s2).expect("t2")),
         ];
-        let (recs, _) = ingest_tiles_sorted((&plan, &aggs), &[(tile_cols, 5)], None, &pool);
+        let (recs, ..) =
+            ingest_tiles_sorted((&plan, &aggs), &[(tile_cols, 5)], (None, false), &pool);
         assert_eq!(recs.len(), 3);
         assert!(recs.iter().all(|rec| record_valid(&plan.record, rec, 0)));
         drop((st, dict_lane));
@@ -2203,7 +2281,7 @@ pub(super) mod t1_phase_tests {
                     })
                     .collect();
                 tiles.push((Vec::new(), 0));
-                ingest_tiles_sorted((&plan, &aggs), &tiles, force, &pool).0
+                ingest_tiles_sorted((&plan, &aggs), &tiles, (force, false), &pool).0
             };
             // Adaptive, forced per-row, and forced run-collapse modes.
             for force in [None, Some(true), Some(false)] {
@@ -2264,7 +2342,7 @@ pub(super) mod t1_phase_tests {
             ancestor_valid: &anc,
         };
         let cols = vec![TileCol::Primitive(k), TileCol::Primitive(v), f];
-        let (recs, _) = ingest_tiles_sorted((&plan, &aggs), &[(cols, 6)], None, &pool);
+        let (recs, ..) = ingest_tiles_sorted((&plan, &aggs), &[(cols, 6)], (None, false), &pool);
         let [rec] = recs.as_slice() else {
             panic!("one group")
         };
@@ -2332,7 +2410,7 @@ pub(super) mod t1_phase_tests {
                 (vec![bind(&ids, ib), dict, bind(&vals, vb)], 3)
             })
             .collect();
-        let (recs, _) = ingest_tiles_sorted((&plan, &aggs), &tiles, None, &pool);
+        let (recs, ..) = ingest_tiles_sorted((&plan, &aggs), &tiles, (None, false), &pool);
         let slot = |i: usize| plan.record.slots[i].offset;
         let mut groups: Vec<_> = recs
             .iter()
@@ -2344,6 +2422,7 @@ pub(super) mod t1_phase_tests {
         assert!(recs.iter().all(|rec| record_valid(&plan.record, rec, 5)));
     }
 
+    /// A worker over zero files opens no stores and leaves no memory reserved.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lazy_worker_zero_files_reserves_zero_bytes() {
         use datafusion::execution::memory_pool::GreedyMemoryPool;
@@ -2356,35 +2435,9 @@ pub(super) mod t1_phase_tests {
                 .expect("rt"),
         );
         let task_ctx = TaskContext::default().with_runtime(runtime);
-        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-            arrow::datatypes::Field::new("v", DataType::Int64, false),
-        ]));
-        let source = Arc::new(vortex_datafusion::VortexSource::new(
-            Arc::clone(&schema).into(),
-            crate::oracle::vortex_scan::oracle_vortex_session(),
-        ));
-        let cfg = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
-            datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://zero")
-                .expect("u"),
-            Arc::clone(&source) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .build();
-        let aggs = vec![AggKind::CountStar];
-        let spec = Arc::new(crate::oracle::vortex_engine::VortexAggregateSpec {
-            file_scan_config: cfg,
-            vortex_source: source,
-            needed_scan_cols: vec![],
-            computed_cols: vec![],
-            layout: KeyLayout::Empty,
-            scatter_spec: crate::oracle::vortex_engine::agg_state::ScatterSpec::build(&aggs),
-            aggs,
-            output_mode: crate::oracle::vortex_engine::agg_state::AggregateOutputMode::Final,
-            having: vec![],
-            top_k: None,
-            unordered_limit: None,
-            output_partitions: 1,
-            output_schema: schema,
-        });
+        let fields = [("v", DataType::Int64, false)];
+        let layout = KeyLayout::Empty;
+        let spec = Arc::new(test_agg_spec(&fields, vec![], layout, (vec![], 1)));
         let plan = Arc::new(EngineAggPlan::try_compile(&spec).expect("compile"));
         let metrics = ExecutionPlanMetricsSet::new();
         let aborted = AtomicBool::new(false);
@@ -2403,58 +2456,21 @@ pub(super) mod t1_phase_tests {
         assert_eq!(pool.reserved(), 0);
     }
 
+    /// `T1` opens with at most 1 MiB of its 32 MiB phase storage, on the phase's partition bits,
+    /// and releases every reservation on drop.
     #[test]
     fn open_t1_runtime_right_sizes_initial_storage_within_phase_plan() {
         use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
         use datafusion::execution::memory_pool::GreedyMemoryPool;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
-            arrow::datatypes::Field::new("k", DataType::Int32, false),
-            arrow::datatypes::Field::new("v", DataType::Int64, true),
-        ]));
-        let source = Arc::new(vortex_datafusion::VortexSource::new(
-            Arc::clone(&schema).into(),
-            crate::oracle::vortex_scan::oracle_vortex_session(),
-        ));
-        let cfg = datafusion::datasource::physical_plan::FileScanConfigBuilder::new(
-            datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://rt").expect("u"),
-            Arc::clone(&source) as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
-        )
-        .build();
-        let aggs = vec![
-            AggKind::Avg {
-                proj_col: 1,
-                input_type: DataType::Int64,
-                input_nullable: true,
-            },
-            AggKind::CountStar,
-        ];
         let fixed = FixedKeySchema::try_new(&[(0, DataType::Int32, false)], 64, false).expect("f");
-        let spec = Arc::new(crate::oracle::vortex_engine::VortexAggregateSpec {
-            file_scan_config: cfg,
-            vortex_source: source,
-            needed_scan_cols: vec![0, 1],
-            computed_cols: vec![],
-            layout: KeyLayout::FixedU32(fixed),
-            scatter_spec: crate::oracle::vortex_engine::agg_state::ScatterSpec::build(&aggs),
-            aggs,
-            output_mode: crate::oracle::vortex_engine::agg_state::AggregateOutputMode::Final,
-            having: vec![],
-            top_k: None,
-            unordered_limit: None,
-            output_partitions: 16,
-            output_schema: schema,
-        });
+        let fields = [("k", DataType::Int32, false), ("v", DataType::Int64, true)];
+        let layout = KeyLayout::FixedU32(fixed);
+        let spec = Arc::new(test_agg_spec(&fields, vec![], layout, (vec![0, 1], 16)));
         let plan = Arc::new(EngineAggPlan::try_compile(&spec).expect("compile"));
-        let phase_plan = T1Plan::plan_phase(
-            &plan.record,
-            100_000_000,
-            25_000_000,
-            16,
-            1 << 30,
-            MachineFacts::reference(),
-        )
-        .expect("phase");
+        let (rows, groups, facts) = (100_000_000, 25_000_000, MachineFacts::reference());
+        let phase_plan = T1Plan::plan_phase(&plan.record, rows, groups, 16, 1 << 30, facts);
+        let phase_plan = phase_plan.expect("phase");
         assert_eq!(phase_plan.worker_storage_bytes, 32 << 20);
         let ctx = WorkerLaunchCtx {
             worker_idx: 0,

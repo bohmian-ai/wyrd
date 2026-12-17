@@ -123,6 +123,21 @@ pub(crate) struct T1Bypass4Writer<'w, 'a> {
     block_recs: usize,
     /// Word stride of one pool block (`geo.block_words`).
     block_words: usize,
+    /// Record (with its precomputed partition) whose fresh-block or flush
+    /// path was refused inside [`Self::append_run`]; the next run places it
+    /// first, so a retried run publishes it exactly once.
+    refused: Option<(u32, [u64; 4])>,
+}
+
+/// Why [`T1Bypass4Writer::run_open_blocks`] stopped its block-local walk.
+enum RunStop {
+    /// The record source is exhausted.
+    Done,
+    /// The routed partition's open block is full or absent; the record and
+    /// its partition go to the cold path.
+    Blocked(u32, [u64; 4]),
+    /// The record source failed (for example, cancellation).
+    Failed(datafusion::error::DataFusionError),
 }
 
 impl T1PoolRef<'_, '_> {
@@ -188,6 +203,96 @@ impl T1Bypass4Writer<'_, '_> {
         Ok(())
     }
 
+    /// Writes every record of `recs` into its routed partition's pool slot as
+    /// one fixed-width run, flushing the pool to `sink` when it is exhausted.
+    ///
+    /// Each record's partition is routed once. The walk keeps the partition
+    /// heads, pool words, block geometry, and published count in locals, so
+    /// the common record is one head compare, four stores, and one head
+    /// advance; fresh-block acquisition and pool flushes run out of line.
+    /// Records yielded before a failure stay published exactly once. A record
+    /// whose cold path is refused is retained, and the next run places it
+    /// before reading `recs` again, so retrying with the same iterator after
+    /// the sink recovers publishes every record exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error yielded by `recs`, or the
+    /// [`datafusion::error::DataFusionError`] of a refused flush or a pool
+    /// that cannot accept a record even after flushing.
+    pub(crate) fn append_run(
+        &mut self,
+        recs: impl IntoIterator<Item = DataFusionResult<[u64; 4]>>,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        if let Some((part, rec)) = self.refused.take() {
+            self.place_cold(part, rec, sink)?;
+        }
+        let mut recs = recs.into_iter();
+        loop {
+            match self.run_open_blocks(&mut recs) {
+                RunStop::Done => return Ok(()),
+                RunStop::Failed(err) => return Err(err),
+                RunStop::Blocked(part, rec) => self.place_cold(part, rec, sink)?,
+            }
+        }
+    }
+
+    /// Block-local hot walk of [`Self::append_run`]: writes records into
+    /// open blocks until one routes to a full or absent block, then settles
+    /// the run's published count into `pending`.
+    #[inline]
+    fn run_open_blocks(
+        &mut self,
+        recs: &mut impl Iterator<Item = DataFusionResult<[u64; 4]>>,
+    ) -> RunStop {
+        let (pbits, block_recs, block_words) = (self.pbits, self.block_recs, self.block_words);
+        let parts = self.pool.geo.parts;
+        let heads = &mut self.pool.meta_words[self.heads_at..self.heads_at + parts];
+        let pool = &mut *self.pool.pool_words;
+        let mut published = 0_u64;
+        let stop = loop {
+            let rec = match recs.next() {
+                None => break RunStop::Done,
+                Some(Ok(rec)) => rec,
+                Some(Err(err)) => break RunStop::Failed(err),
+            };
+            let part = hash_fp2(rec[0], rec[1]).partition(pbits);
+            let head = &mut heads[part as usize];
+            let (block, used) = T1::unpack_head(*head);
+            if used as usize >= block_recs {
+                break RunStop::Blocked(part, rec);
+            }
+            let off = block as usize * block_words + used as usize * 4;
+            pool[off..off + 4].copy_from_slice(&rec);
+            *head += 1;
+            published += 1;
+        };
+        self.pending += published;
+        stop
+    }
+
+    /// Cold placement for [`Self::append_run`]: [`Self::append_cold`], keeping
+    /// a refused record in `refused` for the next run.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the refusal from [`Self::append_cold`].
+    #[cold]
+    #[inline(never)]
+    fn place_cold(
+        &mut self,
+        part: u32,
+        rec: [u64; 4],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let placed = self.append_cold(part, rec, sink);
+        if placed.is_err() {
+            self.refused = Some((part, rec));
+        }
+        placed
+    }
+
     /// Writes `rec` into `part`'s next reserved pool slot, linking a fresh
     /// block when needed; `false` when the pool has no free block.
     fn try_write_slot(&mut self, part: u32, rec: [u64; 4]) -> bool {
@@ -210,8 +315,16 @@ impl T1Bypass4Writer<'_, '_> {
 
     /// Ends the walk, settling every published record into `T1`'s `buffered`
     /// count and releasing the `T1` borrow; equivalent to dropping the writer.
+    /// Abandons a record retained by a refused [`Self::append_run`].
     #[inline]
     pub(crate) fn finish(self) {}
+
+    /// Takes the record a refused [`Self::append_run`] retained, so a caller
+    /// that abandons this writer can return it to its source; the writer then
+    /// no longer places it.
+    pub(crate) fn take_refused(&mut self) -> Option<[u64; 4]> {
+        self.refused.take().map(|(_, rec)| rec)
+    }
 
     /// Block-boundary path for [`Self::append`]: links a fresh block for
     /// `part`, or flushes every pool chain to `sink` and retries once on the
@@ -247,7 +360,9 @@ impl T1Bypass4Writer<'_, '_> {
 }
 
 /// Settles the writer's `pending` records into `T1`'s `buffered` count on
-/// every exit, so dropping the writer is its finish.
+/// every exit, so dropping the writer is its finish; a record still retained
+/// from a refused [`T1Bypass4Writer::append_run`] was never published and is
+/// discarded with the writer.
 impl Drop for T1Bypass4Writer<'_, '_> {
     /// Settles `pending` into `T1`'s `buffered` count via [`Self::settle`].
     fn drop(&mut self) {
@@ -315,72 +430,33 @@ impl<'a> T1<'a> {
                 heads_at: T1_HDR_BYTES / 8,
                 block_recs: geo.block_recs,
                 block_words: geo.block_words,
+                refused: None,
             })
         } else {
             Err(self)
         }
     }
-    /// Pushes a fixed 3-word (`key_words == 2`) record directly into `T1`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError`] on descriptor mismatch,
-    /// `sink` failure, or unrecoverable pool exhaustion.
-    pub(crate) fn push_fixed_3(
-        &mut self,
-        record: [u64; 3],
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        if self.desc.words() != 3 || self.desc.key_words != 2 {
-            return self.push(&record, sink);
-        }
-        if self.is_bypass() {
-            let part = self.route_part(&record[..2]);
-            return self.append_with_flush(part, &record, sink, None);
-        }
-        let (route_hash, full_hash) = route_and_full(&record[..2], self.desc.route_words);
-        let part = route_hash.partition(u32::from(self.geo.pbits));
-        let mask = self.geo.cap - 1;
-        let home = full_hash.home(self.geo.cap.trailing_zeros(), 0);
-        for slot in [home, (home + 1) & mask] {
-            let off = slot * 3;
-            if self.table_words[off + 2] == 0 {
-                self.table_words[off] = record[0];
-                self.table_words[off + 1] = record[1];
-                self.table_words[off + 2] = record[2];
-                self.set_part_of_slot(slot, part);
-                self.note_open(slot);
-                self.len += 1;
-                self.inserts += 1;
-                return Ok(());
-            }
-            if self.table_words[off] == record[0] && self.table_words[off + 1] == record[1] {
-                return if self.desc.slots.is_empty() {
-                    Ok(())
-                } else {
-                    fold_record(self.desc, &mut self.table_words[off..off + 3], &record)
-                };
-            }
-        }
-        self.push_with_hashes(&record, route_hash, full_hash, sink, None)
-    }
 
     /// Pushes a batch of non-null `[arg, 0, 1]` 3-word distinct pair records
     /// into `T1` (`key_words == 2`, `desc.words() == 3`), amortized across hot
-    /// table parameters and falling back to [`Self::push`] for any mismatch.
+    /// table parameters and falling back to [`Self::push_cancellable`] for any
+    /// mismatch, bypass record, or probe miss. `cancel` is polled at every
+    /// flush, drain, and eviction those fallbacks trigger; the hoisted two-slot
+    /// probe itself never flushes, so it never polls.
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError`] on descriptor mismatch,
-    /// `sink` failure, or unrecoverable pool exhaustion.
+    /// Returns [`datafusion::error::DataFusionError`] on cancellation, `sink`
+    /// failure, or unrecoverable pool exhaustion.
     pub(crate) fn push_fixed_3_batch(
         &mut self,
         args: &[u64],
         sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         if self.desc.words() != 3 || self.desc.key_words != 2 {
             for &arg in args {
-                self.push(&[arg, 0, 1], sink)?;
+                self.push_cancellable(&[arg, 0, 1], sink, cancel)?;
             }
             return Ok(());
         }
@@ -388,7 +464,7 @@ impl<'a> T1<'a> {
         for &arg in args {
             let rec = [arg, 0, 1];
             if self.is_bypass() {
-                self.push_fixed_3(rec, sink)?;
+                self.push_cancellable(&rec, sink, cancel)?;
                 continue;
             }
             let (route_hash, full_hash) = route_and_full(&rec[..2], self.desc.route_words);
@@ -432,8 +508,217 @@ impl<'a> T1<'a> {
                 }
                 continue;
             }
-            self.push_with_hashes(&rec, route_hash, full_hash, sink, None)?;
+            self.push_with_hashes(&rec, route_hash, full_hash, sink, cancel)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use super::*;
+    use crate::oracle::engine::block_store::BlockStore;
+    use crate::oracle::engine::owner::PartitionInput as _;
+    use crate::oracle::engine::t1::{T1BypassPolicy, T1Plan};
+    use crate::oracle::engine::{RecordDesc, SlotKind};
+    use crate::oracle::memory::TrackedReservation;
+
+    /// Sink keeping every flushed 4-word record by partition.
+    #[derive(Default)]
+    struct Collect(
+        /// Flushed `[fp_lo, fp_hi, count, rep]` records keyed by `T1` partition,
+        /// in flush order.
+        BTreeMap<u32, Vec<[u64; 4]>>,
+    );
+
+    impl BlockSink for Collect {
+        /// Appends the block's records to `part`, checking its word length.
+        ///
+        /// # Errors
+        ///
+        /// Never fails; the signature matches [`BlockSink`].
+        ///
+        /// # Panics
+        ///
+        /// Panics if `records` is not exactly `count` 4-word records.
+        fn flush_block(
+            &mut self,
+            part: u32,
+            records: &[u64],
+            count: usize,
+        ) -> DataFusionResult<()> {
+            assert_eq!(records.len(), count * 4);
+            self.0
+                .entry(part)
+                .or_default()
+                .extend_from_slice(records.as_chunks::<4>().0);
+            Ok(())
+        }
+    }
+
+    impl Collect {
+        /// Every record's representative word, sorted.
+        fn reps(&self) -> Vec<u64> {
+            let mut reps: Vec<u64> = self.0.values().flatten().map(|rec| rec[3]).collect();
+            reps.sort_unstable();
+            reps
+        }
+    }
+
+    /// The compact `[fp_lo, fp_hi, count, rep]` descriptor.
+    fn desc_4w() -> RecordDesc {
+        RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+            .expect("4w")
+    }
+
+    /// A declared-bypass plan over 8 partitions.
+    fn bypass_plan() -> T1Plan {
+        let policy = T1BypassPolicy {
+            declared_bypass: true,
+            ..T1BypassPolicy::default()
+        };
+        T1Plan {
+            pinned_partition_bits: Some(3),
+            policy,
+            ..T1Plan::default()
+        }
+    }
+
+    /// Record `i` with spread fingerprints.
+    fn spread(i: u64) -> [u64; 4] {
+        [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i]
+    }
+
+    /// Records sharing one fingerprint route to one partition: a run of exactly
+    /// the pool's capacity fills it without flushing, and one record past full
+    /// flushes the full pool once and buffers the last record; dirty storage
+    /// from the previous round is reused safely.
+    #[test]
+    fn run_fills_pool_exactly_and_flushes_once_one_past_full() {
+        let desc = desc_4w();
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        for extra in [0_u64, 1] {
+            let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan()).expect("open");
+            let cap = (t1.geo.nblocks * t1.geo.block_recs) as u64;
+            let mut sink = Collect::default();
+            let recs = (0..cap + extra).map(|i| Ok([7, 9, 1, i]));
+            let mut writer = t1.open_bypass_4w_or_general().ok().expect("4w");
+            writer.append_run(recs, &mut sink).expect("run");
+            writer.finish();
+            assert_eq!(
+                (t1.flushes(), t1.buffered),
+                (extra, if extra == 0 { cap } else { 1 })
+            );
+            assert_eq!(
+                sink.0.len() as u64,
+                extra,
+                "one partition flushed past full"
+            );
+            assert_eq!(sink.reps().len() as u64, extra * cap);
+            t1.finish(&mut sink).expect("finish");
+            assert_eq!(sink.0.len(), 1);
+            assert_eq!(sink.reps(), (0..cap + extra).collect::<Vec<_>>());
+        }
+    }
+
+    /// A run routes every record to the partition a single [`T1Bypass4Writer::append`]
+    /// chooses, and a failing source stops the run with every prior record
+    /// published once and counted in `T1`'s `buffered`.
+    #[test]
+    fn run_routes_like_append_and_failed_source_keeps_prior_records() {
+        let desc = desc_4w();
+        let (mut run_storage, mut one_storage) =
+            (vec![0_u64; (64 << 10) / 8], vec![0_u64; (64 << 10) / 8]);
+        let mut run_t1 = T1::try_open(&mut run_storage, &desc, bypass_plan()).expect("run");
+        let mut one_t1 = T1::try_open(&mut one_storage, &desc, bypass_plan()).expect("one");
+        let (mut run_sink, mut one_sink) = (Collect::default(), Collect::default());
+        let recs = (0..9_000_u64).map(|i| {
+            if i == 6_000 {
+                Err(DataFusionError::Execution("query cancelled".to_owned()))
+            } else {
+                Ok(spread(i))
+            }
+        });
+        let failed = run_t1
+            .open_bypass_4w_or_general()
+            .ok()
+            .expect("4w")
+            .append_run(recs, &mut run_sink);
+        assert!(matches!(failed, Err(DataFusionError::Execution(_))));
+        assert!(run_t1.flushes() > 0);
+        assert_eq!(run_t1.buffered + run_sink.reps().len() as u64, 6_000);
+        let mut one = one_t1.open_bypass_4w_or_general().ok().expect("4w");
+        for i in 0..6_000 {
+            one.append(spread(i), &mut one_sink).expect("append");
+        }
+        one.finish();
+        run_t1.finish(&mut run_sink).expect("finish run");
+        one_t1.finish(&mut one_sink).expect("finish one");
+        let sorted = |sink: &Collect| {
+            sink.0
+                .iter()
+                .map(|(p, recs)| {
+                    let mut recs = recs.clone();
+                    recs.sort_unstable();
+                    (*p, recs)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sorted(&run_sink), sorted(&one_sink));
+    }
+
+    /// A run whose pool flush is refused by the store leaves no record visible
+    /// there and retains the refused record; retries while still refused add
+    /// nothing, and the retry after memory frees publishes every record
+    /// exactly once and releases every reservation.
+    #[test]
+    fn refused_run_flush_retains_record_and_retry_publishes_exactly_once() {
+        let cap = 1 << 20;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
+        let desc = desc_4w();
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan()).expect("open");
+        let n = 3 * (t1.geo.nblocks * t1.geo.block_recs) as u64;
+        let mut store =
+            BlockStore::new(8, 4, TrackedReservation::new("run_store", &pool)).expect("store");
+        let mut hog = TrackedReservation::new("hog", &pool);
+        hog.sync_exact(cap).expect("hog");
+        let mut recs = (0..n).map(|i| Ok(spread(i)));
+        let mut writer = t1.open_bypass_4w_or_general().ok().expect("4w");
+        for _ in 0..2 {
+            let refused = writer.append_run(&mut recs, &mut store);
+            assert!(matches!(
+                refused,
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            assert_eq!(
+                store.total_records(),
+                0,
+                "refused growth leaves no visible record"
+            );
+        }
+        drop(hog);
+        writer.append_run(&mut recs, &mut store).expect("retry");
+        writer.finish();
+        t1.finish(&mut store).expect("finish");
+        let mut reps = Vec::new();
+        for part in 0..8 {
+            store
+                .visit_partition(part, &mut |words| {
+                    reps.extend(words.as_chunks::<4>().0.iter().map(|rec| rec[3]));
+                    Ok(std::ops::ControlFlow::Continue(()))
+                })
+                .expect("visit");
+        }
+        reps.sort_unstable();
+        assert_eq!(reps, (0..n).collect::<Vec<_>>());
+        drop(store);
+        assert_eq!(pool.reserved(), 0);
     }
 }

@@ -2462,3 +2462,33 @@ async fn single_store_retained_heavy_hitter_recovers_on_its_owner() {
         assert!(m.subdivision_retries > 0, "{pool_bytes}");
     }
 }
+
+/// A global `i32` `COUNT(DISTINCT)` tile with a repeated value and two nulls
+/// counts every input row, emits one pair per distinct value plus one null,
+/// and reports the two in-worker duplicate hits.
+#[test]
+fn global_int_distinct_tile_fast_path_handles_nulls_and_duplicates() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let spec = FusedDistinctSpec {
+        group_cols: Vec::new(),
+        distincts: vec![DistinctColSpec {
+            col_idx: 0,
+            val_kind: DistinctValKind::I32,
+            data_type: DataType::Int32,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut worker =
+        EngineIngestWorker::try_new(layout, 0, 16, 16, 1, &pool, cancel).expect("worker");
+    let schema = Arc::new(Schema::new(vec![Field::new("uid", DataType::Int32, true)]));
+    let vals = [Some(10), None, Some(-3), Some(10), Some(0), None];
+    let col = Arc::new(arrow::array::Int32Array::from(vals.to_vec()));
+    let batch = RecordBatch::try_new(schema, vec![col]).expect("batch");
+    worker.consume_arrow_batch(&batch).expect("ingest");
+    let res = worker.finish().expect("finish");
+    assert_eq!((res.input_rows, res.qualifying_rows), (6, 6));
+    assert_eq!((res.emitted_pairs, res.local_duplicate_hits), (4, 2));
+}

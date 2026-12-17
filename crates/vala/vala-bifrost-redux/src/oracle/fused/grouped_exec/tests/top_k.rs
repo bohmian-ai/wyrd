@@ -55,33 +55,15 @@ async fn build_q34_q13_vortex_fixture() -> (
         }
         let arr = Arc::new(StringArray::from(vals));
         let rb = RecordBatch::try_new(Arc::clone(&schema), vec![arr]).expect("rb");
-        let vx_arr = session
-            .arrow()
-            .from_arrow_record_batch(rb, &schema)
-            .expect("from arrow");
+        let vx_arr = session.arrow().from_arrow_record_batch(rb, &schema).expect("from arrow");
         let mut buf = Vec::new();
-        session
-            .write_options()
-            .write(&mut buf, vx_arr.to_array_stream())
-            .await
-            .expect("write vortex");
+        session.write_options().write(&mut buf, vx_arr.to_array_stream()).await.expect("write vortex");
         let len = u64::try_from(buf.len()).expect("len");
         let path = ObjectPath::from(format!("compact_q34_q13_{file_idx}.vortex"));
         store.put(&path, buf.into()).await.expect("put");
-        file_groups.push(FileGroup::new(vec![PartitionedFile::new(
-            path.as_ref(),
-            len,
-        )]));
+        file_groups.push(FileGroup::new(vec![PartitionedFile::new(path.as_ref(), len)]));
     }
-
-    (
-        store,
-        file_groups,
-        schema,
-        session,
-        expected_all,
-        expected_non_empty,
-    )
+    (store, file_groups, schema, session, expected_all, expected_non_empty)
 }
 
 /// Extracts `(const_one, url, count)` rows from collected Q34 result batches.
@@ -94,27 +76,11 @@ fn extract_q34_actual_rows(batches: &[RecordBatch]) -> Vec<(i32, Option<String>,
 
     let mut q34_actual: Vec<(i32, Option<String>, i64)> = Vec::new();
     for b in batches {
-        let ones = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .expect("i32");
-        let urls = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("utf8");
-        let cnts = b
-            .column(2)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("i64");
+        let ones = b.column(0).as_any().downcast_ref::<Int32Array>().expect("i32");
+        let urls = b.column(1).as_any().downcast_ref::<StringArray>().expect("utf8");
+        let cnts = b.column(2).as_any().downcast_ref::<Int64Array>().expect("i64");
         for i in 0..b.num_rows() {
-            q34_actual.push((
-                ones.value(i),
-                (!urls.is_null(i)).then(|| urls.value(i).to_owned()),
-                cnts.value(i),
-            ));
+            q34_actual.push((ones.value(i), (!urls.is_null(i)).then(|| urls.value(i).to_owned()), cnts.value(i)));
         }
     }
     q34_actual
@@ -139,18 +105,8 @@ async fn verify_q34_constant_projection_top_k(
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::scalar::ScalarValue;
 
-    let top_k = DictTopKSpec {
-        limit: 5,
-        count_agg_idx: 0,
-        key_tie_break: Some((false, false)),
-    };
-    let q34_dict_exec: Arc<dyn ExecutionPlan> = Arc::new(make_exec(
-        schema,
-        file_groups,
-        session,
-        AggregateOutputMode::Single,
-        Some(top_k),
-    ));
+    let top_k = DictTopKSpec { limit: 5, count_agg_idx: 0, key_tie_break: Some((false, false)) };
+    let q34_dict_exec: Arc<dyn ExecutionPlan> = Arc::new(make_exec(schema, file_groups, session, AggregateOutputMode::Single, Some(top_k)));
     let q34_proj: Arc<dyn ExecutionPlan> = Arc::new(
         ProjectionExec::try_new(
             vec![
@@ -185,14 +141,9 @@ async fn verify_q34_constant_projection_top_k(
         )
         .with_fetch(Some(5)),
     );
-    let q34_batches = collect(q34_sort, ctx.task_ctx())
-        .await
-        .expect("collect q34");
+    let q34_batches = collect(q34_sort, ctx.task_ctx()).await.expect("collect q34");
     let q34_actual = extract_q34_actual_rows(&q34_batches);
-    let mut q34_expected: Vec<(i32, Option<String>, i64)> = expected_all
-        .into_iter()
-        .map(|(k, c)| (1_i32, k, c))
-        .collect();
+    let mut q34_expected: Vec<(i32, Option<String>, i64)> = expected_all.into_iter().map(|(k, c)| (1_i32, k, c)).collect();
     q34_expected.sort_by(|a, b| {
         b.2.cmp(&a.2).then_with(|| match (&a.1, &b.1) {
             (None, None) => std::cmp::Ordering::Equal,
@@ -223,11 +174,7 @@ async fn verify_q13_not_empty_filter_top_k(
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
     use datafusion::scalar::ScalarValue;
 
-    let top_k = DictTopKSpec {
-        limit: 5,
-        count_agg_idx: 0,
-        key_tie_break: Some((false, false)),
-    };
+    let top_k = DictTopKSpec { limit: 5, count_agg_idx: 0, key_tie_break: Some((false, false)) };
     let not_empty_pred: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
         Arc::new(BinaryExpr::new(
             Arc::new(Column::new("url", 0)),
@@ -275,21 +222,11 @@ async fn verify_q13_not_empty_filter_top_k(
         })
         .with_top_k(Some(top_k)),
     );
-    let q13_batches = collect(q13_exec, ctx.task_ctx())
-        .await
-        .expect("collect q13");
+    let q13_batches = collect(q13_exec, ctx.task_ctx()).await.expect("collect q13");
     let mut q13_actual: Vec<(String, i64)> = Vec::new();
     for b in &q13_batches {
-        let urls = b
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("utf8");
-        let cnts = b
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .expect("i64");
+        let urls = b.column(0).as_any().downcast_ref::<StringArray>().expect("utf8");
+        let cnts = b.column(1).as_any().downcast_ref::<Int64Array>().expect("i64");
         for i in 0..b.num_rows() {
             assert!(!urls.is_null(i), "url <> '' must filter out NULLs");
             assert!(!urls.value(i).is_empty(), "url <> '' must filter out ''");
@@ -312,29 +249,11 @@ async fn compact_fingerprint_top_k_q34_constant_projection_and_q13_not_empty_fil
         build_q34_q13_vortex_fixture().await;
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()
-        .expect("runtime");
-    runtime.register_object_store(
-        ObjectStoreUrl::parse("memory://test/")
-            .expect("url")
-            .as_ref(),
-        Arc::clone(&store),
-    );
-    let ctx =
-        SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), runtime);
-
-    verify_q34_constant_projection_top_k(
-        &schema,
-        file_groups.clone(),
-        &session,
-        &ctx,
-        expected_all,
-    )
-    .await;
-    verify_q13_not_empty_filter_top_k(&schema, file_groups, &session, &ctx, expected_non_empty)
-        .await;
+    let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::clone(&pool)).build_arc().expect("runtime");
+    runtime.register_object_store(ObjectStoreUrl::parse("memory://test/").expect("url").as_ref(), Arc::clone(&store));
+    let ctx = SessionContext::new_with_config_rt(SessionConfig::new().with_target_partitions(4), runtime);
+    verify_q34_constant_projection_top_k(&schema, file_groups.clone(), &session, &ctx, expected_all).await;
+    verify_q13_not_empty_filter_top_k(&schema, file_groups, &session, &ctx, expected_non_empty).await;
     assert_eq!(pool.reserved(), 0);
 }
 
@@ -2121,6 +2040,11 @@ fn q28_multi_flush_unsorted_min_separate_parts_and_having_floor() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Inline string predicates follow SQL three-valued logic: `NOT (c = '')` and `c <> ''` reject
+/// NULL, `NOT (c IS NULL)` keeps `''`, and `c = '' OR c IS NULL` keeps NULL.
+///
+/// # Panics
+/// Panics when any case evaluates to the wrong verdict or falls off the inline path.
 #[test]
 fn q28_inline_not_eq_empty_rejects_null_sql_three_valued() {
     use datafusion::logical_expr::Operator;
@@ -2129,29 +2053,22 @@ fn q28_inline_not_eq_empty_rejects_null_sql_three_valued() {
     use datafusion::scalar::ScalarValue;
 
     let col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("referer", 0));
-    let eq_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::clone(&col), Operator::Eq, Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
-    ));
+    let bin = |l: Arc<dyn PhysicalExpr>, op, r: Arc<dyn PhysicalExpr>| -> Arc<dyn PhysicalExpr> { Arc::new(BinaryExpr::new(l, op, r)) };
+    let empty = || -> Arc<dyn PhysicalExpr> { Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))) };
+    let eq_empty = bin(Arc::clone(&col), Operator::Eq, empty());
     let not_eq_empty: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(Arc::clone(&eq_empty)));
-    let neq_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::clone(&col), Operator::NotEq, Arc::new(Literal::new(ScalarValue::Utf8(Some(String::new())))),
-    ));
     let not_is_null: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(Arc::new(IsNullExpr::new(Arc::clone(&col)))));
-    let eq_or_null: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        eq_empty, Operator::Or, Arc::new(IsNullExpr::new(Arc::clone(&col))),
-    ));
-    let and_not_null: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        neq_empty, Operator::And, not_is_null.clone(),
-    ));
-    assert_eq!(super::eval_inline_str_pred_value(&not_eq_empty, "referer", None), Some(false));
-    assert_eq!(super::eval_inline_str_pred_value(&not_eq_empty, "referer", Some(b"")), Some(false));
-    assert_eq!(super::eval_inline_str_pred_value(&not_eq_empty, "referer", Some(b"https://a.example/x")), Some(true));
-    assert_eq!(super::eval_inline_str_pred_value(&not_is_null, "referer", None), Some(false));
-    assert_eq!(super::eval_inline_str_pred_value(&not_is_null, "referer", Some(b"")), Some(true));
-    assert_eq!(super::eval_inline_str_pred_value(&eq_or_null, "referer", None), Some(true));
-    assert_eq!(super::eval_inline_str_pred_value(&eq_or_null, "referer", Some(b"https://a.example/x")), Some(false));
-    assert_eq!(super::eval_inline_str_pred_value(&and_not_null, "referer", None), Some(false));
-    assert_eq!(super::eval_inline_str_pred_value(&and_not_null, "referer", Some(b"https://a.example/x")), Some(true));
+    let eq_or_null = bin(eq_empty, Operator::Or, Arc::new(IsNullExpr::new(Arc::clone(&col))));
+    let and_not_null = bin(bin(Arc::clone(&col), Operator::NotEq, empty()), Operator::And, Arc::clone(&not_is_null));
+    let url: Option<&[u8]> = Some(b"https://a.example/x");
+    let cases = [
+        (&not_eq_empty, None, false), (&not_eq_empty, Some(&b""[..]), false), (&not_eq_empty, url, true),
+        (&not_is_null, None, false), (&not_is_null, Some(&b""[..]), true), (&eq_or_null, None, true),
+        (&eq_or_null, url, false), (&and_not_null, None, false), (&and_not_null, url, true),
+    ];
+    for (i, (pred, value, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(super::eval_inline_str_pred_value(pred, "referer", value), Some(expected), "case {i}");
+    }
 }
 
 #[test]
@@ -2373,7 +2290,7 @@ fn q28_promotion_admission_refusal_keeps_identical_sparse_output() {
     let entry = |c: u32| super::DerivedCodeCacheEntry { fp: [u64::from(c), 1], orig_len_u32: 8, rep_code: c, predicate_pass: valid };
     assert!(cache.activate_dict(key, 80_000).is_some());
     (0..7_000).for_each(|c| cache.insert(key, entry(c)));
-    cache.active.as_mut().expect("active").1.reuse = (80_000, 0);
+    cache.active.as_mut().expect("active").1.hits = 80_000;
     let h = cache.activate_dict(key, 80_000).expect("active");
     assert!(h.table.frozen && h.table.dense.is_empty(), "a refused promotion freezes the sparse mapping");
     h.table.insert_class([9, 9], 9, h.budget, h.inactive);
@@ -2495,4 +2412,81 @@ fn q28_tight_pool_reclaims_derived_cache_for_block_store_growth() {
     assert!(roomy_cache > 0 && tight_cache == 0, "mandatory BlockStore growth must reclaim the optional cache");
     assert_eq!(tight, roomy);
     assert_eq!(tight.len(), 30_000);
+}
+
+/// An alpha run spanning two chunks of one drain aggregates into one group with its byte-order
+/// `MIN`, and once codes are prepared (sparse, then promoted dense) no round reads source bytes.
+///
+/// # Panics
+/// Panics when a chunk boundary flushes the carried alpha run, a prepared round reads source
+/// bytes, the mapping never promotes, or the merged groups differ.
+#[test]
+fn q28_dense_walk_carries_run_across_chunks_without_source_reads() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
+    let fp_entry = q28_fc_entry(&["", "http://alpha.example/a", "http://alpha.example/b", "http://www.alpha.example/z", "https://beta.example/b"]);
+    let (id_key, mut entry) = q28_entry(DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry)), true, false);
+    entry.flushes_done = 1;
+    let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+    let (pred, chunks) = (shared.spec.vortex_source.predicate(), [vec![(1, 1), (2, 2)], vec![(3, 3)], vec![(4, 4)]]);
+    for round in 0_u64..3 {
+        fp_entry.reset_resolve_block_calls();
+        // Carried run after each chunk: alpha 3, alpha 6 (no boundary flush), then beta 4.
+        for (i, (chunk, carried)) in chunks.iter().zip([3, 6, 4]).enumerate() {
+            w.flush_borrowed_live_code_chunk(id_key, &entry, chunk, pred, true).expect("chunk");
+            let s = &w.chunk_scratch;
+            let mut buckets: Vec<u64> = s.table.buckets.iter().map(|b| b.count).collect();
+            let mut want: Vec<u64> = [6 * (round + u64::from(i == 2)), 4 * round].into_iter().filter(|&c| c > 0).collect();
+            buckets.sort_unstable();
+            want.sort_unstable();
+            assert_eq!((s.carried.active, s.carried.count, buckets), (true, carried, want), "round {round} chunk {i}");
+        }
+        assert!(round == 0 || fp_entry.resolve_block_calls() == 0, "round {round}: prepared codes must not read source bytes");
+    }
+    assert!(!w.derived_caches.active.as_ref().expect("active").1.dense.is_empty(), "precondition: reuse promoted the mapping");
+    w.flush_active_borrowed().expect("flush");
+    let map = merge_q28_worker_batches(w, &shared, &pool);
+    assert_eq!(map.get("alpha.example").map(|g| (g.1, g.2.as_str())), Some((18, "http://alpha.example/a")));
+    assert_eq!((map.get("beta.example").map(|g| g.1), map.len()), (Some(12), 2));
+    drop(shared);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A dictionary whose every entry the predicate rejects (empty or NULL) yields no group on
+/// the uncached, sparse, and dense walks alike.
+///
+/// # Panics
+/// Panics when any walk emits a group for a rejected entry.
+#[test]
+fn q28_all_rejected_predicate_yields_no_groups_on_every_walk() {
+    let dict = || vec![(q28_vbv_nullable(&[Some(String::new()), None, Some(String::new())]), false, true)];
+    let rounds = vec![(0, vec![(0, 3), (1, 2), (2, 1)]); 5];
+    for cached in [false, true] {
+        assert!(q28_flush_rounds(16 << 20, dict(), &rounds, cached, &|_, _| ()).0.is_empty(), "cached={cached}");
+    }
+}
+
+/// A sparse mapping stopped at its cap promotes once its prepared codes are reused (each hit
+/// again, `dict_len / 8` hits in all), however many cap-excluded codes missed; the dense
+/// array then prepares those codes too.
+///
+/// # Panics
+/// Panics when the cap does not bound the sparse mapping, reuse does not promote it, the dense
+/// array rejects a cap-excluded code, or the cache leaks pool reservation.
+#[test]
+fn q28_capped_sparse_mapping_promotes_on_reuse_of_prepared_codes() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (mut cache, key) = (super::DerivedDictCodeCache::new(&pool), (1_u8, 0, 80_000, 0));
+    let entry = |c: u32| super::DerivedCodeCacheEntry { fp: [u64::from(c), 1], orig_len_u32: 8, rep_code: c, predicate_pass: super::DerivedCodeCacheEntry::STATE_VALID };
+    assert!(cache.activate_dict(key, 80_000).is_some());
+    (0..80_000).for_each(|c| cache.insert(key, entry(c)));
+    let table = &mut cache.active.as_mut().expect("active").1;
+    assert!(table.sparse.len() < 40_000 && !table.frozen, "the sparse cap keeps most codes unprepared");
+    table.hits = 10_000;
+    let h = cache.activate_dict(key, 80_000).expect("active");
+    assert_eq!(h.table.dense.len(), 80_000, "reuse of a covered mapping promotes it");
+    cache.insert(key, entry(79_999));
+    assert!(cache.get(key, 79_999).is_some(), "a cap-excluded code is prepared once dense");
+    drop(cache);
+    assert_eq!(pool.reserved(), 0);
 }

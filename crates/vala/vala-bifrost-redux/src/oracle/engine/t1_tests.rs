@@ -1198,3 +1198,488 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
     drop((store, hog));
     assert_eq!(pool.reserved(), 0, "no leaked reservation");
 }
+
+/// Pushes `recs` through one [`T1Writer`] span polling `cancel` and through
+/// generic [`T1::push`] over identical storage and `plan`, asserting
+/// identical flushed partition contents (records and block order) with
+/// nothing left buffered; returns `(opened_bypass, ended_bypass)` for the
+/// writer's table. Runs of 3-word `[arg, 0, 1]` records go through
+/// [`T1Writer::push_args3`] in batches of up to 64, every other record
+/// through [`T1Writer::push`].
+///
+/// # Panics
+///
+/// Panics if either table fails to open or push, or if the two tables'
+/// bypass state, flush counts, buffered records, or flushed contents differ.
+fn assert_writer_matches_push(
+    desc: &RecordDesc,
+    plan: T1Plan,
+    recs: &[Vec<u64>],
+    cancel: Option<&CancellationToken>,
+) -> (bool, bool) {
+    let (mut s_w, mut s_r) = (vec![0_u64; (256 << 10) / 8], vec![0_u64; (256 << 10) / 8]);
+    let mut t_w = T1::try_open(&mut s_w, desc, plan).expect("writer t1");
+    let mut t_r = T1::try_open(&mut s_r, desc, plan).expect("ref t1");
+    let opened = t_w.is_bypass();
+    let (mut sink_w, mut sink_r) = (VecSink::new(desc.words()), VecSink::new(desc.words()));
+    let mut w = t_w.writer(cancel);
+    let mut args = Vec::with_capacity(64);
+    for rec in recs {
+        t_r.push(rec, &mut sink_r).expect("ref push");
+        if desc.words() == 3 && rec[1..] == [0, 1] && args.len() < 64 {
+            args.push(rec[0]);
+            continue;
+        }
+        w.push_args3(&args, &mut sink_w).expect("writer args3");
+        args.clear();
+        if desc.words() == 3 && rec[1..] == [0, 1] {
+            args.push(rec[0]);
+        } else {
+            w.push(rec, &mut sink_w).expect("writer push");
+        }
+    }
+    w.push_args3(&args, &mut sink_w).expect("writer args3 tail");
+    let ended = t_w.is_bypass();
+    assert_eq!((ended, t_w.flushes()), (t_r.is_bypass(), t_r.flushes()));
+    t_w.flush_and_drain(&mut sink_w).expect("finish writer");
+    t_r.flush_and_drain(&mut sink_r).expect("finish ref");
+    assert_eq!((t_w.buffered, t_w.len(), t_r.buffered), (0, 0, 0));
+    assert_eq!(sink_w.parts, sink_r.parts);
+    assert!(sink_w.total_records > 0);
+    (opened, ended)
+}
+
+/// Global `[arg, 0, 1]`/`[0, 1, 1]`, grouped `[group, distinct, flags, 1]`,
+/// and rider-carrying (sum + count + validity) distinct records match the
+/// generic push for duplicate-heavy streams with null groups and args and for
+/// genuinely unique (null-free) signed and unsigned streams, in table mode,
+/// across a mid-stream adaptive bypass transition, and in declared bypass,
+/// with and without a live cancellation token (batched global records take
+/// the hoisted probe either way).
+#[test]
+fn writer_matches_generic_push_across_distinct_shapes() {
+    let global = RecordDesc::try_new(2, 2, &[], None, false).expect("global");
+    let grouped = RecordDesc::try_new(3, 1, &[], None, false).expect("grouped");
+    let riders =
+        RecordDesc::try_new(3, 1, &[SlotKind::SumI64, SlotKind::Count], Some(1), true).expect("r");
+    assert_eq!((global.words(), grouped.words(), riders.words()), (3, 4, 6));
+    let table = T1Plan {
+        pinned_partition_bits: Some(3),
+        groups: 512,
+        ..T1Plan::default()
+    };
+    let phi = 0x9e37_79b9_7f4a_7c15_u64;
+    let key = |i: u64, unique: bool| {
+        let (g, d) = if unique {
+            (i.wrapping_mul(phi), i ^ 0x55)
+        } else {
+            (i % 37, i % 53)
+        };
+        let flags = u64::from(!unique)
+            * (u64::from(g.is_multiple_of(11)) | (u64::from(d.is_multiple_of(13)) << 1));
+        let signed = |v: u64| v.wrapping_sub(20);
+        (
+            signed(g * u64::from(flags & 1 == 0)),
+            signed(d * u64::from(flags < 2)),
+            flags,
+        )
+    };
+    for unique in [false, true] {
+        let (mut g3, mut g4, mut g6) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..50_000_u64 {
+            let (g, d, flags) = key(i, unique);
+            g3.push(if flags & 2 == 0 {
+                vec![d, 0, 1]
+            } else {
+                vec![0, 1, 1]
+            });
+            g4.push(vec![g, d, flags, 1]);
+            g6.push(vec![
+                g,
+                d,
+                flags,
+                (i % 9).wrapping_sub(4),
+                1,
+                u64::from(i % 5 != 0),
+            ]);
+        }
+        let live = CancellationToken::new();
+        for (desc, recs) in [(&global, &g3), (&grouped, &g4), (&riders, &g6)] {
+            for cancel in [None, Some(&live)] {
+                let (opened, ended) = assert_writer_matches_push(desc, table, recs, cancel);
+                let rw = desc.words();
+                assert!(!opened && ended == unique, "unique={unique} rw={rw}");
+                let bypass = assert_writer_matches_push(desc, bypass_plan_8_parts(), recs, cancel);
+                assert_eq!(bypass, (true, true));
+            }
+        }
+    }
+}
+
+/// A cancelled token stops table-mode [`T1Writer::push_args3`] batches at the
+/// first drain, eviction, or flush the hoisted probe falls back to.
+#[test]
+fn push_args3_table_mode_observes_cancellation() {
+    let desc = RecordDesc::try_new(2, 2, &[], None, false).expect("global");
+    let plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        groups: 512,
+        ..T1Plan::default()
+    };
+    let mut storage = vec![0_u64; (256 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("t1");
+    assert!(!t1.is_bypass());
+    let mut sink = VecSink::new(desc.words());
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let mut w = t1.writer(Some(&cancelled));
+    let args: Vec<u64> = (0..50_000_u64)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
+    let err = args
+        .chunks(64)
+        .try_for_each(|chunk| w.push_args3(chunk, &mut sink));
+    assert!(matches!(err, Err(DataFusionError::Execution(_))), "{err:?}");
+}
+
+/// Grouped 4-word records of one group, so every record routes to one
+/// partition and the pool exhausts after exactly `nblocks * block_recs`.
+fn one_partition_recs(n: u64) -> Vec<[u64; 4]> {
+    (0..n)
+        .map(|d| [7, d.wrapping_mul(0x9e37_79b9_7f4a_7c15), 0, 1])
+        .collect()
+}
+
+/// Pushes `recs` through one [`T1Writer`] span over `t1` and returns
+/// `(flushes, buffered)` after the span.
+///
+/// # Panics
+///
+/// Panics if any push fails.
+fn push_span(t1: &mut T1<'_>, recs: &[[u64; 4]], sink: &mut VecSink) -> (u64, u64) {
+    let mut w = t1.writer(None);
+    for rec in recs {
+        w.push(rec, sink).expect("span push");
+    }
+    (t1.flushes(), t1.buffered)
+}
+
+/// A bypassed writer span whose last record finds the pool full flushes
+/// every block once and buffers only that record; a span that exactly
+/// refills the pool flushes nothing; the next span's first record then
+/// exhausts the pool and flushes again, so after finish the partition holds
+/// the whole input in order.
+#[test]
+fn writer_pool_exhaustion_on_first_and_last_record_flushes_exactly() {
+    let desc = RecordDesc::try_new(3, 1, &[], None, false).expect("grouped");
+    let mut storage = vec![0x0000_0001_0000_0001_u64; (64 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+    let geo = t1.geometry();
+    let full = geo.nblocks * geo.block_recs;
+    let recs = one_partition_recs(2 * full as u64 + 1);
+    let mut sink = VecSink::new(4);
+    assert_eq!(push_span(&mut t1, &recs[..=full], &mut sink), (1, 1));
+    assert_eq!(
+        (sink.total_records, sink.flushed_blocks),
+        (full, geo.nblocks)
+    );
+    assert_eq!(
+        push_span(&mut t1, &recs[full + 1..2 * full], &mut sink),
+        (1, full as u64)
+    );
+    assert_eq!(push_span(&mut t1, &recs[2 * full..], &mut sink), (2, 1));
+    assert_eq!(sink.total_records, 2 * full);
+    t1.finish(&mut sink).expect("finish");
+    let part = KeyHash::of(&[7]).partition(u32::from(geo.pbits));
+    assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [part]);
+    assert_eq!(sink.parts[&part].concat(), recs.concat());
+}
+
+/// Sink refusing its `fail_at`-th block (`0`-based) while `armed`.
+struct FlakySink {
+    /// Sink receiving every accepted block.
+    inner: VecSink,
+    /// `0`-based index of the block refused while `armed`.
+    fail_at: usize,
+    /// Whether the refusal at `fail_at` is active.
+    armed: bool,
+}
+
+impl BlockSink for FlakySink {
+    /// Forwards the block to [`Self::inner`] unless the armed refusal matches
+    /// the next block index, leaving the refused block undelivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] for the `fail_at`-th
+    /// block while `armed`.
+    fn flush_block(&mut self, part: u32, records: &[u64], count: usize) -> DataFusionResult<()> {
+        if self.armed && self.inner.flushed_blocks == self.fail_at {
+            return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
+        }
+        self.inner.flush_block(part, records, count)
+    }
+}
+
+/// A sink refusal mid-flush and a cancelled retry each leave the refused
+/// record unwritten with every accepted record either delivered or still
+/// buffered; a healed retry then delivers the input exactly once, in order.
+#[test]
+fn writer_sink_refusal_and_cancelled_retry_deliver_exactly_once() {
+    let desc = RecordDesc::try_new(3, 1, &[], None, false).expect("grouped");
+    let mut storage = vec![0_u64; (64 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+    let geo = t1.geometry();
+    let full = geo.nblocks * geo.block_recs;
+    let recs = one_partition_recs(2 * full as u64 + 3);
+    let fail_at = geo.nblocks / 2;
+    let mut sink = FlakySink {
+        inner: VecSink::new(4),
+        fail_at,
+        armed: true,
+    };
+    let mut w = t1.writer(None);
+    let err = recs
+        .iter()
+        .position(|r| w.push(r, &mut sink).is_err())
+        .expect("refusal");
+    assert_eq!(err, full);
+    let delivered = (sink.inner.total_records as u64, sink.inner.flushed_blocks);
+    assert_eq!(delivered, ((fail_at * geo.block_recs) as u64, fail_at));
+    assert_eq!(delivered.0 + t1.buffered, full as u64);
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let res = t1.writer(Some(&cancelled)).push(&recs[err], &mut sink);
+    assert!(matches!(res, Err(DataFusionError::Execution(_))));
+    assert_eq!(sink.inner.total_records as u64 + t1.buffered, full as u64);
+    sink.armed = false;
+    let mut w = t1.writer(None);
+    for rec in &recs[err..] {
+        w.push(rec, &mut sink).expect("healed retry");
+    }
+    t1.flush_and_drain(&mut sink).expect("finish");
+    assert_eq!(t1.buffered, 0);
+    let part = KeyHash::of(&[7]).partition(u32::from(geo.pbits));
+    assert_eq!(sink.inner.parts[&part].concat(), recs.concat());
+}
+
+/// Borrowed input window of contiguous `u64` records with optional selection,
+/// run-collapse evidence, and constant-key proof.
+#[derive(Clone, Copy, Debug)]
+struct RecordWindow<'a> {
+    /// Row-major record buffer (`rows * desc.words()` words).
+    records: &'a [u64],
+    /// Optional row indices selecting a subset of rows from `records`.
+    selection: Option<&'a [u32]>,
+    /// Optional runs word (`Some(0)` = straight path, `None` or `Some(>0)` = run carry).
+    runs: Option<u64>,
+    /// Exact zone/segment proof that all selected rows in this window share one key.
+    const_key: bool,
+}
+
+impl T1<'_> {
+    /// Consumes a window of records using run carry (`runs` absent or `> 0`),
+    /// constant-key proof (`const_key`), or the straight per-row path (`runs == Some(0)`).
+    ///
+    /// Reuses admitted `carry_words` inside `storage` with zero heap
+    /// allocation. Every open run is closed into the table at window end.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if row dimensions are invalid, run carry
+    /// scratch was disabled, float merging overflows, or flushing fails.
+    fn push_window(
+        &mut self,
+        window: RecordWindow<'_>,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let rw = self.desc.words();
+        if !window.records.len().is_multiple_of(rw) {
+            return Err(DataFusionError::Plan(format!(
+                "window record slice {} is not a multiple of record words {rw}",
+                window.records.len()
+            )));
+        }
+        let total_rows = window.records.len() / rw;
+        if window.runs == Some(0) {
+            return self.push_window_straight(&window, total_rows, rw, sink);
+        }
+        if self.carry_words.len() != rw {
+            return Err(DataFusionError::Plan(
+                "T1 opened without run-carry scratch cannot execute push_window".to_owned(),
+            ));
+        }
+
+        let kw = self.desc.key_words;
+        let mut open = false;
+        let mut carried_hash: Option<KeyHash> = None;
+
+        let count = window.selection.map_or(total_rows, <[u32]>::len);
+        for pos in 0..count {
+            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
+            if row_idx >= total_rows {
+                return Err(DataFusionError::Plan(format!(
+                    "window selection index {row_idx} out of range ({total_rows})"
+                )));
+            }
+            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
+            if !open {
+                self.carry_words.copy_from_slice(row);
+                open = true;
+                if kw > 1 {
+                    carried_hash = Some(KeyHash::of(&row[..kw]));
+                }
+                continue;
+            }
+            let same = if window.const_key {
+                true
+            } else {
+                self.run_key_comparisons += 1;
+                self.carry_words[..kw] == row[..kw]
+            };
+            if same {
+                fold_record(self.desc, self.carry_words, row)?;
+            } else {
+                self.close_carried_run(carried_hash, sink)?;
+                self.carry_words.copy_from_slice(row);
+                if kw > 1 {
+                    carried_hash = Some(KeyHash::of(&row[..kw]));
+                }
+            }
+        }
+        if open {
+            self.close_carried_run(carried_hash, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Straight path for windows whose `runs` word is `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if a selection index is out of bounds or
+    /// pushing a row fails.
+    fn push_window_straight(
+        &mut self,
+        window: &RecordWindow<'_>,
+        total_rows: usize,
+        rw: usize,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let count = window.selection.map_or(total_rows, <[u32]>::len);
+        for pos in 0..count {
+            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
+            if row_idx >= total_rows {
+                return Err(DataFusionError::Plan(format!(
+                    "window selection index {row_idx} out of range ({total_rows})"
+                )));
+            }
+            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
+            self.straight_pushes += 1;
+            self.push(row, sink)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes `self.carry_words` into the table without allocating or copying
+    /// out to an intermediate buffer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error from [`Self::push_with_hashes`].
+    fn close_carried_run(
+        &mut self,
+        carried_hash: Option<KeyHash>,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        self.run_closes += 1;
+        let kw = self.desc.key_words;
+        let rw = self.desc.words();
+        let full_hash = carried_hash.unwrap_or_else(|| KeyHash::of(&self.carry_words[..kw]));
+        let route_hash = if self.desc.route_words >= kw {
+            full_hash
+        } else {
+            KeyHash::of(&self.carry_words[..self.desc.route_words])
+        };
+        let part = route_hash.partition(u32::from(self.geo.pbits));
+        if self.is_bypass() {
+            return self.append_carry_with_flush(rw, part, sink);
+        }
+        // Carry lives inside caller storage disjoint from table/pool/meta; copy
+        // into table slot or pool using field-disjoint access without allocating.
+        let cap = self.geo.cap;
+        let cap_bits = cap.trailing_zeros();
+        let mask = cap - 1;
+        let home = full_hash.home(cap_bits, 0);
+        let next = (home + 1) & mask;
+        let sentinel = self.desc.sentinel();
+        for slot in [home, next] {
+            let off = slot * rw;
+            if self.table_words[off + sentinel] == 0 {
+                self.table_words[off..off + rw].copy_from_slice(self.carry_words);
+                self.set_part_of_slot(slot, part);
+                self.note_open(slot);
+                self.len += 1;
+                self.inserts += 1;
+                return Ok(());
+            }
+            if self.table_words[off..off + kw] == self.carry_words[..kw] {
+                return fold_record(
+                    self.desc,
+                    &mut self.table_words[off..off + rw],
+                    self.carry_words,
+                );
+            }
+        }
+        if self.is_est() && self.evictions >= EST_CONFIRM_EVICTIONS && 2 * self.len >= cap {
+            self.drain_all(sink, None)?;
+            self.geo.flags = (self.geo.flags & !T1_FLAG_EST) | T1_FLAG_BYPASS;
+            return self.append_carry_with_flush(rw, part, sink);
+        }
+        let home_off = home * rw;
+        let home_part = self.part_of_slot(home);
+        self.evict_slot(home_off, home_part, sink, None)?;
+        let can_observe =
+            self.desc.bytes() <= OBSERVE_MAX_RECORD_BYTES && !self.is_est() && !self.hosted;
+        self.inserts += 1;
+        if can_observe && self.observe_window() {
+            self.drain_all(sink, None)?;
+            self.geo.flags |= T1_FLAG_BYPASS;
+            return self.append_carry_with_flush(rw, part, sink);
+        }
+        self.table_words[home_off..home_off + rw].copy_from_slice(self.carry_words);
+        self.set_part_of_slot(home, part);
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Appends `self.carry_words` into `part`'s block chain, flushing on pool full.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if `sink` fails or the pool cannot accept
+    /// the record after flushing.
+    fn append_carry_with_flush(
+        &mut self,
+        rw: usize,
+        part: u32,
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        let carry = std::mem::take(&mut self.carry_words);
+        let res = self
+            .pool_ref()
+            .append_with_flush(rw, part, carry, sink, None);
+        self.carry_words = carry;
+        res
+    }
+
+    /// Returns `(run_key_comparisons, run_closes, straight_pushes)` diagnostic counters.
+    #[must_use]
+    const fn run_counters(&self) -> (u64, u64, u64) {
+        (
+            self.run_key_comparisons,
+            self.run_closes,
+            self.straight_pushes,
+        )
+    }
+}

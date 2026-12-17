@@ -116,16 +116,13 @@ impl MachineFacts {
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn with_l2(l2_share_bytes: Option<usize>) -> Self {
-        let slice = match l2_share_bytes {
-            Some(l2) => {
-                let floored = if l2 < (64 << 10) { 64 << 10 } else { l2 };
-                floor_pow2_usize(floored / 4)
-            }
-            None => PARTITION_SLICE,
+        let probe = Self {
+            l2_share_bytes,
+            partition_slice_bytes: 0,
         };
         Self {
             l2_share_bytes,
-            partition_slice_bytes: slice,
+            partition_slice_bytes: t1_default_bytes(&probe),
         }
     }
 }
@@ -179,12 +176,11 @@ pub(crate) fn t1_open_bytes(groups: u64, rec: usize, machine: &MachineFacts) -> 
     let Some(fit) = slots_usize.checked_mul(rec) else {
         return d;
     };
-    let max_fit = if d > T1_FIT_MAX_BYTES {
-        d
+    if fit > d && fit <= d.max(T1_FIT_MAX_BYTES) {
+        fit
     } else {
-        T1_FIT_MAX_BYTES
-    };
-    if fit > d && fit <= max_fit { fit } else { d }
+        d
+    }
 }
 
 /// Computes the initial phase-1 table request in bytes (`t1_bytes`).
@@ -199,9 +195,7 @@ pub(crate) fn t1_request_bytes(groups: u64, rec: usize, machine: &MachineFacts) 
         .saturating_mul(ADAPT_FACTOR)
         .checked_next_power_of_two()
         .unwrap_or(u64::MAX);
-    let min_slots = T1_MIN_SLOTS as u64;
-    let clamped_slots = if slots < min_slots { min_slots } else { slots };
-    let req_u64 = clamped_slots.saturating_mul(rec as u64);
+    let req_u64 = slots.max(T1_MIN_SLOTS as u64).saturating_mul(rec as u64);
     usize::try_from(req_u64).map_or(open, |r| r.min(open))
 }
 
@@ -319,8 +313,7 @@ pub(crate) fn fold_bits(plan: &T1Plan, limit_bytes: usize, rec_bytes: usize) -> 
         .unwrap_or_else(|| t1_default_bytes(&plan.machine));
     let granted = granted_bits(b, share, d);
     let capped = if plan.width < PARTITION_WIDE_WIDTH && plan.table_request_override.is_none() {
-        let f = fit_bits(b, plan.groups, rec_bytes, share);
-        if f > granted { f } else { granted }
+        fit_bits(b, plan.groups, rec_bytes, share).max(granted)
     } else {
         granted
     };
@@ -466,19 +459,11 @@ pub(crate) enum T1PushOutcome {
     PoolFull,
 }
 
-/// Borrowed input window of contiguous `u64` records with optional selection,
-/// run-collapse evidence, and constant-key proof.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RecordWindow<'a> {
-    /// Row-major record buffer (`rows * desc.words()` words).
-    pub(crate) records: &'a [u64],
-    /// Optional row indices selecting a subset of rows from `records`.
-    pub(crate) selection: Option<&'a [u32]>,
-    /// Optional runs word (`Some(0)` = straight path, `None` or `Some(>0)` = run carry).
-    pub(crate) runs: Option<u64>,
-    /// Exact zone/segment proof that all selected rows in this window share one key.
-    pub(crate) const_key: bool,
+impl From<bool> for T1PushOutcome {
+    /// Maps a pool append result (`true` = appended) to its outcome.
+    fn from(appended: bool) -> Self {
+        if appended { Self::Ok } else { Self::PoolFull }
+    }
 }
 
 /// Bounded consumer receiving flushed partition chains from [`T1`].
@@ -490,6 +475,12 @@ pub(crate) trait BlockSink {
     ///
     /// Propagates any write, spill, or reservation error immediately.
     fn flush_block(&mut self, part: u32, records: &[u64], count: usize) -> DataFusionResult<()>;
+
+    /// Announces that the flushes which follow deliver `words` words in
+    /// total, so a sink that sizes fresh backing storage can fit them rather
+    /// than open a default-sized chunk. Advisory: a later call replaces the
+    /// previous announcement, and sinks that do not size storage ignore it.
+    fn expect_words(&mut self, _words: usize) {}
 }
 
 /// Safe-Rust block geometry computed during [`T1::try_open`].
@@ -559,6 +550,28 @@ pub(crate) struct T1State {
     pub(crate) run_closes: u64,
     /// Diagnostic count of straight-path row pushes.
     pub(crate) straight_pushes: u64,
+}
+
+impl T1State {
+    /// State of a table freshly opened over `geo`: no slots, blocks, or counts.
+    const fn opened(geo: T1Geometry, hosted: bool) -> Self {
+        Self {
+            geo,
+            hosted,
+            len: 0,
+            next_block: 0,
+            opened: 0,
+            buffered: 0,
+            inserts: 0,
+            evictions: 0,
+            flushes: 0,
+            win_at: 0,
+            win_ev: 0,
+            run_key_comparisons: 0,
+            run_closes: 0,
+            straight_pushes: 0,
+        }
+    }
 }
 
 /// Computes the block size (`max(rec, floor(min(full, pool / (per * parts)) / rec) * rec)`).
@@ -1235,52 +1248,14 @@ impl<'a> T1<'a> {
             DataFusionError::ResourcesExhausted("T1 storage byte length overflow".to_owned())
         })?;
         let geo = compute_t1_geometry(limit, desc, &plan)?;
-        let meta_words_len = geo.table_off / 8;
-        let table_words_len = geo.cap * desc.words();
-        let side_words_len = (geo.carry_off - geo.side_off) / 8;
-        let carry_words_len = geo.carry_words;
-        let pool_words_len = geo.nblocks * geo.block_words;
-
-        let (meta_words, rest) = storage.split_at_mut(meta_words_len);
-        let (table_words, rest) = rest.split_at_mut(table_words_len);
-        let (side_words, rest) = rest.split_at_mut(side_words_len);
-        let (carry_words_slice, rest) = rest.split_at_mut(carry_words_len);
-        let (pool_words, _) = rest.split_at_mut(pool_words_len);
-
+        let mut t = Self::resume(storage, desc, T1State::opened(geo, plan.policy.hosted))?;
         if !already_zeroed && (geo.flags & T1_FLAG_BYPASS) == 0 {
-            table_words.fill(0);
+            t.table_words.fill(0);
         }
         #[cfg(test)]
         if !already_zeroed {
-            carry_words_slice.fill(0);
+            t.carry_words.fill(0);
         }
-        #[cfg(not(test))]
-        let _ = carry_words_slice;
-        let mut t = Self {
-            desc,
-            geo,
-            meta_words,
-            table_words,
-            side_words,
-            #[cfg(test)]
-            carry_words: carry_words_slice,
-            pool_words,
-            hosted: plan.policy.hosted,
-            len: 0,
-            next_block: 0,
-            opened: 0,
-            buffered: 0,
-            inserts: 0,
-            evictions: 0,
-            flushes: 0,
-            win_at: 0,
-            win_ev: 0,
-            run_key_comparisons: 0,
-            run_closes: 0,
-            straight_pushes: 0,
-            #[cfg(test)]
-            drain_trip_after_polls: None,
-        };
         t.init_pool_metadata();
         Ok(t)
     }
@@ -1314,12 +1289,10 @@ impl<'a> T1<'a> {
         let (meta_words, rest) = storage.split_at_mut(meta_words_len);
         let (table_words, rest) = rest.split_at_mut(table_words_len);
         let (side_words, rest) = rest.split_at_mut(side_words_len);
-        #[cfg(test)]
         let (carry_words, rest) = rest.split_at_mut(carry_words_len);
         #[cfg(not(test))]
-        let (_, rest) = rest.split_at_mut(carry_words_len);
+        let _ = carry_words;
         let (pool_words, _) = rest.split_at_mut(pool_words_len);
-
         Ok(Self {
             desc,
             geo,
@@ -1859,11 +1832,7 @@ impl<'a> T1<'a> {
             let appended = self.pool_ref().try_append_with(rw, part, |dst| {
                 init_distinct_accumulator_in_place(pair, pair_desc, acc_desc, distinct, dst)
             })?;
-            return Ok(if appended {
-                T1PushOutcome::Ok
-            } else {
-                T1PushOutcome::PoolFull
-            });
+            return Ok(T1PushOutcome::from(appended));
         }
 
         let cap = self.geo.cap;
@@ -1909,11 +1878,7 @@ impl<'a> T1<'a> {
             let appended = self.pool_ref().try_append_with(rw, part, |dst| {
                 init_distinct_accumulator_in_place(pair, pair_desc, acc_desc, distinct, dst)
             })?;
-            return Ok(if appended {
-                T1PushOutcome::Ok
-            } else {
-                T1PushOutcome::PoolFull
-            });
+            return Ok(T1PushOutcome::from(appended));
         }
 
         let home_off = home * rw;
@@ -1933,11 +1898,7 @@ impl<'a> T1<'a> {
             let appended = self.pool_ref().try_append_with(rw, part, |dst| {
                 init_distinct_accumulator_in_place(pair, pair_desc, acc_desc, distinct, dst)
             })?;
-            return Ok(if appended {
-                T1PushOutcome::Ok
-            } else {
-                T1PushOutcome::PoolFull
-            });
+            return Ok(T1PushOutcome::from(appended));
         }
 
         init_distinct_accumulator_in_place(
@@ -1965,11 +1926,7 @@ impl<'a> T1<'a> {
     ) -> DataFusionResult<T1PushOutcome> {
         self.check_record_len(record)?;
         let part = self.route_part(&record[..self.desc.key_words]);
-        Ok(if self.try_append_record(part, record) {
-            T1PushOutcome::Ok
-        } else {
-            T1PushOutcome::PoolFull
-        })
+        Ok(T1PushOutcome::from(self.try_append_record(part, record)))
     }
 
     /// Pushes one already-constructed accumulator `record` into Round-2 `T1`
@@ -1993,11 +1950,7 @@ impl<'a> T1<'a> {
         let kw = self.desc.key_words;
         if self.is_bypass() {
             let part = self.route_part(&record[..kw]);
-            return Ok(if self.try_append_record(part, record) {
-                T1PushOutcome::Ok
-            } else {
-                T1PushOutcome::PoolFull
-            });
+            return Ok(T1PushOutcome::from(self.try_append_record(part, record)));
         }
         let (route_hash, full_hash) = route_and_full(&record[..kw], self.desc.route_words);
         let part = route_hash.partition(u32::from(self.geo.pbits));
@@ -2030,11 +1983,7 @@ impl<'a> T1<'a> {
                 return Ok(T1PushOutcome::PoolFull);
             }
             self.geo.flags = (self.geo.flags & !T1_FLAG_EST) | T1_FLAG_BYPASS;
-            return Ok(if self.try_append_record(part, record) {
-                T1PushOutcome::Ok
-            } else {
-                T1PushOutcome::PoolFull
-            });
+            return Ok(T1PushOutcome::from(self.try_append_record(part, record)));
         }
 
         let home_off = home * rw;
@@ -2051,17 +2000,33 @@ impl<'a> T1<'a> {
                 return Ok(T1PushOutcome::PoolFull);
             }
             self.geo.flags |= T1_FLAG_BYPASS;
-            return Ok(if self.try_append_record(part, record) {
-                T1PushOutcome::Ok
-            } else {
-                T1PushOutcome::PoolFull
-            });
+            return Ok(T1PushOutcome::from(self.try_append_record(part, record)));
         }
 
         super::t1_batch::copy_t1_words(&mut self.table_words[home_off..home_off + rw], record);
         self.set_part_of_slot(home, part);
         self.len += 1;
         Ok(T1PushOutcome::Ok)
+    }
+
+    /// Opens a [`T1Writer`] for one span of appends, hoisting record width,
+    /// route width, partition bits, block geometry, and bypass state; every
+    /// general push and cold-path flush it issues polls `cancel`.
+    #[must_use]
+    pub(crate) fn writer<'w>(
+        &'w mut self,
+        cancel: Option<&'w CancellationToken>,
+    ) -> T1Writer<'w, 'a> {
+        T1Writer {
+            rw: self.desc.words(),
+            route_words: self.desc.route_words.min(self.desc.key_words),
+            pbits: u32::from(self.geo.pbits),
+            block_recs: self.geo.block_recs,
+            block_words: self.geo.block_words,
+            bypass: self.is_bypass(),
+            cancel,
+            t1: self,
+        }
     }
 
     /// Borrows a disjoint [`T1PoolRef`] over `self`'s block pool.
@@ -2135,202 +2100,13 @@ impl<'a> T1<'a> {
         Ok(())
     }
 
-    /// Consumes a window of records using run carry (`runs` absent or `> 0`),
-    /// constant-key proof (`const_key`), or the straight per-row path (`runs == Some(0)`).
-    ///
-    /// Reuses admitted `carry_words` inside `storage` with zero heap
-    /// allocation. Every open run is closed into the table at window end.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if row dimensions are invalid, run carry
-    /// scratch was disabled, float merging overflows, or flushing fails.
-    #[cfg(test)]
-    pub(crate) fn push_window(
-        &mut self,
-        window: RecordWindow<'_>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let rw = self.desc.words();
-        if !window.records.len().is_multiple_of(rw) {
-            return Err(DataFusionError::Plan(format!(
-                "window record slice {} is not a multiple of record words {rw}",
-                window.records.len()
-            )));
-        }
-        let total_rows = window.records.len() / rw;
-        if window.runs == Some(0) {
-            return self.push_window_straight(&window, total_rows, rw, sink);
-        }
-        if self.carry_words.len() != rw {
-            return Err(DataFusionError::Plan(
-                "T1 opened without run-carry scratch cannot execute push_window".to_owned(),
-            ));
-        }
-
-        let kw = self.desc.key_words;
-        let mut open = false;
-        let mut carried_hash: Option<KeyHash> = None;
-
-        let count = window.selection.map_or(total_rows, <[u32]>::len);
-        for pos in 0..count {
-            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
-            if row_idx >= total_rows {
-                return Err(DataFusionError::Plan(format!(
-                    "window selection index {row_idx} out of range ({total_rows})"
-                )));
-            }
-            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
-            if !open {
-                self.carry_words.copy_from_slice(row);
-                open = true;
-                if kw > 1 {
-                    carried_hash = Some(KeyHash::of(&row[..kw]));
-                }
-                continue;
-            }
-            let same = if window.const_key {
-                true
-            } else {
-                self.run_key_comparisons += 1;
-                self.carry_words[..kw] == row[..kw]
-            };
-            if same {
-                fold_record(self.desc, self.carry_words, row)?;
-            } else {
-                self.close_carried_run(carried_hash, sink)?;
-                self.carry_words.copy_from_slice(row);
-                if kw > 1 {
-                    carried_hash = Some(KeyHash::of(&row[..kw]));
-                }
-            }
-        }
-        if open {
-            self.close_carried_run(carried_hash, sink)?;
-        }
-        Ok(())
-    }
-
-    /// Straight path for windows whose `runs` word is `0`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if a selection index is out of bounds or
-    /// pushing a row fails.
-    #[cfg(test)]
-    fn push_window_straight(
-        &mut self,
-        window: &RecordWindow<'_>,
-        total_rows: usize,
-        rw: usize,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        let count = window.selection.map_or(total_rows, <[u32]>::len);
-        for pos in 0..count {
-            let row_idx = window.selection.map_or(pos, |s| s[pos] as usize);
-            if row_idx >= total_rows {
-                return Err(DataFusionError::Plan(format!(
-                    "window selection index {row_idx} out of range ({total_rows})"
-                )));
-            }
-            let row = &window.records[row_idx * rw..(row_idx + 1) * rw];
-            self.straight_pushes += 1;
-            self.push(row, sink)?;
-        }
-        Ok(())
-    }
-
-    /// Flushes `self.carry_words` into the table without allocating or copying
-    /// out to an intermediate buffer.
-    ///
-    /// # Errors
-    ///
-    /// Propagates any error from [`Self::push_with_hashes`].
-    #[cfg(test)]
-    fn close_carried_run(
-        &mut self,
-        carried_hash: Option<KeyHash>,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        self.run_closes += 1;
-        let kw = self.desc.key_words;
-        let rw = self.desc.words();
-        let full_hash = carried_hash.unwrap_or_else(|| KeyHash::of(&self.carry_words[..kw]));
-        let route_hash = if self.desc.route_words >= kw {
-            full_hash
-        } else {
-            KeyHash::of(&self.carry_words[..self.desc.route_words])
-        };
-        let part = route_hash.partition(u32::from(self.geo.pbits));
-        if self.is_bypass() {
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        // Carry lives inside caller storage disjoint from table/pool/meta; copy
-        // into table slot or pool using field-disjoint access without allocating.
-        let cap = self.geo.cap;
-        let cap_bits = cap.trailing_zeros();
-        let mask = cap - 1;
-        let home = full_hash.home(cap_bits, 0);
-        let next = (home + 1) & mask;
-        let sentinel = self.desc.sentinel();
-        for slot in [home, next] {
-            let off = slot * rw;
-            if self.table_words[off + sentinel] == 0 {
-                self.table_words[off..off + rw].copy_from_slice(self.carry_words);
-                self.set_part_of_slot(slot, part);
-                self.note_open(slot);
-                self.len += 1;
-                self.inserts += 1;
-                return Ok(());
-            }
-            if self.table_words[off..off + kw] == self.carry_words[..kw] {
-                return fold_record(
-                    self.desc,
-                    &mut self.table_words[off..off + rw],
-                    self.carry_words,
-                );
-            }
-        }
-        if self.is_est() && self.evictions >= EST_CONFIRM_EVICTIONS && 2 * self.len >= cap {
-            self.drain_all(sink, None)?;
-            self.geo.flags = (self.geo.flags & !T1_FLAG_EST) | T1_FLAG_BYPASS;
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        let home_off = home * rw;
-        let home_part = self.part_of_slot(home);
-        self.evict_slot(home_off, home_part, sink, None)?;
-        let can_observe =
-            self.desc.bytes() <= OBSERVE_MAX_RECORD_BYTES && !self.is_est() && !self.hosted;
-        self.inserts += 1;
-        if can_observe && self.observe_window() {
-            self.drain_all(sink, None)?;
-            self.geo.flags |= T1_FLAG_BYPASS;
-            return self.append_carry_with_flush(rw, part, sink);
-        }
-        self.table_words[home_off..home_off + rw].copy_from_slice(self.carry_words);
-        self.set_part_of_slot(home, part);
-        self.len += 1;
-        Ok(())
-    }
-
-    /// Appends `self.carry_words` into `part`'s block chain, flushing on pool full.
-    #[cfg(test)]
-    fn append_carry_with_flush(
-        &mut self,
-        rw: usize,
-        part: u32,
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        T1PoolRef {
-            geo: &self.geo,
-            meta_words: self.meta_words,
-            pool_words: self.pool_words,
-            next_block: &mut self.next_block,
-            buffered: &mut self.buffered,
-            flushes: &mut self.flushes,
-            _marker: std::marker::PhantomData,
-        }
-        .append_with_flush(rw, part, self.carry_words, sink, None)
+    /// Returns the words a full drain hands its sink: every live table slot
+    /// plus every record buffered in the block pool.
+    fn pending_words(&self) -> usize {
+        let buffered = usize::try_from(self.buffered).unwrap_or(usize::MAX);
+        self.len
+            .saturating_add(buffered)
+            .saturating_mul(self.desc.words())
     }
 
     /// Drains all live table slots and flushes every buffered partition chain
@@ -2346,6 +2122,7 @@ impl<'a> T1<'a> {
         sink: &mut (impl BlockSink + ?Sized),
         cancel: &CancellationToken,
     ) -> DataFusionResult<()> {
+        sink.expect_words(self.pending_words());
         self.drain_all(sink, Some(cancel))?;
         self.flush_pool(sink, Some(cancel))
     }
@@ -2358,6 +2135,7 @@ impl<'a> T1<'a> {
     ///
     /// Propagates any flush or pool-exhaustion error from draining or flushing.
     pub(crate) fn flush_and_drain(&mut self, sink: &mut impl BlockSink) -> DataFusionResult<()> {
+        sink.expect_words(self.pending_words());
         self.drain_all(sink, None)?;
         self.flush_pool(sink, None)
     }
@@ -2388,7 +2166,6 @@ impl<'a> T1<'a> {
 
     /// Returns `true` when `T1` opened in held mode (deferring initial bypass).
     #[cfg(test)]
-    #[inline]
     #[must_use]
     pub(crate) const fn is_held(&self) -> bool {
         (self.geo.flags & T1_FLAG_HOLD) != 0
@@ -2396,7 +2173,6 @@ impl<'a> T1<'a> {
 
     /// Returns the fixed [`T1Geometry`] computed at open.
     #[cfg(test)]
-    #[inline]
     #[must_use]
     pub(crate) const fn geometry(&self) -> T1Geometry {
         self.geo
@@ -2404,7 +2180,6 @@ impl<'a> T1<'a> {
 
     /// Returns the power-of-two table slot capacity.
     #[cfg(test)]
-    #[inline]
     #[must_use]
     pub(crate) const fn cap(&self) -> usize {
         self.geo.cap
@@ -2412,7 +2187,6 @@ impl<'a> T1<'a> {
 
     /// Returns the number of currently occupied table slots.
     #[cfg(test)]
-    #[inline]
     #[must_use]
     pub(crate) const fn len(&self) -> usize {
         self.len
@@ -2420,7 +2194,6 @@ impl<'a> T1<'a> {
 
     /// Returns the cumulative number of home-slot evictions from the table.
     #[cfg(test)]
-    #[inline]
     #[must_use]
     pub(crate) const fn evictions(&self) -> u64 {
         self.evictions
@@ -2428,7 +2201,6 @@ impl<'a> T1<'a> {
 
     /// Returns the cumulative number of completed pool flushes.
     #[cfg(test)]
-    #[inline]
     #[must_use]
     pub(crate) const fn flushes(&self) -> u64 {
         self.flushes
@@ -2440,17 +2212,6 @@ impl<'a> T1<'a> {
     pub(crate) fn set_drain_trip_after_polls(&mut self, n: Option<usize>) {
         self.drain_trip_after_polls = n;
     }
-
-    /// Returns `(run_key_comparisons, run_closes, straight_pushes)` diagnostic counters.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn run_counters(&self) -> (u64, u64, u64) {
-        (
-            self.run_key_comparisons,
-            self.run_closes,
-            self.straight_pushes,
-        )
-    }
 }
 
 /// Polls an optional cancellation token without allocating when absent.
@@ -2460,10 +2221,104 @@ impl<'a> T1<'a> {
 /// Returns [`DataFusionError::Execution`] if `cancel` is `Some` and triggered.
 #[inline]
 fn check_opt_cancel(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
-    if let Some(tok) = cancel {
-        check_cancel(tok)?;
+    cancel.map_or(Ok(()), check_cancel)
+}
+
+/// Span-scoped fixed-width append writer over one [`T1`] ([`T1::writer`]).
+/// Bypass mode costs one route hash, one packed head compare, `rw` stores into
+/// the reserved pool slot, and one head advance; table mode stays on adaptive
+/// [`T1::push_cancellable`] and re-reads bypass state after each push. Block
+/// acquisition, flush, and retry run out of line in [`Self::append_cold`].
+/// Records count into `T1`'s `buffered` as written: nothing is outstanding at
+/// a flush, error, cancellation, or drop.
+pub(crate) struct T1Writer<'w, 'a> {
+    /// Table receiving every record.
+    t1: &'w mut T1<'a>,
+    /// Token polled by general pushes and cold-path flushes.
+    cancel: Option<&'w CancellationToken>,
+    /// Record width in words (`desc.words()`).
+    rw: usize,
+    /// Leading key words hashed for partition routing.
+    route_words: usize,
+    /// Partition exponent (`geo.pbits`).
+    pbits: u32,
+    /// Whole records per pool block (`geo.block_recs`).
+    block_recs: usize,
+    /// Word stride of one pool block (`geo.block_words`).
+    block_words: usize,
+    /// Whether `t1` is in append-only bypass mode (never reverts).
+    bypass: bool,
+}
+
+impl T1Writer<'_, '_> {
+    /// Pushes one `rec` exactly as [`T1::push_cancellable`] would.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on a width mismatch, cancellation, fold
+    /// overflow, `sink` failure, or a pool still full after flushing; a
+    /// refused record is not written and may be retried.
+    #[inline]
+    pub(crate) fn push(&mut self, rec: &[u64], sink: &mut impl BlockSink) -> DataFusionResult<()> {
+        if !self.bypass || rec.len() != self.rw {
+            let res = self.t1.push_cancellable(rec, sink, self.cancel);
+            self.bypass = self.t1.is_bypass();
+            return res;
+        }
+        let part = KeyHash::of(&rec[..self.route_words]).partition(self.pbits);
+        let at = T1_HDR_BYTES / 8 + part as usize;
+        let head = self.t1.meta_words[at];
+        let (block, used) = T1::unpack_head(head);
+        if used as usize >= self.block_recs {
+            return self.append_cold(part, rec, sink);
+        }
+        let off = block as usize * self.block_words + used as usize * self.rw;
+        super::t1_batch::copy_t1_words(&mut self.t1.pool_words[off..off + self.rw], rec);
+        self.t1.meta_words[at] = head + 1;
+        self.t1.buffered += 1;
+        Ok(())
     }
-    Ok(())
+
+    /// Pushes `[arg, 0, 1]` for every `args` word: direct slot writes via
+    /// [`Self::push`] in 3-word bypass mode, otherwise
+    /// [`T1::push_fixed_3_batch`]'s hoisted probe, which polls the writer's
+    /// token at every flush, drain, and eviction it triggers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] as [`Self::push`] does.
+    pub(crate) fn push_args3(
+        &mut self,
+        args: &[u64],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        if self.bypass && self.rw == 3 {
+            return args
+                .iter()
+                .try_for_each(|&arg| self.push(&[arg, 0, 1], sink));
+        }
+        let res = self.t1.push_fixed_3_batch(args, sink, self.cancel);
+        self.bypass = self.t1.is_bypass();
+        res
+    }
+
+    /// Block-boundary path for [`Self::push`] (`HEAD_EMPTY` or a full block):
+    /// links a fresh block, or flushes every chain to `sink` and retries once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, `sink` failure, or a pool
+    /// still full after flushing.
+    #[cold]
+    #[inline(never)]
+    fn append_cold(
+        &mut self,
+        part: u32,
+        rec: &[u64],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        self.t1.append_with_flush(part, rec, sink, self.cancel)
+    }
 }
 
 #[cfg(test)]

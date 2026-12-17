@@ -1855,47 +1855,44 @@ fn make_fl_worker_test_shared(
     (spec, lay, shared)
 }
 
-/// Helper running `FrontLightWorkerState` with optional 4-word non-nullable layout,
-/// returning `(group_map, worker_null_rows)`.
-fn run_fl_worker_merge(
-    aggs: Vec<DictGroupAggKind>,
-    vals: vortex::array::ArrayRef,
-    codes: vortex::array::ArrayRef,
-    validity: vortex::array::validity::Validity,
-    use_4w_layout: bool,
-) -> (BTreeMap<Option<String>, (i64, i64)>, u64) {
+/// Opens a [`super::FrontLightWorkerState`] over `shared` writing through
+/// `t1` and `fl_buf`, with every reservation charged to `pool`.
+fn make_fl_test_worker<'a>(
+    shared: &'a super::FrontLightScanShared,
+    spec: &FusedDictGroupSpec,
+    lay: &super::EngineCountLayout,
+    pool: &Arc<dyn MemoryPool>,
+    t1: crate::oracle::engine::t1::T1<'a>,
+    fl_buf: &'a mut [u64],
+) -> super::FrontLightWorkerState<'a> {
     use super::{
         FRONT_LIGHT_PARTS, FrontLightWorkerState, LocalCodeCounter, LocalFrontLightFpFold,
         WorkerScanCounts,
     };
-    use crate::oracle::engine::t1::{T1, T1Plan};
     use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
     use vortex::array::VortexSessionExecute as _;
 
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let (spec, lay, shared) = make_fl_worker_test_shared(aggs, use_4w_layout, &pool);
-    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
-    let mut w = FrontLightWorkerState {
-        shared: &shared,
-        t1: T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1"),
+    FrontLightWorkerState {
+        shared,
+        t1,
         front: crate::oracle::engine::front_light::FrontLight::try_open(
-            &mut fl_buf,
+            fl_buf,
             lay.front_plan.clone(),
         )
         .expect("fl"),
         store: crate::oracle::engine::block_store::BlockStore::new(
             FRONT_LIGHT_PARTS,
             lay.desc.words,
-            FusedReservation::new("b", &pool),
+            FusedReservation::new("b", pool),
         )
         .expect("bs"),
-        lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
+        lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", pool))).expect("ln"),
         ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
         dict_cache: HashMap::new(),
         tuple_part_cache: HashMap::new(),
         local_parts: Vec::new(),
         fl_code_counter: LocalCodeCounter::new(),
-        fl_counter_res: FusedReservation::new("c", &pool),
+        fl_counter_res: FusedReservation::new("c", pool),
         local_fp_fold: LocalFrontLightFpFold::new(),
         active_front_id_key: None,
         fc_scratch: None,
@@ -1905,7 +1902,25 @@ fn run_fl_worker_merge(
         null_rows: 0,
         multi_u32_scratch: vec![[0_u32; 1_024]],
         multi_mask_scratch: vec![[false; 1_024]],
-    };
+    }
+}
+
+/// Helper running `FrontLightWorkerState` with optional 4-word non-nullable layout,
+/// returning `(group_map, worker_null_rows)`.
+fn run_fl_worker_merge(
+    aggs: Vec<DictGroupAggKind>,
+    vals: vortex::array::ArrayRef,
+    codes: vortex::array::ArrayRef,
+    validity: vortex::array::validity::Validity,
+    use_4w_layout: bool,
+) -> (BTreeMap<Option<String>, (i64, i64)>, u64) {
+    use crate::oracle::engine::t1::{T1, T1Plan};
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let (spec, lay, shared) = make_fl_worker_test_shared(aggs, use_4w_layout, &pool);
+    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
+    let t1 = T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1");
+    let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
     assert!(
         w.try_consume_single_dict_leaf(&vals, codes, &[validity])
             .expect("consume")
@@ -2084,6 +2099,185 @@ fn test_local_code_counter_record_tile_and_zero_sort_drain() {
     drop(counter);
     let _ = res.sync_exact(0);
     drop(res);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A refused visit keeps the refused code and every unvisited code counted,
+/// and a re-credited (already cleared) code is visited again, so a retried
+/// walk emits every count exactly once on sparse, touched-dense, and
+/// sequential-dense counters.
+#[test]
+fn test_local_code_counter_refused_walk_retries_exactly_once() {
+    use super::LocalCodeCounter;
+    use vortex::encodings::fastlanes::TileValidity;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let mut res = FusedReservation::new("lcc_retry", &pool);
+    let mut counter = LocalCodeCounter::new();
+    let big_len = crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN + 64;
+    let cases = [
+        (128, vec![3, 9, 9, 40, 77]),
+        (128, (0..128).chain(0..64).collect::<Vec<u32>>()),
+        (big_len, vec![5, 10, 10, 2_000, 99_999]),
+    ];
+    for (i, (dict_len, codes)) in cases.into_iter().enumerate() {
+        counter
+            .reset_for_dict((0, i + 1, 0), dict_len, &mut res)
+            .expect("reset");
+        counter
+            .record_tile(dict_len, &codes, TileValidity::AllValid)
+            .expect("record");
+        let (mut got, mut visits) = (BTreeMap::new(), 0);
+        let refused = counter.for_each_live_and_clear(None, None, |c, n| {
+            visits += 1;
+            if visits == 3 {
+                return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
+            }
+            *got.entry(c).or_insert(0_u64) += n;
+            Ok(())
+        });
+        assert!(refused.is_err(), "case {i}");
+        let mut want = BTreeMap::new();
+        for &c in &codes {
+            *want.entry(c).or_insert(0_u64) += 1;
+        }
+        let first = *got.keys().next().expect("visited before refusal");
+        counter.recredit(first, 4, false);
+        *want.get_mut(&first).expect("live") += 4;
+        counter
+            .for_each_live_and_clear(None, None, |c, n| {
+                *got.entry(c).or_insert(0) += n;
+                Ok(())
+            })
+            .expect("retry");
+        assert_eq!(got, want, "case {i}");
+        assert!(counter.is_empty(), "case {i}");
+    }
+    drop(counter);
+    let _ = res.sync_exact(0);
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A drain refused after every walked NULL code is credited back leaves
+/// `touched` at its distinct-code length, never past `dict_len`, however
+/// often the refusal repeats, and the final walk emits each count once.
+#[test]
+fn test_local_code_counter_repeated_refusals_keep_touched_bounded() {
+    use super::LocalCodeCounter;
+    use vortex::encodings::fastlanes::TileValidity;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+    let mut res = FusedReservation::new("lcc_refusals", &pool);
+    let mut counter = LocalCodeCounter::new();
+    let dict_len = 128;
+    counter
+        .reset_for_dict((0, 1, 0), dict_len, &mut res)
+        .expect("reset");
+    counter
+        .record_tile(dict_len, &[3, 9, 9, 40, 77], TileValidity::AllValid)
+        .expect("record");
+    let touched = counter.touched.len();
+    for round in 0..2 * dict_len {
+        let mut walked = None;
+        let refused = counter.for_each_live_and_clear(None, None, |c, n| {
+            if walked.is_some() {
+                return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
+            }
+            walked = Some((c, n));
+            Ok(())
+        });
+        assert!(refused.is_err(), "round {round}");
+        let (code, count) = walked.expect("one code walked before refusal");
+        counter.recredit(code, count, false);
+        assert_eq!(counter.touched.len(), touched, "round {round}");
+    }
+    let mut got = BTreeMap::new();
+    counter
+        .for_each_live_and_clear(None, None, |c, n| {
+            *got.entry(c).or_insert(0_u64) += n;
+            Ok(())
+        })
+        .expect("retry");
+    assert_eq!(got, BTreeMap::from([(3, 1), (9, 2), (40, 1), (77, 1)]));
+    assert!(counter.is_empty());
+    drop(counter);
+    let _ = res.sync_exact(0);
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A FrontLight drain whose walk succeeds but whose `T1` refuses the
+/// noncompact all-NULL row keeps the NULL count in the counter, so a retry
+/// after memory frees stores it exactly once and settles every reservation.
+#[test]
+fn test_fl_drain_refused_null_row_push_retries_exactly_once() {
+    use super::FRONT_LIGHT_PARTS;
+    use crate::oracle::engine::open_record_keys;
+    use crate::oracle::engine::owner::PartitionInput as _;
+    use crate::oracle::engine::t1::{T1, T1BypassPolicy, T1Plan, T1PushOutcome};
+    use datafusion::execution::memory_pool::MemoryConsumer;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::{DType, Nullability};
+
+    let cap = 16 << 20;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
+    let aggs = vec![DictGroupAggKind::CountStar];
+    let (spec, lay, shared) = make_fl_worker_test_shared(aggs, false, &pool);
+    let policy = T1BypassPolicy {
+        declared_bypass: true,
+        ..T1BypassPolicy::default()
+    };
+    let plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        policy,
+        ..T1Plan::default()
+    };
+    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
+    let t1 = T1::try_open(&mut t1_buf, &lay.desc, plan).expect("t1");
+    let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+    let dict = (0..4_096).map(|i| (i != 1).then_some("v"));
+    let vals = VarBinViewArray::from_iter(dict, DType::Utf8(Nullability::Nullable)).into_array();
+    let codes = PrimitiveArray::from_iter([1_u32, 1, 1]).into_array();
+    let consumed = w.try_consume_single_dict_leaf(&vals, codes, &[Validity::AllValid]);
+    assert!(consumed.expect("consume"));
+    let (kw, words) = (lay.desc.key_words, lay.desc.words);
+    assert_eq!(kw, 3, "noncompact single-key NULL row key");
+    let mut filler = vec![0_u64; words];
+    open_record_keys(&lay.desc, &mut filler, &[0, 0, 1]);
+    let mut fillers = 0_u64;
+    while matches!(
+        w.t1.try_append_record_no_flush(&filler).expect("fill"),
+        T1PushOutcome::Ok
+    ) {
+        fillers += 1;
+    }
+    let hog = MemoryConsumer::new("hog").register(&pool);
+    hog.grow(cap - pool.reserved());
+    assert!(w.flush_local_code_counter().is_err(), "pool refuses");
+    assert!(!w.fl_code_counter.is_empty(), "NULLs stay counted");
+    drop(hog);
+    w.flush_local_code_counter().expect("retry");
+    assert!(w.fl_code_counter.is_empty());
+    let mut st = w.store;
+    w.t1.finish(&mut st).expect("finish");
+    let off = lay.desc.slots[lay.count_slot].offset;
+    let mut got = 0_u64;
+    for p in 0..u32::try_from(FRONT_LIGHT_PARTS).expect("u32") {
+        st.visit_partition(p, &mut |sl| {
+            for r in sl.chunks_exact(words).filter(|r| r[..kw] == filler[..kw]) {
+                got += r[off];
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .expect("visit");
+    }
+    assert_eq!(got, fillers * filler[off] + 3);
+    let _ = w.fl_counter_res.sync_exact(0);
+    drop((st, w.lane, w.fl_counter_res));
+    drop((w.dict_cache, w.local_fp_fold, shared));
     assert_eq!(pool.reserved(), 0);
 }
 

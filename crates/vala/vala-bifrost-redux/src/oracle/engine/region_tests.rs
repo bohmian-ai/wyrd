@@ -13,6 +13,7 @@ use super::*;
 use crate::oracle::engine::distinct::InMemoryPartitionInput;
 use crate::oracle::engine::owner::{
     DENSE_SPAN_MAX, OwnerFold, PartitionInput, fold_one_round_with_recovery,
+    fold_one_round_with_recovery_reusing,
 };
 use crate::oracle::engine::topk::unpack_u32_pair;
 use crate::oracle::engine::{DistinctDesc, RecordDesc, SlotKind};
@@ -55,6 +56,9 @@ fn distinct_plan(dense: Option<DensePlan>, groups: usize) -> OwnerPlan {
     }
 }
 
+/// One pool admission backs both allocations: the body slices (`marker`,
+/// `dense`, `table`, `round2`) stay contiguous in layout order, and the
+/// separately allocated `result` slice never overlaps them.
 #[test]
 fn single_admission_and_disjoint_geometry() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
@@ -81,8 +85,8 @@ fn single_admission_and_disjoint_geometry() {
         RUN_OFF + down8((bytes - RUN_OFF) / 4)
     );
     let slices = region.split();
+    let result = slices.result.as_ptr_range();
     let ranges = [
-        slices.result.as_ptr_range(),
         slices.marker.as_ptr_range(),
         slices.dense.as_ptr_range(),
         slices.table.as_ptr_range(),
@@ -91,6 +95,7 @@ fn single_admission_and_disjoint_geometry() {
     for pair in ranges.windows(2) {
         assert_eq!(pair[0].end, pair[1].start);
     }
+    assert!(result.end <= ranges[0].start || ranges[3].end <= result.start);
     drop(region);
     assert_eq!(pool.reserved(), 0);
 }
@@ -386,6 +391,7 @@ fn two_round_lazy_init_and_topk_sizing_skip_unused_tail() {
         OwnerRegion::try_open(TrackedReservation::new("lazy", &pool), exec_b, &plan).expect("open");
     assert_eq!(region.initialized_words(), OWNER_HDR_BYTES / 8);
     let _ = region.split_active_round1(1024);
+    assert_eq!(region.initialized_result_words(), OWNER_HDR_BYTES / 8);
     assert!(region.initialized_words() < region.layout().total_words());
     drop(region);
     assert_eq!(pool.reserved(), 0);
@@ -644,5 +650,149 @@ fn count_rep_5x8_topk_recovers_from_table_full_subdivision() {
     best.sort_by_key(|r| std::cmp::Reverse(r[5]));
     best.truncate(4);
     assert_eq!((groups, tops), (want.len() as u64, best));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Reaching the table never zeroes run-result capacity: `result` grows only to
+/// the run directory plus what emission needs, clamped to capacity, while a
+/// Top-K heap initializes whole and outputs reject prefixes beyond `result`.
+#[test]
+fn run_results_initialize_only_the_extent_emission_requires() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let plan = distinct_plan(None, 32);
+    let one_round = OwnerPlan {
+        fold: FoldDesc::ordinary(plan.fold.record.clone()),
+        ..plan
+    };
+    let mut region = OwnerRegion::try_open(
+        TrackedReservation::new("lazy_runs", &pool),
+        4 << 20,
+        &one_round,
+    )
+    .expect("open");
+    let result_words = region.layout().result_bytes() / 8;
+    let _ = region.split_active_round1(1 << 16);
+    assert_eq!(region.initialized_result_words(), OWNER_HDR_BYTES / 8);
+    let counts = |r: &OwnerRegion| (r.init_counts().result_inits, r.init_counts().table_inits);
+    assert_eq!(counts(&region), (0, 1));
+    region.ensure_result_room(64, 10);
+    assert_eq!(region.initialized_result_words(), RUN_OFF / 8 + 8 + 10);
+    region.ensure_result_room(64, 10);
+    assert_eq!(counts(&region), (1, 1));
+    region.ensure_result_room(u64::MAX, usize::MAX);
+    assert_eq!(region.initialized_result_words(), result_words);
+    assert_eq!(counts(&region), (2, 1));
+    assert!(matches!(
+        region.into_output(result_words + 1),
+        Err(DataFusionError::Plan(_))
+    ));
+
+    let mut topk = OwnerRegion::try_open(
+        TrackedReservation::new("lazy_topk", &pool),
+        256 << 10,
+        &count_topk_plan(4),
+    )
+    .expect("topk");
+    topk.ensure_result_room(0, 0);
+    topk.ensure_result_room(0, 0);
+    assert_eq!(
+        topk.initialized_result_words(),
+        topk.layout().result_bytes() / 8
+    );
+    assert_eq!(counts(&topk), (1, 0));
+    drop(topk);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Refused opens, compact outputs, and reopen growth under a tight pool leave
+/// every other reservation charged exactly and release the refused region.
+#[test]
+fn tight_pool_refusals_restore_exact_reservations() {
+    let region_bytes = 256 << 10;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(region_bytes + 64));
+    let plan = count_topk_plan(4);
+    let mut region =
+        OwnerRegion::try_open(TrackedReservation::new("held", &pool), region_bytes, &plan)
+            .expect("open");
+    assert_eq!(pool.reserved(), region_bytes);
+    let denied = OwnerRegion::try_open(TrackedReservation::new("denied", &pool), 4096, &plan);
+    assert!(matches!(
+        denied,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!(pool.reserved(), region_bytes);
+
+    region.split().result[OWNER_HDR_BYTES / 8] = 7;
+    let compact = region.clone_compact_output_and_keep(
+        OWNER_HDR_BYTES / 8 + 8,
+        TrackedReservation::new("compact", &pool),
+    );
+    assert!(matches!(
+        compact,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!(pool.reserved(), region_bytes);
+    assert_eq!(
+        region.active_words(OWNER_HDR_BYTES / 8 + 1)[OWNER_HDR_BYTES / 8],
+        7
+    );
+
+    let grown = region.try_reopen_reusing(2 * region_bytes, &plan);
+    assert!(matches!(grown, Err(DataFusionError::ResourcesExhausted(_))));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Repeatedly reusing a poisoned region for a small, a large, and a small
+/// count Top-K partition (so candidate ids land where later tables lie) must
+/// emit the identical Top-K exactly once, in rank order, every round.
+#[test]
+fn reused_poisoned_region_emits_identical_ordered_topk() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let plan = count_topk_plan(5);
+    let (mut input, mut counts) = (InMemoryPartitionInput::new(2), BTreeMap::new());
+    push_rows(&mut input, &mut counts, 0, (0..8).map(|k| (k, k + 1)));
+    push_rows(
+        &mut input,
+        &mut counts,
+        1,
+        (1_000..9_000).map(|k| (k, k % 9 + 1)),
+    );
+    push_rows(&mut input, &mut counts, 2, (100..104).map(|k| (k, 9)));
+    let want = [[100, 9], [101, 9], [102, 9], [103, 9], [1_007, 9]];
+    let (mut reusable, mut prev) = (None::<OwnerRegion>, RegionInitCounts::default());
+    for round in 0..4 {
+        if let Some(region) = reusable.as_mut() {
+            let s = region.split();
+            for words in [s.result, s.table] {
+                words.fill(0x5A5A_5A5A_5A5A_5A5A);
+            }
+        }
+        let mut emitted = Vec::new();
+        fold_one_round_with_recovery_reusing(
+            "reuse_topk",
+            &plan,
+            &input,
+            &[0, 1, 2],
+            (&pool, &CancellationToken::new()),
+            &mut reusable,
+            |words| {
+                emitted.push(topk_output(words).1);
+                Ok(())
+            },
+        )
+        .expect("fold");
+        assert_eq!(emitted, [want], "round {round}");
+        // The fresh first round zeroes candidate scratch, proving candidates
+        // ran; reused rounds never reallocate or zero scratch again, and clear
+        // the sentinels earlier tables dirtied instead.
+        let c = reusable.as_ref().expect("reused").init_counts();
+        assert!(c.scratch_inits > 0 && c.reopen_grows == 0, "round {round}");
+        if round > 0 {
+            assert_eq!(c.scratch_inits, prev.scratch_inits, "round {round}");
+            assert!(c.sentinel_clears > prev.sentinel_clears, "round {round}");
+        }
+        prev = c;
+    }
+    drop(reusable);
     assert_eq!(pool.reserved(), 0);
 }

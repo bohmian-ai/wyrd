@@ -905,7 +905,7 @@ impl OwnerExec<'_> {
         self.cancel.check_boundary()?;
         match target {
             Round1Target::FinalResult => {
-                self.reduce_final_table(plan, cap, desc, cands)?;
+                self.reduce_final_table(plan, cap, table_len, desc, cands)?;
                 Ok(DenseOutcome::Ok)
             }
             Round1Target::Round2T1 => {
@@ -948,11 +948,9 @@ impl OwnerExec<'_> {
         let room = if final_result { room } else { 0 };
         let dirty_prefix = need_words.min(self.table_dirty_words);
         self.table_dirty_words = self.table_dirty_words.max(need_words + room);
-        let slices = self.region.split_active_round1(need_words + room);
+        self.region.clear_table_sentinels(desc, dirty_prefix);
+        let slices = self.region.split_round1_with_scratch(need_words, room);
         let (table, spare) = slices.table.split_at_mut(need_words);
-        if dirty_prefix > 0 {
-            table[..dirty_prefix].fill(0);
-        }
         let pure_dedup = self.dense.is_none()
             && desc.riding_slots() == 0
             && desc.validity.is_none()
@@ -1323,6 +1321,9 @@ impl OwnerExec<'_> {
             return Ok(false);
         }
         let groups_before = self.header.groups;
+        let emit_words = occupied_pairs * acc_rw;
+        self.region
+            .ensure_result_room(self.header.total_bytes, emit_words);
         loop {
             let acc_words_need = acc_cap * acc_rw;
             let total_need = pair_words_used + acc_words_need;
@@ -1375,9 +1376,10 @@ impl OwnerExec<'_> {
         }
     }
 
-    /// Reduces a folded table (`table[..cap * rw]`) into `slices.result`, from
-    /// the leaf's count Top-K candidate list in the words after the table when
-    /// `cands` is `Some`, else by scanning every slot.
+    /// Reduces a folded table (`table[..cap * rw]`) holding `live` occupied
+    /// slots into `slices.result`, from the leaf's count Top-K candidate list
+    /// in the words after the table when `cands` is `Some`, else by scanning
+    /// every slot.
     ///
     /// # Errors
     ///
@@ -1387,11 +1389,15 @@ impl OwnerExec<'_> {
         &mut self,
         plan: &OwnerPlan,
         cap: usize,
+        live: usize,
         desc: &RecordDesc,
         cands: Option<LeafCandidates>,
     ) -> DataFusionResult<()> {
         let len = cap * desc.words();
         let ids = cands.map_or(0, |c| c.ids);
+        let emit_words = live * desc.words();
+        self.region
+            .ensure_result_room(self.header.total_bytes, emit_words);
         let slices = self.region.split_active_round1(len + ids);
         let table = &mut slices.table[..len + ids];
         let mut sink = ResultSink {
@@ -1424,6 +1430,9 @@ impl OwnerExec<'_> {
         if self.colocation.is_colocated()
             && let Some(dense_meta) = self.dense.take()
         {
+            let dense_words = self.region.layout().dense_back_bytes() / 8;
+            self.region
+                .ensure_result_room(self.header.total_bytes, dense_words);
             let slices = self.region.split_active_round1(0);
             let n = DenseAreaMeta::groups(slices.dense) as usize;
             if !slices.marker.is_empty() {
@@ -1705,12 +1714,10 @@ impl OwnerExec<'_> {
         let need_words = cap * rw;
         let dirty_prefix = need_words.min(self.table_dirty_words);
         self.table_dirty_words = self.table_dirty_words.max(need_words);
-        let (filled, observed_n) = {
+        self.region.clear_table_sentinels(acc_desc, dirty_prefix);
+        let (filled, observed_n, live) = {
             let slices = self.region.split();
             let table = &mut slices.table[..need_words];
-            if dirty_prefix > 0 {
-                table[..dirty_prefix].fill(0);
-            }
 
             let mut probe = TableProbe {
                 table,
@@ -1744,7 +1751,7 @@ impl OwnerExec<'_> {
                     probe.visit_block(block)
                 })?;
             }
-            (probe.filled, probe.observed_n)
+            (probe.filled, probe.observed_n, probe.table_len)
         };
 
         if filled {
@@ -1765,7 +1772,7 @@ impl OwnerExec<'_> {
             }
             return Ok(());
         }
-        self.reduce_final_table(plan, cap, acc_desc, None)
+        self.reduce_final_table(plan, cap, live, acc_desc, None)
     }
 }
 

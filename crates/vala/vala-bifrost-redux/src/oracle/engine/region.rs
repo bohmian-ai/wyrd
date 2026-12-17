@@ -1,9 +1,10 @@
-//! Single-allocation, single-admission owner region geometry and retained
-//! output handoff.
+//! Single-admission owner region geometry and retained output handoff.
 //!
-//! [`OwnerRegion`] owns one pre-admitted [`Vec<u64>`] paired with one
-//! [`TrackedReservation`], exposing five disjoint slices (`result`, `round2`,
-//! `dense`, `marker`, `table`) via consecutive safe `split_at_mut` calls.
+//! [`OwnerRegion`] owns two lazily initialized [`Vec<u64>`] allocations, the
+//! `result` storage and one contiguous body holding `marker`, `dense`,
+//! `table`, and `round2`, both governed by one pre-admitted
+//! [`TrackedReservation`]. It exposes five disjoint slices, splitting the body
+//! with consecutive safe `split_at_mut` calls.
 
 #[cfg(test)]
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use crate::oracle::memory::TrackedReservation;
 
 use super::owner::{DENSE_SPAN_MAX, dense_pays, owner_share};
 use super::topk::{KeyTieCmp, KeyWordOrder};
-use super::{FoldDesc, SlotKind};
+use super::{FoldDesc, RecordDesc, SlotKind};
 
 /// Minimum encodable dense lower bound (`-2^39`, signed 40-bit integer).
 pub(crate) const DENSE_LO_MIN: i64 = -(1_i64 << 39);
@@ -1053,6 +1054,21 @@ impl RegionLayout {
         self.total_words
     }
 
+    /// Returns word count of the body allocation (`marker`, `dense`, `table`,
+    /// and `round2`) that follows `result`.
+    #[inline]
+    #[must_use]
+    const fn body_words(&self) -> usize {
+        self.total_words - self.result_words
+    }
+
+    /// Returns word offset of the `table` slice within the body allocation.
+    #[inline]
+    #[must_use]
+    const fn table_body_offset(&self) -> usize {
+        self.marker_words + self.dense_words
+    }
+
     /// Returns byte offset of the `round2` slice (`0` when absent).
     #[inline]
     #[must_use]
@@ -1134,52 +1150,109 @@ pub(crate) struct OwnerSlices<'a> {
     pub(crate) table: &'a mut [u64],
 }
 
-/// Single pre-admitted, contiguous `u64` backing region for one bounded owner.
+/// Single pre-admitted `u64` backing region for one bounded owner.
+///
+/// Storage is split in two so the table is reachable without materializing
+/// result capacity: [`Self::result`] holds the `result` slice and
+/// [`Self::words`] holds `marker`, `dense`, `table`, and `round2` contiguously
+/// in that order. Both are lazily zero-initialized, so every exposed word is
+/// initialized safe storage, yet result capacity no reduction has needed and
+/// unused trailing phases are never zeroed.
 pub(crate) struct OwnerRegion {
-    /// Contiguous storage shared across all five slices, lazily grown up to
-    /// [`RegionLayout::total_words`] so unused trailing phases are never zeroed.
+    /// `result` storage reserved for [`RegionLayout::result_words`] and
+    /// initialized only as far as emitted results require.
+    result: Vec<u64>,
+    /// `marker`, `dense`, `table`, and `round2` storage, lazily grown up to
+    /// [`RegionLayout::body_words`].
     words: Vec<u64>,
-    /// Single query-pool reservation governing [`Self::words`] until handoff.
+    /// Single query-pool reservation governing both allocations until handoff.
     reservation: TrackedReservation,
-    /// Checked slice offsets within [`Self::words`].
+    /// Checked slice offsets for both allocations.
     layout: RegionLayout,
     /// Count of leading `table` words already present in [`Self::words`] from a
-    /// reused region that require explicit zeroing before probing.
+    /// reused region that require explicit clearing before probing.
     table_dirty_words: usize,
+    /// Whether `result` holds a run directory and runs, initialized as runs
+    /// are emitted; Top-K heaps are initialized whole before their first offer.
+    runs_result: bool,
+    /// Initialization and reopen events, observable only in tests.
+    #[cfg(test)]
+    init_counts: RegionInitCounts,
 }
 
-/// Admits `total_words * 8` bytes into `reservation` and allocates an exact
-/// uninitialized `Vec<u64>` backing buffer without copying prior contents.
+/// Test-only tally of the storage work an [`OwnerRegion`] performs, so tests
+/// prove lazy initialization and reuse instead of inferring them from output.
+///
+/// Each field counts events (calls that did the work), not words.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RegionInitCounts {
+    /// Lazy zero-initializations of fresh `result` words past the header
+    /// written at open and reopen.
+    pub(crate) result_inits: usize,
+    /// Zero-initializations of fresh body words (`marker`, `dense`, `table`,
+    /// `round2`) other than count Top-K candidate scratch.
+    pub(crate) table_inits: usize,
+    /// Sentinel clears of a dirty `table` prefix left by an earlier table.
+    pub(crate) sentinel_clears: usize,
+    /// Zero-initializations of fresh count Top-K candidate scratch words
+    /// after a table.
+    pub(crate) scratch_inits: usize,
+    /// Reopens that reallocated both allocations to grow.
+    pub(crate) reopen_grows: usize,
+    /// Reopens that reused both allocations and their initialized prefixes.
+    pub(crate) reopen_reuses: usize,
+}
+
+/// Reserves an exact, empty `Vec<u64>` able to hold `words` without
+/// reallocating.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if fallible allocation fails.
+fn try_reserve_words(words: usize) -> DataFusionResult<Vec<u64>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(words).map_err(|e| {
+        DataFusionError::ResourcesExhausted(format!("owner region allocation failed: {e}"))
+    })?;
+    Ok(vec)
+}
+
+/// Admits `layout.total_words() * 8` bytes into `reservation` once and
+/// reserves exact uninitialized `result` and body storage, returned in that
+/// order, without copying prior contents.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] on arithmetic overflow,
 /// reservation refusal, fallible allocation failure, or allocator slack
 /// exceeding `reservation`.
-fn alloc_exact_region_words(
+fn alloc_region_storage(
     reservation: &mut TrackedReservation,
-    total_words: usize,
-) -> DataFusionResult<Vec<u64>> {
-    let admit_bytes = total_words.checked_mul(8).ok_or_else(overflow_err)?;
+    layout: &RegionLayout,
+) -> DataFusionResult<(Vec<u64>, Vec<u64>)> {
+    let admit_bytes = layout.total_words.checked_mul(8).ok_or_else(overflow_err)?;
     reservation.try_grow_to(admit_bytes)?;
-    let mut words = Vec::new();
-    words.try_reserve_exact(total_words).map_err(|e| {
-        DataFusionError::ResourcesExhausted(format!("owner region allocation failed: {e}"))
-    })?;
-    let actual_cap_bytes = words.capacity().checked_mul(8).ok_or_else(overflow_err)?;
+    let result = try_reserve_words(layout.result_words)?;
+    let body = try_reserve_words(layout.body_words())?;
+    let actual_cap_bytes = result
+        .capacity()
+        .checked_add(body.capacity())
+        .and_then(|w| w.checked_mul(8))
+        .ok_or_else(overflow_err)?;
     if actual_cap_bytes > reservation.reserved() {
         return Err(DataFusionError::ResourcesExhausted(format!(
             "owner region capacity {actual_cap_bytes} exceeds admitted {}",
             reservation.reserved()
         )));
     }
-    Ok(words)
+    Ok((result, body))
 }
 
 impl OwnerRegion {
     /// Validates `plan` for `bytes`, admits the exact allocation once through
-    /// `reservation`, and reserves `Vec<u64>` storage while initializing only the
-    /// leading header words.
+    /// `reservation`, and reserves storage while initializing only the leading
+    /// header words.
     ///
     /// Rejects unexpected allocator capacity exceeding admitted bytes before
     /// returning.
@@ -1195,14 +1268,17 @@ impl OwnerRegion {
         plan: &OwnerPlan,
     ) -> DataFusionResult<Self> {
         let layout = RegionLayout::try_new(bytes, plan)?;
-        let mut words = alloc_exact_region_words(&mut reservation, layout.total_words())?;
-        let init_words = (OWNER_HDR_BYTES / 8).min(layout.result_words);
-        words.resize(init_words, 0);
+        let (mut result, words) = alloc_region_storage(&mut reservation, &layout)?;
+        result.resize((OWNER_HDR_BYTES / 8).min(layout.result_words), 0);
         Ok(Self {
+            result,
             words,
             reservation,
             layout,
             table_dirty_words: 0,
+            runs_result: matches!(plan.result, ResultForm::Runs),
+            #[cfg(test)]
+            init_counts: RegionInitCounts::default(),
         })
     }
 
@@ -1220,26 +1296,65 @@ impl OwnerRegion {
         self.reservation.reserved()
     }
 
-    /// Returns the initialized output prefix up to `used_words`.
+    /// Returns the initialized output prefix of `result` up to `used_words`.
     #[inline]
     #[must_use]
     pub(crate) fn active_words(&self, used_words: usize) -> &[u64] {
-        let len = used_words
-            .min(self.layout.total_words)
-            .min(self.words.len());
-        &self.words[..len]
+        &self.result[..used_words.min(self.result.len())]
     }
 
-    /// Returns the count of prefix words currently zero-initialized in backing storage.
+    /// Returns the count of words currently zero-initialized across both
+    /// allocations.
     #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn initialized_words(&self) -> usize {
-        self.words.len()
+        self.result.len() + self.words.len()
+    }
+
+    /// Returns the count of `result` words currently initialized.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn initialized_result_words(&self) -> usize {
+        self.result.len()
+    }
+
+    /// Returns the storage initialization and reopen events so far.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn init_counts(&self) -> RegionInitCounts {
+        self.init_counts
+    }
+
+    /// Clears only the occupancy sentinel of every `desc`-sized `table` slot
+    /// whose sentinel word lies inside the dirty prefix `table[..dirty_words]`.
+    ///
+    /// Sound only for tables whose inserts overwrite the whole record and whose
+    /// readers skip vacant slots by sentinel alone. The stale non-sentinel words
+    /// left behind stay inside the caller's dirty high-water mark, so a later
+    /// layout that requires zeroed slots still clears them in full. Dirty words
+    /// are always initialized, so this never initializes storage.
+    pub(crate) fn clear_table_sentinels(&mut self, desc: &RecordDesc, dirty_words: usize) {
+        if dirty_words == 0 {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.init_counts.sentinel_clears += 1;
+        }
+        let off = self.layout.table_body_offset();
+        let end = (off + dirty_words.min(self.layout.table_words)).min(self.words.len());
+        let dirty = self.words.get_mut(off..end);
+        if let Some(tail) = dirty.and_then(|t| t.get_mut(desc.sentinel()..)) {
+            tail.iter_mut()
+                .step_by(desc.words().max(1))
+                .for_each(|w| *w = 0);
+        }
     }
 
     /// Consumes and clears the count of leading `table` words already present
-    /// in backing storage after a region reopen that require zeroing before
+    /// in backing storage after a region reopen that require clearing before
     /// probing.
     #[inline]
     pub(crate) fn take_table_dirty_words(&mut self) -> usize {
@@ -1253,7 +1368,7 @@ impl OwnerRegion {
     pub(crate) fn initialized_table_words(&self) -> usize {
         self.words
             .len()
-            .saturating_sub(self.layout.table_byte_offset() / 8)
+            .saturating_sub(self.layout.table_body_offset())
     }
 
     /// Ensures the leading [`OWNER_HDR_BYTES`] result header words exist and
@@ -1261,78 +1376,132 @@ impl OwnerRegion {
     #[inline]
     pub(crate) fn header_slice_mut(&mut self) -> &mut [u64] {
         let hdr_words = (OWNER_HDR_BYTES / 8).min(self.layout.result_words);
-        self.ensure_words_len(hdr_words);
-        &mut self.words[..hdr_words]
+        self.ensure_result_words(hdr_words);
+        &mut self.result[..hdr_words]
+    }
+
+    /// Initializes the `result` words a reduction emitting at most
+    /// `emit_words` record words may write: for runs, the run directory plus
+    /// `emit_words` past the `run_bytes` already emitted; for Top-K, the whole
+    /// bounded heap. Run capacity beyond that stays uninitialized, and the
+    /// exposed slice never ends before the true capacity a run reduction
+    /// could reach, so result exhaustion is detected exactly as before.
+    #[inline]
+    pub(crate) fn ensure_result_room(&mut self, run_bytes: u64, emit_words: usize) {
+        let target = if self.runs_result {
+            let run_words = usize::try_from(run_bytes).unwrap_or(usize::MAX) / 8;
+            (RUN_OFF / 8)
+                .saturating_add(run_words)
+                .saturating_add(emit_words)
+        } else {
+            self.layout.result_words
+        };
+        self.ensure_result_words(target);
+    }
+
+    /// Ensures `self.result` is initialized with zeros up to `target_words`
+    /// (clamped to [`RegionLayout::result_words`]).
+    #[inline]
+    fn ensure_result_words(&mut self, target_words: usize) {
+        let clamped = target_words.min(self.layout.result_words);
+        if self.result.len() < clamped {
+            #[cfg(test)]
+            {
+                self.init_counts.result_inits += 1;
+            }
+            self.result.resize(clamped, 0);
+        }
     }
 
     /// Ensures `self.words` is initialized with zeros up to `target_words`
-    /// (`<= self.layout.total_words()`).
+    /// (clamped to [`RegionLayout::body_words`]).
     #[inline]
-    fn ensure_words_len(&mut self, target_words: usize) {
-        let clamped = target_words.min(self.layout.total_words);
+    fn ensure_body_words(&mut self, target_words: usize) {
+        let clamped = target_words.min(self.layout.body_words());
         if self.words.len() < clamped {
+            #[cfg(test)]
+            {
+                self.init_counts.table_inits += 1;
+            }
             self.words.resize(clamped, 0);
         }
     }
 
-    /// Ensures the active Round-1 prefix (`result`, `marker`, `dense`, and
+    /// Ensures the active Round-1 body prefix (`marker`, `dense`, and
     /// `table_prefix_words` of `table`) is initialized and returns disjoint
     /// slices without zero-initializing unused `table` slack or `round2`.
+    ///
+    /// `result` is only its initialized prefix (at least the header): callers
+    /// emitting results first call [`Self::ensure_result_room`].
     #[inline]
     pub(crate) fn split_active_round1(&mut self, table_prefix_words: usize) -> OwnerSlices<'_> {
         let table_len = table_prefix_words.min(self.layout.table_words);
-        let prefix_end = self.layout.result_words
-            + self.layout.marker_words
-            + self.layout.dense_words
-            + table_len;
-        self.ensure_words_len(prefix_end);
-        let (result, rest) = self.words.split_at_mut(self.layout.result_words);
-        let (marker, rest) = rest.split_at_mut(self.layout.marker_words);
+        self.ensure_body_words(self.layout.table_body_offset() + table_len);
+        let (marker, rest) = self.words.split_at_mut(self.layout.marker_words);
         let (dense, rest) = rest.split_at_mut(self.layout.dense_words);
-        let table = &mut rest[..table_len];
         OwnerSlices {
-            result,
+            result: &mut self.result,
             round2: &mut [],
             dense,
             marker,
-            table,
+            table: &mut rest[..table_len],
         }
+    }
+
+    /// [`Self::split_active_round1`] for a `table_words` table followed by
+    /// `scratch_words` of count Top-K candidate scratch, both initialized and
+    /// exposed as one `table` slice of `table_words + scratch_words` words.
+    #[inline]
+    pub(crate) fn split_round1_with_scratch(
+        &mut self,
+        table_words: usize,
+        scratch_words: usize,
+    ) -> OwnerSlices<'_> {
+        let off = self.layout.table_body_offset();
+        self.ensure_body_words(off + table_words);
+        #[cfg(test)]
+        {
+            let end = off + (table_words + scratch_words).min(self.layout.table_words);
+            if self.words.len() < end {
+                self.init_counts.scratch_inits += 1;
+                self.words.resize(end, 0);
+            }
+        }
+        self.split_active_round1(table_words + scratch_words)
     }
 
     /// Ensures `round2` is initialized and returns a mutable slice to it.
     #[inline]
     pub(crate) fn round2_mut(&mut self) -> &mut [u64] {
-        self.ensure_words_len(self.layout.total_words);
-        let r2_off = self.layout.result_words
-            + self.layout.marker_words
-            + self.layout.dense_words
-            + self.layout.table_words;
+        self.ensure_body_words(self.layout.body_words());
+        let r2_off = self.layout.table_body_offset() + self.layout.table_words;
         &mut self.words[r2_off..r2_off + self.layout.round2_words]
     }
 
-    /// Ensures the full region is zero-initialized up to `total_words` and
-    /// splits [`Self::words`] into five disjoint slices in layout order
-    /// (`result`, `marker`, `dense`, `table`, `round2`).
+    /// Ensures the full region is zero-initialized and splits it into five
+    /// disjoint slices (`result`, `marker`, `dense`, `table`, `round2`).
     #[inline]
     pub(crate) fn split(&mut self) -> OwnerSlices<'_> {
-        self.ensure_words_len(self.layout.total_words);
-        let (result, rest) = self.words.split_at_mut(self.layout.result_words);
-        let (marker, rest) = rest.split_at_mut(self.layout.marker_words);
+        self.ensure_result_words(self.layout.result_words);
+        self.ensure_body_words(self.layout.body_words());
+        let (marker, rest) = self.words.split_at_mut(self.layout.marker_words);
         let (dense, rest) = rest.split_at_mut(self.layout.dense_words);
         let (table, rest) = rest.split_at_mut(self.layout.table_words);
-        let round2 = &mut rest[..self.layout.round2_words];
         OwnerSlices {
-            result,
-            round2,
+            result: &mut self.result,
+            round2: &mut rest[..self.layout.round2_words],
             dense,
             marker,
             table,
         }
     }
 
-    /// Reopens an existing [`OwnerRegion`] at `bytes` for `plan`, reusing its
-    /// backing `Vec<u64>` and initialized capacity when capacity permits, and
-    /// reallocating without copying stale data when growth is required.
+    /// Reopens an existing [`OwnerRegion`] at `bytes` for `plan`, reusing both
+    /// allocations and their initialized prefixes when capacity permits, and
+    /// reallocating both without copying stale data when growth is required.
+    ///
+    /// Zeroes only the result header and dense marker; every initialized
+    /// `table` word is reported dirty through [`Self::take_table_dirty_words`].
     ///
     /// # Errors
     ///
@@ -1345,49 +1514,57 @@ impl OwnerRegion {
         plan: &OwnerPlan,
     ) -> DataFusionResult<Self> {
         let new_layout = RegionLayout::try_new(bytes, plan)?;
-        let new_words = new_layout.total_words();
-        if new_words > self.words.capacity() {
+        if new_layout.result_words > self.result.capacity()
+            || new_layout.body_words() > self.words.capacity()
+        {
             // Release stale backing storage before growing so allocation never
             // copies discarded words via `realloc`.
-            self.words = Vec::new();
-            self.words = alloc_exact_region_words(&mut self.reservation, new_words)?;
+            (self.result, self.words) = (Vec::new(), Vec::new());
+            (self.result, self.words) = alloc_region_storage(&mut self.reservation, &new_layout)?;
+            #[cfg(test)]
+            {
+                self.init_counts.reopen_grows += 1;
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.init_counts.reopen_reuses += 1;
+            }
         }
+        self.result.truncate(new_layout.result_words);
+        self.words.truncate(new_layout.body_words());
         let hdr_words = (OWNER_HDR_BYTES / 8).min(new_layout.result_words);
-        if self.words.len() < hdr_words {
-            self.words.resize(hdr_words, 0);
+        if self.result.len() < hdr_words {
+            self.result.resize(hdr_words, 0);
         }
-        self.words[..hdr_words].fill(0);
-        let marker_off = new_layout.result_words;
-        let marker_end = marker_off + new_layout.marker_words;
-        if new_layout.marker_words > 0 && self.words.len() >= marker_end {
-            self.words[marker_off..marker_end].fill(0);
+        self.result[..hdr_words].fill(0);
+        if let Some(marker) = self.words.get_mut(..new_layout.marker_words) {
+            marker.fill(0);
         }
-        let table_off_words = new_layout.table_byte_offset() / 8;
-        self.table_dirty_words = self.words.len().saturating_sub(table_off_words);
+        self.table_dirty_words = self
+            .words
+            .len()
+            .saturating_sub(new_layout.table_body_offset());
         self.layout = new_layout;
+        self.runs_result = matches!(plan.result, ResultForm::Runs);
         Ok(self)
     }
 
-    /// Copies the active `used_words` prefix into a compact [`OwnedOutput`]
-    /// governed by `out_reservation`, returning the large [`OwnerRegion`] intact
-    /// for subsequent partition batches.
+    /// Copies the active `used_words` result prefix into a compact
+    /// [`OwnedOutput`] governed by `out_reservation`, returning the large
+    /// [`OwnerRegion`] intact for subsequent partition batches.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if `used_words` exceeds layout total length,
+    /// Returns [`DataFusionError`] if `used_words` exceeds result capacity,
     /// `out_reservation` refuses growth, or allocation fails.
     pub(crate) fn clone_compact_output_and_keep(
         &mut self,
         used_words: usize,
         mut out_reservation: TrackedReservation,
     ) -> DataFusionResult<OwnedOutput> {
-        if used_words > self.layout.total_words {
-            return Err(DataFusionError::Plan(format!(
-                "used_words ({used_words}) exceeds region length ({})",
-                self.layout.total_words
-            )));
-        }
-        self.ensure_words_len(used_words);
+        self.check_used_words(used_words)?;
+        self.ensure_result_words(used_words);
         let out_bytes = used_words.checked_mul(8).ok_or_else(overflow_err)?;
         out_reservation.try_grow_to(out_bytes)?;
         let mut words = Vec::new();
@@ -1401,7 +1578,7 @@ impl OwnerRegion {
                 out_reservation.reserved()
             )));
         }
-        words.extend_from_slice(&self.words[..used_words]);
+        words.extend_from_slice(&self.result[..used_words]);
         Ok(OwnedOutput {
             words,
             used_words,
@@ -1409,27 +1586,39 @@ impl OwnerRegion {
         })
     }
 
-    /// Transfers ownership of the backing allocation and its unshrunk
-    /// [`TrackedReservation`] into an [`OwnedOutput`] covering `used_words`.
+    /// Transfers ownership of the `result` allocation and the region's
+    /// unshrunk [`TrackedReservation`] into an [`OwnedOutput`] covering
+    /// `used_words`, releasing the body storage.
     ///
-    /// Never shrinks accounting while the underlying `Vec` capacity stays live.
+    /// Never shrinks accounting while the result capacity stays live.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Plan`] if `used_words` exceeds layout total length.
+    /// Returns [`DataFusionError::Plan`] if `used_words` exceeds result capacity.
     pub(crate) fn into_output(mut self, used_words: usize) -> DataFusionResult<OwnedOutput> {
-        if used_words > self.layout.total_words {
-            return Err(DataFusionError::Plan(format!(
-                "used_words ({used_words}) exceeds region length ({})",
-                self.layout.total_words
-            )));
-        }
-        self.ensure_words_len(used_words);
+        self.check_used_words(used_words)?;
+        self.ensure_result_words(used_words);
         Ok(OwnedOutput {
-            words: self.words,
+            words: self.result,
             used_words,
             reservation: self.reservation,
         })
+    }
+
+    /// Rejects an output prefix longer than the `result` capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if `used_words` exceeds
+    /// [`RegionLayout::result_words`].
+    fn check_used_words(&self, used_words: usize) -> DataFusionResult<()> {
+        if used_words > self.layout.result_words {
+            return Err(DataFusionError::Plan(format!(
+                "used_words ({used_words}) exceeds result capacity ({})",
+                self.layout.result_words
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -2102,6 +2291,8 @@ mod execution_sizing_tests {
         assert_eq!(run(1, &test_topk_plan(20_000), 2, 1_000, 20_999), 32);
         let grown = reusable.as_ref().expect("reused");
         assert!(grown.words.capacity() * 8 > cap_before && grown.reserved_bytes() > 32 << 10);
+        let c = grown.init_counts();
+        assert!(c.sentinel_clears > 0 && c.reopen_grows > 0, "{c:?}");
         drop(reusable);
         assert_eq!(pool.reserved(), 0);
     }

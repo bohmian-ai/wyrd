@@ -1548,13 +1548,13 @@ struct PreparedDictCodes {
     /// Set once an admission is refused; the mapping then only serves lookups: no
     /// sparse, class, or dense writes and no promotion.
     frozen: bool,
-    /// Observed `(hits, misses)` since caching began; drives promotion.
-    reuse: (u64, u64),
+    /// Prepared-entry hits observed since caching began; drives promotion.
+    hits: u64,
 }
 
 impl PreparedDictCodes {
-    /// Looks up `code`'s prepared entry: one dense load once promoted, else one map probe.
-    #[inline]
+    /// Test hook looking up `code`'s prepared entry in the dense array once promoted, else the map.
+    #[cfg(test)]
     fn get(&self, code: u32) -> Option<DerivedCodeCacheEntry> {
         let slot = if self.dense.is_empty() { *self.sparse.get(&code)? } else { *self.dense.get(code as usize)? };
         (slot.predicate_pass != 0).then_some(slot)
@@ -1620,16 +1620,20 @@ impl PreparedDictCodes {
         }
     }
 
-    /// Promotes the sparse entries to a dense `dict_len`-entry array once observed reuse
-    /// (`hits >= misses`, `hits >= dict_len / 8`) and distinct-code coverage (the mapping
-    /// already holds an eighth of the dense bytes, reachable under the sparse cap) justify
-    /// it and `budget` admits the peak (map plus array); a refusal freezes the map lookup-only.
-    /// A recurring small subset of a large dictionary therefore stays sparse.
+    /// Promotes the sparse entries to a dense `dict_len`-entry array once distinct-code
+    /// coverage (the mapping holds an eighth of the dense bytes, reachable under the sparse
+    /// cap) and observed reuse (every prepared code hit again on average, and at least
+    /// `dict_len / 8` hits) justify it and `budget` admits the peak (map plus array); a
+    /// refusal freezes the map lookup-only. Misses never veto: past the sparse cap they are
+    /// codes the cap kept unprepared, which only the dense array can prepare. A recurring
+    /// small subset of a large dictionary lacks coverage and stays sparse; one-touch codes
+    /// lack reuse.
     #[cold]
     fn promote_if_reused(&mut self, budget: &mut DerivedCacheBudget, inactive: &mut HashMap<DictCacheKey, Self>) {
-        let ((hits, misses), dict_len) = (self.reuse, self.dict_len);
+        let (hits, dict_len) = (self.hits, self.dict_len);
         let covered = self.map_bytes().saturating_mul(8) >= self.dense_bytes();
-        if self.frozen || !self.dense.is_empty() || !covered || hits < misses.max(1) || hits.saturating_mul(8) < dict_len as u64 {
+        let reused = hits >= (self.sparse.len() as u64).max(1) && hits.saturating_mul(8) >= dict_len as u64;
+        if self.frozen || !self.dense.is_empty() || !covered || !reused {
             return;
         }
         let mut dense = Vec::new();
@@ -1902,37 +1906,19 @@ impl crate::oracle::engine::t1::BlockSink for CacheYieldingSink<'_> {
 
 /// Records `code`'s prepared `entry` into the active mapping, if any.
 #[inline]
-fn cache_insert_active(active: &mut Option<ActiveDictCacheHandle<'_>>, code: u32, entry: DerivedCodeCacheEntry) {
-    if let Some(h) = active.as_mut() {
+fn cache_insert_active(active: Option<&mut ActiveDictCacheHandle<'_>>, code: u32, entry: DerivedCodeCacheEntry) {
+    if let Some(h) = active {
         h.table.insert(code, entry, h.budget, h.inactive);
     }
 }
 
-/// Arguments for [`fold_borrowed_miss_code`].
-struct BorrowedMissArgs<'a> {
-    dict_slice: &'a DictValuesSlice,
-    has_newline: bool,
-    col_name: &'a str,
-    pred: Option<&'a Arc<dyn PhysicalExpr>>,
-    fast_pred: Option<InlineStrPredFast>,
-    shape: (&'a EngineCountWalkLayout, bool, bool),
-    code: u32,
-    count: u64,
-    opt_orig: Option<&'a [u8]>,
-    fc_scratch: &'a mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    prev_prefix_fp: &'a mut Option<[u64; 2]>,
-    source_nulls: &'a mut u64,
-}
-
-/// Populates `active_cache` for a valid cache-miss `code` of derived-image `class`
-/// (the carried run's class after the fold proved byte equality) when caching is enabled.
+/// Prepares valid `code` of derived-image `class` (the carried run's class after the fold
+/// proved byte equality) into the active mapping, if any.
 #[inline]
-fn cache_miss_valid(active_cache: &mut Option<ActiveDictCacheHandle<'_>>, fp: [u64; 2], (code, class): (u32, u32), code_len: u64) {
-    if active_cache.is_some()
-        && let Ok(orig_len_u32) = u32::try_from(code_len)
-    {
+fn cache_miss_valid(active: Option<&mut ActiveDictCacheHandle<'_>>, fp: [u64; 2], (code, class): (u32, u32), code_len: u64) {
+    if let Ok(orig_len_u32) = u32::try_from(code_len) {
         let entry = DerivedCodeCacheEntry { fp, orig_len_u32, rep_code: class, predicate_pass: DerivedCodeCacheEntry::STATE_VALID };
-        cache_insert_active(active_cache, code, entry);
+        cache_insert_active(active, code, entry);
     }
 }
 
@@ -1963,110 +1949,128 @@ fn bind_canonical_class(
     Ok(())
 }
 
-/// Evaluates one cache-miss dictionary code on borrowed bytes, fusing consecutive
-/// prefix-matched rows directly into the active carried run and, when `active_cache`
-/// is enabled, preparing the code once with the carried run's class after the fold
-/// has proven their derived bytes equal (a fresh run first binds its canonical class).
-///
-/// # Errors
-/// Returns [`DataFusionError::Execution`] on invalid UTF-8 for `char_length`, propagates
-/// dictionary decode errors, or [`DataFusionError::ResourcesExhausted`] on refused admission.
-#[inline]
-fn fold_borrowed_miss_code(
-    chunk_scratch: &mut CountWalkChunkScratch,
-    active_cache: &mut Option<ActiveDictCacheHandle<'_>>,
-    args: BorrowedMissArgs<'_>,
-) -> DataFusionResult<()> {
-    use crate::oracle::engine::key::fp128_bytes;
-    use crate::oracle::vortex_engine::dict_eval::compact::matches_prev_prefix;
-    use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
-
-    let (lay, _, _) = args.shape;
-    let pred_pass = if let Some(fp) = args.fast_pred {
-        fp.eval(args.opt_orig)
-    } else if let Some(p) = args.pred {
-        eval_inline_str_pred_value(p, args.col_name, args.opt_orig).unwrap_or(false)
-    } else {
-        true
-    };
-    if !pred_pass {
-        *args.prev_prefix_fp = None;
-        let entry = DerivedCodeCacheEntry { predicate_pass: DerivedCodeCacheEntry::STATE_FILTERED, ..DerivedCodeCacheEntry::EMPTY };
-        cache_insert_active(active_cache, args.code, entry);
-        return Ok(());
-    }
-    let Some(orig) = args.opt_orig else {
-        *args.prev_prefix_fp = None;
-        *args.source_nulls = args.source_nulls.saturating_add(args.count);
-        let entry = DerivedCodeCacheEntry { predicate_pass: DerivedCodeCacheEntry::STATE_NULL, ..DerivedCodeCacheEntry::EMPTY };
-        cache_insert_active(active_cache, args.code, entry);
-        return Ok(());
-    };
-    let code_len = measure_fallback_row_len(orig, lay)?;
-    let (derived, fp) = if let Some(p) = lay.native_prefix_pattern {
-        if let Some(prev_fp) = *args.prev_prefix_fp
-            && chunk_scratch.carried.active
-            && chunk_scratch.carried.bytes_resolved
-            && chunk_scratch.carried.fp == prev_fp
-            && matches_prev_prefix(orig, &chunk_scratch.prefix_buf, args.has_newline)
-        {
-            chunk_scratch.fold_into_carried_matched(args.shape, args.code, args.count, code_len, orig)?;
-            cache_miss_valid(active_cache, prev_fp, (args.code, chunk_scratch.carried.class), code_len);
-            return Ok(());
-        }
-        let (d, matched) = extract_prefix_delim_bytes(orig, p, args.has_newline);
-        let fp = fp128_bytes(d);
-        if let Some((_, sp)) = matched
-            && sp < 512
-        {
-            chunk_scratch.store_prev_prefix(&orig[..=sp])?;
-            *args.prev_prefix_fp = Some(fp);
-        } else {
-            *args.prev_prefix_fp = None;
-        }
-        (d, fp)
-    } else {
-        *args.prev_prefix_fp = None;
-        (orig, fp128_bytes(orig))
-    };
-    let mut ctx = BorrowedDerivedCtx {
-        dict_slice: args.dict_slice,
-        fc_scratch: args.fc_scratch,
-        pattern: lay.native_prefix_pattern,
-        check_tail_newline: args.has_newline,
-    };
-    let row = (args.code, args.count, code_len);
-    chunk_scratch.fold_or_carry_derived_with_ctx(args.shape, row, fp, orig, derived, Some(&mut ctx))?;
-    if chunk_scratch.carried.rep_code == args.code
-        && !needs_orig_extrema(args.shape)
-        && let Some(h) = active_cache.as_mut()
-    {
-        bind_canonical_class(&mut chunk_scratch.carried, h, &mut ctx)?;
-    }
-    cache_miss_valid(active_cache, fp, (args.code, chunk_scratch.carried.class), code_len);
-    Ok(())
+/// One borrowed live-code walk of a dictionary chunk: the chunk's fixed dictionary,
+/// predicate, and layout shape, the worker scratch its runs fold into, and the walk's
+/// running prefix-match and source-NULL state. The caller picks the walk path
+/// (dense-prepared, sparse-prepared, or unprepared) once per chunk.
+struct BorrowedCodeWalk<'a> {
+    /// Bucket table and carried run every code folds into.
+    scratch: &'a mut CountWalkChunkScratch,
+    /// Source dictionary of the chunk's codes.
+    dict_slice: &'a DictValuesSlice,
+    /// Whether entries may end in `\n`, which prefix extraction must honor.
+    has_newline: bool,
+    /// Name of the predicate's single column.
+    col_name: &'a str,
+    /// Inline single-column predicate evaluated on unprepared codes.
+    pred: Option<&'a Arc<dyn PhysicalExpr>>,
+    /// Compiled form of `pred` when it is a recognized emptiness or nullability test.
+    fast_pred: Option<InlineStrPredFast>,
+    /// Layout, dictionary sortedness, and derived-key presence.
+    shape: (&'a EngineCountWalkLayout, bool, bool),
+    /// Front-coded block resolution scratch.
+    fc_scratch: &'a mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
+    /// Copy buffer for front-coded entry bytes of unprepared codes.
+    miss_buf: &'a mut Vec<u8>,
+    /// Reservation charged for `miss_buf` growth.
+    derived_res: &'a mut FusedReservation,
+    /// Derived fingerprint of the previous code while its matched prefix sits in
+    /// `scratch.prefix_buf`, so the next code may fold by prefix comparison alone.
+    prev_prefix_fp: Option<[u64; 2]>,
+    /// Rows of NULL entries seen, routed to the null group once per chunk.
+    source_nulls: u64,
 }
 
-/// Folds `(code, count)` using a cached sparse derived entry without reading
-/// original dictionary bytes unless exact collision confirmation or unsorted
-/// representative MIN/MAX comparison with a different code requires them.
-fn try_fold_cached_derived_code(
-    slot: DerivedCodeCacheEntry,
-    chunk_scratch: &mut CountWalkChunkScratch,
-    ctx: &mut BorrowedDerivedCtx<'_>,
-    shape: (&EngineCountWalkLayout, bool, bool),
-    (code, count): (u32, u64),
-    source_nulls: &mut u64,
-) -> DataFusionResult<()> {
-    match slot.predicate_pass {
-        DerivedCodeCacheEntry::STATE_NULL => {
-            *source_nulls = source_nulls.saturating_add(count);
-            Ok(())
+impl BorrowedCodeWalk<'_> {
+    /// Folds `(code, count)` from its prepared `slot` without original bytes, which are
+    /// read lazily only for exact collision confirmation or unsorted `MIN`/`MAX` selection.
+    ///
+    /// # Errors
+    /// Propagates dictionary resolution or bucket/arena admission errors.
+    #[inline]
+    fn fold_prepared(&mut self, slot: DerivedCodeCacheEntry, code: u32, count: u64) -> DataFusionResult<()> {
+        self.prev_prefix_fp = None;
+        match slot.predicate_pass {
+            DerivedCodeCacheEntry::STATE_NULL => self.source_nulls = self.source_nulls.saturating_add(count),
+            DerivedCodeCacheEntry::STATE_VALID => {
+                let pattern = self.shape.0.native_prefix_pattern;
+                let mut ctx = BorrowedDerivedCtx { dict_slice: self.dict_slice, fc_scratch: &mut *self.fc_scratch, pattern, check_tail_newline: self.has_newline };
+                let row = (code, count, u64::from(slot.orig_len_u32));
+                self.scratch.fold_or_carry_cached(self.shape, row, (slot.fp, slot.rep_code), &mut ctx)?;
+            }
+            _ => {}
         }
-        DerivedCodeCacheEntry::STATE_VALID => {
-            chunk_scratch.fold_or_carry_cached(shape, (code, count, u64::from(slot.orig_len_u32)), (slot.fp, slot.rep_code), ctx)
+        Ok(())
+    }
+
+    /// Resolves unprepared `code`'s original bytes and evaluates its predicate, length, and
+    /// derived key on them, fusing a prefix-matched successor straight into the carried run;
+    /// given `cache`, prepares the code once with the carried run's class after the fold
+    /// proved their derived bytes equal (a fresh run first binds its canonical class).
+    ///
+    /// # Errors
+    /// Returns [`DataFusionError::Execution`] on invalid UTF-8 for `char_length`, propagates
+    /// dictionary decode errors, or [`DataFusionError::ResourcesExhausted`] on refused admission.
+    fn fold_unprepared(&mut self, mut cache: Option<&mut ActiveDictCacheHandle<'_>>, code: u32, count: u64) -> DataFusionResult<()> {
+        use crate::oracle::engine::key::fp128_bytes;
+        use crate::oracle::vortex_engine::dict_eval::compact::matches_prev_prefix;
+        use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
+
+        let opt_orig = resolve_dict_code_opt_bytes_opt(self.dict_slice, code, self.miss_buf, self.fc_scratch, Some(&mut *self.derived_res))?;
+        let lay = self.shape.0;
+        let pred_pass = match (self.fast_pred, self.pred) {
+            (Some(fast), _) => fast.eval(opt_orig),
+            (None, Some(p)) => eval_inline_str_pred_value(p, self.col_name, opt_orig).unwrap_or(false),
+            (None, None) => true,
+        };
+        let Some(orig) = opt_orig.filter(|_| pred_pass) else {
+            self.prev_prefix_fp = None;
+            let predicate_pass = if pred_pass {
+                self.source_nulls = self.source_nulls.saturating_add(count);
+                DerivedCodeCacheEntry::STATE_NULL
+            } else {
+                DerivedCodeCacheEntry::STATE_FILTERED
+            };
+            cache_insert_active(cache, code, DerivedCodeCacheEntry { predicate_pass, ..DerivedCodeCacheEntry::EMPTY });
+            return Ok(());
+        };
+        let code_len = measure_fallback_row_len(orig, lay)?;
+        let (derived, fp) = if let Some(p) = lay.native_prefix_pattern {
+            let carried = &self.scratch.carried;
+            if let Some(prev_fp) = self.prev_prefix_fp
+                && carried.active
+                && carried.bytes_resolved
+                && carried.fp == prev_fp
+                && matches_prev_prefix(orig, &self.scratch.prefix_buf, self.has_newline)
+            {
+                self.scratch.fold_into_carried_matched(self.shape, code, count, code_len, orig)?;
+                cache_miss_valid(cache, prev_fp, (code, self.scratch.carried.class), code_len);
+                return Ok(());
+            }
+            let (d, matched) = extract_prefix_delim_bytes(orig, p, self.has_newline);
+            let fp = fp128_bytes(d);
+            self.prev_prefix_fp = None;
+            if let Some((_, sp)) = matched
+                && sp < 512
+            {
+                self.scratch.store_prev_prefix(&orig[..=sp])?;
+                self.prev_prefix_fp = Some(fp);
+            }
+            (d, fp)
+        } else {
+            self.prev_prefix_fp = None;
+            (orig, fp128_bytes(orig))
+        };
+        let mut ctx = BorrowedDerivedCtx { dict_slice: self.dict_slice, fc_scratch: &mut *self.fc_scratch, pattern: lay.native_prefix_pattern, check_tail_newline: self.has_newline };
+        self.scratch.fold_or_carry_derived_with_ctx(self.shape, (code, count, code_len), fp, orig, derived, Some(&mut ctx))?;
+        if self.scratch.carried.rep_code == code
+            && !needs_orig_extrema(self.shape)
+            && let Some(h) = cache.as_deref_mut()
+        {
+            bind_canonical_class(&mut self.scratch.carried, h, &mut ctx)?;
         }
-        _ => Ok(()),
+        cache_miss_valid(cache, fp, (code, self.scratch.carried.class), code_len);
+        Ok(())
     }
 }
 

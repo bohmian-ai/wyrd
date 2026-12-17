@@ -1023,6 +1023,12 @@ fn dual_trace_owner_bindings_switch_and_independent_reopen() {
                 .expect("row 5 b1 output"),
             None
         );
+        assert!(
+            reopened_1
+                .endpoint(6, LogicalField::Output)
+                .expect("row 6 b1 output")
+                .is_some()
+        );
         assert_occurrences_multiset(
             reopened_1.occurrences(&mut reader).expect("occs 1"),
             &fixture.expected_b1,
@@ -1044,6 +1050,12 @@ fn dual_trace_owner_bindings_switch_and_independent_reopen() {
                 .endpoint(6, LogicalField::Output)
                 .expect("row 6 b2 output"),
             None
+        );
+        assert!(
+            reopened_2
+                .endpoint(5, LogicalField::Output)
+                .expect("row 5 b2 output")
+                .is_some()
         );
         assert_occurrences_multiset(
             reopened_2.occurrences(&mut reader).expect("occs 2"),

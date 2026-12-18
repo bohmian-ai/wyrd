@@ -6,6 +6,7 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
@@ -874,10 +875,7 @@ impl OwnerExec<'_> {
 
         if filled {
             if state.should_reread() {
-                let reread_state = state.into_reread();
-                if table_cap_for(reread_state.groups, fit).unwrap_or(cap) > cap {
-                    return self.fold_sub_ordinary(plan, reread_state, desc, input, target);
-                }
+                return self.fold_sub_ordinary(plan, state.into_reread(), desc, input, target);
             }
             if state.next_used_bits(plan.pbits) > MAX_ROUTE_BITS {
                 self.last_failure = Some(OwnerFailureKind::TableSaturated);
@@ -1739,10 +1737,7 @@ impl OwnerExec<'_> {
 
         if filled {
             if state.should_reread() {
-                let reread_state = state.into_reread();
-                if table_cap_for(reread_state.groups, fit).unwrap_or(cap) > cap {
-                    return self.fold_round2_sub(reread_state, r2_pbits, plan, acc_desc);
-                }
+                return self.fold_round2_sub(state.into_reread(), r2_pbits, plan, acc_desc);
             }
             if state.next_used_bits(r2_pbits) > MAX_ROUTE_BITS {
                 self.last_failure = Some(OwnerFailureKind::TableSaturated);
@@ -1873,6 +1868,12 @@ impl DenseIdentProbe<'_> {
     }
 }
 
+/// Process-wide count of owner saturation retries: a filled table sized
+/// below its estimate (`groups < est`) rereading its partition at the same
+/// depth with `groups = est`. Diagnostics read it to see how often group
+/// estimates undersize owner tables; it never affects a fold.
+pub(crate) static TABLE_RETRIES: AtomicU64 = AtomicU64::new(0);
+
 /// Recursive partition/sub-partition state bundled to keep fold calls concise.
 #[derive(Clone, Copy)]
 struct SubState {
@@ -1907,14 +1908,20 @@ impl SubState {
         (pbits as u32) + ((self.depth as u32) + 1) * super::key::SUB_SPLIT_BITS
     }
 
-    /// Returns `true` when an underestimated initial table (`groups < est`) is
-    /// eligible for one same-depth reread at `groups = est`.
+    /// Returns `true` when a filled table was sized below the estimate
+    /// (`groups < est`), so the node rereads once at the same depth with
+    /// `groups = est` before splitting, even when grant clamping yields the
+    /// same capacity in Round 1 or Round 2. The reread sets `groups = est`,
+    /// so it never retries again.
     const fn should_reread(self) -> bool {
-        self.groups < self.est && self.reread == 0
+        self.groups < self.est
     }
 
-    /// Promotes `self` into its single same-depth reread (`reread = 1`, `groups = est`).
-    const fn into_reread(self) -> Self {
+    /// Promotes `self` into its single same-depth reread (`reread = 1`,
+    /// `groups = est`), counting the retry in [`TABLE_RETRIES`]. Call it only
+    /// when the reread runs.
+    fn into_reread(self) -> Self {
+        TABLE_RETRIES.fetch_add(1, Ordering::Relaxed);
         Self {
             reread: 1,
             groups: self.est,

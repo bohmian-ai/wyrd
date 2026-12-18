@@ -1,15 +1,30 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow::array::{ArrayRef, Float64Array, UInt64Array};
 use arrow::datatypes::DataType;
+use arrow::record_batch::RecordBatch;
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::prelude::SessionContext;
 
 use super::*;
-use crate::oracle::engine::owner::fold_one_round_with_recovery_observed;
-use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, ResultForm, TABLE_HDR_BYTES};
+use crate::oracle::engine::owner::{
+    OwnerFold, TABLE_RETRIES, fill_threshold, fold_one_round_with_recovery,
+    fold_one_round_with_recovery_observed,
+};
+use crate::oracle::engine::probe::{
+    CountCandidates, FUSED_KERNELS, HitLayout, KernelId, TableProbe,
+};
+use crate::oracle::engine::region::{
+    GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm, TABLE_HDR_BYTES,
+};
 use crate::oracle::engine::t1::{MachineFacts, PARTITION_WIDE_MIN_BITS, T1, T1Plan};
-use crate::oracle::engine::{FoldDesc, SlotKind};
+use crate::oracle::engine::topk::CancelFlag;
+use crate::oracle::engine::{FoldDesc, SlotKind, fold_record};
 use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
 
 /// Where a fixture worker's records end up after ingest.
@@ -31,9 +46,34 @@ const PARTS: u32 = 16;
 /// so no fixture `T1` turns to bypass and drains its live slots.
 const KEYS: u64 = 3_000;
 
+/// Mixing multiplier spreading fixture keys over every partition.
+const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// A fixture key pushed thousands of extra times to skew one partition.
+const HEAVY: u64 = 5_u64.wrapping_mul(MIX);
+
 /// `KEYS` mixed keys, each pushed `reps` times in a row.
 fn keys(reps: u64) -> impl Iterator<Item = u64> {
-    (0..reps * KEYS).map(move |i| (i / reps).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    (0..reps * KEYS).map(move |i| (i / reps).wrapping_mul(MIX))
+}
+
+/// `[key; kw][COUNT = 1]` rows for `keys`, deriving each further key word
+/// from the first so word `0` alone identifies a key.
+fn counted(kw: usize, keys: impl Iterator<Item = u64>) -> impl Iterator<Item = Vec<u64>> {
+    keys.map(move |k| {
+        std::iter::successors(Some(k), |w| Some(w.rotate_left(7)))
+            .take(kw)
+            .chain([1])
+            .collect()
+    })
+}
+
+/// Exact per-key multiplicity of `keys`.
+fn tally(keys: impl Iterator<Item = u64>) -> BTreeMap<u64, u64> {
+    keys.fold(BTreeMap::new(), |mut m, k| {
+        *m.entry(k).or_insert(0) += 1;
+        m
+    })
 }
 
 /// `[key, COUNT(*)]` record layout.
@@ -45,7 +85,7 @@ fn count_desc() -> DataFusionResult<RecordDesc> {
     RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false)
 }
 
-/// Pushes `keys` (each counted once) into a fresh worker `T1` of
+/// Pushes `rows` into a fresh worker `T1` of
 /// `storage_bytes` opened under `plan` (which must pin its partition bits,
 /// as phase plans do), drains and flushes everything when
 /// `mode` is [`Residency::Spilled`], and retains the worker's partitions.
@@ -61,7 +101,7 @@ fn ingest_with(
     pool: &Arc<dyn MemoryPool>,
     (desc, plan): (&RecordDesc, T1Plan),
     storage_bytes: usize,
-    keys: impl Iterator<Item = u64>,
+    rows: impl Iterator<Item = Vec<u64>>,
     mode: Residency,
 ) -> DataFusionResult<WorkerPartitions> {
     let mut res = TrackedReservation::new("t1", pool);
@@ -72,8 +112,8 @@ fn ingest_with(
     let pinned = plan.pinned_partition_bits.map(|b| 1_usize << b);
     assert_eq!(Some(parts), pinned, "workers share pinned fanout");
     let mut store = BlockStore::new(parts, desc.words(), TrackedReservation::new("bs", pool))?;
-    for k in keys {
-        t1.push(&[k, 1], &mut store)?;
+    for row in rows {
+        t1.push(&row, &mut store)?;
     }
     if mode == Residency::Spilled {
         t1.flush_and_drain(&mut store)?;
@@ -101,7 +141,7 @@ fn ingest(
     pool: &Arc<dyn MemoryPool>,
     desc: &RecordDesc,
     storage_bytes: usize,
-    keys: impl Iterator<Item = u64>,
+    rows: impl Iterator<Item = Vec<u64>>,
     mode: Residency,
 ) -> DataFusionResult<WorkerPartitions> {
     let plan = T1Plan {
@@ -111,9 +151,9 @@ fn ingest(
         table_request_override: Some(1_024 * desc.bytes()),
         ..T1Plan::default()
     };
-    let mut keys = keys.peekable();
-    let pushed = keys.peek().is_some();
-    let worker = ingest_with(pool, (desc, plan), storage_bytes, keys, mode)?;
+    let mut rows = rows.peekable();
+    let pushed = rows.peek().is_some();
+    let worker = ingest_with(pool, (desc, plan), storage_bytes, rows, mode)?;
     let spilled = (0..PARTS).any(|p| worker.store.estimated_records(p) > 0);
     let (chains, slots) = worker
         .resident
@@ -132,7 +172,8 @@ fn ingest(
     Ok(worker)
 }
 
-/// Sums every visited record's count by key, asserting a partition holding
+/// Sums every visited record's trailing count by its first key word,
+/// asserting a partition holding
 /// records never estimates `0` (owners skip zero-estimate partitions).
 ///
 /// # Errors
@@ -144,11 +185,12 @@ fn ingest(
 /// Panics if a non-empty partition estimates `0`.
 fn fold_counts(input: &EnginePartitionInput<'_>) -> DataFusionResult<BTreeMap<u64, u64>> {
     let mut counts = BTreeMap::new();
+    let w = input.desc.words();
     for p in 0..PARTS {
         let mut visited = 0;
         input.visit_partition(p, &mut |block| {
-            for rec in block.as_chunks::<2>().0 {
-                *counts.entry(rec[0]).or_insert(0) += rec[1];
+            for rec in block.chunks_exact(w) {
+                *counts.entry(rec[0]).or_insert(0) += rec[w - 1];
                 visited += 1;
             }
             Ok(ControlFlow::Continue(()))
@@ -161,9 +203,56 @@ fn fold_counts(input: &EnginePartitionInput<'_>) -> DataFusionResult<BTreeMap<u6
     Ok(counts)
 }
 
-/// Resident-only, mixed, and spilled-only workers, alone and combined,
-/// fold to the same exact per-key counts: no record is lost or duplicated
-/// across the store, resident chains, and live table slots.
+/// Resident-only, mixed, and fully spilled workers of narrow and wide
+/// records, with one heavily repeated key, read and owner-fold to the same
+/// exact per-key counts alone and combined: no record is lost or
+/// duplicated across the store, resident chains, and live table slots.
+///
+/// # Errors
+///
+/// Propagates a failed descriptor, ingest, visit, or fold.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn reset_1c_resident_mixed_spill_equivalence() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let cancel = CancellationToken::new();
+    let skewed = || keys(3).chain(std::iter::repeat_n(HEAVY, 5_000));
+    let expected = tally(skewed());
+    let tripled: BTreeMap<u64, u64> = expected.iter().map(|(&k, &c)| (k, 3 * c)).collect();
+    for kw in [1, 3] {
+        let desc = RecordDesc::try_new(kw, 1, &[SlotKind::Count], Some(0), false)?;
+        let plan = count_owner_plan(&desc, 4, 16);
+        let small = 2_048 * desc.bytes();
+        let mut all = Vec::new();
+        for (mode, bytes) in [
+            (Residency::Resident, 8 << 20),
+            (Residency::Mixed, small),
+            (Residency::Spilled, small),
+        ] {
+            let one = [ingest(&pool, &desc, bytes, counted(kw, skewed()), mode)?];
+            let input = EnginePartitionInput::new(&one, &desc, &cancel);
+            assert_eq!(fold_counts(&input)?, expected, "kw={kw} {mode:?}");
+            let folded = last_words(&owner_fold(&plan, &input, &pool)?.0);
+            assert_eq!(folded, expected, "kw={kw} {mode:?} owner");
+            all.extend(one);
+        }
+        let input = EnginePartitionInput::new(&all, &desc, &cancel);
+        assert_eq!(fold_counts(&input)?, tripled, "kw={kw}");
+        let folded = last_words(&owner_fold(&plan, &input, &pool)?.0);
+        assert_eq!(folded, tripled, "kw={kw} owner");
+    }
+    assert_eq!(pool.reserved(), 0, "every T1 and store charge released");
+    Ok(())
+}
+
+/// Retention drains nothing: every record a resident or mixed worker kept
+/// in `T1` storage is lent to the owner in place, so the visited bytes
+/// outside `T1` storage are exactly the blocks pool pressure spilled during
+/// ingest, a resident-only worker spilled none, and the eligible
+/// terminal-copy bytes are zero.
 ///
 /// # Errors
 ///
@@ -173,30 +262,43 @@ fn fold_counts(input: &EnginePartitionInput<'_>) -> DataFusionResult<BTreeMap<u6
 ///
 /// Panics if an assertion does not hold.
 #[test]
-fn resident_mixed_and_spilled_workers_fold_identical_counts() -> DataFusionResult<()> {
+fn reset_1c_terminal_copy_budget() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = count_desc()?;
     let cancel = CancellationToken::new();
-    let expected: BTreeMap<u64, u64> = keys(3).fold(BTreeMap::new(), |mut m, k| {
-        *m.entry(k).or_insert(0) += 1;
-        m
-    });
-    let mut all = Vec::new();
-    for (mode, bytes) in [
-        (Residency::Resident, 8 << 20),
-        (Residency::Mixed, 32 << 10),
-        (Residency::Spilled, 32 << 10),
-    ] {
-        let one = [ingest(&pool, &desc, bytes, keys(3), mode)?];
+    let rec_bytes = desc.bytes() as u64;
+    for (mode, bytes) in [(Residency::Resident, 8 << 20), (Residency::Mixed, 32 << 10)] {
+        let one = [ingest(&pool, &desc, bytes, counted(1, keys(2)), mode)?];
+        let worker = &one[0];
+        let spilled: u64 = (0..PARTS)
+            .map(|p| worker.store.estimated_records(p) as u64 * rec_bytes)
+            .sum();
+        let t1 = worker
+            .resident
+            .as_ref()
+            .map(|r| r.storage.buf.as_ptr_range());
+        let (mut borrowed, mut outside) = (0_u64, 0_u64);
         let input = EnginePartitionInput::new(&one, &desc, &cancel);
-        assert_eq!(fold_counts(&input)?, expected, "{mode:?}");
-        all.extend(one);
+        for p in 0..PARTS {
+            input.visit_partition(p, &mut |block| {
+                let bytes = 8 * block.len() as u64;
+                if t1.as_ref().is_some_and(|r| r.contains(&block.as_ptr())) {
+                    borrowed += bytes;
+                } else {
+                    outside += bytes;
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+        assert!(
+            worker.resident_records() > 0,
+            "{mode:?} keeps records resident"
+        );
+        assert_eq!(borrowed, worker.resident_records() * rec_bytes, "{mode:?}");
+        assert_eq!(outside - spilled, 0, "{mode:?}: terminal-copy bytes");
+        assert_eq!(spilled == 0, mode == Residency::Resident, "{mode:?}");
     }
-    let input = EnginePartitionInput::new(&all, &desc, &cancel);
-    let tripled: BTreeMap<u64, u64> = expected.iter().map(|(&k, &c)| (k, 3 * c)).collect();
-    assert_eq!(fold_counts(&input)?, tripled);
-    drop(all);
-    assert_eq!(pool.reserved(), 0, "every T1 and store charge released");
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }
 
@@ -246,8 +348,20 @@ fn break_stops_across_store_resident_and_workers() -> DataFusionResult<()> {
     let desc = count_desc()?;
     let cancel = CancellationToken::new();
     let workers = [
-        ingest(&pool, &desc, 32 << 10, keys(1), Residency::Mixed)?,
-        ingest(&pool, &desc, 8 << 20, keys(1), Residency::Resident)?,
+        ingest(
+            &pool,
+            &desc,
+            32 << 10,
+            counted(1, keys(1)),
+            Residency::Mixed,
+        )?,
+        ingest(
+            &pool,
+            &desc,
+            8 << 20,
+            counted(1, keys(1)),
+            Residency::Resident,
+        )?,
     ];
     for oldest_first in [true, false] {
         let input = EnginePartitionInput {
@@ -288,7 +402,13 @@ fn break_stops_across_store_resident_and_workers() -> DataFusionResult<()> {
 fn resident_walk_observes_cancellation_and_retries_exactly() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = count_desc()?;
-    let workers = [ingest(&pool, &desc, 8 << 20, keys(1), Residency::Resident)?];
+    let workers = [ingest(
+        &pool,
+        &desc,
+        8 << 20,
+        counted(1, keys(1)),
+        Residency::Resident,
+    )?];
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     let input = EnginePartitionInput::new(&workers, &desc, &cancelled);
@@ -308,8 +428,9 @@ fn resident_walk_observes_cancellation_and_retries_exactly() -> DataFusionResult
     Ok(())
 }
 
-/// Folds every partition of `input` under `plan`, returning the exact
-/// per-key counts and the `(retries or splits, splits)` the owner took.
+/// Folds every partition of `input` under `plan`, returning each emitted
+/// record by its first key word and the `(retries or splits, splits)` the
+/// owner took.
 ///
 /// # Errors
 ///
@@ -318,14 +439,17 @@ fn resident_walk_observes_cancellation_and_retries_exactly() -> DataFusionResult
 /// # Panics
 ///
 /// Panics if the fold emits a key twice.
+type FoldRowsWithCounts = (BTreeMap<u64, Vec<u64>>, (u64, u64));
+
 fn owner_fold(
     plan: &OwnerPlan,
     input: &EnginePartitionInput<'_>,
     pool: &Arc<dyn MemoryPool>,
-) -> DataFusionResult<(BTreeMap<u64, u64>, (u64, u64))> {
+) -> DataFusionResult<FoldRowsWithCounts> {
     let parts: Vec<u32> = (0..1_u32 << plan.pbits).collect();
     let observed = (AtomicU64::new(0), AtomicU64::new(0));
     let mut got = BTreeMap::new();
+    let w = plan.fold.record.words();
     fold_one_round_with_recovery_observed(
         "resident-owner",
         plan,
@@ -334,8 +458,12 @@ fn owner_fold(
         (pool, input.cancel),
         &observed,
         |out| {
-            for (k, c) in decode_runs(out.words()) {
-                assert!(got.insert(k, c).is_none(), "key {k} emitted twice");
+            for rec in decode_runs(out.words(), w) {
+                assert!(
+                    got.insert(rec[0], rec.clone()).is_none(),
+                    "key {} twice",
+                    rec[0]
+                );
             }
             Ok(())
         },
@@ -345,6 +473,87 @@ fn owner_fold(
         observed.1.load(Ordering::Relaxed),
     );
     Ok((got, counts))
+}
+
+/// Each record's trailing word (its count) by key.
+fn last_words(records: &BTreeMap<u64, Vec<u64>>) -> BTreeMap<u64, u64> {
+    records
+        .iter()
+        .map(|(&k, r)| (k, r.last().copied().unwrap_or(0)))
+        .collect()
+}
+
+/// [`PartitionInput`] over `inner` that may override its estimate and
+/// records the records each visit delivered, in visit order.
+struct CountingInput<'a> {
+    /// Input read through.
+    inner: &'a dyn PartitionInput,
+    /// Record width in words.
+    words: usize,
+    /// Estimate reported instead of `inner`'s, when set.
+    est: Option<usize>,
+    /// Records delivered by each visit.
+    visits: RefCell<Vec<usize>>,
+}
+
+impl PartitionInput for CountingInput<'_> {
+    fn estimated_records(&self, partition: u32) -> usize {
+        self.est
+            .unwrap_or_else(|| self.inner.estimated_records(partition))
+    }
+
+    fn visit_partition(
+        &self,
+        partition: u32,
+        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+    ) -> DataFusionResult<()> {
+        let mut n = 0;
+        let res = self.inner.visit_partition(partition, &mut |block| {
+            n += block.len() / self.words;
+            visitor(block)
+        });
+        self.visits.borrow_mut().push(n);
+        res
+    }
+}
+
+/// Subdivision nodes `(est, groups, depth, reread)` in visit order.
+type Nodes = Vec<(usize, usize, u8, u8)>;
+
+/// Folds `parts` of `input` through one owner under `plan`, returning each
+/// emitted record by its first key word and every subdivision node.
+///
+/// # Errors
+///
+/// Propagates a failed region open, fold, or finish.
+///
+/// # Panics
+///
+/// Panics if the fold emits a key twice.
+fn observed_fold(
+    plan: &OwnerPlan,
+    input: &CountingInput<'_>,
+    parts: Range<u32>,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<(BTreeMap<u64, Vec<u64>>, Nodes)> {
+    let res = TrackedReservation::new("resident-observed", pool);
+    let region = OwnerRegion::try_open(res, 256 << 10, plan)?;
+    let mut fold = OwnerFold::try_open(plan.clone(), region, CancellationToken::new())?;
+    let nodes = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&nodes);
+    fold.set_sub_observer(move |e, g, d, r| seen.borrow_mut().push((e, g, d, r)));
+    for p in parts {
+        fold.fold_partition(p, input)?;
+    }
+    let mut got = BTreeMap::new();
+    for rec in decode_runs(fold.finish()?.words(), plan.fold.record.words()) {
+        assert!(
+            got.insert(rec[0], rec.clone()).is_none(),
+            "key {} twice",
+            rec[0]
+        );
+    }
+    Ok((got, nodes.take()))
 }
 
 /// `COUNT(*)` owner plan over `pbits` partitions with `groups` per owner.
@@ -363,9 +572,11 @@ fn count_owner_plan(desc: &RecordDesc, pbits: u8, groups: usize) -> OwnerPlan {
     }
 }
 
-/// An owner capped at a 64-slot table overflows on every partition of the
-/// resident input (store blocks, chains, and live slots) and must sub-split
-/// it, re-reading the resident `T1` records in place, yet folds exact counts.
+/// An owner capped at a 64-slot table overflows on every partition of a
+/// skewed mixed and resident input and splits eight ways: each node rereads
+/// the partition once, only nodes that filled stop early, every completed
+/// replay delivers each of the partition's records exactly once, and the
+/// leaves fold exact counts.
 ///
 /// # Errors
 ///
@@ -375,27 +586,496 @@ fn count_owner_plan(desc: &RecordDesc, pbits: u8, groups: usize) -> OwnerPlan {
 ///
 /// Panics if an assertion does not hold.
 #[test]
-fn owner_retry_over_resident_input_folds_exact_counts() -> DataFusionResult<()> {
+fn reset_1c_subdivision_replay() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let desc = count_desc()?;
+    let cancel = CancellationToken::new();
+    let skewed = || keys(2).chain(std::iter::repeat_n(HEAVY, 3_000));
+    let workers = [
+        ingest(
+            &pool,
+            &desc,
+            32 << 10,
+            counted(1, skewed()),
+            Residency::Mixed,
+        )?,
+        ingest(
+            &pool,
+            &desc,
+            8 << 20,
+            counted(1, skewed()),
+            Residency::Resident,
+        )?,
+    ];
+    let resident = EnginePartitionInput::new(&workers, &desc, &cancel);
+    let mut plan = count_owner_plan(&desc, 4, 16);
+    plan.table_cap_override = Some(TABLE_HDR_BYTES + 64 * 16);
+    let mut got = BTreeMap::new();
+    for p in 0..PARTS {
+        let input = CountingInput {
+            inner: &resident,
+            words: desc.words(),
+            est: None,
+            visits: RefCell::default(),
+        };
+        let (out, nodes) = observed_fold(&plan, &input, p..p + 1, &pool)?;
+        let visits = input.visits.take();
+        let records = visits.iter().copied().max().unwrap_or(0);
+        let children = nodes.iter().filter(|n| n.2 > 0 && n.3 == 0).count();
+        let rereads = nodes.iter().filter(|n| n.3 > 0).count();
+        assert!(
+            children > 0 && children % 8 == 0,
+            "partition {p} splits eight ways"
+        );
+        assert_eq!(
+            visits.len(),
+            nodes.len(),
+            "partition {p}: one replay per node"
+        );
+        let stopped = visits.iter().filter(|&&v| v < records).count();
+        assert_eq!(
+            stopped,
+            children / 8 + rereads,
+            "partition {p}: only full nodes stop"
+        );
+        for (k, rec) in out {
+            assert!(got.insert(k, rec[1]).is_none(), "key {k} in two partitions");
+        }
+    }
+    let doubled: BTreeMap<u64, u64> = tally(skewed()).iter().map(|(&k, &c)| (k, 2 * c)).collect();
+    assert_eq!(got, doubled);
+    drop(workers);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A partition whose 64-slot table fills under a grant clamp follows the
+/// reference saturation recovery: with `groups < est` it rereads once at
+/// the same depth with `groups = est` although both sizes clamp to the
+/// same capacity, then splits eight ways with child estimate
+/// `max(est / 8 + 1, n / 8 + 1)` and child groups `n / 8 + 1`; with
+/// `groups == est` it splits without retrying. The production
+/// [`TABLE_RETRIES`] counter counts exactly the one retry. Visits, route
+/// depth, and the folded counts match in both cases.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or fold.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn reset_1c_grant_clamped_retry() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let desc = count_desc()?;
+    let cancel = CancellationToken::new();
+    let one = [ingest(
+        &pool,
+        &desc,
+        8 << 20,
+        counted(1, keys(1)),
+        Residency::Resident,
+    )?];
+    let resident = EnginePartitionInput::new(&one, &desc, &cancel);
+    let mut part0 = BTreeMap::new();
+    resident.visit_partition(0, &mut |block| {
+        part0.extend(block.as_chunks::<2>().0.iter().map(|r| (r[0], r[1])));
+        Ok(ControlFlow::Continue(()))
+    })?;
+    let records = part0.len();
+    let mut plan = count_owner_plan(&desc, 4, 16);
+    plan.table_cap_override = Some(TABLE_HDR_BYTES + 64 * 16);
+    let child_groups = fill_threshold(64) / 8 + 1;
+    assert!(
+        records > fill_threshold(64),
+        "partition 0 overflows the table"
+    );
+    // Root groups are `min(est, 1 MiB / 16 B)`; both clamp to 64 slots.
+    for (est, root_groups, retry) in [(100_000, 65_536, true), (65_536, 65_536, false)] {
+        let input = CountingInput {
+            inner: &resident,
+            words: desc.words(),
+            est: Some(est),
+            visits: RefCell::default(),
+        };
+        let retries = TABLE_RETRIES.load(Ordering::Relaxed);
+        let (out, nodes) = observed_fold(&plan, &input, 0..1, &pool)?;
+        let counted = TABLE_RETRIES.load(Ordering::Relaxed) - retries;
+        assert_eq!(counted, u64::from(retry), "est={est}: retry counter");
+        let mut want = vec![(est, root_groups, 0, 0)];
+        if retry {
+            want.push((est, est, 0, 1));
+        }
+        want.extend([((est / 8 + 1).max(child_groups), child_groups, 1, 0); 8]);
+        assert_eq!(nodes, want, "est={est}");
+        let visits = input.visits.take();
+        let (full, leaves) = visits.split_at(want.len() - 8);
+        assert!(full.iter().all(|&v| v < records), "est={est}: {visits:?}");
+        assert!(
+            leaves.iter().all(|&v| v == records),
+            "est={est}: {visits:?}"
+        );
+        assert_eq!(last_words(&out), part0, "est={est}");
+    }
+    Ok(())
+}
+
+/// Folds `block` into a fresh 64-slot table at subdivision `depth`
+/// (sub-partition zero) with one `visit_block` call per `chunk` words
+/// (stopping when the table fills),
+/// returning the table and `[processed, ops, observed_n, table_len,
+/// filled]`.
+///
+/// # Errors
+///
+/// Propagates a failed probe.
+fn probe_progress(
+    desc: &RecordDesc,
+    depth: u8,
+    block: &[u64],
+    chunk: usize,
+) -> DataFusionResult<(Vec<u64>, [usize; 5])> {
+    let cap = 64;
+    let cancel = CancelFlag::new(CancellationToken::new());
+    let mut table = vec![0_u64; cap * desc.words()];
+    let mut probe = TableProbe {
+        table: &mut table,
+        desc,
+        cancel: &cancel,
+        cap,
+        full_at: fill_threshold(cap),
+        used_bits: 0,
+        pbits: 0,
+        depth,
+        sub: 0,
+        pure_dedup: false,
+        table_len: 0,
+        observed_n: 0,
+        filled: false,
+        processed: 0,
+        ops: 0,
+        cand: CountCandidates::none(),
+    };
+    for b in block.chunks(chunk.max(1)) {
+        if probe.visit_block(b)?.is_break() {
+            break;
+        }
+    }
+    let p = &probe;
+    let stats = [
+        p.processed,
+        p.ops,
+        p.observed_n,
+        p.table_len,
+        usize::from(p.filled),
+    ];
+    Ok((table, stats))
+}
+
+/// The seeded 16-entry prefetch ring folds a block exactly as one-record
+/// blocks do, on the fused `CountRep` `4x6` count/min-code kernel and on
+/// the pipelined fallback loop the five-key `COUNT`/`AVG` layout takes (no
+/// fused kernel admits it): `n` record iterations, the same probe visits,
+/// updates, and table around the ring's seeding boundary and with repeated
+/// keys. A table that fills stops on the same record, having hashed the 16
+/// records past it into the ring, also at depth one where only one record
+/// in eight routes to the table: the ring advances per input record, before
+/// routing, not per kept record.
+///
+/// # Errors
+///
+/// Propagates a failed descriptor or probe.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn reset_1c_seeded_probe_progression() -> DataFusionResult<()> {
+    let min_code = [SlotKind::Count, SlotKind::MinCode];
+    let avg = [SlotKind::Count, SlotKind::AvgF64];
+    for (desc, kernel) in [
+        (
+            RecordDesc::try_new(4, 4, &min_code, Some(0), false)?,
+            Some((HitLayout::CountRep, 4, 6)),
+        ),
+        (RecordDesc::try_new(5, 5, &avg, Some(0), false)?, None),
+    ] {
+        let kw = desc.key_words;
+        let row = |i: u64, distinct: u64| -> Vec<u64> {
+            let k = i % distinct;
+            let tail = if desc.words() - kw == 2 {
+                vec![1, i]
+            } else {
+                vec![1, (i as f64 * 0.5).to_bits(), 1]
+            };
+            [k, k + 1, k ^ 0x1F, k * 9, k + 3][..kw]
+                .iter()
+                .copied()
+                .chain(tail)
+                .collect()
+        };
+        for (depth, n, distinct) in [
+            (0, 0, 1),
+            (0, 1, 1),
+            (0, 15, 23),
+            (0, 16, 23),
+            (0, 17, 23),
+            (0, 200, 23),
+            (0, 200, 200),
+            (1, 1000, 1000),
+        ] {
+            let block: Vec<u64> = (0..n as u64).flat_map(|i| row(i, distinct)).collect();
+            let (seeded, got) = probe_progress(&desc, depth, &block, block.len())?;
+            let (single, want) = probe_progress(&desc, depth, &block, desc.words())?;
+            let case = format!("kw={kw} depth={depth} n={n} distinct={distinct}");
+            assert_eq!(seeded, single, "{case}: table");
+            assert!(depth == 0 || got[4] == 1, "{case}: sparse saturation");
+            if got[4] == 0 {
+                assert_eq!(got, want, "{case}");
+                assert_eq!([got[0], got[2]], [n; 2], "{case}: n iterations and updates");
+            } else {
+                assert_eq!(got[1..], want[1..], "{case}: fill");
+                assert_eq!(got[0], (want[0] + 16).min(n), "{case}: ring lookahead");
+            }
+        }
+        let ran = fused_blocks(&desc);
+        let fused = matches!(ran.as_slice(), [(id, b)] if Some(*id) == kernel && *b > 0);
+        assert!(
+            fused || (kernel.is_none() && ran.is_empty()),
+            "kw={kw}: {ran:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Fused kernel instances that folded blocks for `desc` in this process,
+/// with their block counts.
+fn fused_blocks(desc: &RecordDesc) -> Vec<(KernelId, usize)> {
+    let seen = FUSED_KERNELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    seen.iter()
+        .filter(|(_, d, _)| d == desc)
+        .map(|(id, _, blocks)| (*id, *blocks))
+        .collect()
+}
+
+/// Folds every record `input` delivers with the generic [`fold_record`],
+/// per key in delivery order, starting from the key's first record.
+///
+/// # Errors
+///
+/// Propagates a failed visit or fold.
+fn generic_fold(input: &EnginePartitionInput<'_>) -> DataFusionResult<BTreeMap<u64, Vec<u64>>> {
+    let mut out: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for p in 0..PARTS {
+        input.visit_partition(p, &mut |block| {
+            for rec in block.chunks_exact(input.desc.words()) {
+                match out.get_mut(&rec[0]) {
+                    Some(dst) => fold_record(input.desc, dst, rec)?,
+                    None => {
+                        out.insert(rec[0], rec.to_vec());
+                    }
+                }
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+    }
+    Ok(out)
+}
+
+/// Per-key `AVG(v)` over three resident, mixed, or fully spilled Float64
+/// workers whose values cancel only in sequence (`(1e16 + 1) - 1e16 == 0`
+/// but `(1e16 - 1e16) + 1 == 1`, rotated per key) folds on the fused
+/// `AvgCount` `1x6` kernel to the generic [`fold_record`] over the same
+/// record stream word for word: sums stay Float64, added in worker order,
+/// and divide by the integer count to DataFusion's `AVG` bit for bit.
+///
+/// # Errors
+///
+/// Propagates a failed descriptor, ingest, fold, or DataFusion query.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn reset_1c_float64_avg_order() -> DataFusionResult<()> {
+    const SEQ: [f64; 3] = [1.0e16, 1.0, -1.0e16];
+    let reassociated = (SEQ[0] + SEQ[2]) + SEQ[1];
+    assert_eq!([(SEQ[0] + SEQ[1]) + SEQ[2], reassociated], [0.0, 1.0]);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::AvgF64, SlotKind::Count], None, true)?;
+    let cancel = CancellationToken::new();
+    let value = |w: usize, i: usize| SEQ[(w + i) % 3];
+    let rows = |w: usize| {
+        keys(1)
+            .enumerate()
+            .map(move |(i, k)| vec![k, value(w, i).to_bits(), 1, 1, 1, 0b111])
+    };
+    let ks = (0..3).flat_map(|_| keys(1));
+    let vs = (0..3).flat_map(|w| keys(1).enumerate().map(move |(i, _)| value(w, i)));
+    let batch = RecordBatch::try_from_iter([
+        ("k", Arc::new(UInt64Array::from_iter_values(ks)) as ArrayRef),
+        (
+            "v",
+            Arc::new(Float64Array::from_iter_values(vs)) as ArrayRef,
+        ),
+    ])?;
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", batch)?;
+    let mut want = BTreeMap::new();
+    for b in ctx
+        .sql("SELECT k, AVG(v) FROM t GROUP BY k")
+        .await?
+        .collect()
+        .await?
+    {
+        let k = b.column(0).as_any().downcast_ref::<UInt64Array>();
+        let v = b.column(1).as_any().downcast_ref::<Float64Array>();
+        let (Some(k), Some(v)) = (k, v) else {
+            return Err(DataFusionError::Internal(
+                "unexpected AVG schema".to_owned(),
+            ));
+        };
+        want.extend(
+            k.values()
+                .iter()
+                .zip(v.values())
+                .map(|(&k, v)| (k, v.to_bits())),
+        );
+    }
+    let plan = count_owner_plan(&desc, 4, 16);
+    for (mode, bytes) in [
+        (Residency::Resident, 8 << 20),
+        (Residency::Mixed, 2_048 * desc.bytes()),
+        (Residency::Spilled, 2_048 * desc.bytes()),
+    ] {
+        let workers = (0..3)
+            .map(|w| ingest(&pool, &desc, bytes, rows(w), mode))
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        let input = EnginePartitionInput::new(&workers, &desc, &cancel);
+        let got = owner_fold(&plan, &input, &pool)?.0;
+        assert_eq!(
+            got,
+            generic_fold(&input)?,
+            "{mode:?}: fused vs generic fold"
+        );
+        let avg = |r: &Vec<u64>| (f64::from_bits(r[1]) / r[2] as f64).to_bits();
+        let got: BTreeMap<u64, u64> = got.iter().map(|(&k, r)| (k, avg(r))).collect();
+        assert_eq!(got, want, "{mode:?}: DataFusion AVG");
+    }
+    let ran = fused_blocks(&desc);
+    assert!(
+        matches!(ran.as_slice(), [((HitLayout::AvgCount, 1, 6), b)] if *b > 0),
+        "{ran:?}"
+    );
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// [`PartitionInput`] that cancels `token` on its `after`-th visit.
+struct CancelOnVisit<'a> {
+    /// Input read through.
+    inner: &'a dyn PartitionInput,
+    /// Token cancelled once `visits` reaches `after`.
+    token: &'a CancellationToken,
+    /// Visit that cancels.
+    after: usize,
+    /// Visits so far.
+    visits: std::cell::Cell<usize>,
+}
+
+impl PartitionInput for CancelOnVisit<'_> {
+    fn estimated_records(&self, partition: u32) -> usize {
+        self.inner.estimated_records(partition)
+    }
+
+    fn visit_partition(
+        &self,
+        partition: u32,
+        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+    ) -> DataFusionResult<()> {
+        self.visits.set(self.visits.get() + 1);
+        if self.visits.get() == self.after {
+            self.token.cancel();
+        }
+        self.inner.visit_partition(partition, visitor)
+    }
+}
+
+/// Cancelling an owner fold midway over resident and mixed workers fails
+/// the fold, releases the owner region and every partial output, leaves
+/// the workers' guards as the only charges, and dropping the workers
+/// returns the pool to zero.
+///
+/// # Errors
+///
+/// Propagates a failed ingest.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn reset_1c_owner_cancel_release() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
     let desc = count_desc()?;
     let cancel = CancellationToken::new();
     let workers = [
-        ingest(&pool, &desc, 32 << 10, keys(2), Residency::Mixed)?,
-        ingest(&pool, &desc, 8 << 20, keys(2), Residency::Resident)?,
+        ingest(
+            &pool,
+            &desc,
+            32 << 10,
+            counted(1, keys(2)),
+            Residency::Mixed,
+        )?,
+        ingest(
+            &pool,
+            &desc,
+            8 << 20,
+            counted(1, keys(2)),
+            Residency::Resident,
+        )?,
     ];
-    let input = EnginePartitionInput::new(&workers, &desc, &cancel);
-    let mut plan = count_owner_plan(&desc, 4, 16);
-    plan.table_cap_override = Some(TABLE_HDR_BYTES + 64 * 16);
-    let (got, (recoveries, splits)) = owner_fold(&plan, &input, &pool)?;
-    assert!(splits > 0, "the 64-slot owner table must sub-split");
-    assert!(recoveries >= splits);
-    assert_eq!(got.len(), 3_000);
-    assert!(
-        got.values().all(|&c| c == 4),
-        "two workers x two pushes each"
+    let guards = pool.reserved();
+    assert!(guards > 0, "workers hold their T1 and store charges");
+    let resident = EnginePartitionInput::new(&workers, &desc, &cancel);
+    let input = CancelOnVisit {
+        inner: &resident,
+        token: &cancel,
+        after: 5,
+        visits: std::cell::Cell::new(0),
+    };
+    let plan = count_owner_plan(&desc, 4, 16);
+    let parts: Vec<u32> = (0..PARTS).collect();
+    let mut partial = Vec::new();
+    let res = fold_one_round_with_recovery(
+        "resident-cancel",
+        &plan,
+        &input,
+        &parts,
+        &pool,
+        &cancel,
+        |out| {
+            partial.push(out);
+            Ok(())
+        },
+    );
+    let Err(err) = res else {
+        return Err(DataFusionError::Internal(
+            "cancelled fold succeeded".to_owned(),
+        ));
+    };
+    assert!(err.to_string().contains("cancel"), "{err}");
+    assert!(input.visits.get() >= 5 && input.visits.get() < PARTS as usize);
+    drop(partial);
+    assert_eq!(
+        pool.reserved(),
+        guards,
+        "owner region and partial output released"
     );
     drop(workers);
-    assert_eq!(pool.reserved(), 0);
+    assert_eq!(pool.reserved(), 0, "worker guards released");
     Ok(())
 }
 
@@ -440,12 +1120,12 @@ fn low_ndv_fixed_key_plans_fewer_partitions_and_folds_without_recovery() -> Data
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
     let cancel = CancellationToken::new();
-    let keys = (0..4_u64 << 16).map(|i| (i & 0xFFFF).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let keys = (0..4_u64 << 16).map(|i| (i & 0xFFFF).wrapping_mul(MIX));
     let one = [ingest_with(
         &pool,
         (&desc, low.t1_plan),
         low.worker_storage_bytes,
-        keys,
+        counted(1, keys),
         Residency::Resident,
     )?];
     assert!(one[0].resident_records() > 0);
@@ -456,16 +1136,16 @@ fn low_ndv_fixed_key_plans_fewer_partitions_and_folds_without_recovery() -> Data
     let (got, recoveries) = owner_fold(&owner, &input, &pool)?;
     assert_eq!(recoveries, (0, 0), "low-NDV owner folds without recovery");
     assert_eq!(got.len(), 1 << 16);
-    assert!(got.values().all(|&c| c == 4));
+    assert!(got.values().all(|r| r[1] == 4));
     Ok(())
 }
 
-/// Decodes `(key, count)` pairs from an owner `Runs` output.
+/// Decodes the `w`-word records of an owner `Runs` output.
 ///
 /// # Panics
 ///
 /// Panics if `words` is shorter than its run directory claims.
-fn decode_runs(words: &[u64]) -> Vec<(u64, u64)> {
+fn decode_runs(words: &[u64], w: usize) -> Vec<Vec<u64>> {
     use crate::oracle::engine::topk::unpack_u32_pair;
     let (_, nruns) = unpack_u32_pair(words[1]);
     let mut out = Vec::new();
@@ -473,7 +1153,11 @@ fn decode_runs(words: &[u64]) -> Vec<(u64, u64)> {
         let (off_b, cnt) =
             unpack_u32_pair(words[crate::oracle::engine::region::RUN_DIR_OFF / 8 + r]);
         let base = off_b as usize / 8;
-        out.extend((0..cnt as usize).map(|j| (words[base + 2 * j], words[base + 2 * j + 1])));
+        out.extend(
+            words[base..base + w * cnt as usize]
+                .chunks_exact(w)
+                .map(<[u64]>::to_vec),
+        );
     }
     out
 }
@@ -513,8 +1197,20 @@ fn passes_span_all_workers_in_fold_order() -> DataFusionResult<()> {
     let desc = count_desc()?;
     let cancel = CancellationToken::new();
     let workers = [
-        ingest(&pool, &desc, 32 << 10, keys(1), Residency::Mixed)?,
-        ingest(&pool, &desc, 32 << 10, keys(1), Residency::Mixed)?,
+        ingest(
+            &pool,
+            &desc,
+            32 << 10,
+            counted(1, keys(1)),
+            Residency::Mixed,
+        )?,
+        ingest(
+            &pool,
+            &desc,
+            32 << 10,
+            counted(1, keys(1)),
+            Residency::Mixed,
+        )?,
     ];
     assert!(workers.iter().all(|w| w.store.estimated_records(0) > 0));
     let resident = |block: &[u64]| {

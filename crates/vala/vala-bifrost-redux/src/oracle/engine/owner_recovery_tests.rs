@@ -311,57 +311,6 @@ fn group_colocated_nullable_avg_domain_miss_recovers() {
     assert_eq!(pool.reserved(), 0);
 }
 
-#[test]
-fn skips_useless_same_depth_reread_when_cap_cannot_grow() {
-    struct FixedEst<'a>(&'a InMemoryPartitionInput, usize);
-    impl PartitionInput for FixedEst<'_> {
-        fn estimated_records(&self, _: u32) -> usize {
-            self.1
-        }
-        fn visit_partition(
-            &self,
-            p: u32,
-            v: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
-        ) -> DataFusionResult<()> {
-            self.0.visit_partition(p, v)
-        }
-    }
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
-    let mut plan = OwnerPlan {
-        fold: FoldDesc::ordinary(desc),
-        group_key: GroupKeyKind::SignedInt,
-        groups: 100_000,
-        rows: None,
-        pbits: 6,
-        result: ResultForm::Runs,
-        dense: None,
-        owners: 1,
-        table_cap_override: Some(TABLE_HDR_BYTES + 64 * 16),
-        key_cmp: None,
-    };
-    let region = OwnerRegion::try_open(TrackedReservation::new("skip_rr", &pool), 256 << 10, &plan)
-        .expect("open");
-    plan.table_cap_override = Some(TABLE_HDR_BYTES + 64 * 16);
-    let mut fold = OwnerFold::try_open(plan, region, CancellationToken::new()).expect("fold");
-    let obs = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let obs_c = Arc::clone(&obs);
-    fold.set_sub_observer(move |_, _, d, rr| obs_c.lock().expect("l").push((d, rr)));
-    let mut raw = InMemoryPartitionInput::new(2);
-    raw.push_block(0, (0..80_u64).flat_map(|k| [k, 1]).collect());
-    let fixed = FixedEst(&raw, 100_000);
-    fold.fold_partition(0, &fixed).expect("fold");
-    let log = obs.lock().expect("l");
-    assert!(!log.contains(&(0, 1)), "must skip useless reread: {log:?}");
-    assert!(log.iter().any(|&(d, _)| d == 1));
-    drop(log);
-    assert_eq!(
-        decode_runs_u64(fold.finish().expect("fin").words(), 2).len(),
-        80
-    );
-    assert_eq!(pool.reserved(), 0);
-}
-
 /// Reusing one owner region across three partitions (20, 500, then 50 keys)
 /// regrows it only for the larger partition, reuses it for the smaller one by
 /// clearing the dirty table prefix (one contiguous clear for these two-word

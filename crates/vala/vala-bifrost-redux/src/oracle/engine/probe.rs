@@ -20,10 +20,15 @@ use super::topk::{
 use super::topk::{KeyTopConfig, offer_key_topk};
 use super::{DistinctDesc, FoldDesc, MOVING_BIT, RecordDesc, SlotKind, copy_words, fold_record};
 
+mod aggregate_fold;
+use aggregate_fold::hash_counted;
+#[cfg(test)]
+pub(super) use aggregate_fold::{FUSED_KERNELS, HitLayout, KernelId};
+
 /// Cancellation check cadence inside table probing loops.
 const CANCEL_POLL_INTERVAL: usize = 1024;
 
-/// Lookahead ring depth (in eligible records) for software-pipelined table probing.
+/// Lookahead ring depth (in input records) for software-pipelined table probing.
 const PROBE_RING_LEN: usize = 16;
 
 /// Bitmask for indexing into the power-of-two [`PROBE_RING_LEN`] ring buffer.
@@ -97,7 +102,7 @@ const MAX_VALID_ADDS: usize = 8;
 
 /// One preclassified [`FastFoldKind::ValidAdds`] slot fold at its record word
 /// offset.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotAdd {
     /// `Count`: adds the source count without its moving bit.
     Count(u8),
@@ -309,39 +314,139 @@ fn fold_probe_record(
 /// Panics if `v_off` or an op offset falls outside `dst` or `src`.
 #[inline]
 fn fold_valid_adds(dst: &mut [u64], src: &[u64], v_off: usize, ops: &[SlotAdd]) {
-    let sv = src[v_off];
-    let prev_dv = dst[v_off];
-    let mut dv = prev_dv | (u64::from((sv & 0xff00) != 0) << 8);
-    for (j, op) in ops.iter().enumerate() {
-        let bit = 1_u64 << j;
-        if (sv & bit) == 0 {
-            continue;
-        }
+    let mut fold = ValidFold::open(dst, src, v_off);
+    for (j, op) in (0_u32..).zip(ops) {
         match *op {
-            SlotAdd::Count(off) => {
-                let o = usize::from(off);
-                dst[o] = dst[o].wrapping_add(src[o] & !MOVING_BIT);
-            }
-            SlotAdd::Sum(off) => {
-                let o = usize::from(off);
-                dst[o] = dst[o].wrapping_add(src[o]);
-            }
-            SlotAdd::Avg(off) => {
-                let o = usize::from(off);
-                let sum = f64::from_bits(src[o]);
-                let folded = if (prev_dv & bit) == 0 {
-                    sum
-                } else {
-                    f64::from_bits(dst[o]) + sum
-                };
-                dst[o] = folded.to_bits();
-                dst[o + 1] = dst[o + 1].wrapping_add(src[o + 1]);
-            }
+            SlotAdd::Count(off) => fold.count(j, usize::from(off)),
+            SlotAdd::Sum(off) => fold.sum(j, usize::from(off)),
+            SlotAdd::Avg(off) => fold.avg(j, usize::from(off)),
         }
-        dv |= bit;
     }
-    if dv != prev_dv {
-        dst[v_off] = dv;
+    fold.close();
+}
+
+/// One validity-tracked record fold in progress: the single owner of the
+/// `Count`, integer sum, `AvgF64`, and implicit-sentinel hit arithmetic that
+/// both [`fold_valid_adds`] and the fixed-offset fused kernels run.
+///
+/// Every update matches [`fold_record`] word-for-word: slot `j` folds only
+/// when bit `1 << j` of the source validity word is set and then turns valid
+/// in the destination, the `null_seen` byte (`0xff00`) merges, and
+/// [`Self::close`] stores the validity word only when it changed. `AvgF64`
+/// keeps Wyrd's generic average state, an `f64` sum at the slot offset and a
+/// `u64` count in the word after it, so a fused kernel and the generic fold
+/// produce identical records.
+struct ValidFold<'a> {
+    /// Destination record.
+    dst: &'a mut [u64],
+    /// Source record folded into `dst`.
+    src: &'a [u64],
+    /// Word offset of the validity word.
+    v_off: usize,
+    /// Source validity word.
+    sv: u64,
+    /// Destination validity word before this fold.
+    prev: u64,
+    /// Destination validity word after the slots folded so far.
+    dv: u64,
+}
+
+impl<'a> ValidFold<'a> {
+    /// Opens a fold of `src` into `dst` under the validity word at `v_off`,
+    /// merging the source `null_seen` byte.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `v_off` falls outside `dst` or `src`.
+    #[inline]
+    fn open(dst: &'a mut [u64], src: &'a [u64], v_off: usize) -> Self {
+        let (sv, prev) = (src[v_off], dst[v_off]);
+        let dv = prev | (u64::from((sv & 0xff00) != 0) << 8);
+        Self {
+            dst,
+            src,
+            v_off,
+            sv,
+            prev,
+            dv,
+        }
+    }
+
+    /// Returns whether slot `j` is valid in the source, marking it valid in
+    /// the destination when it is.
+    #[inline]
+    fn take(&mut self, j: u32) -> bool {
+        let bit = 1_u64 << j;
+        let valid = (self.sv & bit) != 0;
+        self.dv |= if valid { bit } else { 0 };
+        valid
+    }
+
+    /// Folds `Count` slot `j` at word `o`: adds the source count without its
+    /// moving bit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `o` falls outside `dst` or `src`.
+    #[inline]
+    fn count(&mut self, j: u32, o: usize) {
+        if self.take(j) {
+            self.dst[o] = self.dst[o].wrapping_add(self.src[o] & !MOVING_BIT);
+        }
+    }
+
+    /// Folds integer sum slot `j` at word `o` with a wrapping two's-complement
+    /// add.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `o` falls outside `dst` or `src`.
+    #[inline]
+    fn sum(&mut self, j: u32, o: usize) {
+        if self.take(j) {
+            self.dst[o] = self.dst[o].wrapping_add(self.src[o]);
+        }
+    }
+
+    /// Folds `AvgF64` slot `j` at words `o` (`f64` sum, taken as-is when the
+    /// destination slot was invalid) and `o + 1` (`u64` count, wrapping add).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `o + 1` falls outside `dst` or `src`.
+    #[inline]
+    fn avg(&mut self, j: u32, o: usize) {
+        if self.take(j) {
+            let sum = f64::from_bits(self.src[o]);
+            let folded = if (self.prev & (1_u64 << j)) == 0 {
+                sum
+            } else {
+                f64::from_bits(self.dst[o]) + sum
+            };
+            self.dst[o] = folded.to_bits();
+            self.dst[o + 1] = self.dst[o + 1].wrapping_add(self.src[o + 1]);
+        }
+    }
+
+    /// Folds implicit `Count` sentinel slot `j` at word `o`: adds the source
+    /// count less its opening `1` (without its moving bit, never below zero).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `o` falls outside `dst` or `src`.
+    #[inline]
+    fn implicit(&mut self, j: u32, o: usize) {
+        if self.take(j) {
+            self.dst[o] = self.dst[o].wrapping_add((self.src[o] & !MOVING_BIT).saturating_sub(1));
+        }
+    }
+
+    /// Stores the merged validity word when it changed.
+    #[inline]
+    fn close(self) {
+        if self.dv != self.prev {
+            self.dst[self.v_off] = self.dv;
+        }
     }
 }
 
@@ -389,8 +494,8 @@ fn fold_count_min(dst: &mut [u64], src: &[u64], c_off: usize, m_off: usize) {
 
 /// Returns whether `desc` records are the compact `[key][Count sentinel]
 /// [MinCode]` layout with the count right after the key words and no
-/// validity word, the layout [`TableProbe::fold_count_rep_block`] folds with
-/// compile-time offsets.
+/// validity word, the layout [`aggregate_fold::HitLayout::CountRep`] folds
+/// with compile-time offsets.
 fn is_count_rep_layout(desc: &RecordDesc) -> bool {
     let kw = desc.key_words;
     desc.sentinel() == kw
@@ -422,8 +527,7 @@ impl ProbeLoopParams {
     /// `depth > 0` sends it to another sub-partition.
     ///
     /// `rec` must hold at least `KW` key words and `KW` must equal the
-    /// descriptor's key width; routing hashes the first `route_words` key
-    /// words when that prefix is narrower than the key, else the full key.
+    /// descriptor's key width; routing follows [`Self::keeps`].
     ///
     /// # Panics
     ///
@@ -431,22 +535,35 @@ impl ProbeLoopParams {
     /// is narrower).
     #[inline]
     fn home_of<const KW: usize>(&self, rec: &[u64]) -> Option<usize> {
-        let full_hash = if self.depth == 0 {
-            hash_fixed::<KW>(rec)
-        } else if self.route_words >= KW {
-            let h = hash_fixed::<KW>(rec);
-            if h.sub(self.pbits, self.depth) != self.sub {
-                return None;
-            }
+        let h = hash_fixed::<KW>(rec);
+        self.keeps::<KW>(h, rec).then(|| self.home(h))
+    }
+
+    /// Returns whether subdivision routing keeps `rec`, whose `KW`-word key
+    /// hashes to `h`: always at depth zero, else when the route hash (`h`
+    /// when `route_words` covers the key, else the hash of the leading
+    /// `route_words` key words) selects this sub-partition.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a narrower route reads past the end of `rec`.
+    #[inline]
+    fn keeps<const KW: usize>(&self, h: KeyHash, rec: &[u64]) -> bool {
+        if self.depth == 0 {
+            return true;
+        }
+        let route = if self.route_words >= KW {
             h
         } else {
-            let rh = KeyHash::of(&rec[..self.route_words]);
-            if rh.sub(self.pbits, self.depth) != self.sub {
-                return None;
-            }
-            hash_fixed::<KW>(rec)
+            KeyHash::of(&rec[..self.route_words])
         };
-        Some(full_hash.home(self.cap_bits, self.used_bits))
+        route.sub(self.pbits, self.depth) == self.sub
+    }
+
+    /// Returns the home slot of full key hash `h` in this table.
+    #[inline]
+    const fn home(&self, h: KeyHash) -> usize {
+        h.home(self.cap_bits, self.used_bits)
     }
 }
 
@@ -602,7 +719,8 @@ impl<'a> CountCandidates<'a> {
 
 impl TableProbe<'_> {
     /// Probes and folds all matching records in `block` into `self.table`,
-    /// dispatching once per block on `(key_words, record_words, pure_dedup)`.
+    /// dispatching once per block on `(key_words, record_words, pure_dedup)`;
+    /// layouts [`aggregate_fold::HitLayout`] admits take its fused kernels.
     ///
     /// # Errors
     ///
@@ -623,6 +741,9 @@ impl TableProbe<'_> {
                 _ => self.visit_block_generic(block),
             };
         }
+        if let Some(flow) = self.fold_admitted(block) {
+            return flow;
+        }
         match (kw, rw) {
             (1, 2) => self.visit_block_spec::<1, 2, false>(block),
             (1, 3) => self.visit_block_spec::<1, 3, false>(block),
@@ -632,8 +753,6 @@ impl TableProbe<'_> {
             (3, 5) => self.visit_block_spec::<3, 5, false>(block),
             (3, 6) => self.visit_block_spec::<3, 6, false>(block),
             (4, 5) => self.visit_block_spec::<4, 5, false>(block),
-            (4, 6) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<4, 6>(block),
-            (5, 7) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<5, 7>(block),
             (4, 6) => self.visit_block_spec_pipelined::<4, 6, false>(block),
             (5, 6) => self.visit_block_spec_pipelined::<5, 6, false>(block),
             (5, 7) => self.visit_block_spec_pipelined::<5, 7, false>(block),
@@ -730,9 +849,13 @@ impl TableProbe<'_> {
     }
 
     /// Software-pipelined fixed-width probe loop using a stack-resident
-    /// 16-entry `(rec_off, home_slot)` prefetch ring, folding each record that
-    /// passes subdivision routing through [`Self::probe_one_slot`] in strict
-    /// input order.
+    /// [`PROBE_RING_LEN`]-entry key-hash ring, advanced per input record as
+    /// the fused kernels advance theirs: record `i` takes its hash from ring
+    /// position `i`, refills it with record `i + PROBE_RING_LEN`'s hash
+    /// (prefetching its home slot), and only then is routed, so records sent
+    /// to another sub-partition still advance the ring. Kept records fold
+    /// through [`Self::probe_one_slot`] in strict input order; records are
+    /// counted as processed, and cancellation polled, as they are hashed.
     ///
     /// # Errors
     ///
@@ -744,136 +867,27 @@ impl TableProbe<'_> {
         let params = self.loop_params::<RW>();
         let rw = params.rw;
         let n_recs = block.len() / rw;
-        let mut ring = [(0_usize, 0_usize); PROBE_RING_LEN];
-        let mut head = 0_usize;
-        let mut tail = 0_usize;
-        let mut next_idx = 0_usize;
-
-        while (tail - head) < PROBE_RING_LEN && next_idx < n_recs {
-            let rec_off = next_idx * rw;
-            next_idx += 1;
-            if let Some(home_slot) =
-                self.prepare_slot::<KW>(&block[rec_off..rec_off + rw], params)?
-            {
-                prefetch_slice_element(self.table, home_slot * rw);
-                ring[tail & PROBE_RING_MASK] = (rec_off, home_slot);
-                tail += 1;
-            }
+        let rec_at = |i: usize| &block[i * rw..(i + 1) * rw];
+        let mut ring = [KeyHash::word(0); PROBE_RING_LEN];
+        for (i, h) in ring.iter_mut().enumerate().take(n_recs) {
+            *h = hash_counted::<KW>(self.cancel, &mut self.processed, rec_at(i))?;
+            prefetch_slice_element(self.table, params.home(*h) * rw);
         }
-
-        while next_idx < n_recs {
-            let mut next_entry = None;
-            while next_idx < n_recs {
-                let rec_off = next_idx * rw;
-                next_idx += 1;
-                if let Some(home_slot) =
-                    self.prepare_slot::<KW>(&block[rec_off..rec_off + rw], params)?
-                {
-                    prefetch_slice_element(self.table, home_slot * rw);
-                    next_entry = Some((rec_off, home_slot));
-                    break;
-                }
+        for i in 0..n_recs {
+            let h = ring[i & PROBE_RING_MASK];
+            let ahead = i + PROBE_RING_LEN;
+            if ahead < n_recs {
+                let next = hash_counted::<KW>(self.cancel, &mut self.processed, rec_at(ahead))?;
+                prefetch_slice_element(self.table, params.home(next) * rw);
+                ring[i & PROBE_RING_MASK] = next;
             }
-            let Some(entry) = next_entry else {
-                break;
-            };
-            if head < tail {
-                let (old_off, old_slot) = ring[head & PROBE_RING_MASK];
-                head += 1;
-                let rec = &block[old_off..old_off + rw];
-                if self
-                    .probe_one_slot::<KW, RW, PURE_DEDUP>(rec, old_slot, params)?
+            let rec = rec_at(i);
+            if params.keeps::<KW>(h, rec)
+                && self
+                    .probe_one_slot::<KW, RW, PURE_DEDUP>(rec, params.home(h), params)?
                     .is_break()
-                {
-                    return Ok(ControlFlow::Break(()));
-                }
-            }
-            ring[tail & PROBE_RING_MASK] = entry;
-            tail += 1;
-        }
-
-        while head < tail {
-            let (old_off, old_slot) = ring[head & PROBE_RING_MASK];
-            head += 1;
-            let rec = &block[old_off..old_off + rw];
-            if self
-                .probe_one_slot::<KW, RW, PURE_DEDUP>(rec, old_slot, params)?
-                .is_break()
             {
                 return Ok(ControlFlow::Break(()));
-            }
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    /// Fused probe loop for compact `[key; KW][Count][MinCode]` records that
-    /// [`is_count_rep_layout`] validated, so `RW == KW + 2` and every offset
-    /// is a compile-time constant.
-    ///
-    /// Each iteration routes and hashes the record [`PROBE_RING_LEN`]
-    /// positions ahead, prefetches its home slot, and parks that slot in a
-    /// ring indexed by record position, then probes the record whose home slot
-    /// it displaced: sentinel check, key comparison, count and representative
-    /// fold, and candidate notification all run inline. A record that
-    /// subdivision routing sends to another sub-partition parks `None` and is
-    /// skipped. Cancellation cadence, saturation, collision handling, and
-    /// counters match [`Self::visit_block_spec_pipelined`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation.
-    fn fold_count_rep_block<const KW: usize, const RW: usize>(
-        &mut self,
-        block: &[u64],
-    ) -> DataFusionResult<ControlFlow<()>> {
-        let params = self.loop_params::<RW>();
-        let mask = params.mask;
-        let recs = block.as_chunks::<RW>().0;
-        let table = self.table.as_chunks_mut::<RW>().0;
-        let mut ring = [None::<usize>; PROBE_RING_LEN];
-        for i in 0..recs.len() + PROBE_RING_LEN {
-            let ring_slot = &mut ring[i & PROBE_RING_MASK];
-            let home = *ring_slot;
-            if let Some(ahead) = recs.get(i) {
-                if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    self.cancel.check_hot(self.processed)?;
-                }
-                self.processed += 1;
-                *ring_slot = params.home_of::<KW>(ahead);
-                if let Some(slot) = *ring_slot {
-                    prefetch_slice_element(table, slot);
-                }
-            }
-            let (Some(j), Some(home)) = (i.checked_sub(PROBE_RING_LEN), home) else {
-                continue;
-            };
-            let rec = &recs[j];
-            let mut slot = home;
-            for _ in 0..self.cap {
-                if self.ops.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                    self.cancel.check_hot(self.ops)?;
-                }
-                self.ops += 1;
-                let dst = &mut table[slot];
-                if dst[KW] == 0 {
-                    if self.table_len >= self.full_at {
-                        self.filled = true;
-                        return Ok(ControlFlow::Break(()));
-                    }
-                    *dst = *rec;
-                    self.table_len += 1;
-                    self.observed_n += 1;
-                    self.cand.note(slot, true, dst);
-                    break;
-                }
-                if keys_equal::<KW>(dst, rec) {
-                    let was_below = self.cand.below(dst);
-                    fold_count_min(dst, rec, KW, KW + 1);
-                    self.observed_n += 1;
-                    self.cand.note(slot, was_below, dst);
-                    break;
-                }
-                slot = (slot + 1) & mask;
             }
         }
         Ok(ControlFlow::Continue(()))
@@ -1273,1034 +1287,4 @@ pub(super) fn reduce_src_into_result(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-
-    use tokio_util::sync::CancellationToken;
-
-    use super::*;
-    use crate::oracle::engine::{MINCODE_NONE, SlotKind};
-
-    fn make_q18_test_desc(kw: usize) -> RecordDesc {
-        RecordDesc::try_new(
-            kw,
-            kw,
-            &[SlotKind::Count, SlotKind::MinCode],
-            Some(0),
-            false,
-        )
-        .expect("record desc")
-    }
-
-    fn make_block_records(kw: usize, rw: usize, rows: &[(Vec<u64>, u64, u64)]) -> Vec<u64> {
-        let mut out = Vec::with_capacity(rows.len() * rw);
-        for (keys, count, min_code) in rows {
-            assert_eq!(keys.len(), kw);
-            out.extend_from_slice(keys);
-            out.push(*count);
-            out.push(*min_code);
-        }
-        out
-    }
-
-    fn collect_table_map(table: &[u64], desc: &RecordDesc) -> BTreeMap<Vec<u64>, (u64, u64)> {
-        let rw = desc.words();
-        let kw = desc.key_words;
-        let sentinel = desc.sentinel();
-        let mut map = BTreeMap::new();
-        for slot in table.chunks_exact(rw) {
-            if slot[sentinel] != 0 {
-                let second = slot.get(sentinel + 1).copied().unwrap_or(0);
-                let prev = map.insert(slot[..kw].to_vec(), (slot[sentinel], second));
-                assert!(prev.is_none(), "duplicate key in table");
-            }
-        }
-        map
-    }
-
-    /// Folds `block` into fresh `cap`-slot tables through `visit_block`, the
-    /// const-shaped scalar loop, and the generic loop under the same
-    /// `(pbits, depth, sub, used_bits)` route, asserting identical control
-    /// flow, counters, and table contents.
-    ///
-    /// # Panics
-    ///
-    /// Panics when any loop errors, when `desc` is not a 4x6, 4x7, 5x6, 5x7,
-    /// or 5x8 shape, or when the loops disagree.
-    fn assert_pipelined_matches_scalar(
-        desc: &RecordDesc,
-        cap: usize,
-        full_at: usize,
-        route: (u8, u8, u64, u32),
-        block: &[u64],
-    ) {
-        let (pbits, depth, sub, used_bits) = route;
-        let rw = desc.words();
-        let cancel = CancelFlag::new(CancellationToken::new());
-        let mut t_pipe = vec![0_u64; cap * rw];
-        let mut p_pipe = TableProbe {
-            table: &mut t_pipe,
-            desc,
-            cancel: &cancel,
-            cap,
-            full_at,
-            used_bits,
-            pbits,
-            depth,
-            sub,
-            pure_dedup: false,
-            table_len: 0,
-            observed_n: 0,
-            filled: false,
-            processed: 0,
-            ops: 0,
-            cand: CountCandidates::none(),
-        };
-        let cf_pipe = p_pipe.visit_block(block).expect("pipelined probe");
-
-        let mut t_scal = vec![0_u64; cap * rw];
-        let mut p_scal = TableProbe {
-            table: &mut t_scal,
-            desc,
-            cancel: &cancel,
-            cap,
-            full_at,
-            used_bits,
-            pbits,
-            depth,
-            sub,
-            pure_dedup: false,
-            table_len: 0,
-            observed_n: 0,
-            filled: false,
-            processed: 0,
-            ops: 0,
-            cand: CountCandidates::none(),
-        };
-        let cf_scal = match (desc.key_words, rw) {
-            (4, 6) => p_scal
-                .visit_block_spec::<4, 6, false>(block)
-                .expect("scalar 4x6"),
-            (4, 7) => p_scal
-                .visit_block_spec::<4, 7, false>(block)
-                .expect("scalar 4x7"),
-            (5, 6) => p_scal
-                .visit_block_spec::<5, 6, false>(block)
-                .expect("scalar 5x6"),
-            (5, 7) => p_scal
-                .visit_block_spec::<5, 7, false>(block)
-                .expect("scalar 5x7"),
-            (5, 8) => p_scal
-                .visit_block_spec::<5, 8, false>(block)
-                .expect("scalar 5x8"),
-            _ => unreachable!("unexpected test shape"),
-        };
-
-        assert_eq!(cf_pipe.is_break(), cf_scal.is_break());
-        assert_eq!(p_pipe.filled, p_scal.filled);
-        assert_eq!(p_pipe.table_len, p_scal.table_len);
-        assert_eq!(p_pipe.observed_n, p_scal.observed_n);
-        assert_eq!(p_pipe.ops, p_scal.ops);
-        assert_eq!(
-            collect_table_map(&t_pipe, desc),
-            collect_table_map(&t_scal, desc)
-        );
-        assert_eq!(t_pipe, t_scal);
-
-        let mut t_gen = vec![0_u64; cap * rw];
-        let mut p_gen = TableProbe {
-            table: &mut t_gen,
-            desc,
-            cancel: &cancel,
-            cap,
-            full_at,
-            used_bits,
-            pbits,
-            depth,
-            sub,
-            pure_dedup: false,
-            table_len: 0,
-            observed_n: 0,
-            filled: false,
-            processed: 0,
-            ops: 0,
-            cand: CountCandidates::none(),
-        };
-        let cf_gen = p_gen.visit_block_generic(block).expect("generic probe");
-        assert_eq!(cf_pipe.is_break(), cf_gen.is_break());
-        assert_eq!(t_pipe, t_gen);
-    }
-
-    #[test]
-    fn pipelined_probe_matches_scalar_with_collisions_and_folding() {
-        for kw in [4_usize, 5] {
-            let desc = make_q18_test_desc(kw);
-            let rw = desc.words();
-            let mut rows = Vec::new();
-            for i in 0_u64..80 {
-                let k = i % 24;
-                let mut key = vec![k, k.wrapping_mul(3), k.wrapping_add(7), k ^ 0x55];
-                if kw == 5 {
-                    key.push(k & 1);
-                }
-                rows.push((key, (i % 3) + 1, 500 - i));
-            }
-            let block = make_block_records(kw, rw, &rows);
-            assert_pipelined_matches_scalar(&desc, 32, fill_threshold(32), (2, 0, 0, 2), &block);
-        }
-    }
-
-    #[test]
-    fn pipelined_probe_matches_scalar_across_subdivision_and_ring_boundaries() {
-        for kw in [4_usize, 5] {
-            let desc = make_q18_test_desc(kw);
-            let rw = desc.words();
-            let mut rows = Vec::new();
-            for i in 0_u64..64 {
-                let mut key = vec![i % 20, i * 11, i + 3, 9];
-                if kw == 5 {
-                    key.push(i % 2);
-                }
-                rows.push((key, 1, 1_000 - i));
-            }
-            let block = make_block_records(kw, rw, &rows);
-            for len in [0_usize, 1, 15, 16, 17, 33, 64] {
-                let slice = &block[..len * rw];
-                for sub in [0_u64, 1, 5] {
-                    assert_pipelined_matches_scalar(
-                        &desc,
-                        32,
-                        fill_threshold(32),
-                        (2, 1, sub, 5),
-                        slice,
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn pipelined_probe_matches_scalar_on_forced_table_exhaustion() {
-        for kw in [4_usize, 5] {
-            let desc = make_q18_test_desc(kw);
-            let rw = desc.words();
-            let mut rows = Vec::new();
-            for i in 0_u64..48 {
-                let mut key = vec![i + 100, i * 17, i ^ 0xAA, 1];
-                if kw == 5 {
-                    key.push(0);
-                }
-                rows.push((key, 1, i + 10));
-            }
-            let block = make_block_records(kw, rw, &rows);
-            assert_pipelined_matches_scalar(&desc, 16, 12, (2, 0, 0, 2), &block);
-            assert_pipelined_matches_scalar(&desc, 32, 20, (2, 0, 0, 2), &block);
-        }
-    }
-
-    #[test]
-    fn pipelined_probe_matches_scalar_for_5_8_and_5_6() {
-        let desc_5_8 =
-            RecordDesc::try_new(5, 5, &[SlotKind::Count, SlotKind::MinCode], Some(0), true)
-                .expect("5x8");
-        assert_eq!(desc_5_8.words(), 8);
-        let mut block_8 = Vec::with_capacity(64 * 8);
-        for i in 0_u64..64 {
-            let k = i % 22;
-            block_8.extend_from_slice(&[k, k * 5, k ^ 0x33, k + 1, k & 3]);
-            block_8.push((i % 3) + 1);
-            block_8.push(if i % 4 == 0 { 0 } else { 900 - i });
-            let valid = if i % 4 == 0 { 0x0101 } else { 0x0003 };
-            block_8.push(valid);
-        }
-        assert_pipelined_matches_scalar(&desc_5_8, 32, fill_threshold(32), (2, 0, 0, 2), &block_8);
-        assert_pipelined_matches_scalar(&desc_5_8, 32, fill_threshold(32), (2, 1, 3, 5), &block_8);
-        assert_pipelined_matches_scalar(&desc_5_8, 16, 12, (2, 0, 0, 2), &block_8);
-
-        let desc_5_6 = RecordDesc::try_new(5, 5, &[SlotKind::Count], Some(0), false).expect("5x6");
-        assert_eq!(desc_5_6.words(), 6);
-        let mut block_6 = Vec::with_capacity(48 * 6);
-        for i in 0_u64..48 {
-            let k = i % 19;
-            block_6.extend_from_slice(&[k, k + 7, k ^ 0x1F, i & 1, k * 9, (i % 2) + 1]);
-        }
-        assert_pipelined_matches_scalar(&desc_5_6, 32, fill_threshold(32), (2, 0, 0, 2), &block_6);
-    }
-
-    /// Builds a depth-zero probe over `table` with `cap` slots, fill limit
-    /// `full_at`, `used_bits` already consumed by partitioning, and `cand`.
-    fn fresh_probe<'a>(
-        table: &'a mut [u64],
-        desc: &'a RecordDesc,
-        cancel: &'a CancelFlag,
-        (cap, full_at, used_bits): (usize, usize, u32),
-        cand: CountCandidates<'a>,
-    ) -> TableProbe<'a> {
-        TableProbe {
-            table,
-            desc,
-            cancel,
-            cap,
-            full_at,
-            used_bits,
-            pbits: 0,
-            depth: 0,
-            sub: 0,
-            pure_dedup: false,
-            table_len: 0,
-            observed_n: 0,
-            filled: false,
-            processed: 0,
-            ops: 0,
-            cand,
-        }
-    }
-
-    /// Returns a compact `[key; kw][Count][MinCode]` descriptor routing on
-    /// the leading `route` key words.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the descriptor is invalid or not a count/representative
-    /// layout.
-    fn count_rep_desc(kw: usize, route: usize) -> RecordDesc {
-        let slots = [SlotKind::Count, SlotKind::MinCode];
-        let desc = RecordDesc::try_new(kw, route, &slots, Some(0), false).expect("count rep");
-        assert!(is_count_rep_layout(&desc) && desc.words() == kw + 2);
-        desc
-    }
-
-    /// Encodes `(key seed, count, code)` rows as compact count/representative
-    /// records whose `kw` key words derive from the seed; a `MINCODE_NONE`
-    /// code is an absent representative.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `kw` exceeds five.
-    fn count_rep_rows(kw: usize, rows: impl Iterator<Item = (u64, u64, u64)>) -> Vec<u64> {
-        let mut out = Vec::new();
-        for (k, count, code) in rows {
-            out.extend_from_slice(&[k, k * 5, k ^ 0x33, k + 1, k & 3][..kw]);
-            out.extend_from_slice(&[count, code]);
-        }
-        out
-    }
-
-    /// Folds a 4x6 or 5x7 count/representative `block` through `visit_block`
-    /// (the fused loop at depth zero) or the scalar reference loop.
-    ///
-    /// # Errors
-    ///
-    /// Returns the probe's error, such as query cancellation.
-    fn fold_count_rep_with(
-        probe: &mut TableProbe<'_>,
-        block: &[u64],
-        scalar: bool,
-    ) -> DataFusionResult<ControlFlow<()>> {
-        match (scalar, probe.desc.key_words) {
-            (false, _) => probe.visit_block(block),
-            (true, 4) => probe.visit_block_spec::<4, 6, false>(block),
-            (true, _) => probe.visit_block_spec::<5, 7, false>(block),
-        }
-    }
-
-    /// Folds `block` into a fresh count/representative `cap`-slot table with a
-    /// count Top-K candidate list at `thr`, via `visit_block` or the scalar
-    /// loop, returning `(table, break, filled, ops, observed, candidate ids)`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the probe returns an error.
-    fn probe_count_rep(
-        desc: &RecordDesc,
-        (cap, full_at, thr): (usize, usize, u64),
-        used_bits: u32,
-        block: &[u64],
-        scalar: bool,
-    ) -> (Vec<u64>, bool, bool, usize, usize, Option<Vec<u64>>) {
-        let cancel = CancelFlag::new(CancellationToken::new());
-        let form = ResultForm::CountTopK {
-            k: 1,
-            count_slot: 0,
-        };
-        let rw = desc.words();
-        let mut words = vec![0_u64; cap * (rw + 1)];
-        let (table, ids) = words.split_at_mut(cap * rw);
-        let cand = CountCandidates::open(form, desc, &topk_header(1, thr), ids);
-        let mut probe = fresh_probe(table, desc, &cancel, (cap, full_at, used_bits), cand);
-        let flow = fold_count_rep_with(&mut probe, block, scalar);
-        let (brk, filled) = (flow.expect("probe").is_break(), probe.filled);
-        let (ops, observed) = (probe.ops, probe.observed_n);
-        let cands = probe.cand.finish(probe.table_len);
-        let ids = cands.map(|c| words[cap * rw..][..c.ids].to_vec());
-        (words[..cap * rw].to_vec(), brk, filled, ops, observed, ids)
-    }
-
-    /// The specialized 5x7 count/representative probe must match the scalar
-    /// loop word-for-word across collisions, count ties at each candidate
-    /// threshold, absent representatives, and a table that fills mid-block;
-    /// validity-tracked and summing layouts keep the general loops.
-    #[test]
-    fn count_rep_probe_matches_scalar_on_collisions_ties_and_table_full() {
-        let desc = count_rep_desc(5, 5);
-        let (sum, rep) = (
-            [SlotKind::Count, SlotKind::SumI64],
-            [SlotKind::Count, SlotKind::MinCode],
-        );
-        let sum_desc = RecordDesc::try_new(5, 5, &sum, Some(0), false).expect("sum");
-        let valid_desc = RecordDesc::try_new(5, 5, &rep, Some(0), true).expect("5x8");
-        assert!(!is_count_rep_layout(&sum_desc) && !is_count_rep_layout(&valid_desc));
-        // 30 keys over 96 records: moving-bit counts, rows without a
-        // representative, and equal counts that tie at each threshold.
-        let block = count_rep_rows(
-            5,
-            (0_u64..96).map(|i| {
-                let count = ((i % 3) + 1) | if i % 7 == 0 { MOVING_BIT } else { 0 };
-                (
-                    i % 30,
-                    count,
-                    if i % 4 == 0 { MINCODE_NONE } else { 900 - i },
-                )
-            }),
-        );
-        let full = fill_threshold(32);
-        for geometry in [
-            (64, fill_threshold(64), 0),
-            (64, 56, 4),
-            (64, 56, 6),
-            (32, full, 4),
-        ] {
-            let spec = probe_count_rep(&desc, geometry, 0, &block, false);
-            assert_eq!(
-                spec,
-                probe_count_rep(&desc, geometry, 0, &block, true),
-                "{geometry:?}"
-            );
-            assert_eq!(spec.1, geometry.0 == 32, "only the 32-slot table fills");
-        }
-    }
-
-    /// The compact hit fold matches [`fold_record`] word-for-word across
-    /// absent representatives on either side, equal representatives, moving
-    /// bits, and a wrapping count sum.
-    #[test]
-    fn compact_count_rep_fold_matches_generic_fold() {
-        let desc = count_rep_desc(4, 4);
-        let kind = FastFoldKind::from_desc(&desc);
-        assert!(matches!(
-            kind,
-            FastFoldKind::CountMinCode { c_off: 4, m_off: 5 }
-        ));
-        let counts = [1, u64::MAX >> 1, MOVING_BIT | 3];
-        for dst_code in [MINCODE_NONE, 1, 2] {
-            for src_code in [MINCODE_NONE, 1, 2] {
-                for (&dc, &sc) in counts.iter().zip(counts.iter().rev()) {
-                    let mut fast = vec![7, 7, 7, 7, dc, dst_code];
-                    let src = [7, 7, 7, 7, sc, src_code];
-                    let mut generic = fast.clone();
-                    fold_probe_record(&desc, kind, &mut fast, &src).expect("fast");
-                    fold_record(&desc, &mut generic, &src).expect("generic");
-                    assert_eq!(fast, generic, "dst {dst_code:#x} src {src_code:#x}");
-                    assert_eq!(fast[5], dst_code.min(src_code));
-                }
-            }
-        }
-    }
-
-    /// The fused loop must match the scalar loop word-for-word one record
-    /// short of, at, and past the ring length, with duplicate keys, and when
-    /// every key shares home slot zero (`used_bits == 64`).
-    #[test]
-    fn fused_count_rep_matches_scalar_across_ring_lengths_and_collisions() {
-        for kw in [4_usize, 5] {
-            let desc = count_rep_desc(kw, kw);
-            for n in [
-                0,
-                1,
-                PROBE_RING_LEN - 1,
-                PROBE_RING_LEN,
-                PROBE_RING_LEN + 1,
-                49,
-            ] {
-                let dups = (0..n as u64).map(|i| (i % 7, 1 + i % 3, 900 - i));
-                let distinct = (0..n as u64).map(|i| (i, 1, i));
-                for block in [count_rep_rows(kw, dups), count_rep_rows(kw, distinct)] {
-                    for used_bits in [0, 64] {
-                        let geometry = (64, fill_threshold(64), 2);
-                        let fused = probe_count_rep(&desc, geometry, used_bits, &block, false);
-                        let scalar = probe_count_rep(&desc, geometry, used_bits, &block, true);
-                        assert_eq!(fused, scalar, "kw={kw} n={n} used_bits={used_bits}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// Absent (`MINCODE_NONE`) representatives first and last, equal
-    /// representatives, and wrapping count sums fold identically, at every
-    /// candidate threshold; an all-absent group keeps no representative.
-    #[test]
-    fn fused_count_rep_matches_scalar_on_null_reps_ties_and_count_overflow() {
-        let codes = [MINCODE_NONE, 2, 2, 1, MINCODE_NONE];
-        for kw in [4_usize, 5] {
-            let desc = count_rep_desc(kw, kw);
-            let rows = (0_u64..60).map(|i| {
-                let count = if i % 5 == 0 { (u64::MAX >> 1) - i } else { 1 };
-                let moving = if i % 7 == 0 { MOVING_BIT } else { 0 };
-                let code = if i % 6 == 5 {
-                    MINCODE_NONE
-                } else {
-                    codes[(i % 5) as usize]
-                };
-                (i % 6, count | moving, code)
-            });
-            let block = count_rep_rows(kw, rows);
-            for thr in [0, 2, u64::MAX >> 2] {
-                let geometry = (32, fill_threshold(32), thr);
-                let fused = probe_count_rep(&desc, geometry, 0, &block, false);
-                assert!(fused.5.is_some(), "candidate list stays complete");
-                let mut groups = fused.0.chunks_exact(kw + 2).filter(|r| r[kw] != 0);
-                let absent = groups.find(|r| r[0] == 5).expect("all-absent group");
-                assert_eq!(absent[kw + 1], MINCODE_NONE);
-                assert_eq!(fused, probe_count_rep(&desc, geometry, 0, &block, true));
-            }
-        }
-    }
-
-    /// A table that fills while the ring is still being primed and refilled,
-    /// or only once lookahead hashing has stopped and the ring drains, breaks
-    /// at the same record with the same state as the scalar loop.
-    #[test]
-    fn fused_count_rep_saturates_before_and_during_ring_drain() {
-        let n = 40_usize;
-        let drain_start = n - PROBE_RING_LEN;
-        for kw in [4_usize, 5] {
-            let desc = count_rep_desc(kw, kw);
-            let block = count_rep_rows(kw, (0..n as u64).map(|i| (i, 1, i)));
-            for (full_at, brk) in [(5, true), (drain_start + 6, true), (n, false)] {
-                for used_bits in [0, 64] {
-                    let geometry = (64, full_at, 1);
-                    let fused = probe_count_rep(&desc, geometry, used_bits, &block, false);
-                    assert_eq!((fused.1, fused.2), (brk, brk), "full_at={full_at}");
-                    assert_eq!(fused.4, full_at, "observed records stop at the fill");
-                    let scalar = probe_count_rep(&desc, geometry, used_bits, &block, true);
-                    assert_eq!(fused, scalar, "kw={kw} full_at={full_at}");
-                }
-            }
-        }
-    }
-
-    /// Cancellation observed mid-way through a long collision chain stops the
-    /// fused loop at the same probe step and table state as the scalar loop.
-    #[test]
-    fn fused_count_rep_cancels_inside_long_collision_chain() {
-        let token = CancellationToken::new();
-        token.cancel();
-        let cancel = CancelFlag::new(token);
-        for kw in [4_usize, 5] {
-            let desc = count_rep_desc(kw, kw);
-            let block = count_rep_rows(kw, (0..60).map(|i| (i, 1, i)));
-            let run = |scalar: bool| {
-                let mut table = vec![0_u64; 256 * desc.words()];
-                let geometry = (256, fill_threshold(256), 64);
-                let mut probe = fresh_probe(
-                    &mut table,
-                    &desc,
-                    &cancel,
-                    geometry,
-                    CountCandidates::none(),
-                );
-                // Skip the first-record poll so only the chain-step poll at
-                // `ops == CANCEL_POLL_INTERVAL` observes the cancellation.
-                (probe.processed, probe.ops) = (1, 1);
-                let err = fold_count_rep_with(&mut probe, &block, scalar).expect_err("cancelled");
-                assert!(err.to_string().contains("query cancelled"), "{err}");
-                let state = (probe.ops, probe.table_len, probe.observed_n);
-                (state, table)
-            };
-            let fused = run(false);
-            assert_eq!(fused.0.0, CANCEL_POLL_INTERVAL);
-            assert!(
-                fused.0.1 > 0 && fused.0.1 < 60,
-                "stops inside the chain walk"
-            );
-            assert_eq!(fused, run(true));
-        }
-    }
-
-    /// Subdivided count/representative folds through `visit_block` match the
-    /// scalar loop word-for-word for both key widths, narrow and full routing
-    /// prefixes, and depths zero through two.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a probe fails or the loops disagree.
-    #[test]
-    fn count_rep_subdivision_with_narrow_route_matches_scalar() {
-        for (kw, route_words) in [(4_usize, 2), (4, 4), (5, 2), (5, 5)] {
-            let desc = count_rep_desc(kw, route_words);
-            let rows = (0_u64..70).map(|i| (i % 23, 1 + i % 2, 700 - i));
-            let block = count_rep_rows(kw, rows);
-            let full = fill_threshold(32);
-            assert_pipelined_matches_scalar(&desc, 32, full, (2, 0, 0, 2), &block);
-            for (depth, sub) in [(1, 0), (1, 3), (2, 7), (2, 41)] {
-                let route = (2, depth, sub, 2 + 3 * u32::from(depth));
-                assert_pipelined_matches_scalar(&desc, 32, full, route, &block);
-            }
-        }
-    }
-
-    /// Subdivided count/representative blocks dispatch to the fused loop,
-    /// whose ring advances by record position: cancellation observed while
-    /// routing record `CANCEL_POLL_INTERVAL - 1` leaves exactly the rows
-    /// [`PROBE_RING_LEN`] positions behind it folded. Neither the scalar loop
-    /// (no lookahead) nor the pipelined loop (lookahead over accepted rows
-    /// only) stops there. Covered for both key widths, narrow and full
-    /// routes, and depths one and two over alternating accepted and skipped
-    /// rows.
-    ///
-    /// # Panics
-    ///
-    /// Panics if an uncancelled probe fails or an assertion does not hold.
-    #[test]
-    fn count_rep_subdivision_dispatches_fused_loop() {
-        let token = CancellationToken::new();
-        token.cancel();
-        let cancelled = CancelFlag::new(token);
-        let open = CancelFlag::new(CancellationToken::new());
-        let folded = CANCEL_POLL_INTERVAL - 1 - PROBE_RING_LEN;
-        let cap = 4_096;
-        for (kw, route_words, depth, sub) in [4_usize, 5]
-            .into_iter()
-            .flat_map(|kw| [(kw, 2), (kw, kw)])
-            .flat_map(|(kw, r)| [(kw, r, 1_u8, 3_u64), (kw, r, 2, 41)])
-        {
-            let desc = count_rep_desc(kw, route_words);
-            let used_bits = 2 + 3 * u32::from(depth);
-            let accepted =
-                |r: &[u64]| KeyHash::of(&r[..route_words]).sub(2, u32::from(depth)) == sub;
-            let (mut acc, mut skip) = (Vec::new(), Vec::new());
-            for k in 0_u64.. {
-                let row = count_rep_rows(kw, std::iter::once((k, 1, k)));
-                let list = if accepted(&row) { &mut acc } else { &mut skip };
-                list.push(row);
-                if acc.len() >= 600 && skip.len() >= 600 {
-                    break;
-                }
-            }
-            let block: Vec<u64> = acc
-                .iter()
-                .zip(&skip)
-                .flat_map(|(a, s)| [a, s])
-                .flatten()
-                .copied()
-                .collect();
-            let run = |cancel: &CancelFlag, block: &[u64], loop_kind: u8| {
-                let mut table = vec![0_u64; cap * desc.words()];
-                let geometry = (cap, fill_threshold(cap), used_bits);
-                let mut probe =
-                    fresh_probe(&mut table, &desc, cancel, geometry, CountCandidates::none());
-                (probe.pbits, probe.depth, probe.sub) = (2, depth, sub);
-                (probe.processed, probe.ops) = (1, 1);
-                let flow = match (loop_kind, kw) {
-                    (0, _) => probe.visit_block(block),
-                    (1, 4) => probe.visit_block_spec::<4, 6, false>(block),
-                    (1, _) => probe.visit_block_spec::<5, 7, false>(block),
-                    (_, 4) => probe.visit_block_spec_pipelined::<4, 6, false>(block),
-                    (_, _) => probe.visit_block_spec_pipelined::<5, 7, false>(block),
-                };
-                (flow.is_err(), probe.observed_n, table)
-            };
-            let fused = run(&cancelled, &block, 0);
-            let prefix = run(&open, &block[..folded * desc.words()], 1);
-            assert!(
-                fused.0 && !prefix.0,
-                "kw={kw} route={route_words} depth={depth}"
-            );
-            assert_eq!(
-                (fused.1, &fused.2),
-                (prefix.1, &prefix.2),
-                "kw={kw} depth={depth}"
-            );
-            for other in [1, 2] {
-                let state = run(&cancelled, &block, other);
-                assert!(
-                    state.0 && state.1 != fused.1,
-                    "loop {other} kw={kw} depth={depth}"
-                );
-            }
-        }
-    }
-
-    /// Preclassified validity-tracked `Count` / sum / `AvgF64` folds must match
-    /// [`fold_record`] word-for-word across invalid slots, `null_seen`, invalid
-    /// destinations, moving-bit counts, and wrapping sums; other kinds keep
-    /// the generic fold.
-    ///
-    /// # Panics
-    ///
-    /// Panics if fixture setup fails or an assertion does not hold.
-    #[test]
-    fn valid_adds_fold_matches_generic_fold() {
-        let slots = [
-            SlotKind::Count,
-            SlotKind::SumI64,
-            SlotKind::AvgF64,
-            SlotKind::SumU64,
-        ];
-        let desc = RecordDesc::try_new(2, 2, &slots, Some(0), true).expect("q30 shape");
-        let kind = FastFoldKind::from_desc(&desc);
-        assert!(matches!(kind, FastFoldKind::ValidAdds { n: 4, .. }));
-        let float = [SlotKind::Count, SlotKind::SumI64, SlotKind::SumF64];
-        let float_desc = RecordDesc::try_new(1, 1, &float, Some(0), true).expect("float");
-        assert!(matches!(
-            FastFoldKind::from_desc(&float_desc),
-            FastFoldKind::Generic
-        ));
-        let v_off = desc.validity.expect("validity");
-        let sums = [-0.0_f64, 0.0, 2.5, -1e300, 1e300, 7.0, -3.25];
-        let rec = |i: usize, valid: u64| {
-            let mut r = vec![0_u64; desc.words()];
-            r[..2].copy_from_slice(&[7, 9]);
-            let offs: Vec<usize> = desc.slots.iter().map(|s| s.offset).collect();
-            let i64w = u64::try_from(i).expect("small");
-            r[offs[0]] = (i64w + 1) | if i.is_multiple_of(2) { MOVING_BIT } else { 0 };
-            r[offs[1]] = u64::MAX - i64w;
-            r[offs[2]] = sums[i % sums.len()].to_bits();
-            r[offs[2] + 1] = i64w + 1;
-            r[offs[3]] = u64::MAX / 2 + i64w;
-            r[v_off] = valid;
-            r
-        };
-        let masks = [0x0000, 0x0001, 0x0004, 0x0105, 0x000F, 0x010A, 0x000C];
-        for (d, &dv) in masks.iter().enumerate() {
-            for (s, &sv) in masks.iter().enumerate() {
-                let src = rec(s, sv);
-                let mut fast = rec(d + 3, dv);
-                let mut generic = fast.clone();
-                fold_probe_record(&desc, kind, &mut fast, &src).expect("fast");
-                fold_record(&desc, &mut generic, &src).expect("generic");
-                assert_eq!(fast, generic, "dst {dv:#x} src {sv:#x}");
-            }
-        }
-        let avg = desc.slots[2].offset;
-        let src = rec(7, 0x0004);
-        let mut dst = rec(1, 0x0001);
-        assert_eq!(src[avg], (-0.0_f64).to_bits());
-        fold_probe_record(&desc, kind, &mut dst, &src).expect("signed zero");
-        assert_eq!(dst[avg], (-0.0_f64).to_bits(), "invalid dst takes -0.0");
-        assert_eq!(dst[v_off] & 0x0004, 0x0004);
-    }
-
-    /// Reduces `block` folded by the fused loop through its candidate list,
-    /// or by the scalar loop through the full-table scan, into a warm count
-    /// Top-2 heap, returning `(groups, threshold, sorted result words)`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when probing or reducing fails, or when the fused candidate
-    /// list overflows.
-    fn count_rep_top_k(desc: &RecordDesc, block: &[u64], scalar: bool) -> (u64, u64, Vec<u64>) {
-        let form = ResultForm::CountTopK {
-            k: 2,
-            count_slot: 0,
-        };
-        let plan = OwnerPlan {
-            fold: FoldDesc::ordinary(desc.clone()),
-            group_key: super::super::region::GroupKeyKind::Composite,
-            groups: 64,
-            rows: None,
-            pbits: 1,
-            result: form,
-            dense: None,
-            owners: 1,
-            table_cap_override: None,
-            key_cmp: None,
-        };
-        let (cancel, key_cmp) = (
-            CancelFlag::new(CancellationToken::new()),
-            plan.resolved_key_cmp(),
-        );
-        let (mut header, mut result) = (topk_header(0, 0), vec![0_u64; 64]);
-        let (mut last_failure, mut cancel_ops) = (None, 0);
-        let warm = count_rep_rows(desc.key_words, [(500, 3, 1), (501, 3, 2)].into_iter());
-        let mut sink = ResultSink {
-            header: &mut header,
-            last_failure: &mut last_failure,
-            cancel_ops: &mut cancel_ops,
-            result: &mut result,
-        };
-        reduce_src_into_result(&plan, desc, &cancel, &key_cmp, &mut sink, &warm).expect("warm");
-        let (cap, rw) = (64, desc.words());
-        let mut words = vec![0_u64; cap * (rw + 1)];
-        let (table, ids) = words.split_at_mut(cap * rw);
-        let cand = CountCandidates::open(form, desc, sink.header, ids);
-        let mut probe = fresh_probe(table, desc, &cancel, (cap, fill_threshold(cap), 0), cand);
-        let flow = fold_count_rep_with(&mut probe, block, scalar);
-        let cands = flow.map(|_| probe.cand.finish(probe.table_len));
-        match (scalar, cands.expect("probe")) {
-            (true, _) => {
-                let src = &words[..cap * rw];
-                reduce_src_into_result(&plan, desc, &cancel, &key_cmp, &mut sink, src)
-            }
-            (false, Some(c)) => {
-                let table = &mut words[..cap * rw + c.ids];
-                reduce_count_candidates(&plan, desc, &cancel, &key_cmp, &mut sink, table, c)
-            }
-            (false, None) => panic!("fused candidate list must stay complete"),
-        }
-        .expect("reduce");
-        let cfg = CountTopConfig {
-            desc,
-            count_slot: 0,
-            key_cmp: &key_cmp,
-        };
-        let mut poll = CancelPoll::with_flag(&cancel, 0);
-        let len = header.len as usize;
-        super::super::topk::sort_count_topk(&mut result, len, cfg, &mut poll).expect("sort");
-        (header.groups, header.thr, result)
-    }
-
-    /// Candidate ids recorded by the fused loop reduce to the same final count
-    /// Top-K, threshold, and group total as scanning the scalar loop's table.
-    #[test]
-    fn fused_count_rep_candidates_match_scan_top_k() {
-        for kw in [4_usize, 5] {
-            let desc = count_rep_desc(kw, kw);
-            let rows = (0_u64..90).map(|i| (i % 17, 1 + i % 2, 300 - i));
-            let block = count_rep_rows(kw, rows);
-            let fused = count_rep_top_k(&desc, &block, false);
-            assert_eq!(fused.0, 19, "two warm groups plus 17 folded groups");
-            assert!(fused.1 > 3, "folded counts raise the warm threshold");
-            assert_eq!(fused, count_rep_top_k(&desc, &block, true));
-        }
-    }
-
-    #[test]
-    fn reduce_count_topk_thr_prunes_while_preserving_ties() {
-        let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
-        let plan = OwnerPlan {
-            fold: FoldDesc::ordinary(desc.clone()),
-            group_key: super::super::region::GroupKeyKind::UnsignedInt,
-            groups: 16,
-            rows: None,
-            pbits: 1,
-            result: ResultForm::CountTopK {
-                k: 3,
-                count_slot: 0,
-            },
-            dense: None,
-            owners: 1,
-            table_cap_override: None,
-            key_cmp: None,
-        };
-        let cancel = CancelFlag::new(CancellationToken::new());
-        let key_cmp = plan.resolved_key_cmp();
-        let mut header = OwnerHeader {
-            len: 0,
-            n: 3,
-            table_off: 0,
-            worst: 0,
-            round2_off: 0,
-            resume: 0,
-            total_bytes: 0,
-            groups: 0,
-            records: 0,
-            thr: 0,
-            key_lo: i64::MAX,
-            key_hi: i64::MIN,
-        };
-        let mut last_failure = None;
-        let mut cancel_ops = 0;
-        let mut result = vec![0_u64; 32];
-        let src = [
-            10_u64, 5, // count 5
-            20, 5, // tie count 5
-            30, 1, // below thr
-            0, 0, // vacant
-            5, 5, // tie count 5, smaller key wins tie-break
-            40, 2, // below thr
-            50, 9, // beats count 5
-        ];
-        let mut sink = ResultSink {
-            header: &mut header,
-            last_failure: &mut last_failure,
-            cancel_ops: &mut cancel_ops,
-            result: &mut result,
-        };
-        reduce_src_into_result(&plan, &desc, &cancel, &key_cmp, &mut sink, &src).expect("reduce");
-        assert_eq!(header.groups, 6);
-        assert_eq!(header.len, 3);
-        let mut poll = CancelPoll::with_flag(&cancel, 0);
-        super::super::topk::sort_count_topk(
-            &mut result,
-            header.len as usize,
-            CountTopConfig {
-                desc: &desc,
-                count_slot: 0,
-                key_cmp: &key_cmp,
-            },
-            &mut poll,
-        )
-        .expect("sort");
-        let base = super::super::region::OWNER_HDR_BYTES / 8;
-        assert_eq!(
-            &result[base..base + 6],
-            &[50, 9, 5, 5, 10, 5],
-            "top-k must keep 50(9), 5(5), 10(5) and drop 20(5) on ascending key tie-break"
-        );
-    }
-
-    /// Builds a count Top-K owner header holding `len` records at threshold `thr`.
-    fn topk_header(len: u32, thr: u64) -> OwnerHeader {
-        OwnerHeader {
-            len,
-            n: len,
-            table_off: 0,
-            worst: 0,
-            round2_off: 0,
-            resume: 0,
-            total_bytes: 0,
-            groups: 0,
-            records: 0,
-            thr,
-            key_lo: i64::MAX,
-            key_hi: i64::MIN,
-        }
-    }
-
-    /// Folds `block` into a fresh `cap`-slot table followed by `room` candidate
-    /// words at threshold `thr`, returning the words and the finished list.
-    fn probe_candidates(
-        desc: &RecordDesc,
-        cap: usize,
-        room: usize,
-        thr: u64,
-        block: &[u64],
-    ) -> (Vec<u64>, Option<LeafCandidates>) {
-        let cancel = CancelFlag::new(CancellationToken::new());
-        let form = ResultForm::CountTopK {
-            k: 1,
-            count_slot: 0,
-        };
-        let mut words = vec![0_u64; cap * desc.words() + room];
-        let (table, ids) = words.split_at_mut(cap * desc.words());
-        let mut probe = TableProbe {
-            table,
-            desc,
-            cancel: &cancel,
-            cap,
-            full_at: fill_threshold(cap),
-            used_bits: 0,
-            pbits: 0,
-            depth: 0,
-            sub: 0,
-            pure_dedup: false,
-            table_len: 0,
-            observed_n: 0,
-            filled: false,
-            processed: 0,
-            ops: 0,
-            cand: CountCandidates::open(form, desc, &topk_header(1, thr), ids),
-        };
-        assert!(probe.visit_block(block).expect("probe").is_continue());
-        let cands = probe.cand.finish(probe.table_len);
-        (words, cands)
-    }
-
-    #[test]
-    fn candidates_record_each_threshold_crossing_once() {
-        let desc = make_q18_test_desc(4);
-        let rows: Vec<_> = [(7, 1), (7, 1), (7, 1), (7, 1), (9, 5), (9, 1), (11, 1)]
-            .into_iter()
-            .map(|(k, c)| (vec![k, 0, 0, 0], c, 0))
-            .collect();
-        let block = make_block_records(4, desc.words(), &rows);
-        let cap = 64;
-        let (words, cands) = probe_candidates(&desc, cap, cap, 3, &block);
-        let cands = cands.expect("complete list");
-        assert_eq!(cands, LeafCandidates { groups: 3, ids: 2 });
-        let ids = &words[cap * desc.words()..][..cands.ids];
-        let keys: BTreeSet<_> = ids
-            .iter()
-            .map(|&id| words[usize::try_from(id).expect("slot id") * desc.words()])
-            .collect();
-        assert_eq!(
-            keys,
-            BTreeSet::from([7, 9]),
-            "each crossing key once; 11 stays below"
-        );
-    }
-
-    #[test]
-    fn candidate_overflow_and_generic_layouts_fall_back_to_scan() {
-        let desc = make_q18_test_desc(4);
-        let rows = [(vec![1, 0, 0, 0], 5, 0), (vec![2, 0, 0, 0], 5, 0)];
-        let block = make_block_records(4, desc.words(), &rows);
-        assert_eq!(probe_candidates(&desc, 64, 1, 3, &block).1, None);
-        assert!(probe_candidates(&desc, 64, 2, 3, &block).1.is_some());
-
-        let wide = make_q18_test_desc(6);
-        let rows = [(vec![1; 6], 5, 0)];
-        let block = make_block_records(6, wide.words(), &rows);
-        assert_eq!(probe_candidates(&wide, 64, 64, 3, &block).1, None);
-    }
-
-    #[test]
-    fn candidate_reduction_matches_scan_for_equal_ties_across_threshold_rises() {
-        let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
-        let plan = OwnerPlan {
-            fold: FoldDesc::ordinary(desc.clone()),
-            group_key: super::super::region::GroupKeyKind::UnsignedInt,
-            groups: 16,
-            rows: None,
-            pbits: 1,
-            result: ResultForm::CountTopK {
-                k: 1,
-                count_slot: 0,
-            },
-            dense: None,
-            owners: 1,
-            table_cap_override: None,
-            key_cmp: None,
-        };
-        // Deterministic key-0 tie-break: equal counts keep the smaller key regardless of visit order.
-        let key_cmp = KeyTieCmp::uniform(super::super::topk::KeyWordOrder::SignedI64, Some(1));
-        let cancel = CancelFlag::new(CancellationToken::new());
-        let warm = [1_u64, 5];
-        let leaf = [30_u64, 6, 0, 0, 31, 4, 32, 6];
-        let run = |cands: Option<Vec<u64>>| {
-            let (mut header, mut result) = (topk_header(0, 0), vec![0_u64; 64]);
-            let (mut last_failure, mut cancel_ops) = (None, 0);
-            let mut sink = ResultSink {
-                header: &mut header,
-                last_failure: &mut last_failure,
-                cancel_ops: &mut cancel_ops,
-                result: &mut result,
-            };
-            reduce_src_into_result(&plan, &desc, &cancel, &key_cmp, &mut sink, &warm)
-                .expect("warm");
-            match cands {
-                None => reduce_src_into_result(&plan, &desc, &cancel, &key_cmp, &mut sink, &leaf),
-                Some(ids) => {
-                    let n = ids.len();
-                    let mut table = [&leaf[..], &ids].concat();
-                    let c = LeafCandidates { groups: 3, ids: n };
-                    reduce_count_candidates(
-                        &plan, &desc, &cancel, &key_cmp, &mut sink, &mut table, c,
-                    )
-                }
-            }
-            .expect("reduce");
-            (header.groups, header.thr, result)
-        };
-        // 32 crossed before 30; the scan offers 30 first, so 30 must win the tie.
-        let scan = run(None);
-        assert_eq!(run(Some(vec![3, 0])), scan);
-        let base = super::super::region::OWNER_HDR_BYTES / 8;
-        assert_eq!(
-            (scan.0, scan.1, &scan.2[base..base + 2]),
-            (4, 6, &[30, 6][..])
-        );
-    }
-}
+mod tests;

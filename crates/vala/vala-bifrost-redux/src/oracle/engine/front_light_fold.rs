@@ -1,7 +1,10 @@
-//! Cross-worker code-domain folding for [`FrontLight`]: a finished
-//! single-key part parks its counts ([`FrontLight::park`]) so a peer bound to
-//! the same immutable dictionary folds them by code ([`FrontLight::absorb`])
-//! and each touched code reaches `T1` once instead of once per worker.
+//! Single-key code-domain folding for [`FrontLight`]: the per-window row
+//! visit that counts a single key's codes ([`count_single_rows`]), the
+//! staged compact counted flush target ([`CompactCountTarget`]), and
+//! cross-worker folding, where a finished single-key part parks its counts
+//! ([`FrontLight::park`]) so a peer bound to the same immutable dictionary
+//! folds them by code ([`FrontLight::absorb`]) and each touched code reaches
+//! `T1` once instead of once per worker.
 
 use std::sync::Arc;
 
@@ -9,13 +12,191 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 
 use tokio_util::sync::CancellationToken;
+use vortex::encodings::fastlanes::TileValidity;
 
 use super::{
-    BlockSink, BoundPart, CANCEL_POLL_INTERVAL, FrontLight, MAX_LIGHT_KEYS, RetainedKeyDict,
-    SingleCodeIdentity, SingleCountTarget, SingleCounts, T1, check_cancel_opt, flush_single_key,
-    walk_single_counts,
+    BlockSink, BoundPart, CANCEL_POLL_INTERVAL, CodeRepresentative, CodeWindow, CompactCountWriter,
+    FrontLight, MAX_LIGHT_KEYS, RetainedKeyDict, SingleCodeIdentity, SingleCountTarget,
+    SingleCounts, T1, check_cancel_opt, flush_single_key, poll_cancel_at, walk_single_counts,
 };
 use crate::oracle::memory::TrackedReservation;
+
+/// Visits every row of `window`'s single key with its selection and row
+/// validity dispatched once per window, not per row: each row-valid row
+/// calls `count(row, code)` once `code` is checked below `dict_len`, and each
+/// row-level `NULL` is tallied. Dictionary-entry validity is left to the
+/// flush, which folds a null entry's count into the `NULL` group once per
+/// code. Returns `(counted, nulls)` rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] on cancellation or a code at or
+/// past `dict_len`.
+///
+/// # Panics
+///
+/// Panics if a selected row or `window.bounds` lies outside the key's codes
+/// or row mask.
+pub(super) fn count_single_rows<C: Copy + Into<u32>>(
+    window: &CodeWindow<'_, C>,
+    dict_len: usize,
+    cancel: Option<&CancellationToken>,
+    mut count: impl FnMut(usize, u32),
+) -> DataFusionResult<(u64, u64)> {
+    let kw = &window.keys[0];
+    let checked = |c: C| {
+        let code: u32 = c.into();
+        if code as usize >= dict_len {
+            return Err(DataFusionError::Execution(format!(
+                "dictionary code {code} exceeds dict_len {dict_len}"
+            )));
+        }
+        Ok(code)
+    };
+    let rows = window.selection.map_or(window.bounds.len(), <[u32]>::len) as u64;
+    let mut nulls = 0_u64;
+    let codes = &kw.codes[window.bounds.clone()];
+    match (window.selection, kw.validity) {
+        (_, TileValidity::AllNull) => nulls = rows,
+        (Some(sel), TileValidity::AllValid) => {
+            for (idx, &raw) in sel.iter().enumerate() {
+                poll_cancel_at(idx, cancel)?;
+                count(raw as usize, checked(kw.codes[raw as usize])?);
+            }
+        }
+        (Some(sel), TileValidity::Mask(mask)) => {
+            for (idx, &raw) in sel.iter().enumerate() {
+                poll_cancel_at(idx, cancel)?;
+                let row = raw as usize;
+                if mask[row] {
+                    count(row, checked(kw.codes[row])?);
+                } else {
+                    nulls += 1;
+                }
+            }
+        }
+        (None, TileValidity::AllValid) => {
+            for (idx, (row, &c)) in window.bounds.clone().zip(codes).enumerate() {
+                poll_cancel_at(idx, cancel)?;
+                count(row, checked(c)?);
+            }
+        }
+        (None, TileValidity::Mask(mask)) => {
+            let rows = window
+                .bounds
+                .clone()
+                .zip(codes.iter().zip(&mask[window.bounds.clone()]));
+            for (idx, (row, (&c, &valid))) in rows.enumerate() {
+                poll_cancel_at(idx, cancel)?;
+                if valid {
+                    count(row, checked(c)?);
+                } else {
+                    nulls += 1;
+                }
+            }
+        }
+    }
+    Ok((rows - nulls, nulls))
+}
+
+/// Occupied-code records a [`CompactCountTarget`] stages per
+/// [`CompactCountWriter::push_all`].
+const COMPACT_STAGE: usize = 64;
+
+/// Compact counted single-key flush target: stages each valid code as
+/// `[fp_lo, fp_hi, count, rep]` and writes every [`COMPACT_STAGE`] staged
+/// records through one [`CompactCountWriter::push_all`], which dispatches
+/// the held or bypass route once per run and, while `T1` probes, prefetches
+/// each chunk's homes before probing them. Null codes fold into
+/// `null_count`. Callers [`Self::flush`] after the walk; staged records are
+/// not yet in `T1`.
+pub(super) struct CompactCountTarget<'w, 'a, 'i, S> {
+    /// Held-to-bypass record writer.
+    writer: CompactCountWriter<'w, 'a>,
+    /// Code identity resolver of the flushed part.
+    identity: &'i SingleCodeIdentity<'i>,
+    /// Sink receiving flushed `T1` blocks.
+    sink: &'i mut S,
+    /// Token polled by held pushes and bypass pool flushes.
+    cancel: Option<&'i CancellationToken>,
+    /// Part whose codes form each record's representative.
+    part_id: u32,
+    /// Rows of null codes, emitted as one `NULL` group after the walk.
+    pub(super) null_count: u64,
+    /// Staged records; `staged[..len]` are not yet written.
+    staged: [[u64; 4]; COMPACT_STAGE],
+    /// Staged record count.
+    len: usize,
+}
+
+impl<'w, 'a, 'i, S: BlockSink> CompactCountTarget<'w, 'a, 'i, S> {
+    /// Opens an empty target over `writer` for `(part_id, null_count)`.
+    pub(super) const fn new(
+        writer: CompactCountWriter<'w, 'a>,
+        identity: &'i SingleCodeIdentity<'i>,
+        sink: &'i mut S,
+        cancel: Option<&'i CancellationToken>,
+        (part_id, null_count): (u32, u64),
+    ) -> Self {
+        Self {
+            writer,
+            identity,
+            sink,
+            cancel,
+            part_id,
+            null_count,
+            staged: [[0; 4]; COMPACT_STAGE],
+            len: 0,
+        }
+    }
+
+    /// Writes every staged record in staging order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] as [`CompactCountWriter::push_all`] does;
+    /// the refused record and every later one stay staged, in order, so a
+    /// retried flush delivers each record exactly once.
+    pub(super) fn flush(&mut self) -> DataFusionResult<()> {
+        let mut done = 0;
+        let staged = &self.staged[..self.len];
+        let res = self
+            .writer
+            .push_all(staged, &mut done, self.sink, self.cancel);
+        self.staged.copy_within(done..self.len, 0);
+        self.len -= done;
+        res
+    }
+}
+
+impl<S: BlockSink> SingleCountTarget for CompactCountTarget<'_, '_, '_, S> {
+    /// Nothing to prefetch per code: [`CompactCountWriter::push_all`]
+    /// prefetches the homes of each staged chunk, occupied codes only.
+    #[inline]
+    fn ahead(&self, _code: usize) {}
+
+    /// Stages `code`'s record, first flushing a full stage, or folds `count`
+    /// into `null_count` for a null dictionary entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on a missing fingerprint or as
+    /// [`Self::flush`] does; a refused record is not staged.
+    #[inline]
+    fn emit(&mut self, code: u32, count: u64) -> DataFusionResult<()> {
+        let Some(fp) = self.identity.resolve(code)? else {
+            self.null_count += count;
+            return Ok(());
+        };
+        if self.len == COMPACT_STAGE {
+            self.flush()?;
+        }
+        let rep = CodeRepresentative::new(self.part_id, code).word();
+        self.staged[self.len] = [fp[0], fp[1], count, rep];
+        self.len += 1;
+        Ok(())
+    }
+}
 
 /// Code-domain counts of one single-key part moved off a [`FrontLight`] by
 /// [`FrontLight::park`], so a peer over the same immutable dictionary folds
@@ -262,6 +443,209 @@ impl SingleCountTarget for Vec<[u32; 2]> {
         let count = u32::try_from(count)
             .map_err(|_| DataFusionError::Internal("parked code count exceeds u32".to_owned()))?;
         self.push([code, count]);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::error::{DataFusionError, Result as DataFusionResult};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use super::{
+        BlockSink, COMPACT_STAGE, CodeRepresentative, CompactCountTarget, SingleCountTarget as _,
+    };
+    use crate::oracle::engine::block_store::BlockStore;
+    use crate::oracle::engine::front_light::{
+        CodeFingerprints, CompactCountWriter, DictEntryValidity, FrontCostFacts, FrontPlan,
+        RetainedKeyDict, SingleCodeIdentity, SingleCounts, walk_single_counts,
+    };
+    use crate::oracle::engine::owner::PartitionInput as _;
+    use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
+    use crate::oracle::engine::{RecordDesc, SlotKind};
+    use crate::oracle::memory::TrackedReservation;
+
+    /// A compact counted flush of `n` occupied codes stays within one writer
+    /// operation per 16 codes, not one per code, both when `T1` stays held
+    /// (20 codes) and when it turns to bypass mid-flush (20,000 codes), and
+    /// every code's count reaches `T1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the writer operations exceed that budget, or the final bypass
+    /// state or stored total differs from the expectation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a setup, walk, flush, or visit failure.
+    #[test]
+    fn compact_flush_writes_one_run_per_stage_held_and_bypass() -> Result<(), DataFusionError> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let desc =
+            RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)?;
+        let cost = FrontCostFacts::reference();
+        let plan = FrontPlan::single_str(desc.clone(), 0, Some(1), None, false, 512, cost)?;
+        for (n, want_bypass) in [(20_u32, false), (20_000, true)] {
+            let fps: Arc<[[u64; 2]]> = (0..u64::from(n))
+                .map(|c| [c.wrapping_mul(0x9e37_79b9_7f4a_7c15), c])
+                .collect();
+            let key = RetainedKeyDict {
+                dict_len: n as usize,
+                dict_id: 1,
+                stride: 1,
+                dict_validity: DictEntryValidity::AllValid,
+                fingerprints: CodeFingerprints::ArcSlice(fps),
+            };
+            let pairs: Vec<[u32; 2]> = (0..n).map(|c| [c, 1]).collect();
+            let t1_plan = T1Plan {
+                machine: MachineFacts::reference(),
+                pinned_partition_bits: Some(3),
+                groups: 512,
+                ..T1Plan::default()
+            };
+            let mut t1_buf = vec![0_u64; 4_096];
+            let mut t1 = T1::try_open(&mut t1_buf, &desc, t1_plan)?;
+            let mut store = BlockStore::new(8, 4, TrackedReservation::new("fold_stage", &pool))?;
+            let identity = SingleCodeIdentity::new(&key);
+            let writer = CompactCountWriter::open(&mut t1);
+            let mut target = CompactCountTarget::new(writer, &identity, &mut store, None, (0, 0));
+            walk_single_counts(
+                &mut SingleCounts::Parked(&pairs),
+                &plan,
+                &identity,
+                &mut target,
+            )?;
+            target.flush()?;
+            let budget = (n as usize).div_ceil(16);
+            assert!(target.writer.ops() <= budget, "ops > {budget}, n={n}");
+            assert_eq!(target.writer.is_bypass(), want_bypass, "n={n}");
+            drop(target);
+            t1.finish(&mut store)?;
+            let mut total = 0;
+            for part in 0..8 {
+                store.visit_partition(part, &mut |words| {
+                    total += words.as_chunks::<4>().0.iter().map(|r| r[2]).sum::<u64>();
+                    Ok(std::ops::ControlFlow::Continue(()))
+                })?;
+            }
+            assert_eq!(total, u64::from(n), "n={n}");
+        }
+        Ok(())
+    }
+
+    /// Sink forwarding blocks to `store`, refusing the `fail_at`-th block
+    /// while `armed`.
+    struct FlakyStore {
+        /// Store receiving every accepted block.
+        store: BlockStore,
+        /// Blocks accepted so far.
+        blocks: usize,
+        /// `0`-based index of the block refused while `armed`.
+        fail_at: usize,
+        /// Whether the refusal at `fail_at` is active.
+        armed: bool,
+    }
+
+    impl BlockSink for FlakyStore {
+        /// Forwards the block to [`Self::store`] unless the armed refusal
+        /// matches the next block index.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`DataFusionError::ResourcesExhausted`] for the
+        /// `fail_at`-th block while `armed`, or as the store does.
+        fn flush_block(
+            &mut self,
+            part: u32,
+            records: &[u64],
+            count: usize,
+        ) -> DataFusionResult<()> {
+            if self.armed && self.blocks == self.fail_at {
+                return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
+            }
+            self.blocks += 1;
+            self.store.flush_block(part, records, count)
+        }
+    }
+
+    /// A sink refusal partway through a staged run leaves the refused record
+    /// and its successors staged; re-emitting the refused code once healed
+    /// delivers every code exactly once with its count and representative.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the refusal does not land mid-run, or any code is missing,
+    /// duplicated, or carries a wrong count or representative.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a setup, healed emit, flush, or visit failure.
+    #[test]
+    fn compact_flush_refused_mid_run_retries_exactly_once() -> Result<(), DataFusionError> {
+        let n = 20_000_u32;
+        let rec = |c: u32| {
+            let rep = CodeRepresentative::new(2, c).word();
+            let c = u64::from(c);
+            [c.wrapping_mul(0x9e37_79b9_7f4a_7c15), c, c % 7 + 1, rep]
+        };
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let desc =
+            RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)?;
+        let key = RetainedKeyDict {
+            dict_len: n as usize,
+            dict_id: 1,
+            stride: 1,
+            dict_validity: DictEntryValidity::AllValid,
+            fingerprints: CodeFingerprints::ArcSlice(
+                (0..n).map(|c| [rec(c)[0], rec(c)[1]]).collect(),
+            ),
+        };
+        let t1_plan = T1Plan {
+            machine: MachineFacts::reference(),
+            pinned_partition_bits: Some(3),
+            groups: 512,
+            ..T1Plan::default()
+        };
+        let mut t1_buf = vec![0_u64; 4_096];
+        let mut t1 = T1::try_open(&mut t1_buf, &desc, t1_plan)?;
+        let store = BlockStore::new(8, 4, TrackedReservation::new("fold_retry", &pool))?;
+        let (blocks, fail_at, armed) = (0, 3, true);
+        let mut sink = FlakyStore {
+            store,
+            blocks,
+            fail_at,
+            armed,
+        };
+        let identity = SingleCodeIdentity::new(&key);
+        let writer = CompactCountWriter::open(&mut t1);
+        let mut target = CompactCountTarget::new(writer, &identity, &mut sink, None, (2, 0));
+        let mut refused = false;
+        for code in 0..n {
+            if target.emit(code, rec(code)[2]).is_err() {
+                assert!(
+                    !refused && (1..COMPACT_STAGE).contains(&target.len),
+                    "{}",
+                    target.len
+                );
+                (refused, target.sink.armed) = (true, false);
+                target.emit(code, rec(code)[2])?;
+            }
+        }
+        target.flush()?;
+        drop(target);
+        t1.finish(&mut sink)?;
+        let mut got = Vec::new();
+        for part in 0..8 {
+            sink.store.visit_partition(part, &mut |words| {
+                got.extend_from_slice(words.as_chunks::<4>().0);
+                Ok(std::ops::ControlFlow::Continue(()))
+            })?;
+        }
+        got.sort_unstable_by_key(|r| r[1]);
+        assert!(refused, "no refusal injected");
+        assert_eq!(got, (0..n).map(rec).collect::<Vec<_>>());
         Ok(())
     }
 }

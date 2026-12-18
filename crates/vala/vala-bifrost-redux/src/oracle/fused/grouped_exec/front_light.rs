@@ -584,7 +584,7 @@ impl FrontLightWorkerState<'_> {
         ancestors: &[vortex::array::validity::Validity],
     ) -> DataFusionResult<bool> {
         use crate::oracle::engine::FrontDecision;
-        use crate::oracle::engine::front_light::{CodeFingerprints, CodeKeyWindow, CodeWindow, SingleClaimRoute};
+        use crate::oracle::engine::front_light::{CodeFingerprints, CodeKeyWindow, SingleClaimRoute};
         use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
 
         let span_len = codes_span.len();
@@ -635,15 +635,14 @@ impl FrontLightWorkerState<'_> {
                     off = end;
                     continue;
                 };
-                (&self.multi_u32_scratch[0][..win_len], tile_val, win_dv)
+                (SingleTileCodes::U32(&self.multi_u32_scratch[0][..win_len]), tile_val, win_dv)
             };
-            let win_len = codes.len();
-            let kw = [CodeKeyWindow {
-                codes, validity: tile_val,
+            let key = CodeKeyWindow {
+                codes: &[], validity: tile_val,
                 dict_len, dict_id, dict_validity: win_dv, fingerprints: CodeFingerprints::Binding(Arc::clone(&binding)),
-            }];
-            let win = CodeWindow { part_id, claim_rows, window_rows: win_len as u64, bounds: 0..win_len, selection: None, keys: &kw };
-            let decision = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| self.front.consume(win, &mut self.t1, &mut self.store))?;
+            };
+            let out = (&mut self.t1, &mut self.store);
+            let decision = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| codes.feed(&mut self.front, key, (part_id, claim_rows), out))?;
             if matches!(decision, FrontDecision::Declined) {
                 return self.consume_single_direct_from(id_key, &prep, off);
             }
@@ -2334,7 +2333,9 @@ async fn execute_front_light_count_group(
     exec_cancel: &CancellationToken,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
-    let (fc_guard, allow_fp_only) = bind_compact_front_coded_guard(&ctx.spec, false);
+    // FrontLight specs are plain non-derived counts, so `true` only admits a
+    // key-column emptiness predicate, kept encoded as fingerprints + emptiness.
+    let (fc_guard, allow_fp_only) = bind_compact_front_coded_guard(&ctx.spec, true);
     let Some(scan_out) = run_front_light_scan_phase(
         ctx,
         filtered_config,

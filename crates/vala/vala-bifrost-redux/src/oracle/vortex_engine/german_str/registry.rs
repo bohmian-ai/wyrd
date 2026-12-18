@@ -51,6 +51,10 @@ pub struct DictLifecycleSnapshot {
     pub resident_table_inserts: u64,
     /// Pointer identity of the most recently observed resident dictionary table.
     pub last_resident_table_id: usize,
+    /// Governed derived dictionary tables served resident.
+    pub derived_table_hits: u64,
+    /// Governed derived dictionary tables built by an elected leader.
+    pub derived_table_builds: u64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -85,6 +89,14 @@ static DICT_WARM_REUSES: AtomicU64 = AtomicU64::new(0);
 static DICT_RESIDENT_INSERTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(test, feature = "test-support"))]
 static DICT_LAST_RESIDENT_ID: AtomicUsize = AtomicUsize::new(0);
+/// Governed derived dictionary table lookups served from a resident table,
+/// counted while a lifecycle observer is active.
+#[cfg(any(test, feature = "test-support"))]
+static DICT_DERIVED_HITS: AtomicU64 = AtomicU64::new(0);
+/// Governed derived dictionary table builds by the elected single-flight
+/// leader, counted while a lifecycle observer is active.
+#[cfg(any(test, feature = "test-support"))]
+static DICT_DERIVED_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 /// Scoped observer recording execution-local dictionary acquisition, borrower
 /// release at part exit, aggregate rendering with part readers released, final
@@ -118,6 +130,8 @@ impl DictLifecycleScope {
         DICT_WARM_REUSES.store(0, AtomicOrdering::SeqCst);
         DICT_RESIDENT_INSERTS.store(0, AtomicOrdering::SeqCst);
         DICT_LAST_RESIDENT_ID.store(0, AtomicOrdering::SeqCst);
+        DICT_DERIVED_HITS.store(0, AtomicOrdering::SeqCst);
+        DICT_DERIVED_BUILDS.store(0, AtomicOrdering::SeqCst);
         DICT_LIFECYCLE_ACTIVE.store(true, AtomicOrdering::SeqCst);
         Self { _lock: lock }
     }
@@ -138,6 +152,8 @@ impl DictLifecycleScope {
         DICT_AGG_RENDERS_VALID.store(0, AtomicOrdering::SeqCst);
         DICT_WARM_REUSES.store(0, AtomicOrdering::SeqCst);
         DICT_RESIDENT_INSERTS.store(0, AtomicOrdering::SeqCst);
+        DICT_DERIVED_HITS.store(0, AtomicOrdering::SeqCst);
+        DICT_DERIVED_BUILDS.store(0, AtomicOrdering::SeqCst);
     }
 
     /// Captures a consistent point-in-time [`DictLifecycleSnapshot`].
@@ -159,6 +175,8 @@ impl DictLifecycleScope {
             warm_resident_reuses: DICT_WARM_REUSES.load(AtomicOrdering::SeqCst),
             resident_table_inserts: DICT_RESIDENT_INSERTS.load(AtomicOrdering::SeqCst),
             last_resident_table_id: DICT_LAST_RESIDENT_ID.load(AtomicOrdering::SeqCst),
+            derived_table_hits: DICT_DERIVED_HITS.load(AtomicOrdering::SeqCst),
+            derived_table_builds: DICT_DERIVED_BUILDS.load(AtomicOrdering::SeqCst),
         }
     }
 }
@@ -269,6 +287,22 @@ pub(crate) fn record_resident_table_insert(table_id: usize) {
     }
     DICT_RESIDENT_INSERTS.fetch_add(1, AtomicOrdering::Relaxed);
     DICT_LAST_RESIDENT_ID.store(table_id, AtomicOrdering::Release);
+}
+
+/// Records a governed derived dictionary table lookup served resident
+/// (`hit`) or built by its elected leader.
+#[cfg(any(test, feature = "test-support"))]
+#[inline]
+pub(crate) fn record_derived_table(hit: bool) {
+    if !DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        return;
+    }
+    let counter = if hit {
+        &DICT_DERIVED_HITS
+    } else {
+        &DICT_DERIVED_BUILDS
+    };
+    counter.fetch_add(1, AtomicOrdering::Relaxed);
 }
 
 /// Compressed-dictionary consistency state tracked by [`SharedBorrowedDictRegistry`].

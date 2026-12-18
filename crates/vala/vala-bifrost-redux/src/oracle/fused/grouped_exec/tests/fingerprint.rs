@@ -273,9 +273,11 @@ fn make_fp_contract_session(
     )
 }
 
-/// Verifies Case 1: `WHERE key <> ''` disables fingerprint-only for `key`,
-/// runs the pushed predicate, emits exact non-empty counts with 0 empty/NULL
-/// winners, performs 0 fingerprint-only builds, and settles the pool to `0`.
+/// Verifies Case 1: `WHERE key <> ''` disables hash-only for `key` but binds
+/// it emptiness-only (`EmptinessOnly(20)`), keeping it encoded: the pushed
+/// predicate runs on entry emptiness, emits exact non-empty counts with 0
+/// empty/NULL winners, builds fingerprint tables without expanding any
+/// dictionary, and settles the pool to `0`.
 ///
 /// # Panics
 ///
@@ -307,6 +309,11 @@ async fn verify_fp_contract_case1_key_not_empty(
         None,
         "Case 1: WHERE key <> '' MUST disable fingerprint-only for key"
     );
+    assert_eq!(
+        super::prove_compact_front_coded_binding(&spec, true),
+        Some(super::CompactFrontCodedBinding::EmptinessOnly(20)),
+        "Case 1: WHERE key <> '' binds key emptiness-only"
+    );
     let top_k = fp_contract_top_k();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let df_ctx = make_fp_contract_session(&pool, &storage);
@@ -336,9 +343,14 @@ async fn verify_fp_contract_case1_key_not_empty(
         );
     }
     let stats = file_cache.expect("file_cache").dict_hot_path_stats();
+    assert!(
+        stats.fingerprint_only_builds > 0,
+        "Case 1: the emptiness-only key builds fingerprint tables"
+    );
     assert_eq!(
-        stats.fingerprint_only_builds, 0,
-        "Case 1: WHERE key <> '' must not build fingerprint-only tables"
+        (stats.flat_dict_builds, stats.direct_decode_payload_bytes),
+        (0, 0),
+        "Case 1: WHERE key <> '' must keep the key dictionary encoded"
     );
     drop(batches);
     assert_eq!(pool.reserved(), 0, "Case 1: pool must settle to 0");

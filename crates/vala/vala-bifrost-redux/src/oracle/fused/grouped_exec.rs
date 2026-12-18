@@ -784,9 +784,13 @@ pub(crate) fn prove_compact_front_coded_binding(
     })
 }
 
-/// Binds any proven compact front-coded mode on `spec.vortex_source` for
-/// `FrontLight` (`allow_derived_and_same_col_aggs = false`) or `CountWalk`
-/// (`true`), returning `(guard, allow_fingerprint_only)`.
+/// Binds any proven compact front-coded mode on `spec.vortex_source`,
+/// returning `(guard, allow_fingerprint_only)`. `allow_derived_and_same_col_aggs`
+/// also admits derived keys, same-column aggregates, and key-column
+/// emptiness predicates ([`CompactFrontCodedBinding::EmptinessOnly`]):
+/// `FrontLight` passes `true` because its specs are plain counts, and
+/// `CountWalk` passes `true` only for a non-derived or natively
+/// prefix-derived key, whose dictionary it folds without expanding.
 #[must_use]
 pub(crate) fn bind_compact_front_coded_guard(
     spec: &FusedDictGroupSpec,

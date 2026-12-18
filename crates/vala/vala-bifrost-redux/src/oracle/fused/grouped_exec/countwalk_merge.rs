@@ -1374,13 +1374,17 @@ async fn execute_countwalk_group(
     exec_cancel: &CancellationToken,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<RetainedBatches> {
-    let (_fc_guard, _) = bind_compact_front_coded_guard(&ctx.spec, ctx.spec.key_expr.is_none());
     let scan_cancel = exec_cancel.child_token();
     let layout = Arc::new(EngineCountWalkLayout::try_new(
         &ctx.spec,
         ctx.having_count_floor,
         scan_cancel.clone(),
     )?);
+    // A natively derived key (URL-host prefix) folds from fingerprints and
+    // restart-block reads, and keys the governed derived table, so its
+    // dictionary stays encoded; other derived expressions expand.
+    let compact = ctx.spec.key_expr.is_none() || layout.native_prefix_pattern.is_some();
+    let (_fc_guard, _) = bind_compact_front_coded_guard(&ctx.spec, compact);
     let Some((shared_scan, seeds)) = prepare_countwalk_scan(
         ctx,
         filtered_config,

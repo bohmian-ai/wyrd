@@ -361,9 +361,14 @@ fn claim_product_and_retention_boundaries() {
 /// Runs one masked single-key walk and folds partition `0` for comparison.
 ///
 /// `sizing` packs `[dict_len, groups, claim_rows]`.
-fn run_masked_walk(
+///
+/// # Panics
+///
+/// Panics if `dict_len` exceeds `usize`, setup, consume, or either finish
+/// fails, or the window is not consumed.
+fn run_masked_walk<C: Copy + Into<u32>>(
     desc: &RecordDesc,
-    codes: &[u32],
+    codes: &[C],
     valids: &[bool],
     fps: &Arc<[[u64; 2]]>,
     sizing: [u64; 3],
@@ -414,21 +419,35 @@ fn run_masked_walk(
     fold_single_partition(desc, &store, pool)
 }
 
+/// The 4-way, sparse, and dense walks over row-masked codes fold to the same
+/// groups, and narrow `u8` and `u16` code slices count exactly like `u32`.
+///
+/// # Panics
+///
+/// Panics if any walk or code width disagrees.
 #[test]
 fn dense_sparse_and_four_way_walks_agree() {
     let (desc, _) = single_str_layout();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-    let codes: Vec<u32> = (0..300_usize)
-        .map(|i| u32::try_from(i % 20).expect("u32"))
-        .collect();
+    let codes8: Vec<u8> = (0..20).cycle().take(300).collect();
+    let codes16: Vec<u16> = codes8.iter().map(|&c| c.into()).collect();
+    let codes: Vec<u32> = codes8.iter().map(|&c| c.into()).collect();
     let valids: Vec<bool> = (0..300_usize).map(|i| i % 15 != 0).collect();
     let fps = make_fps(5_000, 7);
 
-    let r_four_way = run_masked_walk(&desc, &codes, &valids, &fps, [64, 64, 300], &pool);
     let r_sparse = run_masked_walk(&desc, &codes, &valids, &fps, [5_000, 5_000, 5_000], &pool);
-    let r_dense = run_masked_walk(&desc, &codes, &valids, &fps, [55, 5_000, 300], &pool);
-    assert_eq!(r_four_way, r_sparse);
-    assert_eq!(r_dense, r_sparse);
+    for sizing in [[64, 64, 300], [5_000, 5_000, 5_000], [55, 5_000, 300]] {
+        let wide = run_masked_walk(&desc, &codes, &valids, &fps, sizing, &pool);
+        assert_eq!(wide, r_sparse, "{sizing:?}");
+        assert_eq!(
+            run_masked_walk(&desc, &codes8, &valids, &fps, sizing, &pool),
+            wide
+        );
+        assert_eq!(
+            run_masked_walk(&desc, &codes16, &valids, &fps, sizing, &pool),
+            wide
+        );
+    }
     assert_eq!(r_sparse.get(&[0, 0, 1]).map(|x| x.0), Some(20));
 }
 
@@ -1344,22 +1363,29 @@ fn compact_counted_plan_is_exactly_the_four_word_count_rep_layout() {
 }
 
 /// One single-key window fed to [`run_light_walks`].
-struct LightWalk<'a> {
+struct LightWalk<'a, C = u32> {
+    /// Part the window's claim belongs to.
     part_id: u32,
+    /// Entries in the key's dictionary.
     dict_len: usize,
+    /// Fingerprint source of the key's dictionary.
     fingerprints: CodeFingerprints,
-    codes: &'a [u32],
+    /// Dictionary codes of every row.
+    codes: &'a [C],
+    /// Row-level validity of `codes`.
     validity: TileValidity<'a>,
+    /// Rows of `codes` the window covers.
     bounds: std::ops::Range<usize>,
+    /// Selected rows, or `None` for every row in `bounds`.
     selection: Option<&'a [u32]>,
 }
 
-impl<'a> LightWalk<'a> {
+impl<'a, C> LightWalk<'a, C> {
     /// Builds a row-valid, selection-free window over `bounds` of `codes`
     /// backed by the production `binding`.
     fn binding(
         binding: &Arc<PreparedDictBinding>,
-        codes: &'a [u32],
+        codes: &'a [C],
         bounds: std::ops::Range<usize>,
     ) -> Self {
         Self {
@@ -1405,8 +1431,8 @@ fn pre_flush_lanes(fl: &mut FrontLight<'_>) -> Option<PreFlushLanes> {
 /// # Panics
 ///
 /// Panics if a window is declined instead of consumed.
-fn flush_light_walks(
-    walks: Vec<LightWalk<'_>>,
+fn flush_light_walks<C: Copy + Into<u32>>(
+    walks: Vec<LightWalk<'_, C>>,
     (desc, plan): (&RecordDesc, FrontPlan),
     before_flush: impl FnOnce(&mut FrontLight<'_>),
     pool: &Arc<dyn MemoryPool>,
@@ -1457,8 +1483,8 @@ fn flush_light_walks(
 /// # Panics
 ///
 /// Panics if a window is declined or the store fails to fold.
-fn run_light_walks(
-    walks: Vec<LightWalk<'_>>,
+fn run_light_walks<C: Copy + Into<u32>>(
+    walks: Vec<LightWalk<'_, C>>,
     cancel: Option<CancellationToken>,
     pool: &Arc<dyn MemoryPool>,
 ) -> Result<(Option<PreFlushLanes>, FoldedGroups), DataFusionError> {
@@ -1524,9 +1550,9 @@ const NULLABLE_ENTRIES: [Option<&str>; 8] = [
 /// A production binding runs the unchecked 4-way loop over an unaligned
 /// start and tails of 1, 2, and 3 rows: before flush every row sits in lane
 /// `row & 3` of its code, null dictionary entries included, with no row
-/// `NULL`s, while the checked loop (forced by an all-true row mask) routes
-/// those rows to the `NULL` count instead. Both fold null entries into the
-/// `NULL` group and match a row-at-a-time oracle.
+/// `NULL`s, and the checked loop (forced by an all-true row mask) fills the
+/// same lanes. Both fold null entries into the `NULL` group at flush and
+/// match a row-at-a-time oracle.
 ///
 /// # Panics
 ///
@@ -1565,13 +1591,10 @@ fn production_binding_four_way_matches_checked_path_and_oracle() -> Result<(), D
         panic!("fast run counts 4-way");
     };
     assert_eq!(fast_lanes, (want.clone(), 0), "unchecked loop lanes");
-    for null_code in [1, 5] {
-        want[null_code] = [0; 4];
-    }
     let Some(checked_lanes) = checked_lanes else {
         panic!("checked run counts 4-way");
     };
-    assert_eq!(checked_lanes, (want, nulls), "checked loop lanes");
+    assert_eq!(checked_lanes, (want, 0), "checked loop lanes");
     assert_eq!(fast, checked);
     let oracle = oracle_counts(&binding, &codes, 1..203);
     assert_eq!(counts_only(&fast), oracle);
@@ -1728,7 +1751,7 @@ fn non_nullable_compact_key_rejects_null_dictionary_entry() -> Result<(), DataFu
 }
 
 /// Two files whose dictionaries assign the same strings different codes merge
-/// each string into one group with the combined count.
+/// each string into one group with the combined count, at `u8` as at `u32`.
 ///
 /// # Panics
 ///
@@ -1743,8 +1766,10 @@ fn cross_file_dictionaries_with_different_codes_merge_identical_strings()
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
     let file0 = nullable_binding(&[Some("x"), Some("y"), Some("z")])?;
     let file1 = nullable_binding(&[Some("z"), None, Some("x"), Some("y")])?;
-    let codes0: Vec<u32> = (0..30_u32).map(|i| i % 3).collect();
-    let codes1: Vec<u32> = (0..41_u32).map(|i| i % 4).collect();
+    let codes0_8: Vec<u8> = (0..3).cycle().take(30).collect();
+    let codes1_8: Vec<u8> = (0..4).cycle().take(41).collect();
+    let codes0: Vec<u32> = codes0_8.iter().map(|&c| c.into()).collect();
+    let codes1: Vec<u32> = codes1_8.iter().map(|&c| c.into()).collect();
     let walks = vec![
         LightWalk::binding(&file0, &codes0, 0..30),
         LightWalk {
@@ -1767,6 +1792,18 @@ fn cross_file_dictionaries_with_different_codes_merge_identical_strings()
     assert_eq!(out.get(&y).map(|v| v.0), Some(10 + 10));
     assert_eq!(out.get(&z).map(|v| v.0), Some(10 + 11));
     assert_eq!(out.get(&[0, 0, 1]).map(|v| v.0), Some(10));
+    let narrow = vec![
+        LightWalk::binding(&file0, &codes0_8, 0..30),
+        LightWalk {
+            part_id: 1,
+            ..LightWalk::binding(&file1, &codes1_8, 0..41)
+        },
+    ];
+    assert_eq!(
+        run_light_walks(narrow, None, &pool)?,
+        (lanes, out),
+        "u8 codes"
+    );
     Ok(())
 }
 
@@ -1826,8 +1863,8 @@ type CompactGroups = BTreeMap<[u64; 2], (u64, u64)>;
 /// # Errors
 ///
 /// Propagates a setup, consume, flush, or visit failure.
-fn run_compact_walk(
-    codes: &[u32],
+fn run_compact_walk<C: Copy + Into<u32>>(
+    codes: &[C],
     fps: &Arc<[[u64; 2]]>,
     (dict_len, groups, claim_rows): (usize, u64, u64),
     pool: &Arc<dyn MemoryPool>,
@@ -1849,7 +1886,7 @@ fn run_compact_walk(
     let mut store = BlockStore::new(8, 4, TrackedReservation::new("fl_compact", pool))?;
     let mut storage = vec![0_u64; 131_072];
     let mut fl = FrontLight::try_open(&mut storage, plan)?;
-    let kw = valid_kw(codes, dict_len, 1, fps);
+    let kw = valid_kw(&[], dict_len, 1, fps).retyped(codes);
     let win = CodeWindow {
         part_id: 0,
         claim_rows,
@@ -1883,12 +1920,12 @@ fn run_compact_walk(
 /// dense walks while `T1` stays held (20 codes, home prefetch live), and over
 /// the sparse and dense walks of 20,000 codes that drive `T1` from held
 /// probing into bypass mid-flush (prefetch suppressed, records appended
-/// straight into their partition slots).
+/// straight into their partition slots); `u16` code slices match `u32`.
 ///
 /// # Panics
 ///
-/// Panics if a sizing's groups differ from the oracle or its bypass flag
-/// differs from the expected one.
+/// Panics if a sizing's groups differ from the oracle, its bypass flag
+/// differs from the expected one, or its `u16` run differs.
 ///
 /// # Errors
 ///
@@ -1912,10 +1949,19 @@ fn compact_walks_match_oracle_across_held_to_bypass() -> Result<(), DataFusionEr
     for (codes, sizings) in [(&few, &few_sizings[..]), (&many, &many_sizings[..])] {
         let want = oracle(codes);
         let want_bypass = codes.len() > 300;
+        let narrow = codes
+            .iter()
+            .map(|&c| u16::try_from(c))
+            .collect::<Result<Vec<_>, _>>();
+        let narrow = narrow.map_err(|e| DataFusionError::External(Box::new(e)))?;
         for &sizing in sizings {
             let (bypass, got) = run_compact_walk(codes, &fps, sizing, &pool)?;
             assert_eq!(got, want, "sizing {sizing:?}");
             assert_eq!(bypass, want_bypass, "sizing {sizing:?}");
+            assert_eq!(
+                run_compact_walk(&narrow, &fps, sizing, &pool)?,
+                (bypass, got)
+            );
         }
     }
     Ok(())
@@ -1938,18 +1984,18 @@ fn stored_parts(store: &BlockStore) -> Result<[Vec<u64>; 8], DataFusionError> {
     Ok(parts)
 }
 
-/// A [`CompactCountWriter`] over a probing 4-word `T1` folds duplicate keys
-/// while held (prefetching each upcoming home), switches to its bypass writer
-/// on the push that enters bypass, loads no lookahead fingerprint once in
-/// bypass, and stores exactly what [`T1::push_cancellable`] stores. Every
-/// input count fits `u32`, so held folds whose sums pass `u32::MAX` prove
-/// the count carries into 64 bits instead of overflowing, and every key's
-/// stored total equals its 64-bit input sum.
+/// A [`CompactCountWriter`] over a probing 4-word `T1`, fed 64-record runs
+/// through [`CompactCountWriter::push_all`], folds duplicate keys while held,
+/// switches to its bypass writer mid-run on the push that enters bypass, and
+/// stores exactly what [`T1::push_cancellable`] stores. Every input count
+/// fits `u32`, so held folds whose sums pass `u32::MAX` prove the count
+/// carries into 64 bits instead of overflowing, and every key's stored total
+/// equals its 64-bit input sum.
 ///
 /// # Panics
 ///
-/// Panics if the writer's bypass transition, lookahead loads, stored words,
-/// count carry, or per-key totals differ from the expectation.
+/// Panics if the writer's bypass transition, stored words, count carry, or
+/// per-key totals differ from the expectation.
 ///
 /// # Errors
 ///
@@ -1987,18 +2033,15 @@ fn compact_count_writer_holds_then_bypasses_like_push() -> Result<(), DataFusion
     let mut store_w = BlockStore::new(8, 4, TrackedReservation::new("cc_writer", &pool))?;
     let mut writer = CompactCountWriter::open(&mut t_w);
     assert!(!writer.is_bypass());
-    let mut bypass_loads = 0_usize;
-    for (i, rec) in recs.iter().enumerate() {
+    for rec in &recs {
         t_r.push_cancellable(rec, &mut store_r, None)?;
-        let bypass = writer.is_bypass();
-        writer.prefetch_home(|| {
-            bypass_loads += usize::from(bypass);
-            recs.get(i + 16).map(|r| [r[0], r[1]])
-        });
-        writer.push(*rec, &mut store_w, None)?;
+    }
+    for run in recs.chunks(64) {
+        let mut done = 0;
+        writer.push_all(run, &mut done, &mut store_w, None)?;
+        assert_eq!(done, run.len());
     }
     assert!(writer.is_bypass());
-    assert_eq!(bypass_loads, 0, "bypass loads no lookahead fingerprint");
     drop(writer);
     t_w.finish(&mut store_w)?;
     t_r.finish(&mut store_r)?;

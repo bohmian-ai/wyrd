@@ -417,7 +417,11 @@ impl CachedFrontCodedFingerprintsEntry {
         let store = resident.store.upgrade()?;
         let role = lock_fingerprint_store(&store).elect_derived(resident, spec, &store);
         let leader = match role {
-            DerivedRole::Hit(table) => return Some(table),
+            DerivedRole::Hit(table) => {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::oracle::vortex_engine::german_str::record_derived_table(true);
+                return Some(table);
+            }
             DerivedRole::Skip => return None,
             DerivedRole::Lead(leader) => leader,
         };
@@ -430,6 +434,8 @@ impl CachedFrontCodedFingerprintsEntry {
         drop(scratch);
         let table = Arc::new(DerivedDictTable { entries, _reservation: reservation });
         leader.publish(&table);
+        #[cfg(any(test, feature = "test-support"))]
+        crate::oracle::vortex_engine::german_str::record_derived_table(false);
         Some(table)
     }
 }

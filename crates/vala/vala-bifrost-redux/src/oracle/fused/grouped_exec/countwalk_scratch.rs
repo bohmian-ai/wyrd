@@ -1926,6 +1926,11 @@ fn bind_canonical_class(
     Ok(())
 }
 
+/// Process-wide count of [`BorrowedCodeWalk::fold_unprepared`] calls, so tests
+/// prove a warm governed derived table leaves no code to resolve.
+#[cfg(test)]
+static FOLD_UNPREPARED_CALLS: AtomicU64 = AtomicU64::new(0);
+
 /// One borrowed live-code walk of a dictionary chunk: the chunk's fixed dictionary,
 /// predicate, and layout shape, the worker scratch its runs fold into, and the walk's
 /// running prefix-match and source-NULL state. The caller picks the walk path
@@ -2012,6 +2017,8 @@ impl BorrowedCodeWalk<'_> {
         use crate::oracle::vortex_engine::dict_eval::compact::matches_prev_prefix;
         use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
 
+        #[cfg(test)]
+        FOLD_UNPREPARED_CALLS.fetch_add(1, Ordering::Relaxed);
         let opt_orig = resolve_dict_code_opt_bytes_opt(self.dict_slice, code, self.miss_buf, self.fc_scratch, Some(&mut *self.derived_res))?;
         let lay = self.shape.0;
         let pred_pass = match (self.fast_pred, self.pred) {

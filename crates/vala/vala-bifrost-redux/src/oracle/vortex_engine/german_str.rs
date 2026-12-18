@@ -1506,9 +1506,9 @@ pub(crate) use registry::SharedBorrowedDicts;
 pub use registry::{DictLifecycleScope, DictLifecycleSnapshot, SharedBorrowedDicts};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use registry::{
-    record_aggregate_render, record_execution_dict_acquired, record_execution_dict_destroyed,
-    record_part_borrower_acquired, record_part_borrower_released, record_resident_table_insert,
-    record_warm_resident_reuse,
+    record_aggregate_render, record_derived_table, record_execution_dict_acquired,
+    record_execution_dict_destroyed, record_part_borrower_acquired, record_part_borrower_released,
+    record_resident_table_insert, record_warm_resident_reuse,
 };
 
 /// Lazy single-row decoder for materializing compressed `OnPair` [`GermanStr`]

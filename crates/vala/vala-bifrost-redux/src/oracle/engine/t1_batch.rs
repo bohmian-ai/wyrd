@@ -256,12 +256,17 @@ impl T1Bypass4Writer<'_, '_> {
 /// would; the first push that leaves `T1` eligible for
 /// [`T1::open_bypass_4w_or_general`] switches to its [`T1Bypass4Writer`] for
 /// the rest of the walk, which writes each record straight into its
-/// partition's pool slot. Dropping the writer settles every bypass record
-/// into `T1`'s accounting.
+/// partition's pool slot. [`Self::push_all`] writes a staged run with one
+/// route dispatch. Dropping the writer settles every bypass record into
+/// `T1`'s accounting.
 pub(crate) struct CompactCountWriter<'w, 'a> {
-    /// Current `T1` route; `None` only inside [`Self::push`]'s infallible
-    /// held-to-bypass switch.
+    /// Current `T1` route; `None` only inside the infallible held-to-bypass
+    /// switch of [`Self::push`] or [`Self::push_all`].
     route: Option<CompactCountRoute<'w, 'a>>,
+    /// [`Self::push`] and [`Self::push_all`] calls, so tests prove a flush
+    /// issues one writer operation per staged run rather than per code.
+    #[cfg(test)]
+    ops: usize,
 }
 
 /// Route a [`CompactCountWriter`] takes into `T1`.
@@ -287,7 +292,17 @@ impl<'w, 'a> CompactCountWriter<'w, 'a> {
     pub(crate) fn open(t1: &'w mut T1<'a>) -> Self {
         Self {
             route: Some(CompactCountRoute::open(t1)),
+            #[cfg(test)]
+            ops: 0,
         }
+    }
+
+    /// Returns how many [`Self::push`] and [`Self::push_all`] calls this
+    /// writer served.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn ops(&self) -> usize {
+        self.ops
     }
 
     /// Returns whether records are currently appended through the 4-word
@@ -296,20 +311,6 @@ impl<'w, 'a> CompactCountWriter<'w, 'a> {
     #[must_use]
     pub(crate) const fn is_bypass(&self) -> bool {
         matches!(self.route, Some(CompactCountRoute::Bypass(_)))
-    }
-
-    /// Prefetches the `T1` home slot of the record keyed by the fingerprint
-    /// `fp` yields, calling `fp` only while `T1` still probes: bypass appends
-    /// never probe, so once `T1` bypasses (through this writer or not) neither
-    /// the fingerprint nor the home is loaded.
-    #[inline]
-    pub(crate) fn prefetch_home(&self, fp: impl FnOnce() -> Option<[u64; 2]>) {
-        if let Some(CompactCountRoute::Held(t1)) = &self.route
-            && !t1.is_bypass()
-            && let Some([lo, hi]) = fp()
-        {
-            t1.prefetch_home(hash_fp2(lo, hi));
-        }
     }
 
     /// Writes one `[fp_lo, fp_hi, count, rep]` record, switching to the
@@ -328,6 +329,10 @@ impl<'w, 'a> CompactCountWriter<'w, 'a> {
         sink: &mut impl BlockSink,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
+        #[cfg(test)]
+        {
+            self.ops += 1;
+        }
         match self.route.as_mut() {
             Some(CompactCountRoute::Bypass(writer)) => return writer.append(rec, sink, cancel),
             Some(CompactCountRoute::Held(t1)) => {
@@ -363,6 +368,97 @@ impl<'w, 'a> CompactCountWriter<'w, 'a> {
     ) -> DataFusionResult<bool> {
         t1.push_cancellable(&rec, sink, cancel)?;
         Ok(t1.is_bypass_4w_eligible())
+    }
+
+    /// Writes `recs[*done..]` in order, advancing `done` past each record
+    /// written, exactly as [`Self::push`] would one by one, but dispatching
+    /// the route once per run instead of once per record: held chunks of up
+    /// to [`T1_FIXED_BATCH`] records prefetch every home before probing
+    /// ([`Self::push_held_run`]) until a push makes `T1` 4-word bypass
+    /// eligible, and every record left is then appended in place through the
+    /// bypass writer. `cancel` is polled by held pushes and bypass block
+    /// rollovers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] as [`Self::push`] does; `done` then
+    /// indexes the refused record, which is not written and may be retried.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `*done > recs.len()`.
+    pub(crate) fn push_all(
+        &mut self,
+        recs: &[[u64; 4]],
+        done: &mut usize,
+        sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        #[cfg(test)]
+        {
+            self.ops += 1;
+        }
+        loop {
+            let eligible = match self.route.as_mut() {
+                Some(CompactCountRoute::Bypass(writer)) => {
+                    for &rec in &recs[*done..] {
+                        writer.append(rec, sink, cancel)?;
+                        *done += 1;
+                    }
+                    return Ok(());
+                }
+                Some(CompactCountRoute::Held(t1)) => {
+                    Self::push_held_run(t1, recs, done, sink, cancel)?
+                }
+                None => {
+                    return Err(DataFusionError::Internal(
+                        "compact count writer has no T1 route".to_owned(),
+                    ));
+                }
+            };
+            if !eligible {
+                return Ok(());
+            }
+            if let Some(CompactCountRoute::Held(t1)) = self.route.take() {
+                self.route = Some(CompactCountRoute::open(t1));
+            }
+        }
+    }
+
+    /// Held-route body of [`Self::push_all`]: pushes `recs[*done..]` as
+    /// [`T1::push_cancellable`] in chunks of up to [`T1_FIXED_BATCH`],
+    /// prefetching each chunk's homes first while `T1` probes, and stops
+    /// right after the push that makes `T1` 4-word bypass eligible. Returns
+    /// whether it stopped there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] as [`T1::push_cancellable`] does; `done`
+    /// then indexes the refused record, which is not written.
+    #[inline(never)]
+    fn push_held_run(
+        t1: &mut T1<'_>,
+        recs: &[[u64; 4]],
+        done: &mut usize,
+        sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<bool> {
+        while *done < recs.len() {
+            let chunk = &recs[*done..recs.len().min(*done + T1_FIXED_BATCH)];
+            if !t1.is_bypass() {
+                for rec in chunk {
+                    t1.prefetch_home(hash_fp2(rec[0], rec[1]));
+                }
+            }
+            for rec in chunk {
+                t1.push_cancellable(rec, sink, cancel)?;
+                *done += 1;
+                if t1.is_bypass_4w_eligible() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 }
 

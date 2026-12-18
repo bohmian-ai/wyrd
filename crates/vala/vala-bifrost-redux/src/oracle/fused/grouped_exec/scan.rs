@@ -47,24 +47,78 @@ fn prepare_single_tile_window<'a>(
     }
 }
 
-/// Borrows a native `u32` tile's codes and row validity as the window
-/// [`prepare_single_tile_window`] would build from a copy of them: a nullable
-/// (`key_words != 2`) layout keeps both as decoded, and a compact 4-word
-/// layout keeps them only when every row and dictionary entry is valid, so
-/// nothing needs compacting. Any other tile returns `None` and takes the
-/// copying path.
+/// One single-key tile's dictionary codes at their decoded width.
+#[derive(Clone, Copy)]
+enum SingleTileCodes<'a> {
+    /// `u8` codes of a dictionary with at most 256 entries.
+    U8(&'a [u8]),
+    /// `u16` codes of a dictionary with at most 65,536 entries.
+    U16(&'a [u16]),
+    /// `u32` codes, decoded or compacted.
+    U32(&'a [u32]),
+}
+
+impl SingleTileCodes<'_> {
+    /// Returns the tile's row count.
+    const fn len(self) -> usize {
+        match self {
+            Self::U8(c) => c.len(),
+            Self::U16(c) => c.len(),
+            Self::U32(c) => c.len(),
+        }
+    }
+
+    /// Feeds this tile to `front` as one window of `part_id`'s claim of
+    /// `claim_rows` rows, keyed by `key`'s validity and dictionary identity
+    /// (`key`'s own codes are replaced), at the tile's own code width.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`FrontLight::consume`] errors.
+    fn feed(
+        self,
+        front: &mut crate::oracle::engine::front_light::FrontLight<'_>,
+        key: crate::oracle::engine::front_light::CodeKeyWindow<'_>,
+        (part_id, claim_rows): (u32, u64),
+        (t1, sink): (&mut crate::oracle::engine::t1::T1<'_>, &mut impl crate::oracle::engine::t1::BlockSink),
+    ) -> DataFusionResult<crate::oracle::engine::FrontDecision> {
+        use crate::oracle::engine::front_light::{CodeKeyWindow, CodeWindow};
+        /// Wraps one whole-tile key of `rows` rows as an unselected window.
+        fn window<'k, C>((part_id, claim_rows): (u32, u64), rows: usize, keys: &'k [CodeKeyWindow<'k, C>]) -> CodeWindow<'k, C> {
+            CodeWindow { part_id, claim_rows, window_rows: rows as u64, bounds: 0..rows, selection: None, keys }
+        }
+        let (claim, rows) = ((part_id, claim_rows), self.len());
+        match self {
+            Self::U8(c) => front.consume(window(claim, rows, &[key.retyped(c)]), t1, sink),
+            Self::U16(c) => front.consume(window(claim, rows, &[key.retyped(c)]), t1, sink),
+            Self::U32(c) => front.consume(window(claim, rows, &[key.retyped(c)]), t1, sink),
+        }
+    }
+}
+
+/// Borrows a native `u8`, `u16`, or `u32` tile's codes and row validity as
+/// the window [`prepare_single_tile_window`] would build from a widened copy
+/// of them: a nullable (`key_words != 2`) layout keeps both as decoded, and a
+/// compact 4-word layout keeps them only when every row and dictionary entry
+/// is valid, so nothing needs compacting. Any other tile returns `None` and
+/// takes the copying path.
 fn borrow_single_tile_codes<'a>(
     key_words: usize,
     tile: crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveTile<'a>,
     dv: &crate::oracle::engine::front_light::DictEntryValidity,
-) -> Option<(&'a [u32], vortex::encodings::fastlanes::TileValidity<'a>)> {
+) -> Option<(SingleTileCodes<'a>, vortex::encodings::fastlanes::TileValidity<'a>)> {
     use crate::oracle::engine::front_light::DictEntryValidity;
     use crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveTile;
     use vortex::encodings::fastlanes::TileValidity;
 
-    let PreparedPrimitiveTile::U32(t) = tile else { return None };
-    let kept = key_words != 2 || (matches!(t.validity, TileValidity::AllValid) && matches!(dv, DictEntryValidity::AllValid));
-    kept.then_some((t.values, t.validity))
+    let (codes, validity) = match tile {
+        PreparedPrimitiveTile::U8(t) => (SingleTileCodes::U8(t.values), t.validity),
+        PreparedPrimitiveTile::U16(t) => (SingleTileCodes::U16(t.values), t.validity),
+        PreparedPrimitiveTile::U32(t) => (SingleTileCodes::U32(t.values), t.validity),
+        _ => return None,
+    };
+    let kept = key_words != 2 || (matches!(validity, TileValidity::AllValid) && matches!(dv, DictEntryValidity::AllValid));
+    kept.then_some((codes, validity))
 }
 
 /// Compacts non-null codes in `codes[..len]` in place for 4-word non-nullable

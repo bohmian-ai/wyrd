@@ -60,7 +60,8 @@ fn borrowed_copied_and_direct_code_tiles_count_identically() {
 
 /// The counted route borrows a native `u32` tile in place exactly when its
 /// window needs no compaction: always for the nullable layout, and for the
-/// compact layout only when every row and dictionary entry is valid.
+/// compact layout only when every row and dictionary entry is valid. Narrow
+/// `u16` codes are borrowed at their own width rather than widened.
 ///
 /// # Panics
 ///
@@ -77,7 +78,8 @@ fn counted_route_borrows_u32_tiles_only_without_compaction() {
     let bits = DictEntryValidity::Bits(vortex::buffer::BitBuffer::from_iter([true, false, true, true]));
     let borrowed = |kw, validity, dv| {
         let tile = PreparedPrimitiveTile::U32(PrimitiveTile { values: &codes, validity });
-        super::borrow_single_tile_codes(kw, tile, dv).map(|(c, v)| (c.as_ptr(), v))
+        super::borrow_single_tile_codes(kw, tile, dv)
+            .map(|(c, v)| (if let super::SingleTileCodes::U32(c) = c { c.as_ptr() } else { std::ptr::null() }, v))
     };
     assert_eq!(borrowed(2, TileValidity::AllValid, &all), Some((codes.as_ptr(), TileValidity::AllValid)));
     let nullable = borrowed(3, TileValidity::Mask(&mask), &bits);
@@ -85,7 +87,8 @@ fn counted_route_borrows_u32_tiles_only_without_compaction() {
     assert_eq!(borrowed(2, TileValidity::Mask(&mask), &all), None, "compact NULL rows compact");
     assert_eq!(borrowed(2, TileValidity::AllValid, &bits), None, "compact NULL entries compact");
     let narrow = PreparedPrimitiveTile::U16(PrimitiveTile { values: &[3_u16], validity: TileValidity::AllValid });
-    assert!(super::borrow_single_tile_codes(3, narrow, &all).is_none(), "narrow codes are widened");
+    let narrow = super::borrow_single_tile_codes(3, narrow, &all);
+    assert!(matches!(narrow, Some((super::SingleTileCodes::U16([3]), TileValidity::AllValid))), "narrow codes stay narrow");
 }
 
 /// Direct-span runs carry across tile boundaries and NULL rows (masked rows

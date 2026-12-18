@@ -915,6 +915,11 @@ fn build_q28_front_coded_spec(
 /// + `MIN(url)` + `WHERE url <> ''`) over real front-coded Vortex files
 /// performs zero `FlatDict` builds (`flat_dict_builds == 0`), preserves exact
 /// unsorted `MIN` & UTF-8 lengths, and settles the memory pool to `0`.
+///
+/// # Panics
+///
+/// Panics if fixture setup or execution fails, a group's count, average
+/// length, or `MIN` differs, a dictionary expands, or memory stays reserved.
 #[tokio::test]
 async fn countwalk_q28_unsorted_front_coded_zero_flat_dict_builds() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -954,14 +959,82 @@ async fn countwalk_q28_unsorted_front_coded_zero_flat_dict_builds() {
     assert!((alpha.1 - (f64::from(29 + 24 + 27) / 3.0)).abs() < 1e-9);
     assert_eq!(alpha.2, "http://alpha.example/aaa");
     assert_eq!(got["no-scheme-url"], (8, 13.0, "no-scheme-url".to_owned()));
-    assert!(
-        storage
-            .immutable_file_cache()
-            .expect("fc")
-            .dict_hot_path_stats()
-            .flat_dict_builds
-            <= 4
-    );
+    let stats = storage.immutable_file_cache().expect("fc").dict_hot_path_stats();
+    assert_eq!(stats.flat_dict_builds, 0);
     drop(batches);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Renders Q28 `(k, c, l, mn)` batches as a key-ordered map of display strings.
+///
+/// # Errors
+///
+/// Returns [`ArrowError`](arrow::error::ArrowError) if a cell cannot be displayed.
+///
+/// # Panics
+///
+/// Panics if a batch has fewer than four columns: every batch must carry
+/// `(k, c, l, mn)` at column indices `0..4`.
+fn q28_display_rows(batches: &[RecordBatch]) -> Result<BTreeMap<String, Vec<String>>, arrow::error::ArrowError> {
+    use arrow::util::display::array_value_to_string;
+    let row = |rb: &RecordBatch, r: usize| -> Result<(String, Vec<String>), arrow::error::ArrowError> {
+        let cells = (1..4).map(|c| array_value_to_string(rb.column(c), r)).collect::<Result<_, _>>()?;
+        Ok((array_value_to_string(rb.column(0), r)?, cells))
+    };
+    batches.iter().flat_map(|rb| (0..rb.num_rows()).map(move |r| row(rb, r))).collect()
+}
+
+/// A repeat Q28 (`REGEXP_REPLACE` host key, `url <> ''`, byte-length `AVG`,
+/// `MIN(url)`) over front-coded files keeps every dictionary encoded and folds
+/// every live code from the governed derived table: the cold run builds it,
+/// the warm run hits it with zero derived-table or dictionary builds and zero
+/// unprepared folds, nothing expands, and both runs match DataFusion.
+///
+/// # Errors
+///
+/// Propagates fixture, execution, or reference-query failures.
+///
+/// # Panics
+///
+/// Panics if a run differs from DataFusion, the warm run misses or builds a
+/// governed table or folds an unprepared code, a dictionary expands, or
+/// memory stays reserved.
+#[tokio::test]
+async fn countwalk_q28_repeat_folds_from_governed_derived_table() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let schema = survivor_input_schema();
+    let rows = build_q28_front_coded_rows();
+    let file_groups = write_survivor_vortex_files(dir.path(), &schema, rows.clone()).await;
+    let storage = BifrostStorage::for_test(dir.path(), true);
+    let warehouse = Arc::new(BifrostIcebergStorage::new(Arc::clone(&storage), &format!("file://{}", dir.path().display())));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let scope = crate::oracle::fused::DictLifecycleScope::enter().await;
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        scope.reset_counters();
+        let unprepared = super::FOLD_UNPREPARED_CALLS.load(Ordering::Relaxed);
+        let spec = build_q28_front_coded_spec(&warehouse, &schema, file_groups.clone());
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(FusedDictGroupExec::from_spec(spec));
+        let batches = collect(exec, make_survivor_task_ctx(dir.path(), Arc::clone(&pool))).await?;
+        let unprepared = super::FOLD_UNPREPARED_CALLS.load(Ordering::Relaxed) - unprepared;
+        runs.push((q28_display_rows(&batches)?, unprepared, scope.snapshot()));
+    }
+    drop(scope);
+    let ctx = SessionContext::new();
+    ctx.register_batch("t", RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(rows))])?)?;
+    let sql = r"SELECT regexp_replace(url, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, COUNT(*) AS c,
+               AVG(octet_length(url)) AS l, MIN(url) AS mn FROM t WHERE url <> '' GROUP BY 1";
+    let expected = q28_display_rows(&ctx.sql(sql).await?.collect().await?)?;
+    assert_eq!(runs[0].0, expected, "cold run matches DataFusion");
+    assert_eq!(runs[1].0, expected, "warm run matches DataFusion");
+    assert!(runs[0].2.derived_table_builds > 0, "the cold run builds the governed table");
+    let warm = runs[1].2;
+    assert!(warm.derived_table_hits > 0, "the warm run hits the governed table");
+    assert_eq!(warm.derived_table_builds, 0, "the warm run builds no governed table");
+    assert_eq!(runs[1].1, 0, "the warm run resolves no unprepared code");
+    let stats = storage.immutable_file_cache().ok_or("immutable file cache")?.dict_hot_path_stats();
+    assert_eq!(stats.flat_dict_builds, 0, "no dictionary expands");
+    assert_eq!(stats.warm_dictionary_builds, 0, "no resident dictionary rebuilds");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

@@ -494,6 +494,20 @@ fn check_cancel_opt(cancel: Option<&CancellationToken>) -> DataFusionResult<()> 
     }
 }
 
+/// Polls `cancel` at every nonzero multiple of [`CANCEL_POLL_INTERVAL`]
+/// iterations `idx`, so row and code loops skip the token read in between.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` has been cancelled.
+#[inline]
+fn poll_cancel_at(idx: usize, cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+    if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
+        check_cancel_opt(cancel)?;
+    }
+    Ok(())
+}
+
 impl FrontPlan {
     /// Validates and builds a [`FrontPlan`] for 1..=16 dictionary key columns.
     ///
@@ -808,10 +822,11 @@ impl DictEntryValidity {
     }
 }
 
-/// Per-key code tile and retained dictionary identity passed inside [`CodeWindow`].
-pub(crate) struct CodeKeyWindow<'a> {
+/// Per-key code tile and retained dictionary identity passed inside
+/// [`CodeWindow`]; codes keep their decoded width `C` (`u8`, `u16`, `u32`).
+pub(crate) struct CodeKeyWindow<'a, C = u32> {
     /// Decoded dictionary code slice for this window.
-    pub(crate) codes: &'a [u32],
+    pub(crate) codes: &'a [C],
     /// Row-level validity for `codes`.
     pub(crate) validity: TileValidity<'a>,
     /// Number of entries in the bound dictionary part (`0..dict_len`).
@@ -824,8 +839,30 @@ pub(crate) struct CodeKeyWindow<'a> {
     pub(crate) fingerprints: CodeFingerprints,
 }
 
+impl<'a, C> CodeKeyWindow<'a, C> {
+    /// Moves this key's validity and dictionary identity onto `codes` of width `D`.
+    pub(crate) fn retyped<D>(self, codes: &'a [D]) -> CodeKeyWindow<'a, D> {
+        let Self {
+            validity,
+            dict_len,
+            dict_id,
+            dict_validity,
+            fingerprints,
+            ..
+        } = self;
+        CodeKeyWindow {
+            codes,
+            validity,
+            dict_len,
+            dict_id,
+            dict_validity,
+            fingerprints,
+        }
+    }
+}
+
 /// Incoming code-tile window for one grouped partition claim.
-pub(crate) struct CodeWindow<'a> {
+pub(crate) struct CodeWindow<'a, C = u32> {
     /// Retained source ordinal recorded in [`CodeRepresentative`].
     pub(crate) part_id: u32,
     /// Total rows in the enclosing claim used for admission decisions.
@@ -837,7 +874,7 @@ pub(crate) struct CodeWindow<'a> {
     /// Optional filtered row indices within each key's `codes` / `validity`.
     pub(crate) selection: Option<&'a [u32]>,
     /// Per-key code windows in [`FrontPlan::keys`] order.
-    pub(crate) keys: &'a [CodeKeyWindow<'a>],
+    pub(crate) keys: &'a [CodeKeyWindow<'a, C>],
 }
 
 /// Retained metadata for one bound dictionary key while accumulated in [`FrontLight`].
@@ -864,7 +901,7 @@ struct BoundPart {
 
 impl BoundPart {
     /// Returns `true` when `window` targets the exact same `(part_id, dict_ids, dict_lens)`.
-    fn matches(&self, window: &CodeWindow<'_>) -> bool {
+    fn matches<C>(&self, window: &CodeWindow<'_, C>) -> bool {
         if self.part_id != window.part_id || self.nkeys != window.keys.len() {
             return false;
         }
@@ -1015,9 +1052,9 @@ impl<'a> FrontLight<'a> {
     /// Returns [`DataFusionError`] if key count/bounds mismatch `plan`, an
     /// out-of-range dictionary code is encountered, or flushing into `producer`
     /// fails.
-    pub(crate) fn consume(
+    pub(crate) fn consume<C: Copy + Into<u32>>(
         &mut self,
-        window: CodeWindow<'_>,
+        window: CodeWindow<'_, C>,
         producer: &mut T1<'_>,
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<FrontDecision> {
@@ -1122,7 +1159,7 @@ impl<'a> FrontLight<'a> {
     ///
     /// Returns [`DataFusionError::Plan`] if `window.keys.len()` mismatches
     /// `self.plan` or any key slice/mask is shorter than `window.bounds.end`.
-    fn validate_window(&self, window: &CodeWindow<'_>) -> DataFusionResult<()> {
+    fn validate_window<C>(&self, window: &CodeWindow<'_, C>) -> DataFusionResult<()> {
         if window.keys.len() != self.plan.keys.len() {
             return Err(DataFusionError::Plan(format!(
                 "front light expected {} keys, got {}",
@@ -1152,7 +1189,7 @@ impl<'a> FrontLight<'a> {
     }
 
     /// Evaluates single-key and multi-key admission thresholds for `window`.
-    fn admit_new_part(&self, window: &CodeWindow<'_>) -> bool {
+    fn admit_new_part<C>(&self, window: &CodeWindow<'_, C>) -> bool {
         let nkeys = window.keys.len();
         let Some((product, _strides)) = compute_product_and_strides(window.keys) else {
             return false;
@@ -1178,7 +1215,7 @@ impl<'a> FrontLight<'a> {
     ///
     /// Returns [`DataFusionError::Internal`] if key product computation overflows
     /// after admission.
-    fn bind_part(&mut self, window: &CodeWindow<'_>) -> DataFusionResult<()> {
+    fn bind_part<C>(&mut self, window: &CodeWindow<'_, C>) -> DataFusionResult<()> {
         let nkeys = window.keys.len();
         let (product, strides) = compute_product_and_strides(window.keys).ok_or_else(|| {
             DataFusionError::Internal("product overflow after admission check".to_owned())
@@ -1232,9 +1269,9 @@ impl<'a> FrontLight<'a> {
     ///
     /// Returns [`DataFusionError`] on cancellation, out-of-range code, or
     /// `producer` push failure.
-    fn accumulate_bound(
+    fn accumulate_bound<C: Copy + Into<u32>>(
         &mut self,
-        window: &CodeWindow<'_>,
+        window: &CodeWindow<'_, C>,
         producer: &mut T1<'_>,
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<FrontDecision> {
@@ -1294,8 +1331,8 @@ impl<'a> FrontLight<'a> {
 }
 
 /// Computes `product = ∏ dict_len` and row-major strides for `keys`.
-fn compute_product_and_strides(
-    keys: &[CodeKeyWindow<'_>],
+fn compute_product_and_strides<C>(
+    keys: &[CodeKeyWindow<'_, C>],
 ) -> Option<(usize, [usize; MAX_LIGHT_KEYS])> {
     let mut strides = [0_usize; MAX_LIGHT_KEYS];
     let mut product = 1_usize;
@@ -1306,15 +1343,16 @@ fn compute_product_and_strides(
     Some((product, strides))
 }
 
-/// Returns `true` if row `row` in `kw` is valid at both row and dictionary levels.
+/// Returns row `row`'s code in `kw`, or `None` when the row or its
+/// dictionary entry is `NULL`.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] if `kw.codes[row]` exceeds
 /// `bound_key.dict_len`.
 #[inline]
-fn row_key_code(
-    kw: &CodeKeyWindow<'_>,
+fn row_key_code<C: Copy + Into<u32>>(
+    kw: &CodeKeyWindow<'_, C>,
     bound_key: &RetainedKeyDict,
     row: usize,
 ) -> DataFusionResult<Option<u32>> {
@@ -1326,7 +1364,7 @@ fn row_key_code(
     if !row_valid {
         return Ok(None);
     }
-    let code = kw.codes[row];
+    let code = kw.codes[row].into();
     if (code as usize) >= bound_key.dict_len {
         return Err(DataFusionError::Execution(format!(
             "dictionary code {code} exceeds dict_len {}",
@@ -1346,10 +1384,10 @@ fn row_key_code(
 ///
 /// Returns [`DataFusionError::Execution`] on cancellation or out-of-bounds
 /// dictionary code.
-fn accumulate_single_four_way(
+fn accumulate_single_four_way<C: Copy + Into<u32>>(
     storage: &mut [u64],
     bound: &mut BoundPart,
-    window: &CodeWindow<'_>,
+    window: &CodeWindow<'_, C>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     let kw = &window.keys[0];
@@ -1368,7 +1406,7 @@ fn accumulate_single_four_way(
             cancel,
         );
     }
-    accumulate_four_way_checked(storage, bound, kw, window, cancel)
+    accumulate_four_way_checked(storage, bound, window, cancel)
 }
 
 /// Fast 4-way lane accumulation for row-valid contiguous slices without
@@ -1380,10 +1418,10 @@ fn accumulate_single_four_way(
 ///
 /// Returns [`DataFusionError::Execution`] on cancellation or out-of-bounds
 /// dictionary code.
-fn accumulate_four_way_fast(
+fn accumulate_four_way_fast<C: Copy + Into<u32>>(
     storage: &mut [u64],
     bound: &mut BoundPart,
-    codes: &[u32],
+    codes: &[C],
     base_row: usize,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
@@ -1399,7 +1437,7 @@ fn accumulate_four_way_fast(
         if chunk_idx & (chunk_poll - 1) == 0 && chunk_idx > 0 {
             check_cancel_opt(cancel)?;
         }
-        let (i0, i1, i2, i3) = (c0 as usize, c1 as usize, c2 as usize, c3 as usize);
+        let [i0, i1, i2, i3] = [c0, c1, c2, c3].map(|c| c.into() as usize);
         if i0 >= dict_len || i1 >= dict_len || i2 >= dict_len || i3 >= dict_len {
             return Err(DataFusionError::Execution(format!(
                 "dictionary code out of bounds for dict_len {dict_len}"
@@ -1412,13 +1450,11 @@ fn accumulate_four_way_fast(
     }
     let tail_base = base_row + chunks.len() * LIGHT_WAYS;
     for (idx, &c) in tail.iter().enumerate() {
-        if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
-            check_cancel_opt(cancel)?;
-        }
-        let ci = c as usize;
+        poll_cancel_at(idx, cancel)?;
+        let ci = c.into() as usize;
         if ci >= dict_len {
             return Err(DataFusionError::Execution(format!(
-                "dictionary code {c} exceeds dict_len {dict_len}"
+                "dictionary code {ci} exceeds dict_len {dict_len}"
             )));
         }
         inc_u32(storage, 0, ((tail_base + idx) & 3) * dict_len + ci);
@@ -1427,111 +1463,54 @@ fn accumulate_four_way_fast(
     Ok(())
 }
 
-/// Checked 4-way lane accumulation handling row/dictionary nulls and selections.
+/// Checked 4-way lane accumulation handling row nulls and selections through
+/// [`count_single_rows`].
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] on cancellation or out-of-bounds
 /// dictionary code.
-fn accumulate_four_way_checked(
+fn accumulate_four_way_checked<C: Copy + Into<u32>>(
     storage: &mut [u64],
     bound: &mut BoundPart,
-    kw: &CodeKeyWindow<'_>,
-    window: &CodeWindow<'_>,
+    window: &CodeWindow<'_, C>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
-    let Some(bound_key) = bound.keys[0].as_ref() else {
-        return Ok(());
-    };
     let stride = bound.product;
-    let mut valid_rows = 0_u64;
-    let mut nulls = 0_u64;
-    if let Some(sel) = window.selection {
-        for (idx, &raw) in sel.iter().enumerate() {
-            if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
-                check_cancel_opt(cancel)?;
-            }
-            let row = raw as usize;
-            match row_key_code(kw, bound_key, row)? {
-                Some(code) => {
-                    inc_u32(storage, 0, (row & 3) * stride + (code as usize));
-                    valid_rows += 1;
-                }
-                None => nulls += 1,
-            }
-        }
-    } else {
-        for (idx, row) in window.bounds.clone().enumerate() {
-            if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
-                check_cancel_opt(cancel)?;
-            }
-            match row_key_code(kw, bound_key, row)? {
-                Some(code) => {
-                    inc_u32(storage, 0, (row & 3) * stride + (code as usize));
-                    valid_rows += 1;
-                }
-                None => nulls += 1,
-            }
-        }
-    }
+    let (counted, nulls) = count_single_rows(window, stride, cancel, |row, code| {
+        inc_u32(storage, 0, (row & 3) * stride + code as usize);
+    })?;
     bound.null_count = bound.null_count.saturating_add(nulls);
-    bound.counted_rows = bound.counted_rows.saturating_add(valid_rows);
+    bound.counted_rows = bound.counted_rows.saturating_add(counted);
     Ok(())
 }
 
-/// Accumulates a 1-key window into ordinary `(cnt, touched)` workspace.
+/// Accumulates a 1-key window into ordinary `(cnt, touched)` workspace
+/// through [`count_single_rows`]. Like the 4-way walk, it leaves null
+/// dictionary entries to the flush.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] on cancellation or out-of-bounds
 /// dictionary code.
-fn accumulate_single_one_way(
+fn accumulate_single_one_way<C: Copy + Into<u32>>(
     storage: &mut [u64],
     bound: &mut BoundPart,
-    window: &CodeWindow<'_>,
+    window: &CodeWindow<'_, C>,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
-    let kw = &window.keys[0];
-    let Some(bound_key) = bound.keys[0].as_ref() else {
+    if bound.keys[0].is_none() {
         return Ok(());
-    };
-    let touched_base = bound.cnt_words;
-    let mut touched_len = bound.touched_len;
-    let mut valid_rows = 0_u64;
-    let mut nulls = 0_u64;
-    if let Some(sel) = window.selection {
-        for (idx, &raw) in sel.iter().enumerate() {
-            if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
-                check_cancel_opt(cancel)?;
-            }
-            let row = raw as usize;
-            match row_key_code(kw, bound_key, row)? {
-                Some(code) => {
-                    bump_touched_code(storage, touched_base, &mut touched_len, code);
-                    valid_rows += 1;
-                }
-                None => nulls += 1,
-            }
-        }
-    } else {
-        for (idx, row) in window.bounds.clone().enumerate() {
-            if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
-                check_cancel_opt(cancel)?;
-            }
-            match row_key_code(kw, bound_key, row)? {
-                Some(code) => {
-                    bump_touched_code(storage, touched_base, &mut touched_len, code);
-                    valid_rows += 1;
-                }
-                None => nulls += 1,
-            }
-        }
     }
+    let (touched_base, mut touched_len) = (bound.cnt_words, bound.touched_len);
+    let (counted, nulls) = count_single_rows(window, bound.product, cancel, |_, code| {
+        bump_touched_code(storage, touched_base, &mut touched_len, code);
+    })?;
     bound.touched_len = touched_len;
     bound.null_count = bound.null_count.saturating_add(nulls);
-    bound.counted_rows = bound.counted_rows.saturating_add(valid_rows);
+    bound.counted_rows = bound.counted_rows.saturating_add(counted);
     Ok(())
 }
 
@@ -1557,11 +1536,11 @@ struct EmitTarget<'a, 't, S: BlockSink> {
 ///
 /// Returns [`DataFusionError`] on cancellation, out-of-bounds code, unexpected
 /// `NULL`, or `producer` push failure.
-fn accumulate_multi_key(
+fn accumulate_multi_key<C: Copy + Into<u32>>(
     storage: &mut [u64],
     plan: &FrontPlan,
     bound: &mut BoundPart,
-    window: &CodeWindow<'_>,
+    window: &CodeWindow<'_, C>,
     producer: &mut T1<'_>,
     sink: &mut impl BlockSink,
 ) -> DataFusionResult<()> {
@@ -1575,16 +1554,12 @@ fn accumulate_multi_key(
     };
     if let Some(sel) = window.selection {
         for (idx, &raw) in sel.iter().enumerate() {
-            if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
-                check_cancel_opt(plan.cancel.as_ref())?;
-            }
+            poll_cancel_at(idx, plan.cancel.as_ref())?;
             accumulate_multi_row(storage, bound, window, raw as usize, &mut target)?;
         }
     } else {
         for (idx, row) in window.bounds.clone().enumerate() {
-            if idx & (CANCEL_POLL_INTERVAL - 1) == 0 && idx > 0 {
-                check_cancel_opt(plan.cancel.as_ref())?;
-            }
+            poll_cancel_at(idx, plan.cancel.as_ref())?;
             accumulate_multi_row(storage, bound, window, row, &mut target)?;
         }
     }
@@ -1598,10 +1573,10 @@ fn accumulate_multi_key(
 ///
 /// Returns [`DataFusionError`] on missing bound key, out-of-bounds code, index
 /// overflow, unexpected `NULL`, or `producer` push failure.
-fn accumulate_multi_row<S: BlockSink>(
+fn accumulate_multi_row<S: BlockSink, C: Copy + Into<u32>>(
     storage: &mut [u64],
     bound: &mut BoundPart,
-    window: &CodeWindow<'_>,
+    window: &CodeWindow<'_, C>,
     row: usize,
     target: &mut EmitTarget<'_, '_, S>,
 ) -> DataFusionResult<()> {
@@ -1693,11 +1668,12 @@ fn emit_multi_null_row<S: BlockSink>(
 /// Flushes 1-key `counts` (a bound part's 4-way, dense, or sparse counters,
 /// or parked pairs) of `(key, part_id, null_count)` plus any `null_count`.
 ///
-/// A [`FrontPlan::is_compact_counted`] plan writes each counted code as one
-/// `[fp_lo, fp_hi, count, rep]` record through a [`CompactCountWriter`], so no
-/// temporary record is assembled and, once `T1` enters bypass, records land
-/// in their partition slot as four constant stores. Every other plan opens a
-/// full record per code through [`EmitTarget`].
+/// A [`FrontPlan::is_compact_counted`] plan stages up to 64 counted codes as
+/// `[fp_lo, fp_hi, count, rep]` records in a [`CompactCountTarget`] and
+/// writes each staged run through one [`CompactCountWriter::push_all`], so
+/// the route dispatches once per run and, once `T1` enters bypass, each
+/// staged record lands in its partition slot as four constant stores. Every
+/// other plan opens a full record per code through [`EmitTarget`].
 ///
 /// # Errors
 ///
@@ -1713,15 +1689,11 @@ fn flush_single_key(
     let cancel = plan.cancel.as_ref();
     let identity = SingleCodeIdentity::new(key);
     if plan.is_compact_counted() {
-        let mut target = CompactCountTarget {
-            writer: CompactCountWriter::open(producer),
-            identity: &identity,
-            sink: &mut *sink,
-            cancel,
-            part_id,
-            null_count,
-        };
+        let writer = CompactCountWriter::open(producer);
+        let part = (part_id, null_count);
+        let mut target = CompactCountTarget::new(writer, &identity, &mut *sink, cancel, part);
         walk_single_counts(&mut counts, plan, &identity, &mut target)?;
+        target.flush()?;
         null_count = target.null_count;
     } else {
         let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
@@ -1785,9 +1757,7 @@ fn walk_single_counts(
     match counts {
         SingleCounts::Parked(pairs) => {
             for (i, &[code, count]) in pairs.iter().enumerate() {
-                if i & (CANCEL_POLL_INTERVAL - 1) == 0 && i > 0 {
-                    check_cancel_opt(cancel)?;
-                }
+                poll_cancel_at(i, cancel)?;
                 if let Some(&[ahead, _]) = pairs.get(i + LIGHT_PF) {
                     emit.ahead(ahead as usize);
                 }
@@ -1868,54 +1838,6 @@ impl<S: BlockSink> SingleCountTarget for SingleEmitTarget<'_, '_, '_, S> {
     }
 }
 
-/// Compact counted single-key flush target: writes each valid code as
-/// `[fp_lo, fp_hi, count, rep]` through `writer`, folds null codes into
-/// `null_count`, and while `T1` is held prefetches the home slot of each
-/// code [`LIGHT_PF`] positions ahead, from the fingerprint the walk
-/// prefetched [`LIGHT_FP_PF`] positions ahead.
-struct CompactCountTarget<'w, 'a, 'i, S> {
-    /// Held-to-bypass record writer.
-    writer: CompactCountWriter<'w, 'a>,
-    /// Code identity resolver of the flushed part.
-    identity: &'i SingleCodeIdentity<'i>,
-    /// Sink receiving flushed `T1` blocks.
-    sink: &'i mut S,
-    /// Token polled by held pushes and bypass pool flushes.
-    cancel: Option<&'i CancellationToken>,
-    /// Part whose codes form each record's representative.
-    part_id: u32,
-    /// Rows of null codes, emitted as one `NULL` group after the walk.
-    null_count: u64,
-}
-
-impl<S: BlockSink> SingleCountTarget for CompactCountTarget<'_, '_, '_, S> {
-    /// Prefetches `code`'s `T1` home through
-    /// [`CompactCountWriter::prefetch_home`], which loads the fingerprint
-    /// only while `T1` is held.
-    #[inline]
-    fn ahead(&self, code: usize) {
-        self.writer.prefetch_home(|| self.identity.fp(code));
-    }
-
-    /// Writes `code`'s record, or folds `count` into `null_count` for a null
-    /// dictionary entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on a missing fingerprint or as
-    /// [`CompactCountWriter::push`] does.
-    #[inline]
-    fn emit(&mut self, code: u32, count: u64) -> DataFusionResult<()> {
-        let Some(fp) = self.identity.resolve(code)? else {
-            self.null_count += count;
-            return Ok(());
-        };
-        let rep = CodeRepresentative::new(self.part_id, code).word();
-        self.writer
-            .push([fp[0], fp[1], count, rep], self.sink, self.cancel)
-    }
-}
-
 /// Single-key code identity resolver hoisted once per flush: borrows the
 /// bound part's contiguous fingerprint slice so each touched code resolves its
 /// complete 128-bit identity by direct indexing instead of re-dispatching
@@ -1993,9 +1915,7 @@ fn flush_single_four_way(
     let s2 = dict_len * 2;
     let s3 = dict_len * 3;
     for code in 0..dict_len {
-        if code & (CANCEL_POLL_INTERVAL - 1) == 0 && code > 0 {
-            check_cancel_opt(cancel)?;
-        }
+        poll_cancel_at(code, cancel)?;
         let pf_cnt = code + LIGHT_PF;
         if pf_cnt < dict_len {
             prefetch_slice_element(storage, pf_cnt >> 1);
@@ -2040,9 +1960,7 @@ fn flush_single_dense(
     check_cancel_opt(cancel)?;
     let dict_len = identity.key.dict_len;
     for code in 0..dict_len {
-        if code & (CANCEL_POLL_INTERVAL - 1) == 0 && code > 0 {
-            check_cancel_opt(cancel)?;
-        }
+        poll_cancel_at(code, cancel)?;
         let pf_cnt = code + LIGHT_PF;
         if pf_cnt < dict_len {
             prefetch_slice_element(storage, pf_cnt / 2);
@@ -2079,9 +1997,7 @@ fn flush_single_sparse(
     let touched_base = bound.cnt_words;
     let touched_len = bound.touched_len;
     for i in 0..touched_len {
-        if i & (CANCEL_POLL_INTERVAL - 1) == 0 && i > 0 {
-            check_cancel_opt(cancel)?;
-        }
+        poll_cancel_at(i, cancel)?;
         if i + LIGHT_PF < touched_len {
             let pf_code = T1::read_u32(storage, touched_base, i + LIGHT_PF) as usize;
             prefetch_slice_element(storage, pf_code / 2);
@@ -2166,9 +2082,7 @@ fn flush_multi_key_dense<S: BlockSink>(
     let mut key_words = [0_u64; MAX_LIGHT_KEYS * 2 + 1];
     let product = bound.product;
     for flat_idx in 0..product {
-        if flat_idx & (CANCEL_POLL_INTERVAL - 1) == 0 && flat_idx > 0 {
-            check_cancel_opt(target.plan.cancel.as_ref())?;
-        }
+        poll_cancel_at(flat_idx, target.plan.cancel.as_ref())?;
         if flat_idx + LIGHT_PF < product {
             let pf_idx = flat_idx + LIGHT_PF;
             prefetch_slice_element(storage, pf_idx / 2);
@@ -2202,9 +2116,7 @@ fn flush_multi_key_sparse<S: BlockSink>(
     let touched_len = bound.touched_len;
     let mut key_words = [0_u64; MAX_LIGHT_KEYS * 2 + 1];
     for i in 0..touched_len {
-        if i & (CANCEL_POLL_INTERVAL - 1) == 0 && i > 0 {
-            check_cancel_opt(target.plan.cancel.as_ref())?;
-        }
+        poll_cancel_at(i, target.plan.cancel.as_ref())?;
         if i + LIGHT_PF < touched_len {
             let pf_idx = T1::read_u32(storage, touched_base, i + LIGHT_PF) as usize;
             prefetch_slice_element(storage, pf_idx / 2);
@@ -2465,6 +2377,7 @@ fn write_min_code_null(desc: &RecordDesc, rec: &mut [u64], slot_opt: Option<usiz
 
 #[path = "front_light_fold.rs"]
 pub(crate) mod fold;
+use fold::{CompactCountTarget, count_single_rows};
 
 #[cfg(test)]
 #[path = "front_light_tests.rs"]

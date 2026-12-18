@@ -2310,16 +2310,14 @@ fn run_recovery_fold_attempt<'a, I: PartitionInput>(
     let mut fold = OwnerFold::try_open_with(owned, region, &[], None, reused, false, cancel)?;
     #[cfg(test)]
     let sub_arcs = ctx.sub_counts.map(|(fail_c, sub_c)| {
-        let f_arc = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let s_arc = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let f_cb = Arc::clone(&f_arc);
-        let s_cb = Arc::clone(&s_arc);
+        let (f_arc, s_arc) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (f_cb, s_cb) = (Arc::clone(&f_arc), Arc::clone(&s_arc));
         fold.set_sub_observer(move |_, _, depth, reread| {
             if depth > 0 {
-                s_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                s_cb.fetch_add(1, Ordering::Relaxed);
             }
             if depth > 0 || reread > 0 {
-                f_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                f_cb.fetch_add(1, Ordering::Relaxed);
             }
         });
         (fail_c, sub_c, f_arc, s_arc)
@@ -2334,16 +2332,10 @@ fn run_recovery_fold_attempt<'a, I: PartitionInput>(
     #[cfg(test)]
     if let Some((fail_c, sub_c, f_arc, s_arc)) = sub_arcs {
         fail_c.fetch_add(
-            f_arc.load(std::sync::atomic::Ordering::Relaxed),
-            std::sync::atomic::Ordering::Relaxed,
+            f_arc.load(Ordering::Relaxed) + u64::from(fold_err.is_some()),
+            Ordering::Relaxed,
         );
-        sub_c.fetch_add(
-            s_arc.load(std::sync::atomic::Ordering::Relaxed),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        if fold_err.is_some() {
-            fail_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
+        sub_c.fetch_add(s_arc.load(Ordering::Relaxed), Ordering::Relaxed);
     }
     Ok(RecoveryAttempt {
         fold,

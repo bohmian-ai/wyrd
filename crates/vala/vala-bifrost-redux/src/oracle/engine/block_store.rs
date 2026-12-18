@@ -455,8 +455,9 @@ impl BlockStore {
     /// A charged slab retained by `self.depot` is reused first. Otherwise
     /// the chunk comes through the depot's governed [`RegionDepot`] (or this
     /// store's own region when region-backed), so a warm query
-    /// reuses the faulted slabs an earlier query parked instead of
-    /// allocating fresh pages; only a region miss allocates. When the pool
+    /// reuses the faulted slabs an earlier query parked, up to twice
+    /// `desired_words`, instead of allocating fresh pages; only a region
+    /// miss allocates. When the pool
     /// refuses the page-rounded region size even at `min_words`, the chunk
     /// is allocated at exactly `min_words` instead.
     ///
@@ -518,7 +519,16 @@ impl BlockStore {
             && !exact_fit
             && candidate_words >= DEPOT_MIN_WORDS
         {
-            let buf = region.try_take_vec_admitting::<u64>(candidate_words, &mut chunk_res)?;
+            // An unreduced chunk adopts a parked chunk up to twice its size:
+            // appends fill the whole capacity, so the faulted pages replace a
+            // fresh allocation rather than idle. A backed-off one stays exact.
+            let cover = if candidate_words == desired_words {
+                2
+            } else {
+                1
+            };
+            let buf =
+                region.try_take_vec_covering::<u64>(candidate_words, cover, &mut chunk_res)?;
             let actual_bytes = buf.capacity().saturating_mul(8);
             if actual_bytes > chunk_res.reserved() {
                 chunk_res.sync_exact(actual_bytes)?;
@@ -1299,5 +1309,49 @@ mod tests {
         assert_eq!(warm, cold, "warm store reuses the parked chunk");
         assert!(region.takes() > takes);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A warm repeat of a region-backed store, whether its final drain is
+    /// smaller than the cold run's or it follows a full ingest, provisions
+    /// every chunk from chunks the cold run parked (no fresh allocation),
+    /// charges each chunk's exact capacity, and the governed pool settles to
+    /// 0 B once the stores drop and the depot retires.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a store fails to build or flush, a chunk's charge differs
+    /// from its capacity, a warm repeat allocates, or the pool does not
+    /// settle to 0 B on retirement.
+    #[test]
+    fn region_store_warm_repeat_allocates_no_fresh_chunk_and_settles_to_zero() {
+        let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+        let (region, pool) = RegionDepot::for_pool(raw);
+        let block: Vec<u64> = (0..7 * 1_000).collect();
+        let run = |(blocks, tail): (usize, usize)| {
+            let res = TrackedReservation::new("bs_warm", &pool);
+            let mut store =
+                BlockStore::with_region_depot(8, 7, res, Arc::clone(&region)).expect("store");
+            for i in 0..blocks {
+                let part = u32::try_from(i % 8).expect("part");
+                store
+                    .flush_block(part, &block[..7 * 512], 512)
+                    .expect("flush");
+            }
+            store.expect_words(7 * tail);
+            store
+                .flush_block(3, &block[..7 * tail], tail)
+                .expect("drain");
+            let exact = |c: &BlockChunk| c.res.reserved() == c.buf.capacity() * 8;
+            assert!(store.chunks.iter().all(exact), "exact chunk charge");
+        };
+        for (cold, warm) in [((0, 1_000), (0, 800)), ((400, 300), (380, 200))] {
+            run(cold);
+            let allocs = region.allocs();
+            run(warm);
+            assert_eq!(region.allocs(), allocs, "warm repeat allocates no chunk");
+        }
+        assert!(pool.reserved() > 0, "parked chunks stay charged");
+        region.retire();
+        assert_eq!(pool.reserved(), 0, "retirement settles to 0 B");
     }
 }

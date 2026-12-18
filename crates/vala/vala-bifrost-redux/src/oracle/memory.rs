@@ -1335,6 +1335,29 @@ impl RegionDepot {
         min_elems: usize,
         reservation: &mut TrackedReservation,
     ) -> DataFusionResult<Vec<T>> {
+        self.try_take_vec_covering(min_elems, 1, reservation)
+    }
+
+    /// [`Self::try_take_vec_admitting`] that, when `cover > 1`, also reuses a
+    /// parked buffer up to `cover` times the requested bytes, so a caller
+    /// that uses the whole capacity (an append-only chunk) adopts an already
+    /// faulted larger buffer instead of allocating. A covering hit is
+    /// admitted before the depot's charge is released and retried once after
+    /// the release; a hit still refused is freed and the request falls back
+    /// to the exact-size miss path. With `cover <= 1` the depot keeps its
+    /// charge until the hit is admitted, so ownership is never uncharged,
+    /// and a refused hit is an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` cannot
+    /// admit an exact-fit hit (`cover <= 1`) or the page-rounded request.
+    pub(crate) fn try_take_vec_covering<T: Send + 'static>(
+        &self,
+        min_elems: usize,
+        cover: usize,
+        reservation: &mut TrackedReservation,
+    ) -> DataFusionResult<Vec<T>> {
         let elem_size = size_of::<T>();
         if min_elems == 0 || elem_size == 0 {
             reservation.sync_exact(0)?;
@@ -1351,21 +1374,50 @@ impl RegionDepot {
         let want = Self::region_bytes(min_bytes);
         let target_elems = want.div_ceil(elem_size).max(min_elems);
         let target_bytes = target_elems.saturating_mul(elem_size);
-        if let Some((vec, charged)) =
-            self.pop_parked_vec_deferred::<T>(min_elems, target_bytes, false)
+        // `target_bytes < min_bytes + REGION_MIN <= 2 * min_bytes`, so a
+        // covering cap never falls below the exact-fit cap.
+        let max_bytes = if cover > 1 {
+            min_bytes.saturating_mul(cover)
+        } else {
+            target_bytes
+        };
+        if let Some((vec, charged)) = self.pop_parked_vec_deferred::<T>(min_elems, max_bytes, false)
         {
-            let actual = vec.capacity().saturating_mul(elem_size);
-            if let Err(err) = reservation.sync_exact(actual) {
-                drop(vec);
+            if cover > 1 {
+                if let Some(vec) = self.admit_checkout(vec, charged, reservation) {
+                    return Ok(vec);
+                }
+            } else {
+                let actual = vec.capacity().saturating_mul(elem_size);
+                if let Err(err) = reservation.sync_exact(actual) {
+                    drop(vec);
+                    self.release_checkout_charge(charged);
+                    return Err(err);
+                }
                 self.release_checkout_charge(charged);
-                return Err(err);
+                return Ok(vec);
             }
-            self.release_checkout_charge(charged);
-            return Ok(vec);
         }
         reservation.sync_exact(target_bytes)?;
         self.record_miss(want);
         Ok(Vec::with_capacity(target_elems))
+    }
+
+    /// Moves a popped parked `vec`, charged `charged` bytes to this depot,
+    /// into `reservation`: admits its actual capacity, releases the depot's
+    /// charge, and retries the admission once so an exact fit is never
+    /// refused for the overlap. Returns `None` after freeing a hit that is
+    /// still refused.
+    fn admit_checkout<T>(
+        &self,
+        vec: Vec<T>,
+        charged: usize,
+        reservation: &mut TrackedReservation,
+    ) -> Option<Vec<T>> {
+        let actual = vec.capacity().saturating_mul(size_of::<T>());
+        let admitted = reservation.sync_exact(actual).is_ok();
+        self.release_checkout_charge(charged);
+        (admitted || reservation.sync_exact(actual).is_ok()).then_some(vec)
     }
 
     /// Ensures `vec.len() >= len` without truncating larger initialized prefixes
@@ -1467,12 +1519,9 @@ impl RegionDepot {
                 continue;
             };
             let actual = vec.capacity().saturating_mul(elem_size);
-            let admitted = reservation.sync_exact(actual).is_ok();
-            self.release_checkout_charge(charged);
-            if admitted || reservation.sync_exact(actual).is_ok() {
+            if let Some(vec) = self.admit_checkout(vec, charged, reservation) {
                 return Some(Self::ensure_u64_len(vec, min_elems));
             }
-            drop(vec);
             if actual <= target_bytes {
                 return None;
             }
@@ -2388,3 +2437,41 @@ pub use stream::{GovernedMemoryPool, reclaim_target_bytes};
 #[cfg(test)]
 #[path = "memory_tests.rs"]
 mod tests;
+
+/// Covering checkout bounds, kept beside `memory_tests` (at its file-size
+/// limit).
+#[cfg(test)]
+mod covering_tests {
+    use std::sync::Arc;
+
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use super::{RegionDepot, TrackedReservation};
+
+    /// Covering checkout of 600 words (4,800 B, page-rounded to 1,024 words)
+    /// at twice the request adopts a parked 1,152-word buffer but never the
+    /// parked 2,048-word one, which exceeds twice the requested 4,800 B.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a checkout fails, reuses a buffer above twice the request,
+    /// or charges other than its capacity.
+    #[test]
+    fn covering_checkout_caps_reuse_at_twice_the_requested_bytes() {
+        let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let (depot, pool) = RegionDepot::for_pool(raw);
+        depot.put_vec(Vec::<u64>::with_capacity(1_152));
+        depot.put_vec(Vec::<u64>::with_capacity(2_048));
+        let mut res = TrackedReservation::new("cover_hit", &pool);
+        let hit = depot
+            .try_take_vec_covering::<u64>(600, 2, &mut res)
+            .expect("hit");
+        assert_eq!((hit.capacity(), res.reserved()), (1_152, 1_152 * 8));
+        let mut res = TrackedReservation::new("cover_miss", &pool);
+        let miss = depot
+            .try_take_vec_covering::<u64>(600, 2, &mut res)
+            .expect("miss");
+        assert_eq!((miss.capacity(), res.reserved()), (1_024, 1_024 * 8));
+        assert_eq!(depot.parked_bytes(), 2_048 * 8, "oversized stays parked");
+    }
+}

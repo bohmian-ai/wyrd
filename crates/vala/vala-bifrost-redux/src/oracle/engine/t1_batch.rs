@@ -741,12 +741,16 @@ impl<const W: usize> T1FixedBatch<W> {
         }
     }
 
-    /// Stages `rec`, first flushing a full batch through `w`.
+    /// Stages `rec`, first flushing a full batch through `w`. With nothing
+    /// staged (including right after a flush that turned `w` to bypass) and
+    /// `w` in bypass at width `W`, there is no probe to prefetch for, so
+    /// `rec` is written once straight into its partition's open pool slot
+    /// instead of being copied through the batch.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] as [`Self::flush`] does; a refused `rec`
-    /// is not staged and may be retried.
+    /// is neither staged nor written and may be retried.
     #[inline]
     pub(crate) fn push(
         &mut self,
@@ -756,6 +760,9 @@ impl<const W: usize> T1FixedBatch<W> {
     ) -> DataFusionResult<()> {
         if self.len == T1_FIXED_BATCH {
             self.flush(w, sink)?;
+        }
+        if self.len == 0 && w.bypass && W == w.rw {
+            return w.append_open_fixed(rec, sink);
         }
         self.recs[self.len] = rec;
         self.len += 1;
@@ -1008,23 +1015,24 @@ mod tests {
         }
     }
 
-    /// Six- and seven-word batches over an exhausted one-partition bypass
-    /// pool: a refused flush and a cancelled block rollover each keep the
-    /// refused record and every later one staged with exact `T1` accounting,
-    /// and healed flushes then deliver the input exactly once, in order.
+    /// Six- and seven-word batches over an exhausted bypass pool write each
+    /// record straight into its pool slot with nothing staged: a refused
+    /// flush and a cancelled block rollover each leave the refused record
+    /// unwritten with exact `T1` accounting, and retrying from it delivers
+    /// the input exactly once, in order.
     ///
     /// # Panics
     ///
     /// Panics if a `check` assertion fails.
     #[test]
-    fn t1_batch_refused_and_cancelled_flushes_keep_records_staged() {
+    fn t1_batch_bypass_writes_direct_and_refused_records_retry_once() {
         /// Runs the scenario at record width `W`.
         ///
         /// # Panics
         ///
         /// Panics if setup fails, a refusal or cancellation is not reported,
-        /// staged records or `T1` accounting drift, or delivery differs from
-        /// the input.
+        /// a record is staged, `T1` accounting drifts, or delivery differs
+        /// from the input.
         fn check<const W: usize>() {
             let desc = RecordDesc::try_new(W - 1, 1, &[], None, false).expect("desc");
             let policy = T1BypassPolicy {
@@ -1056,18 +1064,14 @@ mod tests {
                 .iter()
                 .position(|&r| batch.push(r, &mut w, &mut sink).is_err());
             let err = err.expect("refusal");
-            assert_eq!(t1.buffered + batch.len as u64, err as u64, "W={W}");
-            assert!(
-                batch.len > 0,
-                "the refused record and its successors stay staged"
-            );
+            assert_eq!((t1.buffered, batch.len), (err as u64, 0), "W={W}");
             let cancelled = CancellationToken::new();
             cancelled.cancel();
             sink.refuse = false;
-            let res = batch.flush(&mut t1.writer(Some(&cancelled)), &mut sink);
+            let res = batch.push(recs[err], &mut t1.writer(Some(&cancelled)), &mut sink);
             assert!(matches!(res, Err(DataFusionError::Execution(_))), "{res:?}");
-            assert_eq!(t1.buffered + batch.len as u64, err as u64, "W={W}");
-            assert!(sink.words.is_empty() && batch.len > 0);
+            assert_eq!((t1.buffered, batch.len), (err as u64, 0), "W={W}");
+            assert!(sink.words.is_empty());
             let mut w = t1.writer(None);
             for &rec in &recs[err..] {
                 batch.push(rec, &mut w, &mut sink).expect("healed push");
@@ -1082,13 +1086,15 @@ mod tests {
     }
 
     /// Pushes `recs` through [`T1Writer::push_fixed`] (`batched == false`)
-    /// or a flushed [`T1FixedBatch`] over a fresh table-mode `T1`, returning
+    /// or a flushed [`T1FixedBatch`] that stages nothing once `T1` bypasses,
+    /// over a fresh table-mode `T1`, returning
     /// the index of the record that turned `T1` to bypass (scalar only), the
     /// bypass state, flush count, buffered records, and delivered words.
     ///
     /// # Panics
     ///
-    /// Panics if `T1` fails to open or a push, flush, or drain fails.
+    /// Panics if `T1` fails to open, a push, flush, or drain fails, or a
+    /// batched record is staged after `T1` turns to bypass.
     fn run_table_to_bypass(
         recs: &[[u64; 4]],
         batched: bool,
@@ -1109,6 +1115,7 @@ mod tests {
         for (i, &rec) in recs.iter().enumerate() {
             if batched {
                 batch.push(rec, &mut w, &mut sink).expect("batch push");
+                assert!(!w.bypass || batch.len == 0, "nothing staged in bypass");
             } else {
                 w.push_fixed(rec, &mut sink).expect("push");
                 turned = turned.or(w.bypass.then_some(i));

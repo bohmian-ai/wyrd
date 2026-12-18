@@ -27,6 +27,7 @@ use vortex::{dtype::PType, mask::Mask, scalar::Scalar};
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::key::CodeRepresentative;
 use crate::oracle::engine::t1::T1Writer;
+use crate::oracle::engine::t1_batch::T1FixedBatch;
 use crate::oracle::engine::{
     MINCODE_NONE, RecordDesc, SlotKind, float4_pl, float8_pl, record_valid, set_record_valid,
 };
@@ -720,9 +721,9 @@ fn fold_dict_count_rows(
 }
 
 /// Folds one `[COUNT(*)]` tile keyed by one or two fixed integer columns plus one prepared
-/// dictionary string, pushing each closed run to `T1` as its stack `record` and publishing only
-/// the run still open at the tile end as the carry. Every tile collapses, since each extra `T1`
-/// record costs owner hashing, probing, and merging.
+/// dictionary string, staging each closed run's stack `record` in a [`T1FixedBatch`] flushed to
+/// `T1` by the tile end, and publishing only the run still open at the tile end as the carry.
+/// Every tile collapses, since each extra `T1` record costs owner hashing, probing, and merging.
 ///
 /// # Errors
 /// Returns [`DataFusionError`] when a code has no fingerprint or `T1` push fails.
@@ -737,11 +738,12 @@ fn push_fixed_dict_count_tile<const RW: usize>(
     record: impl Fn(&DictCountRun) -> [u64; RW],
 ) -> DataFusionResult<()> {
     let run = bufs.carry_open.then(|| DictCountRun::load(bufs));
-    let mut closed = 0;
+    let (mut closed, mut batch) = (0, T1FixedBatch::new());
     let open = fold_dict_count_rows(t, &bufs.scratch_fixed[..tile_len], run, |run| {
         closed += 1;
-        sink.t1.push_fixed(record(run), sink.store)
+        batch.push(record(run), &mut sink.t1, sink.store)
     })?;
+    batch.flush(&mut sink.t1, sink.store)?;
     bufs.hashes += closed;
     if let Some(open) = open {
         bufs.carry_rec.copy_from_slice(&record(&open));

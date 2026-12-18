@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 
 use super::answer::{Answer, Hit};
 use super::error::SearchError;
-use super::format::{FrequenciesView, LengthsView, PositionsView};
+use super::format::{FrequenciesView, LengthsView, PositionsView, TextIndexHeader};
 use super::index::Postings;
 use super::query::{Node, Query, Span};
 use super::stats::FieldStats;
@@ -101,18 +101,121 @@ pub(super) struct DetachedGroup<'a> {
     pub(super) occ_end: u32,
 }
 
-/// Mutable per-row detached range context handed to [`Evaluator::row_detached`].
-pub(super) struct DetachedRow<'a, 'b> {
+/// Optional section views opened eagerly or lazily on first eligible row need.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DetachedSections<'a> {
+    /// Header metadata validating lazily opened section views.
+    header: TextIndexHeader<'a>,
+    /// Borrowed `Positions` slice, if supplied.
+    positions_bytes: Option<&'a [u8]>,
+    /// Borrowed `Lengths` slice, if supplied.
+    lengths_bytes: Option<&'a [u8]>,
+    /// Borrowed `Frequencies` slice, if supplied.
+    frequencies_bytes: Option<&'a [u8]>,
+    /// Validated `Positions` view once opened.
+    positions: Option<PositionsView<'a>>,
+    /// Validated `Lengths` view once opened.
+    lengths: Option<LengthsView<'a>>,
+    /// Validated `Frequencies` view once opened.
+    frequencies: Option<FrequenciesView<'a>>,
+}
+
+impl<'a> DetachedSections<'a> {
+    /// Creates an unopened handle over optional detached section slices.
+    pub(super) const fn new(
+        header: TextIndexHeader<'a>,
+        positions_bytes: Option<&'a [u8]>,
+        lengths_bytes: Option<&'a [u8]>,
+        frequencies_bytes: Option<&'a [u8]>,
+    ) -> Self {
+        Self {
+            header,
+            positions_bytes,
+            lengths_bytes,
+            frequencies_bytes,
+            positions: None,
+            lengths: None,
+            frequencies: None,
+        }
+    }
+
+    /// Opens and caches [`PositionsView`] on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if `Positions` is missing or invalid.
+    pub(super) fn open_positions(
+        &mut self,
+        work: &mut TextWork,
+    ) -> Result<PositionsView<'a>, SearchError> {
+        if let Some(view) = self.positions {
+            return Ok(view);
+        }
+        work.record(|probe| &mut probe.range_reads, 1);
+        let view = PositionsView::open(
+            self.positions_bytes,
+            self.header.posting_count(),
+            self.header.max_doc_length(),
+        )?;
+        self.positions = Some(view);
+        Ok(view)
+    }
+
+    /// Opens and caches [`LengthsView`] on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if `Lengths` is missing or invalid.
+    pub(super) fn open_lengths(
+        &mut self,
+        work: &mut TextWork,
+    ) -> Result<LengthsView<'a>, SearchError> {
+        if let Some(view) = self.lengths {
+            return Ok(view);
+        }
+        work.record(|probe| &mut probe.range_reads, 1);
+        let view = LengthsView::open(
+            self.lengths_bytes,
+            self.header.row_count(),
+            self.header.length_width(),
+            self.header.max_doc_length(),
+        )?;
+        self.lengths = Some(view);
+        Ok(view)
+    }
+
+    /// Opens and caches [`FrequenciesView`] on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if `Frequencies` is missing or invalid.
+    pub(super) fn open_frequencies(
+        &mut self,
+        work: &mut TextWork,
+    ) -> Result<FrequenciesView<'a>, SearchError> {
+        if let Some(view) = self.frequencies {
+            return Ok(view);
+        }
+        work.record(|probe| &mut probe.range_reads, 1);
+        let view = FrequenciesView::open(
+            self.frequencies_bytes,
+            self.header.posting_count(),
+            self.header.freq_width(),
+            self.header.max_doc_length(),
+        )?;
+        self.frequencies = Some(view);
+        Ok(view)
+    }
+}
+
+/// Mutable per-row detached range context handed to [`Evaluator::row_detached_admitted`].
+pub(super) struct DetachedRow<'a, 'b, 's> {
     /// Row coordinate in `0..row_count`.
     pub(super) row: u32,
     /// Sorted matched groups in this row.
     pub(super) groups: &'a [DetachedGroup<'a>],
-    /// Optional lengths range view; required only when scoring.
-    pub(super) lengths: Option<LengthsView<'a>>,
-    /// Optional frequencies range view; required only when scoring.
-    pub(super) frequencies: Option<FrequenciesView<'a>>,
-    /// Optional positions range view; read only for phrases or evidence.
-    pub(super) positions: Option<PositionsView<'a>>,
+    /// Optional section views, opened lazily on first eligible access.
+    pub(super) sections: &'b mut DetachedSections<'s>,
     /// Row-local buffer holding hits loaded from `positions`.
     pub(super) loaded_hits: &'b mut Charged<Hit>,
     /// Cached row length once read from `lengths`.
@@ -172,14 +275,14 @@ impl RowHits<'_> {
 }
 
 /// Borrowed source for evaluating one row either in-memory or from detached ranges.
-enum EvalSource<'v, 'a, 'b> {
+enum EvalSource<'v, 'a, 'b, 's> {
     /// In-memory `exact` / `indexed` evaluation.
     InMemory(Value<'v>),
     /// Detached immutable byte-range evaluation.
-    Detached(&'v mut DetachedRow<'a, 'b>),
+    Detached(&'v mut DetachedRow<'a, 'b, 's>),
 }
 
-impl EvalSource<'_, '_, '_> {
+impl EvalSource<'_, '_, '_, '_> {
     /// Borrows the current hit buffer.
     fn hits(&self) -> RowHits<'_> {
         match self {
@@ -220,9 +323,7 @@ impl EvalSource<'_, '_, '_> {
         if group.end > group.start {
             return Ok(());
         }
-        let positions = r
-            .positions
-            .ok_or_else(|| SearchError::corrupt("positions section is required for evidence"))?;
+        let positions = r.sections.open_positions(work)?;
         let start = u32::try_from(r.loaded_hits.len())
             .map_err(|_| SearchError::invalid("loaded row hits exceed u32"))?;
         positions.read_entry(group.entry_idx, r.cached_length, r.loaded_hits, work)?;
@@ -252,9 +353,7 @@ impl EvalSource<'_, '_, '_> {
                 let len = if let Some(len) = r.cached_length {
                     len
                 } else {
-                    let lengths = r.lengths.ok_or_else(|| {
-                        SearchError::corrupt("lengths section is required for scoring")
-                    })?;
+                    let lengths = r.sections.open_lengths(work)?;
                     let len = lengths.read(r.row, false, work)?;
                     for hit in r.loaded_hits.iter() {
                         if hit.position >= len {
@@ -267,9 +366,7 @@ impl EvalSource<'_, '_, '_> {
                     r.cached_length = Some(len);
                     len
                 };
-                let frequencies = r.frequencies.ok_or_else(|| {
-                    SearchError::corrupt("frequencies section is required for scoring")
-                })?;
+                let frequencies = r.sections.open_frequencies(work)?;
                 let tf = frequencies.read(group.entry_idx, len, work)?;
                 if group.end > group.start && tf as usize != (group.end - group.start) as usize {
                     return Err(SearchError::corrupt(format!(
@@ -394,24 +491,29 @@ impl<'q> Evaluator<'q> {
             }
         }
         let mut source = EvalSource::InMemory(value);
-        let (truth, score) = self.eval_source(&mut source, work)?;
+        let (truth, score) = self.eval_source(&mut source, work, &mut || Ok(true))?;
         answer.push_row(truth, &self.evidence, score, work)
     }
 
-    /// Evaluates one present row from detached immutable byte ranges and returns
-    /// `(truth, optional_score)` while leaving any collected hits in
-    /// [`Self::evidence`].
+    /// Evaluates one present row from detached immutable byte ranges, invoking
+    /// `admit` once the predicate evaluates to `true` and before any evidence
+    /// position reads, length/frequency reads, or `FieldStats` lookups run.
+    ///
+    /// Returns `(true, optional_score)` only when the predicate matches and
+    /// `admit` returns `Ok(true)`; returns `(false, None)` otherwise.
     ///
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] when required detached sections are
     /// missing or malformed, [`SearchError::Resource`] when scratch is refused,
-    /// [`SearchError::Invalid`] when statistics lack a matched key, and
-    /// interruptions observed during position reads or scoring.
-    pub(super) fn row_detached(
+    /// [`SearchError::Invalid`] when statistics lack a matched key,
+    /// interruptions observed during position reads or scoring, and any error
+    /// returned by `admit`.
+    pub(super) fn row_detached_admitted(
         &mut self,
-        detached: &mut DetachedRow<'_, '_>,
+        detached: &mut DetachedRow<'_, '_, '_>,
         work: &mut TextWork,
+        mut admit: impl FnMut() -> Result<bool, SearchError>,
     ) -> Result<(bool, Option<f64>), SearchError> {
         self.groups.clear();
         self.evidence.clear();
@@ -433,7 +535,7 @@ impl<'q> Evaluator<'q> {
         }
         self.validate_detached_hits(detached.loaded_hits, work)?;
         let mut source = EvalSource::Detached(detached);
-        self.eval_source(&mut source, work)
+        self.eval_source(&mut source, work, &mut admit)
     }
 
     /// Validates that all jointly loaded detached hits across a row define a
@@ -500,8 +602,9 @@ impl<'q> Evaluator<'q> {
     /// predicates, or [`TextWork`] memory/cancellation limits.
     fn eval_source(
         &mut self,
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
+        admit: &mut dyn FnMut() -> Result<bool, SearchError>,
     ) -> Result<(bool, Option<f64>), SearchError> {
         let root = self.query.root();
         self.truths.clear();
@@ -509,8 +612,10 @@ impl<'q> Evaluator<'q> {
             let truth = self.truth(id, source, work)?;
             self.truths.push(truth, work)?;
         }
-        let truth = self.truths[root as usize];
-        if truth && (source.collect_evidence() || self.stats.is_some()) {
+        if !self.truths[root as usize] || !admit()? {
+            return Ok((false, None));
+        }
+        if source.collect_evidence() || self.stats.is_some() {
             let before_loaded = match &*source {
                 EvalSource::Detached(r) => r.loaded_hits.len(),
                 EvalSource::InMemory(_) => 0,
@@ -533,16 +638,15 @@ impl<'q> Evaluator<'q> {
             }
             self.evidence.truncate(kept);
         }
-        let score = match (truth, self.stats) {
-            (true, Some(_)) => {
-                work.record(|probe| &mut probe.scored_candidates, 1);
-                let score = self.sum(source.keys());
-                work.advance(WorkUnit::Candidates, 1)?;
-                Some(score)
-            }
-            _ => None,
+        let score = if self.stats.is_some() {
+            work.record(|probe| &mut probe.scored_candidates, 1);
+            let score = self.sum(source.keys());
+            work.advance(WorkUnit::Candidates, 1)?;
+            Some(score)
+        } else {
+            None
         };
-        Ok((truth, score))
+        Ok((true, score))
     }
 
     /// Returns the index range in `self.groups` of `slot`.
@@ -566,7 +670,7 @@ impl<'q> Evaluator<'q> {
     fn truth(
         &mut self,
         id: u32,
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
         let query = self.query;
@@ -604,7 +708,7 @@ impl<'q> Evaluator<'q> {
         &mut self,
         id: u32,
         positive: bool,
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let query = self.query;
@@ -655,7 +759,7 @@ impl<'q> Evaluator<'q> {
     fn terms(
         &mut self,
         terms: &[u32],
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         for term in terms {
@@ -680,7 +784,7 @@ impl<'q> Evaluator<'q> {
     fn pattern(
         &mut self,
         slot: u32,
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let range = self.slot_range(slot);
@@ -725,7 +829,7 @@ impl<'q> Evaluator<'q> {
         min_gap: u32,
         max_gap: u32,
         collect: bool,
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
         self.flags.clear();
@@ -823,7 +927,7 @@ impl<'q> Evaluator<'q> {
         &mut self,
         group: Group,
         flags: usize,
-        source: &EvalSource<'_, '_, '_>,
+        source: &EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         if !source.collect_evidence() {
@@ -848,7 +952,7 @@ impl<'q> Evaluator<'q> {
     fn witness(
         &mut self,
         group_idx: usize,
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         if !source.collect_evidence() {
@@ -878,7 +982,7 @@ impl<'q> Evaluator<'q> {
         &mut self,
         source_kind: Source,
         group: Group,
-        source: &mut EvalSource<'_, '_, '_>,
+        source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let Some(stats) = self.stats else {

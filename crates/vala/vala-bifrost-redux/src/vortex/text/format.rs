@@ -19,6 +19,7 @@ use std::ops::Range;
 
 use super::answer::Hit;
 use super::error::SearchError;
+use super::index::BLOCK;
 use super::work::{Charged, TextWork, WorkUnit};
 
 /// Per-thread observer tracking raw [`DictionaryView::term_key`] slice reads
@@ -146,6 +147,135 @@ pub(super) const SECTION_DIR_BYTES: usize = SECTION_COUNT * 8;
 /// Maximum bytes in a 32-bit unsigned LEB128 varint.
 const MAX_VARINT_BYTES: usize = 5;
 
+/// Byte width of each trailing per-block/page CRC32C tag (`u32` LE).
+pub(super) const BLOCK_CRC_BYTES: usize = 4;
+
+/// Maximum byte length allowed for a serialized analyzer revision string.
+pub(super) const MAX_ANALYZER_REVISION_BYTES: usize = 128;
+
+/// Computes a domain-separated CRC32C checksum bound to `section`, primary
+/// index `primary_id` (term ID, page index, or entry index), and secondary
+/// `block_idx` (`0` for single-level paged or entry sections).
+#[must_use]
+pub(super) fn section_block_crc32c(
+    section: TextSection,
+    primary_id: u32,
+    block_idx: u32,
+    payload: &[u8],
+) -> u32 {
+    let mut crc = crc32c::crc32c(&[b'W', b'T', b'B', section as u8]);
+    crc = crc32c::crc32c_append(crc, &primary_id.to_le_bytes());
+    crc = crc32c::crc32c_append(crc, &block_idx.to_le_bytes());
+    crc32c::crc32c_append(crc, payload)
+}
+
+/// Decodes and CRC32C-validates one length-prefixed `Ids` posting block from
+/// `slice` at `*byte_pos`, returning its borrowed delta-varint payload slice.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if the length varint is zero or exceeds
+/// `BLOCK * MAX_VARINT_BYTES`, or if the payload or CRC32C trailer is
+/// truncated, overflows, or fails checksum verification.
+pub(super) fn decode_ids_block<'a>(
+    slice: &'a [u8],
+    byte_pos: &mut usize,
+    term_id: u32,
+    block_idx: u32,
+) -> Result<&'a [u8], SearchError> {
+    let payload_len = decode_u32_varint(slice, byte_pos)? as usize;
+    if payload_len == 0 || payload_len > BLOCK * MAX_VARINT_BYTES {
+        return Err(SearchError::corrupt(format!(
+            "ids block ({term_id}, {block_idx}) payload length {payload_len} is out of bounds"
+        )));
+    }
+    let payload_end = byte_pos
+        .checked_add(payload_len)
+        .ok_or_else(|| SearchError::corrupt("ids block payload length overflows"))?;
+    let payload = slice
+        .get(*byte_pos..payload_end)
+        .ok_or_else(|| SearchError::corrupt("ids block payload is truncated"))?;
+    *byte_pos = payload_end;
+    let expected_crc = read_u32(slice, *byte_pos, "ids block crc32c")?;
+    *byte_pos += BLOCK_CRC_BYTES;
+    if expected_crc != section_block_crc32c(TextSection::Ids, term_id, block_idx, payload) {
+        return Err(SearchError::corrupt(format!(
+            "ids block ({term_id}, {block_idx}) failed crc32c"
+        )));
+    }
+    Ok(payload)
+}
+
+/// Computes the exact byte length of a `BLOCK`-paged integer section holding
+/// `count` entries of `width` bytes each, with one 4-byte CRC32C per page.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if the byte size overflows `usize`.
+pub(super) fn paged_section_len(count: u32, width: u8) -> Result<usize, SearchError> {
+    let count = count as usize;
+    if count == 0 {
+        return Ok(0);
+    }
+    let w = width as usize;
+    let full_pages = count / BLOCK;
+    let tail = count % BLOCK;
+    let full_page_bytes = BLOCK
+        .checked_mul(w)
+        .and_then(|v| v.checked_add(BLOCK_CRC_BYTES))
+        .ok_or_else(|| SearchError::corrupt("paged section width overflows"))?;
+    let mut total = full_pages
+        .checked_mul(full_page_bytes)
+        .ok_or_else(|| SearchError::corrupt("paged section byte size overflows"))?;
+    if tail > 0 {
+        let tail_bytes = tail
+            .checked_mul(w)
+            .and_then(|v| v.checked_add(BLOCK_CRC_BYTES))
+            .ok_or_else(|| SearchError::corrupt("paged section tail overflows"))?;
+        total = total
+            .checked_add(tail_bytes)
+            .ok_or_else(|| SearchError::corrupt("paged section total overflows"))?;
+    }
+    Ok(total)
+}
+
+/// Reads and CRC32C-validates the page containing `index` in a `BLOCK`-paged
+/// integer section, returning the packed integer at `index`.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if `index` or its enclosing page is out of
+/// bounds or fails CRC32C verification.
+fn read_paged_uint(
+    bytes: &[u8],
+    section: TextSection,
+    index: u32,
+    count: u32,
+    width: u8,
+) -> Result<u32, SearchError> {
+    let idx = index as usize;
+    let count = count as usize;
+    let w = width as usize;
+    let page_idx = idx / BLOCK;
+    let in_page = idx % BLOCK;
+    let page_items = BLOCK.min(count - page_idx * BLOCK);
+    let page_stride = BLOCK * w + BLOCK_CRC_BYTES;
+    let page_start = page_idx * page_stride;
+    let payload_len = page_items * w;
+    let payload = bytes
+        .get(page_start..page_start + payload_len)
+        .ok_or_else(|| SearchError::corrupt("paged section payload out of bounds"))?;
+    let expected_crc = read_u32(bytes, page_start + payload_len, "page crc32c")?;
+    let page_id = u32::try_from(page_idx)
+        .map_err(|_| SearchError::corrupt("paged section page index overflows u32"))?;
+    if expected_crc != section_block_crc32c(section, page_id, 0, payload) {
+        return Err(SearchError::corrupt(format!(
+            "section {section:?} page {page_id} failed crc32c"
+        )));
+    }
+    read_packed_uint(payload, in_page, width)
+}
+
 /// Separately addressable byte ranges of one detached text posting index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -247,12 +377,17 @@ impl<'a> TextIndexHeader<'a> {
         let position_count = read_u32(bytes, 28, "position count")?;
         let max_doc_length = read_u32(bytes, 32, "max doc length")?;
         let analyzer_len = read_u32(bytes, 36, "analyzer length")? as usize;
+        if analyzer_len == 0 || analyzer_len > MAX_ANALYZER_REVISION_BYTES {
+            return Err(SearchError::corrupt(
+                "text index analyzer string length is invalid",
+            ));
+        }
         let header_len = FIXED_HEADER_BYTES
             .checked_add(analyzer_len)
             .ok_or_else(|| SearchError::corrupt("analyzer length overflows header"))?;
-        if bytes.len() < header_len || analyzer_len == 0 {
+        if bytes.len() < header_len {
             return Err(SearchError::corrupt(
-                "text index analyzer string is invalid",
+                "text index analyzer string is truncated",
             ));
         }
         let analyzer = std::str::from_utf8(&bytes[FIXED_HEADER_BYTES..header_len])
@@ -885,9 +1020,7 @@ impl<'a> LengthsView<'a> {
         max_doc_length: u32,
     ) -> Result<Self, SearchError> {
         let slice = bytes.ok_or_else(|| SearchError::corrupt("lengths section is missing"))?;
-        let expected = (row_count as usize)
-            .checked_mul(width as usize)
-            .ok_or_else(|| SearchError::corrupt("lengths byte size overflows"))?;
+        let expected = paged_section_len(row_count, width)?;
         if slice.len() != expected {
             return Err(SearchError::corrupt(format!(
                 "lengths section length {} != expected {expected}",
@@ -906,8 +1039,9 @@ impl<'a> LengthsView<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] when `row` is out of bounds, exceeds
-    /// `max_doc_length`, or is non-zero for a null row.
+    /// Returns [`SearchError::Corrupt`] when `row` is out of bounds, fails
+    /// page CRC32C verification, exceeds `max_doc_length`, or is non-zero for
+    /// a null row.
     pub(super) fn read(
         &self,
         row: u32,
@@ -917,7 +1051,13 @@ impl<'a> LengthsView<'a> {
         if row >= self.row_count {
             return Err(SearchError::corrupt("length read row out of bounds"));
         }
-        let len = read_packed_uint(self.bytes, row as usize, self.width)?;
+        let len = read_paged_uint(
+            self.bytes,
+            TextSection::Lengths,
+            row,
+            self.row_count,
+            self.width,
+        )?;
         if len > self.max_doc_length || (is_null && len != 0) {
             return Err(SearchError::corrupt(format!(
                 "row {row} stores invalid length {len} (max {}, null={is_null})",
@@ -956,9 +1096,7 @@ impl<'a> FrequenciesView<'a> {
         max_doc_length: u32,
     ) -> Result<Self, SearchError> {
         let slice = bytes.ok_or_else(|| SearchError::corrupt("frequencies section is missing"))?;
-        let expected = (posting_count as usize)
-            .checked_mul(width as usize)
-            .ok_or_else(|| SearchError::corrupt("frequencies byte size overflows"))?;
+        let expected = paged_section_len(posting_count, width)?;
         if slice.len() != expected {
             return Err(SearchError::corrupt(format!(
                 "frequencies section length {} != expected {expected}",
@@ -977,8 +1115,9 @@ impl<'a> FrequenciesView<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] when `entry_idx` is out of bounds or
-    /// `tf` is zero or exceeds `max_doc_length` or `row_length`.
+    /// Returns [`SearchError::Corrupt`] when `entry_idx` is out of bounds,
+    /// fails page CRC32C verification, or `tf` is zero or exceeds
+    /// `max_doc_length` or `row_length`.
     pub(super) fn read(
         &self,
         entry_idx: u32,
@@ -988,7 +1127,13 @@ impl<'a> FrequenciesView<'a> {
         if entry_idx >= self.posting_count {
             return Err(SearchError::corrupt("frequency entry index out of bounds"));
         }
-        let tf = read_packed_uint(self.bytes, entry_idx as usize, self.width)?;
+        let tf = read_paged_uint(
+            self.bytes,
+            TextSection::Frequencies,
+            entry_idx,
+            self.posting_count,
+            self.width,
+        )?;
         if tf == 0 || tf > self.max_doc_length || tf > row_length {
             return Err(SearchError::corrupt(format!(
                 "posting entry {entry_idx} stores invalid frequency {tf} for length {row_length}"
@@ -1066,11 +1211,12 @@ impl<'a> PositionsView<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] for truncated/malformed varints,
-    /// empty entry streams, non-ascending positions, `position >= max_doc_length`,
-    /// `position == u32::MAX`, `start >= end`, or `position >= row_length` when
-    /// `row_length` is supplied; [`SearchError::Resource`] when `out` growth is
-    /// refused; and interruptions observed at posting checks.
+    /// Returns [`SearchError::Corrupt`] for CRC32C checksum mismatches,
+    /// truncated/malformed varints, empty entry streams, non-ascending
+    /// positions, `position >= max_doc_length`, `position == u32::MAX`,
+    /// `start >= end`, or `position >= row_length` when `row_length` is
+    /// supplied; [`SearchError::Resource`] when `out` growth is refused; and
+    /// interruptions observed at posting checks.
     pub(super) fn read_entry(
         &self,
         entry_idx: u32,
@@ -1089,7 +1235,19 @@ impl<'a> PositionsView<'a> {
                 "positions entry {entry_idx} has invalid slice {start_off}..{end_off}"
             )));
         }
-        let stream = &self.data[start_off..end_off];
+        let entry_bytes = &self.data[start_off..end_off];
+        if entry_bytes.len() <= BLOCK_CRC_BYTES {
+            return Err(SearchError::corrupt(format!(
+                "positions entry {entry_idx} is truncated"
+            )));
+        }
+        let (stream, crc_bytes) = entry_bytes.split_at(entry_bytes.len() - BLOCK_CRC_BYTES);
+        let expected_crc = read_u32(crc_bytes, 0, "positions entry crc32c")?;
+        if expected_crc != section_block_crc32c(TextSection::Positions, entry_idx, 0, stream) {
+            return Err(SearchError::corrupt(format!(
+                "positions entry {entry_idx} failed crc32c"
+            )));
+        }
         let mut cursor = 0usize;
         let mut previous: Option<(u32, u32)> = None;
         let mut count = 0usize;

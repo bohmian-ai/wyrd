@@ -15,13 +15,14 @@ use super::analyzer::{ANALYZER_PROFILE, Tokenizer, verify_profile};
 use super::column::TextColumn;
 use super::error::{SearchError, coordinate};
 use super::format::{
-    COVERAGE_COMPLETE, FIXED_HEADER_BYTES, INDEX_MAGIC, INDEX_VERSION, SECTION_COUNT,
-    SECTION_DIR_BYTES, TextIndexHeader, TextIndexRanges, TextSection, encode_u32_varint, read_u32,
-    varint_len, width_for_max, write_packed_uint,
+    BLOCK_CRC_BYTES, COVERAGE_COMPLETE, FIXED_HEADER_BYTES, INDEX_MAGIC, INDEX_VERSION,
+    MAX_ANALYZER_REVISION_BYTES, SECTION_COUNT, SECTION_DIR_BYTES, TextIndexHeader,
+    TextIndexRanges, TextSection, encode_u32_varint, paged_section_len, read_u32,
+    section_block_crc32c, varint_len, width_for_max, write_packed_uint,
 };
 #[cfg(test)]
-use super::format::{DictionaryView, PositionsView, decode_u32_varint};
-use super::index::{Collector, Entry};
+use super::format::{DictionaryView, PositionsView, decode_ids_block, decode_u32_varint};
+use super::index::{BLOCK, Collector, Entry};
 use super::work::{ChargeKind, Charged, TextWork};
 
 /// Measured layout dimensions computed from sorted analyzed entries before any
@@ -141,8 +142,8 @@ impl EncodedTextIndex {
                 "text index field id {field_id} must be positive"
             )));
         }
-        if analyzer.is_empty() {
-            return Err(SearchError::invalid("analyzer revision cannot be empty"));
+        if analyzer.is_empty() || analyzer.len() > MAX_ANALYZER_REVISION_BYTES {
+            return Err(SearchError::invalid("analyzer revision length is invalid"));
         }
 
         let rows = column.len();
@@ -335,10 +336,22 @@ impl EncodedTextIndex {
             let ids_range = dict.term_ids_range(term_id).expect("ids range");
             let ids_slice = &ranges.ids[ids_range];
             let mut cursor = 0usize;
+            let mut block_idx = 0u32;
+            let mut block_slice: &[u8] = &[];
+            let mut block_pos = 0usize;
+            let mut block_rem = 0usize;
             let mut prev_row: Option<u32> = None;
 
             for entry_idx in entry_range {
-                let delta = decode_u32_varint(ids_slice, &mut cursor).expect("row delta");
+                if block_rem == 0 {
+                    block_slice = decode_ids_block(ids_slice, &mut cursor, term_id, block_idx)
+                        .expect("valid ids block");
+                    block_pos = 0;
+                    block_rem = BLOCK;
+                    block_idx += 1;
+                }
+                let delta = decode_u32_varint(block_slice, &mut block_pos).expect("row delta");
+                block_rem -= 1;
                 let row = prev_row.map_or(delta, |p| p + delta);
                 prev_row = Some(row);
                 if row != target_row {
@@ -371,6 +384,11 @@ impl EncodedTextIndex {
                         encode_u32_varint(src_len, &mut new_stream, &mut scratch)
                             .expect("encode len");
                     }
+                    let crc =
+                        section_block_crc32c(TextSection::Positions, entry_idx, 0, &new_stream);
+                    new_stream
+                        .extend_from_slice(&crc.to_le_bytes(), &mut scratch)
+                        .expect("encode crc");
 
                     let posting_count = header.posting_count() as usize;
                     let offsets_bytes = (posting_count + 1) * 4;
@@ -417,6 +435,27 @@ impl EncodedTextIndex {
     }
 }
 
+/// Accounts for one completed `Ids` posting block's length varint, payload,
+/// and CRC32C trailer, resetting block counters.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Invalid`] if `block_payload` overflows `u32`.
+fn flush_ids_measured(
+    ids_bytes_len: &mut usize,
+    block_entries: &mut usize,
+    block_payload: &mut usize,
+) -> Result<(), SearchError> {
+    if *block_entries == 0 {
+        return Ok(());
+    }
+    let payload_u32 = coordinate(*block_payload, "ids block bytes")?;
+    *ids_bytes_len += varint_len(payload_u32) as usize + *block_payload + BLOCK_CRC_BYTES;
+    *block_entries = 0;
+    *block_payload = 0;
+    Ok(())
+}
+
 /// Computes exact byte sizes and offsets for every section before output allocation.
 ///
 /// # Errors
@@ -435,6 +474,8 @@ fn measure_layout(
     let mut dict_bytes_len = 0usize;
     let mut postings = 0usize;
     let mut ids_bytes_len = 0usize;
+    let mut ids_block_entries = 0usize;
+    let mut ids_block_payload = 0usize;
     let mut positions_bytes_len = 0usize;
     let mut max_tf = 0u32;
 
@@ -448,6 +489,11 @@ fn measure_layout(
         let new_term = previous.is_none_or(|before| before.key.of(keys) != entry.key.of(keys));
         let new_entry = new_term || previous.is_some_and(|before| before.row != entry.row);
         if new_term {
+            flush_ids_measured(
+                &mut ids_bytes_len,
+                &mut ids_block_entries,
+                &mut ids_block_payload,
+            )?;
             terms += 1;
             dict_bytes_len = dict_bytes_len
                 .checked_add(entry.key.range().len())
@@ -462,11 +508,20 @@ fn measure_layout(
             postings += 1;
             let row_delta = first_row.map_or(entry.row, |prev| entry.row - prev);
             first_row = Some(entry.row);
-            ids_bytes_len += varint_len(row_delta) as usize;
+            ids_block_payload += varint_len(row_delta) as usize;
+            ids_block_entries += 1;
+            if ids_block_entries == BLOCK {
+                flush_ids_measured(
+                    &mut ids_bytes_len,
+                    &mut ids_block_entries,
+                    &mut ids_block_payload,
+                )?;
+            }
             positions_bytes_len += (varint_len(entry.hit.position)
                 + varint_len(entry.hit.start)
                 + varint_len(entry.hit.end - entry.hit.start))
-                as usize;
+                as usize
+                + BLOCK_CRC_BYTES;
             prev_pos = entry.hit.position;
             prev_end = entry.hit.end;
         } else {
@@ -479,6 +534,11 @@ fn measure_layout(
             prev_end = entry.hit.end;
         }
     }
+    flush_ids_measured(
+        &mut ids_bytes_len,
+        &mut ids_block_entries,
+        &mut ids_block_payload,
+    )?;
     if !entries.is_empty() {
         max_tf = max_tf.max(cur_tf);
     }
@@ -498,9 +558,7 @@ fn measure_layout(
     } else {
         0
     };
-    let lengths_len = (rows as usize)
-        .checked_mul(length_width as usize)
-        .ok_or_else(|| SearchError::invalid("lengths section exceeds usize"))?;
+    let lengths_len = paged_section_len(rows, length_width)?;
     let dict_len = if terms == 0 {
         0
     } else {
@@ -510,9 +568,7 @@ fn measure_layout(
             .ok_or_else(|| SearchError::invalid("dictionary section exceeds usize"))?
     };
     let ids_len = ids_bytes_len;
-    let freq_len = postings
-        .checked_mul(freq_width as usize)
-        .ok_or_else(|| SearchError::invalid("frequencies section exceeds usize"))?;
+    let freq_len = paged_section_len(postings_u32, freq_width)?;
     let pos_len = if postings == 0 {
         0
     } else {
@@ -609,10 +665,14 @@ fn write_archive(
         }
     }
 
-    // 4. Lengths section.
-    for &length in inputs.lengths {
-        write_packed_uint(length, layout.length_width, out, work)?;
-    }
+    // 4. Lengths section (BLOCK-paged with trailing per-page CRC32C).
+    write_paged_uints(
+        out,
+        TextSection::Lengths,
+        inputs.lengths.iter().copied(),
+        layout.length_width,
+        work,
+    )?;
 
     if layout.terms == 0 {
         return Ok(());
@@ -629,7 +689,9 @@ fn write_archive(
 
     let mut term_idx = 0usize;
     let mut entry_idx = 0u32;
-    let mut ids_bytes_cursor = 0u32;
+    let mut ids_bytes_cursor = 0usize;
+    let mut ids_block_entries = 0usize;
+    let mut ids_block_payload = 0usize;
     let mut first_row: Option<u32> = None;
 
     for (index, entry) in entries.iter().enumerate() {
@@ -637,13 +699,18 @@ fn write_archive(
         let new_term = previous.is_none_or(|before| before.key.of(keys) != entry.key.of(keys));
         let new_entry = new_term || previous.is_some_and(|before| before.row != entry.row);
         if new_term {
+            flush_ids_measured(
+                &mut ids_bytes_cursor,
+                &mut ids_block_entries,
+                &mut ids_block_payload,
+            )?;
             if previous.is_some() {
                 write_u32_slot(out, tables_start, terms + term_idx, entry_idx);
                 write_u32_slot(
                     out,
                     tables_start,
                     2 * terms + 1 + term_idx,
-                    ids_bytes_cursor,
+                    coordinate(ids_bytes_cursor, "ids offset")?,
                 );
             }
             let key_slice = entry.key.of(keys);
@@ -656,37 +723,89 @@ fn write_archive(
         if new_entry {
             let delta = first_row.map_or(entry.row, |prev| entry.row - prev);
             first_row = Some(entry.row);
-            ids_bytes_cursor += varint_len(delta);
+            ids_block_payload += varint_len(delta) as usize;
+            ids_block_entries += 1;
+            if ids_block_entries == BLOCK {
+                flush_ids_measured(
+                    &mut ids_bytes_cursor,
+                    &mut ids_block_entries,
+                    &mut ids_block_payload,
+                )?;
+            }
             entry_idx += 1;
         }
     }
+    flush_ids_measured(
+        &mut ids_bytes_cursor,
+        &mut ids_block_entries,
+        &mut ids_block_payload,
+    )?;
     write_u32_slot(out, tables_start, terms + term_idx, entry_idx);
     write_u32_slot(
         out,
         tables_start,
         2 * terms + 1 + term_idx,
-        ids_bytes_cursor,
+        coordinate(ids_bytes_cursor, "ids offset")?,
     );
 
     work.check()?;
-    // 6. Ids section.
+    // 6. Ids section (length-prefixed BLOCK-sized delta-varint blocks + CRC32C).
+    let mut ids_block_buf = Charged::new(work, ChargeKind::Scratch);
+    let mut ids_term_id = 0u32;
+    let mut ids_block_idx = 0u32;
+    let mut ids_block_count = 0usize;
     let mut first_row: Option<u32> = None;
     for (index, entry) in entries.iter().enumerate() {
         let previous = index.checked_sub(1).map(|before| entries[before]);
         let new_term = previous.is_none_or(|before| before.key.of(keys) != entry.key.of(keys));
         let new_entry = new_term || previous.is_some_and(|before| before.row != entry.row);
         if new_term {
+            if previous.is_some() {
+                flush_ids_block(
+                    out,
+                    &mut ids_block_buf,
+                    ids_term_id,
+                    &mut ids_block_idx,
+                    &mut ids_block_count,
+                    work,
+                )?;
+                ids_term_id += 1;
+            }
+            ids_block_idx = 0;
             first_row = None;
         }
         if new_entry {
             let delta = first_row.map_or(entry.row, |prev| entry.row - prev);
             first_row = Some(entry.row);
-            encode_u32_varint(delta, out, work)?;
+            encode_u32_varint(delta, &mut ids_block_buf, work)?;
+            ids_block_count += 1;
+            if ids_block_count == BLOCK {
+                flush_ids_block(
+                    out,
+                    &mut ids_block_buf,
+                    ids_term_id,
+                    &mut ids_block_idx,
+                    &mut ids_block_count,
+                    work,
+                )?;
+            }
         }
     }
+    flush_ids_block(
+        out,
+        &mut ids_block_buf,
+        ids_term_id,
+        &mut ids_block_idx,
+        &mut ids_block_count,
+        work,
+    )?;
+    drop(ids_block_buf);
 
     work.check()?;
-    // 7. Frequencies section.
+    // 7. Frequencies section (BLOCK-paged with trailing per-page CRC32C).
+    let mut freq_page_start = out.len();
+    let mut freq_page_items = 0usize;
+    let mut freq_page_id = 0u32;
     let mut cur_tf = 0u32;
     for (index, entry) in entries.iter().enumerate() {
         let previous = index.checked_sub(1).map(|before| entries[before]);
@@ -696,6 +815,17 @@ fn write_archive(
         if new_entry {
             if previous.is_some() {
                 write_packed_uint(cur_tf, layout.freq_width, out, work)?;
+                freq_page_items += 1;
+                if freq_page_items == BLOCK {
+                    append_page_crc(
+                        out,
+                        TextSection::Frequencies,
+                        &mut freq_page_id,
+                        &mut freq_page_start,
+                        &mut freq_page_items,
+                        work,
+                    )?;
+                }
             }
             cur_tf = 1;
         } else {
@@ -703,12 +833,22 @@ fn write_archive(
         }
     }
     write_packed_uint(cur_tf, layout.freq_width, out, work)?;
+    freq_page_items += 1;
+    append_page_crc(
+        out,
+        TextSection::Frequencies,
+        &mut freq_page_id,
+        &mut freq_page_start,
+        &mut freq_page_items,
+        work,
+    )?;
 
     work.check()?;
-    // 8. Positions section.
+    // 8. Positions section (per-entry varint stream + trailing CRC32C).
     let pos_offsets_start = out.len();
     out.extend_filled((layout.postings as usize + 1) * 4, 0, work)?;
     let pos_data_start = out.len();
+    let mut pos_entry_start = out.len();
     let mut pos_entry_idx = 0usize;
     let mut prev_pos = 0u32;
     let mut prev_end = 0u32;
@@ -720,9 +860,17 @@ fn write_archive(
         });
         if new_entry {
             if previous.is_some() {
+                let entry_crc = section_block_crc32c(
+                    TextSection::Positions,
+                    coordinate(pos_entry_idx, "position entry")?,
+                    0,
+                    &out[pos_entry_start..],
+                );
+                out.extend_from_slice(&entry_crc.to_le_bytes(), work)?;
                 pos_entry_idx += 1;
                 let off = coordinate(out.len() - pos_data_start, "positions bytes")?;
                 write_u32_slot(out, pos_offsets_start, pos_entry_idx, off);
+                pos_entry_start = out.len();
             }
             encode_u32_varint(entry.hit.position, out, work)?;
             encode_u32_varint(entry.hit.start, out, work)?;
@@ -735,9 +883,109 @@ fn write_archive(
         prev_pos = entry.hit.position;
         prev_end = entry.hit.end;
     }
+    let entry_crc = section_block_crc32c(
+        TextSection::Positions,
+        coordinate(pos_entry_idx, "position entry")?,
+        0,
+        &out[pos_entry_start..],
+    );
+    out.extend_from_slice(&entry_crc.to_le_bytes(), work)?;
     let final_pos_off = coordinate(out.len() - pos_data_start, "positions bytes")?;
     write_u32_slot(out, pos_offsets_start, pos_entry_idx + 1, final_pos_off);
 
+    Ok(())
+}
+
+/// Writes `values` in `BLOCK`-entry pages with a trailing CRC32C per page.
+///
+/// # Errors
+///
+/// Propagates [`SearchError::Resource`] or [`SearchError::Invalid`] from packed
+/// encoding or CRC framing.
+fn write_paged_uints(
+    out: &mut Charged<u8>,
+    section: TextSection,
+    values: impl Iterator<Item = u32>,
+    width: u8,
+    work: &mut TextWork,
+) -> Result<(), SearchError> {
+    let mut page_start = out.len();
+    let mut page_items = 0usize;
+    let mut page_id = 0u32;
+    for value in values {
+        write_packed_uint(value, width, out, work)?;
+        page_items += 1;
+        if page_items == BLOCK {
+            append_page_crc(
+                out,
+                section,
+                &mut page_id,
+                &mut page_start,
+                &mut page_items,
+                work,
+            )?;
+        }
+    }
+    append_page_crc(
+        out,
+        section,
+        &mut page_id,
+        &mut page_start,
+        &mut page_items,
+        work,
+    )
+}
+
+/// Appends the trailing CRC32C for the current page if non-empty and resets
+/// page tracking for the next page.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Resource`] if output buffer growth is refused.
+fn append_page_crc(
+    out: &mut Charged<u8>,
+    section: TextSection,
+    page_id: &mut u32,
+    page_start: &mut usize,
+    page_items: &mut usize,
+    work: &mut TextWork,
+) -> Result<(), SearchError> {
+    if *page_items == 0 {
+        return Ok(());
+    }
+    let crc = section_block_crc32c(section, *page_id, 0, &out[*page_start..]);
+    out.extend_from_slice(&crc.to_le_bytes(), work)?;
+    *page_id += 1;
+    *page_start = out.len();
+    *page_items = 0;
+    Ok(())
+}
+
+/// Writes one length-prefixed `Ids` posting block and its trailing CRC32C.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Invalid`] if the block byte length overflows `u32`
+/// and [`SearchError::Resource`] if output growth is refused.
+fn flush_ids_block(
+    out: &mut Charged<u8>,
+    block_buf: &mut Charged<u8>,
+    term_id: u32,
+    block_idx: &mut u32,
+    block_count: &mut usize,
+    work: &mut TextWork,
+) -> Result<(), SearchError> {
+    if *block_count == 0 {
+        return Ok(());
+    }
+    let payload_len = coordinate(block_buf.len(), "ids block length")?;
+    encode_u32_varint(payload_len, out, work)?;
+    out.extend_from_slice(block_buf, work)?;
+    let crc = section_block_crc32c(TextSection::Ids, term_id, *block_idx, block_buf);
+    out.extend_from_slice(&crc.to_le_bytes(), work)?;
+    block_buf.clear();
+    *block_count = 0;
+    *block_idx += 1;
     Ok(())
 }
 

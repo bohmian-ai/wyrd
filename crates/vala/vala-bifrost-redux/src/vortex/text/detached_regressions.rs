@@ -2,7 +2,7 @@
 //! selective corruption refusal, null-row rejection, and prefix work bounds.
 
 use crate::oracle::fused::test_support::count_thread_allocation_stats;
-use crate::vortex::text::format::observe_dictionary_key_reads_for_test;
+use crate::vortex::text::format::{observe_dictionary_key_reads_for_test, section_block_crc32c};
 use crate::vortex::text::{
     BatchText, EncodedTextIndex, FieldStats,
     Predicate::{self, And, Or, Phrase, Prefix, Token},
@@ -364,9 +364,14 @@ fn detached_posting_reader_rejects_null_row_id() {
         .section_range(TextSection::Ids)
         .expect("ids section");
     let mut corrupted = encoded.into_raw_bytes();
-    assert_eq!(&corrupted[ids_range.clone()], &[0x01]);
-    // Point term "a" at null row 0 while preserving the Nulls validity bitmap.
-    corrupted[ids_range.start] = 0x00;
+    assert_eq!(
+        corrupted[ids_range.start..ids_range.start + 2],
+        [0x01, 0x01]
+    );
+    // Point term "a" at null row 0 and re-sign the block CRC32C so null-row rejection runs.
+    corrupted[ids_range.start + 1] = 0x00;
+    let resigned_crc = section_block_crc32c(TextSection::Ids, 0, 0, &[0x00]);
+    corrupted[ids_range.start + 2..ids_range.end].copy_from_slice(&resigned_crc.to_le_bytes());
 
     let bad_ranges = TextIndexRanges::from_archive(&corrupted).expect("ranges");
     let reopened = ReopenedTextIndex::open(bad_ranges, &mut work).expect("open");

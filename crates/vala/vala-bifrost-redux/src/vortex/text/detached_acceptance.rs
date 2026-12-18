@@ -16,8 +16,8 @@ use crate::vortex::text::{
     Predicate::{
         self, All, And, Any, Fuzzy, Like, Not, Or, Phrase, Prefix, Proximity, Regex, Token,
     },
-    PreparedText, ReopenedTextIndex, SearchError, TextIndexHeader, TextIndexRanges, TextWork,
-    WorkUnit, observe_diagnostic_operations_for_test,
+    PreparedText, ReopenedTextIndex, SearchError, SparseMatches, SparseSlotMatch, TextIndexHeader,
+    TextIndexRanges, TextSection, TextWork, WorkUnit, observe_diagnostic_operations_for_test,
 };
 
 use super::{charged, custom, interrupt, logs, stopped};
@@ -1013,4 +1013,714 @@ fn detached_scoring_corruption_and_bounded_work_recovery() {
     assert_eq!(ok_scored.truth().len(), 10_000);
     drop((ok_q, ok_scored));
     assert_eq!(recovery_work.held_bytes(), 0);
+}
+
+/// Verifies O(1) `ReopenedTextIndex::open`, sparse slot-evaluation work
+/// proportional to matching postings rather than `row_count`, zero posting/position
+/// reads for missing terms, lazy `doc_len` reads, and full `Predicate` parity
+/// against both dense `ReopenedTextIndex` and `BatchText::exact`.
+///
+/// # Panics
+///
+/// Panics if `open` work scales with `row_count`, sparse evaluation scans dense
+/// rows, missing terms decode postings, or any predicate disagrees with exact.
+#[test]
+fn detached_open_and_sparse_evaluation_complexity_controls() {
+    let build_archive = |rows: usize, second_match: usize| -> (RecordBatch, Vec<u8>) {
+        let texts: Vec<String> = (0..rows)
+            .map(|row| {
+                if row == 17 || row == second_match {
+                    format!("filler{row} raretok rarefirst raresecond")
+                } else if row == 18 {
+                    format!("filler{row} rarefirst only")
+                } else if row == second_match + 1 {
+                    format!("filler{row} raresecond only")
+                } else {
+                    format!("filler{row} commona commonb")
+                }
+            })
+            .collect();
+        let opt_refs: Vec<Option<&str>> = texts.iter().map(|s| Some(s.as_str())).collect();
+        let batch = custom(&opt_refs);
+        let mut w = TextWork::bounded(64 << 20);
+        let encoded = EncodedTextIndex::encode(&batch, "detail", 21, &mut w).expect("encode");
+        let bytes = encoded.into_raw_bytes();
+        assert_eq!(w.held_bytes(), 0);
+        (batch, bytes)
+    };
+
+    let (small_batch, small_bytes) = build_archive(64, 53);
+    let (large_batch, large_bytes) = build_archive(4_096, 3_901);
+
+    // 1. ReopenedTextIndex::open() performs strictly O(1) work, zero heap allocations,
+    //    and constant range reads as row_count grows 64x (64 -> 4,096).
+    let mut open_stats = Vec::new();
+    for bytes in [&small_bytes, &large_bytes] {
+        let ranges = TextIndexRanges::from_archive(bytes).expect("ranges");
+        let mut w = TextWork::observed(64 << 20);
+        let (reopened, allocs) =
+            count_thread_allocation_stats(|| ReopenedTextIndex::open(ranges, &mut w));
+        let reopened = reopened.expect("open");
+        let probe = w.observations().expect("open probe");
+        assert_eq!(allocs.total_calls(), 0);
+        assert_eq!(
+            (
+                probe.postings_read,
+                probe.positions_read,
+                probe.length_reads,
+                probe.frequency_reads,
+                probe.body_decodes,
+                probe.dictionary_lookups,
+                w.held_bytes(),
+            ),
+            (0, 0, 0, 0, 0, 0, 0)
+        );
+        open_stats.push((reopened.row_count(), probe.range_reads, probe.peak_bytes));
+    }
+    assert_eq!(open_stats[0].0, 64);
+    assert_eq!(open_stats[1].0, 4_096);
+    assert_eq!(open_stats[0].1, open_stats[1].1);
+    assert_eq!(open_stats[0].2, open_stats[1].2);
+    eprintln!(
+        "complexity_open_o1: rows_64(range_reads={}, peak_bytes={}), rows_4096(range_reads={}, peak_bytes={})",
+        open_stats[0].1, open_stats[0].2, open_stats[1].1, open_stats[1].2
+    );
+
+    // 2. Missing term performs zero posting/position/length/frequency reads and returns empty.
+    let mut work = TextWork::observed(64 << 20);
+    let large_reopened = ReopenedTextIndex::open_archive(&large_bytes, &mut work).expect("open");
+    let absent_q = PreparedText::prepare(Token("absentterm"), true, &mut work).expect("q");
+    let large_stats = FieldStats::try_new(
+        4_096,
+        4_096 * 4,
+        &[
+            ("raretok", 2),
+            ("rarefirst", 3),
+            ("raresecond", 3),
+            ("commona", 4_092),
+        ],
+    )
+    .expect("stats");
+
+    for (stats_opt, need_evidence) in [(None, false), (Some(&large_stats), true)] {
+        work.reset_observations();
+        let mut out = None;
+        let score_calls = count_scores_for_test(|| {
+            out = Some(
+                large_reopened
+                    .evaluate_sparse(&absent_q, stats_opt, need_evidence, &mut work, |_| Ok(true))
+                    .expect("sparse missing"),
+            );
+        });
+        let out = out.expect("ran");
+        assert!(out.is_empty());
+        let p = work.observations().expect("missing probe");
+        assert_eq!(score_calls, 0);
+        assert_eq!(
+            (
+                p.postings_read,
+                p.positions_read,
+                p.length_reads,
+                p.frequency_reads,
+                p.body_decodes,
+                p.scored_candidates,
+            ),
+            (0, 0, 0, 0, 0, 0)
+        );
+        drop(out);
+    }
+    drop(absent_q);
+    assert_eq!(work.held_bytes(), 0);
+
+    // 3. Rare term and phrase (2 matches in 64 vs 4,096 rows):
+    //    - touches only matching posting/position blocks (0 dense scan, 0 body decodes)
+    //    - peak scratch+output stays constant across 64 vs 4,096 rows
+    //    - unrounded scores match dense ReopenedTextIndex and E1 exact bit-for-bit.
+    let small_reopened = ReopenedTextIndex::open_archive(&small_bytes, &mut work).expect("open");
+    let small_stats = FieldStats::try_new(
+        64,
+        64 * 4,
+        &[("raretok", 2), ("rarefirst", 3), ("raresecond", 3)],
+    )
+    .expect("small stats");
+
+    for (pred, scored, need_evidence, expected_pos_reads) in [
+        (Token("raretok"), false, false, 0usize),
+        (Phrase("rarefirst raresecond"), false, true, 4usize),
+        (Token("raretok"), true, true, 2usize),
+        (Phrase("rarefirst raresecond"), true, true, 4usize),
+    ] {
+        let mut peaks = Vec::new();
+        for (batch, reopened, stats, second_slot) in [
+            (&small_batch, &small_reopened, &small_stats, 53u32),
+            (&large_batch, &large_reopened, &large_stats, 3_901u32),
+        ] {
+            let stats_opt = scored.then_some(stats);
+            let prep = PreparedText::prepare(pred.clone(), scored, &mut work).expect("prep");
+            let bound = BatchText::bind(batch, "detail", pred.clone(), &mut work).expect("bind");
+            let exact = bound.exact(stats_opt, &mut work).expect("exact");
+            let dense = reopened
+                .matches(&prep, stats_opt, &mut work)
+                .expect("dense matches");
+
+            let mut sparse_work = TextWork::observed(64 << 20);
+            let sparse_prep =
+                PreparedText::prepare(pred.clone(), scored, &mut sparse_work).expect("prep");
+            let sparse: SparseMatches = reopened
+                .evaluate_sparse(
+                    &sparse_prep,
+                    stats_opt,
+                    need_evidence,
+                    &mut sparse_work,
+                    |_| Ok(true),
+                )
+                .expect("sparse");
+            let p = sparse_work.observations().expect("sparse probe");
+            peaks.push(p.peak_bytes);
+
+            assert_eq!(p.body_decodes, 0);
+            assert_eq!(p.analyzed_rows, 0);
+            assert_eq!(p.positions_read, expected_pos_reads);
+            let hits: &[SparseSlotMatch] = sparse.as_slice();
+            assert_eq!(hits.len(), 2);
+            assert_eq!(hits[0].slot, 17);
+            assert_eq!(hits[1].slot, second_slot);
+            if scored {
+                assert_eq!(p.scored_candidates, 2);
+                assert_eq!(p.length_reads, 2);
+            } else {
+                assert_eq!(
+                    (p.scored_candidates, p.length_reads, p.frequency_reads),
+                    (0, 0, 0)
+                );
+            }
+            for hit in hits {
+                let row = hit.slot as usize;
+                let expected_range = need_evidence
+                    .then(|| exact.source_ranges(row).first().cloned())
+                    .flatten();
+                assert_eq!(hit.first_range, expected_range);
+                let exact_score = exact.scores().and_then(|s| s[row]);
+                let dense_score = dense.scores().and_then(|s| s[row]);
+                assert_eq!(
+                    hit.score.map(f64::to_bits),
+                    exact_score.map(f64::to_bits),
+                    "exact score bit parity failed on row {row}"
+                );
+                assert_eq!(
+                    hit.score.map(f64::to_bits),
+                    dense_score.map(f64::to_bits),
+                    "dense score bit parity failed on row {row}"
+                );
+            }
+            drop((sparse, sparse_prep));
+            assert_eq!(sparse_work.held_bytes(), 0);
+            drop((prep, bound, exact, dense));
+        }
+        assert_eq!(
+            peaks[0], peaks[1],
+            "sparse peak bytes grew with row_count for {pred:?}: {peaks:?}"
+        );
+        eprintln!(
+            "complexity_sparse_2_of_n: pred={pred:?}, scored={scored}, need_evidence={need_evidence}, pos_reads={expected_pos_reads}, peak_64={}, peak_4096={}",
+            peaks[0], peaks[1]
+        );
+    }
+    assert_eq!(work.held_bytes(), 0);
+
+    // 4. All supported Predicate kinds (including Wildcard/Fuzzy/All/Any/And/Or/Not)
+    //    and lazy doc_len() agree with exact evaluation on mixed batches with nulls.
+    let mixed = custom(&[
+        Some("alpha beta"),
+        None,
+        Some(""),
+        Some("alpha gamma delta"),
+        Some("connected beta"),
+        Some("delta"),
+    ]);
+    let mixed_bytes = EncodedTextIndex::encode(&mixed, "detail", 22, &mut work)
+        .expect("encode mixed")
+        .into_raw_bytes();
+    let mixed_reopened = ReopenedTextIndex::open_archive(&mixed_bytes, &mut work).expect("open");
+    assert_eq!(mixed_reopened.doc_len(0, &mut work).expect("len 0"), 2);
+    assert_eq!(mixed_reopened.doc_len(1, &mut work).expect("len 1"), 0);
+    assert_eq!(mixed_reopened.doc_len(2, &mut work).expect("len 2"), 0);
+    assert_eq!(mixed_reopened.doc_len(3, &mut work).expect("len 3"), 3);
+    assert!(matches!(
+        mixed_reopened.doc_len(6, &mut work),
+        Err(SearchError::Corrupt { .. })
+    ));
+    let no_len = TextIndexRanges::from_archive(&mixed_bytes)
+        .expect("ranges")
+        .with_lengths(None);
+    let no_len_reopened = ReopenedTextIndex::open(no_len, &mut work).expect("open no_len");
+    assert!(matches!(
+        no_len_reopened.doc_len(0, &mut work),
+        Err(SearchError::Corrupt { .. })
+    ));
+
+    let mixed_stats = FieldStats::try_new(
+        4,
+        9,
+        &[
+            ("alpha", 2),
+            ("beta", 2),
+            ("gamma", 1),
+            ("delta", 2),
+            ("connected", 1),
+        ],
+    )
+    .expect("mixed stats");
+
+    for (pred, scored) in [
+        (Token("alpha"), true),
+        (Phrase("alpha beta"), true),
+        (Proximity("alpha delta", 1, 1), true),
+        (Any(&["alpha", "delta"], 1), true),
+        (All(&["alpha", "gamma"]), true),
+        (Prefix("conn"), true),
+        (Like("%nnec%"), true),
+        (Regex("c.nnect.*"), true),
+        (Fuzzy("connection", 2), true),
+        (And(Box::new(Token("alpha")), Box::new(Token("beta"))), true),
+        (Or(Box::new(Token("beta")), Box::new(Token("gamma"))), true),
+        (
+            And(
+                Box::new(Token("alpha")),
+                Box::new(Not(Box::new(Token("gamma")))),
+            ),
+            true,
+        ),
+        (
+            Or(
+                Box::new(Token("gamma")),
+                Box::new(Not(Box::new(Token("beta")))),
+            ),
+            true,
+        ),
+        (Not(Box::new(Token("beta"))), false),
+    ] {
+        let stats_opt = scored.then_some(&mixed_stats);
+        let prep = PreparedText::prepare(pred.clone(), scored, &mut work).expect("prep");
+        let bound = BatchText::bind(&mixed, "detail", pred.clone(), &mut work).expect("bind");
+        let exact = bound.exact(stats_opt, &mut work).expect("exact");
+        let sparse = mixed_reopened
+            .evaluate_sparse(&prep, stats_opt, true, &mut work, |_| Ok(true))
+            .expect("sparse");
+
+        let expected_slots: Vec<u32> = exact
+            .truth()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| (*t == Some(true)).then_some(u32::try_from(i).ok()?))
+            .collect();
+        let actual_slots: Vec<u32> = sparse.iter().map(|h| h.slot).collect();
+        assert_eq!(actual_slots, expected_slots, "slot mismatch for {pred:?}");
+        for hit in sparse.iter() {
+            let row = hit.slot as usize;
+            assert_eq!(hit.first_range, exact.source_ranges(row).first().cloned());
+            assert_eq!(
+                hit.score.map(f64::to_bits),
+                exact.scores().and_then(|s| s[row]).map(f64::to_bits)
+            );
+        }
+        drop((prep, bound, exact, sparse));
+    }
+    assert_eq!(work.held_bytes(), 0);
+}
+
+/// Verifies deferred `FieldStats` consultation (skipping ineligible slots
+/// before reading `Lengths`/`Frequencies`/`FieldStats` while still failing
+/// when an eligible matching key lacks statistics) plus corruption, budget
+/// refusal, and cancellation recovery on `evaluate_sparse`.
+///
+/// # Panics
+///
+/// Panics if ineligible slots consult `FieldStats`, missing eligible stats
+/// succeed, or corruption/cancellation leaves partial output or held bytes.
+#[test]
+fn detached_sparse_deferred_field_stats_and_error_recovery() {
+    // 1. Alpha / Beta / Gamma deferred FieldStats model:
+    //    slot 0 = "alpha" (eligible), slot 1 = "beta" (ineligible: output-only),
+    //    slot 2 = "gamma" (ineligible: hidden-only), slot 3 = "alpha beta" (ineligible unless enabled).
+    let batch = custom(&[
+        Some("alpha"),
+        Some("beta"),
+        Some("gamma"),
+        Some("alpha beta"),
+    ]);
+    let mut work = TextWork::observed(64 << 20);
+    let encoded = EncodedTextIndex::encode(&batch, "detail", 31, &mut work).expect("encode");
+    let archive_bytes = encoded.into_raw_bytes();
+    let reopened = ReopenedTextIndex::open_archive(&archive_bytes, &mut work).expect("open");
+
+    let alpha_only_stats = FieldStats::try_new(1, 1, &[("alpha", 1)]).expect("alpha stats");
+    let any_q = PreparedText::prepare(Any(&["alpha", "beta", "gamma"], 1), true, &mut work)
+        .expect("prepare any");
+
+    work.reset_observations();
+    let mut sparse = None;
+    let score_calls = count_scores_for_test(|| {
+        sparse = Some(
+            reopened
+                .evaluate_sparse(&any_q, Some(&alpha_only_stats), true, &mut work, |slot| {
+                    Ok(slot == 0)
+                })
+                .expect("deferred stats sparse"),
+        );
+    });
+    let sparse = sparse.expect("ran");
+    assert_eq!(score_calls, 1);
+    assert_eq!(sparse.len(), 1);
+    assert_eq!(sparse[0].slot, 0);
+    assert_eq!(sparse[0].first_range, Some(0..5));
+    let p = work.observations().expect("probe");
+    assert_eq!(
+        (
+            p.scored_candidates,
+            p.length_reads,
+            p.frequency_reads,
+            p.body_decodes
+        ),
+        (1, 1, 1, 0)
+    );
+
+    let alpha_batch = custom(&[Some("alpha")]);
+    let alpha_bound =
+        BatchText::bind(&alpha_batch, "detail", Token("alpha"), &mut work).expect("bind alpha");
+    let alpha_exact = alpha_bound
+        .exact(Some(&alpha_only_stats), &mut work)
+        .expect("exact alpha");
+    assert_eq!(
+        sparse[0].score.map(f64::to_bits),
+        alpha_exact.scores().expect("scores")[0].map(f64::to_bits)
+    );
+    drop((alpha_bound, alpha_exact, sparse));
+
+    // When an ineligible-only key becomes eligible (slot 1 or slot 3), missing FieldStats MUST fail.
+    let before_missing_stats = work.held_bytes();
+    for eligible_slot in [1u32, 3u32] {
+        assert!(matches!(
+            reopened.evaluate_sparse(&any_q, Some(&alpha_only_stats), true, &mut work, |slot| {
+                Ok(slot == 0 || slot == eligible_slot)
+            }),
+            Err(SearchError::Invalid { .. })
+        ));
+        assert_eq!(work.held_bytes(), before_missing_stats);
+    }
+
+    // 1b. When every matching slot is excluded by eligible(slot), missing optional
+    //     Positions / Lengths / Frequencies sections must NOT error and must return empty.
+    let no_opt_ranges = TextIndexRanges::from_archive(&archive_bytes)
+        .expect("ranges")
+        .with_positions(None)
+        .with_lengths(None)
+        .with_frequencies(None);
+    let no_opt_reopened = ReopenedTextIndex::open(no_opt_ranges, &mut work).expect("open no opt");
+    for pred in [
+        Token("beta"),
+        Phrase("alpha beta"),
+        Any(&["alpha", "beta"], 1),
+    ] {
+        let q = PreparedText::prepare(pred, true, &mut work).expect("prep");
+        let empty = no_opt_reopened
+            .evaluate_sparse(&q, Some(&alpha_only_stats), true, &mut work, |_| Ok(false))
+            .expect("all excluded returns empty without optional sections");
+        assert!(empty.is_empty());
+        drop((empty, q));
+    }
+    // Positive control: when an eligible slot matches, missing optional sections fail Corrupt.
+    assert!(matches!(
+        no_opt_reopened.evaluate_sparse(&any_q, Some(&alpha_only_stats), true, &mut work, |slot| {
+            Ok(slot == 0)
+        }),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop(any_q);
+    assert_eq!(work.held_bytes(), 0);
+
+    // 2. Corrupting a consumed posting or position entry fails terminally with
+    //    released grants, while an unrelated corrupted posting leaves selective queries working.
+    let corrupt_pos_batch = custom(&[Some("a b"), Some("c")]);
+    let pos_encoded =
+        EncodedTextIndex::encode(&corrupt_pos_batch, "detail", 32, &mut work).expect("encode");
+    let max_len = pos_encoded.header().expect("hdr").max_doc_length();
+    let bad_pos_bytes = pos_encoded.with_impossible_position_for_test(0, 0, max_len);
+    drop(pos_encoded);
+    assert_eq!(work.held_bytes(), 0);
+    let bad_pos_reopened =
+        ReopenedTextIndex::open_archive(&bad_pos_bytes, &mut work).expect("open bad pos");
+    let ab_q = PreparedText::prepare(Phrase("a b"), false, &mut work).expect("ab q");
+    assert!(matches!(
+        bad_pos_reopened.evaluate_sparse(&ab_q, None, false, &mut work, |_| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop(ab_q);
+    assert_eq!(work.held_bytes(), 0);
+
+    // When the corrupt phrase row is ineligible, sparse evaluation skips its Positions block cleanly.
+    let or_q = PreparedText::prepare(
+        Or(Box::new(Phrase("a b")), Box::new(Token("c"))),
+        false,
+        &mut work,
+    )
+    .expect("or q");
+    let ok_only_c = bad_pos_reopened
+        .evaluate_sparse(&or_q, None, false, &mut work, |slot| Ok(slot == 1))
+        .expect("ineligible bad pos skipped");
+    assert_eq!(ok_only_c.len(), 1);
+    assert_eq!(ok_only_c[0].slot, 1);
+    drop((ok_only_c, or_q));
+
+    // Flip a valid posting ID (1 -> 2, both non-null and < row_count) in a consumed Ids
+    // block without updating its CRC32C: must fail terminally with Corrupt while an untouched
+    // term block stays selective and succeeds.
+    let ids_encoded = EncodedTextIndex::encode(
+        &custom(&[
+            Some("unused"),
+            Some("alphabad"),
+            Some("zebraok"),
+            Some("tail"),
+        ]),
+        "detail",
+        33,
+        &mut work,
+    )
+    .expect("encode ids");
+    let ids_range = ids_encoded
+        .section_range(TextSection::Ids)
+        .expect("ids range");
+    let mut bad_ids_bytes = ids_encoded.into_raw_bytes();
+    // Dictionary sorts: "alphabad" (term 0) first; [len=0x01, row=0x01, crc(4)] -> flip 1 -> 2.
+    assert_eq!(
+        bad_ids_bytes[ids_range.start..ids_range.start + 2],
+        [0x01, 0x01]
+    );
+    bad_ids_bytes[ids_range.start + 1] = 0x02;
+    let bad_ids_reopened =
+        ReopenedTextIndex::open_archive(&bad_ids_bytes, &mut work).expect("open bad ids");
+    let bad_q = PreparedText::prepare(Token("alphabad"), false, &mut work).expect("bad q");
+    assert!(matches!(
+        bad_ids_reopened.evaluate_sparse(&bad_q, None, false, &mut work, |_| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    let ok_q = PreparedText::prepare(Token("zebraok"), false, &mut work).expect("ok q");
+    let ok_matches = bad_ids_reopened
+        .evaluate_sparse(&ok_q, None, false, &mut work, |_| Ok(true))
+        .expect("unrelated intact term stays selective");
+    assert_eq!(ok_matches.len(), 1);
+    assert_eq!(ok_matches[0].slot, 2);
+    drop((bad_q, ok_q, ok_matches));
+    assert_eq!(work.held_bytes(), 0);
+
+    // Lazy per-page CRC32C isolation on Lengths & Frequencies (200 rows: page 0 vs page 1)
+    // and Positions: corrupting page 0 leaves selective queries on page 1 succeeding while
+    // queries touching page 0 fail Corrupt.
+    let paged_texts: Vec<String> = (0..200)
+        .map(|i| match i {
+            0 => "pagezero".to_owned(),
+            150 => "pageone".to_owned(),
+            _ => format!("spacer{i}"),
+        })
+        .collect();
+    let paged_refs: Vec<Option<&str>> = paged_texts.iter().map(|s| Some(s.as_str())).collect();
+    let paged_encoded =
+        EncodedTextIndex::encode(&custom(&paged_refs), "detail", 35, &mut work).expect("paged");
+    let len_range = paged_encoded
+        .section_range(TextSection::Lengths)
+        .expect("len range");
+    let freq_range = paged_encoded
+        .section_range(TextSection::Frequencies)
+        .expect("freq range");
+    let pos_range = paged_encoded
+        .section_range(TextSection::Positions)
+        .expect("pos range");
+    let paged_bytes = paged_encoded.into_raw_bytes();
+    let paged_stats = FieldStats::try_new(
+        200,
+        200,
+        &[("pagezero", 1), ("pageone", 1), ("spacer99", 1)],
+    )
+    .expect("paged stats");
+    let p0_q = PreparedText::prepare(Token("pagezero"), true, &mut work).expect("p0");
+    let p1_q = PreparedText::prepare(Token("pageone"), true, &mut work).expect("p1");
+    let tail_q = PreparedText::prepare(Token("spacer99"), true, &mut work).expect("tail q");
+
+    // Lengths is row-ordered: corrupting page 0 (rows 0..128) leaves row 150 (page 1) intact.
+    let mut bad_len_p0 = paged_bytes.clone();
+    bad_len_p0[len_range.start] ^= 0x01;
+    let reopened_len_p0 =
+        ReopenedTextIndex::open_archive(&bad_len_p0, &mut work).expect("open bad len p0");
+    let p1_res = reopened_len_p0
+        .evaluate_sparse(&p1_q, Some(&paged_stats), false, &mut work, |_| Ok(true))
+        .expect("untouched lengths page 1 stays selective");
+    assert_eq!(p1_res.len(), 1);
+    assert_eq!(p1_res[0].slot, 150);
+    drop(p1_res);
+    assert!(matches!(
+        reopened_len_p0.evaluate_sparse(&p0_q, Some(&paged_stats), false, &mut work, |_| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+
+    // Frequencies is posting-ordered: corrupting page 1 (entries 128..200) leaves entry 1
+    // ("pagezero", page 0) intact while failing entry 199 ("spacer99", page 1).
+    let mut bad_freq_p1 = paged_bytes.clone();
+    bad_freq_p1[freq_range.end - 5] ^= 0x01;
+    let reopened_freq_p1 =
+        ReopenedTextIndex::open_archive(&bad_freq_p1, &mut work).expect("open bad freq p1");
+    let p0_res = reopened_freq_p1
+        .evaluate_sparse(&p0_q, Some(&paged_stats), false, &mut work, |_| Ok(true))
+        .expect("untouched frequencies page 0 stays selective");
+    assert_eq!(p0_res.len(), 1);
+    assert_eq!(p0_res[0].slot, 0);
+    drop(p0_res);
+    assert!(matches!(
+        reopened_freq_p1.evaluate_sparse(&tail_q, Some(&paged_stats), false, &mut work, |_| {
+            Ok(true)
+        }),
+        Err(SearchError::Corrupt { .. })
+    ));
+
+    // Corrupt last Positions entry ("spacer99" / tail), leaving "pagezero" entry intact and
+    // failing when reading the corrupted entry.
+    let mut bad_tail_pos = paged_bytes;
+    let last_byte = pos_range.end - 1;
+    bad_tail_pos[last_byte] ^= 0xff;
+    let reopened_pos_tampered =
+        ReopenedTextIndex::open_archive(&bad_tail_pos, &mut work).expect("open bad tail pos");
+    let p0_ev = reopened_pos_tampered
+        .evaluate_sparse(&p0_q, None, true, &mut work, |_| Ok(true))
+        .expect("unrelated positions entry stays intact");
+    assert_eq!(p0_ev.len(), 1);
+    assert!(matches!(
+        reopened_pos_tampered.evaluate_sparse(&tail_q, None, true, &mut work, |_| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop((p0_ev, tail_q, p0_q, p1_q));
+    assert_eq!(work.held_bytes(), 0);
+
+    // Oversized analyzer_len in TextIndexHeader fails O(1) with Corrupt before UTF-8 scanning.
+    let mut oversized_header = archive_bytes[..40].to_vec();
+    oversized_header[36..40].copy_from_slice(&(1_048_576u32).to_le_bytes());
+    oversized_header.resize(40 + 1_048_576, b'a');
+    assert!(matches!(
+        TextIndexHeader::parse(&oversized_header),
+        Err(SearchError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        ReopenedTextIndex::open_archive(&oversized_header, &mut work),
+        Err(SearchError::Corrupt { .. })
+    ));
+
+    // Oversized ID block payload length (> 128 * 5 = 640 bytes) fails immediately with Corrupt
+    // before computing CRC32C or scanning trailing bytes.
+    let single_encoded =
+        EncodedTextIndex::encode(&custom(&[Some("solo")]), "detail", 36, &mut work)
+            .expect("encode solo");
+    let single_ranges = single_encoded.ranges().expect("single ranges");
+    let mut oversized_ids = vec![0u8; 2 + 641 + 4];
+    // LEB128 varint for 641: (641 & 0x7f) | 0x80 = 0x81, 641 >> 7 = 0x05.
+    oversized_ids[0] = 0x81;
+    oversized_ids[1] = 0x05;
+    let mut patched_dict = single_ranges.dictionary.to_vec();
+    // Dictionary layout: dict_bytes_len (4) | key_ends (4) | entry_starts (8) | ids_offsets (8)
+    // ids_term_offsets[1] is at byte offset 4 + 4 + 8 + 4 = 20.
+    let len_u32 = u32::try_from(oversized_ids.len()).expect("u32 len");
+    patched_dict[20..24].copy_from_slice(&len_u32.to_le_bytes());
+    let oversized_ids_ranges = single_ranges
+        .with_dictionary(&patched_dict)
+        .with_ids(&oversized_ids);
+    let reopened_oversized_ids =
+        ReopenedTextIndex::open(oversized_ids_ranges, &mut work).expect("open oversized ids");
+    let solo_q = PreparedText::prepare(Token("solo"), false, &mut work).expect("solo q");
+    assert!(matches!(
+        reopened_oversized_ids.evaluate_sparse(&solo_q, None, false, &mut work, |_| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop((solo_q, single_encoded));
+    assert_eq!(work.held_bytes(), 0);
+
+    // 3. Output refusal, tight grant, and REQ-012 cancellation/deadline release all reservations.
+    let tokens: Vec<String> = (0..10_000).map(|i| format!("dense t{i}")).collect();
+    let vals: Vec<Option<&str>> = tokens.iter().map(|s| Some(s.as_str())).collect();
+    let dense_bytes = EncodedTextIndex::encode(&custom(&vals), "detail", 34, &mut work)
+        .expect("encode dense")
+        .into_raw_bytes();
+    let dense_stats =
+        FieldStats::try_new(10_000, 20_000, &[("dense", 10_000)]).expect("dense stats");
+
+    let mut refuse_work = TextWork::observed(64 << 20);
+    let reopened_dense =
+        ReopenedTextIndex::open_archive(&dense_bytes, &mut refuse_work).expect("open");
+    let dense_q = PreparedText::prepare(Token("dense"), true, &mut refuse_work).expect("q");
+    let compiled_bytes = refuse_work.held_bytes();
+    let ok_res = reopened_dense
+        .evaluate_sparse(
+            &dense_q,
+            Some(&dense_stats),
+            false,
+            &mut refuse_work,
+            |_| Ok(true),
+        )
+        .expect("measure peak");
+    let peak = refuse_work.observations().expect("peak").peak_bytes;
+    drop(ok_res);
+    assert_eq!(refuse_work.held_bytes(), compiled_bytes);
+
+    let mut tight_work = TextWork::observed(peak - 1);
+    let tight_reopened =
+        ReopenedTextIndex::open_archive(&dense_bytes, &mut tight_work).expect("open");
+    let tight_q = PreparedText::prepare(Token("dense"), true, &mut tight_work).expect("q");
+    assert!(matches!(
+        tight_reopened.evaluate_sparse(
+            &tight_q,
+            Some(&dense_stats),
+            false,
+            &mut tight_work,
+            |_| { Ok(true) }
+        ),
+        Err(SearchError::Resource { .. })
+    ));
+    drop(tight_q);
+    assert_eq!(tight_work.held_bytes(), 0);
+
+    refuse_work.refuse_next_output_reservation_for_test();
+    assert!(matches!(
+        reopened_dense.evaluate_sparse(
+            &dense_q,
+            Some(&dense_stats),
+            false,
+            &mut refuse_work,
+            |_| { Ok(true) }
+        ),
+        Err(SearchError::Resource { .. })
+    ));
+    drop(dense_q);
+    assert_eq!(refuse_work.held_bytes(), 0);
+
+    for deadline in [false, true] {
+        for (unit, limit, pred, stats_opt) in [
+            (WorkUnit::Postings, 8_192, Token("dense"), None),
+            (WorkUnit::Terms, 1_024, Prefix("t"), None),
+            (
+                WorkUnit::Candidates,
+                1_024,
+                Token("dense"),
+                Some(&dense_stats),
+            ),
+        ] {
+            let mut w = TextWork::observed(64 << 20);
+            let reopened = ReopenedTextIndex::open_archive(&dense_bytes, &mut w).expect("open");
+            let q = PreparedText::prepare(pred, stats_opt.is_some(), &mut w).expect("q");
+            let before = w.held_bytes();
+            interrupt(&mut w, unit, deadline);
+            let res = reopened
+                .evaluate_sparse(&q, stats_opt, false, &mut w, |_| Ok(true))
+                .map(|m| m.len());
+            stopped(res, &w, before, unit, limit, deadline);
+            drop(q);
+            assert_eq!(w.held_bytes(), 0);
+        }
+    }
+    assert_eq!(work.held_bytes(), 0);
 }

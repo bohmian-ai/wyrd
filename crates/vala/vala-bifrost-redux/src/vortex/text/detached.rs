@@ -17,20 +17,100 @@
 //! every decoding loop respects [`WorkUnit`] bounds and releases all grants on
 //! completion, corruption, refusal, cancellation, or deadline expiry.
 
+use std::ops::{Deref, Range};
+
 use super::PreparedText;
 use super::analyzer::verify_profile;
 use super::answer::{Answer, Hit};
 use super::error::{SearchError, coordinate};
-use super::eval::{DetachedGroup, DetachedRow, Evaluator};
+use super::eval::{DetachedGroup, DetachedRow, DetachedSections, Evaluator};
 use super::format::{
-    DictionaryView, FrequenciesView, LengthsView, NullsView, PositionsView, ProbeNeighborhood,
-    TextIndexHeader, TextIndexRanges, decode_u32_varint,
+    DictionaryView, LengthsView, NullsView, ProbeNeighborhood, TextIndexHeader, TextIndexRanges,
+    decode_ids_block, decode_u32_varint,
 };
 use super::index::BLOCK;
 use super::pattern::{PatternDictionary, expand_patterns};
 use super::query::{Node, Query};
 use super::stats::FieldStats;
 use super::work::{ChargeKind, Charged, TextWork, WorkUnit};
+
+/// One matching slot produced by [`ReopenedTextIndex::evaluate_sparse`].
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by sibling crate::vortex history readers"
+    )
+)]
+#[derive(Debug, Clone, PartialEq)]
+pub(in crate::vortex) struct SparseSlotMatch {
+    /// Matching slot/row ID in `0..row_count`, in strictly ascending order.
+    pub(in crate::vortex) slot: u32,
+    /// First positive match byte range in the slot's source text when
+    /// `need_evidence` was requested and a positive clause matched.
+    pub(in crate::vortex) first_range: Option<Range<usize>>,
+    /// Unrounded BM25 score when `FieldStats` were supplied, else `None`.
+    pub(in crate::vortex) score: Option<f64>,
+}
+
+/// Output-admitted sparse slot matches returned by [`ReopenedTextIndex::evaluate_sparse`].
+///
+/// Holds its buffer against [`ChargeKind::Output`] until dropped, so peak
+/// output memory scales with matching eligible slots rather than `row_count`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by sibling crate::vortex history readers"
+    )
+)]
+#[derive(Debug)]
+pub(in crate::vortex) struct SparseMatches {
+    /// Matching eligible slots in strictly ascending `slot` order.
+    hits: Charged<SparseSlotMatch>,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "consumed by sibling crate::vortex history readers"
+    )
+)]
+impl SparseMatches {
+    /// Returns the number of matching eligible slots.
+    #[must_use]
+    pub(in crate::vortex) fn len(&self) -> usize {
+        self.hits.len()
+    }
+
+    /// Returns `true` when zero eligible slots matched.
+    #[must_use]
+    pub(in crate::vortex) fn is_empty(&self) -> bool {
+        self.hits.is_empty()
+    }
+
+    /// Borrows the matching slots in ascending `slot` order.
+    #[must_use]
+    pub(in crate::vortex) fn as_slice(&self) -> &[SparseSlotMatch] {
+        &self.hits
+    }
+
+    /// Iterates over the matching slots in ascending `slot` order.
+    pub(in crate::vortex) fn iter(&self) -> std::slice::Iter<'_, SparseSlotMatch> {
+        self.hits.iter()
+    }
+}
+
+impl Deref for SparseMatches {
+    /// Slice of sparse slot matches ordered by ascending slot ID.
+    type Target = [SparseSlotMatch];
+
+    /// Borrows the matching slots as a slice.
+    fn deref(&self) -> &[SparseSlotMatch] {
+        &self.hits
+    }
+}
 
 /// One decoded posting entry awaiting row-major grouping.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +150,49 @@ impl QueryShape {
             has_phrases,
             has_negation,
         }
+    }
+
+    /// Returns whether a non-null row with zero matching postings evaluates to
+    /// `true` under `query`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] if large-query scratch admission fails.
+    fn matches_empty(self, query: &Query, work: &mut TextWork) -> Result<bool, SearchError> {
+        if !self.has_negation {
+            return Ok(false);
+        }
+        let root = query.root() as usize;
+        if root < u128::BITS as usize {
+            let mut bits = 0u128;
+            for id in 0..=query.root() {
+                let truth = match query.node_at(id) {
+                    Node::And(left, right) => {
+                        ((bits >> left) & 1) == 1 && ((bits >> right) & 1) == 1
+                    }
+                    Node::Or(left, right) => {
+                        ((bits >> left) & 1) == 1 || ((bits >> right) & 1) == 1
+                    }
+                    Node::Not(inner) => ((bits >> inner) & 1) == 0,
+                    _ => false,
+                };
+                if truth {
+                    bits |= 1u128 << id;
+                }
+            }
+            return Ok(((bits >> root) & 1) == 1);
+        }
+        let mut truths = Charged::with_capacity(root + 1, work, ChargeKind::Scratch)?;
+        for id in 0..=query.root() {
+            let truth = match query.node_at(id) {
+                Node::And(left, right) => truths[left as usize] && truths[right as usize],
+                Node::Or(left, right) => truths[left as usize] || truths[right as usize],
+                Node::Not(inner) => !truths[inner as usize],
+                _ => false,
+            };
+            truths.push(truth, work)?;
+        }
+        Ok(truths[root])
     }
 }
 
@@ -345,6 +468,259 @@ impl<'a> ReopenedTextIndex<'a> {
         Ok(answer)
     }
 
+    /// Reads and validates the exact analyzed token count of `slot` from
+    /// [`TextSection::Lengths`](super::TextSection::Lengths) without reading
+    /// `Frequencies`, `Positions`, or original body text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Profile`] on analyzer mismatch,
+    /// [`SearchError::Corrupt`] if `Lengths` is missing or malformed, `slot >=
+    /// row_count()`, or the stored length violates header or null invariants,
+    /// and work interruptions observed at entry.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by sibling crate::vortex history readers"
+        )
+    )]
+    pub(in crate::vortex) fn doc_len(
+        &self,
+        slot: u32,
+        work: &mut TextWork,
+    ) -> Result<u32, SearchError> {
+        verify_profile()?;
+        work.check()?;
+        work.record(|probe| &mut probe.range_reads, 1);
+        let lengths = LengthsView::open(
+            self.lengths_bytes,
+            self.header.row_count(),
+            self.header.length_width(),
+            self.header.max_doc_length(),
+        )?;
+        lengths.read(slot, self.nulls.is_null(slot), work)
+    }
+
+    /// Evaluates `query` sparsely over matching slots of this detached index,
+    /// consulting `eligible(slot)` before reading `Positions` (for evidence or
+    /// candidate phrases), `Lengths`, `Frequencies`, or `FieldStats`.
+    ///
+    /// Positive predicates stay strictly sparse over matching posting blocks
+    /// without scanning `0..row_count`; predicates that can match an empty slot
+    /// (such as pure `Not` or `Or(..., Not(...))`) iterate non-null slots in
+    /// `0..row_count`.
+    ///
+    /// Returns matching eligible slots in strictly ascending `slot` order with
+    /// zero duplicate slots and zero original body decodes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Profile`] on analyzer mismatch,
+    /// [`SearchError::Invalid`] for non-scorable queries or missing statistics
+    /// on an eligible matching key, [`SearchError::Corrupt`] for missing or
+    /// malformed consumed ranges or coordinates, [`SearchError::Resource`] when
+    /// scratch or output admission is refused, work interruptions, and any
+    /// error returned by `eligible`.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by sibling crate::vortex history readers"
+        )
+    )]
+    pub(in crate::vortex) fn evaluate_sparse(
+        &self,
+        query: &PreparedText,
+        stats: Option<&FieldStats>,
+        need_evidence: bool,
+        work: &mut TextWork,
+        mut eligible: impl FnMut(u32) -> Result<bool, SearchError>,
+    ) -> Result<SparseMatches, SearchError> {
+        let query = &query.query;
+        verify_profile()?;
+        work.check()?;
+        query.require_scorable(stats.is_some())?;
+
+        let shape = QueryShape::of(query);
+        let matches_empty = shape.matches_empty(query, work)?;
+        let sections = self.deferred_sections();
+        let refs = self.collect_sorted_refs(query, work)?;
+
+        let mut hits = Charged::new(work, ChargeKind::Output);
+        if refs.is_empty() && !matches_empty {
+            return Ok(SparseMatches { hits });
+        }
+
+        let mut ctx = RowEvalCtx::new(
+            query,
+            shape.has_phrases,
+            sections,
+            need_evidence,
+            stats,
+            work,
+        );
+
+        if !matches_empty {
+            let mut at = 0usize;
+            while at < refs.len() {
+                let row = refs[at].row;
+                let start = at;
+                while refs.get(at).is_some_and(|r| r.row == row) {
+                    at += 1;
+                }
+                let (matched, score) =
+                    ctx.evaluate_present_row_admitted(row, &refs[start..at], work, &mut eligible)?;
+                if matched {
+                    let first_range = ctx
+                        .evaluator
+                        .evidence()
+                        .first()
+                        .map(|hit| hit.start as usize..hit.end as usize);
+                    hits.push(
+                        SparseSlotMatch {
+                            slot: row,
+                            first_range,
+                            score,
+                        },
+                        work,
+                    )?;
+                }
+            }
+            return Ok(SparseMatches { hits });
+        }
+
+        let rows = self.header.row_count() as usize;
+        let mut at = 0usize;
+        for row_idx in 0..rows {
+            if stats.is_none() && row_idx > 0 && row_idx % WorkUnit::Postings.limit() == 0 {
+                work.check()?;
+            }
+            let row = coordinate(row_idx, "rows")?;
+            let start = at;
+            while refs.get(at).is_some_and(|r| r.row == row) {
+                at += 1;
+            }
+            let row_refs = &refs[start..at];
+            if self.nulls.is_null(row) {
+                debug_assert!(row_refs.is_empty());
+                continue;
+            }
+            if row_refs.is_empty() {
+                if !eligible(row)? {
+                    continue;
+                }
+                let score = if stats.is_some() {
+                    work.record(|probe| &mut probe.scored_candidates, 1);
+                    work.advance(WorkUnit::Candidates, 1)?;
+                    Some(0.0)
+                } else {
+                    None
+                };
+                hits.push(
+                    SparseSlotMatch {
+                        slot: row,
+                        first_range: None,
+                        score,
+                    },
+                    work,
+                )?;
+                continue;
+            }
+            let (matched, score) =
+                ctx.evaluate_present_row_admitted(row, row_refs, work, &mut eligible)?;
+            if matched {
+                let first_range = ctx
+                    .evaluator
+                    .evidence()
+                    .first()
+                    .map(|hit| hit.start as usize..hit.end as usize);
+                hits.push(
+                    SparseSlotMatch {
+                        slot: row,
+                        first_range,
+                        score,
+                    },
+                    work,
+                )?;
+            }
+        }
+
+        Ok(SparseMatches { hits })
+    }
+
+    /// Creates unopened lazy handles over optional detached section slices.
+    const fn deferred_sections(&self) -> DetachedSections<'a> {
+        DetachedSections::new(
+            self.header,
+            self.positions_bytes,
+            self.lengths_bytes,
+            self.frequencies_bytes,
+        )
+    }
+
+    /// Opens only the optional section views required by one dense evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if any required section is missing or
+    /// fails framing validation.
+    fn open_eval_sections(
+        &self,
+        need_positions: bool,
+        scored: bool,
+        work: &mut TextWork,
+    ) -> Result<DetachedSections<'a>, SearchError> {
+        let mut sections = self.deferred_sections();
+        if need_positions {
+            sections.open_positions(work)?;
+        }
+        if scored {
+            sections.open_lengths(work)?;
+            sections.open_frequencies(work)?;
+        }
+        Ok(sections)
+    }
+
+    /// Collects and sorts matching posting entries for every literal and
+    /// pattern slot in `query`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`], [`SearchError::Resource`],
+    /// [`SearchError::Invalid`], and interruptions from dictionary lookups,
+    /// pattern expansion, or posting block decoding.
+    fn collect_sorted_refs(
+        &self,
+        query: &Query,
+        work: &mut TextWork,
+    ) -> Result<Charged<PostingRef<'a>>, SearchError> {
+        let mut collector = PostingCollector {
+            index: self,
+            refs: Charged::new(work, ChargeKind::Scratch),
+            block: Charged::with_capacity(BLOCK, work, ChargeKind::Scratch)?,
+            ids_read_recorded: false,
+        };
+        for term in 0..query.term_count() {
+            work.record(|probe| &mut probe.dictionary_lookups, 1);
+            let key = query.term(term);
+            if let Some((term_id, validated_key)) = self.dict.find(key, work)? {
+                collector.collect(term_id, term, validated_key, work)?;
+            }
+        }
+        expand_patterns(&mut collector, query, work)?;
+
+        let mut refs = collector.refs;
+        drop(collector.block);
+        refs.sort_unstable_by(|a, b| {
+            a.row
+                .cmp(&b.row)
+                .then(a.slot.cmp(&b.slot))
+                .then(a.key_bytes.cmp(b.key_bytes))
+        });
+        Ok(refs)
+    }
+
     /// Core selective evaluation pipeline shared by `count`, `filter`, `score`,
     /// and `matches`.
     ///
@@ -368,76 +744,21 @@ impl<'a> ReopenedTextIndex<'a> {
         query.require_scorable(stats.is_some())?;
 
         let shape = QueryShape::of(query);
-        let positions = if shape.has_phrases || need_evidence {
-            work.record(|probe| &mut probe.range_reads, 1);
-            Some(PositionsView::open(
-                self.positions_bytes,
-                self.header.posting_count(),
-                self.header.max_doc_length(),
-            )?)
-        } else {
-            None
-        };
-        let (lengths, frequencies) = if stats.is_some() {
-            work.record(|probe| &mut probe.range_reads, 2);
-            (
-                Some(LengthsView::open(
-                    self.lengths_bytes,
-                    self.header.row_count(),
-                    self.header.length_width(),
-                    self.header.max_doc_length(),
-                )?),
-                Some(FrequenciesView::open(
-                    self.frequencies_bytes,
-                    self.header.posting_count(),
-                    self.header.freq_width(),
-                    self.header.max_doc_length(),
-                )?),
-            )
-        } else {
-            (None, None)
-        };
-
+        let matches_empty = shape.matches_empty(query, work)?;
+        let sections =
+            self.open_eval_sections(shape.has_phrases || need_evidence, stats.is_some(), work)?;
         let rows = self.header.row_count() as usize;
-
-        let mut collector = PostingCollector {
-            index: self,
-            refs: Charged::new(work, ChargeKind::Scratch),
-            block: Charged::with_capacity(BLOCK, work, ChargeKind::Scratch)?,
-            ids_read_recorded: false,
-        };
-        for term in 0..query.term_count() {
-            work.record(|probe| &mut probe.dictionary_lookups, 1);
-            let key = query.term(term);
-            if let Some((term_id, validated_key)) = self.dict.find(key, work)? {
-                collector.collect(term_id, term, validated_key, work)?;
-            }
-        }
-        expand_patterns(&mut collector, query, work)?;
-
-        let mut refs = collector.refs;
-        drop(collector.block);
-
-        refs.sort_unstable_by(|a, b| {
-            a.row
-                .cmp(&b.row)
-                .then(a.slot.cmp(&b.slot))
-                .then(a.key_bytes.cmp(b.key_bytes))
-        });
-
-        let mut ctx = RowEvalCtx {
+        let refs = self.collect_sorted_refs(query, work)?;
+        let mut ctx = RowEvalCtx::new(
             query,
-            has_phrases: shape.has_phrases,
-            positions,
-            lengths,
-            frequencies,
+            shape.has_phrases,
+            sections,
             need_evidence,
-            row_groups: Charged::new(work, ChargeKind::Scratch),
-            row_hits: Charged::new(work, ChargeKind::Scratch),
-            evaluator: Evaluator::new(query, stats, work),
-        };
+            stats,
+            work,
+        );
 
-        if answer.is_none() && !shape.has_negation {
+        if answer.is_none() && !matches_empty {
             let mut count = 0u64;
             let mut at = 0usize;
             while at < refs.len() {
@@ -469,7 +790,7 @@ impl<'a> ReopenedTextIndex<'a> {
                 }
                 continue;
             }
-            if row_refs.is_empty() && !shape.has_negation {
+            if row_refs.is_empty() && !matches_empty {
                 if let Some(ans) = answer.as_deref_mut() {
                     ans.push_row(false, &[], None, work)?;
                 }
@@ -568,18 +889,15 @@ impl PatternDictionary for PostingCollector<'_, '_> {
     }
 }
 
-/// Reusable per-row evaluation state for [`ReopenedTextIndex::evaluate_internal`].
+/// Reusable per-row evaluation state for [`ReopenedTextIndex::evaluate_internal`]
+/// and [`ReopenedTextIndex::evaluate_sparse`].
 struct RowEvalCtx<'a, 'q> {
     /// Compiled predicate.
     query: &'q Query,
     /// Whether `query` contains any phrase or proximity node.
     has_phrases: bool,
-    /// Positions range view when phrases or evidence are active.
-    positions: Option<PositionsView<'a>>,
-    /// Lengths range view when scoring is active.
-    lengths: Option<LengthsView<'a>>,
-    /// Frequencies range view when scoring is active.
-    frequencies: Option<FrequenciesView<'a>>,
+    /// Optional section views, opened lazily on first eligible access.
+    sections: DetachedSections<'a>,
     /// Whether evidence hits must be collected.
     need_evidence: bool,
     /// Reusable per-row group scratch.
@@ -590,7 +908,27 @@ struct RowEvalCtx<'a, 'q> {
     evaluator: Evaluator<'q>,
 }
 
-impl<'a> RowEvalCtx<'a, '_> {
+impl<'a, 'q> RowEvalCtx<'a, 'q> {
+    /// Creates reusable per-row evaluation state with empty scratch buffers.
+    fn new(
+        query: &'q Query,
+        has_phrases: bool,
+        sections: DetachedSections<'a>,
+        need_evidence: bool,
+        stats: Option<&'q FieldStats>,
+        work: &TextWork,
+    ) -> Self {
+        Self {
+            query,
+            has_phrases,
+            sections,
+            need_evidence,
+            row_groups: Charged::new(work, ChargeKind::Scratch),
+            row_hits: Charged::new(work, ChargeKind::Scratch),
+            evaluator: Evaluator::new(query, stats, work),
+        }
+    }
+
     /// Evaluates one non-null row using `row_refs`, pre-loading `Positions` only
     /// for candidate phrases whose terms all co-occur in this row.
     ///
@@ -606,6 +944,24 @@ impl<'a> RowEvalCtx<'a, '_> {
         row: u32,
         row_refs: &[PostingRef<'a>],
         work: &mut TextWork,
+    ) -> Result<(bool, Option<f64>), SearchError> {
+        self.evaluate_present_row_admitted(row, row_refs, work, |_| Ok(true))
+    }
+
+    /// Evaluates one non-null row using `row_refs`, invoking `eligible(row)` at
+    /// most once before opening or reading `Positions`, `Lengths`,
+    /// `Frequencies`, or consulting `FieldStats`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SearchError`] from `eligible`, detached range reads,
+    /// missing statistics, scratch admission, or work interruptions.
+    fn evaluate_present_row_admitted(
+        &mut self,
+        row: u32,
+        row_refs: &[PostingRef<'a>],
+        work: &mut TextWork,
+        mut eligible: impl FnMut(u32) -> Result<bool, SearchError>,
     ) -> Result<(bool, Option<f64>), SearchError> {
         self.row_groups.clear();
         self.row_hits.clear();
@@ -623,10 +979,17 @@ impl<'a> RowEvalCtx<'a, '_> {
             )?;
         }
 
+        let mut cached_eligible: Option<bool> = None;
+        let mut check_eligible = || -> Result<bool, SearchError> {
+            if let Some(decision) = cached_eligible {
+                return Ok(decision);
+            }
+            let decision = eligible(row)?;
+            cached_eligible = Some(decision);
+            Ok(decision)
+        };
+
         if self.has_phrases && !self.row_groups.is_empty() {
-            let pos_view = self
-                .positions
-                .ok_or_else(|| SearchError::corrupt("positions section required for phrase"))?;
             for node_id in 0..=self.query.root() {
                 if let Node::Phrase { terms, .. } = self.query.node_at(node_id) {
                     let seq = self.query.sequence(terms);
@@ -637,6 +1000,10 @@ impl<'a> RowEvalCtx<'a, '_> {
                     if !all_present {
                         continue;
                     }
+                    if !check_eligible()? {
+                        return Ok((false, None));
+                    }
+                    let pos_view = self.sections.open_positions(work)?;
                     for &term in seq {
                         let idx = self.row_groups.partition_point(|g| g.slot < term);
                         if self.row_groups[idx].occ_end > self.row_groups[idx].occ_start {
@@ -660,25 +1027,34 @@ impl<'a> RowEvalCtx<'a, '_> {
         let mut detached = DetachedRow {
             row,
             groups: &self.row_groups,
-            lengths: self.lengths,
-            frequencies: self.frequencies,
-            positions: self.positions,
+            sections: &mut self.sections,
             loaded_hits: &mut self.row_hits,
             cached_length: None,
             need_evidence: self.need_evidence,
         };
-        self.evaluator.row_detached(&mut detached, work)
+        self.evaluator
+            .row_detached_admitted(&mut detached, work, check_eligible)
     }
 }
 
-/// Cursor decoding one term's delta-varint row IDs in bounded blocks.
+/// Cursor decoding one term's delta-varint row IDs in CRC32C-verified blocks.
 #[derive(Debug, Clone, Copy)]
 struct DetachedCursor<'a> {
+    /// Dictionary term ID owning this stream.
+    term_id: u32,
     /// Borrowed `Ids` slice for this single term.
     slice: &'a [u8],
     /// Current byte cursor inside `slice`.
     byte_pos: usize,
-    /// Remaining posting entries to decode.
+    /// Next block index inside `term_id`.
+    block_idx: u32,
+    /// Borrowed payload of the currently verified block.
+    block_slice: &'a [u8],
+    /// Current byte cursor inside `block_slice`.
+    block_pos: usize,
+    /// Remaining postings in the currently verified block.
+    block_remaining: u32,
+    /// Remaining posting entries to decode across the term.
     remaining: u32,
     /// Next global posting entry index.
     next_entry: u32,
@@ -705,8 +1081,13 @@ impl<'a> DetachedCursor<'a> {
             .get(ids_range)
             .ok_or_else(|| SearchError::corrupt("term ids slice exceeds ids section"))?;
         Ok(Self {
+            term_id,
             slice,
             byte_pos: 0,
+            block_idx: 0,
+            block_slice: &[],
+            block_pos: 0,
+            block_remaining: 0,
             remaining: entry_range.end - entry_range.start,
             next_entry: entry_range.start,
             previous_row: None,
@@ -716,15 +1097,16 @@ impl<'a> DetachedCursor<'a> {
     }
 
     /// Decodes the next block of up to [`BLOCK`] ascending row IDs into `block`,
-    /// returning the global entry index of its first row or `None` when done.
+    /// lazily validating each block's CRC32C before trusting any decoded ID,
+    /// and returns the global entry index of its first row or `None` when done.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] for truncated/overflowing varints,
-    /// trailing unread bytes, non-ascending or out-of-range row IDs, or any
-    /// posting pointing to a null row; [`SearchError::Invalid`] if `take`
-    /// overflows `u32`; [`SearchError::Resource`] if `block` growth is refused;
-    /// and interruptions observed at posting checks.
+    /// Returns [`SearchError::Corrupt`] for CRC32C mismatches, truncated or
+    /// overflowing varints, trailing unread bytes, non-ascending or out-of-range
+    /// row IDs, or any posting pointing to a null row; [`SearchError::Invalid`]
+    /// if `take` overflows `u32`; [`SearchError::Resource`] if `block` growth
+    /// is refused; and interruptions observed at posting checks.
     fn decode(
         &mut self,
         block: &mut Charged<u32>,
@@ -743,10 +1125,19 @@ impl<'a> DetachedCursor<'a> {
             work.check()?;
             room = work.room(WorkUnit::Postings);
         }
-        let take = BLOCK.min(self.remaining as usize).min(room);
+        if self.block_remaining == 0 {
+            let payload =
+                decode_ids_block(self.slice, &mut self.byte_pos, self.term_id, self.block_idx)?;
+            self.block_slice = payload;
+            self.block_pos = 0;
+            let block_limit = coordinate(BLOCK, "posting block")?;
+            self.block_remaining = block_limit.min(self.remaining);
+            self.block_idx += 1;
+        }
+        let take = (self.block_remaining as usize).min(room);
         block.clear();
         for _ in 0..take {
-            let delta = decode_u32_varint(self.slice, &mut self.byte_pos)?;
+            let delta = decode_u32_varint(self.block_slice, &mut self.block_pos)?;
             let row = match self.previous_row {
                 None => Some(delta),
                 Some(prev) if delta > 0 => prev.checked_add(delta),
@@ -765,7 +1156,13 @@ impl<'a> DetachedCursor<'a> {
         let first_entry = self.next_entry;
         let take_u32 = coordinate(take, "posting block")?;
         self.next_entry += take_u32;
+        self.block_remaining -= take_u32;
         self.remaining -= take_u32;
+        if self.block_remaining == 0 && self.block_pos != self.block_slice.len() {
+            return Err(SearchError::corrupt(
+                "trailing unread bytes in ids block payload",
+            ));
+        }
         if self.remaining == 0 && self.byte_pos != self.slice.len() {
             return Err(SearchError::corrupt(
                 "trailing unread bytes after last term posting",

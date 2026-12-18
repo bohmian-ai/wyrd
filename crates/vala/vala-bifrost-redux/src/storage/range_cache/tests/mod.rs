@@ -942,3 +942,114 @@ fn end_of_allocation_suffix_never_pins_uncharged_prefix() {
     cache.clear();
     assert_eq!(used(), idle);
 }
+
+/// Proves exact segment reads with bounded slack keep their allocation on
+/// both adoption paths, are charged their full retained capacity plus the
+/// hidden-prefix bound, and settle to `0 B` when the cache retires.
+///
+/// # Panics
+///
+/// Panics if a bounded read is reallocated or copied, its charge differs
+/// from the retained bound, or any charge survives retirement.
+#[test]
+fn bounded_slack_reads_keep_allocation_and_charge_retained_capacity() {
+    use vortex::buffer::{Alignment, BufferMut};
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || oracle.snapshot().expect("snap").oracle_memory_used_bytes;
+    let idle = used();
+    let cache = RangeCache::new(4 << 20, oracle.metadata());
+    let path: Arc<str> = Arc::from("tenant/spans/bounded.vortex");
+    // Vortex's hidden-prefix bound at 64-byte alignment: 256 + 2 * 63.
+    let prefix_bound = 382;
+
+    // Reserve 256 spare bytes past the payload, as object-store reads do.
+    let mut staged = BufferMut::<u8>::with_capacity_aligned(4_096 + 256, Alignment::new(64));
+    staged.extend_from_slice(&[0x5A_u8; 4_096]);
+    let staged_cap = staged.capacity();
+    let staged = staged.freeze();
+    let staged_ptr = staged.as_ptr();
+    let held = cache.prepare_segment_read(staged);
+    assert_eq!(held.as_ptr(), staged_ptr, "staging must not reallocate");
+    assert_eq!(used() - idle, staged_cap + prefix_bound);
+    cache.put_segment_buffer_arc(&path, 1, held.clone());
+
+    let mut unique = BufferMut::<u8>::with_capacity_aligned(8_192, Alignment::new(64));
+    unique.extend_from_slice(&[0xA5_u8; 8_192]);
+    let unique_cap = unique.capacity();
+    let unique = unique.freeze();
+    let unique_ptr = unique.as_ptr();
+    cache.put_segment_buffer_arc(&path, 2, unique);
+    let (hit, _, _) = cache.get_segment_arc(&path, 2).expect("adopted");
+    assert_eq!(hit.as_ptr(), unique_ptr, "adoption must not reallocate");
+    assert!(hit.iter().all(|byte| *byte == 0xA5));
+    assert_eq!(cache.aligned_copy_count(), 0);
+    let expected = staged_cap + unique_cap + 2 * prefix_bound;
+    assert_eq!(cache.total_bytes(), expected);
+    assert_eq!(used() - idle, expected, "one charge per retained backing");
+
+    cache.retire();
+    assert_eq!(cache.total_bytes(), 0);
+    drop((held, hit));
+    assert_eq!(used(), idle, "retirement settles to 0 B");
+}
+
+/// Proves backings whose slack exceeds the retention policy are compacted
+/// on both adoption paths, are charged only their compacted capacity, and
+/// settle to `0 B` when the cache drops.
+///
+/// # Panics
+///
+/// Panics if excess slack is retained or charged, the payload changes, or
+/// any charge survives the cache drop.
+#[test]
+fn excess_slack_backings_compact_and_release_charge() {
+    use vortex::buffer::{Alignment, BufferMut};
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || oracle.snapshot().expect("snap").oracle_memory_used_bytes;
+    let idle = used();
+    let cache = RangeCache::new(4 << 20, oracle.metadata());
+    let path: Arc<str> = Arc::from("tenant/spans/excess.vortex");
+    let len = 160 * 1024;
+    // Compacted capacity keeps <= 256 alignment/default padding bytes (whether
+    // shrunk in place or copied via `copy_from_aligned`), plus the 382-byte
+    // hidden-prefix bound at 64-byte alignment.
+    let compacted_bound = len + 256 + 382;
+    let excess = || {
+        let mut buf = BufferMut::<u8>::with_capacity_aligned(256 * 1024, Alignment::new(64));
+        buf.extend_from_slice(&vec![0x3C_u8; len]);
+        assert!(!RangeCache::retains_slack(len, buf.capacity() - len));
+        buf.freeze()
+    };
+
+    let held = cache.prepare_segment_read(excess());
+    let staged_charge = used() - idle;
+    assert!(
+        staged_charge >= len && staged_charge <= compacted_bound,
+        "staged {staged_charge}"
+    );
+    assert_eq!(held.as_slice(), vec![0x3C_u8; len].as_slice());
+
+    cache.put_segment_buffer_arc(&path, 1, excess());
+    let cached = cache.total_bytes();
+    assert!(
+        cached >= len && cached <= compacted_bound,
+        "cached {cached}"
+    );
+    let (hit, _, _) = cache
+        .get_segment_arc(&path, 1)
+        .expect("compacted entry admitted");
+    assert_eq!(&hit[..], vec![0x3C_u8; len].as_slice());
+    drop(hit);
+    assert_eq!(
+        cache.aligned_copy_count(),
+        0,
+        "compaction is not a cache copy"
+    );
+    assert_eq!(used() - idle, staged_charge + cached);
+
+    drop(cache);
+    drop(held);
+    assert_eq!(used(), idle, "cache drop settles to 0 B");
+}

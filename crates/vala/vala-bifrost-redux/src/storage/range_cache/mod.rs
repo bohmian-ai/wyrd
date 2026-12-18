@@ -39,6 +39,15 @@ use provenance::{SegmentOrigin, find_charged_segment_backing};
 /// on larger caches so one segment never evicts the entire cache.
 pub(crate) const MAX_CACHED_RANGE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Spare backing bytes past a segment's length that [`RangeCache`] always
+/// retains without compaction (`4 KiB`); see [`RangeCache::retains_slack`].
+const MIN_RETAINED_SLACK_BYTES: usize = 4 * 1024;
+
+/// Most spare backing bytes past a segment's length that [`RangeCache`] ever
+/// retains, and so the most it zero-fills in place (`64 KiB`); see
+/// [`RangeCache::retains_slack`].
+const MAX_RETAINED_SLACK_BYTES: usize = 64 * 1024;
+
 /// Number of independent LRU shards in [`RangeCache`] for production-sized
 /// caches to eliminate lock contention across parallel scan workers.
 const RANGE_CACHE_SHARDS: usize = 32;
@@ -545,11 +554,17 @@ impl RangeCache {
         MAX_CACHED_RANGE_BYTES.min(proportional)
     }
 
-    /// Upper bound on retained backing allocation bytes for a `ByteBufferMut`
-    /// after [`vortex::buffer::ByteBufferMut::shrink_to_fit`], accounting for
-    /// both Vortex's `max_offset` (`max(DEFAULT_ALIGNMENT, align) + (align - 1)`)
-    /// and a moving-shrink realignment shift (`<= align - 1`, `buffer_mut.rs:552`)
-    /// so reservations never under-charge retained memory.
+    /// Bytes charged for the backing a `ByteBufferMut` retains after
+    /// [`Self::bound_retained_backing`]: its exact `capacity()` (data plus
+    /// retained slack) plus a fixed ceiling on the hidden prefix Vortex keeps
+    /// before the data, `max(DEFAULT_ALIGNMENT, align) + 2 * (align - 1)`
+    /// (`max_offset` plus a moving-shrink realignment shift; `<= 382 B` at
+    /// 64-byte alignment).
+    ///
+    /// `vortex-buffer` does not expose the prefix length, so the prefix is
+    /// charged at its ceiling rather than exactly: reservations never
+    /// under-charge retained memory, over-charge by at most that ceiling,
+    /// and release exactly what they charged, so retirement settles to `0 B`.
     #[inline]
     fn retained_byte_buffer_charge(mut_buf: &vortex::buffer::ByteBufferMut) -> usize {
         let buf_align = usize::from(mut_buf.alignment()).max(1);
@@ -558,6 +573,49 @@ impl RangeCache {
             .max(default_align)
             .saturating_add(buf_align.saturating_sub(1).saturating_mul(2));
         mut_buf.capacity().saturating_add(max_prefix)
+    }
+
+    /// Bounds the backing `mut_buf` retains before it is charged, so no
+    /// backing whose slack violates [`Self::retains_slack`] is ever charged
+    /// or cached.
+    ///
+    /// Spare capacity within the policy is kept in place: the slack (at most
+    /// [`MAX_RETAINED_SLACK_BYTES`]) is zero-filled so
+    /// [`vortex::buffer::ByteBufferMut::shrink_to_fit`] has no tail to trim
+    /// and only relocates data behind a hidden prefix larger than Vortex's
+    /// `max_offset` (a slice turned back into a buffer), then the length is
+    /// restored. Exact reads therefore keep their address with zero copies.
+    /// Larger slack is compacted by `shrink_to_fit`; because an allocator may
+    /// refuse to shrink, slack still outside the policy afterwards is dropped
+    /// by copying the data into a fresh allocation sized to `len` plus alignment
+    /// padding. Either way
+    /// the result satisfies [`Self::retained_byte_buffer_charge`]'s bound.
+    fn bound_retained_backing(mut_buf: &mut vortex::buffer::ByteBufferMut) {
+        let len = mut_buf.len();
+        let slack = mut_buf.capacity().saturating_sub(len);
+        if Self::retains_slack(len, slack) {
+            mut_buf.push_n(0, slack);
+            mut_buf.shrink_to_fit();
+            mut_buf.truncate(len);
+        } else {
+            mut_buf.shrink_to_fit();
+        }
+        if !Self::retains_slack(len, mut_buf.capacity().saturating_sub(len)) {
+            *mut_buf = vortex::buffer::ByteBufferMut::copy_from_aligned(
+                mut_buf.as_slice(),
+                mut_buf.alignment(),
+            );
+        }
+    }
+
+    /// Slack retention policy: a backing may keep `slack` spare bytes past
+    /// `len` when they are at most [`MAX_RETAINED_SLACK_BYTES`] and either at
+    /// most a quarter of `len` or at most [`MIN_RETAINED_SLACK_BYTES`].
+    /// Object-store reads carry only alignment slack (`<= 256 B`), so they
+    /// always qualify.
+    #[inline]
+    const fn retains_slack(len: usize, slack: usize) -> bool {
+        slack <= MAX_RETAINED_SLACK_BYTES && (slack <= len / 4 || slack <= MIN_RETAINED_SLACK_BYTES)
     }
 
     /// Wraps a newly read, uniquely owned Vortex [`ByteBuffer`] in a shared
@@ -585,9 +643,7 @@ impl RangeCache {
                     && mut_buf.capacity() <= len.saturating_mul(2)
                     && mut_buf.capacity() <= max_entry =>
             {
-                // Reclaim any hidden prefix retained by slicing a larger
-                // ByteBuffer (no-op for exact un-sliced reads).
-                mut_buf.shrink_to_fit();
+                Self::bound_retained_backing(&mut mut_buf);
                 let charge = Self::retained_byte_buffer_charge(&mut_buf);
                 if mut_buf.as_ptr().align_offset(align_bytes) != 0
                     || mut_buf.capacity() > len.saturating_mul(2)
@@ -793,9 +849,7 @@ impl RangeCache {
                     && mut_buf.capacity() <= len.saturating_mul(2)
                     && mut_buf.capacity() <= max_entry =>
             {
-                // Reclaim any hidden prefix retained by slicing a larger
-                // ByteBuffer (no-op for exact un-sliced reads).
-                mut_buf.shrink_to_fit();
+                Self::bound_retained_backing(&mut mut_buf);
                 let charge = Self::retained_byte_buffer_charge(&mut_buf);
                 if mut_buf.as_ptr().align_offset(alignment) == 0
                     && mut_buf.capacity() <= len.saturating_mul(2)

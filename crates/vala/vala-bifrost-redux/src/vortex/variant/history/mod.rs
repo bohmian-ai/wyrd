@@ -25,8 +25,6 @@ mod acceptance;
 mod acceptance_fixtures;
 pub mod archive;
 pub mod binding;
-#[cfg(test)]
-mod case6_acceptance;
 mod decode;
 mod encode;
 pub mod format;
@@ -49,6 +47,8 @@ mod search_controls;
 #[cfg(test)]
 mod search_tests;
 mod sensitive;
+#[cfg(test)]
+mod sensitive_acceptance;
 #[cfg(test)]
 mod tests;
 mod variant;

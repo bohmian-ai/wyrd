@@ -1,4 +1,4 @@
-//! Case 5 acceptance journeys and functional complexity controls for detached history
+//! Acceptance journeys and functional complexity controls for detached history
 //! postings (`EncodedHistoryText` / `ReopenedHistoryTextIndex`).
 
 use std::collections::BTreeSet;
@@ -26,7 +26,7 @@ use crate::vortex::text::{
     exercise_diagnostic_operations_for_test, observe_diagnostic_operations_for_test,
 };
 
-/// Builds the canonical repeated-prompt Case 5 batch (`AB`, `ABC`, `ABD`, `BD`, `ABB`, `ABBB`,
+/// Builds a canonical repeated-prompt batch (`AB`, `ABC`, `ABD`, `BD`, `ABB`, `ABBB`,
 /// internal endpoints, retries, and mixed roles/tool parts) with optional extra retries at fixed
 /// unique text.
 fn repeated_prompt_batch(extra_retries: usize) -> RecordBatch {
@@ -216,7 +216,7 @@ pub(super) fn canonical_a1_oracle(
     (membership, multiset)
 }
 
-/// Proves Case 5 structural reverse mapping reuses the prefix tree across
+/// Proves structural reverse mapping reuses the prefix tree across
 /// retries, deduplicates repeated prefix occurrences, and holds analyzed token
 /// and byte counts strictly fixed across additional retries.
 ///
@@ -224,7 +224,7 @@ pub(super) fn canonical_a1_oracle(
 ///
 /// Panics if prefix-tree sharing, occurrence spans, or fixed token/byte bounds regress.
 #[test]
-fn case5_repeated_prompt_prefix_tree_reverse_map_and_fixed_tokens() {
+fn repeated_prompt_prefix_tree_reverse_map_and_fixed_tokens() {
     let token = CancellationToken::new();
     let binding = default_span_history_binding();
     let batch_small = repeated_prompt_batch(0);
@@ -399,7 +399,7 @@ fn case5_repeated_prompt_prefix_tree_reverse_map_and_fixed_tokens() {
     assert!(total_b_eps > 8);
 }
 
-/// Proves Case 5 parity against the independent canonical A1 oracle and existing
+/// Proves parity against the independent canonical occurrence oracle and existing
 /// canonical A2 history search across filter, phrase, boolean, visibility, role,
 /// part-kind, BM25 ranking, and lazy single-part excerpt selection.
 ///
@@ -407,7 +407,7 @@ fn case5_repeated_prompt_prefix_tree_reverse_map_and_fixed_tokens() {
 ///
 /// Panics if any membership, multiset, rank score, tie-break, or excerpt differs.
 #[test]
-fn case5_a1_parity_and_a2_rank_filter_excerpt_parity() {
+fn detached_postings_match_canonical_rank_filter_and_excerpt_parity() {
     let token = CancellationToken::new();
     let binding = default_span_history_binding();
     let batch = repeated_prompt_batch(0);
@@ -707,7 +707,7 @@ fn multi_region_archive(
 ///
 /// Panics if complexity bounds, disabled-diagnostics isolation, or CRC checks fail.
 #[test]
-fn case5_complexity_open_constant_and_selective_reads_and_corruption() {
+fn detached_open_complexity_selective_reads_and_page_corruption() {
     let token = CancellationToken::new();
     let binding = default_span_history_binding();
 
@@ -761,7 +761,18 @@ fn case5_complexity_open_constant_and_selective_reads_and_corruption() {
         kinds: &[],
         mode: Mode::Filter(Predicate::Token(tok)),
     };
-    let mut enabled_tw = text_work(64 << 20, &token);
+    let deterministic_pool = || {
+        std::sync::Arc::new(datafusion::execution::memory_pool::FairSpillPool::new(
+            64 << 20,
+        )) as std::sync::Arc<dyn datafusion::execution::memory_pool::MemoryPool>
+    };
+    let mut enabled_tw = TextWork::new(
+        deterministic_pool(),
+        64 << 20,
+        token.clone(),
+        Instant::now() + Duration::from_secs(3600),
+    )
+    .with_observations();
     let mut enabled_res = None;
     let mut enabled_allocs = 0;
     let enabled_diag = observe_diagnostic_operations_for_test(|| {
@@ -786,7 +797,7 @@ fn case5_complexity_open_constant_and_selective_reads_and_corruption() {
     assert!(obs_enabled.history_slot_pages > 0 && obs_enabled.history_occurrences_expanded > 0);
 
     let mut disabled_tw = TextWork::new(
-        crate::resources::bounded_memory_pool(64 << 20),
+        deterministic_pool(),
         64 << 20,
         token.clone(),
         Instant::now() + Duration::from_secs(3600),
@@ -822,7 +833,13 @@ fn case5_complexity_open_constant_and_selective_reads_and_corruption() {
     assert!(disabled_allocs <= enabled_allocs);
 
     // 3. Missing term performs ZERO postings/positions/reverse-map reads and zero expansions.
-    let mut t_miss = text_work(64 << 20, &token);
+    let mut t_miss = TextWork::new(
+        deterministic_pool(),
+        64 << 20,
+        token.clone(),
+        Instant::now() + Duration::from_secs(3600),
+    )
+    .with_observations();
     let mut miss_res = None;
     let mut miss_allocs = 0;
     let miss_diag = observe_diagnostic_operations_for_test(|| {
@@ -1038,7 +1055,7 @@ fn case5_complexity_open_constant_and_selective_reads_and_corruption() {
 ///
 /// Panics if budget refusal, interruption bounds, fallback parity, or held-byte release fails.
 #[test]
-fn case5_budget_refusal_cancellation_dense_endpoints_and_canonical_fallback() {
+fn budget_refusal_cancellation_dense_endpoints_and_canonical_fallback() {
     let token = CancellationToken::new();
     let binding = default_span_history_binding();
     let batch = repeated_prompt_batch(0);
@@ -1275,4 +1292,251 @@ fn case5_budget_refusal_cancellation_dense_endpoints_and_canonical_fallback() {
         )
         .expect("subsequent search recovers");
     assert!(!recovered.is_empty());
+}
+
+/// Verifies successful end-to-end history indexing and search over a >64 KiB
+/// cross-page role and a >64 KiB multi-byte excerpt where `'é'` (`0xC3 0xA9`)
+/// straddles the 4,096-byte page boundary, preserving exact UTF-8 output and
+/// bounded `InputBytes` checks across all pages.
+///
+/// # Panics
+///
+/// Panics if cross-page multi-byte UTF-8 roles or >64 KiB excerpts fail to
+/// materialize identically or leak held reservations.
+#[test]
+fn cross_page_multibyte_role_and_excerpt_over_64kib_succeed_with_bounded_checks() {
+    use super::sensitive_acceptance::{kv_str, otlp_span, project_otlp_spans};
+    use wyrd_spec::vala::trace::attributes::GEN_AI_TOOL_CALL_ARGUMENTS;
+
+    let token = CancellationToken::new();
+    let binding = default_span_history_binding();
+
+    // Subtract each token prefix's exact byte length from 4095 so `'é'` (`0xC3 0xA9`) literally
+    // straddles the 4,096-byte page boundary (bytes 4095..4097), followed by enough ASCII bytes to
+    // exceed 64 KiB.
+    let big_role = format!("{}é{}", "r".repeat(4095), "b".repeat(66_000));
+    let input_prefix = "multibytehit ";
+    let big_input_text = format!(
+        "{input_prefix}{}é{}",
+        "x".repeat(4095 - input_prefix.len()),
+        "y".repeat(66_000)
+    );
+    let sens_prefix = "multibytesens ";
+    let big_sens_text = format!(
+        "{sens_prefix}{}é{}",
+        "s".repeat(4095 - sens_prefix.len()),
+        "z".repeat(66_000)
+    );
+    assert_eq!(&big_role.as_bytes()[4095..4097], &[0xC3, 0xA9]);
+    assert_eq!(&big_input_text.as_bytes()[4095..4097], &[0xC3, 0xA9]);
+    assert_eq!(&big_sens_text.as_bytes()[4095..4097], &[0xC3, 0xA9]);
+    let sens_json = format!(
+        r#"[{{"role":"{big_role}","parts":[{{"type":"text","content":"{big_sens_text}"}}]}}]"#
+    );
+
+    let batch = project_otlp_spans(vec![otlp_span(
+        0,
+        vec![
+            kv_str(
+                super::search_controls::INPUT,
+                &history(&[message(Some(&big_role), vec![text_part(&big_input_text)])]),
+            ),
+            kv_str(GEN_AI_TOOL_CALL_ARGUMENTS, &sens_json),
+        ],
+    )]);
+
+    let mut enc_hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+    let arch = EncodedHistory::encode(&batch, &binding, &mut enc_hw)
+        .expect("encode history")
+        .into_raw_bytes();
+    let mut read_hw = read_work(&token);
+    let reopened = ReopenedHistory::open(&arch, &binding, &mut read_hw).expect("reopen");
+    let unrelated = UnrelatedColumns::from_batch_without(&batch, &binding).expect("unrelated");
+
+    let mut enc_tw = text_work(64 << 20, &token);
+    let encoded_idx = EncodedHistoryText::encode_with(
+        &reopened,
+        HistoryTextOptIn::all(),
+        &mut read_hw,
+        &mut enc_tw,
+    )
+    .expect("encode text index");
+    let role_bytes_range = encoded_idx
+        .section_range(HistoryTextSection::RoleBytes)
+        .expect("role bytes range");
+    let idx_bytes = encoded_idx.into_raw_bytes();
+    assert_eq!(
+        idx_bytes[role_bytes_range.start + 4095],
+        0xC3,
+        "serialized RoleBytes must place UTF-8 lead 0xC3 at end of page 0 (byte 4095)"
+    );
+    assert_eq!(
+        idx_bytes[role_bytes_range.start + 4100],
+        0xA9,
+        "serialized RoleBytes must place continuation 0xA9 at start of page 1 (byte 4100 after page-0 CRC32C)"
+    );
+    let idx = ReopenedHistoryTextIndex::open_archive(
+        &idx_bytes,
+        &binding,
+        reopened.containing_field_id(),
+        &mut enc_tw,
+    )
+    .expect("open text index");
+
+    let mut search_tw = text_work(64 << 20, &token);
+    let input_res = idx
+        .search_history(
+            &reopened,
+            &unrelated,
+            None,
+            SearchRequest {
+                field: Field::Input,
+                roles: &[&big_role],
+                kinds: &[],
+                mode: Mode::Filter(Predicate::Token("multibytehit")),
+            },
+            &mut read_hw,
+            &mut search_tw,
+        )
+        .expect("cross-page >64 KiB role & input excerpt succeed");
+    let input_won = won(&input_res);
+    assert_eq!(input_won.len(), 1);
+    assert_eq!(input_won[0].role.as_deref(), Some(big_role.as_str()));
+    assert_eq!(input_won[0].text, big_input_text);
+    drop(input_res);
+
+    let sens_res = idx
+        .search_history(
+            &reopened,
+            &unrelated,
+            None,
+            SearchRequest {
+                field: Field::ToolCallArguments,
+                roles: &[&big_role],
+                kinds: &[],
+                mode: Mode::Filter(Predicate::Token("multibytesens")),
+            },
+            &mut read_hw,
+            &mut search_tw,
+        )
+        .expect("cross-page >64 KiB role & sensitive excerpt succeed");
+    let sens_won = won(&sens_res);
+    assert_eq!(sens_won.len(), 1);
+    assert_eq!(sens_won[0].role.as_deref(), Some(big_role.as_str()));
+    assert_eq!(sens_won[0].text, big_sens_text);
+    drop(sens_res);
+
+    let obs = observed(&search_tw);
+    assert!(obs.completed_units(WorkUnit::InputBytes) > WorkUnit::InputBytes.limit());
+    assert!(
+        obs.intervals_including_exit(WorkUnit::InputBytes)
+            .iter()
+            .all(|&d| d <= WorkUnit::InputBytes.limit())
+    );
+    assert_eq!(search_tw.held_bytes(), 0);
+    drop(reopened);
+    assert_eq!(enc_tw.held_bytes(), 0);
+    assert_eq!(read_hw.held_bytes(), 0);
+}
+
+/// Verifies that shared sensitive scope discovery visits only scopes represented in
+/// `sensitive_shared_spans` rather than scanning every ordinary region in the archive.
+///
+/// # Panics
+///
+/// Panics if multi-region growth fails or causes shared-scope discovery to open unrelated ordinary
+/// regions or grow `history_slot_pages` beyond O(represented_scopes * log S).
+#[test]
+fn shared_sensitive_scope_discovery_scales_with_represented_scopes_not_ordinary_regions() {
+    use super::sensitive_acceptance::{kv_str, otlp_span, project_otlp_spans};
+    use wyrd_spec::vala::trace::attributes::GEN_AI_TOOL_CALL_ARGUMENTS;
+
+    let token = CancellationToken::new();
+    let binding = default_span_history_binding();
+    let make_row = |i: usize, with_shared: bool| {
+        let mut kvs = vec![kv_str(
+            super::search_controls::INPUT,
+            &history(&[message(
+                Some("user"),
+                vec![text_part(&if with_shared {
+                    format!("sharedscope needle {i:0400}")
+                } else {
+                    format!("ordonly r{i} {i:0400}")
+                })],
+            )]),
+        )];
+        if with_shared {
+            kvs.push(kv_str(
+                GEN_AI_TOOL_CALL_ARGUMENTS,
+                &format!("sharedscope needle {i:0400}"),
+            ));
+        }
+        otlp_span(i, kvs)
+    };
+
+    let probe_batch = project_otlp_spans(vec![make_row(0, true), make_row(1, false)]);
+    let mut probe_hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+    let _probe = EncodedHistory::encode(&probe_batch, &binding, &mut probe_hw).unwrap();
+    let region_grant = probe_hw.observations().unwrap().peak_bytes + 512;
+
+    let run = |row_count: usize| {
+        let spans: Vec<_> = (0..row_count).map(|i| make_row(i, i == 0)).collect();
+        let batch = project_otlp_spans(spans);
+        let mut enc_hw = HistoryWork::observed_with(region_grant, 64 << 20, token.clone());
+        let arch = EncodedHistory::encode(&batch, &binding, &mut enc_hw)
+            .unwrap()
+            .into_raw_bytes();
+        let mut rh = read_work(&token);
+        let reopened = ReopenedHistory::open(&arch, &binding, &mut rh).unwrap();
+        let unrel = UnrelatedColumns::from_batch_without(&batch, &binding).unwrap();
+        let regions = reopened.region_count();
+        let mut enc_tw = text_work(64 << 20, &token);
+        let wyhx = EncodedHistoryText::encode_with(
+            &reopened,
+            HistoryTextOptIn::all(),
+            &mut rh,
+            &mut enc_tw,
+        )
+        .unwrap()
+        .into_raw_bytes();
+        let idx = ReopenedHistoryTextIndex::open_archive(
+            &wyhx,
+            &binding,
+            reopened.containing_field_id(),
+            &mut enc_tw,
+        )
+        .unwrap();
+        let mut s_tw = text_work(64 << 20, &token);
+        let found = idx
+            .search_history(
+                &reopened,
+                &unrel,
+                None,
+                SearchRequest {
+                    field: Field::ToolCallArguments,
+                    roles: &[],
+                    kinds: &[],
+                    mode: Mode::Filter(Predicate::Token("needle")),
+                },
+                &mut rh,
+                &mut s_tw,
+            )
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        let obs = observed(&s_tw);
+        (
+            regions,
+            obs.history_text_index_opens,
+            obs.history_slot_pages,
+        )
+    };
+
+    let (small_regions, small_opens, small_pages) = run(8);
+    let (large_regions, large_opens, large_pages) = run(128);
+    assert!(small_regions >= 2 && large_regions >= small_regions * 8);
+    assert_eq!(large_opens, small_opens);
+    assert!(
+        large_pages <= small_pages + 2,
+        "shared scope discovery probed too many pages across {large_regions} ordinary regions: small={small_pages}, large={large_pages}"
+    );
 }

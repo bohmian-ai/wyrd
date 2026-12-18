@@ -21,7 +21,8 @@ use super::sensitive::{
 };
 use super::{HistoryError, HistoryRegion, HistoryWork, Occurrence};
 use crate::vortex::text::{
-    ChargeKind, Charged, FieldStats, Predicate, PreparedText, SearchError, TextWork, WorkUnit,
+    ChargeKind, Charged, ChargedString, FieldStats, Predicate, PreparedText, SearchError, TextWork,
+    WorkUnit,
 };
 
 /// Sentinel value marking an unoccupied slot in [`SlotTable`].
@@ -264,8 +265,8 @@ pub struct Candidate<'a> {
     field: Field,
     /// Stored entry metadata.
     entry: &'a CandidateEntry,
-    /// Backing UTF-8 byte arena owned by [`Candidates`].
-    bytes: &'a [u8],
+    /// Backing validated UTF-8 arena owned by [`Candidates`].
+    bytes: &'a str,
 }
 
 impl<'a> Candidate<'a> {
@@ -288,17 +289,9 @@ impl<'a> Candidate<'a> {
     }
 
     /// Returns the winning occurrence's recorded role, if present.
-    ///
-    /// # Panics
-    ///
-    /// Never panics: every stored role span comes from valid UTF-8 written when
-    /// constructing [`Candidates`].
     #[must_use]
     pub fn role(&self) -> Option<&'a str> {
-        self.entry.role.map(|(start, end)| {
-            std::str::from_utf8(&self.bytes[start..end])
-                .expect("winning role bytes were copied from valid UTF-8")
-        })
+        self.entry.role.map(|(start, end)| &self.bytes[start..end])
     }
 
     /// Returns the winning occurrence's recorded part kind.
@@ -327,16 +320,10 @@ impl<'a> Candidate<'a> {
     }
 
     /// Returns the decoded UTF-8 text of the winning occurrence.
-    ///
-    /// # Panics
-    ///
-    /// Never panics: every stored text span comes from valid UTF-8 written when
-    /// constructing [`Candidates`].
     #[must_use]
     pub fn text(&self) -> &'a str {
         let (start, end) = self.entry.text;
-        std::str::from_utf8(&self.bytes[start..end])
-            .expect("winning text bytes were copied from valid UTF-8")
+        &self.bytes[start..end]
     }
 
     /// Returns the BM25 score when ranked, or `None` for filter and literal modes.
@@ -355,8 +342,8 @@ pub struct Candidates {
     mode: CandidateMode,
     /// Winning candidate metadata, one entry per matching `(trace_id, span_id)`.
     entries: Charged<CandidateEntry>,
-    /// Owned UTF-8 bytes of every winner's role and text, independent of `HistoryWork`.
-    bytes: Charged<u8>,
+    /// Owned UTF-8 strings of every winner's role and text, independent of `HistoryWork`.
+    bytes: ChargedString,
 }
 
 impl Candidates {
@@ -377,7 +364,7 @@ impl Candidates {
         self.entries.iter().map(|entry| Candidate {
             field: self.field,
             entry,
-            bytes: &self.bytes,
+            bytes: self.bytes.as_str(),
         })
     }
 
@@ -520,7 +507,7 @@ impl MergePick {
         let candidate = Candidate {
             field: source.field,
             entry,
-            bytes: &source.bytes,
+            bytes: source.bytes.as_str(),
         };
         Winner {
             trace_id: entry.trace_id,
@@ -813,11 +800,10 @@ impl SensitiveRowSource<'_> {
 /// Owned distinct-string and role interner backed by `TextWork`-charged arenas for sensitive exact
 /// evaluation (independent of per-row reconstruction buffer lifetimes).
 struct ArenaInterner {
-    /// Packed UTF-8 bytes of all interned distinct texts and roles.
-    arena: Charged<u8>,
+    /// Packed validated UTF-8 arena of all interned distinct texts and roles.
+    arena: ChargedString,
     /// Byte spans `(start, end)` inside `arena` for each distinct text slot (`0..n`).
     text_spans: Charged<(usize, usize)>,
-    /// Precomputed byte hashes parallel to `text_spans`.
     /// Open-addressing hash index over `text_spans`.
     text_index: SlotTable,
 }
@@ -826,29 +812,38 @@ impl ArenaInterner {
     /// Allocates zero bytes upfront; all growth admits through `work`.
     fn new(work: &TextWork) -> Self {
         Self {
-            arena: Charged::new(work, ChargeKind::Scratch),
+            arena: ChargedString::new(work, ChargeKind::Scratch),
             text_spans: Charged::new(work, ChargeKind::Scratch),
             text_index: SlotTable::new(work),
         }
     }
 
-    /// Copies a role string into `arena` and returns its byte span.
+    /// Copies a validated role string into `arena` and returns its byte span.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when `arena` growth is refused.
     fn intern_role(
         &mut self,
         role: &str,
         work: &mut TextWork,
     ) -> Result<(usize, usize), SearchError> {
         let start = self.arena.len();
-        self.arena.extend_from_slice(role.as_bytes(), work)?;
+        self.arena.push_str(role, work)?;
         Ok((start, self.arena.len()))
     }
 
     /// Returns the existing or newly allocated slot id for `text`, checked by exact bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when scratch growth is refused or
+    /// [`SearchError::Invalid`] if the distinct text count overflows `u32`.
     fn intern_text(&mut self, text: &str, work: &mut TextWork) -> Result<u32, SearchError> {
         let hash = bytes_hash(text.as_bytes());
         if let Some(existing) = self.text_index.find(hash, |id| {
             let (s, e) = self.text_spans[id as usize];
-            &self.arena[s..e] == text.as_bytes()
+            &self.arena.as_str().as_bytes()[s..e] == text.as_bytes()
         }) {
             return Ok(existing);
         }
@@ -856,7 +851,7 @@ impl ArenaInterner {
             .map_err(|_| invalid_search("distinct text count exceeds u32"))?;
         self.text_index.ensure(self.text_spans.len(), work)?;
         let start = self.arena.len();
-        self.arena.extend_from_slice(text.as_bytes(), work)?;
+        self.arena.push_str(text, work)?;
         let end = self.arena.len();
         self.text_spans.push((start, end), work)?;
         self.text_index.insert(hash, slot);
@@ -865,8 +860,7 @@ impl ArenaInterner {
 
     /// Resolves a stored `(start, end)` span as `&str`.
     fn str_at(&self, span: (usize, usize)) -> &str {
-        std::str::from_utf8(&self.arena[span.0..span.1])
-            .expect("arena bytes were copied from validated UTF-8")
+        &self.arena.as_str()[span.0..span.1]
     }
 }
 
@@ -1512,8 +1506,8 @@ pub(super) struct CandidateBuilder {
     mode: CandidateMode,
     /// Output-charged entry table.
     entries: Charged<CandidateEntry>,
-    /// Output-charged packed UTF-8 roles and excerpts.
-    bytes: Charged<u8>,
+    /// Output-charged packed validated UTF-8 roles and excerpts.
+    bytes: ChargedString,
 }
 
 impl CandidateBuilder {
@@ -1530,7 +1524,7 @@ impl CandidateBuilder {
         work: &mut TextWork,
     ) -> Result<Self, CandidateError> {
         let entries = Charged::with_capacity(count, work, ChargeKind::Output)?;
-        let bytes = Charged::new(work, ChargeKind::Output);
+        let bytes = ChargedString::new(work, ChargeKind::Output);
         Ok(Self {
             field,
             mode,
@@ -1552,13 +1546,13 @@ impl CandidateBuilder {
     ) -> Result<(), CandidateError> {
         let role = if let Some(role) = w.role {
             let start = self.bytes.len();
-            self.bytes.extend_from_slice(role.as_bytes(), work)?;
+            self.bytes.push_str(role, work)?;
             Some((start, self.bytes.len()))
         } else {
             None
         };
         let text_start = self.bytes.len();
-        self.bytes.extend_from_slice(w.text.as_bytes(), work)?;
+        self.bytes.push_str(w.text, work)?;
         let text = (text_start, self.bytes.len());
         self.entries.push(
             CandidateEntry {
@@ -1606,17 +1600,18 @@ pub(super) fn build_candidates<'a>(
         .map(|w| w.text.len() + w.role.map_or(0, str::len))
         .sum();
     let mut entries = Charged::with_capacity(count, work, ChargeKind::Output)?;
-    let mut bytes = Charged::with_capacity(total_bytes, work, ChargeKind::Output)?;
+    let mut bytes = ChargedString::new(work, ChargeKind::Output);
+    bytes.reserve(total_bytes, work)?;
     for w in winners {
         let role = if let Some(role) = w.role {
             let start = bytes.len();
-            bytes.extend_from_slice(role.as_bytes(), work)?;
+            bytes.push_str(role, work)?;
             Some((start, bytes.len()))
         } else {
             None
         };
         let text_start = bytes.len();
-        bytes.extend_from_slice(w.text.as_bytes(), work)?;
+        bytes.push_str(w.text, work)?;
         let text = (text_start, bytes.len());
         entries.push(
             CandidateEntry {

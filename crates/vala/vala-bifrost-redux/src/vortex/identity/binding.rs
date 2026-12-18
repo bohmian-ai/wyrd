@@ -54,6 +54,38 @@ impl KeyShape {
             }
         }
     }
+
+    /// Validates `key` against this shape, metering variable-length UTF-8 validation
+    /// cumulatively against `work` in `<= 4 KiB` chunks (`<= 64 KiB` check intervals).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Invalid`] when a fixed-width key has the wrong
+    /// byte length or a UTF-8 key is invalid, and propagates work interruptions
+    /// across long UTF-8 keys.
+    pub(super) fn validate_bytes_metered<'a>(
+        self,
+        key: &'a [u8],
+        work: &mut IdentityWork,
+    ) -> Result<&'a [u8], IdentityError> {
+        match self {
+            Self::FixedBinary(width) => {
+                let expected = usize::try_from(width)
+                    .map_err(|_| IdentityError::invalid("fixed binary width overflows usize"))?;
+                if key.len() != expected {
+                    return Err(IdentityError::invalid(format!(
+                        "expected {expected}-byte key, got {} bytes",
+                        key.len()
+                    )));
+                }
+                Ok(key)
+            }
+            Self::Utf8 => {
+                work.validate_utf8_chunked(key, false)?;
+                Ok(key)
+            }
+        }
+    }
 }
 
 /// How keys are extracted from a bound Arrow column.

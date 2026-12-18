@@ -15,7 +15,7 @@ use super::answer::Hit;
 use super::column::TextColumn;
 use super::error::{SearchError, coordinate};
 use super::query::Span;
-use super::work::{ChargeKind, Charged, TextWork, WorkUnit};
+use super::work::{ChargeKind, Charged, ChargedString, TextWork, WorkUnit};
 
 /// Posting entries decoded per block.
 pub(super) const BLOCK: usize = 128;
@@ -35,8 +35,8 @@ pub(super) struct Entry {
 pub(super) struct Collector<'b> {
     /// Words of the field so far.
     pub(super) entries: &'b mut Charged<Entry>,
-    /// Their key bytes.
-    pub(super) keys: &'b mut Charged<u8>,
+    /// Their validated UTF-8 key strings.
+    pub(super) keys: &'b mut ChargedString,
     /// Current row.
     pub(super) row: u32,
 }
@@ -45,13 +45,13 @@ impl Tokens for Collector<'_> {
     /// Appends one word and its key.
     fn token(
         &mut self,
-        key: &[u8],
+        key: &str,
         source: Range<usize>,
         position: u32,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let start = coordinate(self.keys.len(), "index key bytes")?;
-        self.keys.extend_from_slice(key, work)?;
+        self.keys.push_str(key, work)?;
         let end = coordinate(self.keys.len(), "index key bytes")?;
         self.entries.push(
             Entry {
@@ -74,7 +74,7 @@ pub struct Postings {
     /// Rows indexed.
     rows: u32,
     /// Distinct keys concatenated in byte order.
-    dictionary: Charged<u8>,
+    dictionary: ChargedString,
     /// End offset of each term's key in `dictionary`.
     term_ends: Charged<u32>,
     /// Per-term offsets into `deltas`; one more than terms.
@@ -107,7 +107,7 @@ impl Postings {
         let mut lengths = Charged::with_capacity(rows, work, ChargeKind::Output)?;
         let mut nulls = Charged::with_capacity(rows, work, ChargeKind::Output)?;
         let mut entries = Charged::new(work, ChargeKind::Scratch);
-        let mut keys = Charged::new(work, ChargeKind::Scratch);
+        let mut keys = ChargedString::new(work, ChargeKind::Scratch);
         let mut tokenizer = Tokenizer::new(work);
         for row in 0..rows {
             let Some(text) = column.value(row) else {
@@ -129,16 +129,17 @@ impl Postings {
         drop(tokenizer);
         entries.sort_unstable_by(|a, b| {
             a.key
-                .of(&keys)
-                .cmp(b.key.of(&keys))
+                .of_str(keys.as_str())
+                .cmp(b.key.of_str(keys.as_str()))
                 .then(a.row.cmp(&b.row))
                 .then(a.hit.position.cmp(&b.hit.position))
         });
         let (mut terms, mut postings, mut bytes) = (0, 0, 0);
         for (index, entry) in entries.iter().enumerate() {
             let previous = index.checked_sub(1).map(|before| entries[before]);
-            let new_term =
-                previous.is_none_or(|before| before.key.of(&keys) != entry.key.of(&keys));
+            let new_term = previous.is_none_or(|before| {
+                before.key.of_str(keys.as_str()) != entry.key.of_str(keys.as_str())
+            });
             if new_term {
                 terms += 1;
                 bytes += entry.key.range().len();
@@ -147,9 +148,11 @@ impl Postings {
                 postings += 1;
             }
         }
+        let mut dictionary = ChargedString::new(work, ChargeKind::Output);
+        dictionary.reserve(bytes, work)?;
         let mut index = Self {
             rows: coordinate(rows, "rows")?,
-            dictionary: Charged::with_capacity(bytes, work, ChargeKind::Output)?,
+            dictionary,
             term_ends: Charged::with_capacity(terms, work, ChargeKind::Output)?,
             term_entries: Charged::with_capacity(terms + 1, work, ChargeKind::Output)?,
             deltas: Charged::with_capacity(postings, work, ChargeKind::Output)?,
@@ -164,8 +167,9 @@ impl Postings {
         let mut first_row: Option<u32> = None;
         for (at, entry) in entries.iter().enumerate() {
             let previous = at.checked_sub(1).map(|before| entries[before]);
-            let new_term =
-                previous.is_none_or(|before| before.key.of(&keys) != entry.key.of(&keys));
+            let new_term = previous.is_none_or(|before| {
+                before.key.of_str(keys.as_str()) != entry.key.of_str(keys.as_str())
+            });
             let new_entry = new_term || previous.is_some_and(|before| before.row != entry.row);
             if previous.is_some() && new_entry {
                 index.close_entry(work)?;
@@ -176,7 +180,7 @@ impl Postings {
             if new_term {
                 index
                     .dictionary
-                    .extend_from_slice(entry.key.of(&keys), work)?;
+                    .push_str(entry.key.of_str(keys.as_str()), work)?;
                 let end = coordinate(index.dictionary.len(), "dictionary bytes")?;
                 index.term_ends.push(end, work)?;
                 first_row = None;
@@ -230,19 +234,19 @@ impl Postings {
         self.term_ends.len()
     }
 
-    /// Returns the key of dictionary term `id`.
-    pub(super) fn term_key(&self, id: u32) -> &[u8] {
+    /// Returns the validated UTF-8 key of dictionary term `id`.
+    pub(super) fn term_key(&self, id: u32) -> &str {
         self.key_at(id as usize)
     }
 
     /// Returns the key of the dictionary term at index `id`.
-    fn key_at(&self, id: usize) -> &[u8] {
+    fn key_at(&self, id: usize) -> &str {
         let start = if id == 0 {
             0
         } else {
             self.term_ends[id - 1] as usize
         };
-        &self.dictionary[start..self.term_ends[id] as usize]
+        &self.dictionary.as_str()[start..self.term_ends[id] as usize]
     }
 
     /// Finds the dictionary id of `key`.
@@ -251,7 +255,7 @@ impl Postings {
         let mut high = self.term_count();
         while low < high {
             let middle = low + (high - low) / 2;
-            match self.key_at(middle).cmp(key) {
+            match self.key_at(middle).as_bytes().cmp(key) {
                 std::cmp::Ordering::Less => low = middle + 1,
                 std::cmp::Ordering::Greater => high = middle,
                 std::cmp::Ordering::Equal => return u32::try_from(middle).ok(),

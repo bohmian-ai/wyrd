@@ -3,7 +3,7 @@
 use super::answer::Answer;
 use super::error::SearchError;
 use super::eval::{Evaluator, Keys, Occurrence, Value};
-use super::format::ProbeNeighborhood;
+use super::format::{ProbeNeighborhood, ValidatedKey};
 use super::index::{BLOCK, Cursor, Postings};
 use super::pattern::{PatternDictionary, expand_patterns};
 use super::query::Query;
@@ -88,17 +88,17 @@ impl PatternDictionary for Reads<'_> {
         work.advance(WorkUnit::Terms, 1)?;
         Ok(ProbeNeighborhood {
             left: None,
-            mid: (id, self.postings.term_key(id)),
+            mid: (id, ValidatedKey::Borrowed(self.postings.term_key(id))),
             right: None,
         })
     }
 
-    fn scan_key(&self, id: u32, work: &mut TextWork) -> Result<&[u8], SearchError> {
+    fn scan_key(&self, id: u32, work: &mut TextWork) -> Result<ValidatedKey<'_>, SearchError> {
         if work.room(WorkUnit::Terms) == 0 {
             work.check()?;
         }
         work.advance(WorkUnit::Terms, 1)?;
-        Ok(self.postings.term_key(id))
+        Ok(ValidatedKey::Borrowed(self.postings.term_key(id)))
     }
 
     fn collect_term(

@@ -2050,10 +2050,10 @@ fn variable_length_crc_and_dictionary_key_utf8_observe_cumulative_and_large_canc
     );
 
     let mut key_and_crc_work = TextWork::observed(64 << 20);
-    let key_bytes = long_dict
+    let key_str = long_dict
         .term_key_inner(0, &mut key_and_crc_work)
         .expect("term key inner");
-    assert_eq!(key_bytes, long_term.as_bytes());
+    assert_eq!(key_str.as_str(), long_term.as_str());
     assert_eq!(
         key_and_crc_work
             .observations()

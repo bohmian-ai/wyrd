@@ -277,7 +277,7 @@ impl<'a> ReopenedIdentity<'a> {
         work: &mut IdentityWork,
     ) -> Result<Charged<u32>, IdentityError> {
         work.check()?;
-        let target = self.key_shape.validate_bytes(key)?;
+        let target = self.key_shape.validate_bytes_metered(key, work)?;
         if let Some(vis) = visibility {
             vis.ensure_rows(usize::try_from(self.row_count).unwrap_or(usize::MAX))?;
         }
@@ -344,7 +344,7 @@ impl<'a> ReopenedIdentity<'a> {
         while validated < keys.len() {
             let take = (keys.len() - validated).min(work.room(WorkUnit::Keys));
             for &key in &keys[validated..validated + take] {
-                self.key_shape.validate_bytes(key)?;
+                self.key_shape.validate_bytes_metered(key, work)?;
             }
             validated += take;
             work.advance(WorkUnit::Keys, take)?;
@@ -601,7 +601,7 @@ pub fn exact_lookup_many(
         vis.ensure_rows(resolved.len())?;
     }
     for &key in keys {
-        binding.key_shape().validate_bytes(key)?;
+        binding.key_shape().validate_bytes_metered(key, work)?;
     }
 
     let mut out = Charged::new(work, ChargeKind::Output);

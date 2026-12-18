@@ -30,7 +30,7 @@ impl Tokens for Matcher<'_> {
     /// Records the word under its literal term and every matching pattern.
     fn token(
         &mut self,
-        key: &[u8],
+        key: &str,
         source: Range<usize>,
         position: u32,
         work: &mut TextWork,
@@ -40,7 +40,7 @@ impl Tokens for Matcher<'_> {
             start: coordinate(source.start, "source offsets")?,
             end: coordinate(source.end, "source offsets")?,
         };
-        if let Some(term) = self.query.find(key) {
+        if let Some(term) = self.query.find(key.as_bytes()) {
             self.occurrences.push(
                 Occurrence {
                     row: 0,
@@ -63,7 +63,7 @@ impl Tokens for Matcher<'_> {
                 id
             } else {
                 let start = coordinate(self.bytes.len(), "row key bytes")?;
-                self.bytes.extend_from_slice(key, work)?;
+                self.bytes.extend_from_slice(key.as_bytes(), work)?;
                 let end = coordinate(self.bytes.len(), "row key bytes")?;
                 let id = coordinate(self.spans.len(), "row keys")?;
                 self.spans.push(Span { start, end }, work)?;

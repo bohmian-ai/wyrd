@@ -20,7 +20,7 @@ use std::ops::Range;
 use super::answer::Hit;
 use super::error::SearchError;
 use super::index::BLOCK;
-use super::work::{Charged, TextWork, WorkUnit};
+use super::work::{ChargeKind, Charged, ChargedString, TextWork, WorkUnit};
 
 /// Per-thread observer tracking raw [`DictionaryView::term_key`] slice reads
 /// between consecutive real [`TextWork::check`] polls.
@@ -83,15 +83,52 @@ pub(super) fn observe_dictionary_key_reads_for_test<R>(f: impl FnOnce() -> R) ->
     (result, intervals)
 }
 
+/// Validated UTF-8 dictionary key together with its archive-borrowed byte slice.
+///
+/// Short keys (`<= CRC_CHUNK_BYTES`, i.e., `<= 4 KiB`) validate in one bounded
+/// step and borrow directly from the archive with zero allocation; longer keys
+/// validate and assemble chunk-by-chunk into a [`ChargedString`] so no unbounded
+/// whole-key `std::str::from_utf8` ever runs.
+#[derive(Debug)]
+pub(super) enum ValidatedKey<'a> {
+    /// Short key borrowed zero-copy after single-chunk UTF-8 validation.
+    Borrowed(&'a str),
+    /// Long key validated and assembled in `<= 4 KiB` chunks inside [`ChargedString`]
+    /// while retaining the archive-lifetime slice for downstream posting refs.
+    Chunked {
+        /// Archive-lifetime slice already proved UTF-8 chunk-by-chunk.
+        raw: &'a [u8],
+        /// Chunk-assembled validated UTF-8 text admitted in charged scratch.
+        text: ChargedString,
+    },
+}
+
+impl<'a> ValidatedKey<'a> {
+    /// Borrows the validated UTF-8 text.
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Chunked { text, .. } => text.as_str(),
+        }
+    }
+
+    /// Borrows the key's archive-lifetime byte slice (`'a`).
+    pub(super) fn raw_bytes(&self) -> &'a [u8] {
+        match self {
+            Self::Borrowed(s) => s.as_bytes(),
+            Self::Chunked { raw, .. } => raw,
+        }
+    }
+}
+
 /// Observed `(ordinal, key)` neighborhood returned by one binary-search probe.
-#[derive(Debug, Clone, Copy)]
 pub(super) struct ProbeNeighborhood<'a> {
     /// Immediate left neighbor `(id - 1, key)`, when `id > 0`.
-    pub(super) left: Option<(u32, &'a [u8])>,
+    pub(super) left: Option<(u32, ValidatedKey<'a>)>,
     /// Probed midpoint `(id, key)`.
-    pub(super) mid: (u32, &'a [u8]),
+    pub(super) mid: (u32, ValidatedKey<'a>),
     /// Immediate right neighbor `(id + 1, key)`, when `id + 1 < term_count`.
-    pub(super) right: Option<(u32, &'a [u8])>,
+    pub(super) right: Option<(u32, ValidatedKey<'a>)>,
 }
 
 /// Validates every `(ordinal, key)` pair in `probe` against the nearest
@@ -101,20 +138,20 @@ pub(super) struct ProbeNeighborhood<'a> {
 /// # Errors
 ///
 /// Returns [`SearchError::Corrupt`] if any observed pair contradicts either edge.
-pub(super) fn check_probe_edges<'a>(
-    probe: ProbeNeighborhood<'a>,
-    low_edge: Option<(u32, &'a [u8])>,
-    high_edge: Option<(u32, &'a [u8])>,
+pub(super) fn check_probe_edges(
+    probe: &ProbeNeighborhood<'_>,
+    low_edge: Option<(u32, &str)>,
+    high_edge: Option<(u32, &str)>,
 ) -> Result<(), SearchError> {
-    for (ord, key) in [probe.left, Some(probe.mid), probe.right]
+    for (ord, key) in [probe.left.as_ref(), Some(&probe.mid), probe.right.as_ref()]
         .into_iter()
         .flatten()
     {
         for edge in [low_edge, high_edge].into_iter().flatten() {
             let valid = match ord.cmp(&edge.0) {
-                std::cmp::Ordering::Less => key < edge.1,
-                std::cmp::Ordering::Equal => key == edge.1,
-                std::cmp::Ordering::Greater => key > edge.1,
+                std::cmp::Ordering::Less => key.raw_bytes() < edge.1.as_bytes(),
+                std::cmp::Ordering::Equal => key.raw_bytes() == edge.1.as_bytes(),
+                std::cmp::Ordering::Greater => key.raw_bytes() > edge.1.as_bytes(),
             };
             if !valid {
                 return Err(SearchError::corrupt(
@@ -190,23 +227,45 @@ fn crc32c_chunked(mut crc: u32, payload: &[u8], work: &mut TextWork) -> Result<u
 /// chunks, metering [`WorkUnit::InputBytes`] cumulatively across repeated keys
 /// and long keys.
 ///
+/// Keys within one bounded chunk (`<= 4 KiB`) validate in a single step and
+/// borrow zero-copy; longer keys assemble chunk-by-chunk inside [`ChargedString`]
+/// without any whole-buffer `std::str::from_utf8` call.
+///
 /// # Errors
 ///
-/// Returns [`SearchError::Corrupt`] on invalid UTF-8 and propagates interruptions
+/// Returns [`SearchError::Corrupt`] on invalid UTF-8, [`SearchError::Resource`]
+/// if scratch growth is refused on long keys, and propagates interruptions
 /// observed via [`TextWork::input_room`] / [`TextWork::advance`].
-pub(super) fn validate_utf8_chunked(bytes: &[u8], work: &mut TextWork) -> Result<(), SearchError> {
+pub(super) fn validate_utf8_chunked<'a>(
+    bytes: &'a [u8],
+    work: &mut TextWork,
+) -> Result<ValidatedKey<'a>, SearchError> {
+    if bytes.len() <= CRC_CHUNK_BYTES {
+        let _ = work.input_room(bytes.len())?;
+        let valid = std::str::from_utf8(bytes)
+            .map_err(|_| SearchError::corrupt("dictionary key is not valid UTF-8"))?;
+        work.advance(WorkUnit::InputBytes, bytes.len())?;
+        return Ok(ValidatedKey::Borrowed(valid));
+    }
+    let mut text = ChargedString::new(work, ChargeKind::Scratch);
     let mut at = 0usize;
     while at < bytes.len() {
         let room = work.input_room(4)?.min(CRC_CHUNK_BYTES);
         let end = (at + room).min(bytes.len());
-        let len = match std::str::from_utf8(&bytes[at..end]) {
-            Ok(valid) => valid.len(),
-            Err(err) if err.valid_up_to() > 0 => err.valid_up_to(),
+        let valid_chunk = match std::str::from_utf8(&bytes[at..end]) {
+            Ok(valid) => valid,
+            Err(err) if err.valid_up_to() > 0 => {
+                std::str::from_utf8(&bytes[at..at + err.valid_up_to()])
+                    .expect("prefix up to valid_up_to is valid UTF-8")
+            }
             Err(err) if err.error_len().is_none() && end < bytes.len() => {
                 let scalar_end = (at + 4).min(bytes.len());
                 match std::str::from_utf8(&bytes[at..scalar_end]) {
-                    Ok(valid) => valid.len(),
-                    Err(e2) if e2.valid_up_to() > 0 => e2.valid_up_to(),
+                    Ok(valid) => valid,
+                    Err(e2) if e2.valid_up_to() > 0 => {
+                        std::str::from_utf8(&bytes[at..at + e2.valid_up_to()])
+                            .expect("prefix up to valid_up_to is valid UTF-8")
+                    }
                     Err(_) => {
                         return Err(SearchError::corrupt("dictionary key is not valid UTF-8"));
                     }
@@ -214,10 +273,11 @@ pub(super) fn validate_utf8_chunked(bytes: &[u8], work: &mut TextWork) -> Result
             }
             Err(_) => return Err(SearchError::corrupt("dictionary key is not valid UTF-8")),
         };
-        work.advance(WorkUnit::InputBytes, len)?;
-        at += len;
+        text.push_str(valid_chunk, work)?;
+        work.advance(WorkUnit::InputBytes, valid_chunk.len())?;
+        at += valid_chunk.len();
     }
-    Ok(())
+    Ok(ValidatedKey::Chunked { raw: bytes, text })
 }
 
 /// Computes a domain-separated CRC32C checksum bound to `section`, primary
@@ -1063,7 +1123,7 @@ impl<'a> DictionaryView<'a> {
         &self,
         id: u32,
         work: &mut TextWork,
-    ) -> Result<&'a [u8], SearchError> {
+    ) -> Result<ValidatedKey<'a>, SearchError> {
         let idx = id as usize;
         if idx >= self.term_count as usize {
             return Err(SearchError::corrupt("dictionary term id out of bounds"));
@@ -1085,8 +1145,7 @@ impl<'a> DictionaryView<'a> {
                 obs.current += 1;
             }
         });
-        validate_utf8_chunked(key, work)?;
-        Ok(key)
+        validate_utf8_chunked(key, work)
     }
 
     /// Checks available [`WorkUnit::Terms`] room (polling [`TextWork::check`]
@@ -1102,7 +1161,7 @@ impl<'a> DictionaryView<'a> {
         &self,
         id: u32,
         work: &mut TextWork,
-    ) -> Result<&'a [u8], SearchError> {
+    ) -> Result<ValidatedKey<'a>, SearchError> {
         if work.room(WorkUnit::Terms) == 0 {
             work.check()?;
         }
@@ -1129,7 +1188,7 @@ impl<'a> DictionaryView<'a> {
         let key = self.metered_term_key(id, work)?;
         let left = if id > 0 {
             let left_key = self.metered_term_key(id - 1, work)?;
-            if left_key >= key {
+            if left_key.raw_bytes() >= key.raw_bytes() {
                 return Err(SearchError::corrupt(
                     "dictionary keys are not strictly ascending",
                 ));
@@ -1140,7 +1199,7 @@ impl<'a> DictionaryView<'a> {
         };
         let right = if (id as usize) + 1 < self.term_count as usize {
             let right_key = self.metered_term_key(id + 1, work)?;
-            if key >= right_key {
+            if key.raw_bytes() >= right_key.raw_bytes() {
                 return Err(SearchError::corrupt(
                     "dictionary keys are not strictly ascending",
                 ));
@@ -1170,25 +1229,28 @@ impl<'a> DictionaryView<'a> {
         &self,
         key: &[u8],
         work: &mut TextWork,
-    ) -> Result<Option<(u32, &'a [u8])>, SearchError> {
+    ) -> Result<Option<(u32, ValidatedKey<'a>)>, SearchError> {
         let mut low = 0usize;
         let mut high = self.term_count as usize;
-        let mut low_edge: Option<(u32, &'a [u8])> = None;
-        let mut high_edge: Option<(u32, &'a [u8])> = None;
+        let mut low_edge: Option<(u32, ValidatedKey<'a>)> = None;
+        let mut high_edge: Option<(u32, ValidatedKey<'a>)> = None;
         while low < high {
             let middle = low + (high - low) / 2;
             let id = u32::try_from(middle)
                 .map_err(|_| SearchError::corrupt("dictionary term index overflows u32"))?;
             let probe = self.probe_key(id, work)?;
-            check_probe_edges(probe, low_edge, high_edge)?;
-            let mid_key = probe.mid.1;
-            match mid_key.cmp(key) {
+            check_probe_edges(
+                &probe,
+                low_edge.as_ref().map(|(ord, k)| (*ord, k.as_str())),
+                high_edge.as_ref().map(|(ord, k)| (*ord, k.as_str())),
+            )?;
+            match probe.mid.1.raw_bytes().cmp(key) {
                 std::cmp::Ordering::Less => {
-                    low_edge = probe.right.or(Some(probe.mid));
+                    low_edge = Some(probe.right.unwrap_or(probe.mid));
                     low = middle + 1;
                 }
                 std::cmp::Ordering::Greater => {
-                    high_edge = probe.left.or(Some(probe.mid));
+                    high_edge = Some(probe.left.unwrap_or(probe.mid));
                     high = middle;
                 }
                 std::cmp::Ordering::Equal => return Ok(Some(probe.mid)),

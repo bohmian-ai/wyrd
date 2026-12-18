@@ -778,6 +778,24 @@ impl IdentityWork {
         Ok(())
     }
 
+    /// Reserves up to `4 KiB` within the cumulative `64 KiB` (`65_536`-byte)
+    /// input/CRC budget before calling [`Self::check`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Cancelled`] or [`IdentityError::Deadline`] if
+    /// an interruption check fires.
+    fn input_room(&mut self, min_bytes: usize) -> Result<usize, IdentityError> {
+        const INPUT_CHUNK_BYTES: usize = 4_096;
+        const INPUT_CHECK_LIMIT: usize = 65_536;
+        let mut room = INPUT_CHECK_LIMIT.saturating_sub(self.crc_bytes_since_check);
+        if room < min_bytes {
+            self.check()?;
+            room = INPUT_CHECK_LIMIT;
+        }
+        Ok(room.min(INPUT_CHUNK_BYTES))
+    }
+
     /// Appends `payload` into `crc` in bounded `<= 4 KiB` chunks while tracking
     /// cumulative CRC input bytes across calls on [`IdentityWork`] and polling
     /// cancellation/deadline at the `64 KiB` (`65_536`-byte) boundary.
@@ -791,21 +809,58 @@ impl IdentityWork {
         mut crc: u32,
         payload: &[u8],
     ) -> Result<u32, IdentityError> {
-        const CRC_CHUNK_BYTES: usize = 4_096;
-        const CRC_CHECK_LIMIT: usize = 65_536;
         let mut offset = 0usize;
         while offset < payload.len() {
-            let mut room = CRC_CHECK_LIMIT.saturating_sub(self.crc_bytes_since_check);
-            if room == 0 {
-                self.check()?;
-                room = CRC_CHECK_LIMIT;
-            }
-            let chunk = CRC_CHUNK_BYTES.min(room).min(payload.len() - offset);
+            let room = self.input_room(1)?;
+            let chunk = room.min(payload.len() - offset);
             crc = crc32c::crc32c_append(crc, &payload[offset..offset + chunk]);
             offset += chunk;
             self.crc_bytes_since_check += chunk;
         }
         Ok(crc)
+    }
+
+    /// Validates `bytes` as UTF-8 in `<= 4 KiB` chunks while accumulating input
+    /// bytes against the `64 KiB` (`65_536`-byte) check interval on [`IdentityWork`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Corrupt`] (when `corrupt` is true) or
+    /// [`IdentityError::Invalid`] (when false) on invalid UTF-8, and propagates
+    /// [`IdentityError::Cancelled`] or [`IdentityError::Deadline`] across chunks.
+    pub(super) fn validate_utf8_chunked(
+        &mut self,
+        bytes: &[u8],
+        corrupt: bool,
+    ) -> Result<(), IdentityError> {
+        let bad_utf8 = || {
+            if corrupt {
+                IdentityError::corrupt("directory key is not valid UTF-8")
+            } else {
+                IdentityError::invalid("UTF-8 key is not valid UTF-8")
+            }
+        };
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let room = self.input_room(4)?;
+            let end = (at + room).min(bytes.len());
+            let len = match std::str::from_utf8(&bytes[at..end]) {
+                Ok(valid) => valid.len(),
+                Err(err) if err.valid_up_to() > 0 => err.valid_up_to(),
+                Err(err) if err.error_len().is_none() && end < bytes.len() => {
+                    let scalar_end = (at + 4).min(bytes.len());
+                    match std::str::from_utf8(&bytes[at..scalar_end]) {
+                        Ok(valid) => valid.len(),
+                        Err(e2) if e2.valid_up_to() > 0 => e2.valid_up_to(),
+                        Err(_) => return Err(bad_utf8()),
+                    }
+                }
+                Err(_) => return Err(bad_utf8()),
+            };
+            self.crc_bytes_since_check += len;
+            at += len;
+        }
+        Ok(())
     }
 
     /// Checks cancellation and deadline immediately and resets interval counters.

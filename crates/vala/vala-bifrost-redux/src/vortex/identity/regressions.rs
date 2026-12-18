@@ -11,12 +11,14 @@ use wyrd_tonic::otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue, any
 use wyrd_tonic::otlp::resource::v1::Resource;
 use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span};
 
-use super::format::{DIR_PAGE_KEYS, OwnedIdentityRanges, ROW_IDS_HEADER_BYTES};
+use super::format::{
+    DIR_PAGE_KEYS, OwnedIdentityRanges, ROW_IDS_HEADER_BYTES, compute_dir_page_crc, open_dir_page,
+};
 use super::work::observe_identity_diagnostics_for_test;
 use super::{
     EncodedIdentity, IdentityBinding, IdentityBuildOptions, IdentityError, IdentityWork,
-    ReopenedIdentity, WorkUnit, decode_span_bodies, exact_lookup, span_conversation_id_binding,
-    span_trace_id_binding,
+    ReopenedIdentity, WorkUnit, decode_span_bodies, exact_lookup, exact_lookup_many,
+    span_conversation_id_binding, span_trace_id_binding,
 };
 use crate::oracle::fused::test_support::count_thread_allocation_stats;
 use crate::parquet::writer_properties::BLOOM_FPP;
@@ -1118,4 +1120,146 @@ fn corrupt_directory_offset_table_and_bounded_crc_cancellation() {
         "64 x 1 KiB short hashes hit the 64 KiB CRC check boundary on call 64"
     );
     assert_eq!(short_work.held_bytes(), 0);
+}
+
+/// Verifies that each variable-length directory CRC and UTF-8 helper
+/// (`compute_dir_page_crc`, `DirPageView::key_at`, `KeyShape::validate_bytes_metered`)
+/// cancels via `IdentityWork` when processing inputs past the cancellation threshold
+/// while staying uncanceled on small inputs, alongside public caller paths
+/// (`EncodedIdentity::encode`, `exact_lookup_many`, and `ReopenedIdentity::lookup`).
+///
+/// # Panics
+///
+/// Panics if any helper misses cancellation on a 70 KiB input, cancels on a small
+/// input, or fails uncanceled >64 KiB lookup.
+#[test]
+fn directory_crc_and_utf8_key_validation_cancel_across_64kib_boundary() {
+    let huge_key = "k".repeat(70_000);
+    let binding = span_conversation_id_binding(None).expect("binding");
+    let arr = StringArray::from(vec![huge_key.as_str(), "small_other"]);
+    let batch = RecordBatch::try_from_iter([(binding.column_name(), Arc::new(arr) as ArrayRef)])
+        .expect("batch");
+
+    let mut encode_cancel = IdentityWork::observed(8 << 20);
+    encode_cancel.cancel_at_poll_for_test(1);
+    let encode_err = EncodedIdentity::encode(
+        &batch,
+        &binding,
+        IdentityBuildOptions::default(),
+        &mut encode_cancel,
+    )
+    .expect_err("encode >64 KiB key must cancel on poll 1");
+    assert!(matches!(encode_err, IdentityError::Cancelled { .. }));
+    assert_eq!(encode_cancel.held_bytes(), 0);
+
+    let mut ok_work = IdentityWork::observed(8 << 20);
+    let owned = EncodedIdentity::encode(
+        &batch,
+        &binding,
+        IdentityBuildOptions::default(),
+        &mut ok_work,
+    )
+    .expect("encode ok");
+
+    // 1. Isolate `compute_dir_page_crc` right at its call boundary.
+    let page_body = vec![b'k'; 70_000];
+    let mut crc_cancel = IdentityWork::observed(8 << 20);
+    crc_cancel.cancel_at_poll_for_test(1);
+    let crc_err = compute_dir_page_crc(0, 1, &page_body, &mut crc_cancel)
+        .expect_err("compute_dir_page_crc >64 KiB must cancel at poll 1");
+    assert!(matches!(crc_err, IdentityError::Cancelled { .. }));
+    assert_eq!(crc_cancel.observations().expect("obs").polls, 1);
+
+    let mut crc_ok = IdentityWork::observed(8 << 20);
+    let _crc = compute_dir_page_crc(0, 1, &page_body, &mut crc_ok).expect("crc ok");
+    assert!(crc_ok.observations().expect("obs").polls >= 1);
+
+    let mut crc_small = IdentityWork::observed(8 << 20);
+    crc_small.cancel_at_poll_for_test(1);
+    let _small_crc = compute_dir_page_crc(0, 1, b"k", &mut crc_small).expect("small crc ok");
+
+    // 2. Isolate `DirPageView::key_at` right at its call boundary after opening the page.
+    let detached = owned.as_detached();
+    let mut open_work = IdentityWork::observed(8 << 20);
+    let dir_page = open_dir_page(
+        detached.key_directory,
+        binding.key_shape(),
+        2,
+        1,
+        0,
+        &mut open_work,
+    )
+    .expect("open dir page");
+    let mut key_cancel = IdentityWork::observed(8 << 20);
+    key_cancel.cancel_at_poll_for_test(1);
+    let key_err = dir_page
+        .key_at(0, &mut key_cancel)
+        .expect_err("DirPageView::key_at >64 KiB UTF-8 must cancel at poll 1");
+    assert!(matches!(key_err, IdentityError::Cancelled { .. }));
+    assert_eq!(key_cancel.observations().expect("obs").polls, 1);
+
+    let mut key_ok = IdentityWork::observed(8 << 20);
+    assert_eq!(
+        dir_page.key_at(0, &mut key_ok).expect("key_at ok"),
+        huge_key.as_bytes()
+    );
+    assert!(key_ok.observations().expect("obs").polls >= 1);
+
+    // 3. Isolate `KeyShape::validate_bytes_metered` right at its call boundary AND via public callers.
+    let mut shape_helper_cancel = IdentityWork::observed(8 << 20);
+    shape_helper_cancel.cancel_at_poll_for_test(1);
+    let shape_helper_err = binding
+        .key_shape()
+        .validate_bytes_metered(huge_key.as_bytes(), &mut shape_helper_cancel)
+        .expect_err("validate_bytes_metered >64 KiB UTF-8 must cancel at poll 1");
+    assert!(matches!(shape_helper_err, IdentityError::Cancelled { .. }));
+    assert_eq!(shape_helper_cancel.observations().expect("obs").polls, 1);
+
+    let mut shape_helper_ok = IdentityWork::observed(8 << 20);
+    assert_eq!(
+        binding
+            .key_shape()
+            .validate_bytes_metered(huge_key.as_bytes(), &mut shape_helper_ok)
+            .expect("validate_bytes_metered ok"),
+        huge_key.as_bytes()
+    );
+    assert!(shape_helper_ok.observations().expect("obs").polls >= 1);
+
+    let small_arr = StringArray::from(vec!["small_only"]);
+    let small_batch =
+        RecordBatch::try_from_iter([(binding.column_name(), Arc::new(small_arr) as ArrayRef)])
+            .expect("small batch");
+    let mut shape_cancel = IdentityWork::observed(8 << 20);
+    shape_cancel.cancel_at_poll_for_test(2);
+    let shape_err = exact_lookup_many(
+        &small_batch,
+        &binding,
+        &[huge_key.as_bytes()],
+        None,
+        &mut shape_cancel,
+    )
+    .expect_err("caller UTF-8 key validation >64 KiB must cancel in exact_lookup_many");
+    assert!(matches!(shape_err, IdentityError::Cancelled { .. }));
+    assert_eq!(shape_cancel.held_bytes(), 0);
+
+    let mut lookup_cancel = IdentityWork::observed(8 << 20);
+    let reopened_cancel =
+        ReopenedIdentity::open(detached, &binding, &mut lookup_cancel).expect("open cancel");
+    lookup_cancel.cancel_at_poll_for_test(1);
+    let lookup_err = reopened_cancel
+        .lookup(huge_key.as_bytes(), None, &mut lookup_cancel)
+        .expect_err("caller lookup of 70 KiB UTF-8 key must cancel");
+    assert!(matches!(lookup_err, IdentityError::Cancelled { .. }));
+    assert_eq!(lookup_cancel.held_bytes(), 0);
+
+    let mut lookup_work = IdentityWork::observed(8 << 20);
+    let reopened = ReopenedIdentity::open(detached, &binding, &mut lookup_work).expect("open");
+    let found = reopened
+        .lookup(huge_key.as_bytes(), None, &mut lookup_work)
+        .expect("lookup 70 KiB UTF-8 key succeeds");
+    assert_eq!(&*found, &[0]);
+    drop(found);
+    drop(owned);
+    assert_eq!(ok_work.held_bytes(), 0);
+    assert_eq!(lookup_work.held_bytes(), 0);
 }

@@ -1,4 +1,4 @@
-//! Case 6 acceptance journeys and hot-path complexity controls for occurrence-level
+//! Acceptance journeys and hot-path complexity controls for occurrence-level
 //! restrictions, authorized `FieldStats`, opt-in trace-owner sensitive fields, storage shapes,
 //! sibling identity, strict exclusions, and bounded `WorkUnit::InputBytes` metering.
 
@@ -34,7 +34,7 @@ use crate::vortex::text::{
 /// # Panics
 ///
 /// Panics if OTLP span projection fails, row count mismatches, or any span is rejected.
-fn project_otlp_spans(spans: Vec<wyrd_tonic::otlp::trace::v1::Span>) -> RecordBatch {
+pub(super) fn project_otlp_spans(spans: Vec<wyrd_tonic::otlp::trace::v1::Span>) -> RecordBatch {
     use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans};
     let source = ResourceSpans {
         scope_spans: vec![ScopeSpans {
@@ -56,7 +56,7 @@ fn project_otlp_spans(spans: Vec<wyrd_tonic::otlp::trace::v1::Span>) -> RecordBa
 /// # Panics
 ///
 /// Never panics: constructs an in-memory OTLP string attribute.
-fn kv_str(key: &str, value: &str) -> wyrd_tonic::otlp::common::v1::KeyValue {
+pub(super) fn kv_str(key: &str, value: &str) -> wyrd_tonic::otlp::common::v1::KeyValue {
     use wyrd_tonic::otlp::common::v1::{AnyValue, KeyValue, any_value::Value};
     KeyValue {
         key: key.to_owned(),
@@ -153,7 +153,7 @@ fn kv_map_array(
 /// # Panics
 ///
 /// Never panics: constructs an in-memory OTLP trace span.
-fn otlp_span(
+pub(super) fn otlp_span(
     n: usize,
     attributes: Vec<wyrd_tonic::otlp::common::v1::KeyValue>,
 ) -> wyrd_tonic::otlp::trace::v1::Span {
@@ -169,7 +169,7 @@ fn otlp_span(
     }
 }
 
-/// Proves Case 6 occurrence-level role, part-kind, and visibility restriction plus split
+/// Proves occurrence-level role, part-kind, and visibility restriction plus split
 /// phrase and all-terms cross-part rejection on both exact and reopened posting paths.
 ///
 /// # Panics
@@ -177,7 +177,7 @@ fn otlp_span(
 /// Panics if disallowed/hidden occurrences leak, nested tool responses lose `ToolResponse`
 /// classification, split cross-part clauses match, or exact/reopened/canonical results differ.
 #[test]
-fn case6_occurrence_restrictions_and_cross_part_rejection() {
+fn occurrence_restrictions_and_cross_part_rejection() {
     let token = CancellationToken::new();
     let binding = default_span_history_binding();
 
@@ -334,16 +334,53 @@ fn case6_occurrence_restrictions_and_cross_part_rejection() {
         assert!(observed(&t).postings_read > 0);
     }
 
-    // Exact path on visible-projected region yields identical winner & score.
+    // Exact path on every visible row in the batch yields identical complete winners & scores on
+    // both indexed paths (default and opt-in).
     let visible_region = encode_region_form(
-        &project(&[row(
-            0,
-            Some(history(&[
-                message(Some("user"), vec![text_part("shared target phrase")]),
-                message(Some("assistant"), vec![text_part("shared target phrase")]),
-            ])),
-            None,
-        )]),
+        &project(&[
+            row(
+                0,
+                Some(history(&[
+                    message(Some("user"), vec![text_part("shared target phrase")]),
+                    message(Some("assistant"), vec![text_part("shared target phrase")]),
+                ])),
+                None,
+            ),
+            row(
+                1,
+                Some(history(&[message(
+                    Some("user"),
+                    vec![text_part("shared target phrase")],
+                )])),
+                None,
+            ),
+            row(
+                3,
+                Some(history(&[message(
+                    Some("tool"),
+                    vec![tool_part(serde_json::json!([text_part(
+                        "shared target phrase"
+                    )]))],
+                )])),
+                None,
+            ),
+            row(
+                4,
+                Some(history(&[message(
+                    Some("assistant"),
+                    vec![text_part("splitleft"), text_part("splitright")],
+                )])),
+                None,
+            ),
+            row(
+                5,
+                Some(history(&[message(
+                    Some("assistant"),
+                    vec![text_part("splitleft splitright")],
+                )])),
+                None,
+            ),
+        ]),
         Form::Fallback,
         &token,
     );
@@ -366,6 +403,27 @@ fn case6_occurrence_restrictions_and_cross_part_rejection() {
     assert_eq!(ew[0].role.as_deref(), Some("assistant"));
     assert_eq!(ew[0].message, 1);
     assert_eq!(ew[0].part, 0);
+
+    for idx in [&default_idx, &opt_idx] {
+        let mut h = read_work(&token);
+        let mut t = text_work(64 << 20, &token);
+        let c = idx
+            .search_history(
+                &reopened,
+                &unrelated,
+                Some(&visible),
+                SearchRequest {
+                    field: Field::Input,
+                    roles: &["assistant"],
+                    kinds: &[],
+                    mode: Mode::Rank(Predicate::Phrase("shared target phrase"), &stats),
+                },
+                &mut h,
+                &mut t,
+            )
+            .unwrap();
+        assert_eq!(won(&c), ew);
+    }
 
     // 2. Nested tool_call_response retains ToolResponse classification on exact, default (0 postings),
     // and opt-in (posting reads > 0) paths.
@@ -480,7 +538,7 @@ fn case6_occurrence_restrictions_and_cross_part_rejection() {
     }
 }
 
-/// Proves Case 6 authorized field statistics (`alpha`/`beta`/`gamma`): shared `alpha` is indexed
+/// Proves authorized field statistics (`alpha`/`beta`/`gamma`): shared `alpha` is indexed
 /// once per region while retaining both field memberships, hidden `gamma` and output-only `beta`
 /// never cause `FieldStats` lookups on Input ranking, and missing eligible `alpha` stats fails.
 ///
@@ -489,7 +547,7 @@ fn case6_occurrence_restrictions_and_cross_part_rejection() {
 /// Panics if `beta`/`gamma` trigger missing-stats errors, shared `alpha` duplicates text slots,
 /// or missing eligible stats silently succeeds.
 #[test]
-fn case6_authorized_field_stats_alpha_beta_gamma_without_duplication() {
+fn authorized_field_stats_isolation_without_posting_duplication() {
     let token = CancellationToken::new();
     let binding = default_span_history_binding();
     let msg_alpha = message(Some("user"), vec![text_part("alpha shared")]);
@@ -554,8 +612,9 @@ fn case6_authorized_field_stats_alpha_beta_gamma_without_duplication() {
     assert!(alpha_fields.contains(&(0, super::binding::LogicalField::Input)));
     assert!(alpha_fields.contains(&(0, super::binding::LogicalField::Output)));
 
-    // Input stats with "alpha" ONLY (no "beta", no "gamma").
-    let stats_alpha_only = FieldStats::try_new(1, 2, &[("alpha", 1)]).unwrap();
+    // Input stats with "alpha" ONLY over the authorized visible Input corpus (2 rows, 3 tokens:
+    // row 0 "alpha shared" + row 1 "unrelated").
+    let stats_alpha_only = FieldStats::try_new(2, 3, &[("alpha", 1)]).unwrap();
     let mut rh = read_work(&token);
     let mut rt = text_work(64 << 20, &token);
     let res = idx
@@ -622,7 +681,7 @@ fn case6_authorized_field_stats_alpha_beta_gamma_without_duplication() {
     assert_eq!(won(&ex_res), rw);
 
     // Omitting frequency for eligible "alpha" MUST still fail!
-    let stats_missing_alpha = FieldStats::try_new(1, 2, &[("unrelated", 1)]).unwrap();
+    let stats_missing_alpha = FieldStats::try_new(2, 3, &[("unrelated", 1)]).unwrap();
     let mut mh = read_work(&token);
     let mut mt = text_work(64 << 20, &token);
     let err = idx
@@ -650,7 +709,7 @@ fn case6_authorized_field_stats_alpha_beta_gamma_without_duplication() {
     assert_eq!(mt.held_bytes(), 0);
 }
 
-/// Proves Case 6 opt-in trace-owner sensitive fields (`system_instructions`, `tool_call_arguments`,
+/// Proves opt-in trace-owner sensitive fields (`system_instructions`, `tool_call_arguments`,
 /// standalone & nested `tool_call_result`, `retrieval_documents`), sibling identity & ordinals,
 /// storage shapes (JSON, Native Kvlist, Binary UTF-8), strict exclusions, and coverage checks.
 ///
@@ -659,7 +718,7 @@ fn case6_authorized_field_stats_alpha_beta_gamma_without_duplication() {
 /// Panics if default index contains sensitive postings, exact/reopened differ, sibling identity
 /// swaps, or excluded shapes/external references match.
 #[test]
-fn case6_sensitive_fields_opt_in_shapes_sibling_identity_and_exclusions() {
+fn sensitive_fields_opt_in_shapes_sibling_identity_and_exclusions() {
     use wyrd_spec::vala::trace::attributes::{
         GEN_AI_RETRIEVAL_DOCUMENTS, GEN_AI_SYSTEM_INSTRUCTIONS, GEN_AI_TOOL_CALL_ARGUMENTS,
         GEN_AI_TOOL_CALL_RESULT,
@@ -1336,7 +1395,7 @@ fn case6_sensitive_fields_opt_in_shapes_sibling_identity_and_exclusions() {
     }
 }
 
-/// Proves Case 6 hot-path complexity controls: growing unrelated sensitive content performs zero
+/// Proves hot-path complexity controls for sensitive fields: growing unrelated sensitive content performs zero
 /// sensitive work during `open()` and covered Input search, `WorkUnit::InputBytes` stays bounded
 /// (`<= 64 KiB`) across large leading Unicode whitespace and skipped strings, refused optional
 /// encode preserves exact parity and zero leaks, and corruption/cancellation/disabled diagnostics
@@ -1347,7 +1406,7 @@ fn case6_sensitive_fields_opt_in_shapes_sibling_identity_and_exclusions() {
 /// Panics if `open()` allocates, `WorkUnit::InputBytes` exceeds `65_536`, corruption/refusal
 /// leaks reservations, or disabled diagnostics record updates.
 #[test]
-fn case6_complexity_controls_metering_corruption_and_refusal() {
+fn sensitive_open_complexity_metering_corruption_and_refusal() {
     use wyrd_spec::vala::trace::attributes::{
         GEN_AI_SYSTEM_INSTRUCTIONS, GEN_AI_TOOL_CALL_ARGUMENTS,
     };
@@ -2352,105 +2411,4 @@ fn shared_table_growth_raw_escape_metering_and_emission_cancellation() {
     ));
     assert_eq!(tw2.held_bytes(), 0);
     assert_eq!(rh2.held_bytes(), 0);
-}
-
-/// Verifies that shared sensitive scope discovery visits only scopes represented in
-/// `sensitive_shared_spans` rather than scanning every ordinary region in the archive.
-///
-/// # Panics
-///
-/// Panics if multi-region growth fails or causes shared-scope discovery to open unrelated ordinary
-/// regions or grow `history_slot_pages` beyond O(represented_scopes * log S).
-#[test]
-fn shared_sensitive_scope_discovery_scales_with_represented_scopes_not_ordinary_regions() {
-    use wyrd_spec::vala::trace::attributes::GEN_AI_TOOL_CALL_ARGUMENTS;
-
-    let token = CancellationToken::new();
-    let binding = default_span_history_binding();
-    let make_row = |i: usize, with_shared: bool| {
-        let mut kvs = vec![kv_str(
-            super::search_controls::INPUT,
-            &history(&[message(
-                Some("user"),
-                vec![text_part(&if with_shared {
-                    format!("sharedscope needle {i:0400}")
-                } else {
-                    format!("ordonly r{i} {i:0400}")
-                })],
-            )]),
-        )];
-        if with_shared {
-            kvs.push(kv_str(
-                GEN_AI_TOOL_CALL_ARGUMENTS,
-                &format!("sharedscope needle {i:0400}"),
-            ));
-        }
-        otlp_span(i, kvs)
-    };
-
-    let probe_batch = project_otlp_spans(vec![make_row(0, true), make_row(1, false)]);
-    let mut probe_hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
-    let _probe = EncodedHistory::encode(&probe_batch, &binding, &mut probe_hw).unwrap();
-    let region_grant = probe_hw.observations().unwrap().peak_bytes + 512;
-
-    let run = |row_count: usize| {
-        let spans: Vec<_> = (0..row_count).map(|i| make_row(i, i == 0)).collect();
-        let batch = project_otlp_spans(spans);
-        let mut enc_hw = HistoryWork::observed_with(region_grant, 64 << 20, token.clone());
-        let arch = EncodedHistory::encode(&batch, &binding, &mut enc_hw)
-            .unwrap()
-            .into_raw_bytes();
-        let mut rh = read_work(&token);
-        let reopened = ReopenedHistory::open(&arch, &binding, &mut rh).unwrap();
-        let unrel = UnrelatedColumns::from_batch_without(&batch, &binding).unwrap();
-        let regions = reopened.region_count();
-        let mut enc_tw = text_work(64 << 20, &token);
-        let wyhx = EncodedHistoryText::encode_with(
-            &reopened,
-            HistoryTextOptIn::all(),
-            &mut rh,
-            &mut enc_tw,
-        )
-        .unwrap()
-        .into_raw_bytes();
-        let idx = ReopenedHistoryTextIndex::open_archive(
-            &wyhx,
-            &binding,
-            reopened.containing_field_id(),
-            &mut enc_tw,
-        )
-        .unwrap();
-        let mut s_tw = text_work(64 << 20, &token);
-        let found = idx
-            .search_history(
-                &reopened,
-                &unrel,
-                None,
-                SearchRequest {
-                    field: Field::ToolCallArguments,
-                    roles: &[],
-                    kinds: &[],
-                    mode: Mode::Filter(Predicate::Token("needle")),
-                },
-                &mut rh,
-                &mut s_tw,
-            )
-            .unwrap();
-        assert_eq!(found.len(), 1);
-        let obs = observed(&s_tw);
-        (
-            regions,
-            obs.history_text_index_opens,
-            obs.history_slot_pages,
-        )
-    };
-
-    let (small_regions, small_opens, small_pages) = run(8);
-    let (large_regions, large_opens, large_pages) = run(128);
-    assert!(small_regions >= 2 && large_regions >= small_regions * 8);
-    assert_eq!(large_opens, small_opens);
-    assert!(
-        large_pages <= small_pages + 2,
-        "shared scope discovery probed too many pages across {large_regions} ordinary regions: small={small_pages}, large={large_pages}"
-    );
 }

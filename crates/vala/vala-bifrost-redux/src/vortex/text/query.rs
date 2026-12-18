@@ -10,7 +10,7 @@ use std::ops::Range;
 use super::analyzer::{Tokenizer, Tokens};
 use super::error::{SearchError, coordinate};
 use super::pattern::{Operands, Pattern, Wild};
-use super::work::{ChargeKind, Charged, TextWork};
+use super::work::{ChargeKind, Charged, ChargedString, TextWork};
 
 /// A lexical predicate over one text field value.
 ///
@@ -70,6 +70,16 @@ impl Span {
     pub(super) const fn range(self) -> Range<usize> {
         self.start as usize..self.end as usize
     }
+
+    /// Returns the spanned substring of `arena`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the span lies outside `arena`; every span is created
+    /// from the arena it indexes.
+    pub(super) fn of_str(self, arena: &str) -> &str {
+        &arena[self.start as usize..self.end as usize]
+    }
 }
 
 /// One compiled predicate node.
@@ -103,8 +113,8 @@ pub(super) enum Node {
 /// Charged arenas literal analysis appends to.
 #[derive(Debug)]
 struct Arenas {
-    /// Literal keys and pattern operand keys.
-    bytes: Charged<u8>,
+    /// Validated UTF-8 literal keys and pattern operand keys.
+    bytes: ChargedString,
     /// Literal term id to key span.
     terms: Charged<Span>,
     /// Term id sequences of list and phrase nodes.
@@ -120,11 +130,11 @@ impl Arenas {
     /// # Errors
     ///
     /// Returns [`SearchError::Resource`] when an arena is refused.
-    fn intern(&mut self, key: &[u8], work: &mut TextWork) -> Result<u32, SearchError> {
+    fn intern(&mut self, key: &str, work: &mut TextWork) -> Result<u32, SearchError> {
         if let Some(id) = self
             .terms
             .iter()
-            .position(|span| span.of(&self.bytes) == key)
+            .position(|span| span.of_str(self.bytes.as_str()) == key)
         {
             return coordinate(id, "query terms");
         }
@@ -140,9 +150,9 @@ impl Arenas {
     ///
     /// Returns [`SearchError::Resource`] when the arena is refused or grows
     /// past `u32` coordinates.
-    fn append(&mut self, key: &[u8], work: &mut TextWork) -> Result<Span, SearchError> {
+    fn append(&mut self, key: &str, work: &mut TextWork) -> Result<Span, SearchError> {
         let start = coordinate(self.bytes.len(), "query bytes")?;
-        self.bytes.extend_from_slice(key, work)?;
+        self.bytes.push_str(key, work)?;
         let end = coordinate(self.bytes.len(), "query bytes")?;
         Ok(Span { start, end })
     }
@@ -165,7 +175,7 @@ impl Tokens for Operand<'_> {
     /// operand key.
     fn token(
         &mut self,
-        key: &[u8],
+        key: &str,
         _source: Range<usize>,
         _position: u32,
         work: &mut TextWork,
@@ -217,7 +227,7 @@ impl Query {
     ) -> Result<Self, SearchError> {
         let mut query = Self {
             arenas: Arenas {
-                bytes: Charged::new(work, ChargeKind::Compile),
+                bytes: ChargedString::new(work, ChargeKind::Compile),
                 terms: Charged::new(work, ChargeKind::Compile),
                 sequences: Charged::new(work, ChargeKind::Compile),
             },
@@ -238,8 +248,8 @@ impl Query {
         let (bytes, spans) = (&query.arenas.bytes, &query.arenas.terms);
         query.order.sort_unstable_by(|a, b| {
             spans[*a as usize]
-                .of(bytes)
-                .cmp(spans[*b as usize].of(bytes))
+                .of_str(bytes.as_str())
+                .cmp(spans[*b as usize].of_str(bytes.as_str()))
         });
         Ok(query)
     }
@@ -330,9 +340,7 @@ impl Query {
                 }
                 let key = self.single(text, tokenizer, work)?;
                 let start = coordinate(self.chars.len(), "fuzzy scalars")?;
-                let text = std::str::from_utf8(key.of(&self.arenas.bytes))
-                    .map_err(|_| SearchError::corrupt("an analyzed key is not UTF-8"))?;
-                for c in text.chars() {
+                for c in key.of_str(self.arenas.bytes.as_str()).chars() {
                     self.chars.push(c, work)?;
                 }
                 let end = coordinate(self.chars.len(), "fuzzy scalars")?;
@@ -506,7 +514,7 @@ impl Query {
 
     /// Returns a literal term's key.
     pub(super) fn term(&self, id: u32) -> &[u8] {
-        self.arenas.terms[id as usize].of(&self.arenas.bytes)
+        self.arenas.terms[id as usize].of(self.arenas.bytes.as_str().as_bytes())
     }
 
     /// Finds the literal term id of `key`.
@@ -525,7 +533,7 @@ impl Query {
     /// Returns the operand arenas patterns read from.
     pub(super) fn operands(&self) -> Operands<'_> {
         Operands {
-            bytes: &self.arenas.bytes,
+            bytes: self.arenas.bytes.as_str().as_bytes(),
             wilds: &self.wilds,
             chars: &self.chars,
         }

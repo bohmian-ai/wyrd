@@ -26,7 +26,7 @@ use super::error::{SearchError, coordinate};
 use super::eval::{DetachedGroup, DetachedRow, DetachedSections, Evaluator};
 use super::format::{
     DictionaryView, LengthsView, NullsView, ProbeNeighborhood, TextIndexHeader, TextIndexRanges,
-    decode_ids_block, decode_u32_varint,
+    ValidatedKey, decode_ids_block, decode_u32_varint,
 };
 use super::index::BLOCK;
 use super::pattern::{PatternDictionary, expand_patterns};
@@ -698,7 +698,7 @@ impl<'a> ReopenedTextIndex<'a> {
             work.record(|probe| &mut probe.dictionary_lookups, 1);
             let key = query.term(term);
             if let Some((term_id, validated_key)) = self.dict.find(key, work)? {
-                collector.collect(term_id, term, validated_key, work)?;
+                collector.collect(term_id, term, validated_key.raw_bytes(), work)?;
             }
         }
         expand_patterns(&mut collector, query, work)?;
@@ -867,7 +867,7 @@ impl PatternDictionary for PostingCollector<'_, '_> {
         self.index.dict.probe_key(id, work)
     }
 
-    fn scan_key(&self, id: u32, work: &mut TextWork) -> Result<&[u8], SearchError> {
+    fn scan_key(&self, id: u32, work: &mut TextWork) -> Result<ValidatedKey<'_>, SearchError> {
         self.index.dict.metered_term_key(id, work)
     }
 
@@ -877,8 +877,8 @@ impl PatternDictionary for PostingCollector<'_, '_> {
         slot: u32,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
-        let key_bytes = self.index.dict.metered_term_key(term, work)?;
-        self.collect(term, slot, key_bytes, work)
+        let key = self.index.dict.metered_term_key(term, work)?;
+        self.collect(term, slot, key.raw_bytes(), work)
     }
 }
 

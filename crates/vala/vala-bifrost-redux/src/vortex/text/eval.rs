@@ -56,7 +56,7 @@ impl<'a> Keys<'a> {
     /// Returns the bytes of key `id`.
     pub(super) fn bytes(&self, id: u32) -> &'a [u8] {
         match self {
-            Self::Dictionary(postings) => postings.term_key(id),
+            Self::Dictionary(postings) => postings.term_key(id).as_bytes(),
             Self::Detached(groups) => groups[id as usize].key_bytes,
             Self::Row { bytes, spans } => spans[id as usize].of(bytes),
         }

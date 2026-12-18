@@ -380,6 +380,20 @@ impl ChargedString {
         self.text.push_str(s);
         Ok(())
     }
+
+    /// Appends one UTF-8 scalar `ch`, charging growth first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when growth is refused.
+    pub(in crate::vortex) fn push(
+        &mut self,
+        ch: char,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        let mut buf = [0_u8; 4];
+        self.push_str(ch.encode_utf8(&mut buf), work)
+    }
 }
 
 impl<T: Copy> Charged<T> {

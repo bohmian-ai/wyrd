@@ -48,7 +48,7 @@ use unicode_normalization::char::{canonical_combining_class, compose, decompose_
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::error::SearchError;
-use super::work::{Charge, ChargeKind, Charged, TextWork, WorkUnit};
+use super::work::{Charge, ChargeKind, Charged, ChargedString, TextWork, WorkUnit};
 
 /// The analyzer revision every key and position belongs to.
 pub const ANALYZER_PROFILE: &str = "wyrd-text-1/unicode-17.0.0";
@@ -246,7 +246,7 @@ pub(super) trait Tokens {
     /// the analysis.
     fn token(
         &mut self,
-        key: &[u8],
+        key: &str,
         source: Range<usize>,
         position: u32,
         work: &mut TextWork,
@@ -547,8 +547,8 @@ impl Marks {
 /// # Errors
 ///
 /// Returns [`SearchError::Resource`] when key growth is refused.
-fn put(key: &mut Charged<u8>, c: char, work: &mut TextWork) -> Result<(), SearchError> {
-    push_char(key, if c == '\u{2019}' { '\'' } else { c }, work)
+fn put(key: &mut ChargedString, c: char, work: &mut TextWork) -> Result<(), SearchError> {
+    key.push(if c == '\u{2019}' { '\'' } else { c }, work)
 }
 
 /// Canonical composition of a decomposed character stream into a key.
@@ -574,7 +574,7 @@ impl Composer {
         &mut self,
         c: char,
         blocked: &mut Charged<char>,
-        key: &mut Charged<u8>,
+        key: &mut ChargedString,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let class = canonical_combining_class(c);
@@ -620,7 +620,7 @@ impl Composer {
     fn flush(
         &mut self,
         blocked: &mut Charged<char>,
-        key: &mut Charged<u8>,
+        key: &mut ChargedString,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         if let Some(starter) = self.composee.take() {
@@ -640,7 +640,7 @@ impl Composer {
 #[derive(Debug)]
 pub(super) struct Tokenizer {
     /// Key of the word being emitted.
-    key: Charged<u8>,
+    key: ChargedString,
     /// Canonical decomposition of a non-ASCII word.
     decomposed: Charged<u8>,
     /// Pending non-starters of the combining sequence being decomposed.
@@ -655,7 +655,7 @@ impl Tokenizer {
     /// Creates scratch that reserves nothing until a word needs it.
     pub(super) fn new(work: &TextWork) -> Self {
         Self {
-            key: Charged::new(work, ChargeKind::Scratch),
+            key: ChargedString::new(work, ChargeKind::Scratch),
             decomposed: Charged::new(work, ChargeKind::Scratch),
             marks: Marks::new(work),
             blocked: Charged::new(work, ChargeKind::Scratch),
@@ -739,14 +739,14 @@ impl Tokenizer {
                     word = Some(at);
                     self.key.clear();
                 }
-                self.key.push(byte.to_ascii_lowercase(), work)?;
+                self.key.push(char::from(byte.to_ascii_lowercase()), work)?;
                 at += 1;
                 continue;
             }
             if let Some(begin) = word {
                 match join(bytes[at - 1], byte, bytes.get(at + 1).copied()) {
                     Join::Yes => {
-                        self.key.push(byte, work)?;
+                        self.key.push(char::from(byte), work)?;
                         at += 1;
                         continue;
                     }
@@ -964,7 +964,7 @@ impl Tokenizer {
         out: &mut impl Tokens,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
-        out.token(&self.key, source, *position, work)?;
+        out.token(self.key.as_str(), source, *position, work)?;
         *position = position
             .checked_add(1)
             .ok_or_else(|| SearchError::invalid("a value has more than u32::MAX words"))?;
@@ -990,7 +990,7 @@ mod tests {
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
     use crate::resources::bounded_memory_pool;
     use crate::vortex::text::error::SearchError;
-    use crate::vortex::text::work::{ChargeKind, Charged, TextWork, WorkUnit};
+    use crate::vortex::text::work::{ChargeKind, Charged, ChargedString, TextWork, WorkUnit};
 
     /// Status C and F mappings of Unicode 17.0.0 `CaseFolding.txt`.
     const CASE_FOLDING: &str = include_str!("casefold-17.0.0.txt");
@@ -1010,13 +1010,12 @@ mod tests {
         /// Copies the word.
         fn token(
             &mut self,
-            key: &[u8],
+            key: &str,
             source: Range<usize>,
             position: u32,
             _work: &mut TextWork,
         ) -> Result<(), SearchError> {
-            let key = String::from_utf8(key.to_vec()).expect("analyzer keys are UTF-8");
-            self.0.push((key, source, position));
+            self.0.push((key.to_owned(), source, position));
             Ok(())
         }
     }
@@ -1225,12 +1224,16 @@ mod tests {
         /// Compares the word with the expected key and keeps its range.
         fn token(
             &mut self,
-            key: &[u8],
+            key: &str,
             source: Range<usize>,
             _position: u32,
             _work: &mut TextWork,
         ) -> Result<(), SearchError> {
-            assert!(key == self.key, "unexpected key of {} bytes", key.len());
+            assert!(
+                key.as_bytes() == self.key,
+                "unexpected key of {} bytes",
+                key.len()
+            );
             self.words += 1;
             self.source = source;
             Ok(())
@@ -1327,7 +1330,7 @@ mod tests {
         let text = format!("a{}", "\u{301}".repeat(limit));
         let mut composer = Composer::default();
         let mut blocked = Charged::new(&work, ChargeKind::Scratch);
-        let mut key = Charged::new(&work, ChargeKind::Scratch);
+        let mut key = ChargedString::new(&work, ChargeKind::Scratch);
         for c in text.chars() {
             composer
                 .push(c, &mut blocked, &mut key, &mut work)
@@ -1338,7 +1341,7 @@ mod tests {
             .flush(&mut blocked, &mut key, &mut work)
             .expect("flush");
         assert!(work.observations().expect("probe").polls - before >= 1);
-        assert_eq!(&key[..], text.nfc().collect::<String>().as_bytes());
+        assert_eq!(key.as_str(), text.nfc().collect::<String>());
     }
 
     /// Interrupts the analysis of `text` after its first input unit, by
@@ -1405,7 +1408,7 @@ mod tests {
             /// Records the checks run before each word arrives.
             fn token(
                 &mut self,
-                _key: &[u8],
+                _key: &str,
                 _source: Range<usize>,
                 _position: u32,
                 work: &mut TextWork,

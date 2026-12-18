@@ -433,19 +433,22 @@ fn compute_dir_page_crc_prefix(
     Ok(crc32c::crc32c_append(crc, &keys_u32.to_le_bytes()))
 }
 
-/// Computes the page- and section-bound CRC32C for a key directory page.
+/// Computes the page- and section-bound CRC32C for a key directory page,
+/// metering variable-length `page_body` cumulatively through `work`.
 ///
 /// # Errors
 ///
 /// Returns [`IdentityError::Invalid`] when `page_idx` or `page_key_count`
-/// overflows `u32`.
-fn compute_dir_page_crc(
+/// overflows `u32`, or [`IdentityError::Cancelled`] / [`IdentityError::Deadline`]
+/// when observed during chunked CRC hashing.
+pub(super) fn compute_dir_page_crc(
     page_idx: usize,
     page_key_count: usize,
     page_body: &[u8],
+    work: &mut IdentityWork,
 ) -> Result<u32, IdentityError> {
     let crc = compute_dir_page_crc_prefix(page_idx, page_key_count)?;
-    Ok(crc32c::crc32c_append(crc, page_body))
+    work.hash_crc32c_chunked(crc, page_body)
 }
 
 /// Computes the page- and section-bound CRC32C for one Bloom page.
@@ -613,7 +616,7 @@ fn encode_key_directory(
             }
         }
 
-        let page_crc = compute_dir_page_crc(page_idx, k, &buf[page_body_start..])?;
+        let page_crc = compute_dir_page_crc(page_idx, k, &buf[page_body_start..], work)?;
         buf.extend_from_slice(&page_crc.to_le_bytes(), work)?;
 
         let rel_end = coordinate(buf.len() - pages_base, "key directory page end")?;
@@ -1245,7 +1248,7 @@ pub(super) struct KeyRowSlice {
 
 /// Borrowed view of one lazily validated key directory page.
 #[derive(Clone, Copy, Debug)]
-struct DirPageView<'a> {
+pub(super) struct DirPageView<'a> {
     /// Page body bytes (everything before the trailing 4-byte page CRC32C).
     body: &'a [u8],
     /// Number of distinct keys in this page (`1..=DIR_PAGE_KEYS`).
@@ -1283,12 +1286,18 @@ impl<'a> DirPageView<'a> {
         u32_le(self.body, crcs_base + local_idx * 4)
     }
 
-    /// Reads key bytes at `local_idx`, validating offsets and UTF-8 validity.
+    /// Reads key bytes at `local_idx`, validating offsets and metering UTF-8
+    /// validation cumulatively against `work`.
     ///
     /// # Errors
     ///
-    /// Returns [`IdentityError::Corrupt`] when offsets or UTF-8 bytes are invalid.
-    fn key_at(self, local_idx: usize) -> Result<&'a [u8], IdentityError> {
+    /// Returns [`IdentityError::Corrupt`] when offsets or UTF-8 bytes are invalid,
+    /// and propagates interruptions observed during UTF-8 metering.
+    pub(super) fn key_at(
+        self,
+        local_idx: usize,
+        work: &mut IdentityWork,
+    ) -> Result<&'a [u8], IdentityError> {
         let payload_base = 4 + self.key_count * 8;
         match self.key_shape {
             KeyShape::FixedBinary(width) => {
@@ -1320,8 +1329,7 @@ impl<'a> DirPageView<'a> {
                     .body
                     .get(arena_base + start..arena_base + end)
                     .ok_or_else(|| IdentityError::corrupt("UTF-8 page key out of bounds"))?;
-                std::str::from_utf8(slice)
-                    .map_err(|_| IdentityError::corrupt("directory key is not valid UTF-8"))?;
+                work.validate_utf8_chunked(slice, true)?;
                 Ok(slice)
             }
         }
@@ -1369,7 +1377,7 @@ impl<'a> DirPageView<'a> {
 ///
 /// Returns [`IdentityError::Corrupt`] if page offsets, bounds, key layout, or
 /// page CRC32C fail validation.
-fn open_dir_page<'a>(
+pub(super) fn open_dir_page<'a>(
     key_directory: &'a [u8],
     key_shape: KeyShape,
     keys_count: usize,
@@ -1517,7 +1525,7 @@ pub(super) fn find_key_row_range(
             mid_p,
             work,
         )?;
-        let first_key = page.key_at(0)?;
+        let first_key = page.key_at(0, work)?;
         work.record(|probe| &mut probe.full_key_comparisons, 1);
         work.advance(WorkUnit::Keys, 1)?;
         match first_key.cmp(target) {
@@ -1542,7 +1550,7 @@ pub(super) fn find_key_row_range(
     let mut high = page.key_count;
     while low < high {
         let mid = low + (high - low) / 2;
-        let candidate = page.key_at(mid)?;
+        let candidate = page.key_at(mid, work)?;
         work.record(|probe| &mut probe.full_key_comparisons, 1);
         work.advance(WorkUnit::Keys, 1)?;
         match candidate.cmp(target) {

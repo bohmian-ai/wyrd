@@ -9,7 +9,7 @@ use std::ops::Range;
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::error::{SearchError, coordinate};
-use super::format::{ProbeNeighborhood, check_probe_edges};
+use super::format::{ProbeNeighborhood, ValidatedKey, check_probe_edges};
 use super::query::{Query, Span};
 use super::work::{Charge, ChargeKind, Charged, TextWork};
 
@@ -292,14 +292,13 @@ impl Matching {
         })
     }
 
-    /// Returns whether `key` matches `pattern`, pattern `id` of the patterns
-    /// this scratch was created for.
+    /// Returns whether validated UTF-8 `key` matches `pattern`, pattern `id` of
+    /// the patterns this scratch was created for.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] when `key` is not UTF-8,
-    /// [`SearchError::Resource`] when fuzzy scratch is refused, and
-    /// interruptions observed while metering fuzzy input bytes.
+    /// Returns [`SearchError::Resource`] when fuzzy scratch is refused and
+    /// propagates interruptions observed while metering fuzzy input bytes.
     ///
     /// # Panics
     ///
@@ -309,35 +308,26 @@ impl Matching {
         &mut self,
         id: usize,
         pattern: &Pattern,
-        key: &[u8],
+        key: &str,
         operands: Operands<'_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
         match pattern {
-            Pattern::Prefix(span) => Ok(key.starts_with(span.of(operands.bytes))),
+            Pattern::Prefix(span) => Ok(key.as_bytes().starts_with(span.of(operands.bytes))),
             Pattern::Regex { .. } => Ok(self.regexes[id]
                 .as_ref()
                 .expect("Matching::new clones every regex of its patterns")
-                .is_match(key)),
-            Pattern::Like(span) => Ok(like(span.of(operands.wilds), text(key)?)),
+                .is_match(key.as_bytes())),
+            Pattern::Like(span) => Ok(like(span.of(operands.wilds), key)),
             Pattern::Fuzzy { chars, distance } => within(
                 chars.of(operands.chars),
-                text(key)?,
+                key,
                 u32::from(*distance),
                 &mut self.row,
                 work,
             ),
         }
     }
-}
-
-/// Reads a stored key as text.
-///
-/// # Errors
-///
-/// Returns [`SearchError::Corrupt`] when `key` is not UTF-8.
-fn text(key: &[u8]) -> Result<&str, SearchError> {
-    std::str::from_utf8(key).map_err(|_| SearchError::corrupt("a stored key is not UTF-8"))
 }
 
 /// Matches whole `text` against wildcard items, backtracking only to the
@@ -476,15 +466,15 @@ pub(super) trait PatternDictionary {
     fn probe_key(&self, id: u32, work: &mut TextWork)
     -> Result<ProbeNeighborhood<'_>, SearchError>;
 
-    /// Returns the key at `id` during sequential expansion, metering the actual
-    /// key access against [`WorkUnit::Terms`](super::work::WorkUnit::Terms).
+    /// Returns the validated UTF-8 key at `id` during sequential expansion,
+    /// metering the actual key access against [`WorkUnit::Terms`](super::work::WorkUnit::Terms).
     ///
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] if the stored key is invalid, plus
     /// interruptions observed at
     /// [`WorkUnit::Terms`](super::work::WorkUnit::Terms) checks.
-    fn scan_key(&self, id: u32, work: &mut TextWork) -> Result<&[u8], SearchError>;
+    fn scan_key(&self, id: u32, work: &mut TextWork) -> Result<ValidatedKey<'_>, SearchError>;
 
     /// Collects all postings of dictionary `term` into `slot`.
     ///
@@ -519,24 +509,27 @@ pub(super) fn bounded_prefix_range(
     let lower_bound = |inclusive_prefix: bool, work: &mut TextWork| -> Result<usize, SearchError> {
         let mut low = 0usize;
         let mut high = dict.term_count();
-        let mut low_edge: Option<(u32, &[u8])> = None;
-        let mut high_edge: Option<(u32, &[u8])> = None;
+        let mut low_edge: Option<(u32, ValidatedKey<'_>)> = None;
+        let mut high_edge: Option<(u32, ValidatedKey<'_>)> = None;
         while low < high {
             let middle = low + (high - low) / 2;
             let id = coordinate(middle, "dictionary terms")?;
             let probe = dict.probe_key(id, work)?;
-            check_probe_edges(probe, low_edge, high_edge)?;
-            let key = probe.mid.1;
+            check_probe_edges(
+                &probe,
+                low_edge.as_ref().map(|(ord, k)| (*ord, k.as_str())),
+                high_edge.as_ref().map(|(ord, k)| (*ord, k.as_str())),
+            )?;
             let below = if inclusive_prefix {
-                key < prefix || key.starts_with(prefix)
+                probe.mid.1.raw_bytes() < prefix || probe.mid.1.raw_bytes().starts_with(prefix)
             } else {
-                key < prefix
+                probe.mid.1.raw_bytes() < prefix
             };
             if below {
-                low_edge = probe.right.or(Some(probe.mid));
+                low_edge = Some(probe.right.unwrap_or(probe.mid));
                 low = middle + 1;
             } else {
-                high_edge = probe.left.or(Some(probe.mid));
+                high_edge = Some(probe.left.unwrap_or(probe.mid));
                 high = middle;
             }
         }
@@ -580,15 +573,15 @@ pub(super) fn expand_patterns(
             while next < range.end && buffer.len() < capacity {
                 let id = coordinate(next, "dictionary terms")?;
                 let key = dict.scan_key(id, work)?;
-                if !prev_key.is_empty() && &prev_key[..] >= key {
+                if !prev_key.is_empty() && &prev_key[..] >= key.raw_bytes() {
                     return Err(SearchError::corrupt(
                         "dictionary keys are not strictly ascending",
                     ));
                 }
                 prev_key.clear();
-                prev_key.extend_from_slice(key, work)?;
+                prev_key.extend_from_slice(key.raw_bytes(), work)?;
                 next += 1;
-                if matching.matches(pattern, compiled, key, query.operands(), work)? {
+                if matching.matches(pattern, compiled, key.as_str(), query.operands(), work)? {
                     buffer.push(id, work)?;
                 }
             }
@@ -777,7 +770,13 @@ mod tests {
                     for key in &keys {
                         let pattern = &patterns[0];
                         matching
-                            .matches(0, pattern, key, NO_OPERANDS, &mut work)
+                            .matches(
+                                0,
+                                pattern,
+                                std::str::from_utf8(key).expect("utf8 key"),
+                                NO_OPERANDS,
+                                &mut work,
+                            )
                             .expect("match");
                     }
                 }
@@ -805,8 +804,7 @@ mod tests {
             let mut work = TextWork::observed(grant);
             let (outcome, matched) = requested(|| {
                 let mut matching = Matching::new(&patterns, &mut work)?;
-                let found =
-                    matching.matches(0, &patterns[0], key.as_bytes(), NO_OPERANDS, &mut work)?;
+                let found = matching.matches(0, &patterns[0], &key, NO_OPERANDS, &mut work)?;
                 Ok::<_, SearchError>((matching, found))
             });
             let probe = work.observations().expect("probe");

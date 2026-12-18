@@ -33,7 +33,7 @@ use super::search::{
 use super::sensitive::{SensitiveScratch, extract_field_occurrences};
 use super::{HistoryError, HistoryWork};
 use crate::vortex::text::{
-    ANALYZER_PROFILE, ChargeKind, Charged, EncodedTextIndex, SearchError, TextWork,
+    ANALYZER_PROFILE, ChargeKind, Charged, ChargedString, EncodedTextIndex, SearchError, TextWork,
 };
 
 /// Converts `val` into `u32`, returning [`SearchError::Invalid`] if it overflows `u32`.
@@ -902,7 +902,7 @@ fn encode_canonical_rows(
     history_work: &mut HistoryWork,
     text_work: &mut TextWork,
 ) -> Result<(), CandidateError> {
-    let mut text_bytes: Charged<u8> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut text_bytes = ChargedString::new(text_work, ChargeKind::Scratch);
     let mut text_spans: Charged<(usize, usize)> = Charged::new(text_work, ChargeKind::Scratch);
     let mut text_table = SlotTable::new(text_work);
     let mut pending: Charged<PendingCanonical> = Charged::new(text_work, ChargeKind::Scratch);
@@ -920,14 +920,14 @@ fn encode_canonical_rows(
                     let hash = bytes_hash(txt.as_bytes());
                     let slot_id = if let Some(existing) = text_table.find(hash, |id| {
                         let span = text_spans[id as usize];
-                        &text_bytes[span.0..span.1] == txt.as_bytes()
+                        &text_bytes.as_str().as_bytes()[span.0..span.1] == txt.as_bytes()
                     }) {
                         existing
                     } else {
                         let slot = to_u32(text_spans.len(), "canonical distinct text count")?;
                         text_table.ensure(text_spans.len(), text_work)?;
                         let start = text_bytes.len();
-                        text_bytes.extend_from_slice(txt.as_bytes(), text_work)?;
+                        text_bytes.push_str(txt, text_work)?;
                         let end = text_bytes.len();
                         text_spans.push((start, end), text_work)?;
                         text_table.insert(hash, slot);
@@ -973,8 +973,7 @@ fn encode_canonical_rows(
     let mut distinct_refs: Charged<&str> =
         Charged::with_capacity(canon_slots, text_work, ChargeKind::Scratch)?;
     for (slot_idx, &(start, end)) in text_spans.iter().enumerate() {
-        let s = std::str::from_utf8(&text_bytes[start..end])
-            .map_err(|_| invalid_search("non-utf8 canonical text"))?;
+        let s = &text_bytes.as_str()[start..end];
         staging.ord_texts.register(
             s,
             CANONICAL_SCOPE_ID,
@@ -1114,7 +1113,7 @@ fn encode_sensitive_rows(
         return Ok(());
     }
 
-    let mut text_bytes: Charged<u8> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut text_bytes = ChargedString::new(text_work, ChargeKind::Scratch);
     let mut text_spans: Charged<(usize, usize)> = Charged::new(text_work, ChargeKind::Scratch);
     let mut text_table = SlotTable::new(text_work);
     let mut shared_refs: Charged<(u32, u32)> = Charged::new(text_work, ChargeKind::Scratch);
@@ -1154,14 +1153,14 @@ fn encode_sensitive_rows(
                     } else {
                         let sid = if let Some(existing) = text_table.find(text_hash, |id| {
                             let span = text_spans[id as usize];
-                            &text_bytes[span.0..span.1] == occ.text.as_bytes()
+                            &text_bytes.as_str().as_bytes()[span.0..span.1] == occ.text.as_bytes()
                         }) {
                             existing
                         } else {
                             let slot = to_u32(text_spans.len(), "sensitive distinct text count")?;
                             text_table.ensure(text_spans.len(), work)?;
                             let start = text_bytes.len();
-                            text_bytes.extend_from_slice(occ.text.as_bytes(), work)?;
+                            text_bytes.push_str(occ.text, work)?;
                             let end = text_bytes.len();
                             text_spans.push((start, end), work)?;
                             text_table.insert(text_hash, slot);
@@ -1209,9 +1208,7 @@ fn encode_sensitive_rows(
     let mut distinct_refs: Charged<&str> =
         Charged::with_capacity(sens_slots, text_work, ChargeKind::Scratch)?;
     for &(start, end) in text_spans.iter() {
-        let s = std::str::from_utf8(&text_bytes[start..end])
-            .map_err(|_| invalid_search("non-utf8 sensitive text"))?;
-        distinct_refs.push(s, text_work)?;
+        distinct_refs.push(&text_bytes.as_str()[start..end], text_work)?;
     }
 
     let mut sens_counts: Charged<u32> =

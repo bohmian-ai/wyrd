@@ -25,7 +25,7 @@ use super::format::{
 #[cfg(test)]
 use super::format::{DictionaryView, PositionsView, decode_ids_block, decode_u32_varint};
 use super::index::{BLOCK, Collector, Entry};
-use super::work::{ChargeKind, Charged, TextWork};
+use super::work::{ChargeKind, Charged, ChargedString, TextWork};
 
 /// Measured layout dimensions computed from sorted analyzed entries before any
 /// output buffer is allocated.
@@ -152,7 +152,7 @@ impl EncodedTextIndex {
         let mut lengths = Charged::with_capacity(rows, work, ChargeKind::Scratch)?;
         let mut nulls = Charged::with_capacity(rows, work, ChargeKind::Scratch)?;
         let mut entries = Charged::new(work, ChargeKind::Scratch);
-        let mut keys = Charged::new(work, ChargeKind::Scratch);
+        let mut keys = ChargedString::new(work, ChargeKind::Scratch);
         let mut tokenizer = Tokenizer::new(work);
         let mut has_nulls = false;
         let mut max_doc_length = 0u32;
@@ -182,8 +182,8 @@ impl EncodedTextIndex {
         work.check()?;
         entries.sort_unstable_by(|a, b| {
             a.key
-                .of(&keys)
-                .cmp(b.key.of(&keys))
+                .of(keys.as_str().as_bytes())
+                .cmp(b.key.of(keys.as_str().as_bytes()))
                 .then(a.row.cmp(&b.row))
                 .then(a.hit.position.cmp(&b.hit.position))
         });
@@ -192,7 +192,7 @@ impl EncodedTextIndex {
             coordinate(rows, "rows")?,
             analyzer.len(),
             &entries,
-            &keys,
+            keys.as_str().as_bytes(),
             max_doc_length,
             has_nulls,
         )?;
@@ -207,7 +207,7 @@ impl EncodedTextIndex {
             nulls: &nulls,
             lengths: &lengths,
             entries: &entries,
-            keys: &keys,
+            keys: keys.as_str().as_bytes(),
         };
         write_archive(&mut out, &layout, &inputs, work)?;
         debug_assert_eq!(out.len(), layout.total_len);

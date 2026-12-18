@@ -2019,6 +2019,13 @@ fn measure_partition_bytes(
 
 /// Opens an [`OwnerRegion`] at `*region_bytes`, backing off down to `floor_bytes`
 /// on `ResourcesExhausted` so tight/unknown pools admit the largest fitting region.
+/// Storage is borrowed from the depot governing `pool`, and `*region_bytes`
+/// reports the size actually opened.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if admission still fails at
+/// `floor_bytes` or after 16 back-offs, and any other open error unchanged.
 fn open_recovery_region(
     label: &'static str,
     plan: &OwnerPlan,
@@ -2026,12 +2033,13 @@ fn open_recovery_region(
     floor_bytes: usize,
     pool: &Arc<dyn MemoryPool>,
 ) -> DataFusionResult<OwnerRegion> {
-    use crate::oracle::memory::TrackedReservation;
+    use crate::oracle::memory::{RegionDepot, TrackedReservation};
 
+    let depot = RegionDepot::governing(pool);
     let mut attempts = 0_usize;
     loop {
         let res = TrackedReservation::new(label, pool);
-        match OwnerRegion::try_open(res, *region_bytes, plan) {
+        match OwnerRegion::try_open_governed(res, *region_bytes, plan, Some(Arc::clone(&depot))) {
             Ok(region) => return Ok(region),
             Err(DataFusionError::ResourcesExhausted(msg))
                 if attempts < 16 && *region_bytes > floor_bytes =>

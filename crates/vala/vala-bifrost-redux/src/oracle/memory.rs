@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{
@@ -280,8 +280,12 @@ pub struct RegionDepotStats {
     pub misses_by_class: [u64; REGION_CLASSES],
     /// Cumulative backing capacity bytes returned and retained in the depot.
     pub returned_bytes: u64,
-    /// Total parked buffers evicted by LRU, trim, or failed admission.
+    /// Total parked buffers evicted by LRU or trim, plus returns refused
+    /// because the depot is retired or the buffer exceeds an ungoverned cap.
     pub evictions: u64,
+    /// Total returns refused by governed pool pressure: the half-pool budget
+    /// or the depot reservation declined their charge.
+    pub pressure_rejections: u64,
     /// Total [`RegionDepot::trim_to`] / [`RegionDepot::trim`] calls.
     pub trims: u64,
     /// Cumulative bytes admitted onto the depot's governed reservation.
@@ -346,8 +350,11 @@ pub struct RegionDepot {
     returned_bytes: AtomicU64,
     /// Cumulative bytes admitted onto the depot's governed pool reservation.
     reservation_growth_bytes: AtomicU64,
-    /// Count of parked buffers evicted by global LRU or trim.
+    /// Count of parked buffers evicted by global LRU or trim, plus returns
+    /// refused by retirement or an ungoverned cap.
     evictions: AtomicU64,
+    /// Count of returns refused by governed pool pressure.
+    pressure_rejections: AtomicU64,
     /// Count of [`Self::trim_to`] / [`Self::trim`] calls.
     trims: AtomicU64,
     /// High-water mark of governed pool `reserved()` bytes observed through
@@ -403,6 +410,7 @@ impl RegionDepot {
             returned_bytes: AtomicU64::new(0),
             reservation_growth_bytes: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            pressure_rejections: AtomicU64::new(0),
             trims: AtomicU64::new(0),
             peak_reserved: AtomicUsize::new(0),
             #[cfg(test)]
@@ -545,6 +553,13 @@ impl RegionDepot {
         self.evictions.load(AtomicOrdering::Relaxed)
     }
 
+    /// Returns the number of returns refused by governed pool pressure.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn pressure_rejections(&self) -> u64 {
+        self.pressure_rejections.load(AtomicOrdering::Relaxed)
+    }
+
     /// Returns the number of [`Self::trim_to`] / [`Self::trim`] operations.
     #[inline]
     #[must_use]
@@ -627,6 +642,7 @@ impl RegionDepot {
             }),
             returned_bytes: self.returned_bytes(),
             evictions: self.evictions(),
+            pressure_rejections: self.pressure_rejections(),
             trims: self.trims(),
             reservation_growth_bytes: self.reservation_growth_bytes(),
             parked_bytes: self.parked_bytes(),
@@ -930,60 +946,75 @@ impl RegionDepot {
         Ok(Vec::with_capacity(want))
     }
 
-    /// Checks governed half-pool budget and charges `incoming_bytes` to the
-    /// depot's reservation under lock, evicting oldest entries if needed.
+    /// Admits `incoming_bytes` for parking under lock, evicting oldest
+    /// entries if needed, and counts a refusal exactly once: a governed
+    /// budget or charge refusal as a pressure rejection, a retired depot or
+    /// an over-cap ungoverned return as an eviction.
     ///
-    /// Returns `false` if the incoming buffer cannot be parked (unrecoverably
-    /// over half the governed pool, exceeds ungoverned `max_bytes`, or the
-    /// depot reservation refuses the charge).
+    /// Returns `false` if the incoming buffer cannot be parked.
     fn admit_park_locked(
         &self,
         state: &mut RegionDepotState,
         incoming_bytes: usize,
         evicted: &mut EvictedBuffers,
     ) -> bool {
-        if state.retired {
-            return false;
-        }
-        let cap = self.governed_capacity();
-        if cap != 0 {
-            let Some(pool) = self.pool.as_ref() else {
-                return false;
-            };
-            let half = cap / 2;
-            let beside = self.beside_bytes.load(AtomicOrdering::Acquire);
-            let mut cur_parked = self.parked_bytes.load(AtomicOrdering::Relaxed);
-            let mut held_after = pool.reserved().saturating_add(incoming_bytes);
-            if held_after.saturating_sub(cur_parked.saturating_add(beside)) > half {
-                return false;
-            }
-            while held_after.saturating_sub(beside) > half {
-                let Some(freed) = self.evict_oldest_one_locked(state, evicted, true) else {
-                    break;
-                };
-                cur_parked = cur_parked.saturating_sub(freed);
-                held_after = pool.reserved().saturating_add(incoming_bytes);
-            }
-            if held_after.saturating_sub(beside) > half {
-                return false;
-            }
-            if let Some(res) = &mut state.reservation {
-                if res.try_grow(incoming_bytes).is_err() {
-                    return false;
-                }
-                self.reservation_growth_bytes.fetch_add(
-                    u64::try_from(incoming_bytes).unwrap_or(u64::MAX),
-                    AtomicOrdering::Relaxed,
-                );
-            }
-            true
-        } else {
-            if incoming_bytes > self.max_bytes {
-                return false;
-            }
+        let governed = self.governed_capacity() != 0;
+        if state.retired || (!governed && incoming_bytes > self.max_bytes) {
+            self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+            false
+        } else if !governed {
             self.evict_to_fit_locked(state, incoming_bytes, evicted);
             true
+        } else if self.admit_governed_locked(state, incoming_bytes, evicted) {
+            true
+        } else {
+            self.pressure_rejections
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            false
         }
+    }
+
+    /// Checks the governed half-pool budget and charges `incoming_bytes` to
+    /// the depot's reservation, evicting oldest entries if needed.
+    ///
+    /// Returns `false` if the buffer stays unrecoverably over half the
+    /// governed pool or the depot reservation refuses the charge.
+    fn admit_governed_locked(
+        &self,
+        state: &mut RegionDepotState,
+        incoming_bytes: usize,
+        evicted: &mut EvictedBuffers,
+    ) -> bool {
+        let Some(pool) = self.pool.as_ref() else {
+            return false;
+        };
+        let half = self.governed_capacity() / 2;
+        let beside = self.beside_bytes.load(AtomicOrdering::Acquire);
+        let mut cur_parked = self.parked_bytes.load(AtomicOrdering::Relaxed);
+        let mut held_after = pool.reserved().saturating_add(incoming_bytes);
+        if held_after.saturating_sub(cur_parked.saturating_add(beside)) > half {
+            return false;
+        }
+        while held_after.saturating_sub(beside) > half {
+            let Some(freed) = self.evict_oldest_one_locked(state, evicted, true) else {
+                break;
+            };
+            cur_parked = cur_parked.saturating_sub(freed);
+            held_after = pool.reserved().saturating_add(incoming_bytes);
+        }
+        if held_after.saturating_sub(beside) > half {
+            return false;
+        }
+        if let Some(res) = &mut state.reservation {
+            if res.try_grow(incoming_bytes).is_err() {
+                return false;
+            }
+            self.reservation_growth_bytes.fetch_add(
+                u64::try_from(incoming_bytes).unwrap_or(u64::MAX),
+                AtomicOrdering::Relaxed,
+            );
+        }
+        true
     }
 
     /// Enforces the governed soft retention cap (`C / 6`) after inserting a
@@ -1021,7 +1052,7 @@ impl RegionDepot {
     /// Never undercharges a retained `Vec<u8>`: if `buf.capacity() > fitted_bytes`,
     /// the oversized allocation is dropped immediately (counting one eviction)
     /// rather than parked under a smaller charge.
-    pub fn put_fitted(&self, mut buf: Vec<u8>, fitted_bytes: usize) {
+    pub fn put_fitted(&self, buf: Vec<u8>, fitted_bytes: usize) {
         let cap = buf.capacity();
         if cap < REGION_MIN || fitted_bytes < REGION_MIN {
             return;
@@ -1030,30 +1061,7 @@ impl RegionDepot {
             self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
             return;
         }
-        let class = Self::park_class_of(cap);
-        buf.clear();
-        let mut evicted = EvictedBuffers::default();
-        #[cfg(test)]
-        reservation_counters::note_lock_acquire();
-        let parked = if let Ok(mut state) = self.state.lock()
-            && self.admit_park_locked(&mut state, cap, &mut evicted)
-        {
-            state.push_byte_buf(class, buf, cap);
-            self.parked_bytes.fetch_add(cap, AtomicOrdering::Relaxed);
-            self.returned_bytes.fetch_add(
-                u64::try_from(cap).unwrap_or(u64::MAX),
-                AtomicOrdering::Relaxed,
-            );
-            self.entries.fetch_add(1, AtomicOrdering::Release);
-            self.enforce_soft_cap_locked(&mut state, &mut evicted);
-            true
-        } else {
-            false
-        };
-        if !parked {
-            self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        drop(evicted);
+        self.put_byte_vecs(std::iter::once(buf));
     }
 
     /// Evicts oldest parked entries across all classes until
@@ -1436,19 +1444,18 @@ impl RegionDepot {
 
     /// Attempts to admit a parked initialized or aligned `Vec<u64>` matching
     /// `[min_elems * 8, cover_max]` into `reservation` before releasing the
-    /// depot's charge, falling back cleanly on oversized OOM races.
+    /// depot's charge. A refused hit releases that charge and retries once, so
+    /// an exact fit is not refused for the overlap; a hit still refused is
+    /// freed, and an oversized one moves on to the aligned buckets.
     ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `reservation` refuses
-    /// an exact-size (`<= target_bytes`) parked hit.
+    /// Returns `None` when nothing parked is admitted.
     fn try_admit_parked_u64(
         &self,
         min_elems: usize,
         target_bytes: usize,
         cover_max: usize,
         reservation: &mut TrackedReservation,
-    ) -> DataFusionResult<Option<Vec<u64>>> {
+    ) -> Option<Vec<u64>> {
         let elem_size = size_of::<u64>();
         for from_init in [true, false] {
             let popped = if from_init {
@@ -1460,25 +1467,25 @@ impl RegionDepot {
                 continue;
             };
             let actual = vec.capacity().saturating_mul(elem_size);
-            if let Err(err) = reservation.sync_exact(actual) {
-                drop(vec);
-                self.release_checkout_charge(charged);
-                if actual <= target_bytes {
-                    return Err(err);
-                }
-                continue;
-            }
+            let admitted = reservation.sync_exact(actual).is_ok();
             self.release_checkout_charge(charged);
-            return Ok(Some(Self::ensure_u64_len(vec, min_elems)));
+            if admitted || reservation.sync_exact(actual).is_ok() {
+                return Some(Self::ensure_u64_len(vec, min_elems));
+            }
+            drop(vec);
+            if actual <= target_bytes {
+                return None;
+            }
         }
-        Ok(None)
+        None
     }
 
     /// Checks out an initialized `Vec<u64>` with `len() >= min_words` (reusing
     /// parked initialized `u64` buffers up to `2x` covering capacity without
     /// full-buffer zeroing, then parked aligned `u64` buffers), admitting full
     /// `capacity() * 8` into `reservation` before releasing depot charge or
-    /// allocating. Callers slice `&mut buf[..min_words]`.
+    /// allocating. A miss whose page-rounded size is refused allocates exactly
+    /// `min_words`. Callers slice `&mut buf[..min_words]`.
     ///
     /// # Errors
     ///
@@ -1507,18 +1514,83 @@ impl RegionDepot {
         let target_bytes = target_elems.saturating_mul(elem_size);
         let cover_max = target_bytes.saturating_mul(2).max(target_bytes);
         if let Some(vec) =
-            self.try_admit_parked_u64(min_words, target_bytes, cover_max, reservation)?
+            self.try_admit_parked_u64(min_words, target_bytes, cover_max, reservation)
         {
             return Ok(vec);
         }
-        reservation.sync_exact(target_bytes)?;
+        let alloc_elems = if reservation.sync_exact(target_bytes).is_ok() {
+            target_elems
+        } else {
+            reservation.sync_exact(min_bytes)?;
+            min_words
+        };
         self.record_miss(want);
-        let vec = Self::alloc_initialized_u64(target_elems, min_words)?;
+        let vec = Self::alloc_initialized_u64(alloc_elems, min_words)?;
         let actual = vec.capacity().saturating_mul(elem_size);
         if actual > reservation.reserved() {
             reservation.sync_exact(actual)?;
         }
         Ok(vec)
+    }
+
+    /// Checks out one empty `Vec<u64>` with `capacity >= words[i]` per entry
+    /// (`0` stays unallocated), reusing parked buffers up to `2x` their
+    /// page-rounded size, then admits `kept_bytes` plus the combined actual
+    /// capacity into `reservation` with one exact sync before releasing the
+    /// depot's charge. A refused covering hit is dropped and the exact
+    /// capacity retried once before declining; allocator slack beyond the
+    /// requested capacity is admitted before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if exact admission is
+    /// refused or allocation fails.
+    pub(crate) fn try_take_u64_vecs_admitting<const N: usize>(
+        &self,
+        words: [usize; N],
+        kept_bytes: usize,
+        reservation: &mut TrackedReservation,
+    ) -> DataFusionResult<[Vec<u64>; N]> {
+        let mut charged = 0;
+        let mut vecs = words.map(|w| {
+            let cover = Self::region_bytes(w.saturating_mul(8)).saturating_mul(2);
+            self.pop_parked_vec_deferred::<u64>(w, cover, false)
+                .map_or_else(Vec::new, |(v, c)| {
+                    charged += c;
+                    v
+                })
+        });
+        let admit = |vecs: &[Vec<u64>; N], res: &mut TrackedReservation| {
+            let zipped = vecs.iter().zip(words);
+            let total = zipped.fold(0, |acc: usize, (v, w)| {
+                acc.saturating_add(v.capacity().max(w))
+            });
+            res.sync_exact(kept_bytes.saturating_add(total.saturating_mul(8)))
+        };
+        let mut admitted = admit(&vecs, reservation);
+        if admitted.is_err() && charged > 0 {
+            vecs = std::array::from_fn(|_| Vec::new());
+            self.release_checkout_charge(core::mem::take(&mut charged));
+            admitted = admit(&vecs, reservation);
+        }
+        self.release_checkout_charge(charged);
+        admitted?;
+        for (vec, w) in vecs
+            .iter_mut()
+            .zip(words)
+            .filter(|(v, w)| v.capacity() < *w)
+        {
+            if w.saturating_mul(8) < REGION_MIN {
+                self.bypasses.fetch_add(1, AtomicOrdering::Relaxed);
+            } else {
+                self.record_miss(w.saturating_mul(8));
+            }
+            vec.try_reserve_exact(w).map_err(|e| {
+                DataFusionError::ResourcesExhausted(format!("depot u64 alloc failed: {e}"))
+            })?;
+        }
+        admit(&vecs, reservation)?;
+        Ok(vecs)
     }
 
     /// Checks out an initialized `Vec<u64>` of length `>= min_elems` within
@@ -1562,43 +1634,29 @@ impl RegionDepot {
     }
 
     /// Parks a batch of initialized `Vec<u64>` buffers without clearing `len`
-    /// under a single depot lock acquisition, dropping evicted or rejected
+    /// under at most one depot lock acquisition taken on the first parkable
+    /// buffer, staging nothing on the heap and dropping evicted or rejected
     /// buffers outside the lock.
     pub(crate) fn put_initialized_u64s(&self, vecs: impl IntoIterator<Item = Vec<u64>>) {
-        let elem_size = size_of::<u64>();
-        let mut staged: Vec<(usize, usize, Vec<u64>)> = Vec::new();
-        for buf in vecs {
-            let cap_bytes = buf.capacity().saturating_mul(elem_size);
+        let mut evicted = EvictedBuffers::default();
+        let mut guard = None;
+        for mut buf in vecs {
+            let cap_bytes = buf.capacity().saturating_mul(size_of::<u64>());
             if cap_bytes < REGION_MIN {
                 continue;
             }
-            staged.push((Self::park_class_of(cap_bytes), cap_bytes, buf));
-        }
-        if staged.is_empty() {
-            return;
-        }
-        let mut evicted = EvictedBuffers::default();
-        #[cfg(test)]
-        reservation_counters::note_lock_acquire();
-        if let Ok(mut state) = self.state.lock() {
-            for (class, cap_bytes, mut buf) in staged {
-                if self.admit_park_locked(&mut state, cap_bytes, &mut evicted) {
-                    state.push_initialized_u64(class, buf);
-                    self.parked_bytes
-                        .fetch_add(cap_bytes, AtomicOrdering::Relaxed);
-                    self.returned_bytes.fetch_add(
-                        u64::try_from(cap_bytes).unwrap_or(u64::MAX),
-                        AtomicOrdering::Relaxed,
-                    );
-                    self.entries.fetch_add(1, AtomicOrdering::Release);
-                    self.enforce_soft_cap_locked(&mut state, &mut evicted);
-                } else {
-                    self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-                    buf.clear();
-                    evicted.push_aligned(ParkedAlignedBuf::U64(buf));
-                }
+            let Some(state) = guard.get_or_insert_with(|| self.lock_state()) else {
+                break;
+            };
+            if self.admit_park_locked(state, cap_bytes, &mut evicted) {
+                state.push_initialized_u64(Self::park_class_of(cap_bytes), buf);
+                self.note_parked_locked(state, cap_bytes, &mut evicted);
+            } else {
+                buf.clear();
+                evicted.push_aligned(ParkedAlignedBuf::U64(buf));
             }
         }
+        drop(guard);
         drop(evicted);
     }
 
@@ -1663,93 +1721,9 @@ impl RegionDepot {
     }
 
     /// Clears `vec` (dropping all elements immediately) and parks its backing
-    /// allocation in its floor size-class alignment bucket (or fallback typed
-    /// bucket) when `cap_bytes` lies in `[REGION_MIN, self.max_bytes]`,
-    /// evicting oldest parked buffers across all classes to stay within budget.
-    pub(crate) fn put_vec<T: Send + 'static>(&self, mut vec: Vec<T>) {
-        let elem_size = size_of::<T>();
-        if elem_size == 0 {
-            return;
-        }
-        if TypeId::of::<T>() == TypeId::of::<u8>() {
-            let mut slot = Some(vec);
-            let buf = (&mut slot as &mut dyn Any)
-                .downcast_mut::<Option<Vec<u8>>>()
-                .expect("TypeId matched u8")
-                .take()
-                .expect("slot populated");
-            self.put(buf);
-            return;
-        }
-        let cap_bytes = vec.capacity().saturating_mul(elem_size);
-        if cap_bytes < REGION_MIN {
-            return;
-        }
-        vec.clear();
-        let mut evicted = EvictedBuffers::default();
-        let parked = match ParkedAlignedBuf::try_from_empty_vec(vec) {
-            Ok(carrier) => {
-                let kind = carrier.kind_index();
-                let actual_bytes = carrier.capacity_bytes();
-                if actual_bytes < REGION_MIN {
-                    return;
-                }
-                let class = Self::park_class_of(actual_bytes);
-                #[cfg(test)]
-                reservation_counters::note_lock_acquire();
-                if let Ok(mut state) = self.state.lock()
-                    && self.admit_park_locked(&mut state, actual_bytes, &mut evicted)
-                {
-                    state.push_aligned_buf(kind, class, carrier);
-                    self.parked_bytes
-                        .fetch_add(actual_bytes, AtomicOrdering::Relaxed);
-                    self.returned_bytes.fetch_add(
-                        u64::try_from(actual_bytes).unwrap_or(u64::MAX),
-                        AtomicOrdering::Relaxed,
-                    );
-                    self.entries.fetch_add(1, AtomicOrdering::Release);
-                    self.enforce_soft_cap_locked(&mut state, &mut evicted);
-                    true
-                } else {
-                    false
-                }
-            }
-            Err(vec) => {
-                let class = Self::park_class_of(cap_bytes);
-                let key = (TypeId::of::<T>(), class);
-                let entry = TypedParkedBuf {
-                    bytes: cap_bytes,
-                    buf: Box::new(vec),
-                };
-                #[cfg(test)]
-                reservation_counters::note_lock_acquire();
-                if let Ok(mut state) = self.state.lock()
-                    && self.admit_park_locked(&mut state, cap_bytes, &mut evicted)
-                {
-                    let stamp = state.next_stamp();
-                    state
-                        .typed_buckets
-                        .entry(key)
-                        .or_default()
-                        .push_back((stamp, entry));
-                    self.parked_bytes
-                        .fetch_add(cap_bytes, AtomicOrdering::Relaxed);
-                    self.returned_bytes.fetch_add(
-                        u64::try_from(cap_bytes).unwrap_or(u64::MAX),
-                        AtomicOrdering::Relaxed,
-                    );
-                    self.entries.fetch_add(1, AtomicOrdering::Release);
-                    self.enforce_soft_cap_locked(&mut state, &mut evicted);
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-        if !parked {
-            self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-        drop(evicted);
+    /// allocation exactly as a one-buffer [`Self::put_vecs`] batch.
+    pub(crate) fn put_vec<T: Send + 'static>(&self, vec: Vec<T>) {
+        self.put_vecs(std::iter::once(vec));
     }
 
     /// Clears and parks a batch of `Vec<T>` buffers whose byte capacities are
@@ -1774,10 +1748,12 @@ impl RegionDepot {
         }
     }
 
-    /// Clears and parks a batch of `Vec<u8>` buffers under a single depot lock
-    /// acquisition, dropping evicted and rejected buffers outside the lock.
+    /// Clears and parks a batch of `Vec<u8>` buffers under at most one depot
+    /// lock acquisition, staging nothing on the heap and dropping evicted and
+    /// rejected buffers outside the lock.
     fn put_byte_vecs<T: Send + 'static>(&self, vecs: impl IntoIterator<Item = Vec<T>>) {
-        let mut staged: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut evicted = EvictedBuffers::default();
+        let mut guard = None;
         for vec in vecs {
             let mut slot = Some(vec);
             let mut buf = (&mut slot as &mut dyn Any)
@@ -1790,142 +1766,119 @@ impl RegionDepot {
                 continue;
             }
             buf.clear();
-            staged.push((cap, buf));
-        }
-        if staged.is_empty() {
-            return;
-        }
-        let mut evicted = EvictedBuffers::default();
-        #[cfg(test)]
-        reservation_counters::note_lock_acquire();
-        if let Ok(mut state) = self.state.lock() {
-            for (cap, buf) in staged {
-                let class = Self::park_class_of(cap);
-                if self.admit_park_locked(&mut state, cap, &mut evicted) {
-                    state.push_byte_buf(class, buf, cap);
-                    self.parked_bytes.fetch_add(cap, AtomicOrdering::Relaxed);
-                    self.returned_bytes.fetch_add(
-                        u64::try_from(cap).unwrap_or(u64::MAX),
-                        AtomicOrdering::Relaxed,
-                    );
-                    self.entries.fetch_add(1, AtomicOrdering::Release);
-                    self.enforce_soft_cap_locked(&mut state, &mut evicted);
-                } else {
-                    self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-                    evicted.push_bytes(buf);
-                }
+            let Some(state) = guard.get_or_insert_with(|| self.lock_state()) else {
+                break;
+            };
+            if self.admit_park_locked(state, cap, &mut evicted) {
+                state.push_byte_buf(Self::park_class_of(cap), buf, cap);
+                self.note_parked_locked(state, cap, &mut evicted);
+            } else {
+                evicted.push_bytes(buf);
             }
         }
+        drop(guard);
         drop(evicted);
     }
 
     /// Clears and parks a batch of non-byte `Vec<T>` buffers into alignment or
-    /// typed buckets under a single depot lock acquisition.
+    /// typed buckets, staging nothing on the heap. Elements are always dropped
+    /// outside the depot lock, so the lock is taken once per batch for
+    /// trivially droppable `T` and once per buffer otherwise.
     fn put_non_byte_vecs<T: Send + 'static>(
         &self,
         elem_size: usize,
         vecs: impl IntoIterator<Item = Vec<T>>,
     ) {
-        let mut staged_aligned: Vec<(usize, usize, ParkedAlignedBuf)> = Vec::new();
-        let mut staged_typed: Vec<(usize, TypedParkedBuf)> = Vec::new();
+        let mut evicted = EvictedBuffers::default();
+        let mut guard = None;
         for mut vec in vecs {
-            let cap_bytes = vec.capacity().saturating_mul(elem_size);
-            if cap_bytes < REGION_MIN {
+            if vec.capacity().saturating_mul(elem_size) < REGION_MIN {
                 continue;
             }
             vec.clear();
+            let Some(state) = guard.get_or_insert_with(|| self.lock_state()) else {
+                break;
+            };
             match ParkedAlignedBuf::try_from_empty_vec(vec) {
-                Ok(carrier) => {
-                    let kind = carrier.kind_index();
-                    let actual_bytes = carrier.capacity_bytes();
-                    if actual_bytes < REGION_MIN {
-                        continue;
-                    }
-                    let class = Self::park_class_of(actual_bytes);
-                    staged_aligned.push((kind, class, carrier));
-                }
-                Err(vec) => {
-                    let class = Self::park_class_of(cap_bytes);
-                    staged_typed.push((
-                        class,
-                        TypedParkedBuf {
-                            bytes: cap_bytes,
-                            buf: Box::new(vec),
-                        },
-                    ));
-                }
+                Ok(carrier) => self.park_aligned_locked(state, carrier, &mut evicted),
+                Err(vec) => self.park_typed_locked(state, vec, &mut evicted),
+            }
+            if std::mem::needs_drop::<T>() {
+                // Release before the next iterator step or destructor can re-enter this depot.
+                guard = None;
             }
         }
-        if staged_aligned.is_empty() && staged_typed.is_empty() {
-            return;
-        }
-        let type_id = TypeId::of::<T>();
-        let mut evicted = EvictedBuffers::default();
-        #[cfg(test)]
-        reservation_counters::note_lock_acquire();
-        if let Ok(mut state) = self.state.lock() {
-            self.park_aligned_batch_locked(&mut state, staged_aligned, &mut evicted);
-            self.park_typed_batch_locked(&mut state, type_id, staged_typed, &mut evicted);
-        }
+        drop(guard);
         drop(evicted);
     }
 
-    /// Inserts staged canonical-alignment carriers under the held depot lock.
-    fn park_aligned_batch_locked(
+    /// Parks one canonical-alignment carrier under the held depot lock, or
+    /// hands it to `evicted` when too small or refused.
+    fn park_aligned_locked(
         &self,
         state: &mut RegionDepotState,
-        staged_aligned: Vec<(usize, usize, ParkedAlignedBuf)>,
+        carrier: ParkedAlignedBuf,
         evicted: &mut EvictedBuffers,
     ) {
-        for (kind, class, carrier) in staged_aligned {
-            let actual_bytes = carrier.capacity_bytes();
-            if self.admit_park_locked(state, actual_bytes, evicted) {
-                state.push_aligned_buf(kind, class, carrier);
-                self.parked_bytes
-                    .fetch_add(actual_bytes, AtomicOrdering::Relaxed);
-                self.returned_bytes.fetch_add(
-                    u64::try_from(actual_bytes).unwrap_or(u64::MAX),
-                    AtomicOrdering::Relaxed,
-                );
-                self.entries.fetch_add(1, AtomicOrdering::Release);
-                self.enforce_soft_cap_locked(state, evicted);
-            } else {
-                self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-                evicted.push_aligned(carrier);
-            }
+        let bytes = carrier.capacity_bytes();
+        if bytes >= REGION_MIN && self.admit_park_locked(state, bytes, evicted) {
+            let kind = carrier.kind_index();
+            state.push_aligned_buf(kind, Self::park_class_of(bytes), carrier);
+            self.note_parked_locked(state, bytes, evicted);
+        } else {
+            evicted.push_aligned(carrier);
         }
     }
 
-    /// Inserts staged fallback typed buffers under the held depot lock.
-    fn park_typed_batch_locked(
+    /// Parks one fallback typed `Vec<T>` under the held depot lock, or hands
+    /// it to `evicted` when refused.
+    fn park_typed_locked<T: Send + 'static>(
         &self,
         state: &mut RegionDepotState,
-        type_id: TypeId,
-        staged_typed: Vec<(usize, TypedParkedBuf)>,
+        vec: Vec<T>,
         evicted: &mut EvictedBuffers,
     ) {
-        for (class, entry) in staged_typed {
-            let cap_bytes = entry.bytes;
-            if self.admit_park_locked(state, cap_bytes, evicted) {
-                let stamp = state.next_stamp();
-                state
-                    .typed_buckets
-                    .entry((type_id, class))
-                    .or_default()
-                    .push_back((stamp, entry));
-                self.parked_bytes
-                    .fetch_add(cap_bytes, AtomicOrdering::Relaxed);
-                self.returned_bytes.fetch_add(
-                    u64::try_from(cap_bytes).unwrap_or(u64::MAX),
-                    AtomicOrdering::Relaxed,
-                );
-                self.entries.fetch_add(1, AtomicOrdering::Release);
-                self.enforce_soft_cap_locked(state, evicted);
-            } else {
-                self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
-                evicted.push_typed(entry.buf);
-            }
+        let bytes = vec.capacity().saturating_mul(size_of::<T>());
+        if self.admit_park_locked(state, bytes, evicted) {
+            let stamp = state.next_stamp();
+            let key = (TypeId::of::<T>(), Self::park_class_of(bytes));
+            let entry = TypedParkedBuf {
+                bytes,
+                buf: Box::new(vec),
+            };
+            state
+                .typed_buckets
+                .entry(key)
+                .or_default()
+                .push_back((stamp, entry));
+            self.note_parked_locked(state, bytes, evicted);
+        } else {
+            evicted.push_typed(Box::new(vec));
         }
+    }
+
+    /// Accounts `bytes` just parked in `state`, then enforces soft retention.
+    fn note_parked_locked(
+        &self,
+        state: &mut RegionDepotState,
+        bytes: usize,
+        evicted: &mut EvictedBuffers,
+    ) {
+        self.parked_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+        self.returned_bytes.fetch_add(
+            u64::try_from(bytes).unwrap_or(u64::MAX),
+            AtomicOrdering::Relaxed,
+        );
+        self.entries.fetch_add(1, AtomicOrdering::Release);
+        self.enforce_soft_cap_locked(state, evicted);
+    }
+
+    /// Locks the parked state, noting the acquisition in tests; `None` when
+    /// the lock is poisoned.
+    fn lock_state(&self) -> Option<MutexGuard<'_, RegionDepotState>> {
+        #[cfg(test)]
+        reservation_counters::note_lock_acquire();
+        self.state.lock().ok()
     }
 
     /// Pops the single globally oldest parked entry across all non-empty queues,

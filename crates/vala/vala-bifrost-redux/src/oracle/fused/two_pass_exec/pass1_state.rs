@@ -902,22 +902,31 @@ impl Pass1PrimBucket {
     }
 }
 
-/// Reusable inline open-addressed `u64` duplicate detector allocated ONCE per
-/// Pass-1 merge worker and reset across L2-sized radix partitions.
+/// Reusable inline open-addressed `u64` duplicate detector borrowed ONCE per
+/// Pass-1 merge worker from the governed [`RegionDepot`] and reset across
+/// L2-sized radix partitions.
 ///
 /// Uses `0` as the empty-slot sentinel and tracks `key == 0` out-of-band via
 /// `zero_state` (`0` = unseen, `1` = seen once, `2` = seen twice / emitted),
-/// while keeping a 1-bit-per-slot `dup_bits` bitmap so keys seen `>= 2` times
+/// while keeping a 1-bit-per-slot duplicate bitmap so keys seen `>= 2` times
 /// are emitted into `admitted` strictly once and unique keys touch only the
-/// inline `keys` slice (1 cache line per probe).
+/// inline key slots (1 cache line per probe). Depot storage may hold stale
+/// words: a partition window is zeroed the first time it reaches past the
+/// zeroed prefix, and afterwards each reset clears only the key and bitmap
+/// ranges the previous partition dirtied. Probes never leave the window.
 struct ReusableU64DupSet {
-    /// Inline open-addressed key slots (`0` = empty sentinel).
-    keys: Vec<u64>,
-    /// 1-bit-per-slot duplicate flag bitmap (touched only on duplicate hits).
-    dup_bits: Vec<u64>,
-    /// Active power-of-two probe window size for the current partition (`<= keys.len()`).
+    /// Key slots `[..slots]` (`0` = empty sentinel) followed by the duplicate
+    /// flag bitmap (touched only on duplicate hits).
+    words: Vec<u64>,
+    /// Power-of-two slot count; the bitmap starts at this word.
+    slots: usize,
+    /// Probe window of the current partition (`<= zeroed_cap`); `0` before
+    /// the first [`Self::reset_for_partition`], which must precede inserts.
     active_cap: usize,
-    /// Bitmask for indexing [`Self::keys`] (`active_cap - 1`).
+    /// Leading slots whose keys and bitmap words are zeroed or dirtied only
+    /// within [`Self::active_cap`]; storage past it may hold stale words.
+    zeroed_cap: usize,
+    /// Bitmask for indexing the active key slots (`active_cap - 1`).
     mask: usize,
     /// Out-of-band state for `key == 0` (`0` = unseen, `1` = seen once, `2` = emitted).
     zero_state: u8,
@@ -925,72 +934,103 @@ struct ReusableU64DupSet {
     distinct_count: usize,
     /// Distinct keys seen `>= 2` times (emitted) in the current partition.
     dup_count: usize,
-    /// `true` when at least one non-zero bit was set in [`Self::dup_bits`] for the current partition.
-    any_dup_in_table: bool,
-    /// `true` once at least one partition has populated [`Self::keys`].
-    dirty: bool,
+    /// Whether the current partition set any bitmap bit; a duplicate zero key
+    /// is tracked out-of-band and leaves it unset.
+    bits_dirty: bool,
 }
 
 impl ReusableU64DupSet {
-    /// Estimates exact heap bytes required for a reusable table of `cap` slots.
+    /// Returns `(slots, words)`: `cap` rounded up to a power of two `>= 16`
+    /// and the key-plus-bitmap words that many slots need.
     #[inline]
     #[must_use]
-    fn estimate_bytes(cap: usize) -> usize {
-        let cap = cap.max(16).next_power_of_two();
-        cap.saturating_mul(size_of::<u64>())
-            .saturating_add(cap.div_ceil(64).saturating_mul(size_of::<u64>()))
+    fn storage_words(cap: usize) -> (usize, usize) {
+        let slots = cap.max(16).next_power_of_two();
+        (slots, slots + slots.div_ceil(64))
     }
 
-    /// Allocates a zero-initialized reusable table with `cap` slots (rounded
-    /// up to a power of two `>= 16`).
+    /// Allocates a zero-initialized table with `cap` slots outside any depot.
+    #[cfg(test)]
     #[must_use]
     fn new(cap: usize) -> Self {
-        let cap = cap.max(16).next_power_of_two();
+        let (slots, words) = Self::storage_words(cap);
+        let mut set = Self::with_storage(vec![0; words], slots);
+        set.zeroed_cap = slots;
+        set
+    }
+
+    /// Borrows initialized storage for `cap` slots from `depot`, admitting its
+    /// actual capacity into `reservation` before the depot releases its charge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admission or
+    /// allocation fails.
+    fn try_take(
+        cap: usize,
+        depot: &RegionDepot,
+        reservation: &mut FusedReservation,
+    ) -> DataFusionResult<Self> {
+        let (slots, words) = Self::storage_words(cap);
+        let storage = depot.try_take_initialized_u64_vec(words, reservation)?;
+        Ok(Self::with_storage(storage, slots))
+    }
+
+    /// Wraps possibly stale `words` (initialized for at least `slots` keys
+    /// plus bitmap) as a table with nothing zeroed yet.
+    fn with_storage(words: Vec<u64>, slots: usize) -> Self {
         Self {
-            keys: vec![0_u64; cap],
-            dup_bits: vec![0_u64; cap.div_ceil(64)],
-            active_cap: cap,
-            mask: cap - 1,
+            words,
+            slots,
+            active_cap: 0,
+            zeroed_cap: 0,
+            mask: 0,
             zero_state: 0,
             distinct_count: 0,
             dup_count: 0,
-            any_dup_in_table: false,
-            dirty: false,
+            bits_dirty: false,
         }
+    }
+
+    /// Releases the backing storage for return to a depot.
+    fn into_storage(self) -> Vec<u64> {
+        self.words
     }
 
     /// Returns exact live heap bytes allocated by this reusable table.
     #[inline]
     #[must_use]
     fn allocated_bytes(&self) -> usize {
-        self.keys
-            .capacity()
-            .saturating_mul(size_of::<u64>())
-            .saturating_add(self.dup_bits.capacity().saturating_mul(size_of::<u64>()))
+        self.words.capacity().saturating_mul(size_of::<u64>())
     }
 
     /// Resets the table for a new partition of `part_len` scattered entries,
-    /// clearing only the active prefix touched by the previous partition and
-    /// sizing the active probe window to `next_power_of_two(2 * part_len)`.
+    /// sizing the probe window to `next_power_of_two(2 * part_len)`: clears
+    /// the key slots (and, after a non-zero duplicate, bitmap words) the previous
+    /// partition dirtied, then zeroes stale storage only where the new window
+    /// first reaches past the zeroed prefix.
     fn reset_for_partition(&mut self, part_len: usize) {
-        if self.dirty {
-            self.keys[..self.active_cap].fill(0);
-            if self.any_dup_in_table {
-                self.dup_bits[..self.active_cap.div_ceil(64)].fill(0);
-            }
-        }
         let next_cap = part_len
             .saturating_mul(2)
             .max(16)
             .next_power_of_two()
-            .min(self.keys.len());
+            .min(self.slots);
+        let (keys, bits) = self.words.split_at_mut(self.slots);
+        keys[..self.active_cap].fill(0);
+        if self.bits_dirty {
+            bits[..self.active_cap.div_ceil(64)].fill(0);
+        }
+        if next_cap > self.zeroed_cap {
+            keys[self.zeroed_cap..next_cap].fill(0);
+            bits[self.zeroed_cap.div_ceil(64)..next_cap.div_ceil(64)].fill(0);
+            self.zeroed_cap = next_cap;
+        }
         self.active_cap = next_cap;
         self.mask = next_cap - 1;
         self.zero_state = 0;
         self.distinct_count = 0;
         self.dup_count = 0;
-        self.any_dup_in_table = false;
-        self.dirty = true;
+        self.bits_dirty = false;
     }
 
     /// Probes and inserts `key` into the active partition window using
@@ -1014,7 +1054,8 @@ impl ReusableU64DupSet {
             };
         }
         let mask = self.mask;
-        let keys = &mut self.keys[..=mask];
+        let (keys, bits) = self.words.split_at_mut(self.slots);
+        let keys = &mut keys[..=mask];
         let mask_u64 = u64::try_from(mask).unwrap_or(u64::MAX);
         let mut slot = usize::try_from(hash_fn(key) & mask_u64).unwrap_or(0);
         loop {
@@ -1027,10 +1068,10 @@ impl ReusableU64DupSet {
             if cur == key {
                 let word_idx = slot >> 6;
                 let bit = 1_u64 << (slot & 63);
-                if (self.dup_bits[word_idx] & bit) == 0 {
-                    self.dup_bits[word_idx] |= bit;
+                if (bits[word_idx] & bit) == 0 {
+                    bits[word_idx] |= bit;
+                    self.bits_dirty = true;
                     self.dup_count += 1;
-                    self.any_dup_in_table = true;
                     return true;
                 }
                 return false;
@@ -1094,8 +1135,9 @@ fn grow_pass1_admitted(
 }
 
 /// Streams one merge worker's assigned L2-sized radix partitions through a
-/// single pre-sized [`ReusableU64DupSet`], emitting only keys seen `>= 2`
-/// times into a compact `Vec<u64>` while polling `cancel` every 4,096 keys.
+/// single pre-sized [`ReusableU64DupSet`] borrowed from and returned to the
+/// governed [`RegionDepot`], emitting only keys seen `>= 2` times into a
+/// compact `Vec<u64>` while polling `cancel` every 4,096 keys.
 ///
 /// # Errors
 ///
@@ -1125,11 +1167,10 @@ fn merge_pass1_u64_buckets(
                 "Pass-1 reusable duplicate table capacity overflow".to_owned(),
             )
         })?;
+    let depot = RegionDepot::governing(pool);
     let mut merge_res = FusedReservation::new("FusedTwoPassTopK::pass1_merge", pool);
-    merge_res.sync_exact(ReusableU64DupSet::estimate_bytes(table_cap))?;
-    let mut dup_set = ReusableU64DupSet::new(table_cap);
+    let mut dup_set = ReusableU64DupSet::try_take(table_cap, &depot, &mut merge_res)?;
     let table_bytes = dup_set.allocated_bytes();
-    merge_res.sync_exact(table_bytes)?;
 
     let mut admitted: Vec<u64> = Vec::new();
     let mut eliminated_rows = 0u64;
@@ -1170,8 +1211,9 @@ fn merge_pass1_u64_buckets(
         eliminated_rows = eliminated_rows.saturating_add(dup_set.eliminated_singletons());
     }
 
-    drop(dup_set);
+    let storage = dup_set.into_storage();
     merge_res.sync_exact(admitted.capacity().saturating_mul(size_of::<u64>()))?;
+    depot.put_initialized_u64_vec(storage);
     Ok(Pass1MergeWorkerOut {
         admitted,
         eliminated_rows,
@@ -2150,5 +2192,55 @@ fn release_temp_decode(
     let target = prev_reserved.saturating_add(scratch_delta);
     if res.reserved() > target {
         let _ = res.sync_exact(target);
+    }
+}
+
+#[cfg(test)]
+mod reusable_dup_set_depot_tests {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    use super::*;
+    use crate::oracle::fused::test_support::count_thread_allocations;
+
+    /// A dup set borrowing depot storage that an earlier execution left full
+    /// of stale keys and duplicate bits reuses it without a fresh allocation,
+    /// and partitions that expand into stale storage, shrink, and re-expand
+    /// see no stale key, duplicate flag, or zero-key state from that execution
+    /// or from the previous partition.
+    #[test]
+    fn reused_depot_storage_never_leaks_stale_keys_or_duplicate_flags() {
+        let (depot, pool) = RegionDepot::for_pool(Arc::new(GreedyMemoryPool::new(64 << 20)));
+        let mut res = FusedReservation::new("dup_set", &pool);
+        let hash = |k: u64| k.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut first = ReusableU64DupSet::try_take(4096, &depot, &mut res).expect("take");
+        first.reset_for_partition(2048);
+        for k in (0..2048_u64).chain(0..2048) {
+            first.insert_with_hash(k, &hash);
+        }
+        assert_eq!(first.dup_count, 2048);
+        let bytes = first.allocated_bytes();
+        let mut storage = first.into_storage();
+        storage.fill(u64::MAX);
+        res.sync_exact(0).expect("release");
+        depot.put_initialized_u64_vec(storage);
+        let allocs = depot.allocs();
+
+        let mut second = ReusableU64DupSet::try_take(4096, &depot, &mut res).expect("reuse");
+        assert_eq!((depot.allocs(), second.allocated_bytes()), (allocs, bytes));
+        assert_eq!(res.reserved(), bytes);
+        for part_len in [16, 2048, 16, 1024] {
+            second.reset_for_partition(part_len);
+            let dups: Vec<bool> = [0, 7, u64::MAX, 7, 0, u64::MAX, 0]
+                .into_iter()
+                .map(|k| second.insert_with_hash(k, &hash))
+                .collect();
+            assert_eq!(dups, [false, false, false, true, true, true, false]);
+            assert_eq!(second.eliminated_singletons(), 0);
+        }
+        let (_, allocs) = count_thread_allocations(|| {
+            depot.put_initialized_u64_vec(second.into_storage());
+            ReusableU64DupSet::try_take(4096, &depot, &mut res).expect("warm")
+        });
+        assert_eq!(allocs, 0, "warm single-buffer return and checkout");
     }
 }

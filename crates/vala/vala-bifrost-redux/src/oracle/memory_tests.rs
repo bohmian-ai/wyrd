@@ -2447,3 +2447,53 @@ fn governed_root_reclaims_parked_buffers_before_refusing_and_drops_to_zero() {
         "dropping the root frees parked buffers"
     );
 }
+
+/// A return the governed half-pool budget refuses counts one pressure
+/// rejection and no eviction, while a retired depot's refusal stays an
+/// eviction.
+#[test]
+fn pressure_rejections_are_counted_apart_from_evictions() {
+    let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 10));
+    let (depot, pool) = RegionDepot::for_pool(raw);
+    let mut held = TrackedReservation::new("held", &pool);
+    held.sync_exact(32 << 10).expect("half the pool");
+    depot.put(Vec::<u8>::with_capacity(8 << 10));
+    assert_eq!((depot.pressure_rejections(), depot.evictions()), (1, 0));
+    drop(held);
+    depot.retire();
+    depot.put(Vec::<u8>::with_capacity(8 << 10));
+    assert_eq!((depot.pressure_rejections(), depot.evictions()), (1, 1));
+    assert_eq!((depot.entries(), pool.reserved()), (0, 0));
+}
+
+/// Pass 1 `u64` checkout admits exact fits after the depot charge, then refuses.
+#[test]
+fn initialized_u64_checkout_admits_exact_fit_and_refuses_overflow() {
+    let (depot, pool) = RegionDepot::for_pool(Arc::new(GreedyMemoryPool::new(8 << 20)));
+    depot.put_initialized_u64_vec(vec![0_u64; 1 << 17]);
+    let mut res: [_; 4] = std::array::from_fn(|_| TrackedReservation::new("pass1", &pool));
+    assert!(res[0].sync_exact((7 << 20) - 4_104).is_ok());
+    let mut take = |words, i: usize| depot.try_take_initialized_u64_vec(words, &mut res[i]);
+    assert!(take(1 << 17, 1).is_ok() && depot.allocs() == 0);
+    assert!(take(513, 2).expect("unrounded fallback").capacity() >= 513);
+    assert!(take(513, 3).is_err() && pool.reserved() == 8 << 20);
+    drop(res);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Undersized-buffer elements batched after a parked buffer drop unlocked.
+#[test]
+fn put_vecs_drops_undersized_elements_outside_the_lock() {
+    /// Asserts the depot lock is free, then re-enters the depot.
+    struct Reenter(Arc<RegionDepot>);
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            assert!(self.0.state.try_lock().is_ok(), "dropped under the lock");
+            self.0.put(Vec::with_capacity(REGION_MIN));
+        }
+    }
+    let (depot, _pool) = RegionDepot::for_pool(Arc::new(GreedyMemoryPool::new(64 << 20)));
+    let undersized = vec![Reenter(Arc::clone(&depot))];
+    depot.put_vecs([Vec::with_capacity(REGION_MIN), undersized]);
+    assert_eq!(depot.entries(), 2);
+}

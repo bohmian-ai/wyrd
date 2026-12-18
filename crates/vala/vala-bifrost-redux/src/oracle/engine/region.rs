@@ -4,9 +4,10 @@
 //! `result` storage and one contiguous body holding `marker`, `dense`,
 //! `table`, and `round2`, both governed by one pre-admitted
 //! [`TrackedReservation`]. It exposes five disjoint slices, splitting the body
-//! with consecutive safe `split_at_mut` calls.
+//! with consecutive safe `split_at_mut` calls. A governed region borrows both
+//! allocations from the query's [`RegionDepot`] and parks them back once the
+//! final borrower, the region or its transferred [`OwnedOutput`], releases them.
 
-#[cfg(test)]
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -23,7 +24,7 @@ use datafusion::execution::memory_pool::MemoryPool;
 
 #[cfg(test)]
 use crate::oracle::memory::RetainedBatches;
-use crate::oracle::memory::TrackedReservation;
+use crate::oracle::memory::{RegionDepot, TrackedReservation};
 
 use super::owner::{DENSE_SPAN_MAX, dense_pays, owner_share};
 use super::topk::{KeyTieCmp, KeyWordOrder};
@@ -1172,6 +1173,9 @@ pub(crate) struct OwnerRegion {
     words: Vec<u64>,
     /// Single query-pool reservation governing both allocations until handoff.
     reservation: TrackedReservation,
+    /// Depot lending both allocations and receiving them back from their final
+    /// borrower; `None` frees them instead.
+    depot: Option<Arc<RegionDepot>>,
     /// Checked slice offsets for both allocations.
     layout: RegionLayout,
     /// Count of leading `table` words already present in [`Self::words`] from a
@@ -1203,82 +1207,114 @@ pub(crate) struct RegionInitCounts {
     /// Zero-initializations of fresh count Top-K candidate scratch words
     /// after a table.
     pub(crate) scratch_inits: usize,
-    /// Reopens that reallocated both allocations to grow.
+    /// Reopens that replaced at least one allocation too small to fit.
     pub(crate) reopen_grows: usize,
     /// Reopens that reused both allocations and their initialized prefixes.
     pub(crate) reopen_reuses: usize,
 }
 
-/// Reserves an exact, empty `Vec<u64>` able to hold `words` without
-/// reallocating.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::ResourcesExhausted`] if fallible allocation fails.
-fn try_reserve_words(words: usize) -> DataFusionResult<Vec<u64>> {
-    let mut vec = Vec::new();
-    vec.try_reserve_exact(words).map_err(|e| {
-        DataFusionError::ResourcesExhausted(format!("owner region allocation failed: {e}"))
-    })?;
-    Ok(vec)
-}
-
-/// Admits `layout.total_words() * 8` bytes into `reservation` once and
-/// reserves exact uninitialized `result` and body storage, returned in that
-/// order, without copying prior contents.
+/// Acquires empty `result` and body storage holding at least `words` each
+/// (`0` leaves that allocation unallocated) and admits `kept_bytes` plus their
+/// combined actual capacity into `reservation` with one exact sync: through
+/// `depot` when governed, otherwise as exact fresh allocations. Allocator
+/// slack beyond the request is admitted before returning.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] on arithmetic overflow,
-/// reservation refusal, fallible allocation failure, or allocator slack
-/// exceeding `reservation`.
-fn alloc_region_storage(
+/// reservation refusal, or fallible allocation failure.
+fn take_region_storage(
+    depot: Option<&RegionDepot>,
+    words: [usize; 2],
+    kept_bytes: usize,
     reservation: &mut TrackedReservation,
-    layout: &RegionLayout,
-) -> DataFusionResult<(Vec<u64>, Vec<u64>)> {
-    let admit_bytes = layout.total_words.checked_mul(8).ok_or_else(overflow_err)?;
-    reservation.try_grow_to(admit_bytes)?;
-    let result = try_reserve_words(layout.result_words)?;
-    let body = try_reserve_words(layout.body_words())?;
-    let actual_cap_bytes = result
-        .capacity()
-        .checked_add(body.capacity())
-        .and_then(|w| w.checked_mul(8))
-        .ok_or_else(overflow_err)?;
-    if actual_cap_bytes > reservation.reserved() {
-        return Err(DataFusionError::ResourcesExhausted(format!(
-            "owner region capacity {actual_cap_bytes} exceeds admitted {}",
-            reservation.reserved()
-        )));
+) -> DataFusionResult<[Vec<u64>; 2]> {
+    if let Some(depot) = depot {
+        return depot.try_take_u64_vecs_admitting(words, kept_bytes, reservation);
     }
-    Ok((result, body))
+    let bytes = words
+        .iter()
+        .try_fold(kept_bytes, |acc, w| acc.checked_add(w.checked_mul(8)?))
+        .ok_or_else(overflow_err)?;
+    reservation.sync_exact(bytes)?;
+    let mut storage = [Vec::new(), Vec::new()];
+    for (vec, w) in storage.iter_mut().zip(words) {
+        vec.try_reserve_exact(w).map_err(|e| {
+            DataFusionError::ResourcesExhausted(format!("owner region allocation failed: {e}"))
+        })?;
+    }
+    let actual_words = storage[0].capacity() + storage[1].capacity();
+    reservation.sync_exact(kept_bytes.saturating_add(actual_words.saturating_mul(8)))?;
+    Ok(storage)
+}
+
+/// Settles `reservation` to zero, then parks `storage` in `depot` (which
+/// charges what it retains) or frees it when ungoverned or refused.
+fn park_region_storage(
+    depot: Option<Arc<RegionDepot>>,
+    reservation: &mut TrackedReservation,
+    storage: [Vec<u64>; 2],
+) {
+    if let Some(depot) = depot {
+        reservation.shrink_up_to(usize::MAX);
+        depot.put_vecs(storage);
+    }
+}
+
+impl Drop for OwnerRegion {
+    /// Returns both allocations to the depot: the region is their final borrower.
+    fn drop(&mut self) {
+        let storage = [
+            core::mem::take(&mut self.result),
+            core::mem::take(&mut self.words),
+        ];
+        park_region_storage(self.depot.take(), &mut self.reservation, storage);
+    }
 }
 
 impl OwnerRegion {
-    /// Validates `plan` for `bytes`, admits the exact allocation once through
-    /// `reservation`, and reserves storage while initializing only the leading
-    /// header words.
+    /// [`Self::try_open_governed`] without a depot: exact fresh storage that
+    /// is freed on release.
     ///
-    /// Rejects unexpected allocator capacity exceeding admitted bytes before
-    /// returning.
+    /// # Errors
+    ///
+    /// As [`Self::try_open_governed`].
+    pub(crate) fn try_open(
+        reservation: TrackedReservation,
+        bytes: usize,
+        plan: &OwnerPlan,
+    ) -> DataFusionResult<Self> {
+        Self::try_open_governed(reservation, bytes, plan, None)
+    }
+
+    /// Validates `plan` for `bytes`, borrows storage from `depot` (fresh on a
+    /// miss), admits its actual capacity once through `reservation`, and
+    /// initializes only the leading header words.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `bytes` fails layout
-    /// bounds, admission is refused, fallible allocation fails, or allocator
-    /// capacity exceeds admission.
-    pub(crate) fn try_open(
+    /// bounds, admission is refused even at exact capacity, or fallible
+    /// allocation fails.
+    pub(crate) fn try_open_governed(
         mut reservation: TrackedReservation,
         bytes: usize,
         plan: &OwnerPlan,
+        depot: Option<Arc<RegionDepot>>,
     ) -> DataFusionResult<Self> {
         let layout = RegionLayout::try_new(bytes, plan)?;
-        let (mut result, words) = alloc_region_storage(&mut reservation, &layout)?;
+        let [mut result, words] = take_region_storage(
+            depot.as_deref(),
+            [layout.result_words, layout.body_words()],
+            0,
+            &mut reservation,
+        )?;
         result.resize((OWNER_HDR_BYTES / 8).min(layout.result_words), 0);
         Ok(Self {
             result,
             words,
             reservation,
+            depot,
             layout,
             table_dirty_words: 0,
             runs_result: matches!(plan.result, ResultForm::Runs),
@@ -1510,9 +1546,11 @@ impl OwnerRegion {
         }
     }
 
-    /// Reopens an existing [`OwnerRegion`] at `bytes` for `plan`, reusing both
-    /// allocations and their initialized prefixes when capacity permits, and
-    /// reallocating both without copying stale data when growth is required.
+    /// Reopens an existing [`OwnerRegion`] at `bytes` for `plan`, reusing each
+    /// allocation and its initialized prefix when its capacity fits, and
+    /// replacing only an allocation that must grow without copying stale data.
+    /// After a replacement the reservation is synced once to the combined
+    /// actual capacity of both allocations.
     ///
     /// Zeroes only the result header and dense marker; every initialized
     /// `table` word is reported dirty through [`Self::take_table_dirty_words`].
@@ -1520,21 +1558,47 @@ impl OwnerRegion {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `bytes` fails layout
-    /// bounds, admission growth is refused, allocation fails, or allocator
-    /// capacity exceeds admission.
+    /// bounds, growth admission is refused even at exact capacity, or
+    /// allocation fails.
     pub(crate) fn try_reopen_reusing(
         mut self,
         bytes: usize,
         plan: &OwnerPlan,
     ) -> DataFusionResult<Self> {
         let new_layout = RegionLayout::try_new(bytes, plan)?;
-        if new_layout.result_words > self.result.capacity()
-            || new_layout.body_words() > self.words.capacity()
-        {
-            // Release stale backing storage before growing so allocation never
-            // copies discarded words via `realloc`.
-            (self.result, self.words) = (Vec::new(), Vec::new());
-            (self.result, self.words) = alloc_region_storage(&mut self.reservation, &new_layout)?;
+        let grow_result = new_layout.result_words > self.result.capacity();
+        let grow_body = new_layout.body_words() > self.words.capacity();
+        if grow_result || grow_body {
+            // Release storage that must grow before acquiring its replacement
+            // so allocation never copies discarded words via `realloc`.
+            if grow_result {
+                self.result = Vec::new();
+            }
+            if grow_body {
+                self.words = Vec::new();
+            }
+            let kept_bytes = (self.result.capacity() + self.words.capacity()) * 8;
+            let want = [
+                if grow_result {
+                    new_layout.result_words
+                } else {
+                    0
+                },
+                if grow_body {
+                    new_layout.body_words()
+                } else {
+                    0
+                },
+            ];
+            let depot = self.depot.as_deref();
+            let [result, words] =
+                take_region_storage(depot, want, kept_bytes, &mut self.reservation)?;
+            if grow_result {
+                self.result = result;
+            }
+            if grow_body {
+                self.words = words;
+            }
             #[cfg(test)]
             {
                 self.init_counts.reopen_grows += 1;
@@ -1597,14 +1661,18 @@ impl OwnerRegion {
             words,
             used_words,
             reservation: out_reservation,
+            body: Vec::new(),
+            depot: None,
         })
     }
 
-    /// Transfers ownership of the `result` allocation and the region's
-    /// unshrunk [`TrackedReservation`] into an [`OwnedOutput`] covering
-    /// `used_words`, releasing the body storage.
+    /// Transfers ownership of the `result` allocation, the body allocation,
+    /// the region's unshrunk [`TrackedReservation`], and its depot into an
+    /// [`OwnedOutput`] covering `used_words`. The output retains the body
+    /// alongside the result, so both stay charged until the output, now their
+    /// final borrower, drops and returns them to the depot or frees them.
     ///
-    /// Never shrinks accounting while the result capacity stays live.
+    /// Never shrinks accounting while either allocation stays live.
     ///
     /// # Errors
     ///
@@ -1612,10 +1680,13 @@ impl OwnerRegion {
     pub(crate) fn into_output(mut self, used_words: usize) -> DataFusionResult<OwnedOutput> {
         self.check_used_words(used_words)?;
         self.ensure_result_words(used_words);
+        let empty = self.reservation.new_empty();
         Ok(OwnedOutput {
-            words: self.result,
+            words: core::mem::take(&mut self.result),
             used_words,
-            reservation: self.reservation,
+            reservation: core::mem::replace(&mut self.reservation, empty),
+            body: core::mem::take(&mut self.words),
+            depot: self.depot.take(),
         })
     }
 
@@ -1643,8 +1714,23 @@ pub(crate) struct OwnedOutput {
     words: Vec<u64>,
     /// Number of valid result words starting at offset `0`.
     used_words: usize,
-    /// Unshrunk reservation matching [`Self::words`] capacity.
+    /// Unshrunk reservation matching [`Self::words`] and [`Self::body`] capacity.
     reservation: TrackedReservation,
+    /// Region body storage kept with its charge until this output releases it.
+    body: Vec<u64>,
+    /// Depot receiving [`Self::words`] and [`Self::body`] on drop; `None` frees.
+    depot: Option<Arc<RegionDepot>>,
+}
+
+impl Drop for OwnedOutput {
+    /// Returns region storage to its depot: the output is its final borrower.
+    fn drop(&mut self) {
+        let storage = [
+            core::mem::take(&mut self.words),
+            core::mem::take(&mut self.body),
+        ];
+        park_region_storage(self.depot.take(), &mut self.reservation, storage);
+    }
 }
 
 /// Zero-copy owner pairing a sliced Arrow [`Buffer`] with its unshrunk
@@ -2055,12 +2141,15 @@ impl OwnedOutput {
     /// consumer drops.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn into_arrow_buffer(self) -> Buffer {
+    pub(crate) fn into_arrow_buffer(mut self) -> Buffer {
         let used_bytes = self.used_words * 8;
-        let sliced = Buffer::from_vec(self.words).slice_with_length(0, used_bytes);
+        self.depot = None;
+        let words = core::mem::take(&mut self.words);
+        let sliced = Buffer::from_vec(words).slice_with_length(0, used_bytes);
+        let empty = self.reservation.new_empty();
         let owner = ChargedOutputBuffer {
             buffer: sliced,
-            _reservation: self.reservation,
+            _reservation: core::mem::replace(&mut self.reservation, empty),
         };
         Buffer::from(bytes::Bytes::from_owner(owner))
     }
@@ -2316,6 +2405,85 @@ mod execution_sizing_tests {
         let c = grown.init_counts();
         assert!(c.dirty_clears > 0 && c.reopen_grows > 0, "{c:?}");
         drop(reusable);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Reopening when only one allocation is too small replaces just that
+    /// one, keeps the fitting allocation, and admits the combined actual
+    /// capacity with one pool call.
+    #[test]
+    fn reopen_replaces_only_the_allocation_that_must_grow() {
+        use crate::oracle::memory::reservation_counters::count_reservation_work;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let plan = test_topk_plan(64);
+        let mut wide = test_topk_plan(4096);
+        wide.result = ResultForm::CountTopK {
+            k: 2048,
+            count_slot: 0,
+        };
+        let exact = |r: &OwnerRegion| (r.result.capacity() + r.words.capacity()) * 8;
+        let region = OwnerRegion::try_open(TrackedReservation::new("one", &pool), 256 << 10, &plan)
+            .expect("open");
+        let result_ptr = region.result.as_ptr();
+        let (region, work) =
+            count_reservation_work(|| region.try_reopen_reusing(1 << 20, &plan).expect("body"));
+        assert_eq!(region.result.as_ptr(), result_ptr, "fitting result kept");
+        assert!(region.words.capacity() >= region.layout.body_words());
+        assert_eq!(region.reserved_bytes(), exact(&region));
+        assert_eq!(work.pool_growth_calls, 1);
+
+        let body_ptr = region.words.as_ptr();
+        let (region, work) =
+            count_reservation_work(|| region.try_reopen_reusing(1 << 20, &wide).expect("result"));
+        assert_eq!(region.words.as_ptr(), body_ptr, "fitting body kept");
+        assert!(region.result.capacity() >= region.layout.result_words);
+        assert_eq!(region.reserved_bytes(), exact(&region));
+        assert_eq!(work.pool_growth_calls, 1);
+        assert_eq!(region.init_counts().reopen_grows, 2);
+        drop(region);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Same-shape governed opens borrow parked storage after one warm-up
+    /// round: no fresh depot allocation, no heap allocation across checkout
+    /// and either paired return, every exposed word zero despite the previous
+    /// borrower's writes, and storage parked only after the final borrower
+    /// (region or transferred output) releases it.
+    #[test]
+    fn governed_regions_reach_zero_fresh_allocations_after_warm_up() {
+        use crate::oracle::fused::test_support::count_thread_allocations;
+
+        let (depot, pool) = RegionDepot::for_pool(Arc::new(GreedyMemoryPool::new(64 << 20)));
+        let mut plan = test_topk_plan(64);
+        plan.result = ResultForm::Runs;
+        for round in 0..4 {
+            let res = TrackedReservation::new("warm", &pool);
+            let ((), allocs) = count_thread_allocations(|| {
+                let mut region =
+                    OwnerRegion::try_open_governed(res, 256 << 10, &plan, Some(Arc::clone(&depot)))
+                        .expect("open");
+                let slices = region.split();
+                assert!(slices.result.iter().chain(&*slices.table).all(|&w| w == 0));
+                slices.result.fill(u64::MAX);
+                slices.table.fill(u64::MAX);
+                if round % 2 == 0 {
+                    drop(region);
+                } else {
+                    let out = region.into_output(1).expect("output");
+                    assert_eq!(depot.entries(), 0, "storage stays with the output");
+                    drop(out);
+                }
+            });
+            assert!(
+                round == 0 || allocs == 0,
+                "round {round}: {allocs} allocations"
+            );
+            assert_eq!(depot.entries(), 2, "round {round}");
+            assert_eq!(pool.reserved(), depot.parked_bytes());
+        }
+        assert_eq!((depot.allocs(), depot.takes()), (2, 6));
+        depot.trim();
         assert_eq!(pool.reserved(), 0);
     }
 }

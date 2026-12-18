@@ -34,7 +34,7 @@ use crate::oracle::engine::region::{
 };
 use crate::oracle::engine::resident::{EnginePartitionInput, WorkerPartitions};
 use crate::oracle::engine::topk::{
-    CANCEL_POLL_INTERVAL, CancelPoll, check_cancel, unpack_u32_pair,
+    CANCEL_POLL_INTERVAL, CancelFlag, CancelPoll, check_cancel, unpack_u32_pair,
 };
 use crate::oracle::engine::{FoldDesc, MINCODE_NONE, RecordDesc, SlotKind, record_valid};
 use crate::oracle::fused::distinct_exec::plan::{TextPart, with_resolved_rep_bytes};
@@ -610,7 +610,8 @@ fn execute_multi_key_partition_merge(
     if parts.is_empty() || ingest.stores.is_empty() {
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
-    let input = EnginePartitionInput::new(&ingest.stores, &ingest.desc, cancel);
+    let cancel_flag = CancelFlag::new(cancel.clone());
+    let input = EnginePartitionInput::new(&ingest.stores, &ingest.desc, &cancel_flag);
     let part_records: usize = parts
         .iter()
         .map(|&p| crate::oracle::engine::owner::PartitionInput::estimated_records(&input, p))
@@ -701,7 +702,8 @@ fn execute_partition_merge(
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
-    let input = EnginePartitionInput::new(&ingest.stores, &ingest.plan.record, cancel);
+    let cancel_flag = CancelFlag::new(cancel.clone());
+    let input = EnginePartitionInput::new(&ingest.stores, &ingest.plan.record, &cancel_flag);
     let part_records: usize = parts
         .iter()
         .map(|&p| crate::oracle::engine::owner::PartitionInput::estimated_records(&input, p))

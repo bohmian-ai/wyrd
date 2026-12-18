@@ -114,6 +114,8 @@ impl MergeStores {
 
     /// Returns a [`PartitionInput`] over sources `range`, reading resident
     /// worker records under `desc` and polling `cancel` while walking them.
+    /// `cancel` is the merge's shared flag, so building an input never
+    /// spawns a cancellation watcher.
     ///
     /// # Panics
     ///
@@ -123,7 +125,7 @@ impl MergeStores {
         &'a self,
         range: std::ops::Range<usize>,
         desc: &'a RecordDesc,
-        cancel: &'a CancellationToken,
+        cancel: &'a CancelFlag,
     ) -> MergeInput<'a> {
         match self {
             Self::Workers(workers) => {
@@ -136,7 +138,7 @@ impl MergeStores {
     }
 
     /// Returns a [`PartitionInput`] over every source, as [`Self::input`].
-    fn all<'a>(&'a self, desc: &'a RecordDesc, cancel: &'a CancellationToken) -> MergeInput<'a> {
+    fn all<'a>(&'a self, desc: &'a RecordDesc, cancel: &'a CancelFlag) -> MergeInput<'a> {
         self.input(0..self.len(), desc, cancel)
     }
 }
@@ -828,6 +830,9 @@ pub(crate) async fn execute_engine_merge_with_stats(
     }
 
     let shape = build_merge_shape(&layout, total_records, target_partitions, pbits);
+    // One lock-free flag (and at most one watcher task) for the whole merge;
+    // owner tasks share clones of it.
+    let merge_cancel = CancelFlag::new(cancel.clone());
     if !runs.is_empty() && !entry_runs::admits(&layout, pbits) {
         return Err(DataFusionError::Internal(
             "fingerprint runs reached a merge that is not a plain identity DISTINCT".to_owned(),
@@ -841,7 +846,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
             Arc::new(stores),
             shape,
             &pool,
-            &cancel,
+            &merge_cancel,
             metrics.as_deref(),
         )
         .await?;
@@ -865,7 +870,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
             runs,
             shape,
             &pool,
-            &cancel,
+            &merge_cancel,
             metrics.as_deref(),
         )
         .await;
@@ -876,7 +881,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
         stores,
         shape,
         &pool,
-        &cancel,
+        &merge_cancel,
         metrics.as_deref(),
         collect_probe_stats,
     )
@@ -946,7 +951,7 @@ async fn dispatch_final_merge_owners(
     stores: MergeStores,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
     collect_probe_stats: bool,
 ) -> DataFusionResult<(Vec<OwnedOutput>, ResultForm, OwnerFoldStats, usize)> {
@@ -1065,7 +1070,7 @@ fn count_unique_non_null_pairs(
     let distinct = layout.fold.distinct.as_ref().expect("distinct desc");
     let pw = pair_desc.words();
     let kw = pair_desc.key_words;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let stores = [stores.all(pair_desc, &cancel)];
     let mut est_records = 0usize;
     for store in &stores {
@@ -1113,7 +1118,7 @@ async fn run_partial_dedup_owners(
     stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<(Vec<OwnedOutput>, OwnerFoldStats)> {
     let plan = layout.one_round_owner_plan(
@@ -1136,10 +1141,10 @@ async fn run_partial_dedup_owners(
         join_set.spawn_blocking(move || {
             let parts = dir_o.owner(owner_id);
             let input = stores_o.all(&layout_o.fold.record, &cancel_o);
-            fold_one_round_batches(&plan_o, &input, parts, &pool_o, &cancel_o)
+            fold_one_round_batches(&plan_o, &input, parts, &pool_o, cancel_o.token())
         });
     }
-    collect_owner_outputs(&mut join_set, cancel, metrics).await
+    collect_owner_outputs(&mut join_set, cancel.token(), metrics).await
 }
 
 /// Runs `OwnerFold::try_open_two_round` directly in parallel across disjoint
@@ -1153,7 +1158,7 @@ async fn run_two_round_owners(
     stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<(Vec<OwnedOutput>, OwnerFoldStats)> {
     let owners_u32 = u32::try_from(shape.owners).unwrap_or(u32::MAX);
@@ -1178,21 +1183,32 @@ async fn run_two_round_owners(
         join_set.spawn_blocking(move || {
             let parts = dir_o.owner(owner_id);
             let input = stores_o.all(&layout_o.fold.record, &cancel_o);
-            match fold_two_round_with_retry(plan_o.clone(), &input, parts, &pool_o, &cancel_o) {
+            match fold_two_round_with_retry(
+                plan_o.clone(),
+                &input,
+                parts,
+                &pool_o,
+                cancel_o.token(),
+            ) {
                 Ok((out, stats)) => Ok((vec![out], stats)),
                 Err(DataFusionError::ResourcesExhausted(_))
                     if plan_o.fold.record.route_words < plan_o.fold.record.key_words =>
                 {
                     plan_o.fold.record.route_words = plan_o.fold.record.key_words;
-                    let (out, stats) =
-                        fold_two_round_with_retry(plan_o, &input, parts, &pool_o, &cancel_o)?;
+                    let (out, stats) = fold_two_round_with_retry(
+                        plan_o,
+                        &input,
+                        parts,
+                        &pool_o,
+                        cancel_o.token(),
+                    )?;
                     Ok((vec![out], stats))
                 }
                 Err(err) => Err(err),
             }
         });
     }
-    collect_owner_outputs(&mut join_set, cancel, metrics).await
+    collect_owner_outputs(&mut join_set, cancel.token(), metrics).await
 }
 
 /// Recursive radix state for [`fold_plain_distinct_sub`].
@@ -1605,7 +1621,8 @@ fn count_plain_distinct_owner(
     cancel: &CancellationToken,
 ) -> DataFusionResult<(u64, OwnerFoldStats)> {
     let runs = EntryRunSet::new("DistinctEntryRuns", pool);
-    count_plain_owner(layout, stores, &runs, parts, shape, pool, cancel)
+    let cancel = CancelFlag::new(cancel.clone());
+    count_plain_owner(layout, stores, &runs, parts, shape, pool, &cancel)
 }
 
 /// Deduplicates `parts` of `stores` and `runs` in one scratch table and
@@ -1632,13 +1649,12 @@ fn count_plain_owner(
     parts: &[u32],
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
 ) -> DataFusionResult<(u64, OwnerFoldStats)> {
     let input = stores.all(&layout.fold.record, cancel);
-    let cancel_flag = CancelFlag::new(cancel.clone());
     let load = |p: u32| -> DataFusionResult<usize> {
-        cancel_flag.check_hot(0)?;
-        Ok(input.estimated_records(p) + runs.partition_records(p, shape.pbits, &cancel_flag)?)
+        cancel.check_hot(0)?;
+        Ok(input.estimated_records(p) + runs.partition_records(p, shape.pbits, cancel)?)
     };
     let (mut assigned, mut max_part) = (0_usize, 0_usize);
     for &p in parts {
@@ -1708,7 +1724,7 @@ fn count_plain_owner(
         pbits: shape.pbits,
         input: &input,
         runs,
-        cancel: &cancel_flag,
+        cancel,
     };
     let mut table_dirty = false;
     for &p in parts {
@@ -1755,7 +1771,7 @@ async fn run_global_single_distinct_scalar(
     runs: EntryRunSet,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<(RecordBatch, FusedReservation, MergeProbeStats)> {
     let stores = Arc::new(stores);
@@ -1794,12 +1810,12 @@ async fn run_global_single_distinct_scalar(
                 total_stats.sub_retries += stats.sub_retries;
             }
             Ok(Err(e)) => {
-                cancel.cancel();
+                cancel.token().cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(e);
             }
             Err(e) => {
-                cancel.cancel();
+                cancel.token().cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "plain distinct owner join error: {e}"
@@ -1845,7 +1861,8 @@ async fn run_global_single_distinct_scalar(
 struct ShardedBlockStores<'a> {
     stores: &'a MergeStores,
     desc: &'a RecordDesc,
-    cancel: &'a CancellationToken,
+    /// The merge's shared flag, borrowed by every per-shard input.
+    cancel: &'a CancelFlag,
     owner_id: usize,
     owners: usize,
 }
@@ -2087,7 +2104,7 @@ async fn resplit_skewed_group_stores(
     stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<Vec<BlockStore>> {
     let mut pair_desc = layout.fold.record.clone();
@@ -2139,7 +2156,7 @@ async fn resplit_skewed_group_stores(
                 &input,
                 parts,
                 &pool_o,
-                &cancel_o,
+                cancel_o.token(),
                 |r1_out| {
                     let (g, r, mh) = read_owned_output_stats(&r1_out);
                     stats.cap_bytes = stats.cap_bytes.max(r1_out.reserved_bytes());
@@ -2150,7 +2167,7 @@ async fn resplit_skewed_group_stores(
                         &r1_out,
                         ResultForm::Runs,
                         pair_rw,
-                        &cancel_o,
+                        cancel_o.token(),
                         |pair| {
                             let part = KeyHash::of(&pair[..kw]).partition(pbits);
                             batcher.push(part, pair, &mut out_store)
@@ -2158,7 +2175,7 @@ async fn resplit_skewed_group_stores(
                     )
                 },
             )?;
-            batcher.flush_all(&mut out_store, &cancel_o)?;
+            batcher.flush_all(&mut out_store, cancel_o.token())?;
             Ok((out_store, stats))
         });
     }
@@ -2172,12 +2189,12 @@ async fn resplit_skewed_group_stores(
                 pair_stores.push(store);
             }
             Ok(Err(e)) => {
-                cancel.cancel();
+                cancel.token().cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(e);
             }
             Err(e) => {
-                cancel.cancel();
+                cancel.token().cancel();
                 abort_and_drain_join_set(&mut join_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "skew resplit join error: {e}"
@@ -2201,7 +2218,7 @@ async fn run_r1_pair_dedup_and_convert_stage(
     shape: MergeShape,
     r2_target: (u8, usize),
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<Vec<BlockStore>> {
     let (r2_pbits, r2_num_parts) = r2_target;
@@ -2223,7 +2240,7 @@ async fn run_r1_pair_dedup_and_convert_stage(
                 parts,
                 (r2_pbits, r2_num_parts),
                 &pool_o,
-                &cancel_o,
+                cancel_o.token(),
             )
         });
     }
@@ -2240,12 +2257,12 @@ async fn run_r1_pair_dedup_and_convert_stage(
                 }
             }
             Ok(Err(e)) => {
-                cancel.cancel();
+                cancel.token().cancel();
                 abort_and_drain_join_set(&mut r1_set).await;
                 return Err(e);
             }
             Err(e) => {
-                cancel.cancel();
+                cancel.token().cancel();
                 abort_and_drain_join_set(&mut r1_set).await;
                 return Err(DataFusionError::Execution(format!(
                     "owner R1 join error: {e}"
@@ -2268,7 +2285,7 @@ async fn run_parallel_pair_routed_two_stage(
     stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
+    cancel: &CancelFlag,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<(Vec<OwnedOutput>, ResultForm, OwnerFoldStats)> {
     let acc_desc = &layout.fold.accumulator;
@@ -2306,7 +2323,7 @@ async fn run_parallel_pair_routed_two_stage(
     drop(stores);
 
     if layout.group_words == 0 {
-        let outs = fold_global_r2_stores(&layout, &r2_stores, r2_num_parts, pool, cancel)?;
+        let outs = fold_global_r2_stores(&layout, &r2_stores, r2_num_parts, pool, cancel.token())?;
         return Ok((
             outs,
             ResultForm::Runs,
@@ -2340,10 +2357,10 @@ async fn run_parallel_pair_routed_two_stage(
         r2_set.spawn_blocking(move || {
             let parts = dir_o.owner(owner_id);
             let input = CombinedBlockStores { stores: &stores_o };
-            fold_one_round_batches(&plan_o, &input, parts, &pool_o, &cancel_o)
+            fold_one_round_batches(&plan_o, &input, parts, &pool_o, cancel_o.token())
         });
     }
-    let (outs, stats) = collect_owner_outputs(&mut r2_set, cancel, metrics).await?;
+    let (outs, stats) = collect_owner_outputs(&mut r2_set, cancel.token(), metrics).await?;
     Ok((outs, final_form, stats))
 }
 

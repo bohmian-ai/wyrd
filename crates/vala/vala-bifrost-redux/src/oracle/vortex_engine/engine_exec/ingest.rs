@@ -784,7 +784,7 @@ impl WorkerLaunchCtx {
             worker.bufs.carry_open = false;
         }
         let state = t1.suspend();
-        Ok(WorkerPartitions::retain(rt.store, rt.t1_buf, state))
+        WorkerPartitions::retain(rt.store, rt.t1_buf, state, &self.plan.record, &self.cancel)
     }
 
     /// Drains every claim this worker wins through one [`WorkerScanCursor`]

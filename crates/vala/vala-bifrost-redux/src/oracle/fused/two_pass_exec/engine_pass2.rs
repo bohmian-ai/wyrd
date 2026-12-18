@@ -16,7 +16,7 @@ use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, Result
 use crate::oracle::engine::resident::{EnginePartitionInput, T1StorageGuard, WorkerPartitions};
 use crate::oracle::engine::t1::{T1, T1PhasePlan, T1Plan};
 use crate::oracle::engine::topk::{
-    KeyComponent, KeyTieCmp, KeyWordOrder, check_cancel, compare_keys,
+    CancelFlag, KeyComponent, KeyTieCmp, KeyWordOrder, check_cancel, compare_keys,
 };
 use crate::oracle::engine::{
     MINCODE_NONE, MOVING_BIT, RecordDesc, SlotKind, record_valid, set_record_valid,
@@ -1798,7 +1798,8 @@ async fn run_engine_pass2_scan_worker(
 
     let state = t1.suspend();
     let spilled = block_store.total_records();
-    let partitions = WorkerPartitions::retain(block_store, t1_storage, state);
+    let desc = &cfg.layout.record_desc;
+    let partitions = WorkerPartitions::retain(block_store, t1_storage, state, desc, &cancel)?;
     let records = spilled
         .saturating_add(usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX));
 
@@ -2049,7 +2050,8 @@ fn run_engine_pass2_merge_worker(
     shared: &EnginePass2MergeShared,
     tok: &CancellationToken,
 ) -> DataFusionResult<EngineCandidateBuf> {
-    let combined = EnginePartitionInput::new(&shared.stores, &shared.layout.record_desc, tok);
+    let cancel = CancelFlag::new(tok.clone());
+    let combined = EnginePartitionInput::new(&shared.stores, &shared.layout.record_desc, &cancel);
     let rw = shared.layout.record_desc.words;
     let result_form = if shared.use_native_count_topk {
         ResultForm::CountTopK {
@@ -2283,7 +2285,8 @@ async fn merge_and_emit_engine_pass2(
     let merge_cancel = attempt_cancel.unwrap_or_default();
     let use_native_count_topk = layout.use_native_count_topk(retention, secondary_order);
     let part_order = {
-        let combined = EnginePartitionInput::new(&stores, &layout.record_desc, &merge_cancel);
+        let cancel = CancelFlag::new(merge_cancel.clone());
+        let combined = EnginePartitionInput::new(&stores, &layout.record_desc, &cancel);
         let mut ranked: Vec<(usize, u32)> = (0..num_parts)
             .filter_map(|p| {
                 let pu = u32::try_from(p).ok()?;

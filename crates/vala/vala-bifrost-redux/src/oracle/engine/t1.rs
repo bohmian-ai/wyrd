@@ -77,7 +77,8 @@ pub(crate) const ADAPT_FACTOR: u64 = 8;
 const OBSERVE_MAX_RECORD_BYTES: usize = 256;
 
 const NO_BLOCK: u32 = u32::MAX;
-const OPENED_OVER: u32 = u32::MAX;
+/// `opened` marker: the opened-slot list overflowed, so walks scan the table.
+pub(super) const OPENED_OVER: u32 = u32::MAX;
 const HEAD_EMPTY: u64 = u64::MAX;
 
 const T1_FLAG_BYPASS: u8 = 1;
@@ -936,8 +937,10 @@ pub(crate) struct T1View<'a> {
     desc: &'a RecordDesc,
     geo: T1Geometry,
     meta_words: &'a [u64],
-    table_words: &'a [u64],
-    side_words: &'a [u64],
+    /// Table slots (`cap * desc.words()` words).
+    pub(super) table_words: &'a [u64],
+    /// Packed `parts_of[cap]` and `opened_list[open_cap]` `u32` words.
+    pub(super) side_words: &'a [u64],
     pool_words: &'a [u64],
     opened: u32,
     #[cfg(test)]
@@ -1028,35 +1031,14 @@ impl<'a> T1View<'a> {
     ) -> DataFusionResult<()> {
         let mut polls = 0_usize;
         self.poll_view_cancel(cancel, &mut polls)?;
-        let p = partition as usize;
-        if p >= self.geo.parts {
+        let mut poll = || self.poll_view_cancel(cancel, &mut polls);
+        if self.visit_chain(partition, &mut poll, visitor)?.is_break() {
+            return Ok(());
+        }
+        if partition as usize >= self.geo.parts {
             return Ok(());
         }
         let rw = self.desc.words();
-        let mut b = self.first(p);
-        if b != NO_BLOCK {
-            let (last_b, last_recs) = T1::unpack_head(self.head(p));
-            while b != NO_BLOCK {
-                self.poll_view_cancel(cancel, &mut polls)?;
-                let next_b = self.next(b as usize);
-                let recs = if next_b == NO_BLOCK && b == last_b {
-                    last_recs as usize
-                } else {
-                    self.geo.block_recs
-                };
-                if recs > 0 {
-                    let start = (b as usize) * self.geo.block_words;
-                    if matches!(
-                        visitor(&self.pool_words[start..start + recs * rw])?,
-                        ControlFlow::Break(())
-                    ) {
-                        return Ok(());
-                    }
-                }
-                b = next_b;
-            }
-        }
-
         let sentinel = self.desc.sentinel();
         let use_list = self.opened != OPENED_OVER;
         let total = if use_list {
@@ -1066,7 +1048,7 @@ impl<'a> T1View<'a> {
         };
         for idx in 0..total {
             if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                self.poll_view_cancel(cancel, &mut polls)?;
+                poll()?;
             }
             let slot = if use_list {
                 T1::read_u32(self.side_words, self.geo.cap / 2, idx) as usize
@@ -1087,6 +1069,43 @@ impl<'a> T1View<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Visits `partition`'s buffered pool-chain blocks (table slots excluded)
+    /// in chain order, calling `poll` before each block, and returns `Break`
+    /// once `visitor` stops. An out-of-range partition visits nothing.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `poll` and `visitor` errors.
+    pub(crate) fn visit_chain(
+        &self,
+        partition: u32,
+        poll: &mut dyn FnMut() -> DataFusionResult<()>,
+        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+    ) -> DataFusionResult<ControlFlow<()>> {
+        let p = partition as usize;
+        if p >= self.geo.parts || self.first(p) == NO_BLOCK {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let rw = self.desc.words();
+        let (last_b, last_recs) = T1::unpack_head(self.head(p));
+        let mut b = self.first(p);
+        while b != NO_BLOCK {
+            poll()?;
+            let next_b = self.next(b as usize);
+            let recs = if next_b == NO_BLOCK && b == last_b {
+                last_recs as usize
+            } else {
+                self.geo.block_recs
+            };
+            let start = (b as usize) * self.geo.block_words;
+            if recs > 0 && visitor(&self.pool_words[start..start + recs * rw])?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+            b = next_b;
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     /// Counts live buffered + table records belonging to `partition` while
@@ -1115,6 +1134,7 @@ impl<'a> T1View<'a> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    #[cfg(test)]
     pub(crate) fn chain_records(
         &self,
         partition: u32,
@@ -1628,7 +1648,7 @@ impl<'a> T1<'a> {
     ///
     /// Panics if `slot >= self.geo.cap`.
     #[inline]
-    fn part_of_slot(&self, slot: usize) -> u32 {
+    pub(super) fn part_of_slot(&self, slot: usize) -> u32 {
         Self::read_u32(self.side_words, 0, slot)
     }
 

@@ -1208,8 +1208,9 @@ async fn run_front_light_scan_worker(
     let state = t1.suspend();
     let region = crate::oracle::memory::RegionDepot::governing(&shared.pool);
     let storage = T1StorageGuard { buf: scratch.buf, res: scratch.reservation, region };
+    let cancel = shared.cancel.clone().unwrap_or_default();
     Ok(FrontLightWorkerOutput {
-        store: WorkerPartitions::retain(store, storage, state),
+        store: WorkerPartitions::retain(store, storage, state, &shared.layout.desc, &cancel)?,
         parts: (local_parts, part_charge),
         null_rows,
     })
@@ -1408,7 +1409,8 @@ fn run_engine_merge_worker(
 ) -> DataFusionResult<MergeWorkerOut<EngineCandidateRow>> {
     use crate::oracle::engine::owner::PartitionInput as _;
 
-    let input = EnginePartitionInput::new(&shared.stores, &shared.layout.desc, &shared.cancel);
+    let input =
+        EnginePartitionInput::new(&shared.stores, &shared.layout.desc, &shared.cancel_flag);
     let mut fc_scratch = None;
     let mut reusable_region = None;
     let num_parts = 1_usize << shared.pbits;

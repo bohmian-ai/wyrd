@@ -1982,9 +1982,12 @@ fn run_fl_worker_merge(
     )
 }
 
-/// Retains a single worker's `(store, suspended T1 state, T1 storage)` as
-/// [`super::WorkerPartitions`] and folds it through `OwnerFold` into
-/// `(key -> (c0, c1))`.
+/// Retains one worker's `(store, T1 state, T1 storage)` as
+/// [`super::WorkerPartitions`] and folds it through `OwnerFold` into `(key -> (c0, c1))`.
+///
+/// # Panics
+///
+/// Panics if retention, a fold, an output column downcast, or charge release fails.
 fn merge_fl_worker_store_to_map(
     (st, state, buf): (
         crate::oracle::engine::block_store::BlockStore,
@@ -1998,7 +2001,7 @@ fn merge_fl_worker_store_to_map(
 ) -> BTreeMap<Option<String>, (i64, i64)> {
     use super::{
         EngineMergeShared, EnginePartitionInput, FRONT_LIGHT_PARTS, FRONT_LIGHT_PBITS,
-        MergeWorkerOut, fold_engine_partition,
+        MergeWorkerOut, WorkerPartitions, fold_engine_partition,
     };
 
     let storage = crate::oracle::engine::resident::T1StorageGuard {
@@ -2006,7 +2009,8 @@ fn merge_fl_worker_store_to_map(
         res: crate::oracle::memory::TrackedReservation::new("fl_t1", pool),
         region: crate::oracle::memory::RegionDepot::governing(pool),
     };
-    let parts = super::WorkerPartitions::retain(st, storage, state);
+    let parts = WorkerPartitions::retain(st, storage, state, &lay.desc, &CancellationToken::new())
+        .expect("retain");
     let mut parts_by_id: Vec<_> = (0..local_parts.len()).map(|_| None).collect();
     for (pid, entry) in local_parts {
         parts_by_id[pid as usize] = entry.into_single();
@@ -2029,7 +2033,7 @@ fn merge_fl_worker_store_to_map(
     let input = EnginePartitionInput::new(
         &merge_shared.stores,
         &merge_shared.layout.desc,
-        &merge_shared.cancel,
+        &merge_shared.cancel_flag,
     );
     let (mut fc_scratch, mut reusable, mut out) = (None, None, MergeWorkerOut::new("m", pool));
     for p in 0..FRONT_LIGHT_PARTS {

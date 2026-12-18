@@ -105,6 +105,27 @@ fn ingest_with(
     rows: impl Iterator<Item = Vec<u64>>,
     mode: Residency,
 ) -> DataFusionResult<WorkerPartitions> {
+    let (store, guard, state) = push_worker(pool, (desc, plan), storage_bytes, rows, mode)?;
+    WorkerPartitions::retain(store, guard, state, desc, &CancellationToken::new())
+}
+
+/// [`ingest_with`] stopped before retention: the worker's spilled store,
+/// `T1` storage, and suspended state, its live slots still ungrouped.
+///
+/// # Errors
+///
+/// Propagates a failed charge, open, push, or flush.
+///
+/// # Panics
+///
+/// Panics if the opened fanout differs from `plan`'s pinned bits.
+fn push_worker(
+    pool: &Arc<dyn MemoryPool>,
+    (desc, plan): (&RecordDesc, T1Plan),
+    storage_bytes: usize,
+    rows: impl Iterator<Item = Vec<u64>>,
+    mode: Residency,
+) -> DataFusionResult<(BlockStore, T1StorageGuard, T1State)> {
     let mut res = TrackedReservation::new("t1", pool);
     res.sync_exact(storage_bytes)?;
     let mut buf = vec![0_u64; storage_bytes / 8];
@@ -125,7 +146,18 @@ fn ingest_with(
         res,
         region: RegionDepot::governing(pool),
     };
-    Ok(WorkerPartitions::retain(store, guard, state))
+    Ok((store, guard, state))
+}
+
+/// A [`PARTS`]-partition worker plan over a 1,024-slot table.
+fn fixture_plan(desc: &RecordDesc) -> T1Plan {
+    T1Plan {
+        partition_bits: Some(4),
+        pinned_partition_bits: Some(4),
+        groups: 1,
+        table_request_override: Some(1_024 * desc.bytes()),
+        ..T1Plan::default()
+    }
 }
 
 /// [`ingest_with`] at [`PARTS`] partitions, asserting where the records
@@ -145,13 +177,7 @@ fn ingest(
     rows: impl Iterator<Item = Vec<u64>>,
     mode: Residency,
 ) -> DataFusionResult<WorkerPartitions> {
-    let plan = T1Plan {
-        partition_bits: Some(4),
-        pinned_partition_bits: Some(4),
-        groups: 1,
-        table_request_override: Some(1_024 * desc.bytes()),
-        ..T1Plan::default()
-    };
+    let plan = fixture_plan(desc);
     let mut rows = rows.peekable();
     let pushed = rows.peek().is_some();
     let worker = ingest_with(pool, (desc, plan), storage_bytes, rows, mode)?;
@@ -219,7 +245,7 @@ fn fold_counts(input: &EnginePartitionInput<'_>) -> DataFusionResult<BTreeMap<u6
 #[test]
 fn reset_1c_resident_mixed_spill_equivalence() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let skewed = || keys(3).chain(std::iter::repeat_n(HEAVY, 5_000));
     let expected = tally(skewed());
     let tripled: BTreeMap<u64, u64> = expected.iter().map(|(&k, &c)| (k, 3 * c)).collect();
@@ -266,7 +292,7 @@ fn reset_1c_resident_mixed_spill_equivalence() -> DataFusionResult<()> {
 fn reset_1c_terminal_copy_budget() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = count_desc()?;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let rec_bytes = desc.bytes() as u64;
     for (mode, bytes) in [(Residency::Resident, 8 << 20), (Residency::Mixed, 32 << 10)] {
         let one = [ingest(&pool, &desc, bytes, counted(1, keys(2)), mode)?];
@@ -326,7 +352,7 @@ fn empty_worker_releases_storage_at_retention() -> DataFusionResult<()> {
     )?;
     assert!(worker.resident.is_none());
     assert_eq!(pool.reserved(), 0);
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let one = [worker];
     let input = EnginePartitionInput::new(&one, &desc, &cancel);
     assert!(fold_counts(&input)?.is_empty());
@@ -347,7 +373,7 @@ fn empty_worker_releases_storage_at_retention() -> DataFusionResult<()> {
 fn break_stops_across_store_resident_and_workers() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = count_desc()?;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let workers = [
         ingest(
             &pool,
@@ -410,8 +436,8 @@ fn resident_walk_observes_cancellation_and_retries_exactly() -> DataFusionResult
         counted(1, keys(1)),
         Residency::Resident,
     )?];
-    let cancelled = CancellationToken::new();
-    cancelled.cancel();
+    let cancelled = CancelFlag::new(CancellationToken::new());
+    cancelled.token().cancel();
     let input = EnginePartitionInput::new(&workers, &desc, &cancelled);
     assert!(
         input
@@ -419,7 +445,7 @@ fn resident_walk_observes_cancellation_and_retries_exactly() -> DataFusionResult
             .is_err()
     );
 
-    let live = CancellationToken::new();
+    let live = CancelFlag::new(CancellationToken::new());
     let retry = EnginePartitionInput::new(&workers, &desc, &live);
     let counts = fold_counts(&retry)?;
     assert_eq!(counts.len(), 3_000);
@@ -428,6 +454,117 @@ fn resident_walk_observes_cancellation_and_retries_exactly() -> DataFusionResult
     assert_eq!(pool.reserved(), 0, "retained T1 released on drop");
     Ok(())
 }
+
+/// Per-shard inputs of one merge borrow its single [`CancelFlag`]: building
+/// them, estimating, and visiting every partition spawns no watcher task,
+/// and a cancel issued without yielding (so the watcher never ran) stops
+/// the next partition visit at its boundary check.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or live visit.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test(flavor = "current_thread")]
+async fn shared_flag_spawns_no_watchers_and_sees_unyielded_cancel() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let desc = count_desc()?;
+    let workers = [
+        ingest(
+            &pool,
+            &desc,
+            32 << 10,
+            counted(1, keys(1)),
+            Residency::Mixed,
+        )?,
+        ingest(
+            &pool,
+            &desc,
+            8 << 20,
+            counted(1, keys(1)),
+            Residency::Resident,
+        )?,
+    ];
+    let token = CancellationToken::new();
+    let flag = CancelFlag::new(token.clone());
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let alive = metrics.num_alive_tasks();
+    let mut estimated = 0_usize;
+    for shard in 0..workers.len() {
+        let input = EnginePartitionInput::new(&workers[shard..=shard], &desc, &flag);
+        for p in 0..PARTS {
+            estimated += input.estimated_records(p);
+            input.visit_partition(p, &mut |_| Ok(ControlFlow::Continue(())))?;
+        }
+    }
+    assert_eq!(estimated, 2 * 3_000, "exact O(1) per-partition counts");
+    assert_eq!(metrics.num_alive_tasks(), alive, "no per-shard watcher");
+    token.cancel();
+    assert!(flag.check_hot(1).is_ok(), "watcher has not run");
+    let input = EnginePartitionInput::new(&workers, &desc, &flag);
+    let visit = input.visit_partition(0, &mut |_| Ok(ControlFlow::Continue(())));
+    assert!(visit.is_err(), "unyielded cancel seen at the boundary");
+    Ok(())
+}
+
+/// Retention honours cancellation without yielding: a pre-cancelled token
+/// fails retention and releases the worker's charges, a pre-cancelled flag
+/// fails the first visit, and live-slot grouping polls mid-pass.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or `T1` resume.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test(flavor = "current_thread")]
+async fn retention_observes_cancel_without_yielding() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let desc = count_desc()?;
+    let resident = || counted(1, keys(1));
+    let plan = (&desc, fixture_plan(&desc));
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let (store, guard, state) = push_worker(&pool, plan, 8 << 20, resident(), Residency::Resident)?;
+    let retained = WorkerPartitions::retain(store, guard, state, &desc, &cancelled);
+    assert!(retained.is_err(), "pre-cancelled retention fails");
+    assert_eq!(pool.reserved(), 0, "cancelled retention releases charges");
+
+    let workers = [ingest(
+        &pool,
+        &desc,
+        8 << 20,
+        resident(),
+        Residency::Resident,
+    )?];
+    let flag = CancelFlag::new(cancelled.clone());
+    let input = EnginePartitionInput::new(&workers, &desc, &flag);
+    assert!(
+        input
+            .visit_partition(0, &mut |_| Ok(ControlFlow::Continue(())))
+            .is_err()
+    );
+
+    let (_, mut guard, state) = push_worker(&pool, plan, 8 << 20, resident(), Residency::Resident)?;
+    let mut t1 = T1::resume(&mut guard.buf, &desc, state)?;
+    let token = CancellationToken::new();
+    let cap = state.geo.cap;
+    let split = split_rows(&mut t1, 0..cap, &token, |_, row| {
+        if row == cap / 2 {
+            token.cancel();
+        }
+        true
+    });
+    assert!(split.is_err(), "grouping polls mid-pass");
+    Ok(())
+}
+
+/// [`owner_fold`]'s emitted records by first key word, with the
+/// `(retries or splits, splits)` the owner took.
+type FoldRowsWithCounts = (BTreeMap<u64, Vec<u64>>, (u64, u64));
 
 /// Folds every partition of `input` under `plan`, returning each emitted
 /// record by its first key word and the `(retries or splits, splits)` the
@@ -440,8 +577,6 @@ fn resident_walk_observes_cancellation_and_retries_exactly() -> DataFusionResult
 /// # Panics
 ///
 /// Panics if the fold emits a key twice.
-type FoldRowsWithCounts = (BTreeMap<u64, Vec<u64>>, (u64, u64));
-
 fn owner_fold(
     plan: &OwnerPlan,
     input: &EnginePartitionInput<'_>,
@@ -456,7 +591,7 @@ fn owner_fold(
         plan,
         input,
         &parts,
-        (pool, input.cancel),
+        (pool, input.cancel.token()),
         &observed,
         |out| {
             for rec in decode_runs(out.words(), w) {
@@ -590,7 +725,7 @@ fn count_owner_plan(desc: &RecordDesc, pbits: u8, groups: usize) -> OwnerPlan {
 fn reset_1c_subdivision_replay() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
     let desc = count_desc()?;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let skewed = || keys(2).chain(std::iter::repeat_n(HEAVY, 3_000));
     let workers = [
         ingest(
@@ -670,7 +805,7 @@ fn reset_1c_subdivision_replay() -> DataFusionResult<()> {
 fn reset_1c_grant_clamped_retry() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = count_desc()?;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let one = [ingest(
         &pool,
         &desc,
@@ -907,7 +1042,7 @@ async fn reset_1c_float64_avg_order() -> DataFusionResult<()> {
     assert_eq!([(SEQ[0] + SEQ[1]) + SEQ[2], reassociated], [0.0, 1.0]);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
     let desc = RecordDesc::try_new(1, 1, &[SlotKind::AvgF64, SlotKind::Count], None, true)?;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let value = |w: usize, i: usize| SEQ[(w + i) % 3];
     let rows = |w: usize| {
         keys(1)
@@ -993,7 +1128,7 @@ async fn reset_1c_float64_avg_asymmetric_spill() -> DataFusionResult<()> {
     const SEQ: [f64; 3] = [1.0e16, 1.0, -1.0e16];
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = RecordDesc::try_new(1, 1, &[SlotKind::AvgF64, SlotKind::Count], None, true)?;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let plan = T1Plan {
         partition_bits: Some(4),
         pinned_partition_bits: Some(4),
@@ -1020,7 +1155,9 @@ async fn reset_1c_float64_avg_asymmetric_spill() -> DataFusionResult<()> {
         store,
         T1StorageGuard { buf, res, region },
         state,
-    )];
+        &desc,
+        cancel.token(),
+    )?];
     assert_eq!(workers[0].store.total_records(), 2, "two spilled records");
     assert_eq!(workers[0].resident_records(), 1, "one resident record");
 
@@ -1127,7 +1264,8 @@ fn reset_1c_owner_cancel_release() -> DataFusionResult<()> {
     ];
     let guards = pool.reserved();
     assert!(guards > 0, "workers hold their T1 and store charges");
-    let resident = EnginePartitionInput::new(&workers, &desc, &cancel);
+    let flag = CancelFlag::new(cancel.clone());
+    let resident = EnginePartitionInput::new(&workers, &desc, &flag);
     let input = CancelOnVisit {
         inner: &resident,
         token: &cancel,
@@ -1207,7 +1345,7 @@ fn low_ndv_fixed_key_plans_fewer_partitions_and_folds_without_recovery() -> Data
     }
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let keys = (0..4_u64 << 16).map(|i| (i & 0xFFFF).wrapping_mul(MIX));
     let one = [ingest_with(
         &pool,
@@ -1263,7 +1401,7 @@ fn decode_runs(words: &[u64], w: usize) -> Vec<Vec<u64>> {
 /// reads resident first.
 #[test]
 fn new_reads_float_layouts_in_ingest_order() -> DataFusionResult<()> {
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let count = count_desc()?;
     assert!(!EnginePartitionInput::new(&[], &count, &cancel).oldest_first);
     for kind in [SlotKind::SumF32, SlotKind::SumF64, SlotKind::AvgF64] {
@@ -1291,7 +1429,7 @@ fn new_reads_float_layouts_in_ingest_order() -> DataFusionResult<()> {
 fn passes_follow_fold_order() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = count_desc()?;
-    let cancel = CancellationToken::new();
+    let cancel = CancelFlag::new(CancellationToken::new());
     let mixed = || {
         ingest(
             &pool,
@@ -1309,7 +1447,7 @@ fn passes_follow_fold_order() -> DataFusionResult<()> {
             s.push(b.as_ptr());
             Ok(ControlFlow::Continue(()))
         })?;
-        let flow = worker.visit_resident(0, &desc, &cancel, &mut |b| {
+        let flow = worker.visit_resident(0, &desc, &mut || Ok(()), &mut |b| {
             r.push(b.as_ptr());
             Ok(ControlFlow::Continue(()))
         })?;
@@ -1337,5 +1475,185 @@ fn passes_follow_fold_order() -> DataFusionResult<()> {
         })?;
         assert_eq!(seen, want, "oldest_first={oldest_first}");
     }
+    Ok(())
+}
+
+/// Every partition's records, sorted, as `input` reads them.
+///
+/// # Errors
+///
+/// Propagates a failed visit.
+fn sorted_partitions(input: &EnginePartitionInput<'_>) -> DataFusionResult<Vec<Vec<Vec<u64>>>> {
+    let w = input.desc.words();
+    let mut parts = vec![Vec::new(); PARTS as usize];
+    for (p, recs) in (0..PARTS).zip(&mut parts) {
+        input.visit_partition(p, &mut |b| {
+            recs.extend(b.chunks_exact(w).map(<[u64]>::to_vec));
+            Ok(ControlFlow::Continue(()))
+        })?;
+        recs.sort_unstable();
+    }
+    Ok(parts)
+}
+
+/// Sparse (listed) and dense (overflowed) tables, resident or spilling, two
+/// workers one of which is skewed, read exactly the per-partition records
+/// the ungrouped `T1View` walk reads before retention, estimate them
+/// exactly, and a cancelled walk retries to the same result.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or visit.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn grouped_live_slots_match_ungrouped_walk() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let desc = count_desc()?;
+    let live = CancelFlag::new(CancellationToken::new());
+    let small = 2_048 * desc.bytes();
+    for (n, bytes, mode) in [
+        (100, 8 << 20, Residency::Resident),
+        (KEYS, 8 << 20, Residency::Resident),
+        (KEYS, small, Residency::Mixed),
+    ] {
+        let (mut workers, mut want) = (Vec::new(), vec![Vec::new(); PARTS as usize]);
+        for skew in [0, 5_000] {
+            let ks = (0..n).map(|i| i.wrapping_mul(MIX));
+            let rows = counted(1, ks.chain(std::iter::repeat_n(HEAVY, skew)));
+            let (store, guard, state) =
+                push_worker(&pool, (&desc, fixture_plan(&desc)), bytes, rows, mode)?;
+            assert_eq!(
+                state.opened == OPENED_OVER,
+                n == KEYS,
+                "n={n} list overflow"
+            );
+            let view = T1View::from_state(&guard.buf, &desc, &state)?;
+            for (p, recs) in (0..PARTS).zip(&mut want) {
+                let mut push = |b: &[u64]| {
+                    recs.extend(b.chunks_exact(desc.words()).map(<[u64]>::to_vec));
+                    Ok(ControlFlow::Continue(()))
+                };
+                store.visit_partition(p, &mut push)?;
+                view.visit_partition(p, live.token(), &mut push)?;
+                recs.sort_unstable();
+            }
+            workers.push(WorkerPartitions::retain(
+                store,
+                guard,
+                state,
+                &desc,
+                live.token(),
+            )?);
+        }
+        let cancelled = CancelFlag::new(CancellationToken::new());
+        cancelled.token().cancel();
+        let input = EnginePartitionInput::new(&workers, &desc, &cancelled);
+        assert!(
+            input
+                .visit_partition(0, &mut |_| Ok(ControlFlow::Continue(())))
+                .is_err()
+        );
+        let retry = EnginePartitionInput::new(&workers, &desc, &live);
+        assert_eq!(sorted_partitions(&retry)?, want, "n={n} {mode:?}");
+        for (p, recs) in (0..PARTS).zip(&want) {
+            assert_eq!(
+                retry.estimated_records(p),
+                recs.len(),
+                "n={n} p={p} estimate"
+            );
+        }
+    }
+    assert_eq!(pool.reserved(), 0, "every T1 and store charge released");
+    Ok(())
+}
+
+/// A complete traversal of every partition, including out-of-range ones,
+/// reads each grouped live slot exactly once: the live slices tile table
+/// rows `0..len` in partition order with at most one slice per partition,
+/// so the walk is `O(live slots)`, not `O(partitions * live slots)`.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or visit.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn full_traversal_reads_each_live_slot_once() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let desc = count_desc()?;
+    for n in [100, KEYS] {
+        let rows = counted(1, (0..n).map(|i| i.wrapping_mul(MIX)));
+        let worker = ingest(&pool, &desc, 8 << 20, rows, Residency::Resident)?;
+        let r = worker.resident.as_ref().ok_or_else(|| {
+            DataFusionError::Internal("resident worker retained nothing".to_owned())
+        })?;
+        let view = T1View::from_state(&r.storage.buf, &desc, &r.state)?;
+        let table = view.table_words.as_ptr_range();
+        let (mut next, mut rows_read) = (table.start, 0);
+        for p in 0..2 * PARTS {
+            let mut slices = 0;
+            let flow = worker.visit_resident(p, &desc, &mut || Ok(()), &mut |b| {
+                if table.contains(&b.as_ptr()) {
+                    assert_eq!(b.as_ptr(), next, "n={n} p={p} continues the tiling");
+                    next = b.as_ptr_range().end;
+                    (slices, rows_read) = (slices + 1, rows_read + b.len() / 2);
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+            assert!(flow.is_continue(), "n={n} p={p} walks to the end");
+            assert!(slices <= 1, "n={n} p={p} one live slice");
+        }
+        assert!(r.state.len > 0, "n={n} keeps live slots");
+        assert_eq!(rows_read, r.state.len, "n={n} each live slot read once");
+    }
+    Ok(())
+}
+
+/// A declared-bypass worker never clears its table, so retaining it over
+/// dirty storage (non-zero sentinels, in-range partition labels) must read
+/// only its chains and spills: every key folds to its exact count and no
+/// dirty table row is read as a live record.
+///
+/// # Errors
+///
+/// Propagates a failed open, push, or visit.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn bypass_worker_over_dirty_storage_reads_no_table_rows() -> DataFusionResult<()> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let desc = count_desc()?;
+    let mut plan = fixture_plan(&desc);
+    plan.policy.declared_bypass = true;
+    let bytes = 64 << 10;
+    let mut res = TrackedReservation::new("t1", &pool);
+    res.sync_exact(bytes)?;
+    let mut buf = vec![(3 << 32) | 3; bytes / 8];
+    let mut t1 = T1::try_open(&mut buf, &desc, plan)?;
+    assert!(t1.is_bypass(), "declared bypass");
+    let mut store = BlockStore::new(t1.geometry().parts, 2, TrackedReservation::new("bs", &pool))?;
+    for row in counted(1, keys(2)) {
+        t1.push(&row, &mut store)?;
+    }
+    let state = t1.suspend();
+    assert!(state.len == 0 && state.buffered > 0, "chains only");
+    let region = RegionDepot::governing(&pool);
+    let cancel = CancelFlag::new(CancellationToken::new());
+    let workers = [WorkerPartitions::retain(
+        store,
+        T1StorageGuard { buf, res, region },
+        state,
+        &desc,
+        cancel.token(),
+    )?];
+    let input = EnginePartitionInput::new(&workers, &desc, &cancel);
+    assert_eq!(fold_counts(&input)?, tally(keys(2)));
     Ok(())
 }

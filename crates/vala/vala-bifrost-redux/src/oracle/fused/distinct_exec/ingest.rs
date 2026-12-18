@@ -127,7 +127,7 @@ impl WorkerIngestResult {
     ) -> DataFusionResult<()> {
         use crate::oracle::engine::owner::PartitionInput as _;
 
-        let cancel = CancellationToken::new();
+        let cancel = crate::oracle::engine::topk::CancelFlag::new(CancellationToken::new());
         let workers = std::slice::from_ref(&self.partitions);
         crate::oracle::engine::resident::EnginePartitionInput::new(workers, desc, &cancel)
             .visit_partition(part, visitor)
@@ -1317,7 +1317,13 @@ impl EngineIngestWorker {
             region: Arc::clone(&self.t1_storage.1),
         };
         let resident_bytes = storage.buf.capacity() * size_of::<u64>();
-        let partitions = WorkerPartitions::retain(self.block_store, storage, state);
+        let partitions = WorkerPartitions::retain(
+            self.block_store,
+            storage,
+            state,
+            &self.layout.fold.record,
+            &self.cancel,
+        )?;
         let resident = usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX);
         let emitted_pairs = spilled.saturating_add(resident);
         let local_duplicate_hits = self.emitted_pairs.saturating_sub(emitted_pairs);

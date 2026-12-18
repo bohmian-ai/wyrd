@@ -132,7 +132,7 @@ async fn assert_over_budget_open_refuses_caching(
     drop(uncached);
     meta_cache.clear();
     if let Some(dc) = data_cache {
-        dc.clear_for_test();
+        dc.clear();
     }
     assert_eq!(used(), before_refusal);
     drop(fill);
@@ -258,7 +258,7 @@ async fn opened_vortex_file_cache_charges_retained_memory_refuses_and_releases_o
 
     meta_cache.clear();
     if let Some(dc) = data_cache {
-        dc.clear_for_test();
+        dc.clear();
     }
     assert_eq!(
         used(),
@@ -417,7 +417,7 @@ async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
     // be admitted back into RangeCache while OpenedVortexFileCache still
     // serves the footer.
     let data_cache = warehouse.storage().data_cache().expect("data cache");
-    data_cache.clear_for_test();
+    data_cache.clear();
     let plan3 =
         build_exec_reuse_scan_plan(&warehouse, &schema, &path, size, *FIXTURE_TENANT, false);
     let batches3 = datafusion::physical_plan::collect(plan3, ctx.task_ctx())
@@ -559,7 +559,7 @@ async fn production_cold_segment_read_is_zero_copy_and_shares_charge_lifetime() 
 
     // Evict from RangeCache while the scan still holds `returned`.
     drop(cached_bytes);
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(
         used(),
         charged_after_read,
@@ -1363,7 +1363,7 @@ async fn run_s5_projected_opener_scan(
         .storage()
         .data_cache()
         .expect("data cache")
-        .clear_for_test();
+        .clear();
 
     let proj_schema = Arc::new(Schema::new(vec![
         mixed_schema.field(2).clone(),
@@ -1821,7 +1821,9 @@ async fn stale_marking_reads_coalesce_policy_by_backend_and_stream_adoption() {
     let cache = Arc::new(RangeCache::new(1 << 20, oracle.metadata()));
     let mem: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(InMemory::new(), 16));
     let payload = vec![0x3C_u8; 16 * 1024];
-    mem.put(&path, Bytes::from(payload).into()).await.expect("put");
+    mem.put(&path, Bytes::from(payload).into())
+        .await
+        .expect("put");
     let mem_reads = StaleMarkingReads::for_store(
         Arc::clone(&mem),
         &path,
@@ -1832,28 +1834,49 @@ async fn stale_marking_reads_coalesce_policy_by_backend_and_stream_adoption() {
     );
     let expected = CoalesceConfig::object_storage();
     let actual = mem_reads.coalesce_config().expect("stream store coalesces");
-    assert_eq!((actual.distance, actual.max_size), (expected.distance, expected.max_size));
+    assert_eq!(
+        (actual.distance, actual.max_size),
+        (expected.distance, expected.max_size)
+    );
 
     let seg_src = Arc::new(SegmentCacheSourceAdapter::new(
         cached_segments_for_test(Arc::clone(&cache), &path),
         Arc::new(FileSegmentSource::open(
             Arc::from([
-                SegmentLocation { offset: 0, length: 512, alignment: Alignment::new(64) },
-                SegmentLocation { offset: 8_192, length: 512, alignment: Alignment::new(64) },
-                SegmentLocation { offset: 12_288, length: 4_096, alignment: Alignment::new(64) },
+                SegmentLocation {
+                    offset: 0,
+                    length: 512,
+                    alignment: Alignment::new(64),
+                },
+                SegmentLocation {
+                    offset: 8_192,
+                    length: 512,
+                    alignment: Alignment::new(64),
+                },
+                SegmentLocation {
+                    offset: 12_288,
+                    length: 4_096,
+                    alignment: Alignment::new(64),
+                },
             ]),
             Arc::new(mem_reads),
             session.handle(),
             RequestMetrics::new(&DefaultMetricsRegistry::default(), Vec::new()),
         )),
     ));
-    let (r0, r1) = tokio::join!(seg_src.request(SegmentId::from(0)), seg_src.request(SegmentId::from(1)));
-    assert_eq!((r0.expect("seg 0").len(), r1.expect("seg 1").len()), (512, 512));
+    let (r0, r1) = tokio::join!(
+        seg_src.request(SegmentId::from(0)),
+        seg_src.request(SegmentId::from(1))
+    );
+    assert_eq!(
+        (r0.expect("seg 0").len(), r1.expect("seg 1").len()),
+        (512, 512)
+    );
     assert_eq!(cache.aligned_copy_count(), 2);
     let r2 = seg_src.request(SegmentId::from(2)).await.expect("seg 2");
     assert_eq!(r2.len(), 4_096);
     assert_eq!(cache.aligned_copy_count(), 2);
     assert!(cache.total_bytes() <= 512 + 512 + 4_096 + 1_024);
     drop((r2, seg_src));
-    cache.clear_for_test();
+    cache.clear();
 }

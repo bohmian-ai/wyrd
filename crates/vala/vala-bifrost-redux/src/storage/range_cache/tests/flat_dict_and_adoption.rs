@@ -639,7 +639,7 @@ pub(super) fn segment_cache_adoption_copy_budget() {
     drop(cancelled);
     assert_eq!(used(), before_cancel);
 
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(cache.total_bytes(), 0);
     assert_eq!(used(), idle);
 }
@@ -836,7 +836,7 @@ pub(super) fn g4_range_cache_aligned_adoption_and_copy_budget() {
     drop(cancelled);
     assert_eq!(used(), before_cancel);
 
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(cache.total_bytes(), 0);
     assert_eq!(used(), idle + charged1 + charged2);
     drop(hit2a);

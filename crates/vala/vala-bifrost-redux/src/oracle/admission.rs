@@ -81,10 +81,12 @@ pub struct OracleShutdownReport {
     pub active_queries: u64,
     /// Waiters that remained queued at the deadline.
     pub queued_queries: u64,
-    /// Aggregate governed bytes the shared Oracle memory root still holds.
+    /// Governed bytes this Oracle owner still holds: the shared memory root's
+    /// query and parked reservations plus metadata and cache charges.
     ///
-    /// Actual `DataFusion` reservation, not an admission quantum: an admitted
-    /// query that never grew a consumer contributes nothing here.
+    /// Actual reservations, not an admission quantum: an admitted query that
+    /// never grew a consumer contributes nothing here. An unreadable sample
+    /// reports `u64::MAX` so a poisoned ledger never reads as settled.
     pub reserved_memory_bytes: u64,
     /// Running peer reservations observed at shutdown.
     pub peer_running: u64,
@@ -335,6 +337,7 @@ impl AdmissionShared {
                 Ok(next) => {
                     epoch = next;
                     owner.regrant();
+                    resources.publish_settlement();
                 }
                 Err(error) => {
                     tracing::error!(%error, "Oracle admission closed its queue on a poisoned governor");
@@ -747,10 +750,20 @@ impl OracleAdmission {
         self.shared.notify.notify_waiters();
     }
 
-    /// Closes admission, cancels queued work, and reports residual local state by a deadline.
-    pub(crate) async fn shutdown(&self, deadline: Instant) -> OracleShutdownReport {
+    /// Closes admission, cancels queued work, and waits until no query holds
+    /// capacity or `deadline` passes.
+    ///
+    /// Reports nothing: the owner settles the rest of its shutdown first and
+    /// then reads [`Self::shutdown_report`], so released state is never
+    /// reported as residual. Each pass subscribes to the release wake before
+    /// reading the active count, so a final release between the read and the
+    /// wait still wakes it.
+    pub(crate) async fn shutdown(&self, deadline: Instant) {
         self.close();
         loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let done = self
                 .shared
                 .state
@@ -760,8 +773,17 @@ impl OracleAdmission {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let _ = tokio::time::timeout(remaining, self.shared.notify.notified()).await;
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
+    }
+
+    /// Captures the residual admission, shared-memory, and peer state a
+    /// bounded shutdown leaves behind.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the admission state lock is poisoned.
+    pub(crate) fn shutdown_report(&self) -> OracleShutdownReport {
         let state = self
             .shared
             .state
@@ -770,7 +792,12 @@ impl OracleAdmission {
         OracleShutdownReport {
             active_queries: state.active_queries,
             queued_queries: u64::from(state.queued),
-            reserved_memory_bytes: u64::try_from(self.shared.resources.shared_memory_reserved())
+            reserved_memory_bytes: self
+                .shared
+                .resources
+                .settlement()
+                .ok()
+                .and_then(|sample| u64::try_from(sample.retained_bytes()).ok())
                 .unwrap_or(u64::MAX),
             peer_running: self.shared.resources.live_slot_units(),
         }

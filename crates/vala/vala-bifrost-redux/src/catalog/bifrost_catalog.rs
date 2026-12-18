@@ -388,15 +388,18 @@ type SnapshotCacheKey = (DataTenantId, TableUid, String, Option<i64>);
 /// Each cached entry reserves its estimated retained bytes against the shared
 /// [`OracleMetadataResources`] root and keeps that [`MetadataReservation`] on
 /// the shared `Arc<CachedPinnedSnapshot>` so eviction never releases charges
-/// while a borrower still holds the snapshot. When no issuer is configured or
-/// admission refuses, the snapshot is returned uncached without failing the
-/// query.
+/// while a borrower still holds the snapshot. When no issuer is configured,
+/// admission refuses, or the cache is retired, the snapshot is returned
+/// uncached without failing the query.
 #[derive(Clone)]
 struct SnapshotCache {
     /// Cached snapshots weighed by their charged retained bytes.
     entries: mini_moka::sync::Cache<SnapshotCacheKey, Arc<CachedPinnedSnapshot>>,
     /// Shared Oracle metadata-memory issuer; `None` disables caching.
     resources: Option<crate::resources::OracleMetadataResources>,
+    /// Set once by [`Self::retire`] at Oracle shutdown; shared by every clone
+    /// so no clone caches (or charges) a snapshot afterwards.
+    retired: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SnapshotCache {
@@ -409,7 +412,28 @@ impl SnapshotCache {
                 u32::try_from(snapshot.charged_bytes()).unwrap_or(u32::MAX)
             })
             .build();
-        Self { entries, resources }
+        Self {
+            entries,
+            resources,
+            retired: Arc::default(),
+        }
+    }
+
+    /// Retires the cache for Oracle shutdown settlement: drops every cached
+    /// entry now, so each [`MetadataReservation`] releases once its last
+    /// borrower drops, and makes every later [`Self::insert`] return uncached.
+    ///
+    /// Entries are invalidated by key and then synced, since mini-moka's
+    /// `invalidate_all` only marks entries stale and frees them lazily.
+    fn retire(&self) {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+        self.retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let keys: Vec<SnapshotCacheKey> = self.entries.iter().map(|e| e.key().clone()).collect();
+        for key in &keys {
+            self.entries.invalidate(key);
+        }
+        self.entries.sync();
     }
 
     /// Returns a cached snapshot for `key`, if present.
@@ -418,13 +442,18 @@ impl SnapshotCache {
     }
 
     /// Reserves retained bytes and inserts `snapshot` under `key`, or returns
-    /// it uncached when no ledger issuer is configured or admission refuses.
+    /// it uncached when no ledger issuer is configured, admission refuses, or
+    /// the cache is retired.
+    ///
+    /// An insert racing [`Self::retire`] re-checks the flag after inserting
+    /// and invalidates its own entry, so retirement leaves nothing cached.
     fn insert(
         &self,
         key: SnapshotCacheKey,
         mut snapshot: CachedPinnedSnapshot,
     ) -> Arc<CachedPinnedSnapshot> {
-        let Some(resources) = &self.resources else {
+        let retired = || self.retired.load(std::sync::atomic::Ordering::SeqCst);
+        let Some(resources) = self.resources.as_ref().filter(|_| !retired()) else {
             return Arc::new(snapshot);
         };
         let bytes = snapshot.estimate_retained_bytes(key.2.len());
@@ -433,7 +462,10 @@ impl SnapshotCache {
         };
         snapshot.reservation = Some(reservation);
         let shared = Arc::new(snapshot);
-        self.entries.insert(key, Arc::clone(&shared));
+        self.entries.insert(key.clone(), Arc::clone(&shared));
+        if retired() {
+            self.entries.invalidate(&key);
+        }
         shared
     }
 }
@@ -870,7 +902,9 @@ impl BifrostCatalog {
     /// rereading the pointer — pins its current snapshot's manifests,
     /// and reconciles the cut's unresolved hot candidates against that
     /// snapshot with the shared exact hot/Iceberg rule. The returned cut is
-    /// then validated row by row against the tenant/table binding.
+    /// then validated row by row against the tenant/table binding. Files that
+    /// left the table's previously materialized cut have their cached
+    /// dictionary fingerprints retired.
     ///
     /// # Errors
     /// Returns [`BifrostCatalogError::InvalidBinding`] when the table cannot be
@@ -984,6 +1018,23 @@ impl BifrostCatalog {
             return Err(BifrostCatalogError::AmbiguousPublication);
         }
         let hot_files = cut.hot_files;
+        // Only a ledger-admitted snapshot records its live set, and the cut
+        // cache reserves its own metadata charge before retaining it.
+        if pinned.reservation.is_some()
+            && let Some(files) = self.storage().immutable_file_cache()
+        {
+            self.cut_cache.retire_dropped_files(
+                tenant,
+                &CutTableRef {
+                    namespace_name: &binding.logical_namespace,
+                    table_name: &binding.table_name,
+                },
+                &pinned.file_paths,
+                hot_files.iter().map(|row| row.file_path.as_str()),
+                files,
+                self.snapshot_cache.resources.as_ref(),
+            );
+        }
         let estimated_bytes = hot_cut_bytes(&binding, &hot_files, pinned.estimated_bytes)?;
         metrics::counter!(
             "bifrost_oracle_files_pruned_total",
@@ -1302,6 +1353,15 @@ impl BifrostCatalog {
     pub fn with_default_target_file_size_bytes(mut self, bytes: u64) -> Self {
         self.default_target_file_size_bytes = bytes;
         self
+    }
+
+    /// Retires the Oracle-owned catalog caches at Oracle shutdown, before the
+    /// metadata ledger settles: the snapshot cache drops every entry and
+    /// charges nothing afterwards, and the cut cache stops serving and drops
+    /// its cuts and live file sets.
+    pub(crate) fn retire_oracle_caches(&self) {
+        self.snapshot_cache.retire();
+        self.cut_cache.retire();
     }
 
     /// Borrows the node's one storage owner this catalog binds Iceberg to.
@@ -2981,6 +3041,57 @@ mod tests {
         drop(uncached);
         drop(fill);
         assert_eq!(used(), idle);
+    }
+
+    /// Retiring the snapshot cache at Oracle shutdown releases every cached
+    /// entry's ledger charge, and an insert after retirement returns a valid
+    /// snapshot that neither enters the cache nor holds a reservation.
+    ///
+    /// # Panics
+    /// Panics when a ledger snapshot fails or a settlement assertion fails.
+    #[test]
+    fn snapshot_cache_retire_releases_charges_and_refuses_late_inserts() {
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let idle = used();
+        let cache =
+            super::SnapshotCache::new(super::SNAPSHOT_CACHE_MAX_BYTES, Some(oracle.metadata()));
+        let tenant = wyrd_spec::DataTenantId::new_v7();
+        let key = |version: &str| {
+            (
+                tenant,
+                crate::catalog::TableUid::new_v7(),
+                format!("s3://bucket/{version}.metadata.json"),
+                Some(1),
+            )
+        };
+
+        let cached = key("v1");
+        drop(cache.insert(
+            cached.clone(),
+            super::CachedPinnedSnapshot::empty_for_test(),
+        ));
+        assert!(cache.get(&cached).is_some(), "admitted snapshot is cached");
+        assert!(used() > idle, "the cached entry charges the ledger");
+
+        cache.retire();
+        assert!(cache.get(&cached).is_none(), "retire drops every entry");
+        assert_eq!(used(), idle, "retire releases every cached charge");
+
+        let late_key = key("v2");
+        let late = cache.insert(
+            late_key.clone(),
+            super::CachedPinnedSnapshot::empty_for_test(),
+        );
+        assert_eq!(late.snapshot_id, Some(1), "late insert still serves");
+        assert_eq!(late.charged_bytes(), 0, "late insert holds no reservation");
+        assert!(cache.get(&late_key).is_none(), "late insert is not cached");
+        assert_eq!(used(), idle, "late insert charges nothing");
     }
 
     /// A declared compaction type is written under Forge's own property in

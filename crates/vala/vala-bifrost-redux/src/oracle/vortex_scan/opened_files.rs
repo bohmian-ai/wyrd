@@ -252,6 +252,11 @@ struct OpenedVortexFileCacheState {
     entries: HashMap<OpenedVortexFileKey, OpenedVortexFileSlot>,
     /// Cumulative `charged_bytes` across all currently cached entries.
     weighted_bytes: u64,
+    /// Owners fenced by [`OpenedVortexFileCache::retire_owner_and_sync`];
+    /// inserts check it under the write lock. A `Weak` keeps each owner's
+    /// allocation address unique while listed, and retirement prunes owners
+    /// already dropped, which can no longer insert.
+    retired_owners: Vec<Weak<FileMetadataCache>>,
 }
 
 /// Bounded, ledger-charged cross-query cache of validated [`VortexFile`]s and
@@ -390,6 +395,13 @@ impl OpenedVortexFileCache {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .retired_owners
+                .iter()
+                .any(|retired| retired.ptr_eq(&entry.owner))
+            {
+                return;
+            }
             if let Some(prev) = guard.entries.insert(
                 key,
                 OpenedVortexFileSlot {
@@ -458,6 +470,26 @@ impl OpenedVortexFileCache {
         drop(evicted);
     }
 
+    /// Fences `owner` against later inserts, then evicts its entries as
+    /// [`Self::invalidate_owner_and_sync`] does. Never undone.
+    ///
+    /// The fence is set under the write lock an insert checks it under, so
+    /// an insert racing retirement either lands before the eviction or is
+    /// dropped, and a scan still running cannot republish a charged entry.
+    fn retire_owner_and_sync(&self, owner: &Arc<FileMetadataCache>) {
+        {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .retired_owners
+                .retain(|retired| retired.strong_count() > 0);
+            guard.retired_owners.push(Arc::downgrade(owner));
+        }
+        self.invalidate_owner_and_sync(owner);
+    }
+
     /// Evicts one `(path, tenant)` entry synchronously so tests can verify
     /// shared-owner reservation lifetime deterministically with zero retained
     /// capacity when empty.
@@ -520,6 +552,21 @@ pub(crate) struct ResidentFrontCodedFingerprints {
     /// Oracle metadata ledger reservation released when the cache and every
     /// warm borrower drop their `Arc<ResidentFrontCodedFingerprints>`.
     _reservation: MetadataReservation,
+    /// Dictionary key this entry was admitted under, shared by its
+    /// [`FingerprintSlotKind::Runs`] sibling slot.
+    key: FlatDictKey,
+    /// Store generation this entry was admitted under; a later
+    /// [`FrontCodedFingerprintsStore::clear`] retires it.
+    generation: u64,
+    /// Set under the store lock when
+    /// [`FrontCodedFingerprintsStore::retire_where`] retires this entry's
+    /// object; a retired entry never elects a runs build.
+    retired: std::sync::atomic::AtomicBool,
+    /// Owning store state, weak so a resident entry never keeps its store
+    /// alive or forms a cycle through the store's own slot.
+    store: Weak<FingerprintStoreShared>,
+    /// Ledger the [`FingerprintRuns`] sibling reserves against.
+    resources: OracleMetadataResources,
 }
 
 impl ResidentFrontCodedFingerprints {
@@ -544,20 +591,88 @@ impl ResidentFrontCodedFingerprints {
     }
 }
 
+/// Kind of one [`FrontCodedFingerprintsStore`] slot.
+///
+/// Both kinds of one dictionary share its [`FlatDictKey`], the store's access
+/// clock, LRU, and metadata ledger, and hit and evict independently: evicting
+/// one never invalidates a held sibling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FingerprintSlotKind {
+    /// The dictionary's 16-byte-per-code fingerprint table.
+    Fp128,
+    /// The table's route-bucketed valid identities.
+    Runs,
+}
+
+/// Resident value of one [`FrontCodedFingerprintsStore`] slot.
+enum ResidentFingerprintValue {
+    /// Fingerprint table entry holding its [`MetadataReservation`].
+    Fp128(Arc<ResidentFrontCodedFingerprints>),
+    /// Published fingerprint runs holding their own reservations.
+    Runs(Arc<FingerprintRuns>),
+}
+
 /// Internal LRU slot inside [`FrontCodedFingerprintsStore`].
 struct ResidentFingerprintSlot {
-    /// Resident fingerprint entry holding its [`MetadataReservation`].
-    entry: Arc<ResidentFrontCodedFingerprints>,
+    /// Resident value; its reservations release when the last holder drops.
+    value: ResidentFingerprintValue,
     /// Monotonic access tick for LRU eviction when `OracleMetadataResources`
     /// refuses a new admission under memory pressure.
     last_access: u64,
 }
 
+impl ResidentFingerprintValue {
+    /// Returns whether a borrower outside the store still holds this value,
+    /// so evicting it would release no bytes.
+    fn is_pinned(&self) -> bool {
+        match self {
+            Self::Fp128(entry) => Arc::strong_count(entry) > 1,
+            Self::Runs(runs) => Arc::strong_count(runs) > 1,
+        }
+    }
+}
+
+impl ResidentFingerprintSlot {
+    /// Returns the fingerprint table entry of an [`FingerprintSlotKind::Fp128`]
+    /// slot.
+    const fn fp128(&self) -> Option<&Arc<ResidentFrontCodedFingerprints>> {
+        match &self.value {
+            ResidentFingerprintValue::Fp128(entry) => Some(entry),
+            ResidentFingerprintValue::Runs(_) => None,
+        }
+    }
+}
+
+/// `entries` map growth reserved before a slot insert, applied once the
+/// insert is certain.
+struct MapGrowth {
+    /// Capacity `entries` grows to.
+    cap: usize,
+    /// Ledger bytes `cap` occupies.
+    bytes: usize,
+    /// Reservation replacing `map_reservation`.
+    reservation: MetadataReservation,
+}
+
+/// Synchronized state shared by a [`FrontCodedFingerprintsStore`] and the
+/// weak handles of its resident entries.
+type FingerprintStoreShared = std::sync::Mutex<FrontCodedFingerprintsStoreState>;
+
+/// Locks `shared`, recovering the state of a poisoned lock: every mutation
+/// leaves the maps consistent before it can panic.
+fn lock_fingerprint_store(
+    shared: &FingerprintStoreShared,
+) -> std::sync::MutexGuard<'_, FrontCodedFingerprintsStoreState> {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Mutable state owned directly by an [`ImmutableFileCache`]'s
 /// [`FrontCodedFingerprintsStore`].
 struct FrontCodedFingerprintsStoreState {
-    /// Resident entries keyed by [`FlatDictKey`].
-    entries: HashMap<FlatDictKey, ResidentFingerprintSlot>,
+    /// Resident slots keyed by dictionary and slot kind.
+    entries: HashMap<(FlatDictKey, FingerprintSlotKind), ResidentFingerprintSlot>,
     /// Oracle metadata ledger reservation covering `entries`'s backing
     /// `hashbrown` bucket and control-byte capacity.
     map_reservation: Option<MetadataReservation>,
@@ -565,22 +680,144 @@ struct FrontCodedFingerprintsStoreState {
     map_reserved_bytes: usize,
     /// Monotonic access counter for LRU ordering.
     clock: u64,
+    /// In-flight [`FingerprintRuns`] builds, one elected leader per
+    /// dictionary, each charging its own flight bytes.
+    flights: HashMap<FlatDictKey, RunsFlight>,
+    /// Retirement generation advanced by [`FrontCodedFingerprintsStore::clear`];
+    /// entries and flights of an earlier generation never publish.
+    generation: u64,
+    /// Admission epoch advanced by every clear and per-object retirement; a
+    /// fingerprint table built under an earlier epoch never publishes.
+    epoch: u64,
+    /// Identity of the next elected flight, unique across generations.
+    next_flight: u64,
 }
 
+impl FrontCodedFingerprintsStoreState {
+    /// Advances the access clock and returns the new tick.
+    const fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Returns the slot of `key`, updating its LRU tick.
+    fn touch(
+        &mut self,
+        key: FlatDictKey,
+        kind: FingerprintSlotKind,
+    ) -> Option<&ResidentFingerprintSlot> {
+        let tick = self.tick();
+        let slot = self.entries.get_mut(&(key, kind))?;
+        slot.last_access = tick;
+        Some(slot)
+    }
+
+    /// Unlinks the least-recently-used slot, skipping slots a borrower still
+    /// holds when `unpinned_only` (their bytes would not free), while keeping
+    /// the backing `HashMap` allocation and `map_reservation` intact.
+    fn unlink_lru(&mut self, unpinned_only: bool) -> Option<ResidentFingerprintValue> {
+        let victim = self
+            .entries
+            .iter()
+            .filter(|(_, slot)| !unpinned_only || !slot.value.is_pinned())
+            .min_by_key(|(_, slot)| slot.last_access)
+            .map(|(&k, _)| k)?;
+        self.entries.remove(&victim).map(|slot| slot.value)
+    }
+
+    /// Releases the backing `HashMap` capacity and `map_reservation` when
+    /// `entries` is empty so an idle store retains zero bytes.
+    fn release_empty_map(&mut self) {
+        if self.entries.is_empty() {
+            self.entries = HashMap::new();
+            self.map_reservation = None;
+            self.map_reserved_bytes = 0;
+        }
+    }
+
+    /// Returns the `entries` growth one more slot needs, `Ok(None)` when
+    /// capacity remains, reserving it without eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` when the ledger refuses the growth.
+    fn reserve_map_growth(
+        &self,
+        resources: &OracleMetadataResources,
+    ) -> Result<Option<MapGrowth>, ()> {
+        if self.entries.len() < self.entries.capacity() {
+            return Ok(None);
+        }
+        let cap = self.entries.capacity().saturating_mul(2).max(8);
+        let bytes = FrontCodedFingerprintsStore::map_capacity_bytes(cap);
+        let reservation = resources.try_reserve_metadata(bytes).map_err(|_| ())?;
+        Ok(Some(MapGrowth {
+            cap,
+            bytes,
+            reservation,
+        }))
+    }
+
+    /// Grows `entries` to `growth`'s reserved capacity.
+    fn apply_map_growth(&mut self, growth: Option<MapGrowth>) {
+        if let Some(MapGrowth {
+            cap,
+            bytes,
+            reservation,
+        }) = growth
+        {
+            self.entries.reserve(cap.saturating_sub(self.entries.len()));
+            self.map_reservation = Some(reservation);
+            self.map_reserved_bytes = bytes;
+        }
+    }
+}
+
+/// Reserves `bytes` against `resources` for a [`FingerprintRuns`] flight or
+/// build, unlinking unpinned least-recently-used slots under memory
+/// pressure. Each attempt takes the store lock once; a victim is unlinked
+/// under it and dropped after it releases, before the next attempt.
+/// Returns `None` once no unpinned slot remains.
+fn reserve_unpinned_with_eviction(
+    shared: &FingerprintStoreShared,
+    resources: &OracleMetadataResources,
+    bytes: usize,
+) -> Option<MetadataReservation> {
+    loop {
+        let victim = {
+            let mut state = lock_fingerprint_store(shared);
+            if let Ok(res) = resources.try_reserve_metadata(bytes) {
+                return Some(res);
+            }
+            let victim = state.unlink_lru(true)?;
+            state.release_empty_map();
+            victim
+        };
+        drop(victim);
+    }
+}
+
+/// Victims of each kind [`FrontCodedFingerprintsStore::retire_where`] moves
+/// out of the store per lock hold; they drop from a fixed stack batch after
+/// the lock releases, so retirement allocates nothing.
+const RETIRE_BATCH: usize = 64;
+
 /// Per-[`ImmutableFileCache`] ledger-governed cross-query store of immutable
-/// 16-byte-per-code front-coded dictionary fingerprint tables.
+/// front-coded dictionary fingerprint tables and their fingerprint runs.
 ///
 /// Owned directly as a field on [`ImmutableFileCache`] (with zero global outer
 /// map), so clearing or dropping an [`ImmutableFileCache`] deterministically
-/// releases all resident entries, `HashMap` bucket capacity, and
+/// releases all resident slots, `HashMap` bucket capacity, and
 /// [`MetadataReservation`]s without waiting for any subsequent cache operation.
-/// Every resident entry and `HashMap` capacity growth holds an exact
-/// [`MetadataReservation`] from [`OracleMetadataResources`]; under memory
-/// pressure, least-recently-used entries are evicted and their reservations
-/// dropped before retrying admission.
+/// Every resident slot, runs flight, and `HashMap` capacity growth holds an
+/// exact [`MetadataReservation`] from [`OracleMetadataResources`]; under
+/// memory pressure, least-recently-used slots of either kind are evicted
+/// before retrying admission, and runs reservations unlink only unpinned
+/// victims, dropping each outside the lock.
 pub(crate) struct FrontCodedFingerprintsStore {
-    /// Synchronized LRU table of governed resident entries.
-    state: std::sync::Mutex<FrontCodedFingerprintsStoreState>,
+    /// Synchronized LRU table of governed resident slots, shared weakly with
+    /// resident entries so runs builds reach it without a cycle.
+    state: Arc<FingerprintStoreShared>,
 }
 
 impl FrontCodedFingerprintsStore {
@@ -588,12 +825,16 @@ impl FrontCodedFingerprintsStore {
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
-            state: std::sync::Mutex::new(FrontCodedFingerprintsStoreState {
+            state: Arc::new(std::sync::Mutex::new(FrontCodedFingerprintsStoreState {
                 entries: HashMap::new(),
                 map_reservation: None,
                 map_reserved_bytes: 0,
                 clock: 0,
-            }),
+                flights: HashMap::new(),
+                generation: 0,
+                epoch: 0,
+                next_flight: 0,
+            })),
         }
     }
 
@@ -607,7 +848,9 @@ impl FrontCodedFingerprintsStore {
             .div_ceil(7)
             .next_power_of_two()
             .saturating_mul(
-                std::mem::size_of::<(FlatDictKey, ResidentFingerprintSlot)>().saturating_add(1),
+                std::mem::size_of::<((FlatDictKey, FingerprintSlotKind), ResidentFingerprintSlot)>(
+                )
+                .saturating_add(1),
             )
             .saturating_add(16)
     }
@@ -630,15 +873,11 @@ impl FrontCodedFingerprintsStore {
 
     /// Returns the resident fingerprint entry for `key`, updating its LRU tick.
     fn get(&self, key: FlatDictKey) -> Option<Arc<ResidentFrontCodedFingerprints>> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next_tick = guard.clock.wrapping_add(1);
-        guard.clock = next_tick;
-        let slot = guard.entries.get_mut(&key)?;
-        slot.last_access = next_tick;
-        let entry = Arc::clone(&slot.entry);
+        let entry = Arc::clone(
+            lock_fingerprint_store(&self.state)
+                .touch(key, FingerprintSlotKind::Fp128)?
+                .fp128()?,
+        );
         #[cfg(any(test, feature = "test-support"))]
         crate::oracle::vortex_engine::german_str::record_warm_resident_reuse(
             entry.table_identity(),
@@ -649,70 +888,16 @@ impl FrontCodedFingerprintsStore {
     /// Returns the resident [`ChargedByteLengths`] owner for `key` (updating
     /// its LRU tick) without recording a full fingerprint-table warm reuse.
     fn get_charged_byte_lengths(&self, key: FlatDictKey) -> Option<Arc<ChargedByteLengths>> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next_tick = guard.clock.wrapping_add(1);
-        guard.clock = next_tick;
-        let slot = guard.entries.get_mut(&key)?;
-        slot.last_access = next_tick;
-        Some(Arc::clone(&slot.entry.byte_lengths))
+        let mut guard = lock_fingerprint_store(&self.state);
+        let entry = guard.touch(key, FingerprintSlotKind::Fp128)?.fp128()?;
+        Some(Arc::clone(&entry.byte_lengths))
     }
 
-    /// Reserves `bytes` against `resources`, evicting least-recently-used
-    /// entries from `state` under memory pressure.
-    fn reserve_with_eviction(
-        state: &mut FrontCodedFingerprintsStoreState,
-        resources: &OracleMetadataResources,
-        bytes: usize,
-    ) -> Option<MetadataReservation> {
-        loop {
-            if let Ok(res) = resources.try_reserve_metadata(bytes) {
-                return Some(res);
-            }
-            if !Self::evict_one_lru(state) {
-                return None;
-            }
-        }
-    }
-
-    /// Evicts the least-recently-used resident entry while keeping the backing
-    /// `HashMap` allocation and `map_reservation` intact for an in-progress
-    /// insert, returning `true` if an entry was evicted.
-    fn evict_one_lru_keeping_map(state: &mut FrontCodedFingerprintsStoreState) -> bool {
-        let victim = state
-            .entries
-            .iter()
-            .min_by_key(|(_, slot)| slot.last_access)
-            .map(|(&k, _)| k);
-        let Some(victim_key) = victim else {
-            return false;
-        };
-        let evicted = state.entries.remove(&victim_key);
-        drop(evicted);
-        true
-    }
-
-    /// Releases the backing `HashMap` capacity and `map_reservation` when
-    /// `state.entries` is empty so an idle store retains zero bytes.
-    fn release_empty_map(state: &mut FrontCodedFingerprintsStoreState) {
-        if state.entries.is_empty() {
-            state.entries = HashMap::new();
-            state.map_reservation = None;
-            state.map_reserved_bytes = 0;
-        }
-    }
-
-    /// Evicts the least-recently-used resident entry, resetting `entries` and
-    /// dropping `map_reservation` if the store becomes empty, and returns
-    /// `true` if an entry was evicted.
-    fn evict_one_lru(state: &mut FrontCodedFingerprintsStoreState) -> bool {
-        if !Self::evict_one_lru_keeping_map(state) {
-            return false;
-        }
-        Self::release_empty_map(state);
-        true
+    /// Returns the admission epoch a fingerprint-table build captures before
+    /// it starts; [`Self::insert_governed`] refuses the table once a clear or
+    /// retirement has advanced it.
+    pub(crate) fn admission_epoch(&self) -> u64 {
+        lock_fingerprint_store(&self.state).epoch
     }
 
     /// Admits `entry` under `resources`, charging the fingerprint table,
@@ -722,15 +907,19 @@ impl FrontCodedFingerprintsStore {
     /// On successful admission, atomically transfers the shared
     /// [`ChargedByteLengths`] owner's charge from query to resident ownership
     /// so simultaneous borrowers never double-reserve the same length
-    /// allocation, and returns the resident entry handle. Evicts
-    /// least-recently-used entries under memory pressure; if the ledger still
-    /// refuses admission, leaves `entry.byte_lengths`'s query ownership intact
-    /// and returns `None` so the active query proceeds with its query-pool entry.
+    /// allocation, and returns the resident entry handle. Under memory
+    /// pressure it unlinks unpinned least-recently-used slots under the store
+    /// lock and drops each after releasing it, then retries. Returns `None`,
+    /// leaving `entry.byte_lengths`'s query ownership intact so the active
+    /// query proceeds with its query-pool entry, when the ledger still
+    /// refuses admission or `epoch` (captured by [`Self::admission_epoch`]
+    /// before the build) has been retired.
     fn insert_governed(
         &self,
         key: FlatDictKey,
         entry: &CachedFrontCodedFingerprintsEntry,
         resources: &OracleMetadataResources,
+        epoch: u64,
     ) -> Option<Arc<ResidentFrontCodedFingerprints>> {
         let extra_empty_bytes = entry
             .extra_empty_codes
@@ -749,144 +938,187 @@ impl FrontCodedFingerprintsStore {
             usize::try_from(entry.raw_encoded.nbytes()).unwrap_or(0),
         );
         let entry_only_bytes = charged_bytes.saturating_sub(byte_lengths_bytes);
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(existing) = guard.entries.get(&key) {
-            let resident = Arc::clone(&existing.entry);
-            let next_tick = guard.clock.wrapping_add(1);
-            guard.clock = next_tick;
-            if let Some(slot) = guard.entries.get_mut(&key) {
-                slot.last_access = next_tick;
-            }
-            return Some(resident);
-        }
-
-        // Reserve entry bytes and any HashMap capacity growth BEFORE promoting
-        // `entry.byte_lengths`, so refusal leaves query ownership untouched.
-        let entry_reservation =
-            Self::reserve_with_eviction(&mut guard, resources, entry_only_bytes)?;
-        let map_growth = if guard.entries.len() >= guard.entries.capacity() {
-            let next_cap = guard.entries.capacity().saturating_mul(2).max(8);
-            let next_map_bytes = Self::map_capacity_bytes(next_cap);
-            let Some(new_map_res) =
-                Self::reserve_with_eviction(&mut guard, resources, next_map_bytes)
-            else {
-                drop(entry_reservation);
-                return None;
-            };
-            Some((next_cap, next_map_bytes, new_map_res))
-        } else {
-            None
-        };
-
-        // Atomically transfer/promote `entry.byte_lengths` to resident ownership
-        // without ever holding two simultaneous reservations on the same ledger.
-        if !entry
-            .byte_lengths
-            .try_promote_to_resident(resources, byte_lengths_bytes, &mut || {
-                Self::evict_one_lru_keeping_map(&mut guard)
-            })
         {
-            drop(map_growth);
-            drop(entry_reservation);
-            Self::release_empty_map(&mut guard);
-            return None;
+            let mut guard = lock_fingerprint_store(&self.state);
+            if guard.epoch != epoch {
+                return None;
+            }
+            if let Some(existing) = guard.touch(key, FingerprintSlotKind::Fp128) {
+                return existing.fp128().map(Arc::clone);
+            }
         }
-
-        if let Some((next_cap, next_map_bytes, new_map_res)) = map_growth {
-            let needed = next_cap.saturating_sub(guard.entries.len());
-            guard.entries.reserve(needed);
-            guard.map_reservation = Some(new_map_res);
-            guard.map_reserved_bytes = next_map_bytes;
+        let entry_reservation =
+            reserve_unpinned_with_eviction(&self.state, resources, entry_only_bytes)?;
+        loop {
+            let mut guard = lock_fingerprint_store(&self.state);
+            if guard.epoch != epoch {
+                return None;
+            }
+            if let Some(existing) = guard.touch(key, FingerprintSlotKind::Fp128) {
+                return existing.fp128().map(Arc::clone);
+            }
+            // Reserve any map growth BEFORE promoting `entry.byte_lengths`,
+            // so a refusal leaves its query ownership untouched.
+            let growth = guard.reserve_map_growth(resources).ok().filter(|_| {
+                entry.byte_lengths.try_promote_to_resident(
+                    resources,
+                    byte_lengths_bytes,
+                    &mut || false,
+                )
+            });
+            if let Some(growth) = growth {
+                guard.apply_map_growth(growth);
+                let last_access = guard.tick();
+                #[cfg(any(test, feature = "test-support"))]
+                let table_id = Arc::as_ptr(&entry.table).addr();
+                let resident = Arc::new(ResidentFrontCodedFingerprints {
+                    table: Arc::clone(&entry.table),
+                    byte_lengths: Arc::clone(&entry.byte_lengths),
+                    raw_encoded: entry.raw_encoded.clone(),
+                    empty_code: entry.empty_code,
+                    extra_empty_codes: entry.extra_empty_codes.clone(),
+                    #[cfg(any(test, feature = "test-support"))]
+                    charged_bytes,
+                    _reservation: entry_reservation,
+                    key,
+                    generation: guard.generation,
+                    retired: std::sync::atomic::AtomicBool::new(false),
+                    store: Arc::downgrade(&self.state),
+                    resources: resources.clone(),
+                });
+                guard.entries.insert(
+                    (key, FingerprintSlotKind::Fp128),
+                    ResidentFingerprintSlot {
+                        value: ResidentFingerprintValue::Fp128(Arc::clone(&resident)),
+                        last_access,
+                    },
+                );
+                drop(guard);
+                #[cfg(any(test, feature = "test-support"))]
+                crate::oracle::vortex_engine::german_str::record_resident_table_insert(table_id);
+                return Some(resident);
+            }
+            let victim = guard.unlink_lru(true);
+            guard.release_empty_map();
+            drop(guard);
+            drop(victim?);
         }
-        let next_tick = guard.clock.wrapping_add(1);
-        guard.clock = next_tick;
-        #[cfg(any(test, feature = "test-support"))]
-        let table_id = Arc::as_ptr(&entry.table).addr();
-        let resident = Arc::new(ResidentFrontCodedFingerprints {
-            table: Arc::clone(&entry.table),
-            byte_lengths: Arc::clone(&entry.byte_lengths),
-            raw_encoded: entry.raw_encoded.clone(),
-            empty_code: entry.empty_code,
-            extra_empty_codes: entry.extra_empty_codes.clone(),
-            #[cfg(any(test, feature = "test-support"))]
-            charged_bytes,
-            _reservation: entry_reservation,
-        });
-        guard.entries.insert(
-            key,
-            ResidentFingerprintSlot {
-                entry: Arc::clone(&resident),
-                last_access: next_tick,
-            },
-        );
-        #[cfg(any(test, feature = "test-support"))]
-        crate::oracle::vortex_engine::german_str::record_resident_table_insert(table_id);
-        Some(resident)
     }
 
-    /// Clears every resident entry and releases the backing `HashMap` capacity
-    /// and [`MetadataReservation`]s synchronously outside the lock.
+    /// Retires the current generation: unlinks every resident slot of both
+    /// kinds and every runs flight, so earlier entries and in-flight leaders
+    /// never publish, then releases the backing `HashMap` capacity and
+    /// [`MetadataReservation`]s synchronously outside the lock. Borrowed
+    /// handles keep their own reservations until they drop.
     pub(crate) fn clear(&self) {
-        let (drained_entries, drained_map_res) = {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entries = std::mem::take(&mut guard.entries);
-            let map_res = guard.map_reservation.take();
+        let drained = {
+            let mut guard = lock_fingerprint_store(&self.state);
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.epoch = guard.epoch.wrapping_add(1);
             guard.map_reserved_bytes = 0;
-            (entries, map_res)
+            (
+                std::mem::take(&mut guard.entries),
+                std::mem::take(&mut guard.flights),
+                guard.map_reservation.take(),
+            )
         };
-        drop(drained_entries);
-        drop(drained_map_res);
+        drop(drained);
     }
 
-    /// Returns the total resident bytes (entries + `HashMap` capacity)
-    /// currently charged by this store.
+    /// Retires every dictionary whose key `dead` selects, such as each slice
+    /// of a retired object or every dead part a sweep finds.
+    ///
+    /// The first pass advances the admission epoch under the store lock, so
+    /// no table built before the call publishes. Each pass then unlinks up to
+    /// [`RETIRE_BATCH`] slots of either kind of the selected keys, marking
+    /// each unlinked table retired so a borrower still holding it never
+    /// elects another runs build, and detaches up to [`RETIRE_BATCH`]
+    /// selected runs flights so their leaders cannot publish. Victims move
+    /// into fixed stack batches and drop after the lock releases; passes
+    /// repeat until one finds nothing left. Borrowed handles keep their own
+    /// reservations until they drop.
+    pub(crate) fn retire_where(&self, mut dead: impl FnMut(&FlatDictKey) -> bool) {
+        let mut first = true;
+        loop {
+            let mut slots: [Option<ResidentFingerprintValue>; RETIRE_BATCH] =
+                [const { None }; RETIRE_BATCH];
+            let mut flights: [Option<RunsFlight>; RETIRE_BATCH] = [const { None }; RETIRE_BATCH];
+            let full = {
+                let mut guard = lock_fingerprint_store(&self.state);
+                if std::mem::take(&mut first) {
+                    guard.epoch = guard.epoch.wrapping_add(1);
+                }
+                let mut unlinked = 0;
+                let selected = guard.entries.extract_if(|(key, _), _| dead(key));
+                for (cell, (_, slot)) in slots.iter_mut().zip(selected) {
+                    if let ResidentFingerprintValue::Fp128(entry) = &slot.value {
+                        entry
+                            .retired
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    *cell = Some(slot.value);
+                    unlinked += 1;
+                }
+                let mut detached = 0;
+                let selected = guard.flights.extract_if(|key, _| dead(key));
+                for (cell, (_, flight)) in flights.iter_mut().zip(selected) {
+                    *cell = Some(flight);
+                    detached += 1;
+                }
+                guard.release_empty_map();
+                guard.fit_flights();
+                unlinked == RETIRE_BATCH || detached == RETIRE_BATCH
+            };
+            drop((slots, flights));
+            if !full {
+                return;
+            }
+        }
+    }
+
+    /// Returns the total resident bytes (fingerprint tables, published
+    /// fingerprint runs, and `HashMap` capacity) currently charged by this
+    /// store.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entries_bytes: usize = guard
+        let guard = lock_fingerprint_store(&self.state);
+        let slot_bytes: usize = guard
             .entries
             .values()
-            .map(|slot| slot.entry.charged_bytes)
+            .map(|slot| match &slot.value {
+                ResidentFingerprintValue::Fp128(entry) => entry.charged_bytes,
+                ResidentFingerprintValue::Runs(runs) => runs.retained_bytes(),
+            })
             .sum();
-        entries_bytes.saturating_add(guard.map_reserved_bytes)
+        slot_bytes.saturating_add(guard.map_reserved_bytes)
     }
 
-    /// Returns the number of resident fingerprint entries currently cached.
+    /// Returns the number of resident fingerprint tables currently cached.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn resident_count(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_fingerprint_store(&self.state)
             .entries
-            .len()
+            .values()
+            .filter(|slot| slot.fp128().is_some())
+            .count()
     }
 
     /// Returns `(table_identity, active_external_borrowers)` for every resident
-    /// fingerprint entry currently cached, where `active_external_borrowers`
+    /// fingerprint table currently cached, where `active_external_borrowers`
     /// excludes the cache's own `Arc` reference.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn resident_identities(&self) -> Vec<(usize, usize)> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_fingerprint_store(&self.state)
             .entries
             .values()
-            .map(|slot| {
+            .filter_map(ResidentFingerprintSlot::fp128)
+            .map(|entry| {
                 (
-                    slot.entry.table_identity(),
-                    Arc::strong_count(&slot.entry).saturating_sub(1),
+                    entry.table_identity(),
+                    Arc::strong_count(entry).saturating_sub(1),
                 )
             })
             .collect()
@@ -918,6 +1150,12 @@ pub(crate) fn lookup_cached_prepared_index_for_test(
 /// and flushes pending maintenance synchronously.
 pub(crate) fn invalidate_opened_files_for_owner(owner: &Arc<FileMetadataCache>) {
     opened_vortex_file_cache().invalidate_owner_and_sync(owner);
+}
+
+/// Fences `owner` for its retiring Oracle and evicts its entries from the
+/// process-wide opened-file cache; a later insert for `owner` is dropped.
+pub(crate) fn retire_opened_files_for_owner(owner: &Arc<FileMetadataCache>) {
+    opened_vortex_file_cache().retire_owner_and_sync(owner);
 }
 
 /// Evicts one `(path, tenant)` entry from the process-wide opened-file cache

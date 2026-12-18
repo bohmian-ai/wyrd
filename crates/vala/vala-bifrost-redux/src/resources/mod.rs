@@ -875,6 +875,46 @@ pub struct ResourceSnapshot {
     pub oracle_query_active: bool,
 }
 
+/// One Oracle owner's memory, each field read from its own owner.
+///
+/// No field derives from another: query and parked bytes come from the
+/// Oracle query views and the region depot, cache and pin charges from the
+/// governor's Oracle lease counter, allocator commitment from the decode
+/// depot's reservation, and the root figure from the shared pool, which
+/// Forge and Scribe followers also draw on. After [`OracleResources::retire`],
+/// the last borrower's drop, and a footer sweep, every field reads zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OracleSettlementSample {
+    /// Bytes live Oracle query views hold in the shared root pool, including
+    /// their checked-out region buffers.
+    pub query_bytes: usize,
+    /// Root-pool bytes parked in the cross-query region depot.
+    pub parked_bytes: usize,
+    /// Oracle cache charges (metadata, footer, range, and dictionary) while
+    /// the owner's caches are live; zero once it retired.
+    pub cached_bytes: usize,
+    /// Oracle cache charges still outstanding after the owner retired its
+    /// caches: bytes only borrowers pin, returned on their last drop (a
+    /// footer after the next sweep).
+    pub pinned_bytes: usize,
+    /// Governed capacity committed to the decode-buffer recycling allocator.
+    pub allocator_committed_bytes: usize,
+    /// Every byte reserved against the shared root pool, by any role.
+    pub root_reserved_bytes: usize,
+}
+
+impl OracleSettlementSample {
+    /// Returns every byte still held against this owner's settlement: root
+    /// reservations, cache and pin charges, and allocator commitment.
+    #[must_use]
+    pub const fn retained_bytes(&self) -> usize {
+        self.root_reserved_bytes
+            .saturating_add(self.cached_bytes)
+            .saturating_add(self.pinned_bytes)
+            .saturating_add(self.allocator_committed_bytes)
+    }
+}
+
 /// Closed Scribe lifecycle attribution attached to one root-owned memory lease.
 pub(crate) type ScribeMemoryCategory = crate::scribe::memory::MemoryCategory;
 
@@ -980,6 +1020,11 @@ struct ResourceState {
     /// Live Analytical queries and follower graphs; each holds one slot unit.
     oracle_analytical_queries: u32,
     oracle_query_memory_used_bytes: usize,
+    /// Bytes live [`OracleMemoryLease`]s own: Oracle metadata, footer, range,
+    /// and dictionary cache charges held outside the shared root pool. A
+    /// subset of `held_bytes[Oracle]` maintained at each lease's issue and
+    /// release, so cache attribution never derives from another owner.
+    oracle_lease_bytes: usize,
     scribe_category_bytes: [usize; crate::scribe::memory::MEMORY_CATEGORY_COUNT],
     scribe_shard_bytes: BTreeMap<usize, usize>,
     /// Advances only when Oracle slot units return to the ledger.
@@ -1011,6 +1056,7 @@ impl ResourceState {
             oracle_interactive_queries: 0,
             oracle_analytical_queries: 0,
             oracle_query_memory_used_bytes: 0,
+            oracle_lease_bytes: 0,
             scribe_category_bytes: [0; crate::scribe::memory::MEMORY_CATEGORY_COUNT],
             scribe_shard_bytes: BTreeMap::new(),
             oracle_capacity_epoch: 0,
@@ -1805,5 +1851,7 @@ impl ScribeResources {
 include!("roles.rs");
 include!("oracle_lease.rs");
 
+#[cfg(test)]
+mod settlement_tests;
 #[cfg(test)]
 mod tests;

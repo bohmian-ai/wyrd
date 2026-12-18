@@ -1582,7 +1582,14 @@ fn fc_consumers_verify_representative_eviction_lifetime(
             .state
             .lock()
             .expect("lock");
-        Arc::clone(&guard.entries.values().next().expect("resident entry").entry)
+        let Some(entry) = guard
+            .entries
+            .values()
+            .find_map(ResidentFingerprintSlot::fp128)
+        else {
+            panic!("resident fingerprint table");
+        };
+        Arc::clone(entry)
     };
     let pinned_entry_bytes = pinned_borrower.charged_bytes;
     let ledger_before_clear = sql_metadata.process_memory_used_bytes();

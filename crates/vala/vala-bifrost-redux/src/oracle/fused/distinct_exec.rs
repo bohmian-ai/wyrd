@@ -1034,12 +1034,9 @@ async fn try_ingest_file_full_dict_domain(
             cancel,
         )
         .await?;
-        worker.ingest_full_dict_domain_values(
-            &raw_values,
-            slice.row_count,
-            slice.is_front_coded,
-            ctx,
-        )?;
+        worker
+            .ingest_full_dict_domain_values(&raw_values, slice.row_count, slice.is_front_coded, ctx)
+            .await?;
     }
 
     Ok(FullDictFileAdmission::Admitted)

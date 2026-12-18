@@ -1,7 +1,7 @@
 //! Sharded, ledger-charged LRU cache for unpacked compressed and canonical decoded string dictionaries.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -158,6 +158,10 @@ pub(crate) struct DecodedOnPairCache {
     decoded_misses: AtomicU64,
     /// Total LRU evictions across all shards.
     evictions: AtomicU64,
+    /// Set once by [`Self::retire`]; a retired cache admits no entry or
+    /// slice coordinate, so a scan still running after its Oracle retired
+    /// cannot refill it.
+    retired: AtomicBool,
 }
 
 impl DecodedOnPairCache {
@@ -189,6 +193,7 @@ impl DecodedOnPairCache {
             decoded_hits: AtomicU64::new(0),
             decoded_misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -205,12 +210,17 @@ impl DecodedOnPairCache {
     }
 
     /// Registers `(object, values_segment_id) -> (col_id, dict_slice_id)`
-    /// mappings discovered from validated Vortex file footers.
+    /// mappings discovered from validated Vortex file footers. A retired
+    /// cache registers nothing: the fence is read under the map's write lock,
+    /// which [`Self::retire`] takes after setting it.
     pub(crate) fn register_dict_slices(&self, entries: &[DictSliceCoordEntry]) {
         if entries.is_empty() {
             return;
         }
         if let Ok(mut guard) = self.dict_slice_map.write() {
+            if self.retired.load(AtomicOrdering::Acquire) {
+                return;
+            }
             if guard.len() > 65_536 {
                 guard.clear();
             }
@@ -272,8 +282,8 @@ impl DecodedOnPairCache {
     }
 
     /// Drops every cached dictionary entry and releases all associated
-    /// memory-ledger reservations.
-    #[cfg(any(test, feature = "test-support"))]
+    /// memory-ledger reservations; borrowed dictionaries keep theirs until
+    /// they drop.
     pub(crate) fn clear(&self) {
         for shard in &self.shards {
             if let Ok(mut guard) = shard.lock() {
@@ -283,6 +293,20 @@ impl DecodedOnPairCache {
                         .fetch_sub(entry.charged_bytes, AtomicOrdering::AcqRel);
                 }
             }
+        }
+    }
+
+    /// Retires this cache for a retiring Oracle owner: fences admission
+    /// first, then drops every entry and every dictionary-slice coordinate.
+    /// Inserts and registrations check the fence under the lock `retire`
+    /// takes after setting it, so a scan still running cannot repopulate the
+    /// cleared cache or its coordinate map; it keeps the dictionary it
+    /// decoded, and that dictionary's charge, until it drops. Never undone.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, AtomicOrdering::Release);
+        self.clear();
+        if let Ok(mut guard) = self.dict_slice_map.write() {
+            guard.clear();
         }
     }
 
@@ -358,6 +382,7 @@ impl DecodedOnPairCache {
     /// Inserts `(key, dict)` into its owning shard if it fits within
     /// `shard_limit` and the Oracle memory ledger, evicting strictly within
     /// that shard's mutex and returning the canonical `Arc<CompressedOnPairDict>`.
+    /// A retired cache returns the dictionary uncached.
     ///
     /// When `resources` is configured, the dictionary's own [`MetadataReservation`]
     /// is attached directly to [`CompressedOnPairDict`] so it stays charged until
@@ -415,6 +440,9 @@ impl DecodedOnPairCache {
         let Ok(mut guard) = self.shards[idx].lock() else {
             return arc;
         };
+        if self.retired.load(AtomicOrdering::Acquire) {
+            return arc;
+        }
         if let Some(existing) = guard.lru.get(&key)
             && let CachedDictValue::Compressed(existing_dict) = &existing.value
         {
@@ -448,7 +476,7 @@ impl DecodedOnPairCache {
     /// Inserts `(key, decoded)` into its owning shard if its full retained size
     /// fits within `shard_limit` and the Oracle memory ledger, evicting strictly
     /// within that shard's mutex and returning the canonical
-    /// `Arc<CachedDecodedVarBinView>`.
+    /// `Arc<CachedDecodedVarBinView>`. A retired cache returns it uncached.
     ///
     /// When `resources` is configured, the payload [`MetadataReservation`] is
     /// attached directly to [`CachedDecodedVarBinView`] so it stays charged
@@ -521,6 +549,9 @@ impl DecodedOnPairCache {
         let Ok(mut guard) = self.shards[idx].lock() else {
             return arc;
         };
+        if self.retired.load(AtomicOrdering::Acquire) {
+            return arc;
+        }
         if let Some(existing) = guard.lru.get(&key)
             && let CachedDictValue::Decoded(existing_decoded) = &existing.value
         {

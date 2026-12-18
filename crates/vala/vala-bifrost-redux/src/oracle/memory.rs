@@ -71,6 +71,9 @@ struct RegionDepotState {
     /// Bitmask of non-empty initialized-`u64` buckets (`bit k` set iff
     /// `!initialized_u64[k].is_empty()`).
     initialized_u64_mask: u32,
+    /// Set once by [`RegionDepot::retire`]; a retired depot parks nothing,
+    /// so a late borrower's buffer frees directly instead of re-charging.
+    retired: bool,
 }
 
 impl RegionDepotState {
@@ -87,6 +90,7 @@ impl RegionDepotState {
             typed_buckets: HashMap::new(),
             initialized_u64: std::array::from_fn(|_| VecDeque::new()),
             initialized_u64_mask: 0,
+            retired: false,
         }
     }
 
@@ -938,6 +942,9 @@ impl RegionDepot {
         incoming_bytes: usize,
         evicted: &mut EvictedBuffers,
     ) -> bool {
+        if state.retired {
+            return false;
+        }
         let cap = self.governed_capacity();
         if cap != 0 {
             let Some(pool) = self.pool.as_ref() else {
@@ -1089,78 +1096,6 @@ impl RegionDepot {
     #[cfg(any(test, feature = "test-support"))]
     pub fn trim(&self) -> usize {
         self.trim_to(0)
-    }
-
-    /// Clears every parked entry from this depot in one pass without
-    /// heap-allocating or incrementing [`Self::trims`] / [`Self::evictions`],
-    /// freeing buffers immediately so peak live bytes stay bounded under
-    /// concurrent load.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear(&self) {
-        #[cfg(test)]
-        reservation_counters::note_lock_acquire();
-        if let Ok(mut state) = self.state.lock() {
-            let mut freed = 0usize;
-            let mut removed = 0usize;
-            let mut mask = state.byte_nonempty_mask;
-            while mask != 0 {
-                let k = mask.trailing_zeros() as usize;
-                mask &= mask - 1;
-                let queue = &mut state.buckets[k];
-                for &(_, _, charged) in queue.iter() {
-                    freed = freed.saturating_add(charged);
-                    removed += 1;
-                }
-                queue.clear();
-            }
-            state.byte_nonempty_mask = 0;
-            let mut kind_mask = state.aligned_kind_mask;
-            while kind_mask != 0 {
-                let kind = kind_mask.trailing_zeros() as usize;
-                kind_mask &= kind_mask - 1;
-                let mut class_mask = state.aligned_nonempty_mask[kind];
-                while class_mask != 0 {
-                    let k = class_mask.trailing_zeros() as usize;
-                    class_mask &= class_mask - 1;
-                    let queue = &mut state.aligned_buckets[kind][k];
-                    for (_, buf) in queue.iter() {
-                        freed = freed.saturating_add(buf.capacity_bytes());
-                        removed += 1;
-                    }
-                    queue.clear();
-                }
-                state.aligned_nonempty_mask[kind] = 0;
-            }
-            state.aligned_kind_mask = 0;
-            if !state.typed_buckets.is_empty() {
-                for queue in state.typed_buckets.values_mut() {
-                    for (_, entry) in queue.iter() {
-                        freed = freed.saturating_add(entry.bytes);
-                        removed += 1;
-                    }
-                    queue.clear();
-                }
-            }
-            let mut init_mask = state.initialized_u64_mask;
-            while init_mask != 0 {
-                let k = init_mask.trailing_zeros() as usize;
-                init_mask &= init_mask - 1;
-                let queue = &mut state.initialized_u64[k];
-                for (_, buf) in queue.iter() {
-                    freed = freed.saturating_add(buf.capacity().saturating_mul(size_of::<u64>()));
-                    removed += 1;
-                }
-                queue.clear();
-            }
-            state.initialized_u64_mask = 0;
-            if freed > 0 {
-                self.parked_bytes.fetch_sub(freed, AtomicOrdering::Relaxed);
-                state.shrink_reservation(freed);
-            }
-            if removed > 0 {
-                self.entries.fetch_sub(removed, AtomicOrdering::Release);
-            }
-        }
     }
 
     /// Scans compatible carrier queues across classes `lo..=hi` (ordered by
@@ -2472,6 +2407,9 @@ impl OwnerRegionShare {
         }
     }
 }
+
+#[path = "memory_depot_reclaim.rs"]
+mod depot_reclaim;
 
 #[path = "memory_phase_grant.rs"]
 mod phase_grant;

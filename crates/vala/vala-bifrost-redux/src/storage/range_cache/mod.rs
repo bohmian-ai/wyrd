@@ -11,7 +11,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 #[cfg(test)]
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -100,6 +100,9 @@ pub struct RangeCache {
     /// [`ChargedSegmentBacking`] buffers are only adopted zero-copy by the
     /// cache whose memory root owns their reservation.
     cache_id: u64,
+    /// Set once by [`Self::retire`]; a retired cache admits no entry, so a
+    /// scan still running after its Oracle retired cannot refill it.
+    retired: AtomicBool,
     /// Test-only counter tracking how many times [`Self::insert_aligned_copy`]
     /// allocated and copied a segment buffer.
     #[cfg(any(test, feature = "test-support"))]
@@ -220,6 +223,7 @@ impl RangeCache {
             total_bytes: AtomicUsize::new(0),
             resources,
             cache_id: NEXT_RANGE_CACHE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            retired: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-support"))]
             aligned_copy_count: AtomicUsize::new(0),
         }
@@ -231,11 +235,11 @@ impl RangeCache {
         self.limit
     }
 
-    /// Drops every cached range/segment entry synchronously so a test read
-    /// barrier observes a real object-store ranged read instead of a warm-cache
-    /// hit.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn clear_for_test(&self) {
+    /// Drops every cached range/segment entry synchronously, returning each
+    /// entry's charge; a retiring Oracle owner and a test read barrier that
+    /// must observe a real object-store ranged read both use it. Borrowed
+    /// buffers keep their own bytes until they drop.
+    pub fn clear(&self) {
         let active_shards = self.shard_mask + 1;
         for shard in &self.shards[..active_shards] {
             if let Ok(mut guard) = shard.lock() {
@@ -247,6 +251,18 @@ impl RangeCache {
                 guard.used_bytes = 0;
             }
         }
+    }
+
+    /// Retires this cache for a retiring Oracle owner: fences admission
+    /// first, then drops every entry, so a scan still running cannot
+    /// repopulate the cleared cache. Inserts check the fence under their
+    /// shard lock and `clear` takes every shard lock after setting it, so
+    /// an insert either lands before the clear reaches its shard and is
+    /// dropped, or observes the fence and is refused. Borrowed buffers keep
+    /// their own bytes until they drop. Never undone.
+    pub(crate) fn retire(&self) {
+        self.retired.store(true, AtomicOrdering::Release);
+        self.clear();
     }
 
     /// Computes the owning shard index for `(path, span)`.
@@ -280,7 +296,7 @@ impl RangeCache {
 
     /// Inserts `(path, span) -> entry` into its owning shard, synchronously
     /// evicting least-recently-used entries to stay within the shard and global
-    /// byte ceilings.
+    /// byte ceilings. A retired cache drops `entry` instead.
     fn insert_entry(&self, path: Arc<str>, span: Span, entry: Entry) {
         let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
         let charged_bytes = entry.charged_bytes;
@@ -293,6 +309,9 @@ impl RangeCache {
             let Ok(mut guard) = self.shards[idx].lock() else {
                 return;
             };
+            if self.retired.load(AtomicOrdering::Acquire) {
+                return;
+            }
             if let Some(previous) = guard.lru.pop(&key) {
                 guard.used_bytes = guard.used_bytes.saturating_sub(previous.charged_bytes);
                 self.total_bytes

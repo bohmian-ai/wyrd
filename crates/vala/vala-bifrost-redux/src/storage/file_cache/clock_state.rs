@@ -520,6 +520,9 @@ pub(super) struct UnifiedCacheState {
     pub(super) kind_in_flight_bytes: [usize; CACHE_KIND_COUNT],
     /// Active single-flight computations keyed by [`UnifiedCacheKey`].
     pub(super) in_flight: HashMap<UnifiedCacheKey, Arc<InFlightSlot>>,
+    /// Set once by `ImmutableFileCache::retire`; admission checks it under
+    /// the write lock, so a build that outlives retirement returns uncached.
+    pub(super) retired: bool,
 }
 
 impl UnifiedCacheState {

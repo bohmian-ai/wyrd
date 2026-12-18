@@ -62,6 +62,9 @@ pub struct BifrostStorage {
     /// scan on this node; absent on a node that serves no Oracle or has a zero
     /// budget.
     metadata_cache: Option<Arc<FileMetadataCache>>,
+    /// The same footer cache as `metadata_cache`, typed so a retiring Oracle
+    /// can fence it; present exactly when `metadata_cache` is.
+    footer_cache: Option<Arc<FooterCache>>,
     /// The node-wide cache of Parquet byte ranges Oracle scans read from
     /// warehouse objects; absent on a node that serves no Oracle or has a zero
     /// budget.
@@ -104,6 +107,7 @@ impl BifrostStorage {
             backend: backend.clone(),
             policy,
             metadata_cache: None,
+            footer_cache: None,
             data_cache: None,
             decoded_onpair_cache: None,
             immutable_file_cache: None,
@@ -184,7 +188,9 @@ impl BifrostStorage {
         let footers = budget(self.policy.metadata_cache_bytes())?;
         let ranges = budget(self.policy.data_cache_bytes())?;
         if footers > 0 {
-            self.metadata_cache = Some(Arc::new(FooterCache::new(footers, resources.clone())));
+            let footer_cache = Arc::new(FooterCache::new(footers, resources.clone()));
+            self.metadata_cache = Some(Arc::clone(&footer_cache) as Arc<FileMetadataCache>);
+            self.footer_cache = Some(footer_cache);
         }
         if ranges > 0 {
             self.data_cache = Some(Arc::new(RangeCache::new(ranges, resources.clone())));
@@ -255,7 +261,7 @@ impl BifrostStorage {
     #[cfg(feature = "test-support")]
     pub fn clear_data_cache_for_test(&self) {
         if let Some(cache) = &self.data_cache {
-            cache.clear_for_test();
+            cache.clear();
         }
         if let Some(cache) = &self.decoded_onpair_cache {
             cache.clear();
@@ -268,6 +274,47 @@ impl BifrostStorage {
         }
         if let Some(resources) = &self.metadata_resources {
             resources.decode_depot().clear();
+        }
+    }
+
+    /// Retires this owner's Oracle caches for a retiring Oracle.
+    ///
+    /// The range and decoded `OnPair` caches are fenced and emptied first, so
+    /// a scan still running cannot refill them; then the immutable file
+    /// cache (fingerprint tables and runs included), this owner's opened
+    /// files, and the decode depot are fenced against late publication or
+    /// reactivation and emptied; the footer cache is fenced and swept
+    /// last so footers the dropped entries held return their charge.
+    /// Borrowers keep their own bytes until they drop; a later
+    /// [`Self::sweep_released_footers`] returns footers released since.
+    /// Never touches another owner's caches, and is never undone: the
+    /// storage owner retires with its Oracle.
+    pub fn release_oracle_caches(&self) {
+        if let Some(cache) = &self.data_cache {
+            cache.retire();
+        }
+        if let Some(cache) = &self.decoded_onpair_cache {
+            cache.retire();
+        }
+        if let Some(cache) = &self.immutable_file_cache {
+            cache.retire();
+        }
+        if let Some(cache) = &self.metadata_cache {
+            crate::oracle::vortex_scan::retire_opened_files_for_owner(cache);
+        }
+        if let Some(resources) = &self.metadata_resources {
+            resources.decode_depot().retire();
+        }
+        if let Some(cache) = &self.footer_cache {
+            cache.retire();
+        }
+    }
+
+    /// Returns the charge of every footer whose last borrower dropped since
+    /// the footer cache was cleared or retired.
+    pub fn sweep_released_footers(&self) {
+        if let Some(cache) = &self.metadata_cache {
+            cache.clear();
         }
     }
 

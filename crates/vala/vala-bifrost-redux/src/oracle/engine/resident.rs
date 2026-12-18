@@ -28,13 +28,13 @@ use crate::oracle::memory::{RegionDepot, TrackedReservation};
 /// charge covers the backing until the depot owns it. A retained worker pool
 /// keeps its guard inside [`WorkerPartitions`], so the charge lasts until the
 /// last owner merge drops the ingest output.
-pub(super) struct T1StorageGuard {
+pub(crate) struct T1StorageGuard {
     /// `T1` metadata, table, carry, and block pool words.
-    pub(super) buf: Vec<u64>,
+    pub(crate) buf: Vec<u64>,
     /// Governed charge for `buf`, synced to `0` on drop.
-    pub(super) res: TrackedReservation,
+    pub(crate) res: TrackedReservation,
     /// Depot receiving `buf` on drop.
-    pub(super) region: Arc<RegionDepot>,
+    pub(crate) region: Arc<RegionDepot>,
 }
 
 impl Drop for T1StorageGuard {
@@ -76,14 +76,14 @@ impl WorkerPartitions {
     ///
     /// `state` must come from [`crate::oracle::engine::t1::T1::suspend`] over
     /// `storage` after the worker's last push.
-    pub(super) fn retain(store: BlockStore, storage: T1StorageGuard, state: T1State) -> Self {
+    pub(crate) fn retain(store: BlockStore, storage: T1StorageGuard, state: T1State) -> Self {
         let resident =
             (state.buffered > 0 || state.len > 0).then_some(ResidentT1 { storage, state });
         Self { store, resident }
     }
 
     /// Records left resident in the worker's `T1` (`0` when none).
-    pub(super) fn resident_records(&self) -> u64 {
+    pub(crate) fn resident_records(&self) -> u64 {
         self.resident.as_ref().map_or(0, |r| {
             r.state.buffered + u64::try_from(r.state.len).unwrap_or(u64::MAX)
         })

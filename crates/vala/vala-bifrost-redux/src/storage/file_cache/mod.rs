@@ -371,6 +371,9 @@ impl ImmutableFileCache {
                     .saturating_sub(guard.reserved_in_flight_bytes);
                 guard.reserved_in_flight_bytes = 0;
             }
+            if state.retired {
+                return false;
+            }
 
             #[cfg(test)]
             if let Some(cap) = kind_override {
@@ -1425,6 +1428,29 @@ impl ImmutableFileCache {
         };
         drop(drained);
         self.front_coded_fingerprints.clear();
+    }
+
+    /// Retires this cache for a retiring Oracle owner: fences admission,
+    /// then empties it as [`Self::clear`] does. Never undone.
+    ///
+    /// The fence is set under the state write lock, and admission checks it
+    /// under that lock, so a build still running when its Oracle retires
+    /// either publishes before the clear drains it or returns uncached and
+    /// releases its charge with its last borrower.
+    pub fn retire(&self) {
+        self.state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retired = true;
+        self.clear();
+    }
+
+    /// Retires the resident front-coded fingerprint tables and fingerprint
+    /// runs of every dictionary `dead` selects, such as the slices of a
+    /// retired object or every dead part a sweep finds, and fences their
+    /// in-flight builds from publishing.
+    pub fn retire_fingerprints_where(&self, dead: impl FnMut(&FlatDictKey) -> bool) {
+        self.front_coded_fingerprints.retire_where(dead);
     }
 
     /// Returns this cache's ledger-governed cross-query store of

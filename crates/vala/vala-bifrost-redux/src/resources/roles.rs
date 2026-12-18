@@ -235,6 +235,86 @@ impl OracleResources {
         self.memory_root.reserved()
     }
 
+    /// Settles this Oracle owner's retained resources at shutdown.
+    ///
+    /// Runs after admission and workers drained. `storage`'s Oracle caches
+    /// are fenced and released first, then the shared root's region depot is
+    /// retired, freeing every parked buffer, and footers those drops released
+    /// are swept last. Every fence holds afterwards: a late scan cannot
+    /// refill a cache, and a buffer a borrower still holds frees directly on
+    /// its last drop instead of parking. A footer a borrower still holds
+    /// stays charged after its last drop until the next footer sweep, so a
+    /// settlement that must read zero after that drop calls
+    /// [`crate::storage::BifrostStorage::sweep_released_footers`] (or this
+    /// method again) first. Live borrowers keep their charges; nothing is
+    /// force-freed. Idempotent.
+    pub(crate) fn retire(&self, storage: &crate::storage::BifrostStorage) {
+        storage.release_oracle_caches();
+        self.memory_root.region_depot().retire();
+        storage.sweep_released_footers();
+    }
+
+    /// Publishes [`Self::settlement`] as `bifrost_oracle_local_bytes` gauges
+    /// with closed `kind` labels `query_used`, `parked`, `cached`, `pinned`,
+    /// `allocator_committed`, and `root_reserved`. Callers publish after
+    /// capacity changes and at shutdown; a poisoned snapshot is logged and
+    /// leaves the gauges stale.
+    pub(crate) fn publish_settlement(&self) {
+        let sample = match self.settlement() {
+            Ok(sample) => sample,
+            Err(error) => {
+                tracing::error!(%error, "Oracle settlement gauges unavailable");
+                return;
+            }
+        };
+        let as_f64 = |bytes: usize| bytes.to_f64().unwrap_or(f64::MAX);
+        metrics::gauge!("bifrost_oracle_local_bytes", "kind" => "query_used")
+            .set(as_f64(sample.query_bytes));
+        metrics::gauge!("bifrost_oracle_local_bytes", "kind" => "parked")
+            .set(as_f64(sample.parked_bytes));
+        metrics::gauge!("bifrost_oracle_local_bytes", "kind" => "cached")
+            .set(as_f64(sample.cached_bytes));
+        metrics::gauge!("bifrost_oracle_local_bytes", "kind" => "pinned")
+            .set(as_f64(sample.pinned_bytes));
+        metrics::gauge!("bifrost_oracle_local_bytes", "kind" => "allocator_committed")
+            .set(as_f64(sample.allocator_committed_bytes));
+        metrics::gauge!("bifrost_oracle_local_bytes", "kind" => "root_reserved")
+            .set(as_f64(sample.root_reserved_bytes));
+    }
+
+    /// Samples this Oracle owner's memory, each field from its own owner.
+    ///
+    /// Nothing is derived by subtracting one owner from another, so a Forge
+    /// or Scribe reservation in the shared root never hides an Oracle cache
+    /// charge. Lease charges read as cached while the region depot is live
+    /// and as pinned once [`Self::retire`] fenced it, because retirement
+    /// empties every cache and leaves only borrower-held charges.
+    ///
+    /// # Errors
+    ///
+    /// Returns a poison error when the governor ledger or the query-view
+    /// registry is untrustworthy.
+    pub fn settlement(&self) -> Result<OracleSettlementSample, BifrostResourceError> {
+        let (lease_bytes, allocator_committed_bytes) = {
+            let state = self.governor.lock_state()?;
+            (state.oracle_lease_bytes, state.decode_depot_reserved_bytes)
+        };
+        let depot = self.memory_root.region_depot();
+        let (cached_bytes, pinned_bytes) = if depot.is_retired() {
+            (0, lease_bytes)
+        } else {
+            (lease_bytes, 0)
+        };
+        Ok(OracleSettlementSample {
+            query_bytes: self.memory_root.oracle_query_reserved()?,
+            parked_bytes: depot.parked_bytes(),
+            cached_bytes,
+            pinned_bytes,
+            allocator_committed_bytes,
+            root_reserved_bytes: self.shared_memory_reserved(),
+        })
+    }
+
     /// Returns the cooperative maximum the shared memory pool arbitrates.
     #[must_use]
     pub fn shared_memory_limit(&self) -> usize {
@@ -1123,8 +1203,8 @@ impl BifrostResourceGovernor {
     /// [`ResourceState`] and the process memory ledger, then enabling
     /// `recycler.set_max_retained_bytes(cap)`.
     ///
-    /// If memory is already tight, leaves the depot suspended at `0` bytes
-    /// without failing the caller.
+    /// If memory is already tight, or the depot is retired, leaves it
+    /// suspended at `0` bytes without failing the caller.
     fn activate_decode_depot(&self) {
         if self
             .inner
@@ -1143,6 +1223,9 @@ impl BifrostResourceGovernor {
         let Some(depot) = self.inner.decode_depot.get() else {
             return;
         };
+        if depot.inner.retired.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let cap = depot.inner.configured_budget_bytes;
         if cap == 0 {
             return;
@@ -1218,6 +1301,7 @@ impl BifrostResourceGovernor {
             });
         }
         self.charge_locked(&mut state, MemoryHolder::Oracle, bytes)?;
+        state.oracle_lease_bytes = state.oracle_lease_bytes.saturating_add(bytes);
         record_oracle_capacity(
             &state,
             &plan,
@@ -1289,6 +1373,7 @@ impl BifrostResourceGovernor {
             .checked_add(headroom)
             .ok_or_else(accounting_overflow)?;
         state.oracle_query_memory_used_bytes -= governed;
+        state.oracle_lease_bytes = state.oracle_lease_bytes.saturating_add(bytes);
         if headroom > 0 {
             state.infallible_headroom_bytes -= headroom;
             state.oracle_infallible_headroom_bytes -= headroom;
@@ -2201,6 +2286,9 @@ struct DecodeBufferDepotInner {
     /// Weak link to the owning [`ResourceGovernorInner`] for activation and
     /// trim transitions (zero strong back-reference, preventing `Arc` cycles).
     governor: Weak<ResourceGovernorInner>,
+    /// Set once by [`DecodeBufferDepot::retire`]; activation reads it under
+    /// the governor state lock, so a retired depot never reserves again.
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for DecodeBufferDepotInner {

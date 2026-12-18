@@ -26,6 +26,7 @@ impl DecodeBufferDepot {
                 recycler: vortex::array::memory::RecyclingBufferAllocator::new(0),
                 configured_budget_bytes,
                 governor,
+                retired: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -35,7 +36,8 @@ impl DecodeBufferDepot {
     /// underlying recycler's `max_retained_bytes` to that capacity.
     ///
     /// Fast-paths via a single atomic load once active; if memory is already
-    /// tight, leaves the depot suspended at `0` bytes without failing the scan.
+    /// tight or the depot is retired, leaves it suspended at `0` bytes without
+    /// failing the scan.
     pub fn activate(&self) {
         if let Some(gov) = self.inner.governor.upgrade() {
             BifrostResourceGovernor { inner: gov }.activate_decode_depot();
@@ -110,6 +112,18 @@ impl DecodeBufferDepot {
     /// Suspends parking, frees all parked decode buffers, and releases the
     /// governed reservation (alias for [`Self::trim`]).
     pub fn clear(&self) {
+        self.trim();
+    }
+
+    /// Retires this depot for a retiring Oracle owner: fences activation,
+    /// then trims. Activation reads the fence under the governor state lock
+    /// that the trim's release takes after setting it, so a scan still
+    /// running can neither reactivate the depot nor re-reserve its budget.
+    /// Never undone.
+    pub fn retire(&self) {
+        self.inner
+            .retired
+            .store(true, std::sync::atomic::Ordering::Release);
         self.trim();
     }
 }
@@ -389,7 +403,6 @@ impl GovernedMemoryRoot {
     }
 
     /// Returns this root's cross-query Oracle parking depot.
-    #[cfg(test)]
     pub(crate) const fn region_depot(&self) -> &Arc<RegionDepot> {
         &self.region_depot
     }
@@ -424,6 +437,27 @@ impl GovernedMemoryRoot {
     /// Returns the aggregate bytes every consumer of this pool holds.
     pub(crate) fn reserved(&self) -> usize {
         self.pool.reserved()
+    }
+
+    /// Returns the bytes live Oracle query views hold, summed from each
+    /// view's own counter; Forge, Scribe, and parked charges are excluded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostResourceError::Poisoned`] when the query-view
+    /// registry lock is poisoned.
+    pub(crate) fn oracle_query_reserved(&self) -> Result<usize, BifrostResourceError> {
+        let views = self.governor.inner.query_views.lock().map_err(|_| {
+            BifrostResourceError::Poisoned {
+                detail: "Oracle query-view registry lock poisoned".to_owned(),
+            }
+        })?;
+        Ok(views
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|view| view.holder == MemoryHolder::Oracle)
+            .map(|view| view.reserved_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            .fold(0, usize::saturating_add))
     }
 
     /// Issues one owner's private view over this shared pool.
@@ -485,15 +519,19 @@ impl GovernedMemoryRoot {
                 self.pool.report_top(5)
             )));
         }
-        let charge = match self.governor.try_reserve_pool_memory(view.holder, additional) {
-            Err(_) if self.reclaim_parked(additional) => {
-                self.governor.try_reserve_pool_memory(view.holder, additional)
-            }
+        let charge = match self
+            .governor
+            .try_reserve_pool_memory(view.holder, additional)
+        {
+            Err(_) if self.reclaim_parked(additional) => self
+                .governor
+                .try_reserve_pool_memory(view.holder, additional),
             charged => charged,
         }
         .map_err(|error| root_growth_refusal(&error))?;
         if let Err(error) = self.pool.try_grow(reservation, additional)
-            && !(self.reclaim_parked(additional) && self.pool.try_grow(reservation, additional).is_ok())
+            && !(self.reclaim_parked(additional)
+                && self.pool.try_grow(reservation, additional).is_ok())
         {
             // Reverse order: the governor charge is the only completed step.
             let _ = self.governor.release_pool_memory(view.holder, charge);
@@ -788,10 +826,11 @@ impl MemoryPool for GovernedParkingPool {
             return;
         };
         let ceiling = self.limit_bytes.saturating_sub(ledger.governed);
-        match self
-            .governor
-            .reserve_pool_memory_infallible(MemoryHolder::Oracle, additional, ceiling)
-        {
+        match self.governor.reserve_pool_memory_infallible(
+            MemoryHolder::Oracle,
+            additional,
+            ceiling,
+        ) {
             Ok(charge) => {
                 self.pool.grow(reservation, additional);
                 ledger.charge(reservation.consumer().id(), charge);
@@ -807,7 +846,10 @@ impl MemoryPool for GovernedParkingPool {
         };
         self.pool.shrink(reservation, shrink);
         let released = ledger.release(reservation.consumer().id(), shrink);
-        if let Err(error) = self.governor.release_pool_memory(MemoryHolder::Oracle, released) {
+        if let Err(error) = self
+            .governor
+            .release_pool_memory(MemoryHolder::Oracle, released)
+        {
             tracing::error!(%error, "Oracle parked release could not be reconciled");
         }
     }
@@ -831,7 +873,9 @@ impl MemoryPool for GovernedParkingPool {
             .try_reserve_pool_memory(MemoryHolder::Oracle, additional)
             .map_err(|error| root_growth_refusal(&error))?;
         if let Err(error) = self.pool.try_grow(reservation, additional) {
-            let _ = self.governor.release_pool_memory(MemoryHolder::Oracle, charge);
+            let _ = self
+                .governor
+                .release_pool_memory(MemoryHolder::Oracle, charge);
             return Err(error);
         }
         ledger.charge(reservation.consumer().id(), charge);
@@ -878,8 +922,14 @@ impl OracleMemoryLease {
         }
         let mut state = self.governor.lock_state()?;
         let plan = self.governor.plan();
+        let Some(lease_bytes) = state.oracle_lease_bytes.checked_sub(self.bytes) else {
+            return Err(self
+                .governor
+                .poison_locked(&mut state, "Oracle lease release underflow"));
+        };
         self.governor
             .release_locked(&mut state, MemoryHolder::Oracle, self.bytes)?;
+        state.oracle_lease_bytes = lease_bytes;
         record_oracle_capacity(
             &state,
             &plan,

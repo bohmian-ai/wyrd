@@ -420,10 +420,12 @@ fn low_ndv_fixed_key_plans_fewer_partitions_and_folds_without_recovery() -> Data
     let groups = |dt| -> DataFusionResult<u64> {
         let schema = FixedKeySchema::try_new(&[(0, dt, false)], 64, false)
             .ok_or_else(|| DataFusionError::Internal("fixed key schema".to_owned()))?;
-        Ok(super::super::ingest::estimate_groups(
-            &KeyLayout::FixedU64(schema),
-            rows,
-        ))
+        Ok(
+            crate::oracle::vortex_engine::engine_exec::ingest::estimate_groups(
+                &KeyLayout::FixedU64(schema),
+                rows,
+            ),
+        )
     };
     let plan = |groups| T1Plan::plan_phase(&desc, rows, groups, 32, 1 << 30, facts);
     let (low_groups, high_groups) = (groups(DataType::Int16)?, groups(DataType::Int64)?);

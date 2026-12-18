@@ -821,16 +821,18 @@ async fn oracle_shutdown_is_bounded_and_idempotent() {
         cancellation: CancellationToken::new(),
     };
     let active = owner.admit(request).await.expect("active admission");
-    let forced = owner.shutdown(Instant::now()).await;
+    owner.shutdown(Instant::now()).await;
+    let forced = owner.shutdown_report();
     assert_eq!(forced.active_queries, 1);
     assert_eq!(forced.queued_queries, 0);
     assert!(owner.shared.state.lock().expect("state").closed);
-    let repeated = owner.shutdown(Instant::now()).await;
-    assert_eq!(repeated.active_queries, 1);
+    owner.shutdown(Instant::now()).await;
+    assert_eq!(owner.shutdown_report().active_queries, 1);
     drop(active);
-    let clean = owner
+    owner
         .shutdown(Instant::now() + Duration::from_secs(1))
         .await;
+    let clean = owner.shutdown_report();
     assert_eq!(clean.active_queries, 0);
     assert_eq!(clean.queued_queries, 0);
 }

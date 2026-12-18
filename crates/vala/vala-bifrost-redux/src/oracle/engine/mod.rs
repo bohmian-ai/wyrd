@@ -14,6 +14,7 @@ pub(crate) mod key;
 pub(crate) mod owner;
 pub(crate) mod probe;
 pub(crate) mod region;
+pub(crate) mod resident;
 pub(crate) mod t1;
 pub(crate) mod t1_batch;
 pub(crate) mod topk;

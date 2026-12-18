@@ -2241,6 +2241,30 @@ fn assert_depot_governed_lru_handoff_and_clear() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// A retired depot frees what it held and refuses every later return, so a
+/// borrower outliving shutdown frees its buffer instead of re-parking it
+/// under the depot's charge.
+///
+/// # Panics
+///
+/// Panics if retirement leaves a parked byte or a governed charge.
+#[test]
+fn retired_depot_frees_late_returns_instead_of_parking() {
+    let raw: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let (depot, pool) = RegionDepot::for_pool(raw);
+    depot.put(Vec::<u8>::with_capacity(8_192));
+    let late = depot.take_vec::<u64>(1_024);
+    depot.retire();
+    assert_eq!((depot.parked_bytes(), pool.reserved()), (0, 0));
+    depot.put_vec(late);
+    depot.put(Vec::<u8>::with_capacity(8_192));
+    depot.put_initialized_u64_vec(vec![0_u64; 1_024]);
+    assert_eq!((depot.parked_bytes(), depot.entries()), (0, 0));
+    assert_eq!(pool.reserved(), 0);
+    depot.retire();
+    assert_eq!(pool.reserved(), 0);
+}
+
 /// Verifies smallest-fit carrier selection, oversize filtering, governed
 /// reservation handoff, global LRU eviction across all bin families, and
 /// `trim_to(0)` / `clear()` settlement.

@@ -1994,7 +1994,7 @@ fn verify_tight_handoff_succeeds_without_double_charge(
 
     let resident = file_cache
         .front_coded_fingerprints()
-        .insert_governed(key, &fp, &metadata)
+        .insert_governed(key, &fp, &metadata, 0)
         .expect("in-place handoff must succeed with 0 extra byte_lengths headroom");
     let expected_after = used_before
         .checked_add(u64::try_from(entry_and_map_bytes).expect("fits u64"))
@@ -2054,7 +2054,7 @@ fn verify_tight_handoff_refusal_preserves_query_ownership(
     assert!(
         file_cache
             .front_coded_fingerprints()
-            .insert_governed(key, &fp, &metadata)
+            .insert_governed(key, &fp, &metadata, 0)
             .is_none(),
         "admission must refuse when entry_and_map_bytes cannot fit"
     );

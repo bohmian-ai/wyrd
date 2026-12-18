@@ -40,6 +40,7 @@ use super::extract::{
     extract_resolved_rider_value, fold_resolved_rider_in_place, read_int_slice_word,
     resolved_col_rows_equal,
 };
+use super::merge::entry_runs::{self, EntryRunSet};
 use super::plan::{
     DistinctEngineLayout, GroupRiderTable, TextPart, WorkerTextRegistry, distinct_dict_options,
 };
@@ -56,6 +57,9 @@ pub(crate) struct WorkerIngestResult {
     pub(crate) worker_idx: usize,
     /// Bounded partition block store populated by `T1::finish`.
     pub(crate) block_store: BlockStore,
+    /// Resident fingerprint runs pinned in place of complete dictionary
+    /// domains' entries, folded by the plain distinct owner.
+    pub(crate) entry_runs: EntryRunSet,
     /// Optional separated group-local ordinary rider accumulator table.
     pub(crate) group_riders: Option<GroupRiderTable>,
     /// Radix partition fanout exponent used by `T1` and `block_store`.
@@ -97,6 +101,9 @@ pub(crate) struct WorkerIngestResult {
     /// Forced composite hash override hits.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) forced_composite_hash_hits: usize,
+    /// Identities appended straight into `T1`'s pool without a table probe.
+    #[cfg(test)]
+    pub(crate) direct_appends: usize,
 }
 
 impl WorkerIngestResult {
@@ -294,6 +301,11 @@ pub(crate) struct EngineIngestWorker {
     t1_state: Option<T1State>,
     pbits: u8,
     block_store: BlockStore,
+    /// Whether complete dictionary domains take resident fingerprint runs or
+    /// direct identity appends ([`entry_runs::admits`]).
+    identity_domains: bool,
+    /// Resident fingerprint runs pinned for the owner phase, each once.
+    entry_runs: EntryRunSet,
     group_riders: Option<GroupRiderTable>,
     text_reg: WorkerTextRegistry,
     text_res: FusedReservation,
@@ -344,6 +356,9 @@ pub(crate) struct EngineIngestWorker {
     /// Pairs the single-dictionary integer-argument loop pushed into `T1`.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) dict_int_pushes: usize,
+    /// Identities appended straight into `T1`'s pool without a table probe.
+    #[cfg(test)]
+    direct_appends: usize,
 }
 
 impl EngineIngestWorker {
@@ -484,7 +499,10 @@ impl EngineIngestWorker {
         let mut scratch_res =
             FusedReservation::new(format!("DistinctWorkerScratch[{worker_idx}]"), pool);
         scratch_res.try_grow(WorkerScratch::heap_bytes(&layout, needed_cols.len()))?;
-        let scratch = WorkerScratch::try_new(&layout, needed_cols.len())?;
+        let mut scratch = WorkerScratch::try_new(&layout, needed_cols.len())?;
+        let identity_domains = entry_runs::admits(&layout, pbits)
+            && global_text_pair_template(&layout.fold, &mut scratch.pair)
+                == Some(([0, 0, 1, 0], 3));
 
         Ok(Self {
             scratch_pair: scratch.pair,
@@ -513,6 +531,8 @@ impl EngineIngestWorker {
             t1_state: Some(t1_state),
             pbits,
             block_store,
+            identity_domains,
+            entry_runs: EntryRunSet::new(format!("DistinctEntryRuns[{worker_idx}]"), pool),
             group_riders,
             text_reg: WorkerTextRegistry::new(worker_u32),
             text_res: FusedReservation::new(format!("DistinctText[{worker_idx}]"), pool),
@@ -545,6 +565,8 @@ impl EngineIngestWorker {
             typed_pair_pushes: 0,
             #[cfg(any(test, feature = "test-support"))]
             dict_int_pushes: 0,
+            #[cfg(test)]
+            direct_appends: 0,
         })
     }
 
@@ -564,10 +586,21 @@ impl EngineIngestWorker {
     /// [`PreparedDictBinding`](crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding)
     /// without decoding per-row codes or text bytes.
     ///
+    /// On an identity layout ([`entry_runs::admits`]) a resident front-coded
+    /// dictionary instead pins its
+    /// [`FingerprintRuns`](crate::oracle::vortex_scan::FingerprintRuns) for
+    /// the owner phase, building them on the dictionary's first such use, so
+    /// a warm domain touches neither `T1` nor its entries; a run this worker
+    /// already pinned is not pinned again.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on cancellation, OOM, or dictionary binding failure.
-    pub(crate) fn ingest_full_dict_domain_values(
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    pub(crate) async fn ingest_full_dict_domain_values(
         &mut self,
         values_arr: &VortexArrayRef,
         row_count: usize,
@@ -579,6 +612,15 @@ impl EngineIngestWorker {
                 crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(values_arr, ctx)?
             && self.layout.fp_keys == FingerprintKeys::process()
         {
+            if self.identity_domains
+                && let Some(runs) = entry.resident_fingerprint_runs(&self.cancel).await?
+            {
+                self.input_rows += row_count;
+                self.prepared_tiles_consumed += 1;
+                self.qualifying_rows += runs.len();
+                self.entry_runs.pin(runs)?;
+                return Ok(());
+            }
             let table = &entry.table;
             return self.push_dict_fingerprints_into_t1(
                 DictFingerprintDomain {
@@ -621,7 +663,10 @@ impl EngineIngestWorker {
     /// fingerprints the caller's binding actually computed (`0` when they
     /// were borrowed from a shared cache entry).
     ///
-    /// A layout whose pair is the fixed global text identity (see
+    /// An admitted identity layout ([`entry_runs::admits`]) appends each entry
+    /// as `[lo, hi, 1]` straight into `T1`'s pool through
+    /// [`T1Writer::append_identity`], never probing the table; another
+    /// layout whose pair is the fixed global text identity (see
     /// [`global_text_pair_template`]) stores each entry as one constant-width
     /// record through [`T1Writer::push_fixed`]; any other layout emits through
     /// [`emit_distinct_pairs`].
@@ -630,6 +675,10 @@ impl EngineIngestWorker {
     ///
     /// Returns [`DataFusionError`] on cancellation, a valid entry without a
     /// fingerprint, or `T1` insertion failure.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
     fn push_dict_fingerprints_into_t1(
         &mut self,
         domain: DictFingerprintDomain<'_>,
@@ -655,6 +704,17 @@ impl EngineIngestWorker {
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut t1 = t1.writer(Some(&self.cancel));
             let bs = &mut self.block_store;
+            if self.identity_domains {
+                let pushed = domain
+                    .for_each_valid(&self.cancel, is_valid, |fp| t1.append_identity(fp, bs))?;
+                self.qualifying_rows += pushed;
+                self.emitted_pairs += pushed;
+                #[cfg(test)]
+                {
+                    self.direct_appends += pushed;
+                }
+                return Ok(());
+            }
             if let Some(([_, _, w2, w3], words)) = template {
                 let pushed = if words == 3 {
                     domain.for_each_valid(&self.cancel, is_valid, |[lo, hi]| {
@@ -1197,6 +1257,7 @@ impl EngineIngestWorker {
         Ok(WorkerIngestResult {
             worker_idx: self.worker_idx,
             block_store: self.block_store,
+            entry_runs: self.entry_runs,
             group_riders: self.group_riders,
             pbits: self.pbits,
             text_parts: self.text_reg.into_parts(),
@@ -1219,6 +1280,8 @@ impl EngineIngestWorker {
             composite_front_coded_rows: self.composite_front_coded_rows,
             #[cfg(any(test, feature = "test-support"))]
             forced_composite_hash_hits: self.forced_composite_hash_hits,
+            #[cfg(test)]
+            direct_appends: self.direct_appends,
         })
     }
 }

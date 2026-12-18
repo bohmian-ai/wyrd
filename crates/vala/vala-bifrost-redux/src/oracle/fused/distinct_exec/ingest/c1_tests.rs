@@ -426,7 +426,7 @@ type TextDomainRun = (
 /// # Errors
 ///
 /// Propagates a failed setup, ingest, finish, or partition visit.
-fn ingest_global_text_domains(slices: &[&[Option<&str>]]) -> DataFusionResult<TextDomainRun> {
+async fn ingest_global_text_domains(slices: &[&[Option<&str>]]) -> DataFusionResult<TextDomainRun> {
     use vortex::array::VortexSessionExecute as _;
     use vortex::array::arrays::VarBinViewArray;
 
@@ -456,7 +456,9 @@ fn ingest_global_text_domains(slices: &[&[Option<&str>]]) -> DataFusionResult<Te
     let mut ctx = session.create_execution_ctx();
     for slice in slices {
         let values = VarBinViewArray::from_iter_nullable_str(slice.iter().copied()).into_array();
-        worker.ingest_full_dict_domain_values(&values, 100, false, &mut ctx)?;
+        worker
+            .ingest_full_dict_domain_values(&values, 100, false, &mut ctx)
+            .await?;
     }
     let res = worker.finish()?;
     let pushed = res.emitted_pairs + res.local_duplicate_hits;
@@ -483,12 +485,12 @@ fn ingest_global_text_domains(slices: &[&[Option<&str>]]) -> DataFusionResult<Te
 /// # Panics
 ///
 /// Panics if a stored record or counter differs from the generic emitter's.
-#[test]
-fn global_text_domain_stores_generic_records_and_skips_nulls() -> DataFusionResult<()> {
+#[tokio::test]
+async fn global_text_domain_stores_generic_records_and_skips_nulls() -> DataFusionResult<()> {
     let first: &[Option<&str>] = &[Some("alpha"), Some(""), None, Some("beta")];
     let second: &[Option<&str>] = &[Some("beta"), None, Some("gamma"), Some("")];
     let (layout, stored, (qualifying, pushed, hashed)) =
-        ingest_global_text_domains(&[first, second])?;
+        ingest_global_text_domains(&[first, second]).await?;
     let mut scratch = vec![0_u64; layout.fold.record.words()];
     let mut expect = BTreeSet::new();
     for text in ["alpha", "", "beta", "gamma"] {

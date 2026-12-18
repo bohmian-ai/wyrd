@@ -8,7 +8,7 @@ use wyrd_capacity::release_server::Host;
 
 use super::{
     ClickBenchConfig, ClickBenchRunMode, ClickBenchRunner, LoadMetrics, QueryTiming, ReportContext,
-    WorkDiagnosticsMode, build_result_json, clickbench_server_env,
+    WorkDiagnosticsMode, build_result_json, clickbench_server_env, publish_and_qualify,
     render_diagnostics_console_table, render_summary_markdown,
 };
 
@@ -73,6 +73,143 @@ fn sample_timings() -> Vec<QueryTiming> {
         run_rows: vec![None, None, None],
         sample_col_names: None,
     }]
+}
+
+/// Registers each `(query_id, run_idx, trace_id)` repetition, ingests
+/// `lines`, and returns the finalized report.
+fn collect_report(
+    repetitions: &[(usize, usize, &str)],
+    lines: &[String],
+) -> super::work_diagnostics::WorkDiagnosticsReport {
+    let mut collector = super::work_diagnostics::WorkDiagnosticsCollector::new();
+    for &(query_id, run_idx, trace_id) in repetitions {
+        collector.register_repetition(query_id, run_idx, trace_id.to_owned());
+    }
+    collector.ingest_log_lines(lines.iter().map(String::as_str));
+    collector.finalize()
+}
+
+/// Returns the settled `evidence_status=complete` record for `trace_id`
+/// that a supplementary profile line completes, logged at `timestamp`.
+fn settled_complete(timestamp: &str, trace_id: &str) -> String {
+    format!(
+        "{timestamp}  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete"
+    )
+}
+
+/// Asserts `report` survives a `work_diagnostics.json` write and re-read.
+///
+/// # Panics
+///
+/// Panics when the artifact cannot be written, read, or parsed, or parses
+/// to a different report.
+fn assert_json_round_trip(report: &super::work_diagnostics::WorkDiagnosticsReport) {
+    let dir = tempfile::tempdir().expect("tempdir for work_diagnostics.json");
+    let json_path = super::work_diagnostics::write_work_diagnostics_json(dir.path(), report)
+        .expect("write work_diagnostics.json");
+    let parsed: super::work_diagnostics::WorkDiagnosticsReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read artifact"))
+            .expect("parse work_diagnostics.json");
+    assert_eq!(&parsed, report);
+}
+
+/// Asserts `text` contains every one of `rows`.
+///
+/// # Panics
+///
+/// Panics naming the first row `text` lacks.
+fn assert_contains_rows(text: &str, rows: &[&str]) {
+    for row in rows {
+        assert!(text.contains(row), "missing {row:?} in:\n{text}");
+    }
+}
+
+/// Renders the CPU-profiled run summary carrying `report`'s work
+/// diagnostics.
+fn cpu_summary_markdown(report: &super::work_diagnostics::WorkDiagnosticsReport) -> String {
+    let (load, host, timings) = (sample_load_metrics(), sample_host(), sample_timings());
+    let (profile_note, config) = (
+        ProfileNote::default(),
+        sample_config(Some(ProfileMode::Cpu)),
+    );
+    super::render_summary_markdown_with_diagnostics(
+        &ReportContext {
+            host: &host,
+            commit: "deadbeef",
+            dirty: false,
+            config: &config,
+            load: &load,
+            timings: &timings,
+            profile_note: &profile_note,
+            verified: true,
+            failures: &[],
+        },
+        Some(report),
+    )
+}
+
+/// Builds counts carrying the eleven Phase 3 counters in summary column
+/// order, every other counter at its default.
+fn phase3_counts(values: [u64; 11]) -> super::work_diagnostics::WorkCounts {
+    let [
+        prepared_tiles_consumed,
+        generic_decode_spans,
+        code_domain_rows,
+        deferred_materializations,
+        full_string_fallback_rows,
+        fused_distinct_rider_rows,
+        two_pass_admitted_keys,
+        two_pass_eliminated_rows,
+        two_pass_declined,
+        topk_payload_rows_gathered,
+        unordered_limit_locked_groups,
+    ] = values.map(Some);
+    super::work_diagnostics::WorkCounts {
+        prepared_tiles_consumed,
+        generic_decode_spans,
+        code_domain_rows,
+        deferred_materializations,
+        full_string_fallback_rows,
+        fused_distinct_rider_rows,
+        two_pass_admitted_keys,
+        two_pass_eliminated_rows,
+        two_pass_declined,
+        topk_payload_rows_gathered,
+        unordered_limit_locked_groups,
+        ..Default::default()
+    }
+}
+
+/// Returns `counts`' six substrate counters and four stage timings in
+/// console column order.
+const fn substrate_counts(counts: &super::work_diagnostics::WorkCounts) -> [u64; 10] {
+    [
+        counts.scans_built,
+        counts.files_opened,
+        counts.segments_scanned,
+        counts.bytes_read,
+        counts.hashes_computed,
+        counts.dict_slices_materialized,
+        counts.scan_schedule_ns,
+        counts.decode_ns,
+        counts.ingest_ns,
+        counts.merge_ns,
+    ]
+}
+
+/// Builds a one-row timing for `query_id` running `sql` once per entry of
+/// `run_secs`.
+fn query_timing(query_id: usize, sql: &str, run_secs: Vec<Option<f64>>) -> QueryTiming {
+    QueryTiming {
+        query_id,
+        sql: sql.to_owned(),
+        run_rows: vec![None; run_secs.len()],
+        run_secs,
+        rows: Some(1),
+        error: None,
+        rss: None,
+        sample_col_names: None,
+    }
 }
 
 /// Verifies that [`clickbench_server_env`] enables
@@ -372,109 +509,69 @@ fn work_diagnostics_joins_delayed_out_of_order_profiles_by_trace_id() {
 /// contributions, and non-applicable repetitions produce explicit
 /// `Unavailable`, `Partial`, and `NotApplicable` statuses with `None` counts
 /// rather than coercing missing evidence to `0`.
+///
+/// # Panics
+///
+/// Panics when a repetition's status or counts differ from its evidence, an
+/// unmatched record leaks into a repetition, or the summary omits a row.
 #[test]
 fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_coercion() {
-    use super::render_summary_markdown_with_diagnostics;
     use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsCollector};
 
     let mut collector = WorkDiagnosticsCollector::new();
-    let trace_complete = "0123456789abcdef0123456789abcdef".to_owned();
-    let trace_partial_remote = "fedcba9876543210fedcba9876543210".to_owned();
-    let trace_missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
-    let trace_unmatched = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
-
-    collector.register_repetition(0, 0, trace_complete.clone());
-    collector.register_repetition(0, 1, trace_partial_remote.clone());
-    collector.register_repetition(0, 2, trace_missing.clone());
+    let trace_complete = "0123456789abcdef0123456789abcdef";
+    let trace_partial_remote = "fedcba9876543210fedcba9876543210";
+    let trace_unmatched = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    collector.register_repetition(0, 0, trace_complete.to_owned());
+    collector.register_repetition(0, 1, trace_partial_remote.to_owned());
+    collector.register_repetition(0, 2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned());
     collector.register_not_applicable(1, 0, "query skipped before execution");
 
     let log_lines = [
-        // Complete record in ProfileFamily profile="..." format.
+        // Supplementary counters in ProfileFamily profile="..." format.
         format!(
             "2026-12-09T18:56:51.010Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_complete} profile=\"Oracle.cut_read=100ns FusedScanExec.prepared_tiles_consumed=5 FusedScanExec.generic_decode_spans=0\""
         ),
+        settled_complete("2026-12-09T18:56:51.011Z", trace_complete),
         // Partial record: remote worker contribution missing (JSON format).
         format!(
             "{{\"message\":\"Oracle query work diagnostics\",\"fields\":{{\"trace_id\":\"{trace_partial_remote}\",\"prepared_tiles_consumed\":3,\"remote_contribution_missing\":true}}}}"
         ),
-        // Unmatched trace ID: must NOT be assigned to trace_missing by arrival order.
+        // Unmatched trace ID: must NOT be assigned to the missing trace by arrival order.
         format!(
             "2026-12-09T18:56:51.050Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unmatched} prepared_tiles_consumed=99 generic_decode_spans=4"
         ),
     ];
-
     collector.ingest_log_lines(log_lines.iter().map(String::as_str));
     let report = collector.finalize();
-
     assert_eq!(report.unmatched_profile_records, 1);
     assert_eq!(report.repetitions.len(), 4);
 
-    // 0: Complete
-    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
-    assert_eq!(
-        report.repetitions[0].counts.prepared_tiles_consumed,
-        Some(5)
-    );
-    assert_eq!(report.repetitions[0].counts.generic_decode_spans, Some(0));
-
-    // 1: Partial (remote contribution missing, generic_decode_spans stays None — never 0)
-    assert_eq!(report.repetitions[1].status, EvidenceStatus::Partial);
-    assert_eq!(
-        report.repetitions[1].counts.prepared_tiles_consumed,
-        Some(3)
-    );
-    assert_eq!(report.repetitions[1].counts.generic_decode_spans, None);
-
-    // 2: Unavailable (trace_missing never matched; unmatched record does not leak into it)
-    assert_eq!(report.repetitions[2].status, EvidenceStatus::Unavailable);
-    assert_eq!(report.repetitions[2].counts.prepared_tiles_consumed, None);
-    assert_eq!(report.repetitions[2].counts.generic_decode_spans, None);
-
-    // 3: NotApplicable
-    assert_eq!(report.repetitions[3].status, EvidenceStatus::NotApplicable);
-    assert_eq!(report.repetitions[3].counts.prepared_tiles_consumed, None);
-    assert_eq!(report.repetitions[3].counts.generic_decode_spans, None);
+    // Complete, Partial (generic_decode_spans stays None, never 0),
+    // Unavailable (the unmatched record does not leak in), NotApplicable.
+    let expected = [
+        (EvidenceStatus::Complete, Some(5), Some(0)),
+        (EvidenceStatus::Partial, Some(3), None),
+        (EvidenceStatus::Unavailable, None, None),
+        (EvidenceStatus::NotApplicable, None, None),
+    ];
+    for (repetition, (status, prepared, generic)) in report.repetitions.iter().zip(expected) {
+        assert_eq!(repetition.status, status);
+        assert_eq!(repetition.counts.prepared_tiles_consumed, prepared);
+        assert_eq!(repetition.counts.generic_decode_spans, generic);
+    }
 
     // Summary markdown renders '-' for missing counts and includes statuses on CPU profile runs.
-    let load = sample_load_metrics();
-    let host = sample_host();
-    let timings = sample_timings();
-    let profile_note = ProfileNote::default();
-    let cpu_cfg = sample_config(Some(ProfileMode::Cpu));
-    let md = render_summary_markdown_with_diagnostics(
-        &ReportContext {
-            host: &host,
-            commit: "deadbeef",
-            dirty: false,
-            config: &cpu_cfg,
-            load: &load,
-            timings: &timings,
-            profile_note: &profile_note,
-            verified: true,
-            failures: &[],
-        },
-        Some(&report),
-    );
-    assert!(md.contains("### Work Diagnostics"), "summary:\n{md}");
-    assert!(
-        md.contains("| Q00 | 1 | `complete` | 5 | 0 |"),
-        "summary:\n{md}"
-    );
-    assert!(
-        md.contains("| Q00 | 2 | `partial` | 3 | - |"),
-        "summary:\n{md}"
-    );
-    assert!(
-        md.contains("| Q00 | 3 | `unavailable` | - | - |"),
-        "summary:\n{md}"
-    );
-    assert!(
-        md.contains("| Q01 | 1 | `not_applicable` | - | - |"),
-        "summary:\n{md}"
-    );
-    assert!(
-        md.contains("Unmatched settled profile records:** 1"),
-        "summary:\n{md}"
+    assert_contains_rows(
+        &cpu_summary_markdown(&report),
+        &[
+            "### Work Diagnostics",
+            "| Q00 | 1 | `complete` | 5 | 0 |",
+            "| Q00 | 2 | `partial` | 3 | - |",
+            "| Q00 | 3 | `unavailable` | - | - |",
+            "| Q01 | 1 | `not_applicable` | - | - |",
+            "Unmatched settled profile records:** 1",
+        ],
     );
 }
 
@@ -482,24 +579,19 @@ fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_c
 /// plain `INFO` lines, JSON lines, and `profile="..."` operator blobs, join
 /// strictly by `trace_id`, round-trip through `work_diagnostics.json`, render
 /// in `summary.md`, and keep omitted counters as `None` (never coerced to `0`).
+///
+/// # Panics
+///
+/// Panics when a counter parses, joins, or renders wrongly, an omitted
+/// counter reads as `0`, or the report does not round-trip.
 #[test]
 fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
-    use super::work_diagnostics::{
-        EvidenceStatus, WorkCounts, WorkDiagnosticsCollector, WorkDiagnosticsReport,
-        render_work_diagnostics_markdown, write_work_diagnostics_json,
-    };
+    use super::work_diagnostics::{EvidenceStatus, WorkCounts, render_work_diagnostics_markdown};
 
-    let mut collector = WorkDiagnosticsCollector::new();
-    let trace_text = "11111111111111111111111111111111".to_owned();
-    let trace_json = "22222222222222222222222222222222".to_owned();
-    let trace_blob = "33333333333333333333333333333333".to_owned();
-    let trace_partial = "44444444444444444444444444444444".to_owned();
-
-    collector.register_repetition(12, 0, trace_text.clone());
-    collector.register_repetition(18, 0, trace_json.clone());
-    collector.register_repetition(23, 0, trace_blob.clone());
-    collector.register_repetition(31, 0, trace_partial.clone());
-
+    let trace_text = "11111111111111111111111111111111";
+    let trace_json = "22222222222222222222222222222222";
+    let trace_blob = "33333333333333333333333333333333";
+    let trace_partial = "44444444444444444444444444444444";
     // Emit records out of registration order to confirm strict trace_id joins.
     let log_lines = [
         // 1. JSON log line with all 11 counters.
@@ -510,6 +602,7 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
         format!(
             "2026-12-09T20:10:00.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=2 ScanB.prepared_tiles_consumed=3 ScanA.generic_decode_spans=1 ScanA.code_domain_rows=50 ScanB.code_domain_rows=70 ScanA.deferred_materializations=4 ScanA.full_string_fallback_rows=6 ScanA.fused_distinct_rider_rows=8 ScanA.two_pass_admitted_keys=9 ScanA.two_pass_eliminated_rows=11 ScanA.two_pass_declined=1 ScanA.topk_payload_rows_gathered=13 ScanA.unordered_limit_locked_groups=14\""
         ),
+        settled_complete("2026-12-09T20:10:00.001Z", trace_blob),
         // 3. Partial record carrying only one Phase 3 counter (no baseline prepared/generic).
         format!(
             "2026-12-09T20:10:00.050Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_partial} two_pass_declined=1"
@@ -519,104 +612,46 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
             "2026-12-09T20:10:00.100Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_text} prepared_tiles_consumed=7 generic_decode_spans=1 code_domain_rows=350 deferred_materializations=10 full_string_fallback_rows=6 fused_distinct_rider_rows=30 two_pass_admitted_keys=14 two_pass_eliminated_rows=100 two_pass_declined=2 topk_payload_rows_gathered=5 unordered_limit_locked_groups=10"
         ),
     ];
-
-    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
-    let report = collector.finalize();
+    let report = collect_report(
+        &[
+            (12, 0, trace_text),
+            (18, 0, trace_json),
+            (23, 0, trace_blob),
+            (31, 0, trace_partial),
+        ],
+        &log_lines,
+    );
     assert_eq!(report.unmatched_profile_records, 0);
     assert_eq!(report.repetitions.len(), 4);
 
-    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
-    assert_eq!(
-        report.repetitions[0].counts,
-        WorkCounts {
-            prepared_tiles_consumed: Some(7),
-            generic_decode_spans: Some(1),
-            code_domain_rows: Some(350),
-            deferred_materializations: Some(10),
-            full_string_fallback_rows: Some(6),
-            fused_distinct_rider_rows: Some(30),
-            two_pass_admitted_keys: Some(14),
-            two_pass_eliminated_rows: Some(100),
-            two_pass_declined: Some(2),
-            topk_payload_rows_gathered: Some(5),
-            unordered_limit_locked_groups: Some(10),
-            ..WorkCounts::default()
-        }
-    );
-
-    assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
-    assert_eq!(
-        report.repetitions[1].counts,
-        WorkCounts {
-            prepared_tiles_consumed: Some(10),
-            generic_decode_spans: Some(0),
-            code_domain_rows: Some(1000),
-            deferred_materializations: Some(25),
-            full_string_fallback_rows: Some(0),
-            fused_distinct_rider_rows: Some(500),
-            two_pass_admitted_keys: Some(12),
-            two_pass_eliminated_rows: Some(4000),
-            two_pass_declined: Some(0),
-            topk_payload_rows_gathered: Some(10),
-            unordered_limit_locked_groups: Some(0),
-            ..WorkCounts::default()
-        }
-    );
-
-    assert_eq!(report.repetitions[2].status, EvidenceStatus::Complete);
-    assert_eq!(
-        report.repetitions[2].counts,
-        WorkCounts {
-            prepared_tiles_consumed: Some(5),
-            generic_decode_spans: Some(1),
-            code_domain_rows: Some(120),
-            deferred_materializations: Some(4),
-            full_string_fallback_rows: Some(6),
-            fused_distinct_rider_rows: Some(8),
-            two_pass_admitted_keys: Some(9),
-            two_pass_eliminated_rows: Some(11),
-            two_pass_declined: Some(1),
-            topk_payload_rows_gathered: Some(13),
-            unordered_limit_locked_groups: Some(14),
-            ..WorkCounts::default()
-        }
-    );
-
+    let complete = [
+        [7, 1, 350, 10, 6, 30, 14, 100, 2, 5, 10],
+        [10, 0, 1000, 25, 0, 500, 12, 4000, 0, 10, 0],
+        [5, 1, 120, 4, 6, 8, 9, 11, 1, 13, 14],
+    ];
+    for (repetition, values) in report.repetitions.iter().zip(complete) {
+        assert_eq!(repetition.status, EvidenceStatus::Complete);
+        assert_eq!(repetition.counts, phase3_counts(values));
+    }
     // Partial record keeps omitted counters as None (never coerced to 0).
     assert_eq!(report.repetitions[3].status, EvidenceStatus::Partial);
-    assert_eq!(report.repetitions[3].counts.two_pass_declined, Some(1));
-    assert_eq!(report.repetitions[3].counts.prepared_tiles_consumed, None);
-    assert_eq!(report.repetitions[3].counts.generic_decode_spans, None);
-    assert_eq!(report.repetitions[3].counts.code_domain_rows, None);
     assert_eq!(
-        report.repetitions[3].counts.unordered_limit_locked_groups,
-        None
+        report.repetitions[3].counts,
+        WorkCounts {
+            two_pass_declined: Some(1),
+            ..WorkCounts::default()
+        }
     );
 
-    // Verify JSON round-trip preserves all 11 fields and explicit None values.
-    let dir = tempfile::tempdir().expect("tempdir for work_diagnostics.json");
-    let json_path =
-        write_work_diagnostics_json(dir.path(), &report).expect("write work_diagnostics.json");
-    let parsed: WorkDiagnosticsReport =
-        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read artifact"))
-            .expect("parse work_diagnostics.json");
-    assert_eq!(parsed, report);
-
-    // Verify Markdown renders all 11 columns and uses '-' for missing values.
-    let md = render_work_diagnostics_markdown(Some(&report));
-    assert!(
-        md.contains("| Q12 | 1 | `complete` | 7 | 1 | 350 | 10 | 6 | 30 | 14 | 100 | 2 | 5 | 10 |"),
-        "markdown:\n{md}"
-    );
-    assert!(
-        md.contains(
-            "| Q18 | 1 | `complete` | 10 | 0 | 1000 | 25 | 0 | 500 | 12 | 4000 | 0 | 10 | 0 |"
-        ),
-        "markdown:\n{md}"
-    );
-    assert!(
-        md.contains("| Q31 | 1 | `partial` | - | - | - | - | - | - | - | - | 1 | - | - |"),
-        "markdown:\n{md}"
+    assert_json_round_trip(&report);
+    // Markdown renders all 11 columns and uses '-' for missing values.
+    assert_contains_rows(
+        &render_work_diagnostics_markdown(Some(&report)),
+        &[
+            "| Q12 | 1 | `complete` | 7 | 1 | 350 | 10 | 6 | 30 | 14 | 100 | 2 | 5 | 10 |",
+            "| Q18 | 1 | `complete` | 10 | 0 | 1000 | 25 | 0 | 500 | 12 | 4000 | 0 | 10 | 0 |",
+            "| Q31 | 1 | `partial` | - | - | - | - | - | - | - | - | 1 | - | - |",
+        ],
     );
 }
 
@@ -884,24 +919,20 @@ fn work_diagnostics_correlates_real_tracing_subscriber_output_out_of_order() {
 }
 
 /// Verifies round-trip parsing, multi-operator accumulation, JSON
-/// serialization, and backward-compatible default-zero deserialization for
-/// the 6 substrate counters and 4 per-stage nanosecond timings.
+/// serialization, and console rendering for the 6 substrate counters and 4
+/// per-stage nanosecond timings.
+///
+/// # Panics
+///
+/// Panics when a substrate counter or stage timing parses or aggregates
+/// wrongly, the report does not round-trip, or the console table omits a row.
 #[test]
 fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timings() {
-    use super::work_diagnostics::{
-        EvidenceStatus, WorkCounts, WorkDiagnosticsCollector, WorkDiagnosticsReport,
-        write_work_diagnostics_json,
-    };
+    use super::work_diagnostics::EvidenceStatus;
 
-    let mut collector = WorkDiagnosticsCollector::new();
-    let trace_info = "aaaa1111aaaa1111aaaa1111aaaa1111".to_owned();
-    let trace_json = "bbbb2222bbbb2222bbbb2222bbbb2222".to_owned();
-    let trace_blob = "cccc3333cccc3333cccc3333cccc3333".to_owned();
-
-    collector.register_repetition(0, 0, trace_info.clone());
-    collector.register_repetition(0, 1, trace_json.clone());
-    collector.register_repetition(1, 0, trace_blob.clone());
-
+    let trace_info = "aaaa1111aaaa1111aaaa1111aaaa1111";
+    let trace_json = "bbbb2222bbbb2222bbbb2222bbbb2222";
+    let trace_blob = "cccc3333cccc3333cccc3333cccc3333";
     let log_lines = [
         // 1. Plain INFO work diagnostics line carrying substrate counters + stage ns.
         format!(
@@ -915,63 +946,63 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
         format!(
             "2026-12-10T22:40:00.003Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=1 ScanA.generic_decode_spans=0 ScanA.scans_built=1 ScanB.scans_built=2 ScanA.files_opened=3 ScanB.files_opened=4 ScanA.segments_scanned=10 ScanB.segments_scanned=15 ScanA.bytes_read=1000 ScanB.bytes_read=2500 ScanA.hashes_computed=40 ScanB.hashes_computed=60 ScanA.dict_slices_materialized=2 ScanB.dict_slices_materialized=1 Oracle.scan_schedule_ns=100000ns Oracle.decode_ns=200000ns Oracle.ingest_ns=300000ns Oracle.merge_ns=400000ns\""
         ),
+        settled_complete("2026-12-10T22:40:00.004Z", trace_blob),
     ];
-
-    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
-    let report = collector.finalize();
+    let report = collect_report(
+        &[(0, 0, trace_info), (0, 1, trace_json), (1, 0, trace_blob)],
+        &log_lines,
+    );
     assert_eq!(report.unmatched_profile_records, 0);
     assert_eq!(report.repetitions.len(), 3);
 
-    // 0: plain INFO line
-    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
-    assert_eq!(report.repetitions[0].counts.scans_built, 2);
-    assert_eq!(report.repetitions[0].counts.files_opened, 6);
-    assert_eq!(report.repetitions[0].counts.segments_scanned, 48);
-    assert_eq!(report.repetitions[0].counts.bytes_read, 1_048_576);
-    assert_eq!(report.repetitions[0].counts.hashes_computed, 12_000);
-    assert_eq!(report.repetitions[0].counts.dict_slices_materialized, 3);
-    assert_eq!(report.repetitions[0].counts.scan_schedule_ns, 150_000);
-    assert_eq!(report.repetitions[0].counts.decode_ns, 1_200_000);
-    assert_eq!(report.repetitions[0].counts.ingest_ns, 450_000);
-    assert_eq!(report.repetitions[0].counts.merge_ns, 200_000);
+    let expected = [
+        [
+            2, 6, 48, 1_048_576, 12_000, 3, 150_000, 1_200_000, 450_000, 200_000,
+        ],
+        [
+            3, 8, 64, 2_097_152, 25_000, 5, 250_000, 1_800_000, 600_000, 350_000,
+        ],
+        // The blob sums ScanA and ScanB and strips `ns` suffixes.
+        [3, 7, 25, 3500, 100, 3, 100_000, 200_000, 300_000, 400_000],
+    ];
+    for (repetition, values) in report.repetitions.iter().zip(expected) {
+        assert_eq!(repetition.status, EvidenceStatus::Complete);
+        assert_eq!(substrate_counts(&repetition.counts), values);
+    }
+    assert_json_round_trip(&report);
 
-    // 1: JSON line
-    assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
-    assert_eq!(report.repetitions[1].counts.scans_built, 3);
-    assert_eq!(report.repetitions[1].counts.files_opened, 8);
-    assert_eq!(report.repetitions[1].counts.segments_scanned, 64);
-    assert_eq!(report.repetitions[1].counts.bytes_read, 2_097_152);
-    assert_eq!(report.repetitions[1].counts.hashes_computed, 25_000);
-    assert_eq!(report.repetitions[1].counts.dict_slices_materialized, 5);
-    assert_eq!(report.repetitions[1].counts.scan_schedule_ns, 250_000);
-    assert_eq!(report.repetitions[1].counts.decode_ns, 1_800_000);
-    assert_eq!(report.repetitions[1].counts.ingest_ns, 600_000);
-    assert_eq!(report.repetitions[1].counts.merge_ns, 350_000);
+    // Console diagnostics table pairs best hot latency with substrate/stage stats.
+    let timings = [
+        query_timing(
+            0,
+            "SELECT COUNT(*) FROM bifrost.datasets.hits",
+            vec![Some(0.015), Some(0.003)],
+        ),
+        query_timing(
+            1,
+            "SELECT COUNT(*) FROM bifrost.datasets.hits WHERE AdvEngineID <> 0",
+            vec![Some(0.005)],
+        ),
+    ];
+    assert_contains_rows(
+        &render_diagnostics_console_table(&timings, &report),
+        &[
+            "### Query Substrate Diagnostics",
+            // Q00's best hot run is run_idx=1.
+            "| Q00 | 3.0 | 3 | 8 | 64 | 2097152 | 25000 | 5 | 0.25 | 1.80 | 0.60 | 0.35 |",
+            "| Q01 | 5.0 | 3 | 7 | 25 | 3500 | 100 | 3 | 0.10 | 0.20 | 0.30 | 0.40 |",
+        ],
+    );
+}
 
-    // 2: Profile blob aggregated across ScanA + ScanB with `ns` suffixes stripped
-    assert_eq!(report.repetitions[2].status, EvidenceStatus::Complete);
-    assert_eq!(report.repetitions[2].counts.scans_built, 3);
-    assert_eq!(report.repetitions[2].counts.files_opened, 7);
-    assert_eq!(report.repetitions[2].counts.segments_scanned, 25);
-    assert_eq!(report.repetitions[2].counts.bytes_read, 3500);
-    assert_eq!(report.repetitions[2].counts.hashes_computed, 100);
-    assert_eq!(report.repetitions[2].counts.dict_slices_materialized, 3);
-    assert_eq!(report.repetitions[2].counts.scan_schedule_ns, 100_000);
-    assert_eq!(report.repetitions[2].counts.decode_ns, 200_000);
-    assert_eq!(report.repetitions[2].counts.ingest_ns, 300_000);
-    assert_eq!(report.repetitions[2].counts.merge_ns, 400_000);
-
-    // JSON round-trip preserves all substrate and stage timing fields.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let json_path =
-        write_work_diagnostics_json(dir.path(), &report).expect("write work_diagnostics.json");
-    let parsed: WorkDiagnosticsReport =
-        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read artifact"))
-            .expect("parse work_diagnostics.json");
-    assert_eq!(parsed, report);
-
-    // Backward-compatible deserialization: legacy JSON omitting the 10 new
-    // fields defaults them all to 0.
+/// Verifies backward-compatible deserialization: legacy counts JSON that
+/// omits the substrate counters and stage timings defaults each to `0`.
+///
+/// # Panics
+///
+/// Panics when the legacy JSON fails to parse or an omitted field is not `0`.
+#[test]
+fn work_diagnostics_defaults_omitted_substrate_counters_to_zero() {
     let legacy_json = r#"{
         "prepared_tiles_consumed": 7,
         "generic_decode_spans": 1,
@@ -985,55 +1016,11 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
         "topk_payload_rows_gathered": null,
         "unordered_limit_locked_groups": null
     }"#;
-    let legacy: WorkCounts = serde_json::from_str(legacy_json).expect("legacy JSON parses");
+    let legacy: super::work_diagnostics::WorkCounts =
+        serde_json::from_str(legacy_json).expect("legacy JSON parses");
     assert_eq!(legacy.prepared_tiles_consumed, Some(7));
     assert_eq!(legacy.generic_decode_spans, Some(1));
-    assert_eq!(legacy.scans_built, 0);
-    assert_eq!(legacy.files_opened, 0);
-    assert_eq!(legacy.segments_scanned, 0);
-    assert_eq!(legacy.bytes_read, 0);
-    assert_eq!(legacy.hashes_computed, 0);
-    assert_eq!(legacy.dict_slices_materialized, 0);
-    assert_eq!(legacy.scan_schedule_ns, 0);
-    assert_eq!(legacy.decode_ns, 0);
-    assert_eq!(legacy.ingest_ns, 0);
-    assert_eq!(legacy.merge_ns, 0);
-
-    // Console diagnostics table pairs best hot latency with substrate/stage stats.
-    let timings = vec![
-        QueryTiming {
-            query_id: 0,
-            sql: "SELECT COUNT(*) FROM bifrost.datasets.hits".to_owned(),
-            run_secs: vec![Some(0.015), Some(0.003)],
-            rows: Some(1),
-            error: None,
-            rss: None,
-            run_rows: vec![None, None],
-            sample_col_names: None,
-        },
-        QueryTiming {
-            query_id: 1,
-            sql: "SELECT COUNT(*) FROM bifrost.datasets.hits WHERE AdvEngineID <> 0".to_owned(),
-            run_secs: vec![Some(0.005)],
-            rows: Some(1),
-            error: None,
-            rss: None,
-            run_rows: vec![None],
-            sample_col_names: None,
-        },
-    ];
-    let table = render_diagnostics_console_table(&timings, &report);
-    assert!(table.contains("### Query Substrate Diagnostics"), "{table}");
-    assert!(
-        table.contains(
-            "| Q00 | 3.0 | 3 | 8 | 64 | 2097152 | 25000 | 5 | 0.25 | 1.80 | 0.60 | 0.35 |"
-        ),
-        "expected Q00 best-hot run (run_idx=1) row in console table:\n{table}"
-    );
-    assert!(
-        table.contains("| Q01 | 5.0 | 3 | 7 | 25 | 3500 | 100 | 3 | 0.10 | 0.20 | 0.30 | 0.40 |"),
-        "expected Q01 row in console table:\n{table}"
-    );
+    assert_eq!(substrate_counts(&legacy), [0; 10]);
 }
 
 /// Verifies that `--diagnostics` parses independently of `--profile`, defaults
@@ -1302,4 +1289,108 @@ fn work_diagnostics_matches_all_settled_query_records() {
         assert_eq!(q_rss.current_rss_bytes, Some(run2_curr));
         assert_eq!(q_rss.peak_rss_bytes, Some(run2_peak));
     }
+}
+
+/// Only evidence settled once for one registered trace completes a
+/// repetition: missing, duplicate, supplementary-only, and shared-trace
+/// evidence never does.
+///
+/// # Panics
+/// Panics when incomplete evidence classifies as complete.
+#[test]
+fn reset_1a_profile_requires_complete_trace() {
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkDiagnosticsCollector, generate_trace_context,
+    };
+
+    let settled = |trace: &str| {
+        format!(
+            "2026-12-10T23:00:01.000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=2"
+        )
+    };
+    let [clean, missing, duplicate, supplementary, shared] =
+        std::array::from_fn(|_| generate_trace_context().trace_id);
+    let mut collector = WorkDiagnosticsCollector::new();
+    collector.register_repetition(0, 0, clean.clone());
+    collector.register_repetition(1, 0, missing);
+    collector.register_repetition(2, 0, duplicate.clone());
+    collector.register_repetition(3, 0, supplementary.clone());
+    collector.register_repetition(4, 0, shared.clone());
+    collector.register_repetition(4, 1, shared.clone());
+    let lines = [
+        settled(&clean),
+        settled(&duplicate),
+        settled(&duplicate),
+        format!(
+            "2026-12-10T23:00:01.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={supplementary} profile=\"FusedScanExec.prepared_tiles_consumed=1 FusedScanExec.generic_decode_spans=0\""
+        ),
+        settled(&shared),
+    ];
+    collector.ingest_log_lines(lines.iter().map(String::as_str));
+    let report = collector.finalize();
+
+    let status = |query, run| report.repetition_for_query(query, run).map(|r| r.status);
+    assert_eq!(status(0, 0), Some(EvidenceStatus::Complete));
+    assert_eq!(status(1, 0), Some(EvidenceStatus::Unavailable));
+    for (query, run) in [(2, 0), (3, 0), (4, 0), (4, 1)] {
+        assert_eq!(
+            status(query, run),
+            Some(EvidenceStatus::Partial),
+            "Q{query} run {run} must not complete"
+        );
+    }
+    assert_eq!(report.unmatched_profile_records, 0);
+}
+
+/// A failed server stop fails qualification only after `result.json` and
+/// `summary.md` are flushed; a clean stop qualifies.
+///
+/// # Errors
+/// Returns an error when the scratch directory or artifact read fails.
+///
+/// # Panics
+/// Panics when a dirty teardown qualifies or its evidence is missing.
+#[test]
+fn reset_1a_external_residual_failure() -> Result<(), Box<dyn std::error::Error>> {
+    let out = tempfile::tempdir()?;
+    let (load, host, timings) = (sample_load_metrics(), sample_host(), sample_timings());
+    let (config, profile_note) = (sample_config(None), ProfileNote::default());
+    let ctx = ReportContext {
+        host: &host,
+        commit: "deadbeef",
+        dirty: false,
+        config: &config,
+        load: &load,
+        timings: &timings,
+        profile_note: &profile_note,
+        verified: true,
+        failures: &[],
+    };
+    let (result, summary) = (build_result_json(&ctx), render_summary_markdown(&ctx));
+    let residual = "wyrd-server exited with exit status: 1".to_owned();
+
+    let dirty = publish_and_qualify(
+        out.path(),
+        &result,
+        &summary,
+        "",
+        None,
+        Some(residual),
+        false,
+    );
+    let error = dirty.err().ok_or("a dirty teardown must not qualify")?;
+    assert!(error.contains("exit status: 1"), "{error}");
+    let flushed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.path().join("result.json"))?)?;
+    assert_eq!(flushed, serde_json::to_value(&result)?);
+    assert_eq!(
+        std::fs::read_to_string(out.path().join("summary.md"))?,
+        summary
+    );
+
+    assert_eq!(
+        publish_and_qualify(out.path(), &result, &summary, "", None, None, false),
+        Ok(0)
+    );
+    Ok(())
 }

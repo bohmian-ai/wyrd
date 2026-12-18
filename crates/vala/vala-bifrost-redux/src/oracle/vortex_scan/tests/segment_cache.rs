@@ -368,7 +368,7 @@ async fn verify_r3_cold_and_warm_layer1_reads(
         .storage()
         .data_cache()
         .expect("data cache")
-        .clear_for_test();
+        .clear();
     let src_warm =
         build_r3_scan_source(warehouse, schema, R3ScanBinding::V2, false, *FIXTURE_TENANT);
     let rows_hit: usize = execute_r3_scan(
@@ -1564,15 +1564,15 @@ async fn footer_only_open_skips_out_of_tail_metadata_reads() {
 /// source with an optional pushed-down pruning predicate. Batches hold at most
 /// `VORTEX_EXECUTION_BATCH_ROWS` (65,536) rows, so each claim over the
 /// fixture's raw chunk arrives as a single batch.
-struct RetainedClaimFixture {
+pub(super) struct RetainedClaimFixture {
     /// Scan source under test.
     source: Arc<dyn datafusion::datasource::physical_plan::FileSource>,
     /// Single-file scan configuration over [`Self::meta`].
-    fsc: datafusion::datasource::physical_plan::FileScanConfig,
+    pub(super) fsc: datafusion::datasource::physical_plan::FileScanConfig,
     /// Logged warehouse whose Oracle composition charges every cached byte.
     warehouse: Arc<BifrostIcebergStorage>,
     /// Logged warehouse object store.
-    store: Arc<dyn ObjectStore>,
+    pub(super) store: Arc<dyn ObjectStore>,
     /// Every ranged read and `HEAD` the store served.
     log: Arc<ReadLog>,
     /// Persisted object metadata.
@@ -1592,7 +1592,7 @@ impl RetainedClaimFixture {
     /// # Errors
     ///
     /// Returns an error when the warehouse, object, or predicate pushdown fails.
-    async fn new(
+    pub(super) async fn new(
         name: &str,
         predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -1620,10 +1620,19 @@ impl RetainedClaimFixture {
             source = pushed.updated_node.ok_or("pushdown keeps the source")?;
         }
         let file_group = FileGroup::new(vec![PartitionedFile::from(meta.clone())]);
-        let fsc = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::clone(&source))
-            .with_file_group(file_group)
-            .build();
-        Ok(Self { source, fsc, warehouse, store, log, meta, _dir: dir })
+        let fsc =
+            FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::clone(&source))
+                .with_file_group(file_group)
+                .build();
+        Ok(Self {
+            source,
+            fsc,
+            warehouse,
+            store,
+            log,
+            meta,
+            _dir: dir,
+        })
     }
 
     /// The warehouse's immutable file cache, which charges every segment a
@@ -1637,7 +1646,11 @@ impl RetainedClaimFixture {
     ///
     /// Returns an error when the warehouse has no immutable file cache.
     fn segment_cache(&self) -> Result<&Arc<ImmutableFileCache>, Box<dyn std::error::Error>> {
-        Ok(self.warehouse.storage().immutable_file_cache().ok_or("immutable file cache")?)
+        Ok(self
+            .warehouse
+            .storage()
+            .immutable_file_cache()
+            .ok_or("immutable file cache")?)
     }
 
     /// Bytes the warehouse's Oracle composition charges right now. A pinned
@@ -1652,7 +1665,11 @@ impl RetainedClaimFixture {
     /// Returns an error when the warehouse has no Oracle composition or its
     /// resource snapshot is poisoned.
     fn charged(&self) -> Result<usize, Box<dyn std::error::Error>> {
-        let resources = self.warehouse.storage().metadata_resources().ok_or("Oracle composition")?;
+        let resources = self
+            .warehouse
+            .storage()
+            .metadata_resources()
+            .ok_or("Oracle composition")?;
         Ok(resources.snapshot()?.oracle_memory_used_bytes)
     }
 
@@ -1665,8 +1682,11 @@ impl RetainedClaimFixture {
     /// # Errors
     ///
     /// Returns an error when the source is not a [`VortexSource`].
-    fn vortex(&self) -> Result<&VortexSource, Box<dyn std::error::Error>> {
-        Ok(self.source.downcast_ref::<VortexSource>().ok_or("VortexSource")?)
+    pub(super) fn vortex(&self) -> Result<&VortexSource, Box<dyn std::error::Error>> {
+        Ok(self
+            .source
+            .downcast_ref::<VortexSource>()
+            .ok_or("VortexSource")?)
     }
 
     /// A claim over `rows`, carrying exact whole-file `id` bounds when `stats` is set.
@@ -1674,7 +1694,7 @@ impl RetainedClaimFixture {
     /// # Panics
     ///
     /// Does not panic.
-    fn claim(&self, rows: Range<u64>, stats: bool) -> PartitionedFile {
+    pub(super) fn claim(&self, rows: Range<u64>, stats: bool) -> PartitionedFile {
         use datafusion::common::stats::Precision;
         use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 
@@ -1741,7 +1761,12 @@ fn retained_claim_predicate(dynamic: bool) -> Arc<dyn datafusion::physical_expr:
 async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn std::error::Error>> {
     use std::time::{Duration, Instant};
 
-    let shapes = [(None, false), (Some(false), false), (Some(false), true), (Some(true), false)];
+    let shapes = [
+        (None, false),
+        (Some(false), false),
+        (Some(false), true),
+        (Some(true), false),
+    ];
     for (dynamic, stats) in shapes {
         let name = format!("phases_{dynamic:?}_{stats}");
         let fx = RetainedClaimFixture::new(&name, dynamic.map(retained_claim_predicate)).await?;
@@ -1754,12 +1779,18 @@ async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn st
         let started = Instant::now();
         let (retained, stream) = opened.await?;
         let open = started.elapsed();
-        let mut ids = collect_scan_batch_ids(&mut LiveScanBatchStream::untracked(stream), &mut ctx).await;
+        let mut ids =
+            collect_scan_batch_ids(&mut LiveScanBatchStream::untracked(stream), &mut ctx).await;
         let retained = retained.ok_or("unpruned file is retained")?;
         let (heads, reads) = (fx.log.head_count(), fx.log.ranges(fx.meta.size).len());
         let (resident, charged) = (cache.accounted_bytes().0, fx.charged()?);
-        let (mut sync, mut rebind, mut fallback_prepare, mut fallback_create, mut drain) =
-            (0_u32, Duration::ZERO, Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        let (mut sync, mut rebind, mut fallback_prepare, mut fallback_create, mut drain) = (
+            0_u32,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
         for start in (400..12_400).step_by(400) {
             let claim = fx.claim(start..start + 400, stats);
             let started = Instant::now();
@@ -1776,7 +1807,9 @@ async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn st
                 stream
             };
             let started = Instant::now();
-            ids.extend(collect_scan_batch_ids(&mut LiveScanBatchStream::untracked(stream), &mut ctx).await);
+            ids.extend(
+                collect_scan_batch_ids(&mut LiveScanBatchStream::untracked(stream), &mut ctx).await,
+            );
             drain += started.elapsed();
         }
         let fallback = 30 - sync;
@@ -1788,20 +1821,40 @@ async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn st
             drain / 30
         );
         assert_eq!(ids, (0..12_000).collect::<Vec<i64>>());
-        assert_eq!((fx.log.head_count(), fx.log.ranges(fx.meta.size).len()), (heads, reads));
-        assert!(resident > 0, "the first claim charges the segments it admits");
-        assert_eq!(cache.accounted_bytes(), (resident, 0), "claims reuse charged segments");
+        assert_eq!(
+            (fx.log.head_count(), fx.log.ranges(fx.meta.size).len()),
+            (heads, reads)
+        );
+        assert!(
+            resident > 0,
+            "the first claim charges the segments it admits"
+        );
+        assert_eq!(
+            cache.accounted_bytes(),
+            (resident, 0),
+            "claims reuse charged segments"
+        );
         assert_eq!(fx.charged()?, charged, "later claims add no charge");
         match (dynamic, stats) {
             (Some(true), _) => assert_eq!(sync, 0, "a dynamic filter must take the async fallback"),
-            (_, false) => assert_eq!(sync, 30, "a static claim without statistics must rebind synchronously"),
-            (_, true) => assert_eq!(sync, 30, "proven static statistics must rebind synchronously"),
+            (_, false) => assert_eq!(
+                sync, 30,
+                "a static claim without statistics must rebind synchronously"
+            ),
+            (_, true) => assert_eq!(
+                sync, 30,
+                "proven static statistics must rebind synchronously"
+            ),
         }
         drop(retained);
         opened_vortex_file_cache().invalidate_and_sync(&fx.meta.location, *FIXTURE_TENANT);
         let held = fx.charged()?;
         cache.clear();
-        assert_eq!(fx.charged()?, held - resident, "eviction releases every segment charge: no leaked pin");
+        assert_eq!(
+            fx.charged()?,
+            held - resident,
+            "eviction releases every segment charge: no leaked pin"
+        );
     }
     Ok(())
 }
@@ -1821,35 +1874,53 @@ async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn st
 /// Returns an error when the fixture cannot be built, a claim cannot be
 /// opened or streamed, or the cache or lifecycle counters are unavailable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retained_claims_overlap_cancel_parked_and_release() -> Result<(), Box<dyn std::error::Error>> {
-    let fx = RetainedClaimFixture::new("overlap_release", Some(retained_claim_predicate(false))).await?;
+async fn retained_claims_overlap_cancel_parked_and_release()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fx =
+        RetainedClaimFixture::new("overlap_release", Some(retained_claim_predicate(false))).await?;
     let (vs, cache) = (fx.vortex()?, fx.segment_cache()?);
     let counters = scan_lifecycle_counters(vs).ok_or("lifecycle counters")?;
     let mut ctx = vs.vortex_session().create_execution_ctx();
     let mut opener = LiveScanRangeOpener::new();
-    let (mut parked, rebound) =
-        opener.open_range(vs, &fx.store, &fx.fsc, 0, fx.claim(0..6_000, false)).await?;
+    let (mut parked, rebound) = opener
+        .open_range(vs, &fx.store, &fx.fsc, 0, fx.claim(0..6_000, false))
+        .await?;
     assert!(!rebound);
     parked.next().await.ok_or("first claim yields a batch")??;
     let reads = fx.log.ranges(fx.meta.size).len();
-    let (mut second, rebound) =
-        opener.open_range(vs, &fx.store, &fx.fsc, 0, fx.claim(6_000..12_000, false)).await?;
-    assert!(rebound, "a compatible claim rebinds while another is outstanding");
+    let (mut second, rebound) = opener
+        .open_range(vs, &fx.store, &fx.fsc, 0, fx.claim(6_000..12_000, false))
+        .await?;
+    assert!(
+        rebound,
+        "a compatible claim rebinds while another is outstanding"
+    );
     assert_eq!(counters.snapshot().live_ownership_count(), 3);
     let ids = collect_scan_batch_ids(&mut second, &mut ctx).await;
     assert_eq!(ids, (6_000..12_000).collect::<Vec<i64>>());
-    assert_eq!(fx.log.ranges(fx.meta.size).len(), reads, "rebind reuses the cached segments");
+    assert_eq!(
+        fx.log.ranges(fx.meta.size).len(),
+        reads,
+        "rebind reuses the cached segments"
+    );
     drop(parked);
     drop(second);
     assert_eq!(counters.snapshot().live_ownership_count(), 1);
     opener.release();
     let snapshot = counters.snapshot();
-    assert_eq!((snapshot.reader_creations, snapshot.seal_validations), (1, 1));
+    assert_eq!(
+        (snapshot.reader_creations, snapshot.seal_validations),
+        (1, 1)
+    );
     assert_eq!(snapshot.live_ownership_count(), 0);
     opened_vortex_file_cache().invalidate_and_sync(&fx.meta.location, *FIXTURE_TENANT);
     let (resident, held) = (cache.accounted_bytes().0, fx.charged()?);
     assert!(resident > 0, "the claims charge the segments they admit");
     cache.clear();
-    assert_eq!(fx.charged()?, held - resident, "cancel and release leave no pinned segment charge");
+    assert_eq!(
+        fx.charged()?,
+        held - resident,
+        "cancel and release leave no pinned segment charge"
+    );
     Ok(())
 }

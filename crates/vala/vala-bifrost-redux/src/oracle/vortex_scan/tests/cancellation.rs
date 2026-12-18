@@ -1337,7 +1337,7 @@ async fn r3_verify_warm_read_case(nullable: bool) {
         .storage()
         .data_cache()
         .expect("data cache")
-        .clear_for_test();
+        .clear();
     let q2 = run_front_coded_test_sql(
         Arc::clone(&warehouse),
         Arc::clone(&schema),

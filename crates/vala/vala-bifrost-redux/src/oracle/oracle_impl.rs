@@ -1,3 +1,5 @@
+pub use admission::OracleShutdownReport;
+
 impl Oracle {
     /// Install or clear the request-keyed post-pin pause, releasing any old hold.
     ///
@@ -1101,15 +1103,33 @@ impl Oracle {
         &self.vala
     }
 
-    /// Cancels lifecycle maintenance and drains owned cleanup until `deadline`.
+    /// Rejects new work, drains admission and lifecycle maintenance until
+    /// `deadline`, releases this Oracle's caches, and reports what remains.
     ///
-    /// The lifecycle task is aborted at expiry. Dropping this future can leave
-    /// local cleanup to guard drop, but
-    /// [`Self::begin_shutdown`] has already synchronously rejected new work.
+    /// [`Self::begin_shutdown`] synchronously rejects new work first. Admission
+    /// and maintenance each wait at most until `deadline`; a maintenance task
+    /// still running then is aborted, not completed, and queries still
+    /// running keep their reservations. The catalog's snapshot and cut caches
+    /// are retired, and the storage owner's caches are then fenced and
+    /// released, so a scan still running cannot refill them; the
+    /// region depot is retired, so a region returned later frees instead of
+    /// parking; and footers released by those drops are swept, so only bytes
+    /// a live borrower still holds remain. The report is sampled last: on
+    /// timeout it carries the real residual queries and reservations rather
+    /// than zero. Dropping this future can leave local cleanup to guard drop.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the admission state lock is poisoned.
     pub async fn shutdown(&self, deadline: Instant) -> admission::OracleShutdownReport {
         self.begin_shutdown();
         self.shutdown_analytical_and_grants().await;
-        let report = self.admission.shutdown(deadline).await;
+        self.admission.shutdown(deadline).await;
+        self.await_maintenance_shutdown(deadline).await;
+        self.catalog.retire_oracle_caches();
+        self.resources.retire(self.catalog.objects().storage());
+        self.resources.publish_settlement();
+        let report = self.admission.shutdown_report();
         if report.active_queries != 0 || report.queued_queries != 0 || report.peer_running != 0 {
             tracing::warn!(
                 active_queries = report.active_queries,
@@ -1119,7 +1139,6 @@ impl Oracle {
                 "Oracle shutdown reached deadline with residual local admission state"
             );
         }
-        self.await_maintenance_shutdown(deadline).await;
         report
     }
 

@@ -69,9 +69,10 @@ use crate::storage::file_cache::{
     UncachedNullableFlatDictReservation, UnwrappedSegment, UnwrappedSegmentKey, path_hash_of,
     varbin_array_from_retained_flat_dict,
 };
+use crate::storage::single_flight::SingleFlightCancelled;
 use crate::storage::{
-    DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin,
-    buffer_segment_identity, buffer_storage_origin,
+    DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, SingleFlightGate,
+    StorageOrigin, buffer_segment_identity, buffer_storage_origin,
 };
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
@@ -710,10 +711,15 @@ pub(super) fn bind_plan_attempt_context(
 }
 
 pub(crate) mod prepared_lanes;
+/// Compiled with the test targets until its first scan consumer adopts it,
+/// which removes this gate.
+#[cfg(test)]
+pub(crate) mod worker_cursor;
 
 include!("vortex_scan/segments.rs");
 include!("vortex_scan/front_coded.rs");
 include!("vortex_scan/fingerprints.rs");
+include!("vortex_scan/fingerprint_runs.rs");
 include!("vortex_scan/lengths.rs");
 include!("vortex_scan/dictionary_cache.rs");
 include!("vortex_scan/opened_files.rs");

@@ -224,15 +224,8 @@ async fn run_arrow_fallback_once(
         worker.consume_vortex_chunk(struct_arr, &session, ctx)?;
         let span_count = worker.generic_decode_spans;
         let wres = worker.finish()?;
-        let (out, out_res) = execute_engine_merge(
-            layout,
-            vec![wres],
-            1,
-            Arc::clone(&pool),
-            cancel,
-            None,
-        )
-        .await?;
+        let (out, out_res) =
+            execute_engine_merge(layout, vec![wres], 1, Arc::clone(&pool), cancel, None).await?;
         let rows = out.num_rows();
         drop((out, out_res));
         Ok::<_, datafusion::error::DataFusionError>((span_count, rows))
@@ -445,25 +438,21 @@ async fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with
     let arr1 = varbin_array_from_retained_flat_dict(dict1, DType::Utf8(Nullability::NonNullable));
     worker
         .ingest_full_dict_domain_values(&arr1, 400, false, &mut ctx)
+        .await
         .expect("ingest slice1 full dict");
     worker
         .consume_vortex_chunk(build_q05_unreferenced_slice(), &vx_session, &mut ctx)
         .expect("consume slice2");
     worker
         .ingest_full_dict_domain_values(&arr1, 400, false, &mut ctx)
+        .await
         .expect("ingest slice1 repeat");
 
     let wres = worker.finish().expect("finish worker");
-    let (out, out_res) = execute_engine_merge(
-        layout,
-        vec![wres],
-        1,
-        Arc::clone(&pool),
-        cancel,
-        None,
-    )
-    .await
-    .expect("finish q05");
+    let (out, out_res) =
+        execute_engine_merge(layout, vec![wres], 1, Arc::clone(&pool), cancel, None)
+            .await
+            .expect("finish q05");
     let cnt = out
         .column(0)
         .as_any()
@@ -932,8 +921,15 @@ async fn q05_shuffled_full_dict_domains_match_unfused() -> Result<(), Box<dyn st
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let schema = Arc::new(Schema::new(vec![Field::new("phrase", DataType::Utf8, true)]));
-    let vocabs = [["gamma", "", "alpha", "shared"], ["shared", "delta", "", "gamma"]];
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "phrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let vocabs = [
+        ["gamma", "", "alpha", "shared"],
+        ["shared", "delta", "", "gamma"],
+    ];
     for (f, vocab) in vocabs.iter().enumerate() {
         let vals: Vec<Option<&str>> = (0..20_000_usize)
             .map(|i| (i % 11 != 0).then_some(vocab[(i * 7 + f) % 4]))
@@ -954,7 +950,11 @@ async fn q05_shuffled_full_dict_domains_match_unfused() -> Result<(), Box<dyn st
     }
     for (sql, admitted, distinct) in [
         ("SELECT COUNT(DISTINCT phrase) FROM t", 2, 5),
-        ("SELECT COUNT(DISTINCT phrase) FROM t WHERE phrase <> 'delta'", 0, 4),
+        (
+            "SELECT COUNT(DISTINCT phrase) FROM t WHERE phrase <> 'delta'",
+            0,
+            4,
+        ),
     ] {
         let (got, files_admitted, _, _) =
             run_section_b_query(&store, &session, &schema, "q05_shuffled", sql).await;
@@ -1048,15 +1048,9 @@ async fn try_section_b_cache_refusal_ingest(
         cancel_b.clone(),
     )?;
     let mut exec_ctx = session.create_execution_ctx();
-    let admission = super::try_ingest_file_full_dict_domain(
-        pf,
-        field,
-        store,
-        &mut worker,
-        &mut exec_ctx,
-        None,
-    )
-    .await?;
+    let admission =
+        super::try_ingest_file_full_dict_domain(pf, field, store, &mut worker, &mut exec_ctx, None)
+            .await?;
     Ok((worker, admission))
 }
 
@@ -1151,10 +1145,21 @@ async fn section_b_full_dict_domain_cache_refusal_tight_budget_oom_settles_zero(
     .expect("cache refusal + tight query pool must fail with ResourcesExhausted");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     let stats_after_oom = zero_cache.stats();
-    assert_eq!(stats_after_oom.decoded_misses, stats_before_oom.decoded_misses);
+    assert_eq!(
+        stats_after_oom.decoded_misses,
+        stats_before_oom.decoded_misses
+    );
     assert_eq!(stats_after_oom.decoded_hits, stats_before_oom.decoded_hits);
     assert_eq!(tight_pool.reserved(), 0);
-    assert_section_b_generous_cache_refusal(&pf, schema.field(0), &store, &session, layout_b, cancel_b).await;
+    assert_section_b_generous_cache_refusal(
+        &pf,
+        schema.field(0),
+        &store,
+        &session,
+        layout_b,
+        cancel_b,
+    )
+    .await;
 }
 
 /// Writes a sorted `DictLayout` file with `dict_len` unique strings over
@@ -1629,12 +1634,7 @@ fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
         varbin_array_from_retained_flat_dict(nullable_retained, DType::Utf8(Nullability::Nullable));
     assert!(values_arr.as_opt::<VarBin>().is_some());
 
-    let opts = distinct_dict_options(
-        FingerprintKeys::process(),
-        false,
-        Some(&pool),
-        None,
-    );
+    let opts = distinct_dict_options(FingerprintKeys::process(), false, Some(&pool), None);
     let binding = PreparedDictBinding::from_values_array(&values_arr, opts, &mut ctx)
         .expect("nullable dict binding must succeed");
     assert_eq!(binding.dict_len(), 3);
@@ -1661,14 +1661,19 @@ async fn write_q05_part(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use vortex::arrow::ArrowSessionExt as _;
 
-    let schema = Arc::new(Schema::new(vec![Field::new("phrase", DataType::Utf8, false)]));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "phrase",
+        DataType::Utf8,
+        false,
+    )]));
     let col = Arc::new(StringArray::from(vals)) as ArrayRef;
     let batch = RecordBatch::try_new(schema, vec![col])?;
     let arr = session
         .arrow()
         .from_arrow_record_batch(batch.clone(), &batch.schema())?;
     let path = object_store::path::Path::from(path);
-    let mut writer = vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(store), &path).await?;
+    let mut writer =
+        vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(store), &path).await?;
     let opts = session.write_options().with_strategy(strategy);
     opts.write(&mut writer, arr.to_array_stream()).await?;
     vortex::io::VortexWrite::shutdown(&mut writer).await?;
@@ -1693,17 +1698,26 @@ async fn q05_entry_identity_counts_mixed_dict_and_row_files_exactly()
     let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let vocabs = [["gamma", "", "alpha", "shared"], ["shared", "delta", "", "gamma"]];
+    let vocabs = [
+        ["gamma", "", "alpha", "shared"],
+        ["shared", "delta", "", "gamma"],
+    ];
     for (f, vocab) in vocabs.iter().enumerate() {
         let vals = (0..20_000_usize).map(|i| vocab[(i * 7 + f) % 4].to_owned());
         let path = format!("q05_entry/part-{f}.vortex");
         let strategy = dict_layout_strategy(&session, (8_192, 131_072), false);
         write_q05_part(&store, &session, (&path, vals.collect()), strategy).await?;
     }
-    let flat = (0..256).map(|i| format!("flat_{}", i % 61)).chain(["alpha".to_owned()]);
+    let flat = (0..256)
+        .map(|i| format!("flat_{}", i % 61))
+        .chain(["alpha".to_owned()]);
     let flat_part = ("q05_entry/part-9.vortex", flat.collect());
     write_q05_part(&store, &session, flat_part, flat_layout_strategy(&session)).await?;
-    let schema = Arc::new(Schema::new(vec![Field::new("phrase", DataType::Utf8, false)]));
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "phrase",
+        DataType::Utf8,
+        false,
+    )]));
     let sql = "SELECT COUNT(DISTINCT phrase) FROM t";
     let (got, admitted, fallback, _) =
         run_section_b_query(&store, &session, &schema, "q05_entry", sql).await;

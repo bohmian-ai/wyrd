@@ -365,7 +365,7 @@ fn range_cache_prepare_segment_read_zero_copy_shared_lifetime_and_subslice_isola
     );
     drop(staged_parent);
     drop(cached_sub);
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(used(), idle);
 }
 
@@ -567,14 +567,14 @@ fn assert_cross_shard_eviction_and_borrower_retention(
     let held = cache
         .get_segment(path, last_seg)
         .expect("last inserted segment must be resident");
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(cache.total_bytes(), 0);
     assert_eq!(cache.entry_count(), 0);
     assert_eq!(sum_shard_bytes(cache), 0);
     assert_eq!(
         used(),
         idle + oversized_len,
-        "held borrower must keep its reservation charged after clear_for_test"
+        "held borrower must keep its reservation charged after clear"
     );
     drop(held);
     assert_eq!(
@@ -649,14 +649,14 @@ fn assert_multi_shard_concurrent_inserts_and_reads(
     assert_eq!(sum_shard_bytes(cache), cache.total_bytes());
     assert_eq!(used(), idle + cache.total_bytes());
 
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(cache.total_bytes(), 0);
     assert_eq!(cache.entry_count(), 0);
     assert_eq!(sum_shard_bytes(cache), 0);
     assert_eq!(
         used(),
         idle,
-        "Oracle metadata ledger must return to idle after clear_for_test"
+        "Oracle metadata ledger must return to idle after clear"
     );
 }
 
@@ -665,7 +665,7 @@ fn assert_multi_shard_concurrent_inserts_and_reads(
 /// eviction when entries exceed `shard_limit`, maintains exact per-shard
 /// and global byte accounting under concurrent multi-threaded inserts and
 /// reads, and returns `OracleMetadataResources` to idle after borrowers
-/// drop and `clear_for_test()` runs.
+/// drop and `clear()` runs.
 ///
 /// # Panics
 ///
@@ -841,7 +841,7 @@ async fn local_cold_vortex_read_admits_zero_copy_and_large_prefix_bytes_never_pi
     drop(batches);
     assert!(cache.total_bytes() > 0);
     assert_eq!(cache.aligned_copy_count(), 0);
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(used(), idle);
 }
 
@@ -922,6 +922,6 @@ fn end_of_allocation_suffix_never_pins_uncharged_prefix() {
     assert!(used() - before_stage >= 2_751);
     drop(prepared_small);
 
-    cache.clear_for_test();
+    cache.clear();
     assert_eq!(used(), idle);
 }

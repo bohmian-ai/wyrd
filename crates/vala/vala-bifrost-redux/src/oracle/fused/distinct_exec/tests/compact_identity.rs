@@ -716,7 +716,10 @@ impl OnPairSessionFixture {
     /// pool keeps a reservation after the merged output is dropped.
     async fn count_distinct_on_two_workers(
         &self,
-        ingest: impl Fn(&mut super::super::ingest::EngineIngestWorker, &mut vortex::array::ExecutionCtx),
+        ingest: impl AsyncFn(
+            &mut super::super::ingest::EngineIngestWorker,
+            &mut vortex::array::ExecutionCtx,
+        ),
     ) -> (Vec<usize>, Vec<i64>) {
         use vortex::array::VortexSessionExecute as _;
 
@@ -748,7 +751,7 @@ impl OnPairSessionFixture {
                 cancel.clone(),
             )
             .expect("worker");
-            ingest(&mut worker, &mut ctx);
+            ingest(&mut worker, &mut ctx).await;
             results.push(worker.finish().expect("finish"));
         }
         let hashes = results.iter().map(|r| r.hashes_computed).collect();
@@ -776,9 +779,10 @@ async fn q05_full_dict_domain_reuses_prepared_session_fingerprints() {
 
     let fx = OnPairSessionFixture::new();
     let (hashes, count) = fx
-        .count_distinct_on_two_workers(|worker, ctx| {
+        .count_distinct_on_two_workers(async |worker, ctx| {
             worker
                 .ingest_full_dict_domain_values(&fx.values, 400, false, ctx)
+                .await
                 .expect("full dict ingest");
         })
         .await;
@@ -819,7 +823,7 @@ async fn dict_lane_ingest_shares_cached_onpair_fingerprints_across_workers() {
         .expect("struct")
         .into_array();
     let (hashes, count) = fx
-        .count_distinct_on_two_workers(|worker, ctx| {
+        .count_distinct_on_two_workers(async |worker, ctx| {
             worker
                 .consume_vortex_chunk(chunk.clone(), &fx.session, ctx)
                 .expect("dict ingest");
@@ -996,5 +1000,654 @@ async fn q11_q13_q08_merge_shapes_match_unfused_under_owner_recovery() -> DataFu
             assert_eq!(tracker.reserved(), 0, "{sql}");
         }
     }
+    Ok(())
+}
+
+/// Resident fingerprint-run fixture: a metadata ledger, the resident
+/// fingerprint store it governs, and an attempt for building domain arrays.
+struct RunsFixture {
+    resources: crate::resources::OracleMetadataResources,
+    store: crate::oracle::vortex_scan::FrontCodedFingerprintsStore,
+    attempt: Arc<crate::oracle::vortex_scan::VortexAttemptContext>,
+}
+
+/// One complete dictionary domain: its fingerprint entry and the values
+/// array a scan hands the worker.
+struct RunDomain {
+    entry: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    values: vortex::array::ArrayRef,
+}
+
+/// What one worker's ingest left for the owner phase.
+struct WorkerSummary {
+    /// Identities appended into `T1`'s pool without a probe.
+    direct_appends: usize,
+    /// Records handed to the owner through the worker's block store.
+    block_records: usize,
+    /// Dictionary entries the worker hashed itself.
+    hashes_computed: usize,
+    /// Fallback Arrow spans decoded.
+    decode_spans: usize,
+    /// Address of every distinct run the worker pinned, ascending.
+    runs: Vec<usize>,
+}
+
+/// One input a worker ingests.
+enum Feed<'a> {
+    /// A proven complete dictionary domain.
+    Domain(&'a vortex::array::ArrayRef),
+    /// Ordinary rows decoded and fingerprinted one by one.
+    Rows(&'a RecordBatch),
+    /// A dictionary-coded chunk ingested through its codes.
+    Chunk(&'a vortex::array::ArrayRef),
+}
+
+impl RunsFixture {
+    /// Opens a fixture over the test Oracle role's metadata ledger.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the test Oracle role cannot be composed.
+    fn new() -> Self {
+        Self {
+            resources: crate::resources::OracleResources::for_test().metadata(),
+            store: crate::oracle::vortex_scan::FrontCodedFingerprintsStore::new(),
+            attempt: crate::oracle::vortex_scan::VortexAttemptContext::new(),
+        }
+    }
+
+    /// Builds a domain whose code `i` has fingerprint `fps[i]` and is NULL
+    /// unless `valid[i]`, admitted into the resident store when `resident`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if resident admission or the domain array is refused.
+    fn domain_fps(&self, fps: Vec<[u64; 2]>, valid: &[bool], resident: bool) -> RunDomain {
+        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::file_cache::DictFingerprintTable;
+        use vortex::array::IntoArray as _;
+
+        let raw = vortex::array::arrays::VarBinViewArray::from_iter_str(fps.iter().map(|_| "x"))
+            .into_array();
+        let validity = valid
+            .contains(&false)
+            .then(|| valid.iter().copied().collect());
+        let table = DictFingerprintTable {
+            fingerprints: fps.into_boxed_slice(),
+            validity,
+        };
+        let entry = CachedFrontCodedFingerprintsEntry::new_for_test(table, raw);
+        let entry = if resident {
+            let key = crate::storage::file_cache::FlatDictKey {
+                tenant_id: wyrd_spec::DataTenantId::new_v7(),
+                object: crate::storage::file_cache::ObjectIdentity::from_path(
+                    "tenant/fingerprint_runs.vortex",
+                    None,
+                ),
+                col_id: 0,
+                dict_slice_id: 0,
+            };
+            entry
+                .resident_for_test(key, &self.store, &self.resources)
+                .unwrap_or_else(|| panic!("resident admission refused"))
+        } else {
+            Arc::new(entry)
+        };
+        let dtype = vortex::dtype::DType::Utf8(vortex::dtype::Nullability::Nullable);
+        let values = crate::oracle::vortex_scan::varbinview_from_front_coded_fingerprints_emptiness_for_test(
+            &entry,
+            dtype,
+            &self.attempt,
+        )
+        .unwrap_or_else(|e| panic!("domain array: {e}"));
+        RunDomain { entry, values }
+    }
+
+    /// Builds a domain over `strings` (`None` is NULL) fingerprinted as the
+    /// engine fingerprints text, resident when `resident`.
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`Self::domain_fps`] does.
+    fn domain(&self, strings: &[Option<&str>], resident: bool) -> RunDomain {
+        let keys = crate::oracle::engine::key::FingerprintKeys::process();
+        let fps = strings
+            .iter()
+            .map(|s| s.map_or([0, 0], |s| keys.fingerprint(s.as_bytes())))
+            .collect();
+        let valid: Vec<bool> = strings.iter().map(Option::is_some).collect();
+        self.domain_fps(fps, &valid, resident)
+    }
+
+    /// Returns the bytes the metadata ledger currently charges.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    fn charged(&self) -> u64 {
+        self.resources.process_memory_used_bytes()
+    }
+}
+
+/// Returns the global proven-non-null text `COUNT(DISTINCT s)` (Q05) layout.
+///
+/// # Panics
+///
+/// Panics if the layout cannot be compiled.
+fn q05_layout() -> Arc<DistinctEngineLayout> {
+    let spec = FusedDistinctSpec {
+        group_cols: Vec::new(),
+        distincts: vec![DistinctColSpec {
+            col_idx: 0,
+            data_type: DataType::Utf8,
+            val_kind: DistinctValKind::Bytes,
+        }],
+        riders: Vec::new(),
+        output_mode: AggregateOutputMode::Single,
+    };
+    let nn = KeyNullability::ProvenNonNull;
+    Arc::new(
+        DistinctEngineLayout::try_new_with_nullability(&spec, None, (false, false), nn)
+            .unwrap_or_else(|e| panic!("q05 layout: {e}")),
+    )
+}
+
+/// Runs Q05 with one worker per `feeds` entry ingesting its feeds, merges,
+/// and returns each worker's summary and the merged count.
+///
+/// # Errors
+///
+/// Propagates any worker setup, ingest, finish, or merge failure.
+///
+/// # Panics
+///
+/// Panics if the Q05 layout is refused or the merge emits no count row.
+async fn q05_count(
+    pool: &Arc<dyn MemoryPool>,
+    cancel: &tokio_util::sync::CancellationToken,
+    metrics: Option<Arc<super::super::metrics::DistinctExecutionMetrics>>,
+    feeds: &[Vec<Feed<'_>>],
+) -> DataFusionResult<(Vec<WorkerSummary>, i64)> {
+    use vortex::array::VortexSessionExecute as _;
+
+    use super::super::ingest::EngineIngestWorker;
+
+    let layout = q05_layout();
+    let session = crate::oracle::vortex_scan::oracle_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let (mut results, mut summaries) = (Vec::new(), Vec::new());
+    for (w, feed) in feeds.iter().enumerate() {
+        let (layout_w, cancel_w) = (Arc::clone(&layout), cancel.clone());
+        let mut worker =
+            EngineIngestWorker::try_new(layout_w, w, 64, 4096, feeds.len(), pool, cancel_w)?;
+        for input in feed {
+            match input {
+                Feed::Domain(v) => {
+                    worker
+                        .ingest_full_dict_domain_values(v, 8, true, &mut ctx)
+                        .await?;
+                }
+                Feed::Rows(b) => worker.consume_arrow_batch(b)?,
+                Feed::Chunk(c) => worker.consume_vortex_chunk((*c).clone(), &session, &mut ctx)?,
+            }
+        }
+        let done = worker.finish()?;
+        summaries.push(WorkerSummary {
+            direct_appends: done.direct_appends,
+            block_records: done.block_store.total_records(),
+            hashes_computed: done.hashes_computed,
+            decode_spans: done.generic_decode_spans,
+            runs: done.entry_runs.addrs(),
+        });
+        results.push(done);
+    }
+    let merged = super::super::merge::execute_engine_merge(
+        layout,
+        results,
+        2,
+        Arc::clone(pool),
+        cancel.clone(),
+        metrics,
+    )
+    .await?;
+    Ok((summaries, i64_col(std::slice::from_ref(&merged.0), 0)[0]))
+}
+
+/// Returns a one-column `s` batch over `strings` (`None` is NULL).
+///
+/// # Panics
+///
+/// Panics if the batch cannot be built.
+fn text_rows(strings: &[Option<&str>]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
+    let col = Arc::new(StringArray::from(strings.to_vec())) as ArrayRef;
+    RecordBatch::try_new(schema, vec![col]).unwrap_or_else(|e| panic!("rows: {e}"))
+}
+
+/// Resident runs from two files with cross-file duplicates, a domain
+/// republished by one worker and pinned again by another, and ordinary rows
+/// overlapping them fold into one identity table: `""` counts once, and the
+/// count equals forced ordinary row ingestion.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or merge.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn resident_runs_match_ordinary_ingestion_across_files_and_inputs() -> DataFusionResult<()> {
+    let fx = RunsFixture::new();
+    let a = fx.domain(&[Some("a"), Some(""), Some("b"), Some("a")], true);
+    let b = fx.domain(&[Some("b"), Some("c"), Some("")], true);
+    let rows = text_rows(&[Some("c"), Some("d"), Some("")]);
+    let (pool, cancel) = (pool(16 << 20), tokio_util::sync::CancellationToken::new());
+    let feeds = [
+        vec![
+            Feed::Domain(&a.values),
+            Feed::Domain(&a.values),
+            Feed::Domain(&b.values),
+        ],
+        vec![Feed::Rows(&rows), Feed::Domain(&b.values)],
+    ];
+    let (workers, count) = q05_count(&pool, &cancel, None, &feeds).await?;
+    assert_eq!(count, 5);
+    assert_eq!(workers[0].runs.len(), 2, "republished run is pinned once");
+    assert!(
+        workers[0].runs.contains(&workers[1].runs[0]),
+        "both workers pin one run"
+    );
+    assert_eq!(
+        (workers[0].direct_appends, workers[0].block_records),
+        (0, 0)
+    );
+
+    let all = [
+        Some("a"),
+        Some(""),
+        Some("b"),
+        Some("a"),
+        Some("b"),
+        Some("c"),
+    ];
+    let all = text_rows(&all);
+    let forced = [vec![Feed::Rows(&rows)], vec![Feed::Rows(&all)]];
+    let (_, ordinary) = q05_count(&pool, &cancel, None, &forced).await?;
+    assert_eq!(ordinary, count);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A warm resident domain reuses the runs its first query published: the
+/// second query pins the very same runs and touches neither `T1` (no direct
+/// append, no block record) nor the domain's rows or entries (no hash, no
+/// decoded span), and still counts exactly.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or merge.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn warm_resident_domains_skip_t1_and_reuse_published_runs() -> DataFusionResult<()> {
+    let fx = RunsFixture::new();
+    let strings: Vec<String> = (0..3_000).map(|i| format!("phrase-{i}")).collect();
+    let refs: Vec<Option<&str>> = strings.iter().map(|s| Some(s.as_str())).collect();
+    let domain = fx.domain(&refs, true);
+    let (pool, cancel) = (pool(16 << 20), tokio_util::sync::CancellationToken::new());
+    let mut published = Vec::new();
+    for _ in 0..2 {
+        let feeds = [vec![Feed::Domain(&domain.values)], Vec::new()];
+        let (workers, count) = q05_count(&pool, &cancel, None, &feeds).await?;
+        assert_eq!(count, 3_000);
+        let w = &workers[0];
+        assert_eq!((w.direct_appends, w.block_records), (0, 0), "no T1 work");
+        assert_eq!(
+            (w.hashes_computed, w.decode_spans),
+            (0, 0),
+            "no row decoding"
+        );
+        published.push(w.runs.clone());
+    }
+    assert_eq!(published[0], published[1], "warm query rebuilt no runs");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A query-scoped (nonresident) domain on the identity layout appends every
+/// valid entry straight into `T1`'s pool, unprobed: duplicates reach the
+/// owner, which counts each identity once.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or merge.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn nonresident_domains_append_identities_directly() -> DataFusionResult<()> {
+    let fx = RunsFixture::new();
+    let domain = fx.domain(&[Some("x"), None, Some("y"), Some("x"), Some("")], false);
+    let (pool, cancel) = (pool(16 << 20), tokio_util::sync::CancellationToken::new());
+    let feeds = [vec![
+        Feed::Domain(&domain.values),
+        Feed::Domain(&domain.values),
+    ]];
+    let (workers, count) = q05_count(&pool, &cancel, None, &feeds).await?;
+    assert_eq!(count, 3);
+    assert!(workers[0].runs.is_empty());
+    assert_eq!(workers[0].direct_appends, 8);
+    assert_eq!(workers[0].block_records, 8, "T1 absorbed no duplicate");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Fingerprints that share a low word, repeat within one dictionary, or are
+/// all zero stay distinct identities exactly once, on resident runs and on
+/// direct appends alike; a NULL entry declines the runs and never counts.
+/// Beside them a dictionary chunk whose shuffled codes leave one entry
+/// unused never counts it.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or merge.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn collisions_and_unused_shuffled_entries_keep_exact_counts() -> DataFusionResult<()> {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+
+    let fx = RunsFixture::new();
+    let fps = vec![[7, 1], [7, 2], [7, 1], [0, 0], [9, 9]];
+    let (pool, cancel) = (pool(16 << 20), tokio_util::sync::CancellationToken::new());
+    for (valid, expected, all_valid) in [
+        ([true; 5], 4, true),
+        ([true, true, true, true, false], 3, false),
+    ] {
+        for resident in [true, false] {
+            let domain = fx.domain_fps(fps.clone(), &valid, resident);
+            let feeds = [vec![Feed::Domain(&domain.values)]];
+            let (workers, count) = q05_count(&pool, &cancel, None, &feeds).await?;
+            assert_eq!(count, expected);
+            assert_eq!(!workers[0].runs.is_empty(), resident && all_valid);
+        }
+    }
+    let values = VarBinViewArray::from_iter_str(["p", "q", "r", "s"]).into_array();
+    let codes = PrimitiveArray::from_iter([2_u32, 0, 2, 1, 0, 1]).into_array();
+    let dict = DictArray::try_new(codes, values)
+        .map_err(df_err)?
+        .into_array();
+    let names = vortex::dtype::FieldNames::from(["s"]);
+    let nn = vortex::array::validity::Validity::NonNullable;
+    let chunk = StructArray::try_new(names, vec![dict], 6, nn)
+        .map_err(df_err)?
+        .into_array();
+    let domain = fx.domain(&[Some("q"), Some("t")], true);
+    let feeds = [
+        vec![Feed::Chunk(&chunk)],
+        vec![Feed::Domain(&domain.values)],
+    ];
+    let (_, count) = q05_count(&pool, &cancel, None, &feeds).await?;
+    assert_eq!(count, 4, "p, q, r, t; unused s never counts");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Wraps a Vortex error as a [`DataFusionError::External`].
+///
+/// # Panics
+///
+/// Never panics.
+fn df_err(err: vortex::error::VortexError) -> DataFusionError {
+    DataFusionError::External(Box::new(err))
+}
+
+/// A capped owner table overflows and recursively splits partitions fed by
+/// both resident runs and ordinary block records, and still counts each
+/// identity once; run identities count as owner rows.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or merge.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn owner_overflow_splits_runs_and_blocks_recursively() -> DataFusionResult<()> {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let fx = RunsFixture::new();
+    let strings: Vec<String> = (0..12_000).map(|i| format!("q-{i}")).collect();
+    let refs: Vec<Option<&str>> = strings.iter().map(|s| Some(s.as_str())).collect();
+    let domain = fx.domain(&refs[..8_000], true);
+    let rows = text_rows(&refs[4_000..]);
+    let capped = PeakTrackingPool::new(pool(64 << 20))
+        .with_consumer_cap("DistinctGlobalScalarOwner", 2 << 10);
+    let tracked: Arc<dyn MemoryPool> = Arc::new(capped);
+    let metrics = Arc::new(super::super::metrics::DistinctExecutionMetrics::default());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let feeds = [vec![Feed::Domain(&domain.values)], vec![Feed::Rows(&rows)]];
+    let (workers, count) = q05_count(&tracked, &cancel, Some(Arc::clone(&metrics)), &feeds).await?;
+    assert_eq!(count, 12_000);
+    assert_eq!(workers[0].runs.len(), 1);
+    let m = metrics.snapshot();
+    assert!(
+        m.bounded_insert_failures > 0 && m.subdivision_retries > 0,
+        "{m:?}"
+    );
+    assert_eq!(
+        m.owner_partition_rows,
+        8_000 + 8_000,
+        "run identities are owner rows"
+    );
+    assert_eq!(tracked.reserved(), 0);
+    Ok(())
+}
+
+/// Twenty-four resident runs leave each owner partition short and empty
+/// spans, so the runs' lookahead ring crosses span boundaries; with the zero
+/// identity in every run and the owner table capped into overflow or not,
+/// every identity counts once.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or merge.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn many_short_runs_count_once_across_spans_and_overflow() -> DataFusionResult<()> {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let fx = RunsFixture::new();
+    let keys = crate::oracle::engine::key::FingerprintKeys::process();
+    let domains: Vec<RunDomain> = (0..24_u64)
+        .map(|d| {
+            let ids = (d * 50..d * 50 + 120).map(|i| keys.fingerprint(format!("s-{i}").as_bytes()));
+            let fps: Vec<[u64; 2]> = ids.chain([[0, 0]]).collect();
+            fx.domain_fps(fps, &[true; 121], true)
+        })
+        .collect();
+    let feeds = [domains
+        .iter()
+        .map(|d| Feed::Domain(&d.values))
+        .collect::<Vec<_>>()];
+    let cancel = tokio_util::sync::CancellationToken::new();
+    for cap in [64 << 20, 64] {
+        let capped = PeakTrackingPool::new(pool(64 << 20))
+            .with_consumer_cap("DistinctGlobalScalarOwner", cap);
+        let tracked: Arc<dyn MemoryPool> = Arc::new(capped);
+        let metrics = Arc::new(super::super::metrics::DistinctExecutionMetrics::default());
+        let (workers, count) =
+            q05_count(&tracked, &cancel, Some(Arc::clone(&metrics)), &feeds).await?;
+        assert_eq!(count, 23 * 50 + 120 + 1, "cap {cap}");
+        assert_eq!(workers[0].runs.len(), 24);
+        let overflowed = metrics.snapshot().subdivision_retries > 0;
+        assert_eq!(overflowed, cap < 64 << 20, "cap {cap}");
+        assert_eq!(tracked.reserved(), 0);
+    }
+    Ok(())
+}
+
+/// A cancelled first build publishes nothing and holds no charge. A later
+/// build is charged and reported resident; evicting its entry while an
+/// independent pin survives keeps exactly the runs' charge, which returns
+/// only when the last pin drops.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn evicted_runs_hold_their_charge_until_the_last_pin_drops() {
+    let fx = RunsFixture::new();
+    let before = fx.charged();
+    let domain = fx.domain(&[Some("a"), Some("b")], true);
+    let (admitted, entry_bytes) = (fx.charged(), fx.store.resident_bytes());
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        domain
+            .entry
+            .resident_fingerprint_runs(&cancelled)
+            .await
+            .is_err()
+    );
+    assert_eq!(fx.charged(), admitted, "cancelled build holds nothing");
+
+    let live = tokio_util::sync::CancellationToken::new();
+    let pin = domain
+        .entry
+        .resident_fingerprint_runs(&live)
+        .await
+        .unwrap_or_else(|e| panic!("build: {e}"))
+        .unwrap_or_else(|| panic!("runs refused"));
+    let runs_bytes = u64::try_from(pin.retained_bytes()).unwrap_or(u64::MAX);
+    assert_eq!(pin.len(), 2);
+    assert_eq!(fx.charged(), admitted + runs_bytes, "runs are charged");
+    assert_eq!(
+        fx.store.resident_bytes(),
+        entry_bytes + pin.retained_bytes(),
+        "resident bytes report the lazy runs"
+    );
+
+    fx.store.clear();
+    drop(domain);
+    assert_eq!(Arc::strong_count(&pin), 1, "only the independent pin lives");
+    assert_eq!(fx.charged(), before + runs_bytes, "pinned runs keep charge");
+    drop(pin);
+    assert_eq!(fx.charged(), before, "last pin drop releases the runs");
+}
+
+/// Cancelling after a worker's run pins are charged to the query pool fails
+/// the live worker's drain and the finished worker's merge, and returns
+/// every query byte.
+///
+/// # Errors
+///
+/// Propagates a failed worker setup, ingest, or uncancelled drain.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn cancel_after_charged_run_pins_releases_the_query_pool() -> DataFusionResult<()> {
+    use vortex::array::VortexSessionExecute as _;
+
+    use super::super::ingest::EngineIngestWorker;
+
+    let fx = RunsFixture::new();
+    let domains = [
+        fx.domain(&[Some("a"), Some("b")], true),
+        fx.domain(&[Some("c")], true),
+    ];
+    let (pool, cancel) = (pool(16 << 20), tokio_util::sync::CancellationToken::new());
+    let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let mut workers = Vec::new();
+    for w in 0..2 {
+        let mut worker =
+            EngineIngestWorker::try_new(q05_layout(), w, 64, 4096, 2, &pool, cancel.clone())?;
+        let unpinned = pool.reserved();
+        for domain in &domains {
+            worker
+                .ingest_full_dict_domain_values(&domain.values, 2, true, &mut ctx)
+                .await?;
+        }
+        assert!(pool.reserved() > unpinned, "pins are charged first");
+        workers.push(worker);
+    }
+    let live = workers.pop().unwrap_or_else(|| panic!("two workers"));
+    let finished = workers
+        .pop()
+        .unwrap_or_else(|| panic!("two workers"))
+        .finish()?;
+    cancel.cancel();
+    assert!(live.finish().is_err(), "cancelled drain");
+    let merged = super::super::merge::execute_engine_merge(
+        q05_layout(),
+        vec![finished],
+        2,
+        Arc::clone(&pool),
+        cancel,
+        None,
+    )
+    .await;
+    assert!(merged.is_err(), "cancelled merge");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// When the ledger refuses the runs, a resident domain falls back to direct
+/// appends, publishes nothing, and counts exactly.
+///
+/// # Errors
+///
+/// Propagates a failed ingest or merge.
+///
+/// # Panics
+///
+/// Panics if the ledger cannot be exhausted or an assertion does not hold.
+#[tokio::test]
+async fn refused_runs_fall_back_to_direct_appends() -> DataFusionResult<()> {
+    let fx = RunsFixture::new();
+    let domain = fx.domain(&[Some("a"), Some("b"), Some("a")], true);
+    let snap = fx
+        .resources
+        .snapshot()
+        .unwrap_or_else(|e| panic!("snapshot: {e}"));
+    let free = snap
+        .plan
+        .managed_memory_bytes
+        .saturating_sub(snap.governed_memory_used_bytes);
+    let hold = fx
+        .resources
+        .try_reserve_metadata(free)
+        .unwrap_or_else(|e| panic!("exhaust ledger: {e}"));
+    let charged = fx.charged();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(
+        domain
+            .entry
+            .resident_fingerprint_runs(&cancel)
+            .await?
+            .is_none()
+    );
+    assert_eq!(fx.charged(), charged);
+
+    let pool = pool(16 << 20);
+    let feeds = [vec![Feed::Domain(&domain.values)]];
+    let (workers, count) = q05_count(&pool, &cancel, None, &feeds).await?;
+    assert_eq!(count, 2);
+    assert!(workers[0].runs.is_empty());
+    assert_eq!(workers[0].direct_appends, 3);
+    drop(hold);
     Ok(())
 }

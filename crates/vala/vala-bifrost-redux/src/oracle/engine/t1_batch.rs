@@ -421,6 +421,49 @@ impl T1Writer<'_, '_> {
         }
     }
 
+    /// Appends the plain `COUNT(DISTINCT)` identity record `[lo, hi, 1]`
+    /// straight into its routed partition's open pool block, in table and
+    /// bypass mode alike, without probing the table or changing its mode.
+    ///
+    /// The partition is `KeyHash::of(&[lo, hi])`'s top bits, the route every
+    /// other push gives the same record; a full
+    /// or absent block rolls over through [`Self::append_cold`], which polls
+    /// the writer's token, links a block or flushes the pool to `sink`, and
+    /// counts the record into `T1`'s `buffered` exactly as any pool append.
+    /// The owner phase folds duplicates the table would have absorbed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] when the writer's record is not
+    /// the 3-word identity routed by both fingerprint words, and otherwise
+    /// returns [`DataFusionError`] as [`Self::append_cold`] does; a refused
+    /// record is not written and may be retried.
+    ///
+    /// # Panics
+    ///
+    /// Never panics: a slot `open_slot` grants holds the 3-word record.
+    #[inline]
+    pub(crate) fn append_identity(
+        &mut self,
+        [lo, hi]: [u64; 2],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        if self.rw != 3 || self.route_words != 2 {
+            return Err(DataFusionError::Internal(format!(
+                "direct identity append needs a 3-word record routed by 2 words, not {}/{}",
+                self.rw, self.route_words
+            )));
+        }
+        let rec = [lo, hi, 1];
+        let part = KeyHash::of(&[lo, hi]).partition(self.pbits);
+        let Some((at, head, off)) = self.open_slot(part, 3) else {
+            return self.append_cold_by_value(part, rec, sink);
+        };
+        self.t1.pool_words[off..off + 3].copy_from_slice(&rec);
+        self.publish_open(at, head);
+        Ok(())
+    }
+
     /// Bypass hot path of [`Self::push`]: routes the runtime-width `rec` by
     /// its leading key words through [`Self::route_part`], copies it into the
     /// open block's next slot, then advances the packed head and counts the record into `buffered`. A full

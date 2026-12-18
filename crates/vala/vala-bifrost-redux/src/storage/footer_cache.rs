@@ -44,6 +44,9 @@ struct ChargedFooters {
     footers: Vec<ChargedFooter>,
     /// The list length that triggers the next sweep.
     sweep_at: usize,
+    /// Set once by [`FooterCache::retire`]; a retired cache caches nothing,
+    /// so a scan still running after its Oracle retired cannot refill it.
+    retired: bool,
 }
 
 /// The list length of the first amortized sweep.
@@ -87,6 +90,16 @@ impl FooterHandle {
     }
 }
 
+impl std::fmt::Debug for FooterCache {
+    /// Reports the byte limit without walking the cached footers.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("FooterCache")
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
 impl FooterCache {
     /// Builds an empty cache holding at most `limit` bytes of footers, each
     /// charged to `resources` while anyone holds it.
@@ -107,7 +120,25 @@ impl FooterCache {
             charged: Mutex::new(ChargedFooters {
                 footers: Vec::new(),
                 sweep_at: FIRST_SWEEP,
+                retired: false,
             }),
+        }
+    }
+
+    /// Retires this cache for a retiring Oracle owner: fences puts, evicts
+    /// every footer, and returns the charge of each no one holds.
+    ///
+    /// The fence is set under the charged-list lock, and a put checks it and
+    /// inserts while holding that lock, so a put either completes before the
+    /// eviction or is refused; a scan still running cannot repopulate the
+    /// cleared cache. A footer a scan still holds stays charged after its
+    /// last borrower drops: nothing sweeps on drop, so its charge returns
+    /// only when a later [`Cache::clear`] sweeps it. Never undone.
+    pub(crate) fn retire(&self) {
+        if let Ok(mut charged) = self.charged.lock() {
+            charged.retired = true;
+            self.entries.invalidate_all();
+            self.sweep(&mut charged);
         }
     }
 
@@ -124,8 +155,9 @@ impl FooterCache {
     /// Puts sweep only when the list has doubled since the last sweep, or
     /// before refusing a charge, so a put costs amortized constant time and
     /// lookups never take this lock. A released footer stays charged until
-    /// the next sweep, which errs toward refusing growth, never toward a
-    /// double promise.
+    /// the next sweep, even after its last borrower drops, which errs toward
+    /// refusing growth, never toward a double promise; a settlement that must
+    /// read zero sweeps again after the last borrower's drop.
     fn sweep(&self, charged: &mut ChargedFooters) {
         mini_moka::sync::ConcurrentCacheExt::sync(&self.entries);
         charged.footers.retain(|footer| !footer.held.released());
@@ -158,7 +190,7 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
     /// cache growth never displaces active work; the refusal counts in
     /// `bifrost_footer_cache_refusals_total`. The read and the insert are
     /// separate operations, so a racing insert of the same key may be the one
-    /// returned or the one replaced.
+    /// returned or the one replaced. A retired cache caches nothing.
     fn put(&self, key: &Path, value: CachedFileMetadataEntry) -> Option<CachedFileMetadataEntry> {
         let size = value.size();
         let reservation = self.resources.try_reserve_metadata(size).or_else(|_| {
@@ -172,6 +204,9 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
         let Ok(mut charged) = self.charged.lock() else {
             return None;
         };
+        if charged.retired {
+            return None;
+        }
         if charged.footers.len() >= charged.sweep_at {
             self.sweep(&mut charged);
         }
@@ -179,9 +214,9 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
             held: FooterHandle::of(&value),
             _reservation: reservation,
         });
-        drop(charged);
         let previous = self.entries.get(key);
         self.entries.insert(key.clone(), value);
+        drop(charged);
         previous
     }
 
@@ -331,6 +366,24 @@ mod tests {
         assert_eq!(cache.put(&one, entry(&one, 20)).map(|e| e.size()), Some(10));
         assert_eq!(cache.remove(&one).map(|e| e.size()), Some(20));
         assert!(!cache.contains_key(&one));
+    }
+
+    /// A retired cache empties and refuses every later footer.
+    ///
+    /// # Panics
+    /// Panics when a footer survives retirement or a late put is cached.
+    #[test]
+    fn footer_cache_refuses_puts_after_retire() {
+        let cache = FooterCache::new(
+            100,
+            crate::resources::OracleResources::for_test().metadata(),
+        );
+        let (one, late) = (Path::from("one.parquet"), Path::from("late.parquet"));
+        cache.put(&one, entry(&one, 10));
+        cache.retire();
+        assert!(!cache.contains_key(&one), "retirement empties the cache");
+        assert!(cache.put(&late, entry(&late, 10)).is_none());
+        assert!(!cache.contains_key(&late), "a retired cache caches nothing");
     }
 
     /// Every lookup counts as a hit or a miss.

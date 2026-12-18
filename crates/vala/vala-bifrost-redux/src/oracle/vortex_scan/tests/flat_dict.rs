@@ -506,7 +506,7 @@ async fn verify_flat_dict_warm_reuse(
         .storage()
         .data_cache()
         .expect("data cache")
-        .clear_for_test();
+        .clear();
     let q2_batches = run_front_coded_test_sql(
         Arc::clone(warehouse),
         Arc::clone(schema),

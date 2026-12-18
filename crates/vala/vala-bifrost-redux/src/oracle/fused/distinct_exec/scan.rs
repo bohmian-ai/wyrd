@@ -1108,12 +1108,12 @@ impl PreparedDistinctScan {
         if !candidates.is_empty()
             && let Some(d_col_idx) = self.full_dict_col_idx
         {
-            let col_name: Arc<str> = Arc::from(self.spec.raw_schema.field(d_col_idx).name().as_str());
+            let col_name: Arc<str> =
+                Arc::from(self.spec.raw_schema.field(d_col_idx).name().as_str());
             let vx_session = self.spec.vortex_source.vortex_session();
-            let mut admitted_files = 0_usize;
-            let mut admitted_bytes = 0_usize;
-            let mut inspections = futures_util::stream::iter(candidates.into_iter().map(
-                |(group_idx, file)| {
+            let (mut admitted_files, mut admitted_bytes) = (0_usize, 0_usize);
+            let mut inspections =
+                futures_util::stream::iter(candidates.into_iter().map(|(group_idx, file)| {
                     let col_ref = Arc::clone(&col_name);
                     async move {
                         let inspected = inspect_file_full_dict_slices(
@@ -1126,9 +1126,8 @@ impl PreparedDistinctScan {
                         .await?;
                         Ok::<_, DataFusionError>((group_idx, file, inspected))
                     }
-                },
-            ))
-            .buffer_unordered(self.target_partitions.max(1));
+                }))
+                .buffer_unordered(self.target_partitions.max(1));
 
             while let Some(res) = tokio::select! {
                 biased;
@@ -1175,7 +1174,8 @@ impl PreparedDistinctScan {
         }
         dict_slice_tasks.reverse();
 
-        let effective_fsc = effective_scan_config(&self.spec.file_scan_config, self.partition_filter);
+        let effective_fsc =
+            effective_scan_config(&self.spec.file_scan_config, self.partition_filter);
         let morsel_groups = std::mem::take(&mut self.morsel_groups);
         let single_tiny_declined_dict =
             self.morsel_file_count == 1 && declined_count == 1 && declined_bytes < (64 << 10);
@@ -1664,12 +1664,14 @@ impl DistinctScanWorker {
                 Some(&self.cancel),
             )
             .await?;
-            worker.ingest_full_dict_domain_values(
-                &raw_values,
-                task.slice.row_count,
-                task.slice.is_front_coded,
-                ctx,
-            )?;
+            worker
+                .ingest_full_dict_domain_values(
+                    &raw_values,
+                    task.slice.row_count,
+                    task.slice.is_front_coded,
+                    ctx,
+                )
+                .await?;
             counts.segments_scanned = counts.segments_scanned.saturating_add(1);
             counts.dict_slices_materialized = counts.dict_slices_materialized.saturating_add(1);
         }
@@ -2088,9 +2090,7 @@ fn estimate_group_shape_for_spec(
             group_cols[0].0,
         )
     {
-        let span_u128 = (i128::from(hi) - i128::from(lo) + 1)
-            .max(1)
-            .cast_unsigned();
+        let span_u128 = (i128::from(hi) - i128::from(lo) + 1).max(1).cast_unsigned();
         let span_u64 = u64::try_from(span_u128).unwrap_or(u64::MAX);
         domain_span_cap = Some(span_u64.saturating_add(1));
         if (crate::oracle::engine::region::DENSE_LO_MIN
@@ -2203,8 +2203,7 @@ fn is_separated_group_rider_eligible(
             | DataType::Date64
             | DataType::Timestamp(_, _)
     );
-    single_int
-        && (est_groups <= 131_072 || dense_domain.is_some_and(|(_, span)| span <= 131_072))
+    single_int && (est_groups <= 131_072 || dense_domain.is_some_and(|(_, span)| span <= 131_072))
 }
 
 /// Derives the single-group hash-table row ceiling on one owner from its memory grant.
@@ -2305,8 +2304,7 @@ fn build_routed_layout_with_pool(
         (false, separate_group_riders),
         nullability,
     )?;
-    let pair_rec_bytes =
-        u64::try_from(provisional.fold.record.bytes().max(8)).unwrap_or(u64::MAX);
+    let pair_rec_bytes = u64::try_from(provisional.fold.record.bytes().max(8)).unwrap_or(u64::MAX);
     let route_bits = crate::oracle::engine::t1::partition_bits(
         est_groups,
         pair_rec_bytes,
@@ -2340,8 +2338,7 @@ fn build_routed_layout_with_pool(
                 | crate::oracle::engine::region::GroupKeyKind::UnsignedInt
         );
     let owners = target_partitions.min(1_usize << route_bits).max(1);
-    let owner_safe_single_group_rows =
-        owner_safe_single_group_rows(pair_rec_bytes, owners, pool);
+    let owner_safe_single_group_rows = owner_safe_single_group_rows(pair_rec_bytes, owners, pool);
     let group_capacity_unsafe = (is_integer_or_dense_group && descending_distinct_count_topk)
         || (target_partitions > 1
             && group_skew_exceeds_owner_capacity(

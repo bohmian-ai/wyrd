@@ -14,7 +14,7 @@
 //! [`EvidenceStatus::Unavailable`] or [`EvidenceStatus::Partial`] with `None`
 //! counts — never coerced to `0`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -160,6 +160,9 @@ const BIT_DECODE_NS: u16 = 1 << 7;
 const BIT_INGEST_NS: u16 = 1 << 8;
 /// Bitmask flag for explicit observation of [`MERGE_NS_KEY`].
 const BIT_MERGE_NS: u16 = 1 << 9;
+
+/// Message of the one settled work-diagnostics record a query emits.
+const WORK_DIAGNOSTICS_MESSAGE: &str = "Oracle query work diagnostics";
 
 /// File name written beside CPU profile artifacts inside the profiles directory.
 pub const WORK_DIAGNOSTICS_FILENAME: &str = "work_diagnostics.json";
@@ -335,6 +338,10 @@ pub struct SettledProfileRecord {
     pub trace_id: String,
     /// Normalized evidence payload for this settled profile record.
     pub evidence: SettledProfileEvidence,
+    /// True for the query's one settled [`WORK_DIAGNOSTICS_MESSAGE`]
+    /// observation; false for supplementary profile lines that only fill
+    /// counters.
+    pub settled: bool,
 }
 
 /// Per-repetition work-diagnostic evidence written to `work_diagnostics.json`.
@@ -503,6 +510,10 @@ pub struct WorkDiagnosticsCollector {
     /// Lowercase W3C `trace_id`s of non-benchmark harness probes (such as
     /// post-query row verification) excluded from `unmatched_profile_records`.
     ignored_trace_ids: HashSet<String>,
+    /// Settled work-diagnostics observations per lowercase W3C `trace_id`.
+    /// A query settles exactly once, so more than one is duplicate evidence
+    /// and that repetition can never be complete.
+    settled_counts: HashMap<String, u32>,
 }
 
 impl WorkDiagnosticsCollector {
@@ -566,15 +577,18 @@ impl WorkDiagnosticsCollector {
     /// Ingests one parsed [`SettledProfileRecord`], keyed strictly by
     /// `record.trace_id` (never arrival order).
     ///
-    /// If multiple log lines share the same `trace_id` (for example, both a
-    /// `bifrost.oracle.stream` span event and an `Oracle query profile` event),
-    /// missing counter fields are filled from the richer record without
-    /// double-counting; conflicting values for the same counter mark the entry
-    /// partial with a conflict detail.
+    /// Supplementary profile lines sharing the `trace_id` fill missing
+    /// counters without double-counting; conflicting values carry a conflict
+    /// detail. Settled observations are counted: a repetition completes only
+    /// with exactly one, so supplementary lines alone or a repeated
+    /// observation keep it from completing.
     pub fn ingest_settled_record(&mut self, record: SettledProfileRecord) {
         let trace_id = record.trace_id.to_ascii_lowercase();
         if trace_id.is_empty() {
             return;
+        }
+        if record.settled {
+            *self.settled_counts.entry(trace_id.clone()).or_default() += 1;
         }
         match self.settled_by_trace_id.get_mut(&trace_id) {
             None => {
@@ -613,10 +627,25 @@ impl WorkDiagnosticsCollector {
 
     /// Joins every registered repetition against ingested settled profiles by
     /// `trace_id` and builds the final [`WorkDiagnosticsReport`].
+    ///
+    /// A repetition is complete only when its `trace_id` matched evidence,
+    /// settled at most once, was registered by no other repetition, and
+    /// reports every expected counter. Missing evidence is `unavailable`;
+    /// duplicate or shared evidence is at best `partial`.
     #[must_use]
     pub fn finalize(&self) -> WorkDiagnosticsReport {
         let mut matched_trace_ids: HashSet<&str> = HashSet::new();
         let mut repetitions = Vec::with_capacity(self.repetitions.len());
+        let mut registered_trace_ids: HashSet<&str> = HashSet::new();
+        let shared_trace_ids: HashSet<&str> = self
+            .repetitions
+            .iter()
+            .filter_map(|registration| match registration {
+                RegisteredRepetition::Tagged { trace_id, .. } => Some(trace_id.as_str()),
+                RegisteredRepetition::NotApplicable { trace_id, .. } => trace_id.as_deref(),
+            })
+            .filter(|trace_id| !registered_trace_ids.insert(trace_id))
+            .collect();
 
         for registration in &self.repetitions {
             match registration {
@@ -675,6 +704,26 @@ impl WorkDiagnosticsCollector {
                             let has_generic = counts.generic_decode_spans.is_some();
                             if *conflict || *partial {
                                 (EvidenceStatus::Partial, (**counts).clone(), detail.clone())
+                            } else if let Some(detail) = settled_record_defect(
+                                self.settled_counts
+                                    .get(trace_id.as_str())
+                                    .copied()
+                                    .unwrap_or(0),
+                            ) {
+                                (
+                                    EvidenceStatus::Partial,
+                                    (**counts).clone(),
+                                    Some(detail.to_owned()),
+                                )
+                            } else if shared_trace_ids.contains(trace_id.as_str()) {
+                                (
+                                    EvidenceStatus::Partial,
+                                    (**counts).clone(),
+                                    Some(
+                                        "trace_id registered for more than one repetition"
+                                            .to_owned(),
+                                    ),
+                                )
                             } else if !counts.has_any_counter() && *substrate_present == 0 {
                                 (
                                     EvidenceStatus::Unavailable,
@@ -857,6 +906,19 @@ pub fn render_work_diagnostics_markdown(report: Option<&WorkDiagnosticsReport>) 
 
 /// Formats an optional counter for Markdown tables, rendering `None` as `-`
 /// rather than `0`.
+/// Names why `settled` settled work-diagnostics records for one trace
+/// cannot complete its repetition, or `None` for exactly one.
+///
+/// Supplementary profile counters alone are not a settled observation, and
+/// a second one means two producers claimed the same trace.
+const fn settled_record_defect(settled: u32) -> Option<&'static str> {
+    match settled {
+        1 => None,
+        0 => Some("no settled work-diagnostics record for trace_id"),
+        _ => Some("duplicate settled work-diagnostics records for trace_id"),
+    }
+}
+
 fn fmt_opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
@@ -1103,7 +1165,11 @@ fn build_settled_profile_record(
             detail,
         }
     };
-    SettledProfileRecord { trace_id, evidence }
+    SettledProfileRecord {
+        trace_id,
+        evidence,
+        settled: false,
+    }
 }
 
 /// Merges one optional counter from a secondary record sharing the same
@@ -1213,14 +1279,16 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
     let evidence_status =
         lookup_json_str(obj, fields, "evidence_status").and_then(|s| parse_evidence_status(&s));
 
-    Some(build_settled_profile_record(
+    let mut record = build_settled_profile_record(
         trace_id,
         counts,
         substrate_present,
         evidence_status,
         remote_missing,
         detail,
-    ))
+    );
+    record.settled = message.contains(WORK_DIAGNOSTICS_MESSAGE);
+    Some(record)
 }
 
 /// Looks up a field in `fields`, top-level `obj`, `obj.span`, or `obj.spans`.
@@ -1404,14 +1472,16 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
         }
     }
 
-    Some(build_settled_profile_record(
+    let mut record = build_settled_profile_record(
         trace_id,
         counts,
         substrate_present,
         evidence_status,
         remote_missing,
         detail,
-    ))
+    );
+    record.settled = line.contains(WORK_DIAGNOSTICS_MESSAGE);
+    Some(record)
 }
 
 /// Parses a `ProfileFamily::emit` `profile="..."` whitespace-separated event

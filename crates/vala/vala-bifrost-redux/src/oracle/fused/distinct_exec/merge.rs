@@ -25,8 +25,10 @@ use crate::oracle::engine::topk::{
 use crate::oracle::fused::memory::{FusedReservation, abort_and_drain_join_set};
 use crate::oracle::memory::{RegionDepot, TrackedReservation};
 
+pub(super) mod entry_runs;
 mod final_emit;
 
+use entry_runs::EntryRunSet;
 use final_emit::{emit_empty_final_batch, emit_final_distinct_batch};
 
 use super::ingest::WorkerIngestResult;
@@ -546,6 +548,8 @@ pub(crate) async fn execute_engine_merge(
 /// Collected worker stores, text parts/reservations, and totals prepared for merge.
 struct CollectedWorkerInputs {
     stores: Vec<BlockStore>,
+    /// Distinct resident fingerprint runs pinned by any worker.
+    runs: EntryRunSet,
     group_riders: Option<GroupRiderTable>,
     text_parts: Vec<Vec<TextPart>>,
     text_reservations: Vec<FusedReservation>,
@@ -554,13 +558,27 @@ struct CollectedWorkerInputs {
 }
 
 /// Unpacks finished worker ingest outputs, merges separated group-local rider
-/// tables, and records owner assignment metrics.
+/// tables, pins each worker's resident fingerprint runs once in a set
+/// charged to `pool`, and records owner assignment metrics: `total_records`
+/// counts run identities as logical records, while the assigned bytes count
+/// their actual 16 bytes.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] when merging group rider tables fails or the
+/// query pool refuses the merged run set's growth.
+///
+/// # Panics
+///
+/// Never panics.
 fn collect_worker_inputs(
     layout: &DistinctEngineLayout,
     workers: Vec<WorkerIngestResult>,
+    pool: &Arc<dyn MemoryPool>,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<CollectedWorkerInputs> {
     let mut stores = Vec::with_capacity(workers.len());
+    let mut runs = EntryRunSet::new("DistinctEntryRuns", pool);
     let mut merged_group_riders: Option<GroupRiderTable> = None;
     let mut text_parts: Vec<Vec<TextPart>> = Vec::with_capacity(workers.len());
     let mut text_reservations = Vec::with_capacity(workers.len());
@@ -573,6 +591,7 @@ fn collect_worker_inputs(
         total_records = total_records.saturating_add(w.block_store.total_records());
         total_bytes = total_bytes.saturating_add(w.block_store.reserved_bytes());
         stores.push(w.block_store);
+        runs.absorb(w.entry_runs)?;
         if let Some(w_gr) = w.group_riders {
             match &mut merged_group_riders {
                 Some(acc) => acc.merge_from(w_gr)?,
@@ -587,11 +606,14 @@ fn collect_worker_inputs(
             }
         }
     }
+    total_records = total_records.saturating_add(runs.records());
+    total_bytes = total_bytes.saturating_add(runs.logical_bytes());
     if let Some(m) = metrics {
         m.record_owner_assignment(total_records, total_bytes);
     }
     Ok(CollectedWorkerInputs {
         stores,
+        runs,
         group_riders: merged_group_riders,
         text_parts,
         text_reservations,
@@ -706,15 +728,16 @@ pub(crate) async fn execute_engine_merge_with_stats(
     // `?` early returns, destroys the parts before releasing their charge.
     let CollectedWorkerInputs {
         stores,
+        runs,
         group_riders,
         text_reservations,
         text_parts,
         partial_arg_reps,
         total_records,
-    } = collect_worker_inputs(&layout, workers, metrics.as_deref())?;
+    } = collect_worker_inputs(&layout, workers, &pool, metrics.as_deref())?;
 
     if total_records == 0 {
-        drop(stores);
+        drop((stores, runs));
         let (batch, out_res) = emit_empty_merge_output(
             &layout,
             group_riders,
@@ -728,6 +751,11 @@ pub(crate) async fn execute_engine_merge_with_stats(
     }
 
     let shape = build_merge_shape(&layout, total_records, target_partitions, pbits);
+    if !runs.is_empty() && !entry_runs::admits(&layout, pbits) {
+        return Err(DataFusionError::Internal(
+            "fingerprint runs reached a merge that is not a plain identity DISTINCT".to_owned(),
+        ));
+    }
 
     if layout.spec.output_mode.is_partial() {
         drop(group_riders);
@@ -757,6 +785,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
         return run_global_single_distinct_scalar(
             &layout,
             stores,
+            runs,
             shape,
             &pool,
             &cancel,
@@ -1106,6 +1135,58 @@ impl PlainSubState {
     }
 }
 
+/// Scratch-table layout of one plain distinct owner, fixed by its record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlainTable {
+    /// Occupancy bitset plus one key word per slot
+    /// ([`probe_plain_int_partition`]).
+    CompactInt,
+    /// Two-word `[lo, hi]` identity slots with the zero identity held apart
+    /// ([`entry_runs::probe_pair_partition`]).
+    Pair,
+    /// Whole records with a non-zero sentinel word
+    /// ([`probe_plain_distinct_partition`]).
+    Records,
+}
+
+impl PlainTable {
+    /// Returns the table layout of `layout`'s plain owner, whose distinct
+    /// argument's NULL flag is `null_flag`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    fn of(layout: &DistinctEngineLayout, null_flag: Option<(usize, u32)>) -> Self {
+        let desc = &layout.fold.record;
+        if layout.group_cols.is_empty()
+            && desc.words() == 3
+            && desc.key_words == 2
+            && desc.sentinel() == 2
+            && null_flag == Some((1, 0))
+        {
+            Self::CompactInt
+        } else if entry_runs::pair_identity(layout) {
+            Self::Pair
+        } else {
+            Self::Records
+        }
+    }
+
+    /// Returns the bytes one record of `desc` occupies when sizing this
+    /// table: 16 for a `[lo, hi]` slot, else the record's bytes.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
+    fn slot_bytes(self, desc: &RecordDesc) -> usize {
+        if self == Self::Pair {
+            16
+        } else {
+            desc.bytes().max(8)
+        }
+    }
+}
+
 /// Shared immutable context for [`probe_plain_distinct_partition`] and
 /// [`fold_plain_distinct_sub`].
 struct PlainDistinctCtx<'a, P: PartitionInput> {
@@ -1113,11 +1194,23 @@ struct PlainDistinctCtx<'a, P: PartitionInput> {
     null_flag: Option<(usize, u32)>,
     pbits: u8,
     input: &'a P,
+    /// Resident fingerprint runs folded after `input`'s records into a
+    /// [`PlainTable::Pair`] table.
+    runs: &'a EntryRunSet,
     cancel: &'a CancelFlag,
 }
 
-/// Probes `ctx.input` for `sub` into `table[..cap * rw]`, skipping NULL-argument
-/// pairs and returning `(filled, table_len, observed_n)`.
+/// Probes `ctx.input` for `sub` into `table[..cap * rw]` (`rw`-word records
+/// with a non-zero sentinel word), skipping NULL-argument pairs and returning
+/// `(filled, table_len, observed_n)`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation or a failed partition visit.
+///
+/// # Panics
+///
+/// Panics if `table` holds fewer than `cap * rw` words.
 fn probe_plain_distinct_partition<P: PartitionInput>(
     table: &mut [u64],
     table_dirty: &mut bool,
@@ -1283,13 +1376,13 @@ fn probe_plain_int_partition<P: PartitionInput>(
 fn fold_plain_distinct_sub<P: PartitionInput>(
     table: &mut [u64],
     table_dirty: &mut bool,
-    compact_int: bool,
+    kind: PlainTable,
     ctx: &PlainDistinctCtx<'_, P>,
     sub: PlainSubState,
     stats: &mut OwnerFoldStats,
 ) -> DataFusionResult<u64> {
     ctx.cancel.check_boundary()?;
-    let fit = if compact_int {
+    let fit = if kind == PlainTable::CompactInt {
         let max_slots = (table.len().saturating_mul(64) / 65).max(1);
         let p2 = max_slots.next_power_of_two() >> usize::from(!max_slots.is_power_of_two());
         if p2 + (p2 / 64).max(1) <= table.len() {
@@ -1298,8 +1391,12 @@ fn fold_plain_distinct_sub<P: PartitionInput>(
             p2 >> 1
         }
     } else {
-        let rw = ctx.desc.words();
-        let slots = table.len() / rw;
+        let slot_words = if kind == PlainTable::Pair {
+            2
+        } else {
+            ctx.desc.words()
+        };
+        let slots = table.len() / slot_words;
         slots.next_power_of_two() >> usize::from(!slots.is_power_of_two())
     };
     let cap = sub
@@ -1315,10 +1412,10 @@ fn fold_plain_distinct_sub<P: PartitionInput>(
         ));
     }
 
-    let (filled, table_len, observed_n) = if compact_int {
-        probe_plain_int_partition(table, table_dirty, ctx, sub, cap)?
-    } else {
-        probe_plain_distinct_partition(table, table_dirty, ctx, sub, cap)?
+    let (filled, table_len, observed_n) = match kind {
+        PlainTable::CompactInt => probe_plain_int_partition(table, table_dirty, ctx, sub, cap)?,
+        PlainTable::Pair => entry_runs::probe_pair_partition(table, table_dirty, ctx, sub, cap)?,
+        PlainTable::Records => probe_plain_distinct_partition(table, table_dirty, ctx, sub, cap)?,
     };
     if !filled {
         stats.records_folded += u64::try_from(observed_n).unwrap_or(u64::MAX);
@@ -1330,7 +1427,7 @@ fn fold_plain_distinct_sub<P: PartitionInput>(
         return fold_plain_distinct_sub(
             table,
             table_dirty,
-            compact_int,
+            kind,
             ctx,
             PlainSubState {
                 reread: 1,
@@ -1359,7 +1456,7 @@ fn fold_plain_distinct_sub<P: PartitionInput>(
             est: child_est,
             groups: child_groups,
         };
-        sum += fold_plain_distinct_sub(table, table_dirty, compact_int, ctx, child, stats)?;
+        sum += fold_plain_distinct_sub(table, table_dirty, kind, ctx, child, stats)?;
     }
     Ok(sum)
 }
@@ -1404,8 +1501,16 @@ fn alloc_plain_distinct_table(
     Ok((table, res, table_bytes))
 }
 
-/// Deduplicates `parts` in one scratch table and returns this owner's scalar
-/// non-null distinct count plus telemetry.
+/// [`count_plain_owner`] over block stores alone.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] as [`count_plain_owner`] does.
+///
+/// # Panics
+///
+/// Panics as [`count_plain_owner`] does.
+#[cfg(test)]
 fn count_plain_distinct_owner(
     layout: &DistinctEngineLayout,
     stores: &[BlockStore],
@@ -1414,8 +1519,48 @@ fn count_plain_distinct_owner(
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
 ) -> DataFusionResult<(u64, OwnerFoldStats)> {
+    let runs = EntryRunSet::new("DistinctEntryRuns", pool);
+    count_plain_owner(layout, stores, &runs, parts, shape, pool, cancel)
+}
+
+/// Deduplicates `parts` of `stores` and `runs` in one scratch table and
+/// returns this owner's scalar non-null distinct count plus telemetry.
+///
+/// Each partition's load counts its block records and its run identities
+/// alike, so the table is sized and the partition scheduled even when only
+/// runs feed it. A [`PlainTable::Pair`] owner sizes 16-byte `[lo, hi]` slots. Loads are recomputed
+/// rather than stored, so sizing allocates nothing, and `cancel` is polled
+/// per partition and per run while sizing and folding.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on cancellation, a refused or exhausted owner
+/// table, or an incompatible run geometry.
+///
+/// # Panics
+///
+/// Never panics: the identity table is sized from the counted loads.
+fn count_plain_owner(
+    layout: &DistinctEngineLayout,
+    stores: &[BlockStore],
+    runs: &EntryRunSet,
+    parts: &[u32],
+    shape: MergeShape,
+    pool: &Arc<dyn MemoryPool>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<(u64, OwnerFoldStats)> {
     let input = CombinedBlockStores { stores };
-    let (assigned, max_part) = measure_partition_input(&input, parts);
+    let cancel_flag = CancelFlag::new(cancel.clone());
+    let load = |p: u32| -> DataFusionResult<usize> {
+        cancel_flag.check_hot(0)?;
+        Ok(input.estimated_records(p) + runs.partition_records(p, shape.pbits, &cancel_flag)?)
+    };
+    let (mut assigned, mut max_part) = (0_usize, 0_usize);
+    for &p in parts {
+        let part_load = load(p)?;
+        assigned += part_load;
+        max_part = max_part.max(part_load);
+    }
     if assigned == 0 {
         return Ok((0, OwnerFoldStats::default()));
     }
@@ -1425,13 +1570,9 @@ fn count_plain_distinct_owner(
         .distinct
         .as_ref()
         .and_then(|d| d.flags_word.zip(d.null_argument_bit));
-    let compact_int = layout.group_cols.is_empty()
-        && desc.words() == 3
-        && desc.key_words == 2
-        && desc.sentinel() == 2
-        && null_flag == Some((1, 0));
-
-    let rec_bytes = desc.bytes().max(8);
+    let kind = PlainTable::of(layout, null_flag);
+    let compact_int = kind == PlainTable::CompactInt;
+    let rec_bytes = kind.slot_bytes(desc);
     let min_bytes = if compact_int {
         DistinctEngineLayout::align_u64_words_len(65 * 8) * 8
     } else {
@@ -1476,17 +1617,17 @@ fn count_plain_distinct_owner(
     } else {
         (1_usize << 20) / rec_bytes
     };
-    let cancel_flag = CancelFlag::new(cancel.clone());
     let ctx = PlainDistinctCtx {
         desc,
         null_flag,
         pbits: shape.pbits,
         input: &input,
+        runs,
         cancel: &cancel_flag,
     };
     let mut table_dirty = false;
     for &p in parts {
-        let est = input.estimated_records(p);
+        let est = load(p)?;
         if est == 0 {
             continue;
         }
@@ -1494,7 +1635,7 @@ fn count_plain_distinct_owner(
         owner_count += fold_plain_distinct_sub(
             &mut table,
             &mut table_dirty,
-            compact_int,
+            kind,
             &ctx,
             PlainSubState::root(p, est, root_g),
             &mut stats,
@@ -1509,27 +1650,45 @@ fn count_plain_distinct_owner(
 /// Fast path for global single `COUNT(DISTINCT x)` with zero riders (Q04, Q05):
 /// each parallel owner counts non-null unique records per partition and sums
 /// the scalar counts across owners with zero pair `Runs` materialization,
-/// zero second `T1`, and zero second group hash table.
+/// zero second `T1`, and zero second group hash table. Resident fingerprint
+/// `runs` fold into each partition's table beside its block records.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] before any owner spawns
+/// when the query pool refuses the owner partition directory, and
+/// [`DataFusionError`] when an owner fails or panics, the count overflows
+/// `i64`, or the output batch is refused.
+///
+/// # Panics
+///
+/// Panics if called outside a Tokio runtime context, where
+/// [`tokio::task::JoinSet::spawn_blocking`] panics.
 async fn run_global_single_distinct_scalar(
     layout: &Arc<DistinctEngineLayout>,
     stores: Vec<BlockStore>,
+    runs: EntryRunSet,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<(RecordBatch, FusedReservation, MergeProbeStats)> {
     let stores = Arc::new(stores);
+    let runs = Arc::new(runs);
     let dir = OwnerPartitionDirectory::try_new(shape.num_parts, shape.owners, pool)?;
     let mut join_set = tokio::task::JoinSet::new();
     for owner_id in 0..shape.owners {
         let dir_o = Arc::clone(&dir);
         let layout_o = Arc::clone(layout);
         let stores_o = Arc::clone(&stores);
+        let runs_o = Arc::clone(&runs);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         join_set.spawn_blocking(move || {
             let parts = dir_o.owner(owner_id);
-            count_plain_distinct_owner(&layout_o, &stores_o, parts, shape, &pool_o, &cancel_o)
+            count_plain_owner(
+                &layout_o, &stores_o, &runs_o, parts, shape, &pool_o, &cancel_o,
+            )
         });
     }
 
@@ -1563,7 +1722,7 @@ async fn run_global_single_distinct_scalar(
             }
         }
     }
-    drop(stores);
+    drop((stores, runs));
 
     let schema = Arc::new(arrow::datatypes::Schema::new(vec![
         arrow::datatypes::Field::new("d", arrow::datatypes::DataType::Int64, false),

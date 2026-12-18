@@ -5,7 +5,6 @@
 //! `FingerprintKeys::process()`) and `vortex_scan/prepared_lanes`.
 
 pub(crate) mod ingest;
-mod resident;
 mod tile_ingest;
 #[cfg(test)]
 pub(crate) use tile_ingest::{reset_typed_avg_tile_rows_for_test, typed_avg_tile_rows_for_test};
@@ -34,6 +33,7 @@ use crate::oracle::engine::owner::{fold_one_round_with_recovery, owner_share};
 use crate::oracle::engine::region::{
     GroupKeyKind, OWNER_HDR_BYTES, OwnedOutput, OwnerPlan, RUN_DIR_OFF, ResultForm,
 };
+use crate::oracle::engine::resident::EnginePartitionInput;
 use crate::oracle::engine::topk::{
     CANCEL_POLL_INTERVAL, CancelPoll, check_cancel, unpack_u32_pair,
 };
@@ -705,7 +705,7 @@ fn execute_partition_merge(
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
-    let input = resident::EnginePartitionInput::new(&ingest.stores, &ingest.plan.record, cancel);
+    let input = EnginePartitionInput::new(&ingest.stores, &ingest.plan.record, cancel);
     let part_records: usize = parts
         .iter()
         .map(|&p| crate::oracle::engine::owner::PartitionInput::estimated_records(&input, p))

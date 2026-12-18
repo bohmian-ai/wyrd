@@ -68,12 +68,12 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 };
 use crate::oracle::vortex_scan::{LiveScanRangeOpener, PreparedDecodeLane};
 
-use super::resident::{T1StorageGuard, WorkerPartitions};
 use super::tile_ingest::{
     CarryKey, DenseTileBuf, TileCol, TileIngestBuffers, TileSink, decode_run_end_tile,
     push_decoded_tile_fast,
 };
 use super::{EngineAggPlan, arrow_type_for_proj_col};
+use crate::oracle::engine::resident::{T1StorageGuard, WorkerPartitions};
 
 /// Minimum `T1` allocation accepted during OOM backoff (`32 KiB`).
 const MIN_T1_STORAGE_BYTES: usize = 32 * 1024;
@@ -466,7 +466,7 @@ const fn region_floor_bytes(bytes: usize) -> usize {
 /// the packed key domain of a string-free fixed layout (`2^total_bits`, plus
 /// the side `NULL` group), so a small-domain key such as an `Int16` never
 /// plans fanout for more groups than it can form.
-pub(super) fn estimate_groups(layout: &KeyLayout, est_rows: u64) -> u64 {
+pub(in crate::oracle) fn estimate_groups(layout: &KeyLayout, est_rows: u64) -> u64 {
     let domain = match layout {
         KeyLayout::Empty => return 1,
         _ if est_rows == 0 => return 0,

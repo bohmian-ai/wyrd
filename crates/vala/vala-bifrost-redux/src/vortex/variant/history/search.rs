@@ -11,8 +11,11 @@
 use std::hash::{DefaultHasher, Hasher};
 use std::ops::Range;
 
-use arrow::array::{Array, FixedSizeBinaryArray};
+use arrow::array::{Array, ArrayRef, FixedSizeBinaryArray};
+use arrow::datatypes::SchemaRef;
 
+use super::archive::UnrelatedColumns;
+use super::binding::{HistoryBinding, LogicalField};
 use super::{HistoryError, HistoryRegion, HistoryWork, Occurrence};
 use crate::vortex::text::{
     ChargeKind, Charged, FieldStats, Predicate, PreparedText, SearchError, TextWork, WorkUnit,
@@ -41,6 +44,14 @@ impl Field {
             Self::Output => "gen_ai.output.messages",
         }
     }
+
+    /// Maps this public search field to its internal [`LogicalField`].
+    pub(super) const fn logical_field(self) -> LogicalField {
+        match self {
+            Self::Input => LogicalField::Input,
+            Self::Output => LogicalField::Output,
+        }
+    }
 }
 
 /// Which recorded message part kind to admit.
@@ -54,10 +65,27 @@ pub enum PartKind {
 
 impl PartKind {
     /// Parses the kind name emitted by [`Occurrence::kind`].
-    fn from_name(name: &str) -> Option<Self> {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
             "text" => Some(Self::Text),
             "tool_call_response" => Some(Self::ToolResponse),
+            _ => None,
+        }
+    }
+
+    /// Encodes this part kind as a stable single-byte tag.
+    pub(super) const fn tag(self) -> u8 {
+        match self {
+            Self::Text => 0,
+            Self::ToolResponse => 1,
+        }
+    }
+
+    /// Decodes a single-byte tag produced by [`Self::tag`].
+    pub(super) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Text),
+            1 => Some(Self::ToolResponse),
             _ => None,
         }
     }
@@ -79,7 +107,7 @@ pub enum Mode<'a> {
 
 impl Mode<'_> {
     /// Returns the mode tag stored on resulting [`Candidates`].
-    const fn kind(&self) -> CandidateMode {
+    pub(super) const fn kind(&self) -> CandidateMode {
         match self {
             Self::Filter(_) => CandidateMode::Filter,
             Self::Rank(_, _) => CandidateMode::Rank,
@@ -90,7 +118,7 @@ impl Mode<'_> {
 
 /// Compatible request mode stored with [`Candidates`] to guard [`Candidates::merge`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CandidateMode {
+pub(super) enum CandidateMode {
     /// Unscored lexical filter.
     Filter,
     /// Scored lexical ranking.
@@ -119,17 +147,20 @@ impl SearchRequest<'_> {
             return None;
         }
         let kind = PartKind::from_name(occurrence.kind)?;
+        self.admits_part(kind, occurrence.role).then_some(kind)
+    }
+
+    /// Returns `true` when `kind` and `role` satisfy `self.kinds` and `self.roles`.
+    pub(super) fn admits_part(&self, kind: PartKind, role: Option<&str>) -> bool {
         let kind_ok = if self.kinds.is_empty() {
             kind == PartKind::Text
         } else {
             self.kinds.contains(&kind)
         };
         if !kind_ok {
-            return None;
+            return false;
         }
-        let role_ok =
-            self.roles.is_empty() || occurrence.role.is_some_and(|r| self.roles.contains(&r));
-        role_ok.then_some(kind)
+        self.roles.is_empty() || role.is_some_and(|r| self.roles.contains(&r))
     }
 }
 
@@ -606,8 +637,8 @@ impl HistoryRegion {
     }
 }
 
-/// Canonical `trace_id` and `span_id` columns resolved once from [`HistoryRegion`].
-struct SpanIds<'a> {
+/// Canonical `trace_id` and `span_id` columns resolved once from a region or archive batch.
+pub(super) struct SpanIds<'a> {
     /// 16-byte trace identifier column.
     traces: &'a FixedSizeBinaryArray,
     /// 8-byte span identifier column.
@@ -622,10 +653,62 @@ impl<'a> SpanIds<'a> {
     ///
     /// Returns [`HistoryError::Input`] if either column is absent, duplicated,
     /// wrong type or width, mismatched in row count, or contains nulls.
-    fn resolve(region: &'a HistoryRegion) -> Result<Self, HistoryError> {
+    pub(super) fn resolve(region: &'a HistoryRegion) -> Result<Self, HistoryError> {
+        let rest_len = region.rest.iter().count();
+        Self::resolve_from_parts(
+            &region.schema,
+            region.attributes,
+            rest_len,
+            |i| region.rest.iter().nth(i),
+            region.rows,
+        )
+    }
+
+    /// Resolves `trace_id` (16-byte) and `span_id` (8-byte) from `unrelated` columns matching
+    /// `binding`, optional `effective_field_id`, and `rows`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] if `binding` or identifier columns fail validation.
+    pub(super) fn resolve_unrelated(
+        unrelated: &'a UnrelatedColumns,
+        binding: &HistoryBinding,
+        effective_field_id: Option<i32>,
+        rows: usize,
+    ) -> Result<Self, HistoryError> {
+        let bound_index =
+            binding.resolve_schema_index_with_id(unrelated.schema(), effective_field_id)?;
+        let cols = unrelated.columns();
+        Self::resolve_from_parts(
+            unrelated.schema(),
+            bound_index,
+            cols.len(),
+            |i| cols.get(i),
+            rows,
+        )
+    }
+
+    /// Resolves `trace_id` and `span_id` from a schema, bound column index, and non-bound columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] if either column is missing, duplicated, malformed, or
+    /// mismatched in row count.
+    fn resolve_from_parts(
+        schema: &'a SchemaRef,
+        bound_index: usize,
+        rest_len: usize,
+        rest_at: impl Fn(usize) -> Option<&'a ArrayRef> + Copy,
+        rows: usize,
+    ) -> Result<Self, HistoryError> {
+        if rest_len + 1 != schema.fields().len() {
+            return Err(HistoryError::Input {
+                detail: "unrelated columns count does not match schema minus bound column",
+            });
+        }
         Ok(Self {
-            traces: Self::column(region, "trace_id", 16)?,
-            spans: Self::column(region, "span_id", 8)?,
+            traces: Self::column(schema, bound_index, rest_at, rows, "trace_id", 16)?,
+            spans: Self::column(schema, bound_index, rest_at, rows, "span_id", 8)?,
         })
     }
 
@@ -636,12 +719,14 @@ impl<'a> SpanIds<'a> {
     /// Returns [`HistoryError::Input`] when the column fails schema, width, length,
     /// or null checks.
     fn column(
-        region: &'a HistoryRegion,
+        schema: &'a SchemaRef,
+        bound_index: usize,
+        rest_at: impl Fn(usize) -> Option<&'a ArrayRef>,
+        rows: usize,
         name: &str,
         width: i32,
     ) -> Result<&'a FixedSizeBinaryArray, HistoryError> {
-        let mut indices = region
-            .schema
+        let mut indices = schema
             .fields()
             .iter()
             .enumerate()
@@ -655,23 +740,19 @@ impl<'a> SpanIds<'a> {
                 detail: "duplicate identifier column",
             });
         }
-        if schema_index == region.attributes {
+        if schema_index == bound_index {
             return Err(HistoryError::Input {
                 detail: "identifier column cannot be attributes",
             });
         }
-        let rest_index = if schema_index < region.attributes {
+        let rest_index = if schema_index < bound_index {
             schema_index
         } else {
             schema_index - 1
         };
-        let array = region
-            .rest
-            .iter()
-            .nth(rest_index)
-            .ok_or(HistoryError::Input {
-                detail: "missing retained identifier column",
-            })?;
+        let array = rest_at(rest_index).ok_or(HistoryError::Input {
+            detail: "missing retained identifier column",
+        })?;
         let binary = array
             .as_any()
             .downcast_ref::<FixedSizeBinaryArray>()
@@ -683,7 +764,7 @@ impl<'a> SpanIds<'a> {
                 detail: "identifier column has unexpected width",
             });
         }
-        if binary.len() != region.rows || binary.null_count() > 0 {
+        if binary.len() != rows || binary.null_count() > 0 {
             return Err(HistoryError::Input {
                 detail: "identifier column contains nulls or wrong row count",
             });
@@ -696,7 +777,7 @@ impl<'a> SpanIds<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Input`] if `row` is out of bounds or invalid.
-    fn pair(&self, row: usize) -> Result<([u8; 16], [u8; 8]), HistoryError> {
+    pub(super) fn pair(&self, row: usize) -> Result<([u8; 16], [u8; 8]), HistoryError> {
         if row >= self.traces.len()
             || row >= self.spans.len()
             || !self.traces.is_valid(row)
@@ -725,14 +806,14 @@ impl<'a> SpanIds<'a> {
 }
 
 /// Open-addressing hash table storing `u32` ids in a [`Charged`] buffer.
-struct SlotTable {
+pub(super) struct SlotTable {
     /// Power-of-two probe slots; `EMPTY` marks unoccupied slots.
     slots: Charged<u32>,
 }
 
 impl SlotTable {
     /// Creates an empty table with no allocation.
-    fn new(work: &TextWork) -> Self {
+    pub(super) fn new(work: &TextWork) -> Self {
         Self {
             slots: Charged::new(work, ChargeKind::Scratch),
         }
@@ -744,7 +825,7 @@ impl SlotTable {
     ///
     /// Returns [`SearchError::Resource`] if the larger table cannot be admitted; the
     /// existing table remains unchanged.
-    fn ensure(
+    pub(super) fn ensure(
         &mut self,
         existing: usize,
         hash_of: impl Fn(u32) -> u64,
@@ -777,14 +858,14 @@ impl SlotTable {
     }
 
     /// Finds the first id in the probe chain of `hash` satisfying `matches`.
-    fn find(&self, hash: u64, mut matches: impl FnMut(u32) -> bool) -> Option<u32> {
+    pub(super) fn find(&self, hash: u64, mut matches: impl FnMut(u32) -> bool) -> Option<u32> {
         self.probe(hash)
             .map(|slot| self.slots[slot])
             .find(|id| matches(*id))
     }
 
     /// Inserts `id` at the end of `hash`'s probe chain; [`Self::ensure`] must precede it.
-    fn insert(&mut self, hash: u64, id: u32) {
+    pub(super) fn insert(&mut self, hash: u64, id: u32) {
         if self.slots.is_empty() {
             return;
         }
@@ -803,7 +884,7 @@ impl SlotTable {
 }
 
 /// Distinct eligible UTF-8 strings interned by exact bytes in charged storage.
-struct DistinctTexts<'a> {
+pub(super) struct DistinctTexts<'a> {
     /// Borrowed distinct strings, passed directly to [`PreparedText::bind_strs`].
     values: Charged<&'a str>,
     /// Precomputed byte hashes parallel to `values`.
@@ -814,7 +895,7 @@ struct DistinctTexts<'a> {
 
 impl<'a> DistinctTexts<'a> {
     /// Creates an empty exact-byte interner.
-    fn new(work: &TextWork) -> Self {
+    pub(super) fn new(work: &TextWork) -> Self {
         Self {
             values: Charged::new(work, ChargeKind::Scratch),
             hashes: Charged::new(work, ChargeKind::Scratch),
@@ -829,7 +910,11 @@ impl<'a> DistinctTexts<'a> {
     ///
     /// Returns [`SearchError::Resource`] if table or vector growth is refused, or
     /// [`SearchError::Invalid`] if distinct text count exceeds `u32`.
-    fn intern(&mut self, text: &'a str, work: &mut TextWork) -> Result<u32, SearchError> {
+    pub(super) fn intern(
+        &mut self,
+        text: &'a str,
+        work: &mut TextWork,
+    ) -> Result<u32, SearchError> {
         let hash = bytes_hash(text.as_bytes());
         if let Some(existing) = self.index.find(hash, |id| {
             let idx = id as usize;
@@ -848,7 +933,7 @@ impl<'a> DistinctTexts<'a> {
     }
 
     /// Returns all distinct borrowed strings in slot order.
-    fn as_slice(&self) -> &[&'a str] {
+    pub(super) fn as_slice(&self) -> &[&'a str] {
         &self.values
     }
 
@@ -1001,43 +1086,43 @@ impl<'a> WinnerRef<'a> {
 }
 
 /// Owned-view winner passed to [`build_candidates`].
-struct Winner<'a> {
+pub(super) struct Winner<'a> {
     /// Canonical 16-byte trace identifier.
-    trace_id: [u8; 16],
+    pub(super) trace_id: [u8; 16],
     /// Canonical 8-byte span identifier.
-    span_id: [u8; 8],
+    pub(super) span_id: [u8; 8],
     /// Recorded role.
-    role: Option<&'a str>,
+    pub(super) role: Option<&'a str>,
     /// Recorded part kind.
-    kind: PartKind,
+    pub(super) kind: PartKind,
     /// Original message ordinal.
-    message: usize,
+    pub(super) message: usize,
     /// Original part ordinal.
-    part: usize,
+    pub(super) part: usize,
     /// Winning match range, if any.
-    range: Option<(usize, usize)>,
+    pub(super) range: Option<(usize, usize)>,
     /// Winning decoded text.
-    text: &'a str,
+    pub(super) text: &'a str,
     /// BM25 score when ranked.
-    score: Option<f64>,
+    pub(super) score: Option<f64>,
 }
 
 /// Shared total comparison key for reduction and merge.
 #[derive(Clone, Copy)]
-struct RankKey {
+pub(super) struct RankKey {
     /// Unrounded score (`None` when unscored).
-    score: Option<f64>,
+    pub(super) score: Option<f64>,
     /// Original zero-based message ordinal.
-    message: usize,
+    pub(super) message: usize,
     /// Original zero-based part ordinal.
-    part: usize,
+    pub(super) part: usize,
     /// Nested occurrence arrival order within one recorded part.
-    seq: usize,
+    pub(super) seq: usize,
 }
 
 impl RankKey {
     /// Returns `true` iff `self` strictly outranks `incumbent`.
-    fn beats(self, incumbent: Self) -> bool {
+    pub(super) fn beats(self, incumbent: Self) -> bool {
         if let (Some(a), Some(b)) = (self.score, incumbent.score) {
             if a > b {
                 return true;
@@ -1050,13 +1135,97 @@ impl RankKey {
     }
 }
 
+/// Output-charged streaming builder producing [`Candidates`] without intermediate `Vec`s.
+pub(super) struct CandidateBuilder {
+    /// Target searched field.
+    field: Field,
+    /// Search mode tag.
+    mode: CandidateMode,
+    /// Output-charged entry table.
+    entries: Charged<CandidateEntry>,
+    /// Output-charged packed UTF-8 roles and excerpts.
+    bytes: Charged<u8>,
+}
+
+impl CandidateBuilder {
+    /// Creates an empty builder backed by `ChargeKind::Output` reservations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CandidateError::Search`] with [`SearchError::Resource`] if initial entry
+    /// reservation is refused.
+    pub(super) fn with_capacity(
+        field: Field,
+        mode: CandidateMode,
+        count: usize,
+        work: &mut TextWork,
+    ) -> Result<Self, CandidateError> {
+        let entries = Charged::with_capacity(count, work, ChargeKind::Output)?;
+        let bytes = Charged::new(work, ChargeKind::Output);
+        Ok(Self {
+            field,
+            mode,
+            entries,
+            bytes,
+        })
+    }
+
+    /// Appends one winning candidate directly into output-charged buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CandidateError::Search`] with [`SearchError::Resource`] on output admission
+    /// refusal.
+    pub(super) fn push(
+        &mut self,
+        w: Winner<'_>,
+        work: &mut TextWork,
+    ) -> Result<(), CandidateError> {
+        let role = if let Some(role) = w.role {
+            let start = self.bytes.len();
+            self.bytes.extend_from_slice(role.as_bytes(), work)?;
+            Some((start, self.bytes.len()))
+        } else {
+            None
+        };
+        let text_start = self.bytes.len();
+        self.bytes.extend_from_slice(w.text.as_bytes(), work)?;
+        let text = (text_start, self.bytes.len());
+        self.entries.push(
+            CandidateEntry {
+                trace_id: w.trace_id,
+                span_id: w.span_id,
+                role,
+                kind: w.kind,
+                message: w.message,
+                part: w.part,
+                range: w.range,
+                text,
+                score: w.score,
+            },
+            work,
+        )?;
+        Ok(())
+    }
+
+    /// Consumes this builder and returns the completed [`Candidates`].
+    pub(super) fn finish(self) -> Candidates {
+        Candidates {
+            field: self.field,
+            mode: self.mode,
+            entries: self.entries,
+            bytes: self.bytes,
+        }
+    }
+}
+
 /// Materializes winning candidates into output-charged [`Candidates`].
 ///
 /// # Errors
 ///
 /// Returns [`CandidateError::Search`] with [`SearchError::Resource`] if the
 /// output buffers cannot be admitted against `work`.
-fn build_candidates<'a>(
+pub(super) fn build_candidates<'a>(
     field: Field,
     mode: CandidateMode,
     count: usize,
@@ -1108,7 +1277,7 @@ fn build_candidates<'a>(
 /// Builds its prefix failure table once in [`ChargeKind::Scratch`] while metering
 /// [`WorkUnit::InputBytes`], then streams each haystack in bounded windows with zero overlap
 /// re-scans.
-struct LiteralMatcher<'a> {
+pub(super) struct LiteralMatcher<'a> {
     /// Non-empty UTF-8 pattern bytes.
     pattern: &'a [u8],
     /// Longest proper prefix-suffix lengths for `pattern`, charged to `TextWork` scratch.
@@ -1124,7 +1293,7 @@ impl<'a> LiteralMatcher<'a> {
     /// Returns [`SearchError::Invalid`] if `pattern.len()` exceeds `u32`,
     /// [`SearchError::Resource`] if table admission is refused, or
     /// [`SearchError::Cancelled`] / [`SearchError::Deadline`] observed at an input-byte bound.
-    fn build(pattern: &'a [u8], work: &mut TextWork) -> Result<Self, SearchError> {
+    pub(super) fn build(pattern: &'a [u8], work: &mut TextWork) -> Result<Self, SearchError> {
         let len = pattern.len();
         if u32::try_from(len).is_err() {
             return Err(invalid_search("literal pattern exceeds u32 length"));
@@ -1169,7 +1338,7 @@ impl<'a> LiteralMatcher<'a> {
     ///
     /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] observed at an input-byte
     /// bound.
-    fn find_first(
+    pub(super) fn find_first(
         &self,
         haystack: &str,
         work: &mut TextWork,
@@ -1208,7 +1377,7 @@ impl<'a> LiteralMatcher<'a> {
 }
 
 /// Computes a deterministic 64-bit hash of `bytes`.
-fn bytes_hash(bytes: &[u8]) -> u64 {
+pub(super) fn bytes_hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write_usize(bytes.len());
     hasher.write(bytes);
@@ -1216,7 +1385,7 @@ fn bytes_hash(bytes: &[u8]) -> u64 {
 }
 
 /// Computes a deterministic 64-bit hash of a `(trace_id, span_id)` pair.
-fn pair_hash(trace_id: &[u8; 16], span_id: [u8; 8]) -> u64 {
+pub(super) fn pair_hash(trace_id: &[u8; 16], span_id: [u8; 8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write(trace_id);
     hasher.write(&span_id);
@@ -1224,7 +1393,7 @@ fn pair_hash(trace_id: &[u8; 16], span_id: [u8; 8]) -> u64 {
 }
 
 /// Builds a [`SearchError::Invalid`] error with the given detail message.
-fn invalid_search(detail: impl Into<String>) -> SearchError {
+pub(super) fn invalid_search(detail: impl Into<String>) -> SearchError {
     SearchError::Invalid {
         detail: detail.into(),
     }

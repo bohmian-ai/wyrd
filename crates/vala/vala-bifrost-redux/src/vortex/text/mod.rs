@@ -37,7 +37,7 @@ use arrow::record_batch::RecordBatch;
 
 pub use analyzer::ANALYZER_PROFILE;
 pub use answer::{Answer, Matches};
-pub use detached::{DetachedPostingReader, ReopenedTextIndex};
+pub(in crate::vortex) use detached::SparseMatches;
 #[cfg_attr(
     not(test),
     expect(
@@ -45,7 +45,8 @@ pub use detached::{DetachedPostingReader, ReopenedTextIndex};
         reason = "re-exported for sibling crate::vortex history readers"
     )
 )]
-pub(in crate::vortex) use detached::{SparseMatches, SparseSlotMatch};
+pub(in crate::vortex) use detached::SparseSlotMatch;
+pub use detached::{DetachedPostingReader, ReopenedTextIndex};
 pub use encoded::EncodedTextIndex;
 pub use error::SearchError;
 pub use format::{TextIndexHeader, TextIndexRanges, TextSection};

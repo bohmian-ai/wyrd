@@ -685,6 +685,18 @@ impl<'a> ReopenedHistory<'a> {
         self.recorded_field_id
     }
 
+    /// Validated binding governing this archive.
+    #[must_use]
+    pub const fn binding(&self) -> &HistoryBinding {
+        self.binding
+    }
+
+    /// Number of canonical fallback rows recorded outside sealed regions.
+    #[must_use]
+    pub const fn canonical_count(&self) -> usize {
+        self.canonical_count
+    }
+
     /// Total rows in this archive.
     #[must_use]
     pub const fn row_count(&self) -> usize {
@@ -1145,6 +1157,221 @@ impl<'a> ReopenedHistory<'a> {
             .ok_or_else(|| corrupt("canonical value"))?;
         Ok((meta, value))
     }
+
+    /// Visit every eligible occurrence across canonical fallback rows in row/field/message order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Cancelled`] on cancellation, [`HistoryError::Resource`] if temporary
+    /// scratch admission fails, and [`HistoryError::Corrupt`] on damaged canonical row metadata.
+    pub(super) fn for_each_canonical_occurrence(
+        &self,
+        work: &mut HistoryWork,
+        mut emit: impl FnMut(
+            usize,
+            LogicalField,
+            Option<&str>,
+            Kind,
+            usize,
+            usize,
+            usize,
+            &str,
+        ) -> Result<(), HistoryError>,
+    ) -> Result<(), HistoryError> {
+        if self.canonical_count == 0 {
+            return Ok(());
+        }
+        work.check_cancelled(0)?;
+        let mut charge = work.charge("history canonical index scan");
+        let mut plan = Plan::new(work.charge("history canonical index scratch"));
+        let mut hits = TrackedVec::new();
+        let mut text = TrackedVec::new();
+        let mut text_charge = work.charge("history canonical index text");
+        let mut parts = 0_usize;
+        let mut prev_row = None;
+        for idx in 0..self.canonical_count {
+            let rec = self.canonical_row(idx)?;
+            if rec.index >= self.rows || prev_row.is_some_and(|prev| rec.index <= prev) {
+                return Err(corrupt("invalid canonical row index"));
+            }
+            prev_row = Some(rec.index);
+            work.before_canonical_row(rec.index, parts)?;
+            let (meta, value) = self.canonical_slices(rec)?;
+            let value_base = rec.value_off;
+            for (field_tag, found) in history_fields_for(meta, value, self.binding)
+                .into_iter()
+                .enumerate()
+            {
+                let Some((range, form)) = found else {
+                    continue;
+                };
+                let Some(field) = u8::try_from(field_tag)
+                    .ok()
+                    .and_then(LogicalField::from_tag)
+                else {
+                    continue;
+                };
+                hits.clear();
+                text.clear();
+                let res = collect_canonical_field(
+                    work,
+                    &mut parts,
+                    &mut plan,
+                    &mut hits,
+                    &mut charge,
+                    &mut text,
+                    &mut text_charge,
+                    rec.index,
+                    field,
+                    form,
+                    meta,
+                    value,
+                    value_base,
+                    range,
+                );
+                match res {
+                    Ok(()) => {}
+                    Err(Stop::Unsupported) => continue,
+                    Err(Stop::Refused(refused)) => return Err(refused.into()),
+                    Err(Stop::Failed(error)) => return Err(error),
+                }
+                let mut prev_msg_part: Option<(usize, usize)> = None;
+                let mut text_ord = 0_usize;
+                for hit in hits.iter() {
+                    if prev_msg_part != Some((hit.message, hit.part)) {
+                        prev_msg_part = Some((hit.message, hit.part));
+                        text_ord = 0;
+                    }
+                    let role = hit
+                        .role
+                        .map(|loc| resolve_canonical_loc(self.canonical_payloads, &text, loc))
+                        .transpose()?;
+                    let resolved = resolve_canonical_loc(self.canonical_payloads, &text, hit.text)?;
+                    emit(
+                        hit.row,
+                        hit.field,
+                        role,
+                        hit.kind,
+                        hit.message,
+                        hit.part,
+                        text_ord,
+                        resolved,
+                    )?;
+                    text_ord += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lazily resolves a single occurrence text for canonical row `target_row` into `out` (admitted
+    /// against `text_work`) without decoding any other row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::search::CandidateError::History`] when `target_row` or its targeted
+    /// occurrence cannot be resolved or `history_work` cancels/refuses, and
+    /// [`super::search::CandidateError::Search`] when `text_work` refuses `out` growth.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "writes single canonical occurrence UTF-8 directly into Charged<u8> output"
+    )]
+    pub(super) fn canonical_occurrence_text(
+        &self,
+        target_row: usize,
+        field: LogicalField,
+        message: usize,
+        part_ordinal: usize,
+        text_ordinal: usize,
+        out: &mut crate::vortex::text::Charged<u8>,
+        work: &mut HistoryWork,
+        text_work: &mut crate::vortex::text::TextWork,
+    ) -> Result<(), super::search::CandidateError> {
+        let mut lo = 0_usize;
+        let mut hi = self.canonical_count;
+        let mut found_rec = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let rec = self.canonical_row(mid)?;
+            match rec.index.cmp(&target_row) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    found_rec = Some(rec);
+                    break;
+                }
+            }
+        }
+        let rec = found_rec.ok_or_else(|| corrupt("missing canonical occurrence row"))?;
+        let (meta, value) = self.canonical_slices(rec)?;
+        let found = history_fields_for(meta, value, self.binding)
+            .into_iter()
+            .nth(field.tag() as usize)
+            .flatten()
+            .ok_or_else(|| corrupt("missing canonical field"))?;
+        let (range, form) = found;
+        let mut charge = work.charge("history canonical excerpt");
+        let mut plan = Plan::new(work.charge("history canonical excerpt scratch"));
+        let mut hits = TrackedVec::new();
+        let mut text = TrackedVec::new();
+        let mut text_charge = work.charge("history canonical excerpt text");
+        let mut parts = 0_usize;
+        collect_canonical_field(
+            work,
+            &mut parts,
+            &mut plan,
+            &mut hits,
+            &mut charge,
+            &mut text,
+            &mut text_charge,
+            rec.index,
+            field,
+            form,
+            meta,
+            value,
+            rec.value_off,
+            range,
+        )
+        .map_err(|stop| match stop {
+            Stop::Unsupported => corrupt("unsupported canonical occurrence"),
+            Stop::Refused(refused) => refused.into(),
+            Stop::Failed(error) => error,
+        })?;
+        let mut prev_msg_part: Option<(usize, usize)> = None;
+        let mut text_ord = 0_usize;
+        for hit in hits.iter() {
+            if prev_msg_part != Some((hit.message, hit.part)) {
+                prev_msg_part = Some((hit.message, hit.part));
+                text_ord = 0;
+            }
+            if hit.message == message && hit.part == part_ordinal && text_ord == text_ordinal {
+                let s = resolve_canonical_loc(self.canonical_payloads, &text, hit.text)?;
+                out.extend_from_slice(s.as_bytes(), text_work)?;
+                return Ok(());
+            }
+            text_ord += 1;
+        }
+        Err(corrupt("missing canonical occurrence text").into())
+    }
+}
+
+/// Resolve a canonical text or role location to UTF-8 `&str`.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Corrupt`] when `loc` is out of bounds or invalid UTF-8.
+fn resolve_canonical_loc<'s>(
+    payloads: &'s [u8],
+    escaped: &'s [u8],
+    loc: CanonicalLoc,
+) -> Result<&'s str, HistoryError> {
+    let bytes = match loc {
+        CanonicalLoc::Payload(span) => payloads.get(span.range()),
+        CanonicalLoc::Escaped(span) => escaped.get(span.range()),
+    };
+    bytes
+        .and_then(|slice| std::str::from_utf8(slice).ok())
+        .ok_or_else(|| corrupt("canonical occurrence UTF-8"))
 }
 
 /// Where a canonical occurrence's text lives.

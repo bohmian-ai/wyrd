@@ -275,7 +275,7 @@ impl<T> Charged<T> {
     }
 
     /// Removes every element and keeps the charged capacity.
-    pub(super) fn clear(&mut self) {
+    pub(in crate::vortex) fn clear(&mut self) {
         self.items.clear();
     }
 
@@ -466,7 +466,13 @@ impl TextWork {
 
     /// Adds `amount` to the counter `field` selects; does nothing when
     /// diagnostics are disabled.
-    pub(super) fn record(&mut self, field: fn(&mut Observations) -> &mut usize, amount: usize) {
+    /// Adds `amount` to one probe counter when diagnostics are enabled; performs zero work when
+    /// disabled.
+    pub(in crate::vortex) fn record(
+        &mut self,
+        field: fn(&mut Observations) -> &mut usize,
+        amount: usize,
+    ) {
         if let Some(probe) = self.probe.as_deref_mut() {
             Observations::add(field(probe), amount);
         }
@@ -593,7 +599,7 @@ impl TextWork {
     }
 
     /// Returns how many more `unit`s may run before the next check.
-    pub(super) fn room(&self, unit: WorkUnit) -> usize {
+    pub(in crate::vortex) fn room(&self, unit: WorkUnit) -> usize {
         let room = unit.limit().saturating_sub(self.since_check[unit.index()]);
         #[cfg(test)]
         if self

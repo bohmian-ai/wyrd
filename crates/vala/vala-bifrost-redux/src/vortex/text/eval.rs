@@ -491,7 +491,7 @@ impl<'q> Evaluator<'q> {
             }
         }
         let mut source = EvalSource::InMemory(value);
-        let (truth, score) = self.eval_source(&mut source, work, &mut || Ok(true))?;
+        let (truth, score) = self.eval_source(&mut source, work, &mut |_| Ok(true))?;
         answer.push_row(truth, &self.evidence, score, work)
     }
 
@@ -513,7 +513,7 @@ impl<'q> Evaluator<'q> {
         &mut self,
         detached: &mut DetachedRow<'_, '_, '_>,
         work: &mut TextWork,
-        mut admit: impl FnMut() -> Result<bool, SearchError>,
+        mut admit: impl FnMut(&mut TextWork) -> Result<bool, SearchError>,
     ) -> Result<(bool, Option<f64>), SearchError> {
         self.groups.clear();
         self.evidence.clear();
@@ -604,7 +604,7 @@ impl<'q> Evaluator<'q> {
         &mut self,
         source: &mut EvalSource<'_, '_, '_, '_>,
         work: &mut TextWork,
-        admit: &mut dyn FnMut() -> Result<bool, SearchError>,
+        admit: &mut dyn FnMut(&mut TextWork) -> Result<bool, SearchError>,
     ) -> Result<(bool, Option<f64>), SearchError> {
         let root = self.query.root();
         self.truths.clear();
@@ -612,7 +612,7 @@ impl<'q> Evaluator<'q> {
             let truth = self.truth(id, source, work)?;
             self.truths.push(truth, work)?;
         }
-        if !self.truths[root as usize] || !admit()? {
+        if !self.truths[root as usize] || !admit(work)? {
             return Ok((false, None));
         }
         if source.collect_evidence() || self.stats.is_some() {

@@ -38,7 +38,7 @@ const PART_RECORD_BYTES: usize = 21;
 /// Fixed record size in `texts_table`.
 const TEXT_RECORD_BYTES: usize = 9;
 /// Fixed record size in `nodes_table`.
-const NODE_RECORD_BYTES: usize = 45;
+pub(super) const NODE_RECORD_BYTES: usize = 45;
 /// Fixed record size in `slots_table`.
 const SLOT_RECORD_BYTES: usize = 8;
 /// Fixed record size in `metas_table`.
@@ -46,7 +46,7 @@ const META_RECORD_BYTES: usize = 8;
 /// Fixed record size in `rows_table`.
 const ROW_RECORD_BYTES: usize = 28;
 /// Fixed record size in `endpoints_table`.
-const ENDPOINT_RECORD_BYTES: usize = 9;
+pub(super) const ENDPOINT_RECORD_BYTES: usize = 9;
 
 /// Text entry source tag indicating a byte range inside `part_payloads`.
 const TEXT_SOURCE_PART_PAYLOAD: u8 = 0;
@@ -832,17 +832,17 @@ fn write_sealed_region(
 
 /// Decoded part entry from `parts_table`.
 #[derive(Clone, Copy, Debug)]
-struct PartRecord {
+pub(super) struct PartRecord {
     /// Offset in `part_payloads`.
     payload_off: usize,
     /// Byte length in `part_payloads`.
     payload_len: usize,
     /// Recorded part kind.
-    kind: Kind,
+    pub(super) kind: Kind,
     /// First entry index in `texts_table`.
-    texts_start: usize,
+    pub(super) texts_start: usize,
     /// Number of entries in `texts_table`.
-    texts_len: usize,
+    pub(super) texts_len: usize,
 }
 
 /// Decoded text entry from `texts_table`.
@@ -858,11 +858,11 @@ struct TextRecord {
 
 /// Decoded prefix node entry from `nodes_table`.
 #[derive(Clone, Copy, Debug)]
-struct NodeRecord {
+pub(super) struct NodeRecord {
     /// Parent node index, or `NONE`.
     parent: u32,
     /// 1-based message depth.
-    depth: usize,
+    pub(super) depth: usize,
     /// Total encoded bytes from root through this node.
     prefix_len: usize,
     /// Offset in `node_literals`.
@@ -870,20 +870,20 @@ struct NodeRecord {
     /// Byte length in `node_literals`.
     lits_len: usize,
     /// First entry index in `slots_table`.
-    slots_start: usize,
+    pub(super) slots_start: usize,
     /// Number of entries in `slots_table`.
-    slots_len: usize,
+    pub(super) slots_len: usize,
     /// Optional role span `(offset, len)` inside `node_roles`.
     role: Option<(usize, usize)>,
 }
 
 /// Decoded slot entry from `slots_table`.
 #[derive(Clone, Copy, Debug)]
-struct SlotRecord {
+pub(super) struct SlotRecord {
     /// Literal byte offset in the owning node before this part.
     at: usize,
     /// Interned part id.
-    part: u32,
+    pub(super) part: u32,
 }
 
 /// Decoded committed row entry from `rows_table`.
@@ -898,18 +898,18 @@ pub(super) struct RowRecord {
     /// Byte length in `row_residuals`.
     residual_len: usize,
     /// First entry index in `endpoints_table`.
-    endpoints_start: usize,
+    pub(super) endpoints_start: usize,
     /// Number of entries in `endpoints_table`.
-    endpoints_len: usize,
+    pub(super) endpoints_len: usize,
 }
 
 /// Decoded endpoint entry from `endpoints_table`.
 #[derive(Clone, Copy, Debug)]
-struct EndpointRecord {
+pub(super) struct EndpointRecord {
     /// Bound logical field.
-    field: LogicalField,
+    pub(super) field: LogicalField,
     /// Last message node of this history.
-    node: u32,
+    pub(super) node: u32,
     /// Cut offset within the row's residual bytes.
     at: usize,
 }
@@ -1781,7 +1781,7 @@ impl<'a> ReopenedRegion<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when the node or parent invariants fail.
-    fn validated_parent_index(&self, id: u32) -> Result<Option<u32>, HistoryError> {
+    pub(super) fn validated_parent_index(&self, id: u32) -> Result<Option<u32>, HistoryError> {
         let node = self.node_record(id)?;
         let chunk = self.chunk_len(&node)?;
         if node.parent == NONE {
@@ -1921,7 +1921,7 @@ impl<'a> ReopenedRegion<'a> {
     ///
     /// Returns [`HistoryError::Corrupt`] when `index`, field tag, or offset is invalid or disallowed
     /// by `self.binding`.
-    fn endpoint_record(&self, index: usize) -> Result<EndpointRecord, HistoryError> {
+    pub(super) fn endpoint_record(&self, index: usize) -> Result<EndpointRecord, HistoryError> {
         let at = index
             .checked_mul(ENDPOINT_RECORD_BYTES)
             .ok_or_else(|| corrupt(self.region, "endpoint offset"))?;
@@ -1951,7 +1951,7 @@ impl<'a> ReopenedRegion<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when `id`, depth, literals, slots, or role UTF-8 is invalid.
-    fn node_record(&self, id: u32) -> Result<NodeRecord, HistoryError> {
+    pub(super) fn node_record(&self, id: u32) -> Result<NodeRecord, HistoryError> {
         let at = (id as usize)
             .checked_mul(NODE_RECORD_BYTES)
             .ok_or_else(|| corrupt(self.region, "missing node"))?;
@@ -2037,7 +2037,7 @@ impl<'a> ReopenedRegion<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when `index` is out of bounds or malformed.
-    fn slot_record(&self, index: usize) -> Result<SlotRecord, HistoryError> {
+    pub(super) fn slot_record(&self, index: usize) -> Result<SlotRecord, HistoryError> {
         let at = index
             .checked_mul(SLOT_RECORD_BYTES)
             .ok_or_else(|| corrupt(self.region, "slots"))?;
@@ -2067,7 +2067,7 @@ impl<'a> ReopenedRegion<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when `id`, kind tag, payload range, or text span is invalid.
-    fn part_record(&self, id: u32) -> Result<PartRecord, HistoryError> {
+    pub(super) fn part_record(&self, id: u32) -> Result<PartRecord, HistoryError> {
         let at = (id as usize)
             .checked_mul(PART_RECORD_BYTES)
             .ok_or_else(|| corrupt(self.region, "part"))?;
@@ -2144,7 +2144,11 @@ impl<'a> ReopenedRegion<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when `text_index`, source tag, byte range, or UTF-8 is invalid.
-    fn text_str(&self, part: PartRecord, text_index: usize) -> Result<&'a str, HistoryError> {
+    pub(super) fn text_str(
+        &self,
+        part: PartRecord,
+        text_index: usize,
+    ) -> Result<&'a str, HistoryError> {
         let rec = self.text_record(text_index)?;
         let end = rec
             .offset
@@ -2198,7 +2202,7 @@ impl<'a> ReopenedRegion<'a> {
     /// # Errors
     ///
     /// Returns [`HistoryError::Corrupt`] when the role byte range or UTF-8 is invalid.
-    fn role_str(&self, node: &NodeRecord) -> Result<Option<&'a str>, HistoryError> {
+    pub(super) fn role_str(&self, node: &NodeRecord) -> Result<Option<&'a str>, HistoryError> {
         node.role
             .map(|(off, len)| {
                 let bytes = self

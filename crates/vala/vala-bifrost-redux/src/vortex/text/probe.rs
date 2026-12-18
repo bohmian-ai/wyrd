@@ -28,6 +28,8 @@ pub struct Observations {
     pub peak_bytes: usize,
     /// Input bytes consumed by analysis, including any re-read context.
     pub analyzed_bytes: usize,
+    /// Tokens produced by analysis across analyzed values.
+    pub analyzed_tokens: usize,
     /// Field values analyzed.
     pub analyzed_rows: usize,
     /// Field values read from the Arrow column.
@@ -44,6 +46,28 @@ pub struct Observations {
     pub length_reads: usize,
     /// Detached index ranges opened or read during evaluation.
     pub range_reads: usize,
+    /// History `RegionDir` pages verified.
+    pub history_dir_pages: usize,
+    /// History `NodeIntervals` pages verified.
+    pub history_node_pages: usize,
+    /// History `OrderedEndpoints` pages verified.
+    pub history_endpoint_pages: usize,
+    /// History `SlotOccSpans` pages verified.
+    pub history_slot_pages: usize,
+    /// History `SlotOccurrences` pages verified.
+    pub history_occ_pages: usize,
+    /// History `RoleDir` and `RoleBytes` page reads verified.
+    pub history_role_pages: usize,
+    /// History `Canonical` occurrence pages verified.
+    pub history_canonical_pages: usize,
+    /// Per-region `ReopenedTextIndex` opens performed during history search.
+    pub history_text_index_opens: usize,
+    /// Matching history slot occurrence expansions performed.
+    pub history_slot_expansions: usize,
+    /// Eligible history occurrences expanded before reduction.
+    pub history_occurrences_expanded: usize,
+    /// Lazy single-part or canonical excerpt reads performed for winners.
+    pub history_excerpt_reads: usize,
     /// Matching rows scored.
     pub scored_candidates: usize,
     /// Dictionary terms selected by pattern expansion.

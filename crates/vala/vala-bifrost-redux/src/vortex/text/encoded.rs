@@ -15,10 +15,10 @@ use super::analyzer::{ANALYZER_PROFILE, Tokenizer, verify_profile};
 use super::column::TextColumn;
 use super::error::{SearchError, coordinate};
 use super::format::{
-    BLOCK_CRC_BYTES, COVERAGE_COMPLETE, FIXED_HEADER_BYTES, INDEX_MAGIC, INDEX_VERSION,
-    MAX_ANALYZER_REVISION_BYTES, SECTION_COUNT, SECTION_DIR_BYTES, TextIndexHeader,
-    TextIndexRanges, TextSection, encode_u32_varint, paged_section_len, read_u32,
-    section_block_crc32c, varint_len, width_for_max, write_packed_uint,
+    BLOCK_CRC_BYTES, COVERAGE_COMPLETE, DICT_PAGE_TERMS, FIXED_HEADER_BYTES, INDEX_MAGIC,
+    INDEX_VERSION, MAX_ANALYZER_REVISION_BYTES, SECTION_COUNT, SECTION_DIR_BYTES, TextIndexHeader,
+    TextIndexRanges, TextSection, dictionary_page_crc32c, encode_u32_varint, paged_section_len,
+    read_u32, section_block_crc32c, varint_len, width_for_max, write_packed_uint,
 };
 #[cfg(test)]
 use super::format::{DictionaryView, PositionsView, decode_ids_block, decode_u32_varint};
@@ -170,6 +170,7 @@ impl EncodedTextIndex {
                 row: coordinate(row, "rows")?,
             };
             let length = tokenizer.analyze(text, &mut collector, work)?;
+            work.record(|probe| &mut probe.analyzed_tokens, length as usize);
             max_doc_length = max_doc_length.max(length);
             lengths.push(length, work)?;
             nulls.push(false, work)?;
@@ -562,9 +563,11 @@ fn measure_layout(
     let dict_len = if terms == 0 {
         0
     } else {
+        let dict_pages = terms.div_ceil(DICT_PAGE_TERMS);
         4_usize
             .checked_add((3 * terms + 2) * 4)
             .and_then(|v| v.checked_add(dict_bytes_len))
+            .and_then(|v| v.checked_add(dict_pages * BLOCK_CRC_BYTES))
             .ok_or_else(|| SearchError::invalid("dictionary section exceeds usize"))?
     };
     let ids_len = ids_bytes_len;
@@ -747,6 +750,17 @@ fn write_archive(
         2 * terms + 1 + term_idx,
         coordinate(ids_bytes_cursor, "ids offset")?,
     );
+    let dict_pages = terms.div_ceil(DICT_PAGE_TERMS);
+    let dict_bytes_end = out.len();
+    for page_idx in 0..dict_pages {
+        let crc = dictionary_page_crc32c(
+            &out[tables_start..dict_bytes_start],
+            &out[dict_bytes_start..dict_bytes_end],
+            terms,
+            page_idx,
+        )?;
+        out.extend_from_slice(&crc.to_le_bytes(), work)?;
+    }
 
     work.check()?;
     // 6. Ids section (length-prefixed BLOCK-sized delta-varint blocks + CRC32C).

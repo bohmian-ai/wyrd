@@ -35,13 +35,6 @@ use super::stats::FieldStats;
 use super::work::{ChargeKind, Charged, TextWork, WorkUnit};
 
 /// One matching slot produced by [`ReopenedTextIndex::evaluate_sparse`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by sibling crate::vortex history readers"
-    )
-)]
 #[derive(Debug, Clone, PartialEq)]
 pub(in crate::vortex) struct SparseSlotMatch {
     /// Matching slot/row ID in `0..row_count`, in strictly ascending order.
@@ -57,40 +50,47 @@ pub(in crate::vortex) struct SparseSlotMatch {
 ///
 /// Holds its buffer against [`ChargeKind::Output`] until dropped, so peak
 /// output memory scales with matching eligible slots rather than `row_count`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by sibling crate::vortex history readers"
-    )
-)]
 #[derive(Debug)]
 pub(in crate::vortex) struct SparseMatches {
     /// Matching eligible slots in strictly ascending `slot` order.
     hits: Charged<SparseSlotMatch>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by sibling crate::vortex history readers"
-    )
-)]
 impl SparseMatches {
     /// Returns the number of matching eligible slots.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by sibling crate::vortex history readers"
+        )
+    )]
     #[must_use]
     pub(in crate::vortex) fn len(&self) -> usize {
         self.hits.len()
     }
 
     /// Returns `true` when zero eligible slots matched.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by sibling crate::vortex history readers"
+        )
+    )]
     #[must_use]
     pub(in crate::vortex) fn is_empty(&self) -> bool {
         self.hits.is_empty()
     }
 
     /// Borrows the matching slots in ascending `slot` order.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed by sibling crate::vortex history readers"
+        )
+    )]
     #[must_use]
     pub(in crate::vortex) fn as_slice(&self) -> &[SparseSlotMatch] {
         &self.hits
@@ -522,20 +522,13 @@ impl<'a> ReopenedTextIndex<'a> {
     /// malformed consumed ranges or coordinates, [`SearchError::Resource`] when
     /// scratch or output admission is refused, work interruptions, and any
     /// error returned by `eligible`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed by sibling crate::vortex history readers"
-        )
-    )]
     pub(in crate::vortex) fn evaluate_sparse(
         &self,
         query: &PreparedText,
         stats: Option<&FieldStats>,
         need_evidence: bool,
         work: &mut TextWork,
-        mut eligible: impl FnMut(u32) -> Result<bool, SearchError>,
+        mut eligible: impl FnMut(u32, &mut TextWork) -> Result<bool, SearchError>,
     ) -> Result<SparseMatches, SearchError> {
         let query = &query.query;
         verify_profile()?;
@@ -607,7 +600,7 @@ impl<'a> ReopenedTextIndex<'a> {
                 continue;
             }
             if row_refs.is_empty() {
-                if !eligible(row)? {
+                if !eligible(row, work)? {
                     continue;
                 }
                 let score = if stats.is_some() {
@@ -945,10 +938,10 @@ impl<'a, 'q> RowEvalCtx<'a, 'q> {
         row_refs: &[PostingRef<'a>],
         work: &mut TextWork,
     ) -> Result<(bool, Option<f64>), SearchError> {
-        self.evaluate_present_row_admitted(row, row_refs, work, |_| Ok(true))
+        self.evaluate_present_row_admitted(row, row_refs, work, &mut |_, _| Ok(true))
     }
 
-    /// Evaluates one non-null row using `row_refs`, invoking `eligible(row)` at
+    /// Evaluates one non-null row using `row_refs`, invoking `eligible(row, work)` at
     /// most once before opening or reading `Positions`, `Lengths`,
     /// `Frequencies`, or consulting `FieldStats`.
     ///
@@ -961,7 +954,7 @@ impl<'a, 'q> RowEvalCtx<'a, 'q> {
         row: u32,
         row_refs: &[PostingRef<'a>],
         work: &mut TextWork,
-        mut eligible: impl FnMut(u32) -> Result<bool, SearchError>,
+        eligible: &mut impl FnMut(u32, &mut TextWork) -> Result<bool, SearchError>,
     ) -> Result<(bool, Option<f64>), SearchError> {
         self.row_groups.clear();
         self.row_hits.clear();
@@ -980,11 +973,11 @@ impl<'a, 'q> RowEvalCtx<'a, 'q> {
         }
 
         let mut cached_eligible: Option<bool> = None;
-        let mut check_eligible = || -> Result<bool, SearchError> {
+        let mut check_eligible = |work: &mut TextWork| -> Result<bool, SearchError> {
             if let Some(decision) = cached_eligible {
                 return Ok(decision);
             }
-            let decision = eligible(row)?;
+            let decision = eligible(row, work)?;
             cached_eligible = Some(decision);
             Ok(decision)
         };
@@ -1000,7 +993,7 @@ impl<'a, 'q> RowEvalCtx<'a, 'q> {
                     if !all_present {
                         continue;
                     }
-                    if !check_eligible()? {
+                    if !check_eligible(work)? {
                         return Ok((false, None));
                     }
                     let pos_view = self.sections.open_positions(work)?;

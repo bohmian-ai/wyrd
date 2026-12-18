@@ -33,6 +33,11 @@ mod json;
 mod native;
 mod occurrences;
 mod plan;
+pub mod postings;
+#[cfg(test)]
+mod postings_acceptance;
+mod postings_encode;
+mod postings_search;
 mod region;
 pub mod search;
 #[cfg(test)]
@@ -57,6 +62,9 @@ pub use archive::{EncodedHistory, ReopenedHistory, ReopenedOccurrences, Unrelate
 pub use binding::{FieldBinding, HistoryBinding, HistoryShape, LogicalField};
 pub use format::{DecodedRegion, RegionOccurrences, RegionSection, ReopenedRegion};
 pub use occurrences::{Occurrence, Occurrences};
+pub use postings::{
+    EncodedHistoryText, HistoryTextRanges, HistoryTextSection, ReopenedHistoryTextIndex,
+};
 use region::{Row, Store};
 use work::{Charge, TrackedVec};
 pub use work::{HistoryWork, Observations};

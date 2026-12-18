@@ -628,6 +628,60 @@ impl<'a> TextIndexRanges<'a> {
     }
 }
 
+/// Number of terms grouped into each CRC32C-verified dictionary page.
+pub(super) const DICT_PAGE_TERMS: usize = 64;
+
+/// Computes the domain-separated CRC32C for dictionary page `page_idx` (`DICT_PAGE_TERMS` terms).
+///
+/// Covers `key_ends[lo..hi]`, `term_entry_starts[lo..=hi]`, `ids_term_offsets[lo..=hi]`, and
+/// `dict_bytes[key_start..key_end]`.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if any table slot or key span lies out of bounds.
+pub(super) fn dictionary_page_crc32c(
+    tables: &[u8],
+    dict_bytes: &[u8],
+    terms: usize,
+    page_idx: usize,
+) -> Result<u32, SearchError> {
+    let lo = page_idx
+        .checked_mul(DICT_PAGE_TERMS)
+        .ok_or_else(|| SearchError::corrupt("dictionary page index overflows"))?;
+    if lo >= terms {
+        return Err(SearchError::corrupt("dictionary page index out of bounds"));
+    }
+    let hi = (lo + DICT_PAGE_TERMS).min(terms);
+    let key_start = if lo == 0 {
+        0
+    } else {
+        read_u32(tables, (lo - 1) * 4, "dictionary page key start")? as usize
+    };
+    let key_end = read_u32(tables, (hi - 1) * 4, "dictionary page key end")? as usize;
+    if key_start > key_end || key_end > dict_bytes.len() {
+        return Err(SearchError::corrupt(
+            "dictionary page key span out of bounds",
+        ));
+    }
+    let key_ends_bytes = tables
+        .get(lo * 4..hi * 4)
+        .ok_or_else(|| SearchError::corrupt("dictionary page key_ends out of bounds"))?;
+    let entry_starts_bytes = tables
+        .get((terms + lo) * 4..(terms + hi + 1) * 4)
+        .ok_or_else(|| SearchError::corrupt("dictionary page term_entry_starts out of bounds"))?;
+    let ids_offs_bytes = tables
+        .get((2 * terms + 1 + lo) * 4..(2 * terms + 1 + hi + 1) * 4)
+        .ok_or_else(|| SearchError::corrupt("dictionary page ids_term_offsets out of bounds"))?;
+    let mut crc = crc32c::crc32c(&[b'W', b'T', b'D', TextSection::Dictionary as u8]);
+    let page_u32 = u32::try_from(page_idx)
+        .map_err(|_| SearchError::corrupt("dictionary page index exceeds u32"))?;
+    crc = crc32c::crc32c_append(crc, &page_u32.to_le_bytes());
+    crc = crc32c::crc32c_append(crc, key_ends_bytes);
+    crc = crc32c::crc32c_append(crc, entry_starts_bytes);
+    crc = crc32c::crc32c_append(crc, ids_offs_bytes);
+    Ok(crc32c::crc32c_append(crc, &dict_bytes[key_start..key_end]))
+}
+
 /// Validated zero-allocation view over [`TextSection::Dictionary`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DictionaryView<'a> {
@@ -641,6 +695,8 @@ pub(super) struct DictionaryView<'a> {
     tables: &'a [u8],
     /// Concatenated UTF-8 dictionary key bytes.
     dict_bytes: &'a [u8],
+    /// Per-page trailing CRC32C trailers (`terms.div_ceil(DICT_PAGE_TERMS) * 4` bytes).
+    page_crcs: &'a [u8],
 }
 
 impl<'a> DictionaryView<'a> {
@@ -668,6 +724,7 @@ impl<'a> DictionaryView<'a> {
                 ids_len: 0,
                 tables: &[],
                 dict_bytes: &[],
+                page_crcs: &[],
             });
         }
         let terms = term_count as usize;
@@ -685,8 +742,15 @@ impl<'a> DictionaryView<'a> {
             return Err(SearchError::corrupt("dictionary header is truncated"));
         }
         let dict_bytes_len = read_u32(bytes, 0, "dictionary bytes len")? as usize;
-        let expected_len = tables_end
+        let pages = terms.div_ceil(DICT_PAGE_TERMS);
+        let crcs_len = pages
+            .checked_mul(4)
+            .ok_or_else(|| SearchError::corrupt("dictionary crcs size overflows"))?;
+        let dict_bytes_end = tables_end
             .checked_add(dict_bytes_len)
+            .ok_or_else(|| SearchError::corrupt("dictionary bytes end overflows"))?;
+        let expected_len = dict_bytes_end
+            .checked_add(crcs_len)
             .ok_or_else(|| SearchError::corrupt("dictionary total length overflows"))?;
         if bytes.len() != expected_len {
             return Err(SearchError::corrupt(format!(
@@ -699,7 +763,8 @@ impl<'a> DictionaryView<'a> {
             posting_count,
             ids_len,
             tables: &bytes[4..tables_end],
-            dict_bytes: &bytes[tables_end..],
+            dict_bytes: &bytes[tables_end..dict_bytes_end],
+            page_crcs: &bytes[dict_bytes_end..],
         };
         if view.table_u32(terms)? != 0 || view.table_u32(terms + terms)? != posting_count {
             return Err(SearchError::corrupt(
@@ -718,6 +783,27 @@ impl<'a> DictionaryView<'a> {
             ));
         }
         Ok(view)
+    }
+
+    /// Lazily verifies the domain-separated CRC32C of dictionary page `page_idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if any table slot, key span, or stored page CRC32C mismatches.
+    fn verify_page(&self, page_idx: usize) -> Result<(), SearchError> {
+        let computed = dictionary_page_crc32c(
+            self.tables,
+            self.dict_bytes,
+            self.term_count as usize,
+            page_idx,
+        )?;
+        let stored = read_u32(self.page_crcs, page_idx * 4, "dictionary page crc32c")?;
+        if computed != stored {
+            return Err(SearchError::corrupt(format!(
+                "dictionary page {page_idx} crc32c mismatch"
+            )));
+        }
+        Ok(())
     }
 
     /// Reads one `u32` slot from the packed offset tables.
@@ -739,12 +825,13 @@ impl<'a> DictionaryView<'a> {
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] when `id` or its key span is out of
-    /// bounds or the stored bytes are not valid UTF-8.
+    /// bounds, its page CRC32C fails, or the stored bytes are not valid UTF-8.
     pub(super) fn term_key(&self, id: u32) -> Result<&'a [u8], SearchError> {
         let idx = id as usize;
         if idx >= self.term_count as usize {
             return Err(SearchError::corrupt("dictionary term id out of bounds"));
         }
+        self.verify_page(idx / DICT_PAGE_TERMS)?;
         let start = if idx == 0 {
             0
         } else {
@@ -883,6 +970,7 @@ impl<'a> DictionaryView<'a> {
         if idx >= self.term_count as usize {
             return Err(SearchError::corrupt("dictionary term id out of bounds"));
         }
+        self.verify_page(idx / DICT_PAGE_TERMS)?;
         let base = self.term_count as usize;
         let start = self.table_u32(base + idx)?;
         let end = self.table_u32(base + idx + 1)?;
@@ -904,6 +992,7 @@ impl<'a> DictionaryView<'a> {
         if idx >= self.term_count as usize {
             return Err(SearchError::corrupt("dictionary term id out of bounds"));
         }
+        self.verify_page(idx / DICT_PAGE_TERMS)?;
         let base = 2 * (self.term_count as usize) + 1;
         let start = self.table_u32(base + idx)? as usize;
         let end = self.table_u32(base + idx + 1)? as usize;

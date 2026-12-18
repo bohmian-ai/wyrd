@@ -1108,7 +1108,9 @@ fn detached_open_and_sparse_evaluation_complexity_controls() {
         let score_calls = count_scores_for_test(|| {
             out = Some(
                 large_reopened
-                    .evaluate_sparse(&absent_q, stats_opt, need_evidence, &mut work, |_| Ok(true))
+                    .evaluate_sparse(&absent_q, stats_opt, need_evidence, &mut work, |_, _| {
+                        Ok(true)
+                    })
                     .expect("sparse missing"),
             );
         });
@@ -1172,7 +1174,7 @@ fn detached_open_and_sparse_evaluation_complexity_controls() {
                     stats_opt,
                     need_evidence,
                     &mut sparse_work,
-                    |_| Ok(true),
+                    |_, _| Ok(true),
                 )
                 .expect("sparse");
             let p = sparse_work.observations().expect("sparse probe");
@@ -1305,7 +1307,7 @@ fn detached_open_and_sparse_evaluation_complexity_controls() {
         let bound = BatchText::bind(&mixed, "detail", pred.clone(), &mut work).expect("bind");
         let exact = bound.exact(stats_opt, &mut work).expect("exact");
         let sparse = mixed_reopened
-            .evaluate_sparse(&prep, stats_opt, true, &mut work, |_| Ok(true))
+            .evaluate_sparse(&prep, stats_opt, true, &mut work, |_, _| Ok(true))
             .expect("sparse");
 
         let expected_slots: Vec<u32> = exact
@@ -1363,9 +1365,13 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     let score_calls = count_scores_for_test(|| {
         sparse = Some(
             reopened
-                .evaluate_sparse(&any_q, Some(&alpha_only_stats), true, &mut work, |slot| {
-                    Ok(slot == 0)
-                })
+                .evaluate_sparse(
+                    &any_q,
+                    Some(&alpha_only_stats),
+                    true,
+                    &mut work,
+                    |slot, _| Ok(slot == 0),
+                )
                 .expect("deferred stats sparse"),
         );
     });
@@ -1401,9 +1407,13 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     let before_missing_stats = work.held_bytes();
     for eligible_slot in [1u32, 3u32] {
         assert!(matches!(
-            reopened.evaluate_sparse(&any_q, Some(&alpha_only_stats), true, &mut work, |slot| {
-                Ok(slot == 0 || slot == eligible_slot)
-            }),
+            reopened.evaluate_sparse(
+                &any_q,
+                Some(&alpha_only_stats),
+                true,
+                &mut work,
+                |slot, _| { Ok(slot == 0 || slot == eligible_slot) }
+            ),
             Err(SearchError::Invalid { .. })
         ));
         assert_eq!(work.held_bytes(), before_missing_stats);
@@ -1424,16 +1434,22 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     ] {
         let q = PreparedText::prepare(pred, true, &mut work).expect("prep");
         let empty = no_opt_reopened
-            .evaluate_sparse(&q, Some(&alpha_only_stats), true, &mut work, |_| Ok(false))
+            .evaluate_sparse(&q, Some(&alpha_only_stats), true, &mut work, |_, _| {
+                Ok(false)
+            })
             .expect("all excluded returns empty without optional sections");
         assert!(empty.is_empty());
         drop((empty, q));
     }
     // Positive control: when an eligible slot matches, missing optional sections fail Corrupt.
     assert!(matches!(
-        no_opt_reopened.evaluate_sparse(&any_q, Some(&alpha_only_stats), true, &mut work, |slot| {
-            Ok(slot == 0)
-        }),
+        no_opt_reopened.evaluate_sparse(
+            &any_q,
+            Some(&alpha_only_stats),
+            true,
+            &mut work,
+            |slot, _| { Ok(slot == 0) }
+        ),
         Err(SearchError::Corrupt { .. })
     ));
     drop(any_q);
@@ -1452,7 +1468,7 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
         ReopenedTextIndex::open_archive(&bad_pos_bytes, &mut work).expect("open bad pos");
     let ab_q = PreparedText::prepare(Phrase("a b"), false, &mut work).expect("ab q");
     assert!(matches!(
-        bad_pos_reopened.evaluate_sparse(&ab_q, None, false, &mut work, |_| Ok(true)),
+        bad_pos_reopened.evaluate_sparse(&ab_q, None, false, &mut work, |_, _| Ok(true)),
         Err(SearchError::Corrupt { .. })
     ));
     drop(ab_q);
@@ -1466,7 +1482,7 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     )
     .expect("or q");
     let ok_only_c = bad_pos_reopened
-        .evaluate_sparse(&or_q, None, false, &mut work, |slot| Ok(slot == 1))
+        .evaluate_sparse(&or_q, None, false, &mut work, |slot, _| Ok(slot == 1))
         .expect("ineligible bad pos skipped");
     assert_eq!(ok_only_c.len(), 1);
     assert_eq!(ok_only_c[0].slot, 1);
@@ -1501,12 +1517,12 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
         ReopenedTextIndex::open_archive(&bad_ids_bytes, &mut work).expect("open bad ids");
     let bad_q = PreparedText::prepare(Token("alphabad"), false, &mut work).expect("bad q");
     assert!(matches!(
-        bad_ids_reopened.evaluate_sparse(&bad_q, None, false, &mut work, |_| Ok(true)),
+        bad_ids_reopened.evaluate_sparse(&bad_q, None, false, &mut work, |_, _| Ok(true)),
         Err(SearchError::Corrupt { .. })
     ));
     let ok_q = PreparedText::prepare(Token("zebraok"), false, &mut work).expect("ok q");
     let ok_matches = bad_ids_reopened
-        .evaluate_sparse(&ok_q, None, false, &mut work, |_| Ok(true))
+        .evaluate_sparse(&ok_q, None, false, &mut work, |_, _| Ok(true))
         .expect("unrelated intact term stays selective");
     assert_eq!(ok_matches.len(), 1);
     assert_eq!(ok_matches[0].slot, 2);
@@ -1552,13 +1568,14 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     let reopened_len_p0 =
         ReopenedTextIndex::open_archive(&bad_len_p0, &mut work).expect("open bad len p0");
     let p1_res = reopened_len_p0
-        .evaluate_sparse(&p1_q, Some(&paged_stats), false, &mut work, |_| Ok(true))
+        .evaluate_sparse(&p1_q, Some(&paged_stats), false, &mut work, |_, _| Ok(true))
         .expect("untouched lengths page 1 stays selective");
     assert_eq!(p1_res.len(), 1);
     assert_eq!(p1_res[0].slot, 150);
     drop(p1_res);
     assert!(matches!(
-        reopened_len_p0.evaluate_sparse(&p0_q, Some(&paged_stats), false, &mut work, |_| Ok(true)),
+        reopened_len_p0
+            .evaluate_sparse(&p0_q, Some(&paged_stats), false, &mut work, |_, _| Ok(true)),
         Err(SearchError::Corrupt { .. })
     ));
 
@@ -1569,13 +1586,13 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     let reopened_freq_p1 =
         ReopenedTextIndex::open_archive(&bad_freq_p1, &mut work).expect("open bad freq p1");
     let p0_res = reopened_freq_p1
-        .evaluate_sparse(&p0_q, Some(&paged_stats), false, &mut work, |_| Ok(true))
+        .evaluate_sparse(&p0_q, Some(&paged_stats), false, &mut work, |_, _| Ok(true))
         .expect("untouched frequencies page 0 stays selective");
     assert_eq!(p0_res.len(), 1);
     assert_eq!(p0_res[0].slot, 0);
     drop(p0_res);
     assert!(matches!(
-        reopened_freq_p1.evaluate_sparse(&tail_q, Some(&paged_stats), false, &mut work, |_| {
+        reopened_freq_p1.evaluate_sparse(&tail_q, Some(&paged_stats), false, &mut work, |_, _| {
             Ok(true)
         }),
         Err(SearchError::Corrupt { .. })
@@ -1589,11 +1606,11 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     let reopened_pos_tampered =
         ReopenedTextIndex::open_archive(&bad_tail_pos, &mut work).expect("open bad tail pos");
     let p0_ev = reopened_pos_tampered
-        .evaluate_sparse(&p0_q, None, true, &mut work, |_| Ok(true))
+        .evaluate_sparse(&p0_q, None, true, &mut work, |_, _| Ok(true))
         .expect("unrelated positions entry stays intact");
     assert_eq!(p0_ev.len(), 1);
     assert!(matches!(
-        reopened_pos_tampered.evaluate_sparse(&tail_q, None, true, &mut work, |_| Ok(true)),
+        reopened_pos_tampered.evaluate_sparse(&tail_q, None, true, &mut work, |_, _| Ok(true)),
         Err(SearchError::Corrupt { .. })
     ));
     drop((p0_ev, tail_q, p0_q, p1_q));
@@ -1623,10 +1640,21 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
     oversized_ids[0] = 0x81;
     oversized_ids[1] = 0x05;
     let mut patched_dict = single_ranges.dictionary.to_vec();
-    // Dictionary layout: dict_bytes_len (4) | key_ends (4) | entry_starts (8) | ids_offsets (8)
+    // Dictionary layout: dict_bytes_len (4) | key_ends (4) | entry_starts (8) | ids_offsets (8) | key_bytes | page_crcs (4)
     // ids_term_offsets[1] is at byte offset 4 + 4 + 8 + 4 = 20.
     let len_u32 = u32::try_from(oversized_ids.len()).expect("u32 len");
     patched_dict[20..24].copy_from_slice(&len_u32.to_le_bytes());
+    let dict_bytes_len = u32::from_le_bytes(patched_dict[0..4].try_into().unwrap()) as usize;
+    let tables_end = 4 + (3 + 2) * 4;
+    let crc = crate::vortex::text::format::dictionary_page_crc32c(
+        &patched_dict[4..tables_end],
+        &patched_dict[tables_end..tables_end + dict_bytes_len],
+        1,
+        0,
+    )
+    .expect("crc");
+    patched_dict[tables_end + dict_bytes_len..tables_end + dict_bytes_len + 4]
+        .copy_from_slice(&crc.to_le_bytes());
     let oversized_ids_ranges = single_ranges
         .with_dictionary(&patched_dict)
         .with_ids(&oversized_ids);
@@ -1634,7 +1662,7 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
         ReopenedTextIndex::open(oversized_ids_ranges, &mut work).expect("open oversized ids");
     let solo_q = PreparedText::prepare(Token("solo"), false, &mut work).expect("solo q");
     assert!(matches!(
-        reopened_oversized_ids.evaluate_sparse(&solo_q, None, false, &mut work, |_| Ok(true)),
+        reopened_oversized_ids.evaluate_sparse(&solo_q, None, false, &mut work, |_, _| Ok(true)),
         Err(SearchError::Corrupt { .. })
     ));
     drop((solo_q, single_encoded));
@@ -1660,7 +1688,7 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
             Some(&dense_stats),
             false,
             &mut refuse_work,
-            |_| Ok(true),
+            |_, _| Ok(true),
         )
         .expect("measure peak");
     let peak = refuse_work.observations().expect("peak").peak_bytes;
@@ -1677,7 +1705,7 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
             Some(&dense_stats),
             false,
             &mut tight_work,
-            |_| { Ok(true) }
+            |_, _| { Ok(true) }
         ),
         Err(SearchError::Resource { .. })
     ));
@@ -1691,7 +1719,7 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
             Some(&dense_stats),
             false,
             &mut refuse_work,
-            |_| { Ok(true) }
+            |_, _| { Ok(true) }
         ),
         Err(SearchError::Resource { .. })
     ));
@@ -1715,7 +1743,7 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
             let before = w.held_bytes();
             interrupt(&mut w, unit, deadline);
             let res = reopened
-                .evaluate_sparse(&q, stats_opt, false, &mut w, |_| Ok(true))
+                .evaluate_sparse(&q, stats_opt, false, &mut w, |_, _| Ok(true))
                 .map(|m| m.len());
             stopped(res, &w, before, unit, limit, deadline);
             drop(q);

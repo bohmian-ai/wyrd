@@ -23,8 +23,14 @@ fn dictionary_key_bounds(encoded: &EncodedTextIndex) -> (usize, usize) {
     let dict_range = encoded
         .section_range(TextSection::Dictionary)
         .expect("dictionary range");
+    let raw = encoded.as_bytes();
+    let dict_bytes_len = u32::from_le_bytes(
+        raw[dict_range.start..dict_range.start + 4]
+            .try_into()
+            .expect("dict len"),
+    ) as usize;
     let key_bytes_start = dict_range.start + 4 + (3 * terms + 2) * 4;
-    (key_bytes_start, dict_range.end)
+    (key_bytes_start, key_bytes_start + dict_bytes_len)
 }
 
 /// Clones `raw_bytes` and mutates the dictionary key slice `[start..end]`.
@@ -582,4 +588,52 @@ fn detached_prefix_expansion_enforces_terms_work_bound() {
     assert_eq!(exact_count, 100);
     drop((narrowed_q, bound, exact));
     assert_eq!(recovery.held_bytes(), 0);
+}
+
+/// Flips one bit in a dictionary page key and verifies lazy per-page CRC32C fails
+/// [`SearchError::Corrupt`] on the damaged page while leaving higher pages isolated.
+///
+/// # Panics
+///
+/// Panics if tampering succeeds, leaks held bytes, or breaks untouched page isolation.
+#[test]
+fn detached_dictionary_page_crc32c_detects_bitflip_and_isolates_pages() {
+    let mut work = TextWork::observed(32 << 20);
+    // Build > 192 distinct terms (4 dictionary pages of 64 terms: 0..64, 64..128, 128..192, 192..220).
+    let mut owned_terms: Vec<String> = Vec::with_capacity(220);
+    owned_terms.push("alpha".to_owned());
+    for i in 1..220 {
+        owned_terms.push(format!("k{i:04}"));
+    }
+    let refs: Vec<Option<&str>> = owned_terms.iter().map(|s| Some(s.as_str())).collect();
+    let batch = custom(&refs);
+    let encoded = EncodedTextIndex::encode(&batch, "detail", 41, &mut work).expect("encode");
+    let key_bounds = dictionary_key_bounds(&encoded);
+    let raw = encoded.into_raw_bytes();
+
+    // Flip 1 bit in "alpha" (page 0: 'a' -> 'c', making "alphc" valid UTF-8 and still < "k0001")!
+    let mut bad_p0 = raw.clone();
+    let alpha_pos = bad_p0[key_bounds.0..key_bounds.1]
+        .windows(5)
+        .position(|w| w == b"alpha")
+        .expect("alpha key bytes");
+    bad_p0[key_bounds.0 + alpha_pos + 4] ^= 0x02;
+
+    let reopened =
+        ReopenedTextIndex::open_archive(&bad_p0, &mut work).expect("O(1) open ignores key bytes");
+    let q_alpha = PreparedText::prepare(Token("alpha"), false, &mut work).expect("prep alpha");
+    assert!(matches!(
+        reopened.evaluate_sparse(&q_alpha, None, false, &mut work, |_, _| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+
+    // Querying a term on untouched pages 2..3 ("k0195") does not touch page 0 and succeeds cleanly.
+    let q_high = PreparedText::prepare(Token("k0195"), false, &mut work).expect("prep k0195");
+    let ok = reopened
+        .evaluate_sparse(&q_high, None, false, &mut work, |_, _| Ok(true))
+        .expect("untouched dictionary pages remain isolated");
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0].slot, 195);
+    drop((ok, q_alpha, q_high));
+    assert_eq!(work.held_bytes(), 0);
 }

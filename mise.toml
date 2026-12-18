@@ -377,8 +377,8 @@ run = "pnpm exec vitest run tests/unit/bifrost-query.test.ts"
 
 [tasks."test:bifrost:integration:redux:inner"]
 hide = true
-description = "Run the complete vala-bifrost-redux tier-2 suite; its manifest owns the test-only features."
-run = "cargo nextest run --locked -p vala-bifrost-redux --run-ignored=all"
+description = "Run the complete vala-bifrost-redux tier-2 suite with explicit test/bench support features."
+run = "cargo nextest run --locked -p vala-bifrost-redux --features test-support,bench-support --run-ignored=all"
 
 [tasks."test:bifrost:integration:redux"]
 description = "Run the complete vala-bifrost-redux tier-2 suite."

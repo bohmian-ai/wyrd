@@ -10064,7 +10064,6 @@ dependencies = [
  "ulid",
  "url",
  "uuid",
- "vala-bifrost-redux",
  "vala-sql",
  "vortex",
  "vortex-datafusion",

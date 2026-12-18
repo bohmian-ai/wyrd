@@ -11,7 +11,7 @@ use super::distinct::{
     init_distinct_accumulator_in_place,
 };
 use super::key::route_and_full;
-use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
+use super::topk::{CANCEL_POLL_INTERVAL, CancelPoll, check_cancel};
 use super::{DistinctDesc, KeyHash, RecordDesc, fold_record};
 
 /// Default phase-1 table size (`512 KiB`) on the reference machine or when L2
@@ -943,8 +943,6 @@ pub(crate) struct T1View<'a> {
     pub(super) side_words: &'a [u64],
     pool_words: &'a [u64],
     opened: u32,
-    #[cfg(test)]
-    view_trip_after_polls: Option<usize>,
 }
 
 impl<'a> T1View<'a> {
@@ -984,55 +982,34 @@ impl<'a> T1View<'a> {
             side_words,
             pool_words,
             opened: state.opened,
-            #[cfg(test)]
-            view_trip_after_polls: None,
         })
     }
 
-    /// Polls `cancel` during partition view traversal, tripping optional test
-    /// cancellation after `view_trip_after_polls` polls.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
-    fn poll_view_cancel(
-        &self,
-        cancel: &CancellationToken,
-        polls: &mut usize,
-    ) -> DataFusionResult<()> {
-        let _ = polls;
-        #[cfg(test)]
-        {
-            *polls += 1;
-            if let Some(target) = self.view_trip_after_polls
-                && *polls >= target
-            {
-                cancel.cancel();
-            }
-        }
-        check_cancel(cancel)
-    }
-
     /// Visits every buffered pool block and live table record belonging to
-    /// `partition` without copying or heap allocation, polling `cancel` at
-    /// block transitions and within every [`CANCEL_POLL_INTERVAL`] scanned slots.
+    /// `partition` without copying or heap allocation, polling `poll` on entry,
+    /// at block transitions, and every [`CANCEL_POLL_INTERVAL`] scanned slots.
+    /// Each block charges its record capacity and each slot chunk its slot
+    /// count, so a caller-owned `poll` persisted across consecutive walks
+    /// reaches its full token check after the same work however it is split.
     /// Each live slot is visited once: flush-capable pushes list a slot only
     /// when it first opens (only a partial no-flush drain can relist one).
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Execution`] if `cancel` triggers or
-    /// propagates any error returned by `visitor`.
+    /// Returns [`DataFusionError::Execution`] if `poll` observes cancellation
+    /// and propagates any error returned by `visitor`.
     pub(crate) fn visit_partition(
         &self,
         partition: u32,
-        cancel: &CancellationToken,
+        poll: &mut CancelPoll<'_>,
         visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
     ) -> DataFusionResult<()> {
-        let mut polls = 0_usize;
-        self.poll_view_cancel(cancel, &mut polls)?;
-        let mut poll = || self.poll_view_cancel(cancel, &mut polls);
-        if self.visit_chain(partition, &mut poll, visitor)?.is_break() {
+        poll.poll_now()?;
+        let block_recs = self.geo.block_recs;
+        if self
+            .visit_chain(partition, &mut || poll.charge(block_recs), visitor)?
+            .is_break()
+        {
             return Ok(());
         }
         if partition as usize >= self.geo.parts {
@@ -1048,7 +1025,7 @@ impl<'a> T1View<'a> {
         };
         for idx in 0..total {
             if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                poll()?;
+                poll.charge(CANCEL_POLL_INTERVAL.min(total - idx))?;
             }
             let slot = if use_list {
                 T1::read_u32(self.side_words, self.geo.cap / 2, idx) as usize
@@ -1108,20 +1085,20 @@ impl<'a> T1View<'a> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Counts live buffered + table records belonging to `partition` while
-    /// polling `cancel`.
+    /// Counts live buffered + table records belonging to `partition`, charging
+    /// the walk to the caller-owned `poll` as [`Self::visit_partition`] does.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    /// Returns [`DataFusionError::Execution`] if `poll` observes cancellation.
     pub(crate) fn partition_record_count(
         &self,
         partition: u32,
-        cancel: &CancellationToken,
+        poll: &mut CancelPoll<'_>,
     ) -> DataFusionResult<usize> {
         let mut total = 0_usize;
         let rw = self.desc.words();
-        self.visit_partition(partition, cancel, &mut |slice| {
+        self.visit_partition(partition, poll, &mut |slice| {
             total += slice.len() / rw;
             Ok(ControlFlow::Continue(()))
         })?;
@@ -1129,19 +1106,20 @@ impl<'a> T1View<'a> {
     }
 
     /// Counts `partition`'s pool-chain records (table slots excluded) from its
-    /// block links, polling `cancel` first and every [`CANCEL_POLL_INTERVAL`] links.
+    /// block links, polling `poll` first and charging every
+    /// [`CANCEL_POLL_INTERVAL`] links.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    /// Returns [`DataFusionError::Execution`] if `poll` observes cancellation.
     #[cfg(test)]
     pub(crate) fn chain_records(
         &self,
         partition: u32,
-        cancel: &CancellationToken,
+        poll: &mut CancelPoll<'_>,
     ) -> DataFusionResult<usize> {
-        let (p, mut polls) = (partition as usize, 0_usize);
-        self.poll_view_cancel(cancel, &mut polls)?;
+        let p = partition as usize;
+        poll.poll_now()?;
         if p >= self.geo.parts || self.first(p) == NO_BLOCK {
             return Ok(0);
         }
@@ -1150,7 +1128,7 @@ impl<'a> T1View<'a> {
             b = self.next(b as usize);
             full += 1;
             if full.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                self.poll_view_cancel(cancel, &mut polls)?;
+                poll.charge(CANCEL_POLL_INTERVAL)?;
             }
         }
         Ok(full * self.geo.block_recs + T1::unpack_head(self.head(p)).1 as usize)

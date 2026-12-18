@@ -24,7 +24,7 @@ use crate::oracle::engine::region::{
     GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm, TABLE_HDR_BYTES,
 };
 use crate::oracle::engine::t1::{MachineFacts, PARTITION_WIDE_MIN_BITS, T1, T1Plan};
-use crate::oracle::engine::topk::CancelFlag;
+use crate::oracle::engine::topk::{CancelFlag, CancelPoll};
 use crate::oracle::engine::{FoldDesc, SlotKind, fold_record};
 use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
 
@@ -1537,7 +1537,7 @@ fn grouped_live_slots_match_ungrouped_walk() -> DataFusionResult<()> {
                     Ok(ControlFlow::Continue(()))
                 };
                 store.visit_partition(p, &mut push)?;
-                view.visit_partition(p, live.token(), &mut push)?;
+                view.visit_partition(p, &mut CancelPoll::with_flag(&live, 0), &mut push)?;
                 recs.sort_unstable();
             }
             workers.push(WorkerPartitions::retain(

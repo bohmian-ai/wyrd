@@ -898,7 +898,14 @@ fn topk_sort_and_round2_cancel_poll_within_1024_comparisons() {
     assert_round2_replay_cancels(&pool);
 }
 
-fn make_distinct_sum_plan(pbits: u8, groups: usize, result: ResultForm) -> OwnerPlan {
+/// Builds a two-round distinct `SUM` [`OwnerPlan`] over `[group, arg, sum,
+/// flags]` pair records with `pbits` partition bits, `groups` estimated
+/// groups, and the requested `result` form.
+///
+/// # Panics
+///
+/// Panics if a record or fold descriptor is rejected.
+pub(super) fn make_distinct_sum_plan(pbits: u8, groups: usize, result: ResultForm) -> OwnerPlan {
     let pair = RecordDesc::try_new(2, 1, &[SlotKind::SumI64], None, false).expect("pair");
     let acc = RecordDesc::try_new(
         1,

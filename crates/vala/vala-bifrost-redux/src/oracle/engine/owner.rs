@@ -30,7 +30,7 @@ use super::t1::{
 };
 use super::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, CancelPoll, CountTopConfig, KeyTieCmp, OwnerHeader,
-    check_cancel, sort_count_topk, unpack_u32_pair,
+    sort_count_topk, unpack_u32_pair,
 };
 #[cfg(test)]
 use super::topk::{KeyTopConfig, sort_key_topk};
@@ -283,22 +283,8 @@ impl<'a> OwnerFold<'a> {
         region: OwnerRegion,
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
+        let cancel = CancelFlag::new(cancel);
         Self::try_open_with(plan, region, &[], None, false, false, cancel)
-    }
-
-    /// Opens a bounded one-round [`OwnerFold`] reusing a previously allocated
-    /// [`OwnerRegion`] whose table slice may retain stale non-zero state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] if `plan` is invalid, `cancel` is already
-    /// triggered, or initializing region structures fails.
-    fn try_open_reused(
-        plan: OwnerPlan,
-        region: OwnerRegion,
-        cancel: CancellationToken,
-    ) -> DataFusionResult<Self> {
-        Self::try_open_with(plan, region, &[], None, true, false, cancel)
     }
 
     /// Opens a bounded two-round [`OwnerFold`] binding an immutable caller-owned
@@ -318,6 +304,7 @@ impl<'a> OwnerFold<'a> {
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
         validate_schedule_parts(plan.pbits, schedule)?;
+        let cancel = CancelFlag::new(cancel);
         Self::try_open_with(plan, region, schedule, round2_spill, false, false, cancel)
     }
 
@@ -349,11 +336,13 @@ impl<'a> OwnerFold<'a> {
             ));
         }
         validate_schedule_parts(plan.pbits, schedule)?;
+        let cancel = CancelFlag::new(cancel);
         Self::try_open_with(plan, region, schedule, round2_spill, false, true, cancel)
     }
 
     /// Shared internal constructor binding `schedule` and `round2_spill` with
-    /// fixed cursor state only.
+    /// fixed cursor state only. Takes an already-built [`CancelFlag`] so
+    /// recovery attempts over one query share a single cancellation watcher.
     ///
     /// # Errors
     ///
@@ -366,10 +355,10 @@ impl<'a> OwnerFold<'a> {
         round2_spill: Option<&'a mut dyn Round2Spill>,
         table_dirty: bool,
         group_colocated: bool,
-        cancel: CancellationToken,
+        cancel: CancelFlag,
     ) -> DataFusionResult<Self> {
         plan.validate()?;
-        check_cancel(&cancel)?;
+        cancel.check_boundary()?;
         let layout = *region.layout();
         let n_u32 = match plan.result {
             ResultForm::CountTopK { k, .. } => u32::try_from(k).unwrap_or(u32::MAX),
@@ -426,7 +415,7 @@ impl<'a> OwnerFold<'a> {
             plan,
             exec: OwnerExec {
                 region,
-                cancel: CancelFlag::new(cancel),
+                cancel,
                 header,
                 dense,
                 colocation: if group_colocated {
@@ -637,7 +626,15 @@ impl<'a> OwnerFold<'a> {
         self.finish_with_failure().map_err(|(err, _)| err)
     }
 
+    /// Checks the cancellation boundary, then writes the header and sorts any
+    /// Top-K result in place, returning the used result words to publish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation, including a
+    /// cancel raised during the final Round-2 read.
     fn finalize_used_words(&mut self) -> DataFusionResult<usize> {
+        self.exec.cancel.check_boundary()?;
         let acc_desc = if self.plan.is_two_round() {
             &self.plan.fold.accumulator
         } else {
@@ -723,6 +720,18 @@ impl<'a> OwnerFold<'a> {
 }
 
 impl OwnerExec<'_> {
+    /// Polls cancellation at a subdivision step inside a claimed partition via
+    /// lock-free [`CancelFlag::check_hot`]; the persistent `cancel_ops` counter
+    /// bounds full token checks across consecutive short subdivisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when cancelled.
+    fn poll_sub_cancel(&mut self) -> DataFusionResult<()> {
+        self.cancel_ops = self.cancel_ops.wrapping_add(1);
+        self.cancel.check_hot(self.cancel_ops)
+    }
+
     /// Executes Round 1 for `self.schedule[idx]`, recovering via full ordinary
     /// replay over `self.schedule[..=idx]` if dense mode hits an out-of-domain key.
     ///
@@ -848,7 +857,7 @@ impl OwnerExec<'_> {
         input: &dyn PartitionInput,
         target: &mut Round1Target,
     ) -> DataFusionResult<DenseOutcome> {
-        self.cancel.check_boundary()?;
+        self.poll_sub_cancel()?;
         #[cfg(test)]
         if let Some(obs) = self.sub_observer.as_mut() {
             obs(state.est, state.groups, state.depth, state.reread);
@@ -893,7 +902,7 @@ impl OwnerExec<'_> {
             return Ok(DenseOutcome::Ok);
         }
 
-        self.cancel.check_boundary()?;
+        self.poll_sub_cancel()?;
         match target {
             Round1Target::FinalResult => {
                 self.reduce_final_table(plan, cap, table_len, desc, cands)?;
@@ -981,7 +990,7 @@ impl OwnerExec<'_> {
         state: SubState,
         input: &dyn PartitionInput,
     ) -> DataFusionResult<DenseOutcome> {
-        self.cancel.check_boundary()?;
+        self.poll_sub_cancel()?;
         #[cfg(test)]
         if let Some(obs) = self.sub_observer.as_mut() {
             obs(state.est, state.groups, state.depth, state.reread);
@@ -1467,7 +1476,7 @@ impl OwnerExec<'_> {
         let r2_parts = r2_state.geo.parts;
         let r2_pbits = r2_state.geo.pbits;
         for part in 0..r2_parts {
-            self.cancel.check_boundary()?;
+            self.poll_sub_cancel()?;
             let part_u32 = u32::try_from(part).unwrap_or(0);
             let (est, definitely_empty) = if self.round2_flushed {
                 let spill = self.round2_spill.as_deref().ok_or_else(|| {
@@ -1476,8 +1485,10 @@ impl OwnerExec<'_> {
                 (spill.estimated_records(part_u32), false)
             } else {
                 let slices = self.region.split();
+                let mut poll = CancelPoll::with_flag(&self.cancel, self.cancel_ops);
                 let exact = T1View::from_state(slices.round2, acc_desc, &r2_state)?
-                    .partition_record_count(part_u32, self.cancel.token())?;
+                    .partition_record_count(part_u32, &mut poll)?;
+                self.cancel_ops = poll.ops();
                 (exact, exact == 0)
             };
             if definitely_empty {
@@ -1683,7 +1694,7 @@ impl OwnerExec<'_> {
         plan: &OwnerPlan,
         acc_desc: &RecordDesc,
     ) -> DataFusionResult<()> {
-        self.cancel.check_boundary()?;
+        self.poll_sub_cancel()?;
         let rw = acc_desc.words();
         let rec_bytes = acc_desc.bytes();
         let table_bytes = self.region.layout().table_bytes();
@@ -1722,15 +1733,18 @@ impl OwnerExec<'_> {
                 let spill = self.round2_spill.as_deref().ok_or_else(|| {
                     DataFusionError::Plan("missing round2 spill store".to_owned())
                 })?;
+                self.cancel.check_boundary()?;
                 spill.visit_partition(state.partition, &mut |block| probe.visit_block(block))?;
             } else {
                 let r2_state = self
                     .round2_t1
                     .ok_or_else(|| DataFusionError::Plan("missing round2 T1 state".to_owned()))?;
                 let view = T1View::from_state(slices.round2, acc_desc, &r2_state)?;
-                view.visit_partition(state.partition, self.cancel.token(), &mut |block| {
+                let mut poll = CancelPoll::with_flag(&self.cancel, self.cancel_ops);
+                view.visit_partition(state.partition, &mut poll, &mut |block| {
                     probe.visit_block(block)
                 })?;
+                self.cancel_ops = poll.ops();
             }
             (probe.filled, probe.observed_n, probe.table_len)
         };
@@ -2112,7 +2126,7 @@ struct RecoveryCtx<'a, I> {
     label: &'static str,
     input: &'a I,
     pool: &'a Arc<dyn MemoryPool>,
-    cancel: &'a CancellationToken,
+    cancel: CancelFlag,
     reusable_region: std::cell::RefCell<Option<OwnerRegion>>,
     #[cfg(test)]
     sub_counts: Option<(
@@ -2159,7 +2173,7 @@ pub(crate) fn fold_one_round_with_recovery(
         label,
         input,
         pool,
-        cancel,
+        cancel: CancelFlag::new(cancel.clone()),
         reusable_region: std::cell::RefCell::new(None),
         #[cfg(test)]
         sub_counts: None,
@@ -2196,7 +2210,7 @@ pub(crate) fn fold_one_round_with_recovery_reusing(
         label,
         input,
         pool: budget.0,
-        cancel: budget.1,
+        cancel: CancelFlag::new(budget.1.clone()),
         reusable_region: std::cell::RefCell::new(reusable.take()),
         #[cfg(test)]
         sub_counts: None,
@@ -2232,7 +2246,7 @@ pub(crate) fn fold_one_round_with_recovery_observed(
         label,
         input,
         pool: budget.0,
-        cancel: budget.1,
+        cancel: CancelFlag::new(budget.1.clone()),
         reusable_region: std::cell::RefCell::new(None),
         sub_counts: Some((&sub_counts.0, &sub_counts.1)),
     };
@@ -2284,11 +2298,8 @@ fn run_recovery_fold_attempt<'a, I: PartitionInput>(
     region: OwnerRegion,
     reused: bool,
 ) -> DataFusionResult<RecoveryAttempt<'a>> {
-    let mut fold = if reused {
-        OwnerFold::try_open_reused(plan.clone(), region, ctx.cancel.clone())?
-    } else {
-        OwnerFold::try_open(plan.clone(), region, ctx.cancel.clone())?
-    };
+    let (owned, cancel) = (plan.clone(), ctx.cancel.clone());
+    let mut fold = OwnerFold::try_open_with(owned, region, &[], None, reused, false, cancel)?;
     #[cfg(test)]
     let sub_arcs = ctx.sub_counts.map(|(fail_c, sub_c)| {
         let f_arc = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -2375,7 +2386,7 @@ fn fold_batch_with_recovery<I: PartitionInput>(
     recycle_for_siblings: bool,
     output: RecoveryOutput<'_>,
 ) -> DataFusionResult<()> {
-    check_cancel(ctx.cancel)?;
+    ctx.cancel.check_boundary()?;
     if parts.is_empty() {
         return Ok(());
     }
@@ -2404,7 +2415,7 @@ fn fold_batch_with_recovery<I: PartitionInput>(
     let mut attempt = 0_usize;
 
     loop {
-        check_cancel(ctx.cancel)?;
+        ctx.cancel.check_boundary()?;
         let (region, reused) =
             match acquire_recovery_region(ctx, plan, &mut region_bytes, floor_bytes, share) {
                 Ok(pair) => pair,

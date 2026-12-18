@@ -649,8 +649,8 @@ fn t1_view_drain_and_flush_poll_cancellation() {
     let state = t1.suspend();
     let cancel_v = CancellationToken::new();
     let view = T1View::from_state(&storage, &desc, &state).expect("view");
-    let mut seen = 0_usize;
-    let err_v = view.visit_partition(0, &cancel_v, &mut |_| {
+    let (mut seen, mut poll) = (0_usize, CancelPoll::new(&cancel_v));
+    let err_v = view.visit_partition(0, &mut poll, &mut |_| {
         seen += 1;
         cancel_v.cancel();
         Ok(ControlFlow::Continue(()))
@@ -658,7 +658,7 @@ fn t1_view_drain_and_flush_poll_cancellation() {
     assert!(matches!(err_v, Err(DataFusionError::Execution(_))));
     assert!(seen <= 1);
     assert!(matches!(
-        view.partition_record_count(0, &cancel_v),
+        view.partition_record_count(0, &mut poll),
         Err(DataFusionError::Execution(_))
     ));
 
@@ -704,10 +704,11 @@ fn counting_cancel_poll_beyond_1024_slots_settles_zero() {
     }
     let state = t1.suspend();
     assert_eq!(state.opened, OPENED_OVER);
-    let mut view = T1View::from_state(&storage, &desc, &state).expect("view");
+    let view = T1View::from_state(&storage, &desc, &state).expect("view");
     let cancel = CancellationToken::new();
-    view.set_trip_after_polls(Some(3));
-    let err = view.partition_record_count(0, &cancel);
+    let mut poll = CancelPoll::new(&cancel);
+    poll.set_trip_after_polls(Some(3));
+    let err = view.partition_record_count(0, &mut poll);
     assert!(matches!(err, Err(DataFusionError::Execution(_))));
     drop(storage);
     drop(res);
@@ -1654,14 +1655,6 @@ struct RecordWindow<'a> {
     const_key: bool,
 }
 
-impl T1View<'_> {
-    /// Configures deterministic test cancellation on the `n`-th poll (`1`-based)
-    /// inside [`Self::visit_partition`] and [`Self::partition_record_count`].
-    fn set_trip_after_polls(&mut self, n: Option<usize>) {
-        self.view_trip_after_polls = n;
-    }
-}
-
 impl T1<'_> {
     /// Consumes a window of records using run carry (`runs` absent or `> 0`),
     /// constant-key proof (`const_key`), or the straight per-row path (`runs == Some(0)`).
@@ -2383,18 +2376,18 @@ fn view_counts_chains_and_live_slots_once_in_place() -> DataFusionResult<()> {
         t1.push(&[k, 1], &mut sink)?;
     }
     let cancel = CancellationToken::new();
-    let parts = 0..16_u32;
+    let (parts, mut poll) = (0..16_u32, CancelPoll::new(&cancel));
     let state = t1.suspend();
     assert!(state.buffered > 0 && state.len > 0, "chains and live slots");
     let view = T1View::from_state(&storage, &desc, &state)?;
     let (mut chains, mut all) = (0_usize, 0_usize);
     for p in parts.clone() {
-        let total = view.partition_record_count(p, &cancel)?;
-        assert!(view.chain_records(p, &cancel)? <= total);
-        chains += view.chain_records(p, &cancel)?;
+        let total = view.partition_record_count(p, &mut poll)?;
+        assert!(view.chain_records(p, &mut poll)? <= total);
+        chains += view.chain_records(p, &mut poll)?;
         all += total;
     }
-    assert_eq!(view.chain_records(16, &cancel)?, 0);
+    assert_eq!(view.chain_records(16, &mut poll)?, 0);
     assert_eq!(chains as u64, state.buffered);
     assert_eq!(all, state.len + chains);
 
@@ -2404,12 +2397,12 @@ fn view_counts_chains_and_live_slots_once_in_place() -> DataFusionResult<()> {
     assert_eq!(drained.len, 0);
     let view = T1View::from_state(&storage, &desc, &drained)?;
     for p in parts {
-        let total = view.partition_record_count(p, &cancel)?;
-        assert_eq!(view.chain_records(p, &cancel)?, total, "partition {p}");
+        let total = view.partition_record_count(p, &mut poll)?;
+        assert_eq!(view.chain_records(p, &mut poll)?, total, "partition {p}");
     }
     cancel.cancel();
     assert!(
-        view.chain_records(0, &cancel).is_err(),
+        view.chain_records(0, &mut poll).is_err(),
         "link walk polls cancel"
     );
     Ok(())

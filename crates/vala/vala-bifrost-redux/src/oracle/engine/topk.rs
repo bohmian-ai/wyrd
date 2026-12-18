@@ -233,6 +233,27 @@ impl<'a> CancelPoll<'a> {
         }
     }
 
+    /// Charges `n` operations of bulk work (one pool block's records or one
+    /// table-slot chunk) and polls immediately. A flag-backed poller also
+    /// checks the source token whenever the persisted count crosses a
+    /// `65,536`-op boundary, so consecutive short walks sharing one poller
+    /// observe a cancel the watcher has not mirrored yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if cancelled.
+    #[inline]
+    pub(crate) fn charge(&mut self, n: usize) -> DataFusionResult<()> {
+        let before = self.ops;
+        self.ops = before.saturating_add(n);
+        if let Some(flag) = self.flag
+            && (before | SYNC_FALLBACK_MASK) != (self.ops | SYNC_FALLBACK_MASK)
+        {
+            flag.check_boundary()?;
+        }
+        self.poll_now()
+    }
+
     /// Records one comparison/visit and polls cancellation at least once every
     /// [`CANCEL_POLL_INTERVAL`] operations across calls.
     ///

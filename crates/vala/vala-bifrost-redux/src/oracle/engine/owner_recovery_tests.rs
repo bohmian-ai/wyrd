@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 
 use super::*;
-use crate::oracle::engine::region::{DensePlan, GroupKeyKind, RUN_DIR_OFF};
+use crate::oracle::engine::block_store::BlockStore;
+use crate::oracle::engine::region::{DensePlan, GroupKeyKind, ROUND2_MIN_BYTES, RUN_DIR_OFF};
 use crate::oracle::engine::{DistinctDesc, FoldDesc, KeyHash, SlotKind};
 
 fn decode_runs_u64(words: &[u64], rw: usize) -> Vec<Vec<u64>> {
@@ -477,8 +478,10 @@ fn poisoned_reuse_matches_exact_runs_for_every_table_size() {
         // Only the size beyond the opened capacity reaches the reallocation path.
         let realloc = reopened.init_counts().reopen_grows > grows;
         assert_eq!(realloc, bytes > 512 << 10, "bytes {bytes}");
-        let mut fold = OwnerFold::try_open_reused(plan.clone(), reopened, CancellationToken::new())
-            .expect("fold");
+        let cancel = CancelFlag::new(CancellationToken::new());
+        let mut fold =
+            OwnerFold::try_open_with(plan.clone(), reopened, &[], None, true, false, cancel)
+                .expect("fold");
         for p in 0..3 {
             fold.fold_partition(p, &input).expect("fold partition");
         }
@@ -581,4 +584,320 @@ fn reused_recovery_regrows_after_saturation_with_exact_runs() {
     assert!(reusable.as_ref().expect("reused").reserved_bytes() > primed && primed > 0);
     drop(reusable);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Opens a `T1` over `storage` with a `1,024`-slot table and `pbits` pinned
+/// partition bits, pushes one count record per route hash in `hashes`, and
+/// suspends it; pool overflow flushes to `sink`.
+///
+/// # Errors
+///
+/// Propagates a `T1` open or push failure.
+fn filled_t1(
+    storage: &mut [u64],
+    desc: &RecordDesc,
+    pbits: u8,
+    hashes: impl Iterator<Item = u64>,
+    sink: &mut BlockStore,
+) -> DataFusionResult<T1State> {
+    let plan = T1Plan {
+        pinned_partition_bits: Some(pbits),
+        groups: 1,
+        table_request_override: Some(1_024 * desc.bytes()),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(storage, desc, plan)?;
+    for h in hashes {
+        t1.push(&[KeyHash::word_preimage(h), 1], sink)?;
+    }
+    Ok(t1.suspend())
+}
+
+/// Consecutive short [`T1View`] walks over many chains share one watcher and
+/// one persisted [`CancelPoll`], so a cancel the watcher has not mirrored (no
+/// yield, no forced check) stops them within one full-check interval of
+/// charged work; the spill sink then settles the pool to `0` B.
+///
+/// # Errors
+///
+/// Propagates a `T1` open, push, view, or uncancelled walk failure.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test(flavor = "current_thread")]
+async fn short_t1_walks_see_unyielded_cancel_through_persisted_poll() -> DataFusionResult<()> {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false)?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut storage = vec![0_u64; (256 << 10) / 8];
+    let mut sink = BlockStore::new(16, desc.words(), TrackedReservation::new("short", &pool))?;
+    let hashes = (0..9_000_u64).map(|i| (i / 3).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let state = filled_t1(&mut storage, &desc, 4, hashes, &mut sink)?;
+    let view = T1View::from_state(&storage, &desc, &state)?;
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let alive = metrics.num_alive_tasks();
+    let token = CancellationToken::new();
+    let flag = CancelFlag::new(token.clone());
+    let mut poll = CancelPoll::with_flag(&flag, 0);
+    let mut walked = 0_usize;
+    for p in 0..16 {
+        walked += view.partition_record_count(p, &mut poll)?;
+    }
+    assert!(
+        state.buffered > 0 && walked > state.len,
+        "chains and live slots"
+    );
+    assert!(
+        poll.ops() < 1 << 16,
+        "a full sweep is short: {}",
+        poll.ops()
+    );
+    assert_eq!(
+        metrics.num_alive_tasks(),
+        alive + 1,
+        "one watcher for all chains"
+    );
+
+    token.cancel();
+    assert!(
+        flag.check_hot(1).is_ok(),
+        "watcher has not mirrored the cancel"
+    );
+    let mut poll = CancelPoll::with_flag(&flag, 0);
+    let err = (0..16_u32)
+        .cycle()
+        .take(1_024)
+        .find_map(|p| view.partition_record_count(p, &mut poll).err());
+    assert!(matches!(err, Some(DataFusionError::Execution(_))));
+    let bound = (1 << 16) + state.geo.block_recs.max(CANCEL_POLL_INTERVAL);
+    assert!(poll.ops() <= bound, "stopped at {} ops", poll.ops());
+    drop(sink);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// One long [`T1View`] walk whose chain spans several full-check intervals
+/// stops mid-walk on a cancel the watcher has not mirrored, from a fresh
+/// [`CancelPoll`] and without a forced check; the sink settles to `0` B.
+///
+/// # Errors
+///
+/// Propagates a `T1` open, push, view, or uncancelled chain-count failure.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test(flavor = "current_thread")]
+async fn long_t1_walk_sees_unyielded_cancel_mid_walk() -> DataFusionResult<()> {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false)?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let mut storage = vec![0_u64; (4 << 20) / 8];
+    let mut sink = BlockStore::new(16, desc.words(), TrackedReservation::new("long", &pool))?;
+    let state = filled_t1(
+        &mut storage,
+        &desc,
+        3,
+        (0..200_000_u64).map(|i| i << 40),
+        &mut sink,
+    )?;
+    let view = T1View::from_state(&storage, &desc, &state)?;
+    let token = CancellationToken::new();
+    let flag = CancelFlag::new(token.clone());
+    let chain = view.chain_records(0, &mut CancelPoll::with_flag(&flag, 0))?;
+    assert!(chain > 3 << 16, "one long chain: {chain}");
+
+    token.cancel();
+    assert!(
+        flag.check_hot(1).is_ok(),
+        "watcher has not mirrored the cancel"
+    );
+    let (mut poll, mut seen) = (CancelPoll::with_flag(&flag, 0), 0_usize);
+    let err = view.visit_partition(0, &mut poll, &mut |block| {
+        seen += block.len() / desc.words();
+        Ok(ControlFlow::Continue(()))
+    });
+    assert!(matches!(err, Err(DataFusionError::Execution(_))));
+    assert!(
+        seen < (1 << 16) + state.geo.block_recs,
+        "stopped mid-walk at {seen}"
+    );
+    drop(sink);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Round-2 spill over a [`BlockStore`] that cancels `token` inside its
+/// `cancel_on`-th partition read (`1`-based) and counts every read.
+struct CancelOnRead {
+    store: BlockStore,
+    token: CancellationToken,
+    cancel_on: usize,
+    reads: std::cell::Cell<usize>,
+}
+
+impl BlockSink for CancelOnRead {
+    /// Flushes `records` to the underlying [`BlockStore`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates a [`BlockStore`] flush failure.
+    fn flush_block(&mut self, part: u32, records: &[u64], count: usize) -> DataFusionResult<()> {
+        self.store.flush_block(part, records, count)
+    }
+}
+
+impl PartitionInput for CancelOnRead {
+    /// Returns the underlying [`BlockStore`] estimate.
+    fn estimated_records(&self, partition: u32) -> usize {
+        self.store.estimated_records(partition)
+    }
+
+    /// Counts this read, cancels `token` (without yielding) when it is read
+    /// `cancel_on`, then visits the underlying [`BlockStore`] partition.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `visitor` errors.
+    fn visit_partition(
+        &self,
+        partition: u32,
+        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+    ) -> DataFusionResult<()> {
+        self.reads.set(self.reads.get() + 1);
+        if self.reads.get() == self.cancel_on {
+            self.token.cancel();
+        }
+        self.store.visit_partition(partition, visitor)
+    }
+}
+
+/// Runs a two-round distinct Top-K fold whose Round 2 is flushed to a
+/// [`CancelOnRead`] spill cancelling on read `cancel_on`, returning the
+/// finish result and the spill read count after the pool settles to `0` B.
+///
+/// # Panics
+///
+/// Panics if setup fails, Round 1 does not flush to the spill, or the pool
+/// does not settle.
+fn run_spill_cancel(cancel_on: usize) -> (DataFusionResult<()>, usize) {
+    let plan = super::tests::make_distinct_sum_plan(
+        4,
+        500,
+        ResultForm::CountTopK {
+            k: 8,
+            count_slot: 1,
+        },
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut input = InMemoryPartitionInput::new(4);
+    input.push_block(0, (0..200_u64).flat_map(|g| [g, 1, 2, 1]).collect());
+    let token = CancellationToken::new();
+    let store = BlockStore::new(16, 4, TrackedReservation::new("r2", &pool)).expect("spill");
+    let reads = std::cell::Cell::new(0);
+    let mut spill = CancelOnRead {
+        store,
+        token: token.clone(),
+        cancel_on,
+        reads,
+    };
+    let bytes = OWNER_HDR_BYTES + 8 * 32 + 2 * ROUND2_MIN_BYTES;
+    let region =
+        OwnerRegion::try_open(TrackedReservation::new("own", &pool), bytes, &plan).expect("region");
+    let schedule = [PartitionEntry {
+        partition: 0,
+        input: &input,
+    }];
+    let mut fold = OwnerFold::try_open_two_round(plan, region, &schedule, Some(&mut spill), token)
+        .expect("fold");
+    let result = fold.fold_scheduled().and_then(|()| {
+        assert!(fold.round2_flushed(), "Round 2 replays the spill");
+        fold.finish().map(drop)
+    });
+    let reads = spill.reads.get();
+    drop(spill);
+    assert_eq!(pool.reserved(), 0);
+    (result, reads)
+}
+
+/// A cancel raised inside the first or the final Round-2 spill read, never
+/// mirrored by the watcher, is caught at the next spill-replay boundary or
+/// before finalized output is published, and the pool settles to `0` B.
+///
+/// # Panics
+///
+/// Panics if an uncancelled fold fails, a cancelled fold publishes output,
+/// or a first-read cancel reads the spill again.
+#[tokio::test(flavor = "current_thread")]
+async fn spill_replay_sees_unyielded_cancel_on_first_and_final_read() {
+    let (ok, reads) = run_spill_cancel(usize::MAX);
+    assert!(ok.is_ok() && reads > 1, "uncancelled replay reads {reads}");
+    let (first, after_first) = run_spill_cancel(1);
+    assert!(matches!(first, Err(DataFusionError::Execution(_))));
+    assert_eq!(after_first, 1, "no spill read after the cancelled one");
+    let (last, after_last) = run_spill_cancel(reads);
+    assert!(matches!(last, Err(DataFusionError::Execution(_))));
+    assert_eq!(after_last, reads);
+}
+
+/// Recovery splits share one [`CancelFlag`] rather than a watcher per split
+/// batch; a pre-cancelled token folds nothing, and a cancel raised after the
+/// first batch is seen by the next recovery boundary without yielding.
+///
+/// # Errors
+///
+/// Propagates an uncancelled split recovery failure.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test(flavor = "current_thread")]
+async fn split_recovery_shares_one_flag_and_sees_unyielded_cancel() -> DataFusionResult<()> {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false)?;
+    let plan = OwnerPlan {
+        fold: FoldDesc::ordinary(desc),
+        group_key: GroupKeyKind::SignedInt,
+        groups: 64,
+        rows: None,
+        pbits: 3,
+        result: ResultForm::Runs,
+        dense: None,
+        owners: 1,
+        table_cap_override: None,
+        key_cmp: None,
+    };
+    let mut raw = InMemoryPartitionInput::new(2);
+    for p in 0..4_u32 {
+        let base = u64::from(p) * 2_500;
+        raw.push_block(
+            p,
+            (0..2_500)
+                .flat_map(|i| [KeyHash::word_preimage(base + i), 1])
+                .collect(),
+        );
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(160 << 10));
+    let parts = [0, 1, 2, 3];
+    let pre = CancellationToken::new();
+    pre.cancel();
+    let err = fold_one_round_with_recovery("pre", &plan, &raw, &parts, &pool, &pre, |_| Ok(()));
+    assert!(matches!(err, Err(DataFusionError::Execution(_))));
+
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let (alive, mut peak, mut batches) = (metrics.num_alive_tasks(), 0, 0);
+    let live = CancellationToken::new();
+    fold_one_round_with_recovery("split", &plan, &raw, &parts, &pool, &live, |_| {
+        batches += 1;
+        peak = peak.max(metrics.num_alive_tasks());
+        Ok(())
+    })?;
+    assert!(batches > 1, "split into several batches");
+    assert!(peak <= alive + 1, "one watcher for every split batch");
+
+    let err = fold_one_round_with_recovery("cancel", &plan, &raw, &parts, &pool, &live, |_| {
+        live.cancel();
+        Ok(())
+    });
+    assert!(matches!(err, Err(DataFusionError::Execution(_))));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

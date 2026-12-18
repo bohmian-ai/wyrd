@@ -11,6 +11,7 @@ use vortex_datafusion::VortexSource;
 
 use super::{CountWalkSlotOp as Op, DerivedLengthMetric as Dlm, FrontDecision as Fd, *};
 use crate::oracle::engine::t1::{MachineFacts, T1Plan, T1State, T1View};
+use crate::oracle::engine::topk::CancelPoll;
 use crate::oracle::fused as ofu;
 use crate::oracle::fused::dictionary::countwalk::{
     DictGroupAggKind, DictHavingCountFloor, LengthMetric,
@@ -126,12 +127,13 @@ fn w<'a>(p: u32, c: &'a [u32], t: &'a DerivedFingerprintTable) -> DerivedWindow<
 fn collect_t1_rows(storage: &[u64], desc: &RecordDesc, st: &T1State) -> Vec<Vec<u64>> {
     let view = T1View::from_state(storage, desc, st).expect("v");
     let (mut rows, cancel) = (Vec::new(), CancellationToken::new());
+    let mut poll = CancelPoll::new(&cancel);
     for p in 0..u32::try_from(st.geo.parts).expect("p") {
         let mut f = |s: &[u64]| {
             rows.extend(s.chunks_exact(desc.words()).map(<[u64]>::to_vec));
             Ok(std::ops::ControlFlow::Continue(()))
         };
-        view.visit_partition(p, &cancel, &mut f).expect("v");
+        view.visit_partition(p, &mut poll, &mut f).expect("v");
     }
     rows
 }

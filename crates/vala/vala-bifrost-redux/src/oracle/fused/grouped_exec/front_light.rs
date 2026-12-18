@@ -43,7 +43,7 @@ struct CachedWorkerDict {
 
 /// Worker-local output returned from [`run_front_light_scan_worker`].
 struct FrontLightWorkerOutput {
-    store: crate::oracle::engine::block_store::BlockStore,
+    store: WorkerPartitions,
     parts: WorkerParts<WorkerPartEntry>,
     null_rows: u64,
 }
@@ -178,96 +178,6 @@ fn dict_validity_from_slice(
         }
     };
     bits.map_or(DictEntryValidity::AllValid, DictEntryValidity::Bits)
-}
-
-/// Returns the `(is_compact_4w, is_compact_single, has_nonnull)` record shape
-/// [`FlDrainTarget::push_entry`] writes for `lay`: the 4-word
-/// `[fp_lo, fp_hi, count, rep]` bypass record, the compact nullable
-/// single-key record, or (both `false`) the general engine row.
-fn fl_drain_shape(lay: &EngineCountLayout) -> (bool, bool, bool) {
-    let has_nonnull = lay.nonnull_count_slot.is_some();
-    let one_rep = lay.count_slot == 0 && lay.rep_slots.len() == 1 && lay.rep_slot == 1;
-    let is_compact_4w = one_rep && lay.desc.key_words == 2 && lay.desc.validity.is_none() && lay.desc.words == 4;
-    let is_compact_single = one_rep
-        && lay.desc.key_words == 3
-        && lay.desc.validity == Some(if has_nonnull { 6 } else { 5 })
-        && lay.desc.words == if has_nonnull { 7 } else { 6 };
-    (is_compact_4w, is_compact_single, has_nonnull)
-}
-
-/// Target writer for direct single-key claim records into `T1`.
-enum FlDrainTarget<'w, 'a> {
-    /// Compact `[fp_lo, fp_hi, count, rep]` records, switching to the 4-word
-    /// bypass writer once `T1` enters bypass.
-    Compact(crate::oracle::engine::front_light::CompactCountWriter<'w, 'a>),
-    /// Compact nullable single-key records or general engine rows.
-    General(&'w mut crate::oracle::engine::t1::T1<'a>),
-}
-
-impl<'w, 'a> FlDrainTarget<'w, 'a> {
-    /// Opens the target [`fl_drain_shape`] selects for `t1`'s records.
-    fn open(t1: &'w mut crate::oracle::engine::t1::T1<'a>, is_compact_4w: bool) -> Self {
-        if is_compact_4w {
-            Self::Compact(crate::oracle::engine::front_light::CompactCountWriter::open(t1))
-        } else {
-            Self::General(t1)
-        }
-    }
-
-    /// Emits one resolved `(fp, code, count)` entry into `T1`; compact
-    /// records go through
-    /// [`CompactCountWriter`](crate::oracle::engine::front_light::CompactCountWriter),
-    /// written straight into their partition slot once `T1` is in bypass,
-    /// never staged or sorted.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on `T1` push, fold, or sink failure.
-    #[inline]
-    fn push_entry(
-        &mut self,
-        lay: &EngineCountLayout,
-        (_, is_compact_single, has_nonnull): (bool, bool, bool),
-        (part_id, fp, code, count): (u32, [u64; 2], u32, u64),
-        store: &mut crate::oracle::engine::block_store::BlockStore,
-        #[cfg(test)] obs: &mut (usize, usize, usize),
-    ) -> DataFusionResult<()> {
-        use crate::oracle::engine::key::CodeRepresentative;
-
-        let rep_word = CodeRepresentative::new(part_id, code).word();
-        match self {
-            Self::Compact(writer) => {
-                #[cfg(test)]
-                let held = !writer.is_bypass();
-                writer.push([fp[0], fp[1], count, rep_word], store, None)?;
-                #[cfg(test)]
-                {
-                    obs.0 += usize::from(held);
-                    obs.1 += usize::from(!held);
-                    obs.2 += usize::from(held && writer.is_bypass());
-                }
-                Ok(())
-            }
-            Self::General(t1) => {
-                #[cfg(test)]
-                {
-                    obs.0 += 1;
-                }
-                if is_compact_single {
-                    let rec = if has_nonnull {
-                        [fp[0], fp[1], 0, count, rep_word, count, 0b111, 0]
-                    } else {
-                        [fp[0], fp[1], 0, count, rep_word, 0b11, 0, 0]
-                    };
-                    t1.push(&rec[..lay.desc.words], store)
-                } else {
-                    let (keys, row_codes) = ([fp[0], fp[1], 0], [code]);
-                    let rec = EngineRowWrite { part_id, keys: &keys[..lay.desc.key_words], null_bits: 0, codes: &row_codes, count };
-                    push_engine_row_rec(lay, &rec, t1, store)
-                }
-            }
-        }
-    }
 }
 
 impl FrontLightWorkerState<'_> {
@@ -1295,10 +1205,11 @@ async fn run_front_light_scan_worker(
     if let Some((buf, res)) = front.finish(&mut t1, &mut store)? {
         shared.slab_depot.checkin(buf, res);
     }
-    t1.finish(&mut store)?;
-    shared.slab_depot.checkin(scratch.buf, scratch.reservation);
+    let state = t1.suspend();
+    let region = crate::oracle::memory::RegionDepot::governing(&shared.pool);
+    let storage = T1StorageGuard { buf: scratch.buf, res: scratch.reservation, region };
     Ok(FrontLightWorkerOutput {
-        store,
+        store: WorkerPartitions::retain(store, storage, state),
         parts: (local_parts, part_charge),
         null_rows,
     })
@@ -1329,6 +1240,7 @@ fn record_worker_substrate_metrics(
     substrate.input_rows.add(worker.input_rows);
 }
 
+use crate::oracle::engine::resident::{EnginePartitionInput, T1StorageGuard, WorkerPartitions};
 use crate::oracle::fused::distinct_exec::merge::CombinedBlockStores;
 
 /// Surviving folded group candidate carried from [`OwnerFold`] into Top-K
@@ -1345,7 +1257,8 @@ struct EngineCandidateRow {
 
 /// Shared immutable inputs for parallel [`OwnerFold`] partition merge workers.
 struct EngineMergeShared {
-    stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    /// Every scan worker's retained partitions, read in place.
+    stores: Vec<WorkerPartitions>,
     parts_by_id: Vec<Option<RetainedPartSource>>,
     layout: Arc<EngineCountLayout>,
     spec: Arc<FusedDictGroupSpec>,
@@ -1401,7 +1314,7 @@ fn front_light_result_form(
 /// Propagates memory-pool refusal, fold errors, or Arrow build errors.
 fn fold_engine_partition(
     (worker_idx, part_idx, est): (usize, usize, usize),
-    combined: &CombinedBlockStores<'_>,
+    input: &EnginePartitionInput<'_>,
     shared: &EngineMergeShared,
     fc_scratch: &mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
     reusable_region: &mut Option<crate::oracle::engine::region::OwnerRegion>,
@@ -1434,7 +1347,7 @@ fn fold_engine_partition(
     fold_one_round_with_recovery_reusing(
         "FusedDictGroupExec[owner]",
         &owner_plan,
-        combined,
+        input,
         &[part_u32],
         (&shared.pool, &shared.cancel),
         reusable_region,
@@ -1495,7 +1408,7 @@ fn run_engine_merge_worker(
 ) -> DataFusionResult<MergeWorkerOut<EngineCandidateRow>> {
     use crate::oracle::engine::owner::PartitionInput as _;
 
-    let combined = CombinedBlockStores { stores: &shared.stores };
+    let input = EnginePartitionInput::new(&shared.stores, &shared.layout.desc, &shared.cancel);
     let mut fc_scratch = None;
     let mut reusable_region = None;
     let num_parts = 1_usize << shared.pbits;
@@ -1507,13 +1420,13 @@ fn run_engine_merge_worker(
             break;
         }
         let part_u32 = u32::try_from(part_idx).unwrap_or(u32::MAX);
-        let est = combined.estimated_records(part_u32);
+        let est = input.estimated_records(part_u32);
         if est == 0 {
             continue;
         }
         fold_engine_partition(
             (worker_idx, part_idx, est),
-            &combined,
+            &input,
             &shared,
             &mut fc_scratch,
             &mut reusable_region,
@@ -1973,12 +1886,17 @@ async fn collect_engine_join<T: 'static>(
 }
 
 /// Joins spawned [`FrontLight`] scan workers and merges their `(store, parts)` results.
+///
+/// # Errors
+///
+/// Propagates the first worker error, a join error, or cancellation; the
+/// remaining workers are aborted and drained before returning.
 async fn join_front_light_scan_workers(
     mut scan_join: JoinSet<DataFusionResult<FrontLightWorkerOutput>>,
     exec_cancel: &CancellationToken,
     worker_count: usize,
 ) -> DataFusionResult<(
-    Vec<crate::oracle::engine::block_store::BlockStore>,
+    Vec<WorkerPartitions>,
     Vec<WorkerParts<WorkerPartEntry>>,
     u64,
 )> {
@@ -2066,6 +1984,11 @@ fn finalize_engine_batches(
 }
 
 /// Prepares worker seeds, spawns [`FrontLight`] workers, and collects raw parts.
+///
+/// # Errors
+///
+/// Propagates seed preparation, memory reservation, worker, join, or
+/// cancellation errors.
 async fn launch_front_light_workers(
     req: FrontLightScanReq,
     layout: Arc<EngineCountLayout>,
@@ -2139,6 +2062,11 @@ async fn launch_front_light_workers(
 }
 
 /// Runs the parallel [`FrontLight`] scan phase for single-key queries.
+///
+/// # Errors
+///
+/// Propagates layout construction, worker, join, cancellation, or part-table
+/// reservation errors.
 async fn run_front_light_scan_phase(
     ctx: &DictGroupScanCtx,
     filtered_config: &FileScanConfig,

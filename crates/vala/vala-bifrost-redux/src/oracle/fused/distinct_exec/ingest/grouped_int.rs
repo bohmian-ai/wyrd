@@ -576,6 +576,75 @@ impl<'a> DictIntPair<'a> {
     }
 }
 
+/// The `(integer group, dictionary group, integer argument)` shape of a
+/// [`TypedPairTile`] (Q11's `GROUP BY int, dict, COUNT(DISTINCT int)`) over a
+/// tile whose group lanes and `i64` argument are all valid and whose
+/// dictionary has no null entries, bound once per tile so its loop reads
+/// bare slices and compares fixed-width canonical scalars. Binds only when
+/// the canonical image is exactly `[g, fp lo, fp hi, arg, flags?]` with the
+/// flags word at index 4 and the representative right after the image.
+#[derive(Clone, Copy)]
+struct IntDictIntPair<'a> {
+    groups: ResolvedNumSlice<'a>,
+    codes: &'a [u32],
+    /// Fingerprints of a dictionary without null entries, cut to its length.
+    fps: &'a [[u64; 2]],
+    part_id: u32,
+    values: &'a [i64],
+    /// Canonical null-flags word, absent on proven non-null identity layouts.
+    flags_word: Option<usize>,
+}
+
+impl<'a> IntDictIntPair<'a> {
+    /// Binds the specialized shape from a bound tile's lanes, or returns
+    /// `None` for any other group or argument shape, canonical geometry,
+    /// nullable lane, or dictionary with null entries.
+    fn bind(
+        layout: &DistinctEngineLayout,
+        groups: &[Option<PairGroupLane<'a>>; SINGLE_ARG_PAIR_MAX_WORDS],
+        (arg, arg_validity): (PairArg<'a>, ResolvedValidity<'a>),
+    ) -> Option<Self> {
+        let distinct = layout.fold.distinct.as_ref()?;
+        let flags_word = distinct.flags_word;
+        let (
+            [
+                Some(PairGroupLane::Int {
+                    key_word: 0,
+                    values: groups,
+                    validity: ResolvedValidity::AllValid,
+                }),
+                Some(PairGroupLane::Dict {
+                    key_word: 1,
+                    codes,
+                    validity: ResolvedValidity::AllValid,
+                    lane,
+                    part_id,
+                    ..
+                }),
+                rest @ ..,
+            ],
+            PairArg::Int(ResolvedNumSlice::I64(values)),
+            ResolvedValidity::AllValid,
+        ) = (groups, arg, arg_validity)
+        else {
+            return None;
+        };
+        let canonical = distinct.group_words == 3
+            && distinct.argument_words == 1
+            && layout.fold.record.key_words == 4 + usize::from(flags_word.is_some())
+            && flags_word.is_none_or(|fw| fw == 4);
+        let fps = lane.binding().valid_fingerprints()?;
+        (canonical && rest.iter().all(Option::is_none)).then_some(Self {
+            groups: *groups,
+            codes,
+            fps,
+            part_id: *part_id,
+            values,
+            flags_word,
+        })
+    }
+}
+
 /// One tile of the single-argument pair shape without ordinary riders whose
 /// group keys are any mix of integer lanes and prepared dictionary codes,
 /// with every lane and the pair layout bound once. Each pair carries the
@@ -596,6 +665,8 @@ pub(super) struct TypedPairTile<'a> {
     arg_validity: ResolvedValidity<'a>,
     /// Specialized single-dictionary, integer-argument loop, bound once.
     dict_int: Option<DictIntPair<'a>>,
+    /// Specialized integer + dictionary group, integer-argument loop, bound once.
+    int_dict_int: Option<IntDictIntPair<'a>>,
     /// Forced routing hash applied exactly as generic `Bytes` group extraction.
     #[cfg(any(test, feature = "test-support"))]
     forced_hash: Option<u64>,
@@ -608,6 +679,9 @@ pub(super) struct TypedPairTile<'a> {
     /// Pairs pushed by [`Self::push_dict_int_pairs`].
     #[cfg(any(test, feature = "test-support"))]
     dict_int_pushes: usize,
+    /// Pairs pushed by [`Self::push_int_dict_int_pairs`].
+    #[cfg(any(test, feature = "test-support"))]
+    int_dict_int_pushes: usize,
 }
 
 impl<'a> TypedPairTile<'a> {
@@ -692,6 +766,7 @@ impl<'a> TypedPairTile<'a> {
         Some(Self {
             pair: SingleArgPairLayout::bind(&layout.fold)?,
             dict_int: DictIntPair::bind(layout, &groups, arg),
+            int_dict_int: IntDictIntPair::bind(layout, &groups, (arg, arg_validity)),
             groups,
             group_words: layout.group_words,
             key_words: layout.fold.record.key_words,
@@ -706,6 +781,8 @@ impl<'a> TypedPairTile<'a> {
             pushes: 0,
             #[cfg(any(test, feature = "test-support"))]
             dict_int_pushes: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            int_dict_int_pushes: 0,
         })
     }
 
@@ -817,6 +894,27 @@ impl<'a> TypedPairTile<'a> {
         if let Some(fast) = self.dict_int {
             return self.push_dict_int_pairs(fast, tile_len, last, push);
         }
+        match self.int_dict_int.map(|fast| (fast, fast.groups)) {
+            Some((fast, ResolvedNumSlice::I16(g))) => {
+                let to_g = |v: i16| i64::from(v).cast_unsigned();
+                return self.push_int_dict_int_pairs(fast, g, to_g, tile_len, last, push);
+            }
+            Some((fast, ResolvedNumSlice::I32(g))) => {
+                let to_g = |v: i32| i64::from(v).cast_unsigned();
+                return self.push_int_dict_int_pairs(fast, g, to_g, tile_len, last, push);
+            }
+            Some((fast, ResolvedNumSlice::I64(g))) => {
+                return self.push_int_dict_int_pairs(
+                    fast,
+                    g,
+                    i64::cast_unsigned,
+                    tile_len,
+                    last,
+                    push,
+                );
+            }
+            _ => {}
+        }
         let mut pair = self.pair.template();
         let (words, key) = (self.pair.words(), self.key_words);
         for row in 0..tile_len {
@@ -892,7 +990,7 @@ impl<'a> TypedPairTile<'a> {
                 DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
             })?;
             #[cfg(any(test, feature = "test-support"))]
-            let fp = self.forced_fp(fp);
+            let fp = self.force_group(fp, 0);
             let key = (fp[0], fp[1], val.cast_unsigned(), 0);
             if last_key == Some(key) {
                 continue;
@@ -900,6 +998,72 @@ impl<'a> TypedPairTile<'a> {
             (pair[0], pair[1], pair[2]) = (key.0, key.1, key.2);
             pair[rep_at] = CodeRepresentative::new(fast.part_id, code).word();
             self.count_dict_int_push();
+            push(&pair[..words])?;
+            last_key = Some(key);
+            pushed = true;
+        }
+        if pushed {
+            *last = Some(pair);
+        }
+        Ok(())
+    }
+
+    /// [`Self::push_pairs`] for the [`IntDictIntPair`] shape: a dense loop
+    /// over the bare group, code, fingerprint, and argument slices with the
+    /// constant flags and validity words stamped once. A row whose raw
+    /// `(g, code, arg)` repeats the previous row's is skipped; a new row
+    /// compares its canonical `(g, fp, arg)` scalars against the last pushed
+    /// image (retained in `last` across tiles) and writes only the four image
+    /// words and its representative for a new run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a code has no bound
+    /// fingerprint and propagates errors from `push`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tile_len` exceeds any lane.
+    fn push_int_dict_int_pairs<G: Copy>(
+        &mut self,
+        fast: IntDictIntPair<'_>,
+        groups: &[G],
+        to_g: impl Fn(G) -> u64,
+        tile_len: usize,
+        last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
+        mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        let mut pair = self.pair.template();
+        self.pair
+            .write(&mut pair, &[0, 0, 0], 0, Some(&[0]), &[0], 1)?;
+        let (words, rep_at) = (self.pair.words(), self.key_words);
+        let flags_at = |l: &[u64; SINGLE_ARG_PAIR_MAX_WORDS]| fast.flags_word.map_or(0, |fw| l[fw]);
+        let mut last_key = last.map(|l| ([l[0], l[1], l[2], l[3]], flags_at(&l)));
+        let (mut prev, mut pushed) = (None, false);
+        let rows = groups[..tile_len]
+            .iter()
+            .zip(&fast.codes[..tile_len])
+            .zip(&fast.values[..tile_len]);
+        for ((&g, &code), &val) in rows {
+            let g = to_g(g);
+            if prev == Some((g, code, val)) {
+                continue;
+            }
+            prev = Some((g, code, val));
+            let fp = *fast.fps.get(code as usize).ok_or_else(|| {
+                DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
+            })?;
+            #[cfg(any(test, feature = "test-support"))]
+            let [g, fp0, fp1] = self.force_group([g, fp[0], fp[1]], 1);
+            #[cfg(not(any(test, feature = "test-support")))]
+            let [fp0, fp1] = fp;
+            let key = ([g, fp0, fp1, val.cast_unsigned()], 0);
+            if last_key == Some(key) {
+                continue;
+            }
+            pair[..4].copy_from_slice(&key.0);
+            pair[rep_at] = CodeRepresentative::new(fast.part_id, code).word();
+            self.count_int_dict_int_push();
             push(&pair[..words])?;
             last_key = Some(key);
             pushed = true;
@@ -956,7 +1120,7 @@ impl<'a> TypedPairTile<'a> {
                         DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
                     })?;
                     #[cfg(any(test, feature = "test-support"))]
-                    let fp = self.forced_fp(fp);
+                    let fp = self.force_group(fp, 0);
                     (fp, CodeRepresentative::new(fast.part_id, code).word())
                 }
                 None => ([0, 0], MINCODE_NONE),
@@ -987,16 +1151,31 @@ impl<'a> TypedPairTile<'a> {
         Ok(())
     }
 
-    /// Applies the forced routing collision to a dictionary group
-    /// fingerprint exactly as generic `Bytes` group extraction does.
+    /// Applies the forced routing collision to the dictionary fingerprint at
+    /// `key_word` of the group image `group` exactly as generic `Bytes` group
+    /// extraction does.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `key_word + 1` is out of bounds for `group`.
     #[cfg(any(test, feature = "test-support"))]
     #[inline]
-    fn forced_fp(&mut self, mut fp: [u64; 2]) -> [u64; 2] {
+    fn force_group<const N: usize>(&mut self, mut group: [u64; N], key_word: usize) -> [u64; N] {
         if let Some(forced) = self.forced_hash {
-            force_route_collision(&mut fp, 0, forced);
+            force_route_collision(&mut group, key_word, forced);
             self.forced_hits += 1;
         }
-        fp
+        group
+    }
+
+    /// Counts one [`IntDictIntPair`] pair push; compiled out of production.
+    #[inline]
+    fn count_int_dict_int_push(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.pushes += 1;
+            self.int_dict_int_pushes += 1;
+        }
     }
 
     /// Counts one [`DictIntPair`] pair push; compiled out of production.
@@ -1014,6 +1193,8 @@ impl<'a> TypedPairTile<'a> {
 /// the pair width lifted to a constant once per tile (widths `2..=8`),
 /// retaining the last pair across compatible tiles. Returns `false`
 /// (nothing ingested, retained run dropped) when the tile does not bind.
+/// Test builds credit the pushes of both specialized loops, [`DictIntPair`]
+/// and [`IntDictIntPair`], to the sink's dictionary integer-argument tally.
 ///
 /// # Errors
 ///
@@ -1059,7 +1240,7 @@ pub(super) fn try_ingest_dict_group_pairs(
         *sink.dict_pair_rows += tile_len;
         *sink.forced_composite_hash_hits += tile.forced_hits;
         *sink.typed_pair_pushes += tile.pushes;
-        *sink.dict_int_pushes += tile.dict_int_pushes;
+        *sink.dict_int_pushes += tile.dict_int_pushes + tile.int_dict_int_pushes;
     }
     *sink.input_rows += tile_len;
     *sink.qualifying_rows += tile_len;

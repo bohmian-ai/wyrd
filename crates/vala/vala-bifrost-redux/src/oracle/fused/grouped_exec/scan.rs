@@ -440,8 +440,8 @@ pub(crate) struct MultiKeyFrontLightScanOutput {
     pub(crate) agg_slot_indices: Vec<usize>,
     /// Representative `MinCode` slot indices aligned with `key_scan_cols`.
     pub(crate) rep_slots: Vec<usize>,
-    /// Worker-local partitioned block stores ready for `OwnerFold`.
-    pub(crate) stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    /// Worker-local resident partitions ready for `OwnerFold`.
+    pub(crate) stores: Vec<crate::oracle::engine::resident::WorkerPartitions>,
     /// Retained dictionary / fallback sources keyed by `part_id`.
     pub(crate) parts_table: FrontLightPartTable,
     /// Estimated total groups across partitions.
@@ -570,7 +570,7 @@ struct PreparedFrontLightSeeds {
 
 /// Raw stores and part entries collected across parallel [`FrontLight`] workers.
 struct RawFrontLightWorkersOut {
-    stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    stores: Vec<WorkerPartitions>,
     pbits: u8,
     total_parts: usize,
     parts: Vec<WorkerParts<WorkerPartEntry>>,
@@ -581,7 +581,8 @@ struct RawFrontLightWorkersOut {
 struct FrontLightScanPhaseOutput {
     layout: Arc<EngineCountLayout>,
     pbits: u8,
-    stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    /// Every scan worker's retained partitions.
+    stores: Vec<WorkerPartitions>,
     parts_by_id: Vec<Option<RetainedPartSource>>,
     /// Charges for `parts_by_id` and its retained payloads, held through merge.
     part_charges: Vec<FusedReservation>,
@@ -1505,79 +1506,7 @@ fn decode_fp_entry_for_arrow(
     crate::oracle::vortex_scan::expand_front_coded_values_for_arrow(arr, ctx)
 }
 
-impl FrontLightWorkerState<'_> {
-    /// Streams a poorly amortized claim's rows from `start_off` into `T1`
-    /// without counting: each run of equal valid codes in a tile becomes one
-    /// `[fp_lo, fp_hi, rows, rep]` record through [`FlDrainTarget::push_entry`],
-    /// which writes through the retained 4-word bypass writer and switches to
-    /// it mid-claim once `T1` enters bypass. Row- and dictionary-level NULL
-    /// rows are credited once: to the NULL total for compact records, else as
-    /// NULL engine rows. Returns `false` when a tile is not a `u32` code slice.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Internal`] when the dictionary was bound
-    /// without fingerprints (every single-key binding requests them),
-    /// [`DataFusionError::Execution`] for a code `>= dict_len`, and
-    /// propagates cancellation, tile decode, `T1` append, and NULL-row errors;
-    /// a failed claim fails the query and is never retried.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id_key` is not a member of `self.dict_cache` or the worker
-    /// has no first-key tile scratch. Callers reach this only through
-    /// [`Self::try_consume_single_dict_leaf`], after
-    /// [`Self::ensure_cached_dict_binding`] inserted `id_key` (the worker's
-    /// cache never evicts), and every worker is built with
-    /// one `multi_u32_scratch` tile per key, so index `0` always exists.
-    fn consume_single_direct_from(&mut self, id_key: DictIdentity, prep: &crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveAny, start_off: usize) -> DataFusionResult<bool> {
-        use crate::oracle::engine::front_light::for_each_code_run;
-        use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
-
-        let part_id = self.register_or_get_tuple_part(&[id_key])?;
-        let (shared, cached) = (self.shared, &self.dict_cache[&id_key]);
-        let (dict_len, binding, dv) = (cached.dict_len, Arc::clone(&cached.binding), cached.dict_validity.clone());
-        let fps = binding.fingerprints_slice().ok_or_else(|| {
-            DataFusionError::Internal("direct single-key claim over a dictionary bound without fingerprints".to_owned())
-        })?;
-        let shape = fl_drain_shape(&shared.layout);
-        let (t1, store, lane, scratch) = (&mut self.t1, &mut self.store, &mut self.lane, &mut self.multi_u32_scratch[0]);
-        let mut target = FlDrainTarget::open(t1, shape.0);
-        #[cfg(test)]
-        let mut obs = (0_usize, 0_usize, 0_usize);
-        let (mut nulls, mut valid, mut off) = (0_u64, 0_u64, start_off);
-        while off < prep.len() {
-            check_cw_cancel(shared.cancel.as_ref())?;
-            let end = (off + TILE_ROWS).min(prep.len());
-            let tile = prep.decode_tile(off..end, lane).map_err(df_vortex_err)?;
-            let Some((codes, validity)) = extract_u32_slice_opt(tile, scratch)? else { return Ok(false) };
-            let tile_nulls = for_each_code_run(codes, validity, fps, |code, rows| {
-                let Some(&fp) = fps.get(code as usize).filter(|_| (code as usize) < dict_len) else {
-                    return Err(DataFusionError::Execution(format!("dict code {code} exceeds dict_len {dict_len}")));
-                };
-                valid += rows;
-                if !dv.is_valid(code) || !binding.is_valid(code) {
-                    nulls += rows;
-                    return Ok(());
-                }
-                target.push_entry(&shared.layout, shape, (part_id, fp, code, rows), store, #[cfg(test)] &mut obs)
-            })?;
-            nulls += tile_nulls as u64;
-            off = end;
-        }
-        drop(target);
-        #[cfg(test)]
-        {
-            let d = &mut self.direct_writes;
-            *d = (d.0 + obs.0, d.1 + obs.1, d.2 + obs.2);
-        }
-        if let Some(diag) = shared.work_diag.as_ref() {
-            diag.code_domain_rows.add(usize::try_from(valid).unwrap_or(usize::MAX));
-        }
-        self.push_all_null_rows(usize::try_from(nulls).unwrap_or(usize::MAX))?;
-        Ok(true)
-    }
-}
+include!("direct_count.rs");
 
 /// Unwraps `vortex.shared` and full-length `vortex.slice` shells around a
 /// dictionary `values` array so zero-copy [`RetainedFlatDict`] and cached

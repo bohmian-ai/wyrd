@@ -1463,4 +1463,4 @@ include!("two_pass_exec/engine_pass2.rs");
 include!("two_pass_exec/output.rs");
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

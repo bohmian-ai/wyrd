@@ -1703,6 +1703,7 @@ async fn composite_grouped_distinct_materializes_only_winners() {
 }
 
 include!("tests/projection_and_domains.rs");
+include!("tests/reset_1d.rs");
 mod compact_identity;
 mod composite_distinct_contracts;
 mod owner_reuse_and_riders;
@@ -2211,19 +2212,17 @@ fn b3_carried_runs_across_tile_boundaries_and_null_riders() {
     assert_eq!(res.input_rows, 3_000);
     assert_eq!(res.emitted_pairs, 4);
     let (mut tot_sum, mut tot_cnt, mut tot_avg_s, mut tot_avg_c) = (0_i64, 0_u64, 0.0_f64, 0_u64);
-    let rw = layout.fold.record.words();
+    let (rec, rw) = (&layout.fold.record, layout.fold.record.words());
     for p in 0..(1_usize << res.pbits) {
-        let _ = res
-            .block_store
-            .visit_partition(u32::try_from(p).unwrap_or(0), &mut |blk| {
-                for r in blk.chunks_exact(rw) {
-                    tot_sum += i64::from_ne_bytes(r[3].to_ne_bytes());
-                    tot_cnt += r[4];
-                    tot_avg_s += f64::from_bits(r[5]);
-                    tot_avg_c += r[6];
-                }
-                Ok(std::ops::ControlFlow::Continue(()))
-            });
+        let _ = res.visit_partition(rec, u32::try_from(p).unwrap_or(0), &mut |blk| {
+            for r in blk.chunks_exact(rw) {
+                tot_sum += i64::from_ne_bytes(r[3].to_ne_bytes());
+                tot_cnt += r[4];
+                tot_avg_s += f64::from_bits(r[5]);
+                tot_avg_c += r[6];
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        });
     }
     assert_eq!(
         (tot_sum, tot_cnt, tot_avg_s, tot_avg_c),

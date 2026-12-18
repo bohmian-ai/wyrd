@@ -764,7 +764,9 @@ fn collect_mixed_rows(batches: &[RecordBatch]) -> TestResult<Vec<MixedRow>> {
 /// Ingests `chunks` on one worker through the Vortex prepared path (with an
 /// optional forced routing hash) or the Arrow generic path, then merges;
 /// returns the merged batch, typed pair rows, typed pair pushes, and the
-/// pushes of the single-dictionary integer-argument loop.
+/// pushes of the specialized integer-argument loops: the single-dictionary
+/// loop for a lone dictionary group, the integer + dictionary group loop for
+/// an integer group followed by a dictionary group.
 ///
 /// # Errors
 ///
@@ -815,15 +817,17 @@ async fn run_mixed_engine(
     Ok((b, typed.0, typed.1, typed.2))
 }
 
-/// Returns the `GROUP BY k, s` `COUNT(DISTINCT uid)` engine layout, or
-/// `GROUP BY s` alone when `with_k` is `false`.
+/// Returns the `GROUP BY k, s` `COUNT(DISTINCT uid)` engine layout with `k`
+/// typed `k_type`, or `GROUP BY s` alone when `k_type` is `None`.
 ///
 /// # Errors
 ///
 /// Propagates a layout compilation failure.
-fn mixed_layout(with_k: bool) -> TestResult<Arc<super::super::plan::DistinctEngineLayout>> {
+fn mixed_layout(
+    k_type: Option<DataType>,
+) -> TestResult<Arc<super::super::plan::DistinctEngineLayout>> {
     use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
-    let k = with_k.then_some((0, DataType::Int16));
+    let k = k_type.map(|t| (0, t));
     let spec = FusedDistinctSpec {
         group_cols: k.into_iter().chain([(1, DataType::Utf8)]).collect(),
         distincts: vec![DistinctColSpec {
@@ -854,7 +858,7 @@ fn mixed_layout(with_k: bool) -> TestResult<Arc<super::super::plan::DistinctEngi
 /// run count, or the fixture lacks NULL keys, NULL text, or empty text.
 #[tokio::test]
 async fn mixed_int_dict_group_pairs_match_generic_ingest() -> TestResult {
-    let layout = mixed_layout(true)?;
+    let layout = mixed_layout(Some(DataType::Int16))?;
     let specs = [
         (["alpha", "", "alpha"], mixed_cols(1_500, 4)),
         (["beta", "alpha", ""], mixed_cols(2_100, 700)),
@@ -882,8 +886,9 @@ async fn mixed_int_dict_group_pairs_match_generic_ingest() -> TestResult {
     Ok(())
 }
 
-/// Equal `(k, s, uid)` images, and equal `(s, uid)` images through the
-/// single-dictionary integer-argument loop, push once however their
+/// Equal `(k, s, uid)` images through the integer + dictionary group loop,
+/// and equal `(s, uid)` images through the single-dictionary
+/// integer-argument loop, push once however their
 /// dictionary codes differ: codes alternating between two entries of one
 /// value within and across tiles, then the value under another code in a
 /// later chunk's dictionary, all extend one retained run.
@@ -908,14 +913,218 @@ async fn typed_pair_equal_values_under_alternating_codes_push_once() -> TestResu
         mixed_dict_chunk(["c", "a", "b"], shifted)?,
     ];
     let (batch, typed_rows, pushes, dict_int) =
-        run_mixed_engine(&mixed_layout(true)?, &chunks, true, None).await?;
-    assert_eq!((typed_rows, pushes, dict_int), (3_100, 1, 0));
+        run_mixed_engine(&mixed_layout(Some(DataType::Int16))?, &chunks, true, None).await?;
+    assert_eq!((typed_rows, pushes, dict_int), (3_100, 1, 1));
     let rows = collect_mixed_rows(&[batch])?;
     assert_eq!(rows, vec![(Some(7), Some("a".to_owned()), 1)]);
     let (batch, typed_rows, pushes, dict_int) =
-        run_mixed_engine(&mixed_layout(false)?, &chunks, true, None).await?;
+        run_mixed_engine(&mixed_layout(None)?, &chunks, true, None).await?;
     assert_eq!((typed_rows, pushes, dict_int), (3_100, 1, 1));
     let rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![batch]);
     assert_eq!(rows, [["a", "1"]]);
+    Ok(())
+}
+
+/// Builds `rows` all-valid mixed columns whose `(k, s)` groups repeat in
+/// runs of `run` rows across tile boundaries over codes `0..3`, with each
+/// `uid` repeated on three adjacent rows and across groups.
+///
+/// # Panics
+///
+/// Panics if `run` is zero.
+fn dense_mixed_cols(rows: i16, run: i16) -> MixedCols {
+    let k = (0..rows).map(|i| Some(i / run % 2 - 1));
+    let codes = (0..rows).map(|i| Some(u32::from((i / run % 3).unsigned_abs())));
+    let uid = (0..rows).map(|i| Some(i64::from(i / 3 % 40)));
+    (k.collect(), codes.collect(), uid.collect())
+}
+
+/// Q11's `(Int16 k, dict s, Int64 uid)` all-valid tiles push through the
+/// integer + dictionary group loop, one pair per run of equal canonical
+/// images across tiles, chunks, dictionary changes, and switches to and from
+/// nullable tiles, and match generic ingest exactly with duplicate UserIDs,
+/// one value under two codes, NULL combinations, and forced routing
+/// collisions.
+///
+/// # Errors
+///
+/// Propagates a fixture, ingest, or merge failure.
+///
+/// # Panics
+///
+/// Panics if typed ingest disagrees with generic ingest, the canonical run
+/// count, or the specialized push count, or the fixture lacks NULL keys.
+#[tokio::test]
+async fn int_dict_int_pairs_specialize_all_valid_tiles_and_match_generic() -> TestResult {
+    let layout = mixed_layout(Some(DataType::Int16))?;
+    let dense_a = (["alpha", "", "alpha"], dense_mixed_cols(2_500, 600));
+    let nullable = (["beta", "alpha", ""], mixed_cols(1_500, 4));
+    let dense_c = (["", "beta", "alpha"], dense_mixed_cols(1_200, 700));
+    for (specs, all_valid) in [
+        (vec![dense_a.clone(), dense_c.clone()], true),
+        (vec![dense_a, nullable, dense_c], false),
+    ] {
+        let images: Vec<_> = specs
+            .iter()
+            .flat_map(|(w, c)| mixed_images(*w, c))
+            .collect();
+        let runs = 1 + images.windows(2).filter(|p| p[0] != p[1]).count();
+        let mut chunks = Vec::new();
+        for (words, cols) in specs {
+            chunks.push(mixed_dict_chunk(words, cols)?);
+        }
+        let rows = collect_mixed_rows(&[run_mixed_engine(&layout, &chunks, false, None).await?.0])?;
+        assert_eq!(
+            rows.iter().any(|r| r.0.is_none()),
+            !all_valid,
+            "NULL keys only with the nullable chunk"
+        );
+        for forced in [None, Some(0xDEAD_BEEF)] {
+            let (batch, typed_rows, pushes, int_dict_int) =
+                run_mixed_engine(&layout, &chunks, true, forced).await?;
+            assert_eq!(
+                (typed_rows, pushes),
+                (images.len(), runs),
+                "forced={forced:?}"
+            );
+            if all_valid {
+                assert_eq!(int_dict_int, runs, "every all-valid tile specializes");
+            } else {
+                assert!(
+                    0 < int_dict_int && int_dict_int < pushes,
+                    "nullable tiles stay generic: {int_dict_int}"
+                );
+            }
+            assert_eq!(collect_mixed_rows(&[batch])?, rows, "forced={forced:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Q13's `GROUP BY s` layout keeps its single-dictionary loop: its pushes
+/// match the canonical runs and generic ingest over the same all-valid
+/// chunks the integer + dictionary group loop specializes under Q11.
+///
+/// # Errors
+///
+/// Propagates a fixture, ingest, or merge failure.
+///
+/// # Panics
+///
+/// Panics if typed ingest disagrees with generic ingest or the loop does
+/// not push every pair.
+#[tokio::test]
+async fn dict_int_pairs_keep_single_dictionary_loop_without_int_group() -> TestResult {
+    let layout = mixed_layout(None)?;
+    let chunk = mixed_dict_chunk(["alpha", "", "alpha"], dense_mixed_cols(2_500, 600))?;
+    let generic = run_mixed_engine(&layout, std::slice::from_ref(&chunk), false, None).await?;
+    let typed = run_mixed_engine(&layout, &[chunk], true, None).await?;
+    assert_eq!((typed.1, typed.2 > 0), (2_500, true));
+    assert_eq!(
+        typed.3, typed.2,
+        "every pair comes from the single-dictionary loop"
+    );
+    let rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![typed.0]);
+    assert_eq!(
+        rows,
+        super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![generic.0])
+    );
+    Ok(())
+}
+
+/// Builds the Vortex `(k Int32, s Dict<Utf8> over words, uid Int64)` chunk
+/// for `cols`, with `k` scaled past the `Int16` range, filtered by Q11's
+/// `s <> ''` the way the scan hands filtered chunks to the worker, and its
+/// filtered Arrow twin.
+///
+/// # Errors
+///
+/// Propagates a column, struct, filter, or batch construction failure.
+fn q11_int32_filtered_chunk(
+    words: [&str; 3],
+    (k, codes, uid): MixedCols,
+) -> TestResult<(vortex::array::ArrayRef, RecordBatch)> {
+    let k: Vec<Option<i32>> = k.iter().map(|v| v.map(|v| i32::from(v) * 70_000)).collect();
+    let word = |c: &Option<u32>| words.get(usize::try_from((*c)?).ok()?).copied();
+    let keep: Vec<bool> = codes
+        .iter()
+        .map(|c| word(c).is_some_and(|w| !w.is_empty()))
+        .collect();
+    let dict = DictArray::try_new(
+        PrimitiveArray::from_option_iter(codes.clone()).into_array(),
+        VarBinViewArray::from_iter_str(words).into_array(),
+    )?;
+    let fields = vec![
+        PrimitiveArray::from_option_iter(k.clone()).into_array(),
+        dict.into_array(),
+        PrimitiveArray::from_option_iter(uid.clone()).into_array(),
+    ];
+    let names = FieldNames::from(["k", "s", "uid"]);
+    let st = VortexStructArray::try_new(names, fields, k.len(), Validity::NonNullable)?;
+    let st = st
+        .into_array()
+        .filter(vortex::mask::Mask::from_iter(keep.iter().copied()))?;
+    let s: StringArray = codes.iter().map(word).collect();
+    let rb = RecordBatch::try_from_iter_with_nullable([
+        (
+            "k",
+            Arc::new(Int32Array::from(k)) as arrow::array::ArrayRef,
+            true,
+        ),
+        ("s", Arc::new(s) as _, true),
+        ("uid", Arc::new(Int64Array::from(uid)) as _, true),
+    ])?;
+    let rb = arrow::compute::filter_record_batch(&rb, &arrow::array::BooleanArray::from(keep))?;
+    Ok((st, rb))
+}
+
+/// ClickBench Q11's filtered shape, `GROUP BY k Int32, s Dict` with
+/// `COUNT(DISTINCT uid Int64)` over chunks filtered by `s <> ''` across a
+/// dictionary change, pushes every pair through the integer + dictionary
+/// group loop (the single-dictionary loop never binds with an integer group)
+/// and matches generic ingest exactly, with and without forced routing
+/// collisions.
+///
+/// # Errors
+///
+/// Propagates a fixture, ingest, or merge failure.
+///
+/// # Panics
+///
+/// Panics if the filter keeps every row, a filtered row skips typed ingest,
+/// a push bypasses the specialized loop, or typed ingest disagrees with
+/// generic ingest.
+#[tokio::test]
+async fn q11_filtered_int32_pairs_specialize_and_match_generic() -> TestResult {
+    let layout = mixed_layout(Some(DataType::Int32))?;
+    let chunks = [
+        q11_int32_filtered_chunk(["alpha", "", "alpha"], dense_mixed_cols(2_500, 600))?,
+        q11_int32_filtered_chunk(["", "beta", "alpha"], dense_mixed_cols(1_200, 700))?,
+    ];
+    let kept: usize = chunks.iter().map(|(_, rb)| rb.num_rows()).sum();
+    assert!(
+        0 < kept && kept < 3_700,
+        "the filter drops empty models: {kept}"
+    );
+    let sorted = |b| {
+        let mut rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![b]);
+        rows.sort();
+        rows
+    };
+    let generic = sorted(run_mixed_engine(&layout, &chunks, false, None).await?.0);
+    for forced in [None, Some(0xDEAD_BEEF)] {
+        let (batch, typed_rows, pushes, int_dict_int) =
+            run_mixed_engine(&layout, &chunks, true, forced).await?;
+        assert_eq!(
+            typed_rows, kept,
+            "forced={forced:?}: every kept row is typed"
+        );
+        assert!(0 < pushes, "forced={forced:?}: pairs pushed");
+        assert_eq!(
+            int_dict_int, pushes,
+            "forced={forced:?}: every push specializes"
+        );
+        assert_eq!(sorted(batch), generic, "forced={forced:?}");
+    }
     Ok(())
 }

@@ -88,9 +88,29 @@ impl FingerprintRuns {
     fn build(
         table: &DictFingerprintTable,
         cancel: &CancellationToken,
-        mut reserve: impl FnMut(usize) -> Option<MetadataReservation>,
+        reserve: impl FnMut(usize) -> Option<MetadataReservation>,
     ) -> DataFusionResult<Option<Self>> {
-        let poll = |idx: usize| {
+        Self::build_visiting(table, cancel, reserve, || {})
+    }
+
+    /// [`Self::build`], calling `visit` once for every dictionary entry
+    /// either traversal reads, so a caller can count the traversals' work.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::build`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::build`].
+    fn build_visiting(
+        table: &DictFingerprintTable,
+        cancel: &CancellationToken,
+        mut reserve: impl FnMut(usize) -> Option<MetadataReservation>,
+        mut visit: impl FnMut(),
+    ) -> DataFusionResult<Option<Self>> {
+        let mut poll = |idx: usize| {
+            visit();
             if idx.is_multiple_of(FINGERPRINT_RUN_CANCEL_BATCH) {
                 check_runs_cancel(cancel)?;
             }
@@ -777,6 +797,208 @@ mod fingerprint_store_tests {
             drop(state.detach_flight(*key, id));
             let live = state.flights.len();
             assert!(map_bytes(state.flights.capacity()) <= live * RUNS_FLIGHT_BYTES);
+        }
+    }
+}
+
+/// Test access to one resident dictionary's runs store, for contract tests
+/// outside this module that drive elections, cancellation, refusal, and
+/// eviction without reaching into store internals.
+#[cfg(test)]
+pub(crate) mod runs_harness {
+    use super::*;
+
+    /// One dictionary admitted into a fresh store over an isolated ledger.
+    pub(crate) struct RunsHarness {
+        /// Isolated metadata ledger every charge lands in.
+        pub(crate) resources: OracleMetadataResources,
+        /// Store the dictionary is resident in.
+        store: FrontCodedFingerprintsStore,
+        /// Admitted entry; holding it pins the table slot.
+        entry: Option<Arc<CachedFrontCodedFingerprintsEntry>>,
+        /// Fingerprint table the runs are built from.
+        table: DictFingerprintTable,
+    }
+
+    /// A runs leader elected by [`RunsHarness::lead`]; dropping it unbuilt
+    /// aborts the flight.
+    pub(crate) struct HeldLeader(RunsLeader);
+
+    impl HeldLeader {
+        /// Builds and publishes the runs as the elected leader.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`DataFusionError::Execution`] when `cancel` fires.
+        pub(crate) fn finish(
+            self,
+            harness: &RunsHarness,
+            cancel: &CancellationToken,
+        ) -> DataFusionResult<Option<Arc<FingerprintRuns>>> {
+            self.0.build(&harness.table, &harness.resources, cancel)
+        }
+    }
+
+    /// Builds runs of `fps` (with optional per-entry `validity`) through
+    /// the production two-traversal build, charging through `reserve`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when `cancel` fires.
+    pub(crate) fn build_runs(
+        fps: &[[u64; 2]],
+        validity: Option<Vec<bool>>,
+        cancel: &CancellationToken,
+        reserve: impl FnMut(usize) -> Option<MetadataReservation>,
+    ) -> DataFusionResult<Option<FingerprintRuns>> {
+        build_runs_visiting(fps, validity, cancel, reserve, || {})
+    }
+
+    /// [`build_runs`], calling `visit` once for every dictionary entry the
+    /// build's traversals read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when `cancel` fires.
+    pub(crate) fn build_runs_visiting(
+        fps: &[[u64; 2]],
+        validity: Option<Vec<bool>>,
+        cancel: &CancellationToken,
+        reserve: impl FnMut(usize) -> Option<MetadataReservation>,
+        visit: impl FnMut(),
+    ) -> DataFusionResult<Option<FingerprintRuns>> {
+        let table = DictFingerprintTable {
+            fingerprints: fps.into(),
+            validity: validity.map(|v| v.into_iter().collect()),
+        };
+        FingerprintRuns::build_visiting(&table, cancel, reserve, visit)
+    }
+
+    impl RunsHarness {
+        /// Admits a dictionary of `fps` (all valid) into a fresh store.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`DataFusionError::Internal`] when admission is refused.
+        pub(crate) fn new(fps: &[[u64; 2]]) -> DataFusionResult<Self> {
+            use vortex::array::IntoArray as _;
+
+            let resources = crate::resources::OracleResources::for_test().metadata();
+            let store = FrontCodedFingerprintsStore::new();
+            let table = DictFingerprintTable {
+                fingerprints: fps.into(),
+                validity: None,
+            };
+            let raw = vortex::array::arrays::VarBinViewArray::from_iter_str(
+                (0..fps.len()).map(|i| format!("v{i}")),
+            )
+            .into_array();
+            let key = FlatDictKey {
+                tenant_id: DataTenantId::new_v7(),
+                object: ObjectIdentity::from_path("tenant/runs.vortex", None),
+                col_id: 0,
+                dict_slice_id: 0,
+            };
+            let entry = CachedFrontCodedFingerprintsEntry::new_for_test(table.clone(), raw)
+                .resident_for_test(key, &store, &resources)
+                .ok_or_else(|| DataFusionError::Internal("admission refused".to_owned()))?;
+            Ok(Self {
+                resources,
+                store,
+                entry: Some(entry),
+                table,
+            })
+        }
+
+        /// Returns the bytes charged to the ledger.
+        pub(crate) fn used(&self) -> u64 {
+            self.resources.process_memory_used_bytes()
+        }
+
+        /// Requests the dictionary's runs as a query would.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`DataFusionError::Execution`] when `cancel` fires and
+        /// [`DataFusionError::Internal`] once the entry was released.
+        pub(crate) async fn runs(
+            &self,
+            cancel: &CancellationToken,
+        ) -> DataFusionResult<Option<Arc<FingerprintRuns>>> {
+            let entry = self
+                .entry
+                .as_ref()
+                .ok_or_else(|| DataFusionError::Internal("released".to_owned()))?;
+            entry.resident_fingerprint_runs(cancel).await
+        }
+
+        /// Elects a leader for the runs, or `None` when the caller would hit
+        /// resident runs, wait on a flight, or be refused.
+        pub(crate) fn lead(&self) -> Option<HeldLeader> {
+            let resident = self.entry.as_ref()?.resident.as_ref()?;
+            match lock_fingerprint_store(&self.store.state).elect_runs(
+                resident,
+                &self.store.state,
+                &mut None,
+            ) {
+                RunsRole::Lead(leader) => Some(HeldLeader(leader)),
+                _ => None,
+            }
+        }
+
+        /// Returns `(leaders elected, flights registered, runs resident,
+        /// table resident)`.
+        pub(crate) fn census(&self) -> (u64, usize, bool, bool) {
+            let state = lock_fingerprint_store(&self.store.state);
+            let has = |kind| state.entries.keys().any(|(_, k)| *k == kind);
+            (
+                state.next_flight,
+                state.flights.len(),
+                has(FingerprintSlotKind::Runs),
+                has(FingerprintSlotKind::Fp128),
+            )
+        }
+
+        /// Unlinks the least-recently-used unpinned slot and returns whether
+        /// it held runs, or `None` when every slot is pinned.
+        pub(crate) fn evict_unpinned(&self) -> Option<bool> {
+            let victim = lock_fingerprint_store(&self.store.state).unlink_lru(true)?;
+            Some(matches!(victim, ResidentFingerprintValue::Runs(_)))
+        }
+
+        /// Drops the held entry, unpinning the table slot.
+        pub(crate) fn release_entry(&mut self) {
+            self.entry = None;
+        }
+
+        /// Retires the store's current generation.
+        pub(crate) fn clear(&self) {
+            self.store.clear();
+        }
+
+        /// Reserves all of the ledger's free room except `room` bytes and
+        /// returns the holds.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`DataFusionError::Internal`] when `room` is not free.
+        pub(crate) fn fill_ledger(
+            &self,
+            room: usize,
+        ) -> DataFusionResult<Vec<MetadataReservation>> {
+            let spare = self
+                .resources
+                .try_reserve_metadata(room)
+                .map_err(|e| DataFusionError::Internal(format!("spare refused: {e}")))?;
+            let (mut holds, mut chunk) = (Vec::new(), 1_usize << 40);
+            while chunk > 0 {
+                match self.resources.try_reserve_metadata(chunk) {
+                    Ok(hold) => holds.push(hold),
+                    Err(_) => chunk /= 2,
+                }
+            }
+            drop(spare);
+            Ok(holds)
         }
     }
 }

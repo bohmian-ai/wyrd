@@ -128,9 +128,9 @@ fn compact_count_star_keeps_invalid_ancestors_out_of_t1() {
     assert_eq!(w.null_rows, 2_048 + 1_024 + 256, "masked rows plus code 1's NULL entry");
     let (mut st, mut t1, parts) = (w.store, w.t1, w.local_parts);
     w.front.finish(&mut t1, &mut st).expect("fl finish");
-    t1.finish(&mut st).expect("t1 finish");
+    let state = t1.suspend();
     drop((w.lane, w.dict_cache, w.part_charge, shared));
-    let map = merge_fl_worker_store_to_map(st, parts, lay, spec, &pool);
+    let map = merge_fl_worker_store_to_map((st, state, std::mem::take(&mut t1_buf)), parts, lay, spec, &pool);
     let want: BTreeMap<_, _> = [0, 2, 3].map(|c| (Some(format!("v{c}")), (256, 256))).into();
     assert_eq!(map, want);
 }
@@ -203,9 +203,9 @@ fn front_claims_over_views_sharing_dictionaries_keep_their_validity() {
     assert_eq!(w.null_rows, 1_024);
     let (mut st, mut t1, parts) = (w.store, w.t1, w.local_parts);
     w.front.finish(&mut t1, &mut st).expect("fl finish");
-    t1.finish(&mut st).expect("t1 finish");
+    let state = t1.suspend();
     drop((w.lane, w.dict_cache, w.part_charge, shared));
-    let map = merge_fl_worker_store_to_map(st, parts, lay, spec, &pool);
+    let map = merge_fl_worker_store_to_map((st, state, std::mem::take(&mut t1_buf)), parts, lay, spec, &pool);
     let want = [("first", 2_048), ("second", 1_024)].map(|(k, n)| (Some(format!("{k}-out-of-line-entry")), (n, n)));
     assert_eq!(map, want.into());
 }

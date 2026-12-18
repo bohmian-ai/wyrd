@@ -1,5 +1,5 @@
 //! Bounded [`OwnerRegion`] + [`OwnerFold`] merge driver over worker
-//! [`BlockStore`] outputs for [`super::FusedDistinctRidersExec`].
+//! [`WorkerPartitions`] for [`super::FusedDistinctRidersExec`].
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
@@ -18,6 +18,7 @@ use crate::oracle::engine::fold_record;
 use crate::oracle::engine::region::{
     OWNER_TABLE_CAP_DEFAULT, OwnedOutput, OwnerPlan, OwnerRegion, RegionLayout, ResultForm,
 };
+use crate::oracle::engine::resident::{EnginePartitionInput, WorkerPartitions};
 use crate::oracle::engine::t1::{BlockSink, PARTITION_MIN_BITS, partition_bits};
 use crate::oracle::engine::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, check_cancel, unpack_u32_pair,
@@ -89,6 +90,82 @@ impl PartitionInput for CombinedBlockStores<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Phase-1 records an owner stage reads: every distinct worker's retained
+/// [`WorkerPartitions`], or the pair-routed [`BlockStore`]s owners built
+/// when a skewed partition was resplit.
+pub(crate) enum MergeStores {
+    /// Finished workers' spilled blocks and resident `T1` records.
+    Workers(Vec<WorkerPartitions>),
+    /// Owner-built stores of a skew resplit.
+    Owned(Vec<BlockStore>),
+}
+
+impl MergeStores {
+    /// Returns the number of worker outputs or owner-built stores.
+    fn len(&self) -> usize {
+        match self {
+            Self::Workers(workers) => workers.len(),
+            Self::Owned(stores) => stores.len(),
+        }
+    }
+
+    /// Returns a [`PartitionInput`] over sources `range`, reading resident
+    /// worker records under `desc` and polling `cancel` while walking them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` is out of bounds; callers pass ranges below
+    /// [`Self::len`].
+    fn input<'a>(
+        &'a self,
+        range: std::ops::Range<usize>,
+        desc: &'a RecordDesc,
+        cancel: &'a CancellationToken,
+    ) -> MergeInput<'a> {
+        match self {
+            Self::Workers(workers) => {
+                MergeInput::Workers(EnginePartitionInput::new(&workers[range], desc, cancel))
+            }
+            Self::Owned(stores) => MergeInput::Owned(CombinedBlockStores {
+                stores: &stores[range],
+            }),
+        }
+    }
+
+    /// Returns a [`PartitionInput`] over every source, as [`Self::input`].
+    fn all<'a>(&'a self, desc: &'a RecordDesc, cancel: &'a CancellationToken) -> MergeInput<'a> {
+        self.input(0..self.len(), desc, cancel)
+    }
+}
+
+/// [`PartitionInput`] over a range of one [`MergeStores`].
+enum MergeInput<'a> {
+    /// Worker partitions read in place.
+    Workers(EnginePartitionInput<'a>),
+    /// Owner-built stores.
+    Owned(CombinedBlockStores<'a>),
+}
+
+impl PartitionInput for MergeInput<'_> {
+    fn estimated_records(&self, partition: u32) -> usize {
+        match self {
+            Self::Workers(input) => input.estimated_records(partition),
+            Self::Owned(input) => input.estimated_records(partition),
+        }
+    }
+
+    fn visit_partition(
+        &self,
+        partition: u32,
+        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::Workers(input) => input.visit_partition(partition, visitor),
+            Self::Owned(input) => input.visit_partition(partition, visitor),
+        }
     }
 }
 
@@ -545,9 +622,9 @@ pub(crate) async fn execute_engine_merge(
     Ok((batch, res))
 }
 
-/// Collected worker stores, text parts/reservations, and totals prepared for merge.
+/// Collected worker partitions, text parts/reservations, and totals prepared for merge.
 struct CollectedWorkerInputs {
-    stores: Vec<BlockStore>,
+    stores: MergeStores,
     /// Distinct resident fingerprint runs pinned by any worker.
     runs: EntryRunSet,
     group_riders: Option<GroupRiderTable>,
@@ -588,9 +665,9 @@ fn collect_worker_inputs(
     let track_partial_reps = layout.spec.output_mode.is_partial() && layout.has_bytes_distinct;
 
     for w in workers {
-        total_records = total_records.saturating_add(w.block_store.total_records());
-        total_bytes = total_bytes.saturating_add(w.block_store.reserved_bytes());
-        stores.push(w.block_store);
+        total_records = total_records.saturating_add(w.emitted_pairs);
+        total_bytes = total_bytes.saturating_add(w.partition_bytes);
+        stores.push(w.partitions);
         runs.absorb(w.entry_runs)?;
         if let Some(w_gr) = w.group_riders {
             match &mut merged_group_riders {
@@ -612,7 +689,7 @@ fn collect_worker_inputs(
         m.record_owner_assignment(total_records, total_bytes);
     }
     Ok(CollectedWorkerInputs {
-        stores,
+        stores: MergeStores::Workers(stores),
         runs,
         group_riders: merged_group_riders,
         text_parts,
@@ -866,7 +943,7 @@ fn group_partitions_skewed(part_recs: &[usize], owners: usize, table_cap: usize)
 /// pool that cannot satisfy a reservation.
 async fn dispatch_final_merge_owners(
     layout: &Arc<DistinctEngineLayout>,
-    stores: Vec<BlockStore>,
+    stores: MergeStores,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
@@ -875,13 +952,9 @@ async fn dispatch_final_merge_owners(
 ) -> DataFusionResult<(Vec<OwnedOutput>, ResultForm, OwnerFoldStats, usize)> {
     let is_group_routed =
         layout.group_words > 0 && layout.fold.record.route_words == layout.group_words;
-    let part_recs = (0..shape.num_parts).map(|p| {
-        let p_u32 = u32::try_from(p).unwrap_or(0);
-        stores
-            .iter()
-            .map(|s| s.estimated_records(p_u32))
-            .sum::<usize>()
-    });
+    let all = stores.all(&layout.fold.record, cancel);
+    let part_recs =
+        (0..shape.num_parts).map(|p| all.estimated_records(u32::try_from(p).unwrap_or(0)));
     // Re-split shards by worker store, so one store gains no parallelism and its
     // heavy partition folds through owner subdivision recovery instead. Only
     // that check needs per-partition loads; other shapes keep just the maximum.
@@ -937,7 +1010,7 @@ async fn dispatch_final_merge_owners(
             .await?;
             run_parallel_pair_routed_two_stage(
                 Arc::clone(layout),
-                Arc::new(pair_stores),
+                Arc::new(MergeStores::Owned(pair_stores)),
                 shape,
                 pool,
                 cancel,
@@ -961,7 +1034,7 @@ async fn dispatch_final_merge_owners(
 #[cfg(any(test, feature = "test-support"))]
 fn count_unique_non_null_pairs(
     layout: &DistinctEngineLayout,
-    stores: &[BlockStore],
+    stores: &MergeStores,
     num_parts: usize,
 ) -> usize {
     #[derive(Eq)]
@@ -992,8 +1065,10 @@ fn count_unique_non_null_pairs(
     let distinct = layout.fold.distinct.as_ref().expect("distinct desc");
     let pw = pair_desc.words();
     let kw = pair_desc.key_words;
+    let cancel = CancellationToken::new();
+    let stores = [stores.all(pair_desc, &cancel)];
     let mut est_records = 0usize;
-    for store in stores {
+    for store in &stores {
         for p in 0..num_parts {
             let _ = store.visit_partition(u32::try_from(p).unwrap_or(0), &mut |block| {
                 est_records = est_records.saturating_add(block.len() / pw);
@@ -1003,7 +1078,7 @@ fn count_unique_non_null_pairs(
     }
     let mut seen: std::collections::HashSet<StackPairKey> =
         std::collections::HashSet::with_capacity(est_records);
-    for store in stores {
+    for store in &stores {
         for p in 0..num_parts {
             let _ = store.visit_partition(u32::try_from(p).unwrap_or(0), &mut |block| {
                 for rec in block.chunks_exact(pw) {
@@ -1029,9 +1104,13 @@ fn count_unique_non_null_pairs(
 }
 
 /// Runs one-round `PairDesc` deduplication in parallel across `owners` for `Partial` mode.
+///
+/// # Errors
+///
+/// Propagates owner-directory reservation, fold, join, or cancellation errors.
 async fn run_partial_dedup_owners(
     layout: Arc<DistinctEngineLayout>,
-    stores: Arc<Vec<BlockStore>>,
+    stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
@@ -1051,11 +1130,12 @@ async fn run_partial_dedup_owners(
         let dir_o = Arc::clone(&dir);
         let plan_o = plan.clone();
         let stores_o = Arc::clone(&stores);
+        let layout_o = Arc::clone(&layout);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         join_set.spawn_blocking(move || {
             let parts = dir_o.owner(owner_id);
-            let input = CombinedBlockStores { stores: &stores_o };
+            let input = stores_o.all(&layout_o.fold.record, &cancel_o);
             fold_one_round_batches(&plan_o, &input, parts, &pool_o, &cancel_o)
         });
     }
@@ -1064,9 +1144,13 @@ async fn run_partial_dedup_owners(
 
 /// Runs `OwnerFold::try_open_two_round` directly in parallel across disjoint
 /// group-routed partition slices.
+///
+/// # Errors
+///
+/// Propagates owner-directory reservation, fold, join, or cancellation errors.
 async fn run_two_round_owners(
     layout: Arc<DistinctEngineLayout>,
-    stores: Arc<Vec<BlockStore>>,
+    stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
@@ -1088,11 +1172,12 @@ async fn run_two_round_owners(
         let dir_o = Arc::clone(&dir);
         let mut plan_o = plan.clone();
         let stores_o = Arc::clone(&stores);
+        let layout_o = Arc::clone(&layout);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         join_set.spawn_blocking(move || {
             let parts = dir_o.owner(owner_id);
-            let input = CombinedBlockStores { stores: &stores_o };
+            let input = stores_o.all(&layout_o.fold.record, &cancel_o);
             match fold_two_round_with_retry(plan_o.clone(), &input, parts, &pool_o, &cancel_o) {
                 Ok((out, stats)) => Ok((vec![out], stats)),
                 Err(DataFusionError::ResourcesExhausted(_))
@@ -1513,7 +1598,7 @@ fn alloc_plain_distinct_table(
 #[cfg(test)]
 fn count_plain_distinct_owner(
     layout: &DistinctEngineLayout,
-    stores: &[BlockStore],
+    stores: &MergeStores,
     parts: &[u32],
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
@@ -1542,14 +1627,14 @@ fn count_plain_distinct_owner(
 /// Never panics: the identity table is sized from the counted loads.
 fn count_plain_owner(
     layout: &DistinctEngineLayout,
-    stores: &[BlockStore],
+    stores: &MergeStores,
     runs: &EntryRunSet,
     parts: &[u32],
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
 ) -> DataFusionResult<(u64, OwnerFoldStats)> {
-    let input = CombinedBlockStores { stores };
+    let input = stores.all(&layout.fold.record, cancel);
     let cancel_flag = CancelFlag::new(cancel.clone());
     let load = |p: u32| -> DataFusionResult<usize> {
         cancel_flag.check_hot(0)?;
@@ -1666,7 +1751,7 @@ fn count_plain_owner(
 /// [`tokio::task::JoinSet::spawn_blocking`] panics.
 async fn run_global_single_distinct_scalar(
     layout: &Arc<DistinctEngineLayout>,
-    stores: Vec<BlockStore>,
+    stores: MergeStores,
     runs: EntryRunSet,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
@@ -1754,23 +1839,29 @@ async fn run_global_single_distinct_scalar(
     Ok((batch, out_res, probe_stats))
 }
 
-/// Store-sharded [`PartitionInput`] view over a subset of worker [`BlockStore`]s
-/// used when runtime partition skew splits a hot group-routed partition across
-/// parallel owners.
+/// Worker-sharded [`PartitionInput`] view over every `owners`-th worker
+/// output of a [`MergeStores`], starting at `owner_id`, used when runtime
+/// partition skew splits a hot group-routed partition across parallel owners.
 struct ShardedBlockStores<'a> {
-    stores: &'a [BlockStore],
+    stores: &'a MergeStores,
+    desc: &'a RecordDesc,
+    cancel: &'a CancellationToken,
     owner_id: usize,
     owners: usize,
 }
 
+impl ShardedBlockStores<'_> {
+    /// Returns one single-source input per worker output in this shard.
+    fn shards(&self) -> impl Iterator<Item = MergeInput<'_>> {
+        (self.owner_id..self.stores.len())
+            .step_by(self.owners.max(1))
+            .map(|idx| self.stores.input(idx..idx + 1, self.desc, self.cancel))
+    }
+}
+
 impl PartitionInput for ShardedBlockStores<'_> {
     fn estimated_records(&self, partition: u32) -> usize {
-        self.stores
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| idx % self.owners == self.owner_id)
-            .map(|(_, s)| s.estimated_records(partition))
-            .sum()
+        self.shards().map(|s| s.estimated_records(partition)).sum()
     }
 
     fn visit_partition(
@@ -1778,12 +1869,8 @@ impl PartitionInput for ShardedBlockStores<'_> {
         partition: u32,
         visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
     ) -> DataFusionResult<()> {
-        for (idx, store) in self.stores.iter().enumerate() {
-            if idx % self.owners == self.owner_id {
-                store.visit_partition(partition, visitor)?;
-            }
-        }
-        Ok(())
+        self.shards()
+            .try_for_each(|shard| shard.visit_partition(partition, visitor))
     }
 }
 
@@ -1997,7 +2084,7 @@ impl Drop for ResplitPartBatcher {
 /// owner task fails to join.
 async fn resplit_skewed_group_stores(
     layout: Arc<DistinctEngineLayout>,
-    stores: Arc<Vec<BlockStore>>,
+    stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
@@ -2026,6 +2113,8 @@ async fn resplit_skewed_group_stores(
             let parts = dir_o.owner(0);
             let input = ShardedBlockStores {
                 stores: &stores_o,
+                desc: &layout_o.fold.record,
+                cancel: &cancel_o,
                 owner_id,
                 owners: shape.owners,
             };
@@ -2101,9 +2190,14 @@ async fn resplit_skewed_group_stores(
 
 /// Runs Round-1 pair-dedup and parallel per-owner `T1` -> `BlockStore` conversion
 /// across all `shape.owners` owners without any serial bottleneck.
+///
+/// # Errors
+///
+/// Propagates owner-directory reservation, Round-1 dedup or conversion,
+/// join, or cancellation errors; remaining owners are aborted and drained.
 async fn run_r1_pair_dedup_and_convert_stage(
     layout: &Arc<DistinctEngineLayout>,
-    stores: Arc<Vec<BlockStore>>,
+    stores: Arc<MergeStores>,
     shape: MergeShape,
     r2_target: (u8, usize),
     pool: &Arc<dyn MemoryPool>,
@@ -2121,7 +2215,7 @@ async fn run_r1_pair_dedup_and_convert_stage(
         let cancel_o = cancel.clone();
         r1_set.spawn_blocking(move || {
             let parts = dir_o.owner(owner_id);
-            let input = CombinedBlockStores { stores: &stores_o };
+            let input = stores_o.all(&layout_o.fold.record, &cancel_o);
             super::r1_convert::fold_and_convert_owner_r1(
                 &layout_o,
                 (shape.pbits, shape.owners),
@@ -2164,9 +2258,14 @@ async fn run_r1_pair_dedup_and_convert_stage(
 
 /// Runs pair-routed parallel Round-1 pair dedup + parallel per-owner `T1`/dense
 /// re-partition -> parallel Round-2 `OwnerFold` final group fold.
+///
+/// # Errors
+///
+/// Propagates Round-1 stage, owner-directory reservation, Round-2 fold,
+/// join, or cancellation errors.
 async fn run_parallel_pair_routed_two_stage(
     layout: Arc<DistinctEngineLayout>,
-    stores: Arc<Vec<BlockStore>>,
+    stores: Arc<MergeStores>,
     shape: MergeShape,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,

@@ -27,18 +27,16 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 
-use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::engine::owner::{fold_one_round_with_recovery, owner_share};
 use crate::oracle::engine::region::{
     GroupKeyKind, OWNER_HDR_BYTES, OwnedOutput, OwnerPlan, RUN_DIR_OFF, ResultForm,
 };
-use crate::oracle::engine::resident::EnginePartitionInput;
+use crate::oracle::engine::resident::{EnginePartitionInput, WorkerPartitions};
 use crate::oracle::engine::topk::{
     CANCEL_POLL_INTERVAL, CancelPoll, check_cancel, unpack_u32_pair,
 };
 use crate::oracle::engine::{FoldDesc, MINCODE_NONE, RecordDesc, SlotKind, record_valid};
-use crate::oracle::fused::distinct_exec::merge::CombinedBlockStores;
 use crate::oracle::fused::distinct_exec::plan::{TextPart, with_resolved_rep_bytes};
 use crate::oracle::fused::grouped_exec::{
     FrontLightPartTable, MultiKeyFrontLightSpec, run_multi_key_front_light_scan,
@@ -302,7 +300,7 @@ pub(super) struct MultiKeyEngineIngestOutput {
     desc: RecordDesc,
     agg_slot_indices: Vec<usize>,
     rep_slots: Vec<usize>,
-    stores: Vec<BlockStore>,
+    stores: Vec<WorkerPartitions>,
     parts_table: FrontLightPartTable,
     num_parts: usize,
     groups_est: u64,
@@ -612,9 +610,7 @@ fn execute_multi_key_partition_merge(
     if parts.is_empty() || ingest.stores.is_empty() {
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
-    let input = CombinedBlockStores {
-        stores: &ingest.stores,
-    };
+    let input = EnginePartitionInput::new(&ingest.stores, &ingest.desc, cancel);
     let part_records: usize = parts
         .iter()
         .map(|&p| crate::oracle::engine::owner::PartitionInput::estimated_records(&input, p))

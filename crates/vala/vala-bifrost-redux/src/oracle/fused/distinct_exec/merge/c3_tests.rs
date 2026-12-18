@@ -44,9 +44,15 @@ fn compact_int_plain_distinct_owner_handles_zero_nulls_and_multi_partitions() {
         total_rows: 7,
     };
     let cancel = CancellationToken::new();
-    let (cnt, stats) =
-        count_plain_distinct_owner(&layout, &[store], &[0, 1, 2, 3], shape, &pool, &cancel)
-            .expect("count");
+    let (cnt, stats) = count_plain_distinct_owner(
+        &layout,
+        &MergeStores::Owned(vec![store]),
+        &[0, 1, 2, 3],
+        shape,
+        &pool,
+        &cancel,
+    )
+    .expect("count");
     assert_eq!(cnt, 4);
     assert_eq!(stats.groups_folded, 4);
     assert_eq!(stats.scratch_reuses, 3);

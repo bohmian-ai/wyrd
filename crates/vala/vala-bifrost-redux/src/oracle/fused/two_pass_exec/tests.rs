@@ -1738,3 +1738,49 @@ include!("tests/admission.rs");
 include!("tests/scan.rs");
 include!("tests/tail_split.rs");
 include!("tests/engine.rs");
+
+/// Writes the 10/6/6 counterexample (cross-file split keys, tied count-6
+/// winners, and 200 singleton keys per file), then runs each of `sqls` at
+/// `width` unfused and fused. Returns per query whether the fused plan is a
+/// [`FusedTwoPassTopKExec`], the fused and unfused output rows (rendered and
+/// sorted, so rows tied in the requested order compare as sets), and the
+/// bytes the fused pool still holds afterwards.
+///
+/// # Errors
+///
+/// Propagates planning, execution, and rendering errors.
+pub(crate) async fn two_pass_threshold_parity(
+    sqls: &[&str],
+    width: usize,
+) -> DataFusionResult<Vec<(bool, Vec<String>, Vec<String>, usize)>> {
+    let fixture = ParityFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let files = write_threshold_10_6_6_files(&fixture, tenant).await;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(width));
+    let table = MultiFileTable {
+        schema: parity_schema(),
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files,
+        max_partitions: Some(width),
+    };
+    table.register(&ctx, "t");
+    let rows = |batches: &[RecordBatch]| -> DataFusionResult<Vec<String>> {
+        let text = arrow::util::pretty::pretty_format_batches(batches)?.to_string();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        lines.sort_unstable();
+        Ok(lines)
+    };
+    let mut out = Vec::with_capacity(sqls.len());
+    for sql in sqls {
+        let base = plan_sql(&ctx, sql).await;
+        let fused = fuse_vortex_plans(Arc::clone(&base));
+        let two_pass = fused.downcast_ref::<FusedTwoPassTopKExec>().is_some();
+        let base_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let expected = collect(base, make_pool_task_ctx(&ctx, "base", &base_pool)).await?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let actual = collect_fused_with_pool(fused, width, &pool).await?;
+        out.push((two_pass, rows(&actual)?, rows(&expected)?, pool.reserved()));
+    }
+    Ok(out)
+}

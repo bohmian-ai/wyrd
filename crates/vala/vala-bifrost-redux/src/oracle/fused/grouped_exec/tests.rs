@@ -1973,33 +1973,46 @@ fn run_fl_worker_merge(
     let null_rows = w.null_rows;
     let (mut st, mut t1, local_parts) = (w.store, w.t1, w.local_parts);
     w.front.finish(&mut t1, &mut st).expect("fl finish");
-    t1.finish(&mut st).expect("t1 finish");
+    let state = t1.suspend();
     drop((w.lane, w.dict_cache, w.part_charge, shared));
+    let resident = (st, state, std::mem::take(&mut t1_buf));
     (
-        merge_fl_worker_store_to_map(st, local_parts, lay, spec, &pool),
+        merge_fl_worker_store_to_map(resident, local_parts, lay, spec, &pool),
         null_rows,
     )
 }
 
-/// Folds a single worker [`BlockStore`] through `OwnerFold` into `(key -> (c0, c1))`.
+/// Retains a single worker's `(store, suspended T1 state, T1 storage)` as
+/// [`super::WorkerPartitions`] and folds it through `OwnerFold` into
+/// `(key -> (c0, c1))`.
 fn merge_fl_worker_store_to_map(
-    st: crate::oracle::engine::block_store::BlockStore,
+    (st, state, buf): (
+        crate::oracle::engine::block_store::BlockStore,
+        crate::oracle::engine::t1::T1State,
+        Vec<u64>,
+    ),
     local_parts: Vec<(u32, super::WorkerPartEntry)>,
     lay: Arc<super::EngineCountLayout>,
     spec: Arc<FusedDictGroupSpec>,
     pool: &Arc<dyn MemoryPool>,
 ) -> BTreeMap<Option<String>, (i64, i64)> {
     use super::{
-        CombinedBlockStores, EngineMergeShared, FRONT_LIGHT_PARTS, FRONT_LIGHT_PBITS,
+        EngineMergeShared, EnginePartitionInput, FRONT_LIGHT_PARTS, FRONT_LIGHT_PBITS,
         MergeWorkerOut, fold_engine_partition,
     };
 
+    let storage = crate::oracle::engine::resident::T1StorageGuard {
+        buf,
+        res: crate::oracle::memory::TrackedReservation::new("fl_t1", pool),
+        region: crate::oracle::memory::RegionDepot::governing(pool),
+    };
+    let parts = super::WorkerPartitions::retain(st, storage, state);
     let mut parts_by_id: Vec<_> = (0..local_parts.len()).map(|_| None).collect();
     for (pid, entry) in local_parts {
         parts_by_id[pid as usize] = entry.into_single();
     }
     let merge_shared = EngineMergeShared {
-        stores: vec![st],
+        stores: vec![parts],
         parts_by_id,
         layout: lay,
         spec,
@@ -2013,14 +2026,16 @@ fn merge_fl_worker_store_to_map(
         work_diag: None,
         render_metrics: None,
     };
-    let combined = CombinedBlockStores {
-        stores: &merge_shared.stores,
-    };
+    let input = EnginePartitionInput::new(
+        &merge_shared.stores,
+        &merge_shared.layout.desc,
+        &merge_shared.cancel,
+    );
     let (mut fc_scratch, mut reusable, mut out) = (None, None, MergeWorkerOut::new("m", pool));
     for p in 0..FRONT_LIGHT_PARTS {
         fold_engine_partition(
             (0, p, 64),
-            &combined,
+            &input,
             &merge_shared,
             &mut fc_scratch,
             &mut reusable,

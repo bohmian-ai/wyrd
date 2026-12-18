@@ -10,7 +10,6 @@ use datafusion::execution::memory_pool::GreedyMemoryPool;
 
 use super::*;
 use crate::oracle::engine::key::KeyHash;
-use crate::oracle::engine::owner::PartitionInput as _;
 use crate::oracle::fused::distinct_exec::spec::{DistinctColSpec, FusedDistinctSpec, RiderColSpec};
 use crate::oracle::fused::merge::RiderKind;
 use crate::oracle::fused::spec::AggregateOutputMode;
@@ -51,7 +50,7 @@ fn ingest_int_distinct(
         output_mode: AggregateOutputMode::Single,
     };
     let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false)?);
-    let d = &layout.fold.record;
+    let d = layout.fold.record.clone();
     let (rw, route) = (d.words(), d.route_words.min(d.key_words));
     let mut worker =
         EngineIngestWorker::try_new(layout, 0, 300, 0, 1, &pool, CancellationToken::new())?;
@@ -74,7 +73,7 @@ fn ingest_int_distinct(
             recs.extend(s.chunks_exact(rw).map(<[u64]>::to_vec));
             Ok(ControlFlow::Continue(()))
         };
-        res.block_store.visit_partition(part, &mut f)?;
+        res.visit_partition(&d, part, &mut f)?;
         recs.sort_unstable();
         let routed = |r: &Vec<u64>| KeyHash::of(&r[..route]).partition(res.pbits.into());
         assert!(recs.iter().all(|r| routed(r) == part), "partition {part}");
@@ -384,7 +383,7 @@ fn tight_pool_worker_opens_only_admitted_phase_geometry() -> Result<(), Box<dyn 
     let res = worker.finish()?;
     assert_eq!(res.pbits, phase.common_pbits);
     let unique: BTreeSet<(i32, i32)> = (0..n).map(|i| (i % 7, i % 1_000)).collect();
-    assert_eq!(res.block_store.total_records(), unique.len());
+    assert_eq!(res.emitted_pairs, unique.len());
     drop(res);
     assert_eq!(tight.reserved(), 0);
     Ok(())
@@ -469,7 +468,7 @@ async fn ingest_global_text_domains(slices: &[&[Option<&str>]]) -> DataFusionRes
             stored.extend(s.chunks_exact(rw).map(<[u64]>::to_vec));
             Ok(ControlFlow::Continue(()))
         };
-        res.block_store.visit_partition(part, &mut f)?;
+        res.visit_partition(&layout.fold.record, part, &mut f)?;
     }
     Ok((layout, stored, counts))
 }

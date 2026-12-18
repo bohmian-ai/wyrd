@@ -1194,7 +1194,7 @@ async fn q05_count(
         let done = worker.finish()?;
         summaries.push(WorkerSummary {
             direct_appends: done.direct_appends,
-            block_records: done.block_store.total_records(),
+            block_records: done.emitted_pairs,
             hashes_computed: done.hashes_computed,
             decode_spans: done.generic_decode_spans,
             runs: done.entry_runs.addrs(),

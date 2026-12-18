@@ -10,8 +10,10 @@ use vortex::mask::Mask;
 use crate::oracle::engine::block_store::{BlockStore, SlabDepot};
 use crate::oracle::engine::front_light::detect_host_machine_facts;
 use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys, fp128_bytes};
+use crate::oracle::engine::owner::PartitionInput as _;
 use crate::oracle::engine::owner::{fold_one_round_with_recovery_reusing, owned_result_records};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
+use crate::oracle::engine::resident::{EnginePartitionInput, T1StorageGuard, WorkerPartitions};
 use crate::oracle::engine::t1::{T1, T1PhasePlan, T1Plan};
 use crate::oracle::engine::topk::{
     KeyComponent, KeyTieCmp, KeyWordOrder, check_cancel, compare_keys,
@@ -19,11 +21,10 @@ use crate::oracle::engine::topk::{
 use crate::oracle::engine::{
     MINCODE_NONE, MOVING_BIT, RecordDesc, SlotKind, record_valid, set_record_valid,
 };
-use crate::oracle::fused::distinct_exec::merge::CombinedBlockStores;
 use crate::oracle::fused::distinct_exec::plan::{
     TextPart, WorkerTextRegistry, with_resolved_rep_bytes,
 };
-use crate::oracle::memory::{PooledInitializedU64, TrackedReservation};
+use crate::oracle::memory::TrackedReservation;
 use crate::oracle::vortex_scan::extract_front_coded_fingerprints;
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding;
 use crate::oracle::vortex_scan::prepared_lanes::dict::open_prepared_dict_lane_and_part;
@@ -460,7 +461,11 @@ struct EnginePass2ScanShared {
 /// Output produced by one Engine Pass-2 scan worker.
 struct EnginePass2WorkerOutput {
     worker_idx: usize,
-    block_store: BlockStore,
+    /// Spilled blocks plus the chains and live slots resident in the
+    /// worker's suspended `T1`, read in place by the owner merge.
+    partitions: WorkerPartitions,
+    /// Records in `partitions`, spilled and resident.
+    records: usize,
     text_parts: Vec<TextPart>,
     text_res: FusedReservation,
 }
@@ -1711,6 +1716,11 @@ async fn process_engine_pass2_morsel(
 
 /// Runs one Engine Pass-2 scan worker starting from `seed` and draining `scheduler`,
 /// writing all surviving composite records into `T1` -> `BlockStore`.
+///
+/// # Errors
+///
+/// Propagates reservation refusals, cancellation, decode errors, or `T1`
+/// and `BlockStore` errors.
 async fn run_engine_pass2_scan_worker(
     worker_idx: usize,
     seed: Morsel,
@@ -1742,12 +1752,7 @@ async fn run_engine_pass2_scan_worker(
             ))
         })?;
     let t1_words = t1_bytes / size_of::<u64>();
-    let mut t1_storage = PooledInitializedU64::try_take(
-        crate::oracle::memory::RegionDepot::governing(&cfg.pool),
-        t1_words,
-        format!("FusedTwoPassTopK::t1[{worker_idx}]"),
-        &cfg.pool,
-    )?;
+    let mut t1_storage = lease_t1_storage(worker_idx, t1_words, &cfg.pool)?;
 
     #[cfg(test)]
     let mut t1 = crate::oracle::fused::test_support::run_in_worker_setup_scope(|| {
@@ -1807,8 +1812,11 @@ async fn run_engine_pass2_scan_worker(
         next_morsel = scheduler.next_for_worker(worker_idx);
     }
 
-    t1.finish(&mut block_store)?;
-    drop(t1_storage);
+    let state = t1.suspend();
+    let spilled = block_store.total_records();
+    let partitions = WorkerPartitions::retain(block_store, t1_storage, state);
+    let records = spilled
+        .saturating_add(usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX));
 
     let sub = &cfg.substrate;
     sub.files_opened.add(w_files_opened);
@@ -1818,16 +1826,39 @@ async fn run_engine_pass2_scan_worker(
 
     Ok(EnginePass2WorkerOutput {
         worker_idx,
-        block_store,
+        partitions,
+        records,
         text_parts: worker.text_reg.into_parts(),
         text_res: worker.text_res,
     })
 }
 
+/// Leases worker `worker_idx`'s initialized `t1_words` of `T1` storage from
+/// the query pool's governed [`RegionDepot`], charging `pool` the
+/// class-rounded capacity before taking it.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `pool` refuses the
+/// charge or the depot cannot supply the buffer; nothing stays charged.
+fn lease_t1_storage(
+    worker_idx: usize,
+    t1_words: usize,
+    pool: &Arc<dyn MemoryPool>,
+) -> DataFusionResult<T1StorageGuard> {
+    let max_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(t1_words);
+    let mut res = TrackedReservation::new(format!("FusedTwoPassTopK::t1[{worker_idx}]"), pool);
+    res.sync_exact(max_bytes)?;
+    let region = RegionDepot::governing(pool);
+    let buf = region.try_take_initialized_u64_bounded(t1_words, max_bytes)?;
+    Ok(T1StorageGuard { buf, res, region })
+}
+
 /// Shared inputs for parallel [`OwnerFold`] partition merge workers in Engine
 /// Pass 2.
 struct EnginePass2MergeShared {
-    stores: Vec<BlockStore>,
+    /// Every scan worker's retained partitions, read in place.
+    stores: Vec<WorkerPartitions>,
     layout: Arc<EnginePass2Layout>,
     pbits: u8,
     part_order: Vec<u32>,
@@ -2024,15 +2055,15 @@ impl EnginePass2Layout {
 
 /// Runs one parallel [`OwnerFold`] merge worker claiming partitions from
 /// `shared.next_part` in descending work order and reusing a single [`OwnerRegion`].
+///
+/// # Errors
+///
+/// Propagates cancellation, memory-pool refusal, or `OwnerFold` errors.
 fn run_engine_pass2_merge_worker(
     shared: &EnginePass2MergeShared,
     tok: &CancellationToken,
 ) -> DataFusionResult<EngineCandidateBuf> {
-    use crate::oracle::engine::owner::PartitionInput as _;
-
-    let combined = CombinedBlockStores {
-        stores: &shared.stores,
-    };
+    let combined = EnginePartitionInput::new(&shared.stores, &shared.layout.record_desc, tok);
     let rw = shared.layout.record_desc.words;
     let result_form = if shared.use_native_count_topk {
         ResultForm::CountTopK {
@@ -2214,8 +2245,8 @@ async fn execute_engine_pass2(
     let mut text_reservations = Vec::with_capacity(worker_outputs.len());
     let mut total_records = 0_usize;
     for w_out in worker_outputs {
-        total_records = total_records.saturating_add(w_out.block_store.total_records());
-        stores.push(w_out.block_store);
+        total_records = total_records.saturating_add(w_out.records);
+        stores.push(w_out.partitions);
         worker_parts[w_out.worker_idx] = w_out.text_parts;
         text_reservations.push(w_out.text_res);
     }
@@ -2240,12 +2271,17 @@ async fn execute_engine_pass2(
     .await
 }
 
-/// Folds combined [`BlockStore`] partitions in parallel via [`OwnerFold`],
+/// Folds every worker's retained partitions in parallel via [`OwnerFold`],
 /// selects global winners, resolves winning strings, and emits the Arrow batch.
+///
+/// # Errors
+///
+/// Propagates cancellation, memory-pool refusal, owner fold or join errors,
+/// winner selection, or Arrow output errors.
 async fn merge_and_emit_engine_pass2(
     spec: &FusedTwoPassTopKSpec,
     layout: &Arc<EnginePass2Layout>,
-    stores: Vec<BlockStore>,
+    stores: Vec<WorkerPartitions>,
     worker_parts: Vec<Vec<TextPart>>,
     text_reservations: Vec<FusedReservation>,
     part_cfg: (usize, usize),
@@ -2261,9 +2297,7 @@ async fn merge_and_emit_engine_pass2(
     let merge_cancel = attempt_cancel.unwrap_or_default();
     let use_native_count_topk = layout.use_native_count_topk(retention, secondary_order);
     let part_order = {
-        use crate::oracle::engine::owner::PartitionInput as _;
-
-        let combined = CombinedBlockStores { stores: &stores };
+        let combined = EnginePartitionInput::new(&stores, &layout.record_desc, &merge_cancel);
         let mut ranked: Vec<(usize, u32)> = (0..num_parts)
             .filter_map(|p| {
                 let pu = u32::try_from(p).ok()?;

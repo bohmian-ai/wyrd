@@ -2063,6 +2063,7 @@ impl RegionDepot {
 /// RAII initialized `Vec<u64>` leased from a [`RegionDepot`] and governed by
 /// [`TrackedReservation`], parking initialized pages back in that depot
 /// before releasing the reservation on drop.
+#[cfg(test)]
 pub(crate) struct PooledInitializedU64 {
     /// Backing initialized `u64` buffer returned without clearing on drop.
     pub(crate) buf: Vec<u64>,
@@ -2072,6 +2073,7 @@ pub(crate) struct PooledInitializedU64 {
     res: TrackedReservation,
 }
 
+#[cfg(test)]
 impl PooledInitializedU64 {
     /// Leases an initialized `Vec<u64>` with `len() >= min_words` from
     /// `region` (production passes [`RegionDepot::governing`] of `pool`),
@@ -2097,6 +2099,7 @@ impl PooledInitializedU64 {
     }
 }
 
+#[cfg(test)]
 impl Drop for PooledInitializedU64 {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);

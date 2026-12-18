@@ -22,6 +22,7 @@ use crate::oracle::engine::distinct::{
     emit_distinct_pairs_prechecked, validate_distinct_emit_layout,
 };
 use crate::oracle::engine::key::FingerprintKeys;
+use crate::oracle::engine::resident::{T1StorageGuard, WorkerPartitions};
 use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
 use crate::oracle::engine::t1_batch::UNLIFTED;
 use crate::oracle::fused::memory::FusedReservation;
@@ -55,14 +56,18 @@ pub(crate) struct WorkerIngestResult {
     /// Zero-based index of the worker that produced this result (matches
     /// `WorkerTextRegistry` upper `part_id` bits).
     pub(crate) worker_idx: usize,
-    /// Bounded partition block store populated by `T1::finish`.
-    pub(crate) block_store: BlockStore,
+    /// Spilled blocks plus the partition chains and live slots resident in
+    /// the worker's suspended `T1`, read in place by the owner merge.
+    pub(crate) partitions: WorkerPartitions,
+    /// Bytes `partitions` retains: the spilled store's reservation plus the
+    /// resident `T1` storage while it holds records.
+    pub(crate) partition_bytes: usize,
     /// Resident fingerprint runs pinned in place of complete dictionary
     /// domains' entries, folded by the plain distinct owner.
     pub(crate) entry_runs: EntryRunSet,
     /// Optional separated group-local ordinary rider accumulator table.
     pub(crate) group_riders: Option<GroupRiderTable>,
-    /// Radix partition fanout exponent used by `T1` and `block_store`.
+    /// Radix partition fanout exponent used by `T1` and `partitions`.
     pub(crate) pbits: u8,
     /// Worker-local text parts indexed by `CodeRepresentative::part`.
     pub(crate) text_parts: Vec<TextPart>,
@@ -107,6 +112,27 @@ pub(crate) struct WorkerIngestResult {
 }
 
 impl WorkerIngestResult {
+    /// Visits partition `part`'s spilled and resident records, laid out by
+    /// `desc`, as the owner merge reads them.
+    ///
+    /// # Errors
+    ///
+    /// Propagates `visitor` errors and resident storage/geometry mismatches.
+    #[cfg(test)]
+    pub(crate) fn visit_partition(
+        &self,
+        desc: &crate::oracle::engine::RecordDesc,
+        part: u32,
+        visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<std::ops::ControlFlow<()>>,
+    ) -> DataFusionResult<()> {
+        use crate::oracle::engine::owner::PartitionInput as _;
+
+        let cancel = CancellationToken::new();
+        let workers = std::slice::from_ref(&self.partitions);
+        crate::oracle::engine::resident::EnginePartitionInput::new(workers, desc, &cancel)
+            .visit_partition(part, visitor)
+    }
+
     /// Returns the bytes copied into this worker's raw text arenas for
     /// non-dictionary strings (`0` when every string column stayed on a
     /// dictionary or fingerprint path).
@@ -1221,42 +1247,51 @@ impl EngineIngestWorker {
         self.text_res.reserved()
     }
 
-    /// Flushes `T1` into `block_store` and transfers ownership of all retained
-    /// state into [`WorkerIngestResult`].
+    /// Pushes the carried pair into `T1`, then retains `T1`'s partition
+    /// chains and live table slots in place beside the spilled
+    /// `block_store` and transfers ownership of all retained state into
+    /// [`WorkerIngestResult`]; the owner merge reads both without a drain.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if flushing `T1` fails or is cancelled.
+    /// Returns [`DataFusionError::Execution`] once the query is cancelled,
+    /// and propagates a failed carried-pair push.
     pub(crate) fn finish(mut self) -> DataFusionResult<WorkerIngestResult> {
+        if self.cancel.is_cancelled() {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         let state = self
             .t1_state
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State on finish".to_owned()))?;
-        {
-            let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
-            if self.carried_key.take().is_some() {
-                let pair_rw = self.layout.fold.record.words();
-                t1.push_cancellable(
-                    &self.carried_pair[..pair_rw],
-                    &mut self.block_store,
-                    Some(&self.cancel),
-                )?;
-            }
-            t1.flush_and_drain_with_cancel(&mut self.block_store, &self.cancel)?;
+        let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
+        if self.carried_key.take().is_some() {
+            let pair_rw = self.layout.fold.record.words();
+            t1.push_cancellable(
+                &self.carried_pair[..pair_rw],
+                &mut self.block_store,
+                Some(&self.cancel),
+            )?;
         }
-        // Destroy (return to the depot) the T1 storage before releasing its charge.
-        let region = Arc::clone(&self.t1_storage.1);
-        drop(std::mem::replace(
-            &mut self.t1_storage,
-            super::plan::T1StorageBuf(Vec::new(), region),
-        ));
-        let _ = self.t1_res.sync_exact(0);
-        let emitted_pairs = self.block_store.total_records();
+        let state = t1.suspend();
+        let spilled_bytes = self.block_store.reserved_bytes();
+        let spilled = self.block_store.total_records();
+        let storage = T1StorageGuard {
+            buf: std::mem::take(&mut self.t1_storage.0),
+            res: self.t1_res,
+            region: Arc::clone(&self.t1_storage.1),
+        };
+        let resident_bytes = storage.buf.capacity() * size_of::<u64>();
+        let partitions = WorkerPartitions::retain(self.block_store, storage, state);
+        let resident = usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX);
+        let emitted_pairs = spilled.saturating_add(resident);
         let local_duplicate_hits = self.emitted_pairs.saturating_sub(emitted_pairs);
+        let partition_bytes = spilled_bytes + if resident > 0 { resident_bytes } else { 0 };
 
         Ok(WorkerIngestResult {
             worker_idx: self.worker_idx,
-            block_store: self.block_store,
+            partitions,
+            partition_bytes,
             entry_runs: self.entry_runs,
             group_riders: self.group_riders,
             pbits: self.pbits,

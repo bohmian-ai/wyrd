@@ -265,6 +265,9 @@ pub(crate) struct EntryRunSet {
     runs: Vec<Arc<FingerprintRuns>>,
     /// Query charge for `runs`' capacity.
     reservation: FusedReservation,
+    /// Pins every compaction has visited, read by work-budget tests.
+    #[cfg(test)]
+    compacted: usize,
 }
 
 impl EntryRunSet {
@@ -281,6 +284,8 @@ impl EntryRunSet {
         Self {
             runs: Vec::new(),
             reservation: FusedReservation::new(name, pool),
+            #[cfg(test)]
+            compacted: 0,
         }
     }
 
@@ -317,6 +322,10 @@ impl EntryRunSet {
 
     /// Sorts the pins by allocation address and drops repeated runs.
     fn compact(&mut self) {
+        #[cfg(test)]
+        {
+            self.compacted += self.runs.len();
+        }
         self.runs
             .sort_unstable_by_key(|run| Arc::as_ptr(run).addr());
         self.runs.dedup_by(|a, b| Arc::ptr_eq(a, b));
@@ -524,5 +533,54 @@ mod tests {
         assert!(probe.insert([2, 9], home), "live identity found when full");
         assert_eq!((probe.len, probe.observed), (7, 11));
         assert_eq!(table.iter().filter(|&&s| s != [0, 0]).count(), 6);
+    }
+
+    /// Pinning three runs in rotation, so the last-pin check never skips
+    /// one, compacts at most about two pins of work per pin, keeps the pin
+    /// vector within four times the distinct runs, and absorbs to the
+    /// three distinct runs.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a refused runs build or pin.
+    #[test]
+    fn duplicate_heavy_pins_stay_within_work_and_capacity_budget() -> DataFusionResult<()> {
+        use crate::oracle::vortex_scan::runs_harness::build_runs;
+
+        let resources = crate::resources::OracleResources::for_test().metadata();
+        let live = tokio_util::sync::CancellationToken::new();
+        let runs = (1..=3_u64)
+            .map(|i| {
+                build_runs(&[[i, !i]], None, &live, |b| {
+                    resources.try_reserve_metadata(b).ok()
+                })?
+                .map(Arc::new)
+                .ok_or_else(|| DataFusionError::Internal("runs refused".to_owned()))
+            })
+            .collect::<DataFusionResult<Vec<_>>>()?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 20),
+        );
+        let mut pins = EntryRunSet::new("pins", &pool);
+        let count = 30_000;
+        for i in 0..count {
+            pins.pin(Arc::clone(&runs[i % runs.len()]))?;
+        }
+        assert!(
+            pins.compacted <= 2 * count + 64,
+            "compaction work {}",
+            pins.compacted
+        );
+        assert!(
+            pins.runs.capacity() <= 4 * runs.len(),
+            "capacity {}",
+            pins.runs.capacity()
+        );
+        let mut owner = EntryRunSet::new("owner", &pool);
+        owner.absorb(pins)?;
+        assert_eq!((owner.addrs().len(), owner.records()), (3, 3));
+        drop(owner);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 }

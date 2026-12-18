@@ -1038,7 +1038,12 @@ pub(super) async fn run_adjacent_duplicate_collapse_rider_multiplicity_parity() 
     assert_eq!(pool.reserved(), 0);
 }
 
-fn collect_q11_or_text_rows(batches: Vec<RecordBatch>) -> Vec<Vec<String>> {
+/// Renders every row of `batches` as display strings, column by column.
+///
+/// # Panics
+///
+/// Panics if a column value cannot be rendered as a display string.
+pub(super) fn collect_q11_or_text_rows(batches: Vec<RecordBatch>) -> Vec<Vec<String>> {
     batches
         .into_iter()
         .flat_map(|b| {

@@ -1,10 +1,11 @@
 //! Batch and fixed-width helpers for [`T1`], separated to keep `t1.rs` compact.
 
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::fold_record;
 use super::key::{KeyHash, route_and_full};
-use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef, T1Writer};
+use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef, T1Writer, check_opt_cancel};
 use tokio_util::sync::CancellationToken;
 
 /// Copies `src.len()` 64-bit words into `dst` via direct register moves for
@@ -167,7 +168,7 @@ impl T1Bypass4Writer<'_, '_> {
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError`] if cancellation is
-    /// requested during a pool flush, flushing fails, or the drained pool
+    /// requested at a block rollover, flushing fails, or the drained pool
     /// cannot accept the record.
     #[inline]
     pub(crate) fn append(
@@ -210,18 +211,19 @@ impl T1Bypass4Writer<'_, '_> {
         self.pending = 0;
     }
 
-    /// Block-boundary path for [`Self::append`]: links a fresh block for
-    /// `part`, or flushes every pool chain to `sink` and retries once on the
-    /// drained pool.
+    /// Block-boundary path for [`Self::append`]: polls `cancel` before taking
+    /// any block, then links a fresh block for `part`, or flushes every pool
+    /// chain to `sink` and retries once on the drained pool.
     ///
-    /// A refused flush keeps every unflushed block linked and `rec` unwritten,
-    /// so the caller may retry the same record after the sink recovers.
+    /// A cancelled rollover takes no block, and a refused flush keeps every
+    /// unflushed block linked; either way `rec` stays unwritten, so the caller
+    /// may retry the same record.
     ///
     /// # Errors
     ///
     /// Returns [`datafusion::error::DataFusionError`] if cancellation is
-    /// requested while flushing, flushing fails, or the drained pool still
-    /// cannot accept `rec`.
+    /// requested, flushing fails, or the drained pool still cannot accept
+    /// `rec`.
     #[cold]
     #[inline(never)]
     fn append_cold(
@@ -231,6 +233,7 @@ impl T1Bypass4Writer<'_, '_> {
         sink: &mut impl BlockSink,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
+        check_opt_cancel(cancel)?;
         if self.try_write_slot(part, rec) {
             return Ok(());
         }
@@ -245,6 +248,124 @@ impl T1Bypass4Writer<'_, '_> {
     }
 }
 
+/// Counted single-key record writer for the compact
+/// `[fp_lo, fp_hi, count, rep]` layout
+/// ([`FrontPlan::is_compact_counted`](super::front_light::FrontPlan::is_compact_counted)).
+///
+/// While `T1` probes, each record is pushed as [`T1::push_cancellable`]
+/// would; the first push that leaves `T1` eligible for
+/// [`T1::open_bypass_4w_or_general`] switches to its [`T1Bypass4Writer`] for
+/// the rest of the walk, which writes each record straight into its
+/// partition's pool slot. Dropping the writer settles every bypass record
+/// into `T1`'s accounting.
+pub(crate) struct CompactCountWriter<'w, 'a> {
+    /// Current `T1` route; `None` only inside [`Self::push`]'s infallible
+    /// held-to-bypass switch.
+    route: Option<CompactCountRoute<'w, 'a>>,
+}
+
+/// Route a [`CompactCountWriter`] takes into `T1`.
+enum CompactCountRoute<'w, 'a> {
+    /// `T1` still probes; records go through [`T1::push_cancellable`].
+    Held(&'w mut T1<'a>),
+    /// `T1` is in 4-word bypass; records are appended in place.
+    Bypass(T1Bypass4Writer<'w, 'a>),
+}
+
+impl<'w, 'a> CompactCountRoute<'w, 'a> {
+    /// Opens the bypass writer when `t1` is 4-word bypass eligible, else
+    /// holds `t1` for probing pushes.
+    fn open(t1: &'w mut T1<'a>) -> Self {
+        t1.open_bypass_4w_or_general()
+            .map_or_else(Self::Held, Self::Bypass)
+    }
+}
+
+impl<'w, 'a> CompactCountWriter<'w, 'a> {
+    /// Opens a writer over `t1`, starting in bypass when `t1` already is.
+    #[must_use]
+    pub(crate) fn open(t1: &'w mut T1<'a>) -> Self {
+        Self {
+            route: Some(CompactCountRoute::open(t1)),
+        }
+    }
+
+    /// Returns whether records are currently appended through the 4-word
+    /// bypass writer.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn is_bypass(&self) -> bool {
+        matches!(self.route, Some(CompactCountRoute::Bypass(_)))
+    }
+
+    /// Prefetches the `T1` home slot of the record keyed by the fingerprint
+    /// `fp` yields, calling `fp` only while `T1` still probes: bypass appends
+    /// never probe, so once `T1` bypasses (through this writer or not) neither
+    /// the fingerprint nor the home is loaded.
+    #[inline]
+    pub(crate) fn prefetch_home(&self, fp: impl FnOnce() -> Option<[u64; 2]>) {
+        if let Some(CompactCountRoute::Held(t1)) = &self.route
+            && !t1.is_bypass()
+            && let Some([lo, hi]) = fp()
+        {
+            t1.prefetch_home(hash_fp2(lo, hi));
+        }
+    }
+
+    /// Writes one `[fp_lo, fp_hi, count, rep]` record, switching to the
+    /// bypass writer right after the push that puts `T1` into 4-word bypass.
+    /// `cancel` is polled by held pushes and bypass block rollovers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, fold overflow, `sink`
+    /// failure, or a pool still full after flushing; a refused record is not
+    /// written and may be retried.
+    #[inline]
+    pub(crate) fn push(
+        &mut self,
+        rec: [u64; 4],
+        sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        match self.route.as_mut() {
+            Some(CompactCountRoute::Bypass(writer)) => return writer.append(rec, sink, cancel),
+            Some(CompactCountRoute::Held(t1)) => {
+                if !Self::push_held(t1, rec, sink, cancel)? {
+                    return Ok(());
+                }
+            }
+            None => {
+                return Err(DataFusionError::Internal(
+                    "compact count writer has no T1 route".to_owned(),
+                ));
+            }
+        }
+        if let Some(CompactCountRoute::Held(t1)) = self.route.take() {
+            self.route = Some(CompactCountRoute::open(t1));
+        }
+        Ok(())
+    }
+
+    /// Held-route push for [`Self::push`], taking `rec` by value out of line
+    /// so the bypass append never addresses it; returns whether `t1` is now
+    /// 4-word bypass eligible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] as [`T1::push_cancellable`] does.
+    #[inline(never)]
+    fn push_held(
+        t1: &mut T1<'_>,
+        rec: [u64; 4],
+        sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<bool> {
+        t1.push_cancellable(&rec, sink, cancel)?;
+        Ok(t1.is_bypass_4w_eligible())
+    }
+}
+
 /// Record width that no `T1` record has: a loop monomorphized at
 /// [`T1Writer::push_lifted`]`::<UNLIFTED>` keeps every record on the general
 /// runtime-width [`T1Writer::push`].
@@ -254,8 +375,9 @@ impl T1Writer<'_, '_> {
     /// Pushes one `W`-word record the caller assembled by value, so in bypass
     /// mode each word is stored once, straight into its reserved pool slot,
     /// at a compile-time-constant width and stride: no staging buffer and no
-    /// runtime-width copy. Table mode or a width other than the writer's
-    /// falls back to [`Self::push`], so every outcome matches it exactly.
+    /// runtime-width copy. The route hash inlines through
+    /// [`Self::route_part`], and table mode, a width other than the writer's,
+    /// and block boundaries take the record by value out of line. Every outcome matches [`Self::push`] exactly.
     ///
     /// # Errors
     ///
@@ -268,9 +390,15 @@ impl T1Writer<'_, '_> {
         sink: &mut impl BlockSink,
     ) -> DataFusionResult<()> {
         if !self.bypass || W != self.rw {
-            return self.push(&rec, sink);
+            return self.push_by_value(rec, sink);
         }
-        self.push_open(&rec, sink, |dst| dst.copy_from_slice(&rec))
+        let part = self.route_part(&rec);
+        let Some((at, head, off)) = self.open_slot(part, W) else {
+            return self.append_cold_by_value(part, rec, sink);
+        };
+        self.t1.pool_words[off..off + W].copy_from_slice(&rec);
+        self.publish_open(at, head);
+        Ok(())
     }
 
     /// Pushes `rec` through [`Self::push_fixed`] when it holds exactly `W`
@@ -293,15 +421,14 @@ impl T1Writer<'_, '_> {
         }
     }
 
-    /// Bypass hot path shared by [`Self::push`] and [`Self::push_fixed`]:
-    /// routes `rec` by its leading key words, lets `write` initialize the
-    /// open block's next `rec.len()`-word slot, then advances the packed head
-    /// and counts the record into `buffered`. A full or absent block goes out
-    /// of line to [`Self::append_cold`]; the slot is written before the head
-    /// moves, so a record is never visible half-written.
+    /// Bypass hot path of [`Self::push`]: routes the runtime-width `rec` by
+    /// its leading key words through [`Self::route_part`], copies it into the
+    /// open block's next slot, then advances the packed head and counts the record into `buffered`. A full
+    /// or absent block goes out of line to [`Self::append_cold`]; the slot is
+    /// written before the head moves, so a record is never visible
+    /// half-written.
     ///
-    /// `rec.len()` equals the writer's record width, and `write` fills the
-    /// whole slot it is handed.
+    /// `rec.len()` equals the writer's record width.
     ///
     /// # Errors
     ///
@@ -312,25 +439,113 @@ impl T1Writer<'_, '_> {
         &mut self,
         rec: &[u64],
         sink: &mut impl BlockSink,
-        write: impl FnOnce(&mut [u64]),
     ) -> DataFusionResult<()> {
-        let part = KeyHash::of(&rec[..self.route_words]).partition(self.pbits);
-        let at = T1_HDR_BYTES / 8 + part as usize;
-        let head = self.t1.meta_words[at];
-        let (block, used) = T1::unpack_head(head);
-        if used as usize >= self.block_recs {
+        let part = self.route_part(rec);
+        let Some((at, head, off)) = self.open_slot(part, rec.len()) else {
             return self.append_cold(part, rec, sink);
-        }
-        let off = block as usize * self.block_words + used as usize * rec.len();
-        write(&mut self.t1.pool_words[off..off + rec.len()]);
-        self.t1.meta_words[at] = head + 1;
-        self.t1.buffered += 1;
+        };
+        copy_t1_words(&mut self.t1.pool_words[off..off + rec.len()], rec);
+        self.publish_open(at, head);
         Ok(())
     }
 
-    /// Block-boundary path for [`Self::push_open`] (`HEAD_EMPTY` or a full
-    /// block): links a fresh block, or flushes every chain to `sink` and
-    /// retries once.
+    /// Returns the partition `rec` routes to: hashes its leading
+    /// `route_words` words exactly as [`KeyHash::of`] does, through
+    /// constant-width arms for one- to four-word routes, so the writer's
+    /// loop-invariant width costs one predictable branch and the hash inlines
+    /// into each append instead of an indirect call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rec` holds fewer than `route_words` words.
+    #[inline]
+    fn route_part(&self, rec: &[u64]) -> u32 {
+        let hash = match self.route_words {
+            1 => KeyHash::of(&rec[..1]),
+            2 => KeyHash::of(&rec[..2]),
+            3 => KeyHash::of(&rec[..3]),
+            4 => KeyHash::of(&rec[..4]),
+            n => KeyHash::of(&rec[..n]),
+        };
+        hash.partition(self.pbits)
+    }
+
+    /// Prefetches the `T1` home slot of the record whose complete key image
+    /// hashes to what `full` yields, calling `full` only while `T1` still
+    /// probes: bypass appends never probe, so a bypass writer loads neither
+    /// the key image nor the home.
+    #[inline]
+    pub(crate) fn prefetch_home(&self, full: impl FnOnce() -> Option<KeyHash>) {
+        if !self.bypass
+            && let Some(full) = full()
+        {
+            self.t1.prefetch_home(full);
+        }
+    }
+
+    /// Derives `part`'s next writable `rw`-word slot straight from its packed
+    /// head as `(head index, head, slot word offset)`; `None` when the head
+    /// is `HEAD_EMPTY` (whose `u32::MAX` used count never passes the compare)
+    /// or its block is full, so block acquisition stays out of line.
+    #[inline]
+    fn open_slot(&self, part: u32, rw: usize) -> Option<(usize, u64, usize)> {
+        let at = T1_HDR_BYTES / 8 + part as usize;
+        let head = self.t1.meta_words[at];
+        let (block, used) = T1::unpack_head(head);
+        ((used as usize) < self.block_recs).then(|| {
+            (
+                at,
+                head,
+                block as usize * self.block_words + used as usize * rw,
+            )
+        })
+    }
+
+    /// Publishes the slot [`Self::open_slot`] derived from `head` once its
+    /// words are written: advances the packed head at `at` and counts the
+    /// record into `buffered`.
+    #[inline]
+    fn publish_open(&mut self, at: usize, head: u64) {
+        self.t1.meta_words[at] = head + 1;
+        self.t1.buffered += 1;
+    }
+
+    /// Table-mode or width-mismatch path of [`Self::push_fixed`], taking the
+    /// record by value out of line so only this call materializes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] as [`Self::push`] does.
+    #[inline(never)]
+    fn push_by_value<const W: usize>(
+        &mut self,
+        rec: [u64; W],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        self.push(&rec, sink)
+    }
+
+    /// Block-boundary path of [`Self::push_fixed`], taking the record by
+    /// value so only the cold call materializes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] as
+    /// [`Self::append_cold`] does.
+    #[cold]
+    #[inline(never)]
+    fn append_cold_by_value<const W: usize>(
+        &mut self,
+        part: u32,
+        rec: [u64; W],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        self.append_cold(part, &rec, sink)
+    }
+
+    /// Block-boundary path for [`Self::push_open`] and
+    /// [`Self::push_fixed`] (`HEAD_EMPTY` or a full block): links a fresh
+    /// block, or flushes every chain to `sink` and retries once.
     ///
     /// # Errors
     ///
@@ -358,14 +573,52 @@ impl Drop for T1Bypass4Writer<'_, '_> {
 }
 
 impl<'a> T1<'a> {
-    /// Appends `record` in bypass mode into `part`'s pool chain, flushing every
-    /// chain to `sink` while polling `cancel` and retrying once when the pool
-    /// is exhausted, so records reach the sink as whole partition blocks.
+    /// Opens a [`T1Writer`] for one span of appends, hoisting record width,
+    /// route width, partition bits, block geometry, and
+    /// bypass state; every general push and block rollover it issues polls
+    /// `cancel`.
+    #[must_use]
+    pub(crate) fn writer<'w>(
+        &'w mut self,
+        cancel: Option<&'w CancellationToken>,
+    ) -> T1Writer<'w, 'a> {
+        T1Writer {
+            rw: self.desc.words(),
+            route_words: self.desc.route_words.min(self.desc.key_words),
+            pbits: u32::from(self.geo.pbits),
+            block_recs: self.geo.block_recs,
+            block_words: self.geo.block_words,
+            bypass: self.is_bypass(),
+            cancel,
+            t1: self,
+        }
+    }
+
+    /// Prefetches the table lines holding the home slot that
+    /// [`Self::push_with_hashes`] probes first for a record whose complete
+    /// key image hashes to `full`, and its wrapped successor that a first
+    /// collision probes next, so a probe issued a few records later finds
+    /// both cached.
+    #[inline]
+    pub(crate) fn prefetch_home(&self, full: KeyHash) {
+        let mask = self.geo.cap - 1;
+        let rw = self.desc.words();
+        let home = full.home(self.geo.cap.trailing_zeros(), 0);
+        prefetch_slice_element(self.table_words, home * rw);
+        prefetch_slice_element(self.table_words, ((home + 1) & mask) * rw);
+    }
+
+    /// Appends `record` in bypass mode into `part`'s pool chain. A block
+    /// rollover (`HEAD_EMPTY` or a full open block) polls `cancel` before
+    /// taking any block, then links a fresh block, or flushes every chain to
+    /// `sink` and retries once when the pool is exhausted, so records reach
+    /// the sink as whole partition blocks. A refused `record` is never
+    /// written and may be retried.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if `cancel` triggers, flushing fails, or the
-    /// pool remains unable to accept `record`.
+    /// Returns [`DataFusionError`] if `cancel` triggers at a rollover,
+    /// flushing fails, or the pool remains unable to accept `record`.
     pub(super) fn append_with_flush(
         &mut self,
         part: u32,
@@ -373,6 +626,10 @@ impl<'a> T1<'a> {
         sink: &mut impl BlockSink,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
+        let (_, used) = T1::unpack_head(self.meta_words[T1_HDR_BYTES / 8 + part as usize]);
+        if used as usize >= self.geo.block_recs {
+            check_opt_cancel(cancel)?;
+        }
         if self.try_append_record(part, record) {
             return Ok(());
         }

@@ -1179,6 +1179,18 @@ impl PreparedDictBinding {
             .map(FingerprintsBacking::as_slice)
     }
 
+    /// Returns the fingerprint slice of a dictionary without null entries,
+    /// cut to its length, so `slice.get(code)` equals
+    /// [`Self::fingerprint`]`(code)` for every `code`; `None` when entries
+    /// can be null or fingerprints are absent or short.
+    #[inline]
+    #[must_use]
+    pub(crate) fn valid_fingerprints(&self) -> Option<&[[u64; 2]]> {
+        self.fingerprints_slice()?
+            .get(..self.dict_len)
+            .filter(|_| self.all_valid)
+    }
+
     /// Returns the bound per-code byte-length slice when computed.
     #[inline]
     #[must_use]

@@ -11,7 +11,6 @@ use super::distinct::{
     init_distinct_accumulator_in_place,
 };
 use super::key::route_and_full;
-pub(crate) use super::t1_batch::T1Bypass4Writer;
 use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
 use super::{DistinctDesc, KeyHash, RecordDesc, fold_record};
 
@@ -2211,26 +2210,6 @@ impl<'a> T1<'a> {
         Ok(T1PushOutcome::Ok)
     }
 
-    /// Opens a [`T1Writer`] for one span of appends, hoisting record width,
-    /// route width, partition bits, block geometry, and bypass state; every
-    /// general push and cold-path flush it issues polls `cancel`.
-    #[must_use]
-    pub(crate) fn writer<'w>(
-        &'w mut self,
-        cancel: Option<&'w CancellationToken>,
-    ) -> T1Writer<'w, 'a> {
-        T1Writer {
-            rw: self.desc.words(),
-            route_words: self.desc.route_words.min(self.desc.key_words),
-            pbits: u32::from(self.geo.pbits),
-            block_recs: self.geo.block_recs,
-            block_words: self.geo.block_words,
-            bypass: self.is_bypass(),
-            cancel,
-            t1: self,
-        }
-    }
-
     /// Borrows a disjoint [`T1PoolRef`] over `self`'s block pool.
     #[inline]
     pub(super) fn pool_ref(&mut self) -> T1PoolRef<'_, 'a> {
@@ -2422,7 +2401,7 @@ impl<'a> T1<'a> {
 ///
 /// Returns [`DataFusionError::Execution`] if `cancel` is `Some` and triggered.
 #[inline]
-fn check_opt_cancel(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+pub(super) fn check_opt_cancel(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
     cancel.map_or(Ok(()), check_cancel)
 }
 
@@ -2468,7 +2447,7 @@ impl T1Writer<'_, '_> {
             self.bypass = self.t1.is_bypass();
             return res;
         }
-        self.push_open(rec, sink, |dst| super::t1_batch::copy_t1_words(dst, rec))
+        self.push_open(rec, sink)
     }
 
     /// Pushes `[arg, 0, 1]` for every `args` word: direct slot writes via

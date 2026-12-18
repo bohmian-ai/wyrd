@@ -668,3 +668,254 @@ async fn grouping_column_reused_as_distinct_argument() {
         }
     }
 }
+
+/// `(k, s code, uid)` columns of one mixed integer + dictionary group chunk.
+type MixedCols = (Vec<Option<i16>>, Vec<Option<u32>>, Vec<Option<i64>>);
+
+/// Test result whose failure is any error.
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// One `(k, s, COUNT(DISTINCT uid))` output row with SQL `NULL` preserved.
+type MixedRow = (Option<i16>, Option<String>, i64);
+
+/// Builds a Vortex `(k Int16, s Dict<Utf8> over words, uid Int64)` chunk
+/// and its Arrow twin from `cols`.
+///
+/// # Errors
+///
+/// Propagates a column, struct, or batch construction failure.
+fn mixed_dict_chunk(
+    words: [&str; 3],
+    cols: MixedCols,
+) -> TestResult<(vortex::array::ArrayRef, RecordBatch)> {
+    let (k, codes, uid) = cols;
+    let dict = DictArray::try_new(
+        PrimitiveArray::from_option_iter(codes.clone()).into_array(),
+        VarBinViewArray::from_iter_str(words).into_array(),
+    )?;
+    let fields = vec![
+        PrimitiveArray::from_option_iter(k.clone()).into_array(),
+        dict.into_array(),
+        PrimitiveArray::from_option_iter(uid.clone()).into_array(),
+    ];
+    let names = FieldNames::from(["k", "s", "uid"]);
+    let st = VortexStructArray::try_new(names, fields, k.len(), Validity::NonNullable)?;
+    let word = |c: u32| words.get(usize::try_from(c).ok()?).copied();
+    let s: StringArray = codes.iter().map(|c| c.and_then(word)).collect();
+    let rb = RecordBatch::try_from_iter_with_nullable([
+        ("k", Arc::new(arrow::array::Int16Array::from(k)) as _, true),
+        ("s", Arc::new(s) as arrow::array::ArrayRef, true),
+        ("uid", Arc::new(Int64Array::from(uid)) as _, true),
+    ])?;
+    Ok((st.into_array(), rb))
+}
+
+/// Builds `rows` mixed columns whose `(k, s)` groups repeat in runs of `run`
+/// rows across tile boundaries, with NULL keys, codes, and arguments.
+///
+/// # Panics
+///
+/// Panics if `run` is zero.
+fn mixed_cols(rows: i16, run: i16) -> MixedCols {
+    let k = (0..rows).map(|i| (i % 13 != 5).then_some(i / run % 2 - 1));
+    let codes = (0..rows).map(|i| (i % 10 != 7).then(|| u32::from((i / run % 3).unsigned_abs())));
+    let uid = (0..rows).map(|i| (i % 9 != 2).then(|| i64::from(i / 2 % 50) - 25));
+    (k.collect(), codes.collect(), uid.collect())
+}
+
+/// Returns the canonical `(k, s value, uid)` image of every row of `cols`
+/// over `words`, so equal values under different codes compare equal.
+fn mixed_images<'w>(
+    words: [&'w str; 3],
+    cols: &MixedCols,
+) -> Vec<(Option<i16>, Option<&'w str>, Option<i64>)> {
+    let word = |c: &u32| words.get(usize::try_from(*c).ok()?).copied();
+    let (k, codes, uid) = cols;
+    let rows = k.iter().zip(codes).zip(uid);
+    rows.map(|((k, c), u)| (*k, c.as_ref().and_then(word), *u))
+        .collect()
+}
+
+/// Collects sorted typed rows from `batches`, keeping SQL `NULL` distinct
+/// from empty text.
+///
+/// # Errors
+///
+/// Returns a downcast error when the columns are not `Int16`, `Utf8`, and
+/// `Int64`.
+///
+/// # Panics
+///
+/// Panics if a batch has fewer than three columns.
+fn collect_mixed_rows(batches: &[RecordBatch]) -> TestResult<Vec<MixedRow>> {
+    use datafusion::common::cast::{as_int16_array, as_int64_array, as_string_array};
+    let mut rows = Vec::new();
+    for b in batches {
+        let k = as_int16_array(b.column(0))?;
+        let s = as_string_array(b.column(1))?;
+        let n = as_int64_array(b.column(2))?;
+        let typed = k.iter().zip(s.iter()).zip(n.values());
+        rows.extend(typed.map(|((k, s), &n)| (k, s.map(str::to_owned), n)));
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+/// Ingests `chunks` on one worker through the Vortex prepared path (with an
+/// optional forced routing hash) or the Arrow generic path, then merges;
+/// returns the merged batch, typed pair rows, typed pair pushes, and the
+/// pushes of the single-dictionary integer-argument loop.
+///
+/// # Errors
+///
+/// Propagates a worker, ingest, or merge failure.
+///
+/// # Panics
+///
+/// Panics if forced routing hits disagree with `forced` or the pool does
+/// not settle.
+async fn run_mixed_engine(
+    layout: &Arc<super::super::plan::DistinctEngineLayout>,
+    chunks: &[(vortex::array::ArrayRef, RecordBatch)],
+    vortex_path: bool,
+    forced: Option<u64>,
+) -> TestResult<(RecordBatch, usize, usize, usize)> {
+    use vortex::array::VortexSessionExecute as _;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut w = super::super::ingest::EngineIngestWorker::try_new(
+        Arc::clone(layout),
+        0,
+        16,
+        3_000,
+        1,
+        &pool,
+        cancel.clone(),
+    )?;
+    w.set_forced_composite_hash(forced);
+    for (st, rb) in chunks {
+        if vortex_path {
+            let mut ctx = session.create_execution_ctx();
+            w.consume_vortex_chunk(st.clone(), &session, &mut ctx)?;
+        } else {
+            w.consume_arrow_batch(rb)?;
+        }
+    }
+    let typed = (w.dict_pair_rows, w.typed_pair_pushes, w.dict_int_pushes);
+    let res = w.finish()?;
+    assert_eq!(res.forced_composite_hash_hits > 0, forced.is_some());
+    let merge = super::super::merge::execute_engine_merge;
+    let pool_m = Arc::clone(&pool);
+    let (b, out_res) = merge(Arc::clone(layout), vec![res], 1, pool_m, cancel, None).await?;
+    drop(out_res);
+    assert_eq!(pool.reserved(), 0);
+    Ok((b, typed.0, typed.1, typed.2))
+}
+
+/// Returns the `GROUP BY k, s` `COUNT(DISTINCT uid)` engine layout, or
+/// `GROUP BY s` alone when `with_k` is `false`.
+///
+/// # Errors
+///
+/// Propagates a layout compilation failure.
+fn mixed_layout(with_k: bool) -> TestResult<Arc<super::super::plan::DistinctEngineLayout>> {
+    use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+    let k = with_k.then_some((0, DataType::Int16));
+    let spec = FusedDistinctSpec {
+        group_cols: k.into_iter().chain([(1, DataType::Utf8)]).collect(),
+        distincts: vec![DistinctColSpec {
+            col_idx: 2,
+            val_kind: DistinctValKind::I64,
+            data_type: DataType::Int64,
+        }],
+        riders: Vec::new(),
+        output_mode: crate::oracle::fused::spec::AggregateOutputMode::Single,
+    };
+    let layout = super::super::plan::DistinctEngineLayout::try_new(&spec, None, false)?;
+    Ok(Arc::new(layout))
+}
+
+/// Mixed `Int16` + dictionary group keys ingest through the typed pair tile
+/// with no generic extraction and match generic Arrow ingest exactly across
+/// changing dictionaries, one value under two codes, NULL keys and
+/// arguments, cross-tile runs, and forced routing collisions, pushing one
+/// pair per run of equal canonical row images.
+///
+/// # Errors
+///
+/// Propagates a fixture, ingest, or merge failure.
+///
+/// # Panics
+///
+/// Panics if typed ingest disagrees with generic ingest or the canonical
+/// run count, or the fixture lacks NULL keys, NULL text, or empty text.
+#[tokio::test]
+async fn mixed_int_dict_group_pairs_match_generic_ingest() -> TestResult {
+    let layout = mixed_layout(true)?;
+    let specs = [
+        (["alpha", "", "alpha"], mixed_cols(1_500, 4)),
+        (["beta", "alpha", ""], mixed_cols(2_100, 700)),
+    ];
+    let images: Vec<_> = specs
+        .iter()
+        .flat_map(|(w, c)| mixed_images(*w, c))
+        .collect();
+    let runs = 1 + images.windows(2).filter(|p| p[0] != p[1]).count();
+    let mut chunks = Vec::new();
+    for (words, cols) in specs {
+        chunks.push(mixed_dict_chunk(words, cols)?);
+    }
+    let (generic, rows, pushes, _) = run_mixed_engine(&layout, &chunks, false, None).await?;
+    assert_eq!((rows, pushes), (0, 0));
+    let rows = collect_mixed_rows(&[generic])?;
+    for forced in [None, Some(0xDEAD_BEEF)] {
+        let typed = run_mixed_engine(&layout, &chunks, true, forced).await?;
+        assert_eq!((typed.1, typed.2), (3_600, runs));
+        assert_eq!(collect_mixed_rows(&[typed.0])?, rows);
+    }
+    assert!(rows.iter().any(|r| r.0.is_none()));
+    assert!(rows.iter().any(|r| r.1.is_none()));
+    assert!(rows.iter().any(|r| r.1.as_deref() == Some("")));
+    Ok(())
+}
+
+/// Equal `(k, s, uid)` images, and equal `(s, uid)` images through the
+/// single-dictionary integer-argument loop, push once however their
+/// dictionary codes differ: codes alternating between two entries of one
+/// value within and across tiles, then the value under another code in a
+/// later chunk's dictionary, all extend one retained run.
+///
+/// # Errors
+///
+/// Propagates a fixture, ingest, or merge failure.
+///
+/// # Panics
+///
+/// Panics if the run pushes more than once or the merged row differs.
+#[tokio::test]
+async fn typed_pair_equal_values_under_alternating_codes_push_once() -> TestResult {
+    let alternating: MixedCols = (
+        vec![Some(7); 2_500],
+        (0..2_500).map(|i| Some(i % 2 * 2)).collect(),
+        vec![Some(42); 2_500],
+    );
+    let shifted = (vec![Some(7); 600], vec![Some(1); 600], vec![Some(42); 600]);
+    let chunks = [
+        mixed_dict_chunk(["a", "b", "a"], alternating)?,
+        mixed_dict_chunk(["c", "a", "b"], shifted)?,
+    ];
+    let (batch, typed_rows, pushes, dict_int) =
+        run_mixed_engine(&mixed_layout(true)?, &chunks, true, None).await?;
+    assert_eq!((typed_rows, pushes, dict_int), (3_100, 1, 0));
+    let rows = collect_mixed_rows(&[batch])?;
+    assert_eq!(rows, vec![(Some(7), Some("a".to_owned()), 1)]);
+    let (batch, typed_rows, pushes, dict_int) =
+        run_mixed_engine(&mixed_layout(false)?, &chunks, true, None).await?;
+    assert_eq!((typed_rows, pushes, dict_int), (3_100, 1, 1));
+    let rows = super::owner_reuse_and_riders::collect_q11_or_text_rows(vec![batch]);
+    assert_eq!(rows, [["a", "1"]]);
+    Ok(())
+}

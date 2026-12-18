@@ -2229,60 +2229,86 @@ fn every_record_width_flushes_exactly_once_into_block_store() {
     }
 }
 
-/// Verifies `T1Bypass4Writer::append` honors a cancelled token when pool
-/// exhaustion forces a flush, preserving buffered records for retry.
+/// Both bypass writers poll cancellation at a block rollover before taking
+/// a spare block: once partition 0's open block is full, a cancelled record
+/// is refused while spare blocks remain, taking no block and flushing
+/// nothing, and its retry without a token lands it exactly once.
 ///
 /// # Panics
 ///
-/// Panics if fixture setup fails or an assertion does not hold.
+/// Panics if the cancelled append succeeds, takes a block, buffers or
+/// flushes, or the retry does not land every record exactly once.
+///
+/// # Errors
+///
+/// Propagates a setup, append, or finish failure.
 #[test]
-fn bypass_4w_append_cancels_on_pool_exhaustion() {
-    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
-        .expect("4w");
-    let mut storage = vec![0_u64; (64 << 10) / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
-    let geo = t1.geometry();
-    let total = (geo.nblocks * geo.block_recs + geo.block_recs + 1) as u64;
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-    let mut sink = VecSink::new(4);
-    let mut expected = Vec::new();
-    let mut refused = None;
-    {
-        let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
-        for i in 0..total {
-            let rec = [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i];
-            if writer.append(rec, &mut sink, Some(&cancel)).is_ok() {
-                expected.push(rec);
-            } else {
-                refused = Some(rec);
-                break;
-            }
+fn bypass_writers_cancel_before_spare_block_rollover() -> DataFusionResult<()> {
+    /// Appends `rec` through the 4-word bypass writer (`compact`) or a
+    /// [`T1Writer`], polling `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the append's error, or an internal error when `T1` is not
+    /// 4-word bypass eligible.
+    fn append(
+        t1: &mut T1<'_>,
+        compact: bool,
+        rec: [u64; 4],
+        sink: &mut VecSink,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        if !compact {
+            return t1.writer(cancel).push_fixed(rec, sink);
         }
+        let Ok(mut writer) = t1.open_bypass_4w_or_general() else {
+            return Err(DataFusionError::Internal("not 4-word bypass".to_owned()));
+        };
+        writer.append(rec, sink, cancel)
     }
-    let refused_rec = refused.expect("pool exhaustion must trigger cancelled flush");
-    assert_eq!(
-        sink.total_records as u64 + t1.buffered,
-        expected.len() as u64
-    );
-    {
-        let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
-        writer
-            .append(refused_rec, &mut sink, None)
-            .expect("retry after cancel");
-        expected.push(refused_rec);
+
+    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)?;
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    for compact in [false, true] {
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts())?;
+        let geo = t1.geometry();
+        let mut recs: Vec<[u64; 4]> = (0_u64..)
+            .map(|i| [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i])
+            .filter(|r| {
+                super::super::t1_batch::hash_fp2(r[0], r[1]).partition(u32::from(geo.pbits)) == 0
+            })
+            .take(geo.block_recs + 1)
+            .collect();
+        let mut sink = VecSink::new(4);
+        for &rec in &recs[..geo.block_recs] {
+            append(&mut t1, compact, rec, &mut sink, None)?;
+        }
+        let rollover = recs[geo.block_recs];
+        let (taken, buffered) = (t1.next_block, t1.buffered);
+        let refused = append(&mut t1, compact, rollover, &mut sink, Some(&cancelled));
+        assert!(
+            refused.is_err() && (taken as usize) < geo.nblocks,
+            "compact={compact}"
+        );
+        let after = (t1.next_block, t1.buffered, t1.flushes());
+        assert_eq!(after, (taken, buffered, 0), "compact={compact}");
+        append(&mut t1, compact, rollover, &mut sink, None)?;
+        assert_eq!(t1.next_block, taken + 1, "compact={compact}");
+        t1.finish(&mut sink)?;
+        let mut emitted: Vec<[u64; 4]> = sink
+            .parts
+            .values()
+            .flatten()
+            .flat_map(|b| b.as_chunks::<4>().0)
+            .copied()
+            .collect();
+        emitted.sort_unstable();
+        recs.sort_unstable();
+        assert_eq!(emitted, recs, "compact={compact}");
     }
-    t1.finish(&mut sink).expect("finish");
-    let mut emitted: Vec<[u64; 4]> = sink
-        .parts
-        .values()
-        .flatten()
-        .flat_map(|b| b.as_chunks::<4>().0)
-        .copied()
-        .collect();
-    emitted.sort_unstable();
-    expected.sort_unstable();
-    assert_eq!(emitted, expected);
+    Ok(())
 }
 
 /// Phase fanout follows group cardinality capped at rows on a host with a
@@ -2383,4 +2409,79 @@ fn view_counts_chains_and_live_slots_once_in_place() -> DataFusionResult<()> {
         "link walk polls cancel"
     );
     Ok(())
+}
+
+/// Fixed-width bypass pushes of widths `3..=8` and `10` match the
+/// runtime-width push for every route width `0..W`, including routes past
+/// eight words, deliver each record to exactly the partition its route
+/// prefix hashes to, and allocate nothing between flushes.
+///
+/// # Panics
+///
+/// Panics if a width's fixed and runtime pushes diverge, misroute a record,
+/// allocate, or skip the flush.
+///
+/// # Errors
+///
+/// Propagates a setup, push, or flush failure.
+#[test]
+fn push_fixed_routes_every_route_width_exactly() -> DataFusionResult<()> {
+    /// Checks every route width `0..W` of `W`-word records: fixed and
+    /// runtime-width bypass pushes deliver identical partition blocks, each
+    /// record in its route prefix's partition, with no allocation across 64
+    /// steady pushes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any routing, allocation, flush, or parity assertion fails.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a setup, push, or flush failure.
+    fn check<const W: usize>() -> DataFusionResult<()> {
+        let recs = fixed_width_recs::<W>(3_000, true);
+        for route in 0..W {
+            let desc = RecordDesc::try_new(W - 1, route, &[], None, false)?;
+            let run = |fixed: bool| -> DataFusionResult<_> {
+                let mut storage = vec![0_u64; (64 << 10) / 8];
+                let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts())?;
+                let pbits = u32::from(t1.geometry().pbits);
+                let mut sink = VecSink::new(W);
+                let mut w = t1.writer(None);
+                let mut push = |rec: &[u64; W], sink: &mut VecSink| {
+                    if fixed {
+                        w.push_fixed(*rec, sink)
+                    } else {
+                        w.push(rec, sink)
+                    }
+                };
+                let (pushed, allocs) = count_thread_allocations(|| {
+                    recs[..64].iter().try_for_each(|rec| push(rec, &mut sink))
+                });
+                pushed?;
+                assert_eq!(allocs, 0, "W={W} route={route} fixed={fixed}");
+                for rec in &recs[64..] {
+                    push(rec, &mut sink)?;
+                }
+                assert!(t1.flushes() > 0, "W={W} exhausts the pool");
+                t1.flush_and_drain(&mut sink)?;
+                for (&part, blocks) in &sink.parts {
+                    for rec in blocks.concat().as_chunks::<W>().0 {
+                        assert_eq!(KeyHash::of(&rec[..route]).partition(pbits), part);
+                    }
+                }
+                assert_eq!(sink.total_records, recs.len());
+                Ok(sink.parts)
+            };
+            assert_eq!(run(false)?, run(true)?, "W={W} route={route}");
+        }
+        Ok(())
+    }
+    check::<3>()?;
+    check::<4>()?;
+    check::<5>()?;
+    check::<6>()?;
+    check::<7>()?;
+    check::<8>()?;
+    check::<10>()
 }

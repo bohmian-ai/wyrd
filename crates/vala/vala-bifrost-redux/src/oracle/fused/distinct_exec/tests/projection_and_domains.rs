@@ -477,6 +477,11 @@ async fn q05_global_dict_distinct_exact_across_full_and_unreferenced_slices_with
 
 /// Writes 1 flat-encoded (non-dict) Vortex file under `sec_b_flat/part-0.vortex`
 /// to verify conservative fallback on non-dictionary layouts.
+///
+/// # Panics
+///
+/// Panics if constructing the batch, converting it to a Vortex array, or
+/// writing/flushing the fixture file to `store` fails.
 async fn write_section_b_flat_fixture(
     store: &Arc<dyn object_store::ObjectStore>,
     session: &VortexSession,
@@ -485,23 +490,8 @@ async fn write_section_b_flat_fixture(
     use object_store::path::Path as ObjPath;
     use vortex::arrow::ArrowSessionExt as _;
     use vortex::io::object_store::ObjectStoreWrite;
-    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
-    let flat_strategy = vortex::file::WriteStrategyBuilder::from_session(session)
-        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
-        .with_dict_options(DictLayoutOptions {
-            constraints: DictLayoutConstraints {
-                max_bytes: 0,
-                max_len: 0,
-            },
-            probe_len: 0,
-            strings_only: true,
-            max_ndv_ratio: Some(0.0),
-            max_rows: Some(0),
-            sort_values: false,
-        })
-        .build();
+    let flat_strategy = flat_layout_strategy(session);
     let flat_vals: Vec<Option<String>> = (0..128)
         .map(|i| (i % 7 != 0).then(|| format!("flat_u_{}", i % 19)))
         .collect();
@@ -527,6 +517,28 @@ async fn write_section_b_flat_fixture(
     vortex::io::VortexWrite::shutdown(&mut flat_writer)
         .await
         .expect("shutdown flat");
+}
+
+/// Returns a write strategy that never dictionary-encodes, so a scan of
+/// its files declines whole-dictionary admission and reads rows.
+fn flat_layout_strategy(session: &VortexSession) -> Arc<dyn vortex::layout::LayoutStrategy> {
+    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+    vortex::file::WriteStrategyBuilder::from_session(session)
+        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .with_dict_options(DictLayoutOptions {
+            constraints: DictLayoutConstraints {
+                max_bytes: 0,
+                max_len: 0,
+            },
+            probe_len: 0,
+            strings_only: true,
+            max_ndv_ratio: Some(0.0),
+            max_rows: Some(0),
+            sort_values: false,
+        })
+        .build()
 }
 
 /// Returns a `DictLayout` write strategy over `block_rows`-row blocks and
@@ -1634,4 +1646,77 @@ fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
     assert!(binding.fingerprint(2).is_some());
     drop(binding);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Writes `vals` as one non-nullable `phrase` Vortex part at `path` with `strategy`.
+///
+/// # Errors
+///
+/// Propagates a failed batch, conversion, open, write, or shutdown.
+async fn write_q05_part(
+    store: &Arc<dyn object_store::ObjectStore>,
+    session: &VortexSession,
+    (path, vals): (&str, Vec<String>),
+    strategy: Arc<dyn vortex::layout::LayoutStrategy>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use vortex::arrow::ArrowSessionExt as _;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("phrase", DataType::Utf8, false)]));
+    let col = Arc::new(StringArray::from(vals)) as ArrayRef;
+    let batch = RecordBatch::try_new(schema, vec![col])?;
+    let arr = session
+        .arrow()
+        .from_arrow_record_batch(batch.clone(), &batch.schema())?;
+    let path = object_store::path::Path::from(path);
+    let mut writer = vortex::io::object_store::ObjectStoreWrite::new(Arc::clone(store), &path).await?;
+    let opts = session.write_options().with_strategy(strategy);
+    opts.write(&mut writer, arr.to_array_stream()).await?;
+    vortex::io::VortexWrite::shutdown(&mut writer).await?;
+    Ok(())
+}
+
+/// Q05 over a proven non-null text column takes the 3-word entry identity
+/// `[fp lo, fp hi, sentinel]`: two dictionary files with shared values under
+/// different codes are admitted as whole-dictionary entries beside a flat
+/// file whose rows fall back, and the exact count matches unfused DataFusion.
+///
+/// # Errors
+///
+/// Propagates a failed fixture write or fused run.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q05_entry_identity_counts_mixed_dict_and_row_files_exactly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let vocabs = [["gamma", "", "alpha", "shared"], ["shared", "delta", "", "gamma"]];
+    for (f, vocab) in vocabs.iter().enumerate() {
+        let vals = (0..20_000_usize).map(|i| vocab[(i * 7 + f) % 4].to_owned());
+        let path = format!("q05_entry/part-{f}.vortex");
+        let strategy = dict_layout_strategy(&session, (8_192, 131_072), false);
+        write_q05_part(&store, &session, (&path, vals.collect()), strategy).await?;
+    }
+    let flat = (0..256).map(|i| format!("flat_{}", i % 61)).chain(["alpha".to_owned()]);
+    let flat_part = ("q05_entry/part-9.vortex", flat.collect());
+    write_q05_part(&store, &session, flat_part, flat_layout_strategy(&session)).await?;
+    let schema = Arc::new(Schema::new(vec![Field::new("phrase", DataType::Utf8, false)]));
+    let sql = "SELECT COUNT(DISTINCT phrase) FROM t";
+    let (got, admitted, fallback, _) =
+        run_section_b_query(&store, &session, &schema, "q05_entry", sql).await;
+    assert_eq!((got, admitted, fallback), (66, 2, 1));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 << 20));
+    let (url, table) = ("memory://sec-b/", "memory://sec-b/q05_entry/");
+    let ctx = make_vortex_listing_ctx(store, &session, schema, url, table, 2, Arc::clone(&pool));
+    let df = ctx.sql(sql).await?;
+    let fused = crate::oracle::fused::planner::fuse_vortex_plans(df.create_physical_plan().await?);
+    datafusion::physical_plan::collect(Arc::clone(&fused), ctx.task_ctx()).await?;
+    let exec = find_fused_distinct(&fused).ok_or("fused node")?;
+    assert_eq!(exec.distinct_metrics().pair_record_words, 3);
+    assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

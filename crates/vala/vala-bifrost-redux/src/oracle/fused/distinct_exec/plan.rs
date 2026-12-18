@@ -485,7 +485,8 @@ impl DistinctEngineLayout {
     /// Compiles [`FusedDistinctSpec`] like [`Self::try_new_with_rider_mode`]
     /// (`mode` is `(group_routed, separate_group_riders)`), emitting identity
     /// pairs without a null-flags word when `nullability` proves every key
-    /// column non-null for a grouped `Single`/`Final` aggregate.
+    /// column non-null for a grouped `Single`/`Final` aggregate or a global
+    /// rider-free `COUNT(DISTINCT)` of one text column.
     ///
     /// # Errors
     ///
@@ -499,9 +500,15 @@ impl DistinctEngineLayout {
     ) -> DataFusionResult<Self> {
         let (group_cols, group_words, next_rep_rider, can_separate) =
             classify_group_cols(spec, separate_group_riders)?;
+        // A global rider-free `COUNT(DISTINCT x)` over one proven non-null
+        // text column takes the entry identity `[fp lo, fp hi, sentinel]`: an
+        // identity counts once, so no null-flags word is needed.
+        let entry_identity = group_cols.is_empty()
+            && spec.riders.is_empty()
+            && matches!(&spec.distincts[..], [d] if d.val_kind == DistinctValKind::Bytes);
         let identity_pairs = nullability == KeyNullability::ProvenNonNull
             && !spec.output_mode.is_partial()
-            && !group_cols.is_empty();
+            && (!group_cols.is_empty() || entry_identity);
         let has_group_flags = !group_cols.is_empty() && !identity_pairs;
         let has_bytes_group = group_cols
             .iter()

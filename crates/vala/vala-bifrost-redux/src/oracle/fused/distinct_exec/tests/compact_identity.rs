@@ -108,8 +108,9 @@ fn i64_col(batches: &[RecordBatch], idx: usize) -> Vec<i64> {
 
 /// Grouped `Single` layouts over proven non-null keys drop the null-flags
 /// word (and the validity word when only representatives ride): Q08 shrinks
-/// from 4 to 3 words, Q13 from 7 to 5, and composite Q11 from 8 to 6, while
-/// `Partial` and global layouts keep the nullable shape.
+/// from 4 to 3 words, Q13 from 7 to 5, and composite Q11 from 8 to 6, and a
+/// global text Q05 takes the 3-word entry identity instead of 4 words, while
+/// `Partial` layouts keep the nullable shape.
 ///
 /// # Panics
 ///
@@ -149,6 +150,13 @@ fn identity_layouts_shrink_q08_q13_q11_pair_records() {
     }
     let global = spec(Vec::new(), AggregateOutputMode::Single);
     assert_eq!(words(&global, KeyNullability::ProvenNonNull), (false, 3));
+    let mut text = global;
+    (text.distincts[0].val_kind, text.distincts[0].data_type) =
+        (DistinctValKind::Bytes, DataType::Utf8);
+    assert_eq!(words(&text, KeyNullability::Nullable), (false, 4));
+    assert_eq!(words(&text, KeyNullability::ProvenNonNull), (false, 3));
+    text.output_mode = AggregateOutputMode::Partial;
+    assert_eq!(words(&text, KeyNullability::ProvenNonNull), (false, 4));
 }
 
 /// Overlapping `(region, uid)` pairs repeated across four files and four

@@ -18,8 +18,8 @@ use vortex::session::VortexSession;
 use crate::oracle::engine::FoldDesc;
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::distinct::{
-    DistinctArg, RiderInput, emit_distinct_pairs, emit_distinct_pairs_prechecked,
-    validate_distinct_emit_layout,
+    DistinctArg, RiderInput, SINGLE_ARG_PAIR_MAX_WORDS, emit_distinct_pairs,
+    emit_distinct_pairs_prechecked, validate_distinct_emit_layout,
 };
 use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
@@ -35,10 +35,10 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 };
 
 use super::extract::{
-    DictGroupPairTile, ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols,
-    ResolvedValidity, TileColView, TileViews, extract_resolved_distinct_arg,
-    extract_resolved_group_value, extract_resolved_rider_value, fold_resolved_rider_in_place,
-    read_int_slice_word, resolved_col_rows_equal,
+    ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, TileColView,
+    TileViews, extract_resolved_distinct_arg, extract_resolved_group_value,
+    extract_resolved_rider_value, fold_resolved_rider_in_place, read_int_slice_word,
+    resolved_col_rows_equal,
 };
 use super::plan::{
     DistinctEngineLayout, GroupRiderTable, TextPart, WorkerTextRegistry, distinct_dict_options,
@@ -47,7 +47,7 @@ use super::spec::DistinctValKind;
 
 mod grouped_int;
 
-use grouped_int::try_ingest_grouped_int_distinct_tile;
+use grouped_int::{try_ingest_dict_group_pairs, try_ingest_grouped_int_distinct_tile};
 
 /// Completed worker ingest state handed off to the bounded `OwnerFold` merge.
 pub(crate) struct WorkerIngestResult {
@@ -152,6 +152,7 @@ struct TileIngestSink<'a> {
     scratch_wide_views: &'a mut Vec<TileColView<'static>>,
     carried_pair: &'a mut [u64; 16],
     carried_key: &'a mut Option<(u64, u64, u64)>,
+    typed_pair_run: &'a mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
     pub(super) input_rows: &'a mut usize,
     pub(super) qualifying_rows: &'a mut usize,
     pub(super) emitted_pairs: &'a mut usize,
@@ -163,6 +164,10 @@ struct TileIngestSink<'a> {
     pub(super) forced_composite_hash_hits: &'a mut usize,
     #[cfg(any(test, feature = "test-support"))]
     dict_pair_rows: &'a mut usize,
+    #[cfg(any(test, feature = "test-support"))]
+    typed_pair_pushes: &'a mut usize,
+    #[cfg(any(test, feature = "test-support"))]
+    dict_int_pushes: &'a mut usize,
 }
 
 /// Builds a [`TileIngestSink`] over disjoint field borrows of the worker `$w`.
@@ -188,6 +193,7 @@ macro_rules! tile_ingest_sink {
             scratch_wide_views: &mut $w.scratch_wide_views,
             carried_pair: &mut $w.carried_pair,
             carried_key: &mut $w.carried_key,
+            typed_pair_run: &mut $w.typed_pair_run,
             input_rows: &mut $w.input_rows,
             qualifying_rows: &mut $w.qualifying_rows,
             emitted_pairs: &mut $w.emitted_pairs,
@@ -199,6 +205,10 @@ macro_rules! tile_ingest_sink {
             forced_composite_hash_hits: &mut $w.forced_composite_hash_hits,
             #[cfg(any(test, feature = "test-support"))]
             dict_pair_rows: &mut $w.dict_pair_rows,
+            #[cfg(any(test, feature = "test-support"))]
+            typed_pair_pushes: &mut $w.typed_pair_pushes,
+            #[cfg(any(test, feature = "test-support"))]
+            dict_int_pushes: &mut $w.dict_int_pushes,
         }
     };
 }
@@ -304,6 +314,9 @@ pub(crate) struct EngineIngestWorker {
     _scratch_res: FusedReservation,
     carried_pair: [u64; 16],
     carried_key: Option<(u64, u64, u64)>,
+    /// Last pair a typed pair tile pushed, retained across compatible tiles
+    /// so a run crossing a tile boundary is not pushed twice.
+    typed_pair_run: Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
     input_rows: usize,
     qualifying_rows: usize,
     emitted_pairs: usize,
@@ -322,9 +335,15 @@ pub(crate) struct EngineIngestWorker {
     composite_front_coded_rows: usize,
     #[cfg(any(test, feature = "test-support"))]
     forced_composite_hash_hits: usize,
-    /// Rows ingested through [`DictGroupPairTile`] instead of generic extraction.
+    /// Rows ingested through `grouped_int::TypedPairTile` instead of generic extraction.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) dict_pair_rows: usize,
+    /// Pairs `grouped_int::TypedPairTile` pushed into `T1`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) typed_pair_pushes: usize,
+    /// Pairs the single-dictionary integer-argument loop pushed into `T1`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) dict_int_pushes: usize,
 }
 
 impl EngineIngestWorker {
@@ -479,6 +498,7 @@ impl EngineIngestWorker {
             _scratch_res: scratch_res,
             carried_pair: [0_u64; 16],
             carried_key: None,
+            typed_pair_run: None,
             layout,
             worker_idx,
             pool: Arc::clone(pool),
@@ -521,6 +541,10 @@ impl EngineIngestWorker {
             forced_composite_hash_hits: 0,
             #[cfg(any(test, feature = "test-support"))]
             dict_pair_rows: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            typed_pair_pushes: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            dict_int_pushes: 0,
         })
     }
 
@@ -631,11 +655,16 @@ impl EngineIngestWorker {
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut t1 = t1.writer(Some(&self.cancel));
             let bs = &mut self.block_store;
-            if let Some(template) = template {
-                let [_, _, flags, sentinel] = template;
-                let pushed = domain.for_each_valid(&self.cancel, is_valid, |[lo, hi]| {
-                    t1.push_fixed([lo, hi, flags, sentinel], bs)
-                })?;
+            if let Some(([_, _, w2, w3], words)) = template {
+                let pushed = if words == 3 {
+                    domain.for_each_valid(&self.cancel, is_valid, |[lo, hi]| {
+                        t1.push_fixed([lo, hi, w2], bs)
+                    })?
+                } else {
+                    domain.for_each_valid(&self.cancel, is_valid, |[lo, hi]| {
+                        t1.push_fixed([lo, hi, w2, w3], bs)
+                    })?
+                };
                 self.qualifying_rows += pushed;
                 self.emitted_pairs += pushed;
                 return Ok(());
@@ -1243,16 +1272,20 @@ impl DictFingerprintDomain<'_> {
     }
 }
 
-/// Returns the fixed `[fp_lo, fp_hi, flags, sentinel]` pair record of a
-/// global, single-argument, rider-free 128-bit distinct layout, or `None`
-/// for any other layout.
+/// Returns the fixed pair record of a global, single-argument, rider-free
+/// 128-bit distinct layout and its width: flagged `[fp_lo, fp_hi, flags,
+/// sentinel]` (`4`) or entry identity `[fp_lo, fp_hi, sentinel, 0]` (`3`);
+/// `None` for any other layout.
 ///
 /// The template is the record [`emit_distinct_pairs`] writes for a zero
 /// non-null argument. With no group words and one tag the argument occupies
 /// words `0..2` and nothing else in the record depends on its value, so
 /// substituting a fingerprint into those words reproduces the generic
 /// record exactly.
-fn global_text_pair_template(fold: &FoldDesc, scratch_pair: &mut [u64]) -> Option<[u64; 4]> {
+fn global_text_pair_template(
+    fold: &FoldDesc,
+    scratch_pair: &mut [u64],
+) -> Option<([u64; 4], usize)> {
     let distinct = fold.distinct.as_ref()?;
     if distinct.group_words != 0 || distinct.tags != 1 || distinct.argument_words != 2 {
         return None;
@@ -1270,7 +1303,11 @@ fn global_text_pair_template(fold: &FoldDesc, scratch_pair: &mut [u64]) -> Optio
         &RiderInput::empty(),
         scratch_pair,
         |rec| {
-            template = <[u64; 4]>::try_from(rec).ok();
+            template = match *rec {
+                [lo, hi, w2] => Some(([lo, hi, w2, 0], 3)),
+                [lo, hi, w2, w3] => Some(([lo, hi, w2, w3], 4)),
+                _ => None,
+            };
             Ok(())
         },
     )
@@ -1823,54 +1860,6 @@ fn ingest_separated_group_riders(
     res?;
     *sink.rider_contributions += tile_len.saturating_mul(num_riders);
     Ok(())
-}
-
-/// Pushes a [`DictGroupPairTile`]-shaped tile's pairs straight into `t1`
-/// with the pair width lifted to a constant once per tile (widths `2..=8`),
-/// returning `false` (nothing ingested) when the tile does not bind.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] on a missing fingerprint or `T1` insertion failure.
-fn try_ingest_dict_group_pairs(
-    sink: &mut TileIngestSink<'_>,
-    resolved: &ResolvedTileCols<'_>,
-    need_partial_rep: bool,
-    tile_len: usize,
-    t1: &mut T1Writer<'_, '_>,
-) -> DataFusionResult<bool> {
-    let (Some(&g), Some(&d)) = (sink.group_v_pos.first(), sink.distinct_v_pos.first()) else {
-        return Ok(false);
-    };
-    let Some(mut tile) = DictGroupPairTile::bind(sink.layout, resolved.get(g), resolved.get(d))
-        .filter(|_| !need_partial_rep)
-    else {
-        return Ok(false);
-    };
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        tile.forced_hash = sink.forced_composite_hash;
-    }
-    let bs = &mut *sink.block_store;
-    match sink.layout.fold.record.words() {
-        2 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<2>(rec, bs)),
-        3 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<3>(rec, bs)),
-        4 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<4>(rec, bs)),
-        5 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<5>(rec, bs)),
-        6 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<6>(rec, bs)),
-        7 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<7>(rec, bs)),
-        8 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<8>(rec, bs)),
-        _ => tile.push_pairs(tile_len, |rec| t1.push(rec, bs)),
-    }?;
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        *sink.dict_pair_rows += tile_len;
-        *sink.forced_composite_hash_hits += tile.forced_hits;
-    }
-    *sink.input_rows += tile_len;
-    *sink.qualifying_rows += tile_len;
-    *sink.emitted_pairs += tile_len;
-    Ok(true)
 }
 
 /// Runs the inner per-row loop against an already-resumed [`T1`], collapsing

@@ -24,17 +24,18 @@ use vortex::file::WriteOptionsSessionExt as _;
 use vortex_datafusion::VortexSource;
 
 use super::{
-    CodeFingerprints, CodeKeyWindow, CodeWindow, CostAnchor, CostRatios, DictEntryValidity,
-    FrontCostFacts, FrontDecision, FrontKeyDesc, FrontLight, FrontPlan, LIGHT_KEYS_MAX_GROUPS,
-    LIGHT_MAX_CODES, LIGHT_MIN_CODES, light_dense_on, light_way_rows_per_code_on, snap_cost_ratio,
+    CodeFingerprints, CodeKeyWindow, CodeWindow, CompactCountWriter, CostAnchor, CostRatios,
+    DictEntryValidity, FrontCostFacts, FrontDecision, FrontKeyDesc, FrontLight, FrontPlan,
+    LIGHT_KEYS_MAX_GROUPS, LIGHT_MAX_CODES, LIGHT_MIN_CODES, light_dense_on,
+    light_way_rows_per_code_on, snap_cost_ratio,
 };
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::key::{
-    CodeRepresentative, FingerprintKeys, fp128_bytes, write_str_image,
+    CodeRepresentative, FingerprintKeys, KeyHash, fp128_bytes, write_str_image,
 };
 use crate::oracle::engine::owner::{OwnerFold, PartitionInput as _};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm};
-use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
+use crate::oracle::engine::t1::{MachineFacts, T1, T1BypassPolicy, T1Plan};
 use crate::oracle::engine::topk::{KeyTieCmp, KeyWordOrder};
 use crate::oracle::engine::{FoldDesc, RecordDesc, SlotKind, open_record_keys, set_record_valid};
 use crate::oracle::fused::dictionary::countwalk::{DictGroupAggKind, DictTopKSpec};
@@ -1805,5 +1806,334 @@ fn forced_low_word_collisions_keep_distinct_complete_keys() -> Result<(), DataFu
     .into_iter()
     .collect();
     assert_eq!(counts, expected);
+    Ok(())
+}
+
+/// Compact `(count, representative)` groups keyed by fingerprint.
+type CompactGroups = BTreeMap<[u64; 2], (u64, u64)>;
+
+/// Flushes `codes` (all valid, part `0`) through one compact counted
+/// single-key `FrontLight` sized by `(dict_len, groups, claim_rows)`, then
+/// folds every stored `[fp_lo, fp_hi, count, rep]` record by fingerprint
+/// (summed count, minimum representative); also returns whether `T1` ended
+/// in bypass.
+///
+/// # Panics
+///
+/// Panics if the plan is not compact counted, `T1` opens in bypass, or the
+/// window is not consumed.
+///
+/// # Errors
+///
+/// Propagates a setup, consume, flush, or visit failure.
+fn run_compact_walk(
+    codes: &[u32],
+    fps: &Arc<[[u64; 2]]>,
+    (dict_len, groups, claim_rows): (usize, u64, u64),
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(bool, CompactGroups), DataFusionError> {
+    let kinds = [SlotKind::Count, SlotKind::MinCode];
+    let desc = RecordDesc::try_new(2, 2, &kinds, Some(0), false)?;
+    let cost = FrontCostFacts::reference();
+    let plan = FrontPlan::single_str(desc.clone(), 0, Some(1), None, false, groups, cost)?;
+    assert!(plan.is_compact_counted());
+    let mut t1_buf = vec![0_u64; 4_096];
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        groups: 512,
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut t1_buf, &desc, t1_plan)?;
+    assert!(!t1.is_bypass(), "T1 opens probing");
+    let mut store = BlockStore::new(8, 4, TrackedReservation::new("fl_compact", pool))?;
+    let mut storage = vec![0_u64; 131_072];
+    let mut fl = FrontLight::try_open(&mut storage, plan)?;
+    let kw = valid_kw(codes, dict_len, 1, fps);
+    let win = CodeWindow {
+        part_id: 0,
+        claim_rows,
+        window_rows: codes.len() as u64,
+        bounds: 0..codes.len(),
+        selection: None,
+        keys: std::slice::from_ref(&kw),
+    };
+    assert_eq!(
+        fl.consume(win, &mut t1, &mut store)?,
+        FrontDecision::Consumed
+    );
+    fl.finish(&mut t1, &mut store)?;
+    let bypass = t1.is_bypass();
+    t1.finish(&mut store)?;
+    let mut groups = CompactGroups::new();
+    for part in 0..8 {
+        store.visit_partition(part, &mut |words| {
+            for r in words.as_chunks::<4>().0 {
+                let g = groups.entry([r[0], r[1]]).or_insert((0, u64::MAX));
+                *g = (g.0 + r[2], g.1.min(r[3]));
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+    }
+    Ok((bypass, groups))
+}
+
+/// Compact counted conversion delivers exactly the row oracle's per-code
+/// counts with each code's own representative over the 4-way, sparse, and
+/// dense walks while `T1` stays held (20 codes, home prefetch live), and over
+/// the sparse and dense walks of 20,000 codes that drive `T1` from held
+/// probing into bypass mid-flush (prefetch suppressed, records appended
+/// straight into their partition slots).
+///
+/// # Panics
+///
+/// Panics if a sizing's groups differ from the oracle or its bypass flag
+/// differs from the expected one.
+///
+/// # Errors
+///
+/// Propagates a [`run_compact_walk`] failure.
+#[test]
+fn compact_walks_match_oracle_across_held_to_bypass() -> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let fps = make_fps(100_000, 11);
+    let oracle = |codes: &[u32]| {
+        let mut want = CompactGroups::new();
+        for &code in codes {
+            let rep = CodeRepresentative::new(0, code).word();
+            want.entry(fps[code as usize]).or_insert((0, rep)).0 += 1;
+        }
+        want
+    };
+    let few: Vec<u32> = (0..300_u32).map(|i| (i * 7) % 20).collect();
+    let many: Vec<u32> = (0..20_000_u32).map(|i| (i * 7_919) % 20_000).collect();
+    let few_sizings = [(64, 64, 300), (5_000, 5_000, 5_000), (55, 5_000, 300)];
+    let many_sizings = [(100_000, 100_000, 100_000), (20_000, 20_000, 20_000)];
+    for (codes, sizings) in [(&few, &few_sizings[..]), (&many, &many_sizings[..])] {
+        let want = oracle(codes);
+        let want_bypass = codes.len() > 300;
+        for &sizing in sizings {
+            let (bypass, got) = run_compact_walk(codes, &fps, sizing, &pool)?;
+            assert_eq!(got, want, "sizing {sizing:?}");
+            assert_eq!(bypass, want_bypass, "sizing {sizing:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Every stored word of `store`'s eight partitions, in partition and
+/// delivery order.
+///
+/// # Errors
+///
+/// Propagates a visit failure.
+fn stored_parts(store: &BlockStore) -> Result<[Vec<u64>; 8], DataFusionError> {
+    let mut parts: [Vec<u64>; 8] = Default::default();
+    for (part, words) in (0_u32..).zip(&mut parts) {
+        store.visit_partition(part, &mut |w| {
+            words.extend_from_slice(w);
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
+    }
+    Ok(parts)
+}
+
+/// A [`CompactCountWriter`] over a probing 4-word `T1` folds duplicate keys
+/// while held (prefetching each upcoming home), switches to its bypass writer
+/// on the push that enters bypass, loads no lookahead fingerprint once in
+/// bypass, and stores exactly what [`T1::push_cancellable`] stores. Every
+/// input count fits `u32`, so held folds whose sums pass `u32::MAX` prove
+/// the count carries into 64 bits instead of overflowing, and every key's
+/// stored total equals its 64-bit input sum.
+///
+/// # Panics
+///
+/// Panics if the writer's bypass transition, lookahead loads, stored words,
+/// count carry, or per-key totals differ from the expectation.
+///
+/// # Errors
+///
+/// Propagates a setup, push, flush, or visit failure.
+#[test]
+fn compact_count_writer_holds_then_bypasses_like_push() -> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let kinds = [SlotKind::Count, SlotKind::MinCode];
+    let desc = RecordDesc::try_new(2, 2, &kinds, Some(0), false)?;
+    let plan = T1Plan {
+        pinned_partition_bits: Some(3),
+        groups: 512,
+        ..T1Plan::default()
+    };
+    let recs: Vec<[u64; 4]> = (0..50_000_u64)
+        .map(|i| {
+            let k = if i < 2_000 { i % 64 } else { i };
+            let count = u64::from(u32::MAX) - i % 3;
+            [
+                k.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                k ^ 0x55,
+                count,
+                90_000 - i,
+            ]
+        })
+        .collect();
+    let mut want = BTreeMap::<[u64; 2], u64>::new();
+    for r in &recs {
+        *want.entry([r[0], r[1]]).or_default() += r[2];
+    }
+    let (mut s_r, mut s_w) = (vec![0_u64; (256 << 10) / 8], vec![0_u64; (256 << 10) / 8]);
+    let mut t_r = T1::try_open(&mut s_r, &desc, plan)?;
+    let mut t_w = T1::try_open(&mut s_w, &desc, plan)?;
+    let mut store_r = BlockStore::new(8, 4, TrackedReservation::new("cc_ref", &pool))?;
+    let mut store_w = BlockStore::new(8, 4, TrackedReservation::new("cc_writer", &pool))?;
+    let mut writer = CompactCountWriter::open(&mut t_w);
+    assert!(!writer.is_bypass());
+    let mut bypass_loads = 0_usize;
+    for (i, rec) in recs.iter().enumerate() {
+        t_r.push_cancellable(rec, &mut store_r, None)?;
+        let bypass = writer.is_bypass();
+        writer.prefetch_home(|| {
+            bypass_loads += usize::from(bypass);
+            recs.get(i + 16).map(|r| [r[0], r[1]])
+        });
+        writer.push(*rec, &mut store_w, None)?;
+    }
+    assert!(writer.is_bypass());
+    assert_eq!(bypass_loads, 0, "bypass loads no lookahead fingerprint");
+    drop(writer);
+    t_w.finish(&mut store_w)?;
+    t_r.finish(&mut store_r)?;
+    let stored = stored_parts(&store_w)?;
+    assert_eq!(stored, stored_parts(&store_r)?);
+    let (mut got, mut carried) = (BTreeMap::<[u64; 2], u64>::new(), false);
+    for r in stored.iter().flat_map(|words| words.as_chunks::<4>().0) {
+        carried |= r[2] > u64::from(u32::MAX);
+        *got.entry([r[0], r[1]]).or_default() += r[2];
+    }
+    assert!(carried, "held folds carry counts past u32::MAX");
+    assert_eq!(got, want);
+    Ok(())
+}
+
+/// [`T1Writer::prefetch_home`], the noncompact single-key lookahead, builds
+/// its key image only while `T1` is held: a probing writer calls the image
+/// closure once, a bypass writer never.
+///
+/// # Panics
+///
+/// Panics if either writer's image-closure call count differs.
+///
+/// # Errors
+///
+/// Propagates a setup failure.
+#[test]
+fn writer_prefetch_home_loads_image_only_while_held() -> Result<(), DataFusionError> {
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false)?;
+    let bypass = T1BypassPolicy {
+        declared_bypass: true,
+        ..T1BypassPolicy::default()
+    };
+    let held = T1Plan {
+        pinned_partition_bits: Some(3),
+        groups: 512,
+        ..T1Plan::default()
+    };
+    let mut loads = [0_usize; 2];
+    for (policy, n) in [held.policy, bypass].into_iter().zip(&mut loads) {
+        let mut storage = vec![0_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, T1Plan { policy, ..held })?;
+        t1.writer(None).prefetch_home(|| {
+            *n += 1;
+            Some(KeyHash::of(&[7]))
+        });
+    }
+    assert_eq!(loads, [1, 0]);
+    Ok(())
+}
+
+/// Multi-key dense and sparse flushes past the [`LIGHT_PF`] home lookahead
+/// into a held `T1` still emit every touched tuple exactly once, keyed by
+/// both codes' fingerprints with that tuple's input row count.
+///
+/// # Panics
+///
+/// Panics if a scenario misses its intended walk, `T1` opens in bypass, the
+/// window is not consumed, a tuple is emitted twice, or the emitted keys and
+/// counts differ from the input oracle.
+///
+/// # Errors
+///
+/// Propagates a setup, consume, flush, or visit failure.
+#[test]
+fn multi_key_held_home_lookahead_emits_every_tuple() -> Result<(), DataFusionError> {
+    let desc = RecordDesc::try_new(4, 4, &[SlotKind::Count], Some(0), true)?;
+    let kd = FrontKeyDesc {
+        rep_slot: None,
+        nonnull_count_slot: None,
+        nullable: false,
+    };
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let fps = make_fps(32, 9);
+    // (dict_len, rows, tuples): 8x8 fully touched, 32x32 thinly touched.
+    for (dict_len, rows, tuples) in [(8_usize, 128_u32, 64_u32), (32, 2_048, 40)] {
+        let plan = FrontPlan::try_new(
+            desc.clone(),
+            0,
+            &[kd, kd],
+            u64::from(tuples),
+            FrontCostFacts::reference(),
+        )?;
+        let len = u32::try_from(dict_len).map_err(|e| DataFusionError::External(e.into()))?;
+        let dense = plan
+            .cost
+            .dense_on_flush(tuples as usize, dict_len * dict_len);
+        assert_eq!(dense, dict_len == 8, "scenario drives the intended walk");
+        let a: Vec<u32> = (0..rows).map(|i| i % tuples % len).collect();
+        let b: Vec<u32> = (0..rows).map(|i| i % tuples / len).collect();
+        let mut t1_buf = vec![0_u64; 8_192];
+        let t1_plan = T1Plan {
+            machine: MachineFacts::reference(),
+            pinned_partition_bits: Some(3),
+            groups: 512,
+            ..T1Plan::default()
+        };
+        let mut t1 = T1::try_open(&mut t1_buf, &desc, t1_plan)?;
+        let mut store = BlockStore::new(8, desc.words, TrackedReservation::new("mk_pf", &pool))?;
+        assert!(!t1.is_bypass(), "T1 must probe so the home lookahead runs");
+        let mut storage = vec![0_u64; 4_096];
+        let mut fl = FrontLight::try_open(&mut storage, plan)?;
+        let win = CodeWindow {
+            part_id: 0,
+            claim_rows: u64::from(rows),
+            window_rows: u64::from(rows),
+            bounds: 0..rows as usize,
+            selection: None,
+            keys: &[
+                valid_kw(&a, dict_len, 1, &fps),
+                valid_kw(&b, dict_len, 2, &fps),
+            ],
+        };
+        assert_eq!(
+            fl.consume(win, &mut t1, &mut store)?,
+            FrontDecision::Consumed
+        );
+        fl.finish(&mut t1, &mut store)?;
+        t1.finish(&mut store)?;
+        let mut want = BTreeMap::<[u64; 4], u64>::new();
+        for (&ca, &cb) in a.iter().zip(&b) {
+            let (fa, fb) = (fps[ca as usize], fps[cb as usize]);
+            *want.entry([fa[0], fa[1], fb[0], fb[1]]).or_default() += 1;
+        }
+        let mut got = BTreeMap::<[u64; 4], u64>::new();
+        for rec in stored_parts(&store)?
+            .iter()
+            .flat_map(|w| w.chunks_exact(desc.words))
+        {
+            let key = [rec[0], rec[1], rec[2], rec[3]];
+            let dup = got.insert(key, rec[desc.slots[0].offset]);
+            assert_eq!(dup, None, "tuple {key:?} emitted twice");
+        }
+        assert_eq!(want.len(), tuples as usize);
+        assert_eq!(got, want, "dict_len {dict_len}");
+    }
     Ok(())
 }

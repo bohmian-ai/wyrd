@@ -20,8 +20,9 @@ use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 use tokio_util::sync::CancellationToken;
 use vortex::encodings::fastlanes::TileValidity;
 
-use super::key::{CodeRepresentative, write_str_image};
-use super::t1::{BlockSink, MachineFacts, T1, T1Bypass4Writer, T1Writer};
+use super::key::{CodeRepresentative, KeyHash, write_str_image};
+use super::t1::{BlockSink, MachineFacts, T1, T1Writer};
+pub(crate) use super::t1_batch::CompactCountWriter;
 use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
 use super::{
     MINCODE_NONE, RecordDesc, SlotKind, open_record_keys, set_record_null_seen, set_record_valid,
@@ -1770,30 +1771,31 @@ fn flush_single_key(
     let identity = SingleCodeIdentity::new(bound_key);
     let mut null_count = bound.null_count;
     if plan.is_compact_counted() {
-        let mut writer = CompactCountWriter::open(producer);
-        walk_single_counts(storage, plan, bound, &identity, |code, count| {
-            let Some(fp) = identity.resolve(code)? else {
-                null_count += count;
-                return Ok(());
-            };
-            let rep = CodeRepresentative::new(part_id, code).word();
-            writer.push([fp[0], fp[1], count, rep], sink, cancel)
-        })?;
+        let mut target = CompactCountTarget {
+            writer: CompactCountWriter::open(producer),
+            identity: &identity,
+            sink: &mut *sink,
+            cancel,
+            part_id,
+            null_count,
+        };
+        walk_single_counts(storage, plan, bound, &identity, &mut target)?;
+        null_count = target.null_count;
     } else {
         let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
-        let mut target = EmitTarget {
-            plan,
-            producer: producer.writer(cancel),
-            sink: &mut *sink,
-            rec: &mut rec,
+        let mut target = SingleEmitTarget {
+            emit: EmitTarget {
+                plan,
+                producer: producer.writer(cancel),
+                sink: &mut *sink,
+                rec: &mut rec,
+            },
+            identity: &identity,
+            part_id,
+            null_count,
         };
-        walk_single_counts(storage, plan, bound, &identity, |code, count| {
-            let Some(fp) = identity.resolve(code)? else {
-                null_count += count;
-                return Ok(());
-            };
-            emit_single_valid_record(part_id, code, fp, count, &mut target)
-        })?;
+        walk_single_counts(storage, plan, bound, &identity, &mut target)?;
+        null_count = target.null_count;
     }
     if null_count == 0 {
         return Ok(());
@@ -1813,9 +1815,10 @@ fn flush_single_key(
     emit_single_null_record(null_count, &mut target)
 }
 
-/// Visits every counted code of a 1-key bound part as `emit(code, count)`,
-/// zeroing each visited counter, on the 4-way, dense, or sparse walk the part
-/// and its touched density select.
+/// Visits every counted code of a 1-key bound part as `emit.emit(code,
+/// count)`, zeroing each visited counter, on the 4-way, dense, or sparse walk
+/// the part and its touched density select; each walk shows `emit` the code
+/// [`LIGHT_PF`] positions ahead through [`SingleCountTarget::ahead`].
 ///
 /// # Errors
 ///
@@ -1826,101 +1829,122 @@ fn walk_single_counts(
     plan: &FrontPlan,
     bound: &BoundPart,
     identity: &SingleCodeIdentity<'_>,
-    mut emit: impl FnMut(u32, u64) -> DataFusionResult<()>,
+    emit: &mut impl SingleCountTarget,
 ) -> DataFusionResult<()> {
     let cancel = plan.cancel.as_ref();
     if bound.four_way {
-        flush_single_four_way(storage, identity, cancel, &mut emit)
+        flush_single_four_way(storage, identity, cancel, emit)
     } else if plan.cost.dense_on_flush(bound.touched_len, bound.product) {
-        flush_single_dense(storage, identity, cancel, &mut emit)
+        flush_single_dense(storage, identity, cancel, emit)
     } else {
-        flush_single_sparse(storage, bound, identity, cancel, &mut emit)
+        flush_single_sparse(storage, bound, identity, cancel, emit)
     }
 }
 
-/// Counted single-key record writer for the compact
-/// `[fp_lo, fp_hi, count, rep]` layout ([`FrontPlan::is_compact_counted`]).
-///
-/// While `T1` probes, each record is pushed as [`T1::push_cancellable`]
-/// would; the first push that leaves `T1` eligible for
-/// [`T1::open_bypass_4w_or_general`] switches to its [`T1Bypass4Writer`] for
-/// the rest of the walk, which writes each record straight into its
-/// partition's pool slot. Dropping the writer settles every bypass record
-/// into `T1`'s accounting.
-pub(crate) struct CompactCountWriter<'w, 'a> {
-    /// Current `T1` route; `None` only inside [`Self::push`]'s infallible
-    /// held-to-bypass switch.
-    route: Option<CompactCountRoute<'w, 'a>>,
-}
+/// Consumer of a single-key count walk.
+trait SingleCountTarget {
+    /// Prepares for `code`, which the walk visits [`LIGHT_PF`] positions
+    /// later.
+    fn ahead(&self, code: usize);
 
-/// Route a [`CompactCountWriter`] takes into `T1`.
-enum CompactCountRoute<'w, 'a> {
-    /// `T1` still probes; records go through [`T1::push_cancellable`].
-    Held(&'w mut T1<'a>),
-    /// `T1` is in 4-word bypass; records are appended in place.
-    Bypass(T1Bypass4Writer<'w, 'a>),
-}
-
-impl<'w, 'a> CompactCountRoute<'w, 'a> {
-    /// Opens the bypass writer when `t1` is 4-word bypass eligible, else
-    /// holds `t1` for probing pushes.
-    fn open(t1: &'w mut T1<'a>) -> Self {
-        t1.open_bypass_4w_or_general()
-            .map_or_else(Self::Held, Self::Bypass)
-    }
-}
-
-impl<'w, 'a> CompactCountWriter<'w, 'a> {
-    /// Opens a writer over `t1`, starting in bypass when `t1` already is.
-    #[must_use]
-    pub(crate) fn open(t1: &'w mut T1<'a>) -> Self {
-        Self {
-            route: Some(CompactCountRoute::open(t1)),
-        }
-    }
-
-    /// Returns whether records are currently appended through the 4-word
-    /// bypass writer.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn is_bypass(&self) -> bool {
-        matches!(self.route, Some(CompactCountRoute::Bypass(_)))
-    }
-
-    /// Writes one `[fp_lo, fp_hi, count, rep]` record, switching to the
-    /// bypass writer right after the push that puts `T1` into 4-word bypass.
-    /// `cancel` is polled by held pushes and bypass pool flushes.
+    /// Consumes `code`'s nonzero `count`.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] on cancellation, fold overflow, `sink`
-    /// failure, or a pool still full after flushing; a refused record is not
-    /// written and may be retried.
+    /// Returns the target's write error.
+    fn emit(&mut self, code: u32, count: u64) -> DataFusionResult<()>;
+}
+
+/// Full-record single-key flush target: opens each valid code's record
+/// through `emit`, folds null codes into `null_count`, and while `T1` is held
+/// prefetches the home slot of the complete key image of each code
+/// [`LIGHT_PF`] positions ahead.
+struct SingleEmitTarget<'a, 't, 'i, S: BlockSink> {
+    /// Record writer, scratch record, and plan.
+    emit: EmitTarget<'a, 't, S>,
+    /// Code identity resolver of the flushed part.
+    identity: &'i SingleCodeIdentity<'i>,
+    /// Part whose codes form each record's representative.
+    part_id: u32,
+    /// Rows of null codes, emitted as one `NULL` group after the walk.
+    null_count: u64,
+}
+
+impl<S: BlockSink> SingleCountTarget for SingleEmitTarget<'_, '_, '_, S> {
+    /// Prefetches `code`'s `T1` home through [`T1Writer::prefetch_home`],
+    /// which builds the key image only while `T1` is held.
     #[inline]
-    pub(crate) fn push(
-        &mut self,
-        rec: [u64; 4],
-        sink: &mut impl BlockSink,
-        cancel: Option<&CancellationToken>,
-    ) -> DataFusionResult<()> {
-        match self.route.as_mut() {
-            Some(CompactCountRoute::Bypass(writer)) => return writer.append(rec, sink, cancel),
-            Some(CompactCountRoute::Held(t1)) => {
-                t1.push_cancellable(&rec, sink, cancel)?;
-                if !t1.is_bypass_4w_eligible() {
-                    return Ok(());
-                }
-            }
-            None => {
-                return Err(DataFusionError::Internal(
-                    "compact count writer has no T1 route".to_owned(),
-                ));
-            }
-        }
-        if let Some(CompactCountRoute::Held(t1)) = self.route.take() {
-            self.route = Some(CompactCountRoute::open(t1));
-        }
-        Ok(())
+    fn ahead(&self, code: usize) {
+        let (plan, identity) = (self.emit.plan, self.identity);
+        self.emit.producer.prefetch_home(|| {
+            let mut image = [0_u64; 3];
+            write_str_image(identity.fp(code)?, false, plan.keys[0].nullable, &mut image).ok()?;
+            image.get(..plan.desc.key_words).map(KeyHash::of)
+        });
+    }
+
+    /// Writes `code`'s full record, or folds `count` into `null_count` for a
+    /// null dictionary entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on a missing fingerprint or as
+    /// [`emit_single_valid_record`] does.
+    #[inline]
+    fn emit(&mut self, code: u32, count: u64) -> DataFusionResult<()> {
+        let Some(fp) = self.identity.resolve(code)? else {
+            self.null_count += count;
+            return Ok(());
+        };
+        emit_single_valid_record(self.part_id, code, fp, count, &mut self.emit)
+    }
+}
+
+/// Compact counted single-key flush target: writes each valid code as
+/// `[fp_lo, fp_hi, count, rep]` through `writer`, folds null codes into
+/// `null_count`, and while `T1` is held prefetches the home slot of each
+/// code [`LIGHT_PF`] positions ahead, from the fingerprint the walk
+/// prefetched [`LIGHT_FP_PF`] positions ahead.
+struct CompactCountTarget<'w, 'a, 'i, S> {
+    /// Held-to-bypass record writer.
+    writer: CompactCountWriter<'w, 'a>,
+    /// Code identity resolver of the flushed part.
+    identity: &'i SingleCodeIdentity<'i>,
+    /// Sink receiving flushed `T1` blocks.
+    sink: &'i mut S,
+    /// Token polled by held pushes and bypass pool flushes.
+    cancel: Option<&'i CancellationToken>,
+    /// Part whose codes form each record's representative.
+    part_id: u32,
+    /// Rows of null codes, emitted as one `NULL` group after the walk.
+    null_count: u64,
+}
+
+impl<S: BlockSink> SingleCountTarget for CompactCountTarget<'_, '_, '_, S> {
+    /// Prefetches `code`'s `T1` home through
+    /// [`CompactCountWriter::prefetch_home`], which loads the fingerprint
+    /// only while `T1` is held.
+    #[inline]
+    fn ahead(&self, code: usize) {
+        self.writer.prefetch_home(|| self.identity.fp(code));
+    }
+
+    /// Writes `code`'s record, or folds `count` into `null_count` for a null
+    /// dictionary entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on a missing fingerprint or as
+    /// [`CompactCountWriter::push`] does.
+    #[inline]
+    fn emit(&mut self, code: u32, count: u64) -> DataFusionResult<()> {
+        let Some(fp) = self.identity.resolve(code)? else {
+            self.null_count += count;
+            return Ok(());
+        };
+        let rep = CodeRepresentative::new(self.part_id, code).word();
+        self.writer
+            .push([fp[0], fp[1], count, rep], self.sink, self.cancel)
     }
 }
 
@@ -1966,6 +1990,13 @@ impl<'b> SingleCodeIdentity<'b> {
         }
     }
 
+    /// Returns `code`'s fingerprint from the hoisted slice without checking
+    /// entry validity, for lookahead only.
+    #[inline]
+    fn fp(&self, code: usize) -> Option<[u64; 2]> {
+        self.fps.and_then(|fps| fps.get(code)).copied()
+    }
+
     /// Prefetches `code`'s fingerprint from the hoisted slice.
     #[inline]
     fn prefetch(&self, code: usize) {
@@ -1986,7 +2017,7 @@ fn flush_single_four_way(
     storage: &mut [u64],
     identity: &SingleCodeIdentity<'_>,
     cancel: Option<&CancellationToken>,
-    emit: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
+    emit: &mut impl SingleCountTarget,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
     let dict_len = identity.key.dict_len;
@@ -2003,6 +2034,7 @@ fn flush_single_four_way(
             prefetch_slice_element(storage, usize::midpoint(s1, pf_cnt));
             prefetch_slice_element(storage, usize::midpoint(s2, pf_cnt));
             prefetch_slice_element(storage, usize::midpoint(s3, pf_cnt));
+            emit.ahead(pf_cnt);
         }
         identity.prefetch(code + LIGHT_FP_PF);
         let c0 = T1::read_u32(storage, 0, code);
@@ -2019,7 +2051,7 @@ fn flush_single_four_way(
         T1::write_u32(storage, 0, s3 + code, 0);
         let code_u32 = u32::try_from(code)
             .map_err(|_| DataFusionError::Internal("code index exceeds u32".to_owned()))?;
-        emit(code_u32, total)?;
+        emit.emit(code_u32, total)?;
     }
     Ok(())
 }
@@ -2035,7 +2067,7 @@ fn flush_single_dense(
     storage: &mut [u64],
     identity: &SingleCodeIdentity<'_>,
     cancel: Option<&CancellationToken>,
-    emit: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
+    emit: &mut impl SingleCountTarget,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
     let dict_len = identity.key.dict_len;
@@ -2046,6 +2078,7 @@ fn flush_single_dense(
         let pf_cnt = code + LIGHT_PF;
         if pf_cnt < dict_len {
             prefetch_slice_element(storage, pf_cnt / 2);
+            emit.ahead(pf_cnt);
         }
         identity.prefetch(code + LIGHT_FP_PF);
         let cnt = T1::read_u32(storage, 0, code);
@@ -2055,7 +2088,7 @@ fn flush_single_dense(
         T1::write_u32(storage, 0, code, 0);
         let code_u32 = u32::try_from(code)
             .map_err(|_| DataFusionError::Internal("code index exceeds u32".to_owned()))?;
-        emit(code_u32, u64::from(cnt))?;
+        emit.emit(code_u32, u64::from(cnt))?;
     }
     Ok(())
 }
@@ -2072,7 +2105,7 @@ fn flush_single_sparse(
     bound: &BoundPart,
     identity: &SingleCodeIdentity<'_>,
     cancel: Option<&CancellationToken>,
-    emit: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
+    emit: &mut impl SingleCountTarget,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
     let touched_base = bound.cnt_words;
@@ -2084,6 +2117,7 @@ fn flush_single_sparse(
         if i + LIGHT_PF < touched_len {
             let pf_code = T1::read_u32(storage, touched_base, i + LIGHT_PF) as usize;
             prefetch_slice_element(storage, pf_code / 2);
+            emit.ahead(pf_code);
         }
         if i + LIGHT_FP_PF < touched_len {
             let pf_code = T1::read_u32(storage, touched_base, i + LIGHT_FP_PF);
@@ -2096,7 +2130,7 @@ fn flush_single_sparse(
             continue;
         }
         T1::write_u32(storage, 0, code, 0);
-        emit(code_u32, u64::from(cnt))?;
+        emit.emit(code_u32, u64::from(cnt))?;
     }
     Ok(())
 }
@@ -2150,7 +2184,7 @@ fn flush_multi_key(
     )
 }
 
-/// Flushes dense multi-key counts across `0..bound.product` with count & fingerprint lookahead.
+/// Flushes dense multi-key counts across `0..bound.product` with count, fp, and home lookahead.
 ///
 /// # Errors
 ///
@@ -2170,6 +2204,7 @@ fn flush_multi_key_dense<S: BlockSink>(
         if flat_idx + LIGHT_PF < product {
             let pf_idx = flat_idx + LIGHT_PF;
             prefetch_slice_element(storage, pf_idx / 2);
+            prefetch_multi_home(bound, pf_idx, target);
         }
         if flat_idx + LIGHT_FP_PF < product {
             prefetch_multi_key_fps(bound, flat_idx + LIGHT_FP_PF);
@@ -2184,7 +2219,7 @@ fn flush_multi_key_dense<S: BlockSink>(
     Ok(())
 }
 
-/// Flushes sparse multi-key counts across `touched[0..bound.touched_len]` with lookahead.
+/// Flushes sparse multi-key counts across `touched[..bound.touched_len]` with lookahead.
 ///
 /// # Errors
 ///
@@ -2205,6 +2240,7 @@ fn flush_multi_key_sparse<S: BlockSink>(
         if i + LIGHT_PF < touched_len {
             let pf_idx = T1::read_u32(storage, touched_base, i + LIGHT_PF) as usize;
             prefetch_slice_element(storage, pf_idx / 2);
+            prefetch_multi_home(bound, pf_idx, target);
         }
         if i + LIGHT_FP_PF < touched_len {
             let pf_idx = T1::read_u32(storage, touched_base, i + LIGHT_FP_PF) as usize;
@@ -2221,20 +2257,17 @@ fn flush_multi_key_sparse<S: BlockSink>(
     Ok(())
 }
 
-/// Emits one non-null multi-key tuple unpacked from `flat_idx`.
+/// Unpacks tuple `flat_idx` into per-key codes and writes its key image (each
+/// key's fingerprint pair, then a zero validity word) into `key_words`.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on missing bound key/fingerprint, code overflow,
-/// or `T1` push failure.
-fn emit_multi_valid_tuple<S: BlockSink>(
+/// Returns [`DataFusionError`] on a missing bound key or fingerprint, or a `u32` overflow.
+fn multi_key_image(
     bound: &BoundPart,
     flat_idx: usize,
-    count: u64,
     key_words: &mut [u64; MAX_LIGHT_KEYS * 2 + 1],
-    target: &mut EmitTarget<'_, '_, S>,
-) -> DataFusionResult<()> {
-    let plan = target.plan;
+) -> DataFusionResult<[u32; MAX_LIGHT_KEYS]> {
     let mut rem = flat_idx;
     let mut codes = [0_u32; MAX_LIGHT_KEYS];
     for k in 0..bound.nkeys {
@@ -2252,9 +2285,36 @@ fn emit_multi_valid_tuple<S: BlockSink>(
         key_words[2 * k] = fp[0];
         key_words[2 * k + 1] = fp[1];
     }
-    if plan.any_nullable {
-        key_words[2 * bound.nkeys] = 0;
-    }
+    key_words[2 * bound.nkeys] = 0;
+    Ok(codes)
+}
+
+/// Prefetches tuple `idx`'s `T1` home via [`T1Writer::prefetch_home`], which
+/// builds the key image only while `T1` is held: a bypassed walk does no key work.
+#[inline]
+fn prefetch_multi_home(bound: &BoundPart, idx: usize, target: &EmitTarget<'_, '_, impl BlockSink>) {
+    target.producer.prefetch_home(|| {
+        let mut image = [0_u64; MAX_LIGHT_KEYS * 2 + 1];
+        multi_key_image(bound, idx, &mut image).ok()?;
+        image.get(..target.plan.desc.key_words).map(KeyHash::of)
+    });
+}
+
+/// Emits one non-null multi-key tuple unpacked from `flat_idx`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on missing bound key/fingerprint, code overflow,
+/// or `T1` push failure.
+fn emit_multi_valid_tuple<S: BlockSink>(
+    bound: &BoundPart,
+    flat_idx: usize,
+    count: u64,
+    key_words: &mut [u64; MAX_LIGHT_KEYS * 2 + 1],
+    target: &mut EmitTarget<'_, '_, S>,
+) -> DataFusionResult<()> {
+    let plan = target.plan;
+    let codes = multi_key_image(bound, flat_idx, key_words)?;
     let rec_slice = &mut target.rec[..plan.desc.words];
     open_record_keys(&plan.desc, rec_slice, &key_words[..plan.desc.key_words]);
     write_count_slot(&plan.desc, rec_slice, plan.count_slot, count);

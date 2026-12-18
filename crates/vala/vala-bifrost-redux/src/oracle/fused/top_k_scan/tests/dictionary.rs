@@ -1677,6 +1677,73 @@ async fn q23_wide_prepared_event_time_tiles_and_bounded_payload_gather() {
     assert_q23_prepared_event_time_ingestion(fsc, vs, schema, total_n);
 }
 
+/// Wide Q23 (`SELECT *`) keeps its `LIKE` pushed into the Phase 1 scan while
+/// late-gathering winners: lifting would judge dictionary verdicts through an
+/// Arrow view conversion, so `lift_phase1_row_filter` declines. The planned
+/// scan still projects `[event_time, row_index]`, each file delivers raw
+/// Vortex batches whose trailing field holds file-relative positions, and the
+/// duplicated file yields every winner twice with its exact payload, as
+/// DataFusion does.
+///
+/// # Errors
+///
+/// Returns an error if opening, decoding or collecting a scan fails.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn q23_late_gather_keeps_like_pushed_with_raw_positions_and_duplicate_winners()
+-> Result<(), Box<dyn std::error::Error>> {
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+    let (schema, parts, google) = build_q23_wide_part_batches(1, 512);
+    let files = [parts[0].clone(), parts[0].clone()];
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
+    let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    let sql = "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time LIMIT 4";
+    let (reference, fused) = reference_and_fused_plans(&ctx, sql).await;
+    let exec = find_top_k(&fused).ok_or("Q23 admits VortexTopKScanExec")?;
+    assert!(exec.spec.direct_emit_map.is_none(), "Q23 late-gathers winners");
+    let lift = lift_phase1_row_filter(&exec.spec, &CancellationToken::new(), &pool);
+    assert!(lift.is_none(), "late-gather LIKE stays pushed into Vortex");
+    let (source, config) = (&exec.spec.phase1_source, &exec.spec.phase1_config);
+    let fields = config.projected_schema()?;
+    let names: Vec<_> = fields.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(names.last(), Some(&ROW_INDEX_COL_NAME));
+    let row_col = names.len() - 1;
+    let store = ctx
+        .task_ctx()
+        .runtime_env()
+        .object_store(&config.object_store_url)?;
+    let mut exec_ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    for file in config.file_groups.iter().flat_map(|g| g.files().iter()) {
+        let mut stream = source
+            .open_scan_batches(Arc::clone(&store), config, 0, file.clone())?
+            .await?;
+        let mut seen = 0_usize;
+        while let Some(batch) = stream.next().await {
+            let vortex_datafusion::VortexScanBatch::Vortex(chunk) = batch? else {
+                panic!("late-gather scan must stay raw");
+            };
+            let rows = chunk
+                .execute::<vortex::array::arrays::StructArray>(&mut exec_ctx)?
+                .unmasked_field(row_col)
+                .clone()
+                .execute::<PrimitiveArray>(&mut exec_ctx)?;
+            assert!(rows.as_slice::<u64>().iter().all(|&pos| pos < 512));
+            seen += rows.len();
+        }
+        assert_eq!(seen, 256, "pushed LIKE admits exactly the even google rows");
+    }
+    let got = collect(fused, ctx.task_ctx()).await?;
+    let want = collect(reference, ctx.task_ctx()).await?;
+    let got = concat_batches(&schema, &got)?;
+    assert_eq!(got, concat_batches(&schema, &want)?);
+    let rows = extract_q23_wide_rows(&got);
+    assert_eq!(rows, [&google[0], &google[0], &google[1], &google[1]].map(Clone::clone));
+    Ok(())
+}
+
 /// `(primary value, secondary key, (file, row))` of one reference row.
 type RefRow<'a> = (Option<&'a [u8]>, i64, (u32, u64));
 

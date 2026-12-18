@@ -1,18 +1,25 @@
-//! Direct fixed-width tile loops for one integer group and one integer
-//! `COUNT(DISTINCT)` argument, emitting flagged `[g, d, flags, ..]` or
-//! proven non-null identity `[g, d, ..]` pair records.
+//! Direct typed tile loops for single-argument `COUNT(DISTINCT)` pairs: one
+//! integer group over an integer argument, emitting flagged `[g, d, flags, ..]`
+//! or proven non-null identity `[g, d, ..]` records, and [`TypedPairTile`]
+//! for any mix of integer and dictionary group keys without riders.
 
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 
+use crate::oracle::engine::MINCODE_NONE;
 use crate::oracle::engine::block_store::BlockStore;
+use crate::oracle::engine::distinct::{SINGLE_ARG_PAIR_MAX_WORDS, SingleArgPairLayout};
+use crate::oracle::engine::key::CodeRepresentative;
 use crate::oracle::engine::t1::T1Writer;
 use crate::oracle::engine::t1_batch::UNLIFTED;
+use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictLane;
 
+#[cfg(any(test, feature = "test-support"))]
+use super::super::extract::force_route_collision;
 use super::super::extract::{
     ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, RunRiders,
     extract_resolved_rider_value, is_int_num_slice, read_int_slice_word,
 };
-use super::super::plan::GroupColRep;
+use super::super::plan::{DistinctEngineLayout, GroupColRep};
 use super::super::spec::DistinctValKind;
 use super::{
     TileIngestSink, flush_carried_pair, flush_carried_pair_as, fold_adjacent_riders_into_carried,
@@ -451,4 +458,611 @@ fn ingest_grouped_int_with_riders(
     *sink.emitted_pairs += tile_len;
     *sink.rider_contributions += tile_len.saturating_mul(num_riders);
     Ok(())
+}
+
+/// One group key lane of a [`TypedPairTile`].
+#[derive(Clone, Copy)]
+enum PairGroupLane<'a> {
+    /// Integer key read as one canonical word at `key_word`.
+    Int {
+        key_word: usize,
+        values: ResolvedNumSlice<'a>,
+        validity: ResolvedValidity<'a>,
+    },
+    /// Dictionary key imaged as its `[fp lo, fp hi]` fingerprint at
+    /// `key_word`, with representative rider `rep`.
+    Dict {
+        key_word: usize,
+        rep: usize,
+        codes: &'a [u32],
+        validity: ResolvedValidity<'a>,
+        lane: &'a PreparedDictLane,
+        part_id: u32,
+    },
+}
+
+impl PairGroupLane<'_> {
+    /// Returns the raw row value (integer word or dictionary code), `None`
+    /// for SQL `NULL`. Equal raw values within one tile image equal pairs;
+    /// unequal codes may still image equal fingerprints.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds for the lane.
+    #[inline]
+    fn raw(self, row: usize) -> Option<u64> {
+        match self {
+            Self::Int {
+                values, validity, ..
+            } => validity
+                .is_valid(row)
+                .then(|| read_int_slice_word(values, row)),
+            Self::Dict {
+                codes, validity, ..
+            } => validity.is_valid(row).then(|| u64::from(codes[row])),
+        }
+    }
+}
+
+/// Distinct argument lane of a [`TypedPairTile`].
+#[derive(Clone, Copy)]
+enum PairArg<'a> {
+    /// Integer argument read as one canonical word.
+    Int(ResolvedNumSlice<'a>),
+    /// Dictionary argument read as its 128-bit fingerprint.
+    Fingerprints(&'a [[u64; 2]]),
+}
+
+/// The single-dictionary-group, integer-argument shape of a [`TypedPairTile`]
+/// (Q13's `GROUP BY dict, COUNT(DISTINCT int)`), bound once so its tile loop
+/// compares fixed-width canonical scalars instead of runtime-width pair
+/// slices. Binds only when the canonical image is exactly
+/// `[fp lo, fp hi, arg, flags?]` with the flags word at index 3.
+#[derive(Clone, Copy)]
+struct DictIntPair<'a> {
+    codes: &'a [u32],
+    validity: ResolvedValidity<'a>,
+    lane: &'a PreparedDictLane,
+    part_id: u32,
+    values: ResolvedNumSlice<'a>,
+    /// Canonical null-flags word, absent on proven non-null identity layouts.
+    flags_word: Option<usize>,
+    /// Flags bit a SQL `NULL` argument sets. On a non-null identity layout
+    /// it is a nonzero sentinel, so a `NULL` row never matches the retained
+    /// all-valid image and reaches the layout's non-null violation error.
+    null_argument_mask: u64,
+}
+
+impl<'a> DictIntPair<'a> {
+    /// Binds the specialized shape from a bound tile's lanes, or returns
+    /// `None` for any other group or argument shape or canonical geometry.
+    fn bind(
+        layout: &DistinctEngineLayout,
+        groups: &[Option<PairGroupLane<'a>>; SINGLE_ARG_PAIR_MAX_WORDS],
+        arg: PairArg<'a>,
+    ) -> Option<Self> {
+        let distinct = layout.fold.distinct.as_ref()?;
+        let flags_word = distinct.flags_word;
+        let (
+            [
+                Some(PairGroupLane::Dict {
+                    key_word: 0,
+                    codes,
+                    validity,
+                    lane,
+                    part_id,
+                    ..
+                }),
+                rest @ ..,
+            ],
+            PairArg::Int(values),
+        ) = (groups, arg)
+        else {
+            return None;
+        };
+        let canonical = distinct.group_words == 2
+            && distinct.argument_words == 1
+            && layout.fold.record.key_words == 3 + usize::from(flags_word.is_some())
+            && flags_word.is_none_or(|fw| fw == 3);
+        (canonical && rest.iter().all(Option::is_none)).then_some(Self {
+            codes,
+            validity: *validity,
+            lane,
+            part_id: *part_id,
+            values,
+            flags_word,
+            null_argument_mask: 1 << distinct.null_argument_bit.unwrap_or(1),
+        })
+    }
+}
+
+/// One tile of the single-argument pair shape without ordinary riders whose
+/// group keys are any mix of integer lanes and prepared dictionary codes,
+/// with every lane and the pair layout bound once. Each pair carries the
+/// complete group identity: integer words, dictionary fingerprints (the
+/// image generic extraction writes), per-column null flags, and one
+/// `CodeRepresentative` per dictionary key (`MINCODE_NONE` and unset
+/// validity for a NULL key, so it never equals `''`). A NULL argument is
+/// zeroed and flagged.
+pub(super) struct TypedPairTile<'a> {
+    pair: SingleArgPairLayout,
+    groups: [Option<PairGroupLane<'a>>; SINGLE_ARG_PAIR_MAX_WORDS],
+    group_words: usize,
+    /// Canonical image words leading each pair: group words, argument
+    /// words, and null flags, excluding representatives.
+    key_words: usize,
+    reps: usize,
+    arg: PairArg<'a>,
+    arg_validity: ResolvedValidity<'a>,
+    /// Specialized single-dictionary, integer-argument loop, bound once.
+    dict_int: Option<DictIntPair<'a>>,
+    /// Forced routing hash applied exactly as generic `Bytes` group extraction.
+    #[cfg(any(test, feature = "test-support"))]
+    forced_hash: Option<u64>,
+    /// Valid dictionary group rows whose routing hash `forced_hash` overrode.
+    #[cfg(any(test, feature = "test-support"))]
+    forced_hits: usize,
+    /// Pairs pushed.
+    #[cfg(any(test, feature = "test-support"))]
+    pushes: usize,
+    /// Pairs pushed by [`Self::push_dict_int_pairs`].
+    #[cfg(any(test, feature = "test-support"))]
+    dict_int_pushes: usize,
+}
+
+impl<'a> TypedPairTile<'a> {
+    /// Binds the tile against `layout`, or returns `None` for ordinary
+    /// riders, several distinct arguments, a group column that is neither an
+    /// integer lane nor prepared codes with fingerprints, an argument lane
+    /// needing generic extraction, or Arrow-backed (ancestor-combined) validity.
+    fn bind(
+        layout: &DistinctEngineLayout,
+        group_cols: impl Iterator<Item = &'a ResolvedTileCol<'a>>,
+        arg: &'a ResolvedTileCol<'a>,
+    ) -> Option<Self> {
+        if !layout.riders.is_empty()
+            || layout.spec.distincts.len() != 1
+            || layout.group_cols.len() > SINGLE_ARG_PAIR_MAX_WORDS
+        {
+            return None;
+        }
+        let mut groups = [None; SINGLE_ARG_PAIR_MAX_WORDS];
+        let mut reps = 0;
+        for ((slot, &rep), col) in groups.iter_mut().zip(&layout.group_cols).zip(group_cols) {
+            *slot = Some(match (rep, col) {
+                (
+                    GroupColRep::SignedI64 { key_word, .. }
+                    | GroupColRep::UnsignedU64 { key_word, .. },
+                    &ResolvedTileCol::Numeric { values, validity },
+                ) if is_int_num_slice(values, matches!(rep, GroupColRep::SignedI64 { .. }))
+                    && !matches!(validity, ResolvedValidity::Arrow { .. }) =>
+                {
+                    PairGroupLane::Int {
+                        key_word,
+                        values,
+                        validity,
+                    }
+                }
+                (
+                    GroupColRep::Bytes {
+                        key_word,
+                        rep_rider_idx,
+                        ..
+                    },
+                    &ResolvedTileCol::DictCodes {
+                        codes,
+                        validity,
+                        lane,
+                        part_id,
+                        ..
+                    },
+                ) if rep_rider_idx == reps && lane.binding().fingerprints_slice().is_some() => {
+                    reps += 1;
+                    PairGroupLane::Dict {
+                        key_word,
+                        rep: rep_rider_idx,
+                        codes,
+                        validity,
+                        lane,
+                        part_id,
+                    }
+                }
+                _ => return None,
+            });
+        }
+        let (arg, arg_validity) = match (layout.spec.distincts[0].val_kind, arg) {
+            (
+                kind @ (DistinctValKind::I32 | DistinctValKind::I64 | DistinctValKind::U64),
+                &ResolvedTileCol::Numeric { values, validity },
+            ) if is_int_num_slice(values, kind != DistinctValKind::U64)
+                && !matches!(validity, ResolvedValidity::Arrow { .. }) =>
+            {
+                (PairArg::Int(values), validity)
+            }
+            (
+                DistinctValKind::Bytes,
+                &ResolvedTileCol::DictFingerprints {
+                    fingerprints,
+                    validity,
+                    ..
+                },
+            ) => (PairArg::Fingerprints(fingerprints), validity),
+            _ => return None,
+        };
+        Some(Self {
+            pair: SingleArgPairLayout::bind(&layout.fold)?,
+            dict_int: DictIntPair::bind(layout, &groups, arg),
+            groups,
+            group_words: layout.group_words,
+            key_words: layout.fold.record.key_words,
+            reps,
+            arg,
+            arg_validity,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_hash: None,
+            #[cfg(any(test, feature = "test-support"))]
+            forced_hits: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            pushes: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            dict_int_pushes: 0,
+        })
+    }
+
+    /// Returns the argument words at `row`, `None` for SQL `NULL`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds for the argument lane.
+    #[inline]
+    fn arg_at(&self, row: usize) -> Option<[u64; 2]> {
+        self.arg_validity.is_valid(row).then(|| match self.arg {
+            PairArg::Int(values) => [read_int_slice_word(values, row), 0],
+            PairArg::Fingerprints(fps) => fps[row],
+        })
+    }
+
+    /// Returns `true` when rows `a` and `b` carry equal raw group values and
+    /// arguments, a shortcut that implies equal canonical images and equal
+    /// representatives; `false` does not imply unequal images.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `a` or `b` is out of bounds for any lane.
+    #[inline]
+    fn same_raw(&self, a: usize, b: usize) -> bool {
+        self.arg_at(a) == self.arg_at(b)
+            && self.groups.iter().flatten().all(|g| g.raw(a) == g.raw(b))
+    }
+
+    /// Writes row `row`'s complete pair into `pair`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a valid code has no bound
+    /// fingerprint or a NULL reaches a proven non-null identity layout.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds for any lane.
+    fn write_row(
+        &mut self,
+        row: usize,
+        pair: &mut [u64; SINGLE_ARG_PAIR_MAX_WORDS],
+    ) -> DataFusionResult<()> {
+        let mut group = [0_u64; SINGLE_ARG_PAIR_MAX_WORDS];
+        let mut reps = [MINCODE_NONE; SINGLE_ARG_PAIR_MAX_WORDS];
+        let (mut flags, mut valid) = (0_u64, 0_u64);
+        for (g_idx, lane) in self.groups.iter().flatten().enumerate() {
+            let Some(raw) = lane.raw(row) else {
+                flags |= 1 << g_idx;
+                continue;
+            };
+            match *lane {
+                PairGroupLane::Int { key_word, .. } => group[key_word] = raw,
+                PairGroupLane::Dict {
+                    key_word,
+                    rep,
+                    codes,
+                    lane,
+                    part_id,
+                    ..
+                } => {
+                    let code = codes[row];
+                    let fp = lane.binding().fingerprint(code).ok_or_else(|| {
+                        DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
+                    })?;
+                    group[key_word..key_word + 2].copy_from_slice(&fp);
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(forced) = self.forced_hash {
+                        force_route_collision(&mut group[..self.group_words], key_word, forced);
+                        self.forced_hits += 1;
+                    }
+                    reps[rep] = CodeRepresentative::new(part_id, code).word();
+                    valid |= 1 << rep;
+                }
+            }
+        }
+        let arg = self.arg_at(row);
+        let arg_len = 1 + usize::from(matches!(self.arg, PairArg::Fingerprints(_)));
+        let arg_words = arg.as_ref().map(|w| &w[..arg_len]);
+        let group = &group[..self.group_words];
+        self.pair
+            .write(pair, group, flags, arg_words, &reps[..self.reps], valid)
+    }
+
+    /// Writes one pair per run of rows of `0..tile_len` with equal canonical
+    /// images (group words, argument words, null flags) into `push`. `last`
+    /// is the pair pushed last, retained across compatible tiles: a row whose
+    /// canonical image equals it extends that run, whether it repeats the
+    /// same dictionary code or an equal value under another code or part, and
+    /// is not pushed again. A run keeps the representatives of its first
+    /// pushed row, which decode to the run's value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a valid code has no bound
+    /// fingerprint or a SQL `NULL` reaches a non-null identity layout, and
+    /// propagates errors from `push`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tile_len` exceeds any lane.
+    fn push_pairs(
+        &mut self,
+        tile_len: usize,
+        last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
+        mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        if let Some(fast) = self.dict_int {
+            return self.push_dict_int_pairs(fast, tile_len, last, push);
+        }
+        let mut pair = self.pair.template();
+        let (words, key) = (self.pair.words(), self.key_words);
+        for row in 0..tile_len {
+            if row > 0 && self.same_raw(row, row - 1) {
+                continue;
+            }
+            self.write_row(row, &mut pair)?;
+            if last.is_some_and(|l| l[..key] == pair[..key]) {
+                continue;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                self.pushes += 1;
+            }
+            push(&pair[..words])?;
+            *last = Some(pair);
+        }
+        Ok(())
+    }
+
+    /// [`Self::push_pairs`] for the [`DictIntPair`] shape. A tile whose codes
+    /// and `i64` arguments are all valid over a dictionary without null
+    /// entries runs a dense loop over the bare code, fingerprint, and value
+    /// slices: the constant flags and validity words are stamped once, and
+    /// each new run writes only `[fp lo, fp hi, arg]` and its representative.
+    /// Any other tile takes [`Self::push_dict_int_pairs_general`]. Both
+    /// collapse runs on the same canonical scalars and retain the last pushed
+    /// pair in `last`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a valid code has no bound
+    /// fingerprint or a SQL `NULL` reaches a non-null identity layout, and
+    /// propagates errors from `push`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tile_len` exceeds any lane.
+    #[inline]
+    fn push_dict_int_pairs(
+        &mut self,
+        fast: DictIntPair<'_>,
+        tile_len: usize,
+        last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
+        mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        let (
+            ResolvedValidity::AllValid,
+            ResolvedValidity::AllValid,
+            ResolvedNumSlice::I64(vals),
+            Some(fps),
+        ) = (
+            fast.validity,
+            self.arg_validity,
+            fast.values,
+            fast.lane.binding().valid_fingerprints(),
+        )
+        else {
+            return self.push_dict_int_pairs_general(fast, tile_len, last, push);
+        };
+        let mut pair = self.pair.template();
+        self.pair
+            .write(&mut pair, &[0, 0], 0, Some(&[0]), &[0], 1)?;
+        let (words, rep_at) = (self.pair.words(), self.key_words);
+        let mut last_key = last.map(|l| (l[0], l[1], l[2], fast.flags_word.map_or(0, |fw| l[fw])));
+        let (mut prev, mut pushed) = (None, false);
+        for (&code, &val) in fast.codes[..tile_len].iter().zip(&vals[..tile_len]) {
+            if prev == Some((code, val)) {
+                continue;
+            }
+            prev = Some((code, val));
+            let fp = *fps.get(code as usize).ok_or_else(|| {
+                DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
+            })?;
+            #[cfg(any(test, feature = "test-support"))]
+            let fp = self.forced_fp(fp);
+            let key = (fp[0], fp[1], val.cast_unsigned(), 0);
+            if last_key == Some(key) {
+                continue;
+            }
+            (pair[0], pair[1], pair[2]) = (key.0, key.1, key.2);
+            pair[rep_at] = CodeRepresentative::new(fast.part_id, code).word();
+            self.count_dict_int_push();
+            push(&pair[..words])?;
+            last_key = Some(key);
+            pushed = true;
+        }
+        if pushed {
+            *last = Some(pair);
+        }
+        Ok(())
+    }
+
+    /// [`Self::push_dict_int_pairs`] for nullable codes or arguments, a
+    /// dictionary with null entries, or a non-`i64` argument: reads the code
+    /// and argument once per row, skips a row whose raw `(code, arg)` equals
+    /// the previous row's, then compares the canonical `(fp, arg, flags)`
+    /// scalars against the last pushed image and builds the pair only for a
+    /// new run. The pair buffer always holds the last pushed pair, retained
+    /// in `last`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a valid code has no bound
+    /// fingerprint or a SQL `NULL` reaches a non-null identity layout, and
+    /// propagates errors from `push`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `tile_len` exceeds any lane.
+    fn push_dict_int_pairs_general(
+        &mut self,
+        fast: DictIntPair<'_>,
+        tile_len: usize,
+        last: &mut Option<[u64; SINGLE_ARG_PAIR_MAX_WORDS]>,
+        mut push: impl FnMut(&[u64]) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        let mut pair = self.pair.template();
+        let words = self.pair.words();
+        let flags_at = |l: &[u64; SINGLE_ARG_PAIR_MAX_WORDS]| fast.flags_word.map_or(0, |fw| l[fw]);
+        let mut last_key = last.map(|l| (l[0], l[1], l[2], flags_at(&l)));
+        let mut pushed = false;
+        let mut prev = None;
+        for row in 0..tile_len {
+            let code = fast.validity.is_valid(row).then(|| fast.codes[row]);
+            let arg = self
+                .arg_validity
+                .is_valid(row)
+                .then(|| read_int_slice_word(fast.values, row));
+            if prev == Some((code, arg)) {
+                continue;
+            }
+            prev = Some((code, arg));
+            let (fp, rep) = match code {
+                Some(code) => {
+                    let fp = fast.lane.binding().fingerprint(code).ok_or_else(|| {
+                        DataFusionError::Execution(format!("dict code {code} missing fingerprint"))
+                    })?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    let fp = self.forced_fp(fp);
+                    (fp, CodeRepresentative::new(fast.part_id, code).word())
+                }
+                None => ([0, 0], MINCODE_NONE),
+            };
+            let group_null = u64::from(code.is_none());
+            let flags = group_null | arg.map_or(fast.null_argument_mask, |_| 0);
+            let key = (fp[0], fp[1], arg.unwrap_or(0), flags);
+            if last_key == Some(key) {
+                continue;
+            }
+            let arg_words = arg.as_ref().map(std::slice::from_ref);
+            self.pair.write(
+                &mut pair,
+                &fp,
+                group_null,
+                arg_words,
+                &[rep],
+                group_null ^ 1,
+            )?;
+            self.count_dict_int_push();
+            push(&pair[..words])?;
+            last_key = Some(key);
+            pushed = true;
+        }
+        if pushed {
+            *last = Some(pair);
+        }
+        Ok(())
+    }
+
+    /// Applies the forced routing collision to a dictionary group
+    /// fingerprint exactly as generic `Bytes` group extraction does.
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline]
+    fn forced_fp(&mut self, mut fp: [u64; 2]) -> [u64; 2] {
+        if let Some(forced) = self.forced_hash {
+            force_route_collision(&mut fp, 0, forced);
+            self.forced_hits += 1;
+        }
+        fp
+    }
+
+    /// Counts one [`DictIntPair`] pair push; compiled out of production.
+    #[inline]
+    fn count_dict_int_push(&mut self) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.pushes += 1;
+            self.dict_int_pushes += 1;
+        }
+    }
+}
+
+/// Pushes a [`TypedPairTile`]-shaped tile's pairs straight into `t1` with
+/// the pair width lifted to a constant once per tile (widths `2..=8`),
+/// retaining the last pair across compatible tiles. Returns `false`
+/// (nothing ingested, retained run dropped) when the tile does not bind.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] on a missing fingerprint, a SQL `NULL`
+/// reaching a non-null identity layout, or `T1` insertion failure.
+///
+/// # Panics
+///
+/// Panics if any `group_v_pos` or `distinct_v_pos` index is out of bounds for
+/// `resolved`, or if `tile_len` exceeds any bound lane length.
+pub(super) fn try_ingest_dict_group_pairs(
+    sink: &mut TileIngestSink<'_>,
+    resolved: &ResolvedTileCols<'_>,
+    need_partial_rep: bool,
+    tile_len: usize,
+    t1: &mut T1Writer<'_, '_>,
+) -> DataFusionResult<bool> {
+    let tile = sink.distinct_v_pos.first().and_then(|&d| {
+        let groups = sink.group_v_pos.iter().map(|&g| resolved.get(g));
+        TypedPairTile::bind(sink.layout, groups, resolved.get(d))
+    });
+    let Some(mut tile) = tile.filter(|_| !need_partial_rep) else {
+        *sink.typed_pair_run = None;
+        return Ok(false);
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        tile.forced_hash = sink.forced_composite_hash;
+    }
+    let (bs, last) = (&mut *sink.block_store, &mut *sink.typed_pair_run);
+    match sink.layout.fold.record.words() {
+        2 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<2>(rec, bs)),
+        3 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<3>(rec, bs)),
+        4 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<4>(rec, bs)),
+        5 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<5>(rec, bs)),
+        6 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<6>(rec, bs)),
+        7 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<7>(rec, bs)),
+        8 => tile.push_pairs(tile_len, last, |rec| t1.push_lifted::<8>(rec, bs)),
+        _ => tile.push_pairs(tile_len, last, |rec| t1.push(rec, bs)),
+    }?;
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        *sink.dict_pair_rows += tile_len;
+        *sink.forced_composite_hash_hits += tile.forced_hits;
+        *sink.typed_pair_pushes += tile.pushes;
+        *sink.dict_int_pushes += tile.dict_int_pushes;
+    }
+    *sink.input_rows += tile_len;
+    *sink.qualifying_rows += tile_len;
+    *sink.emitted_pairs += tile_len;
+    Ok(true)
 }

@@ -416,16 +416,13 @@ async fn test_variant_get_projection_reads_only_the_selected_shredded_key() -> T
     Ok(())
 }
 
-/// For a shredded key whose path-local residual `value` is all-null (`region`), both
-/// `attributes ->> 'region' = 'us-east-1'` and `attributes -> 'region' IS NOT NULL` skip
-/// `metadata`, root residual `value`, and sibling shredded leaves completely, while mixed-type,
-/// long-tail `custom.*`, JSON `null`, SQL `NULL`, absent-key, and nested list queries match
-/// DataFusion exactly.
-#[tokio::test]
-async fn test_all_null_residual_skips_metadata_and_matches_datafusion() -> TestResult {
-    // Use 50_000 rows with 64-byte hashes in `custom.tag` so the root residual `value` exceeds
-    // object_store's range-coalescing gap between `validity` and `typed_value.region`.
-    let rows = 50_000_i64;
+/// Builds `rows` Variant rows shredded on `region` (whose path-local residual is all-null),
+/// mixed-type `mixed`, and `sibling`, with a 64-byte-hash long-tail `custom.tag`, a nested
+/// `arr`, absent keys, and periodic SQL `NULL` rows.
+///
+/// # Errors
+/// Returns the Arrow error when the JSON cannot be parsed or shredded into a batch.
+fn all_null_residual_batch(rows: i64) -> Result<RecordBatch, Box<dyn Error>> {
     let hash = |row: i64, salt: u8| {
         hex::encode(blake3::hash(&[&row.to_le_bytes()[..], &[salt]].concat()).as_bytes())
     };
@@ -471,6 +468,76 @@ async fn test_all_null_residual_skips_metadata_and_matches_datafusion() -> TestR
         Arc::new(Schema::new(vec![variant.field("v")])),
         vec![ArrowArrayRef::from(variant)],
     )?;
+    Ok(batch)
+}
+
+/// Runs `filter` and `projection` over the sealed `file` through a projection-pushdown Vortex
+/// listing table, asserts the result matches DataFusion over `batch`, and returns the byte
+/// ranges the scan read.
+///
+/// # Errors
+/// Returns the object-store, DataFusion, or Vortex error from registering or querying the table.
+///
+/// # Panics
+/// Panics when the Vortex result differs from DataFusion's.
+async fn logged_query_matches_datafusion(
+    file: &Bytes,
+    batch: &RecordBatch,
+    filter: Expr,
+    projection: Vec<Expr>,
+) -> Result<Vec<std::ops::Range<u64>>, Box<dyn Error>> {
+    let log = Arc::new(ReadLog::default());
+    let store = Arc::new(LoggedStore {
+        inner: Arc::new(InMemory::new()),
+        log: Arc::clone(&log),
+    });
+    store
+        .put(&Path::from("files/variant.vortex"), file.clone().into())
+        .await?;
+    let ctx = SessionContext::new();
+    let url = ListingTableUrl::parse("memory:///files/")?;
+    ctx.runtime_env()
+        .register_object_store(url.object_store().as_ref(), store);
+    let session = session()?;
+    let mut options = VortexTableOptions::default();
+    options.projection_pushdown = true;
+    let format = VortexFormat::new_with_options(session.clone(), options)
+        .with_expression_converter(expression_converter(&session));
+    let config = ListingTableConfig::new(url)
+        .with_listing_options(ListingOptions::new(Arc::new(format)).with_file_extension("vortex"))
+        .with_schema(batch.schema());
+    let provider = Arc::new(ListingTable::try_new(config)?);
+
+    let vortex = ctx
+        .read_table(provider)?
+        .filter(filter.clone())?
+        .select(projection.clone())?
+        .collect()
+        .await?;
+    let expected = ctx
+        .read_batch(batch.clone())?
+        .filter(filter)?
+        .select(projection)?
+        .collect()
+        .await?;
+    assert_eq!(
+        pretty_format_batches(&vortex)?.to_string(),
+        pretty_format_batches(&expected)?.to_string(),
+    );
+    Ok(log.ranges(file.len() as u64))
+}
+
+/// For a shredded key whose path-local residual `value` is all-null (`region`), both
+/// `attributes ->> 'region' = 'us-east-1'` and `attributes -> 'region' IS NOT NULL` skip
+/// `metadata`, root residual `value`, and sibling shredded leaves completely, while mixed-type,
+/// long-tail `custom.*`, JSON `null`, SQL `NULL`, absent-key, and nested list queries match
+/// DataFusion exactly.
+#[tokio::test]
+async fn test_all_null_residual_skips_metadata_and_matches_datafusion() -> TestResult {
+    // Use 50_000 rows with 64-byte hashes in `custom.tag` so the root residual `value` exceeds
+    // object_store's range-coalescing gap between `validity` and `typed_value.region`.
+    let rows = 50_000_i64;
+    let batch = all_null_residual_batch(rows)?;
     let file = Bytes::from(crate::vortex::tests::write_sealed(
         &batch,
         &[],
@@ -489,51 +556,7 @@ async fn test_all_null_residual_skips_metadata_and_matches_datafusion() -> TestR
     );
 
     let run_query = |filter: Expr, projection: Vec<Expr>| {
-        let file = file.clone();
-        let batch = batch.clone();
-        async move {
-            let log = Arc::new(ReadLog::default());
-            let store = Arc::new(LoggedStore {
-                inner: Arc::new(InMemory::new()),
-                log: Arc::clone(&log),
-            });
-            store
-                .put(&Path::from("files/variant.vortex"), file.clone().into())
-                .await?;
-            let ctx = SessionContext::new();
-            let url = ListingTableUrl::parse("memory:///files/")?;
-            ctx.runtime_env()
-                .register_object_store(url.object_store().as_ref(), store);
-            let session = session()?;
-            let mut options = VortexTableOptions::default();
-            options.projection_pushdown = true;
-            let format = VortexFormat::new_with_options(session.clone(), options)
-                .with_expression_converter(expression_converter(&session));
-            let config = ListingTableConfig::new(url)
-                .with_listing_options(
-                    ListingOptions::new(Arc::new(format)).with_file_extension("vortex"),
-                )
-                .with_schema(batch.schema());
-            let provider = Arc::new(ListingTable::try_new(config)?);
-
-            let vortex = ctx
-                .read_table(provider)?
-                .filter(filter.clone())?
-                .select(projection.clone())?
-                .collect()
-                .await?;
-            let expected = ctx
-                .read_batch(batch)?
-                .filter(filter)?
-                .select(projection)?
-                .collect()
-                .await?;
-            assert_eq!(
-                pretty_format_batches(&vortex)?.to_string(),
-                pretty_format_batches(&expected)?.to_string(),
-            );
-            Ok::<_, Box<dyn Error>>(log.ranges(file.len() as u64))
-        }
+        logged_query_matches_datafusion(&file, &batch, filter, projection)
     };
 
     // 1. Shredded all-null-residual equality filter + text projection skips metadata, root value,

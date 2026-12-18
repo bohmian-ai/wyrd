@@ -536,6 +536,65 @@ pub struct BloomBlockMetadata {
     bitset_length: u64,
 }
 
+impl BloomBlockMetadata {
+    /// Validate directory entry `idx`, which must start at `next_row`, against the
+    /// `wyrd.bloom.v2` block row bound and `packed_segment_length`, and return its
+    /// decoded [`BloomBlock`].
+    fn validate(
+        &self,
+        idx: usize,
+        next_row: u64,
+        packed_segment_length: usize,
+    ) -> VortexResult<BloomBlock> {
+        vortex_ensure!(
+            self.row_start == next_row,
+            "Bloom v2 block {idx} starts at row {} instead of {next_row}",
+            self.row_start
+        );
+        vortex_ensure!(
+            self.row_count > 0 && self.row_count <= BLOOM_V2_BLOCK_ROWS as u64,
+            "Bloom v2 block {idx} has {} rows, outside 1..={BLOOM_V2_BLOCK_ROWS}",
+            self.row_count
+        );
+        vortex_ensure!(
+            self.value_count <= self.row_count,
+            "Bloom v2 block {idx} has more values than rows"
+        );
+        let bitset_offset = usize::try_from(self.bitset_offset)?;
+        let bitset_length = usize::try_from(self.bitset_length)?;
+        if self.value_count == 0 {
+            vortex_ensure!(
+                bitset_offset == 0 && bitset_length == 0,
+                "Bloom v2 block {idx} has no values but declares a bitset"
+            );
+        } else if bitset_length == 0 {
+            vortex_ensure!(
+                bitset_offset == 0,
+                "Bloom v2 block {idx} has zero bitset_length with non-zero offset"
+            );
+        } else {
+            vortex_ensure!(
+                is_valid_bitset_length(bitset_length),
+                "Bloom v2 block {idx} bitset length {bitset_length} is invalid"
+            );
+            let end = bitset_offset
+                .checked_add(bitset_length)
+                .ok_or_else(|| vortex_err!("Bloom v2 block {idx} bitset offset overflow"))?;
+            vortex_ensure!(
+                bitset_offset >= PACKED_HEADER_BYTES && end <= packed_segment_length,
+                "Bloom v2 block {idx} bitset range {bitset_offset}..{end} exceeds packed segment length {packed_segment_length}"
+            );
+        }
+        Ok(BloomBlock {
+            start: self.row_start,
+            count: self.row_count,
+            values: self.value_count,
+            bitset_offset,
+            bitset_length,
+        })
+    }
+}
+
 impl BloomV2LayoutMetadata {
     /// Validate the `wyrd.bloom.v2` directory against `dtype`, `row_count`, and `segments` before
     /// any segment is read.
@@ -590,52 +649,7 @@ impl BloomV2LayoutMetadata {
         let mut next_row = 0u64;
         let mut total_values = 0u64;
         for (idx, block) in self.blocks.iter().enumerate() {
-            vortex_ensure!(
-                block.row_start == next_row,
-                "Bloom v2 block {idx} starts at row {} instead of {next_row}",
-                block.row_start
-            );
-            vortex_ensure!(
-                block.row_count > 0 && block.row_count <= BLOOM_V2_BLOCK_ROWS as u64,
-                "Bloom v2 block {idx} has {} rows, outside 1..={BLOOM_V2_BLOCK_ROWS}",
-                block.row_count
-            );
-            vortex_ensure!(
-                block.value_count <= block.row_count,
-                "Bloom v2 block {idx} has more values than rows"
-            );
-            let bitset_offset = usize::try_from(block.bitset_offset)?;
-            let bitset_length = usize::try_from(block.bitset_length)?;
-            if block.value_count == 0 {
-                vortex_ensure!(
-                    bitset_offset == 0 && bitset_length == 0,
-                    "Bloom v2 block {idx} has no values but declares a bitset"
-                );
-            } else if bitset_length == 0 {
-                vortex_ensure!(
-                    bitset_offset == 0,
-                    "Bloom v2 block {idx} has zero bitset_length with non-zero offset"
-                );
-            } else {
-                vortex_ensure!(
-                    is_valid_bitset_length(bitset_length),
-                    "Bloom v2 block {idx} bitset length {bitset_length} is invalid"
-                );
-                let end = bitset_offset
-                    .checked_add(bitset_length)
-                    .ok_or_else(|| vortex_err!("Bloom v2 block {idx} bitset offset overflow"))?;
-                vortex_ensure!(
-                    bitset_offset >= PACKED_HEADER_BYTES && end <= packed_segment_length,
-                    "Bloom v2 block {idx} bitset range {bitset_offset}..{end} exceeds packed segment length {packed_segment_length}"
-                );
-            }
-            blocks.push(BloomBlock {
-                start: block.row_start,
-                count: block.row_count,
-                values: block.value_count,
-                bitset_offset,
-                bitset_length,
-            });
+            blocks.push(block.validate(idx, next_row, packed_segment_length)?);
             next_row = next_row
                 .checked_add(block.row_count)
                 .ok_or_else(|| vortex_err!("Bloom v2 block rows overflow"))?;

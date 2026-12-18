@@ -344,6 +344,30 @@ impl LayoutReader for BloomV2Reader {
 }
 
 impl BloomV2Reader {
+    /// Whether `block` may hold a value `probe` matches, once the file-level
+    /// summary filter (`summary_len` bytes) in the packed segment `slice` has
+    /// matched: a block without values never matches, a block without its own
+    /// bitset or whose bitset is the summary matches, and any other block
+    /// probes its own `Sbbf`.
+    fn block_may_match(
+        probe: &Probe,
+        block: &BloomBlock,
+        slice: &[u8],
+        summary_len: usize,
+    ) -> bool {
+        if block.values == 0 {
+            return false;
+        }
+        if block.bitset_length == 0
+            || (block.bitset_offset == PACKED_HEADER_BYTES && block.bitset_length == summary_len)
+        {
+            return true;
+        }
+        let block_filter =
+            Sbbf::new(&slice[block.bitset_offset..block.bitset_offset + block.bitset_length]);
+        probe.may_match(Some(&block_filter))
+    }
+
     /// Evaluates the packed single-segment Bloom filter over `row_range`:
     /// 1. Awaits `data_eval` (zone maps); if empty, returns with 0 Bloom reads.
     /// 2. Fetches the single packed segment (1 lookup per file, cached on this reader).
@@ -431,23 +455,7 @@ impl BloomV2Reader {
 
             // Fast path: single overlapping block whose bitset is the summary already checked.
             if overlapping.len() == 1 {
-                let block = overlapping[0];
-                if block.values == 0 {
-                    if let Some(usage) = usage {
-                        usage.prune_bloom_split(u64::try_from(kept_rows)?);
-                    }
-                    return Ok(Mask::new_false(kept.len()));
-                }
-                if block.bitset_length == 0
-                    || (block.bitset_offset == PACKED_HEADER_BYTES
-                        && block.bitset_length == summary_len)
-                {
-                    return Ok(kept);
-                }
-                let block_filter = Sbbf::new(
-                    &slice[block.bitset_offset..block.bitset_offset + block.bitset_length],
-                );
-                if !probe.may_match(Some(&block_filter)) {
+                if !Self::block_may_match(&probe, overlapping[0], slice, summary_len) {
                     if let Some(usage) = usage {
                         usage.prune_bloom_split(u64::try_from(kept_rows)?);
                     }
@@ -462,19 +470,7 @@ impl BloomV2Reader {
                 let end = (block.start + block.count).min(row_range.end) - row_range.start;
                 let span = usize::try_from(start)?..usize::try_from(end)?;
                 let live = !kept.slice(span.clone()).all_false();
-                let keep = if !live || block.values == 0 {
-                    false
-                } else if block.bitset_length == 0
-                    || (block.bitset_offset == PACKED_HEADER_BYTES
-                        && block.bitset_length == summary_len)
-                {
-                    true
-                } else {
-                    let block_filter = Sbbf::new(
-                        &slice[block.bitset_offset..block.bitset_offset + block.bitset_length],
-                    );
-                    probe.may_match(Some(&block_filter))
-                };
+                let keep = live && Self::block_may_match(&probe, block, slice, summary_len);
                 builder.append_n(keep, span.len());
             }
 

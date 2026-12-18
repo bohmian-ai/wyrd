@@ -725,7 +725,17 @@ fn rewrite_to_typed_in(
     // - For `variant_get` (`text = false`), arrow-rs / DataFusion unshreds an absent shredded
     //   field inside a valid object to `Variant::Null` (non-null Variant), so only outer SQL
     //   NULL or a null ancestor struct produces SQL NULL: `is_not_null(masked_leaf_struct)`.
-    if expr.is::<IsNotNull>()
+    //
+    // `variant_get_text(root, path) IS NULL` / `variant_get(root, path) IS NULL` use the same
+    // target leaf with `is_null`.
+    let null_test: Option<fn(Expression) -> Expression> = if expr.is::<IsNotNull>() {
+        Some(is_not_null)
+    } else if expr.is::<IsNull>() {
+        Some(is_null)
+    } else {
+        None
+    };
+    if let Some(null_test) = null_test
         && let Some((path, text)) = extract_variant_get(expr.child(0))
     {
         let leaf = shredded_leaf_in(typed_dtype, &path)?;
@@ -738,29 +748,8 @@ fn rewrite_to_typed_in(
             &leaf.struct_path
         };
         typed_paths.insert(&leaf.typed_path);
-        let a = is_not_null(field_expr_from(no_valid_base, target_path));
-        let b = is_not_null(mask(
-            field_expr_from(with_valid_base, target_path),
-            outer_valid.clone(),
-        ));
-        return Some((a, b));
-    }
-    // `variant_get_text(root, path) IS NULL` / `variant_get(root, path) IS NULL`
-    if expr.is::<IsNull>()
-        && let Some((path, text)) = extract_variant_get(expr.child(0))
-    {
-        let leaf = shredded_leaf_in(typed_dtype, &path)?;
-        let target_path = if text {
-            if let Some(residual) = leaf.residual_path {
-                residuals.insert(residual);
-            }
-            &leaf.typed_path
-        } else {
-            &leaf.struct_path
-        };
-        typed_paths.insert(&leaf.typed_path);
-        let a = is_null(field_expr_from(no_valid_base, target_path));
-        let b = is_null(mask(
+        let a = null_test(field_expr_from(no_valid_base, target_path));
+        let b = null_test(mask(
             field_expr_from(with_valid_base, target_path),
             outer_valid.clone(),
         ));

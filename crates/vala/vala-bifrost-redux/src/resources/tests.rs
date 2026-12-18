@@ -2256,6 +2256,222 @@ fn oracle_lease_pool_identity_and_drop_cleanup() {
     );
 }
 
+/// Metrics recorder that counts handle registrations while delegating storage
+/// to a [`wyrd_bench::BenchmarkRecorder`].
+struct CountingRecorder {
+    inner: wyrd_bench::BenchmarkRecorder,
+    registrations: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingRecorder {
+    /// Returns the number of metric handles registered so far.
+    fn registrations(&self) -> usize {
+        self.registrations
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Returns the current value of the counter at `key`, or zero when unset.
+    fn counter(&self, key: &str) -> u64 {
+        self.inner
+            .snapshot()
+            .counters
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns the current value of the gauge at `key`, if set.
+    fn gauge(&self, key: &str) -> Option<f64> {
+        self.inner.snapshot().gauges.get(key).copied()
+    }
+}
+
+impl metrics::Recorder for CountingRecorder {
+    fn describe_counter(
+        &self,
+        key: metrics::KeyName,
+        unit: Option<metrics::Unit>,
+        description: metrics::SharedString,
+    ) {
+        self.inner.describe_counter(key, unit, description);
+    }
+
+    fn describe_gauge(
+        &self,
+        key: metrics::KeyName,
+        unit: Option<metrics::Unit>,
+        description: metrics::SharedString,
+    ) {
+        self.inner.describe_gauge(key, unit, description);
+    }
+
+    fn describe_histogram(
+        &self,
+        key: metrics::KeyName,
+        unit: Option<metrics::Unit>,
+        description: metrics::SharedString,
+    ) {
+        self.inner.describe_histogram(key, unit, description);
+    }
+
+    fn register_counter(
+        &self,
+        key: &metrics::Key,
+        metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Counter {
+        self.registrations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.register_counter(key, metadata)
+    }
+
+    fn register_gauge(
+        &self,
+        key: &metrics::Key,
+        metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Gauge {
+        self.registrations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.register_gauge(key, metadata)
+    }
+
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        metadata: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        self.registrations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.register_histogram(key, metadata)
+    }
+}
+
+/// Oracle memory `acquired` acquisition counter key.
+const MEMORY_ACQ_KEY: &str =
+    r#"bifrost_resource_acquisitions_total{resource="memory",result="acquired",role="oracle"}"#;
+/// Oracle memory `released` acquisition counter key.
+const MEMORY_REL_KEY: &str =
+    r#"bifrost_resource_acquisitions_total{resource="memory",result="released",role="oracle"}"#;
+/// Oracle memory `refused` acquisition counter key.
+const MEMORY_REF_KEY: &str =
+    r#"bifrost_resource_acquisitions_total{resource="memory",result="refused",role="oracle"}"#;
+/// Oracle current-memory gauge key.
+const MEMORY_CUR_KEY: &str = r#"bifrost_resource_current_bytes{resource="memory",role="oracle"}"#;
+/// Oracle `memory_used` local-bytes gauge key.
+const MEMORY_USED_KEY: &str = r#"bifrost_oracle_local_bytes{kind="memory_used"}"#;
+
+/// Drives 65,536 funded grow/shrink cycles on `bytes` and asserts they allocate
+/// nothing, register no new metric handles, and emit one `acquired` and one
+/// `released` per cycle. Returns the `acquired` and `released` counters after
+/// the cycles.
+///
+/// # Panics
+///
+/// Panics when growth is refused or any steady-state invariant is violated.
+fn assert_steady_transitions_allocation_free(
+    recorder: &CountingRecorder,
+    bytes: &datafusion::execution::memory_pool::MemoryReservation,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> (u64, u64) {
+    use crate::oracle::fused::test_support::count_thread_allocation_stats;
+
+    let before_regs = recorder.registrations();
+    let acq_before = recorder.counter(MEMORY_ACQ_KEY);
+    let rel_before = recorder.counter(MEMORY_REL_KEY);
+    let ref_before = recorder.counter(MEMORY_REF_KEY);
+
+    let ((), stats) = count_thread_allocation_stats(|| {
+        for _ in 0..65_536 {
+            bytes.try_grow(64).expect("funded growth");
+            bytes.shrink(64);
+        }
+    });
+
+    let after_regs = recorder.registrations();
+    let acq_after = recorder.counter(MEMORY_ACQ_KEY);
+    let rel_after = recorder.counter(MEMORY_REL_KEY);
+    let ref_after = recorder.counter(MEMORY_REF_KEY);
+
+    assert_eq!(stats.total_calls(), 0);
+    assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
+    assert_eq!(after_regs - before_regs, 0);
+    assert_eq!(acq_after - acq_before, 65_536);
+    assert_eq!(rel_after - rel_before, 65_536);
+    assert_eq!(ref_after - ref_before, 0);
+    assert_eq!(pool.reserved(), 1);
+    (acq_after, rel_after)
+}
+
+/// Asserts infallible growth and shrink on `bytes` emit one `acquired` and one
+/// `released` against the `acq_after`/`rel_after` baselines, and that a
+/// root-cap overflow is refused with one `refused` and unchanged gauges.
+///
+/// # Panics
+///
+/// Panics when any counter or gauge differs from the expected transition.
+fn assert_infallible_growth_and_root_cap_refusal(
+    recorder: &CountingRecorder,
+    roles: &BifrostRoleResources,
+    bytes: &datafusion::execution::memory_pool::MemoryReservation,
+    (acq_after, rel_after): (u64, u64),
+) {
+    bytes.grow(128);
+    assert_eq!(recorder.counter(MEMORY_ACQ_KEY) - acq_after, 1);
+    assert_eq!(recorder.gauge(MEMORY_CUR_KEY), Some(129.0));
+    assert_eq!(recorder.gauge(MEMORY_USED_KEY), Some(129.0));
+
+    bytes.shrink(128);
+    assert_eq!(recorder.counter(MEMORY_REL_KEY) - rel_after, 1);
+    assert_eq!(recorder.gauge(MEMORY_CUR_KEY), Some(1.0));
+    assert_eq!(recorder.gauge(MEMORY_USED_KEY), Some(1.0));
+
+    let ref_pre = recorder.counter(MEMORY_REF_KEY);
+    let refused = roles
+        .governor
+        .try_reserve_pool_memory(MemoryHolder::Oracle, 768 * MIB + 1);
+    assert!(matches!(
+        refused,
+        Err(BifrostResourceError::Occupied { .. })
+    ));
+    assert_eq!(recorder.counter(MEMORY_REF_KEY) - ref_pre, 1);
+    assert_eq!(recorder.gauge(MEMORY_CUR_KEY), Some(1.0));
+    assert_eq!(recorder.gauge(MEMORY_USED_KEY), Some(1.0));
+}
+
+/// Asserts a Forge infallible charge lands only in infallible headroom and
+/// never in Oracle `memory_used`, then releases it.
+///
+/// # Panics
+///
+/// Panics when the Forge charge leaks into Oracle accounting or cannot be
+/// reserved or released.
+fn assert_forge_headroom_isolated(
+    recorder: &CountingRecorder,
+    roles: &BifrostRoleResources,
+    oracle: &OracleResources,
+) {
+    let headroom_before = oracle
+        .snapshot()
+        .expect("pre-forge")
+        .infallible_headroom_bytes;
+    let forge_charge = roles
+        .governor
+        .reserve_pool_memory_infallible(MemoryHolder::Forge, 128, 0)
+        .expect("forge infallible");
+    assert_eq!(forge_charge.governed_bytes, 0);
+    assert_eq!(forge_charge.headroom_bytes, 128);
+    let mid_snap = oracle.snapshot().expect("mid-forge");
+    assert_eq!(mid_snap.infallible_headroom_bytes, headroom_before + 128);
+    assert_eq!(mid_snap.oracle_memory_used_bytes, 1);
+    assert_eq!(recorder.gauge(MEMORY_USED_KEY), Some(1.0));
+    roles
+        .governor
+        .release_pool_memory(MemoryHolder::Forge, forge_charge)
+        .expect("release forge");
+    let post_forge = oracle.snapshot().expect("post-forge");
+    assert_eq!(post_forge.infallible_headroom_bytes, headroom_before);
+    assert_eq!(post_forge.oracle_memory_used_bytes, 1);
+}
+
 /// Proves steady-state memory lifecycle transitions reuse cached metric handles
 /// with zero heap allocations and zero additional metric registrations, emits
 /// `acquired` on infallible growth, refuses root-cap overflow cleanly, and
@@ -2263,77 +2479,6 @@ fn oracle_lease_pool_identity_and_drop_cleanup() {
 #[test]
 fn memory_transitions_reuse_handles_and_preserve_accounting() {
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CountingRecorder {
-        inner: wyrd_bench::BenchmarkRecorder,
-        registrations: AtomicUsize,
-    }
-
-    impl metrics::Recorder for CountingRecorder {
-        fn describe_counter(
-            &self,
-            key: metrics::KeyName,
-            unit: Option<metrics::Unit>,
-            description: metrics::SharedString,
-        ) {
-            self.inner.describe_counter(key, unit, description);
-        }
-
-        fn describe_gauge(
-            &self,
-            key: metrics::KeyName,
-            unit: Option<metrics::Unit>,
-            description: metrics::SharedString,
-        ) {
-            self.inner.describe_gauge(key, unit, description);
-        }
-
-        fn describe_histogram(
-            &self,
-            key: metrics::KeyName,
-            unit: Option<metrics::Unit>,
-            description: metrics::SharedString,
-        ) {
-            self.inner.describe_histogram(key, unit, description);
-        }
-
-        fn register_counter(
-            &self,
-            key: &metrics::Key,
-            metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Counter {
-            self.registrations.fetch_add(1, Ordering::Relaxed);
-            self.inner.register_counter(key, metadata)
-        }
-
-        fn register_gauge(
-            &self,
-            key: &metrics::Key,
-            metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Gauge {
-            self.registrations.fetch_add(1, Ordering::Relaxed);
-            self.inner.register_gauge(key, metadata)
-        }
-
-        fn register_histogram(
-            &self,
-            key: &metrics::Key,
-            metadata: &metrics::Metadata<'_>,
-        ) -> metrics::Histogram {
-            self.registrations.fetch_add(1, Ordering::Relaxed);
-            self.inner.register_histogram(key, metadata)
-        }
-    }
-
-    const ACQ_KEY: &str =
-        r#"bifrost_resource_acquisitions_total{resource="memory",result="acquired",role="oracle"}"#;
-    const REL_KEY: &str =
-        r#"bifrost_resource_acquisitions_total{resource="memory",result="released",role="oracle"}"#;
-    const REF_KEY: &str =
-        r#"bifrost_resource_acquisitions_total{resource="memory",result="refused",role="oracle"}"#;
-    const CUR_KEY: &str = r#"bifrost_resource_current_bytes{resource="memory",role="oracle"}"#;
-    const USED_KEY: &str = r#"bifrost_oracle_local_bytes{kind="memory_used"}"#;
 
     let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
     assert!(control.total_calls() >= 1);
@@ -2341,7 +2486,7 @@ fn memory_transitions_reuse_handles_and_preserve_accounting() {
 
     let recorder = CountingRecorder {
         inner: wyrd_bench::BenchmarkRecorder::default(),
-        registrations: AtomicUsize::new(0),
+        registrations: std::sync::atomic::AtomicUsize::new(0),
     };
     metrics::with_local_recorder(&recorder, || {
         let roles = BifrostRuntimeResources::composed_for_test(
@@ -2361,94 +2506,9 @@ fn memory_transitions_reuse_handles_and_preserve_accounting() {
         bytes.try_grow(64).expect("warm grow");
         bytes.shrink(64);
 
-        let before_snap = recorder.inner.snapshot();
-        let before_regs = recorder.registrations.load(Ordering::Relaxed);
-        let acq_before = before_snap.counters.get(ACQ_KEY).copied().unwrap_or(0);
-        let rel_before = before_snap.counters.get(REL_KEY).copied().unwrap_or(0);
-        let ref_before = before_snap.counters.get(REF_KEY).copied().unwrap_or(0);
-
-        let ((), stats) = count_thread_allocation_stats(|| {
-            for _ in 0..65_536 {
-                bytes.try_grow(64).expect("funded growth");
-                bytes.shrink(64);
-            }
-        });
-
-        let after_regs = recorder.registrations.load(Ordering::Relaxed);
-        let after_snap = recorder.inner.snapshot();
-        let acq_after = after_snap.counters.get(ACQ_KEY).copied().unwrap_or(0);
-        let rel_after = after_snap.counters.get(REL_KEY).copied().unwrap_or(0);
-        let ref_after = after_snap.counters.get(REF_KEY).copied().unwrap_or(0);
-
-        assert_eq!(stats.total_calls(), 0);
-        assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
-        assert_eq!(after_regs - before_regs, 0);
-        assert_eq!(acq_after - acq_before, 65_536);
-        assert_eq!(rel_after - rel_before, 65_536);
-        assert_eq!(ref_after - ref_before, 0);
-        assert_eq!(pool.reserved(), 1);
-
-        // Infallible growth & shrink subcase.
-        bytes.grow(128);
-        let snap = recorder.inner.snapshot();
-        assert_eq!(
-            snap.counters.get(ACQ_KEY).copied().unwrap_or(0) - acq_after,
-            1
-        );
-        assert_eq!(snap.gauges.get(CUR_KEY).copied(), Some(129.0));
-        assert_eq!(snap.gauges.get(USED_KEY).copied(), Some(129.0));
-
-        bytes.shrink(128);
-        let snap = recorder.inner.snapshot();
-        assert_eq!(
-            snap.counters.get(REL_KEY).copied().unwrap_or(0) - rel_after,
-            1
-        );
-        assert_eq!(snap.gauges.get(CUR_KEY).copied(), Some(1.0));
-        assert_eq!(snap.gauges.get(USED_KEY).copied(), Some(1.0));
-
-        // Root-cap refusal subcase.
-        let ref_pre = snap.counters.get(REF_KEY).copied().unwrap_or(0);
-        let refused = roles
-            .governor
-            .try_reserve_pool_memory(MemoryHolder::Oracle, 768 * MIB + 1);
-        assert!(matches!(
-            refused,
-            Err(BifrostResourceError::Occupied { .. })
-        ));
-        let snap = recorder.inner.snapshot();
-        assert_eq!(
-            snap.counters.get(REF_KEY).copied().unwrap_or(0) - ref_pre,
-            1
-        );
-        assert_eq!(snap.gauges.get(CUR_KEY).copied(), Some(1.0));
-        assert_eq!(snap.gauges.get(USED_KEY).copied(), Some(1.0));
-
-        // Forge infallible headroom isolation subcase.
-        let headroom_before = oracle
-            .snapshot()
-            .expect("pre-forge")
-            .infallible_headroom_bytes;
-        let forge_charge = roles
-            .governor
-            .reserve_pool_memory_infallible(MemoryHolder::Forge, 128, 0)
-            .expect("forge infallible");
-        assert_eq!(forge_charge.governed_bytes, 0);
-        assert_eq!(forge_charge.headroom_bytes, 128);
-        let mid_snap = oracle.snapshot().expect("mid-forge");
-        assert_eq!(mid_snap.infallible_headroom_bytes, headroom_before + 128);
-        assert_eq!(mid_snap.oracle_memory_used_bytes, 1);
-        assert_eq!(
-            recorder.inner.snapshot().gauges.get(USED_KEY).copied(),
-            Some(1.0)
-        );
-        roles
-            .governor
-            .release_pool_memory(MemoryHolder::Forge, forge_charge)
-            .expect("release forge");
-        let post_forge = oracle.snapshot().expect("post-forge");
-        assert_eq!(post_forge.infallible_headroom_bytes, headroom_before);
-        assert_eq!(post_forge.oracle_memory_used_bytes, 1);
+        let baselines = assert_steady_transitions_allocation_free(&recorder, &bytes, &pool);
+        assert_infallible_growth_and_root_cap_refusal(&recorder, &roles, &bytes, baselines);
+        assert_forge_headroom_isolated(&recorder, &roles, &oracle);
 
         // Final teardown.
         bytes.shrink(1);

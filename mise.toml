@@ -705,7 +705,7 @@ depends = ["ts:build", "ts:build:testing"]
 run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts"
 
 [tasks."lint:bifrost:file-lines"]
-description = "Enforce the 2,500-line ceiling on every Rust file under Bifrost oracle/, storage/, and added/modified Rust files in the pinned Vortex fork."
+description = "Enforce the 2,500-line ceiling on every Rust file under Bifrost oracle/, storage/, vortex/, and added/modified Rust files in the pinned Vortex fork."
 shell = "bash -c"
 run = '''
 set -euo pipefail
@@ -714,6 +714,7 @@ max_lines=2500
 vortex_base="f2a768d3d0e4123b25bbf7708e16956a8dbca5c1"
 oracle_root="crates/vala/vala-bifrost-redux/src/oracle"
 storage_root="crates/vala/vala-bifrost-redux/src/storage"
+vortex_local_root="crates/vala/vala-bifrost-redux/src/vortex"
 cargo_toml="Cargo.toml"
 
 fail() {
@@ -724,6 +725,7 @@ fail() {
 [[ -f "$cargo_toml" && -r "$cargo_toml" ]] || fail "missing or unreadable $cargo_toml"
 [[ -d "$oracle_root" ]] || fail "missing oracle root: $oracle_root"
 [[ -d "$storage_root" ]] || fail "missing storage root: $storage_root"
+[[ -d "$vortex_local_root" ]] || fail "missing vortex_local root: $vortex_local_root"
 
 vortex_pins=$(
   awk '
@@ -834,6 +836,8 @@ check_tree "$oracle_root" "oracle"
 oracle_count=$last_tree_count
 check_tree "$storage_root" "storage"
 storage_count=$last_tree_count
+check_tree "$vortex_local_root" "vortex_local"
+vortex_local_count=$last_tree_count
 
 vortex_count=0
 git -C "$vortex_root" diff --no-renames --name-only --diff-filter=AM -z "${base_resolved}..${pin_resolved}" -- '*.rs' > "$inventory_tmp" \
@@ -848,8 +852,8 @@ if (( violations > 0 )); then
   fail "$violations file(s) exceed the $max_lines-line limit"
 fi
 
-printf 'lint:bifrost:file-lines: OK (oracle=%d storage=%d vortex=%d files; max=%d/%d lines)\n' \
-  "$oracle_count" "$storage_count" "$vortex_count" "$overall_max" "$max_lines"
+printf 'lint:bifrost:file-lines: OK (oracle=%d storage=%d vortex_local=%d vortex=%d files; max=%d/%d lines)\n' \
+  "$oracle_count" "$storage_count" "$vortex_local_count" "$vortex_count" "$overall_max" "$max_lines"
 '''
 
 [tasks."verify:bifrost"]

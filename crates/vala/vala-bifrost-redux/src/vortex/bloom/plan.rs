@@ -556,15 +556,10 @@ mod tests {
     use vortex::buffer::BitBufferMut;
     use vortex::session::VortexSession;
 
-    /// Verifies that [`evaluate_overlapping_blocks`] probes each overlapping block with live rows
-    /// and a distinct sub-block bitset strictly once (never once per row), skips blocks with no
-    /// selected rows under sparse masks, retains nonempty omitted-bitset and summary-aliasing
-    /// blocks with zero probes, and excludes empty (`values == 0`) blocks with zero probes.
-    #[test]
-    fn test_evaluate_overlapping_blocks_probes_each_live_block_at_most_once() {
-        let block_rows = BLOOM_V2_BLOCK_ROWS as u64;
-        let summary_len = 64;
-        let blocks = vec![
+    /// Four coarse blocks, one per role: a distinct bitset, an omitted bitset with values, an
+    /// empty block, and a second distinct bitset.
+    fn mixed_role_blocks(block_rows: u64, summary_len: usize) -> Vec<BloomBlock> {
+        vec![
             // Block 0: distinct bitset (nonempty, will be probed once -> excluded)
             BloomBlock {
                 start: 0,
@@ -597,7 +592,31 @@ mod tests {
                 bitset_offset: PACKED_HEADER_BYTES + summary_len + 64,
                 bitset_length: 64,
             },
-        ];
+        ]
+    }
+
+    /// Executes an exclusion array from [`evaluate_overlapping_blocks`] into a [`Mask`], with
+    /// nulls read as kept.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the array cannot be null-filled or executed.
+    fn exclusion_mask(arr: &ArrayRef, exec: &mut vortex::array::ExecutionCtx) -> Mask {
+        arr.fill_null(false)
+            .expect("fill_null")
+            .execute::<Mask>(exec)
+            .expect("execute mask")
+    }
+
+    /// Verifies that [`evaluate_overlapping_blocks`] probes each overlapping block with live rows
+    /// and a distinct sub-block bitset strictly once (never once per row), skips blocks with no
+    /// selected rows under sparse masks, retains nonempty omitted-bitset and summary-aliasing
+    /// blocks with zero probes, and excludes empty (`values == 0`) blocks with zero probes.
+    #[test]
+    fn test_evaluate_overlapping_blocks_probes_each_live_block_at_most_once() {
+        let block_rows = BLOOM_V2_BLOCK_ROWS as u64;
+        let summary_len = 64;
+        let blocks = mixed_role_blocks(block_rows, summary_len);
         let total_rows = 4 * block_rows;
         let total_usize = usize::try_from(total_rows).expect("fits usize");
         let mut exec = VortexSession::empty().create_execution_ctx();
@@ -620,11 +639,7 @@ mod tests {
             vec![0, 3 * block_rows],
             "must probe each live distinct-bitset block strictly once"
         );
-        let excluded = arr
-            .fill_null(false)
-            .expect("fill_null")
-            .execute::<Mask>(&mut exec)
-            .expect("execute mask");
+        let excluded = exclusion_mask(&arr, &mut exec);
         assert!(excluded.value(0), "block 0 excluded by probe");
         assert!(
             !excluded.value(BLOOM_V2_BLOCK_ROWS),
@@ -688,11 +703,7 @@ mod tests {
             alias_probes, 0,
             "summary-aliasing block must not be re-probed after summary match"
         );
-        let excluded = arr
-            .fill_null(false)
-            .expect("fill_null")
-            .execute::<Mask>(&mut exec)
-            .expect("execute mask");
+        let excluded = exclusion_mask(&arr, &mut exec);
         assert!(
             excluded.all_false(),
             "summary-aliasing block must keep all rows"

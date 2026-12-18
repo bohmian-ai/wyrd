@@ -333,41 +333,63 @@ fn find_list_layout(layout: &LayoutRef) -> VortexResult<Option<LayoutRef>> {
     Ok(None)
 }
 
-/// Phase 2 `WYRD_2026_12_0` `two_layer_compact` file round-trips sorted
-/// front-coded `u32` `DictLayout` (with per-granule `Zoned` dict codes),
-/// `SumV2` integer statistics, and full Bifrost complex types (`Struct`,
-/// `List`, `Map`, `WyrdVariant`, `WyrdBloom`), including empty/null children
-/// and full plus partial granules.
+/// Builds the `wyrd_ingested_at` UTC microsecond timestamp field used as the
+/// `time_column` of the two-layer fixtures.
+fn ingested_at_field() -> arrow::datatypes::Field {
+    use arrow::datatypes::{DataType, Field, TimeUnit};
+
+    Field::new(
+        "wyrd_ingested_at",
+        DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+        false,
+    )
+}
+
+/// Writes `batch` as one in-memory Bifrost Vortex file for `object_identity`
+/// with `options`, then opens it with metadata on `session`.
 ///
 /// # Errors
 ///
-/// Returns an error if batch construction, Arrow/Vortex conversion, file open,
-/// layout inspection, or scan execution fails.
-#[tokio::test]
-async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() -> VortexResult<()> {
-    use arrow::array::{
-        Int32Array, ListBuilder, MapBuilder, RecordBatch, StringBuilder, StructArray,
-    };
-    use arrow::datatypes::{DataType, Field, Fields, Schema};
-    use std::collections::HashMap;
-    use vortex::array::arrays::listview::ListViewArraySlotsExt;
-    use vortex::array::arrays::map::MapArraySlotsExt;
-    use vortex::layout::layouts::list::List;
-    use wyrd_spec::DataTenantId;
+/// Returns an error if the written file cannot be opened.
+///
+/// # Panics
+///
+/// Panics if the writer cannot be opened, written, or finished.
+fn write_and_open(
+    session: &VortexSession,
+    batch: &arrow::array::RecordBatch,
+    object_identity: &str,
+    options: crate::vortex::VortexWriterOptions<'_>,
+) -> VortexResult<vortex::file::VortexFile> {
+    let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+        Vec::<u8>::new(),
+        &batch.schema(),
+        object_identity,
+        options,
+    )
+    .expect("open writer");
+    writer.write(batch).expect("write batch");
+    let (_, _, raw_bytes) = writer
+        .finish(wyrd_spec::DataTenantId::new_v7(), None)
+        .expect("finish file");
+    session
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(raw_bytes))
+}
 
-    use crate::tables::fields::PARQUET_FIELD_ID;
-    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+/// Whether `leaf` is physically FastLanes bitpacked.
+fn is_fastlanes_bitpacked(leaf: &ArrayRef) -> bool {
+    matches!(
+        leaf.encoding_id().as_ref(),
+        "fastlanes.bitpacked" | "fastlanes.bitpacked.v2"
+    )
+}
 
-    // 17,000 rows with `row_block_size: Some(16_384)` produces 2 full 8,192-row
-    // granules + 1 partial 616-row granule (1 full 16,384-row segment + 1
-    // partial 616-row segment).
-    let rows = 17_000usize;
-    let counter_ids: Vec<i32> = (0..rows)
-        .map(|i| i32::try_from(i % 17).unwrap_or(0))
-        .collect();
-    let urls: Vec<String> = (0..rows)
-        .map(|i| format!("https://wyrd.example.com/path/segment/{:02}/item", i % 16))
-        .collect();
+/// Builds the phase-2 `tags` list column: null, empty, null-element, and
+/// two-value rows, with its expected `N + 1` offsets and element count.
+fn phase2_tags_column(rows: usize) -> (ArrowArrayRef, Vec<i32>, i32) {
+    use arrow::array::ListBuilder;
 
     let mut list_builder = ListBuilder::new(arrow::array::Int32Builder::new());
     let mut expected_list_offsets: Vec<i32> = Vec::with_capacity(rows + 1);
@@ -405,7 +427,21 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
         }
         expected_list_offsets.push(total_list_elems);
     }
-    let list_col: ArrowArrayRef = Arc::new(list_builder.finish());
+    (
+        Arc::new(list_builder.finish()),
+        expected_list_offsets,
+        total_list_elems,
+    )
+}
+
+/// Builds the phase-2 `attrs` map column: null, empty, empty-key/null-value,
+/// and two-entry rows, with its expected `N + 1` offsets and entry count.
+///
+/// # Errors
+///
+/// Returns an error if a map row cannot be appended.
+fn phase2_attrs_column(rows: usize) -> VortexResult<(ArrowArrayRef, Vec<i32>, i32)> {
+    use arrow::array::{MapBuilder, StringBuilder};
 
     let mut map_builder = MapBuilder::new(
         None,
@@ -447,7 +483,25 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
         }
         expected_map_offsets.push(total_map_entries);
     }
-    let map_col: ArrowArrayRef = Arc::new(map_builder.finish());
+    Ok((
+        Arc::new(map_builder.finish()),
+        expected_map_offsets,
+        total_map_entries,
+    ))
+}
+
+/// Builds the phase-2 `nested` struct column (`a: Int32`, `b: Utf8`) with null
+/// and empty children, returning its fields and array.
+///
+/// # Errors
+///
+/// Returns an error if the struct array cannot be built.
+fn phase2_nested_column(
+    rows: usize,
+    urls: &[String],
+) -> VortexResult<(arrow::datatypes::Fields, ArrowArrayRef)> {
+    use arrow::array::{Int32Array, StructArray};
+    use arrow::datatypes::{DataType, Field, Fields};
 
     let struct_fields = Fields::from(vec![
         Field::new("a", DataType::Int32, true),
@@ -471,7 +525,16 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
         ],
         None,
     )?);
+    Ok((struct_fields, struct_col))
+}
 
+/// Builds the phase-2 `v` Variant column from null, empty-object, and scored
+/// JSON rows, returning its field and storage-cast array.
+///
+/// # Errors
+///
+/// Returns an error if JSON-to-Variant conversion or the storage cast fails.
+fn phase2_variant_column(rows: usize) -> VortexResult<(arrow::datatypes::Field, ArrowArrayRef)> {
     let json_strings: Vec<Option<String>> = (0..rows)
         .map(|i| match i % 8 {
             0 => None,
@@ -482,8 +545,252 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
     let json: ArrowArrayRef = Arc::new(StringArray::from_iter(json_strings));
     let variant_arr = json_to_variant(&json)?;
     let variant_field = wyrd_types::variant::variant_field("v", true);
-    let variant_struct = StructArray::from(variant_arr);
+    let variant_struct = arrow::array::StructArray::from(variant_arr);
     let variant_cast = arrow::compute::cast(&variant_struct, variant_field.data_type())?;
+    Ok((variant_field, variant_cast))
+}
+
+/// Decodes every persisted offset leaf of a `List` offsets layout into `i32`
+/// offsets, in file order.
+///
+/// # Errors
+///
+/// Returns an error if leaf collection or offset execution fails.
+///
+/// # Panics
+///
+/// Panics if an offset does not fit `usize` or `i32`.
+async fn persisted_list_offsets(
+    file: &vortex::file::VortexFile,
+    offsets_layout: &LayoutRef,
+    capacity: usize,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<Vec<i32>> {
+    let leaves = collect_persisted_flat_leaves(file, offsets_layout).await?;
+    let mut offsets: Vec<i32> = Vec::with_capacity(capacity);
+    for (leaf, _, _) in leaves {
+        let prim = leaf.execute::<PrimitiveArray>(exec)?;
+        for i in 0..prim.len() {
+            let v: usize = prim
+                .execute_scalar(i, exec)?
+                .as_primitive()
+                .as_::<usize>()
+                .expect("list offset fits usize");
+            offsets.push(i32::try_from(v).expect("offset fits i32"));
+        }
+    }
+    Ok(offsets)
+}
+
+/// Asserts a V2 planner scan of the V2-supported phase-2 columns (`vortex.list`
+/// is V1-only) matches `expected` column by column.
+///
+/// # Errors
+///
+/// Returns an error if projection binding, the V2 scan, or column extraction
+/// fails.
+///
+/// # Panics
+///
+/// Panics if the row count or any column differs from `expected`.
+async fn assert_phase2_v2_parity(
+    reader: &VortexSession,
+    file: &vortex::file::VortexFile,
+    expected: &ArrayRef,
+    rows: usize,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<()> {
+    use futures_util::TryStreamExt;
+    use vortex::array::arrays::ChunkedArray;
+    use vortex::io::session::RuntimeSessionExt;
+    use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
+    use vortex::scan::execution::driver::ScanDriver;
+
+    let v2_proj = vortex::expr::select(["counter_id", "url", "nested", "attrs", "v"], root())
+        .bind(file.dtype())?;
+    let v2_dtype = v2_proj.dtype().clone();
+    let builder = V2ScanBuilder::new(reader.clone(), file.scan_file()).with_projection(v2_proj);
+    let v2_batches: Vec<ArrayRef> = ScanDriver::new(reader.handle(), 1, true)
+        .run(builder)
+        .try_collect()
+        .await?;
+    let v2_out = ChunkedArray::try_new(v2_batches, v2_dtype)?.into_array();
+    assert_eq!(v2_out.len(), rows);
+    for field in ["counter_id", "url", "nested", "attrs", "v"] {
+        let expected_col = expected.clone().apply(&get_item(field, root()))?;
+        let v2_col = v2_out.clone().apply(&get_item(field, root()))?;
+        assert_arrays_eq(&v2_col, &expected_col, exec);
+    }
+    Ok(())
+}
+
+/// Asserts the decoded `attrs` map in `v1_out` rebuilds `expected_offsets`
+/// from its entry offsets and sizes and holds `total_entries` elements.
+///
+/// # Errors
+///
+/// Returns an error if map, entry, offset, or size execution fails.
+///
+/// # Panics
+///
+/// Panics if the reconstructed offsets or entry count differ.
+fn assert_phase2_map_offsets(
+    v1_out: &ArrayRef,
+    rows: usize,
+    expected_offsets: &[i32],
+    total_entries: i32,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<()> {
+    use vortex::array::arrays::listview::ListViewArraySlotsExt;
+    use vortex::array::arrays::map::MapArraySlotsExt;
+
+    let v1_map = v1_out
+        .clone()
+        .apply(&get_item("attrs", root()))?
+        .execute::<vortex::array::arrays::MapArray>(exec)?;
+    let map_entries = v1_map
+        .entries()
+        .clone()
+        .execute::<vortex::array::arrays::ListViewArray>(exec)?;
+    let map_offsets = map_entries
+        .offsets()
+        .clone()
+        .execute::<PrimitiveArray>(exec)?;
+    let map_sizes = map_entries
+        .sizes()
+        .clone()
+        .execute::<PrimitiveArray>(exec)?;
+    let mut reconstructed_offsets: Vec<i32> = Vec::with_capacity(rows + 1);
+    reconstructed_offsets.push(0);
+    let mut running: i32 = 0;
+    for i in 0..rows {
+        let off: usize = map_offsets
+            .execute_scalar(i, exec)?
+            .as_primitive()
+            .as_::<usize>()
+            .expect("map offset");
+        let sz: usize = map_sizes
+            .execute_scalar(i, exec)?
+            .as_primitive()
+            .as_::<usize>()
+            .expect("map size");
+        assert_eq!(off, usize::try_from(running).expect("running >= 0"));
+        running += i32::try_from(sz).expect("size fits i32");
+        reconstructed_offsets.push(running);
+    }
+    assert_eq!(reconstructed_offsets, expected_offsets);
+    assert_eq!(
+        map_entries.elements().len(),
+        usize::try_from(total_entries).expect("total map entries")
+    );
+    Ok(())
+}
+
+/// Asserts the phase-2 `tags` column uses a `List` layout whose `N + 1`
+/// offsets span the full and partial parent segments, decode to
+/// `expected_list_offsets`, and end at `total_list_elems`.
+///
+/// # Errors
+///
+/// Returns an error if layout traversal or offset decoding fails.
+///
+/// # Panics
+///
+/// Panics if the column has no `List` layout or any geometry differs.
+async fn assert_phase2_tags_list(
+    file: &vortex::file::VortexFile,
+    tags_layout: &LayoutRef,
+    rows: usize,
+    expected_list_offsets: &[i32],
+    total_list_elems: i32,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<()> {
+    use vortex::layout::layouts::list::List;
+
+    let tags_list_node = find_list_layout(tags_layout)?.expect("tags column must use ListLayout");
+    let tags_list = tags_list_node.as_::<List>();
+    assert_eq!(tags_list.row_count(), rows as u64);
+    assert_eq!(
+        tags_list.elements()?.row_count(),
+        u64::try_from(total_list_elems).expect("positive element count"),
+        "tags List elements row count must match terminal offset"
+    );
+    let tags_offset_segments = leaf_segment_row_counts(&tags_list.offsets()?)?;
+    assert_eq!(
+        tags_offset_segments,
+        vec![16_384, 617],
+        "tags List offsets segments must align to full + partial parent segments with +1 terminal offset"
+    );
+    let actual_list_offsets =
+        persisted_list_offsets(file, &tags_list.offsets()?, rows + 1, exec).await?;
+    assert_eq!(actual_list_offsets.len(), rows + 1);
+    assert_eq!(actual_list_offsets, expected_list_offsets);
+    assert_eq!(
+        actual_list_offsets.last().copied(),
+        Some(total_list_elems),
+        "terminal List offset must equal child element count"
+    );
+    Ok(())
+}
+
+/// Asserts the phase-2 file holds a sorted, front-coded `Dict` with `Zoned`
+/// codes plus Wyrd's `WyrdBloom`, `WyrdVariant`, and `vortex.list` layouts.
+///
+/// # Errors
+///
+/// Returns an error if reading layout children fails.
+///
+/// # Panics
+///
+/// Panics if any expected layout is missing.
+fn assert_phase2_owned_layouts(file: &vortex::file::VortexFile) -> VortexResult<()> {
+    let mut found_dict = false;
+    let mut ids = Vec::new();
+    inspect_phase2_layouts(file.footer().layout(), &mut found_dict, &mut ids)?;
+    assert!(
+        found_dict,
+        "expected sorted, front-coded DictLayout with Zoned codes; layouts={ids:?}"
+    );
+    for owned in [WyrdBloom.id(), WyrdVariant.id(), "vortex.list".into()] {
+        assert!(ids.contains(&owned.to_string()), "{owned} not in {ids:?}");
+    }
+    Ok(())
+}
+
+/// Phase 2 `WYRD_2026_12_0` `two_layer_compact` file round-trips sorted
+/// front-coded `u32` `DictLayout` (with per-granule `Zoned` dict codes),
+/// `SumV2` integer statistics, and full Bifrost complex types (`Struct`,
+/// `List`, `Map`, `WyrdVariant`, `WyrdBloom`), including empty/null children
+/// and full plus partial granules.
+///
+/// # Errors
+///
+/// Returns an error if batch construction, Arrow/Vortex conversion, file open,
+/// layout inspection, or scan execution fails.
+#[tokio::test]
+async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() -> VortexResult<()> {
+    use arrow::array::{Int32Array, RecordBatch};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use std::collections::HashMap;
+
+    use crate::tables::fields::PARQUET_FIELD_ID;
+    use crate::vortex::VortexWriterOptions;
+
+    // 17,000 rows with `row_block_size: Some(16_384)` produces 2 full 8,192-row
+    // granules + 1 partial 616-row granule (1 full 16,384-row segment + 1
+    // partial 616-row segment).
+    let rows = 17_000usize;
+    let counter_ids: Vec<i32> = (0..rows)
+        .map(|i| i32::try_from(i % 17).unwrap_or(0))
+        .collect();
+    let urls: Vec<String> = (0..rows)
+        .map(|i| format!("https://wyrd.example.com/path/segment/{:02}/item", i % 16))
+        .collect();
+
+    let (list_col, expected_list_offsets, total_list_elems) = phase2_tags_column(rows);
+    let (map_col, expected_map_offsets, total_map_entries) = phase2_attrs_column(rows)?;
+    let (struct_fields, struct_col) = phase2_nested_column(rows, &urls)?;
+    let (variant_field, variant_cast) = phase2_variant_column(rows)?;
 
     let id_field =
         Field::new("counter_id", DataType::Int32, false).with_metadata(HashMap::from([(
@@ -512,9 +819,11 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
     )?;
 
     let bloom_cols = vec!["counter_id".to_owned()];
-    let mut writer = BifrostVortexWriter::try_new_with_options(
-        Vec::<u8>::new(),
-        &schema,
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = write_and_open(
+        &reader,
+        &batch,
         "test-phase2-object",
         VortexWriterOptions {
             bloom_columns: &bloom_cols,
@@ -522,70 +831,23 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
             two_layer_compact: true,
             ..VortexWriterOptions::default()
         },
-    )
-    .expect("open compact writer");
-    writer.write(&batch).expect("write batch");
-    let (_, _, raw_bytes) = writer
-        .finish(DataTenantId::new_v7(), None)
-        .expect("finish compact file");
+    )?;
 
-    let reader = VortexSession::default();
-    initialize(&reader)?;
-    let file = reader
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(raw_bytes))?;
-
-    let mut found_dict = false;
-    let mut ids = Vec::new();
-    inspect_phase2_layouts(file.footer().layout(), &mut found_dict, &mut ids)?;
-    assert!(
-        found_dict,
-        "expected sorted, front-coded DictLayout with Zoned codes; layouts={ids:?}"
-    );
-    for owned in [WyrdBloom.id(), WyrdVariant.id(), "vortex.list".into()] {
-        assert!(ids.contains(&owned.to_string()), "{owned} not in {ids:?}");
-    }
+    assert_phase2_owned_layouts(&file)?;
 
     // Verify List layout geometry: N+1 offsets across full + partial segments,
     // terminal offset matching element count, and child element range.
     let root_children = file.footer().layout().children()?;
-    let tags_list_node =
-        find_list_layout(&root_children[3])?.expect("tags column must use ListLayout");
-    let tags_list = tags_list_node.as_::<List>();
-    assert_eq!(tags_list.row_count(), rows as u64);
-    assert_eq!(
-        tags_list.elements()?.row_count(),
-        u64::try_from(total_list_elems).expect("positive element count"),
-        "tags List elements row count must match terminal offset"
-    );
-    let tags_offset_segments = leaf_segment_row_counts(&tags_list.offsets()?)?;
-    assert_eq!(
-        tags_offset_segments,
-        vec![16_384, 617],
-        "tags List offsets segments must align to full + partial parent segments with +1 terminal offset"
-    );
-    let tags_offset_leaves = collect_persisted_flat_leaves(&file, &tags_list.offsets()?).await?;
     let mut exec = reader.create_execution_ctx();
-    let mut actual_list_offsets: Vec<i32> = Vec::with_capacity(rows + 1);
-    for (leaf, _, _) in tags_offset_leaves {
-        let prim = leaf.execute::<PrimitiveArray>(&mut exec)?;
-        for i in 0..prim.len() {
-            let v: usize = prim
-                .execute_scalar(i, &mut exec)?
-                .as_primitive()
-                .as_::<usize>()
-                .expect("list offset fits usize");
-            actual_list_offsets.push(i32::try_from(v).expect("offset fits i32"));
-        }
-    }
-    assert_eq!(actual_list_offsets.len(), rows + 1);
-    assert_eq!(actual_list_offsets, expected_list_offsets);
-    assert_eq!(
-        actual_list_offsets.last().copied(),
-        Some(total_list_elems),
-        "terminal List offset must equal child element count"
-    );
+    assert_phase2_tags_list(
+        &file,
+        &root_children[3],
+        rows,
+        &expected_list_offsets,
+        total_list_elems,
+        &mut exec,
+    )
+    .await?;
 
     // Verify Map layout segment geometry across full + partial segments.
     let attrs_layout = &root_children[4];
@@ -615,70 +877,16 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
     // Also verify V2 scan parity across all V2-pipeline-supported columns
     // (primitive, front-coded Dict, Struct, Map, WyrdVariant; `vortex.list`
     // uses V1 only).
-    {
-        use futures_util::TryStreamExt;
-        use vortex::array::arrays::ChunkedArray;
-        use vortex::io::session::RuntimeSessionExt;
-        use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
-        use vortex::scan::execution::driver::ScanDriver;
-
-        let v2_proj = vortex::expr::select(["counter_id", "url", "nested", "attrs", "v"], root())
-            .bind(file.dtype())?;
-        let v2_dtype = v2_proj.dtype().clone();
-        let builder = V2ScanBuilder::new(reader.clone(), file.scan_file()).with_projection(v2_proj);
-        let v2_batches: Vec<ArrayRef> = ScanDriver::new(reader.handle(), 1, true)
-            .run(builder)
-            .try_collect()
-            .await?;
-        let v2_out = ChunkedArray::try_new(v2_batches, v2_dtype)?.into_array();
-        assert_eq!(v2_out.len(), rows);
-        for field in ["counter_id", "url", "nested", "attrs", "v"] {
-            let expected_col = expected_vortex.clone().apply(&get_item(field, root()))?;
-            let v2_col = v2_out.clone().apply(&get_item(field, root()))?;
-            assert_arrays_eq(&v2_col, &expected_col, &mut exec);
-        }
-    }
+    assert_phase2_v2_parity(&reader, &file, &expected_vortex, rows, &mut exec).await?;
 
     // Also verify decoded Map entries/offsets/sizes directly against source.
-    let v1_map = v1_out
-        .clone()
-        .apply(&get_item("attrs", root()))?
-        .execute::<vortex::array::arrays::MapArray>(&mut exec)?;
-    let map_entries = v1_map
-        .entries()
-        .clone()
-        .execute::<vortex::array::arrays::ListViewArray>(&mut exec)?;
-    let map_offsets = map_entries
-        .offsets()
-        .clone()
-        .execute::<PrimitiveArray>(&mut exec)?;
-    let map_sizes = map_entries
-        .sizes()
-        .clone()
-        .execute::<PrimitiveArray>(&mut exec)?;
-    let mut reconstructed_offsets: Vec<i32> = Vec::with_capacity(rows + 1);
-    reconstructed_offsets.push(0);
-    let mut running: i32 = 0;
-    for i in 0..rows {
-        let off: usize = map_offsets
-            .execute_scalar(i, &mut exec)?
-            .as_primitive()
-            .as_::<usize>()
-            .expect("map offset");
-        let sz: usize = map_sizes
-            .execute_scalar(i, &mut exec)?
-            .as_primitive()
-            .as_::<usize>()
-            .expect("map size");
-        assert_eq!(off, usize::try_from(running).expect("running >= 0"));
-        running += i32::try_from(sz).expect("size fits i32");
-        reconstructed_offsets.push(running);
-    }
-    assert_eq!(reconstructed_offsets, expected_map_offsets);
-    assert_eq!(
-        map_entries.elements().len(),
-        usize::try_from(total_map_entries).expect("total map entries")
-    );
+    assert_phase2_map_offsets(
+        &v1_out,
+        rows,
+        &expected_map_offsets,
+        total_map_entries,
+        &mut exec,
+    )?;
     Ok(())
 }
 
@@ -746,6 +954,58 @@ async fn scan_v2_file(
     Ok(ChunkedArray::try_new(batches, out_dtype)?.into_array())
 }
 
+/// Asserts every column of the uniform-alignment fixture (time, numeric,
+/// dictionary, nested struct children, and `List` offsets with their `N + 1`
+/// terminal offset) shares `expected_boundaries` segment row counts.
+///
+/// # Errors
+///
+/// Returns an error if reading layout children fails.
+///
+/// # Panics
+///
+/// Panics if the column count or any segment boundary differs.
+fn assert_uniform_segment_boundaries(
+    file: &vortex::file::VortexFile,
+    expected_boundaries: &[u64],
+) -> VortexResult<()> {
+    let root_children = file.footer().layout().children()?;
+    assert_eq!(root_children.len(), 5, "expected 5 top-level columns");
+
+    let time_bounds = leaf_segment_row_counts(&root_children[0])?;
+    let numeric_bounds = leaf_segment_row_counts(&root_children[1])?;
+    let dict_bounds = leaf_segment_row_counts(&root_children[2])?;
+    let nested_struct_children = root_children[3].children()?;
+    let nested_a_bounds = leaf_segment_row_counts(&nested_struct_children[0])?;
+    let nested_b_bounds = leaf_segment_row_counts(&nested_struct_children[1])?;
+    let list_parent_bounds = leaf_segment_row_counts(&root_children[4])?;
+
+    assert_eq!(
+        time_bounds, expected_boundaries,
+        "wyrd_ingested_at segments"
+    );
+    assert_eq!(numeric_bounds, expected_boundaries, "counter_id segments");
+    assert_eq!(dict_bounds, expected_boundaries, "dict url segments");
+    assert_eq!(nested_a_bounds, expected_boundaries, "nested.a segments");
+    assert_eq!(nested_b_bounds, expected_boundaries, "nested.b segments");
+    // `List` stores `N + 1` offsets for `N` parent rows, so the terminal
+    // segment carries one extra terminal offset (`7232 + 1 = 7233`).
+    let mut expected_list_offsets = expected_boundaries.to_vec();
+    if let Some(last) = expected_list_offsets.last_mut() {
+        *last += 1;
+    }
+    assert_eq!(
+        root_children[4].row_count(),
+        expected_boundaries.iter().sum::<u64>(),
+        "tags ListLayout parent row count"
+    );
+    assert_eq!(
+        list_parent_bounds, expected_list_offsets,
+        "tags List offsets must have N+1 offsets aligned to parent segments"
+    );
+    Ok(())
+}
+
 /// Under `two_layer_compact: true`, every column — numeric, `time_column`
 /// (`wyrd_ingested_at` via `no_dict_leaf`), sorted front-coded dictionary, and
 /// nested `Struct`/`List` parent-row streams — shares identical segment row
@@ -756,10 +1016,9 @@ async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() 
     use arrow::array::{
         Int32Array, Int64Array, ListBuilder, RecordBatch, StructArray, TimestampMicrosecondArray,
     };
-    use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
-    use wyrd_spec::DataTenantId;
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
 
-    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+    use crate::vortex::VortexWriterOptions;
 
     let segment_rows = 16_384usize;
     let total_rows = 40_000usize;
@@ -806,11 +1065,7 @@ async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() 
     let list_col: ArrowArrayRef = Arc::new(list_builder.finish());
 
     let schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "wyrd_ingested_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
+        ingested_at_field(),
         Field::new("counter_id", DataType::Int64, false),
         Field::new("url", DataType::Utf8, false),
         Field::new("nested", DataType::Struct(struct_fields), false),
@@ -828,9 +1083,11 @@ async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() 
         ],
     )?;
 
-    let mut writer = BifrostVortexWriter::try_new_with_options(
-        Vec::<u8>::new(),
-        &schema,
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = write_and_open(
+        &reader,
+        &batch,
         "test-uniform-segment-alignment",
         VortexWriterOptions {
             time_column: Some("wyrd_ingested_at"),
@@ -838,54 +1095,9 @@ async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() 
             two_layer_compact: true,
             ..VortexWriterOptions::default()
         },
-    )
-    .expect("open compact writer");
-    writer.write(&batch).expect("write batch");
-    let (_, _, raw_bytes) = writer
-        .finish(DataTenantId::new_v7(), None)
-        .expect("finish compact file");
+    )?;
 
-    let reader = VortexSession::default();
-    initialize(&reader)?;
-    let file = reader
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(raw_bytes))?;
-
-    let root_children = file.footer().layout().children()?;
-    assert_eq!(root_children.len(), 5, "expected 5 top-level columns");
-
-    let time_bounds = leaf_segment_row_counts(&root_children[0])?;
-    let numeric_bounds = leaf_segment_row_counts(&root_children[1])?;
-    let dict_bounds = leaf_segment_row_counts(&root_children[2])?;
-    let nested_struct_children = root_children[3].children()?;
-    let nested_a_bounds = leaf_segment_row_counts(&nested_struct_children[0])?;
-    let nested_b_bounds = leaf_segment_row_counts(&nested_struct_children[1])?;
-    let list_parent_bounds = leaf_segment_row_counts(&root_children[4])?;
-
-    assert_eq!(
-        time_bounds, expected_boundaries,
-        "wyrd_ingested_at segments"
-    );
-    assert_eq!(numeric_bounds, expected_boundaries, "counter_id segments");
-    assert_eq!(dict_bounds, expected_boundaries, "dict url segments");
-    assert_eq!(nested_a_bounds, expected_boundaries, "nested.a segments");
-    assert_eq!(nested_b_bounds, expected_boundaries, "nested.b segments");
-    // `List` stores `N + 1` offsets for `N` parent rows, so the terminal
-    // segment carries one extra terminal offset (`7232 + 1 = 7233`).
-    let mut expected_list_offsets = expected_boundaries.clone();
-    if let Some(last) = expected_list_offsets.last_mut() {
-        *last += 1;
-    }
-    assert_eq!(
-        root_children[4].row_count(),
-        expected_boundaries.iter().sum::<u64>(),
-        "tags ListLayout parent row count"
-    );
-    assert_eq!(
-        list_parent_bounds, expected_list_offsets,
-        "tags List offsets must have N+1 offsets aligned to parent segments"
-    );
+    assert_uniform_segment_boundaries(&file, &expected_boundaries)?;
     Ok(())
 }
 
@@ -899,100 +1111,28 @@ struct ParityCase {
     row_pred: fn(&str) -> bool,
 }
 
-/// Differential parity between V1 (`file.scan()`) and V2 (`ScanBuilder` +
-/// `ScanDriver`) on a `WYRD_2026_12_0` front-coded `two_layer_compact` file
-/// for full projections and pushed-down predicates (`=`, `LIKE`, and `>=`
-/// comparison), plus exact `SumI128` file and zoned statistics when the sum
-/// exceeds `i64::MAX`.
+/// Asserts the `big_id` column persists `vortex.sum_i128` in its zoned
+/// statistics and an exact file-level `SumI128` equal to `expected_sum_i128`.
 ///
 /// # Errors
 ///
-/// Returns an error if batch construction, Arrow/Vortex conversion, file open,
-/// or scan execution fails.
-#[tokio::test]
-async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> VortexResult<()> {
-    use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+/// Returns an error if reading layout children fails.
+///
+/// # Panics
+///
+/// Panics if the zoned aggregate or the exact file statistic is missing or
+/// differs.
+fn assert_big_id_sum_i128(
+    file: &vortex::file::VortexFile,
+    expected_sum_i128: i128,
+) -> VortexResult<()> {
     use vortex::array::aggregate_fn::fns::sum_i128::{SumI128, sum_i128_decimal_dtype};
     use vortex::array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
     use vortex::array::dtype::Nullability;
     use vortex::array::scalar::{DecimalValue, Scalar};
     use vortex::array::stats::Precision;
-    use vortex::expr::{gt_eq, like};
     use vortex::layout::layouts::zoned::Zoned;
-    use wyrd_spec::DataTenantId;
 
-    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
-
-    let rows = 512usize;
-    let big_val = i64::MAX / 2;
-    let big_ids: Vec<i64> = (0..rows)
-        .map(|i| big_val + i64::try_from(i % 7).unwrap_or(0))
-        .collect();
-    let expected_sum_i128: i128 = big_ids.iter().map(|&v| i128::from(v)).sum();
-    assert!(
-        expected_sum_i128 > i128::from(i64::MAX),
-        "test fixture sum must exceed i64::MAX"
-    );
-
-    let urls: Vec<String> = (0..rows)
-        .map(|i| format!("https://wyrd.example.com/path/segment/{:02}/item", i % 16))
-        .collect();
-    let timestamps: Vec<i64> = (0..rows)
-        .map(|i| 1_700_000_000_000_000i64 + i64::try_from(i).unwrap_or(0))
-        .collect();
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "wyrd_ingested_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
-        Field::new("big_id", DataType::Int64, false),
-        Field::new("url", DataType::Utf8, false),
-    ]));
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(TimestampMicrosecondArray::from(timestamps.clone()).with_timezone("UTC")),
-            Arc::new(Int64Array::from(big_ids.clone())),
-            Arc::new(StringArray::from(urls.clone())),
-        ],
-    )?;
-
-    let mut writer = BifrostVortexWriter::try_new_with_options(
-        Vec::<u8>::new(),
-        &schema,
-        "test-v1-v2-parity-sum-i128",
-        VortexWriterOptions {
-            time_column: Some("wyrd_ingested_at"),
-            two_layer_compact: true,
-            ..VortexWriterOptions::default()
-        },
-    )
-    .expect("open compact writer");
-    writer.write(&batch).expect("write batch");
-    let (_, _, raw_bytes) = writer
-        .finish(DataTenantId::new_v7(), None)
-        .expect("finish compact file");
-
-    let reader = VortexSession::default();
-    initialize(&reader)?;
-    let file = reader
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(raw_bytes))?;
-
-    let mut found_dict = false;
-    let mut ids = Vec::new();
-    inspect_phase2_layouts(file.footer().layout(), &mut found_dict, &mut ids)?;
-    assert!(
-        found_dict,
-        "expected sorted, front-coded DictLayout; layouts={ids:?}"
-    );
-
-    // Verify `vortex.sum_i128` is persisted in both zoned stats and file stats
-    // with exact 128-bit precision (> i64::MAX).
     let root_children = file.footer().layout().children()?;
     let big_id_zoned = root_children[1]
         .as_opt::<Zoned>()
@@ -1020,10 +1160,15 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
         )),
         "file-level SumI128 must match exact 128-bit sum > i64::MAX"
     );
+    Ok(())
+}
 
-    // V1 vs V2 vs expected-source differential parity on full projection and
-    // pushed-down predicates.
-    let cases = [
+/// Builds the V1/V2 differential parity cases over the `url` column: full
+/// projection, `=`, `LIKE`, and `>=` predicates.
+fn front_coded_parity_cases() -> [ParityCase; 4] {
+    use vortex::expr::{gt_eq, like};
+
+    [
         ParityCase {
             name: "full_projection",
             filter: None,
@@ -1054,7 +1199,114 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
             )),
             row_pred: |u| u >= "https://wyrd.example.com/path/segment/10/item",
         },
-    ];
+    ]
+}
+
+/// Builds the source rows at `matching_indices` as the expected batch of a
+/// parity case.
+///
+/// # Errors
+///
+/// Returns an error if the batch does not match `schema`.
+fn parity_expected_batch(
+    schema: &arrow::datatypes::SchemaRef,
+    matching_indices: &[usize],
+    timestamps: &[i64],
+    big_ids: &[i64],
+    urls: &[String],
+) -> VortexResult<arrow::array::RecordBatch> {
+    use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
+
+    let expected_ts: Vec<i64> = matching_indices.iter().map(|&i| timestamps[i]).collect();
+    let expected_big_ids: Vec<i64> = matching_indices.iter().map(|&i| big_ids[i]).collect();
+    let expected_urls: Vec<String> = matching_indices.iter().map(|&i| urls[i].clone()).collect();
+    Ok(RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(expected_ts).with_timezone("UTC")),
+            Arc::new(Int64Array::from(expected_big_ids)),
+            Arc::new(StringArray::from(expected_urls)),
+        ],
+    )?)
+}
+
+/// Differential parity between V1 (`file.scan()`) and V2 (`ScanBuilder` +
+/// `ScanDriver`) on a `WYRD_2026_12_0` front-coded `two_layer_compact` file
+/// for full projections and pushed-down predicates (`=`, `LIKE`, and `>=`
+/// comparison), plus exact `SumI128` file and zoned statistics when the sum
+/// exceeds `i64::MAX`.
+///
+/// # Errors
+///
+/// Returns an error if batch construction, Arrow/Vortex conversion, file open,
+/// or scan execution fails.
+#[tokio::test]
+async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> VortexResult<()> {
+    use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    use crate::vortex::VortexWriterOptions;
+
+    let rows = 512usize;
+    let big_val = i64::MAX / 2;
+    let big_ids: Vec<i64> = (0..rows)
+        .map(|i| big_val + i64::try_from(i % 7).unwrap_or(0))
+        .collect();
+    let expected_sum_i128: i128 = big_ids.iter().map(|&v| i128::from(v)).sum();
+    assert!(
+        expected_sum_i128 > i128::from(i64::MAX),
+        "test fixture sum must exceed i64::MAX"
+    );
+
+    let urls: Vec<String> = (0..rows)
+        .map(|i| format!("https://wyrd.example.com/path/segment/{:02}/item", i % 16))
+        .collect();
+    let timestamps: Vec<i64> = (0..rows)
+        .map(|i| 1_700_000_000_000_000i64 + i64::try_from(i).unwrap_or(0))
+        .collect();
+
+    let schema = Arc::new(Schema::new(vec![
+        ingested_at_field(),
+        Field::new("big_id", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(timestamps.clone()).with_timezone("UTC")),
+            Arc::new(Int64Array::from(big_ids.clone())),
+            Arc::new(StringArray::from(urls.clone())),
+        ],
+    )?;
+
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = write_and_open(
+        &reader,
+        &batch,
+        "test-v1-v2-parity-sum-i128",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )?;
+
+    let mut found_dict = false;
+    let mut ids = Vec::new();
+    inspect_phase2_layouts(file.footer().layout(), &mut found_dict, &mut ids)?;
+    assert!(
+        found_dict,
+        "expected sorted, front-coded DictLayout; layouts={ids:?}"
+    );
+
+    // Verify `vortex.sum_i128` is persisted in both zoned stats and file stats
+    // with exact 128-bit precision (> i64::MAX).
+    assert_big_id_sum_i128(&file, expected_sum_i128)?;
+
+    // V1 vs V2 vs expected-source differential parity on full projection and
+    // pushed-down predicates.
+    let cases = front_coded_parity_cases();
 
     let mut exec = reader.create_execution_ctx();
     for ParityCase {
@@ -1075,18 +1327,8 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
             .enumerate()
             .filter_map(|(idx, u)| row_pred(u).then_some(idx))
             .collect();
-        let expected_ts: Vec<i64> = matching_indices.iter().map(|&i| timestamps[i]).collect();
-        let expected_big_ids: Vec<i64> = matching_indices.iter().map(|&i| big_ids[i]).collect();
-        let expected_urls: Vec<String> =
-            matching_indices.iter().map(|&i| urls[i].clone()).collect();
-        let expected_batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(TimestampMicrosecondArray::from(expected_ts).with_timezone("UTC")),
-                Arc::new(Int64Array::from(expected_big_ids)),
-                Arc::new(StringArray::from(expected_urls)),
-            ],
-        )?;
+        let expected_batch =
+            parity_expected_batch(&schema, &matching_indices, &timestamps, &big_ids, &urls)?;
         let expected_vortex = reader
             .arrow()
             .from_arrow_record_batch(expected_batch, &schema)?;
@@ -1113,65 +1355,46 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
     Ok(())
 }
 
-/// S2 contract test:
-/// 1. Shared numeric compressor acceptance enforces >= 10% reduction across
-///    non-Pco numeric candidates when opted in for the two-layer writer,
-///    while un-gated compressors retain `after < before`.
-/// 2. Small-NDV and uniform-segment sorted front-coded dictionaries keep
-///    logical `U32` codes compressed with physical FastLanes bitpacking
-///    (`Constant` is rejected).
-/// 3. Exact final `NDV / rows <= 0.65` admits a slice even after a unique
-///    leading prefix, while `> 0.65` falls back to exact flat strings.
+/// Asserts the shared numeric compressor's 10% gate: a gated non-Pco
+/// compressor rejects a 30-bit `U32` candidate (~6.25% saving) that an
+/// un-gated compressor accepts, and accepts a 20-bit candidate (~37.5%).
 ///
 /// # Errors
 ///
-/// Returns an error if session initialization, compression, file open, layout
-/// inspection, or scan execution fails.
-#[tokio::test]
-async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_gate()
--> VortexResult<()> {
-    use arrow::array::{Int64Array, StringArray, TimestampMicrosecondArray, UInt32Array};
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-    use arrow::record_batch::RecordBatch;
+/// Returns an error if compression fails.
+///
+/// # Panics
+///
+/// Panics if either gate decision is wrong.
+fn assert_numeric_10pct_gate(
+    session: &VortexSession,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<()> {
     use vortex::array::IntoArray as _;
     use vortex::compressor::BtrBlocksCompressorBuilder;
-    use vortex::dtype::{DType, PType};
-    use vortex::layout::layouts::dict::Dict;
-    use wyrd_spec::DataTenantId;
 
-    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
-
-    // 1. Numeric 10% gate on a non-Pco numeric candidate (U32 values needing
-    //    30 bits/value -> FastLanes bitpacking saves only ~6.25% < 10%, so
-    //    with the 10% gate enabled for the current two-layer writer, it must
-    //    reject bitpacking and leave it uncompressed, while an un-gated
-    //    compressor accepts it; whereas 20-bit values save ~37.5% >= 10% and
-    //    must be compressed).
-    let session = VortexSession::default();
-    initialize(&session)?;
-    let gated_compressor = BtrBlocksCompressorBuilder::from_session(&session)
+    let gated_compressor = BtrBlocksCompressorBuilder::from_session(session)
         .exclude_pco()
         .exclude_zstd()
         .with_numeric_min_shrink_pct(Some(10))
         .build();
-    let default_compressor = BtrBlocksCompressorBuilder::from_session(&session)
+    let default_compressor = BtrBlocksCompressorBuilder::from_session(session)
         .exclude_pco()
         .exclude_zstd()
         .build();
-    let mut exec_ctx = session.create_execution_ctx();
     let near_full_width: Vec<u32> = (0..8_192_u32)
         .map(|i| (i.wrapping_mul(2_654_435_761)) & ((1_u32 << 30) - 1))
         .collect();
     let arr_30bit = vortex::array::arrays::PrimitiveArray::from_iter(near_full_width).into_array();
     let before_30 = arr_30bit.nbytes();
-    let out_30 = gated_compressor.compress(&arr_30bit, &mut exec_ctx)?;
+    let out_30 = gated_compressor.compress(&arr_30bit, exec_ctx)?;
     assert_eq!(
         out_30.nbytes(),
         before_30,
         "gated non-Pco numeric candidate saving <10% (30-bit U32) must not be accepted (before={before_30}, after={})",
         out_30.nbytes()
     );
-    let out_30_default = default_compressor.compress(&arr_30bit, &mut exec_ctx)?;
+    let out_30_default = default_compressor.compress(&arr_30bit, exec_ctx)?;
     assert!(
         out_30_default.nbytes() < before_30,
         "default un-gated compressor must still accept <10% non-Pco numeric candidate (before={before_30}, after={})",
@@ -1183,22 +1406,38 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         .collect();
     let arr_20bit = vortex::array::arrays::PrimitiveArray::from_iter(narrow_20bit).into_array();
     let before_20 = arr_20bit.nbytes();
-    let out_20 = gated_compressor.compress(&arr_20bit, &mut exec_ctx)?;
+    let out_20 = gated_compressor.compress(&arr_20bit, exec_ctx)?;
     assert!(
         out_20.nbytes().saturating_mul(10) <= before_20.saturating_mul(9),
         "numeric candidate saving >=10% (20-bit U32) must be accepted (before={before_20}, after={})",
         out_20.nbytes()
     );
+    Ok(())
+}
 
-    // 2. Real file write: small NDV (4 distinct), unique-prefix then repeat
-    //    landing at exact 0.65 (6500 / 10000), and >0.65 (7000 / 10000).
+/// The S2 dictionary-threshold fixture: its batch plus the source strings of
+/// `small_dict`, `exact_65_dict`, and `high_ndv_flat`.
+type S2ThresholdFixture = (
+    arrow::array::RecordBatch,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+);
+
+/// Builds 10,000 rows with a small-NDV (4) dictionary column, an exact
+/// `NDV / rows == 0.65` column after a unique leading prefix, a `0.70` column,
+/// and `UInt32`/`Int64` numeric columns.
+///
+/// # Panics
+///
+/// Panics if a row count does not fit its integer type or the batch is invalid.
+fn s2_threshold_batch() -> S2ThresholdFixture {
+    use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray, UInt32Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+
     let n = 10_000_usize;
     let schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "wyrd_ingested_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
+        ingested_at_field(),
         Field::new("small_dict", DataType::Utf8, false),
         Field::new("exact_65_dict", DataType::Utf8, false),
         Field::new("high_ndv_flat", DataType::Utf8, false),
@@ -1242,129 +1481,125 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         ],
     )
     .expect("build batch");
+    (batch, small_dict, exact_65_dict, high_ndv_flat)
+}
 
-    let mut writer = BifrostVortexWriter::try_new_with_options(
-        Vec::new(),
-        schema.as_ref(),
-        "test-s2-contract",
-        VortexWriterOptions {
-            time_column: Some("wyrd_ingested_at"),
-            two_layer_compact: true,
-            ..VortexWriterOptions::default()
-        },
-    )
-    .expect("open writer");
-    writer.write(&batch).expect("write batch");
-    let (_, _, raw_bytes) = writer
-        .finish(DataTenantId::new_v7(), None)
-        .expect("finish file");
+/// Asserts `col_layout` holds a sorted, front-coded `Dict` whose codes are
+/// logical `U32`.
+///
+/// # Errors
+///
+/// Returns an error if reading layout children fails.
+///
+/// # Panics
+///
+/// Panics if the column has no `Dict` layout or any property differs.
+fn assert_sorted_front_coded_u32_dict(col_name: &str, col_layout: &LayoutRef) -> VortexResult<()> {
+    use vortex::dtype::{DType, PType};
+    use vortex::layout::layouts::dict::Dict;
 
-    let file = session
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(raw_bytes))?;
-    let root_children = file.footer().layout().children()?;
-
-    // small_dict (col 1): MUST be sorted front-coded DictLayout with logical U32 codes!
-    let small_dict_layout =
-        find_dict_layout(&root_children[1])?.expect("small_dict (NDV=4) must use DictLayout");
-    let small_dict_ref = small_dict_layout.as_::<Dict>();
-    assert!(small_dict_ref.is_sorted(), "small_dict must be sorted");
-    assert!(
-        small_dict_ref.is_front_coded(),
-        "small_dict must be front-coded"
-    );
-    let small_dict_children = small_dict_layout.children()?;
-    let codes_dtype = small_dict_children[1].dtype();
+    let dict_layout =
+        find_dict_layout(col_layout)?.unwrap_or_else(|| panic!("{col_name} must use DictLayout"));
+    let dict_ref = dict_layout.as_::<Dict>();
+    assert!(dict_ref.is_sorted(), "{col_name} must be sorted");
+    assert!(dict_ref.is_front_coded(), "{col_name} must be front-coded");
+    let codes_dtype = dict_layout.children()?[1].dtype().clone();
     assert!(
         matches!(codes_dtype, DType::Primitive(PType::U32, _)),
-        "small_dict codes must stay logical U32 (never narrowed to U8/U16), got {codes_dtype:?}"
+        "{col_name} codes must stay logical U32 (never narrowed to U8/U16), got {codes_dtype:?}"
     );
+    Ok(())
+}
 
-    // exact_65_dict (col 2): NDV/rows == 0.65 MUST be admitted as DictLayout with U32 codes!
-    let exact_65_layout = find_dict_layout(&root_children[2])?
-        .expect("exact_65_dict (NDV/rows == 0.65) must be admitted as DictLayout");
-    let exact_65_ref = exact_65_layout.as_::<Dict>();
-    assert!(exact_65_ref.is_sorted());
-    assert!(exact_65_ref.is_front_coded());
-    let exact_65_children = exact_65_layout.children()?;
-    assert!(
-        matches!(
-            exact_65_children[1].dtype(),
-            DType::Primitive(PType::U32, _)
-        ),
-        "exact_65_dict codes must be logical U32, got {:?}",
-        exact_65_children[1].dtype()
-    );
+/// Asserts every persisted code leaf of `col_layout`'s `Dict` is logical `U32`
+/// and physically FastLanes bitpacked (never `Constant`), returning the leaf
+/// count.
+///
+/// # Errors
+///
+/// Returns an error if layout traversal or leaf decoding fails.
+///
+/// # Panics
+///
+/// Panics if the column has no `Dict` layout or a leaf has the wrong dtype or
+/// encoding.
+async fn assert_fastlanes_u32_dict_codes(
+    file: &vortex::file::VortexFile,
+    col_name: &str,
+    col_layout: &LayoutRef,
+) -> VortexResult<usize> {
+    use vortex::dtype::{DType, PType};
 
-    // high_ndv_flat (col 3): NDV/rows == 0.70 > 0.65 MUST fall back to flat strings!
-    assert!(
-        find_dict_layout(&root_children[3])?.is_none(),
-        "high_ndv_flat (NDV/rows == 0.70 > 0.65) must reject dictionary encoding"
-    );
-
-    // Inspect actual persisted code leaves for small_dict and exact_65_dict:
-    // both MUST be logical U32 AND physically FastLanes bitpacked (never Constant).
-    for (col_name, col_layout) in [
-        ("small_dict", &root_children[1]),
-        ("exact_65_dict", &root_children[2]),
-    ] {
-        let dict_layout = find_dict_layout(col_layout)?
-            .unwrap_or_else(|| panic!("{col_name} must use DictLayout"));
-        let codes_layout = &dict_layout.children()?[1];
-        let code_leaves = collect_persisted_flat_leaves(&file, codes_layout).await?;
+    let dict_layout =
+        find_dict_layout(col_layout)?.unwrap_or_else(|| panic!("{col_name} must use DictLayout"));
+    let code_leaves = collect_persisted_flat_leaves(file, &dict_layout.children()?[1]).await?;
+    for (idx, (leaf, _, _)) in code_leaves.iter().enumerate() {
         assert!(
-            !code_leaves.is_empty(),
-            "{col_name} must have persisted code leaves"
+            matches!(leaf.dtype(), DType::Primitive(PType::U32, _)),
+            "{col_name} persisted code leaf {idx} must be logical U32, got {:?}",
+            leaf.dtype()
         );
-        for (leaf, _, _) in code_leaves {
-            assert!(
-                matches!(leaf.dtype(), DType::Primitive(PType::U32, _)),
-                "{col_name} persisted code leaf must be logical U32, got {:?}",
-                leaf.dtype()
-            );
-            assert!(
-                matches!(
-                    leaf.encoding_id().as_ref(),
-                    "fastlanes.bitpacked" | "fastlanes.bitpacked.v2"
-                ),
-                "{col_name} persisted code leaf must be physical FastLanes bitpacked (not Constant), got {}",
-                leaf.encoding_id()
-            );
-        }
+        assert!(
+            is_fastlanes_bitpacked(leaf),
+            "{col_name} persisted code leaf {idx} must be physical FastLanes bitpacked (not Constant), got {}",
+            leaf.encoding_id()
+        );
     }
+    Ok(code_leaves.len())
+}
 
-    // Full V1/V2 readback parity against exact source strings.
+/// Asserts V1 and V2 scans of `file` both decode each `(field, expected)`
+/// column exactly.
+///
+/// # Errors
+///
+/// Returns an error if either scan or column extraction fails.
+///
+/// # Panics
+///
+/// Panics if any decoded column differs from its source.
+async fn assert_v1_v2_columns(
+    session: &VortexSession,
+    file: &vortex::file::VortexFile,
+    columns: Vec<(&str, ArrayRef)>,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<()> {
     let v1_out = file.scan()?.into_array_stream()?.read_all().await?;
-    let v2_out = scan_v2_file(&session, &file, None).await?;
-    let expected_small =
-        vortex::array::arrays::VarBinViewArray::from_iter_str(small_dict).into_array();
-    let expected_exact65 =
-        vortex::array::arrays::VarBinViewArray::from_iter_str(exact_65_dict).into_array();
-    let expected_high_ndv =
-        vortex::array::arrays::VarBinViewArray::from_iter_str(high_ndv_flat).into_array();
-    for (field, expected) in [
-        ("small_dict", expected_small),
-        ("exact_65_dict", expected_exact65),
-        ("high_ndv_flat", expected_high_ndv),
-    ] {
+    let v2_out = scan_v2_file(session, file, None).await?;
+    for (field, expected) in columns {
         let v1_col = v1_out.clone().apply(&get_item(field, root()))?;
         let v2_col = v2_out.clone().apply(&get_item(field, root()))?;
-        assert_arrays_eq(&v1_col, &expected, &mut exec_ctx);
-        assert_arrays_eq(&v2_col, &expected, &mut exec_ctx);
+        assert_arrays_eq(&v1_col, &expected, exec_ctx);
+        assert_arrays_eq(&v2_col, &expected, exec_ctx);
     }
+    Ok(())
+}
 
-    // 3. Real file with an admitted 2-value dictionary whose 65,536-row segments
-    //    each contain a single uniform code: persisted code leaves MUST still
-    //    be physical FastLanes U32 (Constant must fail).
+/// Asserts an admitted 2-value dictionary whose two 65,536-row segments each
+/// hold one uniform code still persists physical FastLanes `U32` code leaves
+/// (`Constant` must fail) and reads back exactly through V1 and V2.
+///
+/// # Errors
+///
+/// Returns an error if the batch, file open, layout inspection, or scans fail.
+///
+/// # Panics
+///
+/// Panics if the leaf count, a leaf encoding, or the readback differs.
+async fn assert_uniform_segment_dict_codes(
+    session: &VortexSession,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> VortexResult<()> {
+    use arrow::array::{RecordBatch, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use vortex::array::IntoArray as _;
+
+    use crate::vortex::VortexWriterOptions;
+
     let seg_rows = 65_536_usize;
     let total_uniform_rows = seg_rows * 2;
     let uniform_schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "wyrd_ingested_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
+        ingested_at_field(),
         Field::new("uniform_seg_dict", DataType::Utf8, false),
     ]));
     let uniform_ts: Vec<i64> = (0..i64::try_from(total_uniform_rows).expect("fits i64"))
@@ -1387,69 +1622,229 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         ],
     )
     .expect("build uniform batch");
-    let mut uniform_writer = BifrostVortexWriter::try_new_with_options(
-        Vec::new(),
-        uniform_schema.as_ref(),
+    let uniform_file = write_and_open(
+        session,
+        &uniform_batch,
         "test-s2-uniform-code-leaf",
         VortexWriterOptions {
             time_column: Some("wyrd_ingested_at"),
             two_layer_compact: true,
             ..VortexWriterOptions::default()
         },
-    )
-    .expect("open uniform writer");
-    uniform_writer
-        .write(&uniform_batch)
-        .expect("write uniform batch");
-    let (_, _, uniform_bytes) = uniform_writer
-        .finish(DataTenantId::new_v7(), None)
-        .expect("finish uniform file");
-
-    let uniform_file = session
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(uniform_bytes))?;
+    )?;
     let uniform_children = uniform_file.footer().layout().children()?;
-    let uniform_dict_layout = find_dict_layout(&uniform_children[1])?
-        .expect("uniform_seg_dict (2 distinct values) must use DictLayout");
-    let uniform_codes_leaves =
-        collect_persisted_flat_leaves(&uniform_file, &uniform_dict_layout.children()?[1]).await?;
+    let leaf_count =
+        assert_fastlanes_u32_dict_codes(&uniform_file, "uniform_seg_dict", &uniform_children[1])
+            .await?;
     assert_eq!(
-        uniform_codes_leaves.len(),
-        2,
+        leaf_count, 2,
         "expected 2 segment code leaves for 2 x 65,536-row segments"
     );
-    for (idx, (leaf, _, _)) in uniform_codes_leaves.iter().enumerate() {
-        assert!(
-            matches!(leaf.dtype(), DType::Primitive(PType::U32, _)),
-            "uniform segment {idx} code leaf must be logical U32, got {:?}",
-            leaf.dtype()
-        );
-        assert!(
-            matches!(
-                leaf.encoding_id().as_ref(),
-                "fastlanes.bitpacked" | "fastlanes.bitpacked.v2"
-            ),
-            "uniform segment {idx} code leaf must be physical FastLanes bitpacked (Constant must fail), got {}",
-            leaf.encoding_id()
-        );
-    }
 
     let expected_uniform =
         vortex::array::arrays::VarBinViewArray::from_iter_str(uniform_vals).into_array();
-    let v1_uniform = uniform_file.scan()?.into_array_stream()?.read_all().await?;
-    let v2_uniform = scan_v2_file(&session, &uniform_file, None).await?;
-    assert_arrays_eq(
-        &v1_uniform.apply(&get_item("uniform_seg_dict", root()))?,
-        &expected_uniform,
-        &mut exec_ctx,
+    assert_v1_v2_columns(
+        session,
+        &uniform_file,
+        vec![("uniform_seg_dict", expected_uniform)],
+        exec_ctx,
+    )
+    .await
+}
+
+/// S2 contract test:
+/// 1. Shared numeric compressor acceptance enforces >= 10% reduction across
+///    non-Pco numeric candidates when opted in for the two-layer writer,
+///    while un-gated compressors retain `after < before`.
+/// 2. Small-NDV and uniform-segment sorted front-coded dictionaries keep
+///    logical `U32` codes compressed with physical FastLanes bitpacking
+///    (`Constant` is rejected).
+/// 3. Exact final `NDV / rows <= 0.65` admits a slice even after a unique
+///    leading prefix, while `> 0.65` falls back to exact flat strings.
+///
+/// # Errors
+///
+/// Returns an error if session initialization, compression, file open, layout
+/// inspection, or scan execution fails.
+#[tokio::test]
+async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_gate()
+-> VortexResult<()> {
+    use vortex::array::IntoArray as _;
+
+    use crate::vortex::VortexWriterOptions;
+
+    // 1. Numeric 10% gate on a non-Pco numeric candidate (U32 values needing
+    //    30 bits/value -> FastLanes bitpacking saves only ~6.25% < 10%, so
+    //    with the 10% gate enabled for the current two-layer writer, it must
+    //    reject bitpacking and leave it uncompressed, while an un-gated
+    //    compressor accepts it; whereas 20-bit values save ~37.5% >= 10% and
+    //    must be compressed).
+    let session = VortexSession::default();
+    initialize(&session)?;
+    let mut exec_ctx = session.create_execution_ctx();
+    assert_numeric_10pct_gate(&session, &mut exec_ctx)?;
+
+    // 2. Real file write: small NDV (4 distinct), unique-prefix then repeat
+    //    landing at exact 0.65 (6500 / 10000), and >0.65 (7000 / 10000).
+    let (batch, small_dict, exact_65_dict, high_ndv_flat) = s2_threshold_batch();
+    let file = write_and_open(
+        &session,
+        &batch,
+        "test-s2-contract",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )?;
+    let root_children = file.footer().layout().children()?;
+
+    // small_dict (col 1): MUST be sorted front-coded DictLayout with logical U32 codes!
+    assert_sorted_front_coded_u32_dict("small_dict", &root_children[1])?;
+    // exact_65_dict (col 2): NDV/rows == 0.65 MUST be admitted as DictLayout with U32 codes!
+    assert_sorted_front_coded_u32_dict("exact_65_dict", &root_children[2])?;
+
+    // high_ndv_flat (col 3): NDV/rows == 0.70 > 0.65 MUST fall back to flat strings!
+    assert!(
+        find_dict_layout(&root_children[3])?.is_none(),
+        "high_ndv_flat (NDV/rows == 0.70 > 0.65) must reject dictionary encoding"
     );
-    assert_arrays_eq(
-        &v2_uniform.apply(&get_item("uniform_seg_dict", root()))?,
-        &expected_uniform,
+
+    // Inspect actual persisted code leaves for small_dict and exact_65_dict:
+    // both MUST be logical U32 AND physically FastLanes bitpacked (never Constant).
+    for (col_name, col_layout) in [
+        ("small_dict", &root_children[1]),
+        ("exact_65_dict", &root_children[2]),
+    ] {
+        let leaf_count = assert_fastlanes_u32_dict_codes(&file, col_name, col_layout).await?;
+        assert!(leaf_count > 0, "{col_name} must have persisted code leaves");
+    }
+
+    // Full V1/V2 readback parity against exact source strings.
+    let expected_small =
+        vortex::array::arrays::VarBinViewArray::from_iter_str(small_dict).into_array();
+    let expected_exact65 =
+        vortex::array::arrays::VarBinViewArray::from_iter_str(exact_65_dict).into_array();
+    let expected_high_ndv =
+        vortex::array::arrays::VarBinViewArray::from_iter_str(high_ndv_flat).into_array();
+    assert_v1_v2_columns(
+        &session,
+        &file,
+        vec![
+            ("small_dict", expected_small),
+            ("exact_65_dict", expected_exact65),
+            ("high_ndv_flat", expected_high_ndv),
+        ],
         &mut exec_ctx,
+    )
+    .await?;
+
+    // 3. Real file with an admitted 2-value dictionary whose 65,536-row segments
+    //    each contain a single uniform code: persisted code leaves MUST still
+    //    be physical FastLanes U32 (Constant must fail).
+    assert_uniform_segment_dict_codes(&session, &mut exec_ctx).await
+}
+
+/// Builds `n` deterministic 7-bit `UInt8` values with `num_patches` evenly
+/// spread out-of-range (`128` / `255`) patches, the last at row `n - 1`.
+///
+/// # Panics
+///
+/// Panics if a base value does not fit `u8`.
+fn patched_u8(n: usize, num_patches: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = (0..n)
+        .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(13)) & 0x7F).expect("fits u8"))
+        .collect();
+    for p in 0..num_patches {
+        let idx = if p + 1 == num_patches {
+            n - 1
+        } else {
+            (p * (n - 1)) / num_patches
+        };
+        // Alternate 128 and 255 so patch values are non-constant (1 B each).
+        out[idx] = if p % 2 == 0 { 128 } else { 255 };
+    }
+    out
+}
+
+/// Asserts the R3 two-layer file rejects the below-10% `UInt8` candidate,
+/// accepts the exact-10% candidate, and applies the independent outer Zstd-3
+/// 20% gate to the `wrap_reject_u32` and `wrap_accept_u32` columns.
+///
+/// # Errors
+///
+/// Returns an error if layout traversal or leaf decoding fails.
+///
+/// # Panics
+///
+/// Panics if any leaf count, encoding, size, or wrapper decision differs.
+async fn assert_r3_two_layer_leaves(two_layer_file: &vortex::file::VortexFile) -> VortexResult<()> {
+    let tl_children = two_layer_file.footer().layout().children()?;
+
+    let tl_below = collect_persisted_flat_leaves(two_layer_file, &tl_children[1]).await?;
+    assert_eq!(tl_below.len(), 1);
+    assert_eq!(
+        tl_below[0].0.encoding_id().as_ref(),
+        "vortex.primitive",
+        "two_layer_compact must reject below-10% numeric compression (got {}, nbytes={})",
+        tl_below[0].0.encoding_id(),
+        tl_below[0].0.nbytes()
+    );
+    assert_eq!(tl_below[0].0.nbytes(), 30_720);
+
+    let tl_exact = collect_persisted_flat_leaves(two_layer_file, &tl_children[2]).await?;
+    assert_eq!(tl_exact.len(), 1);
+    assert!(
+        is_fastlanes_bitpacked(&tl_exact[0].0),
+        "two_layer_compact must accept exact 10% numeric compression (got {}, nbytes={})",
+        tl_exact[0].0.encoding_id(),
+        tl_exact[0].0.nbytes()
+    );
+    assert_eq!(tl_exact[0].0.nbytes(), 27_648);
+
+    // Check independent outer Zstd-3 wrapper 20% gate on serialized Layer-1 bytes.
+    let tl_wrap_reject = collect_persisted_flat_leaves(two_layer_file, &tl_children[3]).await?;
+    assert_eq!(tl_wrap_reject.len(), 1);
+    assert!(
+        tl_wrap_reject[0].2.is_none(),
+        "outer Zstd-3 wrapper must stay None when serialized Layer-1 shrinks <20% (disk={}, zstd={:?})",
+        tl_wrap_reject[0].1,
+        tl_wrap_reject[0].2
+    );
+    let tl_wrap_accept = collect_persisted_flat_leaves(two_layer_file, &tl_children[4]).await?;
+    assert_eq!(tl_wrap_accept.len(), 1);
+    let raw_layer1_len = tl_wrap_accept[0]
+        .2
+        .expect("outer Zstd-3 wrapper must wrap when serialized Layer-1 shrinks >=20%");
+    assert!(
+        u64::try_from(tl_wrap_accept[0].1).expect("fits u64") * 100 <= raw_layer1_len * 80,
+        "outer wrapper disk bytes ({}) must be <= 80% of serialized Layer-1 bytes ({raw_layer1_len})",
+        tl_wrap_accept[0].1
     );
     Ok(())
+}
+
+/// Builds the R3 outer-wrapper fixtures: `n` random 20-bit `U32`s that
+/// Zstd-3 cannot shrink by 20% after packing, and `n` repeated low-entropy
+/// 20-bit values that it can.
+///
+/// # Panics
+///
+/// Panics if a row index does not fit `u32`.
+fn r3_wrap_values(n: usize) -> (Vec<u32>, Vec<u32>) {
+    let wrap_reject_vals: Vec<u32> = (0..n)
+        .map(|i| {
+            let x = u32::try_from(i).expect("fits u32");
+            x.wrapping_mul(2_654_435_761) ^ (x.wrapping_mul(2_246_822_519) >> 12)
+        } & ((1_u32 << 20) - 1))
+        .collect();
+    let wrap_accept_vals: Vec<u32> = (0..n)
+        .map(|i| {
+            let v = u32::try_from(i % 256).expect("fits u32");
+            (v << 12) | 0xA5A
+        })
+        .collect();
+    (wrap_reject_vals, wrap_accept_vals)
 }
 
 /// R3 regression test for FIND-R12-06: the 10% numeric compression gate applies
@@ -1465,10 +1860,9 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
 #[tokio::test]
 async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
     use arrow::array::{RecordBatch, TimestampMicrosecondArray, UInt8Array, UInt32Array};
-    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-    use wyrd_spec::DataTenantId;
+    use arrow::datatypes::{DataType, Field, Schema};
 
-    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+    use crate::vortex::VortexWriterOptions;
 
     // Deterministic `UInt8` fixture of 30,720 rows (30 x 1,024 FastLanes blocks,
     // before_nbytes = 30,720; 90% threshold = 27,648). `UInt8` skips Pco, so
@@ -1477,52 +1871,22 @@ async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
     // - 246 patches -> 26,880 + 30 + 246*3 = 27,648 B (exact 10.000% shrink -> accept)
     // - 247 patches -> 26,880 + 30 + 247*3 = 27,651 B (9.990% shrink -> reject in two_layer_compact, accept in Scribe)
     let n = 30_720_usize;
-    let build_patched_u8 = |num_patches: usize| -> Vec<u8> {
-        let mut out: Vec<u8> = (0..n)
-            .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(13)) & 0x7F).expect("fits u8"))
-            .collect();
-        for p in 0..num_patches {
-            let idx = if p + 1 == num_patches {
-                n - 1
-            } else {
-                (p * (n - 1)) / num_patches
-            };
-            // Alternate 128 and 255 so patch values are non-constant (1 B each).
-            out[idx] = if p % 2 == 0 { 128 } else { 255 };
-        }
-        out
-    };
-    let below_10_vals = build_patched_u8(247);
-    let exact_10_vals = build_patched_u8(246);
+    let below_10_vals = patched_u8(n, 247);
+    let exact_10_vals = patched_u8(n, 246);
 
     // Independent outer wrapper 20% check:
     // - `wrap_reject_u32`: random 20-bit U32s pack cleanly in Layer-1 (~37.5%
     //   shrink), while Zstd-3 over random packed bits shrinks <20% -> unwrapped.
     // - `wrap_accept_u32`: repeated low-entropy 20-bit pattern packs in Layer-1
     //   and Zstd-3 over serialized Layer-1 shrinks >=20% -> outer wrapped.
-    let wrap_reject_vals: Vec<u32> = (0..n)
-        .map(|i| {
-            let x = u32::try_from(i).expect("fits u32");
-            x.wrapping_mul(2_654_435_761) ^ (x.wrapping_mul(2_246_822_519) >> 12)
-        } & ((1_u32 << 20) - 1))
-        .collect();
-    let wrap_accept_vals: Vec<u32> = (0..n)
-        .map(|i| {
-            let v = u32::try_from(i % 256).expect("fits u32");
-            (v << 12) | 0xA5A
-        })
-        .collect();
+    let (wrap_reject_vals, wrap_accept_vals) = r3_wrap_values(n);
 
     let ts: Vec<i64> = (0..i64::try_from(n).expect("fits i64"))
         .map(|i| 1_700_000_000_000_000 + i)
         .collect();
 
     let schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "wyrd_ingested_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
+        ingested_at_field(),
         Field::new("below_10_u8", DataType::UInt8, false),
         Field::new("exact_10_u8", DataType::UInt8, false),
         Field::new("wrap_reject_u32", DataType::UInt32, false),
@@ -1540,84 +1904,24 @@ async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
     )?;
 
     // 1. Current two-layer writer (`WYRD_2026_12_0` / `two_layer_compact: true`).
-    let mut two_layer_writer = BifrostVortexWriter::try_new_with_options(
-        Vec::new(),
-        schema.as_ref(),
+    let session = VortexSession::default();
+    initialize(&session)?;
+    let two_layer_file = write_and_open(
+        &session,
+        &batch,
         "test-r3-two-layer-gate",
         VortexWriterOptions {
             time_column: Some("wyrd_ingested_at"),
             two_layer_compact: true,
             ..VortexWriterOptions::default()
         },
-    )
-    .expect("open two-layer writer");
-    two_layer_writer
-        .write(&batch)
-        .expect("write two-layer batch");
-    let (_, _, two_layer_bytes) = two_layer_writer
-        .finish(DataTenantId::new_v7(), None)
-        .expect("finish two-layer file");
-
-    let session = VortexSession::default();
-    initialize(&session)?;
-    let two_layer_file = session
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(two_layer_bytes))?;
-    let tl_children = two_layer_file.footer().layout().children()?;
-
-    let tl_below = collect_persisted_flat_leaves(&two_layer_file, &tl_children[1]).await?;
-    assert_eq!(tl_below.len(), 1);
-    assert_eq!(
-        tl_below[0].0.encoding_id().as_ref(),
-        "vortex.primitive",
-        "two_layer_compact must reject below-10% numeric compression (got {}, nbytes={})",
-        tl_below[0].0.encoding_id(),
-        tl_below[0].0.nbytes()
-    );
-    assert_eq!(tl_below[0].0.nbytes(), 30_720);
-
-    let tl_exact = collect_persisted_flat_leaves(&two_layer_file, &tl_children[2]).await?;
-    assert_eq!(tl_exact.len(), 1);
-    assert!(
-        matches!(
-            tl_exact[0].0.encoding_id().as_ref(),
-            "fastlanes.bitpacked" | "fastlanes.bitpacked.v2"
-        ),
-        "two_layer_compact must accept exact 10% numeric compression (got {}, nbytes={})",
-        tl_exact[0].0.encoding_id(),
-        tl_exact[0].0.nbytes()
-    );
-    assert_eq!(tl_exact[0].0.nbytes(), 27_648);
-
-    // Check independent outer Zstd-3 wrapper 20% gate on serialized Layer-1 bytes.
-    let tl_wrap_reject = collect_persisted_flat_leaves(&two_layer_file, &tl_children[3]).await?;
-    assert_eq!(tl_wrap_reject.len(), 1);
-    assert!(
-        tl_wrap_reject[0].2.is_none(),
-        "outer Zstd-3 wrapper must stay None when serialized Layer-1 shrinks <20% (disk={}, zstd={:?})",
-        tl_wrap_reject[0].1,
-        tl_wrap_reject[0].2
-    );
-    let tl_wrap_accept = collect_persisted_flat_leaves(&two_layer_file, &tl_children[4]).await?;
-    assert_eq!(tl_wrap_accept.len(), 1);
-    let raw_layer1_len = tl_wrap_accept[0]
-        .2
-        .expect("outer Zstd-3 wrapper must wrap when serialized Layer-1 shrinks >=20%");
-    assert!(
-        u64::try_from(tl_wrap_accept[0].1).expect("fits u64") * 100 <= raw_layer1_len * 80,
-        "outer wrapper disk bytes ({}) must be <= 80% of serialized Layer-1 bytes ({raw_layer1_len})",
-        tl_wrap_accept[0].1
-    );
+    )?;
+    assert_r3_two_layer_leaves(&two_layer_file).await?;
 
     // 2. Scribe control (`two_layer_compact: false`): must retain predecessor
     //    acceptance (`after < before`), accepting the below-10% candidate.
     let scribe_schema = Arc::new(Schema::new(vec![
-        Field::new(
-            "wyrd_ingested_at",
-            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-            false,
-        ),
+        ingested_at_field(),
         Field::new("below_10_u8", DataType::UInt8, false),
     ]));
     let scribe_batch = RecordBatch::try_new(
@@ -1627,36 +1931,21 @@ async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
             Arc::new(UInt8Array::from(below_10_vals.clone())),
         ],
     )?;
-    let mut scribe_writer = BifrostVortexWriter::try_new_with_options(
-        Vec::new(),
-        scribe_schema.as_ref(),
+    let scribe_file = write_and_open(
+        &session,
+        &scribe_batch,
         "test-r3-scribe-control",
         VortexWriterOptions {
             time_column: Some("wyrd_ingested_at"),
             two_layer_compact: false,
             ..VortexWriterOptions::default()
         },
-    )
-    .expect("open scribe writer");
-    scribe_writer
-        .write(&scribe_batch)
-        .expect("write scribe batch");
-    let (_, _, scribe_bytes) = scribe_writer
-        .finish(DataTenantId::new_v7(), None)
-        .expect("finish scribe file");
-
-    let scribe_file = session
-        .open_options()
-        .include_metadata()
-        .open_buffer(ByteBuffer::from(scribe_bytes))?;
+    )?;
     let scribe_children = scribe_file.footer().layout().children()?;
     let scribe_below = collect_persisted_flat_leaves(&scribe_file, &scribe_children[1]).await?;
     assert_eq!(scribe_below.len(), 1);
     assert!(
-        matches!(
-            scribe_below[0].0.encoding_id().as_ref(),
-            "fastlanes.bitpacked" | "fastlanes.bitpacked.v2"
-        ),
+        is_fastlanes_bitpacked(&scribe_below[0].0),
         "Scribe must retain predecessor policy and accept below-10% non-Pco numeric candidate (got {}, nbytes={})",
         scribe_below[0].0.encoding_id(),
         scribe_below[0].0.nbytes()

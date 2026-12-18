@@ -878,114 +878,122 @@ pub(crate) fn exact_vortex_statistics(
         total_rows = total_rows.checked_add(rows)?;
     }
 
-    let mut column_statistics = Vec::with_capacity(schema.fields().len());
-    for field in schema.fields() {
-        let path = FieldPath::from_name(field.name().as_str());
-        let is_float = matches!(field.data_type(), DataType::Float32 | DataType::Float64);
-
-        let mut total_nulls: Option<usize> = Some(0);
-        let mut min_acc: Option<ScalarValue> = None;
-        let mut max_acc: Option<ScalarValue> = None;
-        let mut min_valid = true;
-        let mut max_valid = true;
-
-        for (footer, storage_schema) in files {
-            let file_rows = footer.row_count();
-            if file_rows == 0 {
-                continue;
-            }
-            let Ok(storage_field) = storage_schema.field_with_name(field.name()) else {
-                total_nulls = None;
-                min_valid = false;
-                max_valid = false;
-                break;
-            };
-            if !storage_field_matches_exact(storage_field, field) {
-                total_nulls = None;
-                min_valid = false;
-                max_valid = false;
-                break;
-            }
-
-            let file_nulls = exact_stat(footer, &path, Stat::NullCount)
-                .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>());
-            match (
-                total_nulls,
-                file_nulls.and_then(|n| usize::try_from(n).ok()),
-            ) {
-                (Some(acc), Some(n)) => total_nulls = acc.checked_add(n),
-                _ => total_nulls = None,
-            }
-
-            // Without an exact null count, we cannot distinguish an all-null
-            // file from one missing min/max stats, so fail closed on bounds.
-            let Some(file_nulls) = file_nulls else {
-                min_valid = false;
-                max_valid = false;
-                continue;
-            };
-            if file_nulls == file_rows {
-                continue;
-            }
-
-            if is_float {
-                let nan_zero = exact_stat(footer, &path, Stat::NaNCount)
-                    .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>())
-                    == Some(0);
-                if !nan_zero {
-                    min_valid = false;
-                    max_valid = false;
-                    continue;
-                }
-            }
-
-            if min_valid {
-                let file_min = exact_stat(footer, &path, Stat::Min)
-                    .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
-                match (min_acc.take(), file_min) {
-                    (None, Some(v)) => min_acc = Some(v),
-                    (Some(cur), Some(v)) => match v.partial_cmp(&cur) {
-                        Some(std::cmp::Ordering::Less) => min_acc = Some(v),
-                        Some(_) => min_acc = Some(cur),
-                        None => min_valid = false,
-                    },
-                    (_, None) => min_valid = false,
-                }
-            }
-
-            if max_valid {
-                let file_max = exact_stat(footer, &path, Stat::Max)
-                    .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
-                match (max_acc.take(), file_max) {
-                    (None, Some(v)) => max_acc = Some(v),
-                    (Some(cur), Some(v)) => match v.partial_cmp(&cur) {
-                        Some(std::cmp::Ordering::Greater) => max_acc = Some(v),
-                        Some(_) => max_acc = Some(cur),
-                        None => max_valid = false,
-                    },
-                    (_, None) => max_valid = false,
-                }
-            }
-        }
-
-        let mut col_stats = ColumnStatistics::new_unknown();
-        if let Some(nulls) = total_nulls {
-            col_stats.null_count = DfPrecision::Exact(nulls);
-        }
-        if min_valid && let Some(min_val) = min_acc {
-            col_stats.min_value = DfPrecision::Exact(min_val);
-        }
-        if max_valid && let Some(max_val) = max_acc {
-            col_stats.max_value = DfPrecision::Exact(max_val);
-        }
-        column_statistics.push(col_stats);
-    }
+    let column_statistics = schema
+        .fields()
+        .iter()
+        .map(|field| exact_column_statistics(field, files))
+        .collect();
 
     Some(DfStatistics {
         num_rows: DfPrecision::Exact(total_rows),
         total_byte_size: DfPrecision::Absent,
         column_statistics,
     })
+}
+
+/// Folds one column's exact null count and min/max bounds across `files` for
+/// [`exact_vortex_statistics`], marking each metric `Precision::Exact` only when
+/// every non-empty file proves it.
+fn exact_column_statistics(field: &Field, files: &[(&Footer, &Schema)]) -> ColumnStatistics {
+    let path = FieldPath::from_name(field.name().as_str());
+    let is_float = matches!(field.data_type(), DataType::Float32 | DataType::Float64);
+
+    let mut total_nulls: Option<usize> = Some(0);
+    let mut min_acc: Option<ScalarValue> = None;
+    let mut max_acc: Option<ScalarValue> = None;
+    let mut min_valid = true;
+    let mut max_valid = true;
+
+    for (footer, storage_schema) in files {
+        let file_rows = footer.row_count();
+        if file_rows == 0 {
+            continue;
+        }
+        let Ok(storage_field) = storage_schema.field_with_name(field.name()) else {
+            total_nulls = None;
+            min_valid = false;
+            max_valid = false;
+            break;
+        };
+        if !storage_field_matches_exact(storage_field, field) {
+            total_nulls = None;
+            min_valid = false;
+            max_valid = false;
+            break;
+        }
+
+        let file_nulls = exact_stat(footer, &path, Stat::NullCount)
+            .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>());
+        match (
+            total_nulls,
+            file_nulls.and_then(|n| usize::try_from(n).ok()),
+        ) {
+            (Some(acc), Some(n)) => total_nulls = acc.checked_add(n),
+            _ => total_nulls = None,
+        }
+
+        // Without an exact null count, we cannot distinguish an all-null
+        // file from one missing min/max stats, so fail closed on bounds.
+        let Some(file_nulls) = file_nulls else {
+            min_valid = false;
+            max_valid = false;
+            continue;
+        };
+        if file_nulls == file_rows {
+            continue;
+        }
+
+        if is_float {
+            let nan_zero = exact_stat(footer, &path, Stat::NaNCount)
+                .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>())
+                == Some(0);
+            if !nan_zero {
+                min_valid = false;
+                max_valid = false;
+                continue;
+            }
+        }
+
+        if min_valid {
+            let file_min = exact_stat(footer, &path, Stat::Min)
+                .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
+            match (min_acc.take(), file_min) {
+                (None, Some(v)) => min_acc = Some(v),
+                (Some(cur), Some(v)) => match v.partial_cmp(&cur) {
+                    Some(std::cmp::Ordering::Less) => min_acc = Some(v),
+                    Some(_) => min_acc = Some(cur),
+                    None => min_valid = false,
+                },
+                (_, None) => min_valid = false,
+            }
+        }
+
+        if max_valid {
+            let file_max = exact_stat(footer, &path, Stat::Max)
+                .and_then(|s| vortex_scalar_to_df_scalar(&s, field.data_type()));
+            match (max_acc.take(), file_max) {
+                (None, Some(v)) => max_acc = Some(v),
+                (Some(cur), Some(v)) => match v.partial_cmp(&cur) {
+                    Some(std::cmp::Ordering::Greater) => max_acc = Some(v),
+                    Some(_) => max_acc = Some(cur),
+                    None => max_valid = false,
+                },
+                (_, None) => max_valid = false,
+            }
+        }
+    }
+
+    let mut col_stats = ColumnStatistics::new_unknown();
+    if let Some(nulls) = total_nulls {
+        col_stats.null_count = DfPrecision::Exact(nulls);
+    }
+    if min_valid && let Some(min_val) = min_acc {
+        col_stats.min_value = DfPrecision::Exact(min_val);
+    }
+    if max_valid && let Some(max_val) = max_acc {
+        col_stats.max_value = DfPrecision::Exact(max_val);
+    }
+    col_stats
 }
 
 /// Reads and decodes the `wyrd.col_stats.v1` per-column NDV and heavy-hitter
@@ -1558,23 +1566,16 @@ mod tests {
         field.with_metadata(metadata)
     }
 
-    /// A Vortex file with nullable structs (including nested structs and an
-    /// all-null struct) and a nullable Variant exports Iceberg manifest counts,
-    /// null counts, bounds, and column-size keys matching Parquet's
-    /// `parquet_to_data_file_builder`, while preserving exact per-leaf
-    /// uncompressed sizes.
-    #[test]
-    fn nested_struct_and_variant_data_file_matches_parquet() {
-        use std::collections::BTreeSet;
-
+    /// Builds a four-row batch with nullable nested structs, an all-null
+    /// struct, and a nullable Variant. Row 1's `resource` is NULL over extreme
+    /// hidden child values, so unmasked ancestor nulls would leak into bounds.
+    ///
+    /// # Panics
+    /// Panics when the fixture JSON, Variant cast, or batch cannot be built.
+    fn nested_struct_and_variant_batch() -> (Arc<Schema>, RecordBatch) {
         use arrow::array::{BinaryArray, Int64Array, StructArray};
         use arrow::buffer::NullBuffer;
         use arrow::datatypes::Fields;
-        use iceberg::writer::file_writer::ParquetWriter;
-        use parquet::arrow::ArrowWriter;
-        use parquet::file::properties::{EnabledStatistics, WriterProperties};
-
-        use super::{column_bytes, iceberg_data_file, row_bytes};
 
         let nested_fields = Fields::from(vec![
             field_with_id("tag", DataType::Binary, true, 6),
@@ -1657,28 +1658,24 @@ mod tests {
 
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![ids, resource, all_null, doc])
             .expect("batch");
+        (schema, batch)
+    }
+
+    /// A Vortex file with nullable structs (including nested structs and an
+    /// all-null struct) and a nullable Variant exports Iceberg manifest counts,
+    /// null counts, bounds, and column-size keys matching Parquet's
+    /// `parquet_to_data_file_builder`, while preserving exact per-leaf
+    /// uncompressed sizes.
+    #[test]
+    fn nested_struct_and_variant_data_file_matches_parquet() {
+        use std::collections::BTreeSet;
+
+        use super::{column_bytes, iceberg_data_file, row_bytes};
+
+        let (schema, batch) = nested_struct_and_variant_batch();
 
         // Arm C: Parquet reference via iceberg-rust's ParquetWriter::parquet_to_data_file_builder.
-        let mut parquet_bytes = Vec::new();
-        let props = WriterProperties::builder()
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .build();
-        let mut pw = ArrowWriter::try_new(&mut parquet_bytes, Arc::clone(&schema), Some(props))
-            .expect("parquet writer");
-        pw.write(&batch).expect("parquet write");
-        let parquet_meta = pw.close().expect("parquet close");
-        let iceberg_schema =
-            Arc::new(crate::tables::iceberg_schema_for(&schema).expect("iceberg schema"));
-        let parquet_df = ParquetWriter::parquet_to_data_file_builder(
-            iceberg_schema,
-            Arc::new(parquet_meta),
-            parquet_bytes.len(),
-            "memory://ref.parquet".to_owned(),
-            std::collections::HashMap::new(),
-        )
-        .expect("parquet data file builder")
-        .build()
-        .expect("parquet data file");
+        let parquet_df = parquet_reference_data_file(&schema, &batch);
 
         // Arm B: Bifrost Vortex writer + evidence::iceberg_data_file.
         let vortex_bytes = write_sealed(&batch, &[], DataTenantId::new_v7());
@@ -1720,17 +1717,19 @@ mod tests {
         assert!(row_bytes(file.footer(), &schema, None) > 0);
     }
 
-    fn compare_vortex_and_parquet_data_file(
+    /// Builds the Parquet reference Iceberg data file for `batch` through
+    /// iceberg-rust's `ParquetWriter::parquet_to_data_file_builder`.
+    ///
+    /// # Panics
+    /// Panics when the batch cannot be written to Parquet or its Iceberg schema
+    /// or data file cannot be built.
+    fn parquet_reference_data_file(
         schema: &Arc<Schema>,
         batch: &RecordBatch,
-    ) -> (iceberg::spec::DataFile, iceberg::spec::DataFile) {
-        use std::collections::BTreeSet;
-
+    ) -> iceberg::spec::DataFile {
         use iceberg::writer::file_writer::ParquetWriter;
         use parquet::arrow::ArrowWriter;
         use parquet::file::properties::{EnabledStatistics, WriterProperties};
-
-        use super::iceberg_data_file;
 
         let mut parquet_bytes = Vec::new();
         let props = WriterProperties::builder()
@@ -1742,7 +1741,7 @@ mod tests {
         let parquet_meta = pw.close().expect("parquet close");
         let iceberg_schema =
             Arc::new(crate::tables::iceberg_schema_for(schema).expect("iceberg schema"));
-        let parquet_df = ParquetWriter::parquet_to_data_file_builder(
+        ParquetWriter::parquet_to_data_file_builder(
             iceberg_schema,
             Arc::new(parquet_meta),
             parquet_bytes.len(),
@@ -1751,7 +1750,18 @@ mod tests {
         )
         .expect("parquet data file builder")
         .build()
-        .expect("parquet data file");
+        .expect("parquet data file")
+    }
+
+    fn compare_vortex_and_parquet_data_file(
+        schema: &Arc<Schema>,
+        batch: &RecordBatch,
+    ) -> (iceberg::spec::DataFile, iceberg::spec::DataFile) {
+        use std::collections::BTreeSet;
+
+        use super::iceberg_data_file;
+
+        let parquet_df = parquet_reference_data_file(schema, batch);
 
         let vortex_bytes = write_sealed(batch, &[], DataTenantId::new_v7());
         let vortex_len = u64::try_from(vortex_bytes.len()).expect("len");
@@ -1943,21 +1953,39 @@ mod tests {
         );
     }
 
-    /// A `Chunked` column whose children are each a single-zone `Zoned` layout
-    /// with disjoint bounds has multiple independently prunable child ranges:
-    /// `VortexFileSizingSummary::needs_split_pruning` must return `true` and
-    /// production sizing must match `split_pruning_evaluation` (counting only
-    /// the surviving child), whereas a genuine single-zone file skips split
-    /// pruning on non-Bloom, non-Variant columns.
+    /// Schema of the `id` / `payload` sizing fixtures.
+    fn id_payload_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("payload", DataType::Utf8, false, 2),
+        ]))
+    }
+
+    /// Ten rows of `id = start..start + 10` with a constant 32-byte payload.
     ///
     /// # Panics
-    ///
-    /// Panics if writing/opening the Vortex fixture fails or if sizing diverges
-    /// from split pruning.
-    #[tokio::test]
-    async fn chunked_single_zone_children_require_split_pruning_and_match_split_evaluation() {
+    /// Panics when the batch does not match `schema`.
+    fn id_payload_batch(schema: &Arc<Schema>, start: i64) -> RecordBatch {
         use arrow::array::Int64Array;
-        use datafusion::logical_expr::{col, lit};
+
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(start..(start + 10))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    (0..10).map(|_| "p".repeat(32)),
+                )) as ArrayRef,
+            ],
+        )
+        .expect("batch")
+    }
+
+    /// Writes two 10-row chunks (`id` in `[0, 10)` and `[100, 110)`) as a
+    /// `Chunked` layout whose children are each a single-zone `Zoned` layout.
+    ///
+    /// # Panics
+    /// Panics when the chunks cannot be imported or the file cannot be written.
+    async fn write_chunked_single_zone_file(schema: &Arc<Schema>) -> Vec<u8> {
         use vortex::VortexSessionDefault as _;
         use vortex::array::IntoArray as _;
         use vortex::array::arrays::ChunkedArray;
@@ -1970,30 +1998,15 @@ mod tests {
         use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
         use vortex::session::VortexSession;
 
-        let schema = Arc::new(Schema::new(vec![
-            field_with_id("id", DataType::Int64, false, 1),
-            field_with_id("payload", DataType::Utf8, false, 2),
-        ]));
-        let make_batch = |start: i64| -> RecordBatch {
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from_iter_values(start..(start + 10))) as ArrayRef,
-                    Arc::new(StringArray::from_iter_values(
-                        (0..10).map(|_| "p".repeat(32)),
-                    )) as ArrayRef,
-                ],
-            )
-            .expect("batch")
-        };
+        let make_batch = |start: i64| id_payload_batch(schema, start);
         let session = VortexSession::default();
         let chunk0 = session
             .arrow()
-            .from_arrow_record_batch(make_batch(0), &schema)
+            .from_arrow_record_batch(make_batch(0), schema)
             .expect("chunk0");
         let chunk1 = session
             .arrow()
-            .from_arrow_record_batch(make_batch(100), &schema)
+            .from_arrow_record_batch(make_batch(100), schema)
             .expect("chunk1");
         let dtype = chunk0.dtype().clone();
         let chunked = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)
@@ -2020,6 +2033,27 @@ mod tests {
             .write(&mut bytes, chunked.to_array_stream())
             .await
             .expect("write chunked single-zone file");
+        bytes
+    }
+
+    /// A `Chunked` column whose children are each a single-zone `Zoned` layout
+    /// with disjoint bounds has multiple independently prunable child ranges:
+    /// `VortexFileSizingSummary::needs_split_pruning` must return `true` and
+    /// production sizing must match `split_pruning_evaluation` (counting only
+    /// the surviving child), whereas a genuine single-zone file skips split
+    /// pruning on non-Bloom, non-Variant columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if writing/opening the Vortex fixture fails or if sizing diverges
+    /// from split pruning.
+    #[tokio::test]
+    async fn chunked_single_zone_children_require_split_pruning_and_match_split_evaluation() {
+        use datafusion::logical_expr::{col, lit};
+
+        let schema = id_payload_schema();
+        let make_batch = |start: i64| id_payload_batch(&schema, start);
+        let bytes = write_chunked_single_zone_file(&schema).await;
         let on_disk = u64::try_from(bytes.len()).expect("len");
         let file = open(bytes);
 
@@ -2159,48 +2193,60 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn visit_and_count_zoned_spans_multi_chunk_bloom_and_rejection() {
+    /// Schema of the `id` / `tag` zoned-span fixtures.
+    fn id_tag_schema() -> Arc<Schema> {
+        Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("tag", DataType::Utf8, false, 2),
+        ]))
+    }
+
+    /// `len` rows of `id = start..start + len` with `tag = "v{id}"`.
+    ///
+    /// # Panics
+    /// Panics when the batch does not match `schema`.
+    fn id_tag_batch(schema: &Arc<Schema>, start: i64, len: i64) -> RecordBatch {
         use arrow::array::Int64Array;
-        use vortex::VortexSessionDefault as _;
+
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(start..(start + len))) as ArrayRef,
+                Arc::new(StringArray::from_iter_values(
+                    (start..(start + len)).map(|i| format!("v{i}")),
+                )) as ArrayRef,
+            ],
+        )
+        .expect("batch")
+    }
+
+    /// Writes a `Chunked(Zoned, Zoned)` file of two unequal chunks (12 rows
+    /// from `id = 0`, 7 rows from `id = 100`), each a single 1,024-row zone.
+    ///
+    /// # Panics
+    /// Panics when the chunks cannot be imported or the file cannot be written.
+    async fn write_multi_chunk_zoned_file(
+        session: &vortex::session::VortexSession,
+        schema: &Arc<Schema>,
+    ) -> Vec<u8> {
         use vortex::array::IntoArray as _;
         use vortex::array::arrays::ChunkedArray;
         use vortex::arrow::ArrowSessionExt as _;
         use vortex::file::WriteOptionsSessionExt as _;
-        use vortex::layout::layouts::chunked::ChunkedLayout;
+        use vortex::layout::LayoutStrategy;
         use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
         use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
         use vortex::layout::layouts::table::TableStrategy;
         use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
-        use vortex::layout::{LayoutStrategy, layout_children};
-        use vortex::session::VortexSession;
 
-        let schema = Arc::new(Schema::new(vec![
-            field_with_id("id", DataType::Int64, false, 1),
-            field_with_id("tag", DataType::Utf8, false, 2),
-        ]));
-        let make_batch = |start: i64, len: i64| -> RecordBatch {
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(Int64Array::from_iter_values(start..(start + len))) as ArrayRef,
-                    Arc::new(StringArray::from_iter_values(
-                        (start..(start + len)).map(|i| format!("v{i}")),
-                    )) as ArrayRef,
-                ],
-            )
-            .expect("batch")
-        };
-
-        // 1. Multi-chunk `Chunked(Zoned, Zoned)` with unequal chunk sizes.
-        let session = VortexSession::default();
+        let make_batch = |start: i64, len: i64| id_tag_batch(schema, start, len);
         let chunk0 = session
             .arrow()
-            .from_arrow_record_batch(make_batch(0, 12), &schema)
+            .from_arrow_record_batch(make_batch(0, 12), schema)
             .expect("chunk0");
         let chunk1 = session
             .arrow()
-            .from_arrow_record_batch(make_batch(100, 7), &schema)
+            .from_arrow_record_batch(make_batch(100, 7), schema)
             .expect("chunk1");
         let dtype = chunk0.dtype().clone();
         let chunked = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)
@@ -2224,6 +2270,26 @@ mod tests {
             .write(&mut bytes, chunked.to_array_stream())
             .await
             .expect("write multi-chunk zoned file");
+        bytes
+    }
+
+    #[tokio::test]
+    async fn visit_and_count_zoned_spans_multi_chunk_bloom_and_rejection() {
+        use vortex::VortexSessionDefault as _;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::file::WriteOptionsSessionExt as _;
+        use vortex::layout::layouts::chunked::ChunkedLayout;
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        use vortex::layout::layouts::table::TableStrategy;
+        use vortex::layout::{LayoutStrategy, layout_children};
+        use vortex::session::VortexSession;
+
+        let schema = id_tag_schema();
+        let make_batch = |start: i64, len: i64| id_tag_batch(&schema, start, len);
+
+        // 1. Multi-chunk `Chunked(Zoned, Zoned)` with unequal chunk sizes.
+        let session = VortexSession::default();
+        let bytes = write_multi_chunk_zoned_file(&session, &schema).await;
         let multi_file = open(bytes);
         let id_col = multi_file
             .footer()

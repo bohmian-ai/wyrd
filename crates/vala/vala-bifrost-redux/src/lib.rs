@@ -19,16 +19,20 @@ pub mod forge;
 pub mod gate;
 pub mod maintenance;
 pub mod namespaces;
+#[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub mod oracle;
 mod otlp_contract;
 pub mod parquet;
 pub(crate) mod profile;
+#[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub mod resources;
 pub mod scan_sizing;
 pub mod schema;
 pub mod scribe;
+#[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub mod storage;
 pub mod tables;
+#[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub mod vortex;
 pub use crate::oracle::vortex_engine::{dict_eval, german_str, morsel};
 

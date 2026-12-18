@@ -424,14 +424,7 @@ impl Candidates {
             } else {
                 let id = u32::try_from(picks.len())
                     .map_err(|_| invalid_search("merged candidate count exceeds u32"))?;
-                index.ensure(
-                    picks.len(),
-                    |existing| {
-                        let e = picks[existing as usize].entry(&self, &other);
-                        pair_hash(&e.trace_id, e.span_id)
-                    },
-                    text,
-                )?;
+                index.ensure(picks.len(), text)?;
                 picks.push(
                     MergePick {
                         side: SourceSide::Left,
@@ -462,14 +455,7 @@ impl Candidates {
             } else {
                 let id = u32::try_from(picks.len())
                     .map_err(|_| invalid_search("merged candidate count exceeds u32"))?;
-                index.ensure(
-                    picks.len(),
-                    |existing| {
-                        let e = picks[existing as usize].entry(&self, &other);
-                        pair_hash(&e.trace_id, e.span_id)
-                    },
-                    text,
-                )?;
+                index.ensure(picks.len(), text)?;
                 picks.push(
                     MergePick {
                         side: SourceSide::Right,
@@ -832,7 +818,6 @@ struct ArenaInterner {
     /// Byte spans `(start, end)` inside `arena` for each distinct text slot (`0..n`).
     text_spans: Charged<(usize, usize)>,
     /// Precomputed byte hashes parallel to `text_spans`.
-    text_hashes: Charged<u64>,
     /// Open-addressing hash index over `text_spans`.
     text_index: SlotTable,
 }
@@ -843,7 +828,6 @@ impl ArenaInterner {
         Self {
             arena: Charged::new(work, ChargeKind::Scratch),
             text_spans: Charged::new(work, ChargeKind::Scratch),
-            text_hashes: Charged::new(work, ChargeKind::Scratch),
             text_index: SlotTable::new(work),
         }
     }
@@ -863,24 +847,18 @@ impl ArenaInterner {
     fn intern_text(&mut self, text: &str, work: &mut TextWork) -> Result<u32, SearchError> {
         let hash = bytes_hash(text.as_bytes());
         if let Some(existing) = self.text_index.find(hash, |id| {
-            let idx = id as usize;
-            let (s, e) = self.text_spans[idx];
-            self.text_hashes[idx] == hash && &self.arena[s..e] == text.as_bytes()
+            let (s, e) = self.text_spans[id as usize];
+            &self.arena[s..e] == text.as_bytes()
         }) {
             return Ok(existing);
         }
         let slot = u32::try_from(self.text_spans.len())
             .map_err(|_| invalid_search("distinct text count exceeds u32"))?;
-        self.text_index.ensure(
-            self.text_spans.len(),
-            |id| self.text_hashes[id as usize],
-            work,
-        )?;
+        self.text_index.ensure(self.text_spans.len(), work)?;
         let start = self.arena.len();
         self.arena.extend_from_slice(text.as_bytes(), work)?;
         let end = self.arena.len();
         self.text_spans.push((start, end), work)?;
-        self.text_hashes.push(hash, work)?;
         self.text_index.insert(hash, slot);
         Ok(slot)
     }
@@ -1194,10 +1172,22 @@ impl<'a> SpanIds<'a> {
     }
 }
 
-/// Open-addressing hash table storing `u32` ids in a [`Charged`] buffer.
+/// One occupied or empty entry inside [`SlotTable`].
+#[derive(Clone, Copy)]
+struct SlotEntry {
+    /// Full 64-bit hash stored to rehash on table growth without external parallel vectors.
+    hash: u64,
+    /// Caller-assigned `u32` slot identifier, or [`EMPTY`] when unoccupied.
+    id: u32,
+}
+
+/// Sentinel entry marking an unoccupied probe slot in [`SlotTable`].
+const EMPTY_ENTRY: SlotEntry = SlotEntry { hash: 0, id: EMPTY };
+
+/// Open-addressing hash table storing `(hash, u32)` entries in a [`Charged`] buffer.
 pub(super) struct SlotTable {
-    /// Power-of-two probe slots; `EMPTY` marks unoccupied slots.
-    slots: Charged<u32>,
+    /// Power-of-two probe slots; [`EMPTY_ENTRY`] marks unoccupied slots.
+    slots: Charged<SlotEntry>,
 }
 
 impl SlotTable {
@@ -1208,7 +1198,8 @@ impl SlotTable {
         }
     }
 
-    /// Ensures room for one more entry beside `existing` entries `0..existing` at <=50% load.
+    /// Ensures room for one more entry beside `existing` entries at <=50% load, rehashing stored
+    /// entry hashes directly.
     ///
     /// # Errors
     ///
@@ -1217,7 +1208,6 @@ impl SlotTable {
     pub(super) fn ensure(
         &mut self,
         existing: usize,
-        hash_of: impl Fn(u32) -> u64,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let wanted = existing
@@ -1236,31 +1226,34 @@ impl SlotTable {
                 detail: "lookup table power-of-two size overflows usize".to_owned(),
             })?;
         let mut table = Charged::with_capacity(size, work, ChargeKind::Scratch)?;
-        table.extend_filled(size, EMPTY, work)?;
+        table.extend_filled(size, EMPTY_ENTRY, work)?;
         let mut grown = Self { slots: table };
-        for id in 0..existing {
-            let id = u32::try_from(id).map_err(|_| invalid_search("lookup id exceeds u32"))?;
-            grown.insert(hash_of(id), id);
+        for entry in self.slots.iter().copied() {
+            if entry.id != EMPTY {
+                grown.insert(entry.hash, entry.id);
+            }
         }
         *self = grown;
         Ok(())
     }
 
-    /// Finds the first id in the probe chain of `hash` satisfying `matches`.
+    /// Finds the first id in the probe chain of `hash` whose stored hash equals `hash` and
+    /// whose id satisfies `matches`.
     pub(super) fn find(&self, hash: u64, mut matches: impl FnMut(u32) -> bool) -> Option<u32> {
         self.probe(hash)
             .map(|slot| self.slots[slot])
-            .find(|id| matches(*id))
+            .find(|entry| entry.hash == hash && matches(entry.id))
+            .map(|entry| entry.id)
     }
 
-    /// Inserts `id` at the end of `hash`'s probe chain; [`Self::ensure`] must precede it.
+    /// Inserts `(hash, id)` at the end of `hash`'s probe chain; [`Self::ensure`] must precede it.
     pub(super) fn insert(&mut self, hash: u64, id: u32) {
         if self.slots.is_empty() {
             return;
         }
         let mask = self.slots.len() - 1;
         let slot = (home(hash, mask) + self.probe(hash).count()) & mask;
-        self.slots[slot] = id;
+        self.slots[slot] = SlotEntry { hash, id };
     }
 
     /// Iterates occupied slots in the probe chain of `hash`.
@@ -1268,7 +1261,7 @@ impl SlotTable {
         let mask = self.slots.len().wrapping_sub(1);
         let start = (!self.slots.is_empty()).then(|| home(hash, mask));
         std::iter::successors(start, move |slot| Some((slot + 1) & mask))
-            .take_while(|slot| self.slots[*slot] != EMPTY)
+            .take_while(|slot| self.slots[*slot].id != EMPTY)
     }
 }
 
@@ -1276,8 +1269,6 @@ impl SlotTable {
 pub(super) struct DistinctTexts<'a> {
     /// Borrowed distinct strings, passed directly to [`PreparedText::bind_strs`].
     values: Charged<&'a str>,
-    /// Precomputed byte hashes parallel to `values`.
-    hashes: Charged<u64>,
     /// Open-addressing index over `0..values.len()`.
     index: SlotTable,
 }
@@ -1287,13 +1278,12 @@ impl<'a> DistinctTexts<'a> {
     pub(super) fn new(work: &TextWork) -> Self {
         Self {
             values: Charged::new(work, ChargeKind::Scratch),
-            hashes: Charged::new(work, ChargeKind::Scratch),
             index: SlotTable::new(work),
         }
     }
 
-    /// Returns the existing or newly assigned slot id for `text`, verifying hash
-    /// collisions by exact UTF-8 byte equality.
+    /// Returns the existing or newly assigned slot id for `text`, checked by stored hash and
+    /// exact UTF-8 byte equality.
     ///
     /// # Errors
     ///
@@ -1306,17 +1296,14 @@ impl<'a> DistinctTexts<'a> {
     ) -> Result<u32, SearchError> {
         let hash = bytes_hash(text.as_bytes());
         if let Some(existing) = self.index.find(hash, |id| {
-            let idx = id as usize;
-            self.hashes[idx] == hash && self.values[idx].as_bytes() == text.as_bytes()
+            self.values[id as usize].as_bytes() == text.as_bytes()
         }) {
             return Ok(existing);
         }
         let slot = u32::try_from(self.values.len())
             .map_err(|_| invalid_search("distinct text count exceeds u32"))?;
-        self.index
-            .ensure(self.values.len(), |id| self.hashes[id as usize], work)?;
+        self.index.ensure(self.values.len(), work)?;
         self.values.push(text, work)?;
-        self.hashes.push(hash, work)?;
         self.index.insert(hash, slot);
         Ok(slot)
     }
@@ -1406,14 +1393,7 @@ fn reduce_matches<'a>(
         } else {
             let id = u32::try_from(winners.len())
                 .map_err(|_| invalid_search("winner count exceeds u32"))?;
-            winner_index.ensure(
-                winners.len(),
-                |existing| {
-                    let w = &winners[existing as usize];
-                    pair_hash(&w.trace_id, w.span_id)
-                },
-                text,
-            )?;
+            winner_index.ensure(winners.len(), text)?;
             winners.push(candidate, text)?;
             winner_index.insert(hash, id);
         }

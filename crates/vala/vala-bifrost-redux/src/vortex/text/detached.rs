@@ -499,7 +499,7 @@ impl<'a> ReopenedTextIndex<'a> {
             self.header.length_width(),
             self.header.max_doc_length(),
         )?;
-        lengths.read(slot, self.nulls.is_null(slot), work)
+        lengths.read(slot, self.nulls.is_null(slot)?, work)
     }
 
     /// Evaluates `query` sparsely over matching slots of this detached index,
@@ -595,7 +595,7 @@ impl<'a> ReopenedTextIndex<'a> {
                 at += 1;
             }
             let row_refs = &refs[start..at];
-            if self.nulls.is_null(row) {
+            if self.nulls.is_null(row)? {
                 debug_assert!(row_refs.is_empty());
                 continue;
             }
@@ -776,7 +776,7 @@ impl<'a> ReopenedTextIndex<'a> {
                 at += 1;
             }
             let row_refs = &refs[start..at];
-            if self.nulls.is_null(row) {
+            if self.nulls.is_null(row)? {
                 debug_assert!(row_refs.is_empty());
                 if let Some(ans) = answer.as_deref_mut() {
                     ans.push_null(work)?;
@@ -1119,8 +1119,13 @@ impl<'a> DetachedCursor<'a> {
             room = work.room(WorkUnit::Postings);
         }
         if self.block_remaining == 0 {
-            let payload =
-                decode_ids_block(self.slice, &mut self.byte_pos, self.term_id, self.block_idx)?;
+            let payload = decode_ids_block(
+                self.slice,
+                &mut self.byte_pos,
+                self.term_id,
+                self.block_idx,
+                work,
+            )?;
             self.block_slice = payload;
             self.block_pos = 0;
             let block_limit = coordinate(BLOCK, "posting block")?;
@@ -1138,7 +1143,7 @@ impl<'a> DetachedCursor<'a> {
             }
             .filter(|&row| row < self.row_count)
             .ok_or_else(|| SearchError::corrupt("detached posting row is out of order or range"))?;
-            if self.nulls.is_null(row) {
+            if self.nulls.is_null(row)? {
                 return Err(SearchError::corrupt(format!(
                     "detached posting references null row {row}"
                 )));

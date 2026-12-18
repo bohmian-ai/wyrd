@@ -459,7 +459,6 @@ fn case5_a1_parity_and_a2_rank_filter_excerpt_parity() {
                 .role_str(o.role_base, o.role_count, o.role_id, &mut twork)
                 .unwrap()
                 .as_str()
-                .unwrap()
                 .map(str::to_owned);
             OccKey {
                 row: o.row,

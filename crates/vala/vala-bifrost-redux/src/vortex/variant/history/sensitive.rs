@@ -12,11 +12,11 @@
 //!   malformed JSON (whole field produces zero hits), and non-UTF-8 binary values.
 
 use super::binding::{HistoryBinding, SensitiveField};
-use super::json::{Cursor, JsonErr, JsonScratch, Unescape};
+use super::json::{Cursor, JsonErr, JsonScratch};
 use super::plan::{TextRef, resolve_path};
 use super::search::{Field, PartKind};
 use super::variant::{Container, Metadata, binary, string, value_len};
-use crate::vortex::text::{ChargeKind, Charged, SearchError, TextWork, WorkUnit};
+use crate::vortex::text::{ChargeKind, Charged, ChargedString, SearchError, TextWork, WorkUnit};
 
 /// Provenance key inside an object frame so out-of-order JSON `"type"` filters stay exact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,9 +71,11 @@ enum JsonFrame {
         index: usize,
         /// Top-level array directly at JSON root.
         is_root: bool,
-        /// Array inside a `ToolResponse` `"response"` field (increments `text_ordinal`).
+        /// Array that defines part boundaries (`is_root` or `"parts"`).
+        is_part_list: bool,
+        /// Array inside a `ToolResponse` `"response"` field (marks `SourceKey::Response`).
         is_response_list: bool,
-        /// Enclosing part ordinal when `is_response_list` or nested inside a part.
+        /// Enclosing part ordinal preserved across non-part-list nested arrays.
         fixed_part: usize,
         /// Override part kind inherited from enclosing object/field.
         kind: PartKind,
@@ -189,8 +191,8 @@ pub(super) struct SensitiveScratch {
     native_frames: Charged<NativeFrame>,
     /// Staged occurrences pending whole-field validation.
     occs: Charged<StagedOcc>,
-    /// Contiguous UTF-8 arena backing staged roles and texts.
-    arena: Charged<u8>,
+    /// Contiguous validated UTF-8 arena backing staged roles and texts without revalidation.
+    arena: ChargedString,
     /// Scratch buffer for decoding key/type names when escaped.
     key_tmp: Charged<u8>,
 }
@@ -203,7 +205,7 @@ impl SensitiveScratch {
             json_frames: Charged::new(work, ChargeKind::Scratch),
             native_frames: Charged::new(work, ChargeKind::Scratch),
             occs: Charged::new(work, ChargeKind::Scratch),
-            arena: Charged::new(work, ChargeKind::Scratch),
+            arena: ChargedString::new(work, ChargeKind::Scratch),
             key_tmp: Charged::new(work, ChargeKind::Scratch),
         }
     }
@@ -218,12 +220,13 @@ impl SensitiveScratch {
         self.key_tmp.clear();
     }
 
-    /// Pushes UTF-8 string bytes (unescaping JSON if needed) into `arena` and returns the span.
+    /// Pushes validated UTF-8 JSON string bytes (unescaping raw consumed bytes in bounded chunks
+    /// when needed) into `arena`.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Resource`] on growth refusal or [`SearchError::Invalid`] if invalid
-    /// UTF-8 results.
+    /// Returns [`SearchError::Resource`] on growth refusal, [`SearchError::Invalid`] if invalid
+    /// UTF-8 results, or interruptions observed during chunked unescaping/validation.
     fn push_json_str(
         &mut self,
         bytes: &[u8],
@@ -233,39 +236,49 @@ impl SensitiveScratch {
         let raw = &bytes[text.range()];
         let start = self.arena.len();
         if text.escaped {
-            self.arena.reserve(raw.len(), work)?;
-            for b in Unescape::new(raw) {
-                self.arena.push(b, work)?;
-            }
-        } else {
-            self.arena.extend_from_slice(raw, work)?;
+            unescape_raw_metered(
+                raw,
+                work,
+                |chunk, work| self.arena.push_str(chunk, work),
+                || SearchError::Invalid {
+                    detail: "sensitive JSON text is not valid UTF-8".to_owned(),
+                },
+            )?;
+        } else if !push_utf8_chunks(raw, &mut self.arena, work)? {
+            return Err(SearchError::Invalid {
+                detail: "sensitive JSON text is not valid UTF-8".to_owned(),
+            });
         }
-        std::str::from_utf8(&self.arena[start..]).map_err(|_| SearchError::Invalid {
-            detail: "sensitive JSON text is not valid UTF-8".to_owned(),
-        })?;
         Ok((start, self.arena.len()))
     }
 
-    /// Pushes validated raw UTF-8 bytes into `arena` and returns the span.
+    /// Validates `bytes` as UTF-8 in bounded chunks and appends them to `arena`, returning `None`
+    /// if invalid UTF-8 is encountered.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Resource`] on growth refusal or interruption observed during sizing.
-    fn push_utf8(
+    /// Returns [`SearchError::Resource`] on growth refusal or interruption observed during sizing
+    /// or chunked UTF-8 metering.
+    fn push_validated_utf8(
         &mut self,
         bytes: &[u8],
         work: &mut TextWork,
-    ) -> Result<(usize, usize), SearchError> {
+    ) -> Result<Option<(usize, usize)>, SearchError> {
         let start = self.arena.len();
-        self.arena.extend_from_slice(bytes, work)?;
-        Ok((start, self.arena.len()))
+        if !push_utf8_chunks(bytes, &mut self.arena, work)? {
+            self.arena.truncate(start);
+            return Ok(None);
+        }
+        Ok(Some((start, self.arena.len())))
     }
 
-    /// Copies JSON key/type bytes (unescaped when needed) into `key_tmp` for exact comparisons.
+    /// Copies JSON key/type bytes (unescaped with exact raw input metering when needed) into
+    /// `key_tmp`.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Resource`] on growth refusal or interruption observed during sizing.
+    /// Returns [`SearchError::Resource`] on growth refusal, [`SearchError::Invalid`] on invalid
+    /// UTF-8, or interruption observed during raw escape decoding.
     fn decode_json_key(
         &mut self,
         bytes: &[u8],
@@ -275,10 +288,14 @@ impl SensitiveScratch {
         self.key_tmp.clear();
         let raw = &bytes[text.range()];
         if text.escaped {
-            self.key_tmp.reserve(raw.len(), work)?;
-            for b in Unescape::new(raw) {
-                self.key_tmp.push(b, work)?;
-            }
+            unescape_raw_metered(
+                raw,
+                work,
+                |chunk, work| self.key_tmp.extend_from_slice(chunk.as_bytes(), work),
+                || SearchError::Invalid {
+                    detail: "sensitive JSON key is not valid UTF-8".to_owned(),
+                },
+            )?;
         } else {
             self.key_tmp.extend_from_slice(raw, work)?;
         }
@@ -311,30 +328,151 @@ impl JsonScratch for MeteredSkip<'_> {
         self.stack.truncate(len);
     }
 
+    fn input_room(&mut self, min_bytes: usize) -> Result<usize, JsonErr> {
+        self.work.input_room(min_bytes).map_err(JsonErr::Search)
+    }
+
     fn meter_bytes(&mut self, bytes: usize) -> Result<(), JsonErr> {
         meter_input_bytes(self.work, bytes).map_err(JsonErr::Search)
     }
 }
 
-/// Advances [`WorkUnit::InputBytes`] in chunks never exceeding `WorkUnit::InputBytes.limit()`.
+/// Parses 4 hex digits from `raw[..4]`, mirroring parser-validated JSON `\uXXXX`.
+fn parse_hex4(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .filter_map(|digit| char::from(*digit).to_digit(16))
+        .fold(0, |unit, digit| unit * 16 + digit)
+}
+
+/// Validates one UTF-8 prefix slice from `bytes[at..scan_end]`, handling scalars straddling
+/// `scan_end` when `allow_straddle` is true.
+pub(super) fn next_utf8_chunk(
+    bytes: &[u8],
+    at: usize,
+    scan_end: usize,
+    allow_straddle: bool,
+) -> Option<&str> {
+    match std::str::from_utf8(&bytes[at..scan_end]) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            if err.error_len().is_some() || !allow_straddle {
+                return None;
+            }
+            if err.valid_up_to() > 0 {
+                std::str::from_utf8(&bytes[at..at + err.valid_up_to()]).ok()
+            } else {
+                for width in 2..=4 {
+                    if at + width <= bytes.len()
+                        && let Ok(s) = std::str::from_utf8(&bytes[at..at + width])
+                    {
+                        return Some(s);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Unescapes parser-validated JSON string bytes `raw` in bounded `<= 4 KiB` /
+/// `input_room(12)` chunks, metering **exact raw consumed input bytes** (not
+/// shorter decoded output) and validating literal UTF-8 segments once inline.
+///
+/// # Errors
+///
+/// Propagates `SearchError::Resource` from `push_str`,
+/// `SearchError::Cancelled`/`SearchError::Deadline` from [`WorkUnit::InputBytes`],
+/// and `invalid_utf8()` when literal bytes contain malformed UTF-8.
+fn unescape_raw_metered(
+    raw: &[u8],
+    work: &mut TextWork,
+    mut push_str: impl FnMut(&str, &mut TextWork) -> Result<(), SearchError>,
+    invalid_utf8: impl FnOnce() -> SearchError,
+) -> Result<(), SearchError> {
+    let mut at = 0usize;
+    let mut since = 0usize;
+    let mut cap = work.input_room(12)?.min(4_096);
+    while at < raw.len() {
+        if since + 12 > cap && since > 0 {
+            work.advance(WorkUnit::InputBytes, since)?;
+            since = 0;
+            cap = work.input_room(12)?.min(4_096);
+        }
+        if raw[at] == b'\\' {
+            let Some(&kind) = raw.get(at + 1) else {
+                since += 1;
+                break;
+            };
+            let (ch, consumed) = match kind {
+                b'b' => ('\x08', 2),
+                b'f' => ('\x0c', 2),
+                b'n' => ('\n', 2),
+                b'r' => ('\r', 2),
+                b't' => ('\t', 2),
+                b'u' => {
+                    let hex1 = &raw[at + 2..(at + 6).min(raw.len())];
+                    let mut consumed = 2 + hex1.len();
+                    let mut unit = parse_hex4(hex1);
+                    if (0xd800..=0xdbff).contains(&unit)
+                        && raw.get(at + consumed..at + consumed + 2) == Some(b"\\u")
+                    {
+                        let hex2_lo = at + consumed + 2;
+                        if let Some(hex2) = raw.get(hex2_lo..hex2_lo + 4)
+                            && hex2.iter().all(u8::is_ascii_hexdigit)
+                        {
+                            let low = parse_hex4(hex2);
+                            if (0xdc00..=0xdfff).contains(&low) {
+                                consumed += 6;
+                                unit = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+                            }
+                        }
+                    }
+                    (
+                        char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER),
+                        consumed,
+                    )
+                }
+                other => (char::from(other), 2),
+            };
+            let mut buf = [0_u8; 4];
+            push_str(ch.encode_utf8(&mut buf), work)?;
+            at += consumed;
+            since += consumed;
+            continue;
+        }
+
+        let avail = cap.saturating_sub(since).max(4);
+        let limit = (at + avail).min(raw.len());
+        let mut scan_end = at;
+        while scan_end < limit && raw[scan_end] != b'\\' {
+            scan_end += 1;
+        }
+        let allow_straddle = scan_end < raw.len() && raw[scan_end] != b'\\';
+        let Some(chunk_str) = next_utf8_chunk(raw, at, scan_end, allow_straddle) else {
+            return Err(invalid_utf8());
+        };
+        push_str(chunk_str, work)?;
+        at += chunk_str.len();
+        since += chunk_str.len();
+    }
+    if since > 0 {
+        work.advance(WorkUnit::InputBytes, since)?;
+    }
+    Ok(())
+}
+
+/// Advances [`WorkUnit::InputBytes`] in chunks never exceeding remaining room or `WorkUnit::InputBytes.limit()`.
 ///
 /// # Errors
 ///
 /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] if interrupted across chunks.
 pub(super) fn meter_input_bytes(work: &mut TextWork, mut bytes: usize) -> Result<(), SearchError> {
     while bytes > 0 {
-        let room = work.room(WorkUnit::InputBytes);
-        if room == 0 {
-            work.check()?;
-            let after = work.room(WorkUnit::InputBytes).max(1);
-            let step = bytes.min(after);
-            work.advance(WorkUnit::InputBytes, step)?;
-            bytes -= step;
-        } else {
-            let step = bytes.min(room);
-            work.advance(WorkUnit::InputBytes, step)?;
-            bytes -= step;
-        }
+        let room = work.input_room(1)?.min(4_096);
+        let step = bytes.min(room);
+        work.advance(WorkUnit::InputBytes, step)?;
+        bytes -= step;
     }
     Ok(())
 }
@@ -455,109 +593,67 @@ fn classify_source_key(key: &[u8]) -> SourceKey {
     }
 }
 
-/// Resolves `path` in `(metadata, value)` and invokes `emit` for every validated sensitive
-/// occurrence of `field` in deterministic source order.
-///
-/// Whole malformed JSON payloads or non-UTF-8 binary blobs yield zero inferred hits without error;
-/// resource refusals, cancellation, and deadline expiry propagate immediately.
-///
 /// Validates `bytes` as UTF-8 incrementally in `<= work.input_room(4)?.min(4096)`-byte chunks
-/// without any trailing whole-buffer UTF-8 re-scan, metering [`WorkUnit::InputBytes`] on each
-/// chunk before scanning further.
+/// and invokes `emit_str` on each validated `&str` chunk plus its byte base offset, metering
+/// [`WorkUnit::InputBytes`].
 ///
 /// # Errors
 ///
-/// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] if interrupted across chunks.
-fn validate_utf8_metered(bytes: &[u8], work: &mut TextWork) -> Result<bool, SearchError> {
+/// Propagates [`SearchError`] from `emit_str` or interruption checks.
+fn visit_utf8_chunks(
+    bytes: &[u8],
+    work: &mut TextWork,
+    mut emit_str: impl FnMut(usize, &str, &mut TextWork) -> Result<(), SearchError>,
+) -> Result<bool, SearchError> {
     let mut at = 0_usize;
     while at < bytes.len() {
         let room = work.input_room(4)?.min(4096);
         let end = (at + room).min(bytes.len());
-        let valid_end = match std::str::from_utf8(&bytes[at..end]) {
-            Ok(_) => end,
-            Err(err) => {
-                if err.error_len().is_some() || end == bytes.len() {
-                    return Ok(false);
-                }
-                if err.valid_up_to() > 0 {
-                    // Advance up to the straddling boundary so the next iteration calls
-                    // `work.input_room(4)` and validates the full multi-byte scalar within room.
-                    at + err.valid_up_to()
-                } else {
-                    let mut width = 2_usize;
-                    while width <= 4 {
-                        if at + width <= bytes.len()
-                            && std::str::from_utf8(&bytes[at..at + width]).is_ok()
-                        {
-                            break;
-                        }
-                        width += 1;
-                    }
-                    if width > 4 || at + width > bytes.len() {
-                        return Ok(false);
-                    }
-                    at + width
-                }
-            }
+        let Some(chunk_str) = next_utf8_chunk(bytes, at, end, end < bytes.len()) else {
+            return Ok(false);
         };
-        meter_input_bytes(work, valid_end - at)?;
-        at = valid_end;
+        emit_str(at, chunk_str, work)?;
+        meter_input_bytes(work, chunk_str.len())?;
+        at += chunk_str.len();
     }
     Ok(true)
 }
 
-/// Counts leading Unicode whitespace bytes in validated UTF-8 `bytes` incrementally in
-/// `<= work.input_room(4)?.min(4096)` chunks, metering [`WorkUnit::InputBytes`] across each chunk.
+/// Validates `bytes` as UTF-8 in bounded chunks and pushes each validated `&str` slice directly
+/// into `out`.
+///
+/// # Errors
+///
+/// Propagates growth refusal or work interruption errors.
+fn push_utf8_chunks(
+    bytes: &[u8],
+    out: &mut ChargedString,
+    work: &mut TextWork,
+) -> Result<bool, SearchError> {
+    visit_utf8_chunks(bytes, work, |_at, chunk, work| out.push_str(chunk, work))
+}
+
+/// Validates `bytes` as UTF-8 and finds the byte offset of the first non-whitespace scalar in one
+/// bounded chunked pass using [`visit_utf8_chunks`], returning `Ok(None)` if invalid UTF-8 is
+/// encountered.
 ///
 /// # Errors
 ///
 /// Returns [`SearchError::Cancelled`] or [`SearchError::Deadline`] if interrupted across chunks.
-///
-/// # Panics
-///
-/// Never panics: `bytes` was verified UTF-8 by [`validate_utf8_metered`] and slice boundaries are
-/// split only at validated UTF-8 scalar boundaries.
-fn trim_start_metered(bytes: &[u8], work: &mut TextWork) -> Result<usize, SearchError> {
-    let mut at = 0_usize;
-    while at < bytes.len() {
-        let room = work.input_room(4)?.min(4096);
-        let end = (at + room).min(bytes.len());
-        let chunk_str = match std::str::from_utf8(&bytes[at..end]) {
-            Ok(s) => s,
-            Err(err) => {
-                if err.valid_up_to() > 0 {
-                    std::str::from_utf8(&bytes[at..at + err.valid_up_to()])
-                        .expect("prefix up to valid_up_to is valid UTF-8")
-                } else {
-                    let mut width = 2_usize;
-                    while width <= 4 {
-                        if at + width <= bytes.len()
-                            && std::str::from_utf8(&bytes[at..at + width]).is_ok()
-                        {
-                            break;
-                        }
-                        width += 1;
-                    }
-                    if width > 4 || at + width > bytes.len() {
-                        return Ok(at);
-                    }
-                    std::str::from_utf8(&bytes[at..at + width])
-                        .expect("validated single UTF-8 scalar")
-                }
-            }
-        };
-        for (rel, ch) in chunk_str.char_indices() {
-            if !ch.is_whitespace() {
-                if rel > 0 {
-                    meter_input_bytes(work, rel)?;
-                }
-                return Ok(at + rel);
-            }
+fn validate_utf8_and_trim_start(
+    bytes: &[u8],
+    work: &mut TextWork,
+) -> Result<Option<usize>, SearchError> {
+    let mut first_non_ws: Option<usize> = None;
+    let valid = visit_utf8_chunks(bytes, work, |at, chunk, _work| {
+        if first_non_ws.is_none()
+            && let Some((rel, _)) = chunk.char_indices().find(|&(_, ch)| !ch.is_whitespace())
+        {
+            first_non_ws = Some(at + rel);
         }
-        meter_input_bytes(work, chunk_str.len())?;
-        at += chunk_str.len();
-    }
-    Ok(bytes.len())
+        Ok(())
+    })?;
+    Ok(valid.then(|| first_non_ws.unwrap_or(bytes.len())))
 }
 
 /// Extracts all eligible occurrences from the bound `path` inside `(metadata, value)` and invokes
@@ -592,27 +688,15 @@ pub(super) fn extract_field_occurrences(
     let raw_slice = &value[range];
     let base_kind = default_kind_for(field);
 
-    if let Some(str_range) = string(raw_slice) {
+    if let Some(str_range) = string(raw_slice).or_else(|| binary(raw_slice)) {
         let bytes = &raw_slice[str_range.clone()];
-        if !validate_utf8_metered(bytes, work)? {
+        let Some(leading_bytes) = validate_utf8_and_trim_start(bytes, work)? else {
             return Ok(());
-        }
+        };
         extract_text_or_json(
             bytes,
+            leading_bytes,
             field_base + str_range.start,
-            field,
-            base_kind,
-            scratch,
-            work,
-        )?;
-    } else if let Some(bin_range) = binary(raw_slice) {
-        let bytes = &raw_slice[bin_range.clone()];
-        if !validate_utf8_metered(bytes, work)? {
-            return Ok(());
-        }
-        extract_text_or_json(
-            bytes,
-            field_base + bin_range.start,
             field,
             base_kind,
             scratch,
@@ -622,13 +706,14 @@ pub(super) fn extract_field_occurrences(
         extract_native(dict, raw_slice, field_base, field, base_kind, scratch, work)?;
     }
 
+    let arena = scratch.arena.as_str();
     for i in 0..scratch.occs.len() {
+        if i > 0 && i % WorkUnit::Terms.limit() == 0 {
+            work.check()?;
+        }
         let occ = scratch.occs[i];
-        let role = occ.role.map(|(s, e)| {
-            std::str::from_utf8(&scratch.arena[s..e]).expect("staged role was validated UTF-8")
-        });
-        let text = std::str::from_utf8(&scratch.arena[occ.text.0..occ.text.1])
-            .expect("staged text was validated UTF-8");
+        let role = occ.role.map(|(s, e)| &arena[s..e]);
+        let text = &arena[occ.text.0..occ.text.1];
         if !emit(
             SensitiveOccurrence {
                 role,
@@ -650,8 +735,8 @@ pub(super) fn extract_field_occurrences(
 }
 
 /// Decodes one winning sensitive occurrence directly from its recorded `(val_off, val_len,
-/// escaped)` slice inside the row's Variant `value` bytes without touching siblings or unrelated
-/// fields.
+/// escaped)` slice inside the row's Variant `value` bytes into `out` (`ChargedString`),
+/// keeping UTF-8 validated without a post-decode buffer re-scan.
 ///
 /// # Errors
 ///
@@ -663,7 +748,7 @@ pub(super) fn extract_direct_slice(
     val_off: u32,
     val_len: u32,
     escaped: bool,
-    out: &mut Charged<u8>,
+    out: &mut ChargedString,
     work: &mut TextWork,
 ) -> Result<(), SearchError> {
     let off = val_off as usize;
@@ -674,37 +759,41 @@ pub(super) fn extract_direct_slice(
     let raw = value.get(off..end).ok_or_else(|| SearchError::Corrupt {
         detail: "winning sensitive excerpt slice out of bounds".to_owned(),
     })?;
-    meter_input_bytes(work, raw.len())?;
     let start = out.len();
     if escaped {
-        out.reserve(raw.len(), work)?;
-        for b in Unescape::new(raw) {
-            out.push(b, work)?;
-        }
-    } else {
-        out.extend_from_slice(raw, work)?;
+        unescape_raw_metered(
+            raw,
+            work,
+            |chunk, work| out.push_str(chunk, work),
+            || SearchError::Corrupt {
+                detail: "winning sensitive excerpt slice is not valid UTF-8".to_owned(),
+            },
+        )?;
+    } else if !push_utf8_chunks(raw, out, work)? {
+        out.truncate(start);
+        return Err(SearchError::Corrupt {
+            detail: "winning sensitive excerpt slice is not valid UTF-8".to_owned(),
+        });
     }
-    std::str::from_utf8(&out[start..]).map_err(|_| SearchError::Corrupt {
-        detail: "winning sensitive excerpt slice is not valid UTF-8".to_owned(),
-    })?;
     Ok(())
 }
 
-/// Extracts occurrences from a plain UTF-8 or JSON string, metering leading Unicode whitespace.
+/// Extracts occurrences from a UTF-8 plain text or JSON string whose UTF-8 validity and
+/// `leading_bytes` whitespace prefix were checked by [`validate_utf8_and_trim_start`].
 ///
 /// # Errors
 ///
 /// Returns [`SearchError::Resource`], [`SearchError::Invalid`], or work interruptions propagated
-/// from metered UTF-8/JSON scanning.
+/// from metered JSON scanning or scratch reservation.
 fn extract_text_or_json(
     bytes: &[u8],
+    leading_bytes: usize,
     val_base: usize,
     field: SensitiveField,
     base_kind: PartKind,
     scratch: &mut SensitiveScratch,
     work: &mut TextWork,
 ) -> Result<(), SearchError> {
-    let leading_bytes = trim_start_metered(bytes, work)?;
     let trimmed = &bytes[leading_bytes..];
     if trimmed.is_empty() {
         return Ok(());
@@ -730,7 +819,9 @@ fn extract_text_or_json(
             }),
         }
     } else {
-        let text = scratch.push_utf8(bytes, work)?;
+        let Some(text) = scratch.push_validated_utf8(bytes, work)? else {
+            return Ok(());
+        };
         scratch.occs.push(
             StagedOcc {
                 role: None,
@@ -790,6 +881,7 @@ fn parse_json_sensitive(
                 message,
                 mut index,
                 is_root,
+                is_part_list,
                 is_response_list,
                 fixed_part,
                 kind,
@@ -828,12 +920,12 @@ fn parse_json_sensitive(
                     }
                 }
                 let arr_idx = scratch.json_frames.len() - 1;
-                let elem_part = if is_response_list { fixed_part } else { index };
+                let elem_part = if is_part_list { index } else { fixed_part };
                 let elem_msg = if is_root { 0 } else { message };
-                let elem_ord = if is_response_list {
-                    scratch.occs.len() - mark_occ
-                } else {
+                let elem_ord = if is_part_list {
                     0
+                } else {
+                    scratch.occs.len() - mark_occ
                 };
                 let pushed = step_json_value(
                     &mut cursor,
@@ -989,6 +1081,7 @@ fn parse_json_sensitive(
                                     message: if root_elem { part } else { message },
                                     index: 0,
                                     is_root: false,
+                                    is_part_list: true,
                                     is_response_list: false,
                                     fixed_part: 0,
                                     kind: base_kind,
@@ -1140,6 +1233,7 @@ fn open_json_root(
                         message: 0,
                         index: 0,
                         is_root: true,
+                        is_part_list: true,
                         is_response_list: false,
                         fixed_part: 0,
                         kind: base_kind,
@@ -1259,6 +1353,7 @@ fn step_json_value(
                         message,
                         index: 0,
                         is_root: false,
+                        is_part_list: false,
                         is_response_list,
                         fixed_part: part,
                         kind,
@@ -1370,17 +1465,26 @@ fn finalize_json_object(scratch: &mut SensitiveScratch) {
     scratch.occs.truncate(write);
 
     if !in_response_list && !has_parts && write > mark_occ {
-        let mut ord = 0_usize;
-        let mut prev_mp = (scratch.occs[mark_occ].message, scratch.occs[mark_occ].part);
-        for occ in &mut scratch.occs[mark_occ..] {
-            let mp = (occ.message, occ.part);
-            if mp != prev_mp {
-                ord = 0;
-                prev_mp = mp;
-            }
-            occ.text_ordinal = ord;
-            ord += 1;
+        normalize_text_ordinals(&mut scratch.occs[mark_occ..]);
+    }
+}
+
+/// Assigns strictly ascending `text_ordinal` (`0, 1, ...`) per `(message, part)` slice
+/// in preserved source occurrence order without colliding across nested sibling arrays.
+fn normalize_text_ordinals(occs: &mut [StagedOcc]) {
+    if occs.is_empty() {
+        return;
+    }
+    let mut ord = 0_usize;
+    let mut prev_mp = (occs[0].message, occs[0].part);
+    for occ in occs {
+        let mp = (occ.message, occ.part);
+        if mp != prev_mp {
+            ord = 0;
+            prev_mp = mp;
         }
+        occ.text_ordinal = ord;
+        ord += 1;
     }
 }
 
@@ -1414,12 +1518,11 @@ fn inspect_native_object(
         let child = &slice[range];
         match name {
             b"type" => {
-                if let Some(sr) = string(child)
-                    && let Ok(s) = std::str::from_utf8(&child[sr])
-                {
-                    match s {
-                        "text" => info.typed_kind = Some(PartKind::Text),
-                        "tool_call_response" => info.typed_kind = Some(PartKind::ToolResponse),
+                meter_input_bytes(work, 1)?;
+                if let Some(sr) = string(child) {
+                    match &child[sr] {
+                        b"text" => info.typed_kind = Some(PartKind::Text),
+                        b"tool_call_response" => info.typed_kind = Some(PartKind::ToolResponse),
                         _ => info.unknown_type = true,
                     }
                 } else {
@@ -1427,10 +1530,11 @@ fn inspect_native_object(
                 }
             }
             b"role" => {
-                if let Some(sr) = string(child)
-                    && let Ok(s) = std::str::from_utf8(&child[sr])
-                {
-                    info.own_role = Some(scratch.push_utf8(s.as_bytes(), work)?);
+                if let Some(sr) = string(child) {
+                    let bytes = &child[sr];
+                    if let Some(span) = scratch.push_validated_utf8(bytes, work)? {
+                        info.own_role = Some(span);
+                    }
                 }
             }
             b"parts" => {
@@ -1479,6 +1583,7 @@ fn extract_native(
     }
     loop {
         let Some(mut frame) = scratch.native_frames.last().copied() else {
+            normalize_text_ordinals(&mut scratch.occs);
             return Ok(());
         };
         if frame.next >= frame.count {
@@ -1552,7 +1657,7 @@ fn extract_native(
                             part: 0,
                             mark_occ: scratch.occs.len(),
                             typed_only: None,
-                            flags: 0,
+                            flags: NativeFrame::FLAG_PART_LIST,
                         },
                         work,
                     )?;
@@ -1586,15 +1691,15 @@ fn extract_native(
             let child_start = frame.start + range.start;
             let child_end = frame.start + range.end;
             let child_slice = &raw[child_start..child_end];
-            let elem_part = if frame.is_response_list() {
-                frame.part
-            } else {
+            let elem_part = if frame.is_part_list() {
                 child_idx
-            };
-            let (elem_ord, child_mark_occ) = if frame.is_response_list() {
-                (scratch.occs.len() - frame.mark_occ, frame.mark_occ)
             } else {
+                frame.part
+            };
+            let (elem_ord, child_mark_occ) = if frame.is_part_list() {
                 (0, scratch.occs.len())
+            } else {
+                (scratch.occs.len() - frame.mark_occ, frame.mark_occ)
             };
             let _ = emit_or_push_native(
                 &dict,
@@ -1630,6 +1735,8 @@ impl NativeFrame {
     const FLAG_PREFER_CONTENT: u8 = 1 << 3;
     /// Message envelope holding `"parts"`.
     const FLAG_MESSAGE_OBJ: u8 = 1 << 4;
+    /// Array that defines part boundaries (`is_root` or `"parts"`).
+    const FLAG_PART_LIST: u8 = 1 << 5;
 
     /// Whether this container is a Native object.
     const fn is_object(self) -> bool {
@@ -1639,6 +1746,11 @@ impl NativeFrame {
     /// Whether this container is at the top level.
     const fn is_root(self) -> bool {
         (self.flags & Self::FLAG_ROOT) != 0
+    }
+
+    /// Whether this list defines part ordinals (`is_root` or `"parts"`).
+    const fn is_part_list(self) -> bool {
+        (self.flags & Self::FLAG_PART_LIST) != 0
     }
 
     /// Whether this list represents `"response"` elements.
@@ -1744,7 +1856,7 @@ fn push_native_frame(
     } else {
         let mut flags = 0_u8;
         if is_root {
-            flags |= NativeFrame::FLAG_ROOT;
+            flags |= NativeFrame::FLAG_ROOT | NativeFrame::FLAG_PART_LIST;
         }
         if is_response_list {
             flags |= NativeFrame::FLAG_RESPONSE_LIST;
@@ -1800,8 +1912,9 @@ fn emit_or_push_native(
 ) -> Result<bool, SearchError> {
     if let Some(str_range) = string(child_slice) {
         let bytes = &child_slice[str_range.clone()];
-        if validate_utf8_metered(bytes, work)? && !bytes.is_empty() {
-            let text = scratch.push_utf8(bytes, work)?;
+        if !bytes.is_empty()
+            && let Some(text) = scratch.push_validated_utf8(bytes, work)?
+        {
             scratch.occs.push(
                 StagedOcc {
                     role,
@@ -1822,8 +1935,9 @@ fn emit_or_push_native(
     }
     if let Some(bin_range) = binary(child_slice) {
         let bytes = &child_slice[bin_range.clone()];
-        if validate_utf8_metered(bytes, work)? && !bytes.is_empty() {
-            let text = scratch.push_utf8(bytes, work)?;
+        if !bytes.is_empty()
+            && let Some(text) = scratch.push_validated_utf8(bytes, work)?
+        {
             scratch.occs.push(
                 StagedOcc {
                     role,
@@ -1861,4 +1975,99 @@ fn emit_or_push_native(
     }
     meter_input_bytes(work, child_slice.len().min(16))?;
     Ok(false)
+}
+
+/// Unit tests directly exercising bounded raw-input escape decoding invariants
+/// that end-to-end searches cannot isolate below enclosing pre-validation passes.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio_util::sync::CancellationToken;
+
+    /// Verifies directly against `unescape_raw_metered` (without any enclosing
+    /// `validate_utf8_and_trim_start` pre-scan) that raw JSON escape runs exceeding
+    /// `WorkUnit::InputBytes` (64 KiB) while collapsing to < 64 KiB decoded bytes
+    /// cancel within bounded `InputBytes` intervals, release all grants, and
+    /// otherwise meter exact consumed raw input length (`raw.len()`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `unescape_raw_metered` fails to cancel within `WorkUnit::InputBytes`,
+    /// leaks `ChargedString` reservations, alters decoded output parity, or
+    /// under-meters consumed `InputBytes` below `raw.len()`.
+    #[test]
+    fn unescape_raw_metered_enforces_raw_byte_budget_and_output_parity() {
+        // 15_000 `\u0041` escapes = 90_000 raw bytes (> 64 KiB WorkUnit::InputBytes limit),
+        // collapsing to only 15_000 decoded bytes (< 64 KiB). Must cancel on raw input even
+        // without an enclosing `validate_utf8_and_trim_start` pre-scan, and must meter raw.len().
+        let raw_payload = "\\u0041".repeat(15_000);
+        let raw = raw_payload.as_bytes();
+        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::new(UnboundedMemoryPool::default());
+
+        let token = CancellationToken::new();
+        let mut cancel_work = TextWork::new(
+            Arc::clone(&pool),
+            1 << 20,
+            token,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .with_observations();
+        cancel_work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+        let mut cancel_out = ChargedString::new(&cancel_work, ChargeKind::Scratch);
+        let err = unescape_raw_metered(
+            raw,
+            &mut cancel_work,
+            |chunk, w| cancel_out.push_str(chunk, w),
+            || SearchError::Invalid {
+                detail: "invalid utf8".to_owned(),
+            },
+        )
+        .expect_err("raw > 64 KiB escape run must cancel even when decoded < 64 KiB");
+        assert!(matches!(err, SearchError::Cancelled { .. }));
+        let cancel_obs = cancel_work.observations().expect("obs");
+        assert!(cancel_obs.completed_units(WorkUnit::InputBytes) > 0);
+        assert!(
+            cancel_obs
+                .intervals_including_exit(WorkUnit::InputBytes)
+                .iter()
+                .all(|&d| d <= WorkUnit::InputBytes.limit())
+        );
+        drop(cancel_out);
+        assert_eq!(cancel_work.held_bytes(), 0);
+
+        let token2 = CancellationToken::new();
+        let mut ok_work = TextWork::new(
+            pool,
+            1 << 20,
+            token2,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .with_observations();
+        let mut decoded = ChargedString::new(&ok_work, ChargeKind::Scratch);
+        unescape_raw_metered(
+            raw,
+            &mut ok_work,
+            |chunk, w| decoded.push_str(chunk, w),
+            || SearchError::Invalid {
+                detail: "invalid utf8".to_owned(),
+            },
+        )
+        .expect("full unescape succeeds");
+        assert_eq!(decoded.len(), 15_000);
+        assert_eq!(decoded.as_str(), "A".repeat(15_000));
+        let ok_obs = ok_work.observations().expect("obs");
+        assert_eq!(ok_obs.completed_units(WorkUnit::InputBytes), raw.len());
+        assert!(
+            ok_obs
+                .intervals_including_exit(WorkUnit::InputBytes)
+                .iter()
+                .all(|&d| d <= WorkUnit::InputBytes.limit())
+        );
+        drop(decoded);
+        assert_eq!(ok_work.held_bytes(), 0);
+    }
 }

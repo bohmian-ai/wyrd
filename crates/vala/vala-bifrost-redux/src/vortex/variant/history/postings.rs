@@ -25,9 +25,11 @@
 use std::ops::Range;
 
 use super::binding::{HistoryBinding, LogicalField, SensitiveField};
-use super::search::{Field, PartKind};
+use super::search::{CandidateError, Field, PartKind};
+use super::sensitive::{meter_input_bytes, next_utf8_chunk};
 use crate::vortex::text::{
-    ANALYZER_PROFILE, ChargeKind, Charged, Observations, ReopenedTextIndex, SearchError, TextWork,
+    ANALYZER_PROFILE, ChargeKind, Charged, ChargedString, Observations, ReopenedTextIndex,
+    SearchError, TextWork,
 };
 
 /// Constructs a [`SearchError::Corrupt`] value for `WYHX` reverse-map validation errors.
@@ -52,11 +54,15 @@ pub(super) const BYTE_PAGE_BYTES: usize = 4096;
 /// CRC32C trailer size in bytes on every page and header.
 pub(super) const PAGE_CRC_BYTES: usize = 4;
 /// Fixed header byte prefix preceding variable `analyzer`, `coverage`, and 4-byte header CRC32C.
-pub(super) const FIXED_HEADER_BYTES: usize = 160;
+pub(super) const FIXED_HEADER_BYTES: usize = 164;
 /// Number of contiguous sections indexed in the `WYHX` header.
 pub(super) const SECTION_COUNT: usize = 10;
 /// Domain-separation tag for `Sensitive` slot-span pages (`SlotOccSpan`).
 pub(super) const SENSITIVE_SPAN_TAG: u8 = 10;
+/// Domain-separation tag for `Sensitive` shared-slot span pages (`SharedSensSpan`).
+pub(super) const SENSITIVE_SHARED_SPAN_TAG: u8 = 11;
+/// Scope sentinel identifying `Canonical` text slots inside `SharedSensSpan`.
+pub(super) const CANONICAL_SCOPE_ID: u32 = u32::MAX;
 /// Sentinel indicating no recorded role on a structural occurrence.
 pub(super) const NO_ROLE: u32 = u32::MAX;
 
@@ -68,6 +74,8 @@ pub(super) const NODE_INTERVAL_BYTES: usize = 13;
 pub(super) const ORDERED_ENDPOINT_BYTES: usize = 9;
 /// Byte width of one [`SlotOccSpan`] record.
 pub(super) const SLOT_OCC_SPAN_BYTES: usize = 8;
+/// Byte width of one `SharedSensSpan` record (`scope_id(4)+local_slot(4)+occ_off(4)+occ_len(4)`).
+pub(super) const SENSITIVE_SHARED_SPAN_BYTES: usize = 16;
 /// Byte width of one [`SlotOccurrence`] record.
 pub(super) const SLOT_OCC_BYTES: usize = 21;
 /// Byte width of one [`RoleDirEntry`] record.
@@ -267,31 +275,23 @@ impl HistoryTextOptIn {
 }
 
 /// Optional role string returned by [`ReopenedHistoryTextIndex::role_str`]: zero-copy for
-/// single-page roles, [`Charged`]-admitted for cross-page roles.
+/// single-page roles, [`ChargedString`]-backed for cross-page roles.
 pub(super) enum ChargedRole<'a> {
     /// No recorded role.
     None,
     /// Borrowed directly from one verified UTF-8 role page.
     Borrowed(&'a str),
-    /// Cross-page UTF-8 role assembled inside a [`Charged`] scratch buffer.
-    Charged(Charged<u8>),
+    /// Cross-page UTF-8 role assembled and validated once inside a [`ChargedString`].
+    Charged(ChargedString),
 }
 
 impl ChargedRole<'_> {
-    /// Borrows the role as `Option<&str>`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SearchError::Corrupt`] when assembled cross-page bytes are invalid UTF-8.
-    pub(super) fn as_str(&self) -> Result<Option<&str>, SearchError> {
+    /// Borrows the verified UTF-8 role as `Option<&str>` without revalidation.
+    pub(super) fn as_str(&self) -> Option<&str> {
         match self {
-            Self::None => Ok(None),
-            Self::Borrowed(s) => Ok(Some(s)),
-            Self::Charged(bytes) => {
-                let s =
-                    std::str::from_utf8(bytes).map_err(|_| corrupt_search("role utf8 invalid"))?;
-                Ok(Some(s))
-            }
+            Self::None => None,
+            Self::Borrowed(s) => Some(s),
+            Self::Charged(text) => Some(text.as_str()),
         }
     }
 }
@@ -517,8 +517,10 @@ pub(super) struct HistoryTextHeader<'a> {
     pub(super) canonical_occ_count: u32,
     /// Byte length of canonical `EncodedTextIndex` blob (0 when unused).
     pub(super) canonical_text_index_len: u32,
-    /// Unique standalone sensitive slot count (`0` when no standalone sensitive hits exist).
+    /// Unique standalone sensitive slot count (`0` when all standalone texts reuse ordinary slots or none exist).
     pub(super) sensitive_slot_count: u32,
+    /// Shared standalone sensitive span count pointing into ordinary region/canonical slots.
+    pub(super) sensitive_shared_count: u32,
     /// Standalone sensitive structural occurrence count.
     pub(super) sensitive_occ_count: u32,
     /// Byte length of standalone sensitive `EncodedTextIndex` blob.
@@ -578,14 +580,15 @@ impl<'a> HistoryTextHeader<'a> {
         let canonical_occ_count = read_u32(bytes, 56, "canonical occ count")?;
         let canonical_text_index_len = read_u32(bytes, 60, "canonical text index len")?;
         let sensitive_slot_count = read_u32(bytes, 64, "sensitive slot count")?;
-        let sensitive_occ_count = read_u32(bytes, 68, "sensitive occ count")?;
-        let sensitive_text_index_len = read_u32(bytes, 72, "sensitive text index len")?;
-        let opt_in = HistoryTextOptIn::from_mask(bytes[76])?;
-        let coverage_path_count = bytes[77];
+        let sensitive_shared_count = read_u32(bytes, 68, "sensitive shared count")?;
+        let sensitive_occ_count = read_u32(bytes, 72, "sensitive occ count")?;
+        let sensitive_text_index_len = read_u32(bytes, 76, "sensitive text index len")?;
+        let opt_in = HistoryTextOptIn::from_mask(bytes[80])?;
+        let coverage_path_count = bytes[81];
         if coverage_path_count > 4 {
             return Err(corrupt_search("invalid sensitive coverage path count"));
         }
-        let coverage_len = read_u16(bytes, 78, "coverage len")? as usize;
+        let coverage_len = read_u16(bytes, 82, "coverage len")? as usize;
         if coverage_len > MAX_COVERAGE_BYTES {
             return Err(corrupt_search("invalid sensitive coverage length"));
         }
@@ -607,7 +610,7 @@ impl<'a> HistoryTextHeader<'a> {
 
         let mut section_lens = [0_u64; SECTION_COUNT];
         for (idx, slot) in section_lens.iter_mut().enumerate() {
-            *slot = read_u64(bytes, 80 + idx * 8, "section len")?;
+            *slot = read_u64(bytes, 84 + idx * 8, "section len")?;
         }
         let header = Self {
             recorded_field_id,
@@ -625,6 +628,7 @@ impl<'a> HistoryTextHeader<'a> {
             canonical_occ_count,
             canonical_text_index_len,
             sensitive_slot_count,
+            sensitive_shared_count,
             sensitive_occ_count,
             sensitive_text_index_len,
             opt_in,
@@ -704,17 +708,30 @@ impl<'a> HistoryTextHeader<'a> {
             return Err(corrupt_search("canonical section length mismatch"));
         }
         let sens_len = if self.sensitive_occ_count == 0 {
-            if self.sensitive_slot_count != 0 || self.sensitive_text_index_len != 0 {
+            if self.sensitive_slot_count != 0
+                || self.sensitive_shared_count != 0
+                || self.sensitive_text_index_len != 0
+            {
                 return Err(corrupt_search("non-empty sensitive metadata with 0 rows"));
             }
             0_usize
         } else {
+            if (self.sensitive_slot_count == 0) != (self.sensitive_text_index_len == 0) {
+                return Err(corrupt_search(
+                    "sensitive text index presence disagrees with sensitive slot count",
+                ));
+            }
             let span_bytes =
                 paged_table_len(self.sensitive_slot_count as usize, SLOT_OCC_SPAN_BYTES)?;
+            let shared_bytes = paged_table_len(
+                self.sensitive_shared_count as usize,
+                SENSITIVE_SHARED_SPAN_BYTES,
+            )?;
             let occ_bytes =
                 paged_table_len(self.sensitive_occ_count as usize, SENSITIVE_OCC_BYTES)?;
             (self.sensitive_text_index_len as usize)
                 .checked_add(span_bytes)
+                .and_then(|n| n.checked_add(shared_bytes))
                 .and_then(|n| n.checked_add(occ_bytes))
                 .ok_or_else(|| corrupt_search("sensitive section length overflow"))?
         };
@@ -918,7 +935,7 @@ struct PagedBytes<'a> {
 impl<'a> PagedBytes<'a> {
     /// Reads a UTF-8 role slice spanning `[off..off + len)` while CRC32C-checking the touched
     /// chunk(s). Single-chunk roles borrow zero-copy `&'a str` directly from the archive;
-    /// cross-page roles allocate via `Charged<u8>` admitted against `work`.
+    /// cross-page roles assemble into [`ChargedString`] via bounded UTF-8 validation against `work`.
     ///
     /// # Errors
     ///
@@ -948,17 +965,84 @@ impl<'a> PagedBytes<'a> {
                 .map_err(|_| corrupt_search("role utf8 invalid"))?;
             return Ok(ChargedRole::Borrowed(s));
         }
-        let mut owned = Charged::with_capacity(len, work, ChargeKind::Scratch)?;
+        let mut out = ChargedString::new(work, ChargeKind::Scratch);
+        out.reserve(len, work)?;
+        let mut carry = [0_u8; 4];
+        let mut carry_len = 0_usize;
         let mut cursor = off;
         for page_idx in first_page..=last_page {
             let chunk = self.chunk_payload(page_idx, work)?;
             let local_off = cursor % BYTE_PAGE_BYTES;
             let take = (end - cursor).min(chunk.len() - local_off);
-            owned.extend_from_slice(&chunk[local_off..local_off + take], work)?;
+            let mut slice = &chunk[local_off..local_off + take];
             cursor += take;
+
+            if carry_len > 0 {
+                while carry_len < 4 && !slice.is_empty() {
+                    carry[carry_len] = slice[0];
+                    carry_len += 1;
+                    slice = &slice[1..];
+                    match std::str::from_utf8(&carry[..carry_len]) {
+                        Ok(s) => {
+                            out.push_str(s, work)?;
+                            meter_input_bytes(work, s.len())?;
+                            carry_len = 0;
+                            break;
+                        }
+                        Err(err) if err.error_len().is_some() => {
+                            return Err(corrupt_search("role utf8 invalid"));
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if carry_len == 4 {
+                    return Err(corrupt_search("role utf8 invalid"));
+                }
+                if carry_len > 0 {
+                    continue;
+                }
+            }
+
+            let mut at = 0_usize;
+            while at < slice.len() {
+                let room = work.input_room(4)?.min(BYTE_PAGE_BYTES);
+                let chunk_end = (at + room).min(slice.len());
+                let allow_straddle = chunk_end < slice.len();
+                if let Some(s) = next_utf8_chunk(slice, at, chunk_end, allow_straddle) {
+                    out.push_str(s, work)?;
+                    meter_input_bytes(work, s.len())?;
+                    at += s.len();
+                } else if chunk_end == slice.len() {
+                    let tail = &slice[at..];
+                    match std::str::from_utf8(tail) {
+                        Ok(_) => unreachable!("next_utf8_chunk rejected non-Ok slice"),
+                        Err(err) if err.error_len().is_some() => {
+                            return Err(corrupt_search("role utf8 invalid"));
+                        }
+                        Err(err) => {
+                            let valid = &tail[..err.valid_up_to()];
+                            if !valid.is_empty() {
+                                let s = std::str::from_utf8(valid)
+                                    .expect("prefix up to valid_up_to is valid UTF-8");
+                                out.push_str(s, work)?;
+                                meter_input_bytes(work, s.len())?;
+                            }
+                            let rem = &tail[err.valid_up_to()..];
+                            debug_assert!(rem.len() < 4);
+                            carry[..rem.len()].copy_from_slice(rem);
+                            carry_len = rem.len();
+                            break;
+                        }
+                    }
+                } else {
+                    return Err(corrupt_search("role utf8 invalid"));
+                }
+            }
         }
-        std::str::from_utf8(&owned).map_err(|_| corrupt_search("role utf8 invalid"))?;
-        Ok(ChargedRole::Charged(owned))
+        if carry_len > 0 {
+            return Err(corrupt_search("role utf8 invalid"));
+        }
+        Ok(ChargedRole::Charged(out))
     }
 
     /// Returns the CRC32C-verified payload chunk for `page_idx` and records the page check via
@@ -1025,8 +1109,14 @@ pub struct ReopenedHistoryTextIndex<'a> {
     sensitive_text_blob: &'a [u8],
     /// Standalone sensitive `SlotOccSpan` count.
     sensitive_slot_count: u32,
+    /// Shared standalone sensitive `SharedSensSpan` count pointing into ordinary region/canonical slots.
+    sensitive_shared_count: u32,
+    /// Total standalone sensitive occurrence count.
+    sensitive_occ_count: u32,
     /// Paged standalone sensitive `SlotOccSpan` records.
     sensitive_spans: PagedTable<'a>,
+    /// Paged sorted `(scope_id, local_slot) -> SlotOccSpan` records referencing ordinary slots.
+    sensitive_shared_spans: PagedTable<'a>,
     /// Paged standalone sensitive `SensitiveOccRecord` records.
     sensitive_occs: PagedTable<'a>,
     /// Archived opt-in configuration flags.
@@ -1108,22 +1198,34 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
         };
         let sensitive_blob_len = header.sensitive_text_index_len as usize;
         let sensitive_section = ranges.section(HistoryTextSection::Sensitive);
-        let (sensitive_text_blob, sensitive_span_bytes, sensitive_occ_bytes) =
-            if header.sensitive_occ_count == 0 {
-                (&[][..], &[][..], &[][..])
-            } else {
-                let span_len =
-                    paged_table_len(header.sensitive_slot_count as usize, SLOT_OCC_SPAN_BYTES)?;
-                let split_at = sensitive_blob_len
-                    .checked_add(span_len)
-                    .ok_or_else(|| corrupt_search("sensitive span offset overflow"))?;
-                if split_at > sensitive_section.len() {
-                    return Err(corrupt_search("sensitive text/span slice out of bounds"));
-                }
-                let (blob, rest) = sensitive_section.split_at(sensitive_blob_len);
-                let (spans, occs) = rest.split_at(span_len);
-                (blob, spans, occs)
-            };
+        let (
+            sensitive_text_blob,
+            sensitive_span_bytes,
+            sensitive_shared_bytes,
+            sensitive_occ_bytes,
+        ) = if header.sensitive_occ_count == 0 {
+            (&[][..], &[][..], &[][..], &[][..])
+        } else {
+            let span_len =
+                paged_table_len(header.sensitive_slot_count as usize, SLOT_OCC_SPAN_BYTES)?;
+            let shared_len = paged_table_len(
+                header.sensitive_shared_count as usize,
+                SENSITIVE_SHARED_SPAN_BYTES,
+            )?;
+            let split_spans = sensitive_blob_len
+                .checked_add(span_len)
+                .ok_or_else(|| corrupt_search("sensitive span offset overflow"))?;
+            let split_shared = split_spans
+                .checked_add(shared_len)
+                .ok_or_else(|| corrupt_search("sensitive shared offset overflow"))?;
+            if split_shared > sensitive_section.len() {
+                return Err(corrupt_search("sensitive text/span slice out of bounds"));
+            }
+            let (blob, rest) = sensitive_section.split_at(sensitive_blob_len);
+            let (spans, rest) = rest.split_at(span_len);
+            let (shared, occs) = rest.split_at(shared_len);
+            (blob, spans, shared, occs)
+        };
         Ok(Self {
             row_count,
             region_count: header.region_count as usize,
@@ -1180,11 +1282,19 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
             ),
             sensitive_text_blob,
             sensitive_slot_count: header.sensitive_slot_count,
+            sensitive_shared_count: header.sensitive_shared_count,
+            sensitive_occ_count: header.sensitive_occ_count,
             sensitive_spans: PagedTable::new_tagged(
                 SENSITIVE_SPAN_TAG,
                 SLOT_OCC_SPAN_BYTES,
                 header.sensitive_slot_count as usize,
                 sensitive_span_bytes,
+            ),
+            sensitive_shared_spans: PagedTable::new_tagged(
+                SENSITIVE_SHARED_SPAN_TAG,
+                SENSITIVE_SHARED_SPAN_BYTES,
+                header.sensitive_shared_count as usize,
+                sensitive_shared_bytes,
             ),
             sensitive_occs: PagedTable::new(
                 HistoryTextSection::Sensitive,
@@ -1207,7 +1317,17 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
     /// Whether standalone sensitive postings are present in `Section::Sensitive`.
     #[must_use]
     pub const fn has_sensitive(&self) -> bool {
+        self.sensitive_occ_count > 0
+    }
+
+    /// Whether standalone sensitive postings include a non-empty sensitive-only text index.
+    pub(super) const fn has_sensitive_text_blob(&self) -> bool {
         self.sensitive_slot_count > 0 && !self.sensitive_text_blob.is_empty()
+    }
+
+    /// Whether standalone sensitive postings reuse ordinary region/canonical text slots.
+    pub(super) const fn has_shared_sensitive(&self) -> bool {
+        self.sensitive_shared_count > 0
     }
 
     /// Evaluates lazily (without parsing during `open()`) whether this archive covers `field` and
@@ -1286,6 +1406,133 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
     ) -> Result<ReopenedTextIndex<'a>, SearchError> {
         work.record(|p| &mut p.history_text_index_opens, 1);
         ReopenedTextIndex::open_archive(self.sensitive_text_blob, work)
+    }
+
+    /// Reads one `(scope_id, local_slot, SlotOccSpan)` entry from sorted `sensitive_shared_spans`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] when `index` is out of bounds or page CRC32C fails.
+    fn shared_sensitive_entry(
+        &self,
+        index: usize,
+        work: &mut TextWork,
+    ) -> Result<(u32, u32, SlotOccSpan), SearchError> {
+        let rec = self
+            .sensitive_shared_spans
+            .record(index, work, |p| &mut p.history_slot_pages)?;
+        Ok((
+            read_u32(rec, 0, "shared scope id")?,
+            read_u32(rec, 4, "shared local slot")?,
+            SlotOccSpan {
+                occ_off: read_u32(rec, 8, "shared occ off")?,
+                occ_len: read_u32(rec, 12, "shared occ len")?,
+            },
+        ))
+    }
+
+    /// Visits each distinct ordinary `scope_id` present in sorted `sensitive_shared_spans` in
+    /// ascending order, skipping from one represented scope to the next via O(log S) binary search
+    /// so unrepresented ordinary regions are never probed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] when `sensitive_shared_spans` is malformed or not strictly
+    /// ascending, and propagates any error from `visit`.
+    pub(super) fn visit_shared_sensitive_scopes(
+        &self,
+        work: &mut TextWork,
+        mut visit: impl FnMut(u32, &mut TextWork) -> Result<(), CandidateError>,
+    ) -> Result<(), CandidateError> {
+        let count = self.sensitive_shared_count as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        let mut cursor = 0usize;
+        let mut prev_scope: Option<u32> = None;
+        while cursor < count {
+            let (scope_id, first_slot, _) = self.shared_sensitive_entry(cursor, work)?;
+            if prev_scope.is_some_and(|prev| scope_id <= prev) {
+                return Err(
+                    corrupt_search("shared sensitive spans are not strictly sorted").into(),
+                );
+            }
+            prev_scope = Some(scope_id);
+            visit(scope_id, work)?;
+
+            let mut lo = cursor + 1;
+            let mut hi = count;
+            let mut prev_probe: Option<(usize, (u32, u32))> =
+                Some((cursor, (scope_id, first_slot)));
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let (mid_scope, mid_slot, _) = self.shared_sensitive_entry(mid, work)?;
+                let key = (mid_scope, mid_slot);
+                if let Some((prev_idx, prev)) = prev_probe
+                    && ((mid > prev_idx && key <= prev) || (mid < prev_idx && key >= prev))
+                {
+                    return Err(
+                        corrupt_search("shared sensitive spans are not strictly sorted").into(),
+                    );
+                }
+                prev_probe = Some((mid, key));
+                if mid_scope <= scope_id {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            cursor = lo;
+        }
+        Ok(())
+    }
+
+    /// Looks up the shared standalone sensitive [`SlotOccSpan`] for `(scope_id, local_slot)` in O(log S).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if `sensitive_shared_spans` violates ordering or CRC32C.
+    pub(super) fn find_shared_sensitive_span(
+        &self,
+        scope_id: u32,
+        local_slot: u32,
+        work: &mut TextWork,
+    ) -> Result<Option<SlotOccSpan>, SearchError> {
+        let count = self.sensitive_shared_count as usize;
+        let target = (scope_id, local_slot);
+        let mut lo = 0_usize;
+        let mut hi = count;
+        let mut low_edge: Option<(usize, (u32, u32))> = None;
+        let mut high_edge: Option<(usize, (u32, u32))> = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let (mid_scope, mid_slot, span) = self.shared_sensitive_entry(mid, work)?;
+            let key = (mid_scope, mid_slot);
+            for (edge_idx, edge_key) in [low_edge, high_edge].into_iter().flatten() {
+                let ordered = match mid.cmp(&edge_idx) {
+                    std::cmp::Ordering::Less => key < edge_key,
+                    std::cmp::Ordering::Equal => key == edge_key,
+                    std::cmp::Ordering::Greater => key > edge_key,
+                };
+                if !ordered {
+                    return Err(corrupt_search(
+                        "shared sensitive spans are not strictly sorted",
+                    ));
+                }
+            }
+            match key.cmp(&target) {
+                std::cmp::Ordering::Less => {
+                    low_edge = Some((mid, key));
+                    lo = mid + 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    high_edge = Some((mid, key));
+                    hi = mid;
+                }
+                std::cmp::Ordering::Equal => return Ok(Some(span)),
+            }
+        }
+        Ok(None)
     }
 
     /// Reads [`SlotOccSpan`] for standalone sensitive `slot`.

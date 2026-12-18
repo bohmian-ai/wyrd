@@ -150,8 +150,75 @@ const MAX_VARINT_BYTES: usize = 5;
 /// Byte width of each trailing per-block/page CRC32C tag (`u32` LE).
 pub(super) const BLOCK_CRC_BYTES: usize = 4;
 
+/// Number of validity bitmap bytes grouped into each CRC32C-verified [`TextSection::Nulls`] page.
+pub(super) const NULLS_PAGE_BYTES: usize = 64;
+
+/// Maximum input bytes hashed in one CRC32C step before consulting [`TextWork::input_room`].
+const CRC_CHUNK_BYTES: usize = 4_096;
+
 /// Maximum byte length allowed for a serialized analyzer revision string.
 pub(super) const MAX_ANALYZER_REVISION_BYTES: usize = 128;
+
+/// Computes the domain-separated CRC32C checksum covering the fixed header and
+/// analyzer revision bytes (immediately before the trailing header CRC32C).
+#[must_use]
+pub(super) fn header_crc32c(header_prefix: &[u8]) -> u32 {
+    let crc = crc32c::crc32c(b"WTH\0");
+    crc32c::crc32c_append(crc, header_prefix)
+}
+
+/// Appends `payload` into `crc` in bounded slices (`<= 4 KiB`), metering and
+/// checking [`WorkUnit::InputBytes`] before each slice.
+///
+/// # Errors
+///
+/// Propagates interruptions observed via [`TextWork::input_room`] /
+/// [`TextWork::advance`].
+fn crc32c_chunked(mut crc: u32, payload: &[u8], work: &mut TextWork) -> Result<u32, SearchError> {
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let room = work.input_room(1)?;
+        let chunk_len = room.min(CRC_CHUNK_BYTES).min(payload.len() - offset);
+        crc = crc32c::crc32c_append(crc, &payload[offset..offset + chunk_len]);
+        offset += chunk_len;
+        work.advance(WorkUnit::InputBytes, chunk_len)?;
+    }
+    Ok(crc)
+}
+
+/// Validates `bytes` as UTF-8 in `<= work.input_room(4)?.min(CRC_CHUNK_BYTES)`-byte
+/// chunks, metering [`WorkUnit::InputBytes`] cumulatively across repeated keys
+/// and long keys.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] on invalid UTF-8 and propagates interruptions
+/// observed via [`TextWork::input_room`] / [`TextWork::advance`].
+pub(super) fn validate_utf8_chunked(bytes: &[u8], work: &mut TextWork) -> Result<(), SearchError> {
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let room = work.input_room(4)?.min(CRC_CHUNK_BYTES);
+        let end = (at + room).min(bytes.len());
+        let len = match std::str::from_utf8(&bytes[at..end]) {
+            Ok(valid) => valid.len(),
+            Err(err) if err.valid_up_to() > 0 => err.valid_up_to(),
+            Err(err) if err.error_len().is_none() && end < bytes.len() => {
+                let scalar_end = (at + 4).min(bytes.len());
+                match std::str::from_utf8(&bytes[at..scalar_end]) {
+                    Ok(valid) => valid.len(),
+                    Err(e2) if e2.valid_up_to() > 0 => e2.valid_up_to(),
+                    Err(_) => {
+                        return Err(SearchError::corrupt("dictionary key is not valid UTF-8"));
+                    }
+                }
+            }
+            Err(_) => return Err(SearchError::corrupt("dictionary key is not valid UTF-8")),
+        };
+        work.advance(WorkUnit::InputBytes, len)?;
+        at += len;
+    }
+    Ok(())
+}
 
 /// Computes a domain-separated CRC32C checksum bound to `section`, primary
 /// index `primary_id` (term ID, page index, or entry index), and secondary
@@ -169,19 +236,43 @@ pub(super) fn section_block_crc32c(
     crc32c::crc32c_append(crc, payload)
 }
 
+/// Computes a domain-separated CRC32C checksum bound to `section`, `primary_id`,
+/// and `block_idx`, metering variable-length `payload` in `<= 4 KiB` chunks
+/// against [`WorkUnit::InputBytes`].
+///
+/// # Errors
+///
+/// Propagates interruptions observed via [`TextWork::input_room`] /
+/// [`TextWork::advance`].
+pub(super) fn section_block_crc32c_metered(
+    section: TextSection,
+    primary_id: u32,
+    block_idx: u32,
+    payload: &[u8],
+    work: &mut TextWork,
+) -> Result<u32, SearchError> {
+    let mut crc = crc32c::crc32c(&[b'W', b'T', b'B', section as u8]);
+    crc = crc32c::crc32c_append(crc, &primary_id.to_le_bytes());
+    crc = crc32c::crc32c_append(crc, &block_idx.to_le_bytes());
+    crc32c_chunked(crc, payload, work)
+}
+
 /// Decodes and CRC32C-validates one length-prefixed `Ids` posting block from
-/// `slice` at `*byte_pos`, returning its borrowed delta-varint payload slice.
+/// `slice` at `*byte_pos`, metering block CRC hashing against [`WorkUnit::InputBytes`]
+/// and returning its borrowed delta-varint payload slice.
 ///
 /// # Errors
 ///
 /// Returns [`SearchError::Corrupt`] if the length varint is zero or exceeds
 /// `BLOCK * MAX_VARINT_BYTES`, or if the payload or CRC32C trailer is
-/// truncated, overflows, or fails checksum verification.
+/// truncated, overflows, or fails checksum verification, plus interruptions from
+/// CRC input metering.
 pub(super) fn decode_ids_block<'a>(
     slice: &'a [u8],
     byte_pos: &mut usize,
     term_id: u32,
     block_idx: u32,
+    work: &mut TextWork,
 ) -> Result<&'a [u8], SearchError> {
     let payload_len = decode_u32_varint(slice, byte_pos)? as usize;
     if payload_len == 0 || payload_len > BLOCK * MAX_VARINT_BYTES {
@@ -198,7 +289,9 @@ pub(super) fn decode_ids_block<'a>(
     *byte_pos = payload_end;
     let expected_crc = read_u32(slice, *byte_pos, "ids block crc32c")?;
     *byte_pos += BLOCK_CRC_BYTES;
-    if expected_crc != section_block_crc32c(TextSection::Ids, term_id, block_idx, payload) {
+    let computed_crc =
+        section_block_crc32c_metered(TextSection::Ids, term_id, block_idx, payload, work)?;
+    if expected_crc != computed_crc {
         return Err(SearchError::corrupt(format!(
             "ids block ({term_id}, {block_idx}) failed crc32c"
         )));
@@ -235,6 +328,30 @@ pub(super) fn paged_section_len(count: u32, width: u8) -> Result<usize, SearchEr
         total = total
             .checked_add(tail_bytes)
             .ok_or_else(|| SearchError::corrupt("paged section total overflows"))?;
+    }
+    Ok(total)
+}
+
+/// Computes the exact byte length of the `NULLS_PAGE_BYTES`-paged validity
+/// bitmap for `row_count` rows, including trailing per-page CRC32C tags.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if byte arithmetic overflows `usize`.
+pub(super) fn paged_nulls_len(row_count: u32) -> Result<usize, SearchError> {
+    let bitmap_bytes = (row_count as usize).div_ceil(8);
+    if bitmap_bytes == 0 {
+        return Ok(0);
+    }
+    let full_pages = bitmap_bytes / NULLS_PAGE_BYTES;
+    let rem = bitmap_bytes % NULLS_PAGE_BYTES;
+    let mut total = full_pages
+        .checked_mul(NULLS_PAGE_BYTES + BLOCK_CRC_BYTES)
+        .ok_or_else(|| SearchError::corrupt("nulls paged size overflows"))?;
+    if rem > 0 {
+        total = total
+            .checked_add(rem + BLOCK_CRC_BYTES)
+            .ok_or_else(|| SearchError::corrupt("nulls paged tail overflows"))?;
     }
     Ok(total)
 }
@@ -382,15 +499,22 @@ impl<'a> TextIndexHeader<'a> {
                 "text index analyzer string length is invalid",
             ));
         }
-        let header_len = FIXED_HEADER_BYTES
+        let analyzer_end = FIXED_HEADER_BYTES
             .checked_add(analyzer_len)
             .ok_or_else(|| SearchError::corrupt("analyzer length overflows header"))?;
+        let header_len = analyzer_end
+            .checked_add(BLOCK_CRC_BYTES)
+            .ok_or_else(|| SearchError::corrupt("header crc overflows header"))?;
         if bytes.len() < header_len {
             return Err(SearchError::corrupt(
-                "text index analyzer string is truncated",
+                "text index header or analyzer string is truncated",
             ));
         }
-        let analyzer = std::str::from_utf8(&bytes[FIXED_HEADER_BYTES..header_len])
+        let expected_crc = read_u32(bytes, analyzer_end, "text index header crc32c")?;
+        if expected_crc != header_crc32c(&bytes[..analyzer_end]) {
+            return Err(SearchError::corrupt("text index header failed crc32c"));
+        }
+        let analyzer = std::str::from_utf8(&bytes[FIXED_HEADER_BYTES..analyzer_end])
             .map_err(|_| SearchError::corrupt("text index analyzer revision is not UTF-8"))?;
 
         if width_for_max(max_doc_length) != length_width {
@@ -631,19 +755,65 @@ impl<'a> TextIndexRanges<'a> {
 /// Number of terms grouped into each CRC32C-verified dictionary page.
 pub(super) const DICT_PAGE_TERMS: usize = 64;
 
-/// Computes the domain-separated CRC32C for dictionary page `page_idx` (`DICT_PAGE_TERMS` terms).
+/// Computes the domain-separated CRC32C authenticating dictionary page
+/// `page_idx`'s packed offset table slots (`prev_key_end`, `key_ends`,
+/// `term_entry_starts`, and `ids_term_offsets`).
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if `page_idx` or any table slot lies out of bounds.
+pub(super) fn dictionary_table_page_crc32c(
+    tables: &[u8],
+    terms: usize,
+    page_idx: usize,
+) -> Result<u32, SearchError> {
+    let lo = page_idx
+        .checked_mul(DICT_PAGE_TERMS)
+        .ok_or_else(|| SearchError::corrupt("dictionary page index overflows"))?;
+    if lo >= terms {
+        return Err(SearchError::corrupt("dictionary page index out of bounds"));
+    }
+    let hi = (lo + DICT_PAGE_TERMS).min(terms);
+    let prev_key_end = if lo == 0 {
+        0
+    } else {
+        read_u32(tables, (lo - 1) * 4, "dictionary page key start")?
+    };
+    let key_ends_bytes = tables
+        .get(lo * 4..hi * 4)
+        .ok_or_else(|| SearchError::corrupt("dictionary page key_ends out of bounds"))?;
+    let entry_starts_bytes = tables
+        .get((terms + lo) * 4..(terms + hi + 1) * 4)
+        .ok_or_else(|| SearchError::corrupt("dictionary page term_entry_starts out of bounds"))?;
+    let ids_offs_bytes = tables
+        .get((2 * terms + 1 + lo) * 4..(2 * terms + 1 + hi + 1) * 4)
+        .ok_or_else(|| SearchError::corrupt("dictionary page ids_term_offsets out of bounds"))?;
+    let page_u32 = u32::try_from(page_idx)
+        .map_err(|_| SearchError::corrupt("dictionary page index exceeds u32"))?;
+    let mut crc = crc32c::crc32c(&[b'W', b'T', b'O', TextSection::Dictionary as u8]);
+    crc = crc32c::crc32c_append(crc, &page_u32.to_le_bytes());
+    crc = crc32c::crc32c_append(crc, &prev_key_end.to_le_bytes());
+    crc = crc32c::crc32c_append(crc, key_ends_bytes);
+    crc = crc32c::crc32c_append(crc, entry_starts_bytes);
+    Ok(crc32c::crc32c_append(crc, ids_offs_bytes))
+}
+
+/// Computes the domain-separated CRC32C for dictionary page `page_idx` (`DICT_PAGE_TERMS` terms),
+/// chunking the variable-length key-bytes hash against `work`.
 ///
 /// Covers `key_ends[lo..hi]`, `term_entry_starts[lo..=hi]`, `ids_term_offsets[lo..=hi]`, and
 /// `dict_bytes[key_start..key_end]`.
 ///
 /// # Errors
 ///
-/// Returns [`SearchError::Corrupt`] if any table slot or key span lies out of bounds.
+/// Returns [`SearchError::Corrupt`] if any table slot or key span lies out of bounds,
+/// or interruptions observed while metering `dict_bytes` CRC hashing.
 pub(super) fn dictionary_page_crc32c(
     tables: &[u8],
     dict_bytes: &[u8],
     terms: usize,
     page_idx: usize,
+    work: &mut TextWork,
 ) -> Result<u32, SearchError> {
     let lo = page_idx
         .checked_mul(DICT_PAGE_TERMS)
@@ -679,7 +849,37 @@ pub(super) fn dictionary_page_crc32c(
     crc = crc32c::crc32c_append(crc, key_ends_bytes);
     crc = crc32c::crc32c_append(crc, entry_starts_bytes);
     crc = crc32c::crc32c_append(crc, ids_offs_bytes);
-    Ok(crc32c::crc32c_append(crc, &dict_bytes[key_start..key_end]))
+    crc32c_chunked(crc, &dict_bytes[key_start..key_end], work)
+}
+
+/// Computes the domain-separated CRC32C for one offset page (`BLOCK` entries =
+/// `BLOCK + 1` offsets) of [`TextSection::Positions`].
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if `page_idx` or its offset slice lies out of bounds.
+pub(super) fn positions_offset_page_crc32c(
+    offsets: &[u8],
+    posting_count: usize,
+    page_idx: usize,
+) -> Result<u32, SearchError> {
+    let lo = page_idx
+        .checked_mul(BLOCK)
+        .ok_or_else(|| SearchError::corrupt("positions offset page overflows"))?;
+    if lo >= posting_count {
+        return Err(SearchError::corrupt(
+            "positions offset page index out of bounds",
+        ));
+    }
+    let hi = (lo + BLOCK).min(posting_count);
+    let page_offsets = offsets
+        .get(lo * 4..(hi + 1) * 4)
+        .ok_or_else(|| SearchError::corrupt("positions offset page out of bounds"))?;
+    let page_u32 = u32::try_from(page_idx)
+        .map_err(|_| SearchError::corrupt("positions offset page exceeds u32"))?;
+    let mut crc = crc32c::crc32c(&[b'W', b'T', b'P', TextSection::Positions as u8]);
+    crc = crc32c::crc32c_append(crc, &page_u32.to_le_bytes());
+    Ok(crc32c::crc32c_append(crc, page_offsets))
 }
 
 /// Validated zero-allocation view over [`TextSection::Dictionary`].
@@ -695,8 +895,10 @@ pub(super) struct DictionaryView<'a> {
     tables: &'a [u8],
     /// Concatenated UTF-8 dictionary key bytes.
     dict_bytes: &'a [u8],
-    /// Per-page trailing CRC32C trailers (`terms.div_ceil(DICT_PAGE_TERMS) * 4` bytes).
+    /// Per-page trailing key+table CRC32C trailers (`terms.div_ceil(DICT_PAGE_TERMS) * 4` bytes).
     page_crcs: &'a [u8],
+    /// Per-page trailing offset-table CRC32C trailers (`terms.div_ceil(DICT_PAGE_TERMS) * 4` bytes).
+    table_crcs: &'a [u8],
 }
 
 impl<'a> DictionaryView<'a> {
@@ -725,6 +927,7 @@ impl<'a> DictionaryView<'a> {
                 tables: &[],
                 dict_bytes: &[],
                 page_crcs: &[],
+                table_crcs: &[],
             });
         }
         let terms = term_count as usize;
@@ -744,12 +947,15 @@ impl<'a> DictionaryView<'a> {
         let dict_bytes_len = read_u32(bytes, 0, "dictionary bytes len")? as usize;
         let pages = terms.div_ceil(DICT_PAGE_TERMS);
         let crcs_len = pages
-            .checked_mul(4)
+            .checked_mul(BLOCK_CRC_BYTES)
             .ok_or_else(|| SearchError::corrupt("dictionary crcs size overflows"))?;
         let dict_bytes_end = tables_end
             .checked_add(dict_bytes_len)
             .ok_or_else(|| SearchError::corrupt("dictionary bytes end overflows"))?;
-        let expected_len = dict_bytes_end
+        let page_crcs_end = dict_bytes_end
+            .checked_add(crcs_len)
+            .ok_or_else(|| SearchError::corrupt("dictionary page crcs end overflows"))?;
+        let expected_len = page_crcs_end
             .checked_add(crcs_len)
             .ok_or_else(|| SearchError::corrupt("dictionary total length overflows"))?;
         if bytes.len() != expected_len {
@@ -764,7 +970,8 @@ impl<'a> DictionaryView<'a> {
             ids_len,
             tables: &bytes[4..tables_end],
             dict_bytes: &bytes[tables_end..dict_bytes_end],
-            page_crcs: &bytes[dict_bytes_end..],
+            page_crcs: &bytes[dict_bytes_end..page_crcs_end],
+            table_crcs: &bytes[page_crcs_end..],
         };
         if view.table_u32(terms)? != 0 || view.table_u32(terms + terms)? != posting_count {
             return Err(SearchError::corrupt(
@@ -785,17 +992,41 @@ impl<'a> DictionaryView<'a> {
         Ok(view)
     }
 
-    /// Lazily verifies the domain-separated CRC32C of dictionary page `page_idx`.
+    /// Lazily verifies the domain-separated CRC32C of dictionary offset table page `page_idx`.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] if any table slot, key span, or stored page CRC32C mismatches.
-    fn verify_page(&self, page_idx: usize) -> Result<(), SearchError> {
+    /// Returns [`SearchError::Corrupt`] if any table slot or stored offset-table CRC32C mismatches.
+    fn verify_table_page(&self, page_idx: usize) -> Result<(), SearchError> {
+        let computed =
+            dictionary_table_page_crc32c(self.tables, self.term_count as usize, page_idx)?;
+        let stored = read_u32(
+            self.table_crcs,
+            page_idx * 4,
+            "dictionary table page crc32c",
+        )?;
+        if computed != stored {
+            return Err(SearchError::corrupt(format!(
+                "dictionary table page {page_idx} crc32c mismatch"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Lazily verifies the offset tables and key-bytes CRC32C of dictionary page `page_idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if any table slot, key span, or stored page CRC32C
+    /// mismatches, or interruptions observed while metering key-bytes CRC hashing.
+    fn verify_page(&self, page_idx: usize, work: &mut TextWork) -> Result<(), SearchError> {
+        self.verify_table_page(page_idx)?;
         let computed = dictionary_page_crc32c(
             self.tables,
             self.dict_bytes,
             self.term_count as usize,
             page_idx,
+            work,
         )?;
         let stored = read_u32(self.page_crcs, page_idx * 4, "dictionary page crc32c")?;
         if computed != stored {
@@ -825,13 +1056,19 @@ impl<'a> DictionaryView<'a> {
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] when `id` or its key span is out of
-    /// bounds, its page CRC32C fails, or the stored bytes are not valid UTF-8.
-    pub(super) fn term_key(&self, id: u32) -> Result<&'a [u8], SearchError> {
+    /// bounds, its page CRC32C fails, or the stored bytes are not valid UTF-8,
+    /// plus interruptions observed while metering page CRC hashing and UTF-8
+    /// validation.
+    pub(super) fn term_key_inner(
+        &self,
+        id: u32,
+        work: &mut TextWork,
+    ) -> Result<&'a [u8], SearchError> {
         let idx = id as usize;
         if idx >= self.term_count as usize {
             return Err(SearchError::corrupt("dictionary term id out of bounds"));
         }
-        self.verify_page(idx / DICT_PAGE_TERMS)?;
+        self.verify_page(idx / DICT_PAGE_TERMS, work)?;
         let start = if idx == 0 {
             0
         } else {
@@ -848,8 +1085,7 @@ impl<'a> DictionaryView<'a> {
                 obs.current += 1;
             }
         });
-        std::str::from_utf8(key)
-            .map_err(|_| SearchError::corrupt("dictionary key is not valid UTF-8"))?;
+        validate_utf8_chunked(key, work)?;
         Ok(key)
     }
 
@@ -860,7 +1096,8 @@ impl<'a> DictionaryView<'a> {
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] when `id` or its key span is invalid or
-    /// non-UTF-8, plus interruptions observed at [`WorkUnit::Terms`] checks.
+    /// non-UTF-8, plus interruptions observed at [`WorkUnit::Terms`] or page-CRC
+    /// [`WorkUnit::InputBytes`] checks.
     pub(super) fn metered_term_key(
         &self,
         id: u32,
@@ -869,7 +1106,7 @@ impl<'a> DictionaryView<'a> {
         if work.room(WorkUnit::Terms) == 0 {
             work.check()?;
         }
-        let key = self.term_key(id)?;
+        let key = self.term_key_inner(id, work)?;
         work.advance(WorkUnit::Terms, 1)?;
         Ok(key)
     }
@@ -970,7 +1207,7 @@ impl<'a> DictionaryView<'a> {
         if idx >= self.term_count as usize {
             return Err(SearchError::corrupt("dictionary term id out of bounds"));
         }
-        self.verify_page(idx / DICT_PAGE_TERMS)?;
+        self.verify_table_page(idx / DICT_PAGE_TERMS)?;
         let base = self.term_count as usize;
         let start = self.table_u32(base + idx)?;
         let end = self.table_u32(base + idx + 1)?;
@@ -992,7 +1229,7 @@ impl<'a> DictionaryView<'a> {
         if idx >= self.term_count as usize {
             return Err(SearchError::corrupt("dictionary term id out of bounds"));
         }
-        self.verify_page(idx / DICT_PAGE_TERMS)?;
+        self.verify_table_page(idx / DICT_PAGE_TERMS)?;
         let base = 2 * (self.term_count as usize) + 1;
         let start = self.table_u32(base + idx)? as usize;
         let end = self.table_u32(base + idx + 1)? as usize;
@@ -1013,13 +1250,14 @@ pub(super) struct NullsView<'a> {
 }
 
 impl<'a> NullsView<'a> {
-    /// Opens and validates the null validity section.
+    /// Opens and validates the null validity section length in O(1) without
+    /// scanning validity pages.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] when `has_nulls` expects a bitmap that
-    /// is missing, wrong-sized, or carries non-zero trailing padding bits, or
-    /// when a non-empty bitmap accompanies `has_nulls == false`.
+    /// Returns [`SearchError::Corrupt`] when `has_nulls` expects a paged bitmap
+    /// that is missing or wrong-sized, or when a non-empty slice accompanies
+    /// `has_nulls == false`.
     pub(super) fn open(
         bytes: Option<&'a [u8]>,
         has_nulls: bool,
@@ -1040,23 +1278,12 @@ impl<'a> NullsView<'a> {
         }
         let slice = bytes
             .ok_or_else(|| SearchError::corrupt("nulls section required when has_nulls is true"))?;
-        let expected_len = (row_count as usize).div_ceil(8);
+        let expected_len = paged_nulls_len(row_count)?;
         if slice.len() != expected_len {
             return Err(SearchError::corrupt(format!(
                 "nulls section length {} != expected {expected_len}",
                 slice.len()
             )));
-        }
-        let rem = (row_count as usize) % 8;
-        if rem != 0 {
-            let mask = (1u8 << rem) - 1;
-            if let Some(&last) = slice.last()
-                && (last & !mask) != 0
-            {
-                return Err(SearchError::corrupt(
-                    "nulls section has non-zero trailing padding bits",
-                ));
-            }
         }
         Ok(Self {
             bitmap: Some(slice),
@@ -1069,16 +1296,55 @@ impl<'a> NullsView<'a> {
         self.bitmap.is_some()
     }
 
-    /// Returns whether `row` is null.
-    pub(super) fn is_null(&self, row: u32) -> bool {
+    /// Returns whether `row` is null, lazily verifying the enclosing validity
+    /// page's CRC32C (and final-byte zero padding when reading the tail page).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if the enclosing validity page is out
+    /// of bounds, fails CRC32C verification, or carries non-zero trailing
+    /// padding bits on the tail page.
+    pub(super) fn is_null(&self, row: u32) -> Result<bool, SearchError> {
         let Some(bitmap) = self.bitmap else {
-            return false;
+            return Ok(false);
         };
         if row >= self.row_count {
-            return false;
+            return Ok(false);
         }
         let idx = row as usize;
-        (bitmap[idx / 8] & (1u8 << (idx % 8))) == 0
+        let byte_idx = idx / 8;
+        let page_idx = byte_idx / NULLS_PAGE_BYTES;
+        let in_page_byte = byte_idx % NULLS_PAGE_BYTES;
+        let total_bytes = (self.row_count as usize).div_ceil(8);
+        let page_payload_bytes = NULLS_PAGE_BYTES.min(total_bytes - page_idx * NULLS_PAGE_BYTES);
+        let page_stride = NULLS_PAGE_BYTES + BLOCK_CRC_BYTES;
+        let page_start = page_idx * page_stride;
+        let payload = bitmap
+            .get(page_start..page_start + page_payload_bytes)
+            .ok_or_else(|| SearchError::corrupt("nulls page payload out of bounds"))?;
+        let expected_crc = read_u32(bitmap, page_start + page_payload_bytes, "nulls page crc32c")?;
+        let page_id = u32::try_from(page_idx)
+            .map_err(|_| SearchError::corrupt("nulls page index overflows u32"))?;
+        if expected_crc != section_block_crc32c(TextSection::Nulls, page_id, 0, payload) {
+            return Err(SearchError::corrupt(format!(
+                "nulls page {page_id} failed crc32c"
+            )));
+        }
+        let page_count = total_bytes.div_ceil(NULLS_PAGE_BYTES);
+        if page_idx + 1 == page_count {
+            let rem = (self.row_count as usize) % 8;
+            if rem != 0 {
+                let mask = (1u8 << rem) - 1;
+                if let Some(&last) = payload.last()
+                    && (last & !mask) != 0
+                {
+                    return Err(SearchError::corrupt(
+                        "nulls section has non-zero trailing padding bits",
+                    ));
+                }
+            }
+        }
+        Ok((payload[in_page_byte] & (1u8 << (idx % 8))) == 0)
     }
 }
 
@@ -1242,12 +1508,14 @@ pub(super) struct PositionsView<'a> {
     max_doc_length: u32,
     /// `(posting_count + 1)` little-endian `u32` byte offsets into `data`.
     offsets: &'a [u8],
+    /// Per-offset-page CRC32C trailers (`posting_count.div_ceil(BLOCK) * 4` bytes).
+    offset_crcs: &'a [u8],
     /// Concatenated varint-encoded per-entry `(position, start, len)` streams.
     data: &'a [u8],
 }
 
 impl<'a> PositionsView<'a> {
-    /// Opens and validates the positions section framing.
+    /// Opens and validates the positions section framing in O(1).
     ///
     /// # Errors
     ///
@@ -1269,6 +1537,7 @@ impl<'a> PositionsView<'a> {
                 posting_count: 0,
                 max_doc_length,
                 offsets: &[],
+                offset_crcs: &[],
                 data: &[],
             });
         }
@@ -1276,10 +1545,18 @@ impl<'a> PositionsView<'a> {
             .checked_add(1)
             .and_then(|n| n.checked_mul(4))
             .ok_or_else(|| SearchError::corrupt("positions offset table overflows"))?;
-        if slice.len() < offsets_len {
+        let offset_crcs_len = (posting_count as usize)
+            .div_ceil(BLOCK)
+            .checked_mul(BLOCK_CRC_BYTES)
+            .ok_or_else(|| SearchError::corrupt("positions offset crcs overflow"))?;
+        let table_len = offsets_len
+            .checked_add(offset_crcs_len)
+            .ok_or_else(|| SearchError::corrupt("positions header table overflows"))?;
+        if slice.len() < table_len {
             return Err(SearchError::corrupt("positions offset table is truncated"));
         }
-        let (offsets, data) = slice.split_at(offsets_len);
+        let (offsets, rest) = slice.split_at(offsets_len);
+        let (offset_crcs, data) = rest.split_at(offset_crcs_len);
         let first = read_u32(offsets, 0, "positions first offset")?;
         let last = read_u32(offsets, posting_count as usize * 4, "positions last offset")?;
         if first != 0 || last as usize != data.len() {
@@ -1291,21 +1568,23 @@ impl<'a> PositionsView<'a> {
             posting_count,
             max_doc_length,
             offsets,
+            offset_crcs,
             data,
         })
     }
 
     /// Reads and validates all `(position, start, end)` hits of posting
-    /// `entry_idx` into `out`, metering consumed hits against `WorkUnit::Postings`.
+    /// `entry_idx` into `out`, metering consumed hits and entry CRC hashing
+    /// against `WorkUnit::Postings` and `WorkUnit::InputBytes`.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] for CRC32C checksum mismatches,
-    /// truncated/malformed varints, empty entry streams, non-ascending
+    /// Returns [`SearchError::Corrupt`] for offset-table or entry CRC32C checksum
+    /// mismatches, truncated/malformed varints, empty entry streams, non-ascending
     /// positions, `position >= max_doc_length`, `position == u32::MAX`,
     /// `start >= end`, or `position >= row_length` when `row_length` is
     /// supplied; [`SearchError::Resource`] when `out` growth is refused; and
-    /// interruptions observed at posting checks.
+    /// interruptions observed at posting or CRC input checks.
     pub(super) fn read_entry(
         &self,
         entry_idx: u32,
@@ -1317,6 +1596,19 @@ impl<'a> PositionsView<'a> {
             return Err(SearchError::corrupt("positions entry index out of bounds"));
         }
         let idx = entry_idx as usize;
+        let page_idx = idx / BLOCK;
+        let expected_off_crc = read_u32(
+            self.offset_crcs,
+            page_idx * 4,
+            "positions offset page crc32c",
+        )?;
+        let computed_off_crc =
+            positions_offset_page_crc32c(self.offsets, self.posting_count as usize, page_idx)?;
+        if expected_off_crc != computed_off_crc {
+            return Err(SearchError::corrupt(format!(
+                "positions offset page {page_idx} failed crc32c"
+            )));
+        }
         let start_off = read_u32(self.offsets, idx * 4, "positions entry start")? as usize;
         let end_off = read_u32(self.offsets, (idx + 1) * 4, "positions entry end")? as usize;
         if start_off >= end_off || end_off > self.data.len() {
@@ -1332,7 +1624,9 @@ impl<'a> PositionsView<'a> {
         }
         let (stream, crc_bytes) = entry_bytes.split_at(entry_bytes.len() - BLOCK_CRC_BYTES);
         let expected_crc = read_u32(crc_bytes, 0, "positions entry crc32c")?;
-        if expected_crc != section_block_crc32c(TextSection::Positions, entry_idx, 0, stream) {
+        let computed_crc =
+            section_block_crc32c_metered(TextSection::Positions, entry_idx, 0, stream, work)?;
+        if expected_crc != computed_crc {
             return Err(SearchError::corrupt(format!(
                 "positions entry {entry_idx} failed crc32c"
             )));

@@ -47,6 +47,12 @@ pub(super) trait JsonScratch {
     fn stack_top(&self, base: usize) -> Option<u8>;
     /// Truncates the skip stack back to `len`.
     fn truncate_stack(&mut self, len: usize);
+    /// Returns remaining byte room before the next bounded work check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Search`] when work cancellation or deadline fires.
+    fn input_room(&mut self, min_bytes: usize) -> Result<usize, JsonErr>;
     /// Meters `bytes` of JSON input consumed.
     ///
     /// # Errors
@@ -72,6 +78,11 @@ impl JsonScratch for Plan {
 
     fn truncate_stack(&mut self, len: usize) {
         self.stack.truncate(len);
+    }
+
+    #[inline]
+    fn input_room(&mut self, _min_bytes: usize) -> Result<usize, JsonErr> {
+        Ok(usize::MAX)
     }
 
     #[inline]
@@ -139,19 +150,21 @@ impl<'s> Cursor<'s> {
         }
     }
 
-    /// Skip JSON whitespace while metering consumed bytes in bounded chunks.
+    /// Skip JSON whitespace while metering consumed bytes within remaining input room.
     ///
     /// # Errors
     ///
     /// Returns [`JsonErr::Search`] if metering observes cancellation or deadline expiration.
     pub(super) fn ws_metered<S: JsonScratch>(&mut self, scratch: &mut S) -> Result<(), JsonErr> {
         let mut chunk_start = self.at;
+        let mut cap = scratch.input_room(1)?.min(4096);
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.at += 1;
-            if self.at - chunk_start >= 4096 {
+            if self.at - chunk_start >= cap {
                 scratch.meter_bytes(self.at - chunk_start)?;
                 chunk_start = self.at;
+                cap = scratch.input_room(1)?.min(4096);
             }
+            self.at += 1;
         }
         if self.at > chunk_start {
             scratch.meter_bytes(self.at - chunk_start)?;
@@ -201,7 +214,7 @@ impl<'s> Cursor<'s> {
         }
     }
 
-    /// Consume a string while metering all consumed bytes (including large skipped strings).
+    /// Consume a string while metering all consumed bytes within remaining input room.
     ///
     /// # Errors
     ///
@@ -211,14 +224,16 @@ impl<'s> Cursor<'s> {
         &mut self,
         scratch: &mut S,
     ) -> Result<TextRef, JsonErr> {
-        self.expect(b'"').map_err(|_| JsonErr::Unsupported)?;
-        let mut metered_at = self.at - 1;
+        self.expect_metered(scratch, b'"')?;
+        let mut metered_at = self.at;
         let start = self.at;
         let mut escaped = false;
+        let mut cap = scratch.input_room(12)?.min(4096);
         loop {
-            if self.at - metered_at >= 4096 {
+            if self.at - metered_at >= cap {
                 scratch.meter_bytes(self.at - metered_at)?;
                 metered_at = self.at;
+                cap = scratch.input_room(12)?.min(4096);
             }
             match self.bump().ok_or(JsonErr::Unsupported)? {
                 b'"' => {
@@ -230,6 +245,11 @@ impl<'s> Cursor<'s> {
                     });
                 }
                 b'\\' => {
+                    if self.at.saturating_sub(metered_at) + 11 > cap {
+                        scratch.meter_bytes(self.at - metered_at)?;
+                        metered_at = self.at;
+                        cap = scratch.input_room(12)?.min(4096);
+                    }
                     escaped = true;
                     self.escape().map_err(|_| JsonErr::Unsupported)?;
                 }
@@ -283,7 +303,7 @@ impl<'s> Cursor<'s> {
         Ok(unit)
     }
 
-    /// Consume one or more decimal digits while metering consumed bytes in bounded chunks.
+    /// Consume one or more decimal digits while metering consumed bytes within remaining input room.
     ///
     /// # Errors
     ///
@@ -294,12 +314,14 @@ impl<'s> Cursor<'s> {
             return Err(JsonErr::Unsupported);
         }
         let mut chunk_start = self.at;
+        let mut cap = scratch.input_room(1)?.min(4096);
         while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.at += 1;
-            if self.at - chunk_start >= 4096 {
+            if self.at - chunk_start >= cap {
                 scratch.meter_bytes(self.at - chunk_start)?;
                 chunk_start = self.at;
+                cap = scratch.input_room(1)?.min(4096);
             }
+            self.at += 1;
         }
         if self.at > chunk_start {
             scratch.meter_bytes(self.at - chunk_start)?;

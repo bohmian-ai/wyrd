@@ -40,6 +40,8 @@ use std::ops::Range;
 use std::sync::LazyLock;
 
 use icu_casemap::CaseMapper;
+use icu_casemap::provider::Baked;
+use icu_casemap::provider::data::{CaseMapDataKind, CaseType};
 use icu_properties::CodePointMapData;
 use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
 use unicode_normalization::char::{canonical_combining_class, compose, decompose_canonical};
@@ -77,9 +79,9 @@ const FOLD_CAPACITY_PER_BYTE: usize = 6;
 const FOLD_MINIMUM_CAPACITY: usize = 8;
 
 /// Result of checking the linked Unicode data once per process.
-static PROFILE: LazyLock<Result<(), String>> = LazyLock::new(check_profile);
+static PROFILE: LazyLock<Result<(), &'static str>> = LazyLock::new(check_profile);
 
-/// Confirms the linked tables match [`ANALYZER_PROFILE`].
+/// Confirms the linked tables match [`ANALYZER_PROFILE`] without heap allocations.
 ///
 /// # Errors
 ///
@@ -96,29 +98,126 @@ pub(super) fn verify_profile() -> Result<(), SearchError> {
     )
 }
 
-/// Compares every pinned property of the linked Unicode data.
+/// Stack-only comparator verifying that streamed full case-fold slices equal
+/// `expected` byte-for-byte with zero heap allocations.
+struct FoldMatch<'a> {
+    /// Unmatched tail of the expected folded output.
+    remaining: &'a str,
+    /// Set once an emitted slice disagrees with `remaining`.
+    mismatch: bool,
+}
+
+impl FoldMatch<'_> {
+    /// Advances `remaining` by `slice`, marking mismatch on any divergence.
+    fn push_str(&mut self, slice: &str) {
+        if self.mismatch {
+            return;
+        }
+        if let Some(rest) = self.remaining.strip_prefix(slice) {
+            self.remaining = rest;
+        } else {
+            self.mismatch = true;
+        }
+    }
+
+    /// Encodes `ch` to a 4-byte stack buffer and checks it against `remaining`.
+    fn push_char(&mut self, ch: char) {
+        let mut buf = [0_u8; 4];
+        self.push_str(ch.encode_utf8(&mut buf));
+    }
+}
+
+/// Streams the locale-independent default full Unicode case folding (root locale,
+/// non-Turkic C+F mappings matching `CaseMapper::new().fold_string`) of `ch` into
+/// `sink` directly from [`Baked::SINGLETON_CASE_MAP_V1`] without allocating.
+fn fold_char_root(ch: char, sink: &mut FoldMatch<'_>) {
+    // Full root-locale special cases hardcoded in ICU4X `CaseMap::full_fold_special_case`.
+    match ch {
+        '\u{49}' => {
+            sink.push_char('\u{69}');
+            return;
+        }
+        '\u{130}' => {
+            sink.push_str("i\u{307}");
+            return;
+        }
+        _ => {}
+    }
+
+    let cm = Baked::SINGLETON_CASE_MAP_V1;
+    let data = cm.trie.get(ch);
+    match data.kind {
+        CaseMapDataKind::Delta(_, case_type, delta) => {
+            if matches!(case_type, CaseType::Upper | CaseType::Title) {
+                let mapped = u32::from(ch)
+                    .checked_add_signed(i32::from(delta))
+                    .and_then(char::from_u32)
+                    .unwrap_or(ch);
+                sink.push_char(mapped);
+            } else {
+                sink.push_char(ch);
+            }
+        }
+        CaseMapDataKind::Uncased(_) => sink.push_char(ch),
+        CaseMapDataKind::Exception(case_type, idx) => {
+            let ex = cm.exceptions.get(idx).decode();
+            if let Some(full) = &ex.full {
+                let folded = full[1].as_ref();
+                if !folded.is_empty() {
+                    sink.push_str(folded);
+                    return;
+                }
+            }
+            if ex.bits.no_simple_case_folding {
+                sink.push_char(ch);
+                return;
+            }
+            if matches!(case_type, Some(CaseType::Upper | CaseType::Title))
+                && let Some(delta) = ex.simple_case_delta
+            {
+                let next_cp = if ex.bits.negative_delta {
+                    u32::from(ch).checked_sub(delta)
+                } else {
+                    u32::from(ch).checked_add(delta)
+                };
+                let mapped = next_cp.and_then(char::from_u32).unwrap_or(ch);
+                sink.push_char(mapped);
+                return;
+            }
+            let mapped = ex.casefold.or(ex.lowercase).unwrap_or(ch);
+            sink.push_char(mapped);
+        }
+    }
+}
+
+/// Compares every pinned property of the linked Unicode data without allocating.
 ///
 /// # Errors
 ///
-/// Returns a description of the first table whose Unicode version or
+/// Returns a static description of the first table whose Unicode version or
 /// required fold differs from the profile.
-fn check_profile() -> Result<(), String> {
-    let (major, minor, update) = unicode_segmentation::UNICODE_VERSION;
-    if (major, minor, update) != (17, 0, 0) {
-        return Err(format!(
-            "word boundaries use Unicode {major}.{minor}.{update}"
-        ));
+fn check_profile() -> Result<(), &'static str> {
+    let expected_unicode = (
+        u64::from(UNICODE_VERSION.0),
+        u64::from(UNICODE_VERSION.1),
+        u64::from(UNICODE_VERSION.2),
+    );
+    if unicode_segmentation::UNICODE_VERSION != expected_unicode {
+        return Err("word boundaries use mismatched Unicode version");
     }
     if unicode_normalization::UNICODE_VERSION != UNICODE_VERSION {
-        return Err(format!(
-            "normalization uses Unicode {:?}",
-            unicode_normalization::UNICODE_VERSION
-        ));
+        return Err("normalization uses mismatched Unicode version");
     }
-    let mapper = CaseMapper::new();
     for (source, folded) in FOLD_SENTINELS {
-        if mapper.fold_string(source) != folded {
-            return Err(format!("case folding of {source:?} is not {folded:?}"));
+        let mut sink = FoldMatch {
+            remaining: folded,
+            mismatch: false,
+        };
+        for ch in source.chars() {
+            fold_char_root(ch, &mut sink);
+        }
+        if sink.mismatch || !sink.remaining.is_empty() {
+            return Err("case folding sentinel mismatch");
         }
     }
     let categories = CodePointMapData::<GeneralCategory>::new();
@@ -131,9 +230,7 @@ fn check_profile() -> Result<(), String> {
     ] {
         let actual = categories.get(character);
         if actual != expected {
-            return Err(format!(
-                "general category of {character:?} is {actual:?}, expected {expected:?}"
-            ));
+            return Err("general category sentinel mismatch");
         }
     }
     Ok(())
@@ -1005,6 +1102,52 @@ mod tests {
             let raw = mapper.fold_string(source.encode_utf8(&mut bytes));
             assert_eq!(raw, folded.as_str(), "U+{:04X}", u32::from(*source));
         }
+    }
+
+    /// Confirms that zero-allocation `fold_char_root` produces the exact same
+    /// root-locale C+F fold output as ICU4X `CaseMapper::new().fold_string` for all
+    /// 1,585 Unicode 17 case-folding entries, all `FOLD_SENTINELS`, and `'I'`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any character's `fold_char_root` output diverges from the
+    /// expected ICU4X full-fold output.
+    #[test]
+    fn zero_alloc_fold_char_root_matches_icu_full_case_folding() {
+        use super::{FOLD_SENTINELS, FoldMatch, fold_char_root};
+
+        let mapper = CaseMapper::new();
+        let table = folding();
+        for (&source, expected) in &table {
+            let mut sink = FoldMatch {
+                remaining: expected.as_str(),
+                mismatch: false,
+            };
+            fold_char_root(source, &mut sink);
+            assert!(
+                !sink.mismatch && sink.remaining.is_empty(),
+                "zero-alloc fold mismatch for U+{:04X}",
+                u32::from(source)
+            );
+        }
+        for (source, expected) in FOLD_SENTINELS {
+            let actual = mapper.fold_string(source);
+            assert_eq!(actual, expected);
+            let mut sink = FoldMatch {
+                remaining: expected,
+                mismatch: false,
+            };
+            for ch in source.chars() {
+                fold_char_root(ch, &mut sink);
+            }
+            assert!(!sink.mismatch && sink.remaining.is_empty());
+        }
+        let mut sink_i = FoldMatch {
+            remaining: "i",
+            mismatch: false,
+        };
+        fold_char_root('I', &mut sink_i);
+        assert!(!sink_i.mismatch && sink_i.remaining.is_empty());
     }
 
     /// Keys of every C and F source equal NFC of the fixture fold of NFD.

@@ -595,6 +595,8 @@ pub struct IdentityWork {
     deadline: Instant,
     /// Units per dimension since the previous check.
     since_check: [usize; 2],
+    /// Cumulative CRC32C payload bytes hashed since the previous check.
+    crc_bytes_since_check: usize,
     /// Optional operation-local identifier counters; `None` performs zero diagnostic work.
     probe: Option<Box<IdentityObservations>>,
     /// Test-armed faults on real work and reservation seams.
@@ -618,6 +620,7 @@ impl IdentityWork {
             cancel,
             deadline,
             since_check: [0; 2],
+            crc_bytes_since_check: 0,
             probe: None,
             #[cfg(test)]
             faults: Faults::default(),
@@ -775,6 +778,36 @@ impl IdentityWork {
         Ok(())
     }
 
+    /// Appends `payload` into `crc` in bounded `<= 4 KiB` chunks while tracking
+    /// cumulative CRC input bytes across calls on [`IdentityWork`] and polling
+    /// cancellation/deadline at the `64 KiB` (`65_536`-byte) boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Cancelled`] or [`IdentityError::Deadline`] when
+    /// observed during bounded CRC hashing.
+    pub(super) fn hash_crc32c_chunked(
+        &mut self,
+        mut crc: u32,
+        payload: &[u8],
+    ) -> Result<u32, IdentityError> {
+        const CRC_CHUNK_BYTES: usize = 4_096;
+        const CRC_CHECK_LIMIT: usize = 65_536;
+        let mut offset = 0usize;
+        while offset < payload.len() {
+            let mut room = CRC_CHECK_LIMIT.saturating_sub(self.crc_bytes_since_check);
+            if room == 0 {
+                self.check()?;
+                room = CRC_CHECK_LIMIT;
+            }
+            let chunk = CRC_CHUNK_BYTES.min(room).min(payload.len() - offset);
+            crc = crc32c::crc32c_append(crc, &payload[offset..offset + chunk]);
+            offset += chunk;
+            self.crc_bytes_since_check += chunk;
+        }
+        Ok(crc)
+    }
+
     /// Checks cancellation and deadline immediately and resets interval counters.
     ///
     /// # Errors
@@ -783,6 +816,7 @@ impl IdentityWork {
     /// [`IdentityError::Deadline`] when the deadline has passed.
     pub fn check(&mut self) -> Result<(), IdentityError> {
         self.since_check = [0; 2];
+        self.crc_bytes_since_check = 0;
         #[cfg(test)]
         {
             self.faults.poll_count = self.faults.poll_count.saturating_add(1);

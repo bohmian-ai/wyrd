@@ -16,9 +16,11 @@ use super::column::TextColumn;
 use super::error::{SearchError, coordinate};
 use super::format::{
     BLOCK_CRC_BYTES, COVERAGE_COMPLETE, DICT_PAGE_TERMS, FIXED_HEADER_BYTES, INDEX_MAGIC,
-    INDEX_VERSION, MAX_ANALYZER_REVISION_BYTES, SECTION_COUNT, SECTION_DIR_BYTES, TextIndexHeader,
-    TextIndexRanges, TextSection, dictionary_page_crc32c, encode_u32_varint, paged_section_len,
-    read_u32, section_block_crc32c, varint_len, width_for_max, write_packed_uint,
+    INDEX_VERSION, MAX_ANALYZER_REVISION_BYTES, NULLS_PAGE_BYTES, SECTION_COUNT, SECTION_DIR_BYTES,
+    TextIndexHeader, TextIndexRanges, TextSection, dictionary_page_crc32c,
+    dictionary_table_page_crc32c, encode_u32_varint, header_crc32c, paged_nulls_len,
+    paged_section_len, positions_offset_page_crc32c, read_u32, section_block_crc32c,
+    section_block_crc32c_metered, varint_len, width_for_max, write_packed_uint,
 };
 #[cfg(test)]
 use super::format::{DictionaryView, PositionsView, decode_ids_block, decode_u32_varint};
@@ -345,8 +347,9 @@ impl EncodedTextIndex {
 
             for entry_idx in entry_range {
                 if block_rem == 0 {
-                    block_slice = decode_ids_block(ids_slice, &mut cursor, term_id, block_idx)
-                        .expect("valid ids block");
+                    block_slice =
+                        decode_ids_block(ids_slice, &mut cursor, term_id, block_idx, &mut scratch)
+                            .expect("valid ids block");
                     block_pos = 0;
                     block_rem = BLOCK;
                     block_idx += 1;
@@ -385,14 +388,21 @@ impl EncodedTextIndex {
                         encode_u32_varint(src_len, &mut new_stream, &mut scratch)
                             .expect("encode len");
                     }
-                    let crc =
-                        section_block_crc32c(TextSection::Positions, entry_idx, 0, &new_stream);
+                    let crc = section_block_crc32c_metered(
+                        TextSection::Positions,
+                        entry_idx,
+                        0,
+                        &new_stream,
+                        &mut scratch,
+                    )
+                    .expect("metered positions crc");
                     new_stream
                         .extend_from_slice(&crc.to_le_bytes(), &mut scratch)
                         .expect("encode crc");
 
                     let posting_count = header.posting_count() as usize;
                     let offsets_bytes = (posting_count + 1) * 4;
+                    let offset_crcs_bytes = posting_count.div_ceil(BLOCK) * BLOCK_CRC_BYTES;
                     let old_start =
                         read_u32(positions_slice, (entry_idx as usize) * 4, "old entry start")
                             .expect("old start") as usize;
@@ -406,8 +416,10 @@ impl EncodedTextIndex {
                     let new_len = new_stream.len();
 
                     let mut out = Vec::with_capacity(self.bytes.len() - old_len + new_len);
-                    let splice_at = pos_dir_range.start + offsets_bytes + old_start;
-                    let splice_end = pos_dir_range.start + offsets_bytes + old_end;
+                    let splice_at =
+                        pos_dir_range.start + offsets_bytes + offset_crcs_bytes + old_start;
+                    let splice_end =
+                        pos_dir_range.start + offsets_bytes + offset_crcs_bytes + old_end;
                     out.extend_from_slice(&self.bytes[..splice_at]);
                     out.extend_from_slice(&new_stream);
                     out.extend_from_slice(&self.bytes[splice_end..]);
@@ -420,6 +432,17 @@ impl EncodedTextIndex {
                         let updated =
                             u32::try_from(i64::from(old_val) + delta_bytes).expect("valid offset");
                         out[off_at..off_at + 4].copy_from_slice(&updated.to_le_bytes());
+                    }
+                    let offset_pages = posting_count.div_ceil(BLOCK);
+                    for page_idx in (entry_idx as usize / BLOCK)..offset_pages {
+                        let off_crc = positions_offset_page_crc32c(
+                            &out[pos_dir_range.start..pos_dir_range.start + offsets_bytes],
+                            posting_count,
+                            page_idx,
+                        )
+                        .expect("offset page crc");
+                        let crc_at = pos_dir_range.start + offsets_bytes + page_idx * 4;
+                        out[crc_at..crc_at + 4].copy_from_slice(&off_crc.to_le_bytes());
                     }
                     let dir_len_at =
                         header.header_len() + (TextSection::Positions as usize) * 8 + 4;
@@ -554,11 +577,7 @@ fn measure_layout(
     let length_width = width_for_max(max_doc_length);
     let freq_width = width_for_max(max_tf);
 
-    let nulls_len = if has_nulls {
-        (rows as usize).div_ceil(8)
-    } else {
-        0
-    };
+    let nulls_len = if has_nulls { paged_nulls_len(rows)? } else { 0 };
     let lengths_len = paged_section_len(rows, length_width)?;
     let dict_len = if terms == 0 {
         0
@@ -567,7 +586,7 @@ fn measure_layout(
         4_usize
             .checked_add((3 * terms + 2) * 4)
             .and_then(|v| v.checked_add(dict_bytes_len))
-            .and_then(|v| v.checked_add(dict_pages * BLOCK_CRC_BYTES))
+            .and_then(|v| v.checked_add(dict_pages * BLOCK_CRC_BYTES * 2))
             .ok_or_else(|| SearchError::invalid("dictionary section exceeds usize"))?
     };
     let ids_len = ids_bytes_len;
@@ -575,8 +594,10 @@ fn measure_layout(
     let pos_len = if postings == 0 {
         0
     } else {
+        let offset_pages = postings.div_ceil(BLOCK);
         (postings + 1)
             .checked_mul(4)
+            .and_then(|v| v.checked_add(offset_pages * BLOCK_CRC_BYTES))
             .and_then(|v| v.checked_add(positions_bytes_len))
             .ok_or_else(|| SearchError::invalid("positions section exceeds usize"))?
     };
@@ -584,6 +605,7 @@ fn measure_layout(
     let raw_lens = [nulls_len, lengths_len, dict_len, ids_len, freq_len, pos_len];
     let dir_end = FIXED_HEADER_BYTES
         .checked_add(analyzer_len)
+        .and_then(|v| v.checked_add(BLOCK_CRC_BYTES))
         .and_then(|v| v.checked_add(SECTION_DIR_BYTES))
         .ok_or_else(|| SearchError::invalid("header exceeds usize"))?;
 
@@ -631,7 +653,8 @@ fn write_archive(
     let entries = inputs.entries;
     let keys = inputs.keys;
 
-    // 1. Header (40 + analyzer.len()).
+    // 1. Header (40 + analyzer.len() + 4-byte CRC32C).
+    let header_start = out.len();
     out.extend_from_slice(INDEX_MAGIC, work)?;
     out.extend_from_slice(&INDEX_VERSION.to_le_bytes(), work)?;
     out.extend_from_slice(&inputs.field_id.to_le_bytes(), work)?;
@@ -646,6 +669,8 @@ fn write_archive(
     out.extend_from_slice(&layout.max_doc_length.to_le_bytes(), work)?;
     out.extend_from_slice(&inputs.analyzer_len.to_le_bytes(), work)?;
     out.extend_from_slice(inputs.analyzer.as_bytes(), work)?;
+    let hdr_crc = header_crc32c(&out[header_start..]);
+    out.extend_from_slice(&hdr_crc.to_le_bytes(), work)?;
 
     // 2. Section directory (6 * 8 = 48 bytes).
     for idx in 0..SECTION_COUNT {
@@ -653,18 +678,25 @@ fn write_archive(
         out.extend_from_slice(&layout.section_lens[idx].to_le_bytes(), work)?;
     }
 
-    // 3. Nulls section.
+    // 3. Nulls section (paged with per-64-byte page CRC32C).
     if layout.has_nulls {
-        let nulls_start = out.len();
-        out.extend_filled(
-            layout.section_lens[TextSection::Nulls as usize] as usize,
-            0,
-            work,
-        )?;
-        for (row, &is_null) in inputs.nulls.iter().enumerate() {
-            if !is_null {
-                out[nulls_start + row / 8] |= 1u8 << (row % 8);
+        let total_bitmap_bytes = (layout.rows as usize).div_ceil(8);
+        let page_count = total_bitmap_bytes.div_ceil(NULLS_PAGE_BYTES);
+        for page_idx in 0..page_count {
+            let byte_lo = page_idx * NULLS_PAGE_BYTES;
+            let page_bytes = NULLS_PAGE_BYTES.min(total_bitmap_bytes - byte_lo);
+            let page_start = out.len();
+            out.extend_filled(page_bytes, 0, work)?;
+            let row_lo = byte_lo * 8;
+            let row_hi = (row_lo + page_bytes * 8).min(inputs.nulls.len());
+            for (offset, &is_null) in inputs.nulls[row_lo..row_hi].iter().enumerate() {
+                if !is_null {
+                    out[page_start + offset / 8] |= 1u8 << (offset % 8);
+                }
             }
+            let page_id = coordinate(page_idx, "nulls page")?;
+            let page_crc = section_block_crc32c(TextSection::Nulls, page_id, 0, &out[page_start..]);
+            out.extend_from_slice(&page_crc.to_le_bytes(), work)?;
         }
     }
 
@@ -758,7 +790,13 @@ fn write_archive(
             &out[dict_bytes_start..dict_bytes_end],
             terms,
             page_idx,
+            work,
         )?;
+        out.extend_from_slice(&crc.to_le_bytes(), work)?;
+    }
+    for page_idx in 0..dict_pages {
+        let crc =
+            dictionary_table_page_crc32c(&out[tables_start..dict_bytes_start], terms, page_idx)?;
         out.extend_from_slice(&crc.to_le_bytes(), work)?;
     }
 
@@ -858,9 +896,12 @@ fn write_archive(
     )?;
 
     work.check()?;
-    // 8. Positions section (per-entry varint stream + trailing CRC32C).
+    // 8. Positions section (offsets + offset-page CRCs + per-entry stream + entry CRC32C).
     let pos_offsets_start = out.len();
+    let pos_offset_pages = (layout.postings as usize).div_ceil(BLOCK);
     out.extend_filled((layout.postings as usize + 1) * 4, 0, work)?;
+    let pos_offset_crcs_start = out.len();
+    out.extend_filled(pos_offset_pages * BLOCK_CRC_BYTES, 0, work)?;
     let pos_data_start = out.len();
     let mut pos_entry_start = out.len();
     let mut pos_entry_idx = 0usize;
@@ -874,12 +915,13 @@ fn write_archive(
         });
         if new_entry {
             if previous.is_some() {
-                let entry_crc = section_block_crc32c(
+                let entry_crc = section_block_crc32c_metered(
                     TextSection::Positions,
                     coordinate(pos_entry_idx, "position entry")?,
                     0,
                     &out[pos_entry_start..],
-                );
+                    work,
+                )?;
                 out.extend_from_slice(&entry_crc.to_le_bytes(), work)?;
                 pos_entry_idx += 1;
                 let off = coordinate(out.len() - pos_data_start, "positions bytes")?;
@@ -897,15 +939,24 @@ fn write_archive(
         prev_pos = entry.hit.position;
         prev_end = entry.hit.end;
     }
-    let entry_crc = section_block_crc32c(
+    let entry_crc = section_block_crc32c_metered(
         TextSection::Positions,
         coordinate(pos_entry_idx, "position entry")?,
         0,
         &out[pos_entry_start..],
-    );
+        work,
+    )?;
     out.extend_from_slice(&entry_crc.to_le_bytes(), work)?;
     let final_pos_off = coordinate(out.len() - pos_data_start, "positions bytes")?;
     write_u32_slot(out, pos_offsets_start, pos_entry_idx + 1, final_pos_off);
+    for page_idx in 0..pos_offset_pages {
+        let crc = positions_offset_page_crc32c(
+            &out[pos_offsets_start..pos_offset_crcs_start],
+            layout.postings as usize,
+            page_idx,
+        )?;
+        write_u32_slot(out, pos_offset_crcs_start, page_idx, crc);
+    }
 
     Ok(())
 }
@@ -995,7 +1046,7 @@ fn flush_ids_block(
     let payload_len = coordinate(block_buf.len(), "ids block length")?;
     encode_u32_varint(payload_len, out, work)?;
     out.extend_from_slice(block_buf, work)?;
-    let crc = section_block_crc32c(TextSection::Ids, term_id, *block_idx, block_buf);
+    let crc = section_block_crc32c_metered(TextSection::Ids, term_id, *block_idx, block_buf, work)?;
     out.extend_from_slice(&crc.to_le_bytes(), work)?;
     block_buf.clear();
     *block_count = 0;

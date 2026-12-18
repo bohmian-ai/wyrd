@@ -1055,3 +1055,67 @@ fn encoding_and_negative_lookup_many_meter_work_units_under_cancellation() {
     );
     assert_eq!(lookup_work.held_bytes(), 0);
 }
+
+/// Verifies that corrupted `key_directory` offset-table slots are rejected via
+/// per-offset-page CRC32C before slicing directory pages, and that CRC
+/// hashing across large `row_ids` coordinate slices (`> 64 KiB`) checks
+/// cancellation in bounded intervals.
+///
+/// # Panics
+///
+/// Panics if offset corruption succeeds silently, chunked CRC cancellation fails
+/// to stop early, or any memory reservation remains held.
+#[test]
+fn corrupt_directory_offset_table_and_bounded_crc_cancellation() {
+    let key_count = 1_024usize;
+    let (batch, binding) = build_trace_key_batch(key_count);
+    let mut bad_offset = encode_owned_for_regression(&batch, &binding, false);
+    // Flip high bit in page_ends[8] (out-of-bounds offset), caught by offset-table CRC before slicing.
+    bad_offset.key_directory[20 + 8 * 4 + 3] ^= 0x80;
+
+    let mut err_work = IdentityWork::observed(4 << 20);
+    let reopened_bad = ReopenedIdentity::open(bad_offset.as_detached(), &binding, &mut err_work)
+        .expect("O(1) open");
+    assert!(matches!(
+        reopened_bad.lookup(&trace_key_for_u64(2), None, &mut err_work),
+        Err(IdentityError::Corrupt { .. })
+    ));
+    assert_eq!(err_work.held_bytes(), 0);
+
+    // 20_000 rows sharing one key => 80_000 bytes (> 64 KiB) row_ids coordinate slice.
+    let dup_rows = 20_000usize;
+    let dup_key = trace_key_for_u64(77);
+    let vals: Vec<&[u8]> = vec![dup_key.as_slice(); dup_rows];
+    let arr = FixedSizeBinaryArray::try_from_iter(vals.into_iter()).expect("fixed binary");
+    let dup_batch =
+        RecordBatch::try_from_iter([("trace_id", Arc::new(arr) as ArrayRef)]).expect("batch");
+    let owned_big = encode_owned_for_regression(&dup_batch, &binding, false);
+
+    let mut cancel_work = IdentityWork::observed(8 << 20);
+    let reopened_big =
+        ReopenedIdentity::open(owned_big.as_detached(), &binding, &mut cancel_work).expect("open");
+    cancel_work.cancel_at_poll_for_test(2);
+    let res = reopened_big.lookup(&dup_key, None, &mut cancel_work);
+    assert!(matches!(res, Err(IdentityError::Cancelled { .. })));
+    assert_eq!(cancel_work.held_bytes(), 0);
+
+    // Repeated short CRC hashes (1 KiB each) must accumulate toward the 64 KiB
+    // cancellation boundary instead of resetting per invocation.
+    let mut short_work = IdentityWork::observed(4 << 20);
+    let chunk = vec![0x5A_u8; 1_024];
+    short_work.cancel_at_poll_for_test(1);
+    let mut cancelled_at = None;
+    for iter in 0..80 {
+        if let Err(err) = short_work.hash_crc32c_chunked(0, &chunk) {
+            assert!(matches!(err, IdentityError::Cancelled { .. }));
+            cancelled_at = Some(iter);
+            break;
+        }
+    }
+    assert_eq!(
+        cancelled_at,
+        Some(64),
+        "64 x 1 KiB short hashes hit the 64 KiB CRC check boundary on call 64"
+    );
+    assert_eq!(short_work.held_bytes(), 0);
+}

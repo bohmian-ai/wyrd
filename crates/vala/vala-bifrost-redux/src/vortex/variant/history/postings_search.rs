@@ -13,7 +13,9 @@ use super::archive::ReopenedHistory;
 use super::archive::UnrelatedColumns;
 use super::binding::{LogicalField, SensitiveField};
 use super::format::ReopenedRegion;
-use super::postings::{RegionDirEntry, ReopenedHistoryTextIndex, SlotOccSpan, corrupt_search};
+use super::postings::{
+    CANONICAL_SCOPE_ID, RegionDirEntry, ReopenedHistoryTextIndex, SlotOccSpan, corrupt_search,
+};
 use super::search::{
     CandidateBuilder, CandidateError, CandidateMode, Candidates, EscapeRelease, Field,
     LiteralMatcher, Mode, PartKind, RankKey, SearchRequest, SensitiveRowSource, SlotTable, SpanIds,
@@ -22,7 +24,8 @@ use super::search::{
 };
 use super::sensitive::{as_sensitive_field, extract_direct_slice};
 use crate::vortex::text::{
-    ChargeKind, Charged, FieldStats, PreparedText, SearchError, SparseMatches, TextWork, WorkUnit,
+    ChargeKind, Charged, ChargedString, FieldStats, PreparedText, SearchError, SparseMatches,
+    TextWork, WorkUnit,
 };
 
 /// One expanded matching occurrence emitted before A2 `(trace_id, span_id)` reduction.
@@ -365,14 +368,7 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
                     } else {
                         let id = u32::try_from(winners.len())
                             .map_err(|_| invalid_search("winner count exceeds u32"))?;
-                        winner_index.ensure(
-                            winners.len(),
-                            |existing| {
-                                let w = &winners[existing as usize];
-                                pair_hash(&w.trace_id, w.span_id)
-                            },
-                            work,
-                        )?;
+                        winner_index.ensure(winners.len(), work)?;
                         winners.push(candidate, work)?;
                         winner_index.insert(hash, id);
                     }
@@ -445,14 +441,7 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
                 } else {
                     let id = u32::try_from(winners.len())
                         .map_err(|_| invalid_search("winner count exceeds u32"))?;
-                    winner_index.ensure(
-                        winners.len(),
-                        |existing| {
-                            let w = &winners[existing as usize];
-                            pair_hash(&w.trace_id, w.span_id)
-                        },
-                        work,
-                    )?;
+                    winner_index.ensure(winners.len(), work)?;
                     winners.push(candidate, work)?;
                     winner_index.insert(hash, id);
                 }
@@ -915,7 +904,7 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
             return Ok(true);
         }
         let role = self.role_str(role_base, role_count, role_id, work)?;
-        Ok(role.as_str()?.is_some_and(|r| request.roles.contains(&r)))
+        Ok(role.as_str().is_some_and(|r| request.roles.contains(&r)))
     }
 
     /// Evaluates `prepared` sparsely over opted-in `Section::Sensitive`, gating eligibility by
@@ -942,12 +931,112 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
         let wanted_field = Field::from_tag(sensitive_field.tag())
             .ok_or_else(|| corrupt_search("invalid sensitive field tag"))?;
         let total_roles = self.total_roles()?;
-        let sens_idx = self.open_sensitive_text_index(text_work)?;
-        let sparse: SparseMatches =
-            sens_idx.evaluate_sparse(prepared, stats, true, text_work, |slot, work| {
-                self.sensitive_slot_is_eligible(
+
+        if self.has_sensitive_text_blob() {
+            let sens_idx = self.open_sensitive_text_index(text_work)?;
+            let sparse: SparseMatches =
+                sens_idx.evaluate_sparse(prepared, stats, true, text_work, |slot, work| {
+                    let span = self.sensitive_slot_span(slot, work)?;
+                    self.sensitive_span_is_eligible(
+                        total_roles,
+                        span,
+                        wanted_field,
+                        visible,
+                        request,
+                        work,
+                    )
+                })?;
+            for m in sparse.iter() {
+                text_work.record(|p| &mut p.history_slot_expansions, 1);
+                let span = self.sensitive_slot_span(m.slot, text_work)?;
+                let range = m.first_range.as_ref().map(|r| (r.start, r.end));
+                self.emit_sensitive_span_occurrences(
                     total_roles,
-                    slot,
+                    span,
+                    wanted_field,
+                    visible,
+                    request,
+                    range,
+                    m.score,
+                    text_work,
+                    &mut emit,
+                )?;
+            }
+        }
+
+        if self.has_shared_sensitive() {
+            self.visit_shared_sensitive_scopes(text_work, |scope_id, work| {
+                if scope_id == CANONICAL_SCOPE_ID {
+                    if self.has_canonical() {
+                        let canon_idx = self.open_canonical_text_index(work)?;
+                        self.evaluate_shared_sensitive_scope(
+                            CANONICAL_SCOPE_ID,
+                            total_roles,
+                            &canon_idx,
+                            wanted_field,
+                            visible,
+                            request,
+                            prepared,
+                            stats,
+                            work,
+                            &mut emit,
+                        )?;
+                    }
+                } else {
+                    let dir = self.region_dir_entry(scope_id as usize, work)?;
+                    let text_idx = self.open_region_text_index(&dir, work)?;
+                    self.evaluate_shared_sensitive_scope(
+                        scope_id,
+                        total_roles,
+                        &text_idx,
+                        wanted_field,
+                        visible,
+                        request,
+                        prepared,
+                        stats,
+                        work,
+                        &mut emit,
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Evaluates `prepared` against an ordinary region or canonical `ReopenedTextIndex` on behalf
+    /// of shared standalone sensitive slots belonging to `scope_id`, enforcing visibility, field,
+    /// kind, and role gates before consulting `FieldStats`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates index/reverse-map corruption, missing `FieldStats`, resource refusal, or work
+    /// interruption errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared evaluation of ordinary region/canonical slots for opted-in sensitive fields"
+    )]
+    fn evaluate_shared_sensitive_scope(
+        &self,
+        scope_id: u32,
+        total_roles: u32,
+        text_idx: &crate::vortex::text::ReopenedTextIndex<'_>,
+        wanted_field: Field,
+        visible: Option<&[bool]>,
+        request: &SearchRequest<'_>,
+        prepared: &PreparedText,
+        stats: Option<&FieldStats>,
+        text_work: &mut TextWork,
+        emit: &mut impl FnMut(OccurrenceCandidate, &mut TextWork) -> Result<(), CandidateError>,
+    ) -> Result<(), CandidateError> {
+        let sparse: SparseMatches =
+            text_idx.evaluate_sparse(prepared, stats, true, text_work, |slot, work| {
+                let Some(span) = self.find_shared_sensitive_span(scope_id, slot, work)? else {
+                    return Ok(false);
+                };
+                self.sensitive_span_is_eligible(
+                    total_roles,
+                    span,
                     wanted_field,
                     visible,
                     request,
@@ -956,83 +1045,119 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
             })?;
         for m in sparse.iter() {
             text_work.record(|p| &mut p.history_slot_expansions, 1);
-            let span = self.sensitive_slot_span(m.slot, text_work)?;
+            let Some(span) = self.find_shared_sensitive_span(scope_id, m.slot, text_work)? else {
+                return Err(corrupt_search("matched shared sensitive slot disappeared").into());
+            };
             let range = m.first_range.as_ref().map(|r| (r.start, r.end));
-            let mut inner_err: Option<CandidateError> = None;
-            self.visit_sensitive_occurrences(span, text_work, |text_work, occ| {
-                meter_posting_step(text_work)?;
-                if occ.field != wanted_field {
-                    return Ok(true);
-                }
-                let row = usize::try_from(occ.row)
-                    .map_err(|_| corrupt_search("sensitive row overflows usize"))?;
-                if row >= self.row_count() {
-                    return Err(corrupt_search("sensitive row out of bounds"));
-                }
-                if let Some(vis) = visible
-                    && !vis[row]
-                {
-                    return Ok(true);
-                }
-                if !self.admits_occ_role_kind(
-                    0,
-                    total_roles,
-                    occ.role_id,
-                    occ.kind,
-                    request,
-                    text_work,
-                )? {
-                    return Ok(true);
-                }
-                text_work.record(|p| &mut p.history_occurrences_expanded, 1);
-                let candidate = OccurrenceCandidate {
-                    row,
-                    role_id: occ.role_id,
-                    role_base: 0,
-                    role_count: total_roles,
-                    kind: occ.kind,
-                    message: occ.message as usize,
-                    part: occ.part_ordinal as usize,
-                    text_ordinal: occ.text_ordinal as usize,
-                    is_canonical: false,
-                    range,
-                    score: m.score,
-                    excerpt: ExcerptLocator::Sensitive {
-                        val_off: occ.val_off,
-                        val_len: occ.val_len,
-                        escaped: occ.escaped,
-                    },
-                };
-                if let Err(err) = emit(candidate, text_work) {
-                    inner_err = Some(err);
-                    return Ok(false);
-                }
-                Ok(true)
-            })?;
-            if let Some(err) = inner_err {
-                return Err(err);
-            }
+            self.emit_sensitive_span_occurrences(
+                total_roles,
+                span,
+                wanted_field,
+                visible,
+                request,
+                range,
+                m.score,
+                text_work,
+                emit,
+            )?;
         }
         Ok(())
     }
 
-    /// Returns `true` iff standalone sensitive `slot` has at least one visible, field-, kind-,
-    /// and role-eligible occurrence before `FieldStats` lookup.
+    /// Streams eligible `SensitiveOccRecord` entries in `span` into `emit`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates occurrence decoding, visibility/role checks, or downstream `emit` errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared emission path for standalone and shared sensitive spans"
+    )]
+    fn emit_sensitive_span_occurrences(
+        &self,
+        total_roles: u32,
+        span: SlotOccSpan,
+        wanted_field: Field,
+        visible: Option<&[bool]>,
+        request: &SearchRequest<'_>,
+        range: Option<(usize, usize)>,
+        score: Option<f64>,
+        text_work: &mut TextWork,
+        emit: &mut impl FnMut(OccurrenceCandidate, &mut TextWork) -> Result<(), CandidateError>,
+    ) -> Result<(), CandidateError> {
+        let mut inner_err: Option<CandidateError> = None;
+        self.visit_sensitive_occurrences(span, text_work, |text_work, occ| {
+            meter_posting_step(text_work)?;
+            if occ.field != wanted_field {
+                return Ok(true);
+            }
+            let row = usize::try_from(occ.row)
+                .map_err(|_| corrupt_search("sensitive row overflows usize"))?;
+            if row >= self.row_count() {
+                return Err(corrupt_search("sensitive row out of bounds"));
+            }
+            if let Some(vis) = visible
+                && !vis[row]
+            {
+                return Ok(true);
+            }
+            if !self.admits_occ_role_kind(
+                0,
+                total_roles,
+                occ.role_id,
+                occ.kind,
+                request,
+                text_work,
+            )? {
+                return Ok(true);
+            }
+            text_work.record(|p| &mut p.history_occurrences_expanded, 1);
+            let candidate = OccurrenceCandidate {
+                row,
+                role_id: occ.role_id,
+                role_base: 0,
+                role_count: total_roles,
+                kind: occ.kind,
+                message: occ.message as usize,
+                part: occ.part_ordinal as usize,
+                text_ordinal: occ.text_ordinal as usize,
+                is_canonical: false,
+                range,
+                score,
+                excerpt: ExcerptLocator::Sensitive {
+                    val_off: occ.val_off,
+                    val_len: occ.val_len,
+                    escaped: occ.escaped,
+                },
+            };
+            if let Err(err) = emit(candidate, text_work) {
+                inner_err = Some(err);
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        if let Some(err) = inner_err {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff standalone sensitive occurrence range `span` has at least one visible,
+    /// field-, kind-, and role-eligible occurrence before `FieldStats` lookup.
     ///
     /// # Errors
     ///
     /// Returns [`SearchError::Corrupt`] on out-of-bounds spans or page CRC32C failure, or
     /// interruption observed during occurrence metering.
-    fn sensitive_slot_is_eligible(
+    fn sensitive_span_is_eligible(
         &self,
         total_roles: u32,
-        slot: u32,
+        span: SlotOccSpan,
         wanted_field: Field,
         visible: Option<&[bool]>,
         request: &SearchRequest<'_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
-        let span = self.sensitive_slot_span(slot, work)?;
         let mut eligible = false;
         self.visit_sensitive_occurrences(span, work, |work, occ| {
             meter_posting_step(work)?;
@@ -1090,9 +1215,10 @@ fn materialize_winners<'a>(
 ) -> Result<Candidates, CandidateError> {
     let mut builder = CandidateBuilder::with_capacity(field, mode, winners.len(), text_work)?;
     let mut canon_buf: Charged<u8> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut sens_buf = ChargedString::new(text_work, ChargeKind::Scratch);
     for slot in winners.iter() {
         let role = index.role_str(slot.role_base, slot.role_count, slot.role_id, text_work)?;
-        let role_str = role.as_str()?;
+        let role_str = role.as_str();
         text_work.record(|p| &mut p.history_excerpt_reads, 1);
         let text: &str = match slot.excerpt {
             ExcerptLocator::Sealed {
@@ -1125,12 +1251,11 @@ fn materialize_winners<'a>(
                 val_len,
                 escaped,
             } => {
-                canon_buf.clear();
+                sens_buf.clear();
                 history.visit_row_attributes(slot.row, history_work, |_meta, val| {
-                    extract_direct_slice(val, val_off, val_len, escaped, &mut canon_buf, text_work)
+                    extract_direct_slice(val, val_off, val_len, escaped, &mut sens_buf, text_work)
                 })?;
-                std::str::from_utf8(&canon_buf)
-                    .map_err(|_| corrupt_search("sensitive excerpt utf8 invalid"))?
+                sens_buf.as_str()
             }
         };
         builder.push(
@@ -1232,14 +1357,7 @@ fn search_literal_fallback(
             } else {
                 let id = u32::try_from(winners.len())
                     .map_err(|_| invalid_search("winner count exceeds u32"))?;
-                winner_index.ensure(
-                    winners.len(),
-                    |existing| {
-                        let w = &winners[existing as usize];
-                        pair_hash(&w.trace_id, w.span_id)
-                    },
-                    text_work,
-                )?;
+                winner_index.ensure(winners.len(), text_work)?;
                 winners.push(candidate, text_work)?;
                 tie_keys.push((key, seq), text_work)?;
                 winner_index.insert(hash, id);

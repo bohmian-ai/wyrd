@@ -18,12 +18,13 @@ use super::binding::{LogicalField, SensitiveField};
 use super::format::{ENDPOINT_RECORD_BYTES, NODE_RECORD_BYTES, RegionSection, ReopenedRegion};
 use super::plan::Kind;
 use super::postings::{
-    CANONICAL_OCC_BYTES, EncodedHistoryText, FIXED_HEADER_BYTES, HISTORY_INDEX_EDITION,
-    HISTORY_INDEX_MAGIC, HistoryTextOptIn, HistoryTextSection, MAX_ANALYZER_REVISION_BYTES,
-    MAX_COVERAGE_BYTES, NO_ROLE, NODE_INTERVAL_BYTES, ORDERED_ENDPOINT_BYTES, PAGE_CRC_BYTES,
-    REGION_DIR_BYTES, ROLE_DIR_BYTES, SECTION_COUNT, SENSITIVE_OCC_BYTES, SENSITIVE_SPAN_TAG,
-    SLOT_OCC_BYTES, SLOT_OCC_SPAN_BYTES, binding_tag, paged_bytes_len, paged_table_len,
-    write_paged_bytes, write_paged_records,
+    CANONICAL_OCC_BYTES, CANONICAL_SCOPE_ID, EncodedHistoryText, FIXED_HEADER_BYTES,
+    HISTORY_INDEX_EDITION, HISTORY_INDEX_MAGIC, HistoryTextOptIn, HistoryTextSection,
+    MAX_ANALYZER_REVISION_BYTES, MAX_COVERAGE_BYTES, NO_ROLE, NODE_INTERVAL_BYTES,
+    ORDERED_ENDPOINT_BYTES, PAGE_CRC_BYTES, REGION_DIR_BYTES, ROLE_DIR_BYTES, SECTION_COUNT,
+    SENSITIVE_OCC_BYTES, SENSITIVE_SHARED_SPAN_BYTES, SENSITIVE_SHARED_SPAN_TAG,
+    SENSITIVE_SPAN_TAG, SLOT_OCC_BYTES, SLOT_OCC_SPAN_BYTES, binding_tag, paged_bytes_len,
+    paged_table_len, write_paged_bytes, write_paged_records,
 };
 use super::region::NONE;
 use super::search::{
@@ -101,22 +102,18 @@ impl RoleWriter {
         let hash = bytes_hash(role.as_bytes());
         if let Some(id) = local.table.find(hash, |id| {
             let entry = &local.spans[id as usize];
-            local.hashes[id as usize] == hash
-                && &self.bytes_raw[entry.0..entry.0 + entry.1] == role.as_bytes()
+            &self.bytes_raw[entry.0..entry.0 + entry.1] == role.as_bytes()
         }) {
             return Ok(id);
         }
         let id = to_u32(local.spans.len(), "region role count")?;
         let off = to_u32(self.bytes_raw.len(), "role byte offset")?;
         let len = to_u32(role.len(), "role byte length")?;
-        local
-            .table
-            .ensure(local.spans.len(), |idx| local.hashes[idx as usize], work)?;
+        local.table.ensure(local.spans.len(), work)?;
         self.bytes_raw.extend_from_slice(role.as_bytes(), work)?;
         self.dir_raw.extend_from_slice(&off.to_le_bytes(), work)?;
         self.dir_raw.extend_from_slice(&len.to_le_bytes(), work)?;
         local.spans.push((off as usize, len as usize), work)?;
-        local.hashes.push(hash, work)?;
         local.table.insert(hash, id);
         self.total_roles += 1;
         Ok(id)
@@ -127,8 +124,6 @@ impl RoleWriter {
 struct RegionRoles {
     /// Byte `(off, len)` in `RoleWriter::bytes_raw` indexed by region-local role id.
     spans: Charged<(usize, usize)>,
-    /// Byte hashes parallel to `spans`.
-    hashes: Charged<u64>,
     /// Open-addressing lookup table over `0..spans.len()`.
     table: SlotTable,
 }
@@ -138,9 +133,90 @@ impl RegionRoles {
     fn new(work: &TextWork) -> Self {
         Self {
             spans: Charged::new(work, ChargeKind::Scratch),
-            hashes: Charged::new(work, ChargeKind::Scratch),
             table: SlotTable::new(work),
         }
+    }
+}
+
+/// Deduplicated map from ordinary distinct texts (`Region` and `Canonical`) to their owning
+/// `(scope_id, local_slot)` so identical opted-in standalone texts avoid re-analysis.
+struct OrdinarySlotCatalog {
+    /// Active only when standalone sensitive opt-in is enabled.
+    enabled: bool,
+    /// Concatenated UTF-8 distinct text bytes registered across ordinary scopes.
+    bytes: Charged<u8>,
+    /// `(byte_start, byte_end, scope_id, local_slot)` indexed by entry id.
+    entries: Charged<(usize, usize, u32, u32)>,
+    /// Hash index over `0..entries.len()`.
+    table: SlotTable,
+}
+
+impl OrdinarySlotCatalog {
+    /// Creates an empty catalog (stays zero-cost when `enabled` is false).
+    fn new(work: &TextWork, enabled: bool) -> Self {
+        Self {
+            enabled,
+            bytes: Charged::new(work, ChargeKind::Scratch),
+            entries: Charged::new(work, ChargeKind::Scratch),
+            table: SlotTable::new(work),
+        }
+    }
+
+    /// Registers `txt -> (scope_id, local_slot)` if enabled and not yet seen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] on scratch growth refusal or [`SearchError::Invalid`] if
+    /// entries exceed `u32::MAX`.
+    fn register(
+        &mut self,
+        txt: &str,
+        scope_id: u32,
+        local_slot: u32,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let raw = txt.as_bytes();
+        let hash = bytes_hash(raw);
+        if self
+            .table
+            .find(hash, |id| {
+                let entry = self.entries[id as usize];
+                &self.bytes[entry.0..entry.1] == raw
+            })
+            .is_some()
+        {
+            return Ok(());
+        }
+        let id = to_u32(self.entries.len(), "ordinary catalog count")?;
+        self.table.ensure(self.entries.len(), work)?;
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(raw, work)?;
+        let end = self.bytes.len();
+        self.entries
+            .push((start, end, scope_id, local_slot), work)?;
+        self.table.insert(hash, id);
+        Ok(())
+    }
+
+    /// Looks up `(scope_id, local_slot, text_hash)` matching exact UTF-8 `txt` using precomputed
+    /// `hash`.
+    fn lookup(&self, txt: &str, hash: u64) -> Option<(u32, u32, u64)> {
+        if !self.enabled || self.entries.is_empty() {
+            return None;
+        }
+        let raw = txt.as_bytes();
+        self.table
+            .find(hash, |id| {
+                let entry = self.entries[id as usize];
+                &self.bytes[entry.0..entry.1] == raw
+            })
+            .map(|id| {
+                let entry = self.entries[id as usize];
+                (entry.2, entry.3, hash)
+            })
     }
 }
 
@@ -166,10 +242,14 @@ struct Staging {
     canon_occs_raw: Charged<u8>,
     /// Optional standalone sensitive `EncodedTextIndex` archive bytes.
     sens_text_blob: Charged<u8>,
-    /// Raw 8-byte `SlotOccSpan` records for standalone sensitive slots.
+    /// Raw 8-byte `SlotOccSpan` records for standalone sensitive-only slots.
     sens_spans_raw: Charged<u8>,
-    /// Raw 26-byte `SensitiveOccRecord` records.
+    /// Raw 16-byte `SharedSensSpan` records referencing ordinary slots.
+    sens_shared_raw: Charged<u8>,
+    /// Raw 35-byte `SensitiveOccRecord` records.
     sens_occs_raw: Charged<u8>,
+    /// Catalog of distinct ordinary texts when standalone sensitive opt-in is enabled.
+    ord_texts: OrdinarySlotCatalog,
     /// Serialized path descriptors for opted-in sensitive fields stored in header.
     coverage_bytes: Charged<u8>,
     /// Number of opted-in sensitive paths recorded in `coverage_bytes`.
@@ -188,8 +268,10 @@ struct Staging {
     canonical_slot_count: usize,
     /// Total canonical structural occurrences.
     canonical_occ_count: usize,
-    /// Total unique standalone sensitive text slots.
+    /// Total unique standalone sensitive-only text slots.
     sensitive_slot_count: usize,
+    /// Total shared standalone sensitive span mappings.
+    sensitive_shared_count: usize,
     /// Total standalone sensitive structural occurrences.
     sensitive_occ_count: usize,
     /// Opt-in configuration applied during encoding.
@@ -211,7 +293,9 @@ impl Staging {
             canon_occs_raw: Charged::new(work, ChargeKind::Scratch),
             sens_text_blob: Charged::new(work, ChargeKind::Scratch),
             sens_spans_raw: Charged::new(work, ChargeKind::Scratch),
+            sens_shared_raw: Charged::new(work, ChargeKind::Scratch),
             sens_occs_raw: Charged::new(work, ChargeKind::Scratch),
+            ord_texts: OrdinarySlotCatalog::new(work, opt_in.has_standalone()),
             coverage_bytes: Charged::new(work, ChargeKind::Scratch),
             coverage_path_count: 0,
             region_count: 0,
@@ -222,6 +306,7 @@ impl Staging {
             canonical_slot_count: 0,
             canonical_occ_count: 0,
             sensitive_slot_count: 0,
+            sensitive_shared_count: 0,
             sensitive_occ_count: 0,
             opt_in,
         }
@@ -714,6 +799,15 @@ fn encode_sealed_region(
     }
 
     // 5. Encode unique texts once per region via EncodedTextIndex::encode_strs.
+    let scope_id = to_u32(staging.region_count, "region scope id")?;
+    if scope_id == CANONICAL_SCOPE_ID {
+        return Err(invalid_search("region count reached canonical scope sentinel").into());
+    }
+    for (local_slot, txt) in distinct.as_slice().iter().enumerate() {
+        staging
+            .ord_texts
+            .register(txt, scope_id, to_u32(local_slot, "region slot")?, text_work)?;
+    }
     let text_off = staging.text_blobs_raw.len() as u64;
     let encoded_text =
         EncodedTextIndex::encode_strs(distinct.as_slice(), inner_field_id, text_work)?;
@@ -810,7 +904,6 @@ fn encode_canonical_rows(
 ) -> Result<(), CandidateError> {
     let mut text_bytes: Charged<u8> = Charged::new(text_work, ChargeKind::Scratch);
     let mut text_spans: Charged<(usize, usize)> = Charged::new(text_work, ChargeKind::Scratch);
-    let mut text_hashes: Charged<u64> = Charged::new(text_work, ChargeKind::Scratch);
     let mut text_table = SlotTable::new(text_work);
     let mut pending: Charged<PendingCanonical> = Charged::new(text_work, ChargeKind::Scratch);
     let (role_base, mut canon_roles) = staging.roles.begin_region(text_work)?;
@@ -827,22 +920,16 @@ fn encode_canonical_rows(
                     let hash = bytes_hash(txt.as_bytes());
                     let slot_id = if let Some(existing) = text_table.find(hash, |id| {
                         let span = text_spans[id as usize];
-                        text_hashes[id as usize] == hash
-                            && &text_bytes[span.0..span.1] == txt.as_bytes()
+                        &text_bytes[span.0..span.1] == txt.as_bytes()
                     }) {
                         existing
                     } else {
                         let slot = to_u32(text_spans.len(), "canonical distinct text count")?;
-                        text_table.ensure(
-                            text_spans.len(),
-                            |id| text_hashes[id as usize],
-                            text_work,
-                        )?;
+                        text_table.ensure(text_spans.len(), text_work)?;
                         let start = text_bytes.len();
                         text_bytes.extend_from_slice(txt.as_bytes(), text_work)?;
                         let end = text_bytes.len();
                         text_spans.push((start, end), text_work)?;
-                        text_hashes.push(hash, text_work)?;
                         text_table.insert(hash, slot);
                         slot
                     };
@@ -885,9 +972,15 @@ fn encode_canonical_rows(
     let canon_slots = text_spans.len();
     let mut distinct_refs: Charged<&str> =
         Charged::with_capacity(canon_slots, text_work, ChargeKind::Scratch)?;
-    for &(start, end) in text_spans.iter() {
+    for (slot_idx, &(start, end)) in text_spans.iter().enumerate() {
         let s = std::str::from_utf8(&text_bytes[start..end])
             .map_err(|_| invalid_search("non-utf8 canonical text"))?;
+        staging.ord_texts.register(
+            s,
+            CANONICAL_SCOPE_ID,
+            to_u32(slot_idx, "canonical slot")?,
+            text_work,
+        )?;
         distinct_refs.push(s, text_work)?;
     }
 
@@ -942,7 +1035,9 @@ fn encode_canonical_rows(
 /// Pending standalone sensitive occurrence queued prior to slot-contiguous scatter.
 #[derive(Clone, Copy)]
 struct PendingSensitive {
-    /// Target unique sensitive text slot id.
+    /// True when `slot_id` indexes `shared_slots` rather than standalone `text_spans`.
+    shared: bool,
+    /// Target unique sensitive-only slot id or shared ordinary-slot index.
     slot_id: u32,
     /// Original batch row index.
     row: u64,
@@ -1021,8 +1116,9 @@ fn encode_sensitive_rows(
 
     let mut text_bytes: Charged<u8> = Charged::new(text_work, ChargeKind::Scratch);
     let mut text_spans: Charged<(usize, usize)> = Charged::new(text_work, ChargeKind::Scratch);
-    let mut text_hashes: Charged<u64> = Charged::new(text_work, ChargeKind::Scratch);
     let mut text_table = SlotTable::new(text_work);
+    let mut shared_refs: Charged<(u32, u32)> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut shared_table = SlotTable::new(text_work);
     let mut pending: Charged<PendingSensitive> = Charged::new(text_work, ChargeKind::Scratch);
     let (role_base, mut sens_roles) = staging.roles.begin_region(text_work)?;
     let mut scratch = SensitiveScratch::new(text_work);
@@ -1039,23 +1135,39 @@ fn encode_sensitive_rows(
                 &mut scratch,
                 text_work,
                 |occ, work| {
-                    let hash = bytes_hash(occ.text.as_bytes());
-                    let slot_id = if let Some(existing) = text_table.find(hash, |id| {
-                        let span = text_spans[id as usize];
-                        text_hashes[id as usize] == hash
-                            && &text_bytes[span.0..span.1] == occ.text.as_bytes()
-                    }) {
-                        existing
+                    let text_hash = bytes_hash(occ.text.as_bytes());
+                    let (shared, slot_id) = if let Some((scope_id, local_slot, hash)) =
+                        staging.ord_texts.lookup(occ.text, text_hash)
+                    {
+                        let sid = if let Some(existing) = shared_table.find(hash, |id| {
+                            shared_refs[id as usize] == (scope_id, local_slot)
+                        }) {
+                            existing
+                        } else {
+                            let id = to_u32(shared_refs.len(), "shared sensitive slot count")?;
+                            shared_table.ensure(shared_refs.len(), work)?;
+                            shared_refs.push((scope_id, local_slot), work)?;
+                            shared_table.insert(hash, id);
+                            id
+                        };
+                        (true, sid)
                     } else {
-                        let slot = to_u32(text_spans.len(), "sensitive distinct text count")?;
-                        text_table.ensure(text_spans.len(), |id| text_hashes[id as usize], work)?;
-                        let start = text_bytes.len();
-                        text_bytes.extend_from_slice(occ.text.as_bytes(), work)?;
-                        let end = text_bytes.len();
-                        text_spans.push((start, end), work)?;
-                        text_hashes.push(hash, work)?;
-                        text_table.insert(hash, slot);
-                        slot
+                        let sid = if let Some(existing) = text_table.find(text_hash, |id| {
+                            let span = text_spans[id as usize];
+                            &text_bytes[span.0..span.1] == occ.text.as_bytes()
+                        }) {
+                            existing
+                        } else {
+                            let slot = to_u32(text_spans.len(), "sensitive distinct text count")?;
+                            text_table.ensure(text_spans.len(), work)?;
+                            let start = text_bytes.len();
+                            text_bytes.extend_from_slice(occ.text.as_bytes(), work)?;
+                            let end = text_bytes.len();
+                            text_spans.push((start, end), work)?;
+                            text_table.insert(text_hash, slot);
+                            slot
+                        };
+                        (false, sid)
                     };
                     let local_role = staging.roles.intern(&mut sens_roles, occ.role, work)?;
                     let global_role = if local_role == NO_ROLE {
@@ -1065,6 +1177,7 @@ fn encode_sensitive_rows(
                     };
                     pending.push(
                         PendingSensitive {
+                            shared,
                             slot_id,
                             row: row as u64,
                             field: out_field,
@@ -1092,6 +1205,7 @@ fn encode_sensitive_rows(
     }
 
     let sens_slots = text_spans.len();
+    let shared_slots = shared_refs.len();
     let mut distinct_refs: Charged<&str> =
         Charged::with_capacity(sens_slots, text_work, ChargeKind::Scratch)?;
     for &(start, end) in text_spans.iter() {
@@ -1100,17 +1214,25 @@ fn encode_sensitive_rows(
         distinct_refs.push(s, text_work)?;
     }
 
-    let mut counts: Charged<u32> =
+    let mut sens_counts: Charged<u32> =
         Charged::with_capacity(sens_slots, text_work, ChargeKind::Scratch)?;
-    counts.extend_filled(sens_slots, 0, text_work)?;
+    sens_counts.extend_filled(sens_slots, 0, text_work)?;
+    let mut shared_counts: Charged<u32> =
+        Charged::with_capacity(shared_slots, text_work, ChargeKind::Scratch)?;
+    shared_counts.extend_filled(shared_slots, 0, text_work)?;
     for occ in pending.iter() {
-        counts[occ.slot_id as usize] += 1;
+        if occ.shared {
+            shared_counts[occ.slot_id as usize] += 1;
+        } else {
+            sens_counts[occ.slot_id as usize] += 1;
+        }
     }
-    let mut offsets: Charged<u32> =
+
+    let mut sens_offsets: Charged<u32> =
         Charged::with_capacity(sens_slots, text_work, ChargeKind::Scratch)?;
     let mut running = 0_u32;
-    for &cnt in counts.iter() {
-        offsets.push(running, text_work)?;
+    for &cnt in sens_counts.iter() {
+        sens_offsets.push(running, text_work)?;
         staging
             .sens_spans_raw
             .extend_from_slice(&running.to_le_bytes(), text_work)?;
@@ -1121,13 +1243,51 @@ fn encode_sensitive_rows(
             .checked_add(cnt)
             .ok_or_else(|| invalid_search("sensitive occurrences overflow u32"))?;
     }
+
+    let mut shared_order: Charged<u32> =
+        Charged::with_capacity(shared_slots, text_work, ChargeKind::Scratch)?;
+    for idx in 0..shared_slots {
+        shared_order.push(to_u32(idx, "shared order index")?, text_work)?;
+    }
+    shared_order.sort_unstable_by_key(|&id| shared_refs[id as usize]);
+    let mut shared_offsets: Charged<u32> =
+        Charged::with_capacity(shared_slots, text_work, ChargeKind::Scratch)?;
+    shared_offsets.extend_filled(shared_slots, 0, text_work)?;
+    for &orig_id in shared_order.iter() {
+        let (scope_id, local_slot) = shared_refs[orig_id as usize];
+        let cnt = shared_counts[orig_id as usize];
+        shared_offsets[orig_id as usize] = running;
+        staging
+            .sens_shared_raw
+            .extend_from_slice(&scope_id.to_le_bytes(), text_work)?;
+        staging
+            .sens_shared_raw
+            .extend_from_slice(&local_slot.to_le_bytes(), text_work)?;
+        staging
+            .sens_shared_raw
+            .extend_from_slice(&running.to_le_bytes(), text_work)?;
+        staging
+            .sens_shared_raw
+            .extend_from_slice(&cnt.to_le_bytes(), text_work)?;
+        running = running
+            .checked_add(cnt)
+            .ok_or_else(|| invalid_search("sensitive occurrences overflow u32"))?;
+    }
+
     let total_occs = pending.len();
     staging
         .sens_occs_raw
         .extend_filled(total_occs * SENSITIVE_OCC_BYTES, 0, text_work)?;
     for occ in pending.iter() {
-        let pos = offsets[occ.slot_id as usize] as usize;
-        offsets[occ.slot_id as usize] += 1;
+        let pos = if occ.shared {
+            let p = shared_offsets[occ.slot_id as usize] as usize;
+            shared_offsets[occ.slot_id as usize] += 1;
+            p
+        } else {
+            let p = sens_offsets[occ.slot_id as usize] as usize;
+            sens_offsets[occ.slot_id as usize] += 1;
+            p
+        };
         let dst = pos * SENSITIVE_OCC_BYTES;
         staging.sens_occs_raw[dst..dst + 8].copy_from_slice(&occ.row.to_le_bytes());
         staging.sens_occs_raw[dst + 8] = occ.field.tag();
@@ -1141,12 +1301,15 @@ fn encode_sensitive_rows(
         staging.sens_occs_raw[dst + 31..dst + 35].copy_from_slice(&occ.val_len.to_le_bytes());
     }
 
-    let encoded_sens = EncodedTextIndex::encode_strs(&distinct_refs, inner_field_id, text_work)?;
-    staging
-        .sens_text_blob
-        .extend_from_slice(encoded_sens.as_bytes(), text_work)?;
-    drop(encoded_sens);
+    if sens_slots > 0 {
+        let encoded_sens =
+            EncodedTextIndex::encode_strs(&distinct_refs, inner_field_id, text_work)?;
+        staging
+            .sens_text_blob
+            .extend_from_slice(encoded_sens.as_bytes(), text_work)?;
+    }
     staging.sensitive_slot_count = sens_slots;
+    staging.sensitive_shared_count = shared_slots;
     staging.sensitive_occ_count = total_occs;
     Ok(())
 }
@@ -1185,6 +1348,7 @@ fn assemble_wyhx(
         } else {
             staging.sens_text_blob.len()
                 + paged_table_len(staging.sensitive_slot_count, SLOT_OCC_SPAN_BYTES)?
+                + paged_table_len(staging.sensitive_shared_count, SENSITIVE_SHARED_SPAN_BYTES)?
                 + paged_table_len(staging.sensitive_occ_count, SENSITIVE_OCC_BYTES)?
         },
     ];
@@ -1252,6 +1416,10 @@ fn assemble_wyhx(
     )?;
     out.extend_from_slice(
         &to_u32(staging.sensitive_slot_count, "sens slots")?.to_le_bytes(),
+        text_work,
+    )?;
+    out.extend_from_slice(
+        &to_u32(staging.sensitive_shared_count, "sens shared slots")?.to_le_bytes(),
         text_work,
     )?;
     out.extend_from_slice(
@@ -1360,6 +1528,22 @@ fn assemble_wyhx(
             SLOT_OCC_SPAN_BYTES,
             staging.sensitive_slot_count,
             &mut out[span_crc_base..],
+        )?;
+        write_paged_records(
+            HistoryTextSection::Sensitive,
+            SENSITIVE_SHARED_SPAN_BYTES,
+            staging.sensitive_shared_count,
+            &staging.sens_shared_raw,
+            &mut out,
+            text_work,
+        )?;
+        let shared_crc_base = out.len()
+            - paged_table_len(staging.sensitive_shared_count, SENSITIVE_SHARED_SPAN_BYTES)?;
+        retag_paged_records(
+            SENSITIVE_SHARED_SPAN_TAG,
+            SENSITIVE_SHARED_SPAN_BYTES,
+            staging.sensitive_shared_count,
+            &mut out[shared_crc_base..],
         )?;
         write_paged_records(
             HistoryTextSection::Sensitive,

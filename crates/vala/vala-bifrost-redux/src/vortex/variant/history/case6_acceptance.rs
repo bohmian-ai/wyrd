@@ -1840,3 +1840,617 @@ fn case6_complexity_controls_metering_corruption_and_refusal() {
         .unwrap();
     assert_eq!(recovered.len(), 10);
 }
+
+/// Confirms tied matches across sibling JSON and Native `KvlistValue` arrays
+/// keep stable document occurrence order whether earlier hidden rows exist or not.
+///
+/// # Panics
+///
+/// Panics if sibling arrays collide on `(message, part, text_ordinal)` or
+/// hiding Row 0 alters the winning excerpt for Row 1 across exact or indexed runs.
+#[test]
+fn sibling_array_tie_order_preserved_with_hidden_row_present_or_absent() {
+    use wyrd_spec::vala::trace::attributes::GEN_AI_TOOL_CALL_ARGUMENTS;
+
+    let token = CancellationToken::new();
+    let binding = default_span_history_binding();
+
+    // Case A: JSON sibling arrays inside tool_call.arguments + input response.
+    let json_args = r#"{"first":["tietoken alphafirst","filler one"],"second":["tietoken betasecond","filler two"]}"#;
+    let json_batch = project_otlp_spans(vec![
+        otlp_span(0, vec![kv_str(GEN_AI_TOOL_CALL_ARGUMENTS, json_args)]),
+        otlp_span(1, vec![kv_str(GEN_AI_TOOL_CALL_ARGUMENTS, json_args)]),
+    ]);
+
+    // Case B: Native Variant (`KvlistValue`) sibling arrays inside tool_call.arguments.
+    let native_batch = project_otlp_spans(vec![
+        otlp_span(
+            0,
+            vec![kv_map(
+                GEN_AI_TOOL_CALL_ARGUMENTS,
+                vec![
+                    kv_str_array("first", &["tietoken alphafirst", "filler one"]),
+                    kv_str_array("second", &["tietoken betasecond", "filler two"]),
+                ],
+            )],
+        ),
+        otlp_span(
+            1,
+            vec![kv_map(
+                GEN_AI_TOOL_CALL_ARGUMENTS,
+                vec![
+                    kv_str_array("first", &["tietoken alphafirst", "filler one"]),
+                    kv_str_array("second", &["tietoken betasecond", "filler two"]),
+                ],
+            )],
+        ),
+    ]);
+
+    let stats = FieldStats::try_new(10, 40, &[("tietoken", 4)]).expect("stats");
+    for (label, batch) in [("json", json_batch), ("native", native_batch)] {
+        let mut enc_hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+        let arch = EncodedHistory::encode(&batch, &binding, &mut enc_hw)
+            .unwrap()
+            .into_raw_bytes();
+        let mut rh = read_work(&token);
+        let reopened = ReopenedHistory::open(&arch, &binding, &mut rh).unwrap();
+        let unrel = UnrelatedColumns::from_batch_without(&batch, &binding).unwrap();
+        let mut tw = text_work(64 << 20, &token);
+        let def_wyhx =
+            EncodedHistoryText::encode_with(&reopened, HistoryTextOptIn::none(), &mut rh, &mut tw)
+                .unwrap()
+                .into_raw_bytes();
+        let def_idx = ReopenedHistoryTextIndex::open_archive(
+            &def_wyhx,
+            &binding,
+            reopened.containing_field_id(),
+            &mut tw,
+        )
+        .unwrap();
+        let opt_wyhx =
+            EncodedHistoryText::encode_with(&reopened, HistoryTextOptIn::all(), &mut rh, &mut tw)
+                .unwrap()
+                .into_raw_bytes();
+        let opt_idx = ReopenedHistoryTextIndex::open_archive(
+            &opt_wyhx,
+            &binding,
+            reopened.containing_field_id(),
+            &mut tw,
+        )
+        .unwrap();
+
+        for vis_slice in [&[true, true][..], &[false, true][..]] {
+            let ex = def_idx
+                .search_history(
+                    &reopened,
+                    &unrel,
+                    Some(vis_slice),
+                    SearchRequest {
+                        field: Field::ToolCallArguments,
+                        roles: &[],
+                        kinds: &[],
+                        mode: Mode::Rank(Predicate::Token("tietoken"), &stats),
+                    },
+                    &mut rh,
+                    &mut tw,
+                )
+                .unwrap();
+            let ix = opt_idx
+                .search_history(
+                    &reopened,
+                    &unrel,
+                    Some(vis_slice),
+                    SearchRequest {
+                        field: Field::ToolCallArguments,
+                        roles: &[],
+                        kinds: &[],
+                        mode: Mode::Rank(Predicate::Token("tietoken"), &stats),
+                    },
+                    &mut rh,
+                    &mut tw,
+                )
+                .unwrap();
+            let expected_rows = usize::from(vis_slice[0]) + 1;
+            let ex_winners: Vec<_> = ex.iter().collect();
+            let ix_winners: Vec<_> = ix.iter().collect();
+            assert_eq!(ex_winners.len(), expected_rows, "{label}");
+            assert_eq!(ix_winners.len(), expected_rows, "{label}");
+            for row_pos in 0..expected_rows {
+                assert!(
+                    ex_winners[row_pos].text().contains("alphafirst"),
+                    "{label}: exact winner must stay first array element: {}",
+                    ex_winners[row_pos].text()
+                );
+                assert_eq!(
+                    ix_winners[row_pos].text(),
+                    ex_winners[row_pos].text(),
+                    "{label}: indexed winner must match exact"
+                );
+            }
+        }
+        assert_eq!(tw.held_bytes(), 0);
+        assert_eq!(rh.held_bytes(), 0);
+    }
+}
+
+/// Verifies that identical text appearing in both ordinary (`Field::Input`) and
+/// opted-in standalone (`Field::ToolCallArguments`) fields is analyzed and indexed
+/// ONCE while preserving independent field eligibility.
+///
+/// # Panics
+///
+/// Panics if shared standalone text increases analyzed token count or causes
+/// cross-field leakage.
+#[test]
+fn identical_text_shared_across_ordinary_and_standalone_without_double_analysis() {
+    use wyrd_spec::vala::trace::attributes::GEN_AI_TOOL_CALL_ARGUMENTS;
+
+    let token = CancellationToken::new();
+    let binding = default_span_history_binding();
+
+    let shared_text = "sharedcrimson sharedorchid";
+    let batch = project_otlp_spans(vec![
+        // Row 0 has identical text in BOTH ordinary Input AND standalone ToolCallArguments.
+        otlp_span(
+            0,
+            vec![
+                kv_str(
+                    super::search_controls::INPUT,
+                    &history(&[message(Some("user"), vec![text_part(shared_text)])]),
+                ),
+                kv_str(GEN_AI_TOOL_CALL_ARGUMENTS, shared_text),
+            ],
+        ),
+        // Row 1 has ordinary-only text in Input and no ToolCallArguments.
+        otlp_span(
+            1,
+            vec![kv_str(
+                super::search_controls::INPUT,
+                &history(&[message(Some("user"), vec![text_part("ordinarycedar")])]),
+            )],
+        ),
+    ]);
+
+    let mut enc_hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+    let arch = EncodedHistory::encode(&batch, &binding, &mut enc_hw)
+        .unwrap()
+        .into_raw_bytes();
+    let mut rh = read_work(&token);
+    let reopened = ReopenedHistory::open(&arch, &binding, &mut rh).unwrap();
+    let unrel = UnrelatedColumns::from_batch_without(&batch, &binding).unwrap();
+
+    let mut tw_def = TextWork::observed(64 << 20);
+    let _def_wyhx =
+        EncodedHistoryText::encode_with(&reopened, HistoryTextOptIn::none(), &mut rh, &mut tw_def)
+            .unwrap();
+    let baseline_tokens = tw_def.observations().expect("obs").analyzed_tokens;
+
+    let mut tw_opt = TextWork::observed(64 << 20);
+    let opt_wyhx =
+        EncodedHistoryText::encode_with(&reopened, HistoryTextOptIn::all(), &mut rh, &mut tw_opt)
+            .unwrap()
+            .into_raw_bytes();
+    let opt_tokens = tw_opt.observations().expect("obs").analyzed_tokens;
+    assert_eq!(
+        opt_tokens, baseline_tokens,
+        "identical text shared across ordinary and opted-in standalone fields must not be re-analyzed"
+    );
+
+    let idx = ReopenedHistoryTextIndex::open_archive(
+        &opt_wyhx,
+        &binding,
+        reopened.containing_field_id(),
+        &mut tw_opt,
+    )
+    .unwrap();
+    assert!(idx.has_sensitive());
+
+    // Field::Input finds Row 0 (shared) & Row 1 (ordinary_only).
+    let in_shared = idx
+        .search_history(
+            &reopened,
+            &unrel,
+            None,
+            SearchRequest {
+                field: Field::Input,
+                roles: &[],
+                kinds: &[],
+                mode: Mode::Filter(Predicate::Token("sharedcrimson")),
+            },
+            &mut rh,
+            &mut tw_opt,
+        )
+        .unwrap();
+    assert_eq!(in_shared.len(), 1);
+    assert_eq!(in_shared.iter().next().unwrap().trace_id(), &trace_id(0));
+
+    // Field::ToolCallArguments finds ONLY Row 0 on shared text, ZERO on ordinary-only text.
+    let arg_shared = idx
+        .search_history(
+            &reopened,
+            &unrel,
+            None,
+            SearchRequest {
+                field: Field::ToolCallArguments,
+                roles: &[],
+                kinds: &[],
+                mode: Mode::Filter(Predicate::Token("sharedcrimson")),
+            },
+            &mut rh,
+            &mut tw_opt,
+        )
+        .unwrap();
+    assert_eq!(arg_shared.len(), 1);
+    assert_eq!(arg_shared.iter().next().unwrap().trace_id(), &trace_id(0));
+
+    let arg_leak = idx
+        .search_history(
+            &reopened,
+            &unrel,
+            None,
+            SearchRequest {
+                field: Field::ToolCallArguments,
+                roles: &[],
+                kinds: &[],
+                mode: Mode::Filter(Predicate::Token("ordinarycedar")),
+            },
+            &mut rh,
+            &mut tw_opt,
+        )
+        .unwrap();
+    assert!(arg_leak.is_empty());
+
+    // Hidden Row 0 prevents shared standalone FieldStats lookup.
+    let empty_stats = FieldStats::try_new(10, 40, &[]).expect("empty stats");
+    let hidden_vis = [false, true];
+    let skipped = idx
+        .search_history(
+            &reopened,
+            &unrel,
+            Some(&hidden_vis),
+            SearchRequest {
+                field: Field::ToolCallArguments,
+                roles: &[],
+                kinds: &[],
+                mode: Mode::Rank(Predicate::Token("sharedcrimson"), &empty_stats),
+            },
+            &mut rh,
+            &mut tw_opt,
+        )
+        .unwrap();
+    assert!(skipped.is_empty());
+    drop((in_shared, arg_shared, arg_leak, skipped));
+    assert_eq!(tw_opt.held_bytes(), 0);
+}
+
+/// Verifies bounded `WorkUnit::InputBytes` cancellation across large escaped JSON
+/// strings and large Native Variant `"role"` UTF-8 validation.
+///
+/// # Panics
+///
+/// Panics if cancellation exceeds `WorkUnit::InputBytes.limit()` or leaks
+/// reservations.
+#[test]
+fn bounded_json_string_unescape_and_native_role_metering_cancellation() {
+    use wyrd_spec::vala::trace::attributes::{
+        GEN_AI_SYSTEM_INSTRUCTIONS, GEN_AI_TOOL_CALL_ARGUMENTS,
+    };
+
+    let token = CancellationToken::new();
+    // 1. Large (> 130 KiB) escaped JSON string on SystemInstructions.
+    let big_escaped_payload = format!(
+        r#"[{{"role":"system","parts":[{{"type":"text","content":"{} targettoken"}}]}}]"#,
+        r#"\u0041\"x"#.repeat(16_000)
+    );
+    assert!(big_escaped_payload.len() > 130 * 1024);
+
+    // 2. Large (> 130 KiB) Native Variant `"role"` string on ToolCallArguments.
+    let big_role = "role_prefix_".repeat(12_000);
+    assert!(big_role.len() > 130 * 1024);
+
+    let batch = project_otlp_spans(vec![otlp_span(
+        0,
+        vec![
+            kv_str(GEN_AI_SYSTEM_INSTRUCTIONS, &big_escaped_payload),
+            kv_map(
+                GEN_AI_TOOL_CALL_ARGUMENTS,
+                vec![kv_str("role", &big_role), kv_str("arg", "roletargettoken")],
+            ),
+        ],
+    )]);
+
+    let mut hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+    let region = HistoryRegion::encode(&batch, &mut hw).unwrap();
+
+    for (field, term) in [
+        (Field::SystemInstructions, "targettoken"),
+        (Field::ToolCallArguments, "roletargettoken"),
+    ] {
+        let h_tok = CancellationToken::new();
+        let mut rh = read_work(&h_tok);
+        let t_tok = CancellationToken::new();
+        let mut tw = text_work(64 << 20, &t_tok);
+        tw.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+        let err = region
+            .search(
+                SearchRequest {
+                    field,
+                    roles: &[],
+                    kinds: &[],
+                    mode: Mode::Filter(Predicate::Token(term)),
+                },
+                &mut rh,
+                &mut tw,
+            )
+            .expect_err("large escaped JSON / native role must cancel within WorkUnit::InputBytes");
+        assert!(matches!(
+            err,
+            CandidateError::Search(SearchError::Cancelled { .. })
+        ));
+        let obs = observed(&tw);
+        assert!(obs.completed_units(WorkUnit::InputBytes) > 0);
+        assert!(
+            obs.intervals_including_exit(WorkUnit::InputBytes)
+                .iter()
+                .all(|&d| d <= WorkUnit::InputBytes.limit())
+        );
+        assert_eq!(tw.held_bytes(), 0);
+        assert_eq!(rh.held_bytes(), 0);
+    }
+}
+
+/// Verifies that growing `shared_table` across many distinct shared ordinary/standalone texts
+/// preserves all shared lookups (including duplicate occurrences after resize) with zero extra
+/// token re-analysis, and that raw-escape unescaping and occurrence emission enforce cancellation
+/// bounds with zero leaked reservations.
+///
+/// # Panics
+///
+/// Panics if shared-table resizing drops matches, re-analyzes shared texts, under-meters `\uXXXX`
+/// raw escape bytes, or leaks reservations across cancellation.
+#[test]
+fn shared_table_growth_raw_escape_metering_and_emission_cancellation() {
+    use wyrd_spec::vala::trace::attributes::{
+        GEN_AI_SYSTEM_INSTRUCTIONS, GEN_AI_TOOL_CALL_ARGUMENTS,
+    };
+
+    let token = CancellationToken::new();
+    let binding = default_span_history_binding();
+
+    // 1. Force multiple SlotTable resizes (80 distinct shared texts + repeated row 80 matching row 0).
+    let mut spans = Vec::with_capacity(81);
+    let shared_strings: Vec<String> = (0..80).map(|i| format!("growtok{i} growbody{i}")).collect();
+    for (i, text) in shared_strings.iter().enumerate() {
+        spans.push(otlp_span(
+            i,
+            vec![
+                kv_str(
+                    super::search_controls::INPUT,
+                    &history(&[message(Some("user"), vec![text_part(text)])]),
+                ),
+                kv_str(GEN_AI_TOOL_CALL_ARGUMENTS, text),
+            ],
+        ));
+    }
+    spans.push(otlp_span(
+        80,
+        vec![kv_str(GEN_AI_TOOL_CALL_ARGUMENTS, &shared_strings[0])],
+    ));
+    let batch = project_otlp_spans(spans);
+    let mut enc_hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+    let arch = EncodedHistory::encode(&batch, &binding, &mut enc_hw)
+        .unwrap()
+        .into_raw_bytes();
+    let mut rh = read_work(&token);
+    let reopened = ReopenedHistory::open(&arch, &binding, &mut rh).unwrap();
+    let unrel = UnrelatedColumns::from_batch_without(&batch, &binding).unwrap();
+
+    let mut tw_def = TextWork::observed(64 << 20);
+    let _def =
+        EncodedHistoryText::encode_with(&reopened, HistoryTextOptIn::none(), &mut rh, &mut tw_def)
+            .unwrap();
+    let baseline_tokens = tw_def.observations().unwrap().analyzed_tokens;
+
+    let mut tw_opt = TextWork::observed(64 << 20);
+    let opt_wyhx =
+        EncodedHistoryText::encode_with(&reopened, HistoryTextOptIn::all(), &mut rh, &mut tw_opt)
+            .unwrap()
+            .into_raw_bytes();
+    assert_eq!(
+        tw_opt.observations().unwrap().analyzed_tokens,
+        baseline_tokens
+    );
+    let opt_idx = ReopenedHistoryTextIndex::open_archive(
+        &opt_wyhx,
+        &binding,
+        reopened.containing_field_id(),
+        &mut tw_opt,
+    )
+    .unwrap();
+
+    for (tok, expected_rows) in [("growtok0", 2), ("growtok17", 1), ("growtok79", 1)] {
+        let hits = opt_idx
+            .search_history(
+                &reopened,
+                &unrel,
+                None,
+                SearchRequest {
+                    field: Field::ToolCallArguments,
+                    roles: &[],
+                    kinds: &[],
+                    mode: Mode::Filter(Predicate::Token(tok)),
+                },
+                &mut rh,
+                &mut tw_opt,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), expected_rows, "lost match for {tok}");
+    }
+    assert_eq!(tw_opt.held_bytes(), 0);
+
+    // 2. Heavy \uXXXX escape stream (> 120 KiB raw, only ~20 KiB decoded) cancels within 64 KiB
+    // raw input budget during unescaping, and 1_200 short JSON occurrences cancel during emission.
+    let heavy_escape_json = format!(
+        r#"[{{"role":"system","parts":[{{"type":"text","content":"{} escapeanchor"}}]}}]"#,
+        r"\u0041".repeat(20_000)
+    );
+    let many_items: Vec<String> = (0..1_200).map(|i| format!(r#""emittok m{i}""#)).collect();
+    let many_occ_json = format!("[{}]", many_items.join(","));
+    let cancel_batch = project_otlp_spans(vec![otlp_span(
+        0,
+        vec![
+            kv_str(GEN_AI_SYSTEM_INSTRUCTIONS, &heavy_escape_json),
+            kv_str(GEN_AI_TOOL_CALL_ARGUMENTS, &many_occ_json),
+        ],
+    )]);
+    let mut hw_c = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+    let cancel_region = HistoryRegion::encode(&cancel_batch, &mut hw_c).unwrap();
+
+    let h_tok = CancellationToken::new();
+    let mut rh1 = read_work(&h_tok);
+    let t_tok1 = CancellationToken::new();
+    let mut tw1 = text_work(64 << 20, &t_tok1);
+    tw1.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+    let err1 = cancel_region
+        .search(
+            SearchRequest {
+                field: Field::SystemInstructions,
+                roles: &[],
+                kinds: &[],
+                mode: Mode::Filter(Predicate::Token("escapeanchor")),
+            },
+            &mut rh1,
+            &mut tw1,
+        )
+        .expect_err("heavy \\u0041 escape payload must cancel within WorkUnit::InputBytes");
+    assert!(matches!(
+        err1,
+        CandidateError::Search(SearchError::Cancelled { .. })
+    ));
+    assert_eq!(tw1.held_bytes(), 0);
+    assert_eq!(rh1.held_bytes(), 0);
+
+    let mut rh2 = read_work(&h_tok);
+    let t_tok2 = CancellationToken::new();
+    let mut tw2 = text_work(64 << 20, &t_tok2);
+    tw2.cancel_after_first_unit_for_test(WorkUnit::Candidates);
+    let err2 = cancel_region
+        .search(
+            SearchRequest {
+                field: Field::ToolCallArguments,
+                roles: &[],
+                kinds: &[],
+                mode: Mode::Filter(Predicate::Token("emittok")),
+            },
+            &mut rh2,
+            &mut tw2,
+        )
+        .expect_err("1_200-occurrence emission must cancel within WorkUnit::Candidates");
+    assert!(matches!(
+        err2,
+        CandidateError::Search(SearchError::Cancelled { .. })
+    ));
+    assert_eq!(tw2.held_bytes(), 0);
+    assert_eq!(rh2.held_bytes(), 0);
+}
+
+/// Verifies that shared sensitive scope discovery visits only scopes represented in
+/// `sensitive_shared_spans` rather than scanning every ordinary region in the archive.
+///
+/// # Panics
+///
+/// Panics if multi-region growth fails or causes shared-scope discovery to open unrelated ordinary
+/// regions or grow `history_slot_pages` beyond O(represented_scopes * log S).
+#[test]
+fn shared_sensitive_scope_discovery_scales_with_represented_scopes_not_ordinary_regions() {
+    use wyrd_spec::vala::trace::attributes::GEN_AI_TOOL_CALL_ARGUMENTS;
+
+    let token = CancellationToken::new();
+    let binding = default_span_history_binding();
+    let make_row = |i: usize, with_shared: bool| {
+        let mut kvs = vec![kv_str(
+            super::search_controls::INPUT,
+            &history(&[message(
+                Some("user"),
+                vec![text_part(&if with_shared {
+                    format!("sharedscope needle {i:0400}")
+                } else {
+                    format!("ordonly r{i} {i:0400}")
+                })],
+            )]),
+        )];
+        if with_shared {
+            kvs.push(kv_str(
+                GEN_AI_TOOL_CALL_ARGUMENTS,
+                &format!("sharedscope needle {i:0400}"),
+            ));
+        }
+        otlp_span(i, kvs)
+    };
+
+    let probe_batch = project_otlp_spans(vec![make_row(0, true), make_row(1, false)]);
+    let mut probe_hw = HistoryWork::observed_with(64 << 20, 64 << 20, token.clone());
+    let _probe = EncodedHistory::encode(&probe_batch, &binding, &mut probe_hw).unwrap();
+    let region_grant = probe_hw.observations().unwrap().peak_bytes + 512;
+
+    let run = |row_count: usize| {
+        let spans: Vec<_> = (0..row_count).map(|i| make_row(i, i == 0)).collect();
+        let batch = project_otlp_spans(spans);
+        let mut enc_hw = HistoryWork::observed_with(region_grant, 64 << 20, token.clone());
+        let arch = EncodedHistory::encode(&batch, &binding, &mut enc_hw)
+            .unwrap()
+            .into_raw_bytes();
+        let mut rh = read_work(&token);
+        let reopened = ReopenedHistory::open(&arch, &binding, &mut rh).unwrap();
+        let unrel = UnrelatedColumns::from_batch_without(&batch, &binding).unwrap();
+        let regions = reopened.region_count();
+        let mut enc_tw = text_work(64 << 20, &token);
+        let wyhx = EncodedHistoryText::encode_with(
+            &reopened,
+            HistoryTextOptIn::all(),
+            &mut rh,
+            &mut enc_tw,
+        )
+        .unwrap()
+        .into_raw_bytes();
+        let idx = ReopenedHistoryTextIndex::open_archive(
+            &wyhx,
+            &binding,
+            reopened.containing_field_id(),
+            &mut enc_tw,
+        )
+        .unwrap();
+        let mut s_tw = text_work(64 << 20, &token);
+        let found = idx
+            .search_history(
+                &reopened,
+                &unrel,
+                None,
+                SearchRequest {
+                    field: Field::ToolCallArguments,
+                    roles: &[],
+                    kinds: &[],
+                    mode: Mode::Filter(Predicate::Token("needle")),
+                },
+                &mut rh,
+                &mut s_tw,
+            )
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        let obs = observed(&s_tw);
+        (
+            regions,
+            obs.history_text_index_opens,
+            obs.history_slot_pages,
+        )
+    };
+
+    let (small_regions, small_opens, small_pages) = run(8);
+    let (large_regions, large_opens, large_pages) = run(128);
+    assert!(small_regions >= 2 && large_regions >= small_regions * 8);
+    assert_eq!(large_opens, small_opens);
+    assert!(
+        large_pages <= small_pages + 2,
+        "shared scope discovery probed too many pages across {large_regions} ordinary regions: small={small_pages}, large={large_pages}"
+    );
+}

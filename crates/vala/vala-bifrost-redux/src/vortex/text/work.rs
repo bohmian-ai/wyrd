@@ -290,6 +290,98 @@ impl<T> Charged<T> {
     }
 }
 
+/// Validated UTF-8 [`String`] buffer whose every capacity increase is admitted
+/// through [`TextWork`] before growth.
+#[derive(Debug)]
+pub(in crate::vortex) struct ChargedString {
+    /// Backing validated UTF-8 buffer.
+    text: String,
+    /// Reservation covering `text.capacity()` bytes.
+    charge: Charge,
+}
+
+impl ChargedString {
+    /// Creates an empty string buffer with no reserved bytes.
+    pub(in crate::vortex) fn new(work: &TextWork, kind: ChargeKind) -> Self {
+        Self {
+            text: String::new(),
+            charge: work.charge(kind),
+        }
+    }
+
+    /// Current UTF-8 byte length.
+    #[must_use]
+    pub(in crate::vortex) const fn len(&self) -> usize {
+        self.text.len()
+    }
+
+    /// Borrows the validated UTF-8 contents in O(1) time without revalidation.
+    #[must_use]
+    pub(in crate::vortex) fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Removes all contents while keeping the admitted capacity.
+    pub(in crate::vortex) fn clear(&mut self) {
+        self.text.clear();
+    }
+
+    /// Shortens the buffer to `len` UTF-8 bytes while keeping admitted capacity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len` does not lie on a UTF-8 character boundary.
+    pub(in crate::vortex) fn truncate(&mut self, len: usize) {
+        self.text.truncate(len);
+    }
+
+    /// Ensures room for `additional` bytes, charging growth first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when reservation growth is refused or overflows `usize`.
+    pub(in crate::vortex) fn reserve(
+        &mut self,
+        additional: usize,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        let needed = self
+            .text
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| SearchError::resource("string buffer length overflows usize"))?;
+        if needed <= self.text.capacity() {
+            return Ok(());
+        }
+        let target = needed.max(self.text.capacity().saturating_mul(2));
+        let before = self.text.capacity();
+        let previous = self.charge.bytes();
+        if let Err(error) = work.grow(&mut self.charge, target) {
+            work.observe_refused_capacity(before, self.text.capacity());
+            return Err(error);
+        }
+        self.text.reserve_exact(target - self.text.len());
+        work.release(&mut self.charge, previous);
+        work.observe_capacity(before, self.text.capacity(), self.charge.bytes());
+        Ok(())
+    }
+
+    /// Appends a validated UTF-8 slice, charging growth first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when growth is refused.
+    pub(in crate::vortex) fn push_str(
+        &mut self,
+        s: &str,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        self.reserve(s.len(), work)?;
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
 impl<T: Copy> Charged<T> {
     /// Appends a slice, charging any growth first.
     ///

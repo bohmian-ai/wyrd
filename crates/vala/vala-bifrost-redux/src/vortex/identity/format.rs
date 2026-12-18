@@ -56,8 +56,12 @@ const BLOOM_HEADER_BYTES: usize = 16;
 const DIR_MAGIC: [u8; 4] = *b"WIKD";
 /// Domain tag bound into each key directory page CRC32C (`WIKP`).
 const DIR_PAGE_DOMAIN: [u8; 4] = *b"WIKP";
+/// Domain tag bound into each key directory offset-table page CRC32C (`WIKO`).
+const DIR_OFFSET_DOMAIN: [u8; 4] = *b"WIKO";
 /// Maximum distinct keys packed into one lazily verified directory page.
 pub(super) const DIR_PAGE_KEYS: usize = 64;
+/// Number of directory page offsets grouped into each CRC32C-verified offset page.
+const DIR_OFFSET_PAGE_SLOTS: usize = 128;
 /// Header bytes of the paged key directory range
 /// (`magic + distinct_keys + page_keys + page_count + header_crc32c`).
 const DIR_HEADER_BYTES: usize = 20;
@@ -381,6 +385,54 @@ fn encode_row_ids(
     Ok(buf)
 }
 
+/// Computes the domain-separated CRC32C covering one offset-table page of
+/// `page_ends` slots in `key_directory`.
+///
+/// # Errors
+///
+/// Returns [`IdentityError::Corrupt`] if `off_page_idx` or its offset slice
+/// lies out of bounds.
+fn dir_offset_page_crc(
+    key_directory: &[u8],
+    page_count: usize,
+    off_page_idx: usize,
+) -> Result<u32, IdentityError> {
+    let lo = off_page_idx
+        .checked_mul(DIR_OFFSET_PAGE_SLOTS)
+        .ok_or_else(|| IdentityError::corrupt("directory offset page overflows"))?;
+    if lo >= page_count {
+        return Err(IdentityError::corrupt(
+            "directory offset page index out of bounds",
+        ));
+    }
+    let hi = (lo + DIR_OFFSET_PAGE_SLOTS).min(page_count);
+    let slots = key_directory
+        .get(DIR_HEADER_BYTES + lo * 4..DIR_HEADER_BYTES + hi * 4)
+        .ok_or_else(|| IdentityError::corrupt("directory offset page out of bounds"))?;
+    let off_page_u32 = u32::try_from(off_page_idx)
+        .map_err(|_| IdentityError::corrupt("directory offset page index exceeds u32"))?;
+    let mut crc = crc32c::crc32c(&DIR_OFFSET_DOMAIN);
+    crc = crc32c::crc32c_append(crc, &off_page_u32.to_le_bytes());
+    Ok(crc32c::crc32c_append(crc, slots))
+}
+
+/// Computes the page- and section-bound CRC32C prefix up to the page body.
+///
+/// # Errors
+///
+/// Returns [`IdentityError::Invalid`] when `page_idx` or `page_key_count`
+/// overflows `u32`.
+fn compute_dir_page_crc_prefix(
+    page_idx: usize,
+    page_key_count: usize,
+) -> Result<u32, IdentityError> {
+    let page_u32 = coordinate(page_idx, "key directory page index")?;
+    let keys_u32 = coordinate(page_key_count, "key directory page key count")?;
+    let crc = crc32c::crc32c(&DIR_PAGE_DOMAIN);
+    let crc = crc32c::crc32c_append(crc, &page_u32.to_le_bytes());
+    Ok(crc32c::crc32c_append(crc, &keys_u32.to_le_bytes()))
+}
+
 /// Computes the page- and section-bound CRC32C for a key directory page.
 ///
 /// # Errors
@@ -392,11 +444,7 @@ fn compute_dir_page_crc(
     page_key_count: usize,
     page_body: &[u8],
 ) -> Result<u32, IdentityError> {
-    let page_u32 = coordinate(page_idx, "key directory page index")?;
-    let keys_u32 = coordinate(page_key_count, "key directory page key count")?;
-    let crc = crc32c::crc32c(&DIR_PAGE_DOMAIN);
-    let crc = crc32c::crc32c_append(crc, &page_u32.to_le_bytes());
-    let crc = crc32c::crc32c_append(crc, &keys_u32.to_le_bytes());
+    let crc = compute_dir_page_crc_prefix(page_idx, page_key_count)?;
     Ok(crc32c::crc32c_append(crc, page_body))
 }
 
@@ -440,6 +488,10 @@ fn encode_key_directory(
     let page_overhead = page_count
         .checked_mul(8)
         .ok_or_else(|| IdentityError::invalid("key directory page overhead overflows"))?;
+    let offset_page_count = page_count.div_ceil(DIR_OFFSET_PAGE_SLOTS);
+    let offset_crcs_bytes = offset_page_count
+        .checked_mul(CRC_BYTES)
+        .ok_or_else(|| IdentityError::invalid("key directory offset crcs overflow"))?;
     let key_payload_bytes = match key_shape {
         KeyShape::FixedBinary(width) => {
             let w = usize::try_from(width)
@@ -457,6 +509,7 @@ fn encode_key_directory(
         .checked_add(page_table_bytes)
         .and_then(|n| n.checked_add(page_overhead))
         .and_then(|n| n.checked_add(key_payload_bytes))
+        .and_then(|n| n.checked_add(offset_crcs_bytes))
         .ok_or_else(|| IdentityError::invalid("key directory size overflows"))?;
 
     let mut buf = Charged::with_capacity(total_bytes, work, ChargeKind::Output)?;
@@ -575,6 +628,11 @@ fn encode_key_directory(
         return Err(IdentityError::invalid(
             "key directory page count mismatch during encoding",
         ));
+    }
+
+    for off_page_idx in 0..offset_page_count {
+        let crc = dir_offset_page_crc(&buf, page_count, off_page_idx)?;
+        buf.extend_from_slice(&crc.to_le_bytes(), work)?;
     }
 
     Ok((buf, row_ids_crc))
@@ -1068,6 +1126,10 @@ pub(super) fn validate_range_headers<'a>(
     let page_overhead = page_count
         .checked_mul(8)
         .ok_or_else(|| IdentityError::corrupt("key directory page overhead overflows"))?;
+    let offset_crcs_bytes = page_count
+        .div_ceil(DIR_OFFSET_PAGE_SLOTS)
+        .checked_mul(CRC_BYTES)
+        .ok_or_else(|| IdentityError::corrupt("key directory offset crcs overflow"))?;
     let min_dir_bytes = match meta.key_shape {
         KeyShape::FixedBinary(width) => {
             let w = usize::try_from(width)
@@ -1075,6 +1137,7 @@ pub(super) fn validate_range_headers<'a>(
             let exact = pages_base
                 .checked_add(page_overhead)
                 .and_then(|n| n.checked_add(keys_count.checked_mul(8 + w)?))
+                .and_then(|n| n.checked_add(offset_crcs_bytes))
                 .ok_or_else(|| IdentityError::corrupt("key directory size overflows"))?;
             if ranges.key_directory.len() != exact {
                 return Err(IdentityError::corrupt(
@@ -1086,6 +1149,7 @@ pub(super) fn validate_range_headers<'a>(
         KeyShape::Utf8 => pages_base
             .checked_add(page_overhead)
             .and_then(|n| n.checked_add(keys_count.checked_mul(12)?))
+            .and_then(|n| n.checked_add(offset_crcs_bytes))
             .ok_or_else(|| IdentityError::corrupt("key directory size overflows"))?,
     };
     if ranges.key_directory.len() < min_dir_bytes {
@@ -1314,6 +1378,31 @@ fn open_dir_page<'a>(
     work: &mut IdentityWork,
 ) -> Result<DirPageView<'a>, IdentityError> {
     let pages_base = DIR_HEADER_BYTES + page_count * 4;
+    let offset_crcs_len = page_count.div_ceil(DIR_OFFSET_PAGE_SLOTS) * CRC_BYTES;
+    let offset_crcs_base = key_directory
+        .len()
+        .checked_sub(offset_crcs_len)
+        .ok_or_else(|| IdentityError::corrupt("key directory offset crcs truncated"))?;
+
+    let verify_offset_page = |off_page_idx: usize| -> Result<(), IdentityError> {
+        let computed = dir_offset_page_crc(key_directory, page_count, off_page_idx)?;
+        let stored = u32_le(key_directory, offset_crcs_base + off_page_idx * 4)?;
+        if computed != stored {
+            return Err(IdentityError::corrupt(format!(
+                "key directory offset page {off_page_idx} CRC32C mismatch"
+            )));
+        }
+        Ok(())
+    };
+    let end_off_page = page_idx / DIR_OFFSET_PAGE_SLOTS;
+    verify_offset_page(end_off_page)?;
+    if page_idx > 0 {
+        let start_off_page = (page_idx - 1) / DIR_OFFSET_PAGE_SLOTS;
+        if start_off_page != end_off_page {
+            verify_offset_page(start_off_page)?;
+        }
+    }
+
     let rel_start = if page_idx == 0 {
         0usize
     } else {
@@ -1325,7 +1414,7 @@ fn open_dir_page<'a>(
     };
     let rel_end = usize::try_from(u32_le(key_directory, DIR_HEADER_BYTES + page_idx * 4)?)
         .map_err(|_| IdentityError::corrupt("key directory page end overflows"))?;
-    if rel_start >= rel_end {
+    if rel_start >= rel_end || pages_base + rel_end > offset_crcs_base {
         return Err(IdentityError::corrupt(
             "key directory page offsets are not monotonic",
         ));
@@ -1369,7 +1458,8 @@ fn open_dir_page<'a>(
     work.record(|probe| &mut probe.directory_pages_read, 1);
     work.record(|probe| &mut probe.bytes_touched, page_slice.len());
 
-    let expected_crc = compute_dir_page_crc(page_idx, expected_k, body)?;
+    let crc_prefix = compute_dir_page_crc_prefix(page_idx, expected_k)?;
+    let expected_crc = work.hash_crc32c_chunked(crc_prefix, body)?;
     if stored_crc != expected_crc {
         return Err(IdentityError::corrupt("key directory page CRC32C mismatch"));
     }
@@ -1489,7 +1579,8 @@ pub(super) fn decode_row_range_into(
         .get(byte_start..byte_end)
         .ok_or_else(|| IdentityError::corrupt("row_ids entry slice out of bounds"))?;
     work.record(|probe| &mut probe.bytes_touched, slice.len());
-    if crc32c::crc32c(slice) != key_slice.expected_crc {
+    let actual_crc = work.hash_crc32c_chunked(0, slice)?;
+    if actual_crc != key_slice.expected_crc {
         return Err(IdentityError::corrupt(
             "row_ids coordinate slice CRC32C mismatch",
         ));

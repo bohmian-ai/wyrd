@@ -1651,10 +1651,19 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
         &patched_dict[tables_end..tables_end + dict_bytes_len],
         1,
         0,
+        &mut work,
     )
     .expect("crc");
     patched_dict[tables_end + dict_bytes_len..tables_end + dict_bytes_len + 4]
         .copy_from_slice(&crc.to_le_bytes());
+    let table_crc = crate::vortex::text::format::dictionary_table_page_crc32c(
+        &patched_dict[4..tables_end],
+        1,
+        0,
+    )
+    .expect("table crc");
+    patched_dict[tables_end + dict_bytes_len + 4..tables_end + dict_bytes_len + 8]
+        .copy_from_slice(&table_crc.to_le_bytes());
     let oversized_ids_ranges = single_ranges
         .with_dictionary(&patched_dict)
         .with_ids(&oversized_ids);
@@ -1751,4 +1760,391 @@ fn detached_sparse_deferred_field_stats_and_error_recovery() {
         }
     }
     assert_eq!(work.held_bytes(), 0);
+}
+
+/// Confirms cold [`ReopenedTextIndex::open_archive`] performs zero heap
+/// allocations even before any tokenizer or analyzer has warmed process-local
+/// Unicode verification state.
+///
+/// # Panics
+///
+/// Panics if building the synthetic archive fails, cold reopening fails, or any
+/// heap allocation occurs during `ReopenedTextIndex::open_archive`.
+#[test]
+fn cold_detached_text_open_performs_zero_heap_allocations() {
+    use crate::vortex::text::format::{
+        BLOCK_CRC_BYTES, COVERAGE_COMPLETE, FIXED_HEADER_BYTES, INDEX_MAGIC, INDEX_VERSION,
+        SECTION_DIR_BYTES, header_crc32c, section_block_crc32c,
+    };
+
+    let analyzer = ANALYZER_PROFILE.as_bytes();
+    let analyzer_len = u32::try_from(analyzer.len()).expect("analyzer len");
+    let mut header_prefix = Vec::with_capacity(FIXED_HEADER_BYTES + analyzer.len());
+    header_prefix.extend_from_slice(INDEX_MAGIC);
+    header_prefix.extend_from_slice(&INDEX_VERSION.to_le_bytes());
+    header_prefix.extend_from_slice(&1i32.to_le_bytes());
+    header_prefix.push(COVERAGE_COMPLETE);
+    header_prefix.push(0); // has_nulls = false
+    header_prefix.push(1); // length_width = 1
+    header_prefix.push(1); // freq_width = 1
+    header_prefix.extend_from_slice(&1u32.to_le_bytes()); // row_count = 1
+    header_prefix.extend_from_slice(&0u32.to_le_bytes()); // term_count = 0
+    header_prefix.extend_from_slice(&0u32.to_le_bytes()); // posting_count = 0
+    header_prefix.extend_from_slice(&0u32.to_le_bytes()); // position_count = 0
+    header_prefix.extend_from_slice(&0u32.to_le_bytes()); // max_doc_length = 0
+    header_prefix.extend_from_slice(&analyzer_len.to_le_bytes());
+    header_prefix.extend_from_slice(analyzer);
+    let hdr_crc = header_crc32c(&header_prefix);
+
+    let dir_end = u32::try_from(header_prefix.len() + BLOCK_CRC_BYTES + SECTION_DIR_BYTES)
+        .expect("dir_end u32");
+    let lengths_payload = [0u8];
+    let lengths_crc = section_block_crc32c(TextSection::Lengths, 0, 0, &lengths_payload);
+    let lengths_len = 5u32;
+
+    let mut archive = Vec::with_capacity(dir_end as usize + lengths_len as usize);
+    archive.extend_from_slice(&header_prefix);
+    archive.extend_from_slice(&hdr_crc.to_le_bytes());
+    // Section directory: Nulls(0), Lengths(5), Dictionary(0), Ids(0), Frequencies(0), Positions(0)
+    archive.extend_from_slice(&dir_end.to_le_bytes());
+    archive.extend_from_slice(&0u32.to_le_bytes());
+    archive.extend_from_slice(&dir_end.to_le_bytes());
+    archive.extend_from_slice(&lengths_len.to_le_bytes());
+    let after_lengths = dir_end + lengths_len;
+    for _ in 0..4 {
+        archive.extend_from_slice(&after_lengths.to_le_bytes());
+        archive.extend_from_slice(&0u32.to_le_bytes());
+    }
+    archive.extend_from_slice(&lengths_payload);
+    archive.extend_from_slice(&lengths_crc.to_le_bytes());
+
+    let mut work = TextWork::bounded(1 << 20);
+    let (res, stats) =
+        count_thread_allocation_stats(|| ReopenedTextIndex::open_archive(&archive, &mut work));
+    let reopened = res.expect("cold open succeeds");
+    assert_eq!(reopened.row_count(), 1);
+    assert_eq!(
+        stats.alloc_calls, 0,
+        "cold open must perform 0 heap allocations"
+    );
+    assert_eq!(
+        stats.allocated_bytes, 0,
+        "cold open must allocate 0 heap bytes"
+    );
+}
+
+/// Verifies header CRC32C rejection, lazy per-page `Nulls` CRC32C integrity
+/// (tolerating untouched pages while failing consumed pages including `NOT`),
+/// offset-table CRC32C authentication before slicing `Dictionary` /
+/// `Positions`, and bounded chunked CRC hashing under cancellation.
+///
+/// # Panics
+///
+/// Panics if any header/page/offset corruption escapes detection or any bounded
+/// CRC cancellation releases incomplete reservations.
+#[test]
+fn header_nulls_and_offset_table_integrity_and_bounded_crc_controls() {
+    use crate::vortex::text::format::NULLS_PAGE_BYTES;
+
+    let mut work = TextWork::observed(64 << 20);
+
+    // 1. Header CRC32C rejects tampered metadata in O(1).
+    let small_batch = custom(&[Some("alpha"), Some("beta")]);
+    let small_bytes = EncodedTextIndex::encode(&small_batch, "detail", 11, &mut work)
+        .expect("encode")
+        .into_raw_bytes();
+    let mut bad_hdr = small_bytes.clone();
+    bad_hdr[8] ^= 0x01; // Flip bit in field_id inside header.
+    assert!(matches!(
+        TextIndexHeader::parse(&bad_hdr),
+        Err(SearchError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        ReopenedTextIndex::open_archive(&bad_hdr, &mut work),
+        Err(SearchError::Corrupt { .. })
+    ));
+    assert_eq!(work.held_bytes(), 0);
+
+    // 2. Lazy Nulls page CRC32C across multiple 64-byte pages (512 rows/page).
+    let mut rows: Vec<Option<&str>> = Vec::with_capacity(1_024);
+    for r in 0..1_024 {
+        rows.push(match r {
+            0 => Some("alpha"),
+            1 | 1_023 => None,
+            _ => Some("beta"),
+        });
+    }
+    let nulls_batch = custom(&rows);
+    let nulls_encoded =
+        EncodedTextIndex::encode(&nulls_batch, "detail", 12, &mut work).expect("encode nulls");
+    let nulls_range = nulls_encoded
+        .section_range(TextSection::Nulls)
+        .expect("nulls range");
+    let nulls_bytes = nulls_encoded.into_raw_bytes();
+    let mut bad_null_p1 = nulls_bytes.clone();
+    // Flip a bit in Nulls page 1 (after page 0's 64 payload + 4 crc bytes), leaving page 0 intact.
+    bad_null_p1[nulls_range.start + NULLS_PAGE_BYTES + 4 + 10] ^= 0x01;
+    let reopened_p1 = ReopenedTextIndex::open_archive(&bad_null_p1, &mut work).expect("open p1");
+    let q_alpha = PreparedText::prepare(Token("alpha"), false, &mut work).expect("q alpha");
+    // Row 0 is on intact Nulls page 0 -> sparse filter succeeds without reading page 1.
+    let alpha_hits = reopened_p1
+        .evaluate_sparse(&q_alpha, None, false, &mut work, |_, _| Ok(true))
+        .expect("intact nulls page 0 succeeds");
+    assert_eq!(alpha_hits.len(), 1);
+    assert_eq!(alpha_hits[0].slot, 0);
+    drop((alpha_hits, q_alpha));
+    // `NOT beta` inspects Nulls across all rows including corrupt Nulls page 1 -> must fail Corrupt!
+    let q_not_beta =
+        PreparedText::prepare(Not(Box::new(Token("beta"))), false, &mut work).expect("q not beta");
+    assert!(matches!(
+        reopened_p1.evaluate_sparse(&q_not_beta, None, false, &mut work, |_, _| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop(q_not_beta);
+    assert_eq!(work.held_bytes(), 0);
+
+    // Bitflip in Nulls page 0 fails `NOT beta` when checking row 1.
+    let mut bad_null_p0 = nulls_bytes;
+    bad_null_p0[nulls_range.start] ^= 0x02;
+    let reopened_p0 = ReopenedTextIndex::open_archive(&bad_null_p0, &mut work).expect("open p0");
+    let q_not_beta2 = PreparedText::prepare(Not(Box::new(Token("beta"))), false, &mut work)
+        .expect("q not beta 2");
+    assert!(matches!(
+        reopened_p0.evaluate_sparse(&q_not_beta2, None, false, &mut work, |_, _| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop(q_not_beta2);
+    assert_eq!(work.held_bytes(), 0);
+
+    // 3. Dictionary & Positions offset-table corruption caught BEFORE slicing variable data.
+    let phrase_batch = custom(&[
+        Some("alpha phrase anchor"),
+        Some("beta middle token"),
+        Some("gamma tail token"),
+    ]);
+    let phrase_encoded =
+        EncodedTextIndex::encode(&phrase_batch, "detail", 13, &mut work).expect("encode phrase");
+    let dict_range = phrase_encoded
+        .section_range(TextSection::Dictionary)
+        .expect("dict range");
+    let pos_range = phrase_encoded
+        .section_range(TextSection::Positions)
+        .expect("pos range");
+    let phrase_bytes = phrase_encoded.into_raw_bytes();
+    let mut bad_dict_tbl = phrase_bytes.clone();
+    // Tamper key_ends[0] (offset 4 in Dictionary section) without updating table CRC32C.
+    bad_dict_tbl[dict_range.start + 4] ^= 0x01;
+    let reopened_bad_tbl =
+        ReopenedTextIndex::open_archive(&bad_dict_tbl, &mut work).expect("open bad dict tbl");
+    let q_term = PreparedText::prepare(Token("alpha"), false, &mut work).expect("q term");
+    assert!(matches!(
+        reopened_bad_tbl.evaluate_sparse(&q_term, None, false, &mut work, |_, _| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop(q_term);
+    assert_eq!(work.held_bytes(), 0);
+
+    let mut bad_pos_off = phrase_bytes;
+    // Tamper Positions offsets[1] (offset 4 in Positions section) without updating offset CRC32C.
+    bad_pos_off[pos_range.start + 4] ^= 0x01;
+    let reopened_bad_pos =
+        ReopenedTextIndex::open_archive(&bad_pos_off, &mut work).expect("open bad pos");
+    let q_phrase = PreparedText::prepare(Phrase("alpha phrase"), false, &mut work).expect("q phr");
+    assert!(matches!(
+        reopened_bad_pos.evaluate_sparse(&q_phrase, None, false, &mut work, |_, _| Ok(true)),
+        Err(SearchError::Corrupt { .. })
+    ));
+    drop(q_phrase);
+    assert_eq!(work.held_bytes(), 0);
+
+    // 4. Bounded chunked CRC verification observes interruption within <= 64 KiB on > 80 KiB
+    // Positions stream.
+    let big_body = "p q ".repeat(25_000);
+    let big_batch = custom(&[Some(&big_body)]);
+    let big_bytes = EncodedTextIndex::encode(&big_batch, "detail", 14, &mut work)
+        .expect("encode big")
+        .into_raw_bytes();
+    assert_eq!(work.held_bytes(), 0);
+
+    let mut cancel_work = TextWork::observed(64 << 20);
+    let reopened_big = ReopenedTextIndex::open_archive(&big_bytes, &mut cancel_work).expect("open");
+    let q_big = PreparedText::prepare(Phrase("p q"), false, &mut cancel_work).expect("q big");
+    interrupt(&mut cancel_work, WorkUnit::InputBytes, false);
+    let err = reopened_big
+        .evaluate_sparse(&q_big, None, false, &mut cancel_work, |_, _| Ok(true))
+        .expect_err("must cancel inside bounded chunked CRC hashing");
+    assert!(matches!(err, SearchError::Cancelled { .. }));
+    let obs = cancel_work.observations().expect("obs");
+    assert!(
+        obs.completed_units(WorkUnit::InputBytes) > 0,
+        "chunked CRC hashing must meter InputBytes"
+    );
+    assert!(
+        obs.intervals_including_exit(WorkUnit::InputBytes)
+            .iter()
+            .all(|&d| d <= WorkUnit::InputBytes.limit())
+    );
+    drop(q_big);
+    assert_eq!(cancel_work.held_bytes(), 0);
+}
+
+/// Verifies cumulative `WorkUnit::InputBytes` accounting and bounded cancellation independently
+/// across variable-length dictionary page CRC hashing, chunked dictionary key UTF-8 validation,
+/// and `Ids` posting block CRC verification without query-preparation noise.
+///
+/// # Panics
+///
+/// Panics if CRC metering and dictionary-key UTF-8 validation fail to charge exact independent
+/// byte counts, fail to cancel independently within `WorkUnit::InputBytes`, fail to accumulate
+/// across repeated short reads, or leak held reservations.
+#[test]
+fn variable_length_crc_and_dictionary_key_utf8_observe_cumulative_and_large_cancellation() {
+    use crate::vortex::text::format::{
+        DictionaryView, dictionary_page_crc32c, validate_utf8_chunked,
+    };
+
+    let mut build_work = TextWork::observed(64 << 20);
+    // Single dictionary token spanning ~90 KiB (> 64 KiB InputBytes limit) exercises both
+    // variable-length dictionary page CRC chunking and chunked dictionary-key UTF-8 validation.
+    let long_term = "k".repeat(90_000);
+    let long_batch = custom(&[Some(&long_term)]);
+    let long_encoded =
+        EncodedTextIndex::encode(&long_batch, "detail", 7, &mut build_work).expect("encode long");
+    assert!(
+        build_work
+            .observations()
+            .expect("build obs")
+            .completed_units(WorkUnit::InputBytes)
+            >= 90_000
+    );
+    let long_ranges = long_encoded.ranges().expect("long ranges");
+    let long_hdr = long_encoded.header().expect("long header");
+    let long_dict = DictionaryView::open(
+        long_ranges.dictionary,
+        long_hdr.term_count(),
+        long_hdr.posting_count(),
+        long_ranges.ids.len(),
+    )
+    .expect("long dict view");
+    let dict_bytes_len =
+        u32::from_le_bytes(long_ranges.dictionary[0..4].try_into().unwrap()) as usize;
+    let tables_end = 4 + (3 * (long_hdr.term_count() as usize) + 2) * 4;
+
+    // 1. Isolate dictionary page CRC metering alone vs full term_key_inner (CRC + UTF-8 check).
+    let mut crc_only_work = TextWork::observed(64 << 20);
+    let crc_val = dictionary_page_crc32c(
+        &long_ranges.dictionary[4..tables_end],
+        &long_ranges.dictionary[tables_end..tables_end + dict_bytes_len],
+        long_hdr.term_count() as usize,
+        0,
+        &mut crc_only_work,
+    )
+    .expect("crc only");
+    assert_ne!(crc_val, 0);
+    assert_eq!(
+        crc_only_work
+            .observations()
+            .expect("crc obs")
+            .completed_units(WorkUnit::InputBytes),
+        long_term.len()
+    );
+
+    let mut key_and_crc_work = TextWork::observed(64 << 20);
+    let key_bytes = long_dict
+        .term_key_inner(0, &mut key_and_crc_work)
+        .expect("term key inner");
+    assert_eq!(key_bytes, long_term.as_bytes());
+    assert_eq!(
+        key_and_crc_work
+            .observations()
+            .expect("key+crc obs")
+            .completed_units(WorkUnit::InputBytes),
+        2 * long_term.len(),
+        "term_key_inner must meter BOTH dictionary page CRC and chunked key UTF-8 validation"
+    );
+
+    // 2. Isolate validate_utf8_chunked cancellation & exact count independently of CRC hashing.
+    let mut cancel_utf8_work = TextWork::observed(64 << 20);
+    cancel_utf8_work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+    let utf8_err = validate_utf8_chunked(long_term.as_bytes(), &mut cancel_utf8_work)
+        .expect_err("large dictionary key UTF-8 validation must cancel within InputBytes");
+    assert!(matches!(utf8_err, SearchError::Cancelled { .. }));
+    let utf8_obs = cancel_utf8_work.observations().expect("utf8 obs");
+    assert!(utf8_obs.completed_units(WorkUnit::InputBytes) > 0);
+    assert!(
+        utf8_obs
+            .intervals_including_exit(WorkUnit::InputBytes)
+            .iter()
+            .all(|&d| d <= WorkUnit::InputBytes.limit())
+    );
+    assert_eq!(cancel_utf8_work.held_bytes(), 0);
+
+    // 3. Cancellation during dictionary page CRC hashing inside evaluate_sparse.
+    let mut prep_work = TextWork::bounded(64 << 20);
+    let q_long = PreparedText::prepare(Token(&long_term), false, &mut prep_work).expect("q long");
+    let long_bytes = long_encoded.into_raw_bytes();
+    drop(build_work);
+
+    let mut cancel_dict_work = TextWork::observed(64 << 20);
+    let reopened_long =
+        ReopenedTextIndex::open_archive(&long_bytes, &mut cancel_dict_work).expect("open long");
+    cancel_dict_work.cancel_after_first_unit_for_test(WorkUnit::InputBytes);
+    let dict_err = reopened_long
+        .evaluate_sparse(&q_long, None, false, &mut cancel_dict_work, |_, _| Ok(true))
+        .expect_err("large dictionary page CRC + UTF-8 check must cancel within InputBytes");
+    assert!(matches!(dict_err, SearchError::Cancelled { .. }));
+    let dict_obs = cancel_dict_work.observations().expect("dict obs");
+    assert!(dict_obs.completed_units(WorkUnit::InputBytes) > 0);
+    assert!(
+        dict_obs
+            .intervals_including_exit(WorkUnit::InputBytes)
+            .iter()
+            .all(|&d| d <= WorkUnit::InputBytes.limit())
+    );
+    assert_eq!(cancel_dict_work.held_bytes(), 0);
+    drop(q_long);
+
+    // 4. Repeated short dictionary reads + Ids block CRCs accumulate InputBytes past 64 KiB
+    // WITHOUT any PreparedText::prepare calls on `cum_work`.
+    let terms: Vec<String> = (0..180)
+        .map(|i| format!("term{i:03}{}", "x".repeat(480)))
+        .collect();
+    let docs: Vec<Option<&str>> = terms.iter().map(|s| Some(s.as_str())).collect();
+    let many_batch = custom(&docs);
+    let mut many_build_work = TextWork::bounded(64 << 20);
+    let many_encoded = EncodedTextIndex::encode(&many_batch, "detail", 8, &mut many_build_work)
+        .expect("encode multi-term batch");
+    let many_bytes = many_encoded.into_raw_bytes();
+    assert_eq!(many_build_work.held_bytes(), 0);
+
+    let queries: Vec<PreparedText> = terms
+        .iter()
+        .take(160)
+        .map(|t| PreparedText::prepare(Token(t), false, &mut prep_work).expect("prepare"))
+        .collect();
+
+    let mut cum_work = TextWork::observed(64 << 20);
+    let reopened_many = ReopenedTextIndex::open_archive(&many_bytes, &mut cum_work).expect("open");
+    for q in &queries {
+        let matched = reopened_many
+            .evaluate_sparse(q, None, false, &mut cum_work, |_, _| Ok(true))
+            .expect("sparse match");
+        assert_eq!(matched.len(), 1);
+        drop(matched);
+    }
+    let cum_obs = cum_work.observations().expect("cum obs");
+    assert!(
+        cum_obs.completed_units(WorkUnit::InputBytes) > WorkUnit::InputBytes.limit(),
+        "repeated short dictionary CRC/UTF-8 and Ids CRC reads must accumulate past 64 KiB: {:?}",
+        cum_obs.completed_units(WorkUnit::InputBytes)
+    );
+    assert!(
+        cum_obs
+            .intervals_including_exit(WorkUnit::InputBytes)
+            .iter()
+            .all(|&d| d <= WorkUnit::InputBytes.limit())
+    );
+    drop(queries);
+    assert_eq!(prep_work.held_bytes(), 0);
+    assert_eq!(cum_work.held_bytes(), 0);
 }

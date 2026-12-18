@@ -17,7 +17,6 @@ use std::ops::Range;
 
 use arrow::array::{GenericListArray, OffsetSizeTrait, StructArray};
 use arrow::record_batch::RecordBatch;
-use parquet::bloom_filter::Sbbf;
 
 use super::binding::{
     ExtractionMode, IdentityBinding, KeyShape, LeafReader, TraversalConsumer, VisibilityMask,
@@ -25,12 +24,11 @@ use super::binding::{
 };
 use super::error::{IdentityError, coordinate};
 use super::format::{
-    DetachedIdentityRanges, EncodeHeaderInput, EncodedIdentity, ExtractionRef,
-    IdentityBuildOptions, ParsedMetadata, bloom_may_contain, decode_row_range_into, encode_ranges,
-    find_key_row_range, open_admitted_bloom, parse_metadata, validate_bloom_slice,
-    validate_range_headers,
+    BorrowedBloom, DetachedIdentityRanges, EncodeHeaderInput, EncodedIdentity, ExtractionRef,
+    IdentityBuildOptions, ParsedMetadata, decode_row_range_into, encode_ranges, find_key_row_range,
+    parse_metadata, validate_range_headers,
 };
-use super::work::{Charged, IdentityCharge, IdentityWork};
+use super::work::{Charged, IdentityWork, WorkUnit};
 use crate::vortex::text::ChargeKind;
 
 /// Single-dispatch traversal consumer collecting `(key_span, row)` pairs into
@@ -187,8 +185,8 @@ impl EncodedIdentity {
 /// Reopened immutable file-local exact identifier index reader.
 ///
 /// Borrows detached byte ranges with zero references to builder state or input
-/// Arrow batches, and retains any admitted Bloom filter across lookups until
-/// dropped.
+/// Arrow batches, and retains only borrowed O(1) header framing for optional
+/// Bloom pruning without per-open copies.
 #[derive(Debug)]
 pub struct ReopenedIdentity<'a> {
     /// Detached immutable byte ranges.
@@ -203,37 +201,29 @@ pub struct ReopenedIdentity<'a> {
     key_shape: KeyShape,
     /// Optional effective field ID.
     effective_field_id: Option<i32>,
-    /// Optional admitted Bloom filter reused across probes without per-probe allocation.
-    bloom: Option<(Sbbf, IdentityCharge)>,
+    /// Optional borrowed paged Bloom view probed lazily without heap allocation.
+    bloom: Option<BorrowedBloom<'a>>,
 }
 
 impl<'a> ReopenedIdentity<'a> {
-    /// Reopens detached immutable index ranges against `binding`, admitting any
-    /// optional Bloom filter once into [`IdentityWork`].
+    /// Reopens detached immutable index ranges against `binding` in strict O(1)
+    /// time without copying Bloom bitsets or scanning directory/row payloads.
     ///
     /// # Errors
     ///
-    /// Returns [`IdentityError::Corrupt`] if any required range (or declared
-    /// Bloom range) fails header, length, or checksum validation,
-    /// [`IdentityError::Invalid`] if the ranges belong to a different field or
-    /// key shape than `binding`, [`IdentityError::Resource`] if Bloom state
-    /// admission fails, and interruptions observed at entry or admission.
+    /// Returns [`IdentityError::Corrupt`] if any required header or enclosing
+    /// range framing fails validation, [`IdentityError::Invalid`] if the ranges
+    /// belong to a different field or key shape than `binding`, and
+    /// interruptions observed at entry.
     pub fn open(
         ranges: DetachedIdentityRanges<'a>,
         binding: &IdentityBinding,
         work: &mut IdentityWork,
     ) -> Result<Self, IdentityError> {
         work.check()?;
-        let meta = parse_metadata(ranges.metadata)?;
+        let meta = parse_metadata(ranges.metadata, work)?;
         validate_binding_compatibility(&meta, binding)?;
-        validate_range_headers(&meta, ranges)?;
-        let bloom = match ranges.bloom {
-            Some(bloom_bytes) => {
-                let bitset = validate_bloom_slice(bloom_bytes)?;
-                Some(open_admitted_bloom(bitset, work)?)
-            }
-            None => None,
-        };
+        let bloom = validate_range_headers(&meta, ranges, work)?;
         Ok(Self {
             ranges,
             row_count: meta.row_count,
@@ -292,16 +282,17 @@ impl<'a> ReopenedIdentity<'a> {
             vis.ensure_rows(usize::try_from(self.row_count).unwrap_or(usize::MAX))?;
         }
 
-        let mut out = Charged::new(work, ChargeKind::Output);
         if self.distinct_keys == 0 {
-            return Ok(out);
+            return Ok(Charged::new(work, ChargeKind::Output));
         }
 
-        if let Some((filter, _)) = &self.bloom {
+        if let Some(bloom) = self.bloom {
             work.record(|probe| &mut probe.bloom_probes, 1);
-            if !bloom_may_contain(filter, target) {
+            let may_contain = bloom.may_contain(target, work)?;
+            work.advance(WorkUnit::Keys, 1)?;
+            if !may_contain {
                 work.record(|probe| &mut probe.bloom_pruned, 1);
-                return Ok(out);
+                return Ok(Charged::new(work, ChargeKind::Output));
             }
         }
 
@@ -315,9 +306,10 @@ impl<'a> ReopenedIdentity<'a> {
             work,
         )?
         else {
-            return Ok(out);
+            return Ok(Charged::new(work, ChargeKind::Output));
         };
 
+        let mut out = Charged::new(work, ChargeKind::Output);
         work.record(|probe| &mut probe.lookup_range_reads, 1);
         decode_row_range_into(
             self.ranges.row_ids,
@@ -332,7 +324,7 @@ impl<'a> ReopenedIdentity<'a> {
 
     /// Looks up all visible file-local row coordinates matching any key in `keys`.
     ///
-    /// Reuses the single admitted Bloom filter across every key probe and
+    /// Reuses the borrowed paged Bloom view lazily across every key probe and
     /// returns sorted, deduplicated coordinates in file-local row order.
     ///
     /// # Errors
@@ -348,8 +340,14 @@ impl<'a> ReopenedIdentity<'a> {
         if let Some(vis) = visibility {
             vis.ensure_rows(usize::try_from(self.row_count).unwrap_or(usize::MAX))?;
         }
-        for &key in keys {
-            self.key_shape.validate_bytes(key)?;
+        let mut validated = 0usize;
+        while validated < keys.len() {
+            let take = (keys.len() - validated).min(work.room(WorkUnit::Keys));
+            for &key in &keys[validated..validated + take] {
+                self.key_shape.validate_bytes(key)?;
+            }
+            validated += take;
+            work.advance(WorkUnit::Keys, take)?;
         }
 
         let mut merged = Charged::new(work, ChargeKind::Output);
@@ -358,9 +356,11 @@ impl<'a> ReopenedIdentity<'a> {
         }
 
         for &key in keys {
-            if let Some((filter, _)) = &self.bloom {
+            if let Some(bloom) = self.bloom {
                 work.record(|probe| &mut probe.bloom_probes, 1);
-                if !bloom_may_contain(filter, key) {
+                let may_contain = bloom.may_contain(key, work)?;
+                work.advance(WorkUnit::Keys, 1)?;
+                if !may_contain {
                     work.record(|probe| &mut probe.bloom_pruned, 1);
                     continue;
                 }
@@ -376,6 +376,7 @@ impl<'a> ReopenedIdentity<'a> {
                 work,
             )?
             else {
+                work.advance(WorkUnit::Keys, 1)?;
                 continue;
             };
 

@@ -3,14 +3,15 @@
 //! Each encoded index produces separately addressable byte ranges:
 //! - `metadata`: validated header, effective binding identity, row count,
 //!   range sizes, and `row_ids` CRC32C protected by CRC32C.
-//! - `bloom`: optional split-block Bloom filter (`vortex::bloom` / `Sbbf`) for
-//!   possible-file pruning, protected by CRC32C.
-//! - `key_directory`: sorted distinct non-null keys, cumulative row-list
-//!   offsets, and per-key coordinate-slice CRC32C checksums, protected by
-//!   CRC32C.
+//! - `bloom`: optional paged split-block Bloom filter (`vortex::bloom` / `Sbbf`)
+//!   for possible-file pruning, with O(1) header framing and lazy per-page
+//!   CRC32C verification on probe.
+//! - `key_directory`: sorted distinct non-null keys partitioned into
+//!   independently verifiable pages of up to [`DIR_PAGE_KEYS`] keys, each
+//!   protected by a page- and section-bound CRC32C validated lazily on access.
 //! - `row_ids`: contiguous little-endian `u32` file-local row coordinates per
-//!   key, sliced by exact `(start..end)` range on lookup and verified against
-//!   both the directory-bound per-key CRC32C and `row_count`/strict-order
+//!   key, sliced by exact `(start..end)` range on lookup and verified lazily
+//!   against both the directory-bound per-key CRC32C and `row_count`/strict-order
 //!   invariants before returning any rows.
 //!
 //! Every proportional scratch and output buffer is admitted through [`Charged`]
@@ -19,13 +20,16 @@
 use std::io::Write;
 use std::ops::Range;
 
-use parquet::bloom_filter::{BITSET_MAX_LENGTH, BITSET_MIN_LENGTH, Sbbf};
+use parquet::bloom_filter::Sbbf;
 
 use super::binding::{ExtractionMode, IdentityBinding, KeyShape};
 use super::error::{IdentityError, coordinate};
-use super::work::{Charged, IdentityCharge, IdentityWork, WorkUnit};
+use super::work::{Charged, IdentityWork, WorkUnit};
 use crate::parquet::writer_properties::BLOOM_FPP;
-use crate::vortex::bloom::{ALGORITHM_V1, BloomValue, filter_bytes};
+use crate::vortex::bloom::{
+    ALGORITHM_V1, BloomValue, SBBF_BLOCK_BYTES, filter_bytes, is_valid_bitset_length,
+    sbbf_block_index, sbbf_check_block, sbbf_hash_value,
+};
 use crate::vortex::text::ChargeKind;
 
 /// Magic bytes identifying the metadata range (`WYID`).
@@ -34,18 +38,29 @@ const META_MAGIC: [u8; 4] = *b"WYID";
 const FORMAT_VERSION: u32 = 1;
 /// Fixed prefix bytes before variable column/child names in metadata.
 const META_FIXED_BYTES: usize = 55;
-/// Trailing CRC32C byte length in checksummed ranges.
+/// Hard ceiling on encoded metadata range bytes so malformed metadata rejects in O(1).
+const MAX_METADATA_BYTES: usize = 64 * 1024;
+/// Trailing CRC32C byte length in checksummed headers and pages.
 const CRC_BYTES: usize = 4;
 
 /// Magic bytes identifying the optional Bloom pruning range (`WIBL`).
 const BLOOM_MAGIC: [u8; 4] = *b"WIBL";
-/// Header bytes of the Bloom pruning range (`magic + algorithm + bitset_len + crc32c`).
+/// Domain tag bound into each Bloom page CRC32C (`WIBP`).
+const BLOOM_PAGE_DOMAIN: [u8; 4] = *b"WIBP";
+/// Maximum SBBF 32-byte blocks grouped into one lazily verified Bloom page (1 KiB payload).
+const BLOOM_PAGE_BLOCKS: usize = 32;
+/// Header bytes of the Bloom pruning range (`magic + algorithm + bitset_len + header_crc32c`).
 const BLOOM_HEADER_BYTES: usize = 16;
 
 /// Magic bytes identifying the sorted key directory range (`WIKD`).
 const DIR_MAGIC: [u8; 4] = *b"WIKD";
-/// Header bytes of the key directory range (`magic + distinct_keys + crc32c`).
-const DIR_HEADER_BYTES: usize = 12;
+/// Domain tag bound into each key directory page CRC32C (`WIKP`).
+const DIR_PAGE_DOMAIN: [u8; 4] = *b"WIKP";
+/// Maximum distinct keys packed into one lazily verified directory page.
+pub(super) const DIR_PAGE_KEYS: usize = 64;
+/// Header bytes of the paged key directory range
+/// (`magic + distinct_keys + page_keys + page_count + header_crc32c`).
+const DIR_HEADER_BYTES: usize = 20;
 
 /// Magic bytes identifying the row-coordinate range (`WIRI`).
 const ROW_IDS_MAGIC: [u8; 4] = *b"WIRI";
@@ -196,6 +211,66 @@ pub(super) struct ParsedMetadata<'a> {
     pub(super) extraction: ExtractionRef<'a>,
 }
 
+/// Borrowed zero-copy view over a lazily verified paged Bloom range.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BorrowedBloom<'a> {
+    /// Borrowed page bytes starting immediately after the Bloom header.
+    pages: &'a [u8],
+    /// Total 32-byte SBBF blocks across the filter (power of two).
+    num_blocks: usize,
+    /// SBBF blocks packed into each CRC32C-protected page.
+    blocks_per_page: usize,
+    /// Byte stride of each page (`blocks_per_page * 32 + 4`).
+    page_stride: usize,
+}
+
+impl BorrowedBloom<'_> {
+    /// Probes `key` lazily by checksum-verifying only the single Bloom page
+    /// containing `key`'s target 32-byte SBBF block, with zero heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Corrupt`] if the accessed Bloom page fails
+    /// bounds or CRC32C validation.
+    pub(super) fn may_contain(
+        self,
+        key: &[u8],
+        work: &mut IdentityWork,
+    ) -> Result<bool, IdentityError> {
+        let hash = sbbf_hash_value(&BloomValue::Bytes(key));
+        let block_idx = sbbf_block_index(self.num_blocks, hash);
+        let page_idx = block_idx / self.blocks_per_page;
+        let in_page_block = block_idx % self.blocks_per_page;
+
+        let page_start = page_idx * self.page_stride;
+        let page_end = page_start + self.page_stride;
+        let page_slice = self
+            .pages
+            .get(page_start..page_end)
+            .ok_or_else(|| IdentityError::corrupt("Bloom page slice out of bounds"))?;
+        let payload_len = self.page_stride - CRC_BYTES;
+        let payload = &page_slice[..payload_len];
+        let stored_crc = u32_le(page_slice, payload_len)?;
+
+        work.record(|probe| &mut probe.bloom_pages_validated, 1);
+        work.record(|probe| &mut probe.bytes_touched, page_slice.len());
+
+        let expected_crc = compute_bloom_page_crc(page_idx, payload)?;
+        if stored_crc != expected_crc {
+            return Err(IdentityError::corrupt("Bloom page CRC32C mismatch"));
+        }
+
+        let block_off = in_page_block * SBBF_BLOCK_BYTES;
+        let block_slice = payload
+            .get(block_off..block_off + SBBF_BLOCK_BYTES)
+            .ok_or_else(|| IdentityError::corrupt("Bloom block slice out of bounds"))?;
+        let block: &[u8; SBBF_BLOCK_BYTES] = block_slice
+            .try_into()
+            .map_err(|_| IdentityError::corrupt("Bloom block length mismatch"))?;
+        Ok(sbbf_check_block(block, hash))
+    }
+}
+
 /// Input summary passed to [`encode_ranges`] and [`encode_metadata`].
 pub(super) struct EncodeHeaderInput<'a> {
     /// Caller-supplied field binding.
@@ -229,8 +304,8 @@ pub(super) fn encode_ranges(
     key_arena: &[u8],
     work: &mut IdentityWork,
 ) -> Result<EncodedIdentity, IdentityError> {
-    let (row_ids, row_ids_crc32c) = encode_row_ids(header.total_entries, sorted_entries, work)?;
-    let key_directory = encode_key_directory(
+    let mut row_ids = encode_row_ids(header.total_entries, sorted_entries, work)?;
+    let (key_directory, row_ids_crc32c) = encode_key_directory(
         header.binding.key_shape(),
         header.distinct_keys,
         header.total_key_bytes,
@@ -239,6 +314,8 @@ pub(super) fn encode_ranges(
         &row_ids,
         work,
     )?;
+    row_ids[8..12].copy_from_slice(&row_ids_crc32c.to_le_bytes());
+
     let bloom = if header.options.enable_bloom && header.distinct_keys > 0 {
         Some(encode_bloom(
             header.distinct_keys,
@@ -266,8 +343,8 @@ pub(super) fn encode_ranges(
     })
 }
 
-/// Encodes the `row_ids` range (`magic + total_entries + payload_crc32c + [u32; total_entries]`)
-/// and returns `(encoded_bytes, payload_crc32c)`.
+/// Encodes the `row_ids` range (`magic + total_entries + crc_placeholder + [u32; total_entries]`)
+/// without performing a redundant whole-buffer checksum pass.
 ///
 /// # Errors
 ///
@@ -278,7 +355,7 @@ fn encode_row_ids(
     total_entries: u32,
     sorted_entries: &[(Range<usize>, u32)],
     work: &mut IdentityWork,
-) -> Result<(Charged<u8>, u32), IdentityError> {
+) -> Result<Charged<u8>, IdentityError> {
     let entries_len = usize::try_from(total_entries)
         .map_err(|_| IdentityError::invalid("entry count overflows usize"))?;
     let total_bytes = ROW_IDS_HEADER_BYTES
@@ -292,16 +369,52 @@ fn encode_row_ids(
     buf.extend_from_slice(&ROW_IDS_MAGIC, work)?;
     buf.extend_from_slice(&total_entries.to_le_bytes(), work)?;
     buf.extend_from_slice(&0_u32.to_le_bytes(), work)?;
-    for &(_, row) in sorted_entries {
-        buf.extend_from_slice(&row.to_le_bytes(), work)?;
+    let mut idx = 0usize;
+    while idx < sorted_entries.len() {
+        let take = (sorted_entries.len() - idx).min(work.room(WorkUnit::Rows));
+        for &(_, row) in &sorted_entries[idx..idx + take] {
+            buf.extend_from_slice(&row.to_le_bytes(), work)?;
+        }
+        idx += take;
+        work.advance(WorkUnit::Rows, take)?;
     }
-    let payload_crc = crc32c::crc32c(&buf[ROW_IDS_HEADER_BYTES..]);
-    buf[8..12].copy_from_slice(&payload_crc.to_le_bytes());
-    Ok((buf, payload_crc))
+    Ok(buf)
 }
 
-/// Encodes the `key_directory` range with per-key coordinate CRCs and overall
-/// CRC32C protection using only admitted [`Charged`] scratch and output buffers.
+/// Computes the page- and section-bound CRC32C for a key directory page.
+///
+/// # Errors
+///
+/// Returns [`IdentityError::Invalid`] when `page_idx` or `page_key_count`
+/// overflows `u32`.
+fn compute_dir_page_crc(
+    page_idx: usize,
+    page_key_count: usize,
+    page_body: &[u8],
+) -> Result<u32, IdentityError> {
+    let page_u32 = coordinate(page_idx, "key directory page index")?;
+    let keys_u32 = coordinate(page_key_count, "key directory page key count")?;
+    let crc = crc32c::crc32c(&DIR_PAGE_DOMAIN);
+    let crc = crc32c::crc32c_append(crc, &page_u32.to_le_bytes());
+    let crc = crc32c::crc32c_append(crc, &keys_u32.to_le_bytes());
+    Ok(crc32c::crc32c_append(crc, page_body))
+}
+
+/// Computes the page- and section-bound CRC32C for one Bloom page.
+///
+/// # Errors
+///
+/// Returns [`IdentityError::Invalid`] when `page_idx` overflows `u32`.
+fn compute_bloom_page_crc(page_idx: usize, page_payload: &[u8]) -> Result<u32, IdentityError> {
+    let page_u32 = coordinate(page_idx, "Bloom page index")?;
+    let crc = crc32c::crc32c(&BLOOM_PAGE_DOMAIN);
+    let crc = crc32c::crc32c_append(crc, &page_u32.to_le_bytes());
+    Ok(crc32c::crc32c_append(crc, page_payload))
+}
+
+/// Encodes the paged `key_directory` range in one streaming pass over fixed
+/// `64`-key pages without archive-proportional scratch vectors, and derives the
+/// combined `row_ids` payload CRC32C from the per-key coordinate CRCs.
 ///
 /// # Errors
 ///
@@ -316,11 +429,18 @@ fn encode_key_directory(
     key_arena: &[u8],
     row_ids: &[u8],
     work: &mut IdentityWork,
-) -> Result<Charged<u8>, IdentityError> {
+) -> Result<(Charged<u8>, u32), IdentityError> {
     let keys_count = usize::try_from(distinct_keys)
         .map_err(|_| IdentityError::invalid("distinct key count overflows usize"))?;
-    // Each distinct key stores `row_end: u32` and `row_crc: u32` (8 bytes).
-    let body_bytes = match key_shape {
+    let page_count = keys_count.div_ceil(DIR_PAGE_KEYS);
+    let page_table_bytes = page_count
+        .checked_mul(4)
+        .ok_or_else(|| IdentityError::invalid("key directory page table overflows"))?;
+    // Each page carries `row_start_base: u32` (4B) and trailing `page_crc32c: u32` (4B).
+    let page_overhead = page_count
+        .checked_mul(8)
+        .ok_or_else(|| IdentityError::invalid("key directory page overhead overflows"))?;
+    let key_payload_bytes = match key_shape {
         KeyShape::FixedBinary(width) => {
             let w = usize::try_from(width)
                 .map_err(|_| IdentityError::invalid("fixed binary width overflows"))?;
@@ -334,108 +454,234 @@ fn encode_key_directory(
             .ok_or_else(|| IdentityError::invalid("key directory size overflows"))?,
     };
     let total_bytes = DIR_HEADER_BYTES
-        .checked_add(body_bytes)
+        .checked_add(page_table_bytes)
+        .and_then(|n| n.checked_add(page_overhead))
+        .and_then(|n| n.checked_add(key_payload_bytes))
         .ok_or_else(|| IdentityError::invalid("key directory size overflows"))?;
 
-    let mut row_ends: Charged<u32> = Charged::with_capacity(keys_count, work, ChargeKind::Scratch)?;
-    let mut row_crcs: Charged<u32> = Charged::with_capacity(keys_count, work, ChargeKind::Scratch)?;
-    let mut key_spans: Charged<Range<usize>> =
-        Charged::with_capacity(keys_count, work, ChargeKind::Scratch)?;
-
-    if keys_count > 0 {
-        let mut idx = 0usize;
-        while idx < sorted_entries.len() {
-            let span = sorted_entries[idx].0.clone();
-            let key = &key_arena[span.clone()];
-            let mut next = idx + 1;
-            while next < sorted_entries.len() && &key_arena[sorted_entries[next].0.clone()] == key {
-                next += 1;
-            }
-            let slice_start = ROW_IDS_HEADER_BYTES + idx * 4;
-            let slice_end = ROW_IDS_HEADER_BYTES + next * 4;
-            let row_crc = crc32c::crc32c(&row_ids[slice_start..slice_end]);
-            row_ends.push(coordinate(next, "row_ids entries")?, work)?;
-            row_crcs.push(row_crc, work)?;
-            key_spans.push(span, work)?;
-            idx = next;
-        }
-    }
-
     let mut buf = Charged::with_capacity(total_bytes, work, ChargeKind::Output)?;
+    let page_keys_u32 = coordinate(DIR_PAGE_KEYS, "directory page keys")?;
+    let page_count_u32 = coordinate(page_count, "directory page count")?;
     buf.extend_from_slice(&DIR_MAGIC, work)?;
     buf.extend_from_slice(&distinct_keys.to_le_bytes(), work)?;
-    buf.extend_from_slice(&0_u32.to_le_bytes(), work)?;
+    buf.extend_from_slice(&page_keys_u32.to_le_bytes(), work)?;
+    buf.extend_from_slice(&page_count_u32.to_le_bytes(), work)?;
+    let header_crc = crc32c::crc32c(&buf[0..16]);
+    buf.extend_from_slice(&header_crc.to_le_bytes(), work)?;
+    buf.extend_filled(page_table_bytes, 0, work)?;
 
-    for end in row_ends.iter() {
-        buf.extend_from_slice(&end.to_le_bytes(), work)?;
-    }
-    for crc in row_crcs.iter() {
-        buf.extend_from_slice(&crc.to_le_bytes(), work)?;
-    }
+    let pages_base = buf.len();
+    let mut entry_idx = 0usize;
+    let mut page_idx = 0usize;
+    let mut row_start_base = 0_u32;
+    let mut row_ids_crc = 0_u32;
 
-    match key_shape {
-        KeyShape::FixedBinary(_) => {
-            for span in key_spans.iter() {
-                buf.extend_from_slice(&key_arena[span.clone()], work)?;
+    while entry_idx < sorted_entries.len() {
+        // Fixed-capacity stack staging for one directory page (<= 64 keys).
+        let mut page_entries = [(0usize, 0usize, 0_u32, 0_u32); DIR_PAGE_KEYS];
+        let mut k = 0usize;
+
+        while k < DIR_PAGE_KEYS && entry_idx < sorted_entries.len() {
+            let span = &sorted_entries[entry_idx].0;
+            let key = &key_arena[span.start..span.end];
+            let mut next = entry_idx + 1;
+            while next < sorted_entries.len() {
+                let take = (sorted_entries.len() - next).min(work.room(WorkUnit::Rows));
+                let mut matched = 0usize;
+                for item in &sorted_entries[next..next + take] {
+                    if &key_arena[item.0.start..item.0.end] == key {
+                        matched += 1;
+                    } else {
+                        break;
+                    }
+                }
+                next += matched;
+                if matched > 0 {
+                    work.advance(WorkUnit::Rows, matched)?;
+                }
+                if matched < take {
+                    break;
+                }
+            }
+
+            let slice_start = ROW_IDS_HEADER_BYTES + entry_idx * 4;
+            let slice_end = ROW_IDS_HEADER_BYTES + next * 4;
+            let slice_len = slice_end - slice_start;
+            let mut row_crc = 0_u32;
+            let mut crc_pos = slice_start;
+            while crc_pos < slice_end {
+                let rows_left = (slice_end - crc_pos) / 4;
+                let take_rows = rows_left.min(work.room(WorkUnit::Rows)).max(1);
+                let byte_end = (crc_pos + take_rows * 4).min(slice_end);
+                row_crc = crc32c::crc32c_append(row_crc, &row_ids[crc_pos..byte_end]);
+                crc_pos = byte_end;
+                work.advance(WorkUnit::Rows, take_rows)?;
+            }
+
+            row_ids_crc = if entry_idx == 0 {
+                row_crc
+            } else {
+                crc32c::crc32c_combine(row_ids_crc, row_crc, slice_len)
+            };
+            let row_end = coordinate(next, "row_ids entries")?;
+            page_entries[k] = (span.start, span.end, row_end, row_crc);
+            k += 1;
+            entry_idx = next;
+            work.advance(WorkUnit::Keys, 1)?;
+        }
+
+        let page_body_start = buf.len();
+        buf.extend_from_slice(&row_start_base.to_le_bytes(), work)?;
+        for &(_, _, row_end, _) in &page_entries[..k] {
+            buf.extend_from_slice(&row_end.to_le_bytes(), work)?;
+        }
+        for &(_, _, _, row_crc) in &page_entries[..k] {
+            buf.extend_from_slice(&row_crc.to_le_bytes(), work)?;
+        }
+
+        match key_shape {
+            KeyShape::FixedBinary(_) => {
+                for &(start, end, _, _) in &page_entries[..k] {
+                    buf.extend_from_slice(&key_arena[start..end], work)?;
+                }
+            }
+            KeyShape::Utf8 => {
+                let mut key_offset = 0usize;
+                for &(start, end, _, _) in &page_entries[..k] {
+                    key_offset = key_offset
+                        .checked_add(end - start)
+                        .ok_or_else(|| IdentityError::invalid("UTF-8 key arena overflows"))?;
+                    let local_end = coordinate(key_offset, "UTF-8 page key arena")?;
+                    buf.extend_from_slice(&local_end.to_le_bytes(), work)?;
+                }
+                for &(start, end, _, _) in &page_entries[..k] {
+                    buf.extend_from_slice(&key_arena[start..end], work)?;
+                }
             }
         }
-        KeyShape::Utf8 => {
-            let mut key_offset = 0usize;
-            for span in key_spans.iter() {
-                key_offset = key_offset
-                    .checked_add(span.len())
-                    .ok_or_else(|| IdentityError::invalid("UTF-8 key arena overflows"))?;
-                let end = coordinate(key_offset, "UTF-8 key arena")?;
-                buf.extend_from_slice(&end.to_le_bytes(), work)?;
-            }
-            for span in key_spans.iter() {
-                buf.extend_from_slice(&key_arena[span.clone()], work)?;
-            }
-        }
+
+        let page_crc = compute_dir_page_crc(page_idx, k, &buf[page_body_start..])?;
+        buf.extend_from_slice(&page_crc.to_le_bytes(), work)?;
+
+        let rel_end = coordinate(buf.len() - pages_base, "key directory page end")?;
+        let slot = DIR_HEADER_BYTES + page_idx * 4;
+        buf[slot..slot + 4].copy_from_slice(&rel_end.to_le_bytes());
+
+        row_start_base = page_entries[k - 1].2;
+        page_idx += 1;
     }
 
-    drop((row_ends, row_crcs, key_spans));
-    let crc = compute_directory_crc(&buf);
-    buf[8..12].copy_from_slice(&crc.to_le_bytes());
-    Ok(buf)
-}
+    if page_idx != page_count {
+        return Err(IdentityError::invalid(
+            "key directory page count mismatch during encoding",
+        ));
+    }
 
-/// Computes CRC32C over the key directory header (`[0..8]`) and body (`[12..]`).
-fn compute_directory_crc(bytes: &[u8]) -> u32 {
-    let crc = crc32c::crc32c(&bytes[0..8]);
-    crc32c::crc32c_append(crc, &bytes[12..])
+    Ok((buf, row_ids_crc))
 }
 
 /// [`std::io::Write`] adapter streaming Bloom bitset bytes straight into an
-/// admitted [`Charged<u8>`] buffer without intermediate `Vec` allocation.
-struct ChargedBitsetWriter<'a, 'w> {
+/// admitted [`Charged<u8>`] buffer in CRC32C-protected pages without intermediate
+/// staging `Vec` allocations.
+struct PagedBloomWriter<'a, 'w> {
     /// Target admitted output buffer.
     buf: &'a mut Charged<u8>,
     /// Work context tracking capacity and interruptions.
     work: &'a mut IdentityWork,
-    /// Preserved error from `extend_from_slice`.
+    /// Payload bytes per Bloom page (`blocks_per_page * 32`).
+    page_payload_bytes: usize,
+    /// Current 0-based page index.
+    page_idx: usize,
+    /// Payload bytes appended to the current page so far.
+    in_page: usize,
+    /// Byte offset in `buf` where the current page payload started.
+    page_start: usize,
+    /// Preserved error from `extend_from_slice` or CRC computation.
     error: Option<IdentityError>,
     /// Lifetime anchor.
     _marker: std::marker::PhantomData<&'w ()>,
 }
 
-impl Write for ChargedBitsetWriter<'_, '_> {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if let Err(err) = self.buf.extend_from_slice(data, self.work) {
-            let msg = err.to_string();
-            self.error = Some(err);
-            return Err(std::io::Error::other(msg));
+impl Write for PagedBloomWriter<'_, '_> {
+    /// Streams raw Bloom bitset slices into CRC32C-protected output pages.
+    ///
+    /// Checks interruption at [`WorkUnit::Keys`] boundaries per completed page
+    /// and preserves any [`IdentityError`] in `self.error`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] wrapping `IdentityError` when buffer
+    /// admission, page index sizing, or cancellation/deadline checks fail.
+    fn write(&mut self, mut data: &[u8]) -> std::io::Result<usize> {
+        let total = data.len();
+        while !data.is_empty() {
+            let take = data.len().min(self.page_payload_bytes - self.in_page);
+            if let Err(err) = self.buf.extend_from_slice(&data[..take], self.work) {
+                let msg = err.to_string();
+                self.error = Some(err);
+                return Err(std::io::Error::other(msg));
+            }
+            self.in_page += take;
+            data = &data[take..];
+
+            if self.in_page == self.page_payload_bytes {
+                let crc = match compute_bloom_page_crc(self.page_idx, &self.buf[self.page_start..])
+                {
+                    Ok(crc) => crc,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.error = Some(err);
+                        return Err(std::io::Error::other(msg));
+                    }
+                };
+                if let Err(err) = self.buf.extend_from_slice(&crc.to_le_bytes(), self.work) {
+                    let msg = err.to_string();
+                    self.error = Some(err);
+                    return Err(std::io::Error::other(msg));
+                }
+                let page_blocks = (self.page_payload_bytes / SBBF_BLOCK_BYTES).max(1);
+                if let Err(err) = self.work.advance(WorkUnit::Keys, page_blocks) {
+                    let msg = err.to_string();
+                    self.error = Some(err);
+                    return Err(std::io::Error::other(msg));
+                }
+                self.page_idx += 1;
+                self.in_page = 0;
+                self.page_start = self.buf.len();
+            }
         }
-        Ok(data.len())
+        Ok(total)
     }
 
+    /// Completes the [`Write`] contract; page framing occurs inline during [`Self::write`].
+    ///
+    /// # Errors
+    ///
+    /// Never fails on its own (`Ok(())`).
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
 }
 
+/// Computes `(blocks_per_page, page_count, page_stride)` for a valid SBBF
+/// `bitset_len` (`32..=BITSET_MAX_LENGTH`, power of two).
+///
+/// # Errors
+///
+/// Returns [`IdentityError::Corrupt`] if `bitset_len` is not a valid SBBF size.
+fn bloom_page_geometry(bitset_len: usize) -> Result<(usize, usize, usize), IdentityError> {
+    if !is_valid_bitset_length(bitset_len) {
+        return Err(IdentityError::corrupt("Bloom bitset length is invalid"));
+    }
+    let num_blocks = bitset_len / SBBF_BLOCK_BYTES;
+    let blocks_per_page = num_blocks.min(BLOOM_PAGE_BLOCKS);
+    let page_count = num_blocks / blocks_per_page;
+    let page_stride = blocks_per_page * SBBF_BLOCK_BYTES + CRC_BYTES;
+    Ok((blocks_per_page, page_count, page_stride))
+}
+
 /// Encodes the optional `vortex::bloom` (`Sbbf`) pruning range with admitted
-/// scratch covering the filter's internal `Vec<Block>`.
+/// scratch covering the filter's internal `Vec<Block>` and paged per-block CRC32C.
 ///
 /// # Errors
 ///
@@ -457,25 +703,59 @@ fn encode_bloom(
     while idx < sorted_entries.len() {
         let key = &key_arena[sorted_entries[idx].0.clone()];
         BloomValue::Bytes(key).with_bytes(|bytes| filter.insert(bytes));
+        work.advance(WorkUnit::Keys, 1)?;
         idx += 1;
-        while idx < sorted_entries.len() && &key_arena[sorted_entries[idx].0.clone()] == key {
-            idx += 1;
+        while idx < sorted_entries.len() {
+            let take = (sorted_entries.len() - idx).min(work.room(WorkUnit::Rows));
+            let mut matched = 0usize;
+            for item in &sorted_entries[idx..idx + take] {
+                if &key_arena[item.0.clone()] == key {
+                    matched += 1;
+                } else {
+                    break;
+                }
+            }
+            idx += matched;
+            if matched > 0 {
+                work.advance(WorkUnit::Rows, matched)?;
+            }
+            if matched < take {
+                break;
+            }
         }
     }
     filter.fold_to_target_fpp(BLOOM_FPP);
 
+    let actual_bitset_len = filter
+        .num_blocks()
+        .checked_mul(SBBF_BLOCK_BYTES)
+        .ok_or_else(|| IdentityError::invalid("Bloom bitset size overflows"))?;
+    let (blocks_per_page, page_count, page_stride) = bloom_page_geometry(actual_bitset_len)
+        .map_err(|_| IdentityError::invalid("folded Bloom bitset size is invalid"))?;
+    let bitset_len_u32 = coordinate(actual_bitset_len, "Bloom bitset")?;
     let total_bytes = BLOOM_HEADER_BYTES
-        .checked_add(num_bytes)
+        .checked_add(
+            page_count
+                .checked_mul(page_stride)
+                .ok_or_else(|| IdentityError::invalid("Bloom range size overflows"))?,
+        )
         .ok_or_else(|| IdentityError::invalid("Bloom range size overflows"))?;
+
     let mut buf = Charged::with_capacity(total_bytes, work, ChargeKind::Output)?;
     buf.extend_from_slice(&BLOOM_MAGIC, work)?;
     buf.extend_from_slice(&ALGORITHM_V1.to_le_bytes(), work)?;
-    buf.extend_from_slice(&0_u32.to_le_bytes(), work)?;
-    buf.extend_from_slice(&0_u32.to_le_bytes(), work)?;
+    buf.extend_from_slice(&bitset_len_u32.to_le_bytes(), work)?;
+    let header_crc = crc32c::crc32c(&buf[0..12]);
+    buf.extend_from_slice(&header_crc.to_le_bytes(), work)?;
 
-    let mut writer = ChargedBitsetWriter {
+    let page_start = buf.len();
+    let mut writer = PagedBloomWriter {
         buf: &mut buf,
         work,
+        page_payload_bytes: blocks_per_page * SBBF_BLOCK_BYTES,
+        page_idx: 0,
+        in_page: 0,
+        page_start,
         error: None,
         _marker: std::marker::PhantomData,
     };
@@ -487,11 +767,10 @@ fn encode_bloom(
             "failed to write Bloom bitset: {err}"
         )));
     }
+    if writer.in_page != 0 || writer.page_idx != page_count {
+        return Err(IdentityError::invalid("Bloom bitset writer ended mid-page"));
+    }
 
-    let bitset_len = coordinate(buf.len() - BLOOM_HEADER_BYTES, "Bloom bitset")?;
-    buf[8..12].copy_from_slice(&bitset_len.to_le_bytes());
-    let crc = compute_bloom_crc(&buf);
-    buf[12..16].copy_from_slice(&crc.to_le_bytes());
     Ok(buf)
 }
 
@@ -510,10 +789,17 @@ pub(super) fn encode_bloom_for_test(
     encode_bloom(distinct_keys, sorted_entries, key_arena, work)
 }
 
-/// Computes CRC32C over the Bloom range header (`[0..12]`) and bitset (`[16..]`).
-fn compute_bloom_crc(bytes: &[u8]) -> u32 {
-    let crc = crc32c::crc32c(&bytes[0..12]);
-    crc32c::crc32c_append(crc, &bytes[16..])
+/// Computes the unpaged `Sbbf` bitset length declared inside an encoded Bloom header.
+///
+/// # Panics
+///
+/// Panics when `bloom` does not carry a valid Bloom header.
+#[cfg(test)]
+pub(super) fn bloom_bitset_len_for_test(bloom: &[u8]) -> usize {
+    validate_bloom_header(bloom)
+        .expect("valid Bloom header")
+        .num_blocks
+        * SBBF_BLOCK_BYTES
 }
 
 /// Encodes the metadata descriptor range with trailing CRC32C.
@@ -555,6 +841,11 @@ fn encode_metadata(
         .and_then(|n| n.checked_add(child_bytes.len()))
         .and_then(|n| n.checked_add(CRC_BYTES))
         .ok_or_else(|| IdentityError::invalid("metadata byte size overflows"))?;
+    if total_bytes > MAX_METADATA_BYTES {
+        return Err(IdentityError::invalid(format!(
+            "metadata byte size {total_bytes} exceeds limit {MAX_METADATA_BYTES}"
+        )));
+    }
 
     let mut buf = Charged::with_capacity(total_bytes, work, ChargeKind::Output)?;
     buf.extend_from_slice(&META_MAGIC, work)?;
@@ -581,23 +872,29 @@ fn encode_metadata(
     Ok(buf)
 }
 
-/// Validates and parses the `metadata` range without allocating.
+/// Validates and parses the bounded `metadata` range without allocating.
+///
+/// Enforces fixed magic/version bounds, `MAX_METADATA_BYTES`, and exact length
+/// agreement BEFORE computing CRC32C so malformed oversized metadata rejects in
+/// strict O(1) time.
 ///
 /// # Errors
 ///
-/// Returns [`IdentityError::Corrupt`] when the header, CRC32C, lengths, or
-/// encoded descriptors fail validation.
-pub(super) fn parse_metadata(bytes: &[u8]) -> Result<ParsedMetadata<'_>, IdentityError> {
+/// Returns [`IdentityError::Corrupt`] when the header, bounds, CRC32C,
+/// lengths, or encoded descriptors fail validation.
+pub(super) fn parse_metadata<'a>(
+    bytes: &'a [u8],
+    work: &mut IdentityWork,
+) -> Result<ParsedMetadata<'a>, IdentityError> {
     if bytes.len() < META_FIXED_BYTES + CRC_BYTES {
         return Err(IdentityError::corrupt(
             "identity metadata range is truncated",
         ));
     }
-    let crc_offset = bytes.len() - CRC_BYTES;
-    let stored_crc = u32_le(bytes, crc_offset)?;
-    let computed_crc = crc32c::crc32c(&bytes[..crc_offset]);
-    if stored_crc != computed_crc {
-        return Err(IdentityError::corrupt("identity metadata CRC32C mismatch"));
+    if bytes.len() > MAX_METADATA_BYTES {
+        return Err(IdentityError::corrupt(
+            "identity metadata range exceeds maximum bounded size",
+        ));
     }
     if bytes[0..4] != META_MAGIC {
         return Err(IdentityError::corrupt("identity metadata magic mismatch"));
@@ -608,6 +905,29 @@ pub(super) fn parse_metadata(bytes: &[u8]) -> Result<ParsedMetadata<'_>, Identit
             "unsupported identity format version {version}"
         )));
     }
+    let col_len = usize::try_from(u32_le(bytes, 43)?)
+        .map_err(|_| IdentityError::corrupt("column name length overflows"))?;
+    let child_len = usize::try_from(u32_le(bytes, 51)?)
+        .map_err(|_| IdentityError::corrupt("child name length overflows"))?;
+    let expected_len = META_FIXED_BYTES
+        .checked_add(col_len)
+        .and_then(|n| n.checked_add(child_len))
+        .and_then(|n| n.checked_add(CRC_BYTES))
+        .ok_or_else(|| IdentityError::corrupt("identity metadata length overflows"))?;
+    if bytes.len() != expected_len {
+        return Err(IdentityError::corrupt(
+            "identity metadata byte length mismatch",
+        ));
+    }
+
+    work.record(|probe| &mut probe.bytes_touched, bytes.len());
+    let crc_offset = bytes.len() - CRC_BYTES;
+    let stored_crc = u32_le(bytes, crc_offset)?;
+    let computed_crc = crc32c::crc32c(&bytes[..crc_offset]);
+    if stored_crc != computed_crc {
+        return Err(IdentityError::corrupt("identity metadata CRC32C mismatch"));
+    }
+
     let row_count = u32_le(bytes, 8)?;
     let distinct_keys = u32_le(bytes, 12)?;
     let total_entries = u32_le(bytes, 16)?;
@@ -640,8 +960,6 @@ pub(super) fn parse_metadata(bytes: &[u8]) -> Result<ParsedMetadata<'_>, Identit
         ));
     }
     let effective_field_id = (effective_raw > 0).then_some(effective_raw);
-    let col_len = usize::try_from(u32_le(bytes, 43)?)
-        .map_err(|_| IdentityError::corrupt("column name length overflows"))?;
     let child_raw = i32_le(bytes, 47)?;
     if child_raw < 0 {
         return Err(IdentityError::corrupt(
@@ -649,19 +967,6 @@ pub(super) fn parse_metadata(bytes: &[u8]) -> Result<ParsedMetadata<'_>, Identit
         ));
     }
     let child_field_id = (child_raw > 0).then_some(child_raw);
-    let child_len = usize::try_from(u32_le(bytes, 51)?)
-        .map_err(|_| IdentityError::corrupt("child name length overflows"))?;
-
-    let expected_len = META_FIXED_BYTES
-        .checked_add(col_len)
-        .and_then(|n| n.checked_add(child_len))
-        .and_then(|n| n.checked_add(CRC_BYTES))
-        .ok_or_else(|| IdentityError::corrupt("identity metadata length overflows"))?;
-    if bytes.len() != expected_len {
-        return Err(IdentityError::corrupt(
-            "identity metadata byte length mismatch",
-        ));
-    }
 
     let col_start = META_FIXED_BYTES;
     let col_end = col_start + col_len;
@@ -710,16 +1015,18 @@ pub(super) fn parse_metadata(bytes: &[u8]) -> Result<ParsedMetadata<'_>, Identit
     })
 }
 
-/// Validates required range headers and lengths against `meta` at reopen time.
+/// Validates fixed range headers and enclosing byte bounds in strict O(1) time
+/// without scanning directory pages, row coordinates, or Bloom bitset pages.
 ///
 /// # Errors
 ///
 /// Returns [`IdentityError::Corrupt`] when any required range is truncated,
-/// oversized, carries a bad magic or CRC32C, or mismatches `meta`.
-pub(super) fn validate_range_headers(
+/// oversized, carries a bad magic or header CRC32C, or mismatches `meta`.
+pub(super) fn validate_range_headers<'a>(
     meta: &ParsedMetadata<'_>,
-    ranges: DetachedIdentityRanges<'_>,
-) -> Result<(), IdentityError> {
+    ranges: DetachedIdentityRanges<'a>,
+    work: &mut IdentityWork,
+) -> Result<Option<BorrowedBloom<'a>>, IdentityError> {
     if ranges.key_directory.len() != meta.key_dir_bytes {
         return Err(IdentityError::corrupt(
             "key directory length does not match metadata",
@@ -728,28 +1035,46 @@ pub(super) fn validate_range_headers(
     if ranges.key_directory.len() < DIR_HEADER_BYTES || ranges.key_directory[0..4] != DIR_MAGIC {
         return Err(IdentityError::corrupt("key directory header is invalid"));
     }
+    work.record(|probe| &mut probe.bytes_touched, DIR_HEADER_BYTES);
+    if u32_le(ranges.key_directory, 16)? != crc32c::crc32c(&ranges.key_directory[0..16]) {
+        return Err(IdentityError::corrupt(
+            "key directory header CRC32C mismatch",
+        ));
+    }
     if u32_le(ranges.key_directory, 4)? != meta.distinct_keys {
         return Err(IdentityError::corrupt(
             "key directory distinct key count mismatch",
         ));
     }
-    let dir_crc = u32_le(ranges.key_directory, 8)?;
-    if dir_crc != compute_directory_crc(ranges.key_directory) {
-        return Err(IdentityError::corrupt("key directory CRC32C mismatch"));
-    }
-
+    let page_keys = usize::try_from(u32_le(ranges.key_directory, 8)?)
+        .map_err(|_| IdentityError::corrupt("key directory page_keys overflows usize"))?;
+    let page_count = usize::try_from(u32_le(ranges.key_directory, 12)?)
+        .map_err(|_| IdentityError::corrupt("key directory page_count overflows usize"))?;
     let keys_count = usize::try_from(meta.distinct_keys)
         .map_err(|_| IdentityError::corrupt("distinct_keys overflows usize"))?;
+    if page_keys != DIR_PAGE_KEYS || page_count != keys_count.div_ceil(DIR_PAGE_KEYS) {
+        return Err(IdentityError::corrupt(
+            "key directory page geometry mismatch",
+        ));
+    }
+
+    let pages_base = DIR_HEADER_BYTES
+        .checked_add(
+            page_count
+                .checked_mul(4)
+                .ok_or_else(|| IdentityError::corrupt("key directory page table overflows"))?,
+        )
+        .ok_or_else(|| IdentityError::corrupt("key directory header overflows"))?;
+    let page_overhead = page_count
+        .checked_mul(8)
+        .ok_or_else(|| IdentityError::corrupt("key directory page overhead overflows"))?;
     let min_dir_bytes = match meta.key_shape {
         KeyShape::FixedBinary(width) => {
             let w = usize::try_from(width)
                 .map_err(|_| IdentityError::corrupt("fixed width overflows usize"))?;
-            let exact = DIR_HEADER_BYTES
-                .checked_add(
-                    keys_count
-                        .checked_mul(8 + w)
-                        .ok_or_else(|| IdentityError::corrupt("key directory size overflows"))?,
-                )
+            let exact = pages_base
+                .checked_add(page_overhead)
+                .and_then(|n| n.checked_add(keys_count.checked_mul(8 + w)?))
                 .ok_or_else(|| IdentityError::corrupt("key directory size overflows"))?;
             if ranges.key_directory.len() != exact {
                 return Err(IdentityError::corrupt(
@@ -758,12 +1083,9 @@ pub(super) fn validate_range_headers(
             }
             exact
         }
-        KeyShape::Utf8 => DIR_HEADER_BYTES
-            .checked_add(
-                keys_count
-                    .checked_mul(12)
-                    .ok_or_else(|| IdentityError::corrupt("key directory size overflows"))?,
-            )
+        KeyShape::Utf8 => pages_base
+            .checked_add(page_overhead)
+            .and_then(|n| n.checked_add(keys_count.checked_mul(12)?))
             .ok_or_else(|| IdentityError::corrupt("key directory size overflows"))?,
     };
     if ranges.key_directory.len() < min_dir_bytes {
@@ -784,6 +1106,7 @@ pub(super) fn validate_range_headers(
             "row_ids length does not match metadata",
         ));
     }
+    work.record(|probe| &mut probe.bytes_touched, ROW_IDS_HEADER_BYTES);
     if ranges.row_ids[0..4] != ROW_IDS_MAGIC
         || u32_le(ranges.row_ids, 4)? != meta.total_entries
         || u32_le(ranges.row_ids, 8)? != meta.row_ids_crc32c
@@ -792,34 +1115,33 @@ pub(super) fn validate_range_headers(
     }
 
     match (meta.bloom_present, ranges.bloom) {
-        (true, None) => {
-            return Err(IdentityError::corrupt(
-                "metadata declares Bloom range but none was provided",
-            ));
-        }
-        (false, Some(_)) => {
-            return Err(IdentityError::corrupt(
-                "unexpected Bloom range provided when metadata omits Bloom",
-            ));
-        }
+        (true, None) => Err(IdentityError::corrupt(
+            "metadata declares Bloom range but none was provided",
+        )),
+        (false, Some(_)) => Err(IdentityError::corrupt(
+            "unexpected Bloom range provided when metadata omits Bloom",
+        )),
         (true, Some(bloom)) => {
-            validate_bloom_slice(bloom)?;
+            work.record(|probe| &mut probe.bytes_touched, BLOOM_HEADER_BYTES);
+            Ok(Some(validate_bloom_header(bloom)?))
         }
-        (false, None) => {}
+        (false, None) => Ok(None),
     }
-
-    Ok(())
 }
 
-/// Validates and returns the `Sbbf` bitset slice from a `bloom` range.
+/// Validates ONLY the fixed 16-byte Bloom header and enclosing byte length in
+/// O(1) time without touching bitset pages or allocating.
 ///
 /// # Errors
 ///
-/// Returns [`IdentityError::Corrupt`] if the Bloom header, algorithm, CRC32C,
-/// or bitset length is invalid.
-pub(super) fn validate_bloom_slice(bytes: &[u8]) -> Result<&[u8], IdentityError> {
+/// Returns [`IdentityError::Corrupt`] if the Bloom header, CRC32C, algorithm,
+/// or enclosing byte length is invalid.
+fn validate_bloom_header(bytes: &[u8]) -> Result<BorrowedBloom<'_>, IdentityError> {
     if bytes.len() < BLOOM_HEADER_BYTES || bytes[0..4] != BLOOM_MAGIC {
         return Err(IdentityError::corrupt("Bloom range header is invalid"));
+    }
+    if u32_le(bytes, 12)? != crc32c::crc32c(&bytes[0..12]) {
+        return Err(IdentityError::corrupt("Bloom header CRC32C mismatch"));
     }
     let algorithm = u32_le(bytes, 4)?;
     if algorithm != ALGORITHM_V1 {
@@ -829,38 +1151,23 @@ pub(super) fn validate_bloom_slice(bytes: &[u8]) -> Result<&[u8], IdentityError>
     }
     let bitset_len = usize::try_from(u32_le(bytes, 8)?)
         .map_err(|_| IdentityError::corrupt("Bloom bitset length overflows"))?;
-    let is_valid_len = (BITSET_MIN_LENGTH..=BITSET_MAX_LENGTH).contains(&bitset_len)
-        && bitset_len.is_power_of_two();
-    if !is_valid_len || bytes.len() != BLOOM_HEADER_BYTES + bitset_len {
-        return Err(IdentityError::corrupt("Bloom bitset length is invalid"));
+    let (blocks_per_page, page_count, page_stride) = bloom_page_geometry(bitset_len)?;
+    let expected_len = BLOOM_HEADER_BYTES
+        .checked_add(
+            page_count
+                .checked_mul(page_stride)
+                .ok_or_else(|| IdentityError::corrupt("Bloom byte length overflows"))?,
+        )
+        .ok_or_else(|| IdentityError::corrupt("Bloom byte length overflows"))?;
+    if bytes.len() != expected_len {
+        return Err(IdentityError::corrupt("Bloom range length is invalid"));
     }
-    let stored_crc = u32_le(bytes, 12)?;
-    if stored_crc != compute_bloom_crc(bytes) {
-        return Err(IdentityError::corrupt("Bloom range CRC32C mismatch"));
-    }
-    Ok(&bytes[BLOOM_HEADER_BYTES..])
-}
-
-/// Admits and constructs one reusable [`Sbbf`] filter from a validated bitset
-/// without allocating a duplicate accounting vector.
-///
-/// # Errors
-///
-/// Returns [`IdentityError::Resource`], [`IdentityError::Cancelled`], or
-/// [`IdentityError::Deadline`] if the Bloom filter's internal `Vec<Block>`
-/// reservation is refused or interrupted.
-pub(super) fn open_admitted_bloom(
-    bitset: &[u8],
-    work: &mut IdentityWork,
-) -> Result<(Sbbf, IdentityCharge), IdentityError> {
-    let charge = work.reserve_bytes(bitset.len(), ChargeKind::Scratch)?;
-    Ok((Sbbf::new(bitset), charge))
-}
-
-/// Probes an already-admitted [`Sbbf`] filter for `key` with zero allocation.
-#[must_use]
-pub(super) fn bloom_may_contain(filter: &Sbbf, key: &[u8]) -> bool {
-    BloomValue::Bytes(key).with_bytes(|bytes| filter.check(bytes))
+    Ok(BorrowedBloom {
+        pages: &bytes[BLOOM_HEADER_BYTES..],
+        num_blocks: bitset_len / SBBF_BLOCK_BYTES,
+        blocks_per_page,
+        page_stride,
+    })
 }
 
 /// Matched key coordinate range and its directory-bound CRC32C checksum.
@@ -872,15 +1179,225 @@ pub(super) struct KeyRowSlice {
     pub(super) expected_crc: u32,
 }
 
-/// Looks up `key` inside `key_directory`, returning its [`KeyRowSlice`] if present.
+/// Borrowed view of one lazily validated key directory page.
+#[derive(Clone, Copy, Debug)]
+struct DirPageView<'a> {
+    /// Page body bytes (everything before the trailing 4-byte page CRC32C).
+    body: &'a [u8],
+    /// Number of distinct keys in this page (`1..=DIR_PAGE_KEYS`).
+    key_count: usize,
+    /// Bound key shape.
+    key_shape: KeyShape,
+}
+
+impl<'a> DirPageView<'a> {
+    /// Reads `row_start_base` for local key `0` on this page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Corrupt`] when the page header is truncated.
+    fn row_start_base(self) -> Result<u32, IdentityError> {
+        u32_le(self.body, 0)
+    }
+
+    /// Reads the `row_end` offset for local key `local_idx` on this page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Corrupt`] when the offset is out of bounds.
+    fn row_end(self, local_idx: usize) -> Result<u32, IdentityError> {
+        u32_le(self.body, 4 + local_idx * 4)
+    }
+
+    /// Reads the per-key `row_ids` CRC32C for local key `local_idx` on this page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Corrupt`] when the CRC slot is out of bounds.
+    fn row_crc(self, local_idx: usize) -> Result<u32, IdentityError> {
+        let crcs_base = 4 + self.key_count * 4;
+        u32_le(self.body, crcs_base + local_idx * 4)
+    }
+
+    /// Reads key bytes at `local_idx`, validating offsets and UTF-8 validity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Corrupt`] when offsets or UTF-8 bytes are invalid.
+    fn key_at(self, local_idx: usize) -> Result<&'a [u8], IdentityError> {
+        let payload_base = 4 + self.key_count * 8;
+        match self.key_shape {
+            KeyShape::FixedBinary(width) => {
+                let w = usize::try_from(width)
+                    .map_err(|_| IdentityError::corrupt("fixed binary width overflows"))?;
+                let start = payload_base + local_idx * w;
+                let end = start + w;
+                self.body
+                    .get(start..end)
+                    .ok_or_else(|| IdentityError::corrupt("fixed-width page key out of bounds"))
+            }
+            KeyShape::Utf8 => {
+                let key_ends_base = payload_base;
+                let arena_base = key_ends_base + self.key_count * 4;
+                let start = if local_idx == 0 {
+                    0usize
+                } else {
+                    usize::try_from(u32_le(self.body, key_ends_base + (local_idx - 1) * 4)?)
+                        .map_err(|_| IdentityError::corrupt("UTF-8 page key start overflows"))?
+                };
+                let end = usize::try_from(u32_le(self.body, key_ends_base + local_idx * 4)?)
+                    .map_err(|_| IdentityError::corrupt("UTF-8 page key end overflows"))?;
+                if start > end {
+                    return Err(IdentityError::corrupt(
+                        "UTF-8 page key offsets are not monotonic",
+                    ));
+                }
+                let slice = self
+                    .body
+                    .get(arena_base + start..arena_base + end)
+                    .ok_or_else(|| IdentityError::corrupt("UTF-8 page key out of bounds"))?;
+                std::str::from_utf8(slice)
+                    .map_err(|_| IdentityError::corrupt("directory key is not valid UTF-8"))?;
+                Ok(slice)
+            }
+        }
+    }
+
+    /// Extracts the validated [`KeyRowSlice`] for `local_idx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Corrupt`] if entry bounds exceed `total_entries`
+    /// or `start >= end`.
+    fn row_slice(self, local_idx: usize, total_entries: u32) -> Result<KeyRowSlice, IdentityError> {
+        let start_u32 = if local_idx == 0 {
+            self.row_start_base()?
+        } else {
+            self.row_end(local_idx - 1)?
+        };
+        let end_u32 = self.row_end(local_idx)?;
+        let expected_crc = self.row_crc(local_idx)?;
+        let start = usize::try_from(start_u32)
+            .map_err(|_| IdentityError::corrupt("row_ids start offset overflows"))?;
+        let end = usize::try_from(end_u32)
+            .map_err(|_| IdentityError::corrupt("row_ids end offset overflows"))?;
+        let max_entries = usize::try_from(total_entries)
+            .map_err(|_| IdentityError::corrupt("total_entries overflows"))?;
+        if start >= end || end > max_entries {
+            return Err(IdentityError::corrupt(
+                "key directory row_ids range is out of order or bounds",
+            ));
+        }
+        Ok(KeyRowSlice {
+            entry_range: start..end,
+            expected_crc,
+        })
+    }
+}
+
+/// Lazily slices and CRC32C-validates one key directory page (`page_idx`).
+///
+/// Binds `DIR_PAGE_DOMAIN`, `page_idx`, and the page's expected key count into
+/// the page's CRC32C so page swaps, cross-section substitutions, and page-offset
+/// corruption fail deterministically on first access.
+///
+/// # Errors
+///
+/// Returns [`IdentityError::Corrupt`] if page offsets, bounds, key layout, or
+/// page CRC32C fail validation.
+fn open_dir_page<'a>(
+    key_directory: &'a [u8],
+    key_shape: KeyShape,
+    keys_count: usize,
+    page_count: usize,
+    page_idx: usize,
+    work: &mut IdentityWork,
+) -> Result<DirPageView<'a>, IdentityError> {
+    let pages_base = DIR_HEADER_BYTES + page_count * 4;
+    let rel_start = if page_idx == 0 {
+        0usize
+    } else {
+        usize::try_from(u32_le(
+            key_directory,
+            DIR_HEADER_BYTES + (page_idx - 1) * 4,
+        )?)
+        .map_err(|_| IdentityError::corrupt("key directory page start overflows"))?
+    };
+    let rel_end = usize::try_from(u32_le(key_directory, DIR_HEADER_BYTES + page_idx * 4)?)
+        .map_err(|_| IdentityError::corrupt("key directory page end overflows"))?;
+    if rel_start >= rel_end {
+        return Err(IdentityError::corrupt(
+            "key directory page offsets are not monotonic",
+        ));
+    }
+    let page_slice = key_directory
+        .get(pages_base + rel_start..pages_base + rel_end)
+        .ok_or_else(|| IdentityError::corrupt("key directory page slice out of bounds"))?;
+
+    let expected_k = if page_idx + 1 < page_count {
+        DIR_PAGE_KEYS
+    } else {
+        keys_count - page_idx * DIR_PAGE_KEYS
+    };
+    if expected_k == 0 || page_slice.len() < 8 + expected_k * 8 {
+        return Err(IdentityError::corrupt("key directory page is truncated"));
+    }
+    match key_shape {
+        KeyShape::FixedBinary(width) => {
+            let w = usize::try_from(width)
+                .map_err(|_| IdentityError::corrupt("fixed binary width overflows"))?;
+            let exact = 8 + expected_k * (8 + w);
+            if page_slice.len() != exact {
+                return Err(IdentityError::corrupt(
+                    "fixed-width key directory page length mismatch",
+                ));
+            }
+        }
+        KeyShape::Utf8 => {
+            if page_slice.len() < 8 + expected_k * 12 {
+                return Err(IdentityError::corrupt(
+                    "UTF-8 key directory page is truncated",
+                ));
+            }
+        }
+    }
+
+    let body_len = page_slice.len() - CRC_BYTES;
+    let body = &page_slice[..body_len];
+    let stored_crc = u32_le(page_slice, body_len)?;
+
+    work.record(|probe| &mut probe.directory_pages_read, 1);
+    work.record(|probe| &mut probe.bytes_touched, page_slice.len());
+
+    let expected_crc = compute_dir_page_crc(page_idx, expected_k, body)?;
+    if stored_crc != expected_crc {
+        return Err(IdentityError::corrupt("key directory page CRC32C mismatch"));
+    }
+
+    let page = DirPageView {
+        body,
+        key_count: expected_k,
+        key_shape,
+    };
+    if page_idx == 0 && page.row_start_base()? != 0 {
+        return Err(IdentityError::corrupt(
+            "first key directory page has non-zero row_start_base",
+        ));
+    }
+    Ok(page)
+}
+
+/// Looks up `target` inside paged `key_directory`, validating only the `O(log P)`
+/// pages visited during two-level binary search.
 ///
 /// Records each full key comparison in `work` and checks interruption at
 /// [`WorkUnit::Keys`] boundaries.
 ///
 /// # Errors
 ///
-/// Returns [`IdentityError::Corrupt`] when offsets, UTF-8 key bytes, or sort
-/// ordering are inconsistent, and interruptions observed during binary search.
+/// Returns [`IdentityError::Corrupt`] when page headers, CRCs, offsets, or
+/// UTF-8 key bytes fail validation, and interruptions observed during binary
+/// search.
 pub(super) fn find_key_row_range(
     key_directory: &[u8],
     key_shape: KeyShape,
@@ -895,45 +1412,62 @@ pub(super) fn find_key_row_range(
         return Ok(None);
     }
 
-    let mut low = 0usize;
-    let mut high = keys_count;
+    let page_count = keys_count.div_ceil(DIR_PAGE_KEYS);
+    let mut low_p = 0usize;
+    let mut high_p = page_count;
+    let mut candidate_page: Option<DirPageView<'_>> = None;
+
+    while low_p < high_p {
+        let mid_p = low_p + (high_p - low_p) / 2;
+        let page = open_dir_page(
+            key_directory,
+            key_shape,
+            keys_count,
+            page_count,
+            mid_p,
+            work,
+        )?;
+        let first_key = page.key_at(0)?;
+        work.record(|probe| &mut probe.full_key_comparisons, 1);
+        work.advance(WorkUnit::Keys, 1)?;
+        match first_key.cmp(target) {
+            std::cmp::Ordering::Equal => {
+                return Ok(Some(page.row_slice(0, total_entries)?));
+            }
+            std::cmp::Ordering::Less => {
+                candidate_page = Some(page);
+                low_p = mid_p + 1;
+            }
+            std::cmp::Ordering::Greater => {
+                high_p = mid_p;
+            }
+        }
+    }
+
+    let Some(page) = candidate_page else {
+        return Ok(None);
+    };
+
+    let mut low = 1usize;
+    let mut high = page.key_count;
     while low < high {
         let mid = low + (high - low) / 2;
-        let candidate = read_dir_key(key_directory, key_shape, keys_count, mid)?;
+        let candidate = page.key_at(mid)?;
         work.record(|probe| &mut probe.full_key_comparisons, 1);
         work.advance(WorkUnit::Keys, 1)?;
         match candidate.cmp(target) {
             std::cmp::Ordering::Less => low = mid + 1,
             std::cmp::Ordering::Greater => high = mid,
             std::cmp::Ordering::Equal => {
-                let start = if mid == 0 {
-                    0
-                } else {
-                    usize::try_from(read_row_end(key_directory, mid - 1)?)
-                        .map_err(|_| IdentityError::corrupt("row_ids start offset overflows"))?
-                };
-                let end = usize::try_from(read_row_end(key_directory, mid)?)
-                    .map_err(|_| IdentityError::corrupt("row_ids end offset overflows"))?;
-                let expected_crc = read_row_crc(key_directory, keys_count, mid)?;
-                let max_entries = usize::try_from(total_entries)
-                    .map_err(|_| IdentityError::corrupt("total_entries overflows"))?;
-                if start >= end || end > max_entries {
-                    return Err(IdentityError::corrupt(
-                        "key directory row_ids range is out of order or bounds",
-                    ));
-                }
-                return Ok(Some(KeyRowSlice {
-                    entry_range: start..end,
-                    expected_crc,
-                }));
+                return Ok(Some(page.row_slice(mid, total_entries)?));
             }
         }
     }
     Ok(None)
 }
 
-/// Verifies the directory-bound coordinate payload CRC32C and decodes every
-/// row coordinate once in bounded [`WorkUnit::Rows`] chunks.
+/// Verifies the directory-bound coordinate payload CRC32C lazily on access and
+/// decodes every row coordinate once in bounded [`WorkUnit::Rows`] chunks.
 ///
 /// # Errors
 ///
@@ -954,6 +1488,7 @@ pub(super) fn decode_row_range_into(
     let slice = row_ids
         .get(byte_start..byte_end)
         .ok_or_else(|| IdentityError::corrupt("row_ids entry slice out of bounds"))?;
+    work.record(|probe| &mut probe.bytes_touched, slice.len());
     if crc32c::crc32c(slice) != key_slice.expected_crc {
         return Err(IdentityError::corrupt(
             "row_ids coordinate slice CRC32C mismatch",
@@ -989,75 +1524,6 @@ pub(super) fn decode_row_range_into(
     Ok(())
 }
 
-/// Reads the `row_end` offset for key index `idx` from `key_directory`.
-///
-/// # Errors
-///
-/// Returns [`IdentityError::Corrupt`] when the directory offset is truncated.
-fn read_row_end(key_directory: &[u8], idx: usize) -> Result<u32, IdentityError> {
-    u32_le(key_directory, DIR_HEADER_BYTES + idx * 4)
-}
-
-/// Reads the per-key `row_ids` payload CRC32C for key index `idx`.
-///
-/// # Errors
-///
-/// Returns [`IdentityError::Corrupt`] when the directory CRC entry is truncated.
-fn read_row_crc(key_directory: &[u8], keys_count: usize, idx: usize) -> Result<u32, IdentityError> {
-    let row_crcs_base = DIR_HEADER_BYTES + keys_count * 4;
-    u32_le(key_directory, row_crcs_base + idx * 4)
-}
-
-/// Reads key bytes at index `idx` from `key_directory`, validating offsets and
-/// UTF-8 validity when `key_shape` is [`KeyShape::Utf8`].
-///
-/// # Errors
-///
-/// Returns [`IdentityError::Corrupt`] when offsets or key bytes are out of
-/// bounds or non-UTF-8.
-fn read_dir_key(
-    key_directory: &[u8],
-    key_shape: KeyShape,
-    keys_count: usize,
-    idx: usize,
-) -> Result<&[u8], IdentityError> {
-    let body_base = DIR_HEADER_BYTES + keys_count * 8;
-    match key_shape {
-        KeyShape::FixedBinary(width) => {
-            let w = usize::try_from(width)
-                .map_err(|_| IdentityError::corrupt("fixed binary width overflows"))?;
-            let start = body_base + idx * w;
-            let end = start + w;
-            key_directory
-                .get(start..end)
-                .ok_or_else(|| IdentityError::corrupt("fixed-width directory key out of bounds"))
-        }
-        KeyShape::Utf8 => {
-            let key_ends_base = body_base;
-            let arena_base = key_ends_base + keys_count * 4;
-            let start = if idx == 0 {
-                0usize
-            } else {
-                usize::try_from(u32_le(key_directory, key_ends_base + (idx - 1) * 4)?)
-                    .map_err(|_| IdentityError::corrupt("UTF-8 key start overflows"))?
-            };
-            let end = usize::try_from(u32_le(key_directory, key_ends_base + idx * 4)?)
-                .map_err(|_| IdentityError::corrupt("UTF-8 key end overflows"))?;
-            if start > end {
-                return Err(IdentityError::corrupt(
-                    "UTF-8 key offsets are not monotonic",
-                ));
-            }
-            let slice = key_directory
-                .get(arena_base + start..arena_base + end)
-                .ok_or_else(|| IdentityError::corrupt("UTF-8 directory key out of bounds"))?;
-            std::str::from_utf8(slice)
-                .map_err(|_| IdentityError::corrupt("directory key is not valid UTF-8"))?;
-            Ok(slice)
-        }
-    }
-}
-
 /// Reads a little-endian `u32` at `offset` in `bytes`.
 ///
 /// # Errors
@@ -1082,26 +1548,42 @@ fn i32_le(bytes: &[u8], offset: usize) -> Result<i32, IdentityError> {
     Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Inserts `key` into an existing encoded Bloom range and updates its CRC32C
-/// so tests can exercise a real Bloom false-positive without modifying
-/// `key_directory`.
+/// Inserts `key` into an existing paged Bloom range and updates only its target
+/// page's CRC32C so tests can exercise a real Bloom false-positive without
+/// modifying `key_directory` or touching unrelated Bloom pages.
 ///
 /// # Panics
 ///
-/// Panics when `bloom` is malformed or writing the updated bitset fails.
+/// Panics when `bloom` is malformed or writing the updated block fails.
 #[cfg(test)]
 pub(super) fn inject_bloom_false_positive_for_test(bloom: &mut [u8], key: &[u8]) {
-    let bitset_len = validate_bloom_slice(bloom)
-        .expect("valid Bloom range")
-        .len();
-    let mut filter = Sbbf::new(&bloom[BLOOM_HEADER_BYTES..]);
-    BloomValue::Bytes(key).with_bytes(|bytes| filter.insert(bytes));
-    let mut updated = Vec::with_capacity(bitset_len);
-    filter
+    let borrowed = validate_bloom_header(bloom).expect("valid Bloom range");
+    let hash = sbbf_hash_value(&BloomValue::Bytes(key));
+    let block_idx = sbbf_block_index(borrowed.num_blocks, hash);
+    let page_idx = block_idx / borrowed.blocks_per_page;
+    let in_page_block = block_idx % borrowed.blocks_per_page;
+    let page_stride = borrowed.page_stride;
+    let payload_len = page_stride - CRC_BYTES;
+
+    let page_abs_start = BLOOM_HEADER_BYTES + page_idx * page_stride;
+    let page_slice = &mut bloom[page_abs_start..page_abs_start + page_stride];
+    let stored_crc = u32_le(page_slice, payload_len).expect("page crc");
+    assert_eq!(
+        stored_crc,
+        compute_bloom_page_crc(page_idx, &page_slice[..payload_len]).expect("compute page crc")
+    );
+
+    let block_off = in_page_block * SBBF_BLOCK_BYTES;
+    let mut single_block = Sbbf::new(&page_slice[block_off..block_off + SBBF_BLOCK_BYTES]);
+    BloomValue::Bytes(key).with_bytes(|bytes| single_block.insert(bytes));
+    let mut updated = Vec::with_capacity(SBBF_BLOCK_BYTES);
+    single_block
         .write_bitset(&mut updated)
-        .expect("write updated bitset");
-    assert_eq!(updated.len(), bitset_len);
-    bloom[BLOOM_HEADER_BYTES..].copy_from_slice(&updated);
-    let crc = compute_bloom_crc(bloom);
-    bloom[12..16].copy_from_slice(&crc.to_le_bytes());
+        .expect("write updated block");
+    assert_eq!(updated.len(), SBBF_BLOCK_BYTES);
+    page_slice[block_off..block_off + SBBF_BLOCK_BYTES].copy_from_slice(&updated);
+
+    let new_crc =
+        compute_bloom_page_crc(page_idx, &page_slice[..payload_len]).expect("recompute page crc");
+    page_slice[payload_len..].copy_from_slice(&new_crc.to_le_bytes());
 }

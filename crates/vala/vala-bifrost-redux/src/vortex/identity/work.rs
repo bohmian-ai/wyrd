@@ -318,6 +318,12 @@ pub struct IdentityObservations {
     pub bloom_probes: usize,
     /// Lookups pruned by a Bloom filter before reading directory or row ranges.
     pub bloom_pruned: usize,
+    /// Bloom filter pages lazily checksummed and probed.
+    pub bloom_pages_validated: usize,
+    /// Key-directory pages lazily checksummed and probed.
+    pub directory_pages_read: usize,
+    /// Total index bytes read or checksummed during open or lookup operations.
+    pub bytes_touched: usize,
     /// Exact directory or row-coordinate range reads performed.
     pub lookup_range_reads: usize,
     /// Full binary or UTF-8 key equality comparisons performed.

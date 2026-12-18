@@ -34,6 +34,7 @@ use std::sync::Arc;
 use parquet::bloom_filter::BITSET_MAX_LENGTH;
 use parquet::bloom_filter::BITSET_MIN_LENGTH;
 use prost::Message;
+use twox_hash::XxHash64;
 use vortex::array::DeserializeMetadata;
 use vortex::array::SerializeMetadata;
 use vortex::array::dtype::DType;
@@ -250,8 +251,54 @@ pub fn filter_bytes(values: u64, fpp: f64) -> VortexResult<usize> {
 }
 
 /// Returns whether `len` is a valid Parquet split-block Bloom filter bitset length.
-fn is_valid_bitset_length(len: usize) -> bool {
+pub(crate) fn is_valid_bitset_length(len: usize) -> bool {
     (BITSET_MIN_LENGTH..=BITSET_MAX_LENGTH).contains(&len) && len.is_power_of_two()
+}
+
+/// Byte width of one Parquet split-block Bloom filter (`Sbbf`) 256-bit block.
+pub(crate) const SBBF_BLOCK_BYTES: usize = 32;
+
+/// Parquet SBBF xxHash64 seed.
+const SBBF_SEED: u64 = 0;
+/// Parquet SBBF word-bit selection salts.
+const SBBF_SALT: [u32; 8] = [
+    0x47b6_137b,
+    0x4497_4d91,
+    0x8824_ad5b,
+    0xa2b7_289d,
+    0x7054_95c7,
+    0x2df1_424b,
+    0x9efc_4947,
+    0x5c6b_fb31,
+];
+
+/// Computes the Parquet SBBF 64-bit xxHash64 digest for `value` without allocation.
+#[must_use]
+pub(crate) fn sbbf_hash_value(value: &BloomValue<'_>) -> u64 {
+    value.with_bytes(|bytes| XxHash64::oneshot(SBBF_SEED, bytes))
+}
+
+/// Maps `hash` to its 32-byte block index inside an SBBF filter of `num_blocks` blocks.
+#[must_use]
+pub(crate) fn sbbf_block_index(num_blocks: usize, hash: u64) -> usize {
+    let blocks = u64::try_from(num_blocks).unwrap_or(u64::MAX);
+    let idx = ((hash >> 32).saturating_mul(blocks)) >> 32;
+    usize::try_from(idx).unwrap_or(0)
+}
+
+/// Probes one borrowed 32-byte SBBF block slice for `hash` without heap allocation.
+#[must_use]
+pub(crate) fn sbbf_check_block(block: &[u8; SBBF_BLOCK_BYTES], hash: u64) -> bool {
+    let hash_low = u32::try_from(hash & 0xffff_ffff).unwrap_or(0);
+    for (word_idx, salt) in SBBF_SALT.iter().enumerate() {
+        let off = word_idx * 4;
+        let word = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        let bit = 1_u32 << (hash_low.wrapping_mul(*salt) >> 27);
+        if (word & bit) == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 // ============================================================================

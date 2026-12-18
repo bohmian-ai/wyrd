@@ -18,7 +18,9 @@ use wyrd_tonic::otlp::common::v1::{AnyValue, InstrumentationScope, KeyValue, any
 use wyrd_tonic::otlp::resource::v1::Resource;
 use wyrd_tonic::otlp::trace::v1::{ResourceSpans, ScopeSpans, Span, span::Link};
 
-use super::format::{encode_bloom_for_test, inject_bloom_false_positive_for_test};
+use super::format::{
+    bloom_bitset_len_for_test, encode_bloom_for_test, inject_bloom_false_positive_for_test,
+};
 use super::traces::with_after_file_selection_hook_for_test;
 use super::work::observe_raw_work_intervals_for_test;
 use super::{
@@ -475,11 +477,23 @@ fn locate_trace_across_two_hours_with_last_byte_parity_and_metadata_only_reads()
     ));
     assert_eq!(err_work.held_bytes(), 0);
 
-    let mut bad_dir = ranges_h1.clone();
-    let dir_last = bad_dir.key_directory.len() - 1;
-    bad_dir.key_directory[dir_last] ^= 0xff;
+    let mut bad_dir_header = ranges_h1.clone();
+    bad_dir_header.key_directory[1] ^= 0xff;
     assert!(matches!(
-        ReopenedIdentity::open(bad_dir.as_detached(), &trace_binding, &mut err_work),
+        ReopenedIdentity::open(bad_dir_header.as_detached(), &trace_binding, &mut err_work),
+        Err(IdentityError::Corrupt { .. })
+    ));
+    assert_eq!(err_work.held_bytes(), 0);
+
+    // Corrupting a directory page payload passes O(1) open() and fails lazily when touched.
+    let mut bad_dir_page = ranges_h1_no_bloom.clone();
+    let dir_last = bad_dir_page.key_directory.len() - 1;
+    bad_dir_page.key_directory[dir_last] ^= 0xff;
+    let reopened_bad_dir_page =
+        ReopenedIdentity::open(bad_dir_page.as_detached(), &trace_binding, &mut err_work)
+            .expect("header still valid for O(1) open");
+    assert!(matches!(
+        reopened_bad_dir_page.lookup(&trace_a, None, &mut err_work),
         Err(IdentityError::Corrupt { .. })
     ));
     assert_eq!(err_work.held_bytes(), 0);
@@ -865,9 +879,10 @@ fn follow_direct_links_and_midnight_conversations_with_visibility_first_and_work
     assert!(indexed_timeline[1].rows.windows(2).all(|w| w[0] < w[1]));
 
     drop((indexed_timeline, exact_timeline));
-    assert!(
-        work.held_bytes() > 0,
-        "reopened Bloom filters stay admitted while open"
+    assert_eq!(
+        work.held_bytes(),
+        0,
+        "borrowed Bloom reopens without heap reservations"
     );
     assert_eq!(exact_work.held_bytes(), 0);
 
@@ -947,14 +962,6 @@ fn follow_direct_links_and_midnight_conversations_with_visibility_first_and_work
     assert!(null_group.iter().all(|sel| sel.rows.is_empty()));
     drop((conv_hits, exact_conv_h1, exact_conv_h2, null_group));
     assert_eq!(exact_work.held_bytes(), 0);
-    drop((
-        h1_trace_reopened,
-        h1_link_reopened,
-        h1_conv_reopened,
-        h2_trace_reopened,
-        h2_link_reopened,
-        h2_conv_reopened,
-    ));
     assert_eq!(work.held_bytes(), 0);
 
     // 4) Force budget refusal and cancellation BEFORE buffer growth, then
@@ -1130,10 +1137,15 @@ fn follow_direct_links_and_midnight_conversations_with_visibility_first_and_work
     assert_no_unadmitted_growth(&tiny_work);
     assert_eq!(tiny_work.held_bytes(), 0);
 
-    // Zero-grant reopen of Bloom-bearing index refuses before allocating Bloom state.
+    // Zero-grant reopen of Bloom-bearing index succeeds with zero heap reservation,
+    // then refuses output allocation on a positive lookup without leaking grants.
     let mut zero_work = IdentityWork::observed(0);
+    let reopened_zero =
+        ReopenedIdentity::open(h1_trace_bytes.as_detached(), &trace_binding, &mut zero_work)
+            .expect("O(1) borrowed Bloom open needs zero grant");
+    assert_eq!(zero_work.held_bytes(), 0);
     assert!(matches!(
-        ReopenedIdentity::open(h1_trace_bytes.as_detached(), &trace_binding, &mut zero_work),
+        reopened_zero.lookup(&trace_t, Some(&vis_h1), &mut zero_work),
         Err(IdentityError::Resource { .. })
     ));
     assert_no_unadmitted_growth(&zero_work);
@@ -1174,7 +1186,6 @@ fn follow_direct_links_and_midnight_conversations_with_visibility_first_and_work
         Err(IdentityError::Cancelled { .. })
     ));
     assert_no_unadmitted_growth(&work);
-    drop(h1_trace_cancel);
     assert_eq!(work.held_bytes(), 0);
 
     // Recovery reusing the SAME `shared_pool` with a fresh CancellationToken succeeds.
@@ -1265,7 +1276,6 @@ fn follow_direct_links_and_midnight_conversations_with_visibility_first_and_work
     assert!(enabled_text_probe.updates > 0);
     assert_charged(&loud);
     let loud_obs = loud.observations().expect("loud obs");
-    drop(loud_reopened);
 
     let mut quiet = IdentityWork::bounded(16 << 20);
     assert!(quiet.observations().is_none());
@@ -1291,7 +1301,6 @@ fn follow_direct_links_and_midnight_conversations_with_visibility_first_and_work
         quiet_alloc.total_calls() - loud_obs.growths
     );
     assert_eq!(loud_alloc.allocated_bytes, quiet_alloc.allocated_bytes);
-    drop(quiet_reopened);
     assert_eq!(quiet.held_bytes(), 0);
 }
 
@@ -1500,7 +1509,6 @@ fn binding_field_id_rename_and_all_null_column_semantics() {
         ),
         Err(IdentityError::Invalid { .. })
     ));
-    drop(reopened_stamped_nested);
 
     // 3) Duplicate PARQUET:field_id in schema is rejected even when binding uses None.
     let dup_id_schema = Arc::new(Schema::new(vec![
@@ -2009,7 +2017,7 @@ fn memory_admission_bounds_live_bloom_allocations() {
     });
     let built_bloom = built_bloom_res.expect("encode bloom");
     let bloom_len = built_bloom.len();
-    let bitset_len = bloom_len - 16;
+    let bitset_len = bloom_bitset_len_for_test(&built_bloom);
     assert!(bloom_len >= 2_048);
     let bloom_build_peak = build_probe_work
         .observations()
@@ -2089,33 +2097,32 @@ fn memory_admission_bounds_live_bloom_allocations() {
     drop(exact_enc);
     assert_eq!(exact_full_enc.held_bytes(), 0);
 
-    // 2) Bloom reopen single-step non-freeing bound (`simultaneous_live <= allocated_bytes`)
-    // plus `bitset - 1` refusal control.
-    let mut starve_reopen = IdentityWork::observed(bitset_len - 1);
-    assert!(matches!(
-        ReopenedIdentity::open(
-            bloom_ranges.as_detached(),
-            &trace_binding,
-            &mut starve_reopen,
-        ),
-        Err(IdentityError::Resource { .. })
-    ));
-    assert_eq!(starve_reopen.held_bytes(), 0);
-
-    let mut bloom_work = IdentityWork::observed(bloom_len + 256);
+    // 2) Borrowed Bloom reopen performs zero heap copy and zero reservations,
+    // succeeding even under a 0-byte grant and probing misses without allocation.
+    let mut bloom_work = IdentityWork::observed(0);
     let (reopened_bloom, bloom_open_alloc) = count_thread_allocation_stats(|| {
         ReopenedIdentity::open(bloom_ranges.as_detached(), &trace_binding, &mut bloom_work)
-            .expect("open fits single Bloom allocation")
+            .expect("zero-copy borrowed Bloom open succeeds on zero grant")
     });
     let bloom_obs = bloom_work.observations().expect("obs");
-    assert!(bloom_obs.peak_bytes >= bitset_len);
-    assert!(
-        bloom_open_alloc.allocated_bytes <= bloom_obs.peak_bytes + 512,
-        "Bloom reopen allocated {} bytes against peak {} bytes",
-        bloom_open_alloc.allocated_bytes,
-        bloom_obs.peak_bytes
-    );
-    drop(reopened_bloom);
+    assert_eq!(bloom_obs.peak_bytes, 0);
+    assert_eq!(bloom_open_alloc.total_calls(), 0);
+    assert_eq!(bloom_open_alloc.allocated_bytes, 0);
+    drop(super::Charged::<u32>::new(&bloom_work, ChargeKind::Output));
+    let (empty_out, empty_alloc) = count_thread_allocation_stats(|| {
+        super::Charged::<u32>::new(&bloom_work, ChargeKind::Output)
+    });
+    drop(empty_out);
+    let miss_key = [0xff_u8; 16];
+    let (miss_res, miss_alloc) = count_thread_allocation_stats(|| {
+        reopened_bloom
+            .lookup(&miss_key, None, &mut bloom_work)
+            .expect("borrowed Bloom miss succeeds on zero grant")
+    });
+    assert!(miss_res.is_empty());
+    assert_eq!(miss_alloc.total_calls(), empty_alloc.total_calls());
+    assert_eq!(miss_alloc.allocated_bytes, empty_alloc.allocated_bytes);
+    drop((miss_res, reopened_bloom));
     assert_eq!(bloom_work.held_bytes(), 0);
 }
 

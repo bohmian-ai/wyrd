@@ -324,14 +324,34 @@ pub(super) fn filter_column_compressed_bytes(
     physical_schema: &Schema,
 ) -> Option<u64> {
     let filter_schema = filter_referenced_schema(filters, required_schema, physical_schema)?;
-    if files.len() == planned_kept.len() {
-        return Some(projected_compressed_bytes(
-            files,
-            planned_footers,
-            &filter_schema,
-        ));
+    Some(projected_compressed_bytes(
+        files,
+        &aligned_footers(files, planned_kept, planned_footers),
+        &filter_schema,
+    ))
+}
+
+/// Returns each of `files`' cached footer in `files` order, where `files` is
+/// `planned_kept` itself or an order-preserving subsequence of it (a pruned
+/// plan's survivors) and `planned_footers` is aligned with `planned_kept`.
+///
+/// Borrows `planned_footers` when `files` is exactly `planned_kept`; otherwise
+/// matches each file by location, `None` for one with no planned footer, so a
+/// footer never describes a different file.
+fn aligned_footers<'a>(
+    files: &[HotFileSource],
+    planned_kept: &[HotFileSource],
+    planned_footers: &'a FileFooters,
+) -> std::borrow::Cow<'a, FileFooters> {
+    if files.len() == planned_kept.len()
+        && files
+            .iter()
+            .zip(planned_kept)
+            .all(|(file, kept)| file.location == kept.location)
+    {
+        return std::borrow::Cow::Borrowed(planned_footers);
     }
-    let mut aligned_footers = Vec::with_capacity(files.len());
+    let mut aligned = Vec::with_capacity(files.len());
     let mut cursor = 0usize;
     for file in files {
         let mut found = None;
@@ -343,13 +363,9 @@ pub(super) fn filter_column_compressed_bytes(
                 break;
             }
         }
-        aligned_footers.push(found);
+        aligned.push(found);
     }
-    Some(projected_compressed_bytes(
-        files,
-        &aligned_footers,
-        &filter_schema,
-    ))
+    std::borrow::Cow::Owned(aligned)
 }
 
 /// Returns whether `RangeCache` writes should be admitted for a scan over
@@ -1112,6 +1128,7 @@ impl OracleTableProvider {
             attach_persisted_top_q16(source.as_ref(), &files, &planned);
         }
         record_pre_pruned_metrics(source.as_ref(), pruned_stats, pruned_bloom);
+        let footers = aligned_footers(&files, &planned.kept, &planned.footers);
         hot_file_scan_with_statistics(
             source,
             files,
@@ -1124,6 +1141,7 @@ impl OracleTableProvider {
                 exact_statistics,
                 self.cached_snapshot.as_deref(),
                 Some(self.context.data_tenant_id),
+                &footers,
             ),
         )
     }

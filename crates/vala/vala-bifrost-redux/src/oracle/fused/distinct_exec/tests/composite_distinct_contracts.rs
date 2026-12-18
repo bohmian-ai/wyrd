@@ -130,7 +130,25 @@ fn make_hits_ctx(
     prefix: &str,
     width: usize,
 ) -> (SessionContext, Arc<dyn MemoryPool>) {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    hits_ctx_with(store, (host, prefix), width, true, 128 * 1024 * 1024)
+}
+
+/// Registers the Vortex files under `memory://{host}/{prefix}/` as table
+/// `hits` (`MobilePhone Int32`, `MobilePhoneModel Utf8`, `UserID Int64`,
+/// every column `nullable` or none) on a `width`-partition session backed by
+/// a `pool_bytes` greedy pool.
+///
+/// # Panics
+///
+/// Panics if the URL, runtime, or table registration fails.
+fn hits_ctx_with(
+    store: &Arc<dyn ObjectStore>,
+    (host, prefix): (&str, &str),
+    width: usize,
+    nullable: bool,
+    pool_bytes: usize,
+) -> (SessionContext, Arc<dyn MemoryPool>) {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::clone(&pool))
         .build_arc()
@@ -144,9 +162,9 @@ fn make_hits_ctx(
         runtime,
     );
     let schema = Arc::new(Schema::new(vec![
-        Field::new("MobilePhone", DataType::Int32, true),
-        Field::new("MobilePhoneModel", DataType::Utf8, true),
-        Field::new("UserID", DataType::Int64, true),
+        Field::new("MobilePhone", DataType::Int32, nullable),
+        Field::new("MobilePhoneModel", DataType::Utf8, nullable),
+        Field::new("UserID", DataType::Int64, nullable),
     ]));
     let url = ListingTableUrl::parse(format!("memory://{host}/{prefix}/")).expect("table url");
     let vx_session =
@@ -1126,5 +1144,110 @@ async fn q11_filtered_int32_pairs_specialize_and_match_generic() -> TestResult {
         );
         assert_eq!(sorted(batch), generic, "forced={forced:?}");
     }
+    Ok(())
+}
+
+/// Writes Q11-shaped non-null files of `sizes` rows under `prefix`: phone
+/// `0` takes a third of the rows (skew), models include `""`, and users
+/// repeat within each group.
+///
+/// # Errors
+///
+/// Propagates a batch, conversion, or write failure.
+async fn write_non_null_q11_files(prefix: &str, sizes: &[i64]) -> TestResult<Arc<dyn ObjectStore>> {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("MobilePhone", DataType::Int32, false),
+        Field::new("MobilePhoneModel", DataType::Utf8, false),
+        Field::new("UserID", DataType::Int64, false),
+    ]));
+    let models = ["", "iPhone", "Galaxy", "Pixel", "Galaxy S"];
+    let mut start = 0_i64;
+    for (idx, &n) in sizes.iter().enumerate() {
+        let rows = start..start + n;
+        start += n;
+        let phones = rows
+            .clone()
+            .map(|i| i32::try_from(if i % 3 == 0 { 0 } else { i % 6 }));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(phones.collect::<Result<Vec<_>, _>>()?)),
+                Arc::new(StringArray::from_iter_values(
+                    rows.clone()
+                        .map(|i| models[usize::try_from((i / 3) % 5).unwrap_or(0)]),
+                )),
+                Arc::new(Int64Array::from_iter_values(
+                    rows.map(|i| (i * 7_919) % 2_111),
+                )),
+            ],
+        )?;
+        let array = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &schema)?;
+        let mut buf = Vec::new();
+        session
+            .write_options()
+            .write(&mut buf, array.to_array_stream())
+            .await?;
+        let path = ObjPath::from(format!("{prefix}/part-{idx}.vortex"));
+        store.put(&path, Bytes::from(buf).into()).await?;
+    }
+    Ok(store)
+}
+
+/// ClickBench Q11 as written (`ORDER BY u DESC LIMIT 10`) over proven
+/// non-null skewed files plans the fused distinct operator with identity
+/// pairs and returns DataFusion's rows across one and four workers, with and
+/// without a forced composite hash collision; a pool too small for the pair
+/// tables refuses the query, and every pool drains to zero.
+///
+/// # Errors
+///
+/// Propagates a fixture, planning, or execution failure.
+///
+/// # Panics
+///
+/// Panics if the plan is not fused, rows diverge, the collision never
+/// engages, the tight pool does not refuse, or memory stays reserved.
+#[tokio::test]
+async fn q11_identity_pairs_match_datafusion_under_collisions_and_refuse() -> TestResult {
+    let store = write_non_null_q11_files("q11-id", &[12_000, 6_000, 600]).await?;
+    let sql = r#"SELECT "MobilePhone", "MobilePhoneModel", COUNT(DISTINCT "UserID") AS u
+                 FROM hits WHERE "MobilePhoneModel" <> '' GROUP BY "MobilePhone",
+                 "MobilePhoneModel" ORDER BY u DESC, "MobilePhone", "MobilePhoneModel" LIMIT 10"#;
+    let hits = |width, pool| hits_ctx_with(&store, ("q11id", "q11-id"), width, false, pool);
+    let (ref_ctx, ref_pool) = hits(2, 128 << 20);
+    let reference = ref_ctx.sql(sql).await?.collect().await?;
+    let want = arrow::util::pretty::pretty_format_batches(&reference)?.to_string();
+    assert_eq!(ref_pool.reserved(), 0);
+    for (width, forced) in [(1, None), (4, None), (4, Some(0x1357_2468_ABCD_EF01))] {
+        let (ctx, pool) = hits(width, 128 << 20);
+        let plan = fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
+        assert!(plan_contains_fused_distinct(&plan), "width={width}");
+        let probe = Arc::new(ParallelScanProbe {
+            forced_composite_hash: forced,
+            ..ParallelScanProbe::default()
+        });
+        let got = collect(attach_scan_probe(plan, &probe), ctx.task_ctx()).await?;
+        let got = arrow::util::pretty::pretty_format_batches(&got)?.to_string();
+        assert_eq!(got, want, "width={width} forced={forced:?}");
+        let hits = probe.forced_composite_hash_hits.load(Ordering::Relaxed);
+        assert_eq!(hits > 0, forced.is_some(), "width={width}");
+        assert_eq!(pool.reserved(), 0);
+    }
+    let (ctx, pool) = hits(4, 16 << 10);
+    let plan = fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
+    let refused = collect(plan, ctx.task_ctx()).await;
+    assert!(
+        matches!(
+            refused,
+            Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
+        ),
+        "tight pool must refuse: {refused:?}"
+    );
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }

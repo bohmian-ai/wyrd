@@ -52,6 +52,12 @@ pub struct DistinctMetricsSnapshot {
     /// Widest pair record, in `u64` words, any ingest worker of the
     /// execution emitted.
     pub pair_record_words: u64,
+    /// Records two-round owners spilled to their Round-2 stores.
+    #[cfg(test)]
+    pub round2_spilled_records: u64,
+    /// Words two-round owners replayed from their Round-2 stores.
+    #[cfg(test)]
+    pub round2_replayed_words: u64,
 }
 
 /// Atomic telemetry collector shared across workers and merge owners of one
@@ -77,6 +83,10 @@ pub(crate) struct DistinctExecutionMetrics {
     resplit_triggered: AtomicU64,
     region_growth_retries: AtomicU64,
     pair_record_words: AtomicU64,
+    #[cfg(test)]
+    round2_spilled_records: AtomicU64,
+    #[cfg(test)]
+    round2_replayed_words: AtomicU64,
 }
 
 /// Converts `usize` to `u64`, saturating at `u64::MAX`.
@@ -123,7 +133,7 @@ impl DistinctExecutionMetrics {
     }
 
     /// Records owner scratch capacity, reuse count, occupancy, bounded failures,
-    /// and subdivision retries.
+    /// subdivision retries, and, in tests, Round-2 spill and replay volume.
     pub(crate) fn record_owner_telemetry(&self, stats: &super::merge::OwnerFoldStats) {
         self.owner_scratch_capacity
             .fetch_max(to_u64(stats.cap_bytes), Ordering::Relaxed);
@@ -137,6 +147,13 @@ impl DistinctExecutionMetrics {
             .fetch_add(stats.sub_retries, Ordering::Relaxed);
         self.region_growth_retries
             .fetch_add(stats.region_growth_retries, Ordering::Relaxed);
+        #[cfg(test)]
+        {
+            self.round2_spilled_records
+                .fetch_add(stats.round2_spilled_records, Ordering::Relaxed);
+            self.round2_replayed_words
+                .fetch_add(stats.round2_replayed_words, Ordering::Relaxed);
+        }
     }
 
     /// Records route selection, runtime resplit activation, and peak partition
@@ -193,6 +210,8 @@ impl DistinctExecutionMetrics {
             resplit_triggered: self.resplit_triggered.load(Ordering::Relaxed),
             region_growth_retries: self.region_growth_retries.load(Ordering::Relaxed),
             pair_record_words: self.pair_record_words.load(Ordering::Relaxed),
+            round2_spilled_records: self.round2_spilled_records.load(Ordering::Relaxed),
+            round2_replayed_words: self.round2_replayed_words.load(Ordering::Relaxed),
         }
     }
 }

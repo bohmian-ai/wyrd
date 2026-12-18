@@ -776,8 +776,8 @@ mod warehouse_reads;
 
 #[cfg(test)]
 pub(super) use hot_files::hot_parquet_scan;
+use hot_files::{FileFooters, cached_published_files, hot_file_scan_with_statistics};
 pub(crate) use hot_files::{HotFileSource, HotObjects, set_time_bounds};
-use hot_files::{cached_published_files, hot_file_scan_with_statistics};
 pub(super) use hot_files::{hot_file_scan, published_files};
 
 #[cfg(test)]

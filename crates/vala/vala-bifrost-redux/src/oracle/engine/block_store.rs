@@ -326,6 +326,9 @@ pub(crate) struct BlockStore {
     /// to deliver; while nonzero, a fresh shared chunk is capped to it so a
     /// small final drain never opens a default-sized chunk.
     expected_words: usize,
+    /// Words [`PartitionInput::visit_partition`] has handed to visitors.
+    #[cfg(test)]
+    replayed_words: std::sync::atomic::AtomicU64,
 }
 
 impl BlockStore {
@@ -373,6 +376,13 @@ impl BlockStore {
         Self::with_options(num_parts, rec_words, reservation, depot, None)
     }
 
+    /// Constructs a [`BlockStore`] with explicit optional slab and region
+    /// depots for chunk reuse under `reservation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] when `num_parts == 0` or
+    /// `rec_words == 0`.
     fn with_options(
         num_parts: usize,
         rec_words: usize,
@@ -396,7 +406,16 @@ impl BlockStore {
             total_records: 0,
             depot,
             expected_words: 0,
+            #[cfg(test)]
+            replayed_words: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Returns the words visitors have read back from this store (for tests).
+    #[cfg(test)]
+    pub(crate) fn replayed_words(&self) -> u64 {
+        self.replayed_words
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Returns total records stored across all partitions.
@@ -835,6 +854,11 @@ impl PartitionInput for BlockStore {
             let chunk = &self.chunks[span.chunk_idx as usize].buf;
             let start = span.start_word as usize;
             let end = start + span.len_words as usize;
+            #[cfg(test)]
+            self.replayed_words.fetch_add(
+                u64::from(span.len_words),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if matches!(visitor(&chunk[start..end])?, ControlFlow::Break(())) {
                 break;
             }

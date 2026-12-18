@@ -663,6 +663,68 @@ fn assert_nan_and_missing_column_stats_absent(tenant: DataTenantId) {
     assert_eq!(nan_stats.column_statistics[1].max_value, Precision::Absent);
 }
 
+/// Per-file zero-null proofs mark only the nullable columns a sealed footer
+/// exactly proves NULL-free (`clean`), never one holding NULLs (`mixed`) or
+/// absent from storage (`missing`), keep the supplied row count, expose no
+/// bounds, and convert no footer min/max bound; an empty file proves every
+/// column.
+///
+/// # Panics
+///
+/// Panics if a fixture cannot be written or a proof, the retained base, or
+/// the conversion count differs.
+#[test]
+fn zero_null_proofs_read_only_null_counts() {
+    use std::sync::atomic::Ordering;
+
+    use crate::vortex::tests::BOUND_CONVERSIONS;
+
+    let tenant = DataTenantId::new_v7();
+    let storage = Arc::new(Schema::new(vec![
+        Field::new("clean", DataType::Int64, true),
+        Field::new("mixed", DataType::Int64, true),
+    ]));
+    let schema = Schema::new(vec![
+        Field::new("clean", DataType::Int64, true),
+        Field::new("mixed", DataType::Int64, true),
+        Field::new("missing", DataType::Int64, true),
+    ]);
+    let batch = |clean: Vec<Option<i64>>, mixed: Vec<Option<i64>>| {
+        RecordBatch::try_new(
+            Arc::clone(&storage),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(clean)) as ArrayRef,
+                Arc::new(arrow::array::Int64Array::from(mixed)) as ArrayRef,
+            ],
+        )
+        .unwrap_or_else(|e| panic!("zero-null batch: {e}"))
+    };
+    let sealed = |batch| {
+        crate::vortex::tests::open(crate::vortex::tests::write_sealed(&batch, &[], tenant))
+    };
+    let file = sealed(batch(vec![Some(1), Some(9)], vec![Some(2), None]));
+    let base = Statistics::new_unknown(&schema).with_num_rows(Precision::Inexact(2));
+
+    let before = BOUND_CONVERSIONS.load(Ordering::Relaxed);
+    let footer = Some((file.footer(), storage.as_ref()));
+    let Some(proved) = super::hot_files::with_zero_null_proofs(Some(base), &schema, footer) else {
+        panic!("a proved column keeps statistics");
+    };
+    assert_eq!(BOUND_CONVERSIONS.load(Ordering::Relaxed), before);
+    assert_eq!(proved.num_rows, Precision::Inexact(2));
+    let nulls: Vec<_> = proved.column_statistics.iter().map(|c| c.null_count).collect();
+    assert_eq!(nulls, [Precision::Exact(0), Precision::Absent, Precision::Absent]);
+    assert_eq!(proved.column_statistics[0].min_value, Precision::Absent);
+    assert_eq!(proved.column_statistics[0].max_value, Precision::Absent);
+
+    let empty = sealed(batch(Vec::new(), Vec::new()));
+    let footer = Some((empty.footer(), storage.as_ref()));
+    let Some(proved) = super::hot_files::with_zero_null_proofs(None, &schema, footer) else {
+        panic!("an empty file proves every column");
+    };
+    assert!(proved.column_statistics.iter().all(|c| c.null_count == Precision::Exact(0)));
+}
+
 /// Strict safety invariant: any filter, live/memtable route, hot file,
 /// staged run, delete file, uncached/foreign-tenant footer, or missing/NaN
 /// column stat MUST keep statistics `Precision::Inexact` (or `Absent`),
@@ -1512,7 +1574,7 @@ impl PreparedIndexBudgetHarness {
             &self.schema,
             None,
             &options,
-            (Some(1), None, Some(self.snapshot.as_ref()), Some(tenant)),
+            (Some(1), None, Some(self.snapshot.as_ref()), Some(tenant), &[]),
         )
         .expect("hot_file_scan_with_statistics")
     }

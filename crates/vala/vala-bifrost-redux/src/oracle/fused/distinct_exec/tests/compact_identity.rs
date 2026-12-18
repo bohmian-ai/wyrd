@@ -905,14 +905,17 @@ async fn q09_repeated_pairs_keep_every_rider_row() -> DataFusionResult<()> {
 }
 
 /// Writes three 24,000-row files of `(k, model, uid)` for the Q11/Q13/Q08 merge
-/// shapes: one hot `model` with unique users per row (skew), tied groups of
-/// seven users each, empty and NULL models, and NULL users, and returns a
-/// four-partition listing context over them charging `pool`.
+/// shapes: `ks` distinct `k` values, one hot `model` with unique users per
+/// row (skew), tied groups of seven users each, empty models, and, when
+/// `nulls`, NULL models and users (without them the nullable columns hold no
+/// NULL), and returns a four-partition listing context over them charging
+/// `pool`.
 ///
 /// # Panics
 ///
-/// Panics if a part cannot be written.
-async fn merge_shape_ctx(pool: Arc<dyn MemoryPool>) -> SessionContext {
+/// Panics if `ks == 0` (modulo by zero when generating keys) or if a part
+/// cannot be written.
+async fn merge_shape_ctx(pool: Arc<dyn MemoryPool>, nulls: bool, ks: i32) -> SessionContext {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
         Field::new("model", DataType::Utf8, true),
@@ -921,7 +924,7 @@ async fn merge_shape_ctx(pool: Arc<dyn MemoryPool>) -> SessionContext {
     let files = (0..3_i64)
         .map(|f| {
             let model = |i: i64| match i {
-                _ if i % 29 == 0 => None,
+                _ if nulls && i % 29 == 0 => None,
                 _ if i % 3 == 0 => Some("hot"),
                 _ => Some(match i % 4 {
                     0 => "",
@@ -931,11 +934,11 @@ async fn merge_shape_ctx(pool: Arc<dyn MemoryPool>) -> SessionContext {
                 }),
             };
             let uid = |i: i64| match model(i) {
-                _ if i % 17 == 0 => None,
+                _ if nulls && i % 17 == 0 => None,
                 Some("hot") => Some(f * 1_000_000 + i),
                 _ => Some(i % 7),
             };
-            let k = (0..24_000_i32).map(|i| i % 4);
+            let k = (0..24_000_i32).map(|i| i % ks);
             vec![
                 Arc::new(arrow::array::Int32Array::from_iter_values(k)) as ArrayRef,
                 Arc::new(StringArray::from_iter((0..24_000).map(model))),
@@ -966,11 +969,7 @@ async fn q11_q13_q08_merge_shapes_match_unfused_under_owner_recovery() -> DataFu
     use crate::oracle::fused::test_support::PeakTrackingPool;
 
     let cases = [
-        (
-            "SELECT k, model, COUNT(DISTINCT uid) AS u FROM t WHERE model <> '' \
-             GROUP BY k, model ORDER BY u DESC, k, model LIMIT 10",
-            ("DistinctTwoRoundOwner", 128 << 10),
-        ),
+        (Q11_SQL, ("DistinctTwoRoundOwner", 128 << 10)),
         (
             "SELECT model, COUNT(DISTINCT uid) AS u FROM t WHERE model <> '' \
              GROUP BY model ORDER BY u DESC, model LIMIT 10",
@@ -989,7 +988,7 @@ async fn q11_q13_q08_merge_shapes_match_unfused_under_owner_recovery() -> DataFu
             } else {
                 tracker
             });
-            let ctx = merge_shape_ctx(Arc::clone(&tracker) as Arc<dyn MemoryPool>).await;
+            let ctx = merge_shape_ctx(Arc::clone(&tracker) as Arc<dyn MemoryPool>, true, 4).await;
             let m = fused_metrics(&ctx, sql).await?;
             let recovered = m.bounded_insert_failures > 0 && m.subdivision_retries > 0;
             assert!(
@@ -999,6 +998,106 @@ async fn q11_q13_q08_merge_shapes_match_unfused_under_owner_recovery() -> DataFu
             assert_sql_parity(&ctx, sql, true).await;
             assert_eq!(tracker.reserved(), 0, "{sql}");
         }
+    }
+    Ok(())
+}
+
+/// ClickBench Q11's shape over [`merge_shape_ctx`]: composite `(Int32, Utf8)`
+/// groups, `COUNT(DISTINCT Int64)`, empty models filtered, Top-K by count.
+const Q11_SQL: &str = "SELECT k, model, COUNT(DISTINCT uid) AS u FROM t WHERE model <> '' \
+                       GROUP BY k, model ORDER BY u DESC, k, model LIMIT 10";
+
+/// Q11 on both pair layouts, the 48-byte `4x6` identity (nullable columns
+/// that per-file statistics prove NULL-free) and the 64-byte `5x8` nullable
+/// image (NULL models and users), spills Round 2 to its store and replays it
+/// when 256 `k` values meet a two-round owner region capped at 64 KiB,
+/// returns unfused DataFusion's rows, and settles the pool to zero.
+///
+/// # Errors
+///
+/// Propagates a failed fused run.
+///
+/// # Panics
+///
+/// Panics if a layout, the Round-2 spill or replay, parity, or the
+/// settlement differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q11_pair_layouts_recover_two_round_owner_spill() -> DataFusionResult<()> {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    for (nulls, record_bytes) in [(false, 48), (true, 64)] {
+        let tracker = Arc::new(
+            PeakTrackingPool::new(pool(64 << 20))
+                .with_consumer_cap("DistinctTwoRoundOwner", 64 << 10),
+        );
+        let ctx = merge_shape_ctx(Arc::clone(&tracker) as Arc<dyn MemoryPool>, nulls, 256).await;
+        let m = fused_metrics(&ctx, Q11_SQL).await?;
+        assert_eq!(m.pair_record_words * 8, record_bytes, "nulls={nulls}");
+        assert!(
+            m.round2_spilled_records > 0,
+            "Round 2 must spill: nulls={nulls} {m:?}"
+        );
+        assert!(
+            m.round2_replayed_words > 0,
+            "Round 2 must replay: nulls={nulls} {m:?}"
+        );
+        assert_sql_parity(&ctx, Q11_SQL, true).await;
+        assert_eq!(tracker.reserved(), 0, "nulls={nulls}");
+    }
+    Ok(())
+}
+
+/// Cancelling Q11 when its merge opens the two-round owner region, after
+/// every worker's pairs are charged, fails the query on both pair layouts
+/// (proven non-null `4x6` and nullable `5x8`) and retires every reservation
+/// to 0 B; the same context then still returns unfused DataFusion's rows.
+///
+/// # Errors
+///
+/// Propagates a planning failure.
+///
+/// # Panics
+///
+/// Panics if the layout differs, the query is not cancelled, or bytes stay
+/// reserved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q11_pair_layouts_retire_reservations_on_merge_cancel() -> DataFusionResult<()> {
+    use super::super::r1_convert::tests::CancelOnGrowthPool;
+
+    let layouts = [
+        (false, KeyNullability::ProvenNonNull),
+        (true, KeyNullability::Nullable),
+    ];
+    for (nulls, nullability) in layouts {
+        let grant = crate::oracle::bindings::OracleExecutionGrant::for_test(
+            crate::oracle::QueryClass::Analytical,
+        );
+        let (cancel, owner) = (grant.cancellation.clone(), "DistinctTwoRoundOwner");
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(CancelOnGrowthPool(pool(64 << 20), cancel.clone(), owner));
+        let ctx = merge_shape_ctx(Arc::clone(&pool), nulls, 4).await;
+        let plan = fuse_vortex_plans(ctx.sql(Q11_SQL).await?.create_physical_plan().await?);
+        let exec = find_fused_distinct(&plan)
+            .ok_or_else(|| DataFusionError::Internal("no fused distinct node".to_owned()))?;
+        let proof = super::super::key_nullability_for_spec(exec.spec());
+        assert_eq!(proof, nullability, "nulls={nulls}");
+        let config = datafusion::prelude::SessionConfig::new().with_target_partitions(4);
+        let task = crate::oracle::bindings::bind_test_session(config, Arc::clone(&pool), grant);
+        let url = datafusion::execution::object_store::ObjectStoreUrl::parse("memory://ci/")?;
+        let store = ctx.runtime_env().object_store(&url)?;
+        task.runtime_env()
+            .register_object_store(url.as_ref(), store);
+        let Err(err) = datafusion::physical_plan::collect(plan, task).await else {
+            panic!("merge-time cancellation must fail the query: nulls={nulls}");
+        };
+        assert!(cancel.is_cancelled(), "nulls={nulls}: {err}");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "nulls={nulls}: {err}"
+        );
+        assert_eq!(pool.reserved(), 0, "nulls={nulls}");
+        assert_sql_parity(&ctx, Q11_SQL, true).await;
+        assert_eq!(pool.reserved(), 0, "nulls={nulls}");
     }
     Ok(())
 }

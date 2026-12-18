@@ -786,10 +786,25 @@ fn storage_field_matches_exact(storage_field: &Field, required_field: &Field) ->
     }
 }
 
+/// Exact null count `footer` records for `field`, `None` unless the sealed
+/// `storage` schema holds a column matching `field` exactly and the footer an
+/// exact count. Reads only `Stat::NullCount`, never a min/max bound.
+pub(crate) fn exact_null_count(footer: &Footer, storage: &Schema, field: &Field) -> Option<u64> {
+    let stored = storage.field_with_name(field.name()).ok()?;
+    if !storage_field_matches_exact(stored, field) {
+        return None;
+    }
+    let path = FieldPath::from_name(field.name().as_str());
+    let count = exact_stat(footer, &path, Stat::NullCount)?;
+    count.as_primitive_opt()?.typed_value::<u64>()
+}
+
 /// Converts an exact Vortex [`Scalar`] into a `DataFusion` [`ScalarValue`]
 /// matching `target`, returning `None` for any unsupported type, NaN float, or
 /// mismatched representation so callers never emit false exact statistics.
 fn vortex_scalar_to_df_scalar(scalar: &Scalar, target: &DataType) -> Option<ScalarValue> {
+    #[cfg(test)]
+    super::tests::BOUND_CONVERSIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if scalar.is_null() {
         return None;
     }
@@ -909,21 +924,7 @@ fn exact_column_statistics(field: &Field, files: &[(&Footer, &Schema)]) -> Colum
         if file_rows == 0 {
             continue;
         }
-        let Ok(storage_field) = storage_schema.field_with_name(field.name()) else {
-            total_nulls = None;
-            min_valid = false;
-            max_valid = false;
-            break;
-        };
-        if !storage_field_matches_exact(storage_field, field) {
-            total_nulls = None;
-            min_valid = false;
-            max_valid = false;
-            break;
-        }
-
-        let file_nulls = exact_stat(footer, &path, Stat::NullCount)
-            .and_then(|s| s.as_primitive_opt()?.typed_value::<u64>());
+        let file_nulls = exact_null_count(footer, storage_schema, field);
         match (
             total_nulls,
             file_nulls.and_then(|n| usize::try_from(n).ok()),

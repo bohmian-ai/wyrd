@@ -195,6 +195,12 @@ pub(crate) struct OwnerFoldStats {
     pub(crate) max_heap_len: usize,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) dense_r1_converted: bool,
+    /// Records the successful two-round attempt spilled to its Round-2 store.
+    #[cfg(test)]
+    pub(crate) round2_spilled_records: u64,
+    /// Words the successful two-round attempt replayed from that store.
+    #[cfg(test)]
+    pub(crate) round2_replayed_words: u64,
 }
 
 /// Summary telemetry returned from [`execute_engine_merge`] to scan probes.
@@ -501,6 +507,12 @@ impl OwnerPartitionDirectory {
 /// Executes a two-round [`OwnerFold`] over `parts` with a bounded [`BlockStore`]
 /// Round-2 spill store and bounded retry when growing the region expands the
 /// region's result, table, or Round-2 capacity.
+///
+/// # Errors
+///
+/// Returns an error if query cancellation fires, memory admission or region
+/// growth exhausts `pool`, Round-1/Round-2 folding or spill replay fails, or
+/// the owner plan is invalid.
 pub(crate) fn fold_two_round_with_retry(
     mut plan: OwnerPlan,
     input: &impl PartitionInput,
@@ -567,6 +579,11 @@ pub(crate) fn fold_two_round_with_retry(
                         sub_retries: total_sub_retries,
                         region_growth_retries: total_region_growth_retries,
                         max_heap_len,
+                        #[cfg(test)]
+                        round2_spilled_records: u64::try_from(spill.total_records())
+                            .unwrap_or(u64::MAX),
+                        #[cfg(test)]
+                        round2_replayed_words: spill.replayed_words(),
                         ..OwnerFoldStats::default()
                     },
                 ));

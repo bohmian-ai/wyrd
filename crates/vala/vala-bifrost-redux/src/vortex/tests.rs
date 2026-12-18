@@ -43,6 +43,11 @@ pub(crate) fn filter_in_vortex_scan(plan: &dyn datafusion::physical_plan::Execut
     walk(plan) == (false, true)
 }
 
+/// Exact min/max footer bounds `evidence` has converted to `DataFusion`
+/// scalars, so a test can prove a path converts none.
+pub(crate) static BOUND_CONVERSIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The object identity of every fixture object.
 pub(crate) const FIXTURE_OBJECT: &str = "t.vortex";
 

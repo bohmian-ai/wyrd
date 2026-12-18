@@ -2111,49 +2111,52 @@ impl R2AccumulatorSink {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, MemoryReservation};
 
     use super::super::tests::{build_r1_rider_pair_layout, encode_r1_rider_pair};
 
-    /// [`MemoryPool`] wrapper cancelling its token when the `DistinctR2Store`
-    /// reservation grows, i.e. while `T1` flushes a Round-2 block.
+    /// [`MemoryPool`] wrapper cancelling its token when a reservation of the
+    /// named consumer grows (`DistinctR2Store`: while `T1` flushes a Round-2
+    /// block; `DistinctTwoRoundOwner`: when the merge opens its owner region).
     #[derive(Debug)]
-    struct CancelOnR2FlushPool(
+    pub(in crate::oracle::fused::distinct_exec) struct CancelOnGrowthPool(
         /// Inner pool every reservation call delegates to.
-        Arc<dyn MemoryPool>,
-        /// Query token cancelled on the first Round-2 store growth.
-        tokio_util::sync::CancellationToken,
+        pub(in crate::oracle::fused::distinct_exec) Arc<dyn MemoryPool>,
+        /// Query token cancelled on the consumer's first growth.
+        pub(in crate::oracle::fused::distinct_exec) tokio_util::sync::CancellationToken,
+        /// Consumer name whose growth trips the token.
+        pub(in crate::oracle::fused::distinct_exec) &'static str,
     );
 
-    impl CancelOnR2FlushPool {
-        /// Cancels the token when `r` belongs to the Round-2 accumulator store.
+    impl CancelOnGrowthPool {
+        /// Cancels the token when `r` belongs to the named consumer.
         fn trip(&self, r: &MemoryReservation) {
-            if r.consumer().name() == "DistinctR2Store" {
+            if r.consumer().name() == self.2 {
                 self.1.cancel();
             }
         }
     }
 
-    impl std::fmt::Display for CancelOnR2FlushPool {
+    impl std::fmt::Display for CancelOnGrowthPool {
         /// Formats the wrapper around the inner pool's display.
         ///
         /// # Errors
         ///
         /// Returns [`std::fmt::Error`] when the formatter's sink fails.
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "CancelOnR2FlushPool({})", self.0)
+            write!(f, "CancelOnGrowthPool({}, {})", self.2, self.0)
         }
     }
 
-    impl MemoryPool for CancelOnR2FlushPool {
+    impl MemoryPool for CancelOnGrowthPool {
         /// Names the wrapper pool.
         fn name(&self) -> &'static str {
-            "CancelOnR2FlushPool"
+            "CancelOnGrowthPool"
         }
-        /// Trips the token for Round-2 growth, then grows the inner pool.
+        /// Trips the token for the consumer's growth, then grows the inner pool.
         fn grow(&self, r: &MemoryReservation, n: usize) {
             self.trip(r);
             self.0.grow(r, n);
@@ -2162,7 +2165,7 @@ mod tests {
         fn shrink(&self, r: &MemoryReservation, n: usize) {
             self.0.shrink(r, n);
         }
-        /// Trips the token for Round-2 growth, then tries the inner pool.
+        /// Trips the token for the consumer's growth, then tries the inner pool.
         ///
         /// # Errors
         ///
@@ -2198,7 +2201,8 @@ mod tests {
         input.push_block(0, block);
         let cancel = tokio_util::sync::CancellationToken::new();
         let inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-        let pool: Arc<dyn MemoryPool> = Arc::new(CancelOnR2FlushPool(inner, cancel.clone()));
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(CancelOnGrowthPool(inner, cancel.clone(), "DistinctR2Store"));
         let res =
             super::fold_and_convert_owner_r1(&layout, (2, 1), &input, &[0], (3, 8), &pool, &cancel);
         let Err(err) = res else {
@@ -2249,7 +2253,8 @@ mod tests {
     fn r1_convert_cancel_during_dense_final_flush_releases_reservations() {
         let cancel = tokio_util::sync::CancellationToken::new();
         let inner: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-        let pool: Arc<dyn MemoryPool> = Arc::new(CancelOnR2FlushPool(inner, cancel.clone()));
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(CancelOnGrowthPool(inner, cancel.clone(), "DistinctR2Store"));
         let dense = dense_sink_with_32_groups(&pool);
         let Err(err) = dense.finish(&super::CancelFlag::new(cancel)) else {
             panic!("dense final flush must observe query cancellation");

@@ -118,7 +118,7 @@ pub(in crate::oracle) fn hot_file_scan(
         schema,
         time_column,
         options,
-        (max_partitions, None, None, None),
+        (max_partitions, None, None, None, &[]),
     )
 }
 
@@ -164,6 +164,10 @@ fn lookup_prepared_index(
 /// relativized path, per-file statistics, optional staged lease, and sort
 /// evidence when available.
 ///
+/// `footer`, when present, is this file's tenant-proved cached Vortex footer;
+/// its exact zero null counts become per-file `null_count` proofs through
+/// [`with_zero_null_proofs`].
+///
 /// # Errors
 ///
 /// Returns the `DataFusion` error raised when a warehouse location is outside
@@ -175,8 +179,13 @@ fn build_partitioned_file(
     time_column: Option<&str>,
     cached_snapshot: Option<&crate::catalog::CachedPinnedSnapshot>,
     tenant: Option<DataTenantId>,
+    footer: Option<&super::super::vortex_scan::CachedOpenedVortexFile>,
 ) -> DataFusionResult<PartitionedFile> {
-    let statistics = file.statistics(schema, time_column);
+    let statistics = with_zero_null_proofs(
+        file.statistics(schema, time_column),
+        schema,
+        footer.map(|footer| (footer.file().footer(), footer.storage_schema().as_ref())),
+    );
     let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
     let path = match objects {
         HotObjects::Warehouse(store) => store
@@ -209,13 +218,52 @@ fn build_partitioned_file(
     Ok(partitioned)
 }
 
+/// Adds `Precision::Exact(0)` `null_count` to `statistics` for every `schema`
+/// column whose tenant-proved Vortex `footer` and sealed storage schema
+/// exactly record zero nulls (every column of an empty file).
+///
+/// Sound under any pushed filter: a filter only removes rows, so a column
+/// the whole file proves null-free stays null-free in every filtered subset.
+/// Only zero is recorded; a positive file null count is not a count of the
+/// scan's output, so it stays `Absent`, as do row counts and bounds. Reads
+/// only each column's footer null count and converts no min/max bound.
+/// `None` statistics gain an unknown base only when a column is proved.
+pub(super) fn with_zero_null_proofs(
+    mut statistics: Option<Statistics>,
+    schema: &Schema,
+    footer: Option<(&vortex::file::Footer, &Schema)>,
+) -> Option<Statistics> {
+    let Some((footer, storage_schema)) = footer else {
+        return statistics;
+    };
+    let empty = footer.row_count() == 0;
+    for (idx, field) in schema.fields().iter().enumerate() {
+        if empty
+            || crate::vortex::evidence::exact_null_count(footer, storage_schema, field) == Some(0)
+        {
+            let base = statistics.get_or_insert_with(|| Statistics::new_unknown(schema));
+            if let Some(column) = base.column_statistics.get_mut(idx) {
+                column.null_count = Precision::Exact(0);
+            }
+        }
+    }
+    statistics
+}
+
+/// Each scanned file's tenant-proved cached Vortex footer in scan file order,
+/// `None` for a file whose footer was not opened and validated.
+pub(super) type FileFooters = [Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>];
+
 /// Like [`hot_file_scan`], optionally supplying verified `exact_statistics`
 /// derived from already tenant-proved cached Vortex footers for an unfiltered,
-/// delete-free, published-only scan.
+/// delete-free, published-only scan, and `footers`, each file's tenant-proved
+/// cached footer in `files` order (empty when none are known).
 ///
 /// Whenever `exact_statistics` is `None` (staged runs, hot files, live routes,
 /// filtered scans, or any unvalidated footer), all merged statistics remain
-/// `Precision::Inexact`.
+/// `Precision::Inexact`. A file with a footer still carries its own exact zero
+/// null counts (see [`with_zero_null_proofs`]) on filtered scans, which is what
+/// lets fused kernels prove a nullable key null-free under a `WHERE` clause.
 ///
 /// # Errors
 ///
@@ -228,11 +276,12 @@ pub(super) fn hot_file_scan_with_statistics(
     schema: &SchemaRef,
     time_column: Option<&str>,
     options: &Arc<ConfigOptions>,
-    (max_partitions, exact_statistics, cached_snapshot, tenant): (
+    (max_partitions, exact_statistics, cached_snapshot, tenant, footers): (
         Option<usize>,
         Option<Statistics>,
         Option<&crate::catalog::CachedPinnedSnapshot>,
         Option<DataTenantId>,
+        &FileFooters,
     ),
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     #[cfg(feature = "test-support")]
@@ -245,8 +294,18 @@ pub(super) fn hot_file_scan_with_statistics(
     ));
     let files = files
         .into_iter()
-        .map(|file| {
-            build_partitioned_file(file, objects, schema, time_column, cached_snapshot, tenant)
+        .enumerate()
+        .map(|(idx, file)| {
+            let footer = footers.get(idx).and_then(Option::as_deref);
+            build_partitioned_file(
+                file,
+                objects,
+                schema,
+                time_column,
+                cached_snapshot,
+                tenant,
+                footer,
+            )
         })
         .collect::<DataFusionResult<Vec<_>>>()?;
     let partitions = max_partitions

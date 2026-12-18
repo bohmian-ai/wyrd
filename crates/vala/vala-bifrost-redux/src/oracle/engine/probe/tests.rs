@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio_util::sync::CancellationToken;
 
 use super::aggregate_fold::{
-    AvgCountHit, CountSumAvgHit, FUSED_KERNELS, HitKernel, HitLayout, KernelId,
+    AvgCountHit, CountSumAvgHit, FUSED_KERNELS, HitKernel, HitLayout, KernelId, PairRepHit,
+    PairRepValHit,
 };
 use super::*;
 use crate::oracle::engine::{MINCODE_NONE, SlotKind};
@@ -1047,10 +1048,22 @@ fn agg_desc(kw: usize, route: usize, implicit: bool) -> DataFusionResult<RecordD
     }
 }
 
-/// Returns the Q30 and Q27 aggregate descriptors at one and two key words,
-/// each routing on its full key: the shapes the `CountSumAvg` and
-/// `AvgCount` kernels admit. Count/representative layouts are covered by
-/// the `count_rep` tests.
+/// Returns a single-representative `COUNT(DISTINCT)` pair descriptor,
+/// `[key; kw][MinCode][implicit Count]`, routing on its full key, with or
+/// without a validity word (Q11's `4x6` identity and `5x8` nullable shapes).
+///
+/// # Errors
+///
+/// Returns the descriptor validation error.
+fn pair_desc(kw: usize, validity: bool) -> DataFusionResult<RecordDesc> {
+    RecordDesc::try_new(kw, kw, &[SlotKind::MinCode], None, validity)
+}
+
+/// Returns the Q30 and Q27 aggregate descriptors at one and two key words
+/// and the Q11 distinct pair descriptors, each routing on its full key: the
+/// shapes the `CountSumAvg`, `AvgCount`, `PairRep`, and `PairRepVal`
+/// kernels admit. Count/representative layouts are covered by the
+/// `count_rep` tests.
 ///
 /// # Errors
 ///
@@ -1062,6 +1075,7 @@ fn agg_descs() -> DataFusionResult<Vec<RecordDesc>> {
             out.push(agg_desc(kw, kw, implicit)?);
         }
     }
+    out.extend([pair_desc(4, false)?, pair_desc(5, true)?]);
     Ok(out)
 }
 
@@ -1127,8 +1141,8 @@ fn kernel_id(desc: &RecordDesc) -> KernelId {
 
 /// Folds `src` into `dst` through the aggregate kernel instance `desc`
 /// selects, returning its layout, or `None` (leaving `dst` untouched) when
-/// no `CountSumAvg` / `AvgCount` instance admits `desc` or a record is not
-/// `desc.words()` long.
+/// no `CountSumAvg` / `AvgCount` / `PairRep` / `PairRepVal` instance admits
+/// `desc` or a record is not `desc.words()` long.
 fn kernel_fold(desc: &RecordDesc, dst: &mut [u64], src: &[u64]) -> Option<HitLayout> {
     fn run<K: HitKernel, const KW: usize, const RW: usize>(
         dst: &mut [u64],
@@ -1142,6 +1156,8 @@ fn kernel_fold(desc: &RecordDesc, dst: &mut [u64], src: &[u64]) -> Option<HitLay
         (HitLayout::CountSumAvg, 2) => run::<CountSumAvgHit, 2, 7>(dst, src),
         (HitLayout::AvgCount, 1) => run::<AvgCountHit, 1, 6>(dst, src),
         (HitLayout::AvgCount, 2) => run::<AvgCountHit, 2, 7>(dst, src),
+        (HitLayout::PairRep, 4) => run::<PairRepHit, 4, 6>(dst, src),
+        (HitLayout::PairRepVal, 5) => run::<PairRepValHit, 5, 8>(dst, src),
         _ => None,
     }
 }
@@ -1149,20 +1165,20 @@ fn kernel_fold(desc: &RecordDesc, dst: &mut [u64], src: &[u64]) -> Option<HitLay
 /// Encodes row `i` of key seed `k` under `desc`: sentinel counts of one to
 /// three (moving bit on every seventh row), explicit counts that may be zero,
 /// sums near `u64::MAX` that wrap, signed-zero and extreme `f64` average sums,
-/// slots dropped from the validity word on a rotating pattern (NULL inputs),
-/// and `null_seen` on every fifth row.
+/// representatives that tie, differ in part or code, or are absent
+/// (`MINCODE_NONE`), and, under a validity word, slots dropped on a rotating
+/// pattern (NULL inputs) and `null_seen` on every fifth row.
 ///
 /// # Panics
 ///
-/// Panics if `desc` has no validity word.
+/// Panics if `desc` has more than five key words.
 fn agg_row(desc: &RecordDesc, k: u64, i: u64) -> Vec<u64> {
     let mut r = vec![0_u64; desc.words()];
-    r[..desc.key_words].copy_from_slice(&[k, k ^ 0x5A][..desc.key_words]);
+    let keys = [k, k ^ 0x5A, k.wrapping_mul(3), k + 7, k & 1];
+    r[..desc.key_words].copy_from_slice(&keys[..desc.key_words]);
     let moving = if i.is_multiple_of(7) { MOVING_BIT } else { 0 };
     let sums = [-0.0_f64, 2.5, 1e308, -7.25];
-    let Some(v_off) = desc.validity else {
-        panic!("aggregate rows need validity");
-    };
+    let v_off = desc.validity;
     for (j, slot) in desc.slots.iter().enumerate() {
         let o = slot.offset;
         match slot.kind {
@@ -1172,14 +1188,16 @@ fn agg_row(desc: &RecordDesc, k: u64, i: u64) -> Vec<u64> {
             }
             SlotKind::Count if o == desc.sentinel => r[o] = (i % 3 + 1) | moving,
             SlotKind::Count => r[o] = (i % 4) | moving,
+            SlotKind::MinCode if i.is_multiple_of(6) => r[o] = MINCODE_NONE,
+            SlotKind::MinCode => r[o] = ((i % 4) << 32) | (i % 9),
             _ => r[o] = u64::MAX - i,
         }
-        if !(i + j as u64).is_multiple_of(4) {
-            r[v_off] |= 1 << j;
+        if let Some(v) = v_off.filter(|_| !(i + j as u64).is_multiple_of(4)) {
+            r[v] |= 1 << j;
         }
     }
-    if i.is_multiple_of(5) {
-        r[v_off] |= 0x100;
+    if let Some(v) = v_off.filter(|_| i.is_multiple_of(5)) {
+        r[v] |= 0x100;
     }
     r
 }
@@ -1212,12 +1230,13 @@ struct LoopRun {
 
 /// Folds `block` into a fresh `cap`-slot table with a count Top-K candidate
 /// list at threshold `thr`, under route `(pbits, depth, sub)` and counters
-/// starting at `start`, through `visit_block` (`kind == 0`), the
-/// runtime-width scalar loop (`1`), or the generic loop (`2`).
+/// starting at `start`, through `visit_block` (`kind == 0`), the scalar
+/// loop (`1`, runtime width at one or two key words, fixed `4x6` / `5x8`
+/// otherwise), or the generic loop (`2`).
 ///
 /// # Panics
 ///
-/// Panics if `desc` has more than two key words when `kind == 1`.
+/// Panics if `desc` has three or more than five key words when `kind == 1`.
 fn run_agg_loop(
     desc: &RecordDesc,
     cancel: &CancelFlag,
@@ -1240,7 +1259,9 @@ fn run_agg_loop(
         (0, _) => probe.visit_block(block),
         (1, 1) => probe.visit_block_spec::<1, 0, false>(block),
         (1, 2) => probe.visit_block_spec::<2, 0, false>(block),
-        (1, _) => panic!("scalar reference covers one or two key words"),
+        (1, 4) => probe.visit_block_spec::<4, 6, false>(block),
+        (1, 5) => probe.visit_block_spec::<5, 8, false>(block),
+        (1, _) => panic!("scalar reference covers 1, 2, 4, or 5 key words"),
         _ => probe.visit_block_generic(block),
     };
     let (len, observed, ops, filled) = (probe.table_len, probe.observed_n, probe.ops, probe.filled);
@@ -1281,10 +1302,11 @@ fn assert_agg_loops_agree(
     fused
 }
 
-/// [`HitLayout::of`] admits exactly the Q30 and Q27 layouts `try_new`
-/// builds (at any key width) and the count/representative layout, and
-/// refuses group sentinels, other slot kinds or orders, an explicit Q27
-/// sentinel, a moved validity word or stride, and validity-free sums.
+/// [`HitLayout::of`] admits exactly the Q30, Q27, and Q11 pair layouts
+/// `try_new` builds (at any key width) and the count/representative layout,
+/// and refuses group sentinels, other slot kinds or orders, an explicit Q27
+/// or pair sentinel, a moved validity word or stride, and validity-free
+/// sums.
 ///
 /// # Errors
 ///
@@ -1295,12 +1317,16 @@ fn assert_agg_loops_agree(
 /// Panics if an admission decision differs.
 #[test]
 fn hit_layout_admits_exact_shapes_and_refuses_others() -> DataFusionResult<()> {
-    use SlotKind::{AvgF64, Count, MinI64, SumF64, SumI64, SumU64};
+    use SlotKind::{AvgF64, Count, MaxCode, MinCode, MinI64, SumF64, SumI64, SumU64};
     for kw in [1, 2, 3] {
         let q30 = HitLayout::of(&agg_desc(kw, 1, false)?);
         assert_eq!(q30, Some(HitLayout::CountSumAvg), "kw={kw}");
         let q27 = HitLayout::of(&agg_desc(kw, 1, true)?);
         assert_eq!(q27, Some(HitLayout::AvgCount), "kw={kw}");
+        let pair = HitLayout::of(&pair_desc(kw, false)?);
+        assert_eq!(pair, Some(HitLayout::PairRep), "kw={kw}");
+        let nullable = HitLayout::of(&pair_desc(kw, true)?);
+        assert_eq!(nullable, Some(HitLayout::PairRepVal), "kw={kw}");
     }
     let rep = HitLayout::of(&count_rep_desc(5, 5));
     assert_eq!(rep, Some(HitLayout::CountRep));
@@ -1310,11 +1336,17 @@ fn hit_layout_admits_exact_shapes_and_refuses_others() -> DataFusionResult<()> {
     moved.validity = Some(4);
     let mut wide = agg_desc(2, 2, false)?;
     wide.words += 1;
+    let mut wide_pair = pair_desc(4, false)?;
+    wide_pair.words += 1;
     let try_new = |kinds: &[SlotKind], sentinel| RecordDesc::try_new(1, 1, kinds, sentinel, true);
     let refused = [
         grouped,
         moved,
         wide,
+        wide_pair,
+        try_new(&[MinCode, Count], Some(1))?,
+        try_new(&[MaxCode], None)?,
+        try_new(&[MinCode, MinCode], None)?,
         try_new(&[Count, SumI64, AvgF64, SumU64], Some(0))?,
         try_new(&[Count, SumU64, AvgF64], Some(0))?,
         try_new(&[Count, AvgF64, SumI64], Some(0))?,
@@ -1330,11 +1362,11 @@ fn hit_layout_admits_exact_shapes_and_refuses_others() -> DataFusionResult<()> {
 }
 
 /// Each fixed-offset aggregate kernel matches [`fold_record`] word-for-word
-/// for its admitted Q30 and Q27 descriptors across NULL (invalid) source
-/// and destination slots, `null_seen`, moving-bit, zero, and
-/// implicit-sentinel counts, wrapping sums, and `AvgF64` states (`f64` sum
-/// plus `u64` count) that open on `-0.0` or `1e308` and overflow to
-/// infinity.
+/// for its admitted Q30, Q27, and Q11 pair descriptors across NULL (invalid)
+/// source and destination slots, `null_seen`, moving-bit, zero, and
+/// implicit-sentinel counts, wrapping sums, tied, lower, higher, and absent
+/// representatives, and `AvgF64` states (`f64` sum plus `u64` count) that
+/// open on `-0.0` or `1e308` and overflow to infinity.
 ///
 /// # Errors
 ///
@@ -1493,12 +1525,12 @@ fn fused_adds_cancellation_matches_scalar_loop() -> DataFusionResult<()> {
     Ok(())
 }
 
-/// A Q30 or Q27 layout whose 64-slot owner table saturates (`TableFull`)
-/// recovers through the real owner boundary: the fold subdivides, a
-/// sub-partition saturates and subdivides again, every level replays the
-/// partition through the fused kernel, and the emitted runs hold each of
-/// the 2,000 keys once, equal word-for-word to the generic fold of its
-/// records in input order.
+/// A Q30, Q27, or Q11 pair layout whose 64-slot owner table saturates
+/// (`TableFull`) recovers through the real owner boundary: the fold
+/// subdivides, a sub-partition saturates and subdivides again, every level
+/// replays the partition through the fused kernel, and the emitted runs hold
+/// each of the 2,000 keys once, equal word-for-word to the generic fold of
+/// its records in input order.
 ///
 /// # Errors
 ///
@@ -1519,8 +1551,11 @@ fn saturated_fused_aggregate_owner_recovers_exact_groups() -> DataFusionResult<(
     use crate::oracle::memory::TrackedReservation;
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-    for implicit in [false, true] {
-        let desc = agg_desc(1, 1, implicit)?;
+    let descs = [agg_desc(1, 1, false)?, agg_desc(1, 1, true)?];
+    for desc in descs
+        .into_iter()
+        .chain([pair_desc(4, false)?, pair_desc(5, true)?])
+    {
         let (rw, id, want_shape) = (desc.words(), kernel_id(&desc), shape(&desc));
         let block = agg_block(&desc, (0_u64..6_000).map(|i| (i % 2_000, i)));
         let mut want: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
@@ -1849,6 +1884,248 @@ async fn q27_selects_implicit_count_kernel_and_matches_datafusion() -> DataFusio
         );
         let rows = assert_fused_sql(&ctx, &sql, (HitLayout::AvgCount, 1, 6), &want).await?;
         assert_eq!(rows, 2, "{sql}");
+    }
+    Ok(())
+}
+
+/// ClickBench Q11 on its real schema (nullable `Int32` `MobilePhone`, `Utf8`
+/// `MobilePhoneModel`, `Int64` `UserID`) over two skewed files, filtered by
+/// `MobilePhoneModel <> ''` and unfiltered, selects the `PairRep` kernel on
+/// the `4x6` identity image when per-file statistics prove zero NULLs
+/// (declared non-nullable, or nullable holding none) and the `PairRepVal`
+/// kernel on the `5x8` image when NULL phones, models, and users exist, and
+/// returns DataFusion's rows.
+///
+/// # Errors
+///
+/// Returns a fixture, planning, or execution error.
+///
+/// # Panics
+///
+/// Panics if rows differ or a query does not run its exact kernel.
+#[tokio::test]
+async fn q11_distinct_pairs_select_pair_kernels_and_match_datafusion() -> DataFusionResult<()> {
+    use std::sync::Arc;
+
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    let file = |nullable: bool, nulls: bool, rows: std::ops::Range<i64>| {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("MobilePhone", DataType::Int32, nullable),
+            Field::new("MobilePhoneModel", DataType::Utf8, nullable),
+            Field::new("UserID", DataType::Int64, nullable),
+        ]));
+        arrow::record_batch::RecordBatch::try_new(schema, q11_columns(nulls, rows))
+    };
+    let (identity, nullable) = q11_pair_kernels();
+    let cases = [
+        ((false, false), identity.clone()),
+        ((true, false), identity),
+        ((true, true), nullable),
+    ];
+    for ((schema_nullable, nulls), (id, want)) in cases {
+        let part = |rows| file(schema_nullable, nulls, rows);
+        let ctx = vortex_table(&[part(0..9_000)?, part(9_000..9_400)?]).await?;
+        for filter in [r#"WHERE "MobilePhoneModel" <> ''"#, ""] {
+            let sql = format!(
+                r#"SELECT "MobilePhone", "MobilePhoneModel", COUNT(DISTINCT "UserID") AS u
+                   FROM t {filter} GROUP BY "MobilePhone", "MobilePhoneModel"
+                   ORDER BY u DESC, "MobilePhone", "MobilePhoneModel" LIMIT 10"#
+            );
+            assert_eq!(assert_fused_sql(&ctx, &sql, id, &want).await?, 10, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+/// Q11's `MobilePhone`, `MobilePhoneModel`, and `UserID` columns over `rows`:
+/// skewed phones and models, with a NULL every 11th phone, 13th model, and
+/// 7th user when `nulls`.
+fn q11_columns(nulls: bool, rows: std::ops::Range<i64>) -> Vec<arrow::array::ArrayRef> {
+    use std::sync::Arc;
+
+    use arrow::array::{Int32Array, Int64Array, StringArray};
+
+    let models = ["", "iPhone", "Galaxy", "Pixel", "Galaxy S"];
+    let null = |i: i64, m: i64| nulls && i % m == 0;
+    let phone = |i: i64| i32::try_from(if i % 3 == 0 { 0 } else { i % 6 }).ok();
+    let model = |i: i64| models[usize::try_from((i / 3) % 5).unwrap_or(0)].to_owned();
+    vec![
+        Arc::new(Int32Array::from_iter(
+            rows.clone().map(|i| phone(i).filter(|_| !null(i, 11))),
+        )),
+        Arc::new(StringArray::from_iter(
+            rows.clone().map(|i| (!null(i, 13)).then(|| model(i))),
+        )),
+        Arc::new(Int64Array::from_iter(
+            rows.map(|i| (!null(i, 7)).then_some((i * 7_919) % 211 - 100)),
+        )),
+    ]
+}
+
+/// Q11's two `COUNT(DISTINCT)` pair kernels with their descriptor shapes:
+/// the proven non-null `PairRep` `4x6` identity and the nullable
+/// `PairRepVal` `5x8` image.
+fn q11_pair_kernels() -> ((KernelId, Shape), (KernelId, Shape)) {
+    use SlotKind::{Count, MinCode};
+
+    let pair = |kw: usize, validity: Option<usize>| -> Shape {
+        let words = kw + 2 + usize::from(validity.is_some());
+        (
+            kw,
+            words,
+            vec![(MinCode, kw), (Count, kw + 1)],
+            kw + 1,
+            validity,
+            true,
+        )
+    };
+    (
+        ((HitLayout::PairRep, 4, 6), pair(4, None)),
+        ((HitLayout::PairRepVal, 5, 8), pair(5, Some(7))),
+    )
+}
+
+/// Registers `t` as the production [`crate::oracle::exec::OracleTableProvider`]
+/// over one sealed, tenant-proved Vortex object per `(nulls, rows)` part of
+/// Q11's ClickBench schema (optional `MobilePhone`, `MobilePhoneModel`, and
+/// `UserID`, plus the required `EventTime` hour-partition axis the provider
+/// needs), listed by a cached Iceberg snapshot whose manifest records no
+/// null counts, and read through a footer-caching warehouse.
+///
+/// Returns the warehouse directory, which must outlive the context.
+///
+/// # Errors
+///
+/// Returns an Iceberg, Arrow, IO, or provider construction error.
+///
+/// # Panics
+///
+/// Panics if [`crate::vortex::tests::write_sealed`] cannot create the
+/// writer for, write, or seal a part.
+async fn q11_oracle_table(
+    parts: &[(bool, std::ops::Range<i64>)],
+) -> DataFusionResult<(tempfile::TempDir, datafusion::prelude::SessionContext)> {
+    use std::sync::Arc;
+
+    use iceberg::spec::{NestedField, PrimitiveType, Type, UnboundPartitionSpec};
+
+    let ice = |e: iceberg::Error| DataFusionError::External(Box::new(e));
+    let field = |id, name: &str, kind, required| {
+        Arc::new(NestedField::new(id, name, Type::Primitive(kind), required))
+    };
+    let schema = iceberg::spec::Schema::builder()
+        .with_fields(vec![
+            field(1, "MobilePhone", PrimitiveType::Int, false),
+            field(2, "MobilePhoneModel", PrimitiveType::String, false),
+            field(3, "UserID", PrimitiveType::Long, false),
+            field(4, "EventTime", PrimitiveType::Timestamptz, true),
+        ])
+        .build()
+        .map_err(ice)?;
+    let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).map_err(ice)?);
+    let spec = UnboundPartitionSpec::builder()
+        .add_partition_field(4, "EventTime_hour", iceberg::spec::Transform::Hour)
+        .map_err(ice)?
+        .build();
+    let metadata = iceberg::spec::TableMetadataBuilder::new(
+        schema,
+        spec,
+        iceberg::spec::SortOrder::unsorted_order(),
+        "memory:///q11".to_owned(),
+        iceberg::spec::FormatVersion::V2,
+        std::collections::HashMap::new(),
+    )
+    .map_err(ice)?
+    .build()
+    .map_err(ice)?
+    .metadata;
+    let table = iceberg::table::Table::builder()
+        .file_io(iceberg::io::FileIO::new_with_memory())
+        .metadata(metadata)
+        .identifier(iceberg::TableIdent::from_strs(["hits", "hits"]).map_err(ice)?)
+        .runtime(iceberg::Runtime::current())
+        .build()
+        .map_err(ice)?;
+    let context = crate::oracle::tests::payload_context(&[]);
+    let dir = tempfile::tempdir()?;
+    let root = format!("file://{}", dir.path().display());
+    std::fs::create_dir_all(dir.path().join("hits"))?;
+    let mut snapshot = crate::catalog::CachedPinnedSnapshot::empty_for_test();
+    for (idx, (nulls, rows)) in parts.iter().enumerate() {
+        let mut columns = q11_columns(*nulls, rows.clone());
+        let times = arrow::array::TimestampMicrosecondArray::from(vec![0; columns[0].len()]);
+        columns.push(Arc::new(times.with_timezone("+00:00")));
+        let batch = arrow::record_batch::RecordBatch::try_new(Arc::clone(&arrow_schema), columns)?;
+        let bytes = crate::vortex::tests::write_sealed(&batch, &[], context.data_tenant_id);
+        let rel = format!("hits/part-{idx}.vortex");
+        std::fs::write(dir.path().join(&rel), &bytes)?;
+        snapshot
+            .data_files
+            .push(crate::catalog::CachedSnapshotDataFile {
+                data_file_path: format!("{root}/{rel}"),
+                file_size_in_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                record_count: u64::try_from(batch.num_rows()).unwrap_or(u64::MAX),
+                lower_bounds: std::collections::HashMap::new(),
+                upper_bounds: std::collections::HashMap::new(),
+                null_value_counts: std::collections::HashMap::new(),
+                nan_value_counts: std::collections::HashMap::new(),
+            });
+    }
+    let storage = crate::storage::BifrostStorage::for_test(dir.path(), true);
+    let provider =
+        crate::oracle::exec::OracleTableProvider::try_new(crate::oracle::exec::OracleTableInputs {
+            table,
+            cached_snapshot: Some(Arc::new(snapshot)),
+            objects: Arc::new(crate::oracle::BifrostIcebergStorage::new(storage, &root)),
+            hot_files: Vec::new(),
+            context,
+            table_name: "bifrost.hits.hits".to_owned(),
+            live: None,
+        })
+        .await?;
+    let ctx = datafusion::prelude::SessionContext::new_with_config(
+        crate::resources::OracleSessionShape::for_test().session_config(),
+    );
+    ctx.register_table("t", Arc::new(provider))?;
+    Ok((dir, ctx))
+}
+
+/// ClickBench Q11 through the production Oracle provider, filtered by
+/// `MobilePhoneModel <> ''` (so no scan-level exact statistics exist),
+/// selects `PairRep` (`4x6`) only
+/// when every file's tenant-proved footer proves zero NULLs in each nullable
+/// key, and `PairRepVal` (`5x8`) when any file holds NULLs, never assuming
+/// `Exact(0)` for a file whose footer does not prove it; rows match
+/// DataFusion's.
+///
+/// # Errors
+///
+/// Returns a fixture, planning, or execution error.
+///
+/// # Panics
+///
+/// Panics if rows differ or a query does not run its exact kernel.
+#[tokio::test]
+async fn q11_oracle_provider_proves_filtered_zero_nulls_from_footers() -> DataFusionResult<()> {
+    let (identity, nullable) = q11_pair_kernels();
+    let cases = [
+        ((false, false), identity),
+        ((false, true), nullable.clone()),
+        ((true, true), nullable),
+    ];
+    let sql = r#"SELECT "MobilePhone", "MobilePhoneModel", COUNT(DISTINCT "UserID") AS u
+                 FROM t WHERE "MobilePhoneModel" <> ''
+                 GROUP BY "MobilePhone", "MobilePhoneModel"
+                 ORDER BY u DESC, "MobilePhone", "MobilePhoneModel" LIMIT 10"#;
+    for ((head_nulls, tail_nulls), (id, want)) in cases {
+        let parts = [(head_nulls, 0..9_000), (tail_nulls, 9_000..9_400)];
+        let (_dir, ctx) = q11_oracle_table(&parts).await?;
+        assert_eq!(
+            assert_fused_sql(&ctx, sql, id, &want).await?,
+            10,
+            "{parts:?}"
+        );
     }
     Ok(())
 }

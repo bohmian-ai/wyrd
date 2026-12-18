@@ -606,7 +606,9 @@ fn pair_null_arg_flagged(pair: &[u64], distinct: &DistinctDesc) -> bool {
 }
 
 /// Returns `true` when `pair_desc` and `acc_desc` match the single-tag
-/// `MinCode`-representative-only layout (`1..=4` `MinCode` slots, single validity word).
+/// `MinCode`-representative-only layout (`1..=4` `MinCode` slots): either
+/// both records carry a single validity word, or neither does (the identity
+/// layout, whose absent representatives are `MINCODE_NONE`).
 #[inline]
 #[must_use]
 fn is_mincode_only_distinct(
@@ -619,8 +621,7 @@ fn is_mincode_only_distinct(
         && riders > 0
         && riders <= 4
         && pair_desc.implicit_count
-        && pair_desc.validity.is_some()
-        && acc_desc.validity.is_some()
+        && pair_desc.validity.is_some() == acc_desc.validity.is_some()
         && pair_desc.slots.len() == riders + 1
         && acc_desc.slots.len() == 2 + riders
         && pair_desc.slots[..riders]
@@ -630,6 +631,14 @@ fn is_mincode_only_distinct(
 
 /// Computes `(route_hash, full_hash)` of `pair`'s projected Round-2
 /// accumulator key without copying or allocating an intermediate key buffer.
+///
+/// # Panics
+///
+/// Panics if `pair` is shorter than the words the projection reads: its
+/// leading `distinct.group_words` group words (`acc_desc.key_words` when
+/// fewer) and, with a flags word `fw`, `fw + acc_desc.key_words -
+/// distinct.group_words` words. A `pair_desc.words()`-long Round-1 pair of
+/// the layout `distinct` and `acc_desc` were compiled from always fits.
 #[inline]
 #[must_use]
 pub(crate) fn acc_key_hashes(
@@ -639,6 +648,16 @@ pub(crate) fn acc_key_hashes(
 ) -> (KeyHash, KeyHash) {
     let kw = acc_desc.key_words;
     let rw = acc_desc.route_words.min(kw);
+    if distinct.flags_word.is_none() && kw <= distinct.group_words {
+        // Identity accumulators key on the pair's leading group words as-is.
+        let full = KeyHash::of(&pair[..kw]);
+        let route = if rw >= kw {
+            full
+        } else {
+            KeyHash::of(&pair[..rw])
+        };
+        return (route, full);
+    }
     if rw >= kw {
         if kw == 0 {
             let h = KeyHashStream::new(0).finish();
@@ -759,6 +778,14 @@ pub(crate) fn copy_accumulator_key_words(
 ///
 /// Returns [`DataFusionError::Execution`] if `pair` carries an out-of-bounds
 /// tag or if folding a floating-point rider overflows.
+///
+/// # Panics
+///
+/// Panics if `pair` is shorter than `pair_desc.words()`, `acc_dst` is
+/// shorter than `acc_desc.words()`, or the descriptors were not compiled
+/// together with `distinct` (a count slot, representative slot, flags word,
+/// or validity word outside its record). The pair, accumulator, and distinct
+/// descriptors of one compiled distinct engine layout always fit.
 pub(crate) fn init_distinct_accumulator_in_place(
     pair: &[u64],
     pair_desc: &RecordDesc,
@@ -778,14 +805,18 @@ pub(crate) fn init_distinct_accumulator_in_place(
         }
         return Ok(());
     }
-    if is_mincode_only_distinct(pair_desc, acc_desc, distinct)
-        && let (Some(pv_off), Some(av_off)) = (pair_desc.validity, acc_desc.validity)
-    {
+    if is_mincode_only_distinct(pair_desc, acc_desc, distinct) {
         let flagged = pair_null_arg_flagged(pair, distinct);
         let acc_kw = acc_desc.key_words;
         copy_accumulator_key_words(pair, acc_desc, distinct, &mut acc_dst[..acc_kw]);
         acc_dst[acc_kw] = 1;
         acc_dst[acc_kw + 1] = u64::from(!flagged);
+        let (Some(pv_off), Some(av_off)) = (pair_desc.validity, acc_desc.validity) else {
+            for j in 0..pair_desc.riding_slots() {
+                acc_dst[acc_desc.slots[2 + j].offset] = pair[pair_desc.slots[j].offset];
+            }
+            return Ok(());
+        };
         let pv = pair[pv_off];
         let mut av =
             1_u64 | (u64::from(!flagged) << 1) | if (pv & 0xff00) != 0 { 0x0100 } else { 0 };
@@ -822,6 +853,14 @@ pub(crate) fn init_distinct_accumulator_in_place(
 ///
 /// Returns [`DataFusionError::Execution`] if `pair` carries an out-of-bounds
 /// tag or if folding a floating-point rider overflows.
+///
+/// # Panics
+///
+/// Panics if `pair` is shorter than `pair_desc.words()`, `acc_dst` is
+/// shorter than `acc_desc.words()`, or the descriptors were not compiled
+/// together with `distinct` (a count slot, representative slot, flags word,
+/// or validity word outside its record). The pair, accumulator, and distinct
+/// descriptors of one compiled distinct engine layout always fit.
 pub(crate) fn fold_pair_into_distinct_accumulator(
     pair: &[u64],
     pair_desc: &RecordDesc,
@@ -839,9 +878,18 @@ pub(crate) fn fold_pair_into_distinct_accumulator(
         }
         return Ok(());
     }
-    if is_mincode_only_distinct(pair_desc, acc_desc, distinct)
-        && let (Some(pv_off), Some(av_off)) = (pair_desc.validity, acc_desc.validity)
-    {
+    if is_mincode_only_distinct(pair_desc, acc_desc, distinct) {
+        let (Some(pv_off), Some(av_off)) = (pair_desc.validity, acc_desc.validity) else {
+            if !pair_null_arg_flagged(pair, distinct) {
+                let c_off = acc_desc.slots[1].offset;
+                acc_dst[c_off] = acc_dst[c_off].wrapping_add(1);
+            }
+            for j in 0..pair_desc.riding_slots() {
+                let d_off = acc_desc.slots[2 + j].offset;
+                acc_dst[d_off] = acc_dst[d_off].min(pair[pair_desc.slots[j].offset]);
+            }
+            return Ok(());
+        };
         let pv = pair[pv_off];
         let mut av = acc_dst[av_off];
         if !pair_null_arg_flagged(pair, distinct) {
@@ -1197,6 +1245,70 @@ mod tests {
                 .expect("fold mincode");
         }
         assert_eq!(mc_dst, vec![11, 22, 0, 1, 2, 12, 0x0107]);
+    }
+
+    /// The Q11 identity layout (`[g, fp lo, fp hi, arg][MinCode][implicit
+    /// Count]` pairs, no flags or validity) takes the `MinCode`-only Round-2
+    /// path: accumulator hashes equal the word-by-word stream over the
+    /// projected key at full and narrower routing, pairs differing only in
+    /// the argument share an accumulator, the count adds one per distinct
+    /// pair, and the representative keeps the lowest code, ignoring absent
+    /// (`MINCODE_NONE`) ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor validation or fold error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion does not hold.
+    #[test]
+    fn identity_mincode_pairs_take_fast_round_two_path() -> DataFusionResult<()> {
+        let pair = RecordDesc::try_new(4, 3, &[SlotKind::MinCode], None, false)?;
+        let slots = [SlotKind::Count, SlotKind::Count, SlotKind::MinCode];
+        let dist = DistinctDesc {
+            group_words: 3,
+            argument_words: 1,
+            tags: 1,
+            flags_word: None,
+            null_argument_bit: None,
+            count_slots: Arc::from([1]),
+        };
+        let p = |arg: u64, rep: u64| [7, 0xA, u64::MAX, arg, rep, 1];
+        for route in [3, 1] {
+            let acc = RecordDesc::try_new(3, route, &slots, Some(0), false)?;
+            assert!(is_mincode_only_distinct(&pair, &acc, &dist));
+            let stream = |n: usize| {
+                let mut s = KeyHashStream::new(n);
+                (0..n).for_each(|i| s.push(acc_key_word_at(&p(1, 0), &dist, i)));
+                s.finish()
+            };
+            let hashes = acc_key_hashes(&p(1, 0), &acc, &dist);
+            assert_eq!(hashes, (stream(route), stream(3)), "route={route}");
+            assert_eq!(hashes, acc_key_hashes(&p(99, 5), &acc, &dist));
+
+            let mut dst = vec![u64::MAX; acc.words()];
+            let opening = p(100, MINCODE_NONE);
+            init_distinct_accumulator_in_place(&opening, &pair, &acc, &dist, &mut dst)?;
+            assert_eq!(dst, [7, 0xA, u64::MAX, 1, 1, MINCODE_NONE]);
+            for (arg, rep) in [
+                (200, (1 << 32) | 5),
+                (300, 3),
+                (400, 9),
+                (500, MINCODE_NONE),
+            ] {
+                assert!(acc_key_eq(&dst[..3], &p(arg, rep), &acc, &dist));
+                fold_pair_into_distinct_accumulator(&p(arg, rep), &pair, &acc, &dist, &mut dst)?;
+            }
+            assert_eq!(dst, [7, 0xA, u64::MAX, 1, 5, 3]);
+            assert!(!acc_key_eq(
+                &dst[..3],
+                &[8, 0xA, u64::MAX, 1, 3, 1],
+                &acc,
+                &dist
+            ));
+        }
+        Ok(())
     }
 
     /// A nullable single-argument layout's precomputed fast writer produces

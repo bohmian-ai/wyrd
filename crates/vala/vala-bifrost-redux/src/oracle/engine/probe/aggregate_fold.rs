@@ -1,8 +1,9 @@
 //! Fused, software-pipelined probe loops whose hit update is a kernel
 //! monomorphized per admitted record layout and key width: compact
 //! count/representative records (`4x6`, `5x7`), `COUNT` / `SUM` / `AVG`
-//! records (`1x6`, `2x7`), and `AVG` / `COUNT` records with an implicit count
-//! sentinel (`1x6`, `2x7`).
+//! records (`1x6`, `2x7`), `AVG` / `COUNT` records with an implicit count
+//! sentinel (`1x6`, `2x7`), and single-representative `COUNT(DISTINCT)`
+//! pair records (Q11's identity `4x6` and nullable `5x8`).
 //!
 //! The layout is bound once per block, before the record loop; a hit then
 //! runs the kernel's straight-line loads, adds, and stores at constant
@@ -17,8 +18,9 @@ use datafusion::error::Result as DataFusionResult;
 use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::{
-    CANCEL_POLL_INTERVAL, CancelFlag, KeyHash, PROBE_RING_LEN, PROBE_RING_MASK, RecordDesc,
-    SlotKind, TableProbe, ValidFold, fold_count_min, hash_fixed, is_count_rep_layout, keys_equal,
+    CANCEL_POLL_INTERVAL, CancelFlag, KeyHash, MOVING_BIT, PROBE_RING_LEN, PROBE_RING_MASK,
+    RecordDesc, SlotKind, TableProbe, ValidFold, fold_count_min, hash_fixed, is_count_rep_layout,
+    keys_equal,
 };
 
 /// Monomorphized fused kernel instance: layout, key words, record words.
@@ -48,6 +50,14 @@ pub(in crate::oracle::engine) enum HitLayout {
     /// `[key; KW][AvgF64 sum, count][Count][implicit Count sentinel]
     /// [validity]`: `AVG(x), COUNT(*)`.
     AvgCount,
+    /// `[key; KW][MinCode][implicit Count sentinel]` without validity: a
+    /// proven non-null `COUNT(DISTINCT)` pair carrying one dictionary group
+    /// representative (Q11's `[g, fp lo, fp hi, arg]` identity).
+    PairRep,
+    /// `[key; KW][MinCode][implicit Count sentinel][validity]`: the nullable
+    /// single-representative `COUNT(DISTINCT)` pair (Q11's
+    /// `[g, fp lo, fp hi, arg, flags]` image).
+    PairRepVal,
 }
 
 impl HitLayout {
@@ -56,24 +66,37 @@ impl HitLayout {
     /// other layout (group sentinels, other slot kinds, orders, or offsets).
     #[must_use]
     pub(super) fn of(desc: &RecordDesc) -> Option<Self> {
-        use SlotKind::{AvgF64, Count, SumI64};
+        use SlotKind::{AvgF64, Count, MinCode, SumI64};
         if is_count_rep_layout(desc) {
             Some(Self::CountRep)
-        } else if Self::matches(desc, &[Count, SumI64, AvgF64], Some(0)) {
+        } else if Self::matches(desc, &[Count, SumI64, AvgF64], Some(0), true) {
             Some(Self::CountSumAvg)
-        } else if Self::matches(desc, &[AvgF64, Count], None) {
+        } else if Self::matches(desc, &[AvgF64, Count], None, true) {
             Some(Self::AvgCount)
+        } else if Self::matches(desc, &[MinCode], None, false) {
+            Some(Self::PairRep)
+        } else if Self::matches(desc, &[MinCode], None, true) {
+            Some(Self::PairRepVal)
         } else {
             None
         }
     }
 
-    /// Returns whether `desc` is exactly the validity-tracked layout
-    /// [`RecordDesc::try_new`] builds from `kinds` and `sentinel_slot`
-    /// (`None` appends an implicit `Count` sentinel): same slot kinds and
-    /// offsets, sentinel, single validity word, and stride, and no group
-    /// sentinel.
-    fn matches(desc: &RecordDesc, kinds: &[SlotKind], sentinel_slot: Option<usize>) -> bool {
+    /// Returns whether `desc` is exactly the layout [`RecordDesc::try_new`]
+    /// builds from `kinds`, `sentinel_slot` (`None` appends an implicit
+    /// `Count` sentinel), and `validity`: same slot kinds and offsets,
+    /// sentinel, single trailing validity word when `validity` (none
+    /// otherwise), and stride, and no group sentinel.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sentinel_slot` is `Some(i)` with `i >= kinds.len()`.
+    fn matches(
+        desc: &RecordDesc,
+        kinds: &[SlotKind],
+        sentinel_slot: Option<usize>,
+        validity: bool,
+    ) -> bool {
         let implicit = sentinel_slot.is_none();
         let want = kinds.iter().chain(implicit.then_some(&SlotKind::Count));
         if desc.group_sentinel
@@ -90,7 +113,9 @@ impl HitLayout {
             off += kind.words();
         }
         let sentinel = sentinel_slot.map_or(off - 1, |i| desc.slots[i].offset);
-        desc.sentinel == sentinel && desc.validity == Some(off) && desc.words() == off + 1
+        desc.sentinel == sentinel
+            && desc.validity == validity.then_some(off)
+            && desc.words() == off + usize::from(validity)
     }
 }
 
@@ -178,6 +203,58 @@ impl HitKernel for AvgCountHit {
     }
 }
 
+/// Kernel for [`HitLayout::PairRep`]: lower representative at `KW`, implicit
+/// `Count` sentinel at `KW + 1`.
+///
+/// Matches [`fold_record`](super::fold_record) without a validity word: the
+/// representative keeps the plain minimum (an absent one is
+/// [`MINCODE_NONE`](super::super::MINCODE_NONE), the largest word, and never
+/// wins), and the sentinel adds the source count less its opening `1`.
+///
+/// # Panics
+///
+/// [`HitKernel::fold`] panics if `RW < KW + 2`.
+pub(super) struct PairRepHit;
+
+impl HitKernel for PairRepHit {
+    #[cfg(test)]
+    const LAYOUT: HitLayout = HitLayout::PairRep;
+
+    #[inline]
+    fn fold<const KW: usize, const RW: usize>(dst: &mut [u64; RW], src: &[u64; RW]) {
+        dst[KW] = dst[KW].min(src[KW]);
+        dst[KW + 1] = dst[KW + 1].wrapping_add((src[KW + 1] & !MOVING_BIT).saturating_sub(1));
+    }
+}
+
+/// Kernel for [`HitLayout::PairRepVal`]: `MinCode` representative at `KW`
+/// (bit 0), implicit `Count` sentinel at `KW + 1` (bit 1), validity at
+/// `KW + 2`.
+///
+/// Matches [`fold_record`](super::fold_record): a valid source
+/// representative replaces an invalid destination one or a higher one, and
+/// [`ValidFold`] merges the sentinel, validity bits, and `null_seen`.
+///
+/// # Panics
+///
+/// [`HitKernel::fold`] panics if `RW < KW + 3`.
+pub(super) struct PairRepValHit;
+
+impl HitKernel for PairRepValHit {
+    #[cfg(test)]
+    const LAYOUT: HitLayout = HitLayout::PairRepVal;
+
+    #[inline]
+    fn fold<const KW: usize, const RW: usize>(dst: &mut [u64; RW], src: &[u64; RW]) {
+        let mut fold = ValidFold::open(dst, src, KW + 2);
+        if fold.take(0) && ((fold.prev & 1) == 0 || src[KW] < fold.dst[KW]) {
+            fold.dst[KW] = src[KW];
+        }
+        fold.implicit(1, KW + 1);
+        fold.close();
+    }
+}
+
 /// Polls cancellation on the [`CANCEL_POLL_INTERVAL`] cadence of
 /// `processed`, counts `rec` as processed, and returns its `KW`-word key hash.
 ///
@@ -221,6 +298,8 @@ impl TableProbe<'_> {
             (HitLayout::CountSumAvg, 2) => self.fold_fixed_block::<CountSumAvgHit, 2, 7>(block),
             (HitLayout::AvgCount, 1) => self.fold_fixed_block::<AvgCountHit, 1, 6>(block),
             (HitLayout::AvgCount, 2) => self.fold_fixed_block::<AvgCountHit, 2, 7>(block),
+            (HitLayout::PairRep, 4) => self.fold_fixed_block::<PairRepHit, 4, 6>(block),
+            (HitLayout::PairRepVal, 5) => self.fold_fixed_block::<PairRepValHit, 5, 8>(block),
             _ => return None,
         })
     }

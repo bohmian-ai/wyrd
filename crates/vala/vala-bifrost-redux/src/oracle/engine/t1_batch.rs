@@ -4,7 +4,7 @@ use datafusion::error::Result as DataFusionResult;
 
 use super::fold_record;
 use super::key::{KeyHash, route_and_full};
-use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef};
+use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef, T1Writer};
 use tokio_util::sync::CancellationToken;
 
 /// Copies `src.len()` 64-bit words into `dst` via direct register moves for
@@ -166,20 +166,22 @@ impl T1Bypass4Writer<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError`] if flushing fails or the
-    /// drained pool cannot accept the record.
+    /// Returns [`datafusion::error::DataFusionError`] if cancellation is
+    /// requested during a pool flush, flushing fails, or the drained pool
+    /// cannot accept the record.
     #[inline]
     pub(crate) fn append(
         &mut self,
         rec: [u64; 4],
         sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         let part = hash_fp2(rec[0], rec[1]).partition(self.pbits);
         let head_idx = self.heads_at + part as usize;
         let head = self.pool.meta_words[head_idx];
         let (block, used) = T1::unpack_head(head);
         if used as usize >= self.block_recs {
-            return self.append_cold(part, rec, sink);
+            return self.append_cold(part, rec, sink, cancel);
         }
         let off = block as usize * self.block_words + used as usize * 4;
         self.pool.pool_words[off..off + 4].copy_from_slice(&rec);
@@ -217,8 +219,9 @@ impl T1Bypass4Writer<'_, '_> {
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::error::DataFusionError`] if flushing fails or the
-    /// drained pool still cannot accept `rec`.
+    /// Returns [`datafusion::error::DataFusionError`] if cancellation is
+    /// requested while flushing, flushing fails, or the drained pool still
+    /// cannot accept `rec`.
     #[cold]
     #[inline(never)]
     fn append_cold(
@@ -226,18 +229,122 @@ impl T1Bypass4Writer<'_, '_> {
         part: u32,
         rec: [u64; 4],
         sink: &mut impl BlockSink,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<()> {
         if self.try_write_slot(part, rec) {
             return Ok(());
         }
         self.settle();
-        self.pool.flush_pool(4, sink, None)?;
+        self.pool.flush_pool(4, sink, cancel)?;
         if self.try_write_slot(part, rec) {
             return Ok(());
         }
         Err(datafusion::error::DataFusionError::ResourcesExhausted(
             "T1 block pool exhausted even after flush".to_owned(),
         ))
+    }
+}
+
+/// Record width that no `T1` record has: a loop monomorphized at
+/// [`T1Writer::push_lifted`]`::<UNLIFTED>` keeps every record on the general
+/// runtime-width [`T1Writer::push`].
+pub(crate) const UNLIFTED: usize = 0;
+
+impl T1Writer<'_, '_> {
+    /// Pushes one `W`-word record the caller assembled by value, so in bypass
+    /// mode each word is stored once, straight into its reserved pool slot,
+    /// at a compile-time-constant width and stride: no staging buffer and no
+    /// runtime-width copy. Table mode or a width other than the writer's
+    /// falls back to [`Self::push`], so every outcome matches it exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] as [`Self::push`] does;
+    /// a refused record is not written and may be retried.
+    #[inline]
+    pub(crate) fn push_fixed<const W: usize>(
+        &mut self,
+        rec: [u64; W],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        if !self.bypass || W != self.rw {
+            return self.push(&rec, sink);
+        }
+        self.push_open(&rec, sink, |dst| dst.copy_from_slice(&rec))
+    }
+
+    /// Pushes `rec` through [`Self::push_fixed`] when it holds exactly `W`
+    /// words, otherwise through [`Self::push`]; callers lift a runtime record
+    /// width to `W` once per tile (or pass [`UNLIFTED`]) instead of
+    /// dispatching on it per record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] as [`Self::push`] does.
+    #[inline]
+    pub(crate) fn push_lifted<const W: usize>(
+        &mut self,
+        rec: &[u64],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        match <[u64; W]>::try_from(rec) {
+            Ok(fixed) => self.push_fixed(fixed, sink),
+            Err(_) => self.push(rec, sink),
+        }
+    }
+
+    /// Bypass hot path shared by [`Self::push`] and [`Self::push_fixed`]:
+    /// routes `rec` by its leading key words, lets `write` initialize the
+    /// open block's next `rec.len()`-word slot, then advances the packed head
+    /// and counts the record into `buffered`. A full or absent block goes out
+    /// of line to [`Self::append_cold`]; the slot is written before the head
+    /// moves, so a record is never visible half-written.
+    ///
+    /// `rec.len()` equals the writer's record width, and `write` fills the
+    /// whole slot it is handed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] as
+    /// [`Self::append_cold`] does.
+    #[inline]
+    pub(super) fn push_open(
+        &mut self,
+        rec: &[u64],
+        sink: &mut impl BlockSink,
+        write: impl FnOnce(&mut [u64]),
+    ) -> DataFusionResult<()> {
+        let part = KeyHash::of(&rec[..self.route_words]).partition(self.pbits);
+        let at = T1_HDR_BYTES / 8 + part as usize;
+        let head = self.t1.meta_words[at];
+        let (block, used) = T1::unpack_head(head);
+        if used as usize >= self.block_recs {
+            return self.append_cold(part, rec, sink);
+        }
+        let off = block as usize * self.block_words + used as usize * rec.len();
+        write(&mut self.t1.pool_words[off..off + rec.len()]);
+        self.t1.meta_words[at] = head + 1;
+        self.t1.buffered += 1;
+        Ok(())
+    }
+
+    /// Block-boundary path for [`Self::push_open`] (`HEAD_EMPTY` or a full
+    /// block): links a fresh block, or flushes every chain to `sink` and
+    /// retries once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError`] on cancellation, `sink`
+    /// failure, or a pool still full after flushing.
+    #[cold]
+    #[inline(never)]
+    fn append_cold(
+        &mut self,
+        part: u32,
+        rec: &[u64],
+        sink: &mut impl BlockSink,
+    ) -> DataFusionResult<()> {
+        self.t1.append_with_flush(part, rec, sink, self.cancel)
     }
 }
 

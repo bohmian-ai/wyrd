@@ -1972,9 +1972,7 @@ fn run_fl_worker_merge(
     assert!(!decline || direct > 0, "declined tile resumes direct");
     let null_rows = w.null_rows;
     let (mut st, mut t1, local_parts) = (w.store, w.t1, w.local_parts);
-    if use_4w_layout {
-        w.front.finish(&mut t1, &mut st).expect("fl finish");
-    }
+    w.front.finish(&mut t1, &mut st).expect("fl finish");
     t1.finish(&mut st).expect("t1 finish");
     drop((w.lane, w.dict_cache, w.part_charge, shared));
     (
@@ -2480,3 +2478,4 @@ include!("tests/survivors.rs");
 include!("tests/claims.rs");
 include!("tests/front_codes.rs");
 include!("tests/part_charges.rs");
+include!("tests/counted_records.rs");

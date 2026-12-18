@@ -228,9 +228,12 @@ impl EngineAggPlan {
         });
 
         let sentinel_slot = matches!(spec.aggs.first(), Some(AggKind::CountStar)).then_some(0);
+        // `Count` opens at zero and an unflagged `MinCode` opens at
+        // `MINCODE_NONE`, so neither needs a validity word; key NULL-ness
+        // lives in the key words. Any other aggregate keeps validity.
         let has_validity = slots
             .iter()
-            .any(|s| *s != SlotKind::Count || s.requires_validity());
+            .any(|s| !matches!(s, SlotKind::Count | SlotKind::MinCode));
         let record =
             RecordDesc::try_new(key_words, key_words, &slots, sentinel_slot, has_validity)?;
 

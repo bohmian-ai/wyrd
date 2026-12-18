@@ -573,14 +573,15 @@ struct DictCountTile<'a> {
     fps: Option<&'a [[u64; 2]]>,
     /// Dictionary part the codes index into.
     part_id: u32,
-    /// Whether packed fixed keys span two words, selecting the eight-word record.
+    /// Whether packed fixed keys span two words, selecting the seven-word record.
     wide: bool,
 }
 
-/// Returns `Some(wide)` when `desc` is the stack-built `[COUNT(*)]` dictionary record
-/// `[fixed key, fp_lo, fp_hi, str_null, count, rep, validity]` over a one-word (`false`) or
-/// two-word (`true`) fixed key, `COUNT(*)` slot `count` being the sentinel slot 0 and `MinCode`
-/// slot `rep` slot 1, and `None` for any other layout, which takes the general row path.
+/// Returns `Some(wide)` when `desc` is the compact stack-built `[COUNT(*)]` dictionary record
+/// `[fixed key, fp_lo, fp_hi, str_null, count, rep]` over a one-word (`false`) or two-word
+/// (`true`) fixed key, `COUNT(*)` slot `count` being the sentinel slot 0 and `MinCode` slot `rep`
+/// slot 1 with no validity word (`MINCODE_NONE` marks an absent representative), and `None` for
+/// any other layout, which takes the general row path.
 fn dict_count_stack_layout(
     desc: &RecordDesc,
     schema: &FixedKeySchema,
@@ -593,7 +594,7 @@ fn dict_count_stack_layout(
     let stack = !schema.single_col_null_side
         && (count, rep, desc.key_words, desc.sentinel) == (0, 1, kw, kw)
         && slots.eq([(SlotKind::Count, kw, 1), (SlotKind::MinCode, kw + 1, 1)])
-        && (desc.implicit_count, desc.validity, desc.words()) == (false, Some(kw + 2), kw + 3);
+        && (desc.implicit_count, desc.validity, desc.words()) == (false, None, kw + 2);
     stack.then_some(wide)
 }
 
@@ -616,11 +617,10 @@ struct DictCountRun {
 
 /// Register load, opening, and stack record construction of the open dictionary count run.
 impl DictCountRun {
-    /// Loads the open carry record any tile path left in a stack layout ending
-    /// `[count, rep, validity]`.
+    /// Loads the open carry record any tile path left in a stack layout ending `[count, rep]`.
     ///
     /// # Panics
-    /// Panics if `bufs.carry_rec` is shorter than three words.
+    /// Panics if `bufs.carry_rec` is shorter than two words.
     #[inline]
     fn load(bufs: &TileIngestBuffers) -> Self {
         let (k, n) = (&bufs.carry_key, bufs.carry_rec.len());
@@ -633,8 +633,8 @@ impl DictCountRun {
             null: k.str_null,
             fp: k.str_fp,
             src: k.str_dict_src,
-            rep: bufs.carry_rec[n - 2],
-            count: bufs.carry_rec[n - 3],
+            rep: bufs.carry_rec[n - 1],
+            count: bufs.carry_rec[n - 2],
         }
     }
 
@@ -651,27 +651,18 @@ impl DictCountRun {
         }
     }
 
-    /// Words after the fixed key of a stack record: `[fp_lo, fp_hi, str_null, count, rep,
-    /// validity]`, validity marking `COUNT(*)` always and the representative unless `NULL`.
+    /// Six-word record of the run over a one-word fixed key.
     #[inline]
-    fn tail(&self) -> [u64; 6] {
+    fn narrow(&self) -> [u64; 6] {
         let (fp, null) = (self.fp, u64::from(self.null));
-        let valid = 1 | ((null ^ 1) << 1);
-        [fp[0], fp[1], null, self.count, self.rep, valid]
+        [self.fixed.lo, fp[0], fp[1], null, self.count, self.rep]
     }
 
-    /// Seven-word record of the run over a one-word fixed key.
+    /// Seven-word record of the run over a two-word fixed key.
     #[inline]
-    fn narrow(&self) -> [u64; 7] {
-        let [fp0, fp1, null, count, rep, valid] = self.tail();
-        [self.fixed.lo, fp0, fp1, null, count, rep, valid]
-    }
-
-    /// Eight-word record of the run over a two-word fixed key.
-    #[inline]
-    fn wide(&self) -> [u64; 8] {
-        let ([fp0, fp1, null, count, rep, valid], k) = (self.tail(), self.fixed);
-        [k.lo, k.hi, fp0, fp1, null, count, rep, valid]
+    fn wide(&self) -> [u64; 7] {
+        let (fp, null, k) = (self.fp, u64::from(self.null), self.fixed);
+        [k.lo, k.hi, fp[0], fp[1], null, self.count, self.rep]
     }
 }
 
@@ -749,7 +740,7 @@ fn push_fixed_dict_count_tile<const RW: usize>(
     let mut closed = 0;
     let open = fold_dict_count_rows(t, &bufs.scratch_fixed[..tile_len], run, |run| {
         closed += 1;
-        sink.t1.push(&record(run), sink.store)
+        sink.t1.push_fixed(record(run), sink.store)
     })?;
     bufs.hashes += closed;
     if let Some(open) = open {
@@ -2382,8 +2373,8 @@ mod tests {
         let codes = rows.iter().map(|r| r.1).collect();
         DictTile { fixed, dict, codes }
     }
-    /// The differential plans take the seven- or eight-word kernel, other layouts the general
-    /// row path, and a code without a fingerprint fails the kernel.
+    /// The differential plans take the six- or seven-word kernel, other layouts (implicit or
+    /// validity-tracked counts) the general row path, and a code without a fingerprint fails.
     #[test]
     fn dict_count_kernel_takes_only_stack_layouts_and_rejects_unknown_codes() {
         let layout = |fixed: &[(usize, DataType, bool)], count| {
@@ -2398,9 +2389,11 @@ mod tests {
         assert_eq!(layout(&[(0, DataType::Int32, true)], 1), None); // COUNT(*) is slot 0.
         let plan = dict_count_plan(&[int64]);
         let slots = [SlotKind::Count, SlotKind::MinCode];
-        let implicit = RecordDesc::try_new(4, 4, &slots, None, true).expect("desc");
         let schema = plan.fixed_schema().expect("fixed");
-        assert_eq!(dict_count_stack_layout(&implicit, schema, 0, 1), None);
+        for (sentinel, validity) in [(None, false), (Some(0), true)] {
+            let other = RecordDesc::try_new(5, 5, &slots, sentinel, validity).expect("desc");
+            assert_eq!(dict_count_stack_layout(&other, schema, 0, 1), None);
+        }
         let t = DictCountTile {
             codes: PreparedDictCodeTile {
                 codes: &[0, 1],
@@ -2415,7 +2408,7 @@ mod tests {
         assert!(msg.contains("code 1 fingerprint missing"), "{msg}");
     }
 
-    /// Seven- and eight-word kernel folds match general rows over singletons, NULL keys, NULL and
+    /// Six- and seven-word kernel folds match general rows over singletons, NULL keys, NULL and
     /// "" strings, a run across codes, tiles, and parts, and one unbroken 1,024 + 1,024 + 300 run.
     #[test]
     fn dict_count_kernel_matches_general_rows_across_nulls_runs_and_dictionaries() {
@@ -2436,7 +2429,7 @@ mod tests {
                 _ => (Some(r / 10), Some(u32::try_from(r % 2).expect("code"))),
             })
             .collect();
-        for (dt, words) in [(DataType::Int32, 7), (DataType::Int64, 8)] {
+        for (dt, words) in [(DataType::Int32, 6), (DataType::Int64, 7)] {
             let plan = dict_count_plan(&[(0, dt.clone(), true)]);
             assert_eq!(plan.record.words(), words);
             let tiles = [
@@ -2461,11 +2454,11 @@ mod tests {
         }
     }
 
-    /// Kernel folds on 5x8 composite keys match a row-at-a-time count model.
+    /// Kernel folds on 5x7 composite keys match a row-at-a-time count model.
     #[test]
     fn dict_count_kernel_matches_general_rows_on_composite_minute_keys() {
         let plan = dict_count_plan(&[(0, DataType::Int64, false), (1, DataType::Int16, false)]);
-        assert_eq!((plan.record.key_words, plan.record.words()), (5, 8));
+        assert_eq!((plan.record.key_words, plan.record.words()), (5, 7));
         let narrow = |v: i64| i16::try_from(v).expect("minute");
         let code = |v: i64| u32::try_from(v).expect("code");
         // 16-row runs, a singleton tile, long runs, and a run crossing into the other part.

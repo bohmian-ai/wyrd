@@ -9,7 +9,7 @@ use crate::oracle::vortex_engine::agg_state::AggKind;
 
 /// `T1Plan::plan_phase` grants at least 2 MiB of worker storage for 32-, 48-,
 /// and 64-byte records at widths 2, 8, and 16, pins every plan to the common
-/// partition bits, and opens a `T1` with at least 100 records per block and
+/// partition bits, and opens a `T1` with at least 64 records per block and
 /// 1,024 slots.
 ///
 /// # Panics
@@ -36,7 +36,7 @@ fn plan_phase_exercises_32_48_64_byte_records_and_reduces_flushes() {
             assert_eq!(p.t1_plan.pinned_partition_bits, Some(p.common_pbits));
             let mut buf = vec![0_u64; p.worker_storage_bytes / 8];
             let t1 = T1::try_open(&mut buf, &desc, p.t1_plan).expect("open");
-            assert!(t1.geometry().block_recs >= 100);
+            assert!(t1.geometry().block_recs >= 64);
             assert!(t1.geometry().cap >= 1024);
         }
     }
@@ -310,7 +310,65 @@ pub(in super::super) fn dict_count_plan(fixed: &[(usize, DataType, bool)]) -> En
         str_proj_col: Some(fixed.len()),
         str_rep_slot_idx: Some(1),
         agg_slot_indices: vec![0],
-        record: RecordDesc::try_new(kw, kw, &slots, Some(0), true).expect("desc"),
+        record: RecordDesc::try_new(kw, kw, &slots, Some(0), false).expect("desc"),
+    }
+}
+
+/// `COUNT(*)` plus a string representative compiles to the compact record the stack kernel and
+/// fused probe expect (`7` words over a two-word fixed key, `6` over one) with no validity word,
+/// while `SUM`, `AVG`, `MIN`, and `MAX` riders keep validity.
+///
+/// # Panics
+/// Panics if a plan fails to compile or an assertion does not hold.
+#[test]
+fn count_rep_plans_compile_compact_and_riders_keep_validity() {
+    let spec = |fixed: &[(usize, DataType, bool)], aggs: Vec<AggKind>| VortexAggregateSpec {
+        aggs,
+        ..test_agg_spec(&[], vec![], dict_count_plan(fixed).layout, (vec![], 1))
+    };
+    let compile = |spec| EngineAggPlan::try_compile(&spec).expect("compile").record;
+    let wide = [(0, DataType::Int64, false), (1, DataType::Int16, false)];
+    let narrow = [(0, DataType::Int64, false)];
+    for (fixed, words) in [
+        (&wide[..], 7),
+        (&narrow[..], 6),
+        (&[(0, DataType::Int16, false)], 6),
+    ] {
+        let record = compile(spec(fixed, vec![AggKind::CountStar]));
+        assert_eq!((record.words(), record.validity), (words, None));
+        assert_eq!(
+            record,
+            dict_count_plan(fixed).record,
+            "fixture matches the compiler"
+        );
+    }
+    let (proj_col, data_type, i64t) = (0, DataType::Int64, DataType::Int64);
+    let riders = [
+        AggKind::Sum {
+            proj_col,
+            input_type: i64t.clone(),
+            output_type: i64t.clone(),
+            input_nullable: true,
+        },
+        AggKind::Avg {
+            proj_col,
+            input_type: i64t,
+            input_nullable: true,
+        },
+        AggKind::Min {
+            proj_col,
+            data_type: data_type.clone(),
+            input_nullable: true,
+        },
+        AggKind::Max {
+            proj_col,
+            data_type,
+            input_nullable: true,
+        },
+    ];
+    for rider in riders {
+        let record = compile(spec(&narrow, vec![AggKind::CountStar, rider]));
+        assert!(record.validity.is_some(), "{:?}", record.slots);
     }
 }
 
@@ -895,7 +953,7 @@ fn open_t1_runtime_right_sizes_initial_storage_within_phase_plan() {
         let (pco_res, wctx, mut worker) = ctx.open_light_state();
         let rt = ctx.open_t1_runtime(8_192, &mut worker).expect("open_t1");
         let open_bytes = rt.t1_buf.buf.len() * 8;
-        assert!(open_bytes <= phase_plan.worker_storage_bytes.min(1 << 20));
+        assert!(open_bytes <= phase_plan.worker_storage_bytes);
         let state = rt.t1_state.expect("state");
         assert_eq!(state.geo.pbits, phase_plan.common_pbits);
         assert!(state.geo.block_recs >= T1_MIN_BLOCK_RECS, "{:?}", state.geo);

@@ -22,6 +22,7 @@ use crate::oracle::engine::distinct::{
 };
 use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
+use crate::oracle::engine::t1_batch::UNLIFTED;
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::memory::{RegionDepot, TrackedReservation};
 use crate::oracle::vortex_engine::vector::peel_chunked_and_slice;
@@ -1663,9 +1664,22 @@ fn flush_carried_pair(
     sink: &mut TileIngestSink<'_>,
     t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
+    flush_carried_pair_as::<UNLIFTED>(sink, t1)
+}
+
+/// [`flush_carried_pair`] through [`T1Writer::push_lifted`]`::<W>`, for
+/// loops that lifted the pair width to `W` once per tile.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `t1` insertion fails.
+fn flush_carried_pair_as<const W: usize>(
+    sink: &mut TileIngestSink<'_>,
+    t1: &mut T1Writer<'_, '_>,
+) -> DataFusionResult<()> {
     if sink.carried_key.take().is_some() {
         let pair_rw = sink.layout.fold.record.words();
-        t1.push(&sink.carried_pair[..pair_rw], sink.block_store)?;
+        t1.push_lifted::<W>(&sink.carried_pair[..pair_rw], sink.block_store)?;
     }
     Ok(())
 }
@@ -1708,7 +1722,8 @@ fn ingest_separated_group_riders(
     Ok(())
 }
 
-/// Pushes a [`DictGroupPairTile`]-shaped tile's pairs straight into `t1`,
+/// Pushes a [`DictGroupPairTile`]-shaped tile's pairs straight into `t1`
+/// with the pair width lifted to a constant once per tile (widths `2..=8`),
 /// returning `false` (nothing ingested) when the tile does not bind.
 ///
 /// # Errors
@@ -1733,7 +1748,17 @@ fn try_ingest_dict_group_pairs(
     {
         tile.forced_hash = sink.forced_composite_hash;
     }
-    tile.push_pairs(tile_len, |rec| t1.push(rec, sink.block_store))?;
+    let bs = &mut *sink.block_store;
+    match sink.layout.fold.record.words() {
+        2 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<2>(rec, bs)),
+        3 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<3>(rec, bs)),
+        4 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<4>(rec, bs)),
+        5 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<5>(rec, bs)),
+        6 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<6>(rec, bs)),
+        7 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<7>(rec, bs)),
+        8 => tile.push_pairs(tile_len, |rec| t1.push_lifted::<8>(rec, bs)),
+        _ => tile.push_pairs(tile_len, |rec| t1.push(rec, bs)),
+    }?;
     #[cfg(any(test, feature = "test-support"))]
     {
         *sink.dict_pair_rows += tile_len;

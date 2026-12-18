@@ -251,10 +251,7 @@ fn fold_probe_record(
             Ok(())
         }
         FastFoldKind::CountMinCode { c_off, m_off } => {
-            dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
-            if src[m_off] < dst[m_off] {
-                dst[m_off] = src[m_off];
-            }
+            fold_count_min(dst, src, c_off, m_off);
             Ok(())
         }
         FastFoldKind::CountMinCodeVal {
@@ -372,16 +369,34 @@ fn fold_count_rep(dst: &mut [u64], src: &[u64], (c_off, m_off, v_off): (usize, u
     }
 }
 
-/// Returns whether `desc` records are `[key][Count sentinel][MinCode][validity]`
-/// with the count right after the key words, the layout
-/// [`TableProbe::fold_count_rep_block`] folds with compile-time offsets.
+/// Folds a validity-free `Count` + `MinCode` record at `(c_off, m_off)`: adds
+/// the count without its moving bit and keeps the lower representative.
+///
+/// Sentinel-safe without a validity word: every record opens its
+/// representative at [`MINCODE_NONE`](super::MINCODE_NONE), the largest
+/// word, so an absent representative never wins the plain comparison.
+///
+/// # Panics
+///
+/// Panics if `c_off` or `m_off` falls outside `dst` or `src`.
+#[inline]
+fn fold_count_min(dst: &mut [u64], src: &[u64], c_off: usize, m_off: usize) {
+    dst[c_off] = dst[c_off].wrapping_add(src[c_off] & !MOVING_BIT);
+    if src[m_off] < dst[m_off] {
+        dst[m_off] = src[m_off];
+    }
+}
+
+/// Returns whether `desc` records are the compact `[key][Count sentinel]
+/// [MinCode]` layout with the count right after the key words and no
+/// validity word, the layout [`TableProbe::fold_count_rep_block`] folds with
+/// compile-time offsets.
 fn is_count_rep_layout(desc: &RecordDesc) -> bool {
     let kw = desc.key_words;
     desc.sentinel() == kw
         && matches!(
             FastFoldKind::from_desc(desc),
-            FastFoldKind::CountMinCodeVal { c_off, m_off, v_off }
-                if (c_off, m_off, v_off) == (kw, kw + 1, kw + 2)
+            FastFoldKind::CountMinCode { c_off, m_off } if (c_off, m_off) == (kw, kw + 1)
         )
 }
 
@@ -617,11 +632,11 @@ impl TableProbe<'_> {
             (3, 5) => self.visit_block_spec::<3, 5, false>(block),
             (3, 6) => self.visit_block_spec::<3, 6, false>(block),
             (4, 5) => self.visit_block_spec::<4, 5, false>(block),
+            (4, 6) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<4, 6>(block),
+            (5, 7) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<5, 7>(block),
             (4, 6) => self.visit_block_spec_pipelined::<4, 6, false>(block),
             (5, 6) => self.visit_block_spec_pipelined::<5, 6, false>(block),
             (5, 7) => self.visit_block_spec_pipelined::<5, 7, false>(block),
-            (4, 7) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<4, 7>(block),
-            (5, 8) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<5, 8>(block),
             (5, 8) => self.visit_block_spec_pipelined::<5, 8, false>(block),
             (1, _) => self.visit_block_spec::<1, 0, false>(block),
             (2, _) => self.visit_block_spec::<2, 0, false>(block),
@@ -791,8 +806,8 @@ impl TableProbe<'_> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Fused probe loop for `[key; KW][Count][MinCode][validity]` records that
-    /// [`is_count_rep_layout`] validated, so `RW == KW + 3` and every offset
+    /// Fused probe loop for compact `[key; KW][Count][MinCode]` records that
+    /// [`is_count_rep_layout`] validated, so `RW == KW + 2` and every offset
     /// is a compile-time constant.
     ///
     /// Each iteration routes and hashes the record [`PROBE_RING_LEN`]
@@ -853,7 +868,7 @@ impl TableProbe<'_> {
                 }
                 if keys_equal::<KW>(dst, rec) {
                     let was_below = self.cand.below(dst);
-                    fold_count_rep(dst, rec, (KW, KW + 1, KW + 2));
+                    fold_count_min(dst, rec, KW, KW + 1);
                     self.observed_n += 1;
                     self.cand.note(slot, was_below, dst);
                     break;
@@ -1264,7 +1279,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::oracle::engine::SlotKind;
+    use crate::oracle::engine::{MINCODE_NONE, SlotKind};
 
     fn make_q18_test_desc(kw: usize) -> RecordDesc {
         RecordDesc::try_new(
@@ -1541,7 +1556,7 @@ mod tests {
         }
     }
 
-    /// Returns a `[key; kw][Count][MinCode][validity]` descriptor routing on
+    /// Returns a compact `[key; kw][Count][MinCode]` descriptor routing on
     /// the leading `route` key words.
     ///
     /// # Panics
@@ -1550,27 +1565,28 @@ mod tests {
     /// layout.
     fn count_rep_desc(kw: usize, route: usize) -> RecordDesc {
         let slots = [SlotKind::Count, SlotKind::MinCode];
-        let desc = RecordDesc::try_new(kw, route, &slots, Some(0), true).expect("count rep");
-        assert!(is_count_rep_layout(&desc));
+        let desc = RecordDesc::try_new(kw, route, &slots, Some(0), false).expect("count rep");
+        assert!(is_count_rep_layout(&desc) && desc.words() == kw + 2);
         desc
     }
 
-    /// Encodes `(key seed, count, code, validity)` rows as count/representative
-    /// records whose `kw` key words derive from the seed.
+    /// Encodes `(key seed, count, code)` rows as compact count/representative
+    /// records whose `kw` key words derive from the seed; a `MINCODE_NONE`
+    /// code is an absent representative.
     ///
     /// # Panics
     ///
     /// Panics when `kw` exceeds five.
-    fn count_rep_rows(kw: usize, rows: impl Iterator<Item = (u64, u64, u64, u64)>) -> Vec<u64> {
+    fn count_rep_rows(kw: usize, rows: impl Iterator<Item = (u64, u64, u64)>) -> Vec<u64> {
         let mut out = Vec::new();
-        for (k, count, code, valid) in rows {
+        for (k, count, code) in rows {
             out.extend_from_slice(&[k, k * 5, k ^ 0x33, k + 1, k & 3][..kw]);
-            out.extend_from_slice(&[count, code, valid]);
+            out.extend_from_slice(&[count, code]);
         }
         out
     }
 
-    /// Folds a 4x7 or 5x8 count/representative `block` through `visit_block`
+    /// Folds a 4x6 or 5x7 count/representative `block` through `visit_block`
     /// (the fused loop at depth zero) or the scalar reference loop.
     ///
     /// # Errors
@@ -1583,8 +1599,8 @@ mod tests {
     ) -> DataFusionResult<ControlFlow<()>> {
         match (scalar, probe.desc.key_words) {
             (false, _) => probe.visit_block(block),
-            (true, 4) => probe.visit_block_spec::<4, 7, false>(block),
-            (true, _) => probe.visit_block_spec::<5, 8, false>(block),
+            (true, 4) => probe.visit_block_spec::<4, 6, false>(block),
+            (true, _) => probe.visit_block_spec::<5, 7, false>(block),
         }
     }
 
@@ -1620,30 +1636,33 @@ mod tests {
         (words[..cap * rw].to_vec(), brk, filled, ops, observed, ids)
     }
 
-    /// The specialized 5x8 count/representative probe must match the scalar
+    /// The specialized 5x7 count/representative probe must match the scalar
     /// loop word-for-word across collisions, count ties at each candidate
-    /// threshold, NULL-seen rows, and a table that fills mid-block.
+    /// threshold, absent representatives, and a table that fills mid-block;
+    /// validity-tracked and summing layouts keep the general loops.
     #[test]
     fn count_rep_probe_matches_scalar_on_collisions_ties_and_table_full() {
-        let slots = [SlotKind::Count, SlotKind::MinCode];
-        let desc = RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("5x8");
-        assert!(is_count_rep_layout(&desc));
-        let sum = [SlotKind::Count, SlotKind::SumI64];
-        let sum_desc = RecordDesc::try_new(5, 5, &sum, Some(0), true).expect("sum");
-        assert!(!is_count_rep_layout(&sum_desc) && !is_count_rep_layout(&make_q18_test_desc(5)));
-        // 30 keys over 96 records: moving-bit counts, NULL-seen rows without a
+        let desc = count_rep_desc(5, 5);
+        let (sum, rep) = (
+            [SlotKind::Count, SlotKind::SumI64],
+            [SlotKind::Count, SlotKind::MinCode],
+        );
+        let sum_desc = RecordDesc::try_new(5, 5, &sum, Some(0), false).expect("sum");
+        let valid_desc = RecordDesc::try_new(5, 5, &rep, Some(0), true).expect("5x8");
+        assert!(!is_count_rep_layout(&sum_desc) && !is_count_rep_layout(&valid_desc));
+        // 30 keys over 96 records: moving-bit counts, rows without a
         // representative, and equal counts that tie at each threshold.
-        let mut block = Vec::with_capacity(96 * 8);
-        for i in 0_u64..96 {
-            let k = i % 30;
-            let count = ((i % 3) + 1) | if i % 7 == 0 { MOVING_BIT } else { 0 };
-            let (code, valid) = if i % 4 == 0 {
-                (0, 0x0101)
-            } else {
-                (900 - i, 0x0003)
-            };
-            block.extend_from_slice(&[k, k * 5, k ^ 0x33, k + 1, k & 3, count, code, valid]);
-        }
+        let block = count_rep_rows(
+            5,
+            (0_u64..96).map(|i| {
+                let count = ((i % 3) + 1) | if i % 7 == 0 { MOVING_BIT } else { 0 };
+                (
+                    i % 30,
+                    count,
+                    if i % 4 == 0 { MINCODE_NONE } else { 900 - i },
+                )
+            }),
+        );
         let full = fill_threshold(32);
         for geometry in [
             (64, fill_threshold(64), 0),
@@ -1658,6 +1677,33 @@ mod tests {
                 "{geometry:?}"
             );
             assert_eq!(spec.1, geometry.0 == 32, "only the 32-slot table fills");
+        }
+    }
+
+    /// The compact hit fold matches [`fold_record`] word-for-word across
+    /// absent representatives on either side, equal representatives, moving
+    /// bits, and a wrapping count sum.
+    #[test]
+    fn compact_count_rep_fold_matches_generic_fold() {
+        let desc = count_rep_desc(4, 4);
+        let kind = FastFoldKind::from_desc(&desc);
+        assert!(matches!(
+            kind,
+            FastFoldKind::CountMinCode { c_off: 4, m_off: 5 }
+        ));
+        let counts = [1, u64::MAX >> 1, MOVING_BIT | 3];
+        for dst_code in [MINCODE_NONE, 1, 2] {
+            for src_code in [MINCODE_NONE, 1, 2] {
+                for (&dc, &sc) in counts.iter().zip(counts.iter().rev()) {
+                    let mut fast = vec![7, 7, 7, 7, dc, dst_code];
+                    let src = [7, 7, 7, 7, sc, src_code];
+                    let mut generic = fast.clone();
+                    fold_probe_record(&desc, kind, &mut fast, &src).expect("fast");
+                    fold_record(&desc, &mut generic, &src).expect("generic");
+                    assert_eq!(fast, generic, "dst {dst_code:#x} src {src_code:#x}");
+                    assert_eq!(fast[5], dst_code.min(src_code));
+                }
+            }
         }
     }
 
@@ -1676,8 +1722,8 @@ mod tests {
                 PROBE_RING_LEN + 1,
                 49,
             ] {
-                let dups = (0..n as u64).map(|i| (i % 7, 1 + i % 3, 900 - i, 3));
-                let distinct = (0..n as u64).map(|i| (i, 1, i, 3));
+                let dups = (0..n as u64).map(|i| (i % 7, 1 + i % 3, 900 - i));
+                let distinct = (0..n as u64).map(|i| (i, 1, i));
                 for block in [count_rep_rows(kw, dups), count_rep_rows(kw, distinct)] {
                     for used_bits in [0, 64] {
                         let geometry = (64, fill_threshold(64), 2);
@@ -1690,23 +1736,32 @@ mod tests {
         }
     }
 
-    /// NULL-only representatives, equal representatives, invalid counts, and
-    /// wrapping count sums fold identically, at every candidate threshold.
+    /// Absent (`MINCODE_NONE`) representatives first and last, equal
+    /// representatives, and wrapping count sums fold identically, at every
+    /// candidate threshold; an all-absent group keeps no representative.
     #[test]
     fn fused_count_rep_matches_scalar_on_null_reps_ties_and_count_overflow() {
-        let validity = [0x0003, 0x0101, 0x0002, 0x0001, 0x0100];
+        let codes = [MINCODE_NONE, 2, 2, 1, MINCODE_NONE];
         for kw in [4_usize, 5] {
             let desc = count_rep_desc(kw, kw);
             let rows = (0_u64..60).map(|i| {
                 let count = if i % 5 == 0 { (u64::MAX >> 1) - i } else { 1 };
                 let moving = if i % 7 == 0 { MOVING_BIT } else { 0 };
-                (i % 6, count | moving, i % 3, validity[(i % 5) as usize])
+                let code = if i % 6 == 5 {
+                    MINCODE_NONE
+                } else {
+                    codes[(i % 5) as usize]
+                };
+                (i % 6, count | moving, code)
             });
             let block = count_rep_rows(kw, rows);
             for thr in [0, 2, u64::MAX >> 2] {
                 let geometry = (32, fill_threshold(32), thr);
                 let fused = probe_count_rep(&desc, geometry, 0, &block, false);
                 assert!(fused.5.is_some(), "candidate list stays complete");
+                let mut groups = fused.0.chunks_exact(kw + 2).filter(|r| r[kw] != 0);
+                let absent = groups.find(|r| r[0] == 5).expect("all-absent group");
+                assert_eq!(absent[kw + 1], MINCODE_NONE);
                 assert_eq!(fused, probe_count_rep(&desc, geometry, 0, &block, true));
             }
         }
@@ -1721,7 +1776,7 @@ mod tests {
         let drain_start = n - PROBE_RING_LEN;
         for kw in [4_usize, 5] {
             let desc = count_rep_desc(kw, kw);
-            let block = count_rep_rows(kw, (0..n as u64).map(|i| (i, 1, i, 3)));
+            let block = count_rep_rows(kw, (0..n as u64).map(|i| (i, 1, i)));
             for (full_at, brk) in [(5, true), (drain_start + 6, true), (n, false)] {
                 for used_bits in [0, 64] {
                     let geometry = (64, full_at, 1);
@@ -1744,7 +1799,7 @@ mod tests {
         let cancel = CancelFlag::new(token);
         for kw in [4_usize, 5] {
             let desc = count_rep_desc(kw, kw);
-            let block = count_rep_rows(kw, (0..60).map(|i| (i, 1, i, 3)));
+            let block = count_rep_rows(kw, (0..60).map(|i| (i, 1, i)));
             let run = |scalar: bool| {
                 let mut table = vec![0_u64; 256 * desc.words()];
                 let geometry = (256, fill_threshold(256), 64);
@@ -1784,7 +1839,7 @@ mod tests {
     fn count_rep_subdivision_with_narrow_route_matches_scalar() {
         for (kw, route_words) in [(4_usize, 2), (4, 4), (5, 2), (5, 5)] {
             let desc = count_rep_desc(kw, route_words);
-            let rows = (0_u64..70).map(|i| (i % 23, 1 + i % 2, 700 - i, 0x0003));
+            let rows = (0_u64..70).map(|i| (i % 23, 1 + i % 2, 700 - i));
             let block = count_rep_rows(kw, rows);
             let full = fill_threshold(32);
             assert_pipelined_matches_scalar(&desc, 32, full, (2, 0, 0, 2), &block);
@@ -1826,7 +1881,7 @@ mod tests {
                 |r: &[u64]| KeyHash::of(&r[..route_words]).sub(2, u32::from(depth)) == sub;
             let (mut acc, mut skip) = (Vec::new(), Vec::new());
             for k in 0_u64.. {
-                let row = count_rep_rows(kw, std::iter::once((k, 1, k, 3)));
+                let row = count_rep_rows(kw, std::iter::once((k, 1, k)));
                 let list = if accepted(&row) { &mut acc } else { &mut skip };
                 list.push(row);
                 if acc.len() >= 600 && skip.len() >= 600 {
@@ -1849,10 +1904,10 @@ mod tests {
                 (probe.processed, probe.ops) = (1, 1);
                 let flow = match (loop_kind, kw) {
                     (0, _) => probe.visit_block(block),
-                    (1, 4) => probe.visit_block_spec::<4, 7, false>(block),
-                    (1, _) => probe.visit_block_spec::<5, 8, false>(block),
-                    (_, 4) => probe.visit_block_spec_pipelined::<4, 7, false>(block),
-                    (_, _) => probe.visit_block_spec_pipelined::<5, 8, false>(block),
+                    (1, 4) => probe.visit_block_spec::<4, 6, false>(block),
+                    (1, _) => probe.visit_block_spec::<5, 7, false>(block),
+                    (_, 4) => probe.visit_block_spec_pipelined::<4, 6, false>(block),
+                    (_, _) => probe.visit_block_spec_pipelined::<5, 7, false>(block),
                 };
                 (flow.is_err(), probe.observed_n, table)
             };
@@ -1968,7 +2023,7 @@ mod tests {
         );
         let (mut header, mut result) = (topk_header(0, 0), vec![0_u64; 64]);
         let (mut last_failure, mut cancel_ops) = (None, 0);
-        let warm = count_rep_rows(desc.key_words, [(500, 3, 1, 3), (501, 3, 2, 3)].into_iter());
+        let warm = count_rep_rows(desc.key_words, [(500, 3, 1), (501, 3, 2)].into_iter());
         let mut sink = ResultSink {
             header: &mut header,
             last_failure: &mut last_failure,
@@ -2012,7 +2067,7 @@ mod tests {
     fn fused_count_rep_candidates_match_scan_top_k() {
         for kw in [4_usize, 5] {
             let desc = count_rep_desc(kw, kw);
-            let rows = (0_u64..90).map(|i| (i % 17, 1 + i % 2, 300 - i, 0x0003));
+            let rows = (0_u64..90).map(|i| (i % 17, 1 + i % 2, 300 - i));
             let block = count_rep_rows(kw, rows);
             let fused = count_rep_top_k(&desc, &block, false);
             assert_eq!(fused.0, 19, "two warm groups plus 17 folded groups");

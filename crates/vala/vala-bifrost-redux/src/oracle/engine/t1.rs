@@ -588,7 +588,7 @@ impl T1Plan {
             partition_bits: raw_pbits,
             ..Self::default()
         };
-        let mut common_pbits = fold_bits(&plan, worker_storage_bytes, rec);
+        let mut common_pbits = fold_bits(&plan, budget, rec);
         loop {
             plan.pinned_partition_bits = Some(common_pbits);
             if compute_t1_geometry(worker_storage_bytes, desc, &plan).is_ok() {
@@ -1350,7 +1350,7 @@ pub(crate) struct T1<'a> {
     pub(super) geo: T1Geometry,
     /// Packed partition heads (`parts` words) followed by packed `first[parts]`
     /// and `next[reserved_blocks]` `u32` words inside `storage`.
-    meta_words: &'a mut [u64],
+    pub(super) meta_words: &'a mut [u64],
     /// Open-addressed hash slots (`cap * desc.words()` words).
     pub(super) table_words: &'a mut [u64],
     /// Packed `parts_of[cap]` and `opened_list[open_cap]` `u32` words.
@@ -1359,7 +1359,7 @@ pub(crate) struct T1<'a> {
     #[cfg(test)]
     carry_words: &'a mut [u64],
     /// Contiguous block pool (`nblocks * block_words` words).
-    pool_words: &'a mut [u64],
+    pub(super) pool_words: &'a mut [u64],
     hosted: bool,
     pub(super) len: usize,
     next_block: u32,
@@ -2399,28 +2399,29 @@ fn check_opt_cancel(cancel: Option<&CancellationToken>) -> DataFusionResult<()> 
 
 /// Span-scoped fixed-width append writer over one [`T1`] ([`T1::writer`]).
 /// Bypass mode costs one route hash, one packed head compare, `rw` stores into
-/// the reserved pool slot, and one head advance; table mode stays on adaptive
+/// the reserved pool slot ([`Self::push_open`]; constant-width with
+/// [`Self::push_fixed`]), and one head advance; table mode stays on adaptive
 /// [`T1::push_cancellable`] and re-reads bypass state after each push. Block
 /// acquisition, flush, and retry run out of line in [`Self::append_cold`].
 /// Records count into `T1`'s `buffered` as written: nothing is outstanding at
 /// a flush, error, cancellation, or drop.
 pub(crate) struct T1Writer<'w, 'a> {
     /// Table receiving every record.
-    t1: &'w mut T1<'a>,
+    pub(super) t1: &'w mut T1<'a>,
     /// Token polled by general pushes and cold-path flushes.
-    cancel: Option<&'w CancellationToken>,
+    pub(super) cancel: Option<&'w CancellationToken>,
     /// Record width in words (`desc.words()`).
-    rw: usize,
+    pub(super) rw: usize,
     /// Leading key words hashed for partition routing.
-    route_words: usize,
+    pub(super) route_words: usize,
     /// Partition exponent (`geo.pbits`).
-    pbits: u32,
+    pub(super) pbits: u32,
     /// Whole records per pool block (`geo.block_recs`).
-    block_recs: usize,
+    pub(super) block_recs: usize,
     /// Word stride of one pool block (`geo.block_words`).
-    block_words: usize,
+    pub(super) block_words: usize,
     /// Whether `t1` is in append-only bypass mode (never reverts).
-    bypass: bool,
+    pub(super) bypass: bool,
 }
 
 impl T1Writer<'_, '_> {
@@ -2438,22 +2439,11 @@ impl T1Writer<'_, '_> {
             self.bypass = self.t1.is_bypass();
             return res;
         }
-        let part = KeyHash::of(&rec[..self.route_words]).partition(self.pbits);
-        let at = T1_HDR_BYTES / 8 + part as usize;
-        let head = self.t1.meta_words[at];
-        let (block, used) = T1::unpack_head(head);
-        if used as usize >= self.block_recs {
-            return self.append_cold(part, rec, sink);
-        }
-        let off = block as usize * self.block_words + used as usize * self.rw;
-        super::t1_batch::copy_t1_words(&mut self.t1.pool_words[off..off + self.rw], rec);
-        self.t1.meta_words[at] = head + 1;
-        self.t1.buffered += 1;
-        Ok(())
+        self.push_open(rec, sink, |dst| super::t1_batch::copy_t1_words(dst, rec))
     }
 
     /// Pushes `[arg, 0, 1]` for every `args` word: direct slot writes via
-    /// [`Self::push`] in 3-word bypass mode, otherwise
+    /// [`Self::push_fixed`] in 3-word bypass mode, otherwise
     /// [`T1::push_fixed_3_batch`]'s hoisted probe, which polls the writer's
     /// token at every flush, drain, and eviction it triggers.
     ///
@@ -2468,29 +2458,11 @@ impl T1Writer<'_, '_> {
         if self.bypass && self.rw == 3 {
             return args
                 .iter()
-                .try_for_each(|&arg| self.push(&[arg, 0, 1], sink));
+                .try_for_each(|&arg| self.push_fixed([arg, 0, 1], sink));
         }
         let res = self.t1.push_fixed_3_batch(args, sink, self.cancel);
         self.bypass = self.t1.is_bypass();
         res
-    }
-
-    /// Block-boundary path for [`Self::push`] (`HEAD_EMPTY` or a full block):
-    /// links a fresh block, or flushes every chain to `sink` and retries once.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError`] on cancellation, `sink` failure, or a pool
-    /// still full after flushing.
-    #[cold]
-    #[inline(never)]
-    fn append_cold(
-        &mut self,
-        part: u32,
-        rec: &[u64],
-        sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
-        self.t1.append_with_flush(part, rec, sink, self.cancel)
     }
 }
 

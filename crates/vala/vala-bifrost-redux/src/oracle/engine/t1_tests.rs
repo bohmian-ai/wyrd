@@ -822,7 +822,7 @@ fn bypass_4w_writer_rejects_ineligible_and_flushes_on_pool_full() {
                 i | (1 << 32),
             );
             writer
-                .append([fp0, fp1, cnt, rep], &mut sink_fast)
+                .append([fp0, fp1, cnt, rep], &mut sink_fast, None)
                 .expect("fast append");
             t1_ref
                 .push(&[fp0, fp1, cnt, rep], &mut sink_ref)
@@ -896,7 +896,9 @@ fn bypass_4w_mid_drain_transition_preserves_records_and_settles_zero() {
             KeyHash::of(&[fp0, fp1])
         );
         match target.as_mut() {
-            Some(Ok(w)) => w.append([fp0, fp1, cnt, rep], &mut sink_fast).expect("ap"),
+            Some(Ok(w)) => w
+                .append([fp0, fp1, cnt, rep], &mut sink_fast, None)
+                .expect("ap"),
             Some(Err(t1)) => {
                 t1.push(&[fp0, fp1, cnt, rep], &mut sink_fast)
                     .expect("g push");
@@ -1038,7 +1040,7 @@ fn retained_4w_writer_refusal_during_transition_settles_zero() {
     let (mut accepted, mut failure) = (Vec::new(), None);
     for i in 0..40_000_u64 {
         let rec = [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i];
-        if let Err(err) = writer.append(rec, &mut store) {
+        if let Err(err) = writer.append(rec, &mut store, None) {
             failure = Some(err);
             break;
         }
@@ -1168,7 +1170,7 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
         if next == input.len() / 2 {
             hog.sync_exact(cap - pool.reserved()).expect("hog");
         }
-        match writer.append(input[next], &mut store) {
+        match writer.append(input[next], &mut store, None) {
             Ok(()) => next += 1,
             Err(err) => {
                 refused = Some(err);
@@ -1193,7 +1195,7 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
     hog.sync_exact(0).expect("release hog");
     let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
     for rec in &input[next..] {
-        writer.append(*rec, &mut store).expect("retry append");
+        writer.append(*rec, &mut store, None).expect("retry append");
     }
     drop(writer);
     t1.finish(&mut store).expect("finish");
@@ -1362,16 +1364,35 @@ fn one_partition_recs(n: u64) -> Vec<[u64; 4]> {
         .collect()
 }
 
-/// Pushes `recs` through one [`T1Writer`] span over `t1` and returns
-/// `(flushes, buffered)` after the span.
+/// Pushes `rec` through [`T1Writer::push_fixed`] when `fixed`, otherwise
+/// through the runtime-width [`T1Writer::push`].
+///
+/// # Errors
+///
+/// Returns the error the chosen push returns.
+fn push_4(
+    w: &mut T1Writer<'_, '_>,
+    rec: [u64; 4],
+    fixed: bool,
+    sink: &mut impl BlockSink,
+) -> DataFusionResult<()> {
+    if fixed {
+        w.push_fixed(rec, sink)
+    } else {
+        w.push(&rec, sink)
+    }
+}
+
+/// Pushes `recs` through one [`T1Writer`] span over `t1` ([`push_4`] with
+/// `fixed`) and returns `(flushes, buffered)` after the span.
 ///
 /// # Panics
 ///
 /// Panics if any push fails.
-fn push_span(t1: &mut T1<'_>, recs: &[[u64; 4]], sink: &mut VecSink) -> (u64, u64) {
+fn push_span(t1: &mut T1<'_>, recs: &[[u64; 4]], fixed: bool, sink: &mut VecSink) -> (u64, u64) {
     let mut w = t1.writer(None);
-    for rec in recs {
-        w.push(rec, sink).expect("span push");
+    for &rec in recs {
+        push_4(&mut w, rec, fixed, sink).expect("span push");
     }
     (t1.flushes(), t1.buffered)
 }
@@ -1380,31 +1401,38 @@ fn push_span(t1: &mut T1<'_>, recs: &[[u64; 4]], sink: &mut VecSink) -> (u64, u6
 /// every block once and buffers only that record; a span that exactly
 /// refills the pool flushes nothing; the next span's first record then
 /// exhausts the pool and flushes again, so after finish the partition holds
-/// the whole input in order.
+/// the whole input in order, through both the runtime-width and the
+/// fixed-width push.
 #[test]
 fn writer_pool_exhaustion_on_first_and_last_record_flushes_exactly() {
     let desc = RecordDesc::try_new(3, 1, &[], None, false).expect("grouped");
-    let mut storage = vec![0x0000_0001_0000_0001_u64; (64 << 10) / 8];
-    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
-    let geo = t1.geometry();
-    let full = geo.nblocks * geo.block_recs;
-    let recs = one_partition_recs(2 * full as u64 + 1);
-    let mut sink = VecSink::new(4);
-    assert_eq!(push_span(&mut t1, &recs[..=full], &mut sink), (1, 1));
-    assert_eq!(
-        (sink.total_records, sink.flushed_blocks),
-        (full, geo.nblocks)
-    );
-    assert_eq!(
-        push_span(&mut t1, &recs[full + 1..2 * full], &mut sink),
-        (1, full as u64)
-    );
-    assert_eq!(push_span(&mut t1, &recs[2 * full..], &mut sink), (2, 1));
-    assert_eq!(sink.total_records, 2 * full);
-    t1.finish(&mut sink).expect("finish");
-    let part = KeyHash::of(&[7]).partition(u32::from(geo.pbits));
-    assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [part]);
-    assert_eq!(sink.parts[&part].concat(), recs.concat());
+    for fixed in [false, true] {
+        let mut storage = vec![0x0000_0001_0000_0001_u64; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+        let geo = t1.geometry();
+        let full = geo.nblocks * geo.block_recs;
+        let recs = one_partition_recs(2 * full as u64 + 1);
+        let mut sink = VecSink::new(4);
+        assert_eq!(push_span(&mut t1, &recs[..=full], fixed, &mut sink), (1, 1));
+        assert_eq!(
+            (sink.total_records, sink.flushed_blocks),
+            (full, geo.nblocks)
+        );
+        let refill = &recs[full + 1..2 * full];
+        assert_eq!(
+            push_span(&mut t1, refill, fixed, &mut sink),
+            (1, full as u64)
+        );
+        assert_eq!(
+            push_span(&mut t1, &recs[2 * full..], fixed, &mut sink),
+            (2, 1)
+        );
+        assert_eq!(sink.total_records, 2 * full);
+        t1.finish(&mut sink).expect("finish");
+        let part = KeyHash::of(&[7]).partition(u32::from(geo.pbits));
+        assert_eq!(sink.parts.keys().copied().collect::<Vec<_>>(), [part]);
+        assert_eq!(sink.parts[&part].concat(), recs.concat(), "fixed={fixed}");
+    }
 }
 
 /// Sink refusing its `fail_at`-th block (`0`-based) while `armed`.
@@ -1435,9 +1463,22 @@ impl BlockSink for FlakySink {
 
 /// A sink refusal mid-flush and a cancelled retry each leave the refused
 /// record unwritten with every accepted record either delivered or still
-/// buffered; a healed retry then delivers the input exactly once, in order.
+/// buffered; a healed retry then delivers the input exactly once, in order,
+/// through both the runtime-width and the fixed-width push.
 #[test]
 fn writer_sink_refusal_and_cancelled_retry_deliver_exactly_once() {
+    for fixed in [false, true] {
+        assert_refusal_and_cancelled_retry_exactly_once(fixed);
+    }
+}
+
+/// Body of [`writer_sink_refusal_and_cancelled_retry_deliver_exactly_once`]
+/// for one push flavor ([`push_4`] with `fixed`).
+///
+/// # Panics
+///
+/// Panics if delivery is not exactly once and in order.
+fn assert_refusal_and_cancelled_retry_exactly_once(fixed: bool) {
     let desc = RecordDesc::try_new(3, 1, &[], None, false).expect("grouped");
     let mut storage = vec![0_u64; (64 << 10) / 8];
     let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
@@ -1453,7 +1494,7 @@ fn writer_sink_refusal_and_cancelled_retry_deliver_exactly_once() {
     let mut w = t1.writer(None);
     let err = recs
         .iter()
-        .position(|r| w.push(r, &mut sink).is_err())
+        .position(|&r| push_4(&mut w, r, fixed, &mut sink).is_err())
         .expect("refusal");
     assert_eq!(err, full);
     let delivered = (sink.inner.total_records as u64, sink.inner.flushed_blocks);
@@ -1461,18 +1502,138 @@ fn writer_sink_refusal_and_cancelled_retry_deliver_exactly_once() {
     assert_eq!(delivered.0 + t1.buffered, full as u64);
     let cancelled = CancellationToken::new();
     cancelled.cancel();
-    let res = t1.writer(Some(&cancelled)).push(&recs[err], &mut sink);
+    let res = push_4(
+        &mut t1.writer(Some(&cancelled)),
+        recs[err],
+        fixed,
+        &mut sink,
+    );
     assert!(matches!(res, Err(DataFusionError::Execution(_))));
     assert_eq!(sink.inner.total_records as u64 + t1.buffered, full as u64);
     sink.armed = false;
     let mut w = t1.writer(None);
-    for rec in &recs[err..] {
-        w.push(rec, &mut sink).expect("healed retry");
+    for &rec in &recs[err..] {
+        push_4(&mut w, rec, fixed, &mut sink).expect("healed retry");
     }
     t1.flush_and_drain(&mut sink).expect("finish");
     assert_eq!(t1.buffered, 0);
     let part = KeyHash::of(&[7]).partition(u32::from(geo.pbits));
     assert_eq!(sink.inner.parts[&part].concat(), recs.concat());
+}
+
+/// `n` records of `W` words (`W - 1` key words, implicit count last) whose
+/// keys are duplicate-heavy (`unique == false`) or distinct, spread over
+/// every partition.
+fn fixed_width_recs<const W: usize>(n: u64, unique: bool) -> Vec<[u64; W]> {
+    (0..n)
+        .map(|i| {
+            let k = if unique {
+                i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            } else {
+                i % 97
+            };
+            let mut rec = [1; W];
+            for (j, word) in (0_u32..).zip(&mut rec[..W - 1]) {
+                *word = k.rotate_left(7 * j) ^ u64::from(j);
+            }
+            rec
+        })
+        .collect()
+}
+
+/// Pushes `recs` through [`T1Writer::push_fixed`], [`T1Writer::push_lifted`],
+/// and the runtime-width [`T1Writer::push`] over identical `words`-word
+/// storage and `plan`, asserting identical bypass state, flushes, buffered
+/// records, and delivered partition blocks; returns the flush count.
+///
+/// # Panics
+///
+/// Panics if any table fails to open or push, or if the paths disagree.
+fn assert_fixed_matches_push<const W: usize>(plan: T1Plan, words: usize, recs: &[[u64; W]]) -> u64 {
+    let desc = RecordDesc::try_new(W - 1, 1, &[], None, false).expect("desc");
+    assert_eq!(desc.words(), W);
+    let runs = [0, 1, 2].map(|path| {
+        let mut storage = vec![0_u64; words];
+        let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("open");
+        let mut sink = VecSink::new(W);
+        let mut w = t1.writer(None);
+        for rec in recs {
+            match path {
+                0 => w.push(rec, &mut sink),
+                1 => w.push_fixed(*rec, &mut sink),
+                _ => w.push_lifted::<W>(rec, &mut sink),
+            }
+            .expect("push");
+        }
+        let state = (t1.is_bypass(), t1.flushes(), t1.buffered);
+        t1.flush_and_drain(&mut sink).expect("finish");
+        assert_eq!((t1.buffered, t1.len()), (0, 0));
+        (state, sink.parts)
+    });
+    let general = runs[0].clone();
+    assert!(runs.iter().all(|run| *run == general), "W={W}");
+    general.0.1
+}
+
+/// Fixed-width and lifted pushes of widths `2..=8` match the runtime-width
+/// push exactly for duplicate-heavy and unique streams in table mode (with
+/// its adaptive bypass transition) and in declared bypass over a pool small
+/// enough to exhaust repeatedly across partition and block boundaries.
+#[test]
+fn push_fixed_matches_push_for_widths_2_through_8() {
+    fn check<const W: usize>() {
+        let table = T1Plan {
+            pinned_partition_bits: Some(3),
+            groups: 512,
+            ..T1Plan::default()
+        };
+        for unique in [false, true] {
+            let recs = fixed_width_recs::<W>(20_000, unique);
+            assert_fixed_matches_push(table, (256 << 10) / 8, &recs);
+            let flushes = assert_fixed_matches_push(bypass_plan_8_parts(), (64 << 10) / 8, &recs);
+            assert!(flushes > 1, "W={W} unique={unique} exhausts the pool");
+        }
+    }
+    check::<2>();
+    check::<3>();
+    check::<4>();
+    check::<5>();
+    check::<6>();
+    check::<7>();
+    check::<8>();
+}
+
+/// A fixed-width push of the wrong width is refused exactly as the
+/// runtime-width push refuses it, leaving nothing written; a lifted push of a
+/// non-matching or [`UNLIFTED`] width takes the runtime-width path.
+#[test]
+fn push_fixed_wrong_width_falls_back_to_push() {
+    use crate::oracle::engine::t1_batch::UNLIFTED;
+
+    let desc = RecordDesc::try_new(3, 1, &[], None, false).expect("grouped");
+    let mut storage = vec![0_u64; (64 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+    let mut sink = VecSink::new(4);
+    let mut w = t1.writer(None);
+    let fixed = w.push_fixed([1, 2, 1], &mut sink);
+    let general = w.push(&[1, 2, 1], &mut sink);
+    assert!(matches!(fixed, Err(DataFusionError::Plan(_))), "{fixed:?}");
+    assert_eq!(format!("{fixed:?}"), format!("{general:?}"));
+    w.push_lifted::<3>(&[1, 2, 3, 1], &mut sink)
+        .expect("lifted mismatch");
+    w.push_lifted::<UNLIFTED>(&[4, 5, 6, 1], &mut sink)
+        .expect("unlifted");
+    assert_eq!(t1.buffered, 2);
+    t1.flush_and_drain(&mut sink).expect("finish");
+    let mut got = sink
+        .parts
+        .values()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    got.sort_unstable();
+    assert_eq!(got, [1, 1, 1, 2, 3, 4, 5, 6]);
 }
 
 /// Borrowed input window of contiguous `u64` records with optional selection,
@@ -1706,9 +1867,10 @@ fn wide64_desc() -> RecordDesc {
 }
 
 /// Phase storage stays row-derived and capped instead of growing with
-/// fanout: 100M 64-byte rows over 16 workers plan 32 MiB at 9 bits under a
-/// 1 GiB grant, a 16 MiB grant caps storage at its 8 MiB share, and small
-/// inputs keep row-sized storage even under an unlimited grant.
+/// fanout: 100M 64-byte rows over 16 workers plan 32 MiB at 11 bits under a
+/// 1 GiB grant (cut by grant share, not the 32 MiB storage cap), a 16 MiB
+/// grant caps storage at its 8 MiB share, and small inputs keep row-sized
+/// storage even under an unlimited grant.
 ///
 /// # Panics
 ///
@@ -1721,13 +1883,13 @@ fn plan_phase_storage_is_row_derived_and_grant_capped() {
         T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 30, facts).expect("wide");
     assert_eq!(
         (wide.common_pbits, wide.worker_storage_bytes),
-        (9, 32 << 20)
+        (11, 32 << 20)
     );
     let mut storage = vec![0_u64; wide.worker_storage_bytes / 8];
     let geo = T1::try_open(&mut storage, &desc, wide.t1_plan)
         .expect("open")
         .geometry();
-    assert_eq!(geo.parts, 1 << 9);
+    assert_eq!(geo.parts, 1 << 11);
     assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
 
     let tight =
@@ -1740,7 +1902,7 @@ fn plan_phase_storage_is_row_derived_and_grant_capped() {
 
     let narrow = RecordDesc::try_new(4, 4, &[SlotKind::Count], Some(0), false).expect("40B");
     let fits = T1Plan::plan_phase(&narrow, 8_192, 2_048, 4, usize::MAX, facts).expect("fits");
-    assert_eq!(fits.common_pbits, PARTITION_MIN_BITS);
+    assert_eq!(fits.common_pbits, PARTITION_DEFAULT_BITS);
     assert!(fits.worker_storage_bytes < 1 << 20, "{fits:?}");
 }
 
@@ -1792,8 +1954,9 @@ fn plan_phase_page_aligns_half_grant_for_warm_and_cold_leases() {
 
 /// A small worker opening keeps the most partition bits whose chain blocks
 /// still hold [`T1_MIN_BLOCK_RECS`] records: each halving of a 512 KiB
-/// opening drops one bit, one more bit would leave one-record blocks, and a
-/// 1.5 MiB opening keeps the planned 9 bits.
+/// opening drops one bit, one more bit would leave one-record blocks, a
+/// 1.5 MiB opening holds 10 bits, and a 4 MiB opening keeps all 11 planned
+/// bits.
 ///
 /// # Panics
 ///
@@ -1807,7 +1970,8 @@ fn fit_open_bytes_drops_bits_only_to_avoid_one_record_blocks() {
         (32 << 10, 5),
         (128 << 10, 7),
         (512 << 10, 9),
-        (1536 << 10, 9),
+        (1536 << 10, 10),
+        (4 << 20, 11),
     ] {
         let mut fitted = phase;
         fitted.fit_open_bytes(&desc, open);
@@ -2055,4 +2219,60 @@ fn every_record_width_flushes_exactly_once_into_block_store() {
         drop(store);
         assert_eq!(pool.reserved(), 0, "{words}-word store leaked");
     }
+}
+
+/// Verifies `T1Bypass4Writer::append` honors a cancelled token when pool
+/// exhaustion forces a flush, preserving buffered records for retry.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn bypass_4w_append_cancels_on_pool_exhaustion() {
+    let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
+        .expect("4w");
+    let mut storage = vec![0_u64; (64 << 10) / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+    let geo = t1.geometry();
+    let total = (geo.nblocks * geo.block_recs + geo.block_recs + 1) as u64;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let mut sink = VecSink::new(4);
+    let mut expected = Vec::new();
+    let mut refused = None;
+    {
+        let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+        for i in 0..total {
+            let rec = [i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i ^ 0x55, 1, i];
+            if writer.append(rec, &mut sink, Some(&cancel)).is_ok() {
+                expected.push(rec);
+            } else {
+                refused = Some(rec);
+                break;
+            }
+        }
+    }
+    let refused_rec = refused.expect("pool exhaustion must trigger cancelled flush");
+    assert_eq!(
+        sink.total_records as u64 + t1.buffered,
+        expected.len() as u64
+    );
+    {
+        let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
+        writer
+            .append(refused_rec, &mut sink, None)
+            .expect("retry after cancel");
+        expected.push(refused_rec);
+    }
+    t1.finish(&mut sink).expect("finish");
+    let mut emitted: Vec<[u64; 4]> = sink
+        .parts
+        .values()
+        .flatten()
+        .flat_map(|b| b.as_chunks::<4>().0)
+        .copied()
+        .collect();
+    emitted.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(emitted, expected);
 }

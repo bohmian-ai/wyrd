@@ -77,13 +77,6 @@ use super::{EngineAggPlan, arrow_type_for_proj_col};
 /// Minimum `T1` allocation accepted during OOM backoff (`32 KiB`).
 const MIN_T1_STORAGE_BYTES: usize = 32 * 1024;
 
-/// Largest initial `T1` storage an unfiltered worker opens (`1.5 MiB` for
-/// records wider than 48 bytes, else `1 MiB`): its table and partition chains
-/// stay within the core's cache working set.
-const fn t1_open_cap_bytes(rec_bytes: usize) -> usize {
-    if rec_bytes > 48 { 1536 << 10 } else { 1 << 20 }
-}
-
 /// Smallest `T1` storage a worker of `spec` opens, before or after pool
 /// backoff: [`MIN_T1_STORAGE_BYTES`] for a keyless aggregate, `128 KiB` when a
 /// pushed predicate admits a short first batch, else `512 KiB`. The phase's
@@ -761,15 +754,14 @@ impl WorkerLaunchCtx {
     /// ([`EngineWorkerState::admit_tile_scratch`]) upon first non-empty batch,
     /// preserving `t1_plan` partition bits.
     ///
-    /// Initial `T1` storage follows first-batch demand, at most
-    /// [`t1_open_cap_bytes`] and never past `worker_storage_bytes`, so every
-    /// worker touches a cache-sized working set. The phase's partition bits
-    /// were fitted to [`t1_open_floor_bytes`] (raised for wide records) by
-    /// [`T1PhasePlan::fit_open_bytes`]; a refused charge halves the opening
-    /// but never below [`T1PhasePlan::min_open_bytes`], and every candidate,
-    /// initial or backoff, passes through [`T1PhasePlan::admit_open_bytes`],
-    /// so every worker keeps the phase's partition routing with multi-record
-    /// blocks even where a hash-table doubling shrinks the block pool.
+    /// Initial `T1` storage opens at `worker_storage_bytes` for unfiltered or
+    /// large-batch keyed work (matching `distinct_exec` and sizing partition
+    /// blocks to the planned fanout), keeps short filtered batches row-sized,
+    /// and backs off by halving on refusal down to
+    /// [`T1PhasePlan::min_open_bytes`]. Every candidate, initial or backoff,
+    /// passes through [`T1PhasePlan::admit_open_bytes`], so every worker keeps
+    /// the phase's partition routing with multi-record blocks even where a
+    /// hash-table doubling shrinks the block pool.
     ///
     /// # Errors
     ///
@@ -790,9 +782,11 @@ impl WorkerLaunchCtx {
         let target = if matches!(self.spec.layout, KeyLayout::Empty) {
             MIN_T1_STORAGE_BYTES
         } else if self.spec.vortex_source.predicate().is_some() && first_batch_rows <= 4_096 {
-            est_first_batch.clamp(t1_open_floor_bytes(&self.spec), 1 << 20)
+            let max_bytes = self.phase_plan.worker_storage_bytes;
+            let min_bytes = t1_open_floor_bytes(&self.spec).min(max_bytes);
+            est_first_batch.clamp(min_bytes, max_bytes)
         } else {
-            est_first_batch.clamp(512 << 10, t1_open_cap_bytes(rec_bytes))
+            self.phase_plan.worker_storage_bytes
         };
         let floor = self.phase_plan.min_open_bytes.max(MIN_T1_STORAGE_BYTES);
         let admit = |bytes: usize| {

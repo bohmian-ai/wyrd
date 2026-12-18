@@ -197,60 +197,63 @@ fn fl_drain_shape(lay: &EngineCountLayout) -> (bool, bool, bool) {
 
 /// Target writer for direct single-key claim records into `T1`.
 enum FlDrainTarget<'w, 'a> {
-    Bypass4(crate::oracle::engine::t1::T1Bypass4Writer<'w, 'a>),
+    /// Compact `[fp_lo, fp_hi, count, rep]` records, switching to the 4-word
+    /// bypass writer once `T1` enters bypass.
+    Compact(crate::oracle::engine::front_light::CompactCountWriter<'w, 'a>),
+    /// Compact nullable single-key records or general engine rows.
     General(&'w mut crate::oracle::engine::t1::T1<'a>),
 }
 
-impl FlDrainTarget<'_, '_> {
-    /// Emits one resolved `(fp, code, count)` entry into `T1`, transitioning
-    /// immediately from general probing into [`T1Bypass4Writer`] when `T1`
-    /// enters 4-word bypass mode mid-drain; bypass records are written
-    /// straight into their partition slot, never staged or sorted.
+impl<'w, 'a> FlDrainTarget<'w, 'a> {
+    /// Opens the target [`fl_drain_shape`] selects for `t1`'s records.
+    fn open(t1: &'w mut crate::oracle::engine::t1::T1<'a>, is_compact_4w: bool) -> Self {
+        if is_compact_4w {
+            Self::Compact(crate::oracle::engine::front_light::CompactCountWriter::open(t1))
+        } else {
+            Self::General(t1)
+        }
+    }
+
+    /// Emits one resolved `(fp, code, count)` entry into `T1`; compact
+    /// records go through
+    /// [`CompactCountWriter`](crate::oracle::engine::front_light::CompactCountWriter),
+    /// written straight into their partition slot once `T1` is in bypass,
+    /// never staged or sorted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on `T1` push, fold, or sink failure.
     #[inline]
     fn push_entry(
-        slot: &mut Option<Self>,
+        &mut self,
         lay: &EngineCountLayout,
-        (is_compact_4w, is_compact_single, has_nonnull): (bool, bool, bool),
+        (_, is_compact_single, has_nonnull): (bool, bool, bool),
         (part_id, fp, code, count): (u32, [u64; 2], u32, u64),
         store: &mut crate::oracle::engine::block_store::BlockStore,
         #[cfg(test)] obs: &mut (usize, usize, usize),
     ) -> DataFusionResult<()> {
         use crate::oracle::engine::key::CodeRepresentative;
 
-        match slot.as_mut() {
-            Some(Self::Bypass4(writer)) => {
+        let rep_word = CodeRepresentative::new(part_id, code).word();
+        match self {
+            Self::Compact(writer) => {
+                #[cfg(test)]
+                let held = !writer.is_bypass();
+                writer.push([fp[0], fp[1], count, rep_word], store, None)?;
                 #[cfg(test)]
                 {
-                    obs.1 += 1;
+                    obs.0 += usize::from(held);
+                    obs.1 += usize::from(!held);
+                    obs.2 += usize::from(held && writer.is_bypass());
                 }
-                let rep = CodeRepresentative::new(part_id, code).word();
-                writer.append([fp[0], fp[1], count, rep], store)
+                Ok(())
             }
-            Some(Self::General(t1)) => {
+            Self::General(t1) => {
                 #[cfg(test)]
                 {
                     obs.0 += 1;
                 }
-                if is_compact_4w {
-                    let rep_word = CodeRepresentative::new(part_id, code).word();
-                    t1.push(&[fp[0], fp[1], count, rep_word], store)?;
-                    if t1.is_bypass_4w_eligible()
-                        && let Some(Self::General(t1_owned)) = slot.take()
-                    {
-                        *slot = Some(match t1_owned.open_bypass_4w_or_general() {
-                            Ok(writer) => {
-                                #[cfg(test)]
-                                {
-                                    obs.2 += 1;
-                                }
-                                Self::Bypass4(writer)
-                            }
-                            Err(general) => Self::General(general),
-                        });
-                    }
-                    Ok(())
-                } else if is_compact_single {
-                    let rep_word = CodeRepresentative::new(part_id, code).word();
+                if is_compact_single {
                     let rec = if has_nonnull {
                         [fp[0], fp[1], 0, count, rep_word, count, 0b111, 0]
                     } else {
@@ -263,7 +266,6 @@ impl FlDrainTarget<'_, '_> {
                     push_engine_row_rec(lay, &rec, t1, store)
                 }
             }
-            None => Err(DataFusionError::Internal("missing FrontLight drain target".to_owned())),
         }
     }
 }
@@ -564,25 +566,32 @@ impl FrontLightWorkerState<'_> {
         while off < span_len {
             let end = (off + TILE_ROWS).min(span_len);
             let tile_len = end - off;
+            let key_words = self.shared.layout.desc.key_words;
             let tile = prep.decode_tile(off..end, &mut self.lane).map_err(df_vortex_err)?;
-            let Some((len, validity)) = decode_tile_into_u32_buf(tile, &mut self.multi_u32_scratch[0], &mut self.multi_mask_scratch[0])? else {
-                return Ok(false);
-            };
             let mut tile_nulls = 0_u64;
-            let Some((win_len, tile_val, win_dv)) = prepare_single_tile_window(
-                self.shared.layout.desc.key_words,
-                validity,
-                len,
-                (&mut self.multi_u32_scratch[0], &self.multi_mask_scratch[0]),
-                (&dv, &binding),
-                &mut tile_nulls,
-            )? else {
-                self.null_rows = self.null_rows.saturating_add(tile_nulls);
-                off = end;
-                continue;
+            let (codes, tile_val, win_dv) = if let Some((codes, tile_val)) = borrow_single_tile_codes(key_words, tile, &dv) {
+                (codes, tile_val, dv.clone())
+            } else {
+                let Some((len, validity)) = decode_tile_into_u32_buf(tile, &mut self.multi_u32_scratch[0], &mut self.multi_mask_scratch[0])? else {
+                    return Ok(false);
+                };
+                let Some((win_len, tile_val, win_dv)) = prepare_single_tile_window(
+                    key_words,
+                    validity,
+                    len,
+                    (&mut self.multi_u32_scratch[0], &self.multi_mask_scratch[0]),
+                    (&dv, &binding),
+                    &mut tile_nulls,
+                )? else {
+                    self.null_rows = self.null_rows.saturating_add(tile_nulls);
+                    off = end;
+                    continue;
+                };
+                (&self.multi_u32_scratch[0][..win_len], tile_val, win_dv)
             };
+            let win_len = codes.len();
             let kw = [CodeKeyWindow {
-                codes: &self.multi_u32_scratch[0][..win_len], validity: tile_val,
+                codes, validity: tile_val,
                 dict_len, dict_id, dict_validity: win_dv, fingerprints: CodeFingerprints::Binding(Arc::clone(&binding)),
             }];
             let win = CodeWindow { part_id, claim_rows, window_rows: win_len as u64, bounds: 0..win_len, selection: None, keys: &kw };

@@ -6,6 +6,7 @@ use datafusion::error::Result as DataFusionResult;
 
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::t1::T1Writer;
+use crate::oracle::engine::t1_batch::UNLIFTED;
 
 use super::super::extract::{
     ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, RunRiders,
@@ -13,7 +14,9 @@ use super::super::extract::{
 };
 use super::super::plan::GroupColRep;
 use super::super::spec::DistinctValKind;
-use super::{TileIngestSink, flush_carried_pair, fold_adjacent_riders_into_carried};
+use super::{
+    TileIngestSink, flush_carried_pair, flush_carried_pair_as, fold_adjacent_riders_into_carried,
+};
 
 /// Reads canonical `(group, distinct, flags)` words for one integer tile row, zeroing nulls.
 ///
@@ -45,13 +48,28 @@ fn read_grouped_int_keys(
     (g, d, u64::from(!gv) | (u64::from(!dv) << 1))
 }
 
-/// Pushes an all-valid `(group, distinct)` typed slice pair into `t1` with
-/// adjacent duplicate collapse and zero per-row slice enum dispatch, emitting
-/// `[g, d, 0, 1]` for flagged pairs (`pair_rw == 4`) or identity `[g, d, 1]`
-/// pairs (`pair_rw == 3`).
+/// Builds the no-rider pair by value: flagged `[g, d, flags, 1]` for
+/// `W == 4`, identity `[g, d, 1]` for `W == 3` (whose third word, the
+/// sentinel, overwrites `flags`), so [`T1Writer::push_fixed`] stores each
+/// word once into its destination slot.
 ///
-/// `tile_len` rows are read from each slice, and `pair_rw` is the pair
-/// record width the writer's descriptor declares.
+/// # Panics
+///
+/// Panics if `W < 3`.
+#[inline]
+const fn grouped_pair<const W: usize>(g: u64, d: u64, flags: u64) -> [u64; W] {
+    let mut rec = [0; W];
+    (rec[0], rec[1], rec[2]) = (g, d, flags);
+    rec[W - 1] = 1;
+    rec
+}
+
+/// Pushes an all-valid `(group, distinct)` typed slice pair into `t1` as
+/// [`grouped_pair`]`::<W>` records with adjacent duplicate collapse and zero
+/// per-row slice enum dispatch.
+///
+/// `tile_len` rows are read from each slice, and `W` is the pair record
+/// width the writer's descriptor declares.
 ///
 /// # Errors
 ///
@@ -59,16 +77,14 @@ fn read_grouped_int_keys(
 ///
 /// # Panics
 ///
-/// Panics if `tile_len` exceeds either slice or `pair_rw` exceeds `4`.
-fn push_grouped_int_all_valid_slices<G: Copy, D: Copy>(
+/// Panics if `tile_len` exceeds either slice or `W < 3`.
+fn push_grouped_int_all_valid_slices<const W: usize, G: Copy, D: Copy>(
     (g_slice, d_slice, tile_len): (&[G], &[D], usize),
     to_g: impl Fn(G) -> u64,
     to_d: impl Fn(D) -> u64,
-    pair_rw: usize,
     t1: &mut T1Writer<'_, '_>,
     block_store: &mut BlockStore,
 ) -> DataFusionResult<()> {
-    let third = u64::from(pair_rw == 3);
     let mut prev: Option<(u64, u64)> = None;
     for (&gr, &dr) in g_slice[..tile_len].iter().zip(&d_slice[..tile_len]) {
         let g = to_g(gr);
@@ -77,9 +93,53 @@ fn push_grouped_int_all_valid_slices<G: Copy, D: Copy>(
             continue;
         }
         prev = Some((g, d));
-        t1.push(&[g, d, third, 1][..pair_rw], block_store)?;
+        t1.push_fixed(grouped_pair::<W>(g, d, 0), block_store)?;
     }
     Ok(())
+}
+
+/// Pushes one no-rider grouped integer tile into `t1` as
+/// [`grouped_pair`]`::<W>` records with adjacent duplicate collapse: typed
+/// slice loops for all-valid `I32`/`I64` groups over `I64` arguments,
+/// otherwise per-row lane reads with null flags.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) if `t1` insertion fails.
+///
+/// # Panics
+///
+/// Panics if `tile_len` exceeds a lane or `W < 3`.
+fn push_grouped_int_pairs<const W: usize>(
+    group_lane: GroupedIntLane<'_>,
+    distinct_lane: GroupedIntLane<'_>,
+    tile_len: usize,
+    t1: &mut T1Writer<'_, '_>,
+    bs: &mut BlockStore,
+) -> DataFusionResult<()> {
+    let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
+        && matches!(distinct_lane.1, ResolvedValidity::AllValid);
+    let s32 = |v: i32| i64::from(v).cast_unsigned();
+    let s64 = i64::cast_unsigned;
+    match (group_lane.0, distinct_lane.0) {
+        (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
+            push_grouped_int_all_valid_slices::<W, _, _>((g, d, tile_len), s32, s64, t1, bs)
+        }
+        (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
+            push_grouped_int_all_valid_slices::<W, _, _>((g, d, tile_len), s64, s64, t1, bs)
+        }
+        _ => {
+            let mut prev: Option<(u64, u64, u64)> = None;
+            for row in 0..tile_len {
+                let k = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
+                if prev != Some(k) {
+                    prev = Some(k);
+                    t1.push_fixed(grouped_pair::<W>(k.0, k.1, k.2), bs)?;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// One integer lane of the grouped integer distinct tile: values + validity.
@@ -169,37 +229,18 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
         flush_carried_pair(sink, t1)?;
         return Ok(false);
     };
-    let (g_vals, g_val) = group_lane;
-    let (d_vals, d_val) = distinct_lane;
     let pair_desc = &sink.layout.fold.record;
     let pair_rw = pair_desc.words();
     let num_riders = sink.layout.carried_riders().len();
     let key_words = pair_desc.key_words;
     if num_riders == 0 && pair_rw == key_words + 1 && pair_desc.sentinel() == key_words {
         flush_carried_pair(sink, t1)?;
-        let all_valid = matches!(g_val, ResolvedValidity::AllValid)
-            && matches!(d_val, ResolvedValidity::AllValid);
-        let s32 = |v: i32| i64::from(v).cast_unsigned();
-        let s64 = i64::cast_unsigned;
+        // `resolve_grouped_int_lanes` admits only 2- or 3-word keys here.
         let bs = &mut *sink.block_store;
-        match (g_vals, d_vals) {
-            (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
-                push_grouped_int_all_valid_slices((g, d, tile_len), s32, s64, pair_rw, t1, bs)?;
-            }
-            (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
-                push_grouped_int_all_valid_slices((g, d, tile_len), s64, s64, pair_rw, t1, bs)?;
-            }
-            _ => {
-                let mut prev: Option<(u64, u64, u64)> = None;
-                for row in 0..tile_len {
-                    let k = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-                    if prev != Some(k) {
-                        prev = Some(k);
-                        let third = if pair_rw == 3 { 1 } else { k.2 };
-                        t1.push(&[k.0, k.1, third, 1][..pair_rw], bs)?;
-                    }
-                }
-            }
+        if pair_rw == 3 {
+            push_grouped_int_pairs::<3>(group_lane, distinct_lane, tile_len, t1, bs)?;
+        } else {
+            push_grouped_int_pairs::<4>(group_lane, distinct_lane, tile_len, t1, bs)?;
         }
         *sink.input_rows += tile_len;
         *sink.qualifying_rows += tile_len;
@@ -220,7 +261,8 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
 /// carrying the open pair across tile boundaries.
 ///
 /// `tile_len` rows are read from both lanes and `riders`, and
-/// `sink.carried_pair` holds at least one pair record of the layout's width.
+/// `sink.carried_pair` holds at least one pair record of the layout's width;
+/// each closed run's pair goes through [`T1Writer::push_lifted`]`::<W>`.
 ///
 /// # Errors
 ///
@@ -230,7 +272,7 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
 ///
 /// Panics if `tile_len` exceeds a lane or `sink.carried_pair` is shorter
 /// than the pair record.
-fn ingest_grouped_int_runs(
+fn ingest_grouped_int_runs<const W: usize>(
     sink: &mut TileIngestSink<'_>,
     riders: &RunRiders<'_>,
     group_lane: GroupedIntLane<'_>,
@@ -251,7 +293,7 @@ fn ingest_grouped_int_runs(
             end += 1;
         }
         if *sink.carried_key != Some(key) {
-            flush_carried_pair(sink, t1)?;
+            flush_carried_pair_as::<W>(sink, t1)?;
             let carried = &mut sink.carried_pair[..pair_rw];
             carried.fill(0);
             (carried[0], carried[1]) = (key.0, key.1);
@@ -297,7 +339,14 @@ fn ingest_grouped_int_with_riders(
         |pos| resolved.get(pos),
         pair_desc,
     ) {
-        ingest_grouped_int_runs(sink, &runs, group_lane, distinct_lane, tile_len, t1)?;
+        let lanes = (group_lane, distinct_lane);
+        match pair_rw {
+            5 => ingest_grouped_int_runs::<5>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
+            6 => ingest_grouped_int_runs::<6>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
+            7 => ingest_grouped_int_runs::<7>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
+            8 => ingest_grouped_int_runs::<8>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
+            _ => ingest_grouped_int_runs::<UNLIFTED>(sink, &runs, lanes.0, lanes.1, tile_len, t1)?,
+        }
     } else {
         let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
             && matches!(distinct_lane.1, ResolvedValidity::AllValid);

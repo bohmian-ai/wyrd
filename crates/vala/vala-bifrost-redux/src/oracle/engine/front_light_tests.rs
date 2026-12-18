@@ -1309,3 +1309,35 @@ fn bounded_scratch_checkout_trims_oversized_warm_slabs() {
     drop((trimmed, trim_res, depot2));
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Only the single non-nullable `[fp_lo, fp_hi, count, rep]` plan takes the
+/// compact counted writer; nullable, non-null-counting, and multi-key plans
+/// keep opening full records.
+#[test]
+fn compact_counted_plan_is_exactly_the_four_word_count_rep_layout() {
+    let kinds = [SlotKind::Count, SlotKind::MinCode];
+    let compact = RecordDesc::try_new(2, 2, &kinds, Some(0), false).expect("compact desc");
+    let cost = FrontCostFacts::reference();
+    let plan = |desc: &RecordDesc, rep, nonnull, nullable| {
+        FrontPlan::single_str(desc.clone(), 0, rep, nonnull, nullable, 64, cost).expect("plan")
+    };
+    assert!(plan(&compact, Some(1), None, false).is_compact_counted());
+    assert!(
+        !plan(&compact, None, None, false).is_compact_counted(),
+        "no representative slot"
+    );
+    assert!(
+        !single_str_layout().1.is_compact_counted(),
+        "nullable key words"
+    );
+    let with_nonnull = [SlotKind::Count, SlotKind::MinCode, SlotKind::Count];
+    let wide = RecordDesc::try_new(2, 2, &with_nonnull, Some(0), false).expect("wide desc");
+    assert!(
+        !plan(&wide, Some(1), Some(2), false).is_compact_counted(),
+        "non-null count"
+    );
+    let mut storage = vec![0_u64; 4_096];
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let (_, two_key) = open_two_key_front_light(&mut storage, &pool);
+    assert!(!two_key.plan.is_compact_counted(), "multi-key");
+}

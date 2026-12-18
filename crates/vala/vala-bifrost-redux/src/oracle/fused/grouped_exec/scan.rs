@@ -47,6 +47,26 @@ fn prepare_single_tile_window<'a>(
     }
 }
 
+/// Borrows a native `u32` tile's codes and row validity as the window
+/// [`prepare_single_tile_window`] would build from a copy of them: a nullable
+/// (`key_words != 2`) layout keeps both as decoded, and a compact 4-word
+/// layout keeps them only when every row and dictionary entry is valid, so
+/// nothing needs compacting. Any other tile returns `None` and takes the
+/// copying path.
+fn borrow_single_tile_codes<'a>(
+    key_words: usize,
+    tile: crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveTile<'a>,
+    dv: &crate::oracle::engine::front_light::DictEntryValidity,
+) -> Option<(&'a [u32], vortex::encodings::fastlanes::TileValidity<'a>)> {
+    use crate::oracle::engine::front_light::DictEntryValidity;
+    use crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveTile;
+    use vortex::encodings::fastlanes::TileValidity;
+
+    let PreparedPrimitiveTile::U32(t) = tile else { return None };
+    let kept = key_words != 2 || (matches!(t.validity, TileValidity::AllValid) && matches!(dv, DictEntryValidity::AllValid));
+    kept.then_some((t.values, t.validity))
+}
+
 /// Compacts non-null codes in `codes[..len]` in place for 4-word non-nullable
 /// `FrontLight` tiles, accumulating null counts in `null_rows` and returning
 /// the surviving code count. Each row checks row validity first, then the
@@ -1520,7 +1540,7 @@ impl FrontLightWorkerState<'_> {
         })?;
         let shape = fl_drain_shape(&shared.layout);
         let (t1, store, lane, scratch) = (&mut self.t1, &mut self.store, &mut self.lane, &mut self.multi_u32_scratch[0]);
-        let mut target = Some(if shape.0 { t1.open_bypass_4w_or_general().map_or_else(FlDrainTarget::General, FlDrainTarget::Bypass4) } else { FlDrainTarget::General(t1) });
+        let mut target = FlDrainTarget::open(t1, shape.0);
         #[cfg(test)]
         let mut obs = (0_usize, 0_usize, 0_usize);
         let (mut nulls, mut valid, mut off) = (0_u64, 0_u64, start_off);
@@ -1538,7 +1558,7 @@ impl FrontLightWorkerState<'_> {
                     nulls += rows;
                     return Ok(());
                 }
-                FlDrainTarget::push_entry(&mut target, &shared.layout, shape, (part_id, fp, code, rows), store, #[cfg(test)] &mut obs)
+                target.push_entry(&shared.layout, shape, (part_id, fp, code, rows), store, #[cfg(test)] &mut obs)
             })?;
             nulls += tile_nulls as u64;
             off = end;

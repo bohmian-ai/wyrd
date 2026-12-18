@@ -452,6 +452,7 @@ async fn expand_split_or_zoned_morsels(
         sched_res,
         opened_files: Some(opened_files),
         cancel: worker_cancel,
+        granule_morsels: false,
     };
     if let Some((zoned_morsels, zoned_owned_bytes, pre_pruned_granules)) =
         expander.expand(raw_morsels).await?

@@ -529,6 +529,35 @@ async fn write_section_b_flat_fixture(
         .expect("shutdown flat");
 }
 
+/// Returns a `DictLayout` write strategy over `block_rows`-row blocks and
+/// segments that dictionary-encodes string slices of at most `max_rows`
+/// rows, sorting each dictionary's values only when `sort_values`.
+fn dict_layout_strategy(
+    session: &VortexSession,
+    (block_rows, max_rows): (usize, usize),
+    sort_values: bool,
+) -> Arc<dyn vortex::layout::LayoutStrategy> {
+    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+    vortex::file::WriteStrategyBuilder::from_session(session)
+        .with_row_block_size(block_rows)
+        .with_segment_row_multiple(block_rows)
+        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
+        .with_dict_options(DictLayoutOptions {
+            constraints: DictLayoutConstraints {
+                max_bytes: 64 << 20,
+                max_len: 8_192,
+            },
+            probe_len: block_rows,
+            strings_only: true,
+            max_ndv_ratio: Some(0.65),
+            max_rows: Some(max_rows),
+            sort_values,
+        })
+        .build()
+}
+
 /// Writes the 2-file `DictLayout` fixture and 1 flat-encoded file used by
 /// Section B's admission/denial matrix, returning `(expected_all,
 /// expected_non_empty)` distinct counts and the `DictLayout` write strategy.
@@ -542,25 +571,8 @@ async fn write_section_b_matrix_fixtures(
     use object_store::path::Path as ObjPath;
     use vortex::arrow::ArrowSessionExt as _;
     use vortex::io::object_store::ObjectStoreWrite;
-    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
-    let dict_strategy = vortex::file::WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(8_192)
-        .with_segment_row_multiple(8_192)
-        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
-        .with_dict_options(DictLayoutOptions {
-            constraints: DictLayoutConstraints {
-                max_bytes: 64 << 20,
-                max_len: 8_192,
-            },
-            probe_len: 8_192,
-            strings_only: true,
-            max_ndv_ratio: Some(0.65),
-            max_rows: Some(131_072),
-            sort_values: true,
-        })
-        .build();
+    let dict_strategy = dict_layout_strategy(session, (8_192, 131_072), true);
 
     let mut expected_all: HashSet<String> = HashSet::new();
     let mut expected_non_empty: HashSet<String> = HashSet::new();
@@ -884,6 +896,73 @@ async fn section_b_full_dict_domain_admission_and_denial_matrix() {
     assert_eq!(opens_flat, 1);
 }
 
+/// Q05 through the real planner over unsorted per-file dictionaries that
+/// give shared strings different codes, with cross-file duplicates, NULLs,
+/// and empty strings: both files are admitted as full dictionary domains and
+/// the count matches unfused DataFusion. A filter that leaves an entry no
+/// qualifying row references declines the domain path and still matches, so
+/// an unused entry is never counted.
+///
+/// # Errors
+///
+/// Propagates a failed fixture batch, conversion, open, write, or shutdown.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn q05_shuffled_full_dict_domains_match_unfused() -> Result<(), Box<dyn std::error::Error>> {
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjPath;
+    use vortex::arrow::ArrowSessionExt as _;
+    use vortex::io::object_store::ObjectStoreWrite;
+
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![Field::new("phrase", DataType::Utf8, true)]));
+    let vocabs = [["gamma", "", "alpha", "shared"], ["shared", "delta", "", "gamma"]];
+    for (f, vocab) in vocabs.iter().enumerate() {
+        let vals: Vec<Option<&str>> = (0..20_000_usize)
+            .map(|i| (i % 11 != 0).then_some(vocab[(i * 7 + f) % 4]))
+            .collect();
+        let col = Arc::new(StringArray::from(vals)) as ArrayRef;
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![col])?;
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())?;
+        let path = ObjPath::from(format!("q05_shuffled/part-{f}.vortex"));
+        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path).await?;
+        session
+            .write_options()
+            .with_strategy(dict_layout_strategy(&session, (8_192, 131_072), false))
+            .write(&mut writer, arr.to_array_stream())
+            .await?;
+        vortex::io::VortexWrite::shutdown(&mut writer).await?;
+    }
+    for (sql, admitted, distinct) in [
+        ("SELECT COUNT(DISTINCT phrase) FROM t", 2, 5),
+        ("SELECT COUNT(DISTINCT phrase) FROM t WHERE phrase <> 'delta'", 0, 4),
+    ] {
+        let (got, files_admitted, _, _) =
+            run_section_b_query(&store, &session, &schema, "q05_shuffled", sql).await;
+        assert_eq!((got, files_admitted), (distinct, admitted), "{sql}");
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 << 20));
+        let ctx = make_vortex_listing_ctx(
+            Arc::clone(&store),
+            &session,
+            Arc::clone(&schema),
+            "memory://sec-b/",
+            "memory://sec-b/q05_shuffled/",
+            2,
+            Arc::clone(&pool),
+        );
+        assert_sql_parity(&ctx, sql, true).await;
+        assert_eq!(pool.reserved(), 0, "{sql}");
+    }
+    Ok(())
+}
+
 /// Writes an unsorted `DictLayout` file (2,000 distinct 64-byte strings across
 /// 16,384 rows) and returns its [`PartitionedFile`] handle.
 async fn write_section_b_unsorted_dict_file(
@@ -896,25 +975,8 @@ async fn write_section_b_unsorted_dict_file(
     use object_store::path::Path as ObjPath;
     use vortex::arrow::ArrowSessionExt as _;
     use vortex::io::object_store::ObjectStoreWrite;
-    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
-    let dict_strategy = vortex::file::WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(8_192)
-        .with_segment_row_multiple(8_192)
-        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
-        .with_dict_options(DictLayoutOptions {
-            constraints: DictLayoutConstraints {
-                max_bytes: 64 << 20,
-                max_len: 8_192,
-            },
-            probe_len: 8_192,
-            strings_only: true,
-            max_ndv_ratio: Some(0.65),
-            max_rows: Some(65_536),
-            sort_values: false,
-        })
-        .build();
+    let dict_strategy = dict_layout_strategy(session, (8_192, 65_536), false);
     let vals: Vec<Option<String>> = (0..16_384usize)
         .map(|i| Some(format!("payload_entry_{:04}_{:0>44}", i % 2_000, i % 2_000)))
         .collect();
@@ -1102,8 +1164,6 @@ async fn write_coalesce_dict_fixture(
     use vortex::buffer::Buffer;
     use vortex::dtype::FieldNames;
     use vortex::file::WriteOptionsSessionExt as _;
-    use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
-    use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
     let unique_vals: Vec<String> = (0..dict_len)
         .map(|i| format!("user_phrase_{i:04}"))
@@ -1127,22 +1187,7 @@ async fn write_coalesce_dict_fixture(
     .expect("struct")
     .into_array();
 
-    let dict_strategy = vortex::file::WriteStrategyBuilder::from_session(session)
-        .with_row_block_size(4_096)
-        .with_segment_row_multiple(4_096)
-        .with_flat_strategy(Arc::new(FlatLayoutStrategy::default()))
-        .with_dict_options(DictLayoutOptions {
-            constraints: DictLayoutConstraints {
-                max_bytes: 64 << 20,
-                max_len: 8_192,
-            },
-            probe_len: 4_096,
-            strings_only: true,
-            max_ndv_ratio: Some(0.65),
-            max_rows: Some(131_072),
-            sort_values: true,
-        })
-        .build();
+    let dict_strategy = dict_layout_strategy(session, (4_096, 131_072), true);
 
     let mut bytes = Vec::new();
     session

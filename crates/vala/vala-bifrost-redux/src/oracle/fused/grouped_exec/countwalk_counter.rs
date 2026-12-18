@@ -239,13 +239,16 @@ impl LocalCodeCounter {
 /// `GROUP BY host(referer)` inputs, each checked against an exact in-test reference.
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use arrow::array::{Array as _, Float64Array, Int64Array, StringArray};
+    use arrow::array::{Array as _, Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use datafusion::error::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::logical_expr::ColumnarValue;
+    use datafusion::physical_expr::PhysicalExpr;
     use tokio_util::sync::CancellationToken;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
@@ -270,7 +273,21 @@ mod tests {
     /// # Panics
     /// Panics when the fixed in-memory URL or the CountWalk layout fails to build.
     fn q28_shared(pool: &Arc<dyn MemoryPool>, metric: LengthMetric, floor: Option<u64>) -> Arc<CountWalkScanShared> {
-        use datafusion::physical_expr::expressions::Column;
+        let referer: Arc<dyn PhysicalExpr> = Arc::new(datafusion::physical_expr::expressions::Column::new("referer", 0));
+        countwalk_shared(pool, (metric, floor), Some(referer), true)
+    }
+
+    /// Builds worker inputs grouping `referer` by `key_expr` (the column itself when
+    /// `None`), natively host-prefixed when `native_host`, with the Q28 aggregates.
+    ///
+    /// # Panics
+    /// Panics when the fixed in-memory URL or the CountWalk layout fails to build.
+    fn countwalk_shared(
+        pool: &Arc<dyn MemoryPool>,
+        (metric, floor): (LengthMetric, Option<u64>),
+        key_expr: Option<Arc<dyn PhysicalExpr>>,
+        native_host: bool,
+    ) -> Arc<CountWalkScanShared> {
         use datafusion_datasource::file_scan_config::FileScanConfigBuilder;
         let source_field = Arc::new(Field::new("referer", DataType::Utf8, true));
         let table = Arc::new(Schema::new(vec![Arc::clone(&source_field)]));
@@ -282,7 +299,7 @@ mod tests {
         let spec = Arc::new(FusedDictGroupSpec {
             file_scan_config: FileScanConfigBuilder::new(url, Arc::clone(&source) as Arc<_>).build(),
             vortex_source: source, source_scan_col: 0, source_field,
-            key_expr: Some(Arc::new(Column::new("referer", 0))), key_output_type: DataType::Utf8,
+            key_expr, key_output_type: DataType::Utf8,
             aggs: vec![
                 DictGroupAggKind::AvgLengthSameCol { metric },
                 DictGroupAggKind::CountStar,
@@ -292,7 +309,9 @@ mod tests {
         });
         let having = floor.map(|min_count| DictHavingCountFloor { count_agg_idx: 1, min_count });
         let mut lay = EngineCountWalkLayout::try_new(&spec, having, CancellationToken::new()).expect("lay");
-        lay.native_prefix_pattern = Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern { strip_www: true });
+        if native_host {
+            lay.native_prefix_pattern = Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern { strip_www: true });
+        }
         let cw_words = crate::oracle::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
         let count = datafusion::physical_plan::metrics::Count::new;
         Arc::new(CountWalkScanShared {
@@ -368,17 +387,29 @@ mod tests {
         rest.find('/').filter(|&i| i > 0).map_or(s, |i| &rest[..i])
     }
 
-    /// Exact reference over `(dict, codes)` spans: non-NULL groups with byte-length `AVG`
-    /// at or above `floor`, and the source-NULL row count.
+    /// Exact host-keyed reference over `(dict, codes)` spans; see [`reference_by`].
     ///
     /// # Panics
     /// Panics when a code indexes past its dictionary or a group count exceeds `i64`.
     fn reference(spans: &[(&[Option<String>], &[u32])], floor: u64) -> (BTreeMap<Option<String>, GroupRow>, u64) {
+        reference_by(spans, floor, host_key)
+    }
+
+    /// Exact reference over `(dict, codes)` spans grouped by `key`: non-NULL groups with
+    /// byte-length `AVG` at or above `floor`, and the source-NULL row count.
+    ///
+    /// # Panics
+    /// Panics when a code indexes past its dictionary or a group count exceeds `i64`.
+    fn reference_by(
+        spans: &[(&[Option<String>], &[u32])],
+        floor: u64,
+        key: fn(&str) -> &str,
+    ) -> (BTreeMap<Option<String>, GroupRow>, u64) {
         let mut acc: BTreeMap<Option<String>, (u64, u64, Option<String>)> = BTreeMap::new();
         for &(dict, codes) in spans {
             for &code in codes {
                 let v = dict[code as usize].as_deref();
-                let slot = acc.entry(v.map(|s| host_key(s).to_owned())).or_insert((0, 0, None));
+                let slot = acc.entry(v.map(|s| key(s).to_owned())).or_insert((0, 0, None));
                 slot.0 += v.map_or(0, |s| s.len() as u64);
                 slot.1 += 1;
                 if let Some(s) = v.filter(|s| slot.2.as_deref().is_none_or(|m| *s < m)) {
@@ -992,5 +1023,132 @@ mod tests {
         codes.insert(3, entry, &mut cache.budget, &mut inactive);
         assert_eq!(codes.get(3).map(|e| e.rep_code), Some(3));
         assert_eq!(cache.budget.res.reserved(), codes.backing_bytes());
+    }
+
+    /// Host-prefix key expression counting every input row it evaluates.
+    #[derive(Debug)]
+    struct CountingHostExpr(Arc<AtomicUsize>);
+
+    impl PartialEq for CountingHostExpr {
+        fn eq(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+    }
+
+    impl Eq for CountingHostExpr {}
+
+    impl std::hash::Hash for CountingHostExpr {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            std::ptr::hash(Arc::as_ptr(&self.0), state);
+        }
+    }
+
+    impl std::fmt::Display for CountingHostExpr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("counting_host(referer)")
+        }
+    }
+
+    impl PhysicalExpr for CountingHostExpr {
+        fn data_type(&self, _: &Schema) -> datafusion::common::Result<DataType> {
+            Ok(DataType::Utf8)
+        }
+
+        fn nullable(&self, _: &Schema) -> datafusion::common::Result<bool> {
+            Ok(true)
+        }
+
+        /// Maps column 0 through [`host_key`] after counting its rows.
+        ///
+        /// # Errors
+        /// Returns the Arrow cast error when column 0 is not string-castable.
+        fn evaluate(&self, batch: &RecordBatch) -> datafusion::common::Result<ColumnarValue> {
+            self.0.fetch_add(batch.num_rows(), Ordering::Relaxed);
+            let col = arrow::compute::cast(batch.column(0), &DataType::Utf8)?;
+            let strings = col.as_any().downcast_ref::<StringArray>().ok_or_else(|| DataFusionError::Internal("utf8".to_owned()))?;
+            let hosts: StringArray = strings.iter().map(|v| v.map(host_key)).collect();
+            Ok(ColumnarValue::Array(Arc::new(hosts)))
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            Vec::new()
+        }
+
+        fn with_new_children(self: Arc<Self>, _: Vec<Arc<dyn PhysicalExpr>>) -> datafusion::common::Result<Arc<dyn PhysicalExpr>> {
+            Ok(self)
+        }
+
+        fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(self, f)
+        }
+    }
+
+    /// An expression-derived Q28 key is evaluated once per live code at drain, never per
+    /// row and never for dictionary entries no row references: three 1,500-row spans over
+    /// 50 of a 200-entry dictionary's codes (NULL, empty, non-URL, and UTF-8 entries
+    /// included) evaluate exactly 50 values past planning and merge to exact groups.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failed counter or borrowed-bucket flush.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
+    #[test]
+    fn derived_key_expression_evaluates_once_per_live_code() -> datafusion::common::Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+        let evaluated = Arc::new(AtomicUsize::new(0));
+        let expr: Arc<dyn PhysicalExpr> = Arc::new(CountingHostExpr(Arc::clone(&evaluated)));
+        let shared = countwalk_shared(&pool, (LengthMetric::ByteLength, None), Some(expr), false);
+        assert!(shared.layout.native_prefix_pattern.is_none(), "Arrow expression path");
+        let planned = evaluated.load(Ordering::Relaxed);
+        let vals = referer_dict(200, "a");
+        let codes: Vec<u32> = (0..1_500_u32).map(|r| (r * 7 % 50) * 4 + 3).collect();
+        let live = codes.iter().collect::<BTreeSet<_>>().len();
+        assert_eq!(live, 50);
+        let dict = dict_array(&vals);
+        let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
+        let mut w = super::super::tests::open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
+        for _ in 0..3 {
+            consume(&mut w, &dict, &codes);
+        }
+        assert_eq!(evaluated.load(Ordering::Relaxed), planned, "counting evaluates nothing");
+        assert_eq!(w.code_counter.live_len(), live);
+        w.flush_pending_counter()?;
+        assert_eq!(evaluated.load(Ordering::Relaxed) - planned, live, "one evaluation per live code");
+        w.flush_active_borrowed()?;
+        let got = merge_rows(w, &shared, &pool);
+        let span = (&vals[..], &codes[..]);
+        assert_rows(&got, &reference(&[span, span, span], 0));
+        drop(shared);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// A Q27-shaped `GROUP BY referer` (no derived key, byte-length `AVG`) consumes each
+    /// prepared dictionary span straight into CountWalk from fingerprints and byte
+    /// lengths: no row reaches the local code counter, no dictionary string is resolved
+    /// into the arena, and the merged groups stay exact.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
+    #[test]
+    fn q27_prepared_lane_counts_without_string_reconstruction() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+        let shared = countwalk_shared(&pool, (LengthMetric::ByteLength, None), None, false);
+        let (vals, codes) = (referer_dict(300, "a"), scattered_codes(300, 5_000));
+        let dict = dict_array(&vals);
+        let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
+        let mut w = super::super::tests::open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
+        consume(&mut w, &dict, &codes[..2_500]);
+        consume(&mut w, &dict, &codes[2_500..]);
+        assert!(w.code_counter.is_empty(), "the local code counter is bypassed");
+        assert_eq!(w.chunk_scratch.arena_backing_bytes(), 0, "no string resolved");
+        let got = merge_rows(w, &shared, &pool);
+        assert_rows(&got, &reference_by(&[(&vals, &codes)], 0, |s| s));
+        drop(shared);
+        assert_eq!(pool.reserved(), 0);
     }
 }

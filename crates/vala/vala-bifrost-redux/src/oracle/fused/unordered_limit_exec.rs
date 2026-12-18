@@ -339,6 +339,8 @@ struct PhaseBStats {
     phase_b_granules_pruned: AtomicUsize,
     /// Granules the Phase B source's statistics kept for decoding.
     phase_b_granules_matched: AtomicUsize,
+    /// Granules inside morsels the zone walk opened; zero when it declined.
+    zone_granules_scanned: AtomicUsize,
 }
 
 /// RAII guard tracking simultaneous in-flight Phase B workers in tests.

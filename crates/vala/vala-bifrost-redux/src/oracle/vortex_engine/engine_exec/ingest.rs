@@ -68,6 +68,7 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 };
 use crate::oracle::vortex_scan::{LiveScanRangeOpener, PreparedDecodeLane};
 
+use super::resident::{T1StorageGuard, WorkerPartitions};
 use super::tile_ingest::{
     CarryKey, DenseTileBuf, TileCol, TileIngestBuffers, TileSink, decode_run_end_tile,
     push_decoded_tile_fast,
@@ -107,13 +108,15 @@ const MAX_WORKER_RUN_END_CACHE_BYTES: usize = 4 << 20;
 pub(crate) struct EngineIngestOutput {
     /// Compiled engine record and sort descriptors.
     pub(crate) plan: Arc<EngineAggPlan>,
-    /// Per-worker bounded `BlockStore` partition buffers.
-    pub(crate) stores: Vec<crate::oracle::engine::block_store::BlockStore>,
+    /// Per-worker spilled `BlockStore` blocks plus resident `T1` chains and live slots.
+    pub(crate) stores: Vec<WorkerPartitions>,
     /// Per-worker deferred text dictionaries indexed by `(worker_idx, local_part_id)`.
     pub(crate) worker_parts: Vec<Vec<TextPart>>,
     /// Total partition count (`1 << pbits`).
     pub(crate) num_parts: usize,
-    /// Retained `BlockStore` and text arena reservations released on drop.
+    /// Retained text arena reservations plus the charge for these retained
+    /// vectors, released on drop (each worker's store and resident `T1`
+    /// charges live in [`Self::stores`]).
     pub(crate) _reservations: Vec<FusedReservation>,
 }
 
@@ -140,6 +143,9 @@ struct EngineIngestMetrics {
     unread_span_cols: Count,
     run_end_cache_hits: Option<Count>,
     run_end_decodes: Option<Count>,
+    /// Records (chains and live slots) workers left resident in their `T1` for owners to read
+    /// in place (work diagnostics only).
+    t1_resident_records: Option<Count>,
     ingest_ns: Option<Count>,
 }
 
@@ -163,6 +169,9 @@ impl EngineIngestMetrics {
             }),
             run_end_decodes: diag_timings
                 .then(|| MetricBuilder::new(metrics).counter("vortex_engine_run_end_decodes", 0)),
+            t1_resident_records: diag_timings.then(|| {
+                MetricBuilder::new(metrics).counter("vortex_engine_t1_resident_records", 0)
+            }),
             ingest_ns: diag_timings
                 .then(|| MetricBuilder::new(metrics).counter(INGEST_NS_METRIC, 0)),
         }
@@ -172,7 +181,7 @@ impl EngineIngestMetrics {
 /// Per-worker result returned to the Phase-1 coordinator.
 struct WorkerOutput {
     worker_idx: usize,
-    store: Option<crate::oracle::engine::block_store::BlockStore>,
+    store: Option<WorkerPartitions>,
     parts: Vec<TextPart>,
     text_res: FusedReservation,
     segments: usize,
@@ -378,13 +387,7 @@ pub(crate) async fn run_engine_ingest(
         MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / worker_count,
         MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
     };
-    let est_groups = if matches!(spec.layout, KeyLayout::Empty) {
-        1
-    } else if est_rows == 0 {
-        0
-    } else {
-        (est_rows / 4).max(16)
-    };
+    let est_groups = estimate_groups(&spec.layout, est_rows);
     let mut phase_plan = T1Plan::plan_phase(
         &plan.record,
         est_rows,
@@ -434,13 +437,7 @@ pub(crate) async fn run_engine_ingest(
         ));
     }
 
-    Ok(finalize_ingest_outputs(
-        plan,
-        outputs,
-        num_parts,
-        &ingest_metrics,
-        start,
-    ))
+    finalize_ingest_outputs(plan, outputs, num_parts, (&pool, &ingest_metrics), start)
 }
 
 /// Rounds `bytes` down to a whole number of depot regions
@@ -459,6 +456,28 @@ const fn region_floor_bytes(bytes: usize) -> usize {
     } else {
         bytes / REGION_MIN * REGION_MIN
     }
+}
+
+/// Estimates the groups `layout` forms over `est_rows` input rows for `T1`
+/// partition fanout and table sizing.
+///
+/// A keyless aggregate forms one group and unknown rows (`0`) stay unknown.
+/// Otherwise the estimate is a quarter of the rows (at least `16`), capped by
+/// the packed key domain of a string-free fixed layout (`2^total_bits`, plus
+/// the side `NULL` group), so a small-domain key such as an `Int16` never
+/// plans fanout for more groups than it can form.
+pub(super) fn estimate_groups(layout: &KeyLayout, est_rows: u64) -> u64 {
+    let domain = match layout {
+        KeyLayout::Empty => return 1,
+        _ if est_rows == 0 => return 0,
+        KeyLayout::FixedU32(s) | KeyLayout::FixedU64(s) | KeyLayout::FixedU128(s) => 1_u64
+            .checked_shl(u32::from(s.total_bits))
+            .map_or(u64::MAX, |d| {
+                d.saturating_add(u64::from(s.single_col_null_side))
+            }),
+        KeyLayout::FixedPlusStr(_) | KeyLayout::GermanStr(_) | KeyLayout::RowBytes(_) => u64::MAX,
+    };
+    (est_rows / 4).max(16).min(domain)
 }
 
 /// Estimates row count from attached [`VortexAccessPlan`] bounds or file
@@ -517,16 +536,26 @@ async fn collect_workers(
 }
 
 /// Assembles sorted worker stores, deferred text parts, and metrics.
+///
+/// The retained per-worker vectors are admitted against `pool` before they
+/// grow; their charge rides in [`EngineIngestOutput::_reservations`] until
+/// the output drops.
+///
+/// # Errors
+///
+/// Returns the pool's refusal when the retained vectors cannot be admitted.
 fn finalize_ingest_outputs(
     plan: &Arc<EngineAggPlan>,
     workers: Vec<WorkerOutput>,
     num_parts: usize,
-    metrics: &EngineIngestMetrics,
+    (pool, metrics): (&Arc<dyn MemoryPool>, &EngineIngestMetrics),
     start: Option<std::time::Instant>,
-) -> Arc<EngineIngestOutput> {
-    let mut stores = Vec::with_capacity(workers.len());
-    let mut worker_parts = Vec::with_capacity(workers.len());
-    let mut reservations = Vec::with_capacity(workers.len());
+) -> DataFusionResult<Arc<EngineIngestOutput>> {
+    let mut retained = FusedReservation::new("VortexAggregateExec[ingest_output]", pool);
+    let (mut stores, mut worker_parts, mut reservations) = (Vec::new(), Vec::new(), Vec::new());
+    retained.reserve_list(&mut stores, workers.len())?;
+    retained.reserve_list(&mut worker_parts, workers.len())?;
+    retained.reserve_list(&mut reservations, workers.len() + 1)?;
     for w in workers {
         metrics.files_opened.add(w.files_opened);
         metrics.scans_built.add(w.scans_built);
@@ -545,6 +574,9 @@ fn finalize_ingest_outputs(
             counter.add(w.run_end_decodes);
         }
         if let Some(store) = w.store {
+            if let Some(counter) = &metrics.t1_resident_records {
+                counter.add(usize::try_from(store.resident_records()).unwrap_or(usize::MAX));
+            }
             stores.push(store);
         }
         worker_parts.push(w.parts);
@@ -553,13 +585,14 @@ fn finalize_ingest_outputs(
     if let (Some(t0), Some(counter)) = (start, &metrics.ingest_ns) {
         counter.add(usize::try_from(t0.elapsed().as_nanos()).unwrap_or(usize::MAX));
     }
-    Arc::new(EngineIngestOutput {
+    reservations.push(retained);
+    Ok(Arc::new(EngineIngestOutput {
         plan: Arc::clone(plan),
         stores,
         worker_parts,
         num_parts,
         _reservations: reservations,
-    })
+    }))
 }
 
 /// Context passed into each Phase-1 worker task.
@@ -574,27 +607,6 @@ struct WorkerLaunchCtx {
     pool: Arc<dyn MemoryPool>,
     cancel: CancellationToken,
     shared_eval: Arc<SharedDictEvalRegistry>,
-}
-
-/// Guarded `T1` backing storage that parks its buffer in the query pool's
-/// governed [`RegionDepot`] on drop.
-///
-/// The buffer is parked first and `res` releases afterwards, so the query
-/// charge covers the backing until the depot owns it.
-struct T1StorageGuard {
-    buf: Vec<u64>,
-    res: TrackedReservation,
-    region: Arc<RegionDepot>,
-}
-
-impl Drop for T1StorageGuard {
-    fn drop(&mut self) {
-        if !self.buf.is_empty() {
-            self.region
-                .put_initialized_u64_vec(std::mem::take(&mut self.buf));
-        }
-        let _ = self.res.sync_exact(0);
-    }
 }
 
 /// Lazily initialized worker `T1` allocation and backing `BlockStore`.
@@ -837,6 +849,33 @@ impl WorkerLaunchCtx {
         })
     }
 
+    /// Pushes the worker's single open carry record into `T1`, then suspends
+    /// it with its pool chains and live table slots in place beside the
+    /// spilled store, so the owner merge reads both without a drain or spill.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] when the runtime lost its `T1`
+    /// state, and propagates `T1` resume, push, and cancellation errors.
+    fn retain_partitions(
+        &self,
+        mut rt: LazyT1Runtime,
+        worker: &mut EngineWorkerState,
+    ) -> DataFusionResult<WorkerPartitions> {
+        let state = rt
+            .t1_state
+            .take()
+            .ok_or_else(|| DataFusionError::Internal("missing T1 state".to_owned()))?;
+        let mut t1 = T1::resume(&mut rt.t1_buf.buf, &self.plan.record, state)?;
+        if worker.bufs.carry_open {
+            t1.push_cancellable(&worker.bufs.carry_rec, &mut rt.store, Some(&self.cancel))?;
+            worker.bufs.hashes += 1;
+            worker.bufs.carry_open = false;
+        }
+        let state = t1.suspend();
+        Ok(WorkerPartitions::retain(rt.store, rt.t1_buf, state))
+    }
+
     async fn run(&mut self) -> DataFusionResult<WorkerOutput> {
         let (pco_scratch_res, mut worker_ctx, mut worker) = self.open_light_state();
         let mut t1_runtime: Option<LazyT1Runtime> = None;
@@ -912,23 +951,9 @@ impl WorkerLaunchCtx {
         }
         range_opener.release();
 
-        let store = if let Some(mut rt) = t1_runtime {
-            let state = rt
-                .t1_state
-                .take()
-                .ok_or_else(|| DataFusionError::Internal("missing T1 state".to_owned()))?;
-            let mut t1 = T1::resume(&mut rt.t1_buf.buf, &self.plan.record, state)?;
-            if worker.bufs.carry_open {
-                t1.push(&worker.bufs.carry_rec, &mut rt.store)?;
-                worker.bufs.hashes += 1;
-                worker.bufs.carry_open = false;
-            }
-            t1.flush_and_drain_with_cancel(&mut rt.store, &self.cancel)?;
-            drop(rt.t1_buf);
-            Some(rt.store)
-        } else {
-            None
-        };
+        let store = t1_runtime
+            .map(|rt| self.retain_partitions(rt, &mut worker))
+            .transpose()?;
 
         Ok(worker.finish_output(
             self.worker_idx,
@@ -1058,7 +1083,7 @@ impl EngineWorkerState {
     fn finish_output(
         self,
         worker_idx: usize,
-        store: Option<crate::oracle::engine::block_store::BlockStore>,
+        store: Option<WorkerPartitions>,
         scan_stats: (usize, usize, usize),
         worker_ctx: ExecutionCtx,
         pco_scratch_res: Option<MemoryReservation>,
@@ -1386,6 +1411,13 @@ impl EngineWorkerState {
             }
         }
         self.arrow_fallback_spans += 1;
+        tracing::debug!(
+            proj_col,
+            str_key = is_str_key,
+            encoding = cur.encoding_id().as_ref(),
+            dtype = %cur.dtype(),
+            "engine generic decode span: no prepared lane admitted the leaf"
+        );
         let arr =
             vortex_array_to_arrow_admitted(&slice_if_needed(cur)?, (window, &self.pool), ctx)?;
         Ok(SpanCol::Arrow(arr))
@@ -1482,6 +1514,11 @@ impl EngineWorkerState {
             return Ok(span_col);
         }
         self.arrow_fallback_spans += 1;
+        tracing::debug!(
+            proj_col,
+            str_key = is_str_key,
+            "engine generic decode span: no prepared lane admitted the decoded column"
+        );
         let target_dt = arrow_type_for_proj_col(&self.spec, proj_col);
         let arr = vortex_col_to_arrow_slice_admitted(col, &target_dt, (window, &self.pool), ctx)?;
         Ok(SpanCol::Arrow(arr))

@@ -217,16 +217,16 @@ fn assert_tail_split_scheduler_small_tail(source: &Arc<VortexSource>) {
 ///
 /// Panics if any retired span is under-filled or any block capacity differs.
 fn assert_scatter_block_capacities(scatter: &Pass1PrimScatter<i64>, expected_block_elems: usize) {
-    for shard in &scatter.shards {
-        for &span in &shard.full {
+    for (shard, retired) in scatter.shards.iter().zip(&scatter.retired) {
+        for &span in retired {
             assert_eq!(
                 span.len as usize, expected_block_elems,
                 "retired spans must be completely filled before chaining"
             );
         }
-        if shard.cur_len > 0 {
+        if shard.len > 0 {
             assert_eq!(
-                usize::from(shard.cur_cap),
+                usize::from(shard.cap),
                 expected_block_elems,
                 "active tail block must be fixed 32 KiB (4,096 u64s) for 4 partitions"
             );
@@ -261,11 +261,11 @@ async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
     scatter.record_null();
 
     let first_chained_part = scatter
-        .shards
+        .retired
         .iter()
-        .position(|s| !s.full.is_empty())
+        .position(|r| !r.is_empty())
         .expect("24,000 keys across 4 partitions must chain blocks");
-    let first_span = scatter.shards[first_chained_part].full[0];
+    let first_span = scatter.retired[first_chained_part][0];
     let first_block_ptr = scatter.slabs.span_slice(first_span).as_ptr();
     assert_scatter_block_capacities(&scatter, expected_block_elems);
 
@@ -312,7 +312,7 @@ async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
 fn assert_pass1_prim_scatter_oom_settlement() {
     let expected_block_elems = pass1_scatter_block_elems(4);
     let oom_limit =
-        4 * size_of::<Pass1PrimShard>() + 2 * expected_block_elems * size_of::<u64>() + 128;
+        Pass1PrimScatter::<i64>::header_bytes(4) + 2 * expected_block_elems * size_of::<u64>() + 128;
     let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
     let mut oom_scatter = Pass1PrimScatter::<i64>::try_new(
         4,
@@ -682,23 +682,23 @@ fn assert_adaptive_block_turnover(
     let mut actual_blocks = 0usize;
     let mut fixed_4k_blocks = 0usize;
     let mut retired_blocks = 0usize;
-    for shard in &scatter.shards {
-        for &span in &shard.full {
+    for (part, (shard, retired)) in scatter.shards.iter().zip(&scatter.retired).enumerate() {
+        for &span in retired {
             assert_eq!(
                 span.len as usize, expected_elems,
                 "retired block must be completely filled for num_partitions={num_partitions}"
             );
             retired_blocks += 1;
         }
-        if shard.cur_len > 0 {
+        if shard.len > 0 {
             assert_eq!(
-                usize::from(shard.cur_cap),
+                usize::from(shard.cap),
                 expected_elems,
                 "active tail block capacity mismatch for num_partitions={num_partitions}"
             );
         }
-        actual_blocks += shard.full.len() + usize::from(shard.cur_cap > 0);
-        fixed_4k_blocks += shard.total_len().div_ceil(FIXED_4K_ELEMS);
+        actual_blocks += retired.len() + usize::from(shard.cap > 0);
+        fixed_4k_blocks += scatter.partition_len(part).div_ceil(FIXED_4K_ELEMS);
     }
     assert!(
         retired_blocks > 0,
@@ -800,8 +800,8 @@ async fn assert_straddling_duplicate_fills_retired_block() {
     scatter
         .record_run(straddle_key, straddle_key, true)
         .expect("straddling duplicate run");
-    assert_eq!(scatter.shards[0].full.len(), 1);
-    let retired = scatter.shards[0].full[0];
+    assert_eq!(scatter.retired[0].len(), 1);
+    let retired = scatter.retired[0][0];
     let retired_slice = scatter.slabs.span_slice(retired);
     assert_eq!(retired_slice.len(), block_elems);
     assert_eq!(
@@ -810,7 +810,7 @@ async fn assert_straddling_duplicate_fills_retired_block() {
         "first copy of straddling duplicate must fill last slot of retired block"
     );
     assert_eq!(scatter.shard_cur_slice(0), &[straddle_key]);
-    assert_eq!(scatter.shards[0].total_len(), block_elems + 1);
+    assert_eq!(scatter.partition_len(0), block_elems + 1);
 
     let admission_spec =
         default_two_pass_admission_spec(1, 4, 0, SecondaryScalarOrder::Desc { nulls_first: false });
@@ -988,7 +988,7 @@ async fn assert_adaptive_blocks_sql_parity() {
 fn assert_adaptive_blocks_oom_for_partitions(num_partitions: usize) {
     let block_bytes =
         RegionDepot::pooled_vec_capacity_bytes::<u64>(pass1_scatter_block_elems(num_partitions));
-    let oom_limit = num_partitions * size_of::<Pass1PrimShard>() + 2 * block_bytes + 128;
+    let oom_limit = Pass1PrimScatter::<i64>::header_bytes(num_partitions) + 2 * block_bytes + 128;
     let oom_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(oom_limit));
     let mut oom_scatter = Pass1PrimScatter::<i64>::try_new(
         num_partitions,
@@ -1083,7 +1083,8 @@ fn scatter_region_subdivision_and_tight_oom_cleanup() {
     let total_blocks: usize = scatter
         .shards
         .iter()
-        .map(|s| s.full.len() + usize::from(s.cur_cap > 0))
+        .zip(&scatter.retired)
+        .map(|(s, r)| r.len() + usize::from(s.cap > 0))
         .sum();
     assert!(total_blocks >= 8);
     assert!(
@@ -1182,4 +1183,78 @@ fn recycled_t1_storage_stale_data_safety() {
     drop(storage);
     drop(store);
     assert_eq!(pool.reserved(), 0);
+}
+
+/// Verifies the compact 2,048-partition Pass-1 scatter preserves every
+/// scattered copy exactly: duplicate runs that
+/// straddle block and slab boundaries land twice and singletons once in their
+/// own radix partition, every retired block is full, and draining moves every
+/// span into its partition bucket before the pool settles to 0.
+///
+/// # Errors
+///
+/// Propagates a failed scatter init, run count conversion, or recorded run.
+///
+/// # Panics
+///
+/// Panics if a copy is lost, duplicated, or misrouted, or
+/// memory does not settle.
+#[test]
+fn pass1_compact_cursors_preserve_runs_across_blocks_and_slabs(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let parts = 2_048_usize;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let mut scatter = Pass1PrimScatter::<i64>::try_new(
+        parts,
+        8,
+        SecondaryScalarOrder::Asc { nulls_first: false },
+        &pool,
+    )?;
+    let runs = i64::try_from(parts * scatter.block_elems + parts * 64)?;
+    let is_dup = |k: i64| k % 3 == 0;
+    for k in 0..runs {
+        scatter.record_run(k, k.cast_unsigned(), is_dup(k))?;
+    }
+    assert!(scatter.retired.iter().any(|r| !r.is_empty()), "blocks must roll over");
+    assert!(scatter.slabs.slabs.len() > 1, "blocks must span several slabs");
+
+    let mut copies = Vec::new();
+    for (part, (shard, retired)) in scatter.shards.iter().zip(&scatter.retired).enumerate() {
+        let tail = scatter.shard_cur_slice(part);
+        for &span in retired {
+            assert_eq!(span.len as usize, scatter.block_elems, "retired block must be full");
+        }
+        let keys = retired
+            .iter()
+            .flat_map(|&span| scatter.slabs.span_slice(span))
+            .chain(tail);
+        for &raw in keys {
+            assert_eq!(partition_for_raw_key(raw, parts - 1), part, "key misrouted");
+            copies.push(raw);
+        }
+        assert_eq!(usize::from(shard.len), tail.len());
+    }
+    copies.sort_unstable();
+    let mut cursor = copies.iter().copied().peekable();
+    for k in 0..runs {
+        let expected = if is_dup(k) { 2 } else { 1 };
+        for _ in 0..expected {
+            assert_eq!(cursor.next(), Some(k.cast_unsigned()), "missing copy of {k}");
+        }
+    }
+    assert_eq!(cursor.next(), None, "no extra copies");
+
+    let span_counts: Vec<usize> = (0..parts).map(|p| scatter.non_empty_block_count(p)).collect();
+    let lens: Vec<usize> = (0..parts).map(|p| scatter.partition_len(p)).collect();
+    let mut buckets: Vec<Pass1PrimBucket> = (0..parts).map(|_| Pass1PrimBucket::default()).collect();
+    scatter.drain_into_buckets(0, &mut buckets);
+    for (part, bucket) in buckets.iter().enumerate() {
+        assert_eq!(bucket.spans.len(), span_counts[part]);
+        assert_eq!(bucket.total_len, lens[part]);
+        assert_eq!(scatter.partition_len(part), 0, "drain must reset partition {part}");
+    }
+    drop(buckets);
+    drop(scatter);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
 }

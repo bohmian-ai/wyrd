@@ -5,6 +5,7 @@
 //! `FingerprintKeys::process()`) and `vortex_scan/prepared_lanes`.
 
 pub(crate) mod ingest;
+mod resident;
 mod tile_ingest;
 #[cfg(test)]
 pub(crate) use tile_ingest::{reset_typed_avg_tile_rows_for_test, typed_avg_tile_rows_for_test};
@@ -704,9 +705,7 @@ fn execute_partition_merge(
         return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
     }
 
-    let input = CombinedBlockStores {
-        stores: &ingest.stores,
-    };
+    let input = resident::EnginePartitionInput::new(&ingest.stores, &ingest.plan.record, cancel);
     let part_records: usize = parts
         .iter()
         .map(|&p| crate::oracle::engine::owner::PartitionInput::estimated_records(&input, p))
@@ -778,7 +777,7 @@ struct PartitionEmitSpec<'a> {
 fn fold_and_emit_with_recovery(
     label: &'static str,
     owner_plan: &OwnerPlan,
-    input: &CombinedBlockStores<'_>,
+    input: &impl crate::oracle::engine::owner::PartitionInput,
     parts: &[u32],
     emit: &PartitionEmitSpec<'_>,
     decode: &mut KeyDecodeSource<'_>,

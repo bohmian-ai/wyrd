@@ -1650,6 +1650,14 @@ struct RecordWindow<'a> {
     const_key: bool,
 }
 
+impl T1View<'_> {
+    /// Configures deterministic test cancellation on the `n`-th poll (`1`-based)
+    /// inside [`Self::visit_partition`] and [`Self::partition_record_count`].
+    fn set_trip_after_polls(&mut self, n: Option<usize>) {
+        self.view_trip_after_polls = n;
+    }
+}
+
 impl T1<'_> {
     /// Consumes a window of records using run carry (`runs` absent or `> 0`),
     /// constant-key proof (`const_key`), or the straight per-row path (`runs == Some(0)`).
@@ -2275,4 +2283,104 @@ fn bypass_4w_append_cancels_on_pool_exhaustion() {
     emitted.sort_unstable();
     expected.sort_unstable();
     assert_eq!(emitted, expected);
+}
+
+/// Phase fanout follows group cardinality capped at rows on a host with a
+/// 128 KiB partition slice and 32 workers: 100M rows of 25M high-cardinality
+/// 56-byte groups keep the 11-bit ceiling, a 65,536-group key domain over
+/// 15M rows plans only the wide-worker floor instead of 11 bits, unknown
+/// groups fall back to rows, and groups beyond the rows never widen fanout.
+///
+/// # Errors
+///
+/// Propagates a planning or descriptor failure.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn plan_phase_partitions_by_groups_capped_at_rows() -> DataFusionResult<()> {
+    let facts = MachineFacts::with_l2(Some(512 << 10));
+    assert_eq!(facts.partition_slice_bytes, 128 << 10);
+    let bits = |desc: &RecordDesc, rows: u64, groups: u64| {
+        T1Plan::plan_phase(desc, rows, groups, 32, 1 << 30, facts).map(|p| p.common_pbits)
+    };
+    let wide = RecordDesc::try_new(6, 6, &[SlotKind::Count], Some(0), false)?;
+    assert_eq!(bits(&wide, 100_000_000, 25_000_000)?, PARTITION_MAX_BITS);
+
+    let narrow = count_desc();
+    assert_eq!(bits(&narrow, 15_000_000, 15_000_000)?, PARTITION_MAX_BITS);
+    assert_eq!(bits(&narrow, 15_000_000, 0)?, PARTITION_MAX_BITS);
+    assert_eq!(bits(&narrow, 15_000_000, 65_536)?, PARTITION_WIDE_MIN_BITS);
+    assert_eq!(
+        bits(&narrow, 1_000_000, 1 << 40)?,
+        bits(&narrow, 1_000_000, 1_000_000)?
+    );
+    let unknown = T1Plan::plan_phase(&narrow, 0, 65_536, 32, 1 << 30, facts)?;
+    assert_eq!(unknown.t1_plan.partition_bits, None);
+    Ok(())
+}
+
+/// A suspended `T1` holding evicted chain records and live table slots is
+/// read exactly in place: per partition, [`T1View::chain_records`] counts
+/// only the chain, the view visits every chain record plus each live slot
+/// once (totals equal `buffered + len`, no relisted slot), after the
+/// table drains into its chains both counts agree, and a cancelled chain
+/// count fails.
+///
+/// # Errors
+///
+/// Propagates an opening, pushing, draining, view, or unexpected
+/// chain-count failure.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn view_counts_chains_and_live_slots_once_in_place() -> DataFusionResult<()> {
+    let desc = count_desc();
+    let mut storage = vec![0_u64; (256 << 10) / 8];
+    let plan = T1Plan {
+        partition_bits: Some(4),
+        groups: 1,
+        table_request_override: Some(1_024 * desc.bytes()),
+        ..T1Plan::default()
+    };
+    let mut t1 = T1::try_open(&mut storage, &desc, plan)?;
+    let mut sink = VecSink::new(2);
+    for i in 0..9_000_u64 {
+        let k = (i / 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        t1.push(&[k, 1], &mut sink)?;
+    }
+    let cancel = CancellationToken::new();
+    let parts = 0..16_u32;
+    let state = t1.suspend();
+    assert!(state.buffered > 0 && state.len > 0, "chains and live slots");
+    let view = T1View::from_state(&storage, &desc, &state)?;
+    let (mut chains, mut all) = (0_usize, 0_usize);
+    for p in parts.clone() {
+        let total = view.partition_record_count(p, &cancel)?;
+        assert!(view.chain_records(p, &cancel)? <= total);
+        chains += view.chain_records(p, &cancel)?;
+        all += total;
+    }
+    assert_eq!(view.chain_records(16, &cancel)?, 0);
+    assert_eq!(chains as u64, state.buffered);
+    assert_eq!(all, state.len + chains);
+
+    let mut t1 = T1::resume(&mut storage, &desc, state)?;
+    t1.drain_all(&mut sink, None)?;
+    let drained = t1.suspend();
+    assert_eq!(drained.len, 0);
+    let view = T1View::from_state(&storage, &desc, &drained)?;
+    for p in parts {
+        let total = view.partition_record_count(p, &cancel)?;
+        assert_eq!(view.chain_records(p, &cancel)?, total, "partition {p}");
+    }
+    cancel.cancel();
+    assert!(
+        view.chain_records(0, &cancel).is_err(),
+        "link walk polls cancel"
+    );
+    Ok(())
 }

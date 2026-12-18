@@ -116,6 +116,35 @@ impl SlotKind {
         }
     }
 
+    /// Returns whether an owner must fold a partition's partials of this
+    /// slot oldest first: only a kind whose merge keeps the later of equal
+    /// members, or whose merge raises in input order, needs it. No kind here
+    /// does (floating sums and averages fold in either order, extremes keep
+    /// one bit-identical member), so every layout reads resident records
+    /// first. The exhaustive match makes each new kind choose.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn folds_oldest_first(self) -> bool {
+        match self {
+            Self::Count
+            | Self::SumI64
+            | Self::SumU64
+            | Self::SumF32
+            | Self::SumF64
+            | Self::MinI64
+            | Self::MaxI64
+            | Self::MinU64
+            | Self::MaxU64
+            | Self::MinF64
+            | Self::MaxF64
+            | Self::MinCode
+            | Self::MaxCode
+            | Self::AvgF64 => false,
+            #[cfg(test)]
+            Self::SumI128 | Self::BitAnd => false,
+        }
+    }
+
     /// Returns whether merging this slot can raise floating-point overflow or
     /// exceeds the compact dense rider fold encoding.
     #[inline]

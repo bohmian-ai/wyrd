@@ -1047,6 +1047,7 @@ async fn expand_unfiltered_prescan_morsels(
         sched_res: &mut sched_res,
         opened_files: None,
         cancel: &cancel,
+        granule_morsels: false,
     }
     .expand(raw_morsels)
     .await
@@ -1309,6 +1310,7 @@ async fn assert_filtered_waves_direct_expansion(
         sched_res: &mut sched_res,
         opened_files: None,
         cancel: &cancel,
+        granule_morsels: false,
     }
     .expand(raw_morsels)
     .await

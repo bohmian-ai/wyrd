@@ -1341,3 +1341,469 @@ fn compact_counted_plan_is_exactly_the_four_word_count_rep_layout() {
     let (_, two_key) = open_two_key_front_light(&mut storage, &pool);
     assert!(!two_key.plan.is_compact_counted(), "multi-key");
 }
+
+/// One single-key window fed to [`run_light_walks`].
+struct LightWalk<'a> {
+    part_id: u32,
+    dict_len: usize,
+    fingerprints: CodeFingerprints,
+    codes: &'a [u32],
+    validity: TileValidity<'a>,
+    bounds: std::ops::Range<usize>,
+    selection: Option<&'a [u32]>,
+}
+
+impl<'a> LightWalk<'a> {
+    /// Builds a row-valid, selection-free window over `bounds` of `codes`
+    /// backed by the production `binding`.
+    fn binding(
+        binding: &Arc<PreparedDictBinding>,
+        codes: &'a [u32],
+        bounds: std::ops::Range<usize>,
+    ) -> Self {
+        Self {
+            part_id: 0,
+            dict_len: binding.dict_len(),
+            fingerprints: CodeFingerprints::Binding(Arc::clone(binding)),
+            codes,
+            validity: TileValidity::AllValid,
+            bounds,
+            selection: None,
+        }
+    }
+}
+
+/// Folded `[fp_lo, fp_hi, null_flag] -> (count, rep)` groups.
+type FoldedGroups = BTreeMap<[u64; 3], (u64, CodeRepresentative)>;
+
+/// Pre-flush 4-way counters `[code][row & 3]` and row-`NULL` count of a bound part.
+type PreFlushLanes = (Vec<[u32; 4]>, u64);
+
+/// Reads `fl`'s bound 4-way part's lane counters before flush; `None` when no
+/// part is bound or it counts one-way.
+fn pre_flush_lanes(fl: &mut FrontLight<'_>) -> Option<PreFlushLanes> {
+    let bound = fl.bound.as_ref().filter(|b| b.four_way)?;
+    let (dict_len, nulls) = (bound.product, bound.null_count);
+    let words = fl.storage.words();
+    let lanes = (0..dict_len)
+        .map(|code| std::array::from_fn(|lane| T1::read_u32(words, 0, lane * dict_len + code)))
+        .collect();
+    Some((lanes, nulls))
+}
+
+/// Feeds `walks` through one single-key `FrontLight` over `(desc, plan)` (one
+/// bound part per `part_id`), runs `before_flush` on it, then flushes it into
+/// a fresh store, returning the last part's pre-flush lanes (`None` unless
+/// every window counted 4-way) and the store.
+///
+/// # Errors
+///
+/// Propagates `consume`, `finish`, or `T1` errors (cancellation, invalid
+/// codes, unexpected `NULL`).
+///
+/// # Panics
+///
+/// Panics if a window is declined instead of consumed.
+fn flush_light_walks(
+    walks: Vec<LightWalk<'_>>,
+    (desc, plan): (&RecordDesc, FrontPlan),
+    before_flush: impl FnOnce(&mut FrontLight<'_>),
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(Option<PreFlushLanes>, BlockStore), DataFusionError> {
+    let mut t1_buf = vec![0_u64; 16_384];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, desc, pool);
+    let mut storage = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut storage, plan)?;
+    let mut lanes = None;
+    let mut four_way = true;
+    for walk in walks {
+        let kw = CodeKeyWindow {
+            codes: walk.codes,
+            validity: walk.validity,
+            dict_len: walk.dict_len,
+            dict_id: u64::from(walk.part_id) + 1,
+            dict_validity: DictEntryValidity::AllValid,
+            fingerprints: walk.fingerprints,
+        };
+        let rows = walk.selection.map_or(walk.bounds.len(), <[u32]>::len);
+        let win = CodeWindow {
+            part_id: walk.part_id,
+            claim_rows: 4_096,
+            window_rows: rows as u64,
+            bounds: walk.bounds,
+            selection: walk.selection,
+            keys: std::slice::from_ref(&kw),
+        };
+        assert_eq!(
+            fl.consume(win, &mut t1, &mut store)?,
+            FrontDecision::Consumed
+        );
+        lanes = pre_flush_lanes(&mut fl);
+        four_way &= lanes.is_some();
+    }
+    before_flush(&mut fl);
+    fl.finish(&mut t1, &mut store)?;
+    t1.finish(&mut store)?;
+    Ok((lanes.filter(|_| four_way), store))
+}
+
+/// Runs `walks` through the nullable single-key layout and folds the groups.
+///
+/// # Errors
+///
+/// Propagates [`flush_light_walks`] errors.
+///
+/// # Panics
+///
+/// Panics if a window is declined or the store fails to fold.
+fn run_light_walks(
+    walks: Vec<LightWalk<'_>>,
+    cancel: Option<CancellationToken>,
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(Option<PreFlushLanes>, FoldedGroups), DataFusionError> {
+    let (desc, plan) = single_str_layout();
+    let (lanes, store) = flush_light_walks(walks, (&desc, plan.with_cancel(cancel)), |_| {}, pool)?;
+    Ok((lanes, fold_single_partition(&desc, &store, pool)))
+}
+
+/// Builds a production [`PreparedDictBinding`] over nullable string `entries`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if the binding fails to build.
+fn nullable_binding(entries: &[Option<&str>]) -> Result<Arc<PreparedDictBinding>, DataFusionError> {
+    let mut ctx = oracle_vortex_session().create_execution_ctx();
+    let values =
+        vortex::array::arrays::VarBinViewArray::from_iter_nullable_str(entries.iter().copied())
+            .into_array();
+    let opts = PreparedDictOptions::new(FingerprintKeys::process(), true, false, false);
+    Ok(Arc::new(PreparedDictBinding::from_values_array(
+        &values, opts, &mut ctx,
+    )?))
+}
+
+/// Row-at-a-time oracle: counts each kept row's complete key image, folding
+/// null dictionary entries into the `[0, 0, 1]` group.
+///
+/// # Panics
+///
+/// Panics if a row indexes past `codes`.
+fn oracle_counts(
+    binding: &PreparedDictBinding,
+    codes: &[u32],
+    rows: impl Iterator<Item = usize>,
+) -> BTreeMap<[u64; 3], u64> {
+    let mut out = BTreeMap::new();
+    for row in rows {
+        let key = binding
+            .fingerprint(codes[row])
+            .map_or([0, 0, 1], |fp| [fp[0], fp[1], 0]);
+        *out.entry(key).or_insert(0) += 1;
+    }
+    out
+}
+
+/// Drops representatives so folded groups compare against [`oracle_counts`].
+fn counts_only(groups: &FoldedGroups) -> BTreeMap<[u64; 3], u64> {
+    groups.iter().map(|(k, v)| (*k, v.0)).collect()
+}
+
+/// Eight-entry nullable dictionary with an empty string and two `NULL`s.
+const NULLABLE_ENTRIES: [Option<&str>; 8] = [
+    Some("a"),
+    None,
+    Some("c"),
+    Some(""),
+    Some("e"),
+    None,
+    Some("g"),
+    Some("h"),
+];
+
+/// A production binding runs the unchecked 4-way loop over an unaligned
+/// start and tails of 1, 2, and 3 rows: before flush every row sits in lane
+/// `row & 3` of its code, null dictionary entries included, with no row
+/// `NULL`s, while the checked loop (forced by an all-true row mask) routes
+/// those rows to the `NULL` count instead. Both fold null entries into the
+/// `NULL` group and match a row-at-a-time oracle.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if fixture setup fails.
+#[test]
+fn production_binding_four_way_matches_checked_path_and_oracle() -> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let binding = nullable_binding(&NULLABLE_ENTRIES)?;
+    let codes: Vec<u32> = (0..203_u32).map(|i| (i * 5 + i / 7) % 8).collect();
+    let all_true = vec![true; codes.len()];
+    let windows = [1..54, 54..108, 108..203];
+    let fast_walks = windows
+        .iter()
+        .map(|w| LightWalk::binding(&binding, &codes, w.clone()))
+        .collect();
+    let checked_walks = windows
+        .iter()
+        .map(|w| LightWalk {
+            validity: TileValidity::Mask(&all_true),
+            ..LightWalk::binding(&binding, &codes, w.clone())
+        })
+        .collect();
+    let (fast_lanes, fast) = run_light_walks(fast_walks, None, &pool)?;
+    let (checked_lanes, checked) = run_light_walks(checked_walks, None, &pool)?;
+    let nulls = (1..203).filter(|&r| matches!(codes[r], 1 | 5)).count() as u64;
+    assert!(nulls > 0);
+    let mut want = vec![[0_u32; 4]; NULLABLE_ENTRIES.len()];
+    for row in 1..203 {
+        want[codes[row] as usize][row & 3] += 1;
+    }
+    let Some(fast_lanes) = fast_lanes else {
+        panic!("fast run counts 4-way");
+    };
+    assert_eq!(fast_lanes, (want.clone(), 0), "unchecked loop lanes");
+    for null_code in [1, 5] {
+        want[null_code] = [0; 4];
+    }
+    let Some(checked_lanes) = checked_lanes else {
+        panic!("checked run counts 4-way");
+    };
+    assert_eq!(checked_lanes, (want, nulls), "checked loop lanes");
+    assert_eq!(fast, checked);
+    let oracle = oracle_counts(&binding, &codes, 1..203);
+    assert_eq!(counts_only(&fast), oracle);
+    assert_eq!(oracle.get(&[0, 0, 1]), Some(&nulls));
+    assert_eq!(fast.values().map(|v| v.0).sum::<u64>(), 202);
+    Ok(())
+}
+
+/// Selection masks and row masks over a production binding take the checked
+/// 4-way loop and match the row-at-a-time oracle over exactly the kept rows.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if fixture setup fails.
+#[test]
+fn production_binding_selection_and_row_mask_match_oracle() -> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let binding = nullable_binding(&NULLABLE_ENTRIES)?;
+    let codes: Vec<u32> = (0..150_u32).map(|i| (i * 3 + 1) % 8).collect();
+    let valids: Vec<bool> = (0..150).map(|i| i % 11 != 4).collect();
+    let selection: Vec<u32> = (0..150_u32).filter(|i| i % 3 != 1).collect();
+    let selected = LightWalk {
+        selection: Some(&selection),
+        ..LightWalk::binding(&binding, &codes, 0..150)
+    };
+    let (lanes, sel_out) = run_light_walks(vec![selected], None, &pool)?;
+    assert!(lanes.is_some());
+    let sel_rows = selection.iter().map(|&r| r as usize);
+    assert_eq!(
+        counts_only(&sel_out),
+        oracle_counts(&binding, &codes, sel_rows)
+    );
+
+    let masked = LightWalk {
+        validity: TileValidity::Mask(&valids),
+        ..LightWalk::binding(&binding, &codes, 3..150)
+    };
+    let (_, mask_out) = run_light_walks(vec![masked], None, &pool)?;
+    let mut oracle = oracle_counts(&binding, &codes, (3..150).filter(|&r| valids[r]));
+    let row_nulls = (3..150).filter(|&r| !valids[r]).count() as u64;
+    *oracle.entry([0, 0, 1]).or_insert(0) += row_nulls;
+    assert_eq!(counts_only(&mask_out), oracle);
+    Ok(())
+}
+
+/// The unchecked 4-way loop rejects an out-of-range code in a full chunk and
+/// in a tail, and a cancelled query stops before counting.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if fixture setup fails.
+#[test]
+fn production_binding_four_way_rejects_invalid_codes_and_cancellation()
+-> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let binding = nullable_binding(&NULLABLE_ENTRIES)?;
+    for bad_row in [6_usize, 41] {
+        let mut codes: Vec<u32> = (0..42_u32).map(|i| i % 8).collect();
+        codes[bad_row] = 8;
+        let walk = LightWalk::binding(&binding, &codes, 0..42);
+        let err = run_light_walks(vec![walk], None, &pool).expect_err("invalid code");
+        assert!(
+            matches!(&err, DataFusionError::Execution(m) if m.contains("dict_len 8")),
+            "row {bad_row}: {err}"
+        );
+    }
+    let codes: Vec<u32> = (0..64_u32).map(|i| i % 8).collect();
+    let token = CancellationToken::new();
+    token.cancel();
+    let walk = LightWalk::binding(&binding, &codes, 0..64);
+    assert!(run_light_walks(vec![walk], Some(token), &pool).is_err());
+    Ok(())
+}
+
+/// A query cancelled after every window counted fails at flush instead of
+/// emitting partial groups.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if fixture setup fails.
+#[test]
+fn production_binding_cancellation_after_accumulation_fails_flush() -> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let binding = nullable_binding(&NULLABLE_ENTRIES)?;
+    let codes: Vec<u32> = (0..64_u32).map(|i| i % 8).collect();
+    let token = CancellationToken::new();
+    let (desc, plan) = single_str_layout();
+    let walk = LightWalk::binding(&binding, &codes, 0..64);
+    let cancel_after_counting = |fl: &mut FrontLight<'_>| {
+        let counted = pre_flush_lanes(fl).map(|(l, _)| l.iter().flatten().sum::<u32>());
+        assert_eq!(counted, Some(64), "every row counted before cancellation");
+        token.cancel();
+    };
+    let layout = (&desc, plan.with_cancel(Some(token.clone())));
+    let Err(err) = flush_light_walks(vec![walk], layout, cancel_after_counting, &pool) else {
+        panic!("cancelled flush succeeded");
+    };
+    assert!(
+        matches!(&err, DataFusionError::Execution(m) if m.contains("cancelled")),
+        "{err}"
+    );
+    Ok(())
+}
+
+/// A non-nullable compact key whose dictionary holds a `NULL` entry fails at
+/// flush with the unexpected-`NULL` error instead of emitting a `NULL` group,
+/// while the same dictionary flushes when no row references a `NULL` entry.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if fixture setup fails.
+#[test]
+fn non_nullable_compact_key_rejects_null_dictionary_entry() -> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let binding = nullable_binding(&NULLABLE_ENTRIES)?;
+    let kinds = [SlotKind::Count, SlotKind::MinCode];
+    let desc = RecordDesc::try_new(2, 2, &kinds, Some(0), false)?;
+    let cost = FrontCostFacts::reference();
+    let plan = FrontPlan::single_str(desc.clone(), 0, Some(1), None, false, 4_096, cost);
+    let plan = plan?;
+    assert!(plan.is_compact_counted());
+    let with_null: Vec<u32> = (0..64_u32).map(|i| i % 8).collect();
+    let walk = LightWalk::binding(&binding, &with_null, 0..64);
+    let Err(err) = flush_light_walks(vec![walk], (&desc, plan.clone()), |_| {}, &pool) else {
+        panic!("NULL entry on a non-nullable key flushed");
+    };
+    assert!(
+        matches!(&err, DataFusionError::Execution(m) if m.contains("unexpected NULL")),
+        "{err}"
+    );
+    let no_null: Vec<u32> = (0..64_u32)
+        .map(|i| [0, 2, 3, 4, 6, 7][i as usize % 6])
+        .collect();
+    let walk = LightWalk::binding(&binding, &no_null, 0..64);
+    let (_, store) = flush_light_walks(vec![walk], (&desc, plan), |_| {}, &pool)?;
+    assert_eq!(store.total_records(), 6);
+    Ok(())
+}
+
+/// Two files whose dictionaries assign the same strings different codes merge
+/// each string into one group with the combined count.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if fixture setup fails.
+#[test]
+fn cross_file_dictionaries_with_different_codes_merge_identical_strings()
+-> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let file0 = nullable_binding(&[Some("x"), Some("y"), Some("z")])?;
+    let file1 = nullable_binding(&[Some("z"), None, Some("x"), Some("y")])?;
+    let codes0: Vec<u32> = (0..30_u32).map(|i| i % 3).collect();
+    let codes1: Vec<u32> = (0..41_u32).map(|i| i % 4).collect();
+    let walks = vec![
+        LightWalk::binding(&file0, &codes0, 0..30),
+        LightWalk {
+            part_id: 1,
+            ..LightWalk::binding(&file1, &codes1, 0..41)
+        },
+    ];
+    let (lanes, out) = run_light_walks(walks, None, &pool)?;
+    assert!(lanes.is_some());
+    let key = |b: &PreparedDictBinding, code| {
+        b.fingerprint(code).map_or_else(
+            || panic!("code {code} is a valid entry"),
+            |f| [f[0], f[1], 0],
+        )
+    };
+    let (x, y, z) = (key(&file0, 0), key(&file0, 1), key(&file0, 2));
+    assert_eq!((key(&file1, 2), key(&file1, 3), key(&file1, 0)), (x, y, z));
+    assert_eq!(out.len(), 4, "x, y, z, and NULL");
+    assert_eq!(out.get(&x), Some(&(10 + 10, CodeRepresentative::new(0, 0))));
+    assert_eq!(out.get(&y).map(|v| v.0), Some(10 + 10));
+    assert_eq!(out.get(&z).map(|v| v.0), Some(10 + 11));
+    assert_eq!(out.get(&[0, 0, 1]).map(|v| v.0), Some(10));
+    Ok(())
+}
+
+/// Fingerprints that collide in their low 64 bits stay distinct groups
+/// because the flush emits the complete 128-bit identity.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if fixture setup fails.
+#[test]
+fn forced_low_word_collisions_keep_distinct_complete_keys() -> Result<(), DataFusionError> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let fps: Arc<[[u64; 2]]> = Arc::from(vec![[7, 1], [7, 2], [7, 3], [8, 1]]);
+    let codes: Vec<u32> = (0..37_u32).map(|i| i % 4).collect();
+    let walk = LightWalk {
+        part_id: 0,
+        dict_len: 4,
+        fingerprints: CodeFingerprints::ArcSlice(Arc::clone(&fps)),
+        codes: &codes,
+        validity: TileValidity::AllValid,
+        bounds: 0..37,
+        selection: None,
+    };
+    let (lanes, out) = run_light_walks(vec![walk], None, &pool)?;
+    assert!(lanes.is_some());
+    let counts = counts_only(&out);
+    let expected: BTreeMap<[u64; 3], u64> = [
+        ([7, 1, 0], 10),
+        ([7, 2, 0], 9),
+        ([7, 3, 0], 9),
+        ([8, 1, 0], 9),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(counts, expected);
+    Ok(())
+}

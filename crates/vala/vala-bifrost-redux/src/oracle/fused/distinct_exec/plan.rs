@@ -1572,19 +1572,11 @@ impl GroupRiderTable {
             valid_mask |= 1_u64 << rider.valid_bit;
         }
         let mut offs = [0_u32; TILE_ROWS];
-        for (row, off) in offs[..tile_len].iter_mut().enumerate() {
-            let ri = i64::from_ne_bytes(read_int_slice_word(group, row).to_ne_bytes())
-                .wrapping_sub(*lo)
-                .cast_unsigned();
-            match usize::try_from(ri).ok().filter(|&ri| ri < *span) {
-                Some(ri) => match u32::try_from(ri * rw) {
-                    Ok(o) => *off = o,
-                    Err(_) => return false,
-                },
-                None => return false,
-            }
+        let offs = &mut offs[..tile_len];
+        if !dense_group_offsets(group, *lo, *span, rw, offs) {
+            return false;
         }
-        let offs = &offs[..tile_len];
+        let offs = &*offs;
         for (row, &off) in offs.iter().enumerate() {
             let rec = &mut slots[off as usize..off as usize + rw];
             if rec[sentinel] == 0 {
@@ -1804,6 +1796,66 @@ impl<'a> DenseTypedFold<'a> {
             ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => {}
         }
     }
+}
+
+/// Writes each row's dense record offset `(key - lo) * rw` into `offs`,
+/// dispatching the group lane type once per tile, and returns `false` when
+/// a key falls outside `lo..lo + span`, an offset overflows `u32`, or the
+/// lane is a float lane. Keys are the lane's canonical words reinterpreted
+/// as `i64`, matching [`read_int_slice_word`].
+///
+/// # Panics
+///
+/// Panics if `group` holds fewer rows than `offs`.
+fn dense_group_offsets(
+    group: ResolvedNumSlice<'_>,
+    lo: i64,
+    span: usize,
+    rw: usize,
+    offs: &mut [u32],
+) -> bool {
+    let at = |key: i64| {
+        usize::try_from(key.wrapping_sub(lo).cast_unsigned())
+            .ok()
+            .filter(|&ri| ri < span)
+            .and_then(|ri| u32::try_from(ri * rw).ok())
+    };
+    match group {
+        ResolvedNumSlice::I8(v) => fill_dense_offsets(v, i64::from, at, offs),
+        ResolvedNumSlice::I16(v) => fill_dense_offsets(v, i64::from, at, offs),
+        ResolvedNumSlice::I32(v) => fill_dense_offsets(v, i64::from, at, offs),
+        ResolvedNumSlice::I64(v) => fill_dense_offsets(v, |x| x, at, offs),
+        ResolvedNumSlice::U8(v) => fill_dense_offsets(v, i64::from, at, offs),
+        ResolvedNumSlice::U16(v) => fill_dense_offsets(v, i64::from, at, offs),
+        ResolvedNumSlice::U32(v) => fill_dense_offsets(v, i64::from, at, offs),
+        ResolvedNumSlice::PrimU64(v) | ResolvedNumSlice::ArrowU64(v) => {
+            fill_dense_offsets(v, u64::cast_signed, at, offs)
+        }
+        ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => false,
+    }
+}
+
+/// Monomorphized row loop of [`dense_group_offsets`]: maps each of the first
+/// `offs.len()` lane values through `to_key` and `at`, stopping with `false`
+/// at the first out-of-domain key.
+///
+/// # Panics
+///
+/// Panics if `vals` holds fewer rows than `offs`.
+#[inline]
+fn fill_dense_offsets<T: Copy>(
+    vals: &[T],
+    to_key: impl Fn(T) -> i64,
+    at: impl Fn(i64) -> Option<u32>,
+    offs: &mut [u32],
+) -> bool {
+    for (&v, off) in vals[..offs.len()].iter().zip(offs.iter_mut()) {
+        let Some(o) = at(to_key(v)) else {
+            return false;
+        };
+        *off = o;
+    }
+    true
 }
 
 /// Folds `vals[i]` (as its canonical word) into the rider at `offs[i] + word`:

@@ -1,16 +1,19 @@
 //! Proven non-null identity pair layouts: scan-statistics nullability proof,
 //! compact pair widths, SQL parity against the unfused plan for identity and
-//! nullable fallback shapes, and prepared dictionary fingerprint reuse.
+//! nullable fallback shapes, prepared dictionary fingerprint reuse, and
+//! real-planner parity for Q09 rider runs and Q11/Q13/Q08 merge recovery.
 
 use std::sync::Arc;
 
 use arrow::array::{Array as _, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::prelude::SessionContext;
 use object_store::ObjectStore;
 use object_store::memory::InMemory;
 
+use super::super::metrics::DistinctMetricsSnapshot;
 use super::super::plan::{DistinctEngineLayout, KeyNullability};
 use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
 use super::{
@@ -817,4 +820,173 @@ async fn dict_lane_ingest_shares_cached_onpair_fingerprints_across_workers() {
     assert_eq!(fx.file_cache.dict_hot_path_stats().flat_dict_builds, 1);
     assert_eq!(hashes, vec![0, 0]);
     assert_eq!(count, vec![128]);
+}
+
+/// Plans and executes `sql` fused, returning its distinct execution metrics.
+///
+/// # Errors
+///
+/// Propagates a planning or execution failure, and returns
+/// [`DataFusionError::Internal`] when the plan has no fused distinct node.
+async fn fused_metrics(
+    ctx: &SessionContext,
+    sql: &str,
+) -> DataFusionResult<DistinctMetricsSnapshot> {
+    let df = ctx.sql(sql).await?;
+    let fused = fuse_vortex_plans(df.create_physical_plan().await?);
+    datafusion::physical_plan::collect(Arc::clone(&fused), ctx.task_ctx()).await?;
+    find_fused_distinct(&fused)
+        .map(super::super::FusedDistinctRidersExec::distinct_metrics)
+        .ok_or_else(|| DataFusionError::Internal(format!("no fused distinct node: {sql}")))
+}
+
+/// Q09 over all-valid `Int32` groups and `Int64` users through the real
+/// planner: every `(g, u)` pair repeats in runs, across tiles, and across
+/// files with different rider values, so `COUNT(DISTINCT u)` counts each
+/// user once while `SUM`, `COUNT(*)`, and `AVG` keep every row's
+/// contribution, exactly as unfused DataFusion does.
+///
+/// # Errors
+///
+/// Propagates a failed fused run.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q09_repeated_pairs_keep_every_rider_row() -> DataFusionResult<()> {
+    use arrow::array::{Int16Array, Int32Array};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, false),
+        Field::new("u", DataType::Int64, false),
+        Field::new("s", DataType::Int16, false),
+        Field::new("a", DataType::Int16, false),
+    ]));
+    let small = |v: i32| i16::try_from(v).unwrap_or_else(|e| panic!("small rider {v}: {e}"));
+    let files = (0..3_i32)
+        .map(|f| {
+            let rows = 0..9_600_i32;
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    rows.clone().map(|i| (i / 6) % 40),
+                )) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values(
+                    rows.clone().map(|i| i64::from((i / 2) % 25)),
+                )),
+                Arc::new(Int16Array::from_iter_values(
+                    rows.clone().map(|i| small((i * 7 + f) % 101)),
+                )),
+                Arc::new(Int16Array::from_iter_values(rows.map(|i| small(i % 13)))),
+            ]
+        })
+        .collect();
+    let ctx = listing_ctx(&schema, files, 4, pool(64 << 20)).await;
+    let sql = "SELECT g, SUM(s) AS s, COUNT(*) AS c, AVG(a) AS a, COUNT(DISTINCT u) AS d \
+               FROM t GROUP BY g ORDER BY g";
+    let m = fused_metrics(&ctx, sql).await?;
+    assert_eq!(m.input_rows, 3 * 9_600);
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(i64_col(&out, 2), vec![720; 40]);
+    assert!(i64_col(&out, 4).iter().all(|&d| d < 720), "pairs dedup");
+    Ok(())
+}
+
+/// Writes three 24,000-row files of `(k, model, uid)` for the Q11/Q13/Q08 merge
+/// shapes: one hot `model` with unique users per row (skew), tied groups of
+/// seven users each, empty and NULL models, and NULL users, and returns a
+/// four-partition listing context over them charging `pool`.
+///
+/// # Panics
+///
+/// Panics if a part cannot be written.
+async fn merge_shape_ctx(pool: Arc<dyn MemoryPool>) -> SessionContext {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("model", DataType::Utf8, true),
+        Field::new("uid", DataType::Int64, true),
+    ]));
+    let files = (0..3_i64)
+        .map(|f| {
+            let model = |i: i64| match i {
+                _ if i % 29 == 0 => None,
+                _ if i % 3 == 0 => Some("hot"),
+                _ => Some(match i % 4 {
+                    0 => "",
+                    1 => "m1",
+                    2 => "m2",
+                    _ => "m3",
+                }),
+            };
+            let uid = |i: i64| match model(i) {
+                _ if i % 17 == 0 => None,
+                Some("hot") => Some(f * 1_000_000 + i),
+                _ => Some(i % 7),
+            };
+            let k = (0..24_000_i32).map(|i| i % 4);
+            vec![
+                Arc::new(arrow::array::Int32Array::from_iter_values(k)) as ArrayRef,
+                Arc::new(StringArray::from_iter((0..24_000).map(model))),
+                Arc::new(Int64Array::from_iter((0..24_000).map(uid))),
+            ]
+        })
+        .collect();
+    listing_ctx(&schema, files, 4, pool).await
+}
+
+/// Q11 composite, Q13 string, and Q08 dense integer `COUNT(DISTINCT)` Top-K
+/// shapes with a skewed hot group, tied counts, empty and NULL models, and
+/// NULL users match unfused DataFusion with an ample pool, and again with
+/// the owner table each shape folds through capped (the two-round owner
+/// region for group-routed Q11, the Round-1 pair table for skew-resplit Q13
+/// and dense Q08) so its owners recover through bounded insert failures and
+/// subdivision.
+///
+/// # Errors
+///
+/// Propagates a failed fused run.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn q11_q13_q08_merge_shapes_match_unfused_under_owner_recovery() -> DataFusionResult<()> {
+    use crate::oracle::fused::test_support::PeakTrackingPool;
+
+    let cases = [
+        (
+            "SELECT k, model, COUNT(DISTINCT uid) AS u FROM t WHERE model <> '' \
+             GROUP BY k, model ORDER BY u DESC, k, model LIMIT 10",
+            ("DistinctTwoRoundOwner", 128 << 10),
+        ),
+        (
+            "SELECT model, COUNT(DISTINCT uid) AS u FROM t WHERE model <> '' \
+             GROUP BY model ORDER BY u DESC, model LIMIT 10",
+            ("DistinctR1PairTable", 4 << 10),
+        ),
+        (
+            "SELECT k, COUNT(DISTINCT uid) AS u FROM t GROUP BY k ORDER BY u DESC, k LIMIT 10",
+            ("DistinctR1PairTable", 4 << 10),
+        ),
+    ];
+    for (sql, (consumer, cap)) in cases {
+        for capped in [false, true] {
+            let tracker = PeakTrackingPool::new(pool(64 << 20));
+            let tracker = Arc::new(if capped {
+                tracker.with_consumer_cap(consumer, cap)
+            } else {
+                tracker
+            });
+            let ctx = merge_shape_ctx(Arc::clone(&tracker) as Arc<dyn MemoryPool>).await;
+            let m = fused_metrics(&ctx, sql).await?;
+            let recovered = m.bounded_insert_failures > 0 && m.subdivision_retries > 0;
+            assert!(
+                recovered || !capped,
+                "capped owner must recover: {m:?} {sql}"
+            );
+            assert_sql_parity(&ctx, sql, true).await;
+            assert_eq!(tracker.reserved(), 0, "{sql}");
+        }
+    }
+    Ok(())
 }

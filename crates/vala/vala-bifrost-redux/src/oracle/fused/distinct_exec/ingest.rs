@@ -15,6 +15,7 @@ use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::DType;
 use vortex::session::VortexSession;
 
+use crate::oracle::engine::FoldDesc;
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::distinct::{
     DistinctArg, RiderInput, emit_distinct_pairs, emit_distinct_pairs_prechecked,
@@ -554,9 +555,16 @@ impl EngineIngestWorker {
                 crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(values_arr, ctx)?
             && self.layout.fp_keys == FingerprintKeys::process()
         {
-            return self.push_dict_fingerprints_into_t1(entry.table.len(), 0, row_count, |code| {
-                Ok(entry.table.fp128(code))
-            });
+            let table = &entry.table;
+            return self.push_dict_fingerprints_into_t1(
+                DictFingerprintDomain {
+                    fps: &table.fingerprints,
+                    dict_len: table.len(),
+                    hashed: 0,
+                },
+                row_count,
+                |code| table.is_valid(code),
+            );
         }
         // `from_values_array` peels Shared/Slice wrappers, binds
         // segment-identified `OnPair` values through the session decoded
@@ -573,35 +581,40 @@ impl EngineIngestWorker {
             opts,
             ctx,
         )?;
-        let hashed = binding.hashed_fingerprints();
-        self.push_dict_fingerprints_into_t1(binding.dict_len(), hashed, row_count, |code_u32| {
-            if !binding.is_valid(code_u32) {
-                return Ok(None);
-            }
-            binding.fingerprint(code_u32).map(Some).ok_or_else(|| {
-                DataFusionError::Execution(format!("full-dict code {code_u32} missing fp"))
-            })
-        })
+        self.push_dict_fingerprints_into_t1(
+            DictFingerprintDomain {
+                fps: binding.fingerprints_slice().unwrap_or_default(),
+                dict_len: binding.dict_len(),
+                hashed: binding.hashed_fingerprints(),
+            },
+            row_count,
+            |code| binding.is_valid(code),
+        )
     }
 
-    /// Pushes `0..dict_len` non-null dictionary fingerprints directly into `T1`,
-    /// counting only the `hashed` fingerprints the caller's binding actually
-    /// computed (`0` when they were borrowed from a shared cache entry).
+    /// Pushes every non-null entry of the full dictionary `domain` directly
+    /// into `T1`, one pair per entry, counting only the `domain.hashed`
+    /// fingerprints the caller's binding actually computed (`0` when they
+    /// were borrowed from a shared cache entry).
+    ///
+    /// A layout whose pair is the fixed global text identity (see
+    /// [`global_text_pair_template`]) stores each entry as one constant-width
+    /// record through [`T1Writer::push_fixed`]; any other layout emits through
+    /// [`emit_distinct_pairs`].
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] on cancellation, missing fingerprint, or `T1`
-    /// insertion failure.
+    /// Returns [`DataFusionError`] on cancellation, a valid entry without a
+    /// fingerprint, or `T1` insertion failure.
     fn push_dict_fingerprints_into_t1(
         &mut self,
-        dict_len: usize,
-        hashed: usize,
+        domain: DictFingerprintDomain<'_>,
         row_count: usize,
-        fp_at: impl Fn(u32) -> DataFusionResult<Option<[u64; 2]>>,
+        is_valid: impl Fn(u32) -> bool,
     ) -> DataFusionResult<()> {
         self.input_rows += row_count;
         self.prepared_tiles_consumed += 1;
-        self.hashes_computed += hashed;
+        self.hashes_computed += domain.hashed;
         let Some(state) = self.t1_state.take() else {
             return Err(DataFusionError::Internal("missing T1State".to_owned()));
         };
@@ -614,35 +627,41 @@ impl EngineIngestWorker {
                 Some(&self.cancel),
             )?;
         }
+        let template = global_text_pair_template(&self.layout.fold, &mut self.scratch_pair);
         let res = crate::oracle::fused::worker_span::run_in_worker_hot_loop_scope(|| {
             let mut t1 = t1.writer(Some(&self.cancel));
-            for code in 0..dict_len {
-                if code % TILE_ROWS == 0 && self.cancel.is_cancelled() {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                let code_u32 = u32::try_from(code).unwrap_or(u32::MAX);
-                let Some(fp) = fp_at(code_u32)? else {
-                    continue;
-                };
-                self.qualifying_rows += 1;
-                self.scratch_args[0] = fp;
+            let bs = &mut self.block_store;
+            if let Some(template) = template {
+                let [_, _, flags, sentinel] = template;
+                let pushed = domain.for_each_valid(&self.cancel, is_valid, |[lo, hi]| {
+                    t1.push_fixed([lo, hi, flags, sentinel], bs)
+                })?;
+                self.qualifying_rows += pushed;
+                self.emitted_pairs += pushed;
+                return Ok(());
+            }
+            let (fold, scratch_pair) = (&self.layout.fold, &mut self.scratch_pair);
+            let mut emitted = 0_usize;
+            let qualifying = domain.for_each_valid(&self.cancel, is_valid, |fp| {
                 let arg = [DistinctArg {
-                    words: &self.scratch_args[0],
+                    words: &fp,
                     is_null: false,
                 }];
                 emit_distinct_pairs(
-                    &self.layout.fold,
+                    fold,
                     &[],
                     0,
                     &arg,
                     &RiderInput::empty(),
-                    &mut self.scratch_pair,
+                    scratch_pair,
                     |rec| {
-                        self.emitted_pairs += 1;
-                        t1.push(rec, &mut self.block_store)
+                        emitted += 1;
+                        t1.push(rec, bs)
                     },
-                )?;
-            }
+                )
+            });
+            self.emitted_pairs += emitted;
+            self.qualifying_rows += qualifying?;
             Ok(())
         });
         self.t1_state = Some(t1.suspend());
@@ -1173,6 +1192,90 @@ impl EngineIngestWorker {
             forced_composite_hash_hits: self.forced_composite_hash_hits,
         })
     }
+}
+
+/// Full-dictionary fingerprint domain of one dictionary slice: per-code
+/// fingerprints for codes `0..dict_len` and the number of them its binding
+/// hashed for this slice.
+struct DictFingerprintDomain<'a> {
+    /// Per-code `[lo, hi]` fingerprints; a valid code past the end has none.
+    fps: &'a [[u64; 2]],
+    /// Dictionary entries in the domain, valid or not.
+    dict_len: usize,
+    /// Fingerprints computed rather than borrowed from a shared cache entry.
+    hashed: usize,
+}
+
+impl DictFingerprintDomain<'_> {
+    /// Calls `visit` with the fingerprint of every code in `0..dict_len` that
+    /// `is_valid` admits, in code order, polling `cancel` every
+    /// [`TILE_ROWS`] codes, and returns the number of codes visited. Null
+    /// entries are skipped, so an entry no row can reference as a value is
+    /// never visited.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or when a valid
+    /// code has no fingerprint, and propagates any `visit` error.
+    fn for_each_valid(
+        &self,
+        cancel: &CancellationToken,
+        is_valid: impl Fn(u32) -> bool,
+        mut visit: impl FnMut([u64; 2]) -> DataFusionResult<()>,
+    ) -> DataFusionResult<usize> {
+        let mut visited = 0_usize;
+        for code in 0..self.dict_len {
+            if code % TILE_ROWS == 0 && cancel.is_cancelled() {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            if !is_valid(u32::try_from(code).unwrap_or(u32::MAX)) {
+                continue;
+            }
+            let Some(&fp) = self.fps.get(code) else {
+                return Err(DataFusionError::Execution(format!(
+                    "full-dict code {code} missing fp"
+                )));
+            };
+            visit(fp)?;
+            visited += 1;
+        }
+        Ok(visited)
+    }
+}
+
+/// Returns the fixed `[fp_lo, fp_hi, flags, sentinel]` pair record of a
+/// global, single-argument, rider-free 128-bit distinct layout, or `None`
+/// for any other layout.
+///
+/// The template is the record [`emit_distinct_pairs`] writes for a zero
+/// non-null argument. With no group words and one tag the argument occupies
+/// words `0..2` and nothing else in the record depends on its value, so
+/// substituting a fingerprint into those words reproduces the generic
+/// record exactly.
+fn global_text_pair_template(fold: &FoldDesc, scratch_pair: &mut [u64]) -> Option<[u64; 4]> {
+    let distinct = fold.distinct.as_ref()?;
+    if distinct.group_words != 0 || distinct.tags != 1 || distinct.argument_words != 2 {
+        return None;
+    }
+    let mut template = None;
+    let arg = [DistinctArg {
+        words: &[0, 0],
+        is_null: false,
+    }];
+    emit_distinct_pairs(
+        fold,
+        &[],
+        0,
+        &arg,
+        &RiderInput::empty(),
+        scratch_pair,
+        |rec| {
+            template = <[u64; 4]>::try_from(rec).ok();
+            Ok(())
+        },
+    )
+    .ok()?;
+    template
 }
 
 /// Emits distinct pairs for one decoded tile row into `t1` + `block_store`.
@@ -2149,329 +2252,4 @@ pub(crate) fn peel_single_field_span(
 }
 
 #[cfg(test)]
-mod c1_tests {
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::ops::ControlFlow;
-
-    use arrow::array::{Int32Array, Int64Array, UInt64Array};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-
-    use super::*;
-    use crate::oracle::engine::key::KeyHash;
-    use crate::oracle::engine::owner::PartitionInput as _;
-    use crate::oracle::fused::distinct_exec::spec::{DistinctColSpec, FusedDistinctSpec};
-    use crate::oracle::fused::spec::AggregateOutputMode;
-
-    /// Every stored record of one finished worker, sorted within its partition.
-    type Stored = BTreeMap<u32, Vec<Vec<u64>>>;
-
-    /// Ingests `(groups, v)` batches through one worker, grouping by `groups`
-    /// only when `grouped`, and returns the full stored records by partition.
-    ///
-    /// # Panics
-    ///
-    /// Panics if setup, ingest, or finish fails, if the input row count is
-    /// wrong, if a record is stored outside its routed partition, or if
-    /// dropping the result leaves any reservation on the pool.
-    fn ingest_int_distinct(grouped: bool, batches: &[(&[Option<i32>], &ArrayRef)]) -> Stored {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let data_type = batches[0].1.data_type().clone();
-        let spec = FusedDistinctSpec {
-            group_cols: [(0, DataType::Int32)][..usize::from(grouped)].to_vec(),
-            distincts: vec![DistinctColSpec {
-                col_idx: 1,
-                val_kind: DistinctValKind::from_data_type(&data_type).expect("int kind"),
-                data_type: data_type.clone(),
-            }],
-            riders: Vec::new(),
-            output_mode: AggregateOutputMode::Single,
-        };
-        let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
-        let d = &layout.fold.record;
-        let (rw, route) = (d.words(), d.route_words.min(d.key_words));
-        let mut worker =
-            EngineIngestWorker::try_new(layout, 0, 300, 0, 1, &pool, CancellationToken::new())
-                .expect("worker");
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("g", DataType::Int32, true),
-            Field::new("v", data_type, true),
-        ]));
-        let rows: usize = batches.iter().map(|b| b.0.len()).sum();
-        for (g, v) in batches {
-            let cols: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(g.to_vec())), Arc::clone(v)];
-            let batch = RecordBatch::try_new(Arc::clone(&schema), cols).expect("batch");
-            worker.consume_arrow_batch(&batch).expect("ingest");
-        }
-        let res = worker.finish().expect("finish");
-        assert_eq!(res.input_rows, rows);
-        let mut stored = Stored::new();
-        for part in 0..1_u32 << res.pbits {
-            let recs = stored.entry(part).or_default();
-            let mut f = |s: &[u64]| {
-                recs.extend(s.chunks_exact(rw).map(<[u64]>::to_vec));
-                Ok(ControlFlow::Continue(()))
-            };
-            res.block_store.visit_partition(part, &mut f).expect("v");
-            recs.sort_unstable();
-            let routed = |r: &Vec<u64>| KeyHash::of(&r[..route]).partition(res.pbits.into());
-            assert!(recs.iter().all(|r| routed(r) == part), "partition {part}");
-        }
-        drop(res);
-        assert_eq!(pool.reserved(), 0, "dropped result releases the pool");
-        stored
-    }
-
-    /// Signed `(i32 group, i64 distinct)` tiles with null groups and args,
-    /// duplicate runs, and enough unique pairs to leave table mode store
-    /// exactly the distinct `[group, distinct, flags, 1]` records.
-    #[test]
-    fn grouped_int_distinct_tiles_store_exact_records() {
-        let groups: Vec<Option<i32>> = (0..60_000)
-            .map(|i| (i % 17 != 0).then_some(i % 300 - 150))
-            .collect();
-        let d: Vec<Option<i64>> = (0..60_000)
-            .map(|i| (i % 23 != 0).then_some(i64::from(i / 2) * 7_919 - 9_000))
-            .collect();
-        let word = |x: Option<i64>| x.map_or(0, i64::cast_unsigned);
-        let mut expect = BTreeSet::new();
-        for (g, d) in groups.iter().zip(&d) {
-            for g in [Some(1), *g] {
-                let flags = u64::from(g.is_none()) | (u64::from(d.is_none()) << 1);
-                expect.insert(vec![word(g.map(i64::from)), word(*d), flags, 1]);
-            }
-        }
-        let v: ArrayRef = Arc::new(Int64Array::from(d));
-        let ones = vec![Some(1); groups.len()];
-        let got = ingest_int_distinct(true, &[(&ones, &v), (&groups, &v)]);
-        assert_eq!(got.into_values().flatten().collect::<BTreeSet<_>>(), expect);
-    }
-
-    /// Global signed and unsigned (above `i64::MAX`) integer distinct tiles
-    /// with null args and duplicate runs store exactly `[arg, null_flag, 1]`.
-    #[test]
-    fn global_int_distinct_tiles_store_exact_records() {
-        let mix = |i: u64| (i / 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let u: Vec<Option<u64>> = (0..60_000).map(|i| (i % 29 != 0).then(|| mix(i))).collect();
-        let s: Vec<Option<i64>> = u.iter().map(|x| x.map(u64::cast_signed)).collect();
-        let arrays: [ArrayRef; 2] = [
-            Arc::new(UInt64Array::from(u.clone())),
-            Arc::new(Int64Array::from(s)),
-        ];
-        let expect: BTreeSet<Vec<u64>> = u
-            .iter()
-            .map(|x| vec![x.unwrap_or(0), u64::from(x.is_none()), 1])
-            .collect();
-        assert!(expect.iter().any(|k| k[0] > i64::MAX.cast_unsigned()));
-        let nulls = vec![None; u.len()];
-        for v in &arrays {
-            let got = ingest_int_distinct(false, &[(&nulls, v), (&nulls, v)]);
-            let got: BTreeSet<_> = got.into_values().flatten().collect();
-            assert_eq!(got, expect, "{}", v.data_type());
-        }
-    }
-
-    /// All-valid grouped and global integer tiles take the all-valid fast
-    /// paths and store the same per-partition records, multiplicities, and
-    /// payloads as the masked paths, which the same rows take when one
-    /// trailing null-arg row in its own tile gives the column a null buffer;
-    /// that row adds exactly its one null record.
-    #[test]
-    fn all_valid_int_distinct_tiles_match_masked_tiles() {
-        let rows = 0..i32::try_from(60 * TILE_ROWS).expect("rows");
-        let groups: Vec<Option<i32>> = rows.clone().map(|i| Some(i % 300 - 150)).collect();
-        let d: Vec<_> = rows
-            .map(|i| Some(i64::from(i / 2) * 7_919 - 9_000))
-            .collect();
-        let masked_groups = [&groups[..], &[Some(1)]].concat();
-        let all_valid: ArrayRef = Arc::new(Int64Array::from(d.clone()));
-        let masked: ArrayRef = Arc::new(Int64Array::from([d, vec![None]].concat()));
-        for (grouped, null_rec) in [(true, vec![1, 0, 2, 1]), (false, vec![0, 1, 1])] {
-            let fast = ingest_int_distinct(grouped, &[(&groups, &all_valid)]);
-            let mut slow = ingest_int_distinct(grouped, &[(&masked_groups, &masked)]);
-            let nulls = slow.values().flatten().filter(|r| **r == null_rec).count();
-            assert_eq!(nulls, 1, "grouped={grouped}");
-            for recs in slow.values_mut() {
-                recs.retain(|r| *r != null_rec);
-            }
-            assert_eq!(slow, fast, "grouped={grouped}");
-        }
-    }
-
-    /// A worker's prepared lane storage charges the query pool: an ample pool
-    /// charges the lanes on the first chunk and reuses them unchanged on the
-    /// next, a pool that admits the opened worker but not its first lane
-    /// decode refuses on the lane reservation, and dropping either worker
-    /// settles the pool to zero.
-    ///
-    /// # Panics
-    ///
-    /// Panics if setup or an admitted ingest fails, or if a lane charge,
-    /// refusal, or pool balance differs from the expectation.
-    #[test]
-    fn worker_lane_storage_charges_query_pool_on_first_use() {
-        use vortex::array::VortexSessionExecute as _;
-        use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
-
-        let n = 2 * TILE_ROWS;
-        let codes = PrimitiveArray::from_iter((0..n).map(|i| u32::from(i % 2 == 1)));
-        let names = VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array();
-        let grp = DictArray::try_new(codes.into_array(), names).expect("dict");
-        let k = PrimitiveArray::from_iter((0..n).map(|i| i64::try_from(i / 2 % 4).expect("k")));
-        let cols = vec![grp.into_array(), k.into_array()];
-        let chunk = StructArray::try_new(["grp", "k"].into(), cols, n, Validity::NonNullable)
-            .expect("struct")
-            .into_array();
-        let spec = FusedDistinctSpec {
-            group_cols: vec![(0, DataType::Utf8)],
-            distincts: vec![DistinctColSpec {
-                col_idx: 1,
-                data_type: DataType::Int64,
-                val_kind: DistinctValKind::I64,
-            }],
-            riders: Vec::new(),
-            output_mode: AggregateOutputMode::Single,
-        };
-        let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
-        let session = crate::oracle::vortex_scan::oracle_vortex_session();
-        let mut ctx = session.create_execution_ctx();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let budget = plan_t1_budget(&layout, 16, 64, 1, &pool).expect("budget");
-        let open = |pool: &Arc<dyn MemoryPool>| {
-            let cancel = CancellationToken::new();
-            EngineIngestWorker::try_new_with_budget(
-                Arc::clone(&layout),
-                0,
-                16,
-                1,
-                budget,
-                pool,
-                cancel,
-            )
-            .expect("worker")
-        };
-        let lanes = |w: &EngineIngestWorker| -> usize {
-            w.col_storages
-                .iter()
-                .map(PreparedLaneStorage::reserved_bytes)
-                .sum()
-        };
-        let mut worker = open(&pool);
-        let opened = pool.reserved();
-        assert_eq!(lanes(&worker), 0);
-        worker
-            .consume_vortex_chunk(chunk.clone(), &session, &mut ctx)
-            .expect("cold");
-        let (charged, cold) = (lanes(&worker), pool.reserved());
-        assert!(charged > 0 && cold >= opened + charged, "{charged} {cold}");
-        worker
-            .consume_vortex_chunk(chunk.clone(), &session, &mut ctx)
-            .expect("warm");
-        assert_eq!((lanes(&worker), pool.reserved()), (charged, cold));
-        drop(worker);
-        assert_eq!(pool.reserved(), 0);
-
-        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(opened + charged - 1));
-        let mut worker = open(&tight);
-        let err = worker
-            .consume_vortex_chunk(chunk, &session, &mut ctx)
-            .expect_err("tight pool refuses the first lane decode");
-        assert!(err.to_string().contains("DistinctPreparedLane[0]"), "{err}");
-        drop(worker);
-        assert_eq!(tight.reserved(), 0);
-    }
-
-    /// A worker on a pool far below the phase's worker storage backs off only
-    /// through admitted openings: it keeps the fitted partition bits, never
-    /// opens below the fitted multi-record minimum, and stores every distinct
-    /// `(group, value)` record exactly once.
-    ///
-    /// # Panics
-    ///
-    /// Panics if planning, opening, ingest, or a geometry or record-count
-    /// assertion fails.
-    #[test]
-    fn tight_pool_worker_opens_only_admitted_phase_geometry() {
-        let spec = FusedDistinctSpec {
-            group_cols: vec![(0, DataType::Int32)],
-            distincts: vec![DistinctColSpec {
-                col_idx: 1,
-                data_type: DataType::Int64,
-                val_kind: DistinctValKind::I64,
-            }],
-            riders: Vec::new(),
-            output_mode: AggregateOutputMode::Single,
-        };
-        let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
-        let desc = layout.fold.record.clone();
-        let roomy: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
-        let phase = plan_t1_budget(&layout, 1_000_000, 5_000_000, 1, &roomy).expect("phase");
-        let floor = phase
-            .admit_open_bytes(&desc, 0)
-            .expect("multi-record floor");
-        assert!(floor >= phase.min_open_bytes.max(T1_PHASE_MIN_BYTES));
-        assert!(phase.worker_storage_bytes > 2 * floor, "{phase:?}");
-        let region = crate::oracle::memory::RegionDepot::region_bytes;
-        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(region(floor) + (8 << 20)));
-        let ballast =
-            datafusion::execution::memory_pool::MemoryConsumer::new("ballast").register(&tight);
-        ballast.try_grow(7 << 20).expect("ballast");
-        let mut worker = EngineIngestWorker::try_new_with_budget(
-            Arc::clone(&layout),
-            0,
-            1_000_000,
-            1,
-            phase,
-            &tight,
-            CancellationToken::new(),
-        )
-        .expect("tight worker");
-        let opened = worker.t1_storage.0.len() * 8;
-        assert!(
-            opened >= floor && opened < phase.worker_storage_bytes,
-            "{opened}"
-        );
-        assert_eq!(phase.admit_open_bytes(&desc, opened), Some(opened));
-        drop(ballast);
-        let n = 4_096_i64;
-        let g: Vec<Option<i32>> = (0..n)
-            .map(|i| Some(i32::try_from(i % 7).expect("g")))
-            .collect();
-        let v: ArrayRef = Arc::new(Int64Array::from(
-            (0..n).map(|i| i % 1_000).collect::<Vec<_>>(),
-        ));
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("g", DataType::Int32, true),
-            Field::new("v", DataType::Int64, true),
-        ]));
-        let cols: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(g)), v];
-        let batch = RecordBatch::try_new(schema, cols).expect("batch");
-        worker.consume_arrow_batch(&batch).expect("ingest");
-        let res = worker.finish().expect("finish");
-        assert_eq!(res.pbits, phase.common_pbits);
-        let unique: BTreeSet<(i64, i64)> = (0..n).map(|i| (i % 7, i % 1_000)).collect();
-        assert_eq!(res.block_store.total_records(), unique.len());
-        drop(res);
-        assert_eq!(tight.reserved(), 0);
-    }
-
-    /// Recycling per-row and per-tile scratch across element lifetimes keeps
-    /// the admitted allocation and empties it, so reuse never reallocates.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the recycled buffer is not the original, emptied allocation.
-    #[test]
-    fn recycle_vec_keeps_allocation_across_lifetimes() {
-        let row = String::from("row");
-        let mut buf: Vec<&str> = Vec::with_capacity(16);
-        buf.push(&row);
-        let (ptr, cap) = (buf.as_ptr().cast::<u8>(), buf.capacity());
-        let reused: Vec<&'static str> = super::recycle_vec(buf);
-        assert!(reused.is_empty());
-        assert_eq!(
-            (reused.as_ptr().cast::<u8>(), reused.capacity()),
-            (ptr, cap)
-        );
-    }
-}
+mod c1_tests;

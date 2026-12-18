@@ -113,11 +113,16 @@ async fn planned_rows_sum_ranges_and_ignore_whole_file_statistics() {
 /// 64-byte record at a 32 KiB opening under a wide fanout never reaches workers
 /// with an unadmitted (one-record-block) geometry.
 ///
+/// # Errors
+///
+/// Propagates a FrontLight budget or phase planning failure.
+///
 /// # Panics
 ///
-/// Panics if planning fails or the opening differs from the admitted one.
+/// Panics if the descriptor is rejected or the opening differs from the
+/// admitted one.
 #[tokio::test]
-async fn front_light_phase_plan_opens_only_admitted_geometry() {
+async fn front_light_phase_plan_opens_only_admitted_geometry() -> datafusion::common::Result<()> {
     use crate::oracle::engine::front_light::detect_host_machine_facts;
     use crate::oracle::engine::t1::T1Plan;
     use crate::oracle::engine::{RecordDesc, SlotKind};
@@ -126,9 +131,58 @@ async fn front_light_phase_plan_opens_only_admitted_geometry() {
     assert_eq!(desc.bytes(), 64);
     let (fsc, _) = claim_test_config(1_000, None);
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 30));
-    let (plan, words, pbits) = super::plan_front_light_t1_budget(&desc, 1 << 20, &fsc, 16, &pool).expect("plan");
-    let mut oracle = T1Plan::plan_phase(&desc, 1_000, 1 << 20, 16, (1 << 30) / 16, detect_host_machine_facts()).expect("phase");
+    let (plan, words, pbits) = super::plan_front_light_t1_budget(&desc, &fsc, 16, &pool)?;
+    let mut oracle = T1Plan::plan_phase(&desc, 1_000, 1_000, 16, (1 << 30) / 16, detect_host_machine_facts())?;
     oracle.fit_open_bytes(&desc, 32 << 10);
     assert_eq!(oracle.admit_open_bytes(&desc, 32 << 10), Some(words * 8));
     assert_eq!((pbits, plan.pinned_partition_bits), (oracle.common_pbits, Some(oracle.common_pbits)));
+    Ok(())
+}
+
+/// Sixteen 6.25M-row files plan a FrontLight budget of at least 9 pinned
+/// partition bits.
+///
+/// # Errors
+///
+/// Propagates a fixture or FrontLight budget planning failure.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn plan_front_light_t1_budget_scales_partitions_for_large_inputs() -> datafusion::common::Result<()> {
+    use datafusion::common::Statistics;
+    use datafusion::common::stats::Precision;
+    use datafusion::datasource::listing::PartitionedFile;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
+    use datafusion::execution::object_store::ObjectStoreUrl;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, false)]));
+    let source = Arc::new(VortexSource::new(
+        datafusion_datasource::TableSchema::from(Arc::clone(&schema)),
+        VortexSession::empty(),
+    ));
+    let mut files = Vec::new();
+    for i in 0..16 {
+        let mut pf = PartitionedFile::new(format!("part-{i}.vortex"), 512 << 20);
+        pf.statistics = Some(Arc::new(Statistics { num_rows: Precision::Exact(6_250_000), ..Default::default() }));
+        files.push(pf);
+    }
+    let cfg = FileScanConfigBuilder::new(ObjectStoreUrl::parse("memory://fl/")?, source)
+        .with_file_group(FileGroup::new(files))
+        .build();
+    let desc = crate::oracle::engine::RecordDesc::try_new(
+        3,
+        2,
+        &[crate::oracle::engine::SlotKind::Count, crate::oracle::engine::SlotKind::MinCode],
+        Some(0),
+        true,
+    )?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 30));
+    let (plan, t1_words, pbits) =
+        super::plan_front_light_t1_budget(&desc, &cfg, 16, &pool)?;
+    assert!(pbits >= 9, "expected pbits >= 9 for 100M rows, got {pbits}");
+    assert_eq!(plan.pinned_partition_bits, Some(pbits));
+    assert!(t1_words > 65_536);
+    Ok(())
 }

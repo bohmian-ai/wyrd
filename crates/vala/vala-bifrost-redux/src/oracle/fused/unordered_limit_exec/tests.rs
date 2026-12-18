@@ -22,7 +22,11 @@ use vortex::io::object_store::ObjectStoreWrite;
 use vortex_datafusion::VortexFormat;
 
 /// Writes `batch` as a Vortex file at `path` inside `store`.
-async fn write_vortex_part(
+///
+/// # Panics
+///
+/// Panics if Arrow conversion, opening the writer, writing, or shutdown fails.
+pub(super) async fn write_vortex_part(
     store: &Arc<dyn ObjectStore>,
     session: &vortex::session::VortexSession,
     path: &str,
@@ -48,7 +52,12 @@ async fn write_vortex_part(
 
 /// Registers a Vortex `ListingTable` backed by `store` on a fresh
 /// [`SessionContext`] with optional custom `pool`.
-fn register_vortex_table_ctx(
+///
+/// # Panics
+///
+/// Panics if the runtime cannot be built, a URL does not parse, or the table
+/// cannot be created or registered.
+pub(super) fn register_vortex_table_ctx(
     store: Arc<dyn ObjectStore>,
     session: vortex::session::VortexSession,
     schema: Arc<Schema>,
@@ -80,7 +89,15 @@ fn register_vortex_table_ctx(
 
 /// Plans `sql`, fuses Vortex operators, and extracts the
 /// [`FusedUnorderedLimitExec`] node from the root or its direct children.
-async fn plan_fused_unordered_limit(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {
+///
+/// # Panics
+///
+/// Panics if `sql` cannot be planned or no [`FusedUnorderedLimitExec`] is
+/// found at the root or among its direct children.
+pub(super) async fn plan_fused_unordered_limit(
+    ctx: &SessionContext,
+    sql: &str,
+) -> Arc<dyn ExecutionPlan> {
     let plan = ctx
         .sql(sql)
         .await
@@ -103,6 +120,10 @@ async fn plan_fused_unordered_limit(ctx: &SessionContext, sql: &str) -> Arc<dyn 
 
 /// Extracts sorted `((user_id, search_phrase), count)` rows from a 3-column
 /// output [`RecordBatch`].
+///
+/// # Panics
+///
+/// Panics unless the columns are `Int64`, `Utf8`, and `Int64`.
 fn extract_sorted_user_phrase_counts(batch: &RecordBatch) -> Vec<((i64, String), i64)> {
     let uids = batch
         .column(0)
@@ -132,7 +153,7 @@ fn extract_sorted_user_phrase_counts(batch: &RecordBatch) -> Vec<((i64, String),
 /// # Panics
 ///
 /// Panics unless the columns are `Int64`, `Utf8`, and `Int64`.
-fn nullable_user_phrase_counts(batch: &RecordBatch) -> Vec<(Option<i64>, String, i64)> {
+pub(super) fn nullable_user_phrase_counts(batch: &RecordBatch) -> Vec<(Option<i64>, String, i64)> {
     let column = |i: usize| batch.column(i).as_any();
     let uids = column(0).downcast_ref::<Int64Array>().expect("user_id");
     let phrases = column(1).downcast_ref::<StringArray>().expect("phrase");
@@ -1401,7 +1422,7 @@ async fn unordered_limit_phase_b_pushdown_skips_non_matching_files_and_preserves
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let schema = Arc::new(Schema::new(vec![
-        Field::new("user_id", DataType::Int64, true),
+        field_with_id("user_id", "1"),
         Field::new("search_phrase", DataType::Utf8, false),
     ]));
     let expected = write_q17_null_pushdown_fixture(&store, &session, &schema).await;
@@ -1778,6 +1799,10 @@ async fn phase_b_counts_exactly_across_pilot_and_coalesced_claims() {
 }
 
 /// Builds an `Int64` field carrying Iceberg `PARQUET:field_id` `id`.
+///
+/// Listing-table files are never resident in the opened-file cache, so a
+/// primary column with a field id makes the zone walk decline and pins the
+/// Phase B completion path that cold Iceberg scans take.
 fn field_with_id(name: &str, id: &str) -> Field {
     Field::new(name, DataType::Int64, true).with_metadata(HashMap::from([(
         crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
@@ -1928,7 +1953,7 @@ async fn phase_b_lane_and_pushdown_count_locked_groups_exactly() {
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let schema = Arc::new(Schema::new(vec![
-        Field::new("user_id", DataType::Int64, true),
+        field_with_id("user_id", "1"),
         Field::new("search_phrase", DataType::Utf8, false),
     ]));
     let truth = write_lane_sweep_parts(&store, &session, &schema).await;
@@ -2009,7 +2034,7 @@ async fn phase_b_refused_pushdown_rejects_unlocked_rows_in_the_lane() {
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let schema = Arc::new(Schema::new(vec![
-        Field::new("user_id", DataType::Int64, true),
+        field_with_id("user_id", "1"),
         Field::new("search_phrase", DataType::Utf8, false),
     ]));
     let truth = write_lane_sweep_parts(&store, &session, &schema).await;

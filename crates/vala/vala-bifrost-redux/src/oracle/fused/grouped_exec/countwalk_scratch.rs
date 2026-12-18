@@ -461,7 +461,7 @@ impl CountWalkChunkScratch {
     }
 
     /// Computes allocated backing bytes for arena/span/tmp/carried buffers outside [`Self::table`].
-    fn arena_backing_bytes(&self) -> usize {
+    pub(super) fn arena_backing_bytes(&self) -> usize {
         self.arena
             .capacity()
             .saturating_add(self.spans.capacity().saturating_mul(size_of::<Option<(usize, usize)>>()))

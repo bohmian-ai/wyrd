@@ -1353,7 +1353,11 @@ impl PreparedDistinctScan {
         } else {
             (est_groups, est_rows.max(1))
         };
-        let _ = ingest::plan_t1_budget(&layout, t1_est_groups, t1_est_rows, 1, &self.pool)?;
+        // Round-1 T1 partitions distinct `(group, arg)` pairs, not final groups
+        // (global COUNT(DISTINCT) has 1 final group but millions of pairs). No
+        // statistic estimates the pairs, so they are bounded by the input rows.
+        let t1_est_pairs = t1_est_groups.max(t1_est_rows);
+        let _ = ingest::plan_t1_budget(&layout, t1_est_pairs, t1_est_rows, 1, &self.pool)?;
 
         let hash_only_cols = composite_front_coded_hash_only_col_ids(&self.spec);
         let _hash_only_guard = (!hash_only_cols.is_empty()).then(|| {
@@ -1387,7 +1391,7 @@ impl PreparedDistinctScan {
 
         let t1_budget = ingest::plan_t1_budget(
             &layout,
-            t1_est_groups,
+            t1_est_pairs,
             t1_est_rows,
             self.worker_count,
             &self.pool,

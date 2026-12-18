@@ -29,6 +29,8 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 
+mod zone_walk;
+
 #[cfg(test)]
 use super::{AtomicOrdering, AtomicUsize, PhaseBStats};
 use super::{
@@ -972,6 +974,7 @@ fn snapshot_phase_b_stats(matcher: &LockedGroupMatcher) -> Arc<PhaseBStats> {
                 .phase_b_granules_matched
                 .load(AtomicOrdering::Relaxed),
         ),
+        zone_granules_scanned: AtomicUsize::new(0),
     })
 }
 
@@ -1297,6 +1300,9 @@ pub(super) async fn execute_unordered_limit_inner(
         target_partitions,
     };
 
+    if let Some(done) = zone_walk::run_zone_walk(&env).await? {
+        return Ok(done);
+    }
     let mut reservation = FusedReservation::new("FusedUnorderedLimitExec", &pool);
     let (groups, pilot_leftover, pilot_morsels_scanned) =
         run_pilot_discovery(&env, &mut reservation).await?;

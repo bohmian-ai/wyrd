@@ -213,11 +213,8 @@ fn pre_admit_pass1_prim_buckets<T: Pass1ScalarKey>(
     let mut total_worker_floor_keys = 0usize;
     for s in scatters {
         total_worker_floor_keys = total_worker_floor_keys.saturating_add(s.floor.len());
-        for (part, shard) in s.shards.iter().enumerate() {
-            let cnt = shard.non_empty_block_count();
-            if cnt > 0 {
-                part_span_counts[part] = part_span_counts[part].saturating_add(cnt);
-            }
+        for (part, count) in part_span_counts.iter_mut().enumerate() {
+            *count = count.saturating_add(s.non_empty_block_count(part));
         }
     }
     let global_floor_cap = retention_bound.min(total_worker_floor_keys);
@@ -325,17 +322,15 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     let mut admit_null = false;
     let mut global_floor = Pass1TopKFloor::with_capacity(retention_bound, global_floor_cap, order);
 
-    for (worker_idx, scatter) in scatters.into_iter().enumerate() {
+    for (worker_idx, mut scatter) in scatters.into_iter().enumerate() {
         let w_u32 = u32::try_from(worker_idx).expect("worker idx fits in u32");
         admit_null |= scatter.has_null;
+        scatter.drain_into_buckets(w_u32, &mut buckets);
         for (idx, val) in scatter.floor.into_iter().enumerate() {
             if (idx & CANCEL_POLL_MASK) == 0 {
                 check_cancelled(cancel)?;
             }
             global_floor.insert_preallocated(val);
-        }
-        for (part, mut shard) in scatter.shards.into_iter().enumerate() {
-            shard.drain_into_bucket(w_u32, &mut buckets[part]);
         }
         worker_slabs.push(scatter.slabs);
         scan_reservations.push(scatter.reservation);

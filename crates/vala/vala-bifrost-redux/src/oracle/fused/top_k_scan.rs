@@ -323,23 +323,23 @@ impl Ord for HeapEntry {
 /// One Phase 1 work morsel paired with its deduplicated physical `file_idx`
 /// and optional per-granule [`GranuleStats`] for Option-A ZoneWalk pruning.
 #[derive(Clone)]
-struct TopKMorsel {
+pub(super) struct TopKMorsel {
     /// File group index in `FileScanConfig::file_groups`.
-    group_idx: usize,
+    pub(super) group_idx: usize,
     /// Original `PartitionedFile` (preserving `range`, `VortexAccessPlan`, and optional `PartSortEvidence`).
-    file: PartitionedFile,
+    pub(super) file: PartitionedFile,
     /// Deduplicated index into `unique_files` for Phase 2 late materialization.
-    file_idx: u32,
+    pub(super) file_idx: u32,
     /// Exact granule statistics when this morsel represents one scheduled
     /// Option-A ZoneWalk granule slice.
-    granule_stats: Option<GranuleStats>,
+    pub(super) granule_stats: Option<GranuleStats>,
     /// `true` when this morsel belongs to the monotonically ordered Option-A
     /// ZoneWalk suffix (exact `best_possible` bound present), allowing
     /// early-stop termination of all subsequent claims once pruned.
-    ordered_prunable: bool,
+    pub(super) ordered_prunable: bool,
     /// Number of underlying granules coalesced into this morsel (for exact
     /// pruned-granule diagnostics).
-    granule_count: usize,
+    pub(super) granule_count: usize,
 }
 
 /// Immutable specification for [`VortexTopKScanExec`].

@@ -951,7 +951,7 @@ const fn swiss_table_backing_bytes<K, V>(len: usize) -> usize {
 /// [`PartitionedFile`] clone: `ObjectMeta` strings (`location`, `e_tag`,
 /// `version`), `partition_values` scalars, optional `ordering`, and the
 /// `extensions` map backing table.
-fn partitioned_file_owned_bytes(file: &PartitionedFile) -> usize {
+pub(super) fn partitioned_file_owned_bytes(file: &PartitionedFile) -> usize {
     const EXT_ENTRY_BYTES: usize =
         size_of::<(std::any::TypeId, Arc<dyn Any + Send + Sync>)>().saturating_add(1);
 

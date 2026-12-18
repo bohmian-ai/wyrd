@@ -647,7 +647,6 @@ fn prepare_front_light_seeds(
     let (t1_plan, t1_words, pbits) = if use_plan_phase {
         plan_front_light_t1_budget(
             &layout.desc,
-            layout.groups_est,
             filtered_config,
             seeds.len(),
             pool,
@@ -812,6 +811,10 @@ fn pack_parts_table<E, T>(
 /// [`T1Plan::plan_phase`] so [`FrontLight`] ingest (`T1` + `BlockStore`) and
 /// [`OwnerFold`] merge share identical radix partitioning.
 ///
+/// No scan statistic bounds the dictionary-code group count, so the phase
+/// plans for the surviving input rows as its group estimate; the merge and
+/// the opening fit then cut the partition bits to what the grant holds.
+///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` headroom cannot
@@ -819,7 +822,6 @@ fn pack_parts_table<E, T>(
 /// blocks under the fitted partition bits.
 fn plan_front_light_t1_budget(
     desc: &crate::oracle::engine::RecordDesc,
-    groups_est: u64,
     filtered_config: &FileScanConfig,
     worker_count: usize,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
@@ -843,7 +845,7 @@ fn plan_front_light_t1_budget(
     let mut phase_plan = T1Plan::plan_phase(
         desc,
         est_rows,
-        groups_est.max(16),
+        est_rows,
         u16::try_from(workers).unwrap_or(u16::MAX),
         per_worker_grant,
         detect_host_machine_facts(),

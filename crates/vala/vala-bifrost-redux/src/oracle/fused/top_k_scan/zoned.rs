@@ -575,7 +575,8 @@ pub(crate) fn coalesce_full_file_ranges(
         DropMerged,
     }
 
-    let mut entries: Vec<(usize, &PartitionedFile)> = Vec::new();
+    let total: usize = file_groups.iter().map(|group| group.files().len()).sum();
+    let mut entries: Vec<(usize, &PartitionedFile)> = Vec::with_capacity(total);
     for (group_idx, group) in file_groups.iter().enumerate() {
         for file in group.files() {
             entries.push((group_idx, file));
@@ -585,7 +586,7 @@ pub(crate) fn coalesce_full_file_ranges(
         return Vec::new();
     }
 
-    let mut by_path: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_path: HashMap<&str, Vec<usize>> = HashMap::with_capacity(entries.len());
     for (idx, (_, file)) in entries.iter().enumerate() {
         by_path
             .entry(file.object_meta.location.as_ref())
@@ -654,6 +655,37 @@ pub(crate) fn coalesce_full_file_ranges(
         }
     }
     out
+}
+
+/// Upper bound on the heap bytes [`coalesce_full_file_ranges`] holds at its
+/// peak over `file_groups`: the entry, path-index, action, and range tables it
+/// builds plus the returned `(group_idx, file)` clones, so a caller can admit
+/// the whole peak before coalescing.
+///
+/// Per-path index lists grow by doubling from four slots, so each holds at
+/// most four slots per entry; every other table is sized exactly.
+#[must_use]
+pub(crate) fn coalesce_full_file_ranges_peak_bytes(
+    file_groups: &[datafusion::datasource::physical_plan::FileGroup],
+) -> usize {
+    let (count, owned) = file_groups
+        .iter()
+        .flat_map(datafusion::datasource::physical_plan::FileGroup::files)
+        .fold((0_usize, 0_usize), |(count, owned), file| {
+            (
+                count.saturating_add(1),
+                owned.saturating_add(partitioned_file_owned_bytes(file)),
+            )
+        });
+    let per_entry = size_of::<(usize, &PartitionedFile)>()
+        .saturating_add(size_of::<usize>().saturating_mul(4))
+        .saturating_add(size_of::<u8>())
+        .saturating_add(size_of::<(i64, i64)>())
+        .saturating_add(size_of::<(usize, PartitionedFile)>());
+    count
+        .saturating_mul(per_entry)
+        .saturating_add(swiss_table_backing_bytes::<&str, Vec<usize>>(count))
+        .saturating_add(owned)
 }
 
 /// Minimum average granules per file in the first rank-ordered wave for
@@ -970,29 +1002,33 @@ struct ClassifiedZonedGranules {
 /// Stateful planner expanding unsliced physical Vortex files with `Zoned`
 /// statistics into bound-ordered per-file wave [`TopKMorsel`]s under strict
 /// [`FusedReservation`] pre-admission.
-struct ZonedMorselExpander<'a> {
+pub(super) struct ZonedMorselExpander<'a> {
     /// Active Vortex session for reading footers and `Zoned` stats layouts.
-    session: &'a VortexSession,
+    pub(super) session: &'a VortexSession,
     /// Object store backing the scanned physical files.
-    object_store: &'a Arc<dyn datafusion::object_store::ObjectStore>,
+    pub(super) object_store: &'a Arc<dyn datafusion::object_store::ObjectStore>,
     /// Leading sort column name used to locate the `Zoned` layout.
-    leading_col_name: &'a str,
+    pub(super) leading_col_name: &'a str,
     /// Arrow data type of the leading sort column.
-    primary_dt: &'a DataType,
+    pub(super) primary_dt: &'a DataType,
     /// Leading sort column ordering options.
-    primary_opts: SortOptions,
+    pub(super) primary_opts: SortOptions,
     /// Bounded heap limit (`skip + fetch`).
-    heap_limit: usize,
+    pub(super) heap_limit: usize,
     /// Whether Phase 1 has a pushed filter predicate (disables unfiltered cutoff).
-    has_predicate: bool,
+    pub(super) has_predicate: bool,
     /// Caller-owned live bytes already charged to `sched_res`.
-    caller_live_bytes: usize,
+    pub(super) caller_live_bytes: usize,
     /// Scheduling reservation updated before every transient allocation.
-    sched_res: &'a mut FusedReservation,
+    pub(super) sched_res: &'a mut FusedReservation,
     /// Optional table for caching opened [`vortex::file::VortexFile`] footers.
-    opened_files: Option<&'a mut [Option<Arc<vortex::file::VortexFile>>]>,
+    pub(super) opened_files: Option<&'a mut [Option<Arc<vortex::file::VortexFile>>]>,
     /// Cancellation token polled around async IO boundaries.
-    cancel: &'a CancellationToken,
+    pub(super) cancel: &'a CancellationToken,
+    /// Emits one morsel per prunable granule instead of per-file waves, so a
+    /// claimer compares every granule's own bound with the live bound before
+    /// opening it and never reads a granule beyond it alongside a lower one.
+    pub(super) granule_morsels: bool,
 }
 
 impl ZonedMorselExpander<'_> {
@@ -1004,7 +1040,7 @@ impl ZonedMorselExpander<'_> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
-    async fn expand(
+    pub(super) async fn expand(
         &mut self,
         raw_morsels: &[TopKMorsel],
     ) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize, usize)>> {
@@ -1028,7 +1064,7 @@ impl ZonedMorselExpander<'_> {
         else {
             return Ok(None);
         };
-        Ok(self.build_wave_morsels(raw_morsels, classified, pre_pruned_granules))
+        self.build_wave_morsels(raw_morsels, classified, pre_pruned_granules)
     }
 
     /// Pre-admits and concurrently opens headers for all unsliced raw morsels,
@@ -1339,20 +1375,37 @@ impl ZonedMorselExpander<'_> {
     }
 
     /// Pre-admits and constructs coalesced unprunable and rank-ordered per-file
-    /// wave [`TopKMorsel`]s.
+    /// wave [`TopKMorsel`]s, returning `Ok(None)` when admission is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` triggers while
+    /// morsels are constructed.
     fn build_wave_morsels(
         &mut self,
         raw_morsels: &[TopKMorsel],
         classified: ClassifiedZonedGranules,
         pre_pruned_granules: usize,
-    ) -> Option<(Vec<TopKMorsel>, usize, usize)> {
+    ) -> DataFusionResult<Option<(Vec<TopKMorsel>, usize, usize)>> {
         let raw_file_count = raw_morsels.len();
-        let batch_slices = compute_zoned_wave_slices(
-            &classified.prunable_granules,
-            raw_file_count,
-            self.has_predicate,
-            pre_pruned_granules,
-        );
+        let batch_slices = if self.granule_morsels {
+            Vec::new()
+        } else {
+            compute_zoned_wave_slices(
+                &classified.prunable_granules,
+                raw_file_count,
+                self.has_predicate,
+                pre_pruned_granules,
+            )
+        };
+        let prunable_morsels = if self.granule_morsels {
+            classified.prunable_granules.len()
+        } else {
+            batch_slices
+                .len()
+                .saturating_mul(raw_file_count)
+                .min(classified.prunable_granules.len())
+        };
         let max_morsels_bound = classified
             .unprunable_indices
             .len()
@@ -1371,12 +1424,7 @@ impl ZonedMorselExpander<'_> {
             .unprunable_indices
             .len()
             .min(raw_file_count)
-            .saturating_add(
-                batch_slices
-                    .len()
-                    .saturating_mul(raw_file_count)
-                    .min(classified.prunable_granules.len()),
-            )
+            .saturating_add(prunable_morsels)
             .min(max_morsels_bound);
         let est_ranges_bytes = total_granules_remaining.saturating_mul(
             size_of::<(u64, u64)>().saturating_add(size_of::<std::ops::Range<u64>>()),
@@ -1401,7 +1449,7 @@ impl ZonedMorselExpander<'_> {
         {
             drop(classified);
             let _ = self.sched_res.sync_exact(self.caller_live_bytes);
-            return None;
+            return Ok(None);
         }
 
         let mut expanded = Vec::with_capacity(est_morsel_count);
@@ -1410,15 +1458,25 @@ impl ZonedMorselExpander<'_> {
             classified.unprunable_indices,
             &mut expanded,
         );
-        expanded_owned_bytes = expanded_owned_bytes.saturating_add(append_prunable_wave_morsels(
-            raw_morsels,
-            &classified.prunable_granules,
-            &batch_slices,
-            self.primary_dt,
-            self.primary_opts,
-            &mut expanded,
-        ));
-        Some((expanded, expanded_owned_bytes, pre_pruned_granules))
+        let prunable_owned_bytes = if self.granule_morsels {
+            append_prunable_granule_morsels(
+                raw_morsels,
+                &classified.prunable_granules,
+                &mut expanded,
+                self.cancel,
+            )?
+        } else {
+            append_prunable_wave_morsels(
+                raw_morsels,
+                &classified.prunable_granules,
+                &batch_slices,
+                self.primary_dt,
+                self.primary_opts,
+                &mut expanded,
+            )
+        };
+        expanded_owned_bytes = expanded_owned_bytes.saturating_add(prunable_owned_bytes);
+        Ok(Some((expanded, expanded_owned_bytes, pre_pruned_granules)))
     }
 }
 
@@ -1578,6 +1636,47 @@ fn append_unprunable_zoned_morsels(
         });
     }
     owned_bytes
+}
+
+/// Emits one morsel per prunable granule in `best_possible` order, each
+/// carrying that granule's own statistics and row range, returning owned
+/// bytes added. `cancel` is polled every `CANCEL_POLL_ROW_MASK + 1` granules.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+fn append_prunable_granule_morsels(
+    raw_morsels: &[TopKMorsel],
+    prunable_granules: &[(SortVal, usize, usize, GranuleStats)],
+    expanded: &mut Vec<TopKMorsel>,
+    cancel: &CancellationToken,
+) -> DataFusionResult<usize> {
+    let mut owned_bytes = 0_usize;
+    for (idx, (_, m_idx, _, granule)) in prunable_granules.iter().enumerate() {
+        if idx & CANCEL_POLL_ROW_MASK == 0 {
+            check_cancelled(Some(cancel))?;
+        }
+        let (start, end) = granule.row_range;
+        if start >= end {
+            continue;
+        }
+        let base = &raw_morsels[*m_idx];
+        let mut file = base.file.clone();
+        file.extensions
+            .insert(VortexAccessPlan::default().with_row_range(start..end));
+        owned_bytes = owned_bytes
+            .saturating_add(partitioned_file_owned_bytes(&file))
+            .saturating_add(granule_stats_heap_bytes(granule));
+        expanded.push(TopKMorsel {
+            group_idx: base.group_idx,
+            file,
+            file_idx: base.file_idx,
+            granule_stats: Some(granule.clone()),
+            ordered_prunable: true,
+            granule_count: 1,
+        });
+    }
+    Ok(owned_bytes)
 }
 
 /// Emits rank-ordered per-file wave morsels preserving global monotonicity of

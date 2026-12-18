@@ -821,14 +821,14 @@ fn drain_pass1_i64_workers_to_buckets(
     let mut scan_reservations = Vec::with_capacity(workers.len());
     let mut total_scattered_entries = 0usize;
     for (w_idx, ws) in workers.into_iter().enumerate() {
-        let Pass1WorkerState::I64(scatter) = ws else {
+        let Pass1WorkerState::I64(mut scatter) = ws else {
             panic!("expected Pass1WorkerState::I64");
         };
         let w_u32 = u32::try_from(w_idx).expect("worker idx fits in u32");
-        for (p, mut shard) in scatter.shards.into_iter().enumerate() {
-            total_scattered_entries += shard.total_len();
-            shard.drain_into_bucket(w_u32, &mut buckets[p]);
-        }
+        total_scattered_entries += (0..scatter.shards.len())
+            .map(|p| scatter.partition_len(p))
+            .sum::<usize>();
+        scatter.drain_into_buckets(w_u32, &mut buckets);
         worker_slabs.push(scatter.slabs);
         scan_reservations.push(scatter.reservation);
     }

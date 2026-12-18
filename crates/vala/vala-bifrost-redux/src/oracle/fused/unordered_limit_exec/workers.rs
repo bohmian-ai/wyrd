@@ -739,7 +739,7 @@ impl PhaseBScanState<'_> {
 ///
 /// Returns [`DataFusionError::Execution`] if `cancel` fires before the stream
 /// yields.
-async fn next_stream_item_cancellable<S>(
+pub(super) async fn next_stream_item_cancellable<S>(
     stream: &mut S,
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<Option<DataFusionResult<VortexScanBatch>>>
@@ -850,18 +850,19 @@ fn consume_arrow_batch_fixed_first(
     run_rows()
 }
 
-/// Opens one morsel range through `range_opener` with biased cancellation,
-/// releasing any retained file handle immediately if `cancel` fires.
+/// Opens the range `file` of file group `group_idx` through `range_opener`
+/// with biased cancellation, releasing any retained file handle immediately
+/// if `cancel` fires.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on cancellation or scan-opening failure.
-async fn open_morsel_range_cancellable(
+pub(super) async fn open_morsel_range_cancellable(
     range_opener: &mut crate::oracle::vortex_scan::LiveScanRangeOpener,
     source: &VortexSource,
     store: &Arc<dyn ObjectStore>,
     config: &FileScanConfig,
-    morsel: &Morsel,
+    (group_idx, file): (usize, &PartitionedFile),
     cancel: Option<&CancellationToken>,
 ) -> DataFusionResult<(crate::oracle::vortex_scan::LiveScanBatchStream, bool)> {
     let result = match cancel {
@@ -870,17 +871,11 @@ async fn open_morsel_range_cancellable(
             () = token.cancelled() => {
                 Err(DataFusionError::Execution("query cancelled".to_owned()))
             }
-            res = range_opener.open_range(
-                source,
-                store,
-                config,
-                morsel.group_idx,
-                morsel.file.clone(),
-            ) => res,
+            res = range_opener.open_range(source, store, config, group_idx, file.clone()) => res,
         },
         None => {
             range_opener
-                .open_range(source, store, config, morsel.group_idx, morsel.file.clone())
+                .open_range(source, store, config, group_idx, file.clone())
                 .await
         }
     };
@@ -1061,7 +1056,7 @@ pub(super) async fn run_phase_b_worker(
             &shared.phase_b_source,
             &shared.object_store,
             shared.phase_b_config.as_ref(),
-            &morsel,
+            (morsel.group_idx, &morsel.file),
             shared.attempt_cancel.as_ref(),
         )
         .await?;
@@ -1305,7 +1300,7 @@ pub(super) async fn run_parallel_escape_worker(
             &shared.spec.vortex_source,
             &shared.object_store,
             &shared.spec.file_scan_config,
-            &morsel,
+            (morsel.group_idx, &morsel.file),
             shared.attempt_cancel.as_ref(),
         )
         .await?;

@@ -813,6 +813,17 @@ impl CodeFingerprints {
         }
     }
 
+    /// Returns the contiguous `[lo, hi]` fingerprint slice indexed by code, when
+    /// the backing computed one.
+    #[inline]
+    fn slice(&self) -> Option<&[[u64; 2]]> {
+        match self {
+            #[cfg(test)]
+            Self::ArcSlice(fps) => Some(fps),
+            Self::Binding(binding) => binding.fingerprints_slice(),
+        }
+    }
+
     /// Issues a non-faulting read prefetch for `code`'s fingerprint when backed
     /// by a contiguous fingerprint slice.
     #[inline]
@@ -1399,11 +1410,10 @@ fn accumulate_single_four_way(
     if bound.keys[0].is_none() {
         return Ok(());
     }
-    let fast_all_valid = window.selection.is_none()
-        && matches!(kw.validity, TileValidity::AllValid)
-        && matches!(kw.dict_validity, DictEntryValidity::AllValid)
-        && is_fast_slice_fps(&kw.fingerprints);
-    if fast_all_valid {
+    // Dictionary-entry validity is not checked per row: a code whose entry is
+    // null is counted like any other and re-routed to the `NULL` group once
+    // per touched code by `SingleCodeIdentity::resolve` at flush.
+    if window.selection.is_none() && matches!(kw.validity, TileValidity::AllValid) {
         return accumulate_four_way_fast(
             storage,
             bound,
@@ -1415,17 +1425,10 @@ fn accumulate_single_four_way(
     accumulate_four_way_checked(storage, bound, kw, window, cancel)
 }
 
-/// Returns `true` when `fps` is a contiguous in-memory test slice.
-#[inline]
-const fn is_fast_slice_fps(fps: &CodeFingerprints) -> bool {
-    match fps {
-        #[cfg(test)]
-        CodeFingerprints::ArcSlice(_) => true,
-        CodeFingerprints::Binding(_) => false,
-    }
-}
-
-/// Fast 4-way lane accumulation for non-null contiguous slices without selection.
+/// Fast 4-way lane accumulation for row-valid contiguous slices without
+/// selection: every in-range code is counted in lane `row & 3`, including
+/// codes of null dictionary entries, which the flush folds into the `NULL`
+/// group.
 ///
 /// # Errors
 ///
@@ -1764,10 +1767,15 @@ fn flush_single_key(
         return Ok(());
     };
     let (cancel, part_id) = (plan.cancel.as_ref(), bound.part_id);
+    let identity = SingleCodeIdentity::new(bound_key);
+    let mut null_count = bound.null_count;
     if plan.is_compact_counted() {
         let mut writer = CompactCountWriter::open(producer);
-        walk_single_counts(storage, plan, bound, bound_key, |code, count| {
-            let fp = single_fingerprint(bound_key, code)?;
+        walk_single_counts(storage, plan, bound, &identity, |code, count| {
+            let Some(fp) = identity.resolve(code)? else {
+                null_count += count;
+                return Ok(());
+            };
             let rep = CodeRepresentative::new(part_id, code).word();
             writer.push([fp[0], fp[1], count, rep], sink, cancel)
         })?;
@@ -1779,11 +1787,15 @@ fn flush_single_key(
             sink: &mut *sink,
             rec: &mut rec,
         };
-        walk_single_counts(storage, plan, bound, bound_key, |code, count| {
-            emit_single_valid_record(part_id, code, count, bound_key, &mut target)
+        walk_single_counts(storage, plan, bound, &identity, |code, count| {
+            let Some(fp) = identity.resolve(code)? else {
+                null_count += count;
+                return Ok(());
+            };
+            emit_single_valid_record(part_id, code, fp, count, &mut target)
         })?;
     }
-    if bound.null_count == 0 {
+    if null_count == 0 {
         return Ok(());
     }
     if !plan.keys[0].nullable {
@@ -1798,7 +1810,7 @@ fn flush_single_key(
         sink,
         rec: &mut rec,
     };
-    emit_single_null_record(bound.null_count, &mut target)
+    emit_single_null_record(null_count, &mut target)
 }
 
 /// Visits every counted code of a 1-key bound part as `emit(code, count)`,
@@ -1813,16 +1825,16 @@ fn walk_single_counts(
     storage: &mut [u64],
     plan: &FrontPlan,
     bound: &BoundPart,
-    bound_key: &RetainedKeyDict,
+    identity: &SingleCodeIdentity<'_>,
     mut emit: impl FnMut(u32, u64) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     let cancel = plan.cancel.as_ref();
     if bound.four_way {
-        flush_single_four_way(storage, bound_key, cancel, &mut emit)
+        flush_single_four_way(storage, identity, cancel, &mut emit)
     } else if plan.cost.dense_on_flush(bound.touched_len, bound.product) {
-        flush_single_dense(storage, bound_key, cancel, &mut emit)
+        flush_single_dense(storage, identity, cancel, &mut emit)
     } else {
-        flush_single_sparse(storage, bound, bound_key, cancel, &mut emit)
+        flush_single_sparse(storage, bound, identity, cancel, &mut emit)
     }
 }
 
@@ -1912,16 +1924,55 @@ impl<'w, 'a> CompactCountWriter<'w, 'a> {
     }
 }
 
-/// Looks up the fingerprint of single-key dictionary `code`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] when `code` has no fingerprint.
-#[inline]
-fn single_fingerprint(bound_key: &RetainedKeyDict, code: u32) -> DataFusionResult<[u64; 2]> {
-    bound_key.fingerprints.get(code).ok_or_else(|| {
-        DataFusionError::Execution(format!("missing fingerprint for dict code {code}"))
-    })
+/// Single-key code identity resolver hoisted once per flush: borrows the
+/// bound part's contiguous fingerprint slice so each touched code resolves its
+/// complete 128-bit identity by direct indexing instead of re-dispatching
+/// through the dictionary backing per code.
+struct SingleCodeIdentity<'b> {
+    /// Bound key whose entry validity and `dict_len` the walk honors.
+    key: &'b RetainedKeyDict,
+    /// Fingerprints indexed by code; `None` when the backing computed none.
+    fps: Option<&'b [[u64; 2]]>,
+}
+
+impl<'b> SingleCodeIdentity<'b> {
+    /// Hoists `key`'s fingerprint slice for one flush.
+    fn new(key: &'b RetainedKeyDict) -> Self {
+        Self {
+            key,
+            fps: key.fingerprints.slice(),
+        }
+    }
+
+    /// Returns `code`'s 128-bit fingerprint, or `None` when its dictionary
+    /// entry is null so the caller folds its count into the `NULL` group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a valid `code` has no
+    /// fingerprint.
+    #[inline]
+    fn resolve(&self, code: u32) -> DataFusionResult<Option<[u64; 2]>> {
+        if !self.key.fingerprints.is_dict_entry_valid(code)
+            || !self.key.dict_validity.is_valid(code)
+        {
+            return Ok(None);
+        }
+        match self.fps.and_then(|fps| fps.get(code as usize)) {
+            Some(&fp) => Ok(Some(fp)),
+            None => Err(DataFusionError::Execution(format!(
+                "missing fingerprint for dict code {code}"
+            ))),
+        }
+    }
+
+    /// Prefetches `code`'s fingerprint from the hoisted slice.
+    #[inline]
+    fn prefetch(&self, code: usize) {
+        if let Some(fps) = self.fps {
+            prefetch_slice_element(fps, code);
+        }
+    }
 }
 
 /// Visits 4-way single-key counts across `0..dict_len` as `emit(code, total)`
@@ -1933,12 +1984,12 @@ fn single_fingerprint(bound_key: &RetainedKeyDict, code: u32) -> DataFusionResul
 /// propagates the first `emit` error.
 fn flush_single_four_way(
     storage: &mut [u64],
-    bound_key: &RetainedKeyDict,
+    identity: &SingleCodeIdentity<'_>,
     cancel: Option<&CancellationToken>,
     emit: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
-    let dict_len = bound_key.dict_len;
+    let dict_len = identity.key.dict_len;
     let s1 = dict_len;
     let s2 = dict_len * 2;
     let s3 = dict_len * 3;
@@ -1953,11 +2004,7 @@ fn flush_single_four_way(
             prefetch_slice_element(storage, usize::midpoint(s2, pf_cnt));
             prefetch_slice_element(storage, usize::midpoint(s3, pf_cnt));
         }
-        let pf = code + LIGHT_FP_PF;
-        if pf < dict_len {
-            let pf_u32 = u32::try_from(pf).unwrap_or(u32::MAX);
-            bound_key.fingerprints.prefetch(pf_u32);
-        }
+        identity.prefetch(code + LIGHT_FP_PF);
         let c0 = T1::read_u32(storage, 0, code);
         let c1 = T1::read_u32(storage, 0, s1 + code);
         let c2 = T1::read_u32(storage, 0, s2 + code);
@@ -1986,12 +2033,12 @@ fn flush_single_four_way(
 /// propagates the first `emit` error.
 fn flush_single_dense(
     storage: &mut [u64],
-    bound_key: &RetainedKeyDict,
+    identity: &SingleCodeIdentity<'_>,
     cancel: Option<&CancellationToken>,
     emit: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     check_cancel_opt(cancel)?;
-    let dict_len = bound_key.dict_len;
+    let dict_len = identity.key.dict_len;
     for code in 0..dict_len {
         if code & (CANCEL_POLL_INTERVAL - 1) == 0 && code > 0 {
             check_cancel_opt(cancel)?;
@@ -2000,11 +2047,7 @@ fn flush_single_dense(
         if pf_cnt < dict_len {
             prefetch_slice_element(storage, pf_cnt / 2);
         }
-        let pf = code + LIGHT_FP_PF;
-        if pf < dict_len {
-            let pf_u32 = u32::try_from(pf).unwrap_or(u32::MAX);
-            bound_key.fingerprints.prefetch(pf_u32);
-        }
+        identity.prefetch(code + LIGHT_FP_PF);
         let cnt = T1::read_u32(storage, 0, code);
         if cnt == 0 {
             continue;
@@ -2027,7 +2070,7 @@ fn flush_single_dense(
 fn flush_single_sparse(
     storage: &mut [u64],
     bound: &BoundPart,
-    bound_key: &RetainedKeyDict,
+    identity: &SingleCodeIdentity<'_>,
     cancel: Option<&CancellationToken>,
     emit: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
@@ -2044,7 +2087,7 @@ fn flush_single_sparse(
         }
         if i + LIGHT_FP_PF < touched_len {
             let pf_code = T1::read_u32(storage, touched_base, i + LIGHT_FP_PF);
-            bound_key.fingerprints.prefetch(pf_code);
+            identity.prefetch(pf_code as usize);
         }
         let code_u32 = T1::read_u32(storage, touched_base, i);
         let code = code_u32 as usize;
@@ -2225,21 +2268,20 @@ fn emit_multi_valid_tuple<S: BlockSink>(
     target.producer.push(rec_slice, target.sink)
 }
 
-/// Emits one non-null single-key record into `producer`.
+/// Emits one non-null single-key record for `code` with resolved fingerprint
+/// `fp` into `producer`.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on missing fingerprint, key encoding failure, or
-/// `T1` push failure.
+/// Returns [`DataFusionError`] on key encoding failure or `T1` push failure.
 fn emit_single_valid_record<S: BlockSink>(
     part_id: u32,
     code: u32,
+    fp: [u64; 2],
     count: u64,
-    bound_key: &RetainedKeyDict,
     target: &mut EmitTarget<'_, '_, S>,
 ) -> DataFusionResult<()> {
     let plan = target.plan;
-    let fp = single_fingerprint(bound_key, code)?;
     let mut key_words = [0_u64; 3];
     let kd = plan.keys[0];
     write_str_image(fp, false, kd.nullable, &mut key_words)?;

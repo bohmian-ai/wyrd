@@ -434,78 +434,47 @@ impl Drop for Pass1SlabPool {
     }
 }
 
-/// One radix partition's fixed-size block chain inside [`Pass1PrimScatter`],
-/// storing lightweight spans into the worker's [`Pass1SlabPool`].
+/// One radix partition's active tail-block write cursor inside
+/// [`Pass1PrimScatter`].
+///
+/// Holds only the four fields [`Pass1PrimScatter::record_run`] reads on every
+/// run, so all `2,048` per-worker cursors (`12 B` each, `24 KiB`) stay
+/// L1-resident during scatter. Retired block spans live in the parallel cold
+/// [`Pass1PrimScatter::retired`] spine, which only block rollover and drain
+/// touch.
+#[derive(Clone, Copy)]
 struct Pass1PrimShard {
     /// Index of the slab holding the active tail block (`u32::MAX` when unset).
-    cur_slab: u32,
-    /// Word offset inside `slabs[cur_slab]` where the active tail block starts.
-    cur_start: u32,
-    /// Number of valid `u64` keys currently in the active tail block (`<= cur_cap`).
-    cur_len: u16,
+    slab: u32,
+    /// Word offset inside `slabs[slab]` where the active tail block starts.
+    start: u32,
+    /// Number of valid `u64` keys currently in the active tail block (`<= cap`).
+    len: u16,
     /// Capacity of the active tail block in `u64` elements (`0` or `block_elems`).
-    cur_cap: u16,
-    /// Completed `block_elems`-sized spans previously filled for this partition.
-    full: Vec<Pass1BlockSpan>,
+    cap: u16,
 }
 
 impl Default for Pass1PrimShard {
     #[inline]
     fn default() -> Self {
         Self {
-            cur_slab: u32::MAX,
-            cur_start: 0,
-            cur_len: 0,
-            cur_cap: 0,
-            full: Vec::new(),
+            slab: u32::MAX,
+            start: 0,
+            len: 0,
+            cap: 0,
         }
     }
 }
 
 impl Pass1PrimShard {
-    /// Returns the number of non-empty block spans currently held by this shard.
+    /// Returns the active tail block as a span, or `None` when it is empty.
     #[inline]
-    fn non_empty_block_count(&self) -> usize {
-        self.full
-            .len()
-            .saturating_add(usize::from(self.cur_len > 0))
-    }
-
-    /// Returns total scattered key count across [`Self::full`] and the active tail.
-    #[cfg(test)]
-    #[inline]
-    fn total_len(&self) -> usize {
-        self.full
-            .iter()
-            .map(|s| s.len as usize)
-            .fold(usize::from(self.cur_len), usize::saturating_add)
-    }
-
-    /// Moves all non-empty block spans from this shard for `worker_idx` into `bucket`.
-    fn drain_into_bucket(&mut self, worker_idx: u32, bucket: &mut Pass1PrimBucket) {
-        let full = std::mem::take(&mut self.full);
-        for span in full {
-            if span.len > 0 {
-                bucket.push_span(Pass1BucketSpan {
-                    worker_idx,
-                    slab_idx: span.slab_idx,
-                    start: span.start,
-                    len: span.len,
-                });
-            }
-        }
-        if self.cur_len > 0 {
-            bucket.push_span(Pass1BucketSpan {
-                worker_idx,
-                slab_idx: self.cur_slab,
-                start: self.cur_start,
-                len: u32::from(self.cur_len),
-            });
-        }
-        self.cur_slab = u32::MAX;
-        self.cur_start = 0;
-        self.cur_len = 0;
-        self.cur_cap = 0;
+    fn active_span(self) -> Option<Pass1BlockSpan> {
+        (self.len > 0).then(|| Pass1BlockSpan {
+            slab_idx: self.slab,
+            start: self.start,
+            len: u32::from(self.len),
+        })
     }
 }
 
@@ -520,11 +489,15 @@ impl Pass1PrimShard {
 /// doubling/copying, zero hash vector, zero duplicate bitmap), while maintaining
 /// a bounded [`Pass1TopKFloor<T>`] for tie-break-safe singleton admission.
 struct Pass1PrimScatter<T: Pass1ScalarKey> {
-    /// Per-partition block-span chains (`shards.len() == num_partitions`).
+    /// Per-partition hot tail-block cursors (`shards.len() == num_partitions`).
     shards: Vec<Pass1PrimShard>,
+    /// Per-partition completely filled block spans retired from [`Self::shards`]
+    /// (`retired.len() == num_partitions`), kept apart so the hot cursors stay
+    /// compact.
+    retired: Vec<Vec<Pass1BlockSpan>>,
     /// Partition-count-adaptive block length in `u64` elements (`4_096`, `2_048`, or `1_024`).
     block_elems: usize,
-    /// Sum of `shard.full.capacity()` (in [`Pass1BlockSpan`] slots) across [`Self::shards`].
+    /// Sum of `retired[part].capacity()` (in [`Pass1BlockSpan`] slots) across [`Self::retired`].
     total_full_spine_cap: usize,
     /// Power-of-two partition mask (`shards.len() - 1`).
     part_mask: usize,
@@ -559,12 +532,13 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
         let p = num_partitions.max(1);
         let block_elems = pass1_scatter_block_elems(p);
         let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass1_scatter", pool);
-        let header_bytes = p.saturating_mul(size_of::<Pass1PrimShard>());
-        reservation.sync_exact(header_bytes)?;
-        let mut shards = Vec::with_capacity(p);
-        shards.resize_with(p, Pass1PrimShard::default);
+        reservation.sync_exact(Self::header_bytes(p))?;
+        let shards = vec![Pass1PrimShard::default(); p];
+        let mut retired = Vec::with_capacity(p);
+        retired.resize_with(p, Vec::new);
         Ok(Self {
             shards,
+            retired,
             block_elems,
             total_full_spine_cap: 0,
             part_mask: p - 1,
@@ -575,6 +549,16 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
         })
     }
 
+    /// Returns the exact per-partition header bytes [`Self::try_new`] admits
+    /// for `num_partitions` radix partitions: one hot [`Pass1PrimShard`]
+    /// cursor plus one empty retired-span spine header each.
+    #[inline]
+    #[must_use]
+    const fn header_bytes(num_partitions: usize) -> usize {
+        num_partitions
+            .saturating_mul(size_of::<Pass1PrimShard>() + size_of::<Vec<Pass1BlockSpan>>())
+    }
+
     /// Returns exact shard header + span-list spine + slab payload bytes
     /// (excluding [`Self::floor`]).
     #[inline]
@@ -582,6 +566,11 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
         self.shards
             .capacity()
             .saturating_mul(size_of::<Pass1PrimShard>())
+            .saturating_add(
+                self.retired
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<Pass1BlockSpan>>()),
+            )
             .saturating_add(
                 self.total_full_spine_cap
                     .saturating_mul(size_of::<Pass1BlockSpan>()),
@@ -601,6 +590,10 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
     /// appending `raw` once (`is_dup == false`) or twice (`is_dup == true`)
     /// into its radix partition via a single-branch inline fast path.
     ///
+    /// The fast path reads only the partition's compact [`Pass1PrimShard`]
+    /// cursor and its slab; `len + need <= cap <= block_elems` keeps
+    /// the `u16` length update in range without a checked conversion.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new slab
@@ -611,17 +604,16 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
             self.insert_floor(val)?;
         }
         let part = partition_for_raw_key(raw, self.part_mask);
-        let need = 1 + usize::from(is_dup);
+        let need = 1 + u16::from(is_dup);
         let shard = &mut self.shards[part];
-        let cur_len = usize::from(shard.cur_len);
-        if cur_len + need <= usize::from(shard.cur_cap) {
-            let off = (shard.cur_start as usize).saturating_add(cur_len);
-            let slab = &mut self.slabs.slabs[shard.cur_slab as usize];
+        if shard.len + need <= shard.cap {
+            let off = shard.start as usize + usize::from(shard.len);
+            let slab = &mut self.slabs.slabs[shard.slab as usize];
             slab[off] = raw;
             if is_dup {
                 slab[off + 1] = raw;
             }
-            shard.cur_len = u16::try_from(cur_len + need).expect("cur_len fits in u16");
+            shard.len += need;
             return Ok(());
         }
         self.rollover_and_record_run(part, raw, is_dup)
@@ -650,7 +642,7 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if leasing a new slab
-    /// or growing `shards[part].full` exceeds the memory pool.
+    /// or growing `retired[part]` exceeds the memory pool.
     #[cold]
     #[inline(never)]
     fn rollover_and_record_run(
@@ -660,18 +652,18 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
         is_dup: bool,
     ) -> DataFusionResult<()> {
         let shard = &mut self.shards[part];
-        if shard.cur_len < shard.cur_cap {
-            let off = (shard.cur_start as usize).saturating_add(usize::from(shard.cur_len));
-            self.slabs.slabs[shard.cur_slab as usize][off] = raw;
-            shard.cur_len += 1;
+        if shard.len < shard.cap {
+            let off = (shard.start as usize).saturating_add(usize::from(shard.len));
+            self.slabs.slabs[shard.slab as usize][off] = raw;
+            shard.len += 1;
             return self.alloc_block_and_push(part, raw);
         }
         self.alloc_block_and_push(part, raw)?;
         if is_dup {
             let shard = &mut self.shards[part];
-            let off = (shard.cur_start as usize).saturating_add(usize::from(shard.cur_len));
-            self.slabs.slabs[shard.cur_slab as usize][off] = raw;
-            shard.cur_len += 1;
+            let off = (shard.start as usize).saturating_add(usize::from(shard.len));
+            self.slabs.slabs[shard.slab as usize][off] = raw;
+            shard.len += 1;
         }
         Ok(())
     }
@@ -684,14 +676,19 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool
-    /// refuses projected slab or spine growth.
+    /// refuses projected slab or spine growth, or
+    /// [`DataFusionError::Internal`] if `block_elems` exceeds a `u16` block
+    /// capacity (checked before any state changes).
     #[cold]
     #[inline(never)]
     fn alloc_block_and_push(&mut self, part: usize, raw: u64) -> DataFusionResult<()> {
         let block_elems = self.block_elems;
-        let cur_non_empty = self.shards[part].cur_len > 0;
-        let old_full_cap = self.shards[part].full.capacity();
-        let need_full_grow = cur_non_empty && self.shards[part].full.len() == old_full_cap;
+        let block_cap = u16::try_from(block_elems).map_err(|_| {
+            DataFusionError::Internal(format!("pass1 block of {block_elems} keys exceeds u16"))
+        })?;
+        let cur_non_empty = self.shards[part].len > 0;
+        let old_full_cap = self.retired[part].capacity();
+        let need_full_grow = cur_non_empty && self.retired[part].len() == old_full_cap;
         let new_full_cap = if need_full_grow {
             if old_full_cap == 0 {
                 4
@@ -764,31 +761,26 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
             self.slabs.push_slab(slab);
         }
 
-        let shard = &mut self.shards[part];
+        let retired = &mut self.retired[part];
         if need_full_grow {
-            shard
-                .full
-                .reserve_exact(new_full_cap.saturating_sub(shard.full.len()));
-            let actual_full_cap = shard.full.capacity();
+            retired.reserve_exact(new_full_cap.saturating_sub(retired.len()));
+            let actual_full_cap = retired.capacity();
             self.total_full_spine_cap = self
                 .total_full_spine_cap
                 .saturating_sub(old_full_cap)
                 .saturating_add(actual_full_cap);
         }
 
-        if shard.cur_len > 0 {
-            shard.full.push(Pass1BlockSpan {
-                slab_idx: shard.cur_slab,
-                start: shard.cur_start,
-                len: u32::from(shard.cur_len),
-            });
+        let shard = &mut self.shards[part];
+        if let Some(span) = shard.active_span() {
+            retired.push(span);
         }
         let (slab_idx, start) = self.slabs.bump_block();
         self.slabs.slabs[slab_idx as usize][start as usize] = raw;
-        shard.cur_slab = slab_idx;
-        shard.cur_start = start;
-        shard.cur_len = 1;
-        shard.cur_cap = u16::try_from(block_elems).expect("block_elems fits in u16");
+        shard.slab = slab_idx;
+        shard.start = start;
+        shard.len = 1;
+        shard.cap = block_cap;
 
         self.reservation.sync_exact(self.allocated_bytes())?;
         Ok(())
@@ -799,17 +791,66 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
     #[inline]
     fn shard_cur_slice(&self, part: usize) -> &[u64] {
         let shard = &self.shards[part];
-        if shard.cur_len == 0 {
+        if shard.len == 0 {
             return &[];
         }
-        let s = shard.cur_start as usize;
-        &self.slabs.slabs[shard.cur_slab as usize][s..s + usize::from(shard.cur_len)]
+        let s = shard.start as usize;
+        &self.slabs.slabs[shard.slab as usize][s..s + usize::from(shard.len)]
     }
 
     /// Records that at least one `NULL` scalar key was observed.
     #[inline]
     fn record_null(&mut self) {
         self.has_null = true;
+    }
+
+    /// Returns the number of non-empty block spans currently held by
+    /// partition `part` (retired spans plus a non-empty active tail).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `part >= num_partitions`.
+    #[inline]
+    fn non_empty_block_count(&self, part: usize) -> usize {
+        self.retired[part]
+            .len()
+            .saturating_add(usize::from(self.shards[part].len > 0))
+    }
+
+    /// Returns total scattered key count of partition `part` across its
+    /// retired spans and active tail.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `part >= num_partitions`.
+    #[cfg(test)]
+    fn partition_len(&self, part: usize) -> usize {
+        self.retired[part]
+            .iter()
+            .map(|s| s.len as usize)
+            .fold(usize::from(self.shards[part].len), usize::saturating_add)
+    }
+
+    /// Moves every non-empty block span of every partition, tagged with
+    /// `worker_idx`, into its partition bucket in `buckets` and resets all
+    /// cursors. Retired span spines keep their (still charged) capacity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `buckets.len() < num_partitions`.
+    fn drain_into_buckets(&mut self, worker_idx: u32, buckets: &mut [Pass1PrimBucket]) {
+        for (part, (shard, retired)) in self.shards.iter_mut().zip(&mut self.retired).enumerate() {
+            let bucket = &mut buckets[part];
+            for span in retired.drain(..).chain(shard.active_span()) {
+                bucket.push_span(Pass1BucketSpan {
+                    worker_idx,
+                    slab_idx: span.slab_idx,
+                    start: span.start,
+                    len: span.len,
+                });
+            }
+            *shard = Pass1PrimShard::default();
+        }
     }
 }
 

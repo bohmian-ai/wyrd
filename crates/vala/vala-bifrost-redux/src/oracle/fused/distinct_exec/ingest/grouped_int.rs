@@ -260,9 +260,9 @@ pub(super) fn try_ingest_grouped_int_distinct_tile(
 /// `(group, distinct, flags)` keys at a time through tile-bound `riders`,
 /// carrying the open pair across tile boundaries.
 ///
-/// `tile_len` rows are read from both lanes and `riders`, and
-/// `sink.carried_pair` holds at least one pair record of the layout's width;
-/// each closed run's pair goes through [`T1Writer::push_lifted`]`::<W>`.
+/// Lane width and validity are resolved once per tile: all-valid `I32`/`I64`
+/// groups over `I64` arguments read typed slices with zero flags, and any
+/// other lane pair reads per row through [`read_grouped_int_keys`].
 ///
 /// # Errors
 ///
@@ -280,11 +280,51 @@ fn ingest_grouped_int_runs<const W: usize>(
     tile_len: usize,
     t1: &mut T1Writer<'_, '_>,
 ) -> DataFusionResult<()> {
-    let pair_desc = &sink.layout.fold.record;
-    let (pair_rw, sentinel) = (pair_desc.words(), pair_desc.sentinel());
     let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
         && matches!(distinct_lane.1, ResolvedValidity::AllValid);
-    let key_at = |row| read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
+    let s64 = i64::cast_unsigned;
+    match (group_lane.0, distinct_lane.0) {
+        (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
+            let (g, d) = (&g[..tile_len], &d[..tile_len]);
+            let key_at = |row: usize| (s64(i64::from(g[row])), s64(d[row]), 0);
+            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, t1)
+        }
+        (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
+            let (g, d) = (&g[..tile_len], &d[..tile_len]);
+            let key_at = |row: usize| (s64(g[row]), s64(d[row]), 0);
+            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, t1)
+        }
+        _ => {
+            let key_at = |row| read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
+            fold_grouped_int_runs::<W>(sink, riders, key_at, tile_len, t1)
+        }
+    }
+}
+
+/// Run loop of [`ingest_grouped_int_runs`] over one tile whose canonical
+/// `(group, distinct, flags)` row keys come from the lane-specialized
+/// `key_at`: each maximal run of equal keys opens (or extends) the carried
+/// pair and folds every run row into its riders, so repeated pairs keep each
+/// row's rider contribution. Each closed run's pair goes through
+/// [`T1Writer::push_lifted`]`::<W>`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`](datafusion::error::DataFusionError) on rider fold failure or `T1` insertion failure.
+///
+/// # Panics
+///
+/// Panics if `key_at` panics for a row below `tile_len` or
+/// `sink.carried_pair` is shorter than the pair record.
+fn fold_grouped_int_runs<const W: usize>(
+    sink: &mut TileIngestSink<'_>,
+    riders: &RunRiders<'_>,
+    key_at: impl Fn(usize) -> (u64, u64, u64),
+    tile_len: usize,
+    t1: &mut T1Writer<'_, '_>,
+) -> DataFusionResult<()> {
+    let pair_desc = &sink.layout.fold.record;
+    let (pair_rw, sentinel) = (pair_desc.words(), pair_desc.sentinel());
     let mut row = 0;
     while row < tile_len {
         let key = key_at(row);

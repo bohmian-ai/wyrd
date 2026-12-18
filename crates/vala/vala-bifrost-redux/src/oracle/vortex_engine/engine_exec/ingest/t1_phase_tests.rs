@@ -1570,3 +1570,46 @@ fn admitted_arrow_fallback_aliases_and_charges_decode_and_cast() {
     assert_eq!(got.data_type(), &DataType::Int64);
     assert_eq!((got.len(), exact.reserved()), (16, charge));
 }
+
+/// Engine group estimates keep a quarter of the rows for open-domain keys
+/// but never exceed a string-free fixed key's packed domain, so small-domain
+/// group-bys stop planning row-sized fanout; keyless aggregates form one
+/// group and unknown rows stay unknown.
+///
+/// # Panics
+///
+/// Panics if a fixture schema cannot be built or an assertion does not hold.
+#[test]
+fn estimate_groups_caps_quarter_rows_by_fixed_key_domain() {
+    use crate::oracle::vortex_engine::key_layout::FixedKeySchema;
+    let fixed = |specs: &[(usize, DataType, bool)]| {
+        let schema = FixedKeySchema::try_new(specs, 64, false);
+        KeyLayout::FixedU64(schema.unwrap_or_else(|| panic!("fixed key schema {specs:?}")))
+    };
+    let rows = 15_000_000;
+    assert_eq!(estimate_groups(&KeyLayout::Empty, rows), 1);
+    assert_eq!(
+        estimate_groups(&fixed(&[(0, DataType::Int16, false)]), 0),
+        0
+    );
+    assert_eq!(
+        estimate_groups(&fixed(&[(0, DataType::Int16, false)]), rows),
+        1 << 16
+    );
+    assert_eq!(
+        estimate_groups(&fixed(&[(0, DataType::Int16, true)]), rows),
+        1 << 17
+    );
+    assert_eq!(
+        estimate_groups(&fixed(&[(0, DataType::Boolean, false)]), rows),
+        2
+    );
+    assert_eq!(
+        estimate_groups(&fixed(&[(0, DataType::Int64, false)]), rows),
+        rows / 4
+    );
+    assert_eq!(
+        estimate_groups(&fixed(&[(0, DataType::Int32, false)]), 40),
+        16
+    );
+}

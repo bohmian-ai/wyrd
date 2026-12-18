@@ -542,6 +542,10 @@ impl T1Plan {
     /// multi-record blocks ([`T1PhasePlan::fit_open_bytes`] at the target).
     /// Callers that open less storage refit the bits to their opening.
     ///
+    /// Fanout follows groups, not rows: the reference bits are [`partition_bits`]
+    /// of `est_groups` capped at `est_rows`, unknown groups (`0`) fall back to
+    /// `est_rows`, and unknown rows (`0`) keep the default fanout.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `per_worker_grant`
@@ -579,8 +583,12 @@ impl T1Plan {
             }
         };
         let worker_storage_bytes = (ideal.min(budget).max(T1_PHASE_MIN_BYTES)) & !7;
-        let raw_pbits =
-            (est_rows > 0).then(|| partition_bits(est_rows, rec as u64, PARTITION_SLICE as u64));
+        let raw_pbits = (est_rows > 0).then(|| {
+            let groups = Some(est_groups)
+                .filter(|&g| g > 0)
+                .map_or(est_rows, |g| g.min(est_rows));
+            partition_bits(groups, rec as u64, PARTITION_SLICE as u64)
+        });
         let mut plan = Self {
             machine: facts,
             groups: est_groups,
@@ -979,20 +987,12 @@ impl<'a> T1View<'a> {
         })
     }
 
-    /// Configures deterministic test cancellation on the `n`-th poll (`1`-based)
-    /// inside [`Self::visit_partition`] and [`Self::partition_record_count`].
-    #[cfg(test)]
-    pub(crate) fn set_trip_after_polls(&mut self, n: Option<usize>) {
-        self.view_trip_after_polls = n;
-    }
-
     /// Polls `cancel` during partition view traversal, tripping optional test
     /// cancellation after `view_trip_after_polls` polls.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
-    #[inline]
     fn poll_view_cancel(
         &self,
         cancel: &CancellationToken,
@@ -1014,6 +1014,8 @@ impl<'a> T1View<'a> {
     /// Visits every buffered pool block and live table record belonging to
     /// `partition` without copying or heap allocation, polling `cancel` at
     /// block transitions and within every [`CANCEL_POLL_INTERVAL`] scanned slots.
+    /// Each live slot is visited once: flush-capable pushes list a slot only
+    /// when it first opens (only a partial no-flush drain can relist one).
     ///
     /// # Errors
     ///
@@ -1106,6 +1108,33 @@ impl<'a> T1View<'a> {
             Ok(ControlFlow::Continue(()))
         })?;
         Ok(total)
+    }
+
+    /// Counts `partition`'s pool-chain records (table slots excluded) from its
+    /// block links, polling `cancel` first and every [`CANCEL_POLL_INTERVAL`] links.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered.
+    pub(crate) fn chain_records(
+        &self,
+        partition: u32,
+        cancel: &CancellationToken,
+    ) -> DataFusionResult<usize> {
+        let (p, mut polls) = (partition as usize, 0_usize);
+        self.poll_view_cancel(cancel, &mut polls)?;
+        if p >= self.geo.parts || self.first(p) == NO_BLOCK {
+            return Ok(0);
+        }
+        let (mut b, mut full) = (self.first(p), 0_usize);
+        while self.next(b as usize) != NO_BLOCK {
+            b = self.next(b as usize);
+            full += 1;
+            if full.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                self.poll_view_cancel(cancel, &mut polls)?;
+            }
+        }
+        Ok(full * self.geo.block_recs + T1::unpack_head(self.head(p)).1 as usize)
     }
 
     #[inline]

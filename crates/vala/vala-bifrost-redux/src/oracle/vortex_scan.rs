@@ -746,6 +746,7 @@ include!("vortex_scan/segments.rs");
 include!("vortex_scan/front_coded.rs");
 include!("vortex_scan/fingerprints.rs");
 include!("vortex_scan/fingerprint_runs.rs");
+include!("vortex_scan/derived_dict.rs");
 include!("vortex_scan/lengths.rs");
 include!("vortex_scan/dictionary_cache.rs");
 include!("vortex_scan/opened_files.rs");

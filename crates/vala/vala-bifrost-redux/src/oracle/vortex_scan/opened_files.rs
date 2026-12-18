@@ -594,7 +594,7 @@ impl ResidentFrontCodedFingerprints {
 
 /// Kind of one [`FrontCodedFingerprintsStore`] slot.
 ///
-/// Both kinds of one dictionary share its [`FlatDictKey`], the store's access
+/// Every kind of one dictionary share its [`FlatDictKey`], the store's access
 /// clock, LRU, and metadata ledger, and hit and evict independently: evicting
 /// one never invalidates a held sibling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -603,6 +603,8 @@ enum FingerprintSlotKind {
     Fp128,
     /// The table's route-bucketed valid identities.
     Runs,
+    /// The dictionary's [`DerivedDictTable`] under one expression's semantics.
+    Derived(DerivedDictSpec),
 }
 
 /// Resident value of one [`FrontCodedFingerprintsStore`] slot.
@@ -611,6 +613,8 @@ enum ResidentFingerprintValue {
     Fp128(Arc<ResidentFrontCodedFingerprints>),
     /// Published fingerprint runs holding their own reservations.
     Runs(Arc<FingerprintRuns>),
+    /// A derived table being built or published, holding its own reservation.
+    Derived(DerivedSlot),
 }
 
 /// Internal LRU slot inside [`FrontCodedFingerprintsStore`].
@@ -629,6 +633,7 @@ impl ResidentFingerprintValue {
         match self {
             Self::Fp128(entry) => Arc::strong_count(entry) > 1,
             Self::Runs(runs) => Arc::strong_count(runs) > 1,
+            Self::Derived(slot) => slot.is_pinned(),
         }
     }
 }
@@ -639,7 +644,7 @@ impl ResidentFingerprintSlot {
     const fn fp128(&self) -> Option<&Arc<ResidentFrontCodedFingerprints>> {
         match &self.value {
             ResidentFingerprintValue::Fp128(entry) => Some(entry),
-            ResidentFingerprintValue::Runs(_) => None,
+            ResidentFingerprintValue::Runs(_) | ResidentFingerprintValue::Derived(_) => None,
         }
     }
 }
@@ -741,7 +746,8 @@ impl FrontCodedFingerprintsStoreState {
 const RETIRE_BATCH: usize = 64;
 
 /// Per-[`ImmutableFileCache`] ledger-governed cross-query store of immutable
-/// front-coded dictionary fingerprint tables and their fingerprint runs.
+/// front-coded dictionary fingerprint tables, their fingerprint runs, and their
+/// governed [`DerivedDictTable`]s.
 ///
 /// Owned directly as a field on [`ImmutableFileCache`] (with zero global outer
 /// map), so clearing or dropping an [`ImmutableFileCache`] deterministically
@@ -1055,6 +1061,7 @@ impl FrontCodedFingerprintsStore {
             .map(|slot| match &slot.value {
                 ResidentFingerprintValue::Fp128(entry) => entry.charged_bytes,
                 ResidentFingerprintValue::Runs(runs) => runs.retained_bytes(),
+                ResidentFingerprintValue::Derived(slot) => slot.retained_bytes(),
             })
             .sum();
         slot_bytes.saturating_add(guard.map_reserved_bytes)

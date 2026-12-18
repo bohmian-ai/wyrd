@@ -261,8 +261,15 @@ mod tests {
         run_countwalk_merge_worker,
     };
     use super::{COUNTWALK_DENSE_MAX_CODES, COUNTWALK_SPARSE_FLUSH_CODES, FusedReservation, LocalCodeCounter, PERCODE_CODE_DOMAIN};
+    use crate::oracle::engine::countwalk::DerivedLengthMetric;
     use crate::oracle::fused::dictionary::countwalk::LengthMetric;
+    use crate::oracle::vortex_scan::derived_dict_tests::{hold_build, is_published, one_build_bytes, refused, resident};
     use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
+    use crate::oracle::vortex_scan::{
+        CachedFrontCodedFingerprintsEntry, DerivedDictSpec, FrontCodedFingerprintsStore, VortexAttemptContext,
+        varbinview_from_front_coded_fingerprints_emptiness_for_test,
+    };
+    use crate::resources::{OracleMetadataResources, OracleResources};
 
     /// Reference group row: `(avg length, count, MIN(source))`.
     type GroupRow = (Option<f64>, i64, Option<String>);
@@ -462,6 +469,37 @@ mod tests {
     /// Builds a Vortex dictionary values array from `vals`.
     fn dict_array(vals: &[Option<String>]) -> vortex::array::ArrayRef {
         VarBinViewArray::from_iter_nullable_str(vals.iter().map(Option::as_deref)).into_array()
+    }
+
+    /// Governed derived-table semantics of a byte-length [`q28_shared`] worker draining
+    /// a front-coded dictionary.
+    const Q28_DERIVED: DerivedDictSpec = DerivedDictSpec {
+        prefix_strip_www: Some(true),
+        check_tail_newline: true,
+        predicate: None,
+        length: DerivedLengthMetric::ByteLength,
+    };
+
+    /// Returns `vals` as entry bytes (`None` is NULL).
+    fn entry_bytes(vals: &[Option<String>]) -> Vec<Option<&[u8]>> {
+        vals.iter().map(|v| v.as_deref().map(str::as_bytes)).collect()
+    }
+
+    /// Admits a front-coded dictionary over `vals` into `store` and returns it with the
+    /// fingerprint-backed values array a scan hands the worker for it.
+    ///
+    /// # Errors
+    /// Returns [`refused`] when the store refuses the dictionary, or the wrapping error.
+    fn front_coded_dict(
+        vals: &[Option<&[u8]>],
+        store: &FrontCodedFingerprintsStore,
+        resources: &OracleMetadataResources,
+    ) -> datafusion::common::Result<(Arc<CachedFrontCodedFingerprintsEntry>, vortex::array::ArrayRef)> {
+        let entry = resident(vals, store, resources)?;
+        let dtype = vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::Nullable);
+        let array = varbinview_from_front_coded_fingerprints_emptiness_for_test(&entry, dtype, &VortexAttemptContext::new())
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok((entry, array))
     }
 
     /// Dictionaries at, just past, and well past the mandatory dense domain all count
@@ -1150,5 +1188,125 @@ mod tests {
         assert_rows(&got, &reference_by(&[(&vals, &codes)], 0, |s| s));
         drop(shared);
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A drain over a resident front-coded dictionary whose governed table another flight
+    /// is building completes without waiting and builds nothing; the next query's dense
+    /// drain publishes the table, and a fresh sparse query drains while it stays resident
+    /// without charging the store again. Every query's groups are exact.
+    ///
+    /// # Errors
+    ///
+    /// Propagates fixture setup, drain, and borrowed-bucket flush failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion does not hold.
+    #[test]
+    fn governed_table_falls_back_during_a_build_then_serves_dense_and_sparse_queries() -> datafusion::common::Result<()> {
+        let n = PERCODE_CODE_DOMAIN + 1;
+        let (store, resources) = (FrontCodedFingerprintsStore::new(), OracleResources::for_test().metadata());
+        let (vals, codes) = (referer_dict(n, "a"), scattered_codes(n, n));
+        let (fp_entry, dict) = front_coded_dict(&entry_bytes(&vals), &store, &resources)?;
+        let mut building = Some(hold_build(&fp_entry, Q28_DERIVED).ok_or_else(refused)?);
+        let mut published = None;
+        for (phase, sparse) in [("during a build", false), ("dense build", false), ("sparse reuse", true)] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+            let mut hog = FusedReservation::new("hog", &pool);
+            hog.sync_exact(if sparse { 128 << 20 } else { 0 })?;
+            let shared = q28_shared(&pool, LengthMetric::ByteLength, None);
+            let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
+            let mut w = super::super::tests::open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
+            consume(&mut w, &dict, &codes);
+            assert_eq!(w.code_counter.is_dense, !sparse, "{phase}");
+            w.flush_pending_counter()?;
+            w.flush_active_borrowed()?;
+            assert_rows(&merge_rows(w, &shared, &pool), &reference(&[(&vals, &codes)], 0));
+            if let Some(flight) = building.take() {
+                assert!(!is_published(&fp_entry, Q28_DERIVED), "{phase}: nothing built beside the flight");
+                drop(flight);
+            } else {
+                assert!(is_published(&fp_entry, Q28_DERIVED), "{phase}: the table is published");
+                let published = *published.get_or_insert(store.resident_bytes());
+                assert_eq!(store.resident_bytes(), published, "{phase}: no second build");
+            }
+            drop((shared, hog));
+            assert_eq!(pool.reserved(), 0, "{phase}");
+        }
+        Ok(())
+    }
+
+    /// With store room for one derived-table build, a worker switching between two
+    /// resident dictionaries releases the first table when its drain ends, so the second
+    /// drain's build evicts it and publishes its own; both dictionaries' groups are exact.
+    ///
+    /// # Errors
+    ///
+    /// Propagates fixture setup, drain, and borrowed-bucket flush failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion does not hold.
+    #[test]
+    fn switching_dictionaries_evicts_the_released_governed_table() -> datafusion::common::Result<()> {
+        let n = 2_000;
+        let resources = OracleResources::for_test().metadata();
+        let (vals_a, vals_b, codes) = (referer_dict(n, "a"), referer_dict(n, "b"), scattered_codes(n, 5_000));
+        let probe = FrontCodedFingerprintsStore::new();
+        let _probed = (front_coded_dict(&entry_bytes(&vals_a), &probe, &resources)?, front_coded_dict(&entry_bytes(&vals_b), &probe, &resources)?);
+        let store = FrontCodedFingerprintsStore::with_limit(probe.resident_bytes() + one_build_bytes(n, 64) + 4_096);
+        let (_fp_a, dict_a) = front_coded_dict(&entry_bytes(&vals_a), &store, &resources)?;
+        let (fp_b, dict_b) = front_coded_dict(&entry_bytes(&vals_b), &store, &resources)?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+        let shared = q28_shared(&pool, LengthMetric::ByteLength, None);
+        let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
+        let mut w = super::super::tests::open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
+        consume(&mut w, &dict_a, &codes);
+        consume(&mut w, &dict_b, &codes);
+        w.flush_pending_counter()?;
+        assert!(is_published(&fp_b, Q28_DERIVED), "the second drain published its table");
+        w.flush_active_borrowed()?;
+        let (a, b) = ((&vals_a[..], &codes[..]), (&vals_b[..], &codes[..]));
+        assert_rows(&merge_rows(w, &shared, &pool), &reference(&[a, b], 0));
+        drop(shared);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
+    }
+
+    /// A governed table marks an entry whose `char_length` faults (invalid UTF-8) instead
+    /// of failing its build: a drain that never references the entry publishes the table,
+    /// and the first drain that does raises the original error.
+    ///
+    /// # Errors
+    ///
+    /// Propagates fixture setup and clean drain failures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an assertion does not hold.
+    #[test]
+    fn governed_table_faults_only_when_a_live_row_references_the_entry() -> datafusion::common::Result<()> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+        let shared = q28_shared(&pool, LengthMetric::CharLength, None);
+        let (store, resources) = (FrontCodedFingerprintsStore::new(), OracleResources::for_test().metadata());
+        let vals = referer_dict(64, "a");
+        let mut bytes = entry_bytes(&vals);
+        bytes[5] = Some(b"http://\xff.com/");
+        let (fp_entry, dict) = front_coded_dict(&bytes, &store, &resources)?;
+        let clean: Vec<u32> = (0..640).map(|r| r % 64).filter(|&c| c != 5).collect();
+        let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
+        let mut w = super::super::tests::open_cw_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool);
+        consume(&mut w, &dict, &clean);
+        w.flush_pending_counter()?;
+        let char_length = DerivedDictSpec { length: DerivedLengthMetric::CharLength, ..Q28_DERIVED };
+        assert!(is_published(&fp_entry, char_length), "the faulting entry did not fail the build");
+        consume(&mut w, &dict, &[4, 5]);
+        let err = w.flush_pending_counter().expect_err("invalid UTF-8");
+        assert!(err.to_string().contains("invalid UTF-8 for char_length"), "{err}");
+        w.clear_segment_derived_state();
+        drop(w);
+        drop(shared);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 }

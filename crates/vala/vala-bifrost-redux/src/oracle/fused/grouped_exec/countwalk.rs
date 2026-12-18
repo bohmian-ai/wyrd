@@ -926,6 +926,8 @@ impl CountWalkWorkerState<'_> {
     /// Evaluates derived keys and lengths once per distinct live code in
     /// `self.code_counter` by streaming bounded [`COUNTWALK_SPARSE_FLUSH_CODES`]
     /// chunks directly into `T1` without materializing the full dictionary.
+    /// The drain's governed table is released when it ends, on success or
+    /// error, so the next election can evict it.
     ///
     /// # Errors
     ///
@@ -945,6 +947,7 @@ impl CountWalkWorkerState<'_> {
         let res = self.stream_pending_counter_chunks(id_key, &mut entry, &mut live);
         live.clear();
         self.live_scratch = live;
+        self.derived_caches.governed = None;
         res
     }
 
@@ -1036,6 +1039,7 @@ impl CountWalkWorkerState<'_> {
         if !use_borrowed {
             self.flush_active_borrowed()?;
         }
+        self.derived_caches.governed = if use_borrowed { self.governed_derived_table(entry, pred) } else { None };
         let distinct_per_flush = !entry.is_sorted && lay.has_min_same_col && spec.key_expr.is_some();
         self.derived_caches.drain_live = if entry.drains_done > 0 { self.code_counter.live_len() } else { 0 };
         let mut cursor = self.code_counter.begin_drain();
@@ -1068,6 +1072,32 @@ impl CountWalkWorkerState<'_> {
             slot.drains_done = slot.drains_done.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// Returns the governed cross-query [`DerivedDictTable`] of `entry`'s resident
+    /// front-coded dictionary under this query's derived key, inline `pred`, and
+    /// length metric, or `None` for other dictionaries, predicates without a
+    /// compiled form, or while another worker builds it (this drain falls back).
+    ///
+    /// [`DerivedDictTable`]: crate::oracle::vortex_scan::DerivedDictTable
+    fn governed_derived_table(&self, entry: &RetainedCountWalkDict, pred: Option<&Arc<dyn PhysicalExpr>>) -> Option<Arc<crate::oracle::vortex_scan::DerivedDictTable>> {
+        use crate::oracle::engine::countwalk::DerivedLengthMetric;
+
+        let DictValuesSlice::FrontCodedFingerprints(fp_entry) = &entry.dict_slice else {
+            return None;
+        };
+        let (spec, lay) = (&self.shared.spec, &self.shared.layout);
+        let predicate = match pred {
+            Some(p) => Some(classify_inline_str_pred(p, spec.source_field.name())?),
+            None => None,
+        };
+        let derived = crate::oracle::vortex_scan::DerivedDictSpec {
+            prefix_strip_www: lay.native_prefix_pattern.map(|p| p.strip_www),
+            check_tail_newline: entry.has_newline,
+            predicate,
+            length: if lay.requires_length { lay.length_metric } else { DerivedLengthMetric::None },
+        };
+        fp_entry.governed_derived_table(derived, self.shared.cancel.as_ref())
     }
 
     /// Emits non-derived byte-length rows directly from cached front-coded
@@ -1211,7 +1241,8 @@ impl CountWalkWorkerState<'_> {
 
     /// Evaluates inline predicates, lengths, and native derived keys directly
     /// on borrowed dictionary entry slices, carrying active runs across chunks.
-    /// When [`RetainedCountWalkDict::expects_code_reuse`], each live code is prepared
+    /// Given the drain's governed dictionary-wide table ([`DerivedDictCodeCache::governed`]),
+    /// every drain (the first included) folds from it. Otherwise, when [`RetainedCountWalkDict::expects_code_reuse`], each live code is prepared
     /// once into the dictionary-scope mapping and later hits fold from it without
     /// touching original bytes. The walk path is chosen once per chunk: an admitted
     /// dense mapping indexes entries directly, a sparse mapping with entries probes it
@@ -1238,17 +1269,19 @@ impl CountWalkWorkerState<'_> {
             self.chunk_scratch.prepare_for_borrowed_chunk(live_chunk.len())?;
             self.active_borrowed = Some((id_key, has_derived));
         }
-        let mut cache = if entry.expects_code_reuse(self.code_counter.is_dense) { self.derived_caches.activate_dict(id_key, entry.dict_len) } else { None };
+        let governed = self.derived_caches.governed.clone();
+        let mut cache = if governed.is_none() && entry.expects_code_reuse(self.code_counter.is_dense) { self.derived_caches.activate_dict(id_key, entry.dict_len) } else { None };
         let (shape, fast_pred) = ((lay.as_ref(), entry.is_sorted, has_derived), pred.and_then(|p| classify_inline_str_pred(p, col_name)));
         let mut walk = BorrowedCodeWalk {
             scratch: &mut self.chunk_scratch, dict_slice: &entry.dict_slice, has_newline: entry.has_newline, col_name, pred, fast_pred, shape,
             fc_scratch: &mut self.fc_scratch, miss_buf: &mut self.miss_buf, derived_res: &mut self.derived_res, prev_prefix_fp: None, source_nulls: 0,
         };
         let cancel = self.shared.cancel.as_ref();
-        match cache.as_mut() {
-            Some(h) if !h.table.dense.is_empty() => walk.walk_dense(h, live_chunk, cancel)?,
-            Some(h) if !h.table.sparse.is_empty() => walk.walk_sparse(h, live_chunk, cancel)?,
-            h => walk.walk_unprepared(h, live_chunk, cancel)?,
+        match (governed.as_deref(), cache.as_mut()) {
+            (Some(table), _) => walk.walk_governed(table.entries(), live_chunk, cancel)?,
+            (None, Some(h)) if !h.table.dense.is_empty() => walk.walk_dense(h, live_chunk, cancel)?,
+            (None, Some(h)) if !h.table.sparse.is_empty() => walk.walk_sparse(h, live_chunk, cancel)?,
+            (None, h) => walk.walk_unprepared(h, live_chunk, cancel)?,
         }
         let source_nulls = walk.source_nulls;
         if source_nulls > 0 {

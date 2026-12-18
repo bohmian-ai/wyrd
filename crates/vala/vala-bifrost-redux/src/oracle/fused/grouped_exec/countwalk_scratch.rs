@@ -1,3 +1,5 @@
+use crate::oracle::vortex_scan::{DerivedCodeCacheEntry, InlineStrPredFast};
+
 /// Arena-backed folded bucket slot stored inline inside [`CountWalkChunkScratch`].
 #[derive(Clone, Copy)]
 struct DerivedBucketSlot {
@@ -890,28 +892,6 @@ impl CountWalkChunkScratch {
     }
 }
 
-/// Compiled fast-path classification for single-column emptiness/nullability predicates.
-#[derive(Clone, Copy)]
-enum InlineStrPredFast {
-    Null,
-    NotNull,
-    Empty,
-    NonEmpty,
-}
-
-impl InlineStrPredFast {
-    /// Evaluates the compiled predicate directly on `entry` bytes.
-    #[inline]
-    fn eval(self, entry: Option<&[u8]>) -> bool {
-        match self {
-            Self::Null => entry.is_none(),
-            Self::NotNull => entry.is_some(),
-            Self::Empty => entry.is_some_and(<[u8]>::is_empty),
-            Self::NonEmpty => entry.is_some_and(|b| !b.is_empty()),
-        }
-    }
-}
-
 /// Returns `true` when `expr` references `Column(col_name)`.
 fn is_named_col_expr(expr: &Arc<dyn PhysicalExpr>, col_name: &str) -> bool {
     (expr.as_ref() as &dyn std::any::Any)
@@ -1496,26 +1476,6 @@ fn flush_derived_buckets(
 /// Hard 16 MiB memory ceiling governing [`DerivedDictCodeCache`].
 const MAX_DERIVED_DICT_CACHE_BYTES: usize = 16 << 20;
 
-/// Per-code derived metadata (`32` bytes) prepared once per dictionary: predicate
-/// outcome, derived fingerprint, original length, and derived-image class, so
-/// repeated drains skip predicate evaluation, prefix extraction, and hashing.
-#[derive(Clone, Copy)]
-struct DerivedCodeCacheEntry {
-    fp: [u64; 2],
-    orig_len_u32: u32,
-    /// Derived-image class: a code of this dictionary proven by exact derived-byte
-    /// equality to share this code's image, so equal classes imply equal images.
-    rep_code: u32,
-    predicate_pass: u8,
-}
-
-impl DerivedCodeCacheEntry {
-    const EMPTY: Self = Self { fp: [0, 0], orig_len_u32: 0, rep_code: 0, predicate_pass: 0 };
-    const STATE_NULL: u8 = 1;
-    const STATE_FILTERED: u8 = 2;
-    const STATE_VALID: u8 = 3;
-}
-
 /// Code-keyed prepared entries holding only codes that were live in some drain.
 type PreparedCodeMap = HashMap<u32, DerivedCodeCacheEntry, std::hash::BuildHasherDefault<CodeMixHasher>>;
 
@@ -1793,13 +1753,17 @@ struct DerivedDictCodeCache {
     /// drain, else `0` (no observed reuse); set once per drain by the worker and gating
     /// direct dense admission in [`PreparedDictCodes::promote_if_reused`].
     drain_live: usize,
+    /// Governed cross-query table of the drain in progress, held by the worker
+    /// only while that drain runs; when present, borrowed walks fold from it
+    /// instead of `active`.
+    governed: Option<Arc<crate::oracle::vortex_scan::DerivedDictTable>>,
 }
 
 impl DerivedDictCodeCache {
     /// Creates an empty cache charging `pool`.
     fn new(pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> Self {
         let res = FusedReservation::new("cw_derived_dict_cache", pool);
-        Self { active: None, dicts: HashMap::new(), budget: DerivedCacheBudget { table_bytes: 0, map_bytes: 0, res, pool: Arc::clone(pool) }, drain_live: 0 }
+        Self { active: None, dicts: HashMap::new(), budget: DerivedCacheBudget { table_bytes: 0, map_bytes: 0, res, pool: Arc::clone(pool) }, drain_live: 0, governed: None }
     }
 
     /// Parks the active mapping among the inactive ones. Growing a full inactive map admits
@@ -1864,9 +1828,10 @@ impl DerivedDictCodeCache {
         }
     }
 
-    /// Drops every prepared mapping and releases the whole reservation.
+    /// Drops every prepared mapping and the governed table handle and releases the
+    /// whole reservation.
     fn clear(&mut self) {
-        (self.active, self.dicts) = (None, HashMap::new());
+        (self.active, self.dicts, self.governed) = (None, HashMap::new(), None);
         (self.budget.table_bytes, self.budget.map_bytes) = (0, 0);
         self.budget.sync();
     }
@@ -2011,6 +1976,25 @@ impl BorrowedCodeWalk<'_> {
                 self.scratch.fold_or_carry_cached(self.shape, row, (slot.fp, slot.rep_code), &mut ctx)?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Walks `live` through a governed dictionary-wide `table`: prepared codes fold
+    /// without original bytes, and unprepared (faulting) codes resolve and evaluate
+    /// as today, so a fault raises its original error only because the code is live.
+    ///
+    /// # Errors
+    /// Propagates cancellation and fold errors.
+    fn walk_governed(&mut self, table: &[DerivedCodeCacheEntry], live: &[(u32, u64)], cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+        for (idx, &(code, count)) in live.iter().enumerate() {
+            if idx.trailing_zeros() >= 10 {
+                check_cw_cancel(cancel)?;
+            }
+            match table.get(code as usize) {
+                Some(&slot) if slot.predicate_pass != DerivedCodeCacheEntry::STATE_UNPREPARED => self.fold_prepared(slot, code, count)?,
+                _ => self.fold_unprepared(None, code, count)?,
+            }
         }
         Ok(())
     }

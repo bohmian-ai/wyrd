@@ -678,7 +678,7 @@ impl FullDomainDictionary {
         let mut state = lock_fingerprint_store(&store.state);
         match &state.touch(self.key, FingerprintSlotKind::Runs)?.value {
             ResidentFingerprintValue::Runs(runs) => Some(Arc::clone(runs)),
-            ResidentFingerprintValue::Fp128(_) => None,
+            ResidentFingerprintValue::Fp128(_) | ResidentFingerprintValue::Derived(_) => None,
         }
     }
 

@@ -618,22 +618,166 @@ pub(crate) fn rendered_front_coded_entries() -> usize {
     RENDERED_FRONT_CODED_ENTRIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Returns the sealed storage schema of `file` when `session`'s tenant has
+/// already opened and validated it over the session's bound warehouse store,
+/// with zero IO. Lazy front-coded reads use it to prove a file delivers raw
+/// Vortex chunks before binding a column hash-only. Returns `None` for an
+/// unopened file or a session without a bound store.
+pub(crate) fn cached_storage_schema(session: &VortexSession, file: &PartitionedFile) -> Option<SchemaRef> {
+    use vortex::session::SessionExt as _;
+    let store = Arc::clone(&session.get_opt::<VortexStoreSession>()?.0);
+    lookup_cached_opened_vortex_file(session, &store, file).map(|cached| Arc::clone(cached.storage_schema()))
+}
+
+/// A front-coded full-domain dictionary located by its layout rather than
+/// by its values' buffers: the full-domain reader reads values straight from
+/// the dictionary's values layout, so they carry no segment identity, and the
+/// dictionary is keyed instead from the file object and the first segment of
+/// that layout under the session's tenant. The key reaches the dictionary's
+/// resident fingerprint table and its independent runs slot.
+#[derive(Clone)]
+pub(crate) struct FullDomainDictionary {
+    /// Front-coded dictionary cache bound to the scan session.
+    cache: Arc<FrontCodedDictCache>,
+    /// Immutable key of the dictionary in `cache`'s resident store.
+    key: FlatDictKey,
+}
+
+impl FullDomainDictionary {
+    /// Locates the dictionary whose values `values_layout` stores in `file`,
+    /// with zero IO. The key takes the scan's registered
+    /// `(col_id, dict_slice_id)` coordinates when the file was mapped, else
+    /// the values segment itself, unique within the object. Returns `None`
+    /// without a bound front-coded cache or scan tenant, or for a values
+    /// layout with no segment.
+    pub(crate) fn resolve(
+        session: &VortexSession,
+        file: &PartitionedFile,
+        values_layout: &vortex::layout::LayoutRef,
+    ) -> Option<Self> {
+        let cache = Arc::clone(&session.get_opt::<VortexFrontCodedCacheSession>()?.0);
+        let tenant_id = session.get_opt::<VortexScanLifecycleSession>()?.tenant;
+        let mut layouts = vec![values_layout.clone()];
+        let segment_id = std::iter::from_fn(|| {
+            let layout = layouts.pop()?;
+            layouts.extend((0..layout.nslots()).rev().filter_map(|slot| layout.slot(slot).ok().flatten()));
+            Some(layout.segment_ids().first().map(|id| **id))
+        })
+        .find_map(|id| id)?;
+        let object = segment_cache_key_for_meta(&file.object_meta).0;
+        let (key, _) = cache.resolve_key_mapped(SegmentIdentity { tenant_id, object, segment_id });
+        Some(Self { cache, key })
+    }
+
+    /// Returns the dictionary's published resident [`FingerprintRuns`]
+    /// straight from the store's runs slot, with no decode, no table, and no
+    /// IO, so warm runs stay reachable after the fingerprint table was
+    /// evicted. Returns `None` when no runs are resident.
+    pub(crate) fn resident_runs(&self) -> Option<Arc<FingerprintRuns>> {
+        let store = self.cache.immutable_file_cache.front_coded_fingerprints();
+        let mut state = lock_fingerprint_store(&store.state);
+        match &state.touch(self.key, FingerprintSlotKind::Runs)?.value {
+            ResidentFingerprintValue::Runs(runs) => Some(Arc::clone(runs)),
+            ResidentFingerprintValue::Fp128(_) => None,
+        }
+    }
+
+    /// Returns the fingerprint table of the dictionary's raw front-coded
+    /// `values`: the attempt's or the store's resident table when present,
+    /// else built once under the cache's single flight and admitted resident
+    /// when the metadata ledger allows, so its runs can be built and
+    /// published.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` fired, else a
+    /// [`DataFusionError`] if the pool refuses the build or the front-coded
+    /// stream is corrupt.
+    pub(crate) fn fingerprints(
+        &self,
+        values: &vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        cancel: &CancellationToken,
+    ) -> DataFusionResult<Arc<CachedFrontCodedFingerprintsEntry>> {
+        let df_err = |err| {
+            if cancel.is_cancelled() {
+                DataFusionError::Execution("query cancelled".to_owned())
+            } else {
+                prepared_lanes::df_vortex_err(err)
+            }
+        };
+        let (fc, key) = (&self.cache, self.key);
+        let _leader = match fc.acquire_fingerprints_flight_sync(key, &fc.attempt.cancellation_token()).map_err(df_err)? {
+            Ok(cached) => return Ok(cached),
+            Err(leader) => leader,
+        };
+        let store = fc.immutable_file_cache.front_coded_fingerprints();
+        let epoch = store.admission_epoch();
+        if let Some(resident) = store.get(key) {
+            return Ok(fc.cache_fingerprints_entry(key, fc.fingerprints_entry_from_resident(resident)));
+        }
+        let entry = match build_front_coded_fingerprints_direct(values, exec_ctx, &fc.attempt, &fc.immutable_file_cache, None) {
+            Ok(entry) => entry,
+            Err(FrontCodedDecodeErr::Vortex(err)) => return Err(df_err(err)),
+            Err(FrontCodedDecodeErr::FallbackToDefault) => {
+                return Err(df_err(vortex::error::vortex_err!("front-coded dictionary fingerprint build overflowed")));
+            }
+        };
+        let resident = fc.metadata_resources.as_ref().and_then(|resources| store.insert_governed(key, &entry, resources, epoch));
+        let entry = resident.map_or_else(|| Arc::new(entry), |resident| fc.fingerprints_entry_from_resident(resident));
+        Ok(fc.cache_fingerprints_entry(key, entry))
+    }
+}
+
+/// Test-only census of `file_cache`'s resident fingerprint store:
+/// `(runs builds ever elected, resident runs slots, resident table slots)`.
+#[cfg(test)]
+pub(crate) fn fingerprint_store_census(file_cache: &ImmutableFileCache) -> (u64, usize, usize) {
+    let state = lock_fingerprint_store(&file_cache.front_coded_fingerprints().state);
+    let count = |kind| state.entries.keys().filter(|(_, k)| *k == kind).count();
+    (state.next_flight, count(FingerprintSlotKind::Runs), count(FingerprintSlotKind::Fp128))
+}
+
+/// Test-only eviction of every resident fingerprint table slot of
+/// `file_cache`, keeping the runs slots; returns the slots evicted.
+#[cfg(test)]
+pub(crate) fn evict_fingerprint_tables(file_cache: &ImmutableFileCache) -> usize {
+    let evicted: Vec<_> = lock_fingerprint_store(&file_cache.front_coded_fingerprints().state)
+        .entries
+        .extract_if(|(_, kind), _| *kind == FingerprintSlotKind::Fp128)
+        .collect();
+    evicted.len()
+}
+
 /// Raw front-coded dictionary values the scan left unexpanded because their
 /// column was bound hash-only ([`scoped_bind_hash_only_cols`]). Entries are
 /// read by rolling prefix reconstruction: a whole-dictionary pass keeps one
 /// entry of scratch, and a per-code read decodes only the code's restart
 /// block. The dictionary is never materialized.
+///
+/// Vortex may hand over a lazy slice of the values (its constant-code
+/// reduction keeps only the referenced entry and renumbers its code to `0`).
+/// Front-coded entries depend on their restart block, so the whole backing is
+/// kept with the slice's position in it: entries and codes are the slice's,
+/// but reads start at the true restart entry, and the sortedness proof keyed
+/// by [`Self::key`] covers the whole dictionary.
 pub(crate) struct DeferredFrontCoded {
-    /// Raw front-coded values exactly as the dictionary hook returned them.
+    /// Whole raw front-coded values exactly as the dictionary hook returned
+    /// them, without any `Shared` or `Slice` wrapper.
     values: vortex::array::ArrayRef,
-    /// Immutable, tenant-qualified identity of this dictionary slice.
+    /// Position of this view's first entry in [`Self::values`].
+    start: usize,
+    /// Number of entries in this view.
+    len: usize,
+    /// Immutable, tenant-qualified identity of the whole dictionary slice.
     key: FlatDictKey,
 }
 
 impl DeferredFrontCoded {
     /// Returns `values` as deferred entries when this session's front-coded
-    /// cache recorded them raw under a live hash-only binding of their
-    /// column, else `None` (decoded values, or no binding).
+    /// cache recorded their whole backing raw under a live hash-only binding
+    /// of their column, else `None` (decoded values, or no binding). `values`
+    /// may be the backing itself or a lazy slice of it.
     pub(crate) fn detect(
         values: &vortex::array::ArrayRef,
         exec_ctx: &vortex::array::ExecutionCtx,
@@ -643,23 +787,73 @@ impl DeferredFrontCoded {
             .session()
             .get_opt::<VortexFrontCodedCacheSession>()
             .map(|var| Arc::clone(&var.0))?;
-        let (key, is_mapped) = fc.resolve_key_mapped(extract_segment_identity_from_array(values)?);
+        let (backing, start) = Self::backing(values)?;
+        let (key, is_mapped) = fc.resolve_key_mapped(extract_segment_identity_from_array(&backing)?);
         (is_mapped && fc.attempt.is_hash_only_col(key.col_id) && fc.is_hash_only_front_coded_key(&key))
             .then(|| Self {
-                values: values.clone(),
+                values: backing,
+                start,
+                len: values.len(),
                 key,
             })
     }
 
-    /// Immutable identity of this dictionary slice, stable across segments
-    /// and queries, for caching per-dictionary proofs.
+    /// Peels `Shared` wrappers and lazy `Slice`s off `values`, returning the
+    /// whole backing and the position of `values`' first entry in it, or
+    /// `None` if the position overflows.
+    fn backing(values: &vortex::array::ArrayRef) -> Option<(vortex::array::ArrayRef, usize)> {
+        use vortex::array::arrays::Slice;
+        use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+        use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
+        let (mut array, mut start) = (values.clone(), 0_usize);
+        loop {
+            if let Some(shared) = array.as_opt::<Shared>() {
+                array = shared.current_array_ref().clone();
+            } else if let Some(slice) = array.as_opt::<Slice>() {
+                start = start.checked_add(slice.slice_range().start)?;
+                array = slice.child().clone();
+            } else {
+                return Some((array, start));
+            }
+        }
+    }
+
+    /// Immutable identity of the whole dictionary slice, stable across
+    /// segments and queries, for caching per-dictionary proofs. A view's codes
+    /// are its own ([`Self::is_view`]), never the dictionary's.
     pub(crate) const fn key(&self) -> FlatDictKey {
         self.key
     }
 
-    /// Number of dictionary entries.
-    pub(crate) fn len(&self) -> usize {
-        self.values.len()
+    /// Number of entries in this view.
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this is a slice of the dictionary, whose code `c` is entry
+    /// `c + start` of [`Self::key`]'s dictionary.
+    pub(crate) fn is_view(&self) -> bool {
+        self.len != self.values.len()
+    }
+
+    /// Expands this view's entries into plain decoded values for the Arrow
+    /// path: the whole backing expands (and is cached) under its own
+    /// identity, then this view's entries are sliced from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if expansion fails, the pool refuses it,
+    /// or slicing fails.
+    pub(crate) fn expand(
+        &self,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> DataFusionResult<vortex::array::ArrayRef> {
+        let whole = expand_front_coded_values_for_arrow(self.values.clone(), exec_ctx)?;
+        if self.is_view() {
+            whole.slice(self.start..self.start + self.len).map_err(vortex_external)
+        } else {
+            Ok(whole)
+        }
     }
 
     /// Visits every entry in code order as its reconstructed bytes, `None`
@@ -679,45 +873,63 @@ impl DeferredFrontCoded {
         charge: &MemoryReservation,
         mut visit: impl FnMut(usize, Option<&[u8]>) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
         let decode = charge.new_empty();
         let source = open_entry_source(&self.values, exec_ctx, &decode)?;
         let mask = source.validity_mask(exec_ctx).map_err(vortex_external)?;
         let mut failed = None;
-        let range = (0..source.len(), 0);
+        let restart = self.start / FRONT_CODE_BLOCK_SIZE * FRONT_CODE_BLOCK_SIZE;
+        let range = (restart..self.start + self.len, 0);
         roll_front_coded_entries(&source, &mask, range, charge, |idx, entry, _| {
-            visit(idx, entry).map_err(|e| failed = Some(e)).is_ok()
+            let Some(local) = idx.checked_sub(self.start) else {
+                return true;
+            };
+            visit(local, entry).map_err(|e| failed = Some(e)).is_ok()
         })?;
         failed.map_or(Ok(()), Err)
     }
 
-    /// Proves every entry is valid and strictly ascends in byte order, across
-    /// restart boundaries and including a leading empty entry, without
-    /// materializing the dictionary. Stops at the first violation. Charges
-    /// exactly as [`Self::visit_entries`].
+    /// Proves every entry of the whole dictionary (not only this view) is
+    /// valid and strictly ascends in byte order, across restart boundaries
+    /// and including a leading empty entry, without materializing the
+    /// dictionary, so the verdict holds for [`Self::key`] and every view of
+    /// it. Stops at the first violation, and polls `cancel` every
+    /// [`Self::PROOF_CANCEL_STRIDE`] entries. Charges exactly as
+    /// [`Self::visit_entries`].
     ///
     /// # Errors
     ///
-    /// Same as [`Self::visit_entries`].
+    /// Same as [`Self::visit_entries`], and a [`DataFusionError::Execution`]
+    /// if `cancel` fires.
     pub(crate) fn is_strictly_sorted(
         &self,
         exec_ctx: &mut vortex::array::ExecutionCtx,
         charge: &MemoryReservation,
+        cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<bool> {
         let decode = charge.new_empty();
         let source = open_entry_source(&self.values, exec_ctx, &decode)?;
         let mask = source.validity_mask(exec_ctx).map_err(vortex_external)?;
-        let mut sorted = true;
+        let (mut sorted, mut cancelled) = (true, false);
         let range = (0..source.len(), 0);
         roll_front_coded_entries(&source, &mask, range, charge, |idx, entry, follows| {
+            cancelled = idx % Self::PROOF_CANCEL_STRIDE == 0
+                && cancel.is_some_and(CancellationToken::is_cancelled);
             sorted = entry.is_some() && (idx == 0 || follows);
-            sorted
+            sorted && !cancelled
         })?;
+        if cancelled {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         Ok(sorted)
     }
 
-    /// Visits only entries `codes` (strictly ascending) as their bytes,
-    /// `None` for NULL, reconstructing each touched restart block up to its
-    /// last requested code. Borrowable values are read in place, encoded
+    /// Entries a sortedness proof checks between cancellation polls.
+    const PROOF_CANCEL_STRIDE: usize = 1024;
+
+    /// Visits only entries `codes` (strictly ascending codes of this view) as
+    /// their bytes, `None` for NULL, reconstructing each touched restart
+    /// block of the whole dictionary up to its last requested code. Borrowable values are read in place, encoded
     /// offsets decoding once under a charge held for the call; compressed
     /// values decode just that block's slice, charged to `charge` before it
     /// decodes and released before the next block. The rolling entry is
@@ -736,7 +948,7 @@ impl DeferredFrontCoded {
         mut visit: impl FnMut(u32, Option<&[u8]>) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
         use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
-        let n = self.values.len();
+        let (n, base) = (self.len, self.start);
         let offsets_charge = charge.new_empty();
         let borrowed = match FrontCodedEncodedSource::try_borrow_charged(
             &self.values,
@@ -751,22 +963,24 @@ impl DeferredFrontCoded {
         };
         let block_decode = charge.new_empty();
         let mut rest = codes;
+        if let Some(&last) = codes.last()
+            && last as usize >= n
+        {
+            return Err(DataFusionError::Execution(format!(
+                "dictionary code {last} out of range for {n}-entry dictionary"
+            )));
+        }
         while let Some(&first) = rest.first() {
-            let start = first as usize / FRONT_CODE_BLOCK_SIZE * FRONT_CODE_BLOCK_SIZE;
-            let in_block = rest.partition_point(|&c| (c as usize) < start + FRONT_CODE_BLOCK_SIZE);
+            let start = (base + first as usize) / FRONT_CODE_BLOCK_SIZE * FRONT_CODE_BLOCK_SIZE;
+            let block_end = start + FRONT_CODE_BLOCK_SIZE;
+            let in_block = rest.partition_point(|&c| base + (c as usize) < block_end);
             let (block, tail) = rest.split_at(in_block);
             rest = tail;
-            let end = block.last().map_or(start, |&c| c as usize + 1);
-            if end > n {
-                return Err(DataFusionError::Execution(format!(
-                    "dictionary code {} out of range for {n}-entry dictionary",
-                    end - 1
-                )));
-            }
+            let end = block.last().map_or(start, |&c| base + c as usize + 1);
             let mut wanted = block.iter().copied().peekable();
             let mut failed = None;
             let mut on_entry = |idx: usize, entry: Option<&[u8]>, _: bool| match wanted
-                .next_if(|&c| c as usize == idx)
+                .next_if(|&c| base + c as usize == idx)
             {
                 Some(code) => visit(code, entry).map_err(|e| failed = Some(e)).is_ok(),
                 None => true,
@@ -845,9 +1059,12 @@ fn roll_front_coded_entries(
         entry.truncate(shared);
         let needed = shared.saturating_add(suffix.len());
         if needed > entry.capacity() {
-            let grown = needed.max(entry.capacity().saturating_mul(2));
-            rolling.try_grow(grown - entry.capacity())?;
+            // The old and replacement buffers coexist while growing: admit
+            // the replacement first, release the old one once it is freed.
+            let (old, grown) = (entry.capacity(), needed.max(entry.capacity().saturating_mul(2)));
+            rolling.try_grow(grown)?;
             entry.reserve_exact(grown - shared);
+            rolling.shrink(old);
         }
         entry.extend_from_slice(suffix);
         if !visit(idx, Some(&entry), follows) {
@@ -1963,7 +2180,8 @@ mod deferred_front_coded_tests {
             let raw = &raws[0];
             let mut ctx = session.create_execution_ctx();
             let dict = DeferredFrontCoded::detect(raw, &ctx).ok_or("values stay deferred")?;
-            assert_eq!(dict.is_strictly_sorted(&mut ctx, &MemoryConsumer::new("proof").register(&pool))?, want, "case {case}");
+            let proof = MemoryConsumer::new("proof").register(&pool);
+            assert_eq!(dict.is_strictly_sorted(&mut ctx, &proof, None)?, want, "case {case}");
         }
         let plain = vortex::array::arrays::VarBinViewArray::from_iter_str(["a", "b"]);
         let ctx = oracle_vortex_session().create_execution_ctx();
@@ -2012,6 +2230,59 @@ mod deferred_front_coded_tests {
         assert_eq!(got, want);
         assert_eq!(rendered_front_coded_entries() - before, 4 + 10 + 4);
         assert!(dict.visit_codes(&[100], &mut ctx, &charge, |_, _| Ok(())).is_err());
+        Ok(())
+    }
+
+    /// Constant-code slicing renumbers a non-restart entry of a shared
+    /// dictionary to code 0: the view renders that entry rather than a
+    /// restart, owns no segment identity, and proves its whole backing, so a
+    /// later full-domain read of the same unsorted dictionary still renders
+    /// every entry and reports it unsorted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture, optimization, a visit, or a proof
+    /// fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the view's shape, bytes, or a verdict differ.
+    #[test]
+    fn deferred_constant_slice_keeps_offset_and_backing() -> Result<(), Box<dyn std::error::Error>> {
+        use vortex::array::arrays::dict::DictArraySlotsExt as _;
+        use vortex::array::arrays::{ConstantArray, Dict, DictArray};
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mut keys = sorted_keys(70);
+        keys.swap(50, 51);
+        let entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+        let (session, raws) = deferred_front_coded_fixture(&[(&entries, "deferred-slice.vortex")], &pool)?;
+        let shared = vortex::layout::arrays::shared::Shared::new(raws[0].clone()).into_array();
+        let code = vortex::scalar::Scalar::primitive(37_u32, vortex::dtype::Nullability::NonNullable);
+        let dict = DictArray::try_new(ConstantArray::new(code, 8).into_array(), shared)?.into_array();
+        let sliced = vortex::array::optimizer::ArrayOptimizer::optimize_ctx(&dict, &session)?;
+        let values = sliced.as_opt::<Dict>().ok_or("stays a dictionary")?.values().clone();
+        assert!(extract_segment_identity_from_array(&values).is_none(), "a slice owns no identity");
+        let mut ctx = session.create_execution_ctx();
+        let view = DeferredFrontCoded::detect(&values, &ctx).ok_or("the view stays deferred")?;
+        assert!(view.is_view() && view.len() == 1);
+        let charge = MemoryConsumer::new("slice").register(&pool);
+        let mut got = Vec::new();
+        view.visit_codes(&[0], &mut ctx, &charge, |code, e| {
+            got.push((code, e.map(<[u8]>::to_vec)));
+            Ok(())
+        })?;
+        assert_eq!(got, [(0, Some(keys[37].as_bytes().to_vec()))]);
+        assert_eq!(view.expand(&mut ctx)?.len(), 1);
+        assert!(!view.is_strictly_sorted(&mut ctx, &charge, None)?, "the view proves its backing");
+        let full = DeferredFrontCoded::detect(&raws[0], &ctx).ok_or("the backing stays deferred")?;
+        assert!(!full.is_view() && full.key() == view.key());
+        let mut all = Vec::new();
+        full.visit_entries(&mut ctx, &charge, |_, e| {
+            all.push(e.map(<[u8]>::to_vec));
+            Ok(())
+        })?;
+        assert_eq!(all, keys.iter().map(|k| Some(k.as_bytes().to_vec())).collect::<Vec<_>>());
+        assert!(!full.is_strictly_sorted(&mut ctx, &charge, None)?);
         Ok(())
     }
 }

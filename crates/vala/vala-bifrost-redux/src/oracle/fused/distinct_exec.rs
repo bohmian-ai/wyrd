@@ -708,6 +708,40 @@ struct FullDictSlice {
     row_count: usize,
     /// Whether `values_layout` is stored front-coded (`DictLayout::is_front_coded`).
     is_front_coded: bool,
+    /// The front-coded dictionary located by its layout in the inspected
+    /// file, through which its resident fingerprint runs are reached; `None`
+    /// before inspection, for a dictionary not front-coded, or without a
+    /// bound front-coded cache.
+    dictionary: Option<crate::oracle::vortex_scan::FullDomainDictionary>,
+}
+
+/// The dictionary value array read for one [`FullDictSlice`], with the
+/// slice's layout-located front-coded dictionary.
+pub(crate) struct FullDictValues {
+    /// Raw dictionary value array.
+    array: VortexArrayRef,
+    /// Layout-located front-coded dictionary of `array`, if any.
+    dictionary: Option<crate::oracle::vortex_scan::FullDomainDictionary>,
+}
+
+impl From<&FullDictValues> for FullDictValues {
+    /// Shares `values`' array and dictionary handles.
+    fn from(values: &FullDictValues) -> Self {
+        Self {
+            array: values.array.clone(),
+            dictionary: values.dictionary.clone(),
+        }
+    }
+}
+
+impl From<&VortexArrayRef> for FullDictValues {
+    /// Wraps a bare dictionary value array with no located dictionary.
+    fn from(array: &VortexArrayRef) -> Self {
+        Self {
+            array: array.clone(),
+            dictionary: None,
+        }
+    }
 }
 
 /// Outcome of whole-file full-dictionary-domain admission before opening a
@@ -768,6 +802,7 @@ fn collect_field_full_dict_slices(layout: &LayoutRef, out: &mut Vec<FullDictSlic
             values_layout: values_layout.clone(),
             row_count,
             is_front_coded: dict.is_front_coded(),
+            dictionary: None,
         });
         return true;
     }
@@ -850,7 +885,8 @@ fn collect_column_full_dict_slices(
 }
 
 /// Reads the raw dictionary value array for one [`FullDictSlice`] from an
-/// already-opened Vortex file segment source, honoring `cancel`.
+/// already-opened Vortex file segment source, honoring `cancel`, paired with
+/// the slice's layout-located dictionary.
 ///
 /// # Errors
 ///
@@ -863,7 +899,7 @@ async fn read_full_dict_slice_values(
     session: &VortexSession,
     reader_ctx: &LayoutReaderContext,
     cancel: Option<&CancellationToken>,
-) -> DataFusionResult<VortexArrayRef> {
+) -> DataFusionResult<FullDictValues> {
     let values_len_u64 = slice.values_layout.row_count();
     let values_len = usize::try_from(values_len_u64).map_err(|_| {
         DataFusionError::Internal(format!(
@@ -889,7 +925,7 @@ async fn read_full_dict_slice_values(
             MaskFuture::ready(Mask::new_true(values_len)),
         )
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    match cancel {
+    let array = match cancel {
         Some(token) => tokio::select! {
             biased;
             () = token.cancelled() => {
@@ -900,7 +936,11 @@ async fn read_full_dict_slice_values(
         None => eval_fut
             .await
             .map_err(|e| DataFusionError::External(Box::new(e))),
-    }
+    }?;
+    Ok(FullDictValues {
+        array,
+        dictionary: slice.dictionary.clone(),
+    })
 }
 
 /// Independently readable full-dictionary-domain work item scheduled across
@@ -968,6 +1008,13 @@ async fn inspect_file_full_dict_slices(
     let mut slices = Vec::new();
     if !collect_column_full_dict_slices(opened.footer().layout(), col_name, &mut slices) {
         return Ok(InspectedWholeDictFile::Declined);
+    }
+    for slice in slices.iter_mut().filter(|slice| slice.is_front_coded) {
+        slice.dictionary = crate::oracle::vortex_scan::FullDomainDictionary::resolve(
+            session,
+            file,
+            &slice.values_layout,
+        );
     }
     Ok(InspectedWholeDictFile::Proven {
         slices,

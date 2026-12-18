@@ -1184,7 +1184,7 @@ async fn q05_count(
             match input {
                 Feed::Domain(v) => {
                     worker
-                        .ingest_full_dict_domain_values(v, 8, true, &mut ctx)
+                        .ingest_full_dict_domain_values(*v, 8, true, &mut ctx)
                         .await?;
                 }
                 Feed::Rows(b) => worker.consume_arrow_batch(b)?,
@@ -1649,5 +1649,221 @@ async fn refused_runs_fall_back_to_direct_appends() -> DataFusionResult<()> {
     assert!(workers[0].runs.is_empty());
     assert_eq!(workers[0].direct_appends, 3);
     drop(hold);
+    Ok(())
+}
+
+/// One-column (`s`, non-null `Utf8`) table persisted by the production
+/// two-layer writer, whose sorted text dictionaries are front-coded and fully
+/// referenced, served through the production warehouse hot-file scan.
+#[derive(Debug)]
+struct PersistedTextTable {
+    /// Temp directory backing the local warehouse.
+    _dir: tempfile::TempDir,
+    /// Production warehouse owning the immutable file cache.
+    warehouse: Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
+    /// Table schema.
+    schema: SchemaRef,
+    /// Persisted `(object path, size)` of the table's one file.
+    file: (String, usize),
+}
+
+impl PersistedTextTable {
+    /// Persists `rows` as the table's one sealed file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing, sealing, or storing the file fails.
+    async fn new(rows: Vec<String>) -> Result<Self, Box<dyn std::error::Error>> {
+        use object_store::ObjectStoreExt as _;
+        let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, false)]));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(rows))])?;
+        let path = "warehouse/compact_identity/part-0.vortex";
+        let options = crate::vortex::VortexWriterOptions {
+            two_layer_compact: true,
+            ..crate::vortex::VortexWriterOptions::default()
+        };
+        let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            &schema,
+            path,
+            options,
+        )?;
+        writer.write(&batch)?;
+        let bytes = bytes::Bytes::from(
+            writer
+                .finish(*crate::oracle::exec::tests::FIXTURE_TENANT, None)?
+                .2,
+        );
+        let dir = tempfile::tempdir()?;
+        let log = Arc::new(crate::oracle::vortex_scan::tests::ReadLog::default());
+        let warehouse = crate::oracle::vortex_scan::tests::logged_warehouse(dir.path(), &log);
+        let file = (path.to_owned(), bytes.len());
+        warehouse
+            .storage()
+            .objects()
+            .put(&object_store::path::Path::from(path), bytes.into())
+            .await?;
+        Ok(Self {
+            _dir: dir,
+            warehouse,
+            schema,
+            file,
+        })
+    }
+
+    /// Returns the warehouse's immutable file cache.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the fixture warehouse has no immutable file cache.
+    fn file_cache(&self) -> &crate::storage::file_cache::ImmutableFileCache {
+        self.warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable file cache")
+    }
+}
+
+#[async_trait::async_trait]
+impl datafusion::datasource::TableProvider for PersistedTextTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> datafusion::datasource::TableType {
+        datafusion::datasource::TableType::Base
+    }
+
+    /// Plans the production hot-file scan of the table's only column.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if planning the hot file scan fails.
+    async fn scan(
+        &self,
+        _state: &dyn datafusion::catalog::Session,
+        _projection: Option<&[usize]>,
+        _filters: &[datafusion::prelude::Expr],
+        _limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
+        use crate::oracle::exec::{HotFileSource, HotObjects};
+        let objects = HotObjects::Warehouse(Arc::clone(&self.warehouse));
+        let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
+        let source = crate::oracle::vortex_scan::vortex_source_with_options(
+            &objects,
+            tenant,
+            &self.schema,
+            true,
+            None,
+        );
+        let file = HotFileSource {
+            location: self.file.0.clone(),
+            size_bytes: self.file.1,
+            row_count: None,
+            event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
+        };
+        let options = Arc::new(crate::resources::OracleSessionShape::for_test().config_options());
+        crate::oracle::exec::hot_file_scan(
+            source,
+            vec![file],
+            &objects,
+            &self.schema,
+            None,
+            &options,
+            None,
+        )
+    }
+}
+
+/// Plans `SELECT COUNT(DISTINCT s)` over `table` with production SQL planning
+/// and `fuse_vortex_plans`, runs it on a fresh governed pool that must settle
+/// to zero, and returns the count and the fused node's distinct metrics.
+///
+/// # Errors
+///
+/// Returns an error if planning or execution fails or the plan has no fused
+/// distinct node.
+///
+/// # Panics
+///
+/// Panics if the pool still holds a reservation after execution.
+async fn persisted_count_distinct(
+    table: &Arc<PersistedTextTable>,
+) -> Result<(i64, DistinctMetricsSnapshot), Box<dyn std::error::Error>> {
+    let ctx = SessionContext::new();
+    ctx.register_table(
+        "t",
+        Arc::clone(table) as Arc<dyn datafusion::datasource::TableProvider>,
+    )?;
+    let sql = "SELECT COUNT(DISTINCT s) FROM t";
+    let plan = fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
+    let pool = pool(64 << 20);
+    let grant = crate::oracle::bindings::OracleExecutionGrant::for_test(
+        crate::oracle::QueryClass::Analytical,
+    );
+    let cancel = Some(grant.cancellation.clone());
+    crate::oracle::vortex_scan::bind_plan_attempt_context(
+        plan.as_ref(),
+        cancel,
+        Some(Arc::clone(&pool)),
+    );
+    let task_ctx = crate::oracle::bindings::bind_test_session(
+        datafusion::prelude::SessionConfig::new(),
+        Arc::clone(&pool),
+        grant,
+    );
+    let batches = datafusion::physical_plan::collect(Arc::clone(&plan), task_ctx).await?;
+    let metrics = find_fused_distinct(&plan)
+        .ok_or("fused distinct node")?
+        .distinct_metrics();
+    assert_eq!(pool.reserved(), 0);
+    Ok((i64_col(&batches, 0)[0], metrics))
+}
+
+/// A persisted global `COUNT(DISTINCT text)` over a fully referenced
+/// front-coded dictionary reaches resident fingerprint runs on the ordinary
+/// path: the cold query builds the runs once, every warm query hits them
+/// without a T1 append, and they keep serving after the dictionary's
+/// fingerprint table is evicted, with the exact count throughout.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a count, a build or hit census, or a T1 counter differs.
+#[tokio::test]
+async fn persisted_count_distinct_text_reuses_resident_runs()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::oracle::vortex_scan::{evict_fingerprint_tables, fingerprint_store_census};
+    let keys: Vec<String> = (0..300).map(|i| format!("phrase-{i:03}")).collect();
+    let rows = (0..4096).map(|r| keys[r * 7 % 300].clone()).collect();
+    let table = Arc::new(PersistedTextTable::new(rows).await?);
+    for run in 0..4 {
+        if run == 3 {
+            assert!(
+                evict_fingerprint_tables(table.file_cache()) > 0,
+                "a table was resident"
+            );
+        }
+        let (count, metrics) = persisted_count_distinct(&table).await?;
+        let (builds, runs, tables) = fingerprint_store_census(table.file_cache());
+        assert_eq!(count, 300, "run {run}");
+        assert_eq!(
+            (builds, runs),
+            (1, 1),
+            "run {run}: one runs build, resident"
+        );
+        assert_eq!(
+            tables,
+            usize::from(run < 3),
+            "run {run}: evicted table is not rebuilt"
+        );
+        assert_eq!(metrics.emitted_pairs, 0, "run {run}: no T1 append");
+        assert_eq!(metrics.qualifying_rows, 300, "run {run}");
+    }
     Ok(())
 }

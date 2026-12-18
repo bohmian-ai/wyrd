@@ -623,29 +623,33 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
 
 /// Extracts canonical [`SegmentIdentity`] from any host buffer owned by
 /// `array` before eager `VarBinViewArray` canonicalization drops provenance.
+///
+/// The identity names the segment's whole array, so `array` gets none when it
+/// holds a lazy `Slice` (for example Vortex's constant-code dictionary
+/// reduction, which slices the values to the referenced entry and renumbers
+/// its code to `0`): every cache keyed by the identity would otherwise alias
+/// the slice with the whole array under different coordinates.
 pub(crate) fn extract_segment_identity_from_array(
     array: &vortex::array::ArrayRef,
 ) -> Option<SegmentIdentity> {
     let mut stack = vec![array.clone()];
-    let mut visited = 0_usize;
+    let (mut visited, mut found) = (0_usize, None);
     while let Some(node) = stack.pop() {
         visited += 1;
-        if visited > 128 {
+        if visited > 128 || node.as_opt::<vortex::array::arrays::Slice>().is_some() {
             return None;
         }
-        for handle in node.buffer_handles() {
-            if let Some(host) = handle.as_host_opt()
-                && !host.is_empty()
-                && let Some((identity, _)) = buffer_segment_identity(host)
-            {
-                return Some(identity);
-            }
+        if found.is_none() {
+            found = node.buffer_handles().iter().find_map(|handle| {
+                let host = handle.as_host_opt().filter(|host| !host.is_empty())?;
+                buffer_segment_identity(host).map(|(identity, _)| identity)
+            });
         }
         for child in node.slots().iter().flatten() {
             stack.push(child.clone());
         }
     }
-    None
+    found
 }
 
 #[async_trait::async_trait]

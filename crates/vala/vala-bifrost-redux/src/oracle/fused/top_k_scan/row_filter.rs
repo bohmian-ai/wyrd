@@ -3,7 +3,9 @@
 /// scan so its verdict is judged once per dictionary entry and reused by every
 /// segment and worker that reads the same dictionary values.
 struct Phase1RowFilter {
-    /// Pattern-match expression rebound to column `0` of [`Self::schema`].
+    /// Lifted conjunct rebound to column `0` of [`Self::schema`]: a literal
+    /// pattern match or an [`is_entry_judgeable`] term, so it is never `TRUE`
+    /// for NULL and a NULL-coded row is rejected without evaluating it.
     expr: Arc<dyn PhysicalExpr>,
     /// One-column schema of the filtered string column.
     schema: SchemaRef,
@@ -162,6 +164,7 @@ impl Phase1RowFilter {
             seg.len,
             ctx,
             |r, code| {
+                // NULL rows stay rejected: `expr` is never `TRUE` for NULL.
                 if !all_valid && !codes_validity.value(offset + r) {
                     return;
                 }
@@ -401,7 +404,8 @@ struct DeferredChunk {
 impl DeferredChunk {
     /// Appends `entry` (`None` for NULL), charging `charge` first: views,
     /// validity, and its null bitmap for `cap` entries when the chunk starts,
-    /// and payload growth (at least doubling) before the data block grows.
+    /// and the whole replacement data block (at least doubling) before it
+    /// grows, releasing the old block's charge once its bytes have moved.
     ///
     /// # Errors
     ///
@@ -431,9 +435,14 @@ impl DeferredChunk {
             })?;
             let needed = self.data.len().saturating_add(bytes.len());
             if needed > self.data.capacity() {
-                let grown = needed.max(self.data.capacity().saturating_mul(2));
-                charge.try_grow(grown - self.data.capacity())?;
+                // The reallocation holds the old and new blocks at once, so
+                // charge the whole new block first and release the old one
+                // only after the bytes moved.
+                let old = self.data.capacity();
+                let grown = needed.max(old.saturating_mul(2));
+                charge.try_grow(grown)?;
                 self.data.reserve_exact(grown - self.data.len());
+                charge.shrink(old);
             }
             self.data.extend_from_slice(bytes);
         }

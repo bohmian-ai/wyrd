@@ -180,30 +180,50 @@ struct LazySqlTable {
     _dir: tempfile::TempDir,
     /// Production warehouse owning the immutable file cache.
     warehouse: Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
-    /// Table schema: `s`, a non-null string with a field id.
+    /// Table schema: `s`, a string with a field id, nullable when a row is
+    /// NULL.
     schema: SchemaRef,
     /// Persisted `(object path, size)` of the table's one file.
     file: (String, usize),
 }
 
 impl LazySqlTable {
-    /// Persists `rows` as the table's one sealed file.
+    /// Persists `rows` (`None` for NULL) as the table's one sealed `Utf8`
+    /// file.
     ///
     /// # Errors
     ///
     /// Returns an error if writing, sealing, or storing the file fails.
-    async fn new(rows: Vec<String>) -> Result<Self, Box<dyn std::error::Error>> {
+    async fn new(rows: Vec<Option<String>>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_types(rows, DataType::Utf8, DataType::Utf8).await
+    }
+
+    /// Persists `rows` as the table's one sealed file with column `s` stored
+    /// as `file_type`, served under a table schema typing it `table_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cast, writing, sealing, or storing the file
+    /// fails.
+    async fn with_types(
+        rows: Vec<Option<String>>,
+        file_type: DataType,
+        table_type: DataType,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         use object_store::ObjectStoreExt as _;
         let id = HashMap::from([(crate::tables::fields::PARQUET_FIELD_ID.to_owned(), "1".to_owned())]);
-        let field = Field::new("s", DataType::Utf8, false).with_metadata(id);
-        let schema = Arc::new(Schema::new(vec![field]));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(rows))])?;
+        let field = Field::new("s", file_type.clone(), rows.iter().any(Option::is_none)).with_metadata(id);
+        let schema = Arc::new(Schema::new(vec![field.clone().with_data_type(table_type)]));
+        let file_schema = Arc::new(Schema::new(vec![field]));
+        let column = arrow::compute::cast(&StringArray::from(rows), &file_type)?;
+        let batch = RecordBatch::try_new(Arc::clone(&file_schema), vec![column])?;
         let path = "warehouse/reset_1e/part-0.vortex";
         let options = crate::vortex::VortexWriterOptions {
             two_layer_compact: true,
             ..crate::vortex::VortexWriterOptions::default()
         };
-        let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(Vec::new(), &schema, path, options)?;
+        let mut writer =
+            crate::vortex::BifrostVortexWriter::try_new_with_options(Vec::new(), &file_schema, path, options)?;
         writer.write(&batch)?;
         let bytes = bytes::Bytes::from(writer.finish(*crate::oracle::exec::tests::FIXTURE_TENANT, None)?.2);
         let dir = tempfile::tempdir()?;
@@ -288,10 +308,12 @@ async fn run_lazy_sql(
 }
 
 /// Unfiltered `ORDER BY s [DESC] LIMIT 4 OFFSET 1` over a persisted sorted
-/// front-coded dictionary plans through production SQL onto the lazy path:
-/// the dictionary is never expanded, the cold run renders exactly the one
-/// sortedness proof's full pass plus its winner, warm repeats render exactly
-/// their winners' restart-block prefixes, and results match a full sort.
+/// front-coded dictionary plans through production SQL. The cold run, whose
+/// file nobody has opened, cannot prove raw delivery and expands the
+/// dictionary once; every later run takes the lazy path: the dictionary is
+/// never expanded again, the first renders exactly the one sortedness proof's
+/// full pass plus its winner, later repeats render exactly their winners'
+/// restart-block prefixes, and results match a full sort.
 ///
 /// # Errors
 ///
@@ -305,10 +327,10 @@ async fn run_lazy_sql(
 async fn reset_1e_lazy_sorted_dictionary() -> Result<(), Box<dyn std::error::Error>> {
     let keys = sorted_entry_keys("lazy-key", 300);
     let rows: Vec<String> = (0..4096).map(|r| keys[r * 7 % 300].clone()).collect();
-    let table = Arc::new(LazySqlTable::new(rows.clone()).await?);
+    let table = Arc::new(LazySqlTable::new(rows.iter().cloned().map(Some).collect()).await?);
     let file_cache = table.warehouse.storage().immutable_file_cache().ok_or("file cache")?;
     let proofs = global_sortedness_proof_runs();
-    for (descending, renders) in [(false, 301), (false, 1), (true, 12)] {
+    for (descending, expansions, renders) in [(false, 1, 0), (false, 0, 301), (false, 0, 1), (true, 0, 12)] {
         let dir = if descending { "DESC" } else { "ASC" };
         let sql = format!("SELECT s FROM t ORDER BY s {dir} LIMIT 4 OFFSET 1");
         let builds = file_cache.dict_hot_path_stats().flat_dict_builds;
@@ -320,10 +342,85 @@ async fn reset_1e_lazy_sorted_dictionary() -> Result<(), Box<dyn std::error::Err
         let opts = SortOptions { descending, nulls_first: false };
         let want = reference_window(rows.iter().cloned().map(Some).collect(), 1, 4, opts);
         assert_eq!(got, want, "{sql}");
-        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds, builds, "{sql}");
+        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds - builds, expansions, "{sql}");
         assert_eq!(rendered, renders, "{sql}: rendered entries");
     }
-    assert_eq!(global_sortedness_proof_runs() - proofs, 1, "one proof per dictionary");
+    let proofs = global_sortedness_proof_runs() - proofs;
+    assert_eq!(proofs, 2, "one proof each for the expanded and the lazy dictionary");
+    Ok(())
+}
+
+/// A persisted `LargeUtf8` column served under a `Utf8` table schema reaches
+/// the scan as adapted Arrow batches, so Top-K keeps the expanded path on
+/// every run, cold or warm, instead of binding the lazy front-coded read
+/// (which would refuse those batches), and every window matches a full sort.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a window, a render count, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_adapted_file_keeps_expanded_path() -> Result<(), Box<dyn std::error::Error>> {
+    let keys = sorted_entry_keys("wide-key", 300);
+    let rows: Vec<Option<String>> = (0..4096).map(|r| Some(keys[r * 7 % 300].clone())).collect();
+    let table = Arc::new(LazySqlTable::with_types(rows.clone(), DataType::LargeUtf8, DataType::Utf8).await?);
+    for descending in [false, false, true] {
+        let dir = if descending { "DESC" } else { "ASC" };
+        let sql = format!("SELECT s FROM t ORDER BY s {dir} LIMIT 4 OFFSET 1");
+        let before = crate::oracle::vortex_scan::rendered_front_coded_entries();
+        let (plan, got) = run_lazy_sql(&table, &sql).await?;
+        let rendered = crate::oracle::vortex_scan::rendered_front_coded_entries() - before;
+        assert!(find_top_k(&plan).is_some(), "{sql}");
+        let opts = SortOptions { descending, nulls_first: false };
+        assert_eq!(got, reference_window(rows.clone(), 1, 4, opts), "{sql}");
+        assert_eq!(rendered, 0, "{sql}: no lazy read");
+    }
+    Ok(())
+}
+
+/// A sort-column predicate that keeps NULL rows (`IS NULL`, or an `OR` with
+/// one) is never lifted into the entry-judging Top-K row filter, which
+/// rejects every invalid (NULL) code, while a NULL-rejecting comparison
+/// still is: each window over a persisted nullable sorted dictionary matches
+/// a full sort of the filtered rows.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a window or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_null_keeping_sort_predicates() -> Result<(), Box<dyn std::error::Error>> {
+    let keys = sorted_entry_keys("null-key", 40);
+    let rows: Vec<Option<String>> = (0..1024).map(|r| (r % 5 != 0).then(|| keys[r * 7 % 40].clone())).collect();
+    let table = Arc::new(LazySqlTable::new(rows.clone()).await?);
+    let high = |v: &Option<String>| v.as_deref().is_some_and(|s| s > "null-key-037");
+    let opts = |descending, nulls_first| SortOptions { descending, nulls_first };
+    // (predicate, keeps NULL rows, keeps rows past `null-key-037`, LIMIT, order)
+    let cases = [
+        ("s IS NULL", true, false, 1, opts(false, false)),
+        ("s IS NOT DISTINCT FROM NULL", true, false, 1, opts(false, false)),
+        ("s IS NULL OR s > 'null-key-037'", true, true, 4, opts(false, true)),
+        ("s IS NULL OR s > 'null-key-037'", true, true, 300, opts(true, false)),
+        ("s > 'null-key-037'", false, true, 4, opts(true, true)),
+        ("CAST(s AS VARCHAR) > 'null-key-037'", false, true, 4, opts(false, false)),
+    ];
+    for (predicate, nulls_kept, high_kept, limit, opts) in cases {
+        let dir = if opts.descending { "DESC" } else { "ASC" };
+        let nulls = if opts.nulls_first { "FIRST" } else { "LAST" };
+        let sql = format!("SELECT s FROM t WHERE {predicate} ORDER BY s {dir} NULLS {nulls} LIMIT {limit}");
+        let (_, got) = run_lazy_sql(&table, &sql).await?;
+        let keep = |v: &&Option<String>| (nulls_kept && v.is_none()) || (high_kept && high(v));
+        let want = reference_window(rows.iter().filter(keep).cloned().collect(), 0, limit, opts);
+        assert_eq!(got, want, "{sql}");
+    }
+    let bad_cast = "SELECT s FROM t WHERE CAST(s AS BIGINT) > 0 ORDER BY s LIMIT 1";
+    assert!(run_lazy_sql(&table, bad_cast).await.is_err(), "fallible CAST must surface error");
     Ok(())
 }
 
@@ -475,7 +572,8 @@ async fn reset_1e_cut_slot_collision() -> Result<(), Box<dyn std::error::Error>>
     let PartCuts::Open(table) = &resolver.part_cuts else {
         return Err("the cut table opens".into());
     };
-    assert_eq!(table.parts.len(), 2, "a revisited dictionary keeps its part id");
+    let claimed = table.keys.iter().flatten().count();
+    assert_eq!(claimed, 2, "a revisited dictionary keeps its part id");
     drop(resolver);
     assert_eq!(pool.reserved(), 0);
     Ok(())
@@ -639,8 +737,15 @@ fn assert_cut_saturation_and_reset(pool: &Arc<dyn MemoryPool>) -> Result<(), &'s
     };
     let held = pool.reserved();
     let ids: Vec<_> = [0, 1, 0, 2, 1].map(|slice| table.part_for(key(slice))).into();
-    assert_eq!(ids, [Some(0), Some(1), Some(0), Some(2), Some(1)], "stable ids");
-    assert!(pool.reserved() > held, "the id map is charged");
+    assert_eq!((ids[2], ids[4]), (ids[0], ids[1]), "a revisited slice keeps its id");
+    assert_eq!(pool.reserved(), held, "identity tracking never grows");
+    let part = table.part_for(key(0));
+    assert!(table.admit(part, 3, CUT_NO_SEED) && table.admit(part, 4, CUT_NO_SEED));
+    assert!(!table.admit(part, 9, CUT_NO_SEED), "the slice's own cut applies");
+    let rival = (1..u32::MAX).find(|&slice| table.part_for(key(slice)) == part);
+    assert!(rival.is_some(), "some slice shares the slot");
+    assert!(table.admit(part, 9, CUT_NO_SEED), "an evicted slice's cut never applies");
+    assert_eq!(pool.reserved(), held, "eviction allocates nothing");
     Ok(())
 }
 
@@ -743,6 +848,63 @@ async fn reset_1e_pattern_semantics() -> Result<(), Box<dyn std::error::Error>> 
         for values in [&view, &onpair, &raws[0]] {
             assert_eq!(lane_rows(&filter, values, &codes, &mut ctx).await?, want, "{expr}");
         }
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// The lift guard accepts only terms the entry-judging filter evaluates
+/// soundly: each accepted term matches DataFusion on rows with invalid
+/// (NULL) codes and NULL entries, while each NULL-keeping or fallible term
+/// (`IS NULL`, `IS NOT DISTINCT FROM`, an `OR` with one, a cast) is refused,
+/// since the filter rejects every invalid code unjudged.
+///
+/// # Errors
+///
+/// Returns an error if building an expression, lane resolution, or row
+/// selection fails.
+///
+/// # Panics
+///
+/// Panics if a guard decision, a verdict, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_lift_guard_refuses_null_keeping_terms() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, InListExpr, IsNullExpr, lit};
+    use vortex::array::VortexSessionExecute as _;
+    let pool = small_pool();
+    let entries = [Some("a"), Some("m"), None, Some("z")];
+    let view = VarBinViewArray::from_iter_nullable_str(entries).into_array();
+    let codes = [Some(0), Some(1), Some(2), Some(3), None];
+    let url = || Arc::new(Column::new("url", 0)) as Arc<dyn PhysicalExpr>;
+    let bin = |l, op, r| Arc::new(BinaryExpr::new(l, op, r)) as Arc<dyn PhysicalExpr>;
+    let schema = Schema::new(vec![Field::new("url", DataType::Utf8, true)]);
+    let gt_m = bin(url(), Operator::Gt, lit("m"));
+    let in_list = Arc::new(InListExpr::try_new(url(), vec![lit("a"), lit("z")], false, &schema)?);
+    let is_null = Arc::new(IsNullExpr::new(url())) as Arc<dyn PhysicalExpr>;
+    let accepted = [
+        Arc::clone(&gt_m),
+        bin(lit("m"), Operator::GtEq, url()),
+        in_list as Arc<dyn PhysicalExpr>,
+        bin(Arc::clone(&gt_m), Operator::Or, bin(url(), Operator::Eq, lit("a"))),
+        url_like(true, false, "%m%"),
+    ];
+    let cast = Arc::new(CastExpr::new(url(), DataType::Int32, None));
+    let refused = [
+        Arc::clone(&is_null),
+        bin(url(), Operator::IsNotDistinctFrom, lit("m")),
+        bin(is_null, Operator::Or, Arc::clone(&gt_m)),
+        bin(cast, Operator::Gt, lit(1_i32)),
+    ];
+    let (session, _) = crate::oracle::vortex_scan::deferred_front_coded_fixture(&[], &pool)?;
+    let mut ctx = session.create_execution_ctx();
+    for expr in &accepted {
+        assert!(is_entry_judgeable(expr), "{expr}");
+        let want = reference_rows(expr, &entries, &codes)?;
+        let got = lane_rows(&url_filter(expr, &pool), &view, &codes, &mut ctx).await?;
+        assert_eq!(got, want, "{expr}");
+    }
+    for expr in &refused {
+        assert!(!is_entry_judgeable(expr), "{expr}");
     }
     assert_eq!(pool.reserved(), 0);
     Ok(())
@@ -919,4 +1081,3 @@ async fn q23_wide_and_narrow_patterns_match_datafusion() -> Result<(), Box<dyn s
     }
     Ok(())
 }
-

@@ -99,8 +99,9 @@ struct Phase1ScanHandle {
 /// index) of `spec`'s sort column when Phase 1 may read its front-coded
 /// dictionaries lazily: a key-only single-key plan over a string column with
 /// no partition columns, whose `pushed` conjuncts all convert to Vortex
-/// filters (so batches stay raw) and never read the sort column (which the
-/// scan then sees unexpanded).
+/// filters and never read the sort column (which the scan then sees
+/// unexpanded), and whose every file is proven to deliver raw Vortex chunks
+/// ([`files_deliver_raw`]).
 fn lazy_front_coded_col(spec: &TopKScanSpec, pushed: &[Arc<dyn PhysicalExpr>]) -> Option<u32> {
     if spec.direct_emit_map.is_none()
         || spec.sort_options.len() != 1
@@ -124,13 +125,39 @@ fn lazy_front_coded_col(spec: &TopKScanSpec, pushed: &[Arc<dyn PhysicalExpr>]) -
                 .iter()
                 .all(|col| col.name() != field.name())
     });
-    raw.then(|| {
+    (raw && files_deliver_raw(spec)).then(|| {
         field
             .metadata()
             .get(crate::tables::fields::PARQUET_FIELD_ID)
             .and_then(|id| id.parse::<u32>().ok())
             .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX))
     })
+}
+
+/// Whether every file of `spec` is known, without IO, to reach the scan as raw
+/// Vortex chunks: its validated storage schema holds every table column under
+/// the same name with the table's type (or an offset string or binary type the
+/// opener promotes losslessly to the table's view type) and no looser
+/// nullability. Any other file is adapted (cast or NULL-filled) into Arrow
+/// batches, which a lazily read column cannot take, so it keeps the expanded
+/// path, as does a file this tenant has not opened yet.
+fn files_deliver_raw(spec: &TopKScanSpec) -> bool {
+    let table = spec.file_scan_config.file_schema();
+    let session = spec.phase1_source.vortex_session();
+    let delivers = |stored: &SchemaRef| {
+        table.fields().iter().all(|want| {
+            stored.field_with_name(want.name()).is_ok_and(|got| {
+                let promoted = match (got.data_type(), want.data_type()) {
+                    (DataType::Utf8 | DataType::LargeUtf8, DataType::Utf8View)
+                    | (DataType::Binary | DataType::LargeBinary, DataType::BinaryView) => true,
+                    (got, want) => got == want,
+                };
+                promoted && (want.is_nullable() || !got.is_nullable())
+            })
+        })
+    };
+    let mut files = spec.file_scan_config.file_groups.iter().flat_map(datafusion::datasource::physical_plan::FileGroup::iter);
+    files.all(|file| crate::oracle::vortex_scan::cached_storage_schema(session, file).is_some_and(|s| delivers(&s)))
 }
 
 /// Returns `source` without the [`DynamicFilterPhysicalExpr`] conjuncts the
@@ -163,13 +190,49 @@ fn without_orphaned_dynamic_filters(source: VortexSource) -> VortexSource {
         .unwrap_or(source)
 }
 
+/// Returns whether `expr` may be judged once per dictionary entry by
+/// [`Phase1RowFilter`], whose dictionary path rejects every NULL-coded row
+/// without evaluating it: `expr` must be deterministic, cannot fail on an
+/// entry no row references, and is never `TRUE` for a NULL input. That holds
+/// for a comparison, `IN` list, or pattern match of a bare column against
+/// literals, and for `AND` / `OR` of such terms. `IS NULL`, `IS [NOT]
+/// DISTINCT FROM`, casts, and function calls are refused and stay pushed down.
+fn is_entry_judgeable(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    use datafusion::physical_expr::expressions::{InListExpr, LikeExpr};
+    let is = |e: &Arc<dyn PhysicalExpr>, column: bool| {
+        let any = e.as_ref() as &dyn Any;
+        if column { any.is::<Column>() } else { any.is::<Literal>() }
+    };
+    let any = expr.as_ref() as &dyn Any;
+    if let Some(like) = any.downcast_ref::<LikeExpr>() {
+        return is(like.expr(), true) && is(like.pattern(), false);
+    }
+    if let Some(list) = any.downcast_ref::<InListExpr>() {
+        return is(list.expr(), true) && list.list().iter().all(|e| is(e, false));
+    }
+    let Some(bin) = any.downcast_ref::<BinaryExpr>() else {
+        return false;
+    };
+    let (l, r) = (bin.left(), bin.right());
+    match bin.op() {
+        Operator::And | Operator::Or => is_entry_judgeable(l) && is_entry_judgeable(r),
+        Operator::Eq
+        | Operator::NotEq
+        | Operator::Lt
+        | Operator::LtEq
+        | Operator::Gt
+        | Operator::GtEq => (is(l, true) && is(r, false)) || (is(l, false) && is(r, true)),
+        _ => false,
+    }
+}
+
 /// Lifts the first `LIKE` / `ILIKE` / `NOT LIKE` conjunct over a bare string
 /// column with a literal pattern out of the Phase 1 scan predicate, so its
 /// verdict is judged once per dictionary entry instead of once per scan split.
-/// Without one, it lifts the first conjunct reading only the sort column when
-/// the rest of the predicate admits lazy front-coded reads
-/// ([`lazy_front_coded_col`]). Either is judged by the ordinary DataFusion
-/// evaluator ([`Phase1RowFilter::judge_dictionary`]).
+/// Without one, it lifts the first conjunct reading only the sort column that
+/// [`is_entry_judgeable`] accepts when the rest of the predicate admits lazy
+/// front-coded reads ([`lazy_front_coded_col`]). Either is judged by the
+/// ordinary DataFusion evaluator ([`Phase1RowFilter::judge_dictionary`]).
 ///
 /// Returns the Phase 1 source and config with every other conjunct still
 /// pushed down and the filtered column projected after the narrow sort
@@ -203,7 +266,9 @@ fn lift_phase1_row_filter(
     let lift_pos = like_pos.or_else(|| {
         conjuncts.iter().position(|expr| {
             let cols = datafusion::physical_expr::utils::collect_columns(expr);
-            !cols.is_empty() && cols.iter().all(|col| col.name() == spec.leading_col_name)
+            !cols.is_empty()
+                && cols.iter().all(|col| col.name() == spec.leading_col_name)
+                && is_entry_judgeable(expr)
         })
     })?;
     let mut columns = datafusion::physical_expr::utils::collect_columns(conjuncts[lift_pos]);

@@ -617,7 +617,13 @@ impl EngineIngestWorker {
     /// [`FingerprintRuns`](crate::oracle::vortex_scan::FingerprintRuns) for
     /// the owner phase, building them on the dictionary's first such use, so
     /// a warm domain touches neither `T1` nor its entries; a run this worker
-    /// already pinned is not pinned again.
+    /// already pinned is not pinned again. Raw values read straight from the
+    /// full-domain layout carry no segment identity, so their dictionary is
+    /// the one located by that layout (`values.dictionary`): its resident
+    /// runs slot is checked before any fingerprint table is resolved or
+    /// rebuilt, so the runs outlive the table's eviction. Values without a
+    /// located dictionary, and a table or runs the ledger refuses, keep the
+    /// ordinary `T1` ingestion.
     ///
     /// # Errors
     ///
@@ -628,24 +634,35 @@ impl EngineIngestWorker {
     /// Never panics.
     pub(crate) async fn ingest_full_dict_domain_values(
         &mut self,
-        values_arr: &VortexArrayRef,
+        values: impl Into<super::FullDictValues>,
         row_count: usize,
         is_front_coded: bool,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
-        if is_front_coded
-            && let Some(entry) =
-                crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(values_arr, ctx)?
-            && self.layout.fp_keys == FingerprintKeys::process()
-        {
+        let values = values.into();
+        let values_arr = &values.array;
+        let entry = if is_front_coded && self.layout.fp_keys == FingerprintKeys::process() {
+            match crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(values_arr, ctx)?
+            {
+                Some(entry) => Some(entry),
+                None => match values.dictionary.as_ref().filter(|_| self.identity_domains) {
+                    Some(dictionary) => {
+                        if let Some(runs) = dictionary.resident_runs() {
+                            return self.pin_domain_runs(runs, row_count);
+                        }
+                        Some(dictionary.fingerprints(values_arr, ctx, &self.cancel)?)
+                    }
+                    None => None,
+                },
+            }
+        } else {
+            None
+        };
+        if let Some(entry) = entry {
             if self.identity_domains
                 && let Some(runs) = entry.resident_fingerprint_runs(&self.cancel).await?
             {
-                self.input_rows += row_count;
-                self.prepared_tiles_consumed += 1;
-                self.qualifying_rows += runs.len();
-                self.entry_runs.pin(runs)?;
-                return Ok(());
+                return self.pin_domain_runs(runs, row_count);
             }
             let table = &entry.table;
             return self.push_dict_fingerprints_into_t1(
@@ -682,6 +699,24 @@ impl EngineIngestWorker {
             row_count,
             |code| binding.is_valid(code),
         )
+    }
+
+    /// Consumes a full-domain slice of `row_count` rows as its dictionary's
+    /// resident `runs`, pinning them for the owner phase instead of touching
+    /// `T1` or the entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if pinning the runs is refused.
+    fn pin_domain_runs(
+        &mut self,
+        runs: Arc<crate::oracle::vortex_scan::FingerprintRuns>,
+        row_count: usize,
+    ) -> DataFusionResult<()> {
+        self.input_rows += row_count;
+        self.prepared_tiles_consumed += 1;
+        self.qualifying_rows += runs.len();
+        self.entry_runs.pin(runs)
     }
 
     /// Pushes every non-null entry of the full dictionary `domain` directly

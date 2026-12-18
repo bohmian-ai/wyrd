@@ -273,39 +273,12 @@ impl SortednessOwnerHandle {
     }
 }
 
-/// Fallible single-flight byte-sortedness proof shared through
-/// [`ImmutableDictSortednessCache`]. The first caller proves under the cell's
-/// lock while concurrent callers wait on it, and only a successful proof is
-/// published: a failed one leaves the cell unproven, so every waiter and later
-/// caller retries instead of reading a verdict nobody proved.
-#[derive(Default)]
-struct SortednessProof(Mutex<Option<bool>>);
+/// Comparisons between cancellation polls in a primary-dictionary
+/// sortedness proof.
+const PROOF_CANCEL_STRIDE: usize = 1024;
 
-impl SortednessProof {
-    /// Returns the published verdict, else runs `prove` under the cell's lock
-    /// and publishes its verdict only if it succeeds. A panicking `prove`
-    /// poisons nothing observable: the cell stays unproven.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error of `prove`, leaving the cell unproven.
-    fn get_or_try_prove<E>(&self, prove: impl FnOnce() -> Result<bool, E>) -> Result<bool, E> {
-        let mut verdict = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sorted) = *verdict {
-            return Ok(sorted);
-        }
-        let sorted = prove()?;
-        *verdict = Some(sorted);
-        Ok(sorted)
-    }
-
-    /// Whether no caller is proving this cell now, so its slot may be
-    /// reclaimed: it holds a published verdict or an unproven (possibly
-    /// failed) proof.
-    fn is_idle(&self) -> bool {
-        !matches!(self.0.try_lock(), Err(std::sync::TryLockError::WouldBlock))
-    }
-}
+mod sortedness_proof;
+use sortedness_proof::SortednessProof;
 
 /// Fixed-table slot pairing an immutable dictionary owner guard with a
 /// single-flight [`SortednessProof`] cell.
@@ -689,13 +662,12 @@ impl SharedProbeDictCache {
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<(ProbeValues, Mask, Option<SortednessOwnerHandle>, usize)> {
         let expanded;
-        let source_values = if retained_opt.is_none()
-            && crate::oracle::vortex_scan::DeferredFrontCoded::detect(source_values, ctx).is_some()
-        {
-            expanded = crate::oracle::vortex_scan::expand_front_coded_values_for_arrow(
-                source_values.clone(),
-                ctx,
-            )?;
+        let deferred = retained_opt
+            .is_none()
+            .then(|| crate::oracle::vortex_scan::DeferredFrontCoded::detect(source_values, ctx))
+            .flatten();
+        let source_values = if let Some(dict) = deferred {
+            expanded = dict.expand(ctx)?;
             &expanded
         } else {
             source_values
@@ -1147,7 +1119,10 @@ impl SpanProbeDictResolver {
     /// and warm queries without pinning dictionary payload memory.
     ///
     /// Called exclusively by the primary string-key Top-K path so secondary
-    /// string keys never pay sortedness proof comparisons.
+    /// string keys never pay sortedness proof comparisons. The shared proof
+    /// polls the query's cancellation every [`PROOF_CANCEL_STRIDE`]
+    /// comparisons; a cancelled proof reports unsorted (the conservative
+    /// verdict) without publishing it.
     fn is_primary_dict_non_null_byte_sorted(&mut self, dict: &RetiringProbeDict) -> bool {
         if let Some(&cached) = dict.is_non_null_byte_sorted.get() {
             return cached;
@@ -1155,21 +1130,32 @@ impl SpanProbeDictResolver {
         if !matches!(dict.validity, Mask::AllTrue(_)) {
             return *dict.is_non_null_byte_sorted.get_or_init(|| false);
         }
-        let prove_once = || {
+        let cancel = self.shared.cancellation.clone();
+        let prove_once = || -> DataFusionResult<bool> {
             #[cfg(test)]
             {
                 SORTEDNESS_PROOF_RUNS.fetch_add(1, AtomicOrdering::Relaxed);
                 self.sortedness_proof_runs += 1;
             }
-            (0..dict.validity.len().saturating_sub(1))
-                .all(|i| dict.values.bytes_at(i) <= dict.values.bytes_at(i + 1))
+            for i in 0..dict.validity.len().saturating_sub(1) {
+                if i % PROOF_CANCEL_STRIDE == 0 {
+                    check_cancelled(cancel.as_ref())?;
+                }
+                if dict.values.bytes_at(i) > dict.values.bytes_at(i + 1) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         };
-        let is_sorted = if let Some(owner) = &dict.sortedness_owner {
-            let cell = immutable_sortedness_cache().get_or_create_cell(owner);
-            let Ok(sorted) = cell.get_or_try_prove(|| Ok::<_, std::convert::Infallible>({ prove_once }()));
-            sorted
-        } else {
-            *dict.is_non_null_byte_sorted.get_or_init(prove_once)
+        let proven = match &dict.sortedness_owner {
+            Some(owner) => immutable_sortedness_cache()
+                .get_or_create_cell(owner)
+                .prove_within(cancel.as_ref(), prove_once),
+            // An unowned dictionary proves on a private cell: nothing to share.
+            None => SortednessProof::default().prove_within(None, prove_once),
+        };
+        let Ok(Some(is_sorted)) = proven else {
+            return false;
         };
         let _ = dict.is_non_null_byte_sorted.set(is_sorted);
         is_sorted
@@ -1177,9 +1163,11 @@ impl SpanProbeDictResolver {
 
     /// Resolves whether lazily read front-coded dictionary `dict` is
     /// all-valid and strictly ascending in byte order, proving it at most once
-    /// per immutable slice identity in the process-wide sortedness cache: the
-    /// traversal runs inside the cell's initializer, so concurrent misses wait
-    /// on one proof instead of repeating it. Decode and rolling buffers are
+    /// per immutable backing identity in the process-wide sortedness cache: one
+    /// elected caller traverses outside the cell's lock, polling the query's
+    /// cancellation, while concurrent misses wait on it cancellation-aware.
+    /// A view is sorted when its whole backing is, so the proof covers the
+    /// backing the cache key names. Decode and rolling buffers are
     /// charged to a child of the resolver's reservation before they allocate
     /// and released when the proof completes. A failed proof publishes
     /// nothing, so concurrent waiters and later calls retry it.
@@ -1187,8 +1175,8 @@ impl SpanProbeDictResolver {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
-    /// decode, or a [`DataFusionError`] if decoding fails or an entry is
-    /// corrupt.
+    /// decode, a [`DataFusionError::Execution`] if the query is cancelled, or
+    /// a [`DataFusionError`] if decoding fails or an entry is corrupt.
     fn is_deferred_dict_sorted(
         &mut self,
         dict: &crate::oracle::vortex_scan::DeferredFrontCoded,
@@ -1196,14 +1184,16 @@ impl SpanProbeDictResolver {
     ) -> DataFusionResult<bool> {
         let owner = SortednessOwnerHandle::FrontCodedSlice(dict.key());
         let cell = immutable_sortedness_cache().get_or_create_cell(&owner);
-        cell.get_or_try_prove(|| {
+        let cancel = self.shared.cancellation.clone();
+        let proven = cell.prove_within(cancel.as_ref(), || {
             #[cfg(test)]
             {
                 SORTEDNESS_PROOF_RUNS.fetch_add(1, AtomicOrdering::Relaxed);
                 self.sortedness_proof_runs += 1;
             }
-            dict.is_strictly_sorted(ctx, &self.str_slots)
-        })
+            dict.is_strictly_sorted(ctx, &self.str_slots, cancel.as_ref())
+        })?;
+        proven.ok_or_else(|| DataFusionError::Execution("query cancelled".to_owned()))
     }
 
     /// Number of string dictionaries decoded and registered by this resolver.
@@ -1869,12 +1859,13 @@ impl Phase1SegmentIngestor<'_> {
         let (mut nulls, mut out_of_range) = (0_usize, None);
         let resolver = &mut *self.resolver;
         let n = self.spec.fetch.saturating_add(self.spec.skip);
-        let seed = resolver.cut_seed(&dict.key(), (dict_len, n), opts.descending, rows.selected.is_none());
-        let charge = || resolver.str_slots.new_empty();
-        let mut cut = resolver
-            .part_cuts
-            .get_or_open(self.spec.fetch, self.spec.skip, charge)
-            .and_then(|table| Some((table.part_for(dict.key())?, table)));
+        // A view renumbers its backing's codes: no seed, no shared cut.
+        let shared_cut = !dict.is_view();
+        let seed = resolver.cut_seed(&dict.key(), (dict_len, n), opts.descending, shared_cut && rows.selected.is_none());
+        let mut cut = shared_cut
+            .then(|| resolver.part_cuts.get_or_open(self.spec.fetch, self.spec.skip, || resolver.str_slots.new_empty()))
+            .flatten()
+            .map(|table| (table.part_for(dict.key()), table));
         crate::oracle::vortex_engine::vector::visit_dict_codes(codes, offset, rows.seg.len, self.ctx, |r, code| {
             if !rows.is_selected(r) {
                 return;

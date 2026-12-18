@@ -637,10 +637,12 @@ fn cut_sift_down(heap: &mut [u64], mut i: usize) {
 /// any heap work. The claim is the worker's own: no other worker changes it.
 ///
 /// [`Self::SLOTS`] direct-mapped entries of `4 + n` words
-/// `[cut, owner, len, least, codes[n]]` are keyed by `part & (SLOTS - 1)`; the
-/// owner tag is `part << 32 | 1`, so a zeroed entry owns nothing. A collision
-/// reclaims the entry, and a stale or resting cut only admits more rows:
-/// losing an entry costs work, never rows. A full entry is a max-heap whose
+/// `[cut, owner, len, least, codes[n]]` are keyed by the part id, the slot a
+/// dictionary slice's key hashes to; the owner tag is `part << 32 | 1`, so a
+/// zeroed entry owns nothing. Each slot remembers the one slice it serves, so
+/// identity tracking is fixed-size: a different slice hashing to an occupied
+/// slot evicts it and resets the entry, and a stale or resting cut only admits
+/// more rows: losing an entry costs work, never rows. A full entry is a max-heap whose
 /// root is the cut. The length word packs the codes held (bits 0..16), the
 /// run of consecutive new-least replacements (16..32), and the calls left in
 /// the current rest (32..64), during which updates skip heap maintenance.
@@ -649,13 +651,12 @@ struct PartCutTable {
     n: usize,
     /// `SLOTS * (4 + n)` entry words.
     words: Vec<u64>,
-    /// Stable part id of every dictionary slice this worker has claimed, in
-    /// first-claim order, so a slice revisited across segments and spans
-    /// keeps its id and its cut.
-    parts: HashMap<crate::storage::file_cache::FlatDictKey, u32>,
-    /// Charge covering [`Self::words`] and [`Self::parts`] for the table's
-    /// lifetime, grown before either allocates.
-    charge: MemoryReservation,
+    /// Dictionary slice each slot's entry serves, so a slice revisited across
+    /// segments and spans finds its cut while it keeps the slot.
+    keys: Box<[Option<crate::storage::file_cache::FlatDictKey>]>,
+    /// Charge covering [`Self::words`] and [`Self::keys`] for the table's
+    /// lifetime, grown before either allocates and released on drop.
+    _charge: MemoryReservation,
 }
 
 impl PartCutTable {
@@ -665,7 +666,8 @@ impl PartCutTable {
     const HEAD_WORDS: usize = 4;
 
     /// Opens an empty table for `limit + offset` codes per part, charging its
-    /// words to `charge` before allocating them. Returns `None`, leaving the
+    /// words and slot keys to `charge` before allocating them. Returns `None`,
+    /// leaving the
     /// governed exact path without cutoffs, when the sum overflows, is zero,
     /// does not fit the codes field, or the pool refuses the charge.
     fn try_new(limit: usize, offset: usize, charge: MemoryReservation) -> Option<Self> {
@@ -674,49 +676,33 @@ impl PartCutTable {
             return None;
         }
         let words = Self::SLOTS.checked_mul(Self::HEAD_WORDS.checked_add(n)?)?;
-        charge.try_grow(words.checked_mul(size_of::<u64>())?).ok()?;
+        let key_bytes = Self::SLOTS * size_of::<Option<crate::storage::file_cache::FlatDictKey>>();
+        charge.try_grow(words.checked_mul(size_of::<u64>())?.checked_add(key_bytes)?).ok()?;
         Some(Self {
             n,
             words: vec![0; words],
-            parts: HashMap::new(),
-            charge,
+            keys: vec![None; Self::SLOTS].into_boxed_slice(),
+            _charge: charge,
         })
     }
 
-    /// Conservative `hashbrown` backing bytes of a part map with reported
-    /// capacity `cap`: power-of-two buckets of one entry plus one control
-    /// byte each, and one SIMD group of trailing control bytes.
-    const fn part_map_bytes(cap: usize) -> usize {
-        if cap == 0 {
-            return 0;
+    /// Returns the part id of dictionary slice `key`: the slot it hashes to.
+    /// When that slot served a different slice, it now serves `key` and its
+    /// entry's owner word is cleared, so the evicted slice's cut never
+    /// applies to `key`'s codes and the next admission reclaims the entry.
+    ///
+    /// # Panics
+    ///
+    /// Never: a slot index is below [`Self::SLOTS`], which fits `u32`.
+    fn part_for(&mut self, key: crate::storage::file_cache::FlatDictKey) -> u32 {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        let slot = usize::try_from(hasher.finish() % Self::SLOTS as u64).expect("below SLOTS");
+        if self.keys[slot] != Some(key) {
+            self.keys[slot] = Some(key);
+            self.words[slot * (Self::HEAD_WORDS + self.n) + 1] = 0;
         }
-        cap.saturating_mul(8)
-            .div_ceil(7)
-            .next_power_of_two()
-            .saturating_mul(size_of::<(crate::storage::file_cache::FlatDictKey, u32)>() + 1)
-            .saturating_add(16)
-    }
-
-    /// Returns the stable part id of dictionary slice `key`: the id it was
-    /// first given on this worker, else the next unassigned one, so distinct
-    /// slices never share an owner tag and a returning slice finds its cut.
-    /// Map growth is charged before it allocates. Returns `None` when the pool
-    /// refuses that growth or every `u32` id is taken; the segment then takes
-    /// no cutoff.
-    fn part_for(&mut self, key: crate::storage::file_cache::FlatDictKey) -> Option<u32> {
-        if let Some(&part) = self.parts.get(&key) {
-            return Some(part);
-        }
-        let part = u32::try_from(self.parts.len()).ok()?;
-        let cap = self.parts.capacity();
-        if self.parts.len() == cap {
-            let grown = cap.saturating_mul(2).max(4);
-            let growth = Self::part_map_bytes(grown).saturating_sub(Self::part_map_bytes(cap));
-            self.charge.try_grow(growth).ok()?;
-            self.parts.try_reserve(grown - self.parts.len()).ok()?;
-        }
-        self.parts.insert(key, part);
-        Some(part)
+        u32::try_from(slot).expect("below SLOTS")
     }
 
     /// Returns `false` when ascending `rank` of a row of `part` lies strictly

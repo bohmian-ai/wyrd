@@ -7,6 +7,7 @@
 //! later from the physical root alone, so nothing here classifies.
 
 use std::sync::Arc;
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, TryLockError};
 use std::time::Instant;
 
 use num_traits::ToPrimitive;
@@ -648,6 +649,13 @@ pub struct OraclePlanner {
     /// keyed by tenant, SQL, params, snapshot IDs, verification scope, and
     /// partition cap.
     physical_cache: mini_moka::sync::Cache<PhysicalPlanCacheKey, Arc<ChargedPhysicalPlan>>,
+    /// Permanent retirement flag shared by every clone, like the caches.
+    ///
+    /// Every cache read, publication, and invalidation holds the shared guard
+    /// across its check and its cache operation; [`Self::retire`] holds the
+    /// exclusive guard while it drains, so no operation can queue a strong
+    /// reference to a charged entry after the drain.
+    retired: Arc<RwLock<bool>>,
 }
 
 impl std::fmt::Debug for OraclePlanner {
@@ -705,6 +713,61 @@ impl OraclePlanner {
             logical_cache,
             optimized_logical_cache,
             physical_cache,
+            retired: Arc::new(RwLock::new(false)),
+        }
+    }
+
+    /// Permanently fences all four caches and releases every entry they hold.
+    ///
+    /// Oracle shutdown calls this before settling its ledger. Each released
+    /// entry frees its metadata reservation before this returns, except one a
+    /// live borrower still holds, which frees when that borrower drops. Any
+    /// later publication is refused and its reservation dropped at once.
+    /// Repeated calls are harmless.
+    ///
+    /// The exclusive guard waits for every cache operation already past its
+    /// retirement check, so the drain observes each of their entries and
+    /// queued references; every later operation sees the flag and touches no
+    /// cache. A poisoned lock is recovered, since the flag is valid at every
+    /// write.
+    pub(super) fn retire(&self) {
+        let mut retired = self.retired.write().unwrap_or_else(PoisonError::into_inner);
+        *retired = true;
+        drain_cache(&self.parse_cache);
+        drain_cache(&self.logical_cache);
+        drain_cache(&self.optimized_logical_cache);
+        drain_cache(&self.physical_cache);
+    }
+
+    /// Returns the shared lifecycle guard while the planner is live, or `None`
+    /// once retirement has begun.
+    ///
+    /// Callers hold the guard across their whole cache operation so
+    /// [`Self::retire`] cannot drain in between. Query threads never wait
+    /// here: only retirement takes the exclusive guard, so a contended lock
+    /// means retirement is under way and the caller proceeds as if retired —
+    /// a read misses, a publication drops its reservation, and an
+    /// invalidation skips a cache being drained anyway. A poisoned lock is
+    /// recovered, since the flag is valid at every write.
+    fn live(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let retired = match self.retired.try_read() {
+            Ok(retired) => retired,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        (!*retired).then_some(retired)
+    }
+
+    /// Inserts `value` under `key` in `cache` unless the planner is retired.
+    ///
+    /// A refused value drops here and releases its reservation at once.
+    fn publish<K, V>(&self, cache: &mini_moka::sync::Cache<K, V>, key: K, value: V)
+    where
+        K: std::hash::Hash + Eq + Send + Sync + 'static,
+        V: Clone + Send + Sync + 'static,
+    {
+        if let Some(_live) = self.live() {
+            cache.insert(key, value);
         }
     }
 
@@ -726,7 +789,7 @@ impl OraclePlanner {
         &self,
         key: &LogicalPlanCacheKey,
     ) -> Option<Arc<ChargedLogicalPlan>> {
-        self.logical_cache.get(key)
+        self.live().and_then(|_live| self.logical_cache.get(key))
     }
 
     /// Reserves retained bytes on the shared ledger and stores a pre-bind
@@ -747,7 +810,8 @@ impl OraclePlanner {
         let Ok(reservation) = resources.try_reserve_metadata(retained_bytes) else {
             return;
         };
-        self.logical_cache.insert(
+        self.publish(
+            &self.logical_cache,
             key,
             Arc::new(ChargedLogicalPlan {
                 plan,
@@ -764,7 +828,8 @@ impl OraclePlanner {
         &self,
         key: &OptimizedLogicalPlanCacheKey,
     ) -> Option<Arc<ChargedLogicalPlan>> {
-        self.optimized_logical_cache.get(key)
+        self.live()
+            .and_then(|_live| self.optimized_logical_cache.get(key))
     }
 
     /// Reserves retained bytes on the shared ledger and stores a stripped
@@ -787,7 +852,8 @@ impl OraclePlanner {
         let Ok(reservation) = resources.try_reserve_metadata(retained_bytes) else {
             return;
         };
-        self.optimized_logical_cache.insert(
+        self.publish(
+            &self.optimized_logical_cache,
             key,
             Arc::new(ChargedLogicalPlan {
                 plan,
@@ -805,7 +871,7 @@ impl OraclePlanner {
         &self,
         key: &PhysicalPlanCacheKey,
     ) -> Option<Arc<ChargedPhysicalPlan>> {
-        self.physical_cache.get(key)
+        self.live().and_then(|_live| self.physical_cache.get(key))
     }
 
     /// Returns a cached snapshot-pinned physical plan template for a borrowed
@@ -815,8 +881,10 @@ impl OraclePlanner {
         &self,
         key: &PhysicalPlanCacheKeyRef<'_>,
     ) -> Option<Arc<ChargedPhysicalPlan>> {
-        self.physical_cache
-            .get(key as &dyn PhysicalPlanCacheKeyLookup)
+        self.live().and_then(|_live| {
+            self.physical_cache
+                .get(key as &dyn PhysicalPlanCacheKeyLookup)
+        })
     }
 
     /// Reserves retained bytes on the shared ledger and stores a
@@ -838,7 +906,8 @@ impl OraclePlanner {
         let Ok(reservation) = resources.try_reserve_metadata(retained_bytes) else {
             return;
         };
-        self.physical_cache.insert(
+        self.publish(
+            &self.physical_cache,
             key,
             Arc::new(ChargedPhysicalPlan {
                 template,
@@ -852,8 +921,10 @@ impl OraclePlanner {
     /// when live routes or restore failure invalidate a persisted-only
     /// template.
     pub(super) fn invalidate_physical_plan_ref(&self, key: &PhysicalPlanCacheKeyRef<'_>) {
-        self.physical_cache
-            .invalidate(key as &dyn PhysicalPlanCacheKeyLookup);
+        if let Some(_live) = self.live() {
+            self.physical_cache
+                .invalidate(key as &dyn PhysicalPlanCacheKeyLookup);
+        }
     }
 
     /// Evicts `key` from the physical plan cache and flushes pending eviction
@@ -862,8 +933,10 @@ impl OraclePlanner {
     pub(super) fn invalidate_physical_plan_for_test(&self, key: &PhysicalPlanCacheKey) {
         use mini_moka::sync::ConcurrentCacheExt as _;
 
-        self.physical_cache.invalidate(key);
-        self.physical_cache.sync();
+        if let Some(_live) = self.live() {
+            self.physical_cache.invalidate(key);
+            self.physical_cache.sync();
+        }
     }
 
     /// Checks one request against the floor that needs no parse: its public
@@ -910,7 +983,10 @@ impl OraclePlanner {
         deadline: Instant,
     ) -> Result<(BifrostQueryRequest, ParsedQuery), BifrostError> {
         self.check_floor(&request)?;
-        if let Some(cached) = self.parse_cache.get(&request.sql) {
+        if let Some(cached) = self
+            .live()
+            .and_then(|_live| self.parse_cache.get(&request.sql))
+        {
             return Ok((request, cached));
         }
         let operation = workloads.begin(
@@ -950,7 +1026,7 @@ impl OraclePlanner {
             _reservation: reservation,
         };
         if should_cache {
-            self.parse_cache.insert(request.sql.clone(), parsed.clone());
+            self.publish(&self.parse_cache, request.sql.clone(), parsed.clone());
         }
         Ok((request, parsed))
     }
@@ -1120,6 +1196,26 @@ impl OraclePlanner {
             permission_digest,
         })
     }
+}
+
+/// Removes every entry from `cache` and applies the removals before returning,
+/// so each value no borrower holds drops and releases its reservation.
+///
+/// Keys are collected first because invalidating while iterating would
+/// contend with the iterator's shard guard. `sync` also applies insert
+/// operations still queued, whose entry handles would otherwise stay alive.
+fn drain_cache<K, V>(cache: &mini_moka::sync::Cache<K, V>)
+where
+    K: std::hash::Hash + Eq + Clone + Send + Sync + 'static,
+    V: Clone + Send + Sync + 'static,
+{
+    use mini_moka::sync::ConcurrentCacheExt as _;
+
+    let keys: Vec<K> = cache.iter().map(|entry| entry.key().clone()).collect();
+    for key in &keys {
+        cache.invalidate(key);
+    }
+    cache.sync();
 }
 
 /// Derives the fraction of a cut's pinned bytes this node reads from local disk.
@@ -1804,5 +1900,314 @@ mod tests {
 
         // 2. Physical plan with oversized folded literal.
         assert_oversized_physical_plan_rejected(&oracle, &planner, big_scalar, oversized_len, idle);
+    }
+
+    /// Exact bytes `oracle`'s ledger charges to Oracle; a fresh test
+    /// composition starts at zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the ledger snapshot is poisoned.
+    fn oracle_used(oracle: &crate::resources::OracleResources) -> usize {
+        oracle
+            .snapshot()
+            .expect("ledger snapshot")
+            .oracle_memory_used_bytes
+    }
+
+    /// A planner charging a fresh Oracle ledger, with that ledger.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fresh ledger does not start at zero bytes.
+    fn charged_planner() -> (crate::resources::OracleResources, super::OraclePlanner) {
+        let oracle = crate::resources::OracleResources::for_test();
+        assert_eq!(oracle_used(&oracle), 0, "a fresh ledger is idle");
+        let planner = super::OraclePlanner::new(super::OracleConfig::default())
+            .with_metadata_resources(oracle.metadata());
+        (oracle, planner)
+    }
+
+    /// An empty logical plan, cheap enough to cache many times.
+    ///
+    /// # Panics
+    ///
+    /// Panics when DataFusion refuses to build an empty plan.
+    fn empty_plan() -> datafusion::logical_expr::LogicalPlan {
+        datafusion::logical_expr::LogicalPlanBuilder::empty(false)
+            .build()
+            .expect("empty plan")
+    }
+
+    /// Fixed cache keys for one SQL text across the logical, optimized
+    /// logical, and physical plan caches.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixed test tenant identity is rejected.
+    fn plan_keys(
+        sql: &str,
+    ) -> (
+        super::LogicalPlanCacheKey,
+        super::OptimizedLogicalPlanCacheKey,
+        super::PhysicalPlanCacheKey,
+    ) {
+        let tenant = DataTenantId::new(uuid::Uuid::from_u128(
+            0x0000_0000_0000_7000_8000_0000_0000_0001,
+        ))
+        .expect("test tenant identity");
+        let optimized = super::OptimizedLogicalPlanCacheKey {
+            tenant_id: tenant,
+            sql: sql.to_owned(),
+            params: Vec::new(),
+            tables: Vec::new(),
+            verification_scope: super::VerificationRowScope::NotApplicable,
+            is_distributed: false,
+        };
+        let physical = super::PhysicalPlanCacheKey {
+            tenant_id: tenant,
+            sql: sql.to_owned(),
+            params: Vec::new(),
+            snapshots: Vec::new(),
+            verification_scope: super::VerificationRowScope::NotApplicable,
+            partition_cap: 1,
+        };
+        ((sql.to_owned(), Vec::new()), optimized, physical)
+    }
+
+    /// Publishes one entry for `sql` into each of `planner`'s four caches and
+    /// returns the parse borrower the caller now holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `sql` does not parse or the empty plan cannot be built.
+    async fn fill_every_cache(planner: &super::OraclePlanner, sql: &str) -> super::ParsedQuery {
+        use datafusion::physical_plan::empty::EmptyExec;
+        use std::time::{Duration, Instant};
+
+        let workloads = wyrd_runtime::resources::ProcessResources::new(
+            std::num::NonZeroUsize::MIN,
+            1 << 30,
+            1 << 30,
+        )
+        .workloads()
+        .clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (_, parsed) = planner
+            .parse_query(&workloads, DataTenantId::new_v7(), request(sql), deadline)
+            .await
+            .expect("query parses");
+        let (logical, optimized, physical) = plan_keys(sql);
+        planner.put_logical_plan(logical, empty_plan());
+        planner.put_optimized_logical_plan(optimized, empty_plan());
+        planner.put_physical_plan(
+            physical,
+            super::PhysicalPlanTemplate {
+                plan: Arc::new(EmptyExec::new(Arc::new(Schema::empty()))),
+                vortex_leaves: Vec::new(),
+                listing_scopes: Vec::new(),
+                target_partitions: 1,
+                sized_row_groups: 0,
+                touches_gateway_payload: false,
+            },
+        );
+        parsed
+    }
+
+    /// Reports, per cache, whether `planner` holds an entry for `sql`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`plan_keys`] does.
+    fn cached(planner: &super::OraclePlanner, sql: &str) -> [bool; 4] {
+        let (logical, optimized, physical) = plan_keys(sql);
+        [
+            planner.parse_cache.get(&sql.to_owned()).is_some(),
+            planner.get_logical_plan(&logical).is_some(),
+            planner.get_optimized_logical_plan(&optimized).is_some(),
+            planner.get_physical_plan(&physical).is_some(),
+        ]
+    }
+
+    /// Retirement releases every byte all four populated caches charged, and
+    /// retiring again changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a cache keeps an entry or the ledger keeps a byte after
+    /// either retirement.
+    #[tokio::test]
+    async fn retire_releases_every_cache_and_is_idempotent() {
+        let (oracle, planner) = charged_planner();
+        let sql = "SELECT * FROM bifrost.traces.spans";
+
+        drop(fill_every_cache(&planner, sql).await);
+        assert_eq!(
+            cached(&planner, sql),
+            [true; 4],
+            "every cache holds an entry"
+        );
+        assert!(oracle_used(&oracle) > 0, "cached entries charge the ledger");
+
+        for _ in 0..2 {
+            planner.retire();
+            assert_eq!(
+                cached(&planner, sql),
+                [false; 4],
+                "retirement empties every cache"
+            );
+            assert_eq!(
+                oracle_used(&oracle),
+                0,
+                "retirement releases every cached byte"
+            );
+        }
+    }
+
+    /// An operation already past its lifecycle check when retirement begins
+    /// holds retirement off until it completes, and its insert and the strong
+    /// reference its read queued are then drained with everything else.
+    ///
+    /// # Panics
+    ///
+    /// Panics when retirement completes while the operation is in flight or
+    /// any of the operation's bytes outlive retirement.
+    #[test]
+    fn retire_waits_for_and_drains_an_in_flight_cache_operation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (oracle, planner) = charged_planner();
+        let (key, _, _) = plan_keys("SELECT 1");
+        let reservation = oracle
+            .metadata()
+            .try_reserve_metadata(1024)
+            .expect("ledger room");
+        let entry = Arc::new(super::ChargedLogicalPlan {
+            plan: empty_plan(),
+            retained_bytes: 1024,
+            _reservation: reservation,
+        });
+        let retired = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let in_flight = planner.live().expect("a new planner is live");
+            let (started, retiring) = std::sync::mpsc::channel();
+            let (planner, retired) = (&planner, &retired);
+            scope.spawn(move || {
+                started.send(()).expect("test thread listens");
+                planner.retire();
+                retired.store(true, Ordering::SeqCst);
+            });
+            retiring.recv().expect("retirement started");
+            planner.logical_cache.insert(key.clone(), entry);
+            assert!(
+                planner.logical_cache.get(&key).is_some(),
+                "read queues a reference"
+            );
+            assert!(
+                !retired.load(Ordering::SeqCst),
+                "retirement waits for the operation"
+            );
+            assert_eq!(oracle_used(&oracle), 1024, "the in-flight entry is charged");
+            drop(in_flight);
+        });
+        assert!(retired.load(Ordering::SeqCst), "retirement completed");
+        assert!(
+            planner.get_logical_plan(&key).is_none(),
+            "a retired planner reads nothing"
+        );
+        assert_eq!(oracle_used(&oracle), 0, "the in-flight entry was drained");
+    }
+
+    /// Publications and reads racing retirement, and publications after it,
+    /// never keep a charge.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any racing or refused publication retains a byte or a
+    /// retired planner caches an entry.
+    #[tokio::test]
+    async fn publications_after_or_racing_retire_never_retain_bytes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (oracle, planner) = charged_planner();
+        let plan = empty_plan();
+        let published = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for writer in 0..4 {
+                let (planner, plan, published) = (&planner, &plan, &published);
+                scope.spawn(move || {
+                    for query in 0..500 {
+                        let key = (format!("SELECT {writer}, {query}"), Vec::new());
+                        planner.put_logical_plan(key.clone(), plan.clone());
+                        drop(planner.get_logical_plan(&key));
+                        published.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+            // Retire mid-stream so earlier entries are cached and later ones race.
+            while published.load(Ordering::Relaxed) < 1_000 {
+                std::thread::yield_now();
+            }
+            planner.retire();
+        });
+        assert_eq!(
+            oracle_used(&oracle),
+            0,
+            "racing publications retain nothing"
+        );
+
+        let sql = "SELECT * FROM bifrost.traces.spans";
+        let parsed = fill_every_cache(&planner, sql).await;
+        assert_eq!(
+            cached(&planner, sql),
+            [false; 4],
+            "a retired planner caches nothing"
+        );
+        drop(parsed);
+        assert_eq!(
+            oracle_used(&oracle),
+            0,
+            "refused publications retain nothing"
+        );
+    }
+
+    /// A borrower keeps its entry's charge across retirement, and the charge
+    /// is released when the final borrower drops.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a borrowed charge is released early or any byte outlives
+    /// the final borrower.
+    #[tokio::test]
+    async fn retire_keeps_borrowed_charges_until_the_final_borrower_drops() {
+        let (oracle, planner) = charged_planner();
+        let sql = "SELECT * FROM bifrost.traces.spans";
+        let (logical, _, physical) = plan_keys(sql);
+
+        let parsed = fill_every_cache(&planner, sql).await;
+        let logical = planner.get_logical_plan(&logical).expect("logical cached");
+        let physical = planner
+            .get_physical_plan(&physical)
+            .expect("physical cached");
+        let full = oracle_used(&oracle);
+
+        planner.retire();
+        let held = oracle_used(&oracle);
+        assert!(
+            0 < held && held < full,
+            "borrowed entries stay charged while the unborrowed one is released"
+        );
+        drop((parsed, logical));
+        let last = oracle_used(&oracle);
+        assert!(
+            0 < last && last < held,
+            "earlier borrowers release only their share"
+        );
+        drop(physical);
+        assert_eq!(
+            oracle_used(&oracle),
+            0,
+            "the final borrower releases the rest"
+        );
     }
 }

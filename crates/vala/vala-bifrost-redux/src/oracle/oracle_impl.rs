@@ -1109,8 +1109,9 @@ impl Oracle {
     /// [`Self::begin_shutdown`] synchronously rejects new work first. Admission
     /// and maintenance each wait at most until `deadline`; a maintenance task
     /// still running then is aborted, not completed, and queries still
-    /// running keep their reservations. The catalog's snapshot and cut caches
-    /// are retired, and the storage owner's caches are then fenced and
+    /// running keep their reservations. The planner's parse and plan caches
+    /// are fenced and released first, then the catalog's snapshot and cut
+    /// caches are retired, and the storage owner's caches are then fenced and
     /// released, so a scan still running cannot refill them; the
     /// region depot is retired, so a region returned later frees instead of
     /// parking; and footers released by those drops are swept, so only bytes
@@ -1126,6 +1127,7 @@ impl Oracle {
         self.shutdown_analytical_and_grants().await;
         self.admission.shutdown(deadline).await;
         self.await_maintenance_shutdown(deadline).await;
+        self.planner.retire();
         self.catalog.retire_oracle_caches();
         self.resources.retire(self.catalog.objects().storage());
         self.resources.publish_settlement();

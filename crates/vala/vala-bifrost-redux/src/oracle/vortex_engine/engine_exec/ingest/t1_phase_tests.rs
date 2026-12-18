@@ -131,40 +131,6 @@ fn run_end_and_constant_span_cols_cache_and_match_arrow_extraction() {
     );
 }
 
-/// Verifies coalesced claims cap a morsel at [`MAX_COALESCED_AGG_ROWS`]
-/// and uncoalesced claims keep one 8,192-unit morsel.
-///
-/// # Panics
-///
-/// Panics if fixture setup fails or an assertion does not hold.
-#[test]
-fn coalesced_claim_morsels_cap_rows_and_uncoalesced_claims_do_not_merge() {
-    let mut file = datafusion::datasource::listing::PartitionedFile::new("a4.vortex", 4 << 20);
-    file.extensions
-        .insert(VortexAccessPlan::default().with_row_range(0..600_000));
-    let spec = test_agg_spec(
-        &[("v", DataType::Int64, false)],
-        vec![file],
-        KeyLayout::Empty,
-        (vec![], 1),
-    );
-    let sched = Arc::new(MorselScheduler::new(&spec.file_scan_config, 2));
-    let c0 = MorselScheduler::claim_for_worker(&sched, 0).expect("c0");
-    let mut hint = None;
-    let m1 = next_coalesced_claim_morsel(&c0, true, &mut hint).expect("m1");
-    let r1 = m1
-        .file
-        .extensions
-        .get::<VortexAccessPlan>()
-        .and_then(VortexAccessPlan::row_range)
-        .expect("r");
-    assert_eq!(r1.end - r1.start, MAX_COALESCED_AGG_ROWS);
-    assert_eq!(m1.units, 65_536);
-    let c1 = MorselScheduler::claim_for_worker(&sched, 1).expect("c1");
-    let m2 = next_coalesced_claim_morsel(&c1, false, &mut None).expect("m2");
-    assert_eq!(m2.units, 8_192);
-}
-
 /// Row estimates use the access plan's row range, not the file's exact row statistics.
 ///
 /// # Panics

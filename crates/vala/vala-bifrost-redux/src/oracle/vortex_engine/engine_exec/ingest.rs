@@ -46,9 +46,7 @@ use crate::oracle::vortex_engine::key_layout::{
     KeyLayout, vortex_array_decode_payload_bound, vortex_col_decode_payload_bound,
     vortex_col_to_arrow_raw,
 };
-use crate::oracle::vortex_engine::morsel::{
-    Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
-};
+use crate::oracle::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::{
     DecodedSegment, DictValuesCache, VortexColumn, peel_chunked_and_slice, unwrap_prim_extension,
     unwrap_shared,
@@ -91,10 +89,6 @@ fn t1_open_floor_bytes(spec: &VortexAggregateSpec) -> usize {
         512 << 10
     }
 }
-
-/// Maximum rows coalesced into one contiguous scan claim for eligible
-/// aggregate work (matching `VORTEX_EXECUTION_BATCH_ROWS`).
-const MAX_COALESCED_AGG_ROWS: u64 = 65_536;
 
 /// Maximum number of decoded `RunEnd` parent arrays retained per worker.
 const MAX_WORKER_RUN_END_CACHE_ENTRIES: usize = 16;
@@ -623,90 +617,6 @@ struct WorkerT1Sink<'a> {
     store: &'a mut crate::oracle::engine::block_store::BlockStore,
 }
 
-/// Extends `first` up to `MAX_COALESCED_AGG_ROWS` using adjacent units from
-/// `claim` when eligible (`RowRange` or `ByteRange`, no `selection`), returning
-/// `coalesce_units_hint` (`0` disables coalescing for subsequent morsels).
-fn coalesce_first_claim_morsel(claim: &RunningClaim, first: &mut Morsel) -> u32 {
-    if let Some(plan) = first.file.extensions.get::<VortexAccessPlan>() {
-        if plan.selection().is_some() {
-            return 0;
-        }
-        if let Some(r) = plan.row_range() {
-            let first_rows = r.end.saturating_sub(r.start);
-            if first_rows == 0 {
-                return 0;
-            }
-            let rows_per_unit = (first_rows / u64::from(first.units).max(1)).max(1);
-            let target_units =
-                u32::try_from((MAX_COALESCED_AGG_ROWS / rows_per_unit).max(u64::from(first.units)))
-                    .unwrap_or(u32::MAX);
-            if first_rows < MAX_COALESCED_AGG_ROWS {
-                let extra_units =
-                    u32::try_from((MAX_COALESCED_AGG_ROWS - first_rows) / rows_per_unit)
-                        .unwrap_or(u32::MAX);
-                if extra_units > 0
-                    && let Some(next_m) = claim.next_coalesced_morsel_bounded(extra_units)
-                    && let Some(next_r) = next_m
-                        .file
-                        .extensions
-                        .get::<VortexAccessPlan>()
-                        .and_then(VortexAccessPlan::row_range)
-                {
-                    first
-                        .file
-                        .extensions
-                        .insert(VortexAccessPlan::default().with_row_range(r.start..next_r.end));
-                    first.units = first.units.saturating_add(next_m.units);
-                }
-            }
-            return target_units;
-        }
-        return 0;
-    }
-    if let Some(fr) = first.file.range.clone()
-        && first.units >= 1
-    {
-        let target_units = first.units.saturating_mul(8);
-        let extra_units = target_units.saturating_sub(first.units);
-        if extra_units > 0
-            && let Some(next_m) = claim.next_coalesced_morsel_bounded(extra_units)
-            && let Some(next_fr) = next_m.file.range.as_ref()
-            && next_fr.start == fr.end
-        {
-            first.file.range = Some(datafusion::datasource::listing::FileRange {
-                start: fr.start,
-                end: next_fr.end,
-            });
-            first.units = first.units.saturating_add(next_m.units);
-        }
-        return target_units;
-    }
-    0
-}
-
-/// Fetches the next contiguous morsel from `claim`, coalescing non-selective
-/// aggregate work up to ~65,536 rows while retaining smaller claim/granule
-/// steal and cancellation boundaries.
-fn next_coalesced_claim_morsel(
-    claim: &RunningClaim,
-    allow_coalesce: bool,
-    coalesce_units_hint: &mut Option<u32>,
-) -> Option<Morsel> {
-    if !allow_coalesce {
-        return claim.next_morsel();
-    }
-    match *coalesce_units_hint {
-        Some(0) => claim.next_morsel(),
-        Some(target_units) => claim.next_coalesced_morsel_bounded(target_units),
-        None => {
-            let mut first = claim.next_morsel()?;
-            let hint = coalesce_first_claim_morsel(claim, &mut first);
-            *coalesce_units_hint = Some(hint);
-            Some(first)
-        }
-    }
-}
-
 impl WorkerLaunchCtx {
     /// Creates lightweight worker state with zero eager `T1`, `BlockStore`,
     /// or per-column prepared tile storage allocations until the first
@@ -904,14 +814,13 @@ impl WorkerLaunchCtx {
         let mut bytes_read = 0_usize;
         let allow_coalesce = self.spec.file_scan_config.limit.is_none();
 
-        while let Some(claim) = {
+        while let Some(mut claim) = {
             cursor.check_cancel(&self.cancel)?;
             MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx)
         } {
-            let mut coalesce_units_hint = None;
             while let Some(morsel) = {
                 cursor.check_cancel(&self.cancel)?;
-                next_coalesced_claim_morsel(&claim, allow_coalesce, &mut coalesce_units_hint)
+                claim.next_scan_morsel(allow_coalesce)
             } {
                 let units = morsel.units;
                 bytes_read = bytes_read.saturating_add(file_scanned_bytes(&morsel.file));

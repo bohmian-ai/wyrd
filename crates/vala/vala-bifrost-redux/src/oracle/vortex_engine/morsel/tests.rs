@@ -1217,3 +1217,151 @@ fn cancelled_claim_releases_prepared_storage() {
     drop((sched, sched_res));
     assert_eq!(pool.reserved(), 0, "cancel must leave zero bytes");
 }
+
+/// Builds a scan over one row-windowed file per `(path, rows)`, each in its
+/// own file group.
+///
+/// # Errors
+///
+/// Returns an error if the object store URL does not parse.
+fn row_window_cfg(files: &[(&str, u64)]) -> DataFusionResult<FileScanConfig> {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let source = Arc::new(VortexSource::new(schema.into(), oracle_vortex_session()));
+    let groups = files
+        .iter()
+        .map(|&(path, rows)| {
+            FileGroup::new(vec![
+                PartitionedFile::new(path, 64 << 20)
+                    .with_extension(VortexAccessPlan::default().with_row_range(0..rows)),
+            ])
+        })
+        .collect();
+    Ok(FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse("memory://morsel-scan")?,
+        source as Arc<dyn datafusion::datasource::physical_plan::FileSource>,
+    )
+    .with_file_groups(groups)
+    .build())
+}
+
+/// Coalesced claim morsels cap at [`MAX_COALESCED_CLAIM_ROWS`] rows, and an
+/// uncoalesced claim keeps one 8,192-unit granule per morsel.
+///
+/// # Errors
+///
+/// Returns an error if the scan configuration, a claim, or a morsel is
+/// missing.
+///
+/// # Panics
+///
+/// Panics if a morsel's span or unit count differs.
+#[test]
+fn next_scan_morsel_caps_coalesced_rows_and_keeps_granules_uncoalesced()
+-> Result<(), Box<dyn std::error::Error>> {
+    let sched = Arc::new(MorselScheduler::new(
+        &row_window_cfg(&[("a.vortex", 600_000)])?,
+        2,
+    ));
+    let mut c0 = MorselScheduler::claim_for_worker(&sched, 0).ok_or("c0")?;
+    let m1 = c0.next_scan_morsel(true).ok_or("m1")?;
+    let (_, lo, hi) = morsel_row_span(&m1);
+    assert_eq!((hi - lo, m1.units), (MAX_COALESCED_CLAIM_ROWS, 65_536));
+    let m2 = c0.next_scan_morsel(true).ok_or("m2")?;
+    assert_eq!(morsel_row_span(&m2).1, hi, "the claim stays contiguous");
+    let mut c1 = MorselScheduler::claim_for_worker(&sched, 1).ok_or("c1")?;
+    assert_eq!(c1.next_scan_morsel(false).ok_or("m3")?.units, 8_192);
+    Ok(())
+}
+
+/// One `(group, start, end)` row span a claim morsel covers.
+type RowSpan = (usize, u64, u64);
+
+/// Drives `workers` round-robin over `sched` through coalesced claim
+/// morsels, as scan workers do, until every claim drains. Worker
+/// `cancelled` stops after its second morsel and drops its claim; its
+/// unstarted remainder is returned as lost spans. Returns every read and
+/// lost `(group, start, end)` span and the claims taken by stealing.
+fn drive_claims(
+    sched: &Arc<MorselScheduler>,
+    workers: usize,
+    cancelled: Option<usize>,
+) -> (Vec<RowSpan>, Vec<RowSpan>, usize) {
+    let (mut read, mut lost, mut steals) = (Vec::new(), Vec::new(), 0);
+    let mut claims: Vec<Option<RunningClaim>> = (0..workers).map(|_| None).collect();
+    let mut done = vec![false; workers];
+    let mut taken = vec![0_usize; workers];
+    while done.iter().any(|d| !d) {
+        for w in 0..workers {
+            if done[w] {
+                continue;
+            }
+            if cancelled == Some(w) && taken[w] == 2 {
+                if let Some(claim) = claims[w].take() {
+                    let (cur, end) = sched.slots[claim.slot_idx].state_range();
+                    if cur < end {
+                        let rest = sched.segments[claim.seg_idx].materialize(cur, end);
+                        lost.push(morsel_row_span(&rest));
+                    }
+                }
+                done[w] = true;
+                continue;
+            }
+            let next = claims[w].as_mut().and_then(|c| c.next_scan_morsel(true));
+            if let Some(morsel) = next {
+                read.push(morsel_row_span(&morsel));
+                taken[w] += 1;
+                continue;
+            }
+            let stealing = sched.next_unit.load(Ordering::Acquire) >= sched.total_units;
+            claims[w] = MorselScheduler::claim_for_worker(sched, w);
+            steals += usize::from(stealing && claims[w].is_some());
+            done[w] = claims[w].is_none();
+        }
+    }
+    (read, lost, steals)
+}
+
+/// Asserts `spans` tile each group's `[0, rows)` exactly once.
+fn assert_tiles_once(mut spans: Vec<RowSpan>, rows: &[u64]) {
+    spans.sort_unstable();
+    for (group, &end) in rows.iter().enumerate() {
+        let mut next = 0;
+        for &(_, lo, hi) in spans.iter().filter(|s| s.0 == group) {
+            assert_eq!(lo, next, "group {group} rows are read once, in order");
+            next = hi;
+        }
+        assert_eq!(next, end, "group {group} is fully covered");
+    }
+}
+
+/// Sixteen workers over two files read every row exactly once through
+/// coalesced claim morsels, with idle workers stealing only unstarted
+/// suffixes; a worker cancelled mid-claim loses only its own unstarted
+/// remainder, which no peer reads.
+///
+/// # Panics
+///
+/// Panics when a row is read twice or missed, or no claim is stolen.
+///
+/// # Errors
+///
+/// Returns an error if the scan configuration cannot be built.
+#[test]
+fn coalesced_claims_cover_rows_once_under_stealing_and_cancellation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let files = [("a.vortex", 8_000_000), ("b.vortex", 3_000_000)];
+    let rows = files.map(|(_, rows)| rows);
+    for cancelled in [None, Some(5)] {
+        let sched =
+            Arc::new(MorselScheduler::new(&row_window_cfg(&files)?, 16).with_split_floor_ns(0));
+        let (read, lost, steals) = drive_claims(&sched, 16, cancelled);
+        assert!(steals > 0, "idle workers steal running suffixes");
+        assert_eq!(lost.is_empty(), cancelled.is_none());
+        assert!(
+            read.iter()
+                .all(|&(_, lo, hi)| hi - lo <= MAX_COALESCED_CLAIM_ROWS)
+        );
+        assert_tiles_once(read.into_iter().chain(lost).collect(), &rows);
+    }
+    Ok(())
+}

@@ -568,8 +568,8 @@ async fn reset_1b_steal_disjoint_coverage() -> Result<(), Box<dyn std::error::Er
 /// file boundaries with every value intact, and invalidate prepared state
 /// selectively: each file transition releases the source and builds a new
 /// validated, sealed, prepared file scan, every in-file window advances in
-/// place, and a gap on the open file rebuilds only its reader on the same
-/// prepared scan without revalidating the file.
+/// place, and a gap back to the open file's first rows rearms the same
+/// reader without rebuilding it or revalidating the file.
 ///
 /// # Errors
 ///
@@ -577,8 +577,8 @@ async fn reset_1b_steal_disjoint_coverage() -> Result<(), Box<dyn std::error::Er
 ///
 /// # Panics
 ///
-/// Panics when a file transition or gap rebuilds more or less than its own
-/// reader, source, or validated file, or a row differs.
+/// Panics when a file transition rebuilds more or less than its own reader,
+/// source, or validated file, the gap rebuilds anything, or a row differs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_1b_boundary_rebinds() -> Result<(), Box<dyn std::error::Error>> {
     let fx = CursorFixture::new("reset_1b_boundaries", 3, false).await?;
@@ -607,15 +607,15 @@ async fn reset_1b_boundary_rebinds() -> Result<(), Box<dyn std::error::Error>> {
     let start = 2 * CURSOR_FILE_ROWS;
     assert_eq!(reread, (start..start + 8_192).collect::<Vec<_>>());
     let stats = cursor.stats();
-    assert_eq!(stats.rebinds, 1, "the gap rebuilds only the reader");
+    assert_eq!((stats.rebinds, stats.reader_constructions), (0, 3), "the gap rearms");
     assert_eq!((stats.source_acquisitions, stats.source_releases), (3, 2));
-    let rebound = fx.counters()?;
-    assert_eq!(rebound.resident_rebinds, 1);
-    assert_eq!(rebound.in_place_advances, crossed.in_place_advances);
-    let revalidated = (rebound.validated_file_creations, rebound.seal_validations);
+    let rearmed = fx.counters()?;
+    assert_eq!(rearmed.resident_rebinds, 0);
+    assert_eq!(rearmed.in_place_advances, crossed.in_place_advances + 1);
+    let revalidated = (rearmed.validated_file_creations, rearmed.seal_validations);
     assert_eq!(revalidated, per_file, "the open file is not revalidated");
     let driver = cursor.reader_driver_stats().ok_or("a parked reader")?;
-    assert_eq!(driver.streams_created, 2, "a new reader on the same prepared scan");
+    assert_eq!(driver.streams_created, 1, "the gap reuses the same reader");
     cursor.release();
     assert_eq!(cursor.stats().source_releases, 3);
     assert_eq!(fx.counters()?.live_ownership_count(), 0);

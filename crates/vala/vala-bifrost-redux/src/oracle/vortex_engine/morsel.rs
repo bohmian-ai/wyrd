@@ -634,6 +634,10 @@ pub fn try_split_from_slots(
     }
 }
 
+/// Maximum rows [`RunningClaim::next_scan_morsel`] coalesces into one
+/// contiguous morsel (matching `VORTEX_EXECUTION_BATCH_ROWS`).
+pub(crate) const MAX_COALESCED_CLAIM_ROWS: u64 = 65_536;
+
 /// Active worker claim returned by [`MorselScheduler::claim_for_worker`].
 ///
 /// Yields contiguous [`Morsel`] sub-ranges from its lock-free slot while
@@ -645,6 +649,10 @@ pub(crate) struct RunningClaim {
     seg_idx: usize,
     claim_lo: u32,
     claim_hi: u32,
+    /// Units [`Self::next_scan_morsel`] coalesces per morsel, fixed by the
+    /// claim's first morsel: `None` until then, `Some(0)` when its windows
+    /// cannot coalesce.
+    coalesce_units: Option<u32>,
     #[cfg(test)]
     _claim_guard: Option<ClaimGuard>,
 }
@@ -655,6 +663,87 @@ impl RunningClaim {
     /// (or split away by an idle peer).
     pub(crate) fn next_morsel(&self) -> Option<Morsel> {
         self.scheduler.advance_owner(self.slot_idx)
+    }
+
+    /// Returns the next contiguous morsel of this claim, coalescing
+    /// non-selective row or byte windows up to [`MAX_COALESCED_CLAIM_ROWS`]
+    /// rows (or eight byte units) when `coalesce` holds. Each call reserves
+    /// only the units it returns, so the unstarted suffix stays stealable and
+    /// a cancelled worker leaves it with the scheduler. Callers pass
+    /// `coalesce = false` under a scan limit, where whole granules bound how
+    /// far a scan reads past the limit.
+    pub(crate) fn next_scan_morsel(&mut self, coalesce: bool) -> Option<Morsel> {
+        if !coalesce {
+            return self.next_morsel();
+        }
+        match self.coalesce_units {
+            Some(0) => self.next_morsel(),
+            Some(units) => self.next_coalesced_morsel_bounded(units),
+            None => {
+                let mut first = self.next_morsel()?;
+                self.coalesce_units = Some(self.coalesce_first_morsel(&mut first));
+                Some(first)
+            }
+        }
+    }
+
+    /// Extends `first` with the claim's next adjacent units up to
+    /// [`MAX_COALESCED_CLAIM_ROWS`] rows for a selection-free row window, or
+    /// up to eight byte units for a byte window, returning the units each
+    /// later morsel of the claim coalesces (`0` disables coalescing).
+    fn coalesce_first_morsel(&self, first: &mut Morsel) -> u32 {
+        if let Some(plan) = first.file.extensions.get::<VortexAccessPlan>() {
+            if plan.selection().is_some() {
+                return 0;
+            }
+            let Some(r) = plan.row_range() else {
+                return 0;
+            };
+            let first_rows = r.end.saturating_sub(r.start);
+            if first_rows == 0 {
+                return 0;
+            }
+            let rows_per_unit = (first_rows / u64::from(first.units).max(1)).max(1);
+            let target_units = u32::try_from(
+                (MAX_COALESCED_CLAIM_ROWS / rows_per_unit).max(u64::from(first.units)),
+            )
+            .unwrap_or(u32::MAX);
+            let extra_units =
+                u32::try_from(MAX_COALESCED_CLAIM_ROWS.saturating_sub(first_rows) / rows_per_unit)
+                    .unwrap_or(u32::MAX);
+            if extra_units > 0
+                && let Some(next) = self.next_coalesced_morsel_bounded(extra_units)
+                && let Some(next_r) = next
+                    .file
+                    .extensions
+                    .get::<VortexAccessPlan>()
+                    .and_then(VortexAccessPlan::row_range)
+            {
+                first
+                    .file
+                    .extensions
+                    .insert(VortexAccessPlan::default().with_row_range(r.start..next_r.end));
+                first.units = first.units.saturating_add(next.units);
+            }
+            return target_units;
+        }
+        let Some(fr) = first.file.range.clone().filter(|_| first.units >= 1) else {
+            return 0;
+        };
+        let target_units = first.units.saturating_mul(8);
+        let extra_units = target_units.saturating_sub(first.units);
+        if extra_units > 0
+            && let Some(next) = self.next_coalesced_morsel_bounded(extra_units)
+            && let Some(next_fr) = next.file.range.as_ref()
+            && next_fr.start == fr.end
+        {
+            first.file.range = Some(FileRange {
+                start: fr.start,
+                end: next_fr.end,
+            });
+            first.units = first.units.saturating_add(next.units);
+        }
+        target_units
     }
 
     /// Atomically advances this running claim using the same lock-free slot
@@ -1372,6 +1461,7 @@ impl MorselScheduler {
             seg_idx: started.seg_idx,
             claim_lo: started.lo,
             claim_hi: started.hi,
+            coalesce_units: None,
             #[cfg(test)]
             _claim_guard: started.claim_guard,
         })

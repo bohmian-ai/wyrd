@@ -1,13 +1,14 @@
 //! One admitted scan worker's resumable reader across its claimed windows.
 //!
 //! A [`WorkerScanCursor`] borrows its scan's source and configuration and
-//! binds its store at worker setup, then reads each claimed row window `[lo, hi)` of a file on
-//! one retained [`RetainedVortexCursor`]: a window that starts where the
-//! previous one drained, on the same file identity, advances that reader in
-//! place instead of building a new range stream. A gap, an undrained window,
-//! or a changed file restarts the reader; windows without provable row
-//! bounds, or whose statistics differ from those the anchored file was
-//! pruned against, read through the governed range-stream fallback.
+//! binds its store at worker setup, then reads each claimed row window
+//! `[lo, hi)` of a file on one retained [`RetainedVortexCursor`]: once the
+//! previous window has drained, any window of the same file identity and
+//! scan binding (adjacent, gapped, reversed, or stolen) rearms that reader in
+//! place instead of building a new range stream. An undrained window or a
+//! changed file restarts the reader; windows without provable row bounds, or
+//! whose statistics differ from those the anchored file was pruned against,
+//! read through the governed range-stream fallback.
 //!
 //! The retained reader shares one prepared scan across its windows, so a
 //! window it runs carries only its [`VortexAccessPlan`]: the scheduler's
@@ -37,10 +38,10 @@ use crate::oracle::vortex_engine::morsel::Morsel;
 /// Lifecycle counts of one [`WorkerScanCursor`], each counted where the
 /// event actually happens.
 ///
-/// For `N` compatible contiguous windows of one file the expected counts are
-/// `N` scheduled windows, `N - 1` in-place advances, one reader
-/// construction, zero rebinds, and one source acquisition balanced by one
-/// release once the cursor releases.
+/// For `N` compatible drained windows of one file, in any row order, the
+/// expected counts are `N` scheduled windows, `N - 1` in-place advances, one
+/// reader construction, zero rebinds, and one source acquisition balanced by
+/// one release once the cursor releases.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct WorkerCursorStats {
     /// Windows passed to [`WorkerScanCursor::advance`].
@@ -49,8 +50,8 @@ pub(crate) struct WorkerCursorStats {
     pub(crate) in_place_advances: u64,
     /// Retained readers constructed.
     pub(crate) reader_constructions: u64,
-    /// Readers restarted on an already-retained source after a gap, an
-    /// undrained window, or a fallback span.
+    /// Readers restarted on an already-retained source after an undrained
+    /// window or a fallback span.
     pub(crate) rebinds: u64,
     /// Fresh retained sources anchored.
     pub(crate) source_acquisitions: u64,
@@ -148,9 +149,10 @@ impl<'scan> WorkerScanCursor<'scan> {
     /// Installs `morsel`'s claimed window for [`Self::next_batch`].
     ///
     /// A window with one planned row range `[lo, hi)` advances the running
-    /// reader in place when `lo` is the previous window's drained `hi` on the
-    /// same file identity, and otherwise restarts the reader, reusing the
-    /// anchored source only while its identity still matches. The reader
+    /// reader in place when the previous window has drained on the same file
+    /// identity, wherever `lo` lies in the file, and otherwise restarts the
+    /// reader, reusing the anchored source only while its identity still
+    /// matches. The reader
     /// receives the window without the scheduler's `ScanCache`. A window with
     /// no provable row bounds, a window of the anchored file carrying
     /// statistics other than those it was pruned against, or a file a
@@ -227,7 +229,7 @@ impl<'scan> WorkerScanCursor<'scan> {
             return self.open_fallback(partition, file, rows, cancel).await;
         }
         if same_file
-            && rows.start == self.next_row
+            && self.next_row == self.window.end
             && let Some(reader) = self.reader.as_mut()
         {
             if let Err(file) = advance_or_reject(reader, file)? {
@@ -840,6 +842,66 @@ mod tests {
             "the statistics-free window reads"
         );
         assert_eq!((stats.source_acquisitions, stats.source_releases), (1, 0));
+        Ok(())
+    }
+
+    /// Drained windows of one file in gapped, reversed, and interleaved
+    /// order, as stealing and claim interleaving deliver them, rearm
+    /// the one retained reader: one reader construction, one execution root,
+    /// one IO session, and one stream however many windows run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture cannot be built or a window fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a window reads the wrong rows or any window builds a
+    /// reader, root, session, stream, or source.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nonadjacent_drained_windows_rearm_one_reader() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let fx = RetainedClaimFixture::new("worker_cursor_nonadjacent", None).await?;
+        let source = fx.vortex()?;
+        let mut ctx = source.vortex_session().create_execution_ctx();
+        let mut cursor = WorkerScanCursor::new(source, Arc::clone(&fx.store), &fx.fsc);
+        let cancel = CancellationToken::new();
+        let windows = [
+            6_000..7_000,
+            9_000..12_000,
+            0..1_500,
+            1_500..3_000,
+            7_000..9_000,
+            3_000..6_000,
+        ];
+        let mut ids = Vec::new();
+        for rows in windows.clone() {
+            cursor
+                .advance(Morsel::new(0, fx.claim(rows.clone(), false), 1), &cancel)
+                .await?;
+            let read = drain_ids(&mut cursor, &cancel, &mut ctx).await?;
+            let expected: Vec<i64> = (rows.start..rows.end)
+                .map(i64::try_from)
+                .collect::<Result<_, _>>()?;
+            assert_eq!(read, expected, "window {rows:?} reads exactly its rows");
+            ids.extend(read);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, (0..12_000).collect::<Vec<i64>>());
+        let n = u64::try_from(windows.len())?;
+        let expected = WorkerCursorStats {
+            scheduled_windows: n,
+            in_place_advances: n - 1,
+            reader_constructions: 1,
+            rebinds: 0,
+            source_acquisitions: 1,
+            source_releases: 0,
+            fallback_spans: 0,
+        };
+        assert_eq!(cursor.stats(), expected);
+        let driver = cursor.reader_driver_stats().ok_or("reader stays parked")?;
+        assert_eq!(driver.in_place_advances, n - 1);
+        assert_eq!((driver.io_sessions, driver.streams_created), (1, 1));
         Ok(())
     }
 }

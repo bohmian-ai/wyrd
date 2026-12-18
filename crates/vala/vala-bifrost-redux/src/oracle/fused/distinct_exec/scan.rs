@@ -1676,10 +1676,10 @@ impl DistinctScanWorker {
     }
 
     /// Phase 2: scans morsel-scheduled files through the worker's `cursor`,
-    /// built before the first claim, so each granted row window continuing
-    /// the previous one advances the retained reader in place. Cancellation
-    /// is checked before each claim and morsel is taken, so a cancelled
-    /// worker leaves unstarted work with the scheduler.
+    /// built before the first claim, taking each claim's coalesced morsels
+    /// so every drained window of a file rearms the retained reader in
+    /// place. Cancellation is checked before each claim and morsel is taken,
+    /// so a cancelled worker leaves unstarted work with the scheduler.
     ///
     /// # Errors
     ///
@@ -1692,8 +1692,9 @@ impl DistinctScanWorker {
         ctx: &mut ExecutionCtx,
         counts: &mut WorkerScanCounts,
     ) -> DataFusionResult<()> {
+        let coalesce = self.spec.file_scan_config.limit.is_none();
         let mut current_claim = first_claim;
-        while let Some(claim) = {
+        while let Some(mut claim) = {
             cursor.check_cancel(&self.cancel)?;
             current_claim.take().or_else(|| {
                 let scheduler = self.scheduler.as_ref()?;
@@ -1702,7 +1703,7 @@ impl DistinctScanWorker {
         } {
             while let Some(mut morsel) = {
                 cursor.check_cancel(&self.cancel)?;
-                claim.next_morsel()
+                claim.next_scan_morsel(coalesce)
             } {
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(ref probe) = self.probe {

@@ -14,20 +14,22 @@
 //! returns `Ok(None)` without emitting partial bytes.
 
 use super::archive::ReopenedHistory;
-use super::binding::LogicalField;
+use super::binding::{LogicalField, SensitiveField};
 use super::format::{ENDPOINT_RECORD_BYTES, NODE_RECORD_BYTES, RegionSection, ReopenedRegion};
 use super::plan::Kind;
 use super::postings::{
     CANONICAL_OCC_BYTES, EncodedHistoryText, FIXED_HEADER_BYTES, HISTORY_INDEX_EDITION,
-    HISTORY_INDEX_MAGIC, HistoryTextSection, MAX_ANALYZER_REVISION_BYTES, NO_ROLE,
-    NODE_INTERVAL_BYTES, ORDERED_ENDPOINT_BYTES, PAGE_CRC_BYTES, REGION_DIR_BYTES, ROLE_DIR_BYTES,
-    SECTION_COUNT, SLOT_OCC_BYTES, SLOT_OCC_SPAN_BYTES, binding_tag, paged_bytes_len,
-    paged_table_len, write_paged_bytes, write_paged_records,
+    HISTORY_INDEX_MAGIC, HistoryTextOptIn, HistoryTextSection, MAX_ANALYZER_REVISION_BYTES,
+    MAX_COVERAGE_BYTES, NO_ROLE, NODE_INTERVAL_BYTES, ORDERED_ENDPOINT_BYTES, PAGE_CRC_BYTES,
+    REGION_DIR_BYTES, ROLE_DIR_BYTES, SECTION_COUNT, SENSITIVE_OCC_BYTES, SENSITIVE_SPAN_TAG,
+    SLOT_OCC_BYTES, SLOT_OCC_SPAN_BYTES, binding_tag, paged_bytes_len, paged_table_len,
+    write_paged_bytes, write_paged_records,
 };
 use super::region::NONE;
 use super::search::{
-    CandidateError, DistinctTexts, PartKind, SlotTable, bytes_hash, invalid_search,
+    CandidateError, DistinctTexts, Field, PartKind, SlotTable, bytes_hash, invalid_search,
 };
+use super::sensitive::{SensitiveScratch, extract_field_occurrences};
 use super::{HistoryError, HistoryWork};
 use crate::vortex::text::{
     ANALYZER_PROFILE, ChargeKind, Charged, EncodedTextIndex, SearchError, TextWork,
@@ -42,12 +44,12 @@ fn to_u32(val: usize, label: &str) -> Result<u32, SearchError> {
     u32::try_from(val).map_err(|_| invalid_search(format!("{label} exceeds u32")))
 }
 
-/// Converts internal `Kind` to searchable [`PartKind`], returning `None` for `Kind::Other`.
-const fn searchable_kind(kind: Kind) -> Option<PartKind> {
+/// Converts internal `Kind` to searchable [`PartKind`], gating nested `ToolResponse` behind opt-in.
+const fn searchable_kind_for(kind: Kind, nested_tool_response: bool) -> Option<PartKind> {
     match kind {
         Kind::Text => Some(PartKind::Text),
-        Kind::ToolResponse => Some(PartKind::ToolResponse),
-        Kind::Other => None,
+        Kind::ToolResponse if nested_tool_response => Some(PartKind::ToolResponse),
+        Kind::ToolResponse | Kind::Other => None,
     }
 }
 
@@ -162,6 +164,16 @@ struct Staging {
     canon_text_blob: Charged<u8>,
     /// Raw 26-byte `CanonicalOccurrence` records.
     canon_occs_raw: Charged<u8>,
+    /// Optional standalone sensitive `EncodedTextIndex` archive bytes.
+    sens_text_blob: Charged<u8>,
+    /// Raw 8-byte `SlotOccSpan` records for standalone sensitive slots.
+    sens_spans_raw: Charged<u8>,
+    /// Raw 26-byte `SensitiveOccRecord` records.
+    sens_occs_raw: Charged<u8>,
+    /// Serialized path descriptors for opted-in sensitive fields stored in header.
+    coverage_bytes: Charged<u8>,
+    /// Number of opted-in sensitive paths recorded in `coverage_bytes`.
+    coverage_path_count: u8,
     /// Sealed region count recorded in `dir_raw`.
     region_count: usize,
     /// Total prefix nodes across all sealed regions.
@@ -176,11 +188,17 @@ struct Staging {
     canonical_slot_count: usize,
     /// Total canonical structural occurrences.
     canonical_occ_count: usize,
+    /// Total unique standalone sensitive text slots.
+    sensitive_slot_count: usize,
+    /// Total standalone sensitive structural occurrences.
+    sensitive_occ_count: usize,
+    /// Opt-in configuration applied during encoding.
+    opt_in: HistoryTextOptIn,
 }
 
 impl Staging {
     /// Initializes empty staging buffers charged to `work`.
-    fn new(work: &TextWork) -> Self {
+    fn new(work: &TextWork, opt_in: HistoryTextOptIn) -> Self {
         Self {
             dir_raw: Charged::new(work, ChargeKind::Scratch),
             nodes_raw: Charged::new(work, ChargeKind::Scratch),
@@ -191,6 +209,11 @@ impl Staging {
             roles: RoleWriter::new(work),
             canon_text_blob: Charged::new(work, ChargeKind::Scratch),
             canon_occs_raw: Charged::new(work, ChargeKind::Scratch),
+            sens_text_blob: Charged::new(work, ChargeKind::Scratch),
+            sens_spans_raw: Charged::new(work, ChargeKind::Scratch),
+            sens_occs_raw: Charged::new(work, ChargeKind::Scratch),
+            coverage_bytes: Charged::new(work, ChargeKind::Scratch),
+            coverage_path_count: 0,
             region_count: 0,
             node_count: 0,
             endpoint_count: 0,
@@ -198,6 +221,9 @@ impl Staging {
             occ_count: 0,
             canonical_slot_count: 0,
             canonical_occ_count: 0,
+            sensitive_slot_count: 0,
+            sensitive_occ_count: 0,
+            opt_in,
         }
     }
 }
@@ -233,13 +259,9 @@ struct DfsFrame {
 }
 
 impl EncodedHistoryText {
-    /// Encodes all distinct eligible texts and compact prefix-tree reverse mappings across
-    /// `history`'s sealed regions (and any canonical fallback rows) into a self-contained `WYHX`
-    /// archive.
-    ///
-    /// Every distinct eligible decoded UTF-8 string is indexed at most once per region via
-    /// [`EncodedTextIndex::encode_strs`], and shared prefix nodes / retries are visited at most
-    /// once per field rather than re-walked per row.
+    /// Encodes all distinct default message texts (`PartKind::Text` only, excluding nested
+    /// `tool_call_response` and standalone sensitive attributes) and reverse mappings into a
+    /// self-contained `WYHX` archive.
     ///
     /// # Errors
     ///
@@ -248,6 +270,29 @@ impl EncodedHistoryText {
     /// `text_work` memory refusal, or cancellation/deadline interruption.
     pub fn encode(
         history: &ReopenedHistory<'_>,
+        history_work: &mut HistoryWork,
+        text_work: &mut TextWork,
+    ) -> Result<Self, CandidateError> {
+        Self::encode_with(
+            history,
+            HistoryTextOptIn::default(),
+            history_work,
+            text_work,
+        )
+    }
+
+    /// Encodes ordinary message texts plus any caller-selected [`HistoryTextOptIn`] nested tool
+    /// responses and standalone sensitive attributes (`system_instructions`, `tool_call_arguments`,
+    /// `tool_call_result`, `retrieval_documents`), recording coverage in the `WYHX` header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CandidateError::History`] if `history` contains corrupt records or `history_work`
+    /// cancels, and [`CandidateError::Search`] on invalid `field_id`, analyzer profile mismatch,
+    /// oversized coverage paths, `text_work` memory refusal, or cancellation/deadline interruption.
+    pub fn encode_with(
+        history: &ReopenedHistory<'_>,
+        opt_in: HistoryTextOptIn,
         history_work: &mut HistoryWork,
         text_work: &mut TextWork,
     ) -> Result<Self, CandidateError> {
@@ -264,7 +309,7 @@ impl EncodedHistoryText {
             return Err(invalid_search("analyzer revision length is invalid").into());
         }
 
-        let mut staging = Staging::new(text_work);
+        let mut staging = Staging::new(text_work, opt_in);
         for reg_idx in 0..history.region_count() {
             let Some(region) = history.region(reg_idx) else {
                 break;
@@ -272,6 +317,7 @@ impl EncodedHistoryText {
             encode_sealed_region(
                 region,
                 inner_field_id,
+                opt_in.nested_tool_response(),
                 &mut staging,
                 history_work,
                 text_work,
@@ -281,6 +327,17 @@ impl EncodedHistoryText {
             encode_canonical_rows(
                 history,
                 inner_field_id,
+                opt_in.nested_tool_response(),
+                &mut staging,
+                history_work,
+                text_work,
+            )?;
+        }
+        if opt_in.has_standalone() {
+            encode_sensitive_rows(
+                history,
+                inner_field_id,
+                opt_in,
                 &mut staging,
                 history_work,
                 text_work,
@@ -291,8 +348,7 @@ impl EncodedHistoryText {
     }
 
     /// Attempts [`Self::encode`] as optional index output: returns `Ok(None)` with all temporary
-    /// and output reservations released when either memory budget refuses admission, while
-    /// propagating corruption, input, profile, and cancellation/deadline failures.
+    /// and output reservations released when either memory budget refuses admission.
     ///
     /// # Errors
     ///
@@ -302,7 +358,27 @@ impl EncodedHistoryText {
         history_work: &mut HistoryWork,
         text_work: &mut TextWork,
     ) -> Result<Option<Self>, CandidateError> {
-        match Self::encode(history, history_work, text_work) {
+        Self::encode_optional_with(
+            history,
+            HistoryTextOptIn::default(),
+            history_work,
+            text_work,
+        )
+    }
+
+    /// Attempts [`Self::encode_with`] as optional index output: returns `Ok(None)` with all
+    /// temporary and output reservations released when either memory budget refuses admission.
+    ///
+    /// # Errors
+    ///
+    /// Propagates non-resource errors from [`Self::encode_with`].
+    pub fn encode_optional_with(
+        history: &ReopenedHistory<'_>,
+        opt_in: HistoryTextOptIn,
+        history_work: &mut HistoryWork,
+        text_work: &mut TextWork,
+    ) -> Result<Option<Self>, CandidateError> {
+        match Self::encode_with(history, opt_in, history_work, text_work) {
             Ok(encoded) => Ok(Some(encoded)),
             Err(
                 CandidateError::Search(SearchError::Resource { .. })
@@ -323,6 +399,7 @@ impl EncodedHistoryText {
 fn encode_sealed_region(
     region: &ReopenedRegion<'_>,
     inner_field_id: i32,
+    nested_tool_response: bool,
     staging: &mut Staging,
     history_work: &mut HistoryWork,
     text_work: &mut TextWork,
@@ -468,7 +545,7 @@ fn encode_sealed_region(
             if !part_interned[part_id as usize] {
                 part_interned[part_id as usize] = true;
                 let pinfo = region.part_record(part_id)?;
-                if let Some(pkind) = searchable_kind(pinfo.kind) {
+                if let Some(pkind) = searchable_kind_for(pinfo.kind, nested_tool_response) {
                     part_kind_cache[part_id as usize] = pkind.tag();
                     let off = to_u32(part_slot_ids.len(), "part slot offset")?;
                     part_slot_off[part_id as usize] = off;
@@ -726,6 +803,7 @@ struct PendingCanonical {
 fn encode_canonical_rows(
     history: &ReopenedHistory<'_>,
     inner_field_id: i32,
+    nested_tool_response: bool,
     staging: &mut Staging,
     history_work: &mut HistoryWork,
     text_work: &mut TextWork,
@@ -742,7 +820,7 @@ fn encode_canonical_rows(
         .for_each_canonical_occurrence(
             history_work,
             |row, field, role, kind, message, part_ord, text_ord, txt| {
-                let Some(pkind) = searchable_kind(kind) else {
+                let Some(pkind) = searchable_kind_for(kind, nested_tool_response) else {
                     return Ok(());
                 };
                 let res: Result<(), CandidateError> = (|| {
@@ -861,6 +939,218 @@ fn encode_canonical_rows(
     Ok(())
 }
 
+/// Pending standalone sensitive occurrence queued prior to slot-contiguous scatter.
+#[derive(Clone, Copy)]
+struct PendingSensitive {
+    /// Target unique sensitive text slot id.
+    slot_id: u32,
+    /// Original batch row index.
+    row: u64,
+    /// Target sensitive [`Field`].
+    field: Field,
+    /// Recorded part kind (`Text` or `ToolResponse`).
+    kind: PartKind,
+    /// Whether the recorded byte range in Variant `value` is JSON-escaped.
+    escaped: bool,
+    /// Archive-global role id or [`NO_ROLE`].
+    role_id: u32,
+    /// Zero-based message ordinal.
+    message: u32,
+    /// Zero-based part ordinal.
+    part_ordinal: u32,
+    /// Zero-based sibling text ordinal within the part.
+    text_ordinal: u32,
+    /// Direct byte offset inside the row's Variant `value` bytes.
+    val_off: u32,
+    /// Direct byte length inside the row's Variant `value` bytes.
+    val_len: u32,
+}
+
+/// Indexes opted-in standalone sensitive attributes into `Section::Sensitive` using the exact same
+/// shared [`extract_field_occurrences`] semantics as exact evaluation.
+///
+/// # Errors
+///
+/// Returns [`CandidateError::History`] on archive read/corruption/cancellation and
+/// [`CandidateError::Search`] on resource refusal, invalid coverage sizes, or interruption.
+fn encode_sensitive_rows(
+    history: &ReopenedHistory<'_>,
+    inner_field_id: i32,
+    opt_in: HistoryTextOptIn,
+    staging: &mut Staging,
+    history_work: &mut HistoryWork,
+    text_work: &mut TextWork,
+) -> Result<(), CandidateError> {
+    let mut active: [Option<(SensitiveField, &[String])>; 4] = [None; 4];
+    let mut active_len = 0_usize;
+    let mut fast_keys: [&[u8]; 4] = [&[]; 4];
+    for sb in history.binding().sensitive_fields() {
+        let sf = sb.sensitive_field();
+        if !opt_in.covers_sensitive(sf) {
+            continue;
+        }
+        let path = sb.path();
+        staging.coverage_bytes.push(sf.tag(), text_work)?;
+        let seg_count = u16::try_from(path.len())
+            .map_err(|_| invalid_search("sensitive path segment count overflows u16"))?;
+        staging
+            .coverage_bytes
+            .extend_from_slice(&seg_count.to_le_bytes(), text_work)?;
+        for seg in path {
+            let seg_len = u16::try_from(seg.len())
+                .map_err(|_| invalid_search("sensitive path segment overflows u16"))?;
+            staging
+                .coverage_bytes
+                .extend_from_slice(&seg_len.to_le_bytes(), text_work)?;
+            staging
+                .coverage_bytes
+                .extend_from_slice(seg.as_bytes(), text_work)?;
+        }
+        active[active_len] = Some((sf, path));
+        fast_keys[active_len] = path[0].as_bytes();
+        active_len += 1;
+    }
+    if staging.coverage_bytes.len() > MAX_COVERAGE_BYTES {
+        return Err(invalid_search("sensitive coverage header exceeds maximum size").into());
+    }
+    staging.coverage_path_count = u8::try_from(active_len)
+        .map_err(|_| invalid_search("sensitive coverage count overflows u8"))?;
+    if active_len == 0 {
+        return Ok(());
+    }
+
+    let mut text_bytes: Charged<u8> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut text_spans: Charged<(usize, usize)> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut text_hashes: Charged<u64> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut text_table = SlotTable::new(text_work);
+    let mut pending: Charged<PendingSensitive> = Charged::new(text_work, ChargeKind::Scratch);
+    let (role_base, mut sens_roles) = staging.roles.begin_region(text_work)?;
+    let mut scratch = SensitiveScratch::new(text_work);
+
+    history.for_each_sensitive_row(&fast_keys[..active_len], history_work, |row, meta, val| {
+        for &(sf, path) in active[..active_len].iter().flatten() {
+            let out_field = Field::from_tag(sf.tag())
+                .ok_or_else(|| invalid_search("invalid sensitive field tag"))?;
+            extract_field_occurrences(
+                meta,
+                val,
+                path,
+                sf,
+                &mut scratch,
+                text_work,
+                |occ, work| {
+                    let hash = bytes_hash(occ.text.as_bytes());
+                    let slot_id = if let Some(existing) = text_table.find(hash, |id| {
+                        let span = text_spans[id as usize];
+                        text_hashes[id as usize] == hash
+                            && &text_bytes[span.0..span.1] == occ.text.as_bytes()
+                    }) {
+                        existing
+                    } else {
+                        let slot = to_u32(text_spans.len(), "sensitive distinct text count")?;
+                        text_table.ensure(text_spans.len(), |id| text_hashes[id as usize], work)?;
+                        let start = text_bytes.len();
+                        text_bytes.extend_from_slice(occ.text.as_bytes(), work)?;
+                        let end = text_bytes.len();
+                        text_spans.push((start, end), work)?;
+                        text_hashes.push(hash, work)?;
+                        text_table.insert(hash, slot);
+                        slot
+                    };
+                    let local_role = staging.roles.intern(&mut sens_roles, occ.role, work)?;
+                    let global_role = if local_role == NO_ROLE {
+                        NO_ROLE
+                    } else {
+                        role_base + local_role
+                    };
+                    pending.push(
+                        PendingSensitive {
+                            slot_id,
+                            row: row as u64,
+                            field: out_field,
+                            kind: occ.kind,
+                            escaped: occ.escaped,
+                            role_id: global_role,
+                            message: to_u32(occ.message, "sensitive message")?,
+                            part_ordinal: to_u32(occ.part, "sensitive part")?,
+                            text_ordinal: to_u32(occ.text_ordinal, "sensitive text ordinal")?,
+                            val_off: to_u32(occ.val_off, "sensitive val off")?,
+                            val_len: to_u32(occ.val_len, "sensitive val len")?,
+                        },
+                        work,
+                    )?;
+                    Ok(true)
+                },
+            )?;
+        }
+        Ok(())
+    })?;
+    drop(scratch);
+
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let sens_slots = text_spans.len();
+    let mut distinct_refs: Charged<&str> =
+        Charged::with_capacity(sens_slots, text_work, ChargeKind::Scratch)?;
+    for &(start, end) in text_spans.iter() {
+        let s = std::str::from_utf8(&text_bytes[start..end])
+            .map_err(|_| invalid_search("non-utf8 sensitive text"))?;
+        distinct_refs.push(s, text_work)?;
+    }
+
+    let mut counts: Charged<u32> =
+        Charged::with_capacity(sens_slots, text_work, ChargeKind::Scratch)?;
+    counts.extend_filled(sens_slots, 0, text_work)?;
+    for occ in pending.iter() {
+        counts[occ.slot_id as usize] += 1;
+    }
+    let mut offsets: Charged<u32> =
+        Charged::with_capacity(sens_slots, text_work, ChargeKind::Scratch)?;
+    let mut running = 0_u32;
+    for &cnt in counts.iter() {
+        offsets.push(running, text_work)?;
+        staging
+            .sens_spans_raw
+            .extend_from_slice(&running.to_le_bytes(), text_work)?;
+        staging
+            .sens_spans_raw
+            .extend_from_slice(&cnt.to_le_bytes(), text_work)?;
+        running = running
+            .checked_add(cnt)
+            .ok_or_else(|| invalid_search("sensitive occurrences overflow u32"))?;
+    }
+    let total_occs = pending.len();
+    staging
+        .sens_occs_raw
+        .extend_filled(total_occs * SENSITIVE_OCC_BYTES, 0, text_work)?;
+    for occ in pending.iter() {
+        let pos = offsets[occ.slot_id as usize] as usize;
+        offsets[occ.slot_id as usize] += 1;
+        let dst = pos * SENSITIVE_OCC_BYTES;
+        staging.sens_occs_raw[dst..dst + 8].copy_from_slice(&occ.row.to_le_bytes());
+        staging.sens_occs_raw[dst + 8] = occ.field.tag();
+        staging.sens_occs_raw[dst + 9] = occ.kind.tag();
+        staging.sens_occs_raw[dst + 10] = u8::from(occ.escaped);
+        staging.sens_occs_raw[dst + 11..dst + 15].copy_from_slice(&occ.role_id.to_le_bytes());
+        staging.sens_occs_raw[dst + 15..dst + 19].copy_from_slice(&occ.message.to_le_bytes());
+        staging.sens_occs_raw[dst + 19..dst + 23].copy_from_slice(&occ.part_ordinal.to_le_bytes());
+        staging.sens_occs_raw[dst + 23..dst + 27].copy_from_slice(&occ.text_ordinal.to_le_bytes());
+        staging.sens_occs_raw[dst + 27..dst + 31].copy_from_slice(&occ.val_off.to_le_bytes());
+        staging.sens_occs_raw[dst + 31..dst + 35].copy_from_slice(&occ.val_len.to_le_bytes());
+    }
+
+    let encoded_sens = EncodedTextIndex::encode_strs(&distinct_refs, inner_field_id, text_work)?;
+    staging
+        .sens_text_blob
+        .extend_from_slice(encoded_sens.as_bytes(), text_work)?;
+    drop(encoded_sens);
+    staging.sensitive_slot_count = sens_slots;
+    staging.sensitive_occ_count = total_occs;
+    Ok(())
+}
+
 /// Serializes header + paged CRC32C-guarded sections into final [`ChargeKind::Output`] buffer.
 ///
 /// # Errors
@@ -890,8 +1180,16 @@ fn assemble_wyhx(
             staging.canon_text_blob.len()
                 + paged_table_len(staging.canonical_occ_count, CANONICAL_OCC_BYTES)?
         },
+        if staging.sensitive_occ_count == 0 {
+            0
+        } else {
+            staging.sens_text_blob.len()
+                + paged_table_len(staging.sensitive_slot_count, SLOT_OCC_SPAN_BYTES)?
+                + paged_table_len(staging.sensitive_occ_count, SENSITIVE_OCC_BYTES)?
+        },
     ];
-    let header_len = FIXED_HEADER_BYTES + ANALYZER_PROFILE.len() + PAGE_CRC_BYTES;
+    let header_len =
+        FIXED_HEADER_BYTES + ANALYZER_PROFILE.len() + staging.coverage_bytes.len() + PAGE_CRC_BYTES;
     let total_len = section_lens
         .iter()
         .try_fold(header_len, |acc, &len| acc.checked_add(len))
@@ -952,11 +1250,29 @@ fn assemble_wyhx(
         &to_u32(staging.canon_text_blob.len(), "canon text blob len")?.to_le_bytes(),
         text_work,
     )?;
+    out.extend_from_slice(
+        &to_u32(staging.sensitive_slot_count, "sens slots")?.to_le_bytes(),
+        text_work,
+    )?;
+    out.extend_from_slice(
+        &to_u32(staging.sensitive_occ_count, "sens occs")?.to_le_bytes(),
+        text_work,
+    )?;
+    out.extend_from_slice(
+        &to_u32(staging.sens_text_blob.len(), "sens text blob len")?.to_le_bytes(),
+        text_work,
+    )?;
+    out.push(staging.opt_in.to_mask(), text_work)?;
+    out.push(staging.coverage_path_count, text_work)?;
+    let cov_len = u16::try_from(staging.coverage_bytes.len())
+        .map_err(|_| invalid_search("sensitive coverage header overflows u16"))?;
+    out.extend_from_slice(&cov_len.to_le_bytes(), text_work)?;
     for &len in &section_lens {
         out.extend_from_slice(&(len as u64).to_le_bytes(), text_work)?;
     }
     debug_assert_eq!(out.len(), FIXED_HEADER_BYTES);
     out.extend_from_slice(ANALYZER_PROFILE.as_bytes(), text_work)?;
+    out.extend_from_slice(&staging.coverage_bytes, text_work)?;
     let header_crc = crc32c::crc32c(&out);
     out.extend_from_slice(&header_crc.to_le_bytes(), text_work)?;
 
@@ -1026,6 +1342,64 @@ fn assemble_wyhx(
             text_work,
         )?;
     }
+    if staging.sensitive_occ_count > 0 {
+        out.extend_from_slice(&staging.sens_text_blob, text_work)?;
+        write_paged_records(
+            HistoryTextSection::Sensitive,
+            SLOT_OCC_SPAN_BYTES,
+            staging.sensitive_slot_count,
+            &staging.sens_spans_raw,
+            &mut out,
+            text_work,
+        )?;
+        let span_crc_base =
+            out.len() - paged_table_len(staging.sensitive_slot_count, SLOT_OCC_SPAN_BYTES)?;
+        // Fix up Sensitive SlotOccSpan pages to use SENSITIVE_SPAN_TAG domain separation!
+        retag_paged_records(
+            SENSITIVE_SPAN_TAG,
+            SLOT_OCC_SPAN_BYTES,
+            staging.sensitive_slot_count,
+            &mut out[span_crc_base..],
+        )?;
+        write_paged_records(
+            HistoryTextSection::Sensitive,
+            SENSITIVE_OCC_BYTES,
+            staging.sensitive_occ_count,
+            &staging.sens_occs_raw,
+            &mut out,
+            text_work,
+        )?;
+    }
     debug_assert_eq!(out.len(), total_len);
     Ok(EncodedHistoryText { bytes: out })
+}
+
+/// Recomputes per-page CRC32C trailers over `buf` using explicit `tag`.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Invalid`] if the page count overflows `u32`.
+fn retag_paged_records(
+    tag: u8,
+    rec_bytes: usize,
+    count: usize,
+    buf: &mut [u8],
+) -> Result<(), SearchError> {
+    if count == 0 {
+        return Ok(());
+    }
+    let pages = count.div_ceil(super::postings::PAGE_RECORDS);
+    let mut cursor = 0_usize;
+    for page_idx in 0..pages {
+        let rec_lo = page_idx * super::postings::PAGE_RECORDS;
+        let rec_hi = (rec_lo + super::postings::PAGE_RECORDS).min(count);
+        let payload_len = (rec_hi - rec_lo) * rec_bytes;
+        let page_u32 =
+            u32::try_from(page_idx).map_err(|_| invalid_search("page index overflow"))?;
+        let crc = super::postings::page_crc32c(tag, page_u32, &buf[cursor..cursor + payload_len]);
+        buf[cursor + payload_len..cursor + payload_len + PAGE_CRC_BYTES]
+            .copy_from_slice(&crc.to_le_bytes());
+        cursor += payload_len + PAGE_CRC_BYTES;
+    }
+    Ok(())
 }

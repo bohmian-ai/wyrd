@@ -24,8 +24,8 @@
 
 use std::ops::Range;
 
-use super::binding::{HistoryBinding, LogicalField};
-use super::search::PartKind;
+use super::binding::{HistoryBinding, LogicalField, SensitiveField};
+use super::search::{Field, PartKind};
 use crate::vortex::text::{
     ANALYZER_PROFILE, ChargeKind, Charged, Observations, ReopenedTextIndex, SearchError, TextWork,
 };
@@ -43,16 +43,20 @@ pub(super) const HISTORY_INDEX_MAGIC: &[u8; 4] = b"WYHX";
 pub(super) const HISTORY_INDEX_EDITION: u32 = 1;
 /// Maximum allowed analyzer revision byte length (bounded O(1) header check).
 pub(super) const MAX_ANALYZER_REVISION_BYTES: usize = 256;
+/// Maximum allowed serialized sensitive coverage descriptor length (bounded O(1) header check).
+pub(super) const MAX_COVERAGE_BYTES: usize = 4096;
 /// Number of fixed-size records stored per CRC32C-protected page.
 pub(super) const PAGE_RECORDS: usize = 128;
 /// Payload chunk size in bytes for paged UTF-8 role byte buffers.
 pub(super) const BYTE_PAGE_BYTES: usize = 4096;
 /// CRC32C trailer size in bytes on every page and header.
 pub(super) const PAGE_CRC_BYTES: usize = 4;
-/// Fixed header byte prefix preceding variable `analyzer` and 4-byte header CRC32C.
-pub(super) const FIXED_HEADER_BYTES: usize = 136;
+/// Fixed header byte prefix preceding variable `analyzer`, `coverage`, and 4-byte header CRC32C.
+pub(super) const FIXED_HEADER_BYTES: usize = 160;
 /// Number of contiguous sections indexed in the `WYHX` header.
-pub(super) const SECTION_COUNT: usize = 9;
+pub(super) const SECTION_COUNT: usize = 10;
+/// Domain-separation tag for `Sensitive` slot-span pages (`SlotOccSpan`).
+pub(super) const SENSITIVE_SPAN_TAG: u8 = 10;
 /// Sentinel indicating no recorded role on a structural occurrence.
 pub(super) const NO_ROLE: u32 = u32::MAX;
 
@@ -70,6 +74,9 @@ pub(super) const SLOT_OCC_BYTES: usize = 21;
 pub(super) const ROLE_DIR_BYTES: usize = 8;
 /// Byte width of one [`CanonicalOccurrence`] record.
 pub(super) const CANONICAL_OCC_BYTES: usize = 26;
+/// Byte width of one [`SensitiveOccRecord`] record
+/// (`row(8)+field(1)+kind(1)+esc(1)+role(4)+msg(4)+part(4)+text_ord(4)+off(4)+len(4)`).
+pub(super) const SENSITIVE_OCC_BYTES: usize = 35;
 
 /// Separately addressable sections inside an encoded [`EncodedHistoryText`] archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +100,8 @@ pub enum HistoryTextSection {
     TextBlobs = 7,
     /// Optional canonical `EncodedTextIndex` + paged `CanonicalOccurrence` records.
     Canonical = 8,
+    /// Optional opt-in sensitive `EncodedTextIndex` + paged `SlotOccSpan` + `SensitiveOccurrence`.
+    Sensitive = 9,
 }
 
 impl HistoryTextSection {
@@ -107,7 +116,154 @@ impl HistoryTextSection {
         Self::RoleBytes,
         Self::TextBlobs,
         Self::Canonical,
+        Self::Sensitive,
     ];
+}
+
+/// Caller-selected opt-in bitmask controlling which nested tool responses and standalone
+/// sensitive trace-owner attributes are extracted and indexed into [`EncodedHistoryText`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoryTextOptIn {
+    /// 5-bit mask matching the `WYHX` header opt-in byte.
+    mask: u8,
+}
+
+impl HistoryTextOptIn {
+    /// Bit enabling nested `tool_call_response` parts inside `gen_ai.input.messages` / `output.messages`.
+    const BIT_NESTED_TOOL_RESPONSE: u8 = 1 << 0;
+    /// Bit enabling standalone `gen_ai.system_instructions`.
+    const BIT_SYSTEM_INSTRUCTIONS: u8 = 1 << 1;
+    /// Bit enabling standalone `gen_ai.tool.call.arguments`.
+    const BIT_TOOL_CALL_ARGUMENTS: u8 = 1 << 2;
+    /// Bit enabling standalone `gen_ai.tool.call.result`.
+    const BIT_TOOL_CALL_RESULT: u8 = 1 << 3;
+    /// Bit enabling standalone `gen_ai.retrieval.documents`.
+    const BIT_RETRIEVAL_DOCUMENTS: u8 = 1 << 4;
+    /// All valid opt-in bits.
+    const MASK_ALL: u8 = Self::BIT_NESTED_TOOL_RESPONSE
+        | Self::BIT_SYSTEM_INSTRUCTIONS
+        | Self::BIT_TOOL_CALL_ARGUMENTS
+        | Self::BIT_TOOL_CALL_RESULT
+        | Self::BIT_RETRIEVAL_DOCUMENTS;
+
+    /// Default configuration: excludes nested `tool_call_response` and all sensitive fields.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self { mask: 0 }
+    }
+
+    /// Enables opt-in indexing for nested `tool_call_response` and all four sensitive fields.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            mask: Self::MASK_ALL,
+        }
+    }
+
+    /// Sets opt-in indexing for nested `tool_call_response` parts inside ordinary messages.
+    #[must_use]
+    pub const fn with_nested_tool_response(self, on: bool) -> Self {
+        self.with_bit(Self::BIT_NESTED_TOOL_RESPONSE, on)
+    }
+
+    /// Sets opt-in indexing for standalone `gen_ai.system_instructions`.
+    #[must_use]
+    pub const fn with_system_instructions(self, on: bool) -> Self {
+        self.with_bit(Self::BIT_SYSTEM_INSTRUCTIONS, on)
+    }
+
+    /// Sets opt-in indexing for standalone `gen_ai.tool.call.arguments`.
+    #[must_use]
+    pub const fn with_tool_call_arguments(self, on: bool) -> Self {
+        self.with_bit(Self::BIT_TOOL_CALL_ARGUMENTS, on)
+    }
+
+    /// Sets opt-in indexing for standalone `gen_ai.tool.call.result`.
+    #[must_use]
+    pub const fn with_tool_call_result(self, on: bool) -> Self {
+        self.with_bit(Self::BIT_TOOL_CALL_RESULT, on)
+    }
+
+    /// Sets opt-in indexing for standalone `gen_ai.retrieval.documents`.
+    #[must_use]
+    pub const fn with_retrieval_documents(self, on: bool) -> Self {
+        self.with_bit(Self::BIT_RETRIEVAL_DOCUMENTS, on)
+    }
+
+    /// Whether nested `tool_call_response` parts inside ordinary messages are opted in.
+    #[must_use]
+    pub const fn nested_tool_response(self) -> bool {
+        (self.mask & Self::BIT_NESTED_TOOL_RESPONSE) != 0
+    }
+
+    /// Whether standalone `gen_ai.system_instructions` is opted in.
+    #[must_use]
+    pub const fn system_instructions(self) -> bool {
+        (self.mask & Self::BIT_SYSTEM_INSTRUCTIONS) != 0
+    }
+
+    /// Whether standalone `gen_ai.tool.call.arguments` is opted in.
+    #[must_use]
+    pub const fn tool_call_arguments(self) -> bool {
+        (self.mask & Self::BIT_TOOL_CALL_ARGUMENTS) != 0
+    }
+
+    /// Whether standalone `gen_ai.tool.call.result` is opted in.
+    #[must_use]
+    pub const fn tool_call_result(self) -> bool {
+        (self.mask & Self::BIT_TOOL_CALL_RESULT) != 0
+    }
+
+    /// Whether standalone `gen_ai.retrieval.documents` is opted in.
+    #[must_use]
+    pub const fn retrieval_documents(self) -> bool {
+        (self.mask & Self::BIT_RETRIEVAL_DOCUMENTS) != 0
+    }
+
+    /// Sets or clears one bit in the opt-in mask.
+    const fn with_bit(self, bit: u8, on: bool) -> Self {
+        if on {
+            Self {
+                mask: self.mask | bit,
+            }
+        } else {
+            Self {
+                mask: self.mask & !bit,
+            }
+        }
+    }
+
+    /// Encodes flags to a compact 5-bit header mask.
+    pub(super) const fn to_mask(self) -> u8 {
+        self.mask
+    }
+
+    /// Decodes the 5-bit header mask, rejecting reserved upper bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if any reserved bit above bit 4 is non-zero.
+    pub(super) fn from_mask(mask: u8) -> Result<Self, SearchError> {
+        if (mask & !Self::MASK_ALL) != 0 {
+            return Err(corrupt_search("invalid history text opt-in mask"));
+        }
+        Ok(Self { mask })
+    }
+
+    /// Whether at least one standalone sensitive attribute is opted in.
+    pub(super) const fn has_standalone(self) -> bool {
+        (self.mask & !Self::BIT_NESTED_TOOL_RESPONSE) != 0
+    }
+
+    /// Whether `field` is enabled in this opt-in configuration.
+    pub(super) const fn covers_sensitive(self, field: SensitiveField) -> bool {
+        match field {
+            SensitiveField::SystemInstructions => self.system_instructions(),
+            SensitiveField::ToolCallArguments => self.tool_call_arguments(),
+            SensitiveField::ToolCallResult => self.tool_call_result(),
+            SensitiveField::RetrievalDocuments => self.retrieval_documents(),
+        }
+    }
 }
 
 /// Optional role string returned by [`ReopenedHistoryTextIndex::role_str`]: zero-copy for
@@ -247,6 +403,32 @@ pub(super) struct CanonicalOccurrence {
     pub(super) text_ordinal: u32,
 }
 
+/// One standalone sensitive structural occurrence from `Section::Sensitive`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SensitiveOccRecord {
+    /// Original batch row index.
+    pub(super) row: u64,
+    /// Sensitive field (`Field::SystemInstructions`, `ToolCallArguments`, `ToolCallResult`, or
+    /// `RetrievalDocuments`).
+    pub(super) field: Field,
+    /// Part kind (`Text` or `ToolResponse`).
+    pub(super) kind: PartKind,
+    /// Whether the recorded byte slice inside Variant `value` is JSON-escaped (`true`) or raw UTF-8.
+    pub(super) escaped: bool,
+    /// Archive-global role id in `RoleDir` or [`NO_ROLE`].
+    pub(super) role_id: u32,
+    /// Zero-based message ordinal.
+    pub(super) message: u32,
+    /// Zero-based part ordinal.
+    pub(super) part_ordinal: u32,
+    /// Zero-based sibling text ordinal within the part (for exact A2 tie-breaking).
+    pub(super) text_ordinal: u32,
+    /// Direct byte offset inside the row's Variant `value` column.
+    pub(super) val_off: u32,
+    /// Direct byte length inside the row's Variant `value` column.
+    pub(super) val_len: u32,
+}
+
 /// Self-contained encoded detached history text posting and reverse-map archive retained against
 /// `ChargeKind::Output`.
 #[derive(Debug)]
@@ -335,17 +517,30 @@ pub(super) struct HistoryTextHeader<'a> {
     pub(super) canonical_occ_count: u32,
     /// Byte length of canonical `EncodedTextIndex` blob (0 when unused).
     pub(super) canonical_text_index_len: u32,
+    /// Unique standalone sensitive slot count (`0` when no standalone sensitive hits exist).
+    pub(super) sensitive_slot_count: u32,
+    /// Standalone sensitive structural occurrence count.
+    pub(super) sensitive_occ_count: u32,
+    /// Byte length of standalone sensitive `EncodedTextIndex` blob.
+    pub(super) sensitive_text_index_len: u32,
+    /// Archived opt-in flags controlling sensitive & nested tool-response coverage.
+    pub(super) opt_in: HistoryTextOptIn,
+    /// Number of opted-in sensitive field paths encoded in `coverage_bytes`.
+    pub(super) coverage_path_count: u8,
+    /// Serialized path descriptors for opted-in sensitive coverage.
+    pub(super) coverage_bytes: &'a [u8],
     /// Byte length of each [`HistoryTextSection`] in layout order.
     pub(super) section_lens: [u64; SECTION_COUNT],
 }
 
 impl<'a> HistoryTextHeader<'a> {
-    /// Parses and CRC32C-validates the fixed header + analyzer revision in O(1) time.
+    /// Parses and CRC32C-validates the fixed header, analyzer revision, and coverage header in O(1)
+    /// time without scanning section payloads.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Corrupt`] when magic, edition, analyzer bounds, header CRC32C, or
-    /// expected paged section lengths are invalid.
+    /// Returns [`SearchError::Corrupt`] when magic, edition, analyzer bounds, coverage bounds,
+    /// header CRC32C, or expected paged section lengths are invalid.
     pub(super) fn parse(bytes: &'a [u8]) -> Result<Self, SearchError> {
         if bytes.len() < FIXED_HEADER_BYTES + PAGE_CRC_BYTES {
             return Err(corrupt_search("truncated history text header"));
@@ -371,20 +566,6 @@ impl<'a> HistoryTextHeader<'a> {
         if analyzer_len == 0 || analyzer_len > MAX_ANALYZER_REVISION_BYTES {
             return Err(corrupt_search("invalid history text analyzer length"));
         }
-        let analyzer_end = FIXED_HEADER_BYTES + analyzer_len;
-        let header_end = analyzer_end
-            .checked_add(PAGE_CRC_BYTES)
-            .ok_or_else(|| corrupt_search("history text header length overflow"))?;
-        if header_end > bytes.len() {
-            return Err(corrupt_search("truncated history text analyzer"));
-        }
-        let stored_crc = read_u32(bytes, analyzer_end, "history text header crc32c")?;
-        if crc32c::crc32c(&bytes[..analyzer_end]) != stored_crc {
-            return Err(corrupt_search("history text header crc32c mismatch"));
-        }
-        let analyzer = std::str::from_utf8(&bytes[FIXED_HEADER_BYTES..analyzer_end])
-            .map_err(|_| corrupt_search("non-utf8 history text analyzer"))?;
-
         let row_count = read_u64(bytes, 16, "row count")?;
         let region_count = read_u32(bytes, 24, "region count")?;
         let node_count = read_u32(bytes, 28, "node count")?;
@@ -396,12 +577,37 @@ impl<'a> HistoryTextHeader<'a> {
         let canonical_slot_count = read_u32(bytes, 52, "canonical slot count")?;
         let canonical_occ_count = read_u32(bytes, 56, "canonical occ count")?;
         let canonical_text_index_len = read_u32(bytes, 60, "canonical text index len")?;
+        let sensitive_slot_count = read_u32(bytes, 64, "sensitive slot count")?;
+        let sensitive_occ_count = read_u32(bytes, 68, "sensitive occ count")?;
+        let sensitive_text_index_len = read_u32(bytes, 72, "sensitive text index len")?;
+        let opt_in = HistoryTextOptIn::from_mask(bytes[76])?;
+        let coverage_path_count = bytes[77];
+        if coverage_path_count > 4 {
+            return Err(corrupt_search("invalid sensitive coverage path count"));
+        }
+        let coverage_len = read_u16(bytes, 78, "coverage len")? as usize;
+        if coverage_len > MAX_COVERAGE_BYTES {
+            return Err(corrupt_search("invalid sensitive coverage length"));
+        }
+        let analyzer_end = FIXED_HEADER_BYTES + analyzer_len;
+        let coverage_end = analyzer_end + coverage_len;
+        let header_end = coverage_end
+            .checked_add(PAGE_CRC_BYTES)
+            .ok_or_else(|| corrupt_search("history text header length overflow"))?;
+        if header_end > bytes.len() {
+            return Err(corrupt_search("truncated history text header trailer"));
+        }
+        let stored_crc = read_u32(bytes, coverage_end, "history text header crc32c")?;
+        if crc32c::crc32c(&bytes[..coverage_end]) != stored_crc {
+            return Err(corrupt_search("history text header crc32c mismatch"));
+        }
+        let analyzer = std::str::from_utf8(&bytes[FIXED_HEADER_BYTES..analyzer_end])
+            .map_err(|_| corrupt_search("non-utf8 history text analyzer"))?;
+        let coverage_bytes = &bytes[analyzer_end..coverage_end];
 
-        // Bytes 64..132 hold 8 * 8 = 64? Wait: 9 * 8 = 72 -> check FIXED_HEADER_BYTES = 136!
-        // Let's keep fixed offset table at 60 + 4 = 64..136, so check FIXED_HEADER_BYTES below.
         let mut section_lens = [0_u64; SECTION_COUNT];
         for (idx, slot) in section_lens.iter_mut().enumerate() {
-            *slot = read_u64(bytes, 64 + idx * 8, "section len")?;
+            *slot = read_u64(bytes, 80 + idx * 8, "section len")?;
         }
         let header = Self {
             recorded_field_id,
@@ -418,15 +624,21 @@ impl<'a> HistoryTextHeader<'a> {
             canonical_slot_count,
             canonical_occ_count,
             canonical_text_index_len,
+            sensitive_slot_count,
+            sensitive_occ_count,
+            sensitive_text_index_len,
+            opt_in,
+            coverage_path_count,
+            coverage_bytes,
             section_lens,
         };
         header.validate_section_lengths()?;
         Ok(header)
     }
 
-    /// Total header byte length including variable analyzer string and header CRC32C.
+    /// Total header byte length including variable analyzer, coverage paths, and header CRC32C.
     pub(super) const fn header_len(&self) -> usize {
-        FIXED_HEADER_BYTES + self.analyzer.len() + PAGE_CRC_BYTES
+        FIXED_HEADER_BYTES + self.analyzer.len() + self.coverage_bytes.len() + PAGE_CRC_BYTES
     }
 
     /// Validates in O(1) arithmetic that every paged section's declared byte length matches its
@@ -490,6 +702,24 @@ impl<'a> HistoryTextHeader<'a> {
         };
         if self.section_lens[HistoryTextSection::Canonical as usize] != canon_len as u64 {
             return Err(corrupt_search("canonical section length mismatch"));
+        }
+        let sens_len = if self.sensitive_occ_count == 0 {
+            if self.sensitive_slot_count != 0 || self.sensitive_text_index_len != 0 {
+                return Err(corrupt_search("non-empty sensitive metadata with 0 rows"));
+            }
+            0_usize
+        } else {
+            let span_bytes =
+                paged_table_len(self.sensitive_slot_count as usize, SLOT_OCC_SPAN_BYTES)?;
+            let occ_bytes =
+                paged_table_len(self.sensitive_occ_count as usize, SENSITIVE_OCC_BYTES)?;
+            (self.sensitive_text_index_len as usize)
+                .checked_add(span_bytes)
+                .and_then(|n| n.checked_add(occ_bytes))
+                .ok_or_else(|| corrupt_search("sensitive section length overflow"))?
+        };
+        if self.section_lens[HistoryTextSection::Sensitive as usize] != sens_len as u64 {
+            return Err(corrupt_search("sensitive section length mismatch"));
         }
         Ok(())
     }
@@ -560,8 +790,13 @@ struct PagedTable<'a> {
 impl<'a> PagedTable<'a> {
     /// Binds an already-length-validated paged table slice in O(1) time.
     const fn new(tag: HistoryTextSection, rec_bytes: usize, count: usize, bytes: &'a [u8]) -> Self {
+        Self::new_tagged(tag as u8, rec_bytes, count, bytes)
+    }
+
+    /// Binds an already-length-validated paged table slice with explicit CRC32C domain tag.
+    const fn new_tagged(tag: u8, rec_bytes: usize, count: usize, bytes: &'a [u8]) -> Self {
         Self {
-            tag: tag as u8,
+            tag,
             rec_bytes,
             count,
             bytes,
@@ -786,6 +1021,20 @@ pub struct ReopenedHistoryTextIndex<'a> {
     canonical_slot_count: u32,
     /// Paged `CanonicalOccurrence` records.
     canonical_occs: PagedTable<'a>,
+    /// Standalone sensitive `EncodedTextIndex` bytes (empty when unused).
+    sensitive_text_blob: &'a [u8],
+    /// Standalone sensitive `SlotOccSpan` count.
+    sensitive_slot_count: u32,
+    /// Paged standalone sensitive `SlotOccSpan` records.
+    sensitive_spans: PagedTable<'a>,
+    /// Paged standalone sensitive `SensitiveOccRecord` records.
+    sensitive_occs: PagedTable<'a>,
+    /// Archived opt-in configuration flags.
+    opt_in: HistoryTextOptIn,
+    /// Number of archived sensitive paths in `coverage_bytes`.
+    coverage_path_count: u8,
+    /// Unparsed archived sensitive coverage descriptors checked lazily on sensitive queries.
+    coverage_bytes: &'a [u8],
 }
 
 impl<'a> ReopenedHistoryTextIndex<'a> {
@@ -857,6 +1106,24 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
             }
             canonical_section.split_at(canonical_blob_len)
         };
+        let sensitive_blob_len = header.sensitive_text_index_len as usize;
+        let sensitive_section = ranges.section(HistoryTextSection::Sensitive);
+        let (sensitive_text_blob, sensitive_span_bytes, sensitive_occ_bytes) =
+            if header.sensitive_occ_count == 0 {
+                (&[][..], &[][..], &[][..])
+            } else {
+                let span_len =
+                    paged_table_len(header.sensitive_slot_count as usize, SLOT_OCC_SPAN_BYTES)?;
+                let split_at = sensitive_blob_len
+                    .checked_add(span_len)
+                    .ok_or_else(|| corrupt_search("sensitive span offset overflow"))?;
+                if split_at > sensitive_section.len() {
+                    return Err(corrupt_search("sensitive text/span slice out of bounds"));
+                }
+                let (blob, rest) = sensitive_section.split_at(sensitive_blob_len);
+                let (spans, occs) = rest.split_at(span_len);
+                (blob, spans, occs)
+            };
         Ok(Self {
             row_count,
             region_count: header.region_count as usize,
@@ -911,7 +1178,162 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
                 header.canonical_occ_count as usize,
                 canonical_occ_bytes,
             ),
+            sensitive_text_blob,
+            sensitive_slot_count: header.sensitive_slot_count,
+            sensitive_spans: PagedTable::new_tagged(
+                SENSITIVE_SPAN_TAG,
+                SLOT_OCC_SPAN_BYTES,
+                header.sensitive_slot_count as usize,
+                sensitive_span_bytes,
+            ),
+            sensitive_occs: PagedTable::new(
+                HistoryTextSection::Sensitive,
+                SENSITIVE_OCC_BYTES,
+                header.sensitive_occ_count as usize,
+                sensitive_occ_bytes,
+            ),
+            opt_in: header.opt_in,
+            coverage_path_count: header.coverage_path_count,
+            coverage_bytes: header.coverage_bytes,
         })
+    }
+
+    /// Archived opt-in configuration recorded in the `WYHX` header.
+    #[must_use]
+    pub const fn opt_in(&self) -> HistoryTextOptIn {
+        self.opt_in
+    }
+
+    /// Whether standalone sensitive postings are present in `Section::Sensitive`.
+    #[must_use]
+    pub const fn has_sensitive(&self) -> bool {
+        self.sensitive_slot_count > 0 && !self.sensitive_text_blob.is_empty()
+    }
+
+    /// Evaluates lazily (without parsing during `open()`) whether this archive covers `field` and
+    /// `kinds` under `binding`'s sensitive field mappings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if archived sensitive coverage bytes are malformed.
+    pub(super) fn covers_request(
+        &self,
+        field: Field,
+        kinds: &[PartKind],
+        binding: &HistoryBinding,
+    ) -> Result<bool, SearchError> {
+        let Some(sf) = super::sensitive::as_sensitive_field(field) else {
+            return Ok(
+                !kinds.contains(&PartKind::ToolResponse) || self.opt_in.nested_tool_response()
+            );
+        };
+        if !self.opt_in.covers_sensitive(sf) {
+            return Ok(false);
+        }
+        let Some(expected_path) = binding.sensitive_path(sf) else {
+            return Ok(false);
+        };
+        let mut at = 0_usize;
+        for _ in 0..self.coverage_path_count {
+            let tag = *self
+                .coverage_bytes
+                .get(at)
+                .ok_or_else(|| corrupt_search("truncated sensitive coverage tag"))?;
+            at += 1;
+            let seg_count = read_u16(self.coverage_bytes, at, "coverage seg count")? as usize;
+            at += 2;
+            let mut matched = tag == sf.tag() && seg_count == expected_path.len();
+            let mut expected_iter = expected_path.iter();
+            for _ in 0..seg_count {
+                let seg_len = read_u16(self.coverage_bytes, at, "coverage seg len")? as usize;
+                at += 2;
+                let seg_bytes = self
+                    .coverage_bytes
+                    .get(at..at + seg_len)
+                    .ok_or_else(|| corrupt_search("truncated sensitive coverage segment"))?;
+                if std::str::from_utf8(seg_bytes).is_err() {
+                    return Err(corrupt_search("non-utf8 sensitive coverage segment"));
+                }
+                if let Some(exp) = expected_iter.next()
+                    && matched
+                    && exp.as_bytes() != seg_bytes
+                {
+                    matched = false;
+                }
+                at += seg_len;
+            }
+            if matched {
+                return Ok(true);
+            }
+        }
+        if at != self.coverage_bytes.len() {
+            return Err(corrupt_search(
+                "trailing bytes in sensitive coverage header",
+            ));
+        }
+        Ok(false)
+    }
+
+    /// Reopens the optional standalone sensitive `EncodedTextIndex` in O(1) time.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`], [`SearchError::Profile`], or work interruptions from
+    /// [`ReopenedTextIndex::open_archive`].
+    pub(super) fn open_sensitive_text_index(
+        &self,
+        work: &mut TextWork,
+    ) -> Result<ReopenedTextIndex<'a>, SearchError> {
+        work.record(|p| &mut p.history_text_index_opens, 1);
+        ReopenedTextIndex::open_archive(self.sensitive_text_blob, work)
+    }
+
+    /// Reads [`SlotOccSpan`] for standalone sensitive `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] when `slot` is out of bounds or page CRC32C fails.
+    pub(super) fn sensitive_slot_span(
+        &self,
+        slot: u32,
+        work: &mut TextWork,
+    ) -> Result<SlotOccSpan, SearchError> {
+        if slot >= self.sensitive_slot_count {
+            return Err(corrupt_search("sensitive slot index out of range"));
+        }
+        let rec = self
+            .sensitive_spans
+            .record(slot as usize, work, |p| &mut p.history_slot_pages)?;
+        Ok(SlotOccSpan {
+            occ_off: read_u32(rec, 0, "sens occ off")?,
+            occ_len: read_u32(rec, 4, "sens occ len")?,
+        })
+    }
+
+    /// Visits standalone sensitive occurrences in `span`, stopping early when `f` returns `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] on bounds or page CRC32C failure, or any error from `f`.
+    pub(super) fn visit_sensitive_occurrences(
+        &self,
+        span: SlotOccSpan,
+        work: &mut TextWork,
+        mut f: impl FnMut(&mut TextWork, SensitiveOccRecord) -> Result<bool, SearchError>,
+    ) -> Result<(), SearchError> {
+        let lo = span.occ_off as usize;
+        let hi = lo
+            .checked_add(span.occ_len as usize)
+            .ok_or_else(|| corrupt_search("sensitive span overflow"))?;
+        self.sensitive_occs.visit_range(
+            lo..hi,
+            work,
+            |p| &mut p.history_occ_pages,
+            |work, _, rec| {
+                let occ = decode_sensitive_occurrence(rec)?;
+                f(work, occ)
+            },
+        )
     }
 
     /// Total batch row count recorded in the archive header.
@@ -1244,6 +1666,36 @@ fn decode_ordered_endpoint(rec: &[u8]) -> Result<OrderedEndpoint, SearchError> {
     Ok(OrderedEndpoint {
         row: read_u64(rec, 0, "endpoint row")?,
         field,
+    })
+}
+
+/// Decodes one [`SensitiveOccRecord`] from `Section::Sensitive`.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] when field, kind, or escape tags are invalid.
+fn decode_sensitive_occurrence(rec: &[u8]) -> Result<SensitiveOccRecord, SearchError> {
+    let field = Field::from_tag(rec[8])
+        .filter(|f| super::sensitive::as_sensitive_field(*f).is_some())
+        .ok_or_else(|| corrupt_search("invalid sensitive field tag"))?;
+    let kind =
+        PartKind::from_tag(rec[9]).ok_or_else(|| corrupt_search("invalid sensitive kind tag"))?;
+    let escaped = match rec[10] {
+        0 => false,
+        1 => true,
+        _ => return Err(corrupt_search("invalid sensitive escape tag")),
+    };
+    Ok(SensitiveOccRecord {
+        row: read_u64(rec, 0, "sensitive row")?,
+        field,
+        kind,
+        escaped,
+        role_id: read_u32(rec, 11, "sensitive role")?,
+        message: read_u32(rec, 15, "sensitive message")?,
+        part_ordinal: read_u32(rec, 19, "sensitive part")?,
+        text_ordinal: read_u32(rec, 23, "sensitive text ordinal")?,
+        val_off: read_u32(rec, 27, "sensitive val off")?,
+        val_len: read_u32(rec, 31, "sensitive val len")?,
     })
 }
 

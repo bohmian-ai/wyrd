@@ -1353,6 +1353,155 @@ impl<'a> ReopenedHistory<'a> {
         }
         Err(corrupt("missing canonical occurrence text").into())
     }
+
+    /// Returns whether `row` is non-null in the archived Variant null validity bitmap.
+    fn row_is_valid(&self, row: usize) -> bool {
+        !self.has_nulls || ((self.bytes[self.nulls_range.start + (row / 8)] >> (row % 8)) & 1) == 1
+    }
+
+    /// Streams each non-null row's `(row_idx, metadata, value)` for rows whose metadata contains
+    /// any key in `fast_keys`, skipping sealed-row value reconstruction on unaffected rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::search::CandidateError::History`] on archive corruption, cancellation, or
+    /// memory refusal, and propagates [`crate::vortex::text::SearchError`] from `visit`.
+    pub(super) fn for_each_sensitive_row(
+        &self,
+        fast_keys: &[&[u8]],
+        work: &mut HistoryWork,
+        mut visit: impl FnMut(usize, &[u8], &[u8]) -> Result<(), crate::vortex::text::SearchError>,
+    ) -> Result<(), super::search::CandidateError> {
+        if fast_keys.is_empty() || self.rows == 0 {
+            return Ok(());
+        }
+        work.check_cancelled(0)?;
+        let mut charge = work.charge("history archive sensitive scan");
+        let mut buf: TrackedVec<u8> = TrackedVec::new();
+        let mut parts = 0_usize;
+        let mut reg_cursor = RegionRowCursor::new(&self.regions)?;
+        let mut canon_idx = 0_usize;
+        for row in 0..self.rows {
+            work.check_cancelled(parts)?;
+            let in_region = reg_cursor.peek_row(&self.regions) == Some(row);
+            if in_region {
+                let (reg_idx, row_pos) = reg_cursor.take(&self.regions)?;
+                if !self.row_is_valid(row) {
+                    continue;
+                }
+                let region = &self.regions[reg_idx];
+                let meta = region.row_metadata(row_pos)?;
+                if !fast_keys
+                    .iter()
+                    .any(|key| super::sensitive::meta_contains_key(meta, key))
+                {
+                    continue;
+                }
+                let (_meta_len, val_len) = region.row_sizes(row_pos)?;
+                buf.clear();
+                buf.reserve_total(&mut charge, val_len)
+                    .map_err(HistoryError::from)?;
+                let mut tick = |count: usize| {
+                    parts += count;
+                    work.check_cancelled(parts)
+                };
+                region.write_row_value(row_pos, &mut buf, &mut charge, &mut tick)?;
+                visit(row, meta, &buf)?;
+            } else if canon_idx < self.canonical_count {
+                let rec = self.canonical_row(canon_idx)?;
+                if rec.index != row {
+                    return Err(corrupt("missing row in history archive").into());
+                }
+                canon_idx += 1;
+                if !self.row_is_valid(row) {
+                    continue;
+                }
+                let (meta, val) = self.canonical_slices(rec)?;
+                if !fast_keys
+                    .iter()
+                    .any(|key| super::sensitive::meta_contains_key(meta, key))
+                {
+                    continue;
+                }
+                visit(row, meta, val)?;
+            } else {
+                return Err(corrupt("missing row in history archive").into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads ONLY `target_row`'s `(metadata, value)` for lazy winning sensitive excerpt resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`super::search::CandidateError::History`] on missing/corrupt row, cancellation, or
+    /// memory refusal, and propagates [`crate::vortex::text::SearchError`] from `visit`.
+    pub(super) fn visit_row_attributes(
+        &self,
+        target_row: usize,
+        work: &mut HistoryWork,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), crate::vortex::text::SearchError>,
+    ) -> Result<(), super::search::CandidateError> {
+        if target_row >= self.rows || !self.row_is_valid(target_row) {
+            return Err(corrupt("missing winning sensitive row").into());
+        }
+        // Check canonical rows via binary search first.
+        let mut lo = 0_usize;
+        let mut hi = self.canonical_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let rec = self.canonical_row(mid)?;
+            match rec.index.cmp(&target_row) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let (meta, val) = self.canonical_slices(rec)?;
+                    visit(meta, val)?;
+                    return Ok(());
+                }
+            }
+        }
+        // Locate target_row inside its sealed region via per-region row_record binary search.
+        for region in self.regions.iter() {
+            let count = region.row_count();
+            if count == 0 {
+                continue;
+            }
+            let first = region.row_record(0)?.index;
+            let last = region.row_record(count - 1)?.index;
+            if target_row < first || target_row > last {
+                continue;
+            }
+            let mut r_lo = 0_usize;
+            let mut r_hi = count;
+            while r_lo < r_hi {
+                let mid = r_lo + (r_hi - r_lo) / 2;
+                let idx = region.row_record(mid)?.index;
+                match idx.cmp(&target_row) {
+                    std::cmp::Ordering::Less => r_lo = mid + 1,
+                    std::cmp::Ordering::Greater => r_hi = mid,
+                    std::cmp::Ordering::Equal => {
+                        let meta = region.row_metadata(mid)?;
+                        let (_ml, val_len) = region.row_sizes(mid)?;
+                        let mut charge = work.charge("history sensitive excerpt row");
+                        let mut buf: TrackedVec<u8> = TrackedVec::new();
+                        buf.reserve_total(&mut charge, val_len)
+                            .map_err(HistoryError::from)?;
+                        let mut parts = 0_usize;
+                        let mut tick = |c: usize| {
+                            parts += c;
+                            work.check_cancelled(parts)
+                        };
+                        region.write_row_value(mid, &mut buf, &mut charge, &mut tick)?;
+                        visit(meta, &buf)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(corrupt("winning sensitive row not found in archive").into())
+    }
 }
 
 /// Resolve a canonical text or role location to UTF-8 `&str`.

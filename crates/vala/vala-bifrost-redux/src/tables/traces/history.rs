@@ -7,10 +7,16 @@
 
 use std::sync::LazyLock;
 
+use wyrd_spec::vala::trace::attributes::{
+    GEN_AI_RETRIEVAL_DOCUMENTS, GEN_AI_SYSTEM_INSTRUCTIONS, GEN_AI_TOOL_CALL_ARGUMENTS,
+    GEN_AI_TOOL_CALL_RESULT,
+};
+
 use super::spans::SPAN_FIELDS;
 use crate::tables::fields::CanonicalType;
 use crate::vortex::variant::history::{
-    FieldBinding, HistoryBinding, HistoryError, HistoryShape, LogicalField,
+    FieldBinding, HistoryBinding, HistoryError, HistoryShape, LogicalField, SensitiveField,
+    SensitiveFieldBinding,
 };
 
 /// Default Variant column carrying OTel span attributes.
@@ -21,6 +27,36 @@ pub const DEFAULT_INPUT_MESSAGES_KEY: &str = "gen_ai.input.messages";
 
 /// Default OTel attribute key for captured output messages.
 pub const DEFAULT_OUTPUT_MESSAGES_KEY: &str = "gen_ai.output.messages";
+
+/// Default OTel `GenAI` sensitive field bindings attached to span history bindings.
+///
+/// # Panics
+///
+/// Never panics: the static OTel `GenAI` attribute keys satisfy [`SensitiveFieldBinding::new`].
+fn default_sensitive_fields() -> Vec<SensitiveFieldBinding> {
+    vec![
+        SensitiveFieldBinding::new(
+            SensitiveField::SystemInstructions,
+            vec![GEN_AI_SYSTEM_INSTRUCTIONS.to_owned()],
+        )
+        .expect("default system_instructions binding is valid"),
+        SensitiveFieldBinding::new(
+            SensitiveField::ToolCallArguments,
+            vec![GEN_AI_TOOL_CALL_ARGUMENTS.to_owned()],
+        )
+        .expect("default tool_call_arguments binding is valid"),
+        SensitiveFieldBinding::new(
+            SensitiveField::ToolCallResult,
+            vec![GEN_AI_TOOL_CALL_RESULT.to_owned()],
+        )
+        .expect("default tool_call_result binding is valid"),
+        SensitiveFieldBinding::new(
+            SensitiveField::RetrievalDocuments,
+            vec![GEN_AI_RETRIEVAL_DOCUMENTS.to_owned()],
+        )
+        .expect("default retrieval_documents binding is valid"),
+    ]
+}
 
 /// Shared static default span history binding reused across unstamped `HistoryRegion` calls.
 static DEFAULT_SPAN_HISTORY_BINDING: LazyLock<HistoryBinding> = LazyLock::new(|| {
@@ -61,7 +97,8 @@ pub fn default_span_history_binding() -> HistoryBinding {
     DEFAULT_SPAN_HISTORY_BINDING.clone()
 }
 
-/// Build and validate a span history binding against [`SPAN_FIELDS`].
+/// Build and validate a span history binding against [`SPAN_FIELDS`], attaching default
+/// OTel `GenAI` sensitive field mappings.
 ///
 /// `containing_column` must name a declared [`CanonicalType::Variant`] column in
 /// [`SPAN_FIELDS`].
@@ -69,11 +106,33 @@ pub fn default_span_history_binding() -> HistoryBinding {
 /// # Errors
 ///
 /// Returns [`HistoryError::Input`] when `containing_column` is not a Variant column in
-/// [`SPAN_FIELDS`] or when [`HistoryBinding::new`] rejects `containing_field_id` or `fields`.
+/// [`SPAN_FIELDS`] or when [`HistoryBinding::new`] / [`HistoryBinding::with_sensitive_fields`]
+/// rejects `containing_field_id` or `fields`.
 pub fn span_history_binding(
     containing_field_id: Option<i32>,
     containing_column: &str,
     fields: Vec<FieldBinding>,
+) -> Result<HistoryBinding, HistoryError> {
+    span_history_binding_with_sensitive(
+        containing_field_id,
+        containing_column,
+        fields,
+        default_sensitive_fields(),
+    )
+}
+
+/// Build and validate a span history binding with explicit sensitive attribute path mappings.
+///
+/// # Errors
+///
+/// Returns [`HistoryError::Input`] when `containing_column` is not a Variant column in
+/// [`SPAN_FIELDS`] or when [`HistoryBinding::new`] / [`HistoryBinding::with_sensitive_fields`]
+/// rejects `containing_field_id`, `fields`, or `sensitive_fields`.
+pub fn span_history_binding_with_sensitive(
+    containing_field_id: Option<i32>,
+    containing_column: &str,
+    fields: Vec<FieldBinding>,
+    sensitive_fields: Vec<SensitiveFieldBinding>,
 ) -> Result<HistoryBinding, HistoryError> {
     let valid_column = SPAN_FIELDS
         .iter()
@@ -83,16 +142,20 @@ pub fn span_history_binding(
             detail: "containing column is not a Variant column in SPAN_FIELDS",
         });
     }
-    HistoryBinding::new(containing_field_id, containing_column, fields)
+    HistoryBinding::new(containing_field_id, containing_column, fields)?
+        .with_sensitive_fields(sensitive_fields)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         DEFAULT_INPUT_MESSAGES_KEY, DEFAULT_OUTPUT_MESSAGES_KEY, DEFAULT_SPAN_HISTORY_COLUMN,
-        default_span_history_binding, span_history_binding,
+        GEN_AI_RETRIEVAL_DOCUMENTS, GEN_AI_SYSTEM_INSTRUCTIONS, GEN_AI_TOOL_CALL_ARGUMENTS,
+        GEN_AI_TOOL_CALL_RESULT, default_span_history_binding, span_history_binding,
     };
-    use crate::vortex::variant::history::{FieldBinding, HistoryError, HistoryShape, LogicalField};
+    use crate::vortex::variant::history::{
+        FieldBinding, HistoryError, HistoryShape, LogicalField, SensitiveField,
+    };
 
     /// Default span binding selects OTel GenAI keys under `attributes`.
     ///
@@ -109,6 +172,27 @@ mod tests {
         assert_eq!(binding.fields()[0].path(), &[DEFAULT_INPUT_MESSAGES_KEY]);
         assert_eq!(binding.fields()[1].logical_field(), LogicalField::Output);
         assert_eq!(binding.fields()[1].path(), &[DEFAULT_OUTPUT_MESSAGES_KEY]);
+        assert_eq!(binding.sensitive_fields().len(), 4);
+        assert_eq!(
+            binding.sensitive_fields()[0].sensitive_field(),
+            SensitiveField::SystemInstructions
+        );
+        assert_eq!(
+            binding.sensitive_fields()[0].path(),
+            &[GEN_AI_SYSTEM_INSTRUCTIONS]
+        );
+        assert_eq!(
+            binding.sensitive_fields()[1].path(),
+            &[GEN_AI_TOOL_CALL_ARGUMENTS]
+        );
+        assert_eq!(
+            binding.sensitive_fields()[2].path(),
+            &[GEN_AI_TOOL_CALL_RESULT]
+        );
+        assert_eq!(
+            binding.sensitive_fields()[3].path(),
+            &[GEN_AI_RETRIEVAL_DOCUMENTS]
+        );
     }
 
     /// Custom span bindings validate against `SPAN_FIELDS` Variant columns.

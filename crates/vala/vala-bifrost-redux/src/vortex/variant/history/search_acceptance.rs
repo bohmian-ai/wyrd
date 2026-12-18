@@ -233,6 +233,7 @@ fn census(
     let name = match field {
         Field::Input => INPUT,
         Field::Output => OUTPUT,
+        _ => unreachable!("search_acceptance tests Input/Output"),
     };
     let kind_name = |kind: &PartKind| match kind {
         PartKind::Text => "text",

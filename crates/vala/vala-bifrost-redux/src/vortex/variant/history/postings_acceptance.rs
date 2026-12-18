@@ -9,7 +9,9 @@ use arrow::record_batch::RecordBatch;
 use tokio_util::sync::CancellationToken;
 
 use super::archive::UnrelatedColumns;
-use super::postings::{EncodedHistoryText, HistoryTextSection, ReopenedHistoryTextIndex};
+use super::postings::{
+    EncodedHistoryText, HistoryTextOptIn, HistoryTextSection, ReopenedHistoryTextIndex,
+};
 use super::search::{CandidateError, Field, Mode, PartKind, SearchRequest};
 use super::search_acceptance::{Won, won};
 use super::search_controls::{
@@ -105,21 +107,21 @@ fn repeated_prompt_stats() -> FieldStats {
 
 /// Canonical A1 pre-reduction occurrence key for multiset comparison.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct OccKey {
+pub(super) struct OccKey {
     /// Original batch row index.
-    row: usize,
+    pub(super) row: usize,
     /// Attribute field name.
-    field: &'static str,
+    pub(super) field: &'static str,
     /// Optional message role.
-    role: Option<String>,
+    pub(super) role: Option<String>,
     /// Part kind name.
-    kind: &'static str,
+    pub(super) kind: &'static str,
     /// Zero-based message ordinal.
-    message: usize,
+    pub(super) message: usize,
     /// Zero-based part ordinal.
-    part: usize,
+    pub(super) part: usize,
     /// First positive match byte range in decoded text.
-    range: Option<(usize, usize)>,
+    pub(super) range: Option<(usize, usize)>,
 }
 
 /// Runs the independent canonical A1 (`occurrences.rs`) walk over canonical `batch` input + exact
@@ -128,7 +130,7 @@ struct OccKey {
 /// # Panics
 ///
 /// Panics if canonical encoding, occurrence streaming, or exact text evaluation fails.
-fn canonical_a1_oracle(
+pub(super) fn canonical_a1_oracle(
     batch: &RecordBatch,
     visible: Option<&[bool]>,
     field: Field,
@@ -143,6 +145,10 @@ fn canonical_a1_oracle(
     let wanted_field = match field {
         Field::Input => "gen_ai.input.messages",
         Field::Output => "gen_ai.output.messages",
+        Field::SystemInstructions => "gen_ai.system_instructions",
+        Field::ToolCallArguments => "gen_ai.tool.call.arguments",
+        Field::ToolCallResult => "gen_ai.tool.call.result",
+        Field::RetrievalDocuments => "gen_ai.retrieval.documents",
     };
     let mut items = Vec::new();
     for occ in canonical_region
@@ -317,8 +323,9 @@ fn case5_repeated_prompt_prefix_tree_reverse_map_and_fixed_tokens() {
     assert_eq!(c_rows.len(), 1);
     assert_eq!(c_rows[0].0, 1);
 
-    // Inspect reverse mapping for B: 5 distinct structural nodes (AB's internal B, ABB's B2,
-    // ABBB's B3, BD's root B, and Output tool B), WITHOUT repeating rows/retries per occ.
+    // Inspect reverse mapping for B: default index excludes Output tool B (4 structural nodes:
+    // AB's internal B, ABB's B2, ABBB's B3, BD's root B); opt-in nested_tool_response includes
+    // all 5 nodes WITHOUT repeating rows/retries per occurrence.
     let span_b = idx
         .slot_span(
             dir.slot_start,
@@ -327,26 +334,67 @@ fn case5_repeated_prompt_prefix_tree_reverse_map_and_fixed_tokens() {
             &mut open_work,
         )
         .expect("span B");
-    assert_eq!(span_b.occ_len, 5);
+    assert_eq!(span_b.occ_len, 4);
+
+    let mut opt_twork = text_work(64 << 20, &token);
+    let opt_index = EncodedHistoryText::encode_with(
+        &reopened,
+        HistoryTextOptIn::none().with_nested_tool_response(true),
+        &mut hwork,
+        &mut opt_twork,
+    )
+    .expect("encode opt-in postings");
+    let opt_raw = opt_index.into_raw_bytes();
+    let opt_idx = ReopenedHistoryTextIndex::open_archive(
+        &opt_raw,
+        &binding,
+        reopened.containing_field_id(),
+        &mut open_work,
+    )
+    .expect("open opt-in idx");
+    let opt_dir = opt_idx
+        .region_dir_entry(0, &mut open_work)
+        .expect("opt dir");
+    let opt_text_idx = opt_idx
+        .open_region_text_index(&opt_dir, &mut open_work)
+        .expect("open opt region text");
+    let opt_matches_b = opt_text_idx
+        .evaluate_sparse(&prep_b, None, true, &mut open_work, |_, _| Ok(true))
+        .expect("eval opt B");
+    assert_eq!(opt_matches_b.len(), 1);
+    let opt_span_b = opt_idx
+        .slot_span(
+            opt_dir.slot_start,
+            opt_dir.slot_count,
+            opt_matches_b[0].slot,
+            &mut open_work,
+        )
+        .expect("opt span B");
+    assert_eq!(opt_span_b.occ_len, 5);
+
     let mut total_b_eps = 0usize;
     let mut saw_internal_ab_interval = false;
-    idx.visit_slot_occurrences(&dir, span_b, &mut open_work, |open_work, occ| {
-        let interval = idx.node_interval(&dir, occ.node_id, open_work)?;
-        let mut rows_in_interval = BTreeSet::new();
-        idx.visit_node_endpoints(&dir, interval, open_work, |_, ep| {
-            rows_in_interval.insert(ep.row);
-            total_b_eps += 1;
+    opt_idx
+        .visit_slot_occurrences(&opt_dir, opt_span_b, &mut open_work, |open_work, occ| {
+            let interval = opt_idx.node_interval(&opt_dir, occ.node_id, open_work)?;
+            let mut rows_in_interval = BTreeSet::new();
+            opt_idx.visit_node_endpoints(&opt_dir, interval, open_work, |_, ep| {
+                rows_in_interval.insert(ep.row);
+                total_b_eps += 1;
+                Ok(true)
+            })?;
+            if interval.message == 1
+                && rows_in_interval.contains(&0)
+                && rows_in_interval.contains(&1)
+            {
+                assert!(rows_in_interval.contains(&6));
+                assert!(rows_in_interval.contains(&5));
+                assert!(rows_in_interval.contains(&7));
+                saw_internal_ab_interval = true;
+            }
             Ok(true)
-        })?;
-        if interval.message == 1 && rows_in_interval.contains(&0) && rows_in_interval.contains(&1) {
-            assert!(rows_in_interval.contains(&6));
-            assert!(rows_in_interval.contains(&5));
-            assert!(rows_in_interval.contains(&7));
-            saw_internal_ab_interval = true;
-        }
-        Ok(true)
-    })
-    .expect("visit B");
+        })
+        .expect("visit opt B");
     assert!(saw_internal_ab_interval);
     assert!(total_b_eps > 8);
 }

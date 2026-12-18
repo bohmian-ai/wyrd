@@ -136,6 +136,88 @@ impl FieldBinding {
     }
 }
 
+/// Opt-in trace-owner sensitive attribute fields extracted outside prefix-shared histories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SensitiveField {
+    /// Opt-in system instructions (`gen_ai.system_instructions`).
+    SystemInstructions,
+    /// Opt-in tool call arguments (`gen_ai.tool.call.arguments`).
+    ToolCallArguments,
+    /// Opt-in standalone tool call result (`gen_ai.tool.call.result`).
+    ToolCallResult,
+    /// Opt-in retrieval documents (`gen_ai.retrieval.documents`).
+    RetrievalDocuments,
+}
+
+impl SensitiveField {
+    /// Canonical logical attribute name emitted by occurrences and search.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SystemInstructions => "gen_ai.system_instructions",
+            Self::ToolCallArguments => "gen_ai.tool.call.arguments",
+            Self::ToolCallResult => "gen_ai.tool.call.result",
+            Self::RetrievalDocuments => "gen_ai.retrieval.documents",
+        }
+    }
+
+    /// Stable binary tag (`2..=5`, following `LogicalField::{Input = 0, Output = 1}`).
+    #[must_use]
+    pub(super) const fn tag(self) -> u8 {
+        match self {
+            Self::SystemInstructions => 2,
+            Self::ToolCallArguments => 3,
+            Self::ToolCallResult => 4,
+            Self::RetrievalDocuments => 5,
+        }
+    }
+}
+
+/// Binding of one [`SensitiveField`] to an explicit nested path inside the containing Variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SensitiveFieldBinding {
+    /// Sensitive field this path populates.
+    sensitive_field: SensitiveField,
+    /// Non-empty explicit key path segments within the containing Variant object.
+    path: Vec<String>,
+}
+
+impl SensitiveFieldBinding {
+    /// Construct and validate a binding for `sensitive_field` at explicit `path` segments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] when `path` is empty or contains an empty segment.
+    pub fn new(sensitive_field: SensitiveField, path: Vec<String>) -> Result<Self, HistoryError> {
+        if path.is_empty() {
+            return Err(HistoryError::Input {
+                detail: "sensitive field binding path is empty",
+            });
+        }
+        if path.iter().any(String::is_empty) {
+            return Err(HistoryError::Input {
+                detail: "sensitive field binding path contains empty segment",
+            });
+        }
+        Ok(Self {
+            sensitive_field,
+            path,
+        })
+    }
+
+    /// Sensitive field populated by this binding.
+    #[must_use]
+    pub const fn sensitive_field(&self) -> SensitiveField {
+        self.sensitive_field
+    }
+
+    /// Explicit source path segments within the containing Variant object.
+    #[must_use]
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+}
+
 /// Validated binding from a Variant column in a batch to logical history fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryBinding {
@@ -145,6 +227,8 @@ pub struct HistoryBinding {
     containing_column: String,
     /// Non-empty, non-overlapping field bindings.
     fields: Vec<FieldBinding>,
+    /// Optional trace-owner sensitive field bindings.
+    sensitive_fields: Vec<SensitiveFieldBinding>,
 }
 
 impl HistoryBinding {
@@ -194,7 +278,43 @@ impl HistoryBinding {
             containing_field_id,
             containing_column,
             fields,
+            sensitive_fields: Vec::new(),
         })
+    }
+
+    /// Attach validated trace-owner [`SensitiveFieldBinding`] mappings to this [`HistoryBinding`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HistoryError::Input`] if any sensitive field is duplicated or if any path
+    /// overlaps another sensitive path or any prefix-shared [`Self::fields`] path.
+    pub fn with_sensitive_fields(
+        mut self,
+        sensitive_fields: Vec<SensitiveFieldBinding>,
+    ) -> Result<Self, HistoryError> {
+        for (i, first) in sensitive_fields.iter().enumerate() {
+            for history in &self.fields {
+                if first.path.starts_with(&history.path) || history.path.starts_with(&first.path) {
+                    return Err(HistoryError::Input {
+                        detail: "sensitive path overlaps bound history field path",
+                    });
+                }
+            }
+            for second in &sensitive_fields[i + 1..] {
+                if first.sensitive_field == second.sensitive_field {
+                    return Err(HistoryError::Input {
+                        detail: "duplicate sensitive field in history binding",
+                    });
+                }
+                if first.path.starts_with(&second.path) || second.path.starts_with(&first.path) {
+                    return Err(HistoryError::Input {
+                        detail: "duplicate or prefix-overlapping sensitive field path",
+                    });
+                }
+            }
+        }
+        self.sensitive_fields = sensitive_fields;
+        Ok(self)
     }
 
     /// Optional positive Parquet/Iceberg field ID of the containing column.
@@ -213,6 +333,21 @@ impl HistoryBinding {
     #[must_use]
     pub fn fields(&self) -> &[FieldBinding] {
         &self.fields
+    }
+
+    /// Bound sensitive fields and their explicit source paths.
+    #[must_use]
+    pub fn sensitive_fields(&self) -> &[SensitiveFieldBinding] {
+        &self.sensitive_fields
+    }
+
+    /// Returns the explicit Variant source path for `sensitive_field`, if bound.
+    #[must_use]
+    pub(super) fn sensitive_path(&self, sensitive_field: SensitiveField) -> Option<&[String]> {
+        self.sensitive_fields
+            .iter()
+            .find(|binding| binding.sensitive_field == sensitive_field)
+            .map(SensitiveFieldBinding::path)
     }
 
     /// Whether `logical_field` is present in this binding.

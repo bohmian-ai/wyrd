@@ -110,6 +110,18 @@ pub(super) fn string(value: &[u8]) -> Option<Range<usize>> {
     Some(start..value.len())
 }
 
+/// The raw payload range of the binary primitive that is exactly `value`.
+pub(super) fn binary(value: &[u8]) -> Option<Range<usize>> {
+    let header = *value.first()?;
+    if header & 0b11 != PRIMITIVE || (header >> 2) != 15 {
+        return None;
+    }
+    if value_len(value)? != value.len() {
+        return None;
+    }
+    Some(5..value.len())
+}
+
 /// The header layout of one object or list.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Container<'v> {

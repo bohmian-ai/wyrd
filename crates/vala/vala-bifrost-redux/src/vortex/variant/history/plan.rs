@@ -210,7 +210,11 @@ pub(super) enum Form {
 }
 
 /// Resolve an explicit key path `path` through nested Variant objects in `value`.
-fn resolve_path(dictionary: &Metadata<'_>, value: &[u8], path: &[String]) -> Option<Range<usize>> {
+pub(super) fn resolve_path(
+    dictionary: &Metadata<'_>,
+    value: &[u8],
+    path: &[String],
+) -> Option<Range<usize>> {
     let mut range = 0..value.len();
     for segment in path {
         let slice = value.get(range.clone())?;

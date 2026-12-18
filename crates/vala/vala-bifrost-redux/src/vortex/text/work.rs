@@ -178,7 +178,7 @@ impl<T> Charged<T> {
     ///
     /// Returns [`SearchError::Resource`] when the reservation is refused or
     /// the size overflows; the buffer is unchanged in that case.
-    pub(super) fn reserve(
+    pub(in crate::vortex) fn reserve(
         &mut self,
         additional: usize,
         work: &mut TextWork,
@@ -280,8 +280,13 @@ impl<T> Charged<T> {
     }
 
     /// Shortens the buffer to `len` elements and keeps the charged capacity.
-    pub(super) fn truncate(&mut self, len: usize) {
+    pub(in crate::vortex) fn truncate(&mut self, len: usize) {
         self.items.truncate(len);
+    }
+
+    /// Removes and returns the last element while preserving charged capacity.
+    pub(in crate::vortex) fn pop(&mut self) -> Option<T> {
+        self.items.pop()
     }
 }
 

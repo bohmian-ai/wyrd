@@ -14,8 +14,11 @@ use std::ops::Range;
 use arrow::array::{Array, ArrayRef, FixedSizeBinaryArray};
 use arrow::datatypes::SchemaRef;
 
-use super::archive::UnrelatedColumns;
-use super::binding::{HistoryBinding, LogicalField};
+use super::archive::{ReopenedHistory, UnrelatedColumns};
+use super::binding::{HistoryBinding, LogicalField, SensitiveField};
+use super::sensitive::{
+    SensitiveScratch, as_sensitive_field, bound_sensitive_path, extract_field_occurrences,
+};
 use super::{HistoryError, HistoryRegion, HistoryWork, Occurrence};
 use crate::vortex::text::{
     ChargeKind, Charged, FieldStats, Predicate, PreparedText, SearchError, TextWork, WorkUnit,
@@ -27,29 +30,70 @@ const EMPTY: u32 = u32::MAX;
 /// Minimum slot count of an allocated [`SlotTable`].
 const MIN_SLOTS: usize = 8;
 
-/// Which logical history field of a span batch to search.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which logical history or trace-owner sensitive field of a span batch to search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Field {
     /// Captured input messages (`gen_ai.input.messages`).
     Input,
     /// Captured output messages (`gen_ai.output.messages`).
     Output,
+    /// Opt-in system instructions (`gen_ai.system_instructions`).
+    SystemInstructions,
+    /// Opt-in tool call arguments (`gen_ai.tool.call.arguments`).
+    ToolCallArguments,
+    /// Opt-in standalone tool call result (`gen_ai.tool.call.result`).
+    ToolCallResult,
+    /// Opt-in retrieval documents (`gen_ai.retrieval.documents`).
+    RetrievalDocuments,
 }
 
 impl Field {
-    /// Returns the attribute name recorded by history occurrences.
-    const fn name(self) -> &'static str {
+    /// Returns the attribute name recorded by history and sensitive occurrences.
+    pub(super) const fn name(self) -> &'static str {
         match self {
             Self::Input => "gen_ai.input.messages",
             Self::Output => "gen_ai.output.messages",
+            Self::SystemInstructions => "gen_ai.system_instructions",
+            Self::ToolCallArguments => "gen_ai.tool.call.arguments",
+            Self::ToolCallResult => "gen_ai.tool.call.result",
+            Self::RetrievalDocuments => "gen_ai.retrieval.documents",
         }
     }
 
-    /// Maps this public search field to its internal [`LogicalField`].
-    pub(super) const fn logical_field(self) -> LogicalField {
+    /// Maps ordinary message fields to [`LogicalField`], returning `None` for sensitive fields.
+    pub(super) const fn logical_field(self) -> Option<LogicalField> {
         match self {
-            Self::Input => LogicalField::Input,
-            Self::Output => LogicalField::Output,
+            Self::Input => Some(LogicalField::Input),
+            Self::Output => Some(LogicalField::Output),
+            Self::SystemInstructions
+            | Self::ToolCallArguments
+            | Self::ToolCallResult
+            | Self::RetrievalDocuments => None,
+        }
+    }
+
+    /// Stable single-byte wire tag (`0..=5`) shared across `WYHX` occurrence records.
+    pub(super) const fn tag(self) -> u8 {
+        match self {
+            Self::Input => 0,
+            Self::Output => 1,
+            Self::SystemInstructions => 2,
+            Self::ToolCallArguments => 3,
+            Self::ToolCallResult => 4,
+            Self::RetrievalDocuments => 5,
+        }
+    }
+
+    /// Decodes a [`Field`] from its single-byte wire tag.
+    pub(super) const fn from_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::Input),
+            1 => Some(Self::Output),
+            2 => Some(Self::SystemInstructions),
+            3 => Some(Self::ToolCallArguments),
+            4 => Some(Self::ToolCallResult),
+            5 => Some(Self::RetrievalDocuments),
+            _ => None,
         }
     }
 }
@@ -153,7 +197,10 @@ impl SearchRequest<'_> {
     /// Returns `true` when `kind` and `role` satisfy `self.kinds` and `self.roles`.
     pub(super) fn admits_part(&self, kind: PartKind, role: Option<&str>) -> bool {
         let kind_ok = if self.kinds.is_empty() {
-            kind == PartKind::Text
+            match self.field {
+                Field::ToolCallResult => matches!(kind, PartKind::Text | PartKind::ToolResponse),
+                _ => kind == PartKind::Text,
+            }
         } else {
             self.kinds.contains(&kind)
         };
@@ -519,36 +566,12 @@ impl HistoryRegion {
         history: &mut HistoryWork,
         text: &mut TextWork,
     ) -> Result<Candidates, CandidateError> {
-        /// Validated search mode held across history reading before distinct-text binding.
-        enum PreparedMode<'a> {
-            /// Unscored lexical predicate compiled before scanning history.
-            Filter(PreparedText),
-            /// Scored lexical predicate validated with `scored = true` before scanning history.
-            Rank(PreparedText, &'a FieldStats),
-            /// Non-empty case-sensitive literal substring pattern.
-            Literal(&'a str),
-        }
-
         history.release_escapes();
         text.check()?;
         let field = request.field;
         let mode_kind = request.mode.kind();
         let roles = request.roles;
         let kinds = request.kinds;
-        let prepared = match request.mode {
-            Mode::Filter(predicate) => {
-                PreparedMode::Filter(PreparedText::prepare(predicate, false, text)?)
-            }
-            Mode::Rank(predicate, stats) => {
-                PreparedMode::Rank(PreparedText::prepare(predicate, true, text)?, stats)
-            }
-            Mode::Literal(pattern) => {
-                if pattern.is_empty() {
-                    return Err(invalid_search("literal search pattern must not be empty").into());
-                }
-                PreparedMode::Literal(pattern)
-            }
-        };
         let filter = SearchRequest {
             field,
             roles,
@@ -557,6 +580,21 @@ impl HistoryRegion {
         };
 
         let ids = SpanIds::resolve(self)?;
+
+        if let Some(sensitive_field) = as_sensitive_field(field) {
+            return search_sensitive_rows(
+                SensitiveRowSource::Region(self),
+                &ids,
+                None,
+                &filter,
+                sensitive_field,
+                request.mode,
+                history,
+                text,
+            );
+        }
+
+        let prepared = PreparedMode::prepare(request.mode, text)?;
 
         let winners = {
             let mut distinct = DistinctTexts::new(text);
@@ -581,50 +619,7 @@ impl HistoryRegion {
                 )?;
             }
 
-            match prepared {
-                PreparedMode::Filter(prepared) => {
-                    let bound = prepared.bind_strs(distinct.as_slice())?;
-                    let answer = bound.exact(None, text)?;
-                    drop(bound);
-                    reduce_matches(&distinct, &associations, &ids, text, |slot| {
-                        (answer.truth()[slot] == Some(true)).then(|| SlotMatch {
-                            range: answer.source_ranges(slot).first().map(|r| (r.start, r.end)),
-                            score: None,
-                        })
-                    })?
-                }
-                PreparedMode::Rank(prepared, stats) => {
-                    let bound = prepared.bind_strs(distinct.as_slice())?;
-                    let answer = bound.exact(Some(stats), text)?;
-                    drop(bound);
-                    reduce_matches(&distinct, &associations, &ids, text, |slot| {
-                        (answer.truth()[slot] == Some(true)).then(|| SlotMatch {
-                            range: answer.source_ranges(slot).first().map(|r| (r.start, r.end)),
-                            score: answer.scores().and_then(|scores| scores[slot]),
-                        })
-                    })?
-                }
-                PreparedMode::Literal(pattern) => {
-                    let mut ranges: Charged<Option<(usize, usize)>> = Charged::with_capacity(
-                        distinct.as_slice().len(),
-                        text,
-                        ChargeKind::Scratch,
-                    )?;
-                    if !distinct.as_slice().is_empty() {
-                        let matcher = LiteralMatcher::build(pattern.as_bytes(), text)?;
-                        for value in distinct.as_slice() {
-                            let hit = matcher.find_first(value, text)?;
-                            ranges.push(hit, text)?;
-                        }
-                    }
-                    reduce_matches(&distinct, &associations, &ids, text, |slot| {
-                        ranges[slot].map(|range| SlotMatch {
-                            range: Some(range),
-                            score: None,
-                        })
-                    })?
-                }
-            }
+            evaluate_prepared_distinct(&distinct, &associations, &ids, text, prepared)?
         };
 
         build_candidates(
@@ -635,6 +630,400 @@ impl HistoryRegion {
             text,
         )
     }
+}
+
+/// Evaluates `Mode` once prepared over deduplicated `distinct` texts and reduces `associations`.
+///
+/// # Errors
+///
+/// Propagates exact evaluation, missing statistics, literal matching, or candidate reduction errors.
+fn evaluate_prepared_distinct<'a>(
+    distinct: &DistinctTexts<'a>,
+    associations: &Charged<Association<'a>>,
+    ids: &SpanIds<'_>,
+    text: &mut TextWork,
+    prepared: PreparedMode<'_>,
+) -> Result<Charged<WinnerRef<'a>>, CandidateError> {
+    match prepared {
+        PreparedMode::Filter(prepared) => {
+            let bound = prepared.bind_strs(distinct.as_slice())?;
+            let answer = bound.exact(None, text)?;
+            drop(bound);
+            reduce_matches(distinct, associations, ids, text, |slot| {
+                (answer.truth()[slot] == Some(true)).then(|| SlotMatch {
+                    range: answer.source_ranges(slot).first().map(|r| (r.start, r.end)),
+                    score: None,
+                })
+            })
+        }
+        PreparedMode::Rank(prepared, stats) => {
+            let bound = prepared.bind_strs(distinct.as_slice())?;
+            let answer = bound.exact(Some(stats), text)?;
+            drop(bound);
+            reduce_matches(distinct, associations, ids, text, |slot| {
+                (answer.truth()[slot] == Some(true)).then(|| SlotMatch {
+                    range: answer.source_ranges(slot).first().map(|r| (r.start, r.end)),
+                    score: answer.scores().and_then(|scores| scores[slot]),
+                })
+            })
+        }
+        PreparedMode::Literal(pattern) => {
+            let mut ranges: Charged<Option<(usize, usize)>> =
+                Charged::with_capacity(distinct.as_slice().len(), text, ChargeKind::Scratch)?;
+            if !distinct.as_slice().is_empty() {
+                let matcher = LiteralMatcher::build(pattern.as_bytes(), text)?;
+                for value in distinct.as_slice() {
+                    let hit = matcher.find_first(value, text)?;
+                    ranges.push(hit, text)?;
+                }
+            }
+            reduce_matches(distinct, associations, ids, text, |slot| {
+                ranges[slot].map(|range| SlotMatch {
+                    range: Some(range),
+                    score: None,
+                })
+            })
+        }
+    }
+}
+
+/// Validated search mode held across occurrence reading before distinct-text binding.
+enum PreparedMode<'a> {
+    /// Unscored lexical predicate compiled before scanning history.
+    Filter(PreparedText),
+    /// Scored lexical predicate validated with `scored = true` before scanning history.
+    Rank(PreparedText, &'a FieldStats),
+    /// Non-empty case-sensitive literal substring pattern.
+    Literal(&'a str),
+}
+
+impl<'a> PreparedMode<'a> {
+    /// Validates and compiles `mode` before streaming occurrences.
+    fn prepare(mode: Mode<'a>, text: &mut TextWork) -> Result<Self, CandidateError> {
+        match mode {
+            Mode::Filter(predicate) => {
+                Ok(Self::Filter(PreparedText::prepare(predicate, false, text)?))
+            }
+            Mode::Rank(predicate, stats) => Ok(Self::Rank(
+                PreparedText::prepare(predicate, true, text)?,
+                stats,
+            )),
+            Mode::Literal(pattern) => {
+                if pattern.is_empty() {
+                    return Err(invalid_search("literal search pattern must not be empty").into());
+                }
+                Ok(Self::Literal(pattern))
+            }
+        }
+    }
+}
+
+/// Ensures `HistoryWork::release_escapes` runs on every exit (including error paths) of
+/// exact/literal history fallback scans.
+pub(super) struct EscapeRelease<'h>(pub(super) &'h mut HistoryWork);
+
+impl Drop for EscapeRelease<'_> {
+    fn drop(&mut self) {
+        self.0.release_escapes();
+    }
+}
+
+/// Evaluates an uncovered ordinary field (`Input`/`Output` requesting `ToolResponse` before opt-in)
+/// over `history.occurrences()` with `visible` gating before `FieldStats` consultation.
+///
+/// # Errors
+///
+/// Propagates [`CandidateError::History`] on archive/escape reads and [`CandidateError::Search`] on
+/// validation, missing statistics, resource refusal, or interruption.
+pub(super) fn search_ordinary_reopened_exact(
+    history: &ReopenedHistory<'_>,
+    ids: &SpanIds<'_>,
+    visible: Option<&[bool]>,
+    filter: &SearchRequest<'_>,
+    mode: Mode<'_>,
+    history_work: &mut HistoryWork,
+    text_work: &mut TextWork,
+) -> Result<Candidates, CandidateError> {
+    let field = filter.field;
+    let mode_kind = mode.kind();
+    let prepared = PreparedMode::prepare(mode, text_work)?;
+    history_work.release_escapes();
+    let guard = EscapeRelease(history_work);
+    let wanted_field = field.name();
+    let mut distinct = DistinctTexts::new(text_work);
+    let mut associations: Charged<Association<'_>> = Charged::new(text_work, ChargeKind::Scratch);
+    for item in history.occurrences(guard.0)? {
+        let occ = item?;
+        if occ.field != wanted_field {
+            continue;
+        }
+        if let Some(vis) = visible
+            && !vis[occ.row]
+        {
+            continue;
+        }
+        let Some(kind) = PartKind::from_name(occ.kind) else {
+            continue;
+        };
+        if !filter.admits_part(kind, occ.role) {
+            continue;
+        }
+        let slot = distinct.intern(occ.text, text_work)?;
+        associations.push(
+            Association {
+                row: occ.row,
+                role: occ.role,
+                kind,
+                message: occ.message,
+                part: occ.part,
+                slot,
+            },
+            text_work,
+        )?;
+    }
+    let winners = evaluate_prepared_distinct(&distinct, &associations, ids, text_work, prepared)?;
+    build_candidates(
+        field,
+        mode_kind,
+        winners.len(),
+        winners.iter().map(WinnerRef::as_winner),
+        text_work,
+    )
+}
+
+/// Selects either a live [`HistoryRegion`] or a [`ReopenedHistory`] for shared exact sensitive
+/// search without duplicating extraction or reduction code.
+pub(super) enum SensitiveRowSource<'a> {
+    /// Live encoded region (`HistoryRegion::search`).
+    Region(&'a HistoryRegion),
+    /// Reopened immutable archive (`ReopenedHistoryTextIndex::search_history` fallback / literal).
+    Reopened(&'a ReopenedHistory<'a>),
+}
+
+impl SensitiveRowSource<'_> {
+    /// Owning history binding carrying the trace owner's sensitive attribute paths.
+    const fn binding(&self) -> &HistoryBinding {
+        match self {
+            Self::Region(region) => region.binding(),
+            Self::Reopened(archive) => archive.binding(),
+        }
+    }
+
+    /// Streams non-null rows whose metadata mentions `fast_key`.
+    fn for_each_row(
+        &self,
+        fast_key: &[u8],
+        work: &mut HistoryWork,
+        visit: impl FnMut(usize, &[u8], &[u8]) -> Result<(), SearchError>,
+    ) -> Result<(), CandidateError> {
+        let keys = [fast_key];
+        match self {
+            Self::Region(region) => region.for_each_sensitive_row(&keys, work, visit),
+            Self::Reopened(archive) => archive.for_each_sensitive_row(&keys, work, visit),
+        }
+    }
+}
+
+/// Owned distinct-string and role interner backed by `TextWork`-charged arenas for sensitive exact
+/// evaluation (independent of per-row reconstruction buffer lifetimes).
+struct ArenaInterner {
+    /// Packed UTF-8 bytes of all interned distinct texts and roles.
+    arena: Charged<u8>,
+    /// Byte spans `(start, end)` inside `arena` for each distinct text slot (`0..n`).
+    text_spans: Charged<(usize, usize)>,
+    /// Precomputed byte hashes parallel to `text_spans`.
+    text_hashes: Charged<u64>,
+    /// Open-addressing hash index over `text_spans`.
+    text_index: SlotTable,
+}
+
+impl ArenaInterner {
+    /// Allocates zero bytes upfront; all growth admits through `work`.
+    fn new(work: &TextWork) -> Self {
+        Self {
+            arena: Charged::new(work, ChargeKind::Scratch),
+            text_spans: Charged::new(work, ChargeKind::Scratch),
+            text_hashes: Charged::new(work, ChargeKind::Scratch),
+            text_index: SlotTable::new(work),
+        }
+    }
+
+    /// Copies a role string into `arena` and returns its byte span.
+    fn intern_role(
+        &mut self,
+        role: &str,
+        work: &mut TextWork,
+    ) -> Result<(usize, usize), SearchError> {
+        let start = self.arena.len();
+        self.arena.extend_from_slice(role.as_bytes(), work)?;
+        Ok((start, self.arena.len()))
+    }
+
+    /// Returns the existing or newly allocated slot id for `text`, checked by exact bytes.
+    fn intern_text(&mut self, text: &str, work: &mut TextWork) -> Result<u32, SearchError> {
+        let hash = bytes_hash(text.as_bytes());
+        if let Some(existing) = self.text_index.find(hash, |id| {
+            let idx = id as usize;
+            let (s, e) = self.text_spans[idx];
+            self.text_hashes[idx] == hash && &self.arena[s..e] == text.as_bytes()
+        }) {
+            return Ok(existing);
+        }
+        let slot = u32::try_from(self.text_spans.len())
+            .map_err(|_| invalid_search("distinct text count exceeds u32"))?;
+        self.text_index.ensure(
+            self.text_spans.len(),
+            |id| self.text_hashes[id as usize],
+            work,
+        )?;
+        let start = self.arena.len();
+        self.arena.extend_from_slice(text.as_bytes(), work)?;
+        let end = self.arena.len();
+        self.text_spans.push((start, end), work)?;
+        self.text_hashes.push(hash, work)?;
+        self.text_index.insert(hash, slot);
+        Ok(slot)
+    }
+
+    /// Resolves a stored `(start, end)` span as `&str`.
+    fn str_at(&self, span: (usize, usize)) -> &str {
+        std::str::from_utf8(&self.arena[span.0..span.1])
+            .expect("arena bytes were copied from validated UTF-8")
+    }
+}
+
+/// Owned association record for sensitive exact evaluation before A2 `(trace_id, span_id)` reduction.
+#[derive(Clone, Copy)]
+struct ArenaAssoc {
+    /// Original batch row.
+    row: usize,
+    /// Role span in `ArenaInterner::arena`, if present.
+    role: Option<(usize, usize)>,
+    /// Recorded part kind.
+    kind: PartKind,
+    /// Original message ordinal.
+    message: usize,
+    /// Original part ordinal.
+    part: usize,
+    /// Interned text slot id.
+    slot: u32,
+}
+
+/// Evaluates an authorized sensitive field over `source` via exact streaming extraction,
+/// filtering by visibility, role, and part kind BEFORE consulting [`FieldStats`] or matching.
+///
+/// # Errors
+///
+/// Propagates [`CandidateError::History`] on archive/region reads and [`CandidateError::Search`] on
+/// invalid modes, missing statistics, resource refusal, or work interruptions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared exact sensitive evaluator across HistoryRegion and ReopenedHistory"
+)]
+pub(super) fn search_sensitive_rows(
+    source: SensitiveRowSource<'_>,
+    ids: &SpanIds<'_>,
+    visible: Option<&[bool]>,
+    filter: &SearchRequest<'_>,
+    sensitive_field: SensitiveField,
+    mode: Mode<'_>,
+    history_work: &mut HistoryWork,
+    text_work: &mut TextWork,
+) -> Result<Candidates, CandidateError> {
+    let field = filter.field;
+    let mode_kind = mode.kind();
+    let prepared = PreparedMode::prepare(mode, text_work)?;
+
+    let binding = source.binding();
+    let Some(path) = bound_sensitive_path(binding, field) else {
+        return build_candidates(
+            field,
+            mode_kind,
+            0,
+            std::iter::empty::<Winner<'_>>(),
+            text_work,
+        );
+    };
+    let fast_key = path[0].as_bytes();
+    let mut interner = ArenaInterner::new(text_work);
+    let mut assocs: Charged<ArenaAssoc> = Charged::new(text_work, ChargeKind::Scratch);
+    let mut scratch = SensitiveScratch::new(text_work);
+
+    source.for_each_row(fast_key, history_work, |row, meta, val| {
+        if let Some(vis) = visible
+            && !vis[row]
+        {
+            return Ok(());
+        }
+        extract_field_occurrences(
+            meta,
+            val,
+            path,
+            sensitive_field,
+            &mut scratch,
+            text_work,
+            |occ, work| {
+                if !filter.admits_part(occ.kind, occ.role) {
+                    return Ok(true);
+                }
+                let role = occ
+                    .role
+                    .map(|r| interner.intern_role(r, work))
+                    .transpose()?;
+                let slot = interner.intern_text(occ.text, work)?;
+                assocs.push(
+                    ArenaAssoc {
+                        row,
+                        role,
+                        kind: occ.kind,
+                        message: occ.message,
+                        part: occ.part,
+                        slot,
+                    },
+                    work,
+                )?;
+                Ok(true)
+            },
+        )
+    })?;
+    drop(scratch);
+
+    let mut strs: Charged<&str> =
+        Charged::with_capacity(interner.text_spans.len(), text_work, ChargeKind::Scratch)?;
+    for i in 0..interner.text_spans.len() {
+        strs.push(interner.str_at(interner.text_spans[i]), text_work)?;
+    }
+
+    let mut distinct_proxy = DistinctTexts::new(text_work);
+    for s in strs.iter() {
+        distinct_proxy.values.push(*s, text_work)?;
+    }
+    let mut assoc_proxy: Charged<Association<'_>> =
+        Charged::with_capacity(assocs.len(), text_work, ChargeKind::Scratch)?;
+    for a in assocs.iter() {
+        assoc_proxy.push(
+            Association {
+                row: a.row,
+                role: a.role.map(|r| interner.str_at(r)),
+                kind: a.kind,
+                message: a.message,
+                part: a.part,
+                slot: a.slot,
+            },
+            text_work,
+        )?;
+    }
+
+    let winners =
+        evaluate_prepared_distinct(&distinct_proxy, &assoc_proxy, ids, text_work, prepared)?;
+
+    build_candidates(
+        field,
+        mode_kind,
+        winners.len(),
+        winners.iter().map(WinnerRef::as_winner),
+        text_work,
+    )
 }
 
 /// Canonical `trace_id` and `span_id` columns resolved once from a region or archive batch.

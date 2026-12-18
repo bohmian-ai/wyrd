@@ -9,6 +9,76 @@
 use std::ops::Range;
 
 use super::plan::{Kind, Plan, Stop, TextRef};
+use super::work::Refused;
+use crate::vortex::text::SearchError;
+
+/// JSON parse or meter error unifying `HistoryWork` and `TextWork` callers.
+#[derive(Debug)]
+pub(super) enum JsonErr {
+    /// Input is not well-formed JSON matching the expected structural rule.
+    Unsupported,
+    /// `HistoryWork` scratch admission refused container depth growth.
+    Refused(Refused),
+    /// `TextWork` budget, cancellation, or deadline interrupted scanning.
+    Search(SearchError),
+}
+
+impl From<JsonErr> for Stop {
+    /// Maps JSON parse errors onto [`Stop`] for [`JsonMessages`].
+    fn from(err: JsonErr) -> Self {
+        match err {
+            JsonErr::Unsupported | JsonErr::Search(_) => Self::Unsupported,
+            JsonErr::Refused(refused) => Self::Refused(refused),
+        }
+    }
+}
+
+/// Scratch stack and input-byte meter shared between [`JsonMessages`] and sensitive extraction.
+pub(super) trait JsonScratch {
+    /// Pushes one container delimiter (`b'{'` or `b'['`) onto the skip stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Refused`] or [`JsonErr::Search`] on memory refusal.
+    fn push_container(&mut self, byte: u8) -> Result<(), JsonErr>;
+    /// Current skip stack depth.
+    fn stack_len(&self) -> usize;
+    /// Top delimiter at or above `base`, if non-empty above `base`.
+    fn stack_top(&self, base: usize) -> Option<u8>;
+    /// Truncates the skip stack back to `len`.
+    fn truncate_stack(&mut self, len: usize);
+    /// Meters `bytes` of JSON input consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Search`] when work cancellation or deadline fires.
+    fn meter_bytes(&mut self, bytes: usize) -> Result<(), JsonErr>;
+}
+
+impl JsonScratch for Plan {
+    fn push_container(&mut self, byte: u8) -> Result<(), JsonErr> {
+        self.stack
+            .push(&mut self.charge, byte)
+            .map_err(JsonErr::Refused)
+    }
+
+    fn stack_len(&self) -> usize {
+        self.stack.len()
+    }
+
+    fn stack_top(&self, base: usize) -> Option<u8> {
+        self.stack.get(base..).and_then(<[u8]>::last).copied()
+    }
+
+    fn truncate_stack(&mut self, len: usize) {
+        self.stack.truncate(len);
+    }
+
+    #[inline]
+    fn meter_bytes(&mut self, _bytes: usize) -> Result<(), JsonErr> {
+        Ok(())
+    }
+}
 
 /// Key naming a message's role.
 const ROLE: &[u8] = b"role";
@@ -26,7 +96,7 @@ const UNSUPPORTED: Stop = Stop::Unsupported;
 
 /// A position in JSON text with checked single-step reads.
 #[derive(Clone, Copy, Debug)]
-struct Cursor<'s> {
+pub(super) struct Cursor<'s> {
     /// The whole recorded field value; positions index it.
     bytes: &'s [u8],
     /// The next unread byte.
@@ -35,14 +105,28 @@ struct Cursor<'s> {
     end: usize,
 }
 
-impl Cursor<'_> {
+impl<'s> Cursor<'s> {
+    /// Builds a JSON cursor over `bytes[start..end]`.
+    pub(super) const fn new(bytes: &'s [u8], start: usize, end: usize) -> Self {
+        Self {
+            bytes,
+            at: start,
+            end,
+        }
+    }
+
+    /// Whether the cursor has reached `end`.
+    pub(super) const fn is_eof(&self) -> bool {
+        self.at == self.end
+    }
+
     /// The next byte, without consuming it.
-    fn peek(&self) -> Option<u8> {
+    pub(super) fn peek(&self) -> Option<u8> {
         (self.at < self.end).then(|| self.bytes[self.at])
     }
 
     /// Consume and return the next byte.
-    fn bump(&mut self) -> Option<u8> {
+    pub(super) fn bump(&mut self) -> Option<u8> {
         let byte = self.peek()?;
         self.at += 1;
         Some(byte)
@@ -55,12 +139,32 @@ impl Cursor<'_> {
         }
     }
 
+    /// Skip JSON whitespace while metering consumed bytes in bounded chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Search`] if metering observes cancellation or deadline expiration.
+    pub(super) fn ws_metered<S: JsonScratch>(&mut self, scratch: &mut S) -> Result<(), JsonErr> {
+        let mut chunk_start = self.at;
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.at += 1;
+            if self.at - chunk_start >= 4096 {
+                scratch.meter_bytes(self.at - chunk_start)?;
+                chunk_start = self.at;
+            }
+        }
+        if self.at > chunk_start {
+            scratch.meter_bytes(self.at - chunk_start)?;
+        }
+        Ok(())
+    }
+
     /// Consume `byte` or stop as unsupported.
     ///
     /// # Errors
     ///
     /// Returns [`Stop::Unsupported`] when the next byte is not `byte`.
-    fn expect(&mut self, byte: u8) -> Result<(), Stop> {
+    pub(super) fn expect(&mut self, byte: u8) -> Result<(), Stop> {
         if self.bump() == Some(byte) {
             Ok(())
         } else {
@@ -92,6 +196,44 @@ impl Cursor<'_> {
                     self.escape()?;
                 }
                 0..=0x1f => return Err(UNSUPPORTED),
+                _ => {}
+            }
+        }
+    }
+
+    /// Consume a string while metering all consumed bytes (including large skipped strings).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Unsupported`] on malformed string/escape or [`JsonErr::Search`] on work
+    /// interruption.
+    pub(super) fn string_metered<S: JsonScratch>(
+        &mut self,
+        scratch: &mut S,
+    ) -> Result<TextRef, JsonErr> {
+        self.expect(b'"').map_err(|_| JsonErr::Unsupported)?;
+        let mut metered_at = self.at - 1;
+        let start = self.at;
+        let mut escaped = false;
+        loop {
+            if self.at - metered_at >= 4096 {
+                scratch.meter_bytes(self.at - metered_at)?;
+                metered_at = self.at;
+            }
+            match self.bump().ok_or(JsonErr::Unsupported)? {
+                b'"' => {
+                    scratch.meter_bytes(self.at - metered_at)?;
+                    return Ok(TextRef {
+                        start,
+                        end: self.at - 1,
+                        escaped,
+                    });
+                }
+                b'\\' => {
+                    escaped = true;
+                    self.escape().map_err(|_| JsonErr::Unsupported)?;
+                }
+                0..=0x1f => return Err(JsonErr::Unsupported),
                 _ => {}
             }
         }
@@ -141,45 +283,26 @@ impl Cursor<'_> {
         Ok(unit)
     }
 
-    /// Consume one or more decimal digits.
+    /// Consume one or more decimal digits while metering consumed bytes in bounded chunks.
     ///
     /// # Errors
     ///
-    /// Returns [`Stop::Unsupported`] when no decimal digit follows.
-    fn digits(&mut self) -> Result<(), Stop> {
+    /// Returns [`JsonErr::Unsupported`] when no decimal digit follows or [`JsonErr::Search`] on
+    /// interruption.
+    fn digits_metered<S: JsonScratch>(&mut self, scratch: &mut S) -> Result<(), JsonErr> {
         if !matches!(self.peek(), Some(b'0'..=b'9')) {
-            return Err(UNSUPPORTED);
+            return Err(JsonErr::Unsupported);
         }
+        let mut chunk_start = self.at;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
             self.at += 1;
-        }
-        Ok(())
-    }
-
-    /// Consume a number.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Stop::Unsupported`] when the text is not a JSON number.
-    fn number(&mut self) -> Result<(), Stop> {
-        if self.peek() == Some(b'-') {
-            self.at += 1;
-        }
-        if self.peek() == Some(b'0') {
-            self.at += 1;
-        } else {
-            self.digits()?;
-        }
-        if self.peek() == Some(b'.') {
-            self.at += 1;
-            self.digits()?;
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.at += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.at += 1;
+            if self.at - chunk_start >= 4096 {
+                scratch.meter_bytes(self.at - chunk_start)?;
+                chunk_start = self.at;
             }
-            self.digits()?;
+        }
+        if self.at > chunk_start {
+            scratch.meter_bytes(self.at - chunk_start)?;
         }
         Ok(())
     }
@@ -199,50 +322,175 @@ impl Cursor<'_> {
         }
     }
 
-    /// Consume one scalar, or open one container onto `plan.stack`.
-    ///
-    /// Returns whether a container was opened and still needs its contents.
+    /// Consume `byte` while metering 1 byte, or stop as unsupported.
     ///
     /// # Errors
     ///
-    /// Returns [`Stop::Unsupported`] when the value is malformed, and [`Stop::Refused`] when the skip stack cannot be admitted.
-    fn open_value(&mut self, plan: &mut Plan) -> Result<bool, Stop> {
-        match self.peek().ok_or(UNSUPPORTED)? {
-            open @ (b'{' | b'[') => {
-                self.at += 1;
-                self.ws();
-                let close = if open == b'{' { b'}' } else { b']' };
-                if self.peek() == Some(close) {
-                    self.at += 1;
-                    return Ok(false);
-                }
-                plan.stack
-                    .push(&mut plan.charge, open)
-                    .map_err(Stop::Refused)?;
-                if open == b'{' {
-                    self.member()?;
-                }
-                Ok(true)
-            }
-            b'"' => self.string().map(|_| false),
-            b't' => self.literal(b"true").map(|()| false),
-            b'f' => self.literal(b"false").map(|()| false),
-            b'n' => self.literal(b"null").map(|()| false),
-            _ => self.number().map(|()| false),
+    /// Returns [`JsonErr::Unsupported`] if the next byte is not `byte`, or [`JsonErr::Search`] on
+    /// interruption.
+    pub(super) fn expect_metered<S: JsonScratch>(
+        &mut self,
+        scratch: &mut S,
+        byte: u8,
+    ) -> Result<(), JsonErr> {
+        if self.bump() == Some(byte) {
+            scratch.meter_bytes(1)
+        } else {
+            Err(JsonErr::Unsupported)
         }
     }
 
-    /// Consume an object key and its colon, leaving the cursor at the member value.
+    /// Consume `word` while metering `word.len()` bytes.
     ///
     /// # Errors
     ///
-    /// Returns [`Stop::Unsupported`] when the key is not a string or its colon is missing.
-    fn member(&mut self) -> Result<TextRef, Stop> {
-        let key = self.string()?;
-        self.ws();
-        self.expect(b':')?;
-        self.ws();
+    /// Returns [`JsonErr::Unsupported`] if `word` does not match, or [`JsonErr::Search`] on
+    /// interruption.
+    pub(super) fn literal_metered<S: JsonScratch>(
+        &mut self,
+        scratch: &mut S,
+        word: &[u8],
+    ) -> Result<(), JsonErr> {
+        self.literal(word).map_err(|_| JsonErr::Unsupported)?;
+        scratch.meter_bytes(word.len())
+    }
+
+    /// Consume a JSON number while metering its bytes incrementally in bounded chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Unsupported`] if not a number, or [`JsonErr::Search`] on interruption.
+    pub(super) fn number_metered<S: JsonScratch>(
+        &mut self,
+        scratch: &mut S,
+    ) -> Result<(), JsonErr> {
+        if self.peek() == Some(b'-') {
+            self.at += 1;
+            scratch.meter_bytes(1)?;
+        }
+        if self.peek() == Some(b'0') {
+            self.at += 1;
+            scratch.meter_bytes(1)?;
+        } else {
+            self.digits_metered(scratch)?;
+        }
+        if self.peek() == Some(b'.') {
+            self.at += 1;
+            scratch.meter_bytes(1)?;
+            self.digits_metered(scratch)?;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.at += 1;
+            scratch.meter_bytes(1)?;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.at += 1;
+                scratch.meter_bytes(1)?;
+            }
+            self.digits_metered(scratch)?;
+        }
+        Ok(())
+    }
+
+    /// Consume one scalar or open one container using `scratch` (`Plan` or sensitive meter).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Unsupported`] on malformed JSON and [`JsonErr::Refused`] /
+    /// [`JsonErr::Search`] on admission refusal or work interruption.
+    fn open_value_metered<S: JsonScratch>(&mut self, scratch: &mut S) -> Result<bool, JsonErr> {
+        match self.peek().ok_or(JsonErr::Unsupported)? {
+            open @ (b'{' | b'[') => {
+                self.at += 1;
+                scratch.meter_bytes(1)?;
+                self.ws_metered(scratch)?;
+                let close = if open == b'{' { b'}' } else { b']' };
+                if self.peek() == Some(close) {
+                    self.at += 1;
+                    scratch.meter_bytes(1)?;
+                    return Ok(false);
+                }
+                scratch.push_container(open)?;
+                if open == b'{' {
+                    self.member_metered(scratch)?;
+                }
+                Ok(true)
+            }
+            b'"' => self.string_metered(scratch).map(|_| false),
+            b't' => {
+                self.literal(b"true").map_err(|_| JsonErr::Unsupported)?;
+                scratch.meter_bytes(4)?;
+                Ok(false)
+            }
+            b'f' => {
+                self.literal(b"false").map_err(|_| JsonErr::Unsupported)?;
+                scratch.meter_bytes(5)?;
+                Ok(false)
+            }
+            b'n' => {
+                self.literal(b"null").map_err(|_| JsonErr::Unsupported)?;
+                scratch.meter_bytes(4)?;
+                Ok(false)
+            }
+            _ => self.number_metered(scratch).map(|()| false),
+        }
+    }
+
+    /// Consume an object key and its colon with metered input bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Unsupported`] when the key/colon is malformed or [`JsonErr::Search`] on
+    /// interruption.
+    pub(super) fn member_metered<S: JsonScratch>(
+        &mut self,
+        scratch: &mut S,
+    ) -> Result<TextRef, JsonErr> {
+        let key = self.string_metered(scratch)?;
+        self.ws_metered(scratch)?;
+        self.expect(b':').map_err(|_| JsonErr::Unsupported)?;
+        scratch.meter_bytes(1)?;
+        self.ws_metered(scratch)?;
         Ok(key)
+    }
+
+    /// Consume one complete value of any shape, validating and metering it without recursion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JsonErr::Unsupported`] on malformed JSON and [`JsonErr::Refused`] /
+    /// [`JsonErr::Search`] on admission refusal or work interruption.
+    pub(super) fn skip_metered<S: JsonScratch>(&mut self, scratch: &mut S) -> Result<(), JsonErr> {
+        let base = scratch.stack_len();
+        let mut opened = self.open_value_metered(scratch)?;
+        loop {
+            if opened {
+                self.ws_metered(scratch)?;
+                opened = self.open_value_metered(scratch)?;
+                continue;
+            }
+            let Some(top) = scratch.stack_top(base) else {
+                return Ok(());
+            };
+            self.ws_metered(scratch)?;
+            match (top, self.bump().ok_or(JsonErr::Unsupported)?) {
+                (b'{', b',') => {
+                    scratch.meter_bytes(1)?;
+                    self.ws_metered(scratch)?;
+                    self.member_metered(scratch)?;
+                    opened = self.open_value_metered(scratch)?;
+                }
+                (b'[', b',') => {
+                    scratch.meter_bytes(1)?;
+                    self.ws_metered(scratch)?;
+                    opened = self.open_value_metered(scratch)?;
+                }
+                (b'{', b'}') | (b'[', b']') => {
+                    scratch.meter_bytes(1)?;
+                    scratch.truncate_stack(scratch.stack_len() - 1);
+                }
+                _ => return Err(JsonErr::Unsupported),
+            }
+        }
     }
 
     /// Consume one complete value of any shape, validating it without recursion.
@@ -251,32 +499,7 @@ impl Cursor<'_> {
     ///
     /// Returns [`Stop::Unsupported`] when the value is malformed, and [`Stop::Refused`] when the skip stack cannot be admitted.
     fn skip(&mut self, plan: &mut Plan) -> Result<(), Stop> {
-        let base = plan.stack.len();
-        let mut opened = self.open_value(plan)?;
-        loop {
-            if opened {
-                self.ws();
-                opened = self.open_value(plan)?;
-                continue;
-            }
-            let Some(&top) = plan.stack.get(base..).and_then(<[u8]>::last) else {
-                return Ok(());
-            };
-            self.ws();
-            match (top, self.bump().ok_or(UNSUPPORTED)?) {
-                (b'{', b',') => {
-                    self.ws();
-                    self.member()?;
-                    opened = self.open_value(plan)?;
-                }
-                (b'[', b',') => {
-                    self.ws();
-                    opened = self.open_value(plan)?;
-                }
-                (b'{', b'}') | (b'[', b']') => plan.stack.truncate(plan.stack.len() - 1),
-                _ => return Err(UNSUPPORTED),
-            }
-        }
+        self.skip_metered(plan).map_err(Stop::from)
     }
 
     /// Visit each member of the object at the cursor, ending after its closing brace.
@@ -298,7 +521,10 @@ impl Cursor<'_> {
             return Ok(());
         }
         loop {
-            let key = self.member()?;
+            let key = self.string()?;
+            self.ws();
+            self.expect(b':')?;
+            self.ws();
             visit(self, plan, key)?;
             self.ws();
             match self.bump().ok_or(UNSUPPORTED)? {
@@ -351,7 +577,7 @@ impl Cursor<'_> {
     }
 
     /// Whether the string content `text` spells `name` once unescaped.
-    fn spells(&self, text: TextRef, name: &[u8]) -> bool {
+    pub(super) fn spells(&self, text: TextRef, name: &[u8]) -> bool {
         let raw = &self.bytes[text.range()];
         if text.escaped {
             Unescape::new(raw).eq(name.iter().copied())

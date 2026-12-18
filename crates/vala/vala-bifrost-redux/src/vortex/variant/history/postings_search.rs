@@ -11,14 +11,16 @@
 use super::HistoryWork;
 use super::archive::ReopenedHistory;
 use super::archive::UnrelatedColumns;
-use super::binding::LogicalField;
+use super::binding::{LogicalField, SensitiveField};
 use super::format::ReopenedRegion;
 use super::postings::{RegionDirEntry, ReopenedHistoryTextIndex, SlotOccSpan, corrupt_search};
 use super::search::{
-    CandidateBuilder, CandidateError, CandidateMode, Candidates, Field, LiteralMatcher, Mode,
-    PartKind, RankKey, SearchRequest, SlotTable, SpanIds, Winner, build_candidates, invalid_search,
-    pair_hash,
+    CandidateBuilder, CandidateError, CandidateMode, Candidates, EscapeRelease, Field,
+    LiteralMatcher, Mode, PartKind, RankKey, SearchRequest, SensitiveRowSource, SlotTable, SpanIds,
+    Winner, build_candidates, invalid_search, pair_hash, search_ordinary_reopened_exact,
+    search_sensitive_rows,
 };
+use super::sensitive::{as_sensitive_field, extract_direct_slice};
 use crate::vortex::text::{
     ChargeKind, Charged, FieldStats, PreparedText, SearchError, SparseMatches, TextWork, WorkUnit,
 };
@@ -91,6 +93,15 @@ enum ExcerptLocator {
     Canonical {
         /// Logical field inside the canonical row.
         field: LogicalField,
+    },
+    /// Occurrence inside a standalone opted-in sensitive field row, addressed by exact `value` slice.
+    Sensitive {
+        /// Byte offset inside the row's Variant `value` bytes.
+        val_off: u32,
+        /// Byte length inside the row's Variant `value` bytes.
+        val_len: u32,
+        /// Whether the recorded byte slice requires JSON unescaping.
+        escaped: bool,
     },
 }
 
@@ -240,7 +251,6 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
 
         let field = request.field;
         let mode_kind = request.mode.kind();
-        let wanted_field = field.logical_field();
         let filter = SearchRequest {
             field,
             roles: request.roles,
@@ -248,25 +258,141 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
             mode: Mode::Literal(""),
         };
 
+        if let Mode::Literal(pattern) = request.mode {
+            if let Some(sensitive_field) = as_sensitive_field(field) {
+                return search_sensitive_rows(
+                    SensitiveRowSource::Reopened(history),
+                    &ids,
+                    visible,
+                    &filter,
+                    sensitive_field,
+                    Mode::Literal(pattern),
+                    history_work,
+                    text_work,
+                );
+            }
+            return search_literal_fallback(
+                history,
+                &ids,
+                visible,
+                &filter,
+                pattern,
+                history_work,
+                text_work,
+            );
+        }
+
+        if !self.covers_request(field, request.kinds, history.binding())? {
+            if let Some(sensitive_field) = as_sensitive_field(field) {
+                return search_sensitive_rows(
+                    SensitiveRowSource::Reopened(history),
+                    &ids,
+                    visible,
+                    &filter,
+                    sensitive_field,
+                    request.mode,
+                    history_work,
+                    text_work,
+                );
+            }
+            return search_ordinary_reopened_exact(
+                history,
+                &ids,
+                visible,
+                &filter,
+                request.mode,
+                history_work,
+                text_work,
+            );
+        }
+
         let (prepared, stats) = match request.mode {
             Mode::Filter(predicate) => (PreparedText::prepare(predicate, false, text_work)?, None),
             Mode::Rank(predicate, stats) => (
                 PreparedText::prepare(predicate, true, text_work)?,
                 Some(stats),
             ),
-            Mode::Literal(pattern) => {
-                return search_literal_fallback(
-                    history,
-                    &ids,
-                    visible,
-                    &filter,
-                    pattern,
-                    history_work,
+            Mode::Literal(_) => unreachable!("literal mode returned above"),
+        };
+
+        if let Some(sensitive_field) = as_sensitive_field(field) {
+            if !self.has_sensitive() {
+                return build_candidates(
+                    field,
+                    mode_kind,
+                    0,
+                    std::iter::empty::<Winner<'_>>(),
                     text_work,
                 );
             }
-        };
+            let mut winners: Charged<WinnerSlot> = Charged::new(text_work, ChargeKind::Scratch);
+            let mut winner_index = SlotTable::new(text_work);
+            self.for_each_matching_sensitive_occurrence(
+                sensitive_field,
+                visible,
+                &filter,
+                &prepared,
+                stats,
+                text_work,
+                |occ, work| {
+                    work.advance(WorkUnit::Candidates, 1)?;
+                    let (trace_id, span_id) = ids.pair(occ.row)?;
+                    let candidate = WinnerSlot {
+                        trace_id,
+                        span_id,
+                        row: occ.row,
+                        role_base: occ.role_base,
+                        role_count: occ.role_count,
+                        role_id: occ.role_id,
+                        kind: occ.kind,
+                        message: occ.message,
+                        part: occ.part,
+                        text_ordinal: occ.text_ordinal,
+                        is_canonical: occ.is_canonical,
+                        range: occ.range,
+                        score: occ.score,
+                        excerpt: occ.excerpt,
+                    };
+                    let hash = pair_hash(&trace_id, span_id);
+                    let existing = winner_index.find(hash, |id| {
+                        let w = &winners[id as usize];
+                        w.trace_id == trace_id && w.span_id == span_id
+                    });
+                    if let Some(idx) = existing {
+                        if winner_beats(candidate.rank_key(), winners[idx as usize].rank_key()) {
+                            winners[idx as usize] = candidate;
+                        }
+                    } else {
+                        let id = u32::try_from(winners.len())
+                            .map_err(|_| invalid_search("winner count exceeds u32"))?;
+                        winner_index.ensure(
+                            winners.len(),
+                            |existing| {
+                                let w = &winners[existing as usize];
+                                pair_hash(&w.trace_id, w.span_id)
+                            },
+                            work,
+                        )?;
+                        winners.push(candidate, work)?;
+                        winner_index.insert(hash, id);
+                    }
+                    Ok(())
+                },
+            )?;
+            return materialize_winners(
+                self,
+                history,
+                &winners,
+                field,
+                mode_kind,
+                history_work,
+                text_work,
+            );
+        }
 
+        let Some(wanted_field) = field.logical_field() else {
+            unreachable!("sensitive fields handled above");
+        };
         if !history.binding().contains_logical_field(wanted_field) {
             return build_candidates(
                 field,
@@ -428,7 +554,9 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
         text_work: &mut TextWork,
         mut emit: impl FnMut(OccurrenceCandidate, &mut TextWork) -> Result<(), CandidateError>,
     ) -> Result<(), CandidateError> {
-        let wanted_field = request.field.logical_field();
+        let Some(wanted_field) = request.field.logical_field() else {
+            return Ok(());
+        };
         if !history.binding().contains_logical_field(wanted_field) {
             return Ok(());
         }
@@ -578,7 +706,7 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
         let mut eligible = false;
         self.visit_slot_occurrences(dir, span, work, |work, occ| {
             meter_posting_step(work)?;
-            if !kind_matches(request.kinds, occ.kind) {
+            if !kind_matches(request.field, request.kinds, occ.kind) {
                 return Ok(true);
             }
             let interval = self.node_interval(dir, occ.node_id, work)?;
@@ -649,7 +777,7 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
         let mut inner_err: Option<CandidateError> = None;
         self.visit_slot_occurrences(dir, span, text_work, |text_work, occ| {
             meter_posting_step(text_work)?;
-            if !kind_matches(request.kinds, occ.kind) {
+            if !kind_matches(request.field, request.kinds, occ.kind) {
                 return Ok(true);
             }
             let interval = self.node_interval(dir, occ.node_id, text_work)?;
@@ -780,7 +908,7 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
         request: &SearchRequest<'_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
-        if !kind_matches(request.kinds, kind) {
+        if !kind_matches(request.field, request.kinds, kind) {
             return Ok(false);
         }
         if request.roles.is_empty() {
@@ -789,12 +917,156 @@ impl<'a> ReopenedHistoryTextIndex<'a> {
         let role = self.role_str(role_base, role_count, role_id, work)?;
         Ok(role.as_str()?.is_some_and(|r| request.roles.contains(&r)))
     }
+
+    /// Evaluates `prepared` sparsely over opted-in `Section::Sensitive`, gating eligibility by
+    /// `sensitive_field`, visibility, role, and kind BEFORE `FieldStats`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates index/reverse-map corruption, missing `FieldStats`, resource refusal, or work
+    /// interruption errors.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "streams sparse opted-in sensitive matches into winner reduction"
+    )]
+    fn for_each_matching_sensitive_occurrence(
+        &self,
+        sensitive_field: SensitiveField,
+        visible: Option<&[bool]>,
+        request: &SearchRequest<'_>,
+        prepared: &PreparedText,
+        stats: Option<&FieldStats>,
+        text_work: &mut TextWork,
+        mut emit: impl FnMut(OccurrenceCandidate, &mut TextWork) -> Result<(), CandidateError>,
+    ) -> Result<(), CandidateError> {
+        let wanted_field = Field::from_tag(sensitive_field.tag())
+            .ok_or_else(|| corrupt_search("invalid sensitive field tag"))?;
+        let total_roles = self.total_roles()?;
+        let sens_idx = self.open_sensitive_text_index(text_work)?;
+        let sparse: SparseMatches =
+            sens_idx.evaluate_sparse(prepared, stats, true, text_work, |slot, work| {
+                self.sensitive_slot_is_eligible(
+                    total_roles,
+                    slot,
+                    wanted_field,
+                    visible,
+                    request,
+                    work,
+                )
+            })?;
+        for m in sparse.iter() {
+            text_work.record(|p| &mut p.history_slot_expansions, 1);
+            let span = self.sensitive_slot_span(m.slot, text_work)?;
+            let range = m.first_range.as_ref().map(|r| (r.start, r.end));
+            let mut inner_err: Option<CandidateError> = None;
+            self.visit_sensitive_occurrences(span, text_work, |text_work, occ| {
+                meter_posting_step(text_work)?;
+                if occ.field != wanted_field {
+                    return Ok(true);
+                }
+                let row = usize::try_from(occ.row)
+                    .map_err(|_| corrupt_search("sensitive row overflows usize"))?;
+                if row >= self.row_count() {
+                    return Err(corrupt_search("sensitive row out of bounds"));
+                }
+                if let Some(vis) = visible
+                    && !vis[row]
+                {
+                    return Ok(true);
+                }
+                if !self.admits_occ_role_kind(
+                    0,
+                    total_roles,
+                    occ.role_id,
+                    occ.kind,
+                    request,
+                    text_work,
+                )? {
+                    return Ok(true);
+                }
+                text_work.record(|p| &mut p.history_occurrences_expanded, 1);
+                let candidate = OccurrenceCandidate {
+                    row,
+                    role_id: occ.role_id,
+                    role_base: 0,
+                    role_count: total_roles,
+                    kind: occ.kind,
+                    message: occ.message as usize,
+                    part: occ.part_ordinal as usize,
+                    text_ordinal: occ.text_ordinal as usize,
+                    is_canonical: false,
+                    range,
+                    score: m.score,
+                    excerpt: ExcerptLocator::Sensitive {
+                        val_off: occ.val_off,
+                        val_len: occ.val_len,
+                        escaped: occ.escaped,
+                    },
+                };
+                if let Err(err) = emit(candidate, text_work) {
+                    inner_err = Some(err);
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if let Some(err) = inner_err {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` iff standalone sensitive `slot` has at least one visible, field-, kind-,
+    /// and role-eligible occurrence before `FieldStats` lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] on out-of-bounds spans or page CRC32C failure, or
+    /// interruption observed during occurrence metering.
+    fn sensitive_slot_is_eligible(
+        &self,
+        total_roles: u32,
+        slot: u32,
+        wanted_field: Field,
+        visible: Option<&[bool]>,
+        request: &SearchRequest<'_>,
+        work: &mut TextWork,
+    ) -> Result<bool, SearchError> {
+        let span = self.sensitive_slot_span(slot, work)?;
+        let mut eligible = false;
+        self.visit_sensitive_occurrences(span, work, |work, occ| {
+            meter_posting_step(work)?;
+            if occ.field != wanted_field {
+                return Ok(true);
+            }
+            let row = usize::try_from(occ.row)
+                .map_err(|_| corrupt_search("sensitive row overflows usize"))?;
+            if row >= self.row_count() {
+                return Err(corrupt_search("sensitive row out of bounds"));
+            }
+            if let Some(vis) = visible
+                && !vis[row]
+            {
+                return Ok(true);
+            }
+            if !self.admits_occ_role_kind(0, total_roles, occ.role_id, occ.kind, request, work)? {
+                return Ok(true);
+            }
+            eligible = true;
+            Ok(false)
+        })?;
+        Ok(eligible)
+    }
 }
 
-/// Checks whether `kind` matches the caller's optional `kinds` filter (`[]` => `Text` only).
-fn kind_matches(kinds: &[PartKind], kind: PartKind) -> bool {
+/// Checks whether `kind` matches the caller's optional `kinds` filter (`[]` admits `Text` on
+/// ordinary/other fields and both `Text | ToolResponse` on standalone `Field::ToolCallResult`).
+fn kind_matches(field: Field, kinds: &[PartKind], kind: PartKind) -> bool {
     if kinds.is_empty() {
-        kind == PartKind::Text
+        match field {
+            Field::ToolCallResult => matches!(kind, PartKind::Text | PartKind::ToolResponse),
+            _ => kind == PartKind::Text,
+        }
     } else {
         kinds.contains(&kind)
     }
@@ -848,6 +1120,18 @@ fn materialize_winners<'a>(
                 std::str::from_utf8(&canon_buf)
                     .map_err(|_| corrupt_search("canonical excerpt utf8 invalid"))?
             }
+            ExcerptLocator::Sensitive {
+                val_off,
+                val_len,
+                escaped,
+            } => {
+                canon_buf.clear();
+                history.visit_row_attributes(slot.row, history_work, |_meta, val| {
+                    extract_direct_slice(val, val_off, val_len, escaped, &mut canon_buf, text_work)
+                })?;
+                std::str::from_utf8(&canon_buf)
+                    .map_err(|_| corrupt_search("sensitive excerpt utf8 invalid"))?
+            }
         };
         builder.push(
             Winner {
@@ -865,15 +1149,6 @@ fn materialize_winners<'a>(
         )?;
     }
     Ok(builder.finish())
-}
-
-/// Ensures `HistoryWork::release_escapes` runs on exit (including error paths) of literal fallback.
-struct EscapeRelease<'h>(&'h mut HistoryWork);
-
-impl Drop for EscapeRelease<'_> {
-    fn drop(&mut self) {
-        self.0.release_escapes();
-    }
 }
 
 /// Evaluates `Mode::Literal` over `history` occurrences with `visible` gating and exact A2 tie rules,
@@ -896,10 +1171,7 @@ fn search_literal_fallback(
         return Err(invalid_search("literal search pattern must not be empty").into());
     }
     let matcher = LiteralMatcher::build(pattern.as_bytes(), text_work)?;
-    let wanted_field_name = match request.field {
-        Field::Input => "gen_ai.input.messages",
-        Field::Output => "gen_ai.output.messages",
-    };
+    let wanted_field_name = request.field.name();
     let guard = EscapeRelease(history_work);
     let result = {
         let mut winners: Charged<Winner<'_>> = Charged::new(text_work, ChargeKind::Scratch);

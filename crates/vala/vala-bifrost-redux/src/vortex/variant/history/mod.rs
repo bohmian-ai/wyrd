@@ -25,6 +25,8 @@ mod acceptance;
 mod acceptance_fixtures;
 pub mod archive;
 pub mod binding;
+#[cfg(test)]
+mod case6_acceptance;
 mod decode;
 mod encode;
 pub mod format;
@@ -46,6 +48,7 @@ mod search_acceptance;
 mod search_controls;
 #[cfg(test)]
 mod search_tests;
+mod sensitive;
 #[cfg(test)]
 mod tests;
 mod variant;
@@ -59,11 +62,14 @@ use arrow::buffer::NullBuffer;
 use arrow::datatypes::{Fields, SchemaRef};
 
 pub use archive::{EncodedHistory, ReopenedHistory, ReopenedOccurrences, UnrelatedColumns};
-pub use binding::{FieldBinding, HistoryBinding, HistoryShape, LogicalField};
+pub use binding::{
+    FieldBinding, HistoryBinding, HistoryShape, LogicalField, SensitiveField, SensitiveFieldBinding,
+};
 pub use format::{DecodedRegion, RegionOccurrences, RegionSection, ReopenedRegion};
 pub use occurrences::{Occurrence, Occurrences};
 pub use postings::{
-    EncodedHistoryText, HistoryTextRanges, HistoryTextSection, ReopenedHistoryTextIndex,
+    EncodedHistoryText, HistoryTextOptIn, HistoryTextRanges, HistoryTextSection,
+    ReopenedHistoryTextIndex,
 };
 use region::{Row, Store};
 use work::{Charge, TrackedVec};
@@ -252,6 +258,70 @@ impl HistoryRegion {
                 region: 0,
                 detail: "canonical row was not retained",
             })
+    }
+
+    /// Streams each non-null row's `(row_idx, metadata, value)` for rows whose metadata dictionary
+    /// contains at least one key in `fast_keys` (skipping reconstruction on other committed rows).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`search::CandidateError::History`] on region corruption, cancellation, or history
+    /// memory refusal, and propagates [`crate::vortex::text::SearchError`] from `visit`.
+    pub(super) fn for_each_sensitive_row(
+        &self,
+        fast_keys: &[&[u8]],
+        work: &mut HistoryWork,
+        mut visit: impl FnMut(usize, &[u8], &[u8]) -> Result<(), crate::vortex::text::SearchError>,
+    ) -> Result<(), search::CandidateError> {
+        if fast_keys.is_empty() {
+            return Ok(());
+        }
+        work.check_cancelled(0)?;
+        let mut charge = work.charge("history sensitive row read");
+        let mut buf: TrackedVec<u8> = TrackedVec::new();
+        let mut parts = 0_usize;
+        for row in 0..self.rows {
+            if self.nulls.as_ref().is_some_and(|n| !n.is_valid(row)) {
+                continue;
+            }
+            if let Some((sealed, record)) = self.coded(row) {
+                work.check_cancelled(parts)?;
+                let meta = sealed.store.metadata(sealed.number, record)?;
+                if !fast_keys
+                    .iter()
+                    .any(|key| sensitive::meta_contains_key(meta, key))
+                {
+                    continue;
+                }
+                let needed = sealed.store.value_len(sealed.number, record)?;
+                buf.clear();
+                buf.reserve_total(&mut charge, needed)
+                    .map_err(HistoryError::from)?;
+                let mut tick = |count: usize| {
+                    parts += count;
+                    work.check_cancelled(parts)
+                };
+                sealed.store.write_value(
+                    sealed.number,
+                    record,
+                    &mut buf,
+                    &mut charge,
+                    &mut tick,
+                )?;
+                visit(row, meta, &buf)?;
+            } else {
+                work.before_canonical_row(row, parts)?;
+                let (meta, value) = self.canonical(row)?;
+                if !fast_keys
+                    .iter()
+                    .any(|key| sensitive::meta_contains_key(meta, key))
+                {
+                    continue;
+                }
+                visit(row, meta, value)?;
+            }
+        }
+        Ok(())
     }
 
     /// Distinct parts stored across every region.

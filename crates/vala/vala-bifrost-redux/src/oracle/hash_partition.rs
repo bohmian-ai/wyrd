@@ -37,28 +37,71 @@ fn parse_cache_size_bytes(raw: &str) -> Option<u64> {
     }
 }
 
+/// Reads cpu0's first non-instruction cache at `level` in bytes from sysfs,
+/// or `None` when the topology files are unavailable.
+fn host_cache_bytes(level: u32) -> Option<u64> {
+    for index in 0..8 {
+        let dir = format!("/sys/devices/system/cpu/cpu0/cache/index{index}");
+        let Ok(found) = std::fs::read_to_string(format!("{dir}/level")) else {
+            break;
+        };
+        if found.trim().parse::<u32>().ok() != Some(level)
+            || std::fs::read_to_string(format!("{dir}/type"))
+                .is_ok_and(|t| t.trim() == "Instruction")
+        {
+            continue;
+        }
+        if let Ok(size) = std::fs::read_to_string(format!("{dir}/size"))
+            && let Some(bytes) = parse_cache_size_bytes(size.trim())
+            && bytes > 0
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Reads the host CPU's L1 data-cache size in bytes once per process, or
+/// `None` when topology files are unavailable.
+#[must_use]
+pub fn host_l1d_bytes() -> Option<u64> {
+    static L1D_BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *L1D_BYTES.get_or_init(|| host_cache_bytes(1))
+}
+
 /// Reads the host CPU's L2 cache size in bytes once per process, falling back
 /// to [`REFERENCE_L2_BYTES`] (`2 MiB`) when topology files are unavailable.
 #[must_use]
 pub fn host_l2_bytes() -> u64 {
     static L2_BYTES: OnceLock<u64> = OnceLock::new();
-    *L2_BYTES.get_or_init(|| {
-        for index in 0..8 {
-            let dir = format!("/sys/devices/system/cpu/cpu0/cache/index{index}");
-            let Ok(level) = std::fs::read_to_string(format!("{dir}/level")) else {
-                break;
-            };
-            if level.trim().parse::<u32>().ok() != Some(2) {
-                continue;
+    *L2_BYTES.get_or_init(|| host_cache_bytes(2).unwrap_or(REFERENCE_L2_BYTES))
+}
+
+/// Counts CPU indices in a sysfs list such as `"0,2"` or `"0-1"`.
+fn parse_cpu_list_count(raw: &str) -> Option<u32> {
+    let mut total = 0_u32;
+    for part in raw.split(',') {
+        total = total.checked_add(match part.split_once('-') {
+            Some((a, b)) => {
+                let lo: u32 = a.trim().parse().ok()?;
+                let hi: u32 = b.trim().parse().ok()?;
+                hi.checked_sub(lo)?.checked_add(1)?
             }
-            if let Ok(size) = std::fs::read_to_string(format!("{dir}/size"))
-                && let Some(bytes) = parse_cache_size_bytes(size.trim())
-                && bytes > 0
-            {
-                return bytes;
-            }
-        }
-        REFERENCE_L2_BYTES
+            None => 1,
+        })?;
+    }
+    (total > 0).then_some(total)
+}
+
+/// Reads cpu0's SMT sibling count once per process, falling back to `1`.
+#[must_use]
+pub fn host_smt_siblings() -> u32 {
+    static SMT: OnceLock<u32> = OnceLock::new();
+    *SMT.get_or_init(|| {
+        std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list")
+            .ok()
+            .and_then(|s| parse_cpu_list_count(s.trim()))
+            .unwrap_or(1)
     })
 }
 

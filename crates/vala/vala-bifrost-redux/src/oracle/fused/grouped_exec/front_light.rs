@@ -41,6 +41,73 @@ struct CachedWorkerDict {
     claim: (u64, u64),
 }
 
+/// Parked single-key counts a finished worker publishes for its peers.
+type ParkedCodes = crate::oracle::engine::front_light::fold::ParkedCodes;
+
+/// Finished-worker consolidation shared by one execution's [`FrontLight`]
+/// scan workers: how many have yet to publish, and per immutable dictionary
+/// the one single-key part parked for a peer to fold by code.
+///
+/// A worker leaves `remaining` only once its counts are parked under its
+/// dictionary or it is the last worker taking every parked part, so the last
+/// worker sees every part a peer published and each emits once. `parked`
+/// holds capacity for every worker up front and each worker inserts at most
+/// once, so [`Self::step`] never allocates or drops under [`FrontFold`].
+struct FoldSlots {
+    /// Workers that have not yet published.
+    remaining: usize,
+    /// Folded part parked per dictionary, awaiting a peer or the last worker.
+    parked: HashMap<DictIdentity, ParkedCodes>,
+}
+
+/// Lock around [`FoldSlots`], held only for one O(1) [`FoldSlots::step`].
+type FrontFold = std::sync::Mutex<FoldSlots>;
+
+/// What a finishing worker does after one [`FoldSlots::step`].
+enum FoldStep {
+    /// Last worker: every part still parked, to fold if over its own
+    /// dictionary or emit on its own representative otherwise.
+    Last(HashMap<DictIdentity, ParkedCodes>),
+    /// A peer's part over this worker's dictionary, to fold by code.
+    Absorb(ParkedCodes),
+    /// Nothing parked for this dictionary yet: park this worker's part.
+    Park,
+    /// Published, or nothing to publish: this worker is done.
+    Done,
+}
+
+impl FoldSlots {
+    /// Opens consolidation for `workers` scan workers.
+    fn new(workers: usize) -> Self {
+        Self { remaining: workers, parked: HashMap::with_capacity(workers) }
+    }
+
+    /// Takes one O(1) step for a worker counting dictionary `id` (`None`
+    /// when it has no part to publish) holding parked part `own`: the last
+    /// worker takes every parked part; otherwise a part parked over `id` is
+    /// taken to fold, else `own` is parked and the worker leaves.
+    fn step(&mut self, id: Option<DictIdentity>, own: &mut Option<ParkedCodes>) -> FoldStep {
+        if self.remaining <= 1 {
+            self.remaining = 0;
+            return FoldStep::Last(std::mem::take(&mut self.parked));
+        }
+        let Some(id) = id else {
+            self.remaining -= 1;
+            return FoldStep::Done;
+        };
+        if let Some(peer) = self.parked.remove(&id) {
+            return FoldStep::Absorb(peer);
+        }
+        let Some(parked) = own.take() else {
+            return FoldStep::Park;
+        };
+        // `remove` just missed `id`, so `insert` displaces nothing.
+        self.parked.insert(id, parked);
+        self.remaining -= 1;
+        FoldStep::Done
+    }
+}
+
 /// Worker-local output returned from [`run_front_light_scan_worker`].
 struct FrontLightWorkerOutput {
     store: WorkerPartitions,
@@ -197,6 +264,77 @@ impl FrontLightWorkerState<'_> {
         }
         self.part_charge.push(&mut self.local_parts, part_id, source, payload_bytes)?;
         Ok(part_id)
+    }
+
+    /// Folds this finished worker's bound single-key part with peers over the
+    /// same immutable dictionary before [`FrontLight::finish`] flushes what
+    /// stays bound, so each touched code reaches `T1` once across them.
+    ///
+    /// See [`Self::publish_front`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::publish_front`] errors.
+    fn fold_front(&mut self, fold: &FrontFold) -> DataFusionResult<()> {
+        self.publish_front(fold, None)
+    }
+
+    /// Publishes this worker's single-key part, bound or already parked as
+    /// `own`, through `fold`.
+    ///
+    /// Parts fold by code only under the same [`DictIdentity`] (the
+    /// dictionary's canonical identity, never just equal codes), keeping the
+    /// absorbing part's representative. A peer's part parked over this
+    /// dictionary folds in (rebinding `own` first); then this worker parks
+    /// the result and leaves, or as the last worker folds or emits every part
+    /// still parked. A part the pool refuses to park stays bound and flushes
+    /// on finish, as does a fold whose rows would overflow a `u32` counter.
+    /// `fold`'s lock is held only for [`FoldSlots::step`]; folding, parking,
+    /// emitting, and dropping run outside it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] on a poisoned `fold` lock and
+    /// propagates [`FrontLight::park`], [`FrontLight::unpark`],
+    /// [`FrontLight::absorb`], and [`FrontLight::emit_parked`] errors.
+    fn publish_front(
+        &mut self,
+        fold: &FrontFold,
+        mut own: Option<ParkedCodes>,
+    ) -> DataFusionResult<()> {
+        let pid = own.as_ref().map(ParkedCodes::part_id).or_else(|| self.front.bound_part_id());
+        let mut id = pid.and_then(|pid| {
+            let mut dicts = self.dict_cache.values();
+            dicts.find(|c| c.single_part_id == Some(pid)).map(|c| c.dict_slice.identity_key())
+        });
+        loop {
+            let step = fold
+                .lock()
+                .map_err(|_| DataFusionError::Internal("front fold lock poisoned".to_owned()))?
+                .step(id, &mut own);
+            match step {
+                FoldStep::Done => return Ok(()),
+                FoldStep::Park => match self.front.park(&self.shared.pool)? {
+                    Some(parked) => own = Some(parked),
+                    None => id = None,
+                },
+                FoldStep::Absorb(peer) => {
+                    own.take().map_or(Ok(()), |o| self.front.unpark(o))?;
+                    self.front.absorb(peer, &mut self.t1, &mut self.store)?;
+                }
+                FoldStep::Last(parked) => {
+                    own.take().map_or(Ok(()), |o| self.front.unpark(o))?;
+                    for (key, peer) in parked {
+                        if Some(key) == id {
+                            self.front.absorb(peer, &mut self.t1, &mut self.store)?;
+                        } else {
+                            self.front.emit_parked(peer, &mut self.t1, &mut self.store)?;
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// Routes one [`VortexScanBatch`] into [`FrontLight`] or fallback row emission.
@@ -1111,7 +1249,9 @@ fn alloc_worker_engine_scratch(
     })
 }
 
-/// Executes one parallel [`FrontLight`] scan worker over claimed [`Morsel`]s.
+/// Executes one parallel [`FrontLight`] scan worker over claimed [`Morsel`]s,
+/// folding its last single-key part with peers through `fold` (see
+/// [`FrontLightWorkerState::fold_front`]) before flushing.
 ///
 /// The seed and every later claim are consumed by this worker and never
 /// rescheduled. On early error or when the owning execution drops this
@@ -1127,6 +1267,7 @@ async fn run_front_light_scan_worker(
     worker_idx: usize,
     seed: GroupedWorkerSeed,
     shared: Arc<FrontLightScanShared>,
+    fold: Arc<FrontFold>,
 ) -> DataFusionResult<FrontLightWorkerOutput> {
     use crate::oracle::engine::front_light::FrontLight;
     use crate::oracle::engine::t1::T1;
@@ -1192,6 +1333,7 @@ async fn run_front_light_scan_worker(
         .await?;
     worker.scan_counts = scan_counts;
     record_worker_substrate_metrics(&shared, &worker);
+    worker.fold_front(&fold)?;
 
     let FrontLightWorkerState {
         mut t1,
@@ -2054,8 +2196,9 @@ async fn launch_front_light_workers(
     let worker_count = bundle.seeds.len();
     let next_part_id = Arc::clone(&shared_scan.next_part_id);
     let mut scan_join = JoinSet::new();
+    let fold = Arc::new(std::sync::Mutex::new(FoldSlots::new(worker_count)));
     for (worker_idx, seed) in bundle.seeds {
-        scan_join.spawn(run_front_light_scan_worker(worker_idx, seed, Arc::clone(&shared_scan)));
+        scan_join.spawn(run_front_light_scan_worker(worker_idx, seed, Arc::clone(&shared_scan), Arc::clone(&fold)));
     }
     let (stores, parts, null_rows) = join_front_light_scan_workers(scan_join, scan_cancel, worker_count).await?;
     drop((shared_scan, bundle.reservation));

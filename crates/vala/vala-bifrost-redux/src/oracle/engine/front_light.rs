@@ -9,8 +9,10 @@
 //! - Multi-key windows admit `(product <= 1 << 20 && 2 * product <= rows)`
 //!   and latch a permanent decline if converted density fails retention
 //!   (`24 * touched > 10 * counted_rows`).
-//! - Changing dictionary part or key dictionary identity flushes and clears
-//!   all touched counters before binding the next part.
+//! - Admitting another dictionary part flushes and clears all touched
+//!   counters before binding it; a finished single-key part can instead be
+//!   parked ([`FrontLight::park`]) and folded by code into a peer over the
+//!   same dictionary ([`FrontLight::absorb`]).
 
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
@@ -453,72 +455,13 @@ pub(crate) struct FrontPlan {
     pub(crate) cancel: Option<CancellationToken>,
 }
 
-/// Parses a sysfs cache size string (`"64K"`, `"2M"`, or plain bytes).
-fn parse_sysfs_cache_size(raw: &str) -> Option<usize> {
-    let split = raw
-        .trim_end_matches(|c: char| c.is_ascii_alphabetic())
-        .len();
-    let (num, unit) = raw.split_at(split);
-    let n: usize = num.parse().ok()?;
-    match unit {
-        "K" | "k" => n.checked_shl(10),
-        "M" | "m" => n.checked_shl(20),
-        "" => Some(n),
-        _ => None,
-    }
-}
-
-/// Counts CPU indices in a sysfs list such as `"0,2"` or `"0-1"`.
-fn parse_cpu_list_count(raw: &str) -> Option<u32> {
-    let mut total = 0_u32;
-    for part in raw.split(',') {
-        total = total.checked_add(match part.split_once('-') {
-            Some((a, b)) => {
-                let lo: u32 = a.trim().parse().ok()?;
-                let hi: u32 = b.trim().parse().ok()?;
-                hi.checked_sub(lo)?.checked_add(1)?
-            }
-            None => 1,
-        })?;
-    }
-    (total > 0).then_some(total)
-}
-
-/// Reads host L1 data-cache size and SMT sibling count once from sysfs,
-/// falling back to the reference `(64 KiB, 1)` when unavailable.
+/// Returns the host L1 data-cache size and SMT sibling count, falling back
+/// to the reference `(64 KiB, 1)` when unavailable.
 fn host_l1d_and_smt() -> (usize, u32) {
-    static L1D_SMT: OnceLock<(usize, u32)> = OnceLock::new();
-    *L1D_SMT.get_or_init(|| {
-        let mut l1d = LIGHT_REF_L1_SHARE_BYTES;
-        for idx in 0..8 {
-            let dir = format!("/sys/devices/system/cpu/cpu0/cache/index{idx}");
-            let Ok(level) = std::fs::read_to_string(format!("{dir}/level")) else {
-                break;
-            };
-            if level.trim().parse::<u32>().ok() != Some(1) {
-                continue;
-            }
-            let Ok(kind) = std::fs::read_to_string(format!("{dir}/type")) else {
-                continue;
-            };
-            if kind.trim() != "Data" {
-                continue;
-            }
-            if let Ok(size) = std::fs::read_to_string(format!("{dir}/size"))
-                && let Some(bytes) = parse_sysfs_cache_size(size.trim())
-                && bytes > 0
-            {
-                l1d = bytes;
-                break;
-            }
-        }
-        let smt =
-            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list")
-                .ok()
-                .and_then(|s| parse_cpu_list_count(s.trim()))
-                .unwrap_or(1);
-        (l1d, smt)
-    })
+    let l1d = crate::oracle::hash_partition::host_l1d_bytes()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(LIGHT_REF_L1_SHARE_BYTES);
+    (l1d, crate::oracle::hash_partition::host_smt_siblings())
 }
 
 /// Detects host [`MachineFacts`] (`l2_share_bytes = max(l2 / smt, 64 KiB)`,
@@ -1007,7 +950,7 @@ pub(crate) struct FrontLight<'a> {
     clean_cnt_words: usize,
     /// Permanently latched when multi-key estimate or retention fails.
     declined: bool,
-    /// Currently bound dictionary part waiting to flush on change or `finish`.
+    /// Bound dictionary part, flushed on rebind, `u32` overflow, growth, or `finish`.
     bound: Option<BoundPart>,
 }
 
@@ -1061,9 +1004,11 @@ impl<'a> FrontLight<'a> {
         self.bound.as_mut().map(|b| &mut b.counted_rows)
     }
 
-    /// Consumes one code window, either accumulating it in `storage` (returning
-    /// [`FrontDecision::Consumed`]) or flushing any prior part and declining
-    /// (`FrontDecision::Declined`) without emitting the incoming rows.
+    /// Consumes one code window, accumulating it in `storage`
+    /// ([`FrontDecision::Consumed`]) or declining it without emitting its rows
+    /// ([`FrontDecision::Declined`]). The bound part flushes only on `u32` row
+    /// overflow or when another part binds; a declined or empty window leaves
+    /// it bound, so a resumed dictionary emits each touched code once.
     ///
     /// # Errors
     ///
@@ -1078,19 +1023,19 @@ impl<'a> FrontLight<'a> {
     ) -> DataFusionResult<FrontDecision> {
         check_cancel_opt(self.plan.cancel.as_ref())?;
         self.validate_window(&window)?;
-        if let Some(bound) = self.bound.as_ref() {
-            if bound.matches(&window)
-                && u32::try_from(bound.counted_rows.saturating_add(window.window_rows)).is_ok()
-            {
+        if let Some(bound) = self.bound.as_ref()
+            && bound.matches(&window)
+        {
+            if u32::try_from(bound.counted_rows.saturating_add(window.window_rows)).is_ok() {
                 return self.accumulate_bound(&window, producer, sink);
             }
             self.flush_bound(producer, sink)?;
         }
-
-        if self.declined || window.window_rows == 0 {
+        if self.declined || window.window_rows == 0 || !self.admit_new_part(&window) {
             return Ok(FrontDecision::Declined);
         }
-        if !self.admit_new_part(&window) {
+        self.flush_bound(producer, sink)?;
+        if self.declined {
             return Ok(FrontDecision::Declined);
         }
         self.bind_part(&window)?;
@@ -1235,11 +1180,9 @@ impl<'a> FrontLight<'a> {
     /// after admission.
     fn bind_part(&mut self, window: &CodeWindow<'_>) -> DataFusionResult<()> {
         let nkeys = window.keys.len();
-        let Some((product, strides)) = compute_product_and_strides(window.keys) else {
-            return Err(DataFusionError::Internal(
-                "product overflow after admission check".to_owned(),
-            ));
-        };
+        let (product, strides) = compute_product_and_strides(window.keys).ok_or_else(|| {
+            DataFusionError::Internal("product overflow after admission check".to_owned())
+        })?;
         let four_way = nkeys == 1
             && self
                 .plan
@@ -1319,8 +1262,8 @@ impl<'a> FrontLight<'a> {
         Ok(FrontDecision::Consumed)
     }
 
-    /// Flushes the currently bound part into `producer`, clearing every touched
-    /// `cnt` word so `storage[0..clean_cnt_words]` remains zeroed.
+    /// Flushes the bound part into `producer`, re-zeroing `storage[..clean_cnt_words]`;
+    /// a multi-key part that failed retention latches `declined`.
     ///
     /// # Errors
     ///
@@ -1335,8 +1278,10 @@ impl<'a> FrontLight<'a> {
         let Some(bound) = self.bound.take() else {
             return Ok(());
         };
-        if bound.nkeys == 1 {
-            flush_single_key(self.storage.words(), &self.plan, &bound, producer, sink)?;
+        if let Some(key) = bound.keys[0].as_ref().filter(|_| bound.nkeys == 1) {
+            let part = (key, bound.part_id, bound.null_count);
+            let counts = SingleCounts::Bound(self.storage.words(), &bound);
+            flush_single_key(&self.plan, counts, part, producer, sink)?;
         } else {
             let retain_ok =
                 flush_multi_key(self.storage.words(), &self.plan, &bound, producer, sink)?;
@@ -1745,7 +1690,8 @@ fn emit_multi_null_row<S: BlockSink>(
     target.producer.push(rec_slice, target.sink)
 }
 
-/// Flushes a 1-key bound part (4-way, dense, or sparse) plus any `null_count`.
+/// Flushes 1-key `counts` (a bound part's 4-way, dense, or sparse counters,
+/// or parked pairs) of `(key, part_id, null_count)` plus any `null_count`.
 ///
 /// A [`FrontPlan::is_compact_counted`] plan writes each counted code as one
 /// `[fp_lo, fp_hi, count, rep]` record through a [`CompactCountWriter`], so no
@@ -1758,18 +1704,14 @@ fn emit_multi_null_row<S: BlockSink>(
 /// Returns [`DataFusionError`] on cancellation, unexpected `NULL`, missing
 /// fingerprint, or `T1` push failure.
 fn flush_single_key(
-    storage: &mut [u64],
     plan: &FrontPlan,
-    bound: &BoundPart,
+    mut counts: SingleCounts<'_>,
+    (key, part_id, mut null_count): (&RetainedKeyDict, u32, u64),
     producer: &mut T1<'_>,
     sink: &mut impl BlockSink,
 ) -> DataFusionResult<()> {
-    let Some(bound_key) = bound.keys[0].as_ref() else {
-        return Ok(());
-    };
-    let (cancel, part_id) = (plan.cancel.as_ref(), bound.part_id);
-    let identity = SingleCodeIdentity::new(bound_key);
-    let mut null_count = bound.null_count;
+    let cancel = plan.cancel.as_ref();
+    let identity = SingleCodeIdentity::new(key);
     if plan.is_compact_counted() {
         let mut target = CompactCountTarget {
             writer: CompactCountWriter::open(producer),
@@ -1779,7 +1721,7 @@ fn flush_single_key(
             part_id,
             null_count,
         };
-        walk_single_counts(storage, plan, bound, &identity, &mut target)?;
+        walk_single_counts(&mut counts, plan, &identity, &mut target)?;
         null_count = target.null_count;
     } else {
         let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
@@ -1794,7 +1736,7 @@ fn flush_single_key(
             part_id,
             null_count,
         };
-        walk_single_counts(storage, plan, bound, &identity, &mut target)?;
+        walk_single_counts(&mut counts, plan, &identity, &mut target)?;
         null_count = target.null_count;
     }
     if null_count == 0 {
@@ -1815,29 +1757,55 @@ fn flush_single_key(
     emit_single_null_record(null_count, &mut target)
 }
 
-/// Visits every counted code of a 1-key bound part as `emit.emit(code,
-/// count)`, zeroing each visited counter, on the 4-way, dense, or sparse walk
-/// the part and its touched density select; each walk shows `emit` the code
-/// [`LIGHT_PF`] positions ahead through [`SingleCountTarget::ahead`].
+/// Single-key counts a flush walks.
+enum SingleCounts<'s> {
+    /// A bound part's counters, zeroed as they are visited.
+    Bound(&'s mut [u64], &'s BoundPart),
+    /// `[code, count]` pairs moved off a part by [`FrontLight::park`].
+    Parked(&'s [[u32; 2]]),
+}
+
+/// Visits every counted code of `counts` as `emit.emit(code, count)`: parked
+/// pairs in order, or a bound part's counters (zeroing each) on the 4-way,
+/// dense, or sparse walk the part and its touched density select; each walk
+/// shows `emit` the code [`LIGHT_PF`] positions ahead through
+/// [`SingleCountTarget::ahead`].
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError`] on cancellation or code overflow, and
 /// propagates the first `emit` error.
 fn walk_single_counts(
-    storage: &mut [u64],
+    counts: &mut SingleCounts<'_>,
     plan: &FrontPlan,
-    bound: &BoundPart,
     identity: &SingleCodeIdentity<'_>,
     emit: &mut impl SingleCountTarget,
 ) -> DataFusionResult<()> {
     let cancel = plan.cancel.as_ref();
-    if bound.four_way {
-        flush_single_four_way(storage, identity, cancel, emit)
-    } else if plan.cost.dense_on_flush(bound.touched_len, bound.product) {
-        flush_single_dense(storage, identity, cancel, emit)
-    } else {
-        flush_single_sparse(storage, bound, identity, cancel, emit)
+    match counts {
+        SingleCounts::Parked(pairs) => {
+            for (i, &[code, count]) in pairs.iter().enumerate() {
+                if i & (CANCEL_POLL_INTERVAL - 1) == 0 && i > 0 {
+                    check_cancel_opt(cancel)?;
+                }
+                if let Some(&[ahead, _]) = pairs.get(i + LIGHT_PF) {
+                    emit.ahead(ahead as usize);
+                }
+                emit.emit(code, u64::from(count))?;
+            }
+            Ok(())
+        }
+        SingleCounts::Bound(storage, bound) if bound.four_way => {
+            flush_single_four_way(storage, identity, cancel, emit)
+        }
+        SingleCounts::Bound(storage, bound)
+            if plan.cost.dense_on_flush(bound.touched_len, bound.product) =>
+        {
+            flush_single_dense(storage, identity, cancel, emit)
+        }
+        SingleCounts::Bound(storage, bound) => {
+            flush_single_sparse(storage, bound, identity, cancel, emit)
+        }
     }
 }
 
@@ -2494,6 +2462,9 @@ fn write_min_code_null(desc: &RecordDesc, rec: &mut [u64], slot_opt: Option<usiz
         rec[desc.slots[slot_idx].offset] = MINCODE_NONE;
     }
 }
+
+#[path = "front_light_fold.rs"]
+pub(crate) mod fold;
 
 #[cfg(test)]
 #[path = "front_light_tests.rs"]

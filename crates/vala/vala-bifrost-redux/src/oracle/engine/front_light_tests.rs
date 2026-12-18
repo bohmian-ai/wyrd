@@ -2137,3 +2137,268 @@ fn multi_key_held_home_lookahead_emits_every_tuple() -> Result<(), DataFusionErr
     }
     Ok(())
 }
+
+/// Opens a declared-bypass `T1` (`pbits = 3`) and `BlockStore`, so every
+/// record [`FrontLight`] emits lands in the store unmerged and
+/// [`BlockStore::total_records`] counts emissions.
+///
+/// # Panics
+///
+/// Panics if `T1` or the store cannot open.
+fn open_bypass_t1_and_store<'a>(
+    buf: &'a mut [u64],
+    desc: &'a RecordDesc,
+    pool: &Arc<dyn MemoryPool>,
+) -> (T1<'a>, BlockStore) {
+    let policy = T1BypassPolicy {
+        declared_bypass: true,
+        ..T1BypassPolicy::default()
+    };
+    let t1_plan = T1Plan {
+        machine: MachineFacts::reference(),
+        pinned_partition_bits: Some(3),
+        policy,
+        ..T1Plan::default()
+    };
+    let t1 = T1::try_open(buf, desc, t1_plan).expect("t1");
+    let store =
+        BlockStore::new(8, desc.words, TrackedReservation::new("fl_test", pool)).expect("store");
+    (t1, store)
+}
+
+/// Builds a contiguous single-key window over every row of `kw`.
+fn whole_window<'a>(part_id: u32, claim_rows: u64, kw: &'a CodeKeyWindow<'a>) -> CodeWindow<'a> {
+    let rows = kw.codes.len();
+    CodeWindow {
+        part_id,
+        claim_rows,
+        window_rows: rows as u64,
+        bounds: 0..rows,
+        selection: None,
+        keys: std::slice::from_ref(kw),
+    }
+}
+
+/// Declined and empty windows between compatible windows of one dictionary
+/// leave its part bound, so the resumed part keeps counting and each touched
+/// code reaches `T1` once when another dictionary (the same values in reverse
+/// code order) binds. The reordered codes count under their own part and meet
+/// the original codes only by fingerprint.
+///
+/// # Panics
+///
+/// Panics if a window is not consumed or declined as expected, a declined
+/// window changes the bound rows, a code is emitted twice, or the folded
+/// groups differ.
+#[test]
+fn declined_windows_keep_bound_dictionary_and_codes_stay_per_dictionary() {
+    use FrontDecision::{Consumed, Declined};
+
+    let (desc, plan) = single_str_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut t1_buf = vec![0_u64; 8_192];
+    let (mut t1, mut store) = open_bypass_t1_and_store(&mut t1_buf, &desc, &pool);
+    let mut storage = vec![0_u64; 2_048];
+    let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
+    let fps = make_fps(16, 10);
+    let reversed: Arc<[[u64; 2]]> = fps.iter().rev().copied().collect();
+    let (big_fps, valids) = (make_fps(120, 11), [true, false, true]);
+    let shared_a = valid_kw(&[2, 5, 5], 16, 1, &fps);
+    let masked_a = CodeKeyWindow {
+        validity: TileValidity::Mask(&valids),
+        ..valid_kw(&[5, 9, 5], 16, 1, &fps)
+    };
+    let declined = valid_kw(&[3; 30], 120, 2, &big_fps);
+    let empty = valid_kw(&[], 16, 4, &fps);
+    let reordered = valid_kw(&[2, 13, 13], 16, 3, &reversed);
+    // Steps 1-2 decline without flushing A, step 3 resumes A, step 4 rebinds.
+    let steps = [
+        (whole_window(0, 16, &shared_a), Consumed, Some(3)),
+        (whole_window(1, 30, &declined), Declined, Some(3)),
+        (whole_window(4, 16, &empty), Declined, Some(3)),
+        (whole_window(0, 16, &masked_a), Consumed, Some(5)),
+        (whole_window(2, 16, &reordered), Consumed, Some(3)),
+    ];
+    for (step, (window, decision, bound_rows)) in steps.into_iter().enumerate() {
+        let got = fl.consume(window, &mut t1, &mut store).expect("consume");
+        assert_eq!(got, decision, "step {step}");
+        assert_eq!(
+            fl.bound_counted_rows_mut().copied(),
+            bound_rows,
+            "step {step}"
+        );
+    }
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+    // A emits codes 2 and 5 and its NULL once; the reordered part emits 2 and 13.
+    assert_eq!(store.total_records(), 5, "no code is flushed twice");
+
+    // Reordered code 13 is A's value 2; reordered code 2 is A's value 13.
+    let rec = |c: usize, n: u64, rep| ([fps[c][0], fps[c][1], 0], (n, rep));
+    let expected = BTreeMap::from([
+        rec(2, 3, CodeRepresentative::new(0, 2)),
+        rec(5, 4, CodeRepresentative::new(0, 5)),
+        rec(13, 1, CodeRepresentative::new(2, 2)),
+    ]);
+    let mut out = fold_single_partition(&desc, &store, &pool);
+    assert_eq!(
+        out.remove(&[0, 0, 1]).map(|x| x.0),
+        Some(1),
+        "masked row is NULL"
+    );
+    assert_eq!(out, expected, "declined rows are left to the caller");
+}
+
+/// A `u32` row overflow flushes and rebinds the same dictionary, and 4-way,
+/// sparse 1-way with a NULL row, and dense 1-way parts flush exact counts on
+/// each part's representative across layout transitions.
+///
+/// # Panics
+///
+/// Panics if a window is not consumed, the overflow does not rebind with
+/// only the new rows, or the folded groups differ.
+#[test]
+fn overflow_and_layout_transitions_keep_exact_counts() {
+    let (desc, plan) = single_str_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut t1_buf = vec![0_u64; 16_384];
+    let (mut t1, mut store) = open_t1_and_store(&mut t1_buf, &desc, &pool);
+    let mut storage = vec![0_u64; 4_096];
+    let mut fl = FrontLight::try_open(&mut storage, plan).expect("open");
+    let (fps_a, fps_b, fps_c) = (make_fps(64, 21), make_fps(3_000, 22), make_fps(30, 23));
+    let a1_codes: Vec<u32> = (0..64).chain([7]).collect();
+    let c_codes: Vec<u32> = (0..30).collect();
+    let valids = [true, true, false];
+    // (kw, part, claim): A four-way, B one-way sparse with a NULL, C one-way dense.
+    let a1 = valid_kw(&a1_codes, 64, 1, &fps_a);
+    let a2 = valid_kw(&[7, 7], 64, 1, &fps_a);
+    let b = CodeKeyWindow {
+        validity: TileValidity::Mask(&valids),
+        ..valid_kw(&[7, 2_999, 0], 3_000, 2, &fps_b)
+    };
+    let c = valid_kw(&c_codes, 30, 3, &fps_c);
+    assert_eq!(
+        fl.consume(whole_window(0, 256, &a1), &mut t1, &mut store)
+            .expect("a1"),
+        FrontDecision::Consumed
+    );
+    *fl.bound_counted_rows_mut().expect("A bound") = u64::from(u32::MAX) - 1;
+    assert_eq!(
+        fl.consume(whole_window(0, 256, &a2), &mut t1, &mut store)
+            .expect("a2"),
+        FrontDecision::Consumed
+    );
+    assert_eq!(
+        fl.bound_counted_rows_mut().copied(),
+        Some(2),
+        "u32 overflow flushes and rebinds A"
+    );
+    assert_eq!(
+        fl.consume(whole_window(1, 1_000, &b), &mut t1, &mut store)
+            .expect("b"),
+        FrontDecision::Consumed
+    );
+    assert_eq!(
+        fl.consume(whole_window(2, 60, &c), &mut t1, &mut store)
+            .expect("c"),
+        FrontDecision::Consumed
+    );
+    fl.finish(&mut t1, &mut store).expect("finish fl");
+    t1.finish(&mut store).expect("finish t1");
+
+    let mut expected = BTreeMap::new();
+    for (fps, part, codes) in [(&fps_a, 0, 0..64_u32), (&fps_c, 2, 0..30)] {
+        for code in codes {
+            let fp = fps[code as usize];
+            expected.insert([fp[0], fp[1], 0], (1, CodeRepresentative::new(part, code)));
+        }
+    }
+    expected.insert(
+        [fps_a[7][0], fps_a[7][1], 0],
+        (4, CodeRepresentative::new(0, 7)),
+    );
+    for code in [7_u32, 2_999] {
+        let fp = fps_b[code as usize];
+        expected.insert([fp[0], fp[1], 0], (1, CodeRepresentative::new(1, code)));
+    }
+    let mut out = fold_single_partition(&desc, &store, &pool);
+    assert_eq!(
+        out.remove(&[0, 0, 1]).map(|x| x.0),
+        Some(1),
+        "B's masked row is NULL"
+    );
+    assert_eq!(out, expected);
+}
+
+/// Parked counts fold by code only into a part over the same dictionary: two
+/// parts over one dictionary emit each touched code once on the absorbing
+/// part, while a distinct dictionary (other values under the same codes) and
+/// a reordered one (the same values under reversed codes) emit on their own
+/// parts, as does a fold that would overflow the `u32` counter. Parking
+/// charges the pool exactly one `[code, count]` per touched code.
+///
+/// # Panics
+///
+/// Panics if a window is not consumed, a part does not park, the pool charge
+/// differs, a fold changes the absorbing part's rows unexpectedly, a code is
+/// emitted more than once, or the folded groups differ.
+#[test]
+fn parked_parts_fold_by_code_only_within_one_dictionary() {
+    let (desc, plan) = single_str_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut t1_buf = vec![0_u64; 8_192];
+    let (mut t1, mut store) = open_bypass_t1_and_store(&mut t1_buf, &desc, &pool);
+    let (fps, other) = (make_fps(16, 30), make_fps(16, 31));
+    let reversed: Arc<[[u64; 2]]> = fps.iter().rev().copied().collect();
+    // Parts 0, 1, and 4 share dictionary 1; 2 is distinct, 3 is reordered.
+    let kws = [
+        valid_kw(&[2, 5, 5], 16, 1, &fps),
+        valid_kw(&[5, 9], 16, 1, &fps),
+        valid_kw(&[2, 5], 16, 2, &other),
+        valid_kw(&[13, 2], 16, 3, &reversed),
+        valid_kw(&[9], 16, 1, &fps),
+    ];
+    let mut bufs = vec![vec![0_u64; 2_048]; kws.len()];
+    let mut fls = Vec::new();
+    for ((buf, kw), part) in bufs.iter_mut().zip(&kws).zip(0_u32..) {
+        let mut fl = FrontLight::try_open(buf, plan.clone()).expect("open");
+        let got = fl.consume(whole_window(part, 16, kw), &mut t1, &mut store);
+        assert_eq!(got.expect("consume"), FrontDecision::Consumed);
+        fls.push(fl);
+    }
+    let before = pool.reserved();
+    let [a, d, r, over] = [0, 2, 3, 4].map(|i| fls[i].park(&pool).expect("park").expect("parked"));
+    assert_eq!(
+        pool.reserved() - before,
+        7 * 8,
+        "one [code, count] per touched code"
+    );
+    assert_eq!(fls[0].bound_part_id(), None, "parking unbinds the part");
+    let w1 = &mut fls[1];
+    w1.absorb(a, &mut t1, &mut store).expect("fold A");
+    assert_eq!(w1.bound_counted_rows_mut().copied(), Some(5), "A folds");
+    for parked in [d, r] {
+        w1.absorb(parked, &mut t1, &mut store).expect("emit");
+    }
+    *w1.bound_counted_rows_mut().expect("bound") = u64::from(u32::MAX);
+    w1.absorb(over, &mut t1, &mut store).expect("emit overflow");
+    assert_eq!(w1.bound_part_id(), Some(1), "only A folded into part 1");
+    for fl in fls {
+        fl.finish(&mut t1, &mut store).expect("finish fl");
+    }
+    t1.finish(&mut store).expect("finish t1");
+    // Part 1 emits 2, 5, 9 once; D, R, and the overflow part emit their own.
+    assert_eq!(store.total_records(), 3 + 2 + 2 + 1);
+    let rec = |fp: [u64; 2], n: u64, part, code| {
+        ([fp[0], fp[1], 0], (n, CodeRepresentative::new(part, code)))
+    };
+    let expected = BTreeMap::from([
+        rec(fps[2], 2, 1, 2),
+        rec(fps[5], 3, 1, 5),
+        rec(fps[9], 2, 1, 9),
+        rec(fps[13], 1, 3, 2),
+        rec(other[2], 1, 2, 2),
+        rec(other[5], 1, 2, 5),
+    ]);
+    assert_eq!(fold_single_partition(&desc, &store, &pool), expected);
+}

@@ -186,3 +186,113 @@ fn plan_front_light_t1_budget_scales_partitions_for_large_inputs() -> datafusion
     assert!(t1_words > 65_536);
     Ok(())
 }
+
+/// Representative part, counted rows, and code-sorted `[code, count]` pairs
+/// of one parked or bound single-key `FrontLight` part.
+type FoldSummary = (u32, u64, Vec<[u32; 2]>);
+
+/// Summarizes `parked` as a [`FoldSummary`].
+fn fold_summary(parked: &crate::oracle::engine::front_light::fold::ParkedCodes) -> FoldSummary {
+    let (rows, counts) = parked.counts();
+    let mut counts = counts.to_vec();
+    counts.sort_unstable();
+    (parked.part_id(), rows, counts)
+}
+
+/// Runs three `FrontLight` workers sharing one fold: workers `0` and `1`
+/// claim overlapping code ranges (`0..512`, `256..768`, 4 rows per code) of
+/// one 1,024-entry dictionary as parts `0` and `1`, worker `2` codes `0..100`
+/// of a second dictionary with the same values as part `2`. Worker `late`, if
+/// any, parks its part before any peer publishes and publishes it on its
+/// turn; workers publish in `order`. Returns the parts parked just before the
+/// last worker publishes plus the part it still binds afterwards (sorted by
+/// representative), and each worker's `T1` record count once all finish.
+///
+/// # Panics
+///
+/// Panics if a claim does not route to `FrontLight` as the expected part, a
+/// park, publish, emit, or finish fails, or the pool keeps a charge after
+/// every worker drops.
+fn fl_fold_workers(order: [usize; 3], late: Option<usize>) -> (Vec<FoldSummary>, Vec<usize>) {
+    use crate::oracle::engine::t1::{T1, T1Plan};
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (spec, lay, shared) =
+        make_fl_worker_test_shared(vec![DictGroupAggKind::CountStar], true, &pool);
+    let dict: Vec<_> = (0..1_024).map(|i| format!("v{i}")).collect();
+    let values = || VarBinViewArray::from_iter_str(dict.iter().map(String::as_str)).into_array();
+    let (a, d) = (values(), values());
+    let claims = [(&a, 0, 512), (&a, 256, 512), (&d, 0, 100)];
+    let mut bufs = vec![(vec![0_u64; 4_096], vec![0_u64; 1_024]); 3];
+    let mut workers = Vec::new();
+    for ((t1_buf, fl_buf), (vals, base, span)) in bufs.iter_mut().zip(claims) {
+        let t1 = T1::try_open(t1_buf, &lay.desc, T1Plan::default()).expect("t1");
+        let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, fl_buf);
+        let codes = PrimitiveArray::from_iter((0..2_048_u32).map(|i| base + i % span));
+        let ok = w.try_consume_single_dict_leaf(vals, codes.into_array(), &[Validity::AllValid]);
+        assert!(ok.expect("claim"));
+        let part = u32::try_from(workers.len()).ok();
+        assert_eq!(w.front.bound_part_id(), part, "claim routes to FrontLight");
+        workers.push(w);
+    }
+    let fold = std::sync::Mutex::new(super::FoldSlots::new(workers.len()));
+    let mut own = late.map(|i| workers[i].front.park(&pool).expect("park").expect("parked"));
+    let mut parts = Vec::new();
+    for (turn, idx) in order.into_iter().enumerate() {
+        if turn == 2 {
+            parts.extend(fold.lock().expect("fold").parked.values().map(fold_summary));
+        }
+        let mine = own.take_if(|_| Some(idx) == late);
+        workers[idx].publish_front(&fold, mine).expect("publish");
+    }
+    let last = &mut workers[order[2]];
+    if let Some(parked) = last.front.park(&pool).expect("park") {
+        parts.push(fold_summary(&parked));
+        last.front.emit_parked(parked, &mut last.t1, &mut last.store).expect("emit");
+    }
+    parts.sort_unstable_by_key(|p| p.0);
+    let records = workers
+        .into_iter()
+        .map(|w| {
+            let super::FrontLightWorkerState { front, mut t1, mut store, .. } = w;
+            front.finish(&mut t1, &mut store).expect("fl finish");
+            t1.finish(&mut store).expect("t1 finish");
+            store.total_records()
+        })
+        .collect();
+    drop((fold, shared));
+    assert_eq!(pool.reserved(), 0, "parked counts release their charge");
+    (parts, records)
+}
+
+/// Finished workers over one dictionary fold by code before emitting, under
+/// either finish order and when a worker publishes its parked part late
+/// (after its peers, or after a peer parked the same dictionary): the folded
+/// part keeps the absorbing worker's representative with each code's exact
+/// count, every touched code reaches `T1` once (868 records: 768 shared codes
+/// plus 100 codes of a second dictionary with the same values, never folded
+/// into them), and no counts are lost or emitted twice.
+///
+/// # Panics
+///
+/// Panics if a parked or bound part or a worker's record count differs.
+#[test]
+fn test_fl_workers_fold_each_dictionary_once_before_emission() {
+    let span = |lo: u32, hi: u32, n: u32| (lo..hi).map(move |c| [c, n]);
+    let a0: FoldSummary = (0, 2_048, span(0, 512, 4).collect());
+    let a1: FoldSummary = (1, 2_048, span(256, 768, 4).collect());
+    let both = span(0, 256, 4).chain(span(256, 512, 8)).chain(span(512, 768, 4));
+    let merged = |rep| (rep, 4_096, both.clone().collect());
+    let d: FoldSummary = (2, 2_048, span(0, 48, 21).chain(span(48, 100, 20)).collect());
+    for order in [[0, 2, 1], [2, 0, 1]] {
+        let expected = (vec![a0.clone(), merged(1), d.clone()], vec![0, 868, 0]);
+        assert_eq!(fl_fold_workers(order, None), expected, "order {order:?}");
+    }
+    let expected = (vec![merged(0), d.clone()], vec![0, 0, 868]);
+    assert_eq!(fl_fold_workers([1, 0, 2], Some(0)), expected, "late after a peer parked");
+    let expected = (vec![merged(0), a1, d], vec![868, 0, 0]);
+    assert_eq!(fl_fold_workers([1, 2, 0], Some(0)), expected, "late as the last worker");
+}

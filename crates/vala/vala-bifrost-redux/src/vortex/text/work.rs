@@ -270,6 +270,12 @@ impl<T> Charged<T> {
     pub(super) fn truncate(&mut self, len: usize) {
         self.items.truncate(len);
     }
+
+    /// Consumes this buffer and returns its raw `Vec<T>`, releasing the
+    /// associated charge back to the operation's grant and pool.
+    pub(super) fn into_vec(self) -> Vec<T> {
+        self.items
+    }
 }
 
 impl<T: Copy> Charged<T> {
@@ -659,6 +665,8 @@ impl TextWork {
     /// Returns [`SearchError::Cancelled`] when the token is cancelled, then
     /// [`SearchError::Deadline`] when the deadline has passed.
     pub(in crate::vortex) fn check(&mut self) -> Result<(), SearchError> {
+        #[cfg(test)]
+        super::format::flush_dictionary_key_read_interval_for_test();
         self.since_check = [0; 4];
         let cancelled = self.cancel.is_cancelled();
         if let Some(probe) = self.probe.as_deref_mut() {

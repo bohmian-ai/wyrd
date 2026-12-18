@@ -38,6 +38,12 @@ pub struct Observations {
     pub postings_read: usize,
     /// Stored positions read and validated.
     pub positions_read: usize,
+    /// Stored posting term frequencies read from the frequencies range.
+    pub frequency_reads: usize,
+    /// Stored document token lengths read from the lengths range.
+    pub length_reads: usize,
+    /// Detached index ranges opened or read during evaluation.
+    pub range_reads: usize,
     /// Matching rows scored.
     pub scored_candidates: usize,
     /// Dictionary terms selected by pattern expansion.

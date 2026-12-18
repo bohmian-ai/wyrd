@@ -22,23 +22,23 @@ pub(super) const BLOCK: usize = 128;
 
 /// One analyzed word awaiting dictionary order during a build.
 #[derive(Debug, Clone, Copy)]
-struct Entry {
+pub(super) struct Entry {
     /// Key bytes in the build's key arena.
-    key: Span,
+    pub(super) key: Span,
     /// Row of the word.
-    row: u32,
+    pub(super) row: u32,
     /// The word.
-    hit: Hit,
+    pub(super) hit: Hit,
 }
 
 /// Collects one row's words during a build.
-struct Collector<'b> {
+pub(super) struct Collector<'b> {
     /// Words of the field so far.
-    entries: &'b mut Charged<Entry>,
+    pub(super) entries: &'b mut Charged<Entry>,
     /// Their key bytes.
-    keys: &'b mut Charged<u8>,
+    pub(super) keys: &'b mut Charged<u8>,
     /// Current row.
-    row: u32,
+    pub(super) row: u32,
 }
 
 impl Tokens for Collector<'_> {
@@ -258,25 +258,6 @@ impl Postings {
             }
         }
         None
-    }
-
-    /// Returns the dictionary id range of keys starting with `prefix`.
-    pub(super) fn prefix_range(&self, prefix: &[u8]) -> Range<usize> {
-        let ids = |below: &dyn Fn(&[u8]) -> bool| {
-            let (mut low, mut high) = (0, self.term_count());
-            while low < high {
-                let middle = low + (high - low) / 2;
-                if below(self.key_at(middle)) {
-                    low = middle + 1;
-                } else {
-                    high = middle;
-                }
-            }
-            low
-        };
-        let start = ids(&|key| key < prefix);
-        let end = ids(&|key| key < prefix || key.starts_with(prefix));
-        start..end
     }
 
     /// Returns whether `row` is null.

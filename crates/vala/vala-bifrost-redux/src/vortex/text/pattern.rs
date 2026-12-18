@@ -4,10 +4,13 @@
 //! that a prefix or fuzzy operand must analyze to exactly one key. Every
 //! pattern matches one complete key or, for a prefix, its first bytes.
 
+use std::ops::Range;
+
 use regex::bytes::{Regex, RegexBuilder};
 
-use super::error::SearchError;
-use super::query::Span;
+use super::error::{SearchError, coordinate};
+use super::format::{ProbeNeighborhood, check_probe_edges};
+use super::query::{Query, Span};
 use super::work::{Charge, ChargeKind, Charged, TextWork};
 
 /// Text before a pattern that anchors it at the start of the key.
@@ -453,6 +456,177 @@ fn within(
         return Ok(false);
     }
     Ok(row[operand.len() - base] <= distance)
+}
+
+/// Dictionary and posting-collection target shared by in-memory and detached
+/// pattern expansion.
+pub(super) trait PatternDictionary {
+    /// Total number of terms in the dictionary.
+    fn term_count(&self) -> usize;
+
+    /// Returns the `(ordinal, key)` neighborhood around `id` for binary-search
+    /// probing, validating local dictionary integrity and metering actual key
+    /// accesses against [`WorkUnit::Terms`](super::work::WorkUnit::Terms).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if the stored key or its local
+    /// ordering violates dictionary invariants, plus interruptions observed at
+    /// [`WorkUnit::Terms`](super::work::WorkUnit::Terms) checks.
+    fn probe_key(&self, id: u32, work: &mut TextWork)
+    -> Result<ProbeNeighborhood<'_>, SearchError>;
+
+    /// Returns the key at `id` during sequential expansion, metering the actual
+    /// key access against [`WorkUnit::Terms`](super::work::WorkUnit::Terms).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if the stored key is invalid, plus
+    /// interruptions observed at
+    /// [`WorkUnit::Terms`](super::work::WorkUnit::Terms) checks.
+    fn scan_key(&self, id: u32, work: &mut TextWork) -> Result<&[u8], SearchError>;
+
+    /// Collects all postings of dictionary `term` into `slot`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates posting decode, corruption, resource, and interruption
+    /// errors.
+    fn collect_term(
+        &mut self,
+        term: u32,
+        slot: u32,
+        work: &mut TextWork,
+    ) -> Result<(), SearchError>;
+}
+
+/// Finds the half-open dictionary term range starting with `prefix`, enforcing
+/// consistent ordering bounds across probes and retained search edges while
+/// metering every examined dictionary key against
+/// [`WorkUnit::Terms`](super::work::WorkUnit::Terms).
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if any probed dictionary key is malformed or
+/// violates strict ascending ordering bounds, [`SearchError::Invalid`] if term
+/// coordinates exceed `u32`, and interruptions observed at
+/// [`WorkUnit::Terms`](super::work::WorkUnit::Terms) checks.
+pub(super) fn bounded_prefix_range(
+    dict: &impl PatternDictionary,
+    prefix: &[u8],
+    work: &mut TextWork,
+) -> Result<Range<usize>, SearchError> {
+    let lower_bound = |inclusive_prefix: bool, work: &mut TextWork| -> Result<usize, SearchError> {
+        let mut low = 0usize;
+        let mut high = dict.term_count();
+        let mut low_edge: Option<(u32, &[u8])> = None;
+        let mut high_edge: Option<(u32, &[u8])> = None;
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let id = coordinate(middle, "dictionary terms")?;
+            let probe = dict.probe_key(id, work)?;
+            check_probe_edges(probe, low_edge, high_edge)?;
+            let key = probe.mid.1;
+            let below = if inclusive_prefix {
+                key < prefix || key.starts_with(prefix)
+            } else {
+                key < prefix
+            };
+            if below {
+                low_edge = probe.right.or(Some(probe.mid));
+                low = middle + 1;
+            } else {
+                high_edge = probe.left.or(Some(probe.mid));
+                high = middle;
+            }
+        }
+        Ok(low)
+    };
+    let start = lower_bound(false, work)?;
+    let end = lower_bound(true, work)?;
+    Ok(start..end)
+}
+
+/// Expands every pattern node in `query` over `dict`, buffering matched term
+/// IDs and flushing in bounded batches while checking
+/// [`WorkUnit::Terms`](super::work::WorkUnit::Terms).
+///
+/// # Errors
+///
+/// Returns [`SearchError::Corrupt`] if an examined dictionary key is invalid or
+/// out of strict ascending order, [`SearchError::Resource`] when scratch or
+/// matcher growth is refused, [`SearchError::Invalid`] on coordinate overflow,
+/// and interruptions observed at
+/// [`WorkUnit::Terms`](super::work::WorkUnit::Terms) or fuzzy input checks.
+pub(super) fn expand_patterns(
+    dict: &mut impl PatternDictionary,
+    query: &Query,
+    work: &mut TextWork,
+) -> Result<(), SearchError> {
+    let capacity = work.expansion_terms();
+    let mut buffer = Charged::with_capacity(capacity, work, ChargeKind::Scratch)?;
+    let mut prev_key = Charged::<u8>::new(work, ChargeKind::Scratch);
+    let mut matching = Matching::new(query.patterns(), work)?;
+    for (pattern, compiled) in query.patterns().iter().enumerate() {
+        let slot = query.term_count() + coordinate(pattern, "patterns")?;
+        work.record(|probe| &mut probe.dictionary_lookups, 1);
+        let range = match compiled.prefix(query.operands()) {
+            Some(prefix) => bounded_prefix_range(dict, prefix, work)?,
+            None => 0..dict.term_count(),
+        };
+        let mut next = range.start;
+        prev_key.clear();
+        while next < range.end {
+            while next < range.end && buffer.len() < capacity {
+                let id = coordinate(next, "dictionary terms")?;
+                let key = dict.scan_key(id, work)?;
+                if !prev_key.is_empty() && &prev_key[..] >= key {
+                    return Err(SearchError::corrupt(
+                        "dictionary keys are not strictly ascending",
+                    ));
+                }
+                prev_key.clear();
+                prev_key.extend_from_slice(key, work)?;
+                next += 1;
+                if matching.matches(pattern, compiled, key, query.operands(), work)? {
+                    buffer.push(id, work)?;
+                }
+            }
+            if buffer.len() == capacity {
+                flush_expansion(dict, &mut buffer, slot, work)?;
+            }
+        }
+        flush_expansion(dict, &mut buffer, slot, work)?;
+    }
+    Ok(())
+}
+
+/// Flushes buffered expansion term IDs through `dict` and clears `buffer`.
+///
+/// # Errors
+///
+/// Propagates posting collection errors from `dict`.
+fn flush_expansion(
+    dict: &mut impl PatternDictionary,
+    buffer: &mut Charged<u32>,
+    slot: u32,
+    work: &mut TextWork,
+) -> Result<(), SearchError> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
+    work.record(|probe| &mut probe.expansion_batches, 1);
+    work.record(|probe| &mut probe.expansion_terms, buffer.len());
+    let buffered = buffer.len();
+    if let Some(probe) = work.probe() {
+        let grown = buffered.saturating_sub(probe.max_buffered_terms);
+        super::probe::Observations::add(&mut probe.max_buffered_terms, grown);
+    }
+    for &term in buffer.iter() {
+        dict.collect_term(term, slot, work)?;
+    }
+    buffer.clear();
+    Ok(())
 }
 
 #[cfg(test)]

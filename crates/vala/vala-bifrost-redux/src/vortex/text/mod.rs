@@ -16,9 +16,12 @@
 mod analyzer;
 mod answer;
 mod column;
+mod detached;
+mod encoded;
 mod error;
 mod eval;
 mod exact;
+mod format;
 mod index;
 mod indexed;
 mod pattern;
@@ -34,7 +37,10 @@ use arrow::record_batch::RecordBatch;
 
 pub use analyzer::ANALYZER_PROFILE;
 pub use answer::{Answer, Matches};
+pub use detached::{DetachedPostingReader, ReopenedTextIndex};
+pub use encoded::EncodedTextIndex;
 pub use error::SearchError;
+pub use format::{TextIndexHeader, TextIndexRanges, TextSection};
 pub use index::{PostingReader, Postings};
 pub use probe::Observations;
 pub use query::Predicate;
@@ -72,12 +78,12 @@ fn prepare_with<T>(
 }
 
 /// A validated, compiled lexical query awaiting attachment to a borrowed
-/// column of UTF-8 values.
+/// column of UTF-8 values or a [`ReopenedTextIndex`].
 ///
 /// Holds its compiled query reservations until attached to [`BatchText`] or
 /// dropped.
 #[derive(Debug)]
-pub(in crate::vortex) struct PreparedText {
+pub struct PreparedText {
     /// The compiled predicate.
     query: Query,
 }
@@ -94,7 +100,7 @@ impl PreparedText {
     /// predicate or a negative-only predicate when `scored` is true,
     /// [`SearchError::Resource`] when compilation is refused, and
     /// interruptions observed at the entry or analysis check.
-    pub(in crate::vortex) fn prepare(
+    pub fn prepare(
         predicate: Predicate<'_>,
         scored: bool,
         work: &mut TextWork,
@@ -201,6 +207,113 @@ impl<'a> BatchText<'a> {
         work: &mut TextWork,
     ) -> Result<Answer, SearchError> {
         indexed::evaluate(self.column.len(), postings, &self.query, stats, work)
+    }
+
+    /// Encodes every value of the bound field in supplied final order into
+    /// a detached [`EncodedTextIndex`] tagged with `field_id` and
+    /// [`ANALYZER_PROFILE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Profile`] on analyzer mismatch,
+    /// [`SearchError::Invalid`] when `field_id <= 0` or coordinates exceed
+    /// `u32`, [`SearchError::Resource`] when scratch or finalization output
+    /// is refused (leaving zero bytes emitted), and work interruptions.
+    pub fn encode_detached(
+        &self,
+        field_id: i32,
+        work: &mut TextWork,
+    ) -> Result<EncodedTextIndex, SearchError> {
+        analyzer::verify_profile()?;
+        work.check()?;
+        EncodedTextIndex::encode_column(self.column, field_id, ANALYZER_PROFILE, work)
+    }
+
+    /// Counts matching rows using `ranges` when present and compatible with
+    /// `(expected_field_id, ANALYZER_PROFILE)`, falling back to exact
+    /// evaluation when `ranges` is `None` or intact with an incompatible
+    /// field ID or analyzer revision.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SearchError::Corrupt`] without falling back if supplied
+    /// range bytes are damaged, [`SearchError::Invalid`] if compatible ranges
+    /// index a different row count, plus [`SearchError::Resource`],
+    /// [`SearchError::Profile`], and work interruptions.
+    pub fn count_detached(
+        &self,
+        expected_field_id: i32,
+        ranges: Option<TextIndexRanges<'_>>,
+        work: &mut TextWork,
+    ) -> Result<u64, SearchError> {
+        analyzer::verify_profile()?;
+        work.check()?;
+        if let Some(ranges) = ranges {
+            let reopened = ReopenedTextIndex::open(ranges, work)?;
+            if reopened.is_compatible(expected_field_id, ANALYZER_PROFILE) {
+                if reopened.row_count() as usize != self.column.len() {
+                    return Err(SearchError::invalid(format!(
+                        "detached postings index {} rows, the batch has {}",
+                        reopened.row_count(),
+                        self.column.len()
+                    )));
+                }
+                return reopened.count_query(&self.query, work);
+            }
+        }
+        let exact = exact::evaluate(self.column, &self.query, None, work)?;
+        Ok(exact
+            .truth()
+            .iter()
+            .filter(|truth| **truth == Some(true))
+            .count() as u64)
+    }
+
+    /// Evaluates every row using `ranges` when present and compatible with
+    /// `(expected_field_id, ANALYZER_PROFILE)`, falling back to exact
+    /// evaluation when `ranges` is `None` or intact with an incompatible
+    /// field ID or analyzer revision.
+    ///
+    /// When `need_evidence` is false and compatible ranges are supplied,
+    /// non-phrase evaluations skip reading positions and source offsets.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`SearchError::Corrupt`] without falling back if supplied
+    /// range bytes are damaged, [`SearchError::Invalid`] for invalid scoring
+    /// requests or row-count mismatches, plus [`SearchError::Resource`],
+    /// [`SearchError::Profile`], and work interruptions.
+    pub fn evaluate_detached(
+        &self,
+        expected_field_id: i32,
+        ranges: Option<TextIndexRanges<'_>>,
+        stats: Option<&FieldStats>,
+        need_evidence: bool,
+        work: &mut TextWork,
+    ) -> Result<Answer, SearchError> {
+        analyzer::verify_profile()?;
+        work.check()?;
+        self.query.require_scorable(stats.is_some())?;
+        if let Some(ranges) = ranges {
+            let reopened = ReopenedTextIndex::open(ranges, work)?;
+            if reopened.is_compatible(expected_field_id, ANALYZER_PROFILE) {
+                if reopened.row_count() as usize != self.column.len() {
+                    return Err(SearchError::invalid(format!(
+                        "detached postings index {} rows, the batch has {}",
+                        reopened.row_count(),
+                        self.column.len()
+                    )));
+                }
+                return if need_evidence {
+                    reopened.matches_query(&self.query, stats, work)
+                } else if let Some(stats) = stats {
+                    reopened.score_query(&self.query, stats, work)
+                } else {
+                    reopened.filter_query(&self.query, work)
+                };
+            }
+        }
+        exact::evaluate(self.column, &self.query, stats, work)
     }
 }
 

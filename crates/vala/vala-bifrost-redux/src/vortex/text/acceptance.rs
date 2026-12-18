@@ -1,5 +1,10 @@
 //! In-memory text acceptance through projected logs and custom Arrow fields.
 
+#[path = "detached_acceptance.rs"]
+mod detached_acceptance;
+#[path = "detached_regressions.rs"]
+mod detached_regressions;
+
 use super::{BatchText, FieldStats, Predicate, SearchError, TextWork, WorkUnit};
 use arrow::array::{ArrayRef, StringArray};
 use arrow::record_batch::RecordBatch;

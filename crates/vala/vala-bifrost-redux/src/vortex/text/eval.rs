@@ -13,6 +13,7 @@ use std::cmp::Ordering;
 
 use super::answer::{Answer, Hit};
 use super::error::SearchError;
+use super::format::{FrequenciesView, LengthsView, PositionsView};
 use super::index::Postings;
 use super::query::{Node, Query, Span};
 use super::stats::FieldStats;
@@ -40,6 +41,8 @@ pub(super) struct Occurrence {
 pub(super) enum Keys<'a> {
     /// Dictionary term ids of a posting index; ids order like key bytes.
     Dictionary(&'a Postings),
+    /// Borrowed key slices for one detached row's groups.
+    Detached(&'a [DetachedGroup<'a>]),
     /// Spans into the current value's copied keys.
     Row {
         /// Copied key bytes.
@@ -54,6 +57,7 @@ impl<'a> Keys<'a> {
     pub(super) fn bytes(&self, id: u32) -> &'a [u8] {
         match self {
             Self::Dictionary(postings) => postings.term_key(id),
+            Self::Detached(groups) => groups[id as usize].key_bytes,
             Self::Row { bytes, spans } => spans[id as usize].of(bytes),
         }
     }
@@ -62,7 +66,7 @@ impl<'a> Keys<'a> {
     fn compare(&self, a: u32, b: u32) -> Ordering {
         match self {
             Self::Dictionary(_) => a.cmp(&b),
-            Self::Row { .. } => self.bytes(a).cmp(self.bytes(b)),
+            Self::Detached(_) | Self::Row { .. } => self.bytes(a).cmp(self.bytes(b)),
         }
     }
 
@@ -82,6 +86,41 @@ impl<'a> Keys<'a> {
     }
 }
 
+/// One matched `(slot, key)` posting entry in a detached row.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DetachedGroup<'a> {
+    /// Predicate slot ID.
+    pub(super) slot: u32,
+    /// Validated dictionary key bytes.
+    pub(super) key_bytes: &'a [u8],
+    /// Global posting entry index in the detached index.
+    pub(super) entry_idx: u32,
+    /// Start index into `loaded_hits` when positions were pre-loaded, else `0`.
+    pub(super) occ_start: u32,
+    /// End index into `loaded_hits` when positions were pre-loaded, else `0`.
+    pub(super) occ_end: u32,
+}
+
+/// Mutable per-row detached range context handed to [`Evaluator::row_detached`].
+pub(super) struct DetachedRow<'a, 'b> {
+    /// Row coordinate in `0..row_count`.
+    pub(super) row: u32,
+    /// Sorted matched groups in this row.
+    pub(super) groups: &'a [DetachedGroup<'a>],
+    /// Optional lengths range view; required only when scoring.
+    pub(super) lengths: Option<LengthsView<'a>>,
+    /// Optional frequencies range view; required only when scoring.
+    pub(super) frequencies: Option<FrequenciesView<'a>>,
+    /// Optional positions range view; read only for phrases or evidence.
+    pub(super) positions: Option<PositionsView<'a>>,
+    /// Row-local buffer holding hits loaded from `positions`.
+    pub(super) loaded_hits: &'b mut Charged<Hit>,
+    /// Cached row length once read from `lengths`.
+    pub(super) cached_length: Option<u32>,
+    /// Whether positive evidence hits must be collected into `Evaluator::evidence`.
+    pub(super) need_evidence: bool,
+}
+
 /// Occurrences of one slot and key within a value.
 #[derive(Debug, Clone, Copy)]
 struct Group {
@@ -93,6 +132,157 @@ struct Group {
     start: u32,
     /// One past the last occurrence index.
     end: u32,
+    /// Global detached posting entry index (`0` for in-memory evaluation).
+    entry_idx: u32,
+}
+
+/// Unified hit slice accessor for in-memory occurrences and detached row hits.
+#[derive(Clone, Copy)]
+enum RowHits<'a> {
+    /// In-memory occurrence slice.
+    Occurrences(&'a [Occurrence]),
+    /// Detached row-local hit slice.
+    Hits(&'a [Hit]),
+}
+
+impl RowHits<'_> {
+    /// Number of hits in `group`.
+    fn len_of(self, group: Group) -> usize {
+        (group.end - group.start) as usize
+    }
+
+    /// Returns the hit at `offset` within `group`.
+    fn hit(self, group: Group, offset: usize) -> Hit {
+        let idx = group.start as usize + offset;
+        match self {
+            Self::Occurrences(occs) => occs[idx].hit,
+            Self::Hits(hits) => hits[idx],
+        }
+    }
+
+    /// Partition point over `group`'s sorted positions.
+    fn partition_point_pos(self, group: Group, pred: impl Fn(u32) -> bool) -> usize {
+        let start = group.start as usize;
+        let end = group.end as usize;
+        match self {
+            Self::Occurrences(occs) => occs[start..end].partition_point(|o| pred(o.hit.position)),
+            Self::Hits(hits) => hits[start..end].partition_point(|h| pred(h.position)),
+        }
+    }
+}
+
+/// Borrowed source for evaluating one row either in-memory or from detached ranges.
+enum EvalSource<'v, 'a, 'b> {
+    /// In-memory `exact` / `indexed` evaluation.
+    InMemory(Value<'v>),
+    /// Detached immutable byte-range evaluation.
+    Detached(&'v mut DetachedRow<'a, 'b>),
+}
+
+impl EvalSource<'_, '_, '_> {
+    /// Borrows the current hit buffer.
+    fn hits(&self) -> RowHits<'_> {
+        match self {
+            Self::InMemory(v) => RowHits::Occurrences(v.occurrences),
+            Self::Detached(r) => RowHits::Hits(r.loaded_hits),
+        }
+    }
+
+    /// Borrows the key store.
+    fn keys(&self) -> Keys<'_> {
+        match self {
+            Self::InMemory(v) => v.keys,
+            Self::Detached(r) => Keys::Detached(r.groups),
+        }
+    }
+
+    /// Whether positive clause occurrences should be collected into `evidence`.
+    fn collect_evidence(&self) -> bool {
+        match self {
+            Self::InMemory(_) => true,
+            Self::Detached(r) => r.need_evidence,
+        }
+    }
+
+    /// Ensures `group` has its positions loaded (for detached evidence) and
+    /// returns its hit slice bounds inside `self.hits()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if detached position ranges are
+    /// omitted, invalid, or truncated, [`SearchError::Invalid`] if loaded hits
+    /// overflow `u32`, or [`SearchError::Resource`] and interruption errors
+    /// from [`TextWork`].
+    fn ensure_hits(&mut self, group: &mut Group, work: &mut TextWork) -> Result<(), SearchError> {
+        let Self::Detached(r) = self else {
+            return Ok(());
+        };
+        if group.end > group.start {
+            return Ok(());
+        }
+        let positions = r
+            .positions
+            .ok_or_else(|| SearchError::corrupt("positions section is required for evidence"))?;
+        let start = u32::try_from(r.loaded_hits.len())
+            .map_err(|_| SearchError::invalid("loaded row hits exceed u32"))?;
+        positions.read_entry(group.entry_idx, r.cached_length, r.loaded_hits, work)?;
+        let end = u32::try_from(r.loaded_hits.len())
+            .map_err(|_| SearchError::invalid("loaded row hits exceed u32"))?;
+        group.start = start;
+        group.end = end;
+        Ok(())
+    }
+
+    /// Resolves `(row_length, term_frequency)` for `group`, reading `Lengths`
+    /// and `Frequencies` lazily on the detached path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] if required `Lengths` or `Frequencies`
+    /// ranges are omitted, invalid, or contradict loaded hit positions, or
+    /// [`SearchError::Resource`] and interruption errors from [`TextWork`].
+    fn length_and_tf(
+        &mut self,
+        group: Group,
+        work: &mut TextWork,
+    ) -> Result<(u32, usize), SearchError> {
+        match self {
+            Self::InMemory(v) => Ok((v.length, (group.end - group.start) as usize)),
+            Self::Detached(r) => {
+                let len = if let Some(len) = r.cached_length {
+                    len
+                } else {
+                    let lengths = r.lengths.ok_or_else(|| {
+                        SearchError::corrupt("lengths section is required for scoring")
+                    })?;
+                    let len = lengths.read(r.row, false, work)?;
+                    for hit in r.loaded_hits.iter() {
+                        if hit.position >= len {
+                            return Err(SearchError::corrupt(format!(
+                                "row {} stores position {} of {len} words",
+                                r.row, hit.position
+                            )));
+                        }
+                    }
+                    r.cached_length = Some(len);
+                    len
+                };
+                let frequencies = r.frequencies.ok_or_else(|| {
+                    SearchError::corrupt("frequencies section is required for scoring")
+                })?;
+                let tf = frequencies.read(group.entry_idx, len, work)?;
+                if group.end > group.start && tf as usize != (group.end - group.start) as usize {
+                    return Err(SearchError::corrupt(format!(
+                        "row {} posting entry {} frequency {tf} disagrees with {} positions",
+                        r.row,
+                        group.entry_idx,
+                        group.end - group.start
+                    )));
+                }
+                Ok((len, tf as usize))
+            }
+        }
+    }
 }
 
 /// A key that contributes to a score.
@@ -143,6 +333,8 @@ pub(super) struct Evaluator<'q> {
     flags: Charged<bool>,
     /// Phrase chain prefix counts, one more than step occurrences per step.
     counts: Charged<u32>,
+    /// Cross-entry `(hit, entry_idx)` consistency scratch for detached rows.
+    hit_checks: Charged<(Hit, u32)>,
 }
 
 impl<'q> Evaluator<'q> {
@@ -157,6 +349,7 @@ impl<'q> Evaluator<'q> {
             contributions: Charged::new(work, ChargeKind::Scratch),
             flags: Charged::new(work, ChargeKind::Scratch),
             counts: Charged::new(work, ChargeKind::Scratch),
+            hit_checks: Charged::new(work, ChargeKind::Scratch),
         }
     }
 
@@ -194,47 +387,174 @@ impl<'q> Evaluator<'q> {
                         key: occurrence.key,
                         start: index,
                         end: index + 1,
+                        entry_idx: 0,
                     },
                     work,
                 )?,
             }
         }
+        let mut source = EvalSource::InMemory(value);
+        let (truth, score) = self.eval_source(&mut source, work)?;
+        answer.push_row(truth, &self.evidence, score, work)
+    }
+
+    /// Evaluates one present row from detached immutable byte ranges and returns
+    /// `(truth, optional_score)` while leaving any collected hits in
+    /// [`Self::evidence`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] when required detached sections are
+    /// missing or malformed, [`SearchError::Resource`] when scratch is refused,
+    /// [`SearchError::Invalid`] when statistics lack a matched key, and
+    /// interruptions observed during position reads or scoring.
+    pub(super) fn row_detached(
+        &mut self,
+        detached: &mut DetachedRow<'_, '_>,
+        work: &mut TextWork,
+    ) -> Result<(bool, Option<f64>), SearchError> {
+        self.groups.clear();
+        self.evidence.clear();
+        self.contributions.clear();
+        self.groups.reserve(detached.groups.len(), work)?;
+        for (idx, group) in detached.groups.iter().enumerate() {
+            let key = u32::try_from(idx)
+                .map_err(|_| SearchError::invalid("row groups exceed u32 coordinates"))?;
+            self.groups.push(
+                Group {
+                    slot: group.slot,
+                    key,
+                    start: group.occ_start,
+                    end: group.occ_end,
+                    entry_idx: group.entry_idx,
+                },
+                work,
+            )?;
+        }
+        self.validate_detached_hits(detached.loaded_hits, work)?;
+        let mut source = EvalSource::Detached(detached);
+        self.eval_source(&mut source, work)
+    }
+
+    /// Validates that all jointly loaded detached hits across a row define a
+    /// single consistent `(position, start, end)` timeline, permitting repeated
+    /// references to the same posting entry while rejecting distinct entries or
+    /// disjoint spans at the same position and insufficient source-byte gaps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Corrupt`] on inconsistent consumed coordinates or
+    /// [`SearchError::Resource`] if scratch reservation is refused.
+    fn validate_detached_hits(
+        &mut self,
+        loaded_hits: &[Hit],
+        work: &mut TextWork,
+    ) -> Result<(), SearchError> {
+        if loaded_hits.is_empty() {
+            return Ok(());
+        }
+        self.hit_checks.clear();
+        self.hit_checks.reserve(loaded_hits.len(), work)?;
+        for &group in self.groups.iter() {
+            if group.end > group.start {
+                for &hit in &loaded_hits[group.start as usize..group.end as usize] {
+                    self.hit_checks.push((hit, group.entry_idx), work)?;
+                }
+            }
+        }
+        self.hit_checks
+            .sort_unstable_by_key(|(hit, _)| (hit.position, hit.start, hit.end));
+        for pair in self.hit_checks.windows(2) {
+            let (prev, prev_entry) = pair[0];
+            let (cur, cur_entry) = pair[1];
+            if cur.position == prev.position {
+                if cur_entry != prev_entry || cur.start != prev.start || cur.end != prev.end {
+                    return Err(SearchError::corrupt(format!(
+                        "conflicting posting entries at row position {}",
+                        cur.position
+                    )));
+                }
+            } else {
+                let pos_gap = cur.position - prev.position - 1;
+                if cur.start < prev.end || (cur.start - prev.end) < pos_gap {
+                    return Err(SearchError::corrupt(format!(
+                        "inconsistent position gap {}..{} vs source gap {}..{} across row entries",
+                        prev.position, cur.position, prev.end, cur.start
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Borrows the deduplicated evidence hits collected by the most recent row evaluation.
+    pub(super) fn evidence(&self) -> &[Hit] {
+        &self.evidence
+    }
+
+    /// Shared row truth, evidence collection, and scoring pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Propagates evaluation errors from detached range reads, malformed
+    /// predicates, or [`TextWork`] memory/cancellation limits.
+    fn eval_source(
+        &mut self,
+        source: &mut EvalSource<'_, '_, '_>,
+        work: &mut TextWork,
+    ) -> Result<(bool, Option<f64>), SearchError> {
         let root = self.query.root();
         self.truths.clear();
         for id in 0..=root {
-            let truth = self.truth(id, value, work)?;
+            let truth = self.truth(id, source, work)?;
             self.truths.push(truth, work)?;
         }
         let truth = self.truths[root as usize];
-        if truth {
-            self.collect(root, true, value, work)?;
-        }
-        self.evidence.sort_unstable_by_key(|hit| hit.position);
-        let mut kept = 0;
-        for index in 0..self.evidence.len() {
-            if kept == 0 || self.evidence[index].position != self.evidence[kept - 1].position {
-                self.evidence[kept] = self.evidence[index];
-                kept += 1;
+        if truth && (source.collect_evidence() || self.stats.is_some()) {
+            let before_loaded = match &*source {
+                EvalSource::Detached(r) => r.loaded_hits.len(),
+                EvalSource::InMemory(_) => 0,
+            };
+            self.collect(root, true, source, work)?;
+            if let EvalSource::Detached(r) = source
+                && r.loaded_hits.len() > before_loaded
+            {
+                self.validate_detached_hits(r.loaded_hits, work)?;
             }
         }
-        self.evidence.truncate(kept);
+        if source.collect_evidence() {
+            self.evidence.sort_unstable_by_key(|hit| hit.position);
+            let mut kept = 0;
+            for index in 0..self.evidence.len() {
+                if kept == 0 || self.evidence[index].position != self.evidence[kept - 1].position {
+                    self.evidence[kept] = self.evidence[index];
+                    kept += 1;
+                }
+            }
+            self.evidence.truncate(kept);
+        }
         let score = match (truth, self.stats) {
             (true, Some(_)) => {
                 work.record(|probe| &mut probe.scored_candidates, 1);
-                let score = self.sum(value.keys);
+                let score = self.sum(source.keys());
                 work.advance(WorkUnit::Candidates, 1)?;
                 Some(score)
             }
             _ => None,
         };
-        answer.push_row(truth, &self.evidence, score, work)
+        Ok((truth, score))
+    }
+
+    /// Returns the index range in `self.groups` of `slot`.
+    fn slot_range(&self, slot: u32) -> std::ops::Range<usize> {
+        let start = self.groups.partition_point(|group| group.slot < slot);
+        let end = self.groups.partition_point(|group| group.slot <= slot);
+        start..end
     }
 
     /// Returns the groups of `slot`.
     fn slot(&self, slot: u32) -> &[Group] {
-        let start = self.groups.partition_point(|group| group.slot < slot);
-        let end = self.groups.partition_point(|group| group.slot <= slot);
-        &self.groups[start..end]
+        &self.groups[self.slot_range(slot)]
     }
 
     /// Decides node `id` from the value and the truths of its children,
@@ -246,7 +566,7 @@ impl<'q> Evaluator<'q> {
     fn truth(
         &mut self,
         id: u32,
-        value: Value<'_>,
+        source: &mut EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
         let query = self.query;
@@ -262,7 +582,7 @@ impl<'q> Evaluator<'q> {
                 terms,
                 min_gap,
                 max_gap,
-            } => self.phrase(query.sequence(terms), min_gap, max_gap, false, value, work)?,
+            } => self.phrase(query.sequence(terms), min_gap, max_gap, false, source, work)?,
             Node::And(left, right) => self.truths[left as usize] && self.truths[right as usize],
             Node::Or(left, right) => self.truths[left as usize] || self.truths[right as usize],
             Node::Not(inner) => !self.truths[inner as usize],
@@ -284,7 +604,7 @@ impl<'q> Evaluator<'q> {
         &mut self,
         id: u32,
         positive: bool,
-        value: Value<'_>,
+        source: &mut EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let query = self.query;
@@ -293,25 +613,25 @@ impl<'q> Evaluator<'q> {
             Node::And(left, right) | Node::Or(left, right) => {
                 for child in [left, right] {
                     if self.truths[child as usize] == positive {
-                        self.collect(child, positive, value, work)?;
+                        self.collect(child, positive, source, work)?;
                     }
                 }
                 return Ok(());
             }
-            Node::Not(inner) => return self.collect(inner, !positive, value, work),
+            Node::Not(inner) => return self.collect(inner, !positive, source, work),
             _ if !positive => return Ok(()),
             _ => {}
         }
         match node {
-            Node::Term(term) => self.terms(&[term], value, work),
-            Node::All(span) | Node::Any(span, _) => self.terms(query.sequence(span), value, work),
-            Node::Pattern(pattern) => self.pattern(query.term_count() + pattern, value, work),
+            Node::Term(term) => self.terms(&[term], source, work),
+            Node::All(span) | Node::Any(span, _) => self.terms(query.sequence(span), source, work),
+            Node::Pattern(pattern) => self.pattern(query.term_count() + pattern, source, work),
             Node::Phrase {
                 terms,
                 min_gap,
                 max_gap,
             } => self
-                .phrase(query.sequence(terms), min_gap, max_gap, true, value, work)
+                .phrase(query.sequence(terms), min_gap, max_gap, true, source, work)
                 .map(drop),
             Node::And(..) | Node::Or(..) | Node::Not(_) => Ok(()),
         }
@@ -335,13 +655,16 @@ impl<'q> Evaluator<'q> {
     fn terms(
         &mut self,
         terms: &[u32],
-        value: Value<'_>,
+        source: &mut EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         for term in terms {
-            if let Some(&group) = self.slot(*term).first() {
-                self.witness(group, value, work)?;
-                self.contribute(Source::Term(*term), group, value, work)?;
+            let range = self.slot_range(*term);
+            if !range.is_empty() {
+                let group_idx = range.start;
+                self.witness(group_idx, source, work)?;
+                let group = self.groups[group_idx];
+                self.contribute(Source::Term(*term), group, source, work)?;
             }
         }
         Ok(())
@@ -357,21 +680,18 @@ impl<'q> Evaluator<'q> {
     fn pattern(
         &mut self,
         slot: u32,
-        value: Value<'_>,
+        source: &mut EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
-        let start = self.groups.partition_point(|group| group.slot < slot);
-        let end = self.groups.partition_point(|group| group.slot <= slot);
+        let range = self.slot_range(slot);
         let mut best: Option<(f64, Group)> = None;
-        for index in start..end {
-            let group = self.groups[index];
-            self.witness(group, value, work)?;
+        for index in range {
+            self.witness(index, source, work)?;
             if let Some(stats) = self.stats {
-                let score = stats.score(
-                    value.keys.bytes(group.key),
-                    (group.end - group.start) as usize,
-                    value.length,
-                )?;
+                let group = self.groups[index];
+                let (length, tf) = source.length_and_tf(group, work)?;
+                let key_bytes = source.keys().bytes(group.key);
+                let score = stats.score(key_bytes, tf, length)?;
                 // Groups ascend by key bytes, so a strict comparison keeps
                 // the smaller key on equal scores.
                 if best.is_none_or(|(strongest, _)| score > strongest) {
@@ -405,7 +725,7 @@ impl<'q> Evaluator<'q> {
         min_gap: u32,
         max_gap: u32,
         collect: bool,
-        value: Value<'_>,
+        source: &mut EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<bool, SearchError> {
         self.flags.clear();
@@ -414,7 +734,7 @@ impl<'q> Evaluator<'q> {
             let Some(&group) = self.slot(*term).first() else {
                 return Ok(false);
             };
-            let width = (group.end - group.start) as usize;
+            let width = source.hits().len_of(group);
             self.flags.reserve(width, work)?;
             self.counts.reserve(width + 1, work)?;
             for _ in 0..width {
@@ -424,22 +744,22 @@ impl<'q> Evaluator<'q> {
                 self.counts.push(0, work)?;
             }
         }
-        let group = |evaluator: &Self, step: usize| evaluator.slot(terms[step])[0];
-        let positions = |group: Group| &value.occurrences[group.start as usize..group.end as usize];
+        let group_at = |evaluator: &Self, step: usize| evaluator.slot(terms[step])[0];
         // Forward: an occurrence is reachable when a reachable occurrence of
         // the previous step lies within the gap window before it.
         let (mut flag_base, mut count_base) = (0, 0);
         let mut previous: Option<(Group, usize, usize)> = None;
         for step in 0..terms.len() {
-            let current = group(self, step);
-            let hits = positions(current);
-            for (index, occurrence) in hits.iter().enumerate() {
+            let current = group_at(self, step);
+            let hits = source.hits();
+            let current_len = hits.len_of(current);
+            for index in 0..current_len {
+                let pos = hits.hit(current, index).position;
                 let reachable = previous.is_none_or(|(before, _, before_counts)| {
-                    let window = window_before(occurrence.hit.position, min_gap, max_gap);
+                    let window = window_before(pos, min_gap, max_gap);
                     window.is_some_and(|(low, high)| {
-                        let earlier = positions(before);
-                        let a = earlier.partition_point(|o| o.hit.position < low);
-                        let b = earlier.partition_point(|o| o.hit.position <= high);
+                        let a = hits.partition_point_pos(before, |p| p < low);
+                        let b = hits.partition_point_pos(before, |p| p <= high);
                         self.counts[before_counts + b] > self.counts[before_counts + a]
                     })
                 });
@@ -448,13 +768,13 @@ impl<'q> Evaluator<'q> {
                     self.counts[count_base + index] + u32::from(reachable);
             }
             previous = Some((current, flag_base, count_base));
-            flag_base += hits.len();
-            count_base += hits.len() + 1;
+            flag_base += current_len;
+            count_base += current_len + 1;
         }
         let Some((last, last_flags, last_counts)) = previous else {
             return Ok(false);
         };
-        if self.counts[last_counts + positions(last).len()] == 0 {
+        if self.counts[last_counts + source.hits().len_of(last)] == 0 {
             return Ok(false);
         }
         if !collect {
@@ -463,32 +783,33 @@ impl<'q> Evaluator<'q> {
         // Backward: keep occurrences that also reach a kept occurrence of the
         // next step, then witness every kept occurrence.
         let mut next = (last, last_flags, last_counts);
-        self.witness_flags(last, last_flags, value, work)?;
+        self.witness_flags(last, last_flags, source, work)?;
         for step in (0..terms.len().saturating_sub(1)).rev() {
-            let current = group(self, step);
-            let hits = positions(current);
-            let flag_start = next.1 - hits.len();
-            let count_start = next.2 - hits.len() - 1;
-            let later = positions(next.0);
-            for (index, occurrence) in hits.iter().enumerate() {
+            let current = group_at(self, step);
+            let hits = source.hits();
+            let current_len = hits.len_of(current);
+            let flag_start = next.1 - current_len;
+            let count_start = next.2 - current_len - 1;
+            for index in 0..current_len {
                 if !self.flags[flag_start + index] {
                     continue;
                 }
-                let (low, high) = window_after(occurrence.hit.position, min_gap, max_gap);
-                let a = later.partition_point(|o| u64::from(o.hit.position) < low);
-                let b = later.partition_point(|o| u64::from(o.hit.position) <= high);
+                let pos = hits.hit(current, index).position;
+                let (low, high) = window_after(pos, min_gap, max_gap);
+                let a = hits.partition_point_pos(next.0, |p| u64::from(p) < low);
+                let b = hits.partition_point_pos(next.0, |p| u64::from(p) <= high);
                 self.flags[flag_start + index] = self.counts[next.2 + b] > self.counts[next.2 + a];
             }
-            for index in 0..hits.len() {
+            for index in 0..current_len {
                 self.counts[count_start + index + 1] =
                     self.counts[count_start + index] + u32::from(self.flags[flag_start + index]);
             }
-            self.witness_flags(current, flag_start, value, work)?;
+            self.witness_flags(current, flag_start, source, work)?;
             next = (current, flag_start, count_start);
         }
         for term in terms {
             let group = self.slot(*term)[0];
-            self.contribute(Source::Term(*term), group, value, work)?;
+            self.contribute(Source::Term(*term), group, source, work)?;
         }
         Ok(true)
     }
@@ -502,35 +823,45 @@ impl<'q> Evaluator<'q> {
         &mut self,
         group: Group,
         flags: usize,
-        value: Value<'_>,
+        source: &EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
-        for (index, occurrence) in value.occurrences[group.start as usize..group.end as usize]
-            .iter()
-            .enumerate()
-        {
+        if !source.collect_evidence() {
+            return Ok(());
+        }
+        let hits = source.hits();
+        let len = hits.len_of(group);
+        for index in 0..len {
             if self.flags[flags + index] {
-                self.evidence.push(occurrence.hit, work)?;
+                self.evidence.push(hits.hit(group, index), work)?;
             }
         }
         Ok(())
     }
 
-    /// Witnesses every occurrence of `group`.
+    /// Witnesses every occurrence of `group` when evidence collection is active.
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Resource`] when evidence growth is refused.
+    /// Returns [`SearchError::Resource`] when evidence growth is refused and
+    /// [`SearchError::Corrupt`] if detached positions fail validation.
     fn witness(
         &mut self,
-        group: Group,
-        value: Value<'_>,
+        group_idx: usize,
+        source: &mut EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
-        let hits = &value.occurrences[group.start as usize..group.end as usize];
-        self.evidence.reserve(hits.len(), work)?;
-        for occurrence in hits {
-            self.evidence.push(occurrence.hit, work)?;
+        if !source.collect_evidence() {
+            return Ok(());
+        }
+        let mut group = self.groups[group_idx];
+        source.ensure_hits(&mut group, work)?;
+        self.groups[group_idx] = group;
+        let hits = source.hits();
+        let len = hits.len_of(group);
+        self.evidence.reserve(len, work)?;
+        for index in 0..len {
+            self.evidence.push(hits.hit(group, index), work)?;
         }
         Ok(())
     }
@@ -539,22 +870,30 @@ impl<'q> Evaluator<'q> {
     ///
     /// # Errors
     ///
-    /// Returns [`SearchError::Resource`] when contribution growth is refused
-    /// and [`SearchError::Invalid`] when supplied statistics lack the key.
+    /// Returns [`SearchError::Resource`] when contribution growth is refused,
+    /// [`SearchError::Corrupt`] when detached length/frequency bytes are missing
+    /// or corrupt, and [`SearchError::Invalid`] when supplied statistics lack
+    /// the key.
     fn contribute(
         &mut self,
-        source: Source,
+        source_kind: Source,
         group: Group,
-        value: Value<'_>,
+        source: &mut EvalSource<'_, '_, '_>,
         work: &mut TextWork,
     ) -> Result<(), SearchError> {
         let Some(stats) = self.stats else {
             return Ok(());
         };
-        let key = self.key(source, value.keys);
-        let score = stats.score(key, (group.end - group.start) as usize, value.length)?;
-        self.contributions
-            .push(Contribution { source, score }, work)
+        let (length, tf) = source.length_and_tf(group, work)?;
+        let key = self.key(source_kind, source.keys());
+        let score = stats.score(key, tf, length)?;
+        self.contributions.push(
+            Contribution {
+                source: source_kind,
+                score,
+            },
+            work,
+        )
     }
 
     /// Returns a contribution's key bytes.

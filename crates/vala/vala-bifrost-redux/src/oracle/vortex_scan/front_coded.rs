@@ -889,6 +889,62 @@ impl DeferredFrontCoded {
         failed.map_or(Ok(()), Err)
     }
 
+    /// Visits every entry of this view in code order as its byte length,
+    /// `None` for a NULL entry, read from the front-coded prefix headers
+    /// alone: no entry is reconstructed and no payload byte is copied or
+    /// UTF-8 validated, so a length-only verdict (emptiness) costs one header
+    /// parse per entry. The walk starts at the view's restart entry, as
+    /// [`Self::visit_entries`] does. Encoded values that cannot be borrowed
+    /// are decoded once after `charge` admits them; that charge is released
+    /// on return.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
+    /// decode charge, or a [`DataFusionError`] if decoding fails, the offsets
+    /// are unsupported, or an entry header is corrupt.
+    pub(crate) fn visit_byte_lengths(
+        &self,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        charge: &MemoryReservation,
+        mut visit: impl FnMut(Option<usize>),
+    ) -> DataFusionResult<()> {
+        use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+        let decode = charge.new_empty();
+        let source = open_entry_source(&self.values, exec_ctx, &decode)?;
+        let mask = source.validity_mask(exec_ctx).map_err(vortex_external)?;
+        let cursor = source.cursor().ok_or_else(|| {
+            DataFusionError::Internal("unsupported front-coded offset encoding".to_owned())
+        })?;
+        let restart = self.start / FRONT_CODE_BLOCK_SIZE * FRONT_CODE_BLOCK_SIZE;
+        // A NULL entry resets the rolling prefix, as the encoder does.
+        let mut prev = 0_usize;
+        for idx in restart..self.start + self.len {
+            let len = if mask.value(idx) {
+                let encoded = cursor.encoded_slice(idx).ok_or_else(|| {
+                    DataFusionError::Execution(format!(
+                        "corrupt front-coded dictionary entry at index {idx}"
+                    ))
+                })?;
+                prev = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                    encoded.len()
+                } else {
+                    let (shared, suffix) =
+                        parse_front_coded_prefix(encoded, idx, prev).map_err(vortex_external)?;
+                    shared.saturating_add(suffix.len())
+                };
+                Some(prev)
+            } else {
+                prev = 0;
+                None
+            };
+            if idx >= self.start {
+                visit(len);
+            }
+        }
+        Ok(())
+    }
+
     /// Proves every entry of the whole dictionary (not only this view) is
     /// valid and strictly ascends in byte order, across restart boundaries
     /// and including a leading empty entry, without materializing the

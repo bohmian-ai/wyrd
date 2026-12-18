@@ -853,6 +853,78 @@ async fn reset_1e_pattern_semantics() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// A lifted emptiness test (`= ''` / `<> ''`, either operand order) over a
+/// deferred front-coded dictionary, whole or sliced past a restart entry,
+/// gives DataFusion's verdicts for empty, duplicate, non-ASCII, and NULL
+/// entries and NULL codes while reconstructing no entry; an equivalent
+/// non-emptiness comparison (`> ''`) still reconstructs, so the counter
+/// observes the Arrow path.
+///
+/// # Errors
+///
+/// Returns an error if a fixture or judgement fails.
+///
+/// # Panics
+///
+/// Panics if a verdict, the reconstruction count, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_emptiness_reconstructs_no_entry() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::oracle::vortex_scan::rendered_front_coded_entries;
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let keys: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect();
+    let mut entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+    let specials = [
+        (0, Some("")),
+        (1, Some("Café")),
+        (2, Some("Café")),
+        (3, None),
+        (4, Some("")),
+        (5, Some("naïve")),
+        (6, Some("")),
+        (32, Some("")),
+        (33, Some("ü")),
+        (34, None),
+        (35, Some("")),
+        (37, Some("")),
+    ];
+    for (idx, entry) in specials {
+        entries[idx] = entry;
+    }
+    let dicts = [(&entries[..], "reset-1e-emptiness.vortex")];
+    let (session, raws) = crate::oracle::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let sliced = vortex::array::arrays::SliceArray::new(raws[0].clone(), 33..40).into_array();
+    let codes = |n: u32| -> Vec<Option<u32>> { (0..n).map(Some).chain([None, Some(0), Some(2)]).collect() };
+    let url = || Arc::new(Column::new("url", 0)) as Arc<dyn PhysicalExpr>;
+    let bin = |l, op, r| Arc::new(BinaryExpr::new(l, op, r)) as Arc<dyn PhysicalExpr>;
+    let emptiness = [
+        bin(url(), Operator::Eq, lit("")),
+        bin(url(), Operator::NotEq, lit("")),
+        bin(lit(""), Operator::Eq, url()),
+        bin(lit(""), Operator::NotEq, url()),
+    ];
+    let cases = [(&raws[0], &entries[..], codes(40)), (&sliced, &entries[33..], codes(7))];
+    let before = rendered_front_coded_entries();
+    for expr in &emptiness {
+        let filter = url_filter(expr, &pool);
+        for (values, domain, rows) in &cases {
+            let want = reference_rows(expr, domain, rows)?;
+            assert_eq!(lane_rows(&filter, values, rows, &mut ctx).await?, want, "{expr}");
+        }
+    }
+    assert_eq!(rendered_front_coded_entries(), before, "emptiness reconstructs no entry");
+    let gt_empty = bin(url(), Operator::Gt, lit(""));
+    let (values, domain, rows) = &cases[0];
+    let want = reference_rows(&emptiness[1], domain, rows)?;
+    let got = lane_rows(&url_filter(&gt_empty, &pool), values, rows, &mut ctx).await?;
+    assert_eq!(got, want);
+    assert!(rendered_front_coded_entries() >= before + 40, "the Arrow path reconstructs");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
 /// The lift guard accepts only terms the entry-judging filter evaluates
 /// soundly: each accepted term matches DataFusion on rows with invalid
 /// (NULL) codes and NULL entries, while each NULL-keeping or fallible term

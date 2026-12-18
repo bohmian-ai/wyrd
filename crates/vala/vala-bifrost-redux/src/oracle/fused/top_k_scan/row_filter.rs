@@ -243,10 +243,14 @@ impl Phase1RowFilter {
         Ok(lane)
     }
 
-    /// Judges deferred front-coded `dict` with the same Arrow evaluator as
-    /// [`Self::judge_dictionary`], over chunks of at most
-    /// [`Self::DEFERRED_CHUNK`] reconstructed entries, so the dictionary is
-    /// never expanded whole. `reservation` holds the lane for the whole pass;
+    /// Judges deferred front-coded `dict` without expanding it whole. An
+    /// emptiness test ([`Self::emptiness`]) is judged from each entry's
+    /// header byte length
+    /// ([`visit_byte_lengths`](crate::oracle::vortex_scan::DeferredFrontCoded::visit_byte_lengths)),
+    /// reconstructing no entry and validating no UTF-8. Any other predicate
+    /// runs the same Arrow evaluator as [`Self::judge_dictionary`], over
+    /// chunks of at most [`Self::DEFERRED_CHUNK`] reconstructed entries.
+    /// `reservation` holds the lane for the whole pass;
     /// restart-block decoding and rolling reconstruction are charged to its
     /// children before they allocate, and each chunk ([`DeferredChunk`])
     /// charges its view, validity, and payload buffers before they allocate
@@ -266,23 +270,51 @@ impl Phase1RowFilter {
     ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
         let len = dict.len();
         reservation.try_grow(len)?;
-        let chunk_charge = reservation.new_empty();
         let mut lane = Vec::with_capacity(len);
-        let mut chunk = DeferredChunk::default();
-        dict.visit_entries(ctx, reservation, |_, entry| {
-            chunk.push(entry, Self::DEFERRED_CHUNK, &chunk_charge)?;
-            if chunk.views.len() == Self::DEFERRED_CHUNK {
+        if let Some(selects_empty) = self.emptiness() {
+            // A NULL entry fails both: `NULL = ''` and `NULL <> ''` are NULL.
+            dict.visit_byte_lengths(ctx, reservation, |bytes| {
+                lane.push(u8::from(bytes.is_some_and(|n| (n == 0) == selects_empty)));
+            })?;
+        } else {
+            let chunk_charge = reservation.new_empty();
+            let mut chunk = DeferredChunk::default();
+            dict.visit_entries(ctx, reservation, |_, entry| {
+                chunk.push(entry, Self::DEFERRED_CHUNK, &chunk_charge)?;
+                if chunk.views.len() == Self::DEFERRED_CHUNK {
+                    self.judge_chunk(chunk.finish()?, &chunk_charge, &mut lane)?;
+                }
+                Ok(())
+            })?;
+            if !chunk.views.is_empty() {
                 self.judge_chunk(chunk.finish()?, &chunk_charge, &mut lane)?;
             }
-            Ok(())
-        })?;
-        if !chunk.views.is_empty() {
-            self.judge_chunk(chunk.finish()?, &chunk_charge, &mut lane)?;
         }
         Ok(vortex::array::arrays::PrimitiveArray::new(
             vortex::buffer::Buffer::from(lane),
             vortex::array::validity::Validity::NonNullable,
         ))
+    }
+
+    /// Returns whether the lifted predicate is an emptiness test of its
+    /// column, `Some(true)` for `col = ''` and `Some(false)` for `col <> ''`
+    /// (either operand order), whose per-entry verdict needs only the entry's
+    /// byte length; `None` for any other predicate.
+    fn emptiness(&self) -> Option<bool> {
+        let bin = (self.expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()?;
+        let selects_empty = match bin.op() {
+            Operator::Eq => true,
+            Operator::NotEq => false,
+            _ => return None,
+        };
+        let is_column = |e: &Arc<dyn PhysicalExpr>| (e.as_ref() as &dyn Any).is::<Column>();
+        let is_empty = |e: &Arc<dyn PhysicalExpr>| {
+            (e.as_ref() as &dyn Any)
+                .downcast_ref::<Literal>()
+                .is_some_and(|lit| lit.value().try_as_str() == Some(Some("")))
+        };
+        let (l, r) = (bin.left(), bin.right());
+        ((is_column(l) && is_empty(r)) || (is_empty(l) && is_column(r))).then_some(selects_empty)
     }
 
     /// Evaluates the entries of `binary` (charged to `charge`), appends their

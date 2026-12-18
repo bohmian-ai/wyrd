@@ -18,6 +18,7 @@
 pub mod bloom;
 pub mod edition;
 pub mod evidence;
+pub mod identity;
 pub mod promoted_object;
 pub mod seal;
 #[cfg(test)]

@@ -241,6 +241,19 @@ impl<T> Charged<T> {
         Ok(())
     }
 
+    /// Returns the number of elements this buffer can hold without reallocating.
+    #[must_use]
+    pub(in crate::vortex) fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    /// Transfers ownership of the backing vector without copying, releasing this
+    /// buffer's reservation when the internal charge drops.
+    #[must_use]
+    pub(in crate::vortex) fn into_vec(self) -> Vec<T> {
+        self.items
+    }
+
     /// Returns the bytes the vector's actual capacity occupies.
     fn capacity_bytes(&self) -> usize {
         self.items.capacity().saturating_mul(size_of::<T>())
@@ -269,12 +282,6 @@ impl<T> Charged<T> {
     /// Shortens the buffer to `len` elements and keeps the charged capacity.
     pub(super) fn truncate(&mut self, len: usize) {
         self.items.truncate(len);
-    }
-
-    /// Consumes this buffer and returns its raw `Vec<T>`, releasing the
-    /// associated charge back to the operation's grant and pool.
-    pub(super) fn into_vec(self) -> Vec<T> {
-        self.items
     }
 }
 
@@ -476,6 +483,23 @@ impl TextWork {
         }
     }
 
+    /// Reserves `bytes` directly without allocating a backing vector, returning a
+    /// live [`Charge`] guard that releases the reservation on drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Resource`] when the grant or the pool refuses;
+    /// nothing is held in that case.
+    pub(in crate::vortex) fn reserve_bytes(
+        &mut self,
+        bytes: usize,
+        kind: ChargeKind,
+    ) -> Result<Charge, SearchError> {
+        let mut charge = self.charge(kind);
+        self.grow(&mut charge, bytes)?;
+        Ok(charge)
+    }
+
     /// Adds `bytes` to `charge`, checking the caller ceiling before the pool.
     ///
     /// # Errors
@@ -486,7 +510,11 @@ impl TextWork {
     /// # Panics
     ///
     /// Panics if `charge` was created by a different [`TextWork`].
-    pub(super) fn grow(&mut self, charge: &mut Charge, bytes: usize) -> Result<(), SearchError> {
+    pub(in crate::vortex) fn grow(
+        &mut self,
+        charge: &mut Charge,
+        bytes: usize,
+    ) -> Result<(), SearchError> {
         assert!(
             Arc::ptr_eq(&charge.held, &self.held),
             "cannot grow a charge under a different TextWork"

@@ -45,7 +45,7 @@ pub use index::{PostingReader, Postings};
 pub use probe::Observations;
 pub use query::Predicate;
 pub use stats::FieldStats;
-pub(in crate::vortex) use work::{ChargeKind, Charged};
+pub(in crate::vortex) use work::{Charge, ChargeKind, Charged};
 pub use work::{TextWork, WorkUnit};
 
 #[cfg(test)]

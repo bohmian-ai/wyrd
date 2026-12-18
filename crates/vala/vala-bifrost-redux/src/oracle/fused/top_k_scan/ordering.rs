@@ -820,29 +820,79 @@ impl PartCuts {
     }
 }
 
+/// Rows of a dictionary slice a [`SpanProbeDictResolver::cut_seed`] may
+/// assume delivered.
+#[derive(Clone, Copy)]
+enum SeedRows<'a> {
+    /// A lifted filter or delete may drop any row: no seed.
+    Filtered,
+    /// Every row is delivered.
+    All,
+    /// Rows whose code's verdict byte in the lane is nonzero are delivered.
+    Eligible(&'a [u8]),
+}
+
+/// Process-wide test counter of eligibility lanes walked to seed a part cut;
+/// [`SpanProbeDictResolver::cut_seed`] walks each fully referenced slice's
+/// lane at most once per scan batch, however many segments read it.
+#[cfg(test)]
+static ELIGIBLE_SEED_WALKS: AtomicUsize = AtomicUsize::new(0);
+
+/// A scan batch's fully referenced slice
+/// ([`SpanProbeDictResolver::record_full_domain`]) and, once
+/// [`SpanProbeDictResolver::cut_seed`] has walked its eligibility lane, its
+/// `n`-th best eligible code (`None` when fewer than `n` are eligible).
+type FullDomainSlice = (crate::storage::file_cache::FlatDictKey, Option<Option<usize>>);
+
 impl SpanProbeDictResolver {
     /// Seed rank for the [`PartCutTable`] cut of dictionary slice `key`
     /// (`len` is `(dict_len, n)` with `n = LIMIT + OFFSET`): the rank of its
-    /// `n`-th best code, inverted when `descending`, when every better code is
-    /// known to stand for a delivered row. That holds only when `unfiltered`
-    /// (no lifted filter or delete drops rows), the scan recorded the slice as
-    /// fully referenced ([`Self::record_full_domain`]), and the slice holds
-    /// more than `n` codes; otherwise [`CUT_NO_SEED`].
+    /// `n`-th best code `rows` delivers, inverted when `descending`, when every
+    /// better delivered code is known to stand for a delivered row. That holds
+    /// only when the scan recorded the slice as fully referenced
+    /// ([`Self::record_full_domain`]) and either every row is delivered and
+    /// the slice holds more than `n` codes, or at least `n` codes pass the
+    /// eligibility lane; otherwise [`CUT_NO_SEED`].
+    ///
+    /// The full-domain proof is checked first, so an unproven slice costs no
+    /// lane work. A proven slice's lane is walked once per scan batch and
+    /// memoized on its [`FullDomainSlice`], since a worker's resolver serves
+    /// one query whose lifted filter yields one lane per slice; the walk is
+    /// bounded by the batch rows that proved every entry referenced, and
+    /// every further segment of the slice seeds in `O(1)`.
     fn cut_seed(
-        &self,
+        &mut self,
         key: &crate::storage::file_cache::FlatDictKey,
         (dict_len, n): (usize, usize),
         descending: bool,
-        unfiltered: bool,
+        rows: SeedRows<'_>,
     ) -> u64 {
-        let nth = if descending { dict_len.checked_sub(n) } else { n.checked_sub(1) };
+        if matches!(rows, SeedRows::Filtered) {
+            return CUT_NO_SEED;
+        }
+        let Some((_, memo)) = self.full_domain.iter_mut().find(|(slice, _)| slice == key) else {
+            return CUT_NO_SEED;
+        };
+        let nth = match rows {
+            SeedRows::Filtered => None,
+            SeedRows::All if dict_len <= n => None,
+            SeedRows::All if descending => dict_len.checked_sub(n),
+            SeedRows::All => n.checked_sub(1),
+            SeedRows::Eligible(lane) => *memo.get_or_insert_with(|| {
+                #[cfg(test)]
+                ELIGIBLE_SEED_WALKS.fetch_add(1, AtomicOrdering::Relaxed);
+                let mut eligible = lane.iter().enumerate().filter(|&(_, &v)| v != 0).map(|(c, _)| c);
+                let k = n.checked_sub(1);
+                k.and_then(|k| if descending { eligible.nth_back(k) } else { eligible.nth(k) })
+            }),
+        };
         match nth.and_then(|nth| u32::try_from(nth).ok()) {
-            Some(nth) if dict_len > n && unfiltered && self.full_domain.contains(key) => {
+            Some(nth) => {
                 #[cfg(test)]
                 SEEDED_CUT_SEGMENTS.fetch_add(1, AtomicOrdering::Relaxed);
                 u64::from(if descending { u32::MAX - nth } else { nth })
             }
-            _ => CUT_NO_SEED,
+            None => CUT_NO_SEED,
         }
     }
 }

@@ -133,13 +133,37 @@ fn ingest_lazy(
     pool: &Arc<dyn MemoryPool>,
     resolver: &mut SpanProbeDictResolver,
 ) -> DataFusionResult<Vec<Option<String>>> {
+    ingest_lazy_lanes(exec, session, segs, &vec![None; segs.len()], pool, resolver)
+}
+
+/// [`ingest_lazy`], except a segment with a verdict lane in `lanes` is
+/// ingested by the fused lane walk of
+/// [`Phase1SegmentIngestor::ingest_deferred_front_coded`].
+///
+/// # Errors
+///
+/// Returns the first ingestion or drain error, or an internal error when the
+/// fused walk declines a laned segment.
+///
+/// # Panics
+///
+/// Panics if a segment has no column; every segment these tests build holds
+/// its one sort column at ordinal `0`.
+fn ingest_lazy_lanes(
+    exec: &VortexTopKScanExec,
+    session: &VortexSession,
+    segs: &[DecodedSegment],
+    lanes: &[Option<&[u8]>],
+    pool: &Arc<dyn MemoryPool>,
+    resolver: &mut SpanProbeDictResolver,
+) -> DataFusionResult<Vec<Option<String>>> {
     use vortex::array::VortexSessionExecute as _;
     let mut tracked = FusedReservation::new("lazy_topk_worker", pool);
     let (mut heap, mut heap_bytes) = (BinaryHeap::new(), 0_usize);
     let mut deferred = DeferredDictHeads::default();
     let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
     let mut vctx = session.create_execution_ctx();
-    for seg in segs.iter().map(Some).chain([None]) {
+    for seg in segs.iter().zip(lanes).map(Some).chain([None]) {
         let mut ingestor = Phase1SegmentIngestor {
             spec: &exec.spec,
             heap: &mut heap,
@@ -150,10 +174,21 @@ fn ingest_lazy(
             ctx: &mut vctx,
             cancel: None,
         };
-        let Some(seg) = seg else {
+        let Some((seg, lane)) = seg else {
             ingestor.drain_deferred_dict_heads(0)?;
             break;
         };
+        if let (Some(lane), VortexColumn::Dict { codes, codes_validity, values, offset, .. }) =
+            (*lane, &seg.columns[0])
+        {
+            let rows = SegmentRows { seg, row_indices: None, file_idx: 0, selected: None, extra_scratch_bytes: 0 };
+            let fused = ingestor.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values, Some(lane));
+            if !fused? {
+                return Err(DataFusionError::Internal("fused lane walk declined".to_owned()));
+            }
+            ingestor.resolver.retire_span();
+            continue;
+        }
         let row_ids: Vec<u64> = (0..seg.len as u64).collect();
         ingestor.ingest_selected_segment(seg, (Some(&row_ids), None), 0, 0, &mut scratch, None)?;
     }
@@ -634,7 +669,7 @@ async fn reset_1e_seeded_cut() -> Result<(), Box<dyn std::error::Error>> {
     for (codes, proven) in [(&partial, false), (&full, true)] {
         let mut resolver = lazy_resolver(&pool);
         if proven {
-            resolver.full_domain.push(key);
+            resolver.full_domain.push((key, None));
         }
         let exec = lazy_exec(0, 2, SortOptions::default()).await?;
         let seeded = seeded_cut_segments();
@@ -1077,8 +1112,9 @@ async fn reset_1e_rejected_cache_admission() -> Result<(), Box<dyn std::error::E
 }
 
 /// Builds wide Q23 file `f` in raw-scan column order: `event_time` repeats
-/// every 4 rows and across files, `p` is a unique payload, and `url` is a
-/// low-cardinality nullable dictionary whose entries differ per file.
+/// every 4 rows and across files, `p` is a unique payload that is NULL every
+/// 7th row, and `url` is a low-cardinality nullable dictionary whose entries
+/// differ per file.
 ///
 /// # Errors
 ///
@@ -1094,7 +1130,7 @@ fn wide_q23_native_file(f: usize) -> Result<RecordBatch, arrow::error::ArrowErro
     let rows = 0..2048_i64;
     let schema = Arc::new(Schema::new(vec![
         Field::new("event_time", DataType::Int64, false),
-        Field::new("p", DataType::Int64, false),
+        Field::new("p", DataType::Int64, true),
         Field::new("url", DataType::Utf8, true),
     ]));
     let file = i64::try_from(f).unwrap_or(i64::MAX);
@@ -1102,17 +1138,19 @@ fn wide_q23_native_file(f: usize) -> Result<RecordBatch, arrow::error::ArrowErro
         schema,
         vec![
             Arc::new(Int64Array::from_iter_values(rows.clone().map(|i| i / 4))),
-            Arc::new(Int64Array::from_iter_values(rows.map(|i| i + file * 4096))),
+            Arc::new(Int64Array::from_iter(rows.map(|i| (i % 7 != 3).then_some(i + file * 4096)))),
             Arc::new(StringArray::from_iter((0..2048_usize).map(url))),
         ],
     )
 }
 
-/// Wide (`SELECT *`) plans keep every pattern pushed into the Phase 1 scan,
-/// while narrow key-only plans lift it into the row filter; both return
-/// exactly DataFusion's rows across per-file dictionaries, NULL `url`s,
-/// `NOT LIKE`, `ILIKE`, `_`, anchored and inner-`%` patterns, duplicate
-/// `event_time` keys, residual conjuncts, and `OFFSET`.
+/// Wide (`SELECT *`) and narrow key-only plans both lift the pattern into
+/// the Phase 1 row filter: each query judges every dictionary entry of the
+/// two files exactly once, a wide plan gathers payload only for its
+/// post-`OFFSET` winners, and both return exactly DataFusion's rows across
+/// per-file dictionaries, NULL `url`s and payloads, `NOT LIKE`, `ILIKE`,
+/// `_`, anchored and inner-`%` patterns, duplicate `event_time` keys,
+/// residual conjuncts, and `OFFSET`.
 ///
 /// # Errors
 ///
@@ -1120,15 +1158,18 @@ fn wide_q23_native_file(f: usize) -> Result<RecordBatch, arrow::error::ArrowErro
 ///
 /// # Panics
 ///
-/// Panics if a lift decision or a result differs.
+/// Panics if a lift decision, evaluation count, gathered payload count, or
+/// result differs.
 #[tokio::test]
 async fn q23_wide_and_narrow_patterns_match_datafusion() -> Result<(), Box<dyn std::error::Error>>
 {
+    let _diagnostics = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let files = (0..2)
         .map(wide_q23_native_file)
         .collect::<Result<Vec<_>, _>>()?;
     let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
     let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    let evaluated = || ROW_FILTER_EVALUATED_ROWS.load(AtomicOrdering::Relaxed);
     for pred in [
         "url LIKE '%google%'",
         "url NOT LIKE '%google%'",
@@ -1144,12 +1185,226 @@ async fn q23_wide_and_narrow_patterns_match_datafusion() -> Result<(), Box<dyn s
             let (reference, fused) = reference_and_fused_plans(&ctx, &sql).await;
             let exec = find_top_k(&fused).ok_or("admits VortexTopKScanExec")?;
             let lift = lift_phase1_row_filter(&exec.spec, &CancellationToken::new(), &pool);
-            assert_eq!(lift.is_none(), wide, "{sql}");
+            assert!(lift.is_some(), "{sql}");
             let schema = fused.schema();
-            let got = concat_batches(&schema, &collect(fused, ctx.task_ctx()).await?)?;
+            let before = evaluated();
+            let got = concat_batches(&schema, &collect(Arc::clone(&fused), ctx.task_ctx()).await?)?;
+            let judged = evaluated() - before;
+            assert_eq!(judged, 10, "{sql}: each file's 4 urls and NULL entry judged once");
+            let topk = find_top_k(&fused).ok_or("fused exec")?;
+            let gathered = metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC);
+            assert_eq!(gathered, Some(if wide { got.num_rows() } else { 0 }), "{sql}");
             let want = concat_batches(&schema, &collect(reference, ctx.task_ctx()).await?)?;
             assert_eq!(got, want, "{sql}");
         }
     }
     Ok(())
+}
+
+/// Returns column `s` of `sql` run by plain DataFusion over `rows` as the
+/// one-column table `t`.
+///
+/// # Errors
+///
+/// Returns an error if the batch, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a result batch has no column `0` or it is not `Utf8`. Neither
+/// happens: every caller selects only `s`, the table's one `Utf8` column.
+async fn datafusion_strings(
+    rows: &[Option<String>],
+    sql: &str,
+) -> Result<Vec<Option<String>>, Box<dyn std::error::Error>> {
+    let ctx = datafusion::prelude::SessionContext::new();
+    let column = Arc::new(StringArray::from(rows.to_vec())) as ArrayRef;
+    ctx.register_batch("t", RecordBatch::try_from_iter([("s", column)])?)?;
+    let mut values = Vec::new();
+    for batch in ctx.sql(sql).await?.collect().await? {
+        let col = arrow::array::AsArray::as_string::<i32>(batch.column(0));
+        values.extend(col.iter().map(|v| v.map(str::to_owned)));
+    }
+    Ok(values)
+}
+
+/// Returns the `ORDER BY s` clause spelling `opts`.
+fn order_by(opts: SortOptions) -> String {
+    let dir = if opts.descending { "DESC" } else { "ASC" };
+    let nulls = if opts.nulls_first { "FIRST" } else { "LAST" };
+    format!("ORDER BY s {dir} NULLS {nulls}")
+}
+
+/// A lifted `<> ''` filter on the lazily read sort column fuses with head
+/// selection: one walk over each segment's codes reads its verdict lane and
+/// matches plain DataFusion across NULL rows, empty entries, a sliced view,
+/// and two dictionaries whose keys interleave, under every direction and
+/// NULL placement; a fully referenced slice seeds its cut from eligible
+/// codes.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, lane resolution, ingestion, or the
+/// DataFusion reference fails.
+///
+/// # Panics
+///
+/// Panics if a window, the seed count, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_fused_lane_heads() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let keys = |odd: usize| -> Vec<String> {
+        std::iter::once(String::new()).chain((0..12).map(|i| format!("k{:03}", 2 * i + odd))).collect()
+    };
+    let (a, b) = (keys(0), keys(1));
+    let ea: Vec<Option<&str>> = a.iter().map(|k| Some(k.as_str())).collect();
+    let eb: Vec<Option<&str>> = b.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&ea[..], "reset-1e-fused-a.vortex"), (&eb[..], "reset-1e-fused-b.vortex")];
+    let (session, raws) = crate::oracle::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let sliced = vortex::array::arrays::SliceArray::new(raws[1].clone(), 0..7).into_array();
+    let codes = |n: u32| -> Vec<Option<u32>> {
+        (0..n).rev().map(Some).chain([None, Some(0), Some(0), None]).chain((1..n).map(Some)).collect()
+    };
+    let cases = [(&raws[0], &ea[..], codes(13)), (&sliced, &eb[..7], codes(7)), (&raws[1], &eb[..], codes(13))];
+    let not_empty = BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::NotEq, lit(""));
+    let filter = url_filter(&(Arc::new(not_empty) as Arc<dyn PhysicalExpr>), &pool);
+    let (mut segs, mut lanes, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    for (values, domain, codes) in &cases {
+        let seg = make_code_segment(values, codes);
+        lanes.push(filter.resolve_lane(&seg, &mut ctx, &CancellationToken::new()).await?.ok_or("lane")?);
+        segs.push(seg);
+        rows.extend(row_values(domain, codes));
+    }
+    let lanes: Vec<Option<&[u8]>> = lanes.iter().map(|l| Some(l.lane.as_slice::<u8>())).collect();
+    for (descending, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let opts = SortOptions { descending, nulls_first };
+        let exec = lazy_exec(1, 4, opts).await?;
+        let got = ingest_lazy_lanes(&exec, &session, &segs, &lanes, &pool, &mut lazy_resolver(&pool))?;
+        let sql = format!("SELECT s FROM t WHERE s <> '' {} LIMIT 4 OFFSET 1", order_by(opts));
+        assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+    }
+    let key = crate::oracle::vortex_scan::DeferredFrontCoded::detect(&raws[0], &ctx).ok_or("deferred")?.key();
+    let first = row_values(&ea, &cases[0].2);
+    for (fetch, seeds) in [(3, true), (12, true), (13, false)] {
+        let mut resolver = lazy_resolver(&pool);
+        resolver.full_domain.push((key, None));
+        let (exec, seeded) = (lazy_exec(0, fetch, SortOptions::default()).await?, seeded_cut_segments());
+        let got = ingest_lazy_lanes(&exec, &session, &segs[..1], &lanes[..1], &pool, &mut resolver)?;
+        let sql = format!("SELECT s FROM t WHERE s <> '' {} LIMIT {fetch}", order_by(SortOptions::default()));
+        assert_eq!(got, datafusion_strings(&first, &sql).await?, "{sql}");
+        assert_eq!(seeded_cut_segments() > seeded, seeds, "fetch={fetch}: 12 eligible codes");
+    }
+    drop((lanes, filter));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Many interleaved segments of two fully referenced front-coded slices
+/// read through the fused lane walk each seed their part cut, yet each
+/// slice's eligibility lane is walked once: per-segment seeding work does
+/// not grow with the dictionary, the segment count, or interleaving.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, lane resolution, ingestion, or the
+/// DataFusion reference fails.
+///
+/// # Panics
+///
+/// Panics if the window, the seed count, or the lane walk count differs.
+#[tokio::test]
+async fn reset_1e_eligible_seed_walks_lane_once() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::VortexSessionExecute as _;
+    const SEGMENTS: usize = 64;
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let keys = |odd: usize| -> Vec<String> {
+        std::iter::once(String::new()).chain((0..255).map(|i| format!("k{:03}", 2 * i + odd))).collect()
+    };
+    let (a, b) = (keys(0), keys(1));
+    let ea: Vec<Option<&str>> = a.iter().map(|k| Some(k.as_str())).collect();
+    let eb: Vec<Option<&str>> = b.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&ea[..], "reset-1e-seed-budget-a.vortex"), (&eb[..], "reset-1e-seed-budget-b.vortex")];
+    let (session, raws) = crate::oracle::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let codes: Vec<Option<u32>> = (0..256).rev().map(Some).collect();
+    let segs: Vec<DecodedSegment> = (0..SEGMENTS).map(|i| make_code_segment(&raws[i % 2], &codes)).collect();
+    let not_empty = BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::NotEq, lit(""));
+    let filter = url_filter(&(Arc::new(not_empty) as Arc<dyn PhysicalExpr>), &pool);
+    let mut resolver = lazy_resolver(&pool);
+    let mut resolved = Vec::new();
+    for (seg, raw) in segs.iter().zip(&raws) {
+        resolved.push(filter.resolve_lane(seg, &mut ctx, &CancellationToken::new()).await?.ok_or("lane")?);
+        let key = crate::oracle::vortex_scan::DeferredFrontCoded::detect(raw, &ctx).ok_or("deferred")?.key();
+        resolver.full_domain.push((key, None));
+    }
+    let lanes: Vec<Option<&[u8]>> = (0..SEGMENTS).map(|i| Some(resolved[i % 2].lane.as_slice::<u8>())).collect();
+    let exec = lazy_exec(0, 3, SortOptions::default()).await?;
+    let (seeded, walks) = (seeded_cut_segments(), ELIGIBLE_SEED_WALKS.load(AtomicOrdering::Relaxed));
+    let got = ingest_lazy_lanes(&exec, &session, &segs, &lanes, &pool, &mut resolver)?;
+    assert_eq!(seeded_cut_segments() - seeded, SEGMENTS, "every segment seeds its cut");
+    assert_eq!(ELIGIBLE_SEED_WALKS.load(AtomicOrdering::Relaxed) - walks, 2, "each lane is walked once");
+    let rows: Vec<Option<String>> =
+        (0..SEGMENTS).flat_map(|i| row_values(if i % 2 == 0 { &ea } else { &eb }, &codes)).collect();
+    let sql = format!("SELECT s FROM t WHERE s <> '' {} LIMIT 3", order_by(SortOptions::default()));
+    assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+    Ok(())
+}
+
+/// Runs `SELECT s ... WHERE s <> '' ORDER BY s ... LIMIT 3 OFFSET 1` under
+/// every direction and NULL placement through production SQL over a
+/// persisted sorted front-coded dictionary with an empty entry (and NULL
+/// rows when `nullable`), asserting each plans the fused Top-K, returns
+/// exactly plain DataFusion's rows, and, when `require_fused`, takes the
+/// fused lane walk once the file is warm.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, execution, or the DataFusion
+/// reference fails.
+///
+/// # Panics
+///
+/// Panics if a plan is not fused, a required warm fused walk is not taken,
+/// or a window differs.
+async fn assert_fused_lane_dispatch(nullable: bool, require_fused: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let keys: Vec<String> = std::iter::once(String::new()).chain((0..12).map(|i| format!("k{i:03}"))).collect();
+    let rows: Vec<Option<String>> =
+        (0..1024).map(|r| (!nullable || r % 11 != 5).then(|| keys[r * 7 % 13].clone())).collect();
+    let table = Arc::new(LazySqlTable::new(rows.clone()).await?);
+    for (run, order) in ["ASC", "ASC NULLS FIRST", "DESC", "DESC NULLS LAST"].into_iter().enumerate() {
+        let sql = format!("SELECT s FROM t WHERE s <> '' ORDER BY s {order} LIMIT 3 OFFSET 1");
+        let before = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed);
+        let (plan, got) = run_lazy_sql(&table, &sql).await?;
+        assert!(find_top_k(&plan).is_some(), "{sql}: plans the fused Top-K");
+        assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+        let dispatched = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed) > before;
+        assert!(run == 0 || dispatched || !require_fused, "{sql}: takes the fused lane walk");
+    }
+    Ok(())
+}
+
+/// A warm production scan of a NULL-free sorted dictionary judges the lifted
+/// `<> ''` filter inside the fused lane walk and matches plain DataFusion.
+///
+/// # Errors
+///
+/// Returns an error if [`assert_fused_lane_dispatch`] fails.
+#[tokio::test]
+async fn reset_1e_fused_lane_heads_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    assert_fused_lane_dispatch(false, true).await
+}
+
+/// With NULL rows (which the production writer stores as a NULL dictionary
+/// entry) the fused Top-K still matches plain DataFusion under every
+/// direction and NULL placement, whichever walk it takes.
+///
+/// # Errors
+///
+/// Returns an error if [`assert_fused_lane_dispatch`] fails.
+#[tokio::test]
+async fn reset_1e_fused_lane_heads_nullable_matches_datafusion() -> Result<(), Box<dyn std::error::Error>> {
+    assert_fused_lane_dispatch(true, false).await
 }

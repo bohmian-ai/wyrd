@@ -16,6 +16,13 @@ struct Phase1RowFilter {
     verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry,
 }
 
+/// Process-wide test counter of the input rows (dictionary entries or plain
+/// rows) every [`Phase1RowFilter`] has evaluated.
+/// Tests read exact deltas, which relies on nextest running each test in
+/// its own process (`.config/nextest.toml`).
+#[cfg(test)]
+static ROW_FILTER_EVALUATED_ROWS: AtomicUsize = AtomicUsize::new(0);
+
 /// Per-entry verdict lane (`1` = selected) of one dictionary, resolved before
 /// a segment's synchronous ingest, plus the charge keeping a lane the registry
 /// did not cache accounted until the segment's rows consume it.
@@ -407,6 +414,8 @@ impl Phase1RowFilter {
     /// the predicate does not produce a boolean array.
     fn evaluate(&self, input: ArrayRef) -> DataFusionResult<arrow::array::BooleanArray> {
         let len = input.len();
+        #[cfg(test)]
+        ROW_FILTER_EVALUATED_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![input])
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
         let out = self.expr.evaluate(&batch)?.into_array(len)?;

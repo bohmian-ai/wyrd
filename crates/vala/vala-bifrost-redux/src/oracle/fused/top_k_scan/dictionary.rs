@@ -856,7 +856,7 @@ pub(super) struct SpanProbeDictResolver {
     /// Front-coded dictionary slices of the current scan batch whose every
     /// entry is referenced by a valid code of a row this batch delivers
     /// ([`Self::record_full_domain`]); charged by the worker reservation.
-    full_domain: Vec<crate::storage::file_cache::FlatDictKey>,
+    full_domain: Vec<FullDomainSlice>,
     /// Count of string dictionaries decoded and registered by this resolver.
     #[cfg(test)]
     string_registrations: usize,
@@ -1083,7 +1083,7 @@ impl SpanProbeDictResolver {
             .saturating_add(
                 self.full_domain
                     .capacity()
-                    .saturating_mul(size_of::<crate::storage::file_cache::FlatDictKey>()),
+                    .saturating_mul(size_of::<FullDomainSlice>()),
             )
     }
 
@@ -1727,7 +1727,7 @@ impl Phase1SegmentIngestor<'_> {
             return Ok(false);
         };
         if compacted.is_none()
-            && self.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values)?
+            && self.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values, None)?
         {
             return Ok(true);
         }
@@ -1816,28 +1816,43 @@ impl Phase1SegmentIngestor<'_> {
     /// dictionary slice ranked strictly past the `LIMIT + OFFSET` best codes
     /// this worker already took from it, across segments. When the scan
     /// proved every code of the slice stands for a delivered row
-    /// ([`SpanProbeDictResolver::record_full_domain`]), no lifted filter drops
-    /// rows, and the slice holds more than `LIMIT + OFFSET` codes, the cut is
-    /// seeded at the `LIMIT + OFFSET`-th best code before any row is read.
+    /// ([`SpanProbeDictResolver::record_full_domain`]), no row selection drops
+    /// rows, and the slice holds more than `LIMIT + OFFSET` codes (with
+    /// `lane`, `LIMIT + OFFSET` eligible codes), the cut is seeded at the
+    /// `LIMIT + OFFSET`-th best such code before any row is read.
+    ///
+    /// `lane`, when present, is a lifted filter's per-entry verdict on these
+    /// values: the same pass rejects rows whose entry's verdict is `0` and
+    /// NULL rows (the filter is never `TRUE` for NULL), so eligibility and head
+    /// selection share one traversal.
     ///
     /// Returns `Ok(false)`, leaving the segment to the expanding path, when the
-    /// plan is not key-only single-key, the values are not deferred, or the
-    /// dictionary is not strictly sorted.
+    /// plan is not key-only single-key, the values are not deferred, the
+    /// dictionary is not strictly sorted, or `lane` does not cover exactly the
+    /// dictionary's entries.
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] on an out-of-range code, a decode or
     /// unpacking failure, or a memory reservation failure.
+    ///
+    /// # Panics
+    ///
+    /// Does not panic: the single sort key is checked before it is read, and
+    /// `lane` is read only at codes already checked below the dictionary
+    /// length, which `lane` matches exactly.
     fn ingest_deferred_front_coded(
         &mut self,
         rows: SegmentRows<'_>,
         code_col: (&DictCodes, &Mask, usize),
         values: &VortexArrayRef,
+        lane: Option<&[u8]>,
     ) -> DataFusionResult<bool> {
         if self.spec.direct_emit_map.is_none() || self.spec.sort_options.len() != 1 {
             return Ok(false);
         }
         let Some(dict) = crate::oracle::vortex_scan::DeferredFrontCoded::detect(values, self.ctx)
+            .filter(|dict| lane.is_none_or(|lane| lane.len() == dict.len()))
         else {
             return Ok(false);
         };
@@ -1861,7 +1876,12 @@ impl Phase1SegmentIngestor<'_> {
         let n = self.spec.fetch.saturating_add(self.spec.skip);
         // A view renumbers its backing's codes: no seed, no shared cut.
         let shared_cut = !dict.is_view();
-        let seed = resolver.cut_seed(&dict.key(), (dict_len, n), opts.descending, shared_cut && rows.selected.is_none());
+        let seed_rows = match lane {
+            _ if !shared_cut || rows.selected.is_some() => SeedRows::Filtered,
+            Some(lane) => SeedRows::Eligible(lane),
+            None => SeedRows::All,
+        };
+        let seed = resolver.cut_seed(&dict.key(), (dict_len, n), opts.descending, seed_rows);
         let mut cut = shared_cut
             .then(|| resolver.part_cuts.get_or_open(self.spec.fetch, self.spec.skip, || resolver.str_slots.new_empty()))
             .flatten()
@@ -1871,13 +1891,18 @@ impl Phase1SegmentIngestor<'_> {
                 return;
             }
             if !all_valid && !validity.value(offset + r) {
-                nulls += 1;
+                // The lane's filter is never `TRUE` for NULL.
+                nulls += usize::from(lane.is_none());
                 return;
             }
             let Some(code) = u32::try_from(code).ok().filter(|&c| (c as usize) < dict_len) else {
                 out_of_range = Some(code);
                 return;
             };
+            // In bounds: `code < dict_len == lane.len()`, checked above.
+            if lane.is_some_and(|lane| lane[code as usize] == 0) {
+                return;
+            }
             if let Some((part, table)) = cut.as_mut()
                 && !table.admit(*part, u64::from(rank(code)), seed)
             {
@@ -1903,6 +1928,34 @@ impl Phase1SegmentIngestor<'_> {
                 _ => heads.push((code, 1)),
             }
         }
+        self.admit_deferred_heads(rows, &dict, &heads, nulls)?;
+        Ok(true)
+    }
+
+    /// Renders the distinct best codes `heads` (`(code, multiplicity)`, best
+    /// first) of sorted dictionary `dict` through their restart blocks,
+    /// charging each key before it is copied, then admits them best first
+    /// until one cannot strictly beat the full heap's worst key, with the
+    /// `nulls` NULL rows placed by the sort's NULL ordering.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if decoding fails, the dictionary yields
+    /// a NULL entry, or a memory reservation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the spec has no sort key. It never happens: the only
+    /// caller, [`Self::ingest_deferred_front_coded`], runs it only for a
+    /// single-key plan.
+    fn admit_deferred_heads(
+        &mut self,
+        rows: SegmentRows<'_>,
+        dict: &crate::oracle::vortex_scan::DeferredFrontCoded,
+        heads: &[(u32, u32)],
+        nulls: usize,
+    ) -> DataFusionResult<()> {
+        let opts = self.spec.sort_options[0];
         let mut ascending: Vec<u32> = heads.iter().map(|&(code, _)| code).collect();
         if opts.descending {
             ascending.reverse();
@@ -1935,7 +1988,7 @@ impl Phase1SegmentIngestor<'_> {
         if !opts.nulls_first {
             self.admit_key_copies(rows, (u64::MAX, &SortVal::Null), nulls)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Admits up to `count` copies (at most the heap limit) of key-only

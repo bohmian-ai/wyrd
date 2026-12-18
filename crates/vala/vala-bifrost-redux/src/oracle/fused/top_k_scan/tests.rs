@@ -2368,42 +2368,54 @@ fn find_top_k(plan: &Arc<dyn ExecutionPlan>) -> Option<&VortexTopKScanExec> {
         .or_else(|| plan.children().into_iter().find_map(find_top_k))
 }
 
-/// Q23 (`SELECT *`) late-gathers winners through `row_index()`, which Vortex
-/// cannot deliver as raw dictionary columns, so its `LIKE` stays pushed into
-/// the Phase 1 scan. A direct-emit plan whose output columns are all sort keys
-/// lifts the `LIKE` into the Phase 1 row filter while every other conjunct
-/// stays pushed. Both fused plans return exactly DataFusion's rows.
+/// Q23 (`SELECT *`), which late-gathers winners, and a direct-emit plan whose
+/// output columns are all sort keys both lift the `LIKE` into the Phase 1 row
+/// filter while every other conjunct stays pushed; the wide plan keeps its
+/// trailing `row_index()` projection. Both fused plans return exactly
+/// DataFusion's rows.
+///
+/// # Errors
+///
+/// Returns an error if a plan is not fused, the `LIKE` does not lift, or a
+/// projection, collection, or concatenation fails.
 ///
 /// # Panics
 ///
 /// Panics if fixture setup fails or an assertion does not hold.
 #[tokio::test]
-async fn q23_like_lifts_only_for_raw_capable_projections() {
+async fn q23_like_lifts_for_wide_and_key_only_projections() -> Result<(), Box<dyn std::error::Error>>
+{
     let files: Vec<_> = (0..2).map(build_heads_file).collect();
     let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
     let pool = Arc::clone(&ctx.runtime_env().memory_pool);
     let pred = "WHERE url LIKE '%google%' AND event_time > 100 ORDER BY event_time DESC";
-    for (select, lifted) in [("*", false), ("event_time, url", true)] {
+    for (select, wide) in [("*", true), ("event_time, url", false)] {
         let sql = format!("SELECT {select} FROM t {pred}, url LIMIT 5");
         let (reference, fused) = reference_and_fused_plans(&ctx, &sql).await;
-        let exec = find_top_k(&fused).expect("Q23 admits VortexTopKScanExec");
+        let exec = find_top_k(&fused).ok_or("Q23 admits VortexTopKScanExec")?;
         let lift = lift_phase1_row_filter(&exec.spec, &CancellationToken::new(), &pool);
-        assert_eq!(lift.is_some(), lifted, "{sql}");
-        if let Some((source, _, filter)) = lift {
-            assert_eq!(filter.schema.field(0).name(), "url");
-            let pushed = format!("{}", source.predicate().expect("remaining predicate"));
-            assert!(pushed.contains("event_time"), "remaining pushed: {pushed}");
-            assert!(!pushed.contains("google"), "LIKE leaves the scan: {pushed}");
-        }
-        let schema = fused.schema();
-        let got = collect(fused, ctx.task_ctx()).await.expect("collect");
-        let want = collect(reference, ctx.task_ctx()).await.expect("reference");
+        let (source, config, filter) = lift.ok_or("LIKE lifts")?;
+        assert_eq!(filter.schema.field(0).name(), "url");
+        let pushed = format!("{}", source.predicate().ok_or("remaining predicate")?);
+        assert!(pushed.contains("event_time"), "remaining pushed: {pushed}");
+        assert!(!pushed.contains("google"), "LIKE leaves the scan: {pushed}");
+        let projected = config.projected_schema()?;
+        let last = projected.fields().last().map(|f| f.name().as_str());
         assert_eq!(
-            concat_batches(&schema, &got).expect("concat"),
-            concat_batches(&schema, &want).expect("concat"),
+            last == Some(ROW_INDEX_COL_NAME),
+            wide,
+            "{sql}: {projected:?}"
+        );
+        let schema = fused.schema();
+        let got = collect(fused, ctx.task_ctx()).await?;
+        let want = collect(reference, ctx.task_ctx()).await?;
+        assert_eq!(
+            concat_batches(&schema, &got)?,
+            concat_batches(&schema, &want)?,
             "{sql}"
         );
     }
+    Ok(())
 }
 
 /// Sweeps the pool limit under one lifted row filter whose registry already

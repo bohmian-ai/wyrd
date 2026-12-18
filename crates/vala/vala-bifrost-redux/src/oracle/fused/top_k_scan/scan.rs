@@ -15,6 +15,13 @@ struct TopKSubstrateMetrics {
     decode_ns: Option<Count>,
 }
 
+/// Process-wide test counter of Phase 1 segments the production worker
+/// ingested through [`Phase1WorkerContext::try_ingest_lane_heads`].
+/// Tests read exact deltas, which relies on nextest running each test in
+/// its own process (`.config/nextest.toml`).
+#[cfg(test)]
+static FUSED_LANE_SEGMENTS: AtomicUsize = AtomicUsize::new(0);
+
 /// Shared query-scoped handles used by every Phase 1 Top-K scan worker.
 struct Phase1WorkerContext {
     /// Immutable Top-K execution specification.
@@ -339,6 +346,9 @@ impl Phase1WorkerContext {
         let (file_idx, seg) = file_seg;
         local.segments_scanned = local.segments_scanned.saturating_add(1);
         check_cancelled(Some(&self.worker_cancel))?;
+        if self.try_ingest_lane_heads(file_seg, lane, local)? {
+            return self.publish_worker_bound(worker_slot, local);
+        }
         let selected = match &self.phase1_scan.row_filter {
             Some(filter) => {
                 let growth = seg.len.saturating_sub(local.selected.capacity());
@@ -391,7 +401,84 @@ impl Phase1WorkerContext {
         );
         ingestor.resolver.retire_span();
         seg_res?;
+        self.publish_worker_bound(worker_slot, local)
+    }
 
+    /// Ingests segment `file_seg.1` of file `file_seg.0` in one code walk
+    /// that applies the lifted row filter's verdict `lane` while selecting
+    /// dictionary heads, when the filter reads the lazily read, sorted
+    /// front-coded sort column itself
+    /// ([`Phase1SegmentIngestor::ingest_deferred_front_coded`]); no per-row
+    /// selection is built. Retires span-scoped dictionaries on every return
+    /// but `Ok(false)`, which leaves the segment to the selecting path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on an out-of-range code, a decode failure,
+    /// or a reservation failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the spec has no sort key or `seg` lacks a narrow sort
+    /// column. Neither happens: [`VortexTopKScanExec`] admits only plans
+    /// with at least one sort key, and the Phase 1 projection peels every
+    /// narrow column into each segment.
+    fn try_ingest_lane_heads(
+        &self,
+        (file_idx, seg): (u32, &DecodedSegment),
+        lane: Option<&VerdictLane>,
+        local: &mut Phase1WorkerLocal,
+    ) -> DataFusionResult<bool> {
+        let primary_narrow = self.spec.sort_narrow_indices[0];
+        let (Some(filter), Some(lane)) = (&self.phase1_scan.row_filter, lane) else {
+            return Ok(false);
+        };
+        let VortexColumn::Dict { codes, codes_validity, values, compacted: None, offset, .. } =
+            &seg.columns[primary_narrow]
+        else {
+            return Ok(false);
+        };
+        if filter.seg_col != primary_narrow || !is_str_or_bin_sort_type(&self.spec.narrow_types[primary_narrow]) {
+            return Ok(false);
+        }
+        let rows = SegmentRows {
+            seg,
+            row_indices: None,
+            file_idx,
+            selected: None,
+            extra_scratch_bytes: local.primary_tile_scratch.allocated_bytes().saturating_add(local.selected.capacity()),
+        };
+        let mut ingestor = Phase1SegmentIngestor {
+            spec: &self.spec,
+            heap: &mut local.heap,
+            heap_bytes: &mut local.heap_bytes,
+            tracked: &mut local.tracked,
+            resolver: &mut local.resolver,
+            deferred: &mut local.deferred,
+            ctx: &mut local.ctx,
+            cancel: Some(&self.worker_cancel),
+        };
+        ingestor.prune_deferred_dict_heads();
+        let lane = lane.lane.as_slice::<u8>();
+        let handled = ingestor.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values, Some(lane));
+        if !matches!(handled, Ok(false)) {
+            ingestor.resolver.retire_span();
+        }
+        #[cfg(test)]
+        if matches!(handled, Ok(true)) {
+            FUSED_LANE_SEGMENTS.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        handled
+    }
+
+    /// Syncs the worker reservation to its live bytes after a segment, then
+    /// tightens the shared bound with a full heap's worst key or reports the
+    /// partial heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if the reservation sync fails.
+    fn publish_worker_bound(&self, worker_slot: usize, local: &mut Phase1WorkerLocal) -> DataFusionResult<()> {
         local.tracked.sync(local.live_bytes())?;
         if local.heap.len() >= self.spec.heap_limit()
             && let Some(worst) = local.heap.peek()
@@ -1416,7 +1503,7 @@ impl SpanProbeDictResolver {
         use crate::oracle::vortex_engine::vector::{
             unwrap_prim_extension, unwrap_shared, visit_chunked_and_slice,
         };
-        let key_bytes = size_of::<crate::storage::file_cache::FlatDictKey>();
+        let key_bytes = size_of::<FullDomainSlice>();
         let full_domain = &mut self.full_domain;
         full_domain.clear();
         let mut grown_bytes = 0_usize;
@@ -1448,7 +1535,7 @@ impl SpanProbeDictResolver {
                     tracked.try_grow_to(live.saturating_add(grown_bytes))?;
                     full_domain.reserve_exact(grown - full_domain.len());
                 }
-                full_domain.push(deferred.key());
+                full_domain.push((deferred.key(), None));
                 Ok(())
             })
         })

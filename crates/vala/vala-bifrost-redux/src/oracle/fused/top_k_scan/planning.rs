@@ -236,10 +236,13 @@ fn is_entry_judgeable(expr: &Arc<dyn PhysicalExpr>) -> bool {
 ///
 /// Returns the Phase 1 source and config with every other conjunct still
 /// pushed down and the filtered column projected after the narrow sort
-/// columns, plus the [`Phase1RowFilter`]. Returns `None`, keeping the planned
-/// scan with the conjunct pushed into Vortex, when no conjunct qualifies,
-/// rebuilding the scan is rejected, or the plan late-gathers winners: the
-/// trailing `row_index()` projection keeps pushdown pruning inside Vortex.
+/// columns, plus the [`Phase1RowFilter`]. A plan that late-gathers winners
+/// keeps its trailing `row_index()` projection after the filtered column, so
+/// Phase 1 judges each dictionary entry once, admits only selected rows with
+/// their physical row indices, and Phase 2 gathers the wide payload for the
+/// winners alone. Returns `None`, keeping the planned scan with the conjunct
+/// pushed into Vortex, when no conjunct qualifies or rebuilding the scan is
+/// rejected.
 fn lift_phase1_row_filter(
     spec: &TopKScanSpec,
     worker_cancel: &CancellationToken,
@@ -247,7 +250,6 @@ fn lift_phase1_row_filter(
 ) -> Option<(VortexSource, FileScanConfig, Phase1RowFilter)> {
     use datafusion::common::tree_node::{Transformed, TreeNode as _};
     use datafusion::physical_expr::expressions::LikeExpr;
-    spec.direct_emit_map.as_ref()?;
     let original = (spec.file_scan_config.file_source().as_ref() as &dyn Any)
         .downcast_ref::<VortexSource>()?;
     let conjuncts = datafusion::physical_expr::utils::split_conjunction(original.predicate()?);
@@ -315,7 +317,7 @@ fn lift_phase1_row_filter(
         &spec.file_scan_config,
         &scan_schema,
         &narrow,
-        false,
+        spec.direct_emit_map.is_none(),
     )?;
     crate::oracle::vortex_scan::bind_source_attempt_context(
         &source,

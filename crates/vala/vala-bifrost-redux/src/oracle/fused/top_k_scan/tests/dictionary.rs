@@ -1721,13 +1721,11 @@ async fn q23_wide_prepared_event_time_tiles_and_bounded_payload_gather() {
     assert_q23_prepared_event_time_ingestion(fsc, vs, schema, total_n);
 }
 
-/// Wide Q23 (`SELECT *`) keeps its `LIKE` pushed into the Phase 1 scan while
-/// late-gathering winners: lifting would judge dictionary verdicts through an
-/// Arrow view conversion, so `lift_phase1_row_filter` declines. The planned
-/// scan still projects `[event_time, row_index]`, each file delivers raw
-/// Vortex batches whose trailing field holds file-relative positions, and the
-/// duplicated file yields every winner twice with its exact payload, as
-/// DataFusion does.
+/// Wide Q23 (`SELECT *`) lifts its `LIKE` out of the Phase 1 scan while
+/// late-gathering winners: the lifted scan projects `[event_time, url,
+/// row_index]`, each file delivers every row as raw Vortex batches whose
+/// trailing field holds file-relative positions, and the duplicated file
+/// yields every winner twice with its exact payload, as DataFusion does.
 ///
 /// # Errors
 ///
@@ -1737,7 +1735,7 @@ async fn q23_wide_prepared_event_time_tiles_and_bounded_payload_gather() {
 ///
 /// Panics if fixture setup fails or an assertion does not hold.
 #[tokio::test]
-async fn q23_late_gather_keeps_like_pushed_with_raw_positions_and_duplicate_winners()
+async fn q23_late_gather_lifts_like_with_raw_positions_and_duplicate_winners()
 -> Result<(), Box<dyn std::error::Error>> {
     use vortex::array::arrays::struct_::StructArrayExt as _;
     let (schema, parts, google) = build_q23_wide_part_batches(1, 512);
@@ -1749,11 +1747,11 @@ async fn q23_late_gather_keeps_like_pushed_with_raw_positions_and_duplicate_winn
     let exec = find_top_k(&fused).ok_or("Q23 admits VortexTopKScanExec")?;
     assert!(exec.spec.direct_emit_map.is_none(), "Q23 late-gathers winners");
     let lift = lift_phase1_row_filter(&exec.spec, &CancellationToken::new(), &pool);
-    assert!(lift.is_none(), "late-gather LIKE stays pushed into Vortex");
-    let (source, config) = (&exec.spec.phase1_source, &exec.spec.phase1_config);
+    let (source, config, _) = lift.ok_or("late-gather LIKE lifts")?;
+    let (source, config) = (&source, &config);
     let fields = config.projected_schema()?;
     let names: Vec<_> = fields.fields().iter().map(|f| f.name().as_str()).collect();
-    assert_eq!(names.last(), Some(&ROW_INDEX_COL_NAME));
+    assert_eq!(names, ["event_time", "url", ROW_INDEX_COL_NAME]);
     let row_col = names.len() - 1;
     let store = ctx
         .task_ctx()
@@ -1777,7 +1775,7 @@ async fn q23_late_gather_keeps_like_pushed_with_raw_positions_and_duplicate_winn
             assert!(rows.as_slice::<u64>().iter().all(|&pos| pos < 512));
             seen += rows.len();
         }
-        assert_eq!(seen, 256, "pushed LIKE admits exactly the even google rows");
+        assert_eq!(seen, 512, "the lifted LIKE leaves every row to the row filter");
     }
     let got = collect(fused, ctx.task_ctx()).await?;
     let want = collect(reference, ctx.task_ctx()).await?;

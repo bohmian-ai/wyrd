@@ -1596,6 +1596,42 @@ impl RetainedClaimFixture {
         name: &str,
         predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::build(name, predicate, false).await
+    }
+
+    /// As [`Self::new`], with a second `tags` column of one-element `Int64`
+    /// lists, which the Bifrost writer lays out as a `List` layout that a
+    /// V2 scan reads through a `ListPack` plan.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], and when the list column cannot be built or stored.
+    pub(super) async fn with_list_column(
+        name: &str,
+        predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::build(name, predicate, true).await
+    }
+
+    /// Builds the fixture for [`Self::new`], adding the `tags` list column
+    /// of [`Self::with_list_column`] when `tags` is set.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::new`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_list_column`].
+    async fn build(
+        name: &str,
+        predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
+        tags: bool,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
         use datafusion::execution::object_store::ObjectStoreUrl;
 
@@ -1603,13 +1639,30 @@ impl RetainedClaimFixture {
             crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
             "1".to_owned(),
         )]));
-        let schema = Arc::new(Schema::new(vec![field]));
         let dir = tempfile::tempdir()?;
         let log = Arc::new(ReadLog::default());
         let warehouse = logged_warehouse(dir.path(), &log);
         let store = Arc::clone(warehouse.storage().objects());
         let path = Path::from(format!("tenant/{name}.vortex"));
-        let meta = put_sealed_generation_file(&store, &path, 12_000, 0, &schema).await;
+        let (schema, meta) = if tags {
+            let ids = Int64Array::from_iter_values(0..12_000);
+            let list = arrow::array::ListArray::from_iter_primitive::<
+                arrow::datatypes::Int64Type,
+                _,
+                _,
+            >(ids.values().iter().map(|&id| Some([Some(id)])));
+            let tags = Field::new("tags", list.data_type().clone(), false);
+            let schema = Arc::new(Schema::new(vec![field, tags]));
+            let columns: Vec<arrow::array::ArrayRef> = vec![Arc::new(ids), Arc::new(list)];
+            let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+            let bytes = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+            store.put(&path, bytes.into()).await?;
+            (schema, store.head(&path).await?)
+        } else {
+            let schema = Arc::new(Schema::new(vec![field]));
+            let meta = put_sealed_generation_file(&store, &path, 12_000, 0, &schema).await;
+            (schema, meta)
+        };
         opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
         let objects = HotObjects::Warehouse(Arc::clone(&warehouse));
         let mut source =
@@ -1706,7 +1759,9 @@ impl RetainedClaimFixture {
                 ..ColumnStatistics::new_unknown()
             };
             let mut statistics = Statistics::new_unknown(self.fsc.file_schema());
-            statistics.column_statistics = vec![id];
+            if let Some(first) = statistics.column_statistics.first_mut() {
+                *first = id;
+            }
             pf.statistics = Some(Arc::new(statistics));
         }
         pf.extensions

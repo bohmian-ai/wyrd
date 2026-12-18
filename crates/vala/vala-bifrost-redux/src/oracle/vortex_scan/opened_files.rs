@@ -1805,6 +1805,15 @@ impl LiveFileIdentity {
         }
     }
 
+    /// Restores into `file`, a window that matched this identity, the object
+    /// location, `ETag`, version, and partition values this identity holds.
+    pub(crate) fn restore_window(&self, file: &mut PartitionedFile) {
+        file.object_meta.location.clone_from(&self.location);
+        file.object_meta.e_tag.clone_from(&self.e_tag);
+        file.object_meta.version.clone_from(&self.version);
+        file.partition_values.clone_from(&self.partition_values);
+    }
+
     /// Returns `true` when `(source, store, file_scan_config, partition, file)`
     /// matches this identity without allocating on the hot rebind path.
     #[must_use]

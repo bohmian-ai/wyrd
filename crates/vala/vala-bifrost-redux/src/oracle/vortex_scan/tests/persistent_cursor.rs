@@ -405,10 +405,8 @@ async fn reset_1b_contiguous_claims_retain_preparation() -> Result<(), Box<dyn s
         scheduled_windows: windows,
         in_place_advances: windows - 1,
         reader_constructions: 1,
-        rebinds: 0,
         source_acquisitions: 1,
-        source_releases: 0,
-        fallback_spans: 0,
+        ..worker_cursor::WorkerCursorStats::default()
     };
     assert_eq!(stats, expected);
     let driver = cursor.reader_driver_stats().ok_or("a parked reader")?;
@@ -551,7 +549,7 @@ async fn reset_1b_steal_disjoint_coverage() -> Result<(), Box<dyn std::error::Er
 
     let (v, t) = (victim.stats(), thief.stats());
     assert!(v.in_place_advances >= 2, "the empty window and the next advance in place");
-    assert_eq!((v.fallback_spans, t.fallback_spans), (0, 0));
+    assert_eq!((v.fallback.total(), t.fallback.total()), (0, 0));
     assert!(t.reader_constructions >= 1, "the thief reads on its own reader");
     let windows = v.scheduled_windows + t.scheduled_windows;
     let built = v.in_place_advances + v.reader_constructions;
@@ -592,7 +590,7 @@ async fn reset_1b_boundary_rebinds() -> Result<(), Box<dyn std::error::Error>> {
     assert!(stats.scheduled_windows >= 3 * 19);
     assert_eq!(stats.reader_constructions, 3, "one reader per file");
     assert_eq!(stats.in_place_advances, stats.scheduled_windows - 3);
-    assert_eq!((stats.rebinds, stats.fallback_spans), (0, 0));
+    assert_eq!((stats.rebinds, stats.fallback.total()), (0, 0));
     assert_eq!(stats.source_acquisitions, 3);
     assert_eq!(stats.source_releases, 2, "each file change releases the last");
     let crossed = fx.counters()?;
@@ -713,7 +711,8 @@ async fn reset_1b_prepared_generic_decline() -> Result<(), Box<dyn std::error::E
     ids.sort_unstable();
     assert_eq!(ids, (0..CURSOR_FILE_ROWS).collect::<Vec<_>>());
     let stats = cursor.stats();
-    assert_eq!(stats.fallback_spans, stats.scheduled_windows);
+    assert_eq!(stats.fallback.no_reader, stats.scheduled_windows);
+    assert_eq!(stats.fallback.total(), stats.scheduled_windows);
     assert_eq!((stats.reader_constructions, stats.in_place_advances), (0, 0));
     cursor.release();
     assert_eq!(fx.counters()?.live_ownership_count(), 0);

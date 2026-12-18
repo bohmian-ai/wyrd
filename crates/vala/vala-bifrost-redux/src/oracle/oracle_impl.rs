@@ -1117,7 +1117,9 @@ impl Oracle {
     /// parking; and footers released by those drops are swept, so only bytes
     /// a live borrower still holds remain. The report is sampled last: on
     /// timeout it carries the real residual queries and reservations rather
-    /// than zero. Dropping this future can leave local cleanup to guard drop.
+    /// than zero, and a nonzero retained settlement is logged with its
+    /// pre-retirement sample and each footer still charged.
+    /// Dropping this future can leave local cleanup to guard drop.
     ///
     /// # Panics
     ///
@@ -1127,11 +1129,14 @@ impl Oracle {
         self.shutdown_analytical_and_grants().await;
         self.admission.shutdown(deadline).await;
         self.await_maintenance_shutdown(deadline).await;
+        let before = self.resources.settlement();
         self.planner.retire();
         self.catalog.retire_oracle_caches();
         self.resources.retire(self.catalog.objects().storage());
         self.resources.publish_settlement();
         let report = self.admission.shutdown_report();
+        self.resources
+            .warn_settlement_residual(&before, self.catalog.storage());
         if report.active_queries != 0 || report.queued_queries != 0 || report.peer_running != 0 {
             tracing::warn!(
                 active_queries = report.active_queries,

@@ -318,6 +318,15 @@ impl BifrostStorage {
         }
     }
 
+    /// Returns each still-charged footer's bytes and handle strong count,
+    /// empty when this owner has no footer cache; used to attribute a
+    /// shutdown settlement residual.
+    pub(crate) fn charged_footers(&self) -> Vec<(usize, usize)> {
+        self.footer_cache
+            .as_ref()
+            .map_or_else(Vec::new, |cache| cache.charged_footers())
+    }
+
     /// Returns the validated policy this owner applies.
     #[must_use]
     pub const fn policy(&self) -> BifrostStoragePolicy {

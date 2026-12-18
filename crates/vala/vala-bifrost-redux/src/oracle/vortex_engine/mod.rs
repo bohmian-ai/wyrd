@@ -556,22 +556,23 @@ struct IngestMetrics {
 }
 
 impl IngestMetrics {
-    /// Registers all Phase-1 ingest counters on `metrics`.
+    /// Registers all Phase-1 ingest counters on `metrics` as global metrics:
+    /// one ingest serves every output partition, so a partition-scoped
+    /// counter would leave the profile reading the others as missing work.
     fn new(metrics: &ExecutionPlanMetricsSet, diag_timings: bool) -> Self {
-        let ingest_ns =
-            diag_timings.then(|| MetricBuilder::new(metrics).counter(INGEST_NS_METRIC, 0));
+        let global = |name| MetricBuilder::new(metrics).global_counter(name);
+        let ingest_ns = diag_timings.then(|| global(INGEST_NS_METRIC));
         if diag_timings {
-            let _ = MetricBuilder::new(metrics).counter(GENERIC_DECODE_SPANS_METRIC, 0);
+            let _ = global(GENERIC_DECODE_SPANS_METRIC);
         }
         Self {
-            files_opened: MetricBuilder::new(metrics).counter(FILES_OPENED_METRIC, 0),
-            scans_built: MetricBuilder::new(metrics).counter(SCANS_BUILT_METRIC, 0),
-            segments_scanned: MetricBuilder::new(metrics).counter(SEGMENTS_SCANNED_METRIC, 0),
-            bytes_read: MetricBuilder::new(metrics).counter(BYTES_READ_METRIC, 0),
-            hashes_computed: MetricBuilder::new(metrics).counter(HASHES_COMPUTED_METRIC, 0),
-            dict_slices: MetricBuilder::new(metrics).counter(DICT_SLICES_MATERIALIZED_METRIC, 0),
-            full_string_fallback_rows: MetricBuilder::new(metrics)
-                .counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0),
+            files_opened: global(FILES_OPENED_METRIC),
+            scans_built: global(SCANS_BUILT_METRIC),
+            segments_scanned: global(SEGMENTS_SCANNED_METRIC),
+            bytes_read: global(BYTES_READ_METRIC),
+            hashes_computed: global(HASHES_COMPUTED_METRIC),
+            dict_slices: global(DICT_SLICES_MATERIALIZED_METRIC),
+            full_string_fallback_rows: global(FULL_STRING_FALLBACK_ROWS_METRIC),
             ingest_ns,
         }
     }

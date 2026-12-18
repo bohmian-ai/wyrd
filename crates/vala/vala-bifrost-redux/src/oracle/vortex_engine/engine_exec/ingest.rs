@@ -143,30 +143,38 @@ struct EngineIngestMetrics {
 }
 
 impl EngineIngestMetrics {
+    /// Registers the ingest counters as global metrics.
+    ///
+    /// One ingest serves every output partition, so these counters belong to
+    /// no partition; a partition-scoped registration would make the profile
+    /// read the other partitions as missing work evidence.
     fn new(metrics: &ExecutionPlanMetricsSet, diag_timings: bool) -> Self {
         Self {
-            files_opened: MetricBuilder::new(metrics).counter(FILES_OPENED_METRIC, 0),
-            scans_built: MetricBuilder::new(metrics).counter(SCANS_BUILT_METRIC, 0),
-            segments_scanned: MetricBuilder::new(metrics).counter(SEGMENTS_SCANNED_METRIC, 0),
-            bytes_read: MetricBuilder::new(metrics).counter(BYTES_READ_METRIC, 0),
-            hashes_computed: MetricBuilder::new(metrics).counter(HASHES_COMPUTED_METRIC, 0),
-            dict_slices: MetricBuilder::new(metrics).counter(DICT_SLICES_MATERIALIZED_METRIC, 0),
+            files_opened: MetricBuilder::new(metrics).global_counter(FILES_OPENED_METRIC),
+            scans_built: MetricBuilder::new(metrics).global_counter(SCANS_BUILT_METRIC),
+            segments_scanned: MetricBuilder::new(metrics).global_counter(SEGMENTS_SCANNED_METRIC),
+            bytes_read: MetricBuilder::new(metrics).global_counter(BYTES_READ_METRIC),
+            hashes_computed: MetricBuilder::new(metrics).global_counter(HASHES_COMPUTED_METRIC),
+            dict_slices: MetricBuilder::new(metrics)
+                .global_counter(DICT_SLICES_MATERIALIZED_METRIC),
             full_string_fallback_rows: MetricBuilder::new(metrics)
-                .counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0),
+                .global_counter(FULL_STRING_FALLBACK_ROWS_METRIC),
             generic_decode_spans: MetricBuilder::new(metrics)
-                .counter(GENERIC_DECODE_SPANS_METRIC, 0),
-            dict_value_gathers: MetricBuilder::new(metrics).counter(DICT_VALUE_GATHERS_METRIC, 0),
-            unread_span_cols: MetricBuilder::new(metrics).counter(UNREAD_SPAN_COLS_METRIC, 0),
+                .global_counter(GENERIC_DECODE_SPANS_METRIC),
+            dict_value_gathers: MetricBuilder::new(metrics)
+                .global_counter(DICT_VALUE_GATHERS_METRIC),
+            unread_span_cols: MetricBuilder::new(metrics).global_counter(UNREAD_SPAN_COLS_METRIC),
             run_end_cache_hits: diag_timings.then(|| {
-                MetricBuilder::new(metrics).counter("vortex_engine_run_end_cache_hits", 0)
+                MetricBuilder::new(metrics).global_counter("vortex_engine_run_end_cache_hits")
             }),
-            run_end_decodes: diag_timings
-                .then(|| MetricBuilder::new(metrics).counter("vortex_engine_run_end_decodes", 0)),
+            run_end_decodes: diag_timings.then(|| {
+                MetricBuilder::new(metrics).global_counter("vortex_engine_run_end_decodes")
+            }),
             t1_resident_records: diag_timings.then(|| {
-                MetricBuilder::new(metrics).counter("vortex_engine_t1_resident_records", 0)
+                MetricBuilder::new(metrics).global_counter("vortex_engine_t1_resident_records")
             }),
             ingest_ns: diag_timings
-                .then(|| MetricBuilder::new(metrics).counter(INGEST_NS_METRIC, 0)),
+                .then(|| MetricBuilder::new(metrics).global_counter(INGEST_NS_METRIC)),
         }
     }
 }
@@ -2163,3 +2171,26 @@ pub(super) mod t1_phase_tests;
 /// dictionary-encoded integer aggregates over two fixed keys.
 #[cfg(test)]
 mod prepared_sql_tests;
+
+/// Pins [`EngineIngestMetrics`] registration: every ingest counter is
+/// global, so multi-partition work evidence folds as complete.
+#[cfg(test)]
+mod metrics_tests {
+    use super::{EngineIngestMetrics, ExecutionPlanMetricsSet};
+
+    /// Ingest counters are registered once for the whole ingest, never under
+    /// a partition, so a multi-partition aggregate's work evidence folds as
+    /// complete rather than as missing from every partition but the first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any ingest counter is registered under a partition.
+    #[test]
+    fn engine_ingest_metrics_are_global() {
+        let metrics = ExecutionPlanMetricsSet::new();
+        let _ingest = EngineIngestMetrics::new(&metrics, true);
+        let registered = metrics.clone_inner();
+        assert!(registered.iter().next().is_some(), "counters registered");
+        assert!(registered.iter().all(|metric| metric.partition().is_none()));
+    }
+}

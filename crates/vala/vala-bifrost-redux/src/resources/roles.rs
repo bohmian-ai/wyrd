@@ -186,6 +186,9 @@ impl OracleQueryMemoryHold {
     }
 }
 
+/// Most residual footers one shutdown warning lists individually.
+const RESIDUAL_FOOTER_SAMPLE: usize = 32;
+
 impl OracleResources {
     /// The process workload manager every query is admitted through and
     /// whose CPU lanes it executes on.
@@ -252,6 +255,36 @@ impl OracleResources {
         storage.release_oracle_caches();
         self.memory_root.region_depot().retire();
         storage.sweep_released_footers();
+    }
+
+    /// Logs a nonzero shutdown settlement so its residual names what still
+    /// holds it: the settlement sampled `before` retirement and after it,
+    /// the shared pool's largest consumers, and each footer `storage` still
+    /// charges as `(bytes, strong_count)`, the charged list's own handle
+    /// counting one (first [`RESIDUAL_FOOTER_SAMPLE`] footers, plus totals).
+    /// Logs nothing when the settlement after retirement retains no byte.
+    /// Reads only; releases nothing.
+    pub(crate) fn warn_settlement_residual(
+        &self,
+        before: &Result<OracleSettlementSample, BifrostResourceError>,
+        storage: &crate::storage::BifrostStorage,
+    ) {
+        let after = self.settlement();
+        if matches!(&after, Ok(sample) if sample.retained_bytes() == 0) {
+            return;
+        }
+        let footers = storage.charged_footers();
+        let charged_footer_bytes: usize = footers.iter().map(|(bytes, _)| bytes).sum();
+        let sampled = &footers[..footers.len().min(RESIDUAL_FOOTER_SAMPLE)];
+        tracing::warn!(
+            ?before,
+            ?after,
+            charged_footers = footers.len(),
+            charged_footer_bytes,
+            footer_bytes_and_strong_counts = ?sampled,
+            top_consumers = %self.memory_root.report_top(5),
+            "Oracle shutdown settlement retained bytes"
+        );
     }
 
     /// Publishes [`Self::settlement`] as `bifrost_oracle_local_bytes` gauges

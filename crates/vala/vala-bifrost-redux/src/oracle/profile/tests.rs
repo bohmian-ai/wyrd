@@ -1373,3 +1373,70 @@ fn work_diagnostics_matches_all_settled_query_records() {
     unmatched += observed_by_trace.len();
     assert_eq!(unmatched, 0, "expected 0 unmatched settled profile records");
 }
+
+/// An explicitly settled profile emits its work-diagnostics record once, even
+/// while another owner still holds it, and its drop emits nothing more; a
+/// profile dropped without settlement still emits exactly once from `Drop`.
+///
+/// # Panics
+///
+/// Panics if settlement waits for the last owner, a record is duplicated,
+/// or an unsettled profile's drop emits nothing.
+#[test]
+fn settled_profile_emits_once_and_drop_falls_back_when_unsettled() {
+    let (subscriber, captured) = WorkEventCaptureSubscriber::new();
+    let count = || captured.lock().map_or(0, |events| events.len());
+    tracing::subscriber::with_default(subscriber, || {
+        let settled = Arc::new(QueryProfile::with_options(true, true));
+        let lingering = Arc::clone(&settled);
+        settled.settle();
+        assert_eq!(count(), 1, "settlement emits without waiting for owners");
+        settled.settle();
+        drop(settled);
+        drop(lingering);
+        assert_eq!(count(), 1, "neither a second settle nor drop re-emits");
+
+        drop(QueryProfile::with_options(true, true));
+        assert_eq!(count(), 2, "an unsettled profile emits on drop");
+    });
+}
+
+/// A work counter registered globally covers every partition an operator
+/// executed, so the fold reads it as complete; a counter scoped to one of
+/// several executed partitions still leaves the others missing.
+///
+/// # Panics
+///
+/// Panics if a global work counter folds as partial or a partition-scoped
+/// gap folds as complete.
+#[test]
+fn global_work_metrics_cover_every_partition_while_partition_gaps_stay_partial() {
+    use datafusion::physical_plan::metrics::MetricBuilder;
+
+    for (global, expected) in [
+        (true, super::WorkEvidenceStatus::Complete),
+        (false, super::WorkEvidenceStatus::Partial),
+    ] {
+        let plan = SyntheticWorkPlan::without_work_metrics(Vec::new());
+        for partition in 1..4 {
+            MetricBuilder::new(&plan.metrics)
+                .output_rows(partition)
+                .add(1);
+        }
+        let spans = MetricBuilder::new(&plan.metrics);
+        let spans = if global {
+            spans.global_counter(super::GENERIC_DECODE_SPANS_METRIC)
+        } else {
+            spans.counter(super::GENERIC_DECODE_SPANS_METRIC, 0)
+        };
+        spans.add(2);
+
+        let profile = QueryProfile::with_options(true, true);
+        profile.fold_root(plan.as_ref());
+        let status = profile
+            .work_diagnostics
+            .as_deref()
+            .map(super::WorkDiagnostics::evidence_status);
+        assert_eq!(status, Some(expected), "global work metric: {global}");
+    }
+}

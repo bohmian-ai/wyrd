@@ -1,6 +1,6 @@
 //! The node's concurrent Parquet footer cache.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError};
 use std::time::Duration;
 
 use datafusion::common::{HashMap, TableReference};
@@ -36,6 +36,11 @@ pub(crate) struct FooterCache {
     resources: OracleMetadataResources,
     /// Every footer this cache charged and the handle that keeps it alive.
     charged: Mutex<ChargedFooters>,
+    /// Set once by [`FooterCache::retire`] under the exclusive guard. Every
+    /// lookup, removal, and put holds the shared guard across its whole cache
+    /// operation, so none can queue a reference or charge a footer after
+    /// retirement drained the cache.
+    retired: RwLock<bool>,
 }
 
 /// The charged footers and when they are next swept for released ones.
@@ -44,9 +49,6 @@ struct ChargedFooters {
     footers: Vec<ChargedFooter>,
     /// The list length that triggers the next sweep.
     sweep_at: usize,
-    /// Set once by [`FooterCache::retire`]; a retired cache caches nothing,
-    /// so a scan still running after its Oracle retired cannot refill it.
-    retired: bool,
 }
 
 /// The list length of the first amortized sweep.
@@ -57,7 +59,7 @@ struct ChargedFooter {
     /// The handle scans and the cache share.
     held: FooterHandle,
     /// Ownership of the footer's bytes on the Oracle memory root.
-    _reservation: MetadataReservation,
+    reservation: MetadataReservation,
 }
 
 /// The shared handle of a cached footer's decoded bytes.
@@ -83,9 +85,14 @@ impl FooterHandle {
 
     /// Whether only the charged list still holds the bytes.
     fn released(&self) -> bool {
+        self.strong_count() == 1
+    }
+
+    /// How many handles hold the bytes, the charged list's own included.
+    fn strong_count(&self) -> usize {
         match self {
-            Self::Parquet(metadata) => Arc::strong_count(metadata) == 1,
-            Self::Other(metadata) => Arc::strong_count(metadata) == 1,
+            Self::Parquet(metadata) => Arc::strong_count(metadata),
+            Self::Other(metadata) => Arc::strong_count(metadata),
         }
     }
 }
@@ -120,33 +127,86 @@ impl FooterCache {
             charged: Mutex::new(ChargedFooters {
                 footers: Vec::new(),
                 sweep_at: FIRST_SWEEP,
-                retired: false,
             }),
+            retired: RwLock::new(false),
         }
     }
 
-    /// Retires this cache for a retiring Oracle owner: fences puts, evicts
-    /// every footer, and returns the charge of each no one holds.
+    /// Retires this cache for a retiring Oracle owner: fences lookups,
+    /// removals, and puts, evicts every footer, and returns the charge of
+    /// each no one holds before returning.
     ///
-    /// The fence is set under the charged-list lock, and a put checks it and
-    /// inserts while holding that lock, so a put either completes before the
-    /// eviction or is refused; a scan still running cannot repopulate the
-    /// cleared cache. A footer a scan still holds stays charged after its
+    /// The exclusive guard waits for every operation already past its
+    /// retirement check, so the drain and its `sync` observe each of their
+    /// inserts and queued read references; every later operation sees the
+    /// flag and touches neither the cache nor the ledger, so a scan still
+    /// running cannot repopulate the cleared cache or pin a footer through
+    /// a queued read. A footer a scan still holds stays charged after its
     /// last borrower drops: nothing sweeps on drop, so its charge returns
-    /// only when a later [`Cache::clear`] sweeps it. Never undone.
+    /// only when a later [`Cache::clear`] sweeps it. Never undone; a
+    /// poisoned lock is recovered, since the flag is valid at every write.
     pub(crate) fn retire(&self) {
-        if let Ok(mut charged) = self.charged.lock() {
-            charged.retired = true;
-            self.entries.invalidate_all();
-            self.sweep(&mut charged);
-        }
+        let mut retired = self.retired.write().unwrap_or_else(PoisonError::into_inner);
+        *retired = true;
+        self.drain(&mut self.charged());
+    }
+
+    /// Returns each still-charged footer's bytes and the strong count of
+    /// its handle (one is the charged list's own), for attributing a
+    /// shutdown settlement residual.
+    pub(crate) fn charged_footers(&self) -> Vec<(usize, usize)> {
+        self.charged()
+            .footers
+            .iter()
+            .map(|footer| (footer.reservation.bytes(), footer.held.strong_count()))
+            .collect()
+    }
+
+    /// Returns the shared lifecycle guard while the cache is live, or `None`
+    /// once retirement has begun.
+    ///
+    /// Callers hold the guard across their whole cache operation so
+    /// [`Self::retire`] cannot drain in between. Scans never wait here: only
+    /// retirement takes the exclusive guard, so a contended lock means
+    /// retirement is under way and the caller proceeds as if retired.
+    fn live(&self) -> Option<RwLockReadGuard<'_, bool>> {
+        let retired = match self.retired.try_read() {
+            Ok(retired) => retired,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+        (!*retired).then_some(retired)
+    }
+
+    /// Locks the charged list, recovering a poisoned lock: every write leaves
+    /// the list and the fence valid.
+    fn charged(&self) -> MutexGuard<'_, ChargedFooters> {
+        self.charged.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Returns the charge of every footer no one holds any more.
     fn release_unheld(&self) {
-        if let Ok(mut charged) = self.charged.lock() {
-            self.sweep(&mut charged);
+        self.sweep(&mut self.charged());
+    }
+
+    /// Evicts every cached footer by key, then sweeps, so each footer no
+    /// borrower holds is released before this returns.
+    ///
+    /// `invalidate_all` cannot stand in: `mini_moka` only marks entries older
+    /// than the current tick stale and evicts them lazily in bounded batches,
+    /// so footers inserted in the same tick, or beyond one batch, would stay
+    /// cached and charged. Keys are collected first because invalidating
+    /// while iterating would contend with the iterator's shard guard.
+    fn drain(&self, charged: &mut ChargedFooters) {
+        let keys: Vec<Path> = self
+            .entries
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in &keys {
+            self.entries.invalidate(key);
         }
+        self.sweep(charged);
     }
 
     /// Applies the cache's pending evictions, so evicted entries let go of
@@ -170,9 +230,12 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
     ///
     /// Each lookup counts in `bifrost_footer_cache_hits_total` or
     /// `bifrost_footer_cache_misses_total`, so a scan that re-reads footers
-    /// shows up.
+    /// shows up. A retired cache misses without touching its entries, so no
+    /// read reference is queued after retirement drained them.
     fn get(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
-        let entry = self.entries.get(key);
+        let live = self.live();
+        let entry = live.as_ref().and_then(|_| self.entries.get(key));
+        drop(live);
         let counter = if entry.is_some() {
             "bifrost_footer_cache_hits_total"
         } else {
@@ -190,8 +253,10 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
     /// cache growth never displaces active work; the refusal counts in
     /// `bifrost_footer_cache_refusals_total`. The read and the insert are
     /// separate operations, so a racing insert of the same key may be the one
-    /// returned or the one replaced. A retired cache caches nothing.
+    /// returned or the one replaced. A retired cache caches nothing and
+    /// charges nothing.
     fn put(&self, key: &Path, value: CachedFileMetadataEntry) -> Option<CachedFileMetadataEntry> {
+        let _live = self.live()?;
         let size = value.size();
         let reservation = self.resources.try_reserve_metadata(size).or_else(|_| {
             self.release_unheld();
@@ -201,18 +266,13 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
             metrics::counter!("bifrost_footer_cache_refusals_total").increment(1);
             return None;
         };
-        let Ok(mut charged) = self.charged.lock() else {
-            return None;
-        };
-        if charged.retired {
-            return None;
-        }
+        let mut charged = self.charged();
         if charged.footers.len() >= charged.sweep_at {
             self.sweep(&mut charged);
         }
         charged.footers.push(ChargedFooter {
             held: FooterHandle::of(&value),
-            _reservation: reservation,
+            reservation,
         });
         let previous = self.entries.get(key);
         self.entries.insert(key.clone(), value);
@@ -222,8 +282,10 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
 
     /// Evicts `key` and returns the footer it held; its bytes stay charged
     /// while the returned footer or a scan still holds them, and return at
-    /// the next sweep after that.
+    /// the next sweep after that. A retired cache, already drained, removes
+    /// nothing.
     fn remove(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
+        let _live = self.live()?;
         let previous = self.entries.get(key);
         self.entries.invalidate(key);
         previous
@@ -231,19 +293,24 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
 
     /// Reports whether `key` is cached, without recording a hit.
     fn contains_key(&self, key: &Path) -> bool {
+        let Some(_live) = self.live() else {
+            return false;
+        };
         self.entries.contains_key(key)
     }
 
     /// Returns the number of cached footers, which may lag recent inserts
     /// and evictions until the cache drains its pending work.
     fn len(&self) -> usize {
+        let Some(_live) = self.live() else {
+            return 0;
+        };
         usize::try_from(self.entries.entry_count()).unwrap_or(usize::MAX)
     }
 
     /// Evicts every footer, returning the charge of each no one holds.
     fn clear(&self) {
-        self.entries.invalidate_all();
-        self.release_unheld();
+        self.drain(&mut self.charged());
     }
 
     /// Names the cache in `DataFusion` diagnostics.
@@ -290,6 +357,9 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
     /// in `bifrost_footer_cache_hits_total`, not per entry, so each entry
     /// reports zero.
     fn list_entries(&self) -> HashMap<Path, CacheEntryInfo<CachedFileMetadataEntry>> {
+        let Some(_live) = self.live() else {
+            return HashMap::new();
+        };
         self.entries
             .iter()
             .map(|entry| {
@@ -368,22 +438,100 @@ mod tests {
         assert!(!cache.contains_key(&one));
     }
 
-    /// A retired cache empties and refuses every later footer.
+    /// Retirement releases every footer charged in the same tick before it
+    /// returns, refuses later footers, and keeps a held footer charged until
+    /// its borrower drops and a sweep runs.
+    ///
+    /// # Errors
+    /// Returns the resource error when the ledger cannot be sampled.
     ///
     /// # Panics
-    /// Panics when a footer survives retirement or a late put is cached.
+    /// Panics when a footer survives retirement, a late put is cached or
+    /// charged, or a held footer's charge is released early or never.
     #[test]
-    fn footer_cache_refuses_puts_after_retire() {
-        let cache = FooterCache::new(
-            100,
-            crate::resources::OracleResources::for_test().metadata(),
-        );
-        let (one, late) = (Path::from("one.parquet"), Path::from("late.parquet"));
-        cache.put(&one, entry(&one, 10));
+    fn footer_cache_retire_releases_same_tick_footers_and_keeps_borrowers()
+    -> Result<(), crate::resources::BifrostResourceError> {
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .map(|snapshot| snapshot.oracle_memory_used_bytes)
+        };
+        let idle = used()?;
+        let cache = FooterCache::new(1 << 20, oracle.metadata());
+        let paths: Vec<Path> = (0..200)
+            .map(|index| Path::from(format!("footer-{index}.parquet")))
+            .collect();
+        for path in &paths {
+            cache.put(path, entry(path, 100));
+        }
+        assert_eq!(used()?, idle + 200 * 100);
+        let borrowed = cache.get(&paths[0]);
+        assert!(borrowed.is_some(), "a scan holds one footer");
+
         cache.retire();
-        assert!(!cache.contains_key(&one), "retirement empties the cache");
+        assert!(paths.iter().all(|path| !cache.contains_key(path)));
+        assert_eq!(cache.charged_footers(), [(100, 2)], "held by list and scan");
+        assert_eq!(
+            used()?,
+            idle + 100,
+            "only the borrowed footer stays charged"
+        );
+
+        let late = Path::from("late.parquet");
         assert!(cache.put(&late, entry(&late, 10)).is_none());
         assert!(!cache.contains_key(&late), "a retired cache caches nothing");
+        assert_eq!(used()?, idle + 100, "a refused footer is not charged");
+
+        drop(borrowed);
+        cache.clear();
+        assert!(cache.charged_footers().is_empty());
+        assert_eq!(used()?, idle, "the released borrower returns its bytes");
+        Ok(())
+    }
+
+    /// A lookup already past its retirement check holds retirement off until
+    /// it completes, so the read reference it queued is drained with the
+    /// cache; once retired, lookups, removals, and puts touch nothing.
+    ///
+    /// # Errors
+    /// Returns the resource error when the ledger cannot be sampled.
+    ///
+    /// # Panics
+    /// Panics when retirement completes while the lookup is in flight, or
+    /// the looked-up footer stays charged after retirement.
+    #[test]
+    fn footer_cache_retire_waits_for_and_drains_in_flight_lookups()
+    -> Result<(), crate::resources::BifrostResourceError> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || oracle.snapshot().map(|s| s.oracle_memory_used_bytes);
+        let idle = used()?;
+        let cache = FooterCache::new(1 << 20, oracle.metadata());
+        let path = Path::from("in-flight.parquet");
+        cache.put(&path, entry(&path, 100));
+        let retired = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let in_flight = cache.live().expect("a new cache is live");
+            let (started, retiring) = std::sync::mpsc::channel();
+            let (cache, retired) = (&cache, &retired);
+            scope.spawn(move || {
+                started.send(()).expect("test thread listens");
+                cache.retire();
+                retired.store(true, Ordering::SeqCst);
+            });
+            retiring.recv().expect("retirement started");
+            assert!(cache.entries.get(&path).is_some(), "read queues a ref");
+            assert!(!retired.load(Ordering::SeqCst), "retire waits for it");
+            drop(in_flight);
+        });
+        assert!(retired.load(Ordering::SeqCst), "retirement completed");
+        assert!(cache.get(&path).is_none(), "a retired cache reads nothing");
+        assert!(cache.remove(&path).is_none(), "nor removes anything");
+        assert!(cache.charged_footers().is_empty());
+        assert_eq!(used()?, idle, "the in-flight lookup pins no footer");
+        Ok(())
     }
 
     /// Every lookup counts as a hit or a miss.

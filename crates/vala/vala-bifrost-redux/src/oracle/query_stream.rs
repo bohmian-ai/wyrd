@@ -529,14 +529,14 @@ fn build_frames(input: FrameBuildInput) -> Pin<Box<OracleFrameStream>> {
 /// A consumer may drop the frame stream at any await, including mid-settlement.
 /// The admission guard carries the query's Analytical graph lifecycle, whose
 /// drop revokes every follower grant and aborts every local driver before it
-/// returns; the profile's last drop emits it. Emitting the profile first would
+/// returns; the profile is then settled. Emitting the profile first would
 /// miss metrics a still-running follower or local driver adds, so this value's
 /// `Drop` fixes the order explicitly instead of leaving it to generator-state
 /// drop order.
 struct LeaderStreamOwners {
     /// Admission guard, and through it the Analytical graph lifecycle.
     admitted: Option<AdmittedQueryGuard>,
-    /// Query profile, dropped only after `admitted` is gone.
+    /// Query profile, settled only after `admitted` is gone.
     profile: Option<Arc<QueryProfile>>,
 }
 
@@ -551,10 +551,14 @@ impl LeaderStreamOwners {
 }
 
 impl Drop for LeaderStreamOwners {
-    /// Revokes the Analytical graph first, then drops the profile.
+    /// Revokes the Analytical graph first, then settles the profile, so an
+    /// abandoned stream still emits it even while a revoked graph's fold
+    /// holds another reference.
     fn drop(&mut self) {
         drop(self.admitted.take());
-        drop(self.profile.take());
+        if let Some(profile) = self.profile.take() {
+            profile.settle();
+        }
     }
 }
 
@@ -631,7 +635,7 @@ struct StreamSettlementInputs<'a> {
     query_class: QueryClass,
     /// Rows emitted before the terminal, reported on every outcome.
     row_count: u64,
-    /// Query profile, dropped only once nothing can add metrics again.
+    /// Query profile, settled only once nothing can add metrics again.
     ///
     /// Borrowed from the stream's [`LeaderStreamOwners`] rather than moved, so
     /// a settlement dropped mid-await leaves the profile where that owner's
@@ -692,10 +696,14 @@ async fn settle_and_finish_stream(inputs: StreamSettlementInputs<'_>) -> QueryTe
     if let Some(owner) = running_query {
         owner.finish(terminal.outcome);
     }
-    // Dropped only here. Every leader-local batch source was dropped by the
-    // caller and the distributed and Analytical settlements have joined, so
-    // the profile's operator metrics are final.
-    drop(profile.take());
+    // Settled only here. Every leader-local batch source was dropped by the
+    // caller, the distributed and Analytical settlements have joined, and the
+    // released admission folded the Interactive root, so the profile's
+    // operator metrics are final. Emitting now, rather than on the last
+    // reference's drop, keeps a lingering owner from postponing the record.
+    if let Some(profile) = profile.take() {
+        profile.settle();
+    }
     terminal
 }
 
@@ -2437,6 +2445,29 @@ mod tests {
         assert_eq!(
             *closed.lock().expect("closed spans"),
             vec!["bifrost.gate.query.stream"]
+        );
+    }
+
+    /// An abandoned leader stream finalizes its profile when its owners drop,
+    /// even while a revoked graph's fold still holds the profile; that the
+    /// lingering owner's drop never re-emits is pinned at the profile.
+    ///
+    /// # Panics
+    ///
+    /// Panics if stream settlement waits for the last profile owner.
+    #[test]
+    fn leader_stream_settles_profile_once_despite_lingering_owner() {
+        use crate::oracle::profile::QueryProfile;
+
+        let profile = Arc::new(QueryProfile::with_options(true, false));
+        let lingering = Arc::clone(&profile);
+        drop(super::LeaderStreamOwners {
+            admitted: None,
+            profile: Some(profile),
+        });
+        assert!(
+            lingering.is_emitted(),
+            "settled before the last owner drops"
         );
     }
 }

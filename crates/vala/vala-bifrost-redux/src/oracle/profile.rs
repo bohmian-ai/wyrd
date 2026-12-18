@@ -5,8 +5,9 @@
 //! stream's terminal. The Oracle's own steps are timed into zero-allocation
 //! inline atomic accumulators, and the executed physical root's operator
 //! metrics are folded in once the query's admission guard releases that root
-//! (see [`QueryProfile::fold_root`]). The profile is emitted exactly once,
-//! when its last owner drops, as [`ProfileFamily::ORACLE_QUERY`].
+//! (see [`QueryProfile::fold_root`]). The profile is emitted exactly once as
+//! [`ProfileFamily::ORACLE_QUERY`]: when the query stream settles it (see
+//! [`QueryProfile::settle`]), or on its last drop if it was never settled.
 //!
 //! When neither `DEBUG` tracing nor a global `metrics` recorder is active,
 //! [`QueryProfile::new_if_enabled`] returns `None` (with
@@ -134,6 +135,15 @@ pub(crate) struct ProcessRssSnapshot {
 /// returning `peak_rss_bytes` (for example, backed by `mi_process_info` in
 /// `wyrd-server`).
 static PROCESS_PEAK_RSS_SAMPLER: OnceLock<fn() -> u64> = OnceLock::new();
+
+/// Profiles the query stream explicitly finalized with
+/// [`QueryProfile::settle`], process-wide; emitted profiles minus these were
+/// emitted by the `Drop` fallback.
+static FINALIZED_PROFILES: AtomicU64 = AtomicU64::new(0);
+
+/// Profile records emitted, by settlement or the `Drop` fallback,
+/// process-wide; never more than one per profile.
+static EMITTED_PROFILES: AtomicU64 = AtomicU64::new(0);
 
 /// Process-wide monotonic peak resident memory observed across all
 /// [`sample_process_rss`] calls so `peak_rss_bytes` never decreases.
@@ -766,12 +776,12 @@ impl StepCount {
     }
 }
 
-/// Accumulated time and counts for one query, emitted when the last owner drops.
+/// Accumulated time and counts for one query, emitted once at settlement.
 ///
-/// Shared by the attempt's planned cut and its returned stream. The stream is
-/// the last owner on every successful path, and drops it only after every
-/// descendant of the query has settled, so the emitted profile includes every
-/// operator's final metrics.
+/// Shared by the attempt's planned cut and its returned stream. The stream
+/// settles it once, only after every descendant of the query has settled, so
+/// the emitted profile includes every operator's final metrics; a profile
+/// dropped unsettled emits on its last drop instead.
 #[derive(Debug)]
 pub(crate) struct QueryProfile {
     /// Whether profiling is active for this attempt (gated at construction on
@@ -824,6 +834,9 @@ pub(crate) struct QueryProfile {
     /// [`work_diagnostics_enabled`] is `false` so disabled execution allocates
     /// no counter state or trace strings.
     work_diagnostics: Option<Box<WorkDiagnostics>>,
+    /// Set by the first emission, so [`Self::settle`] and the `Drop`
+    /// fallback emit this profile at most once between them.
+    emitted: std::sync::atomic::AtomicBool,
 }
 
 /// Returns `true` when a non-noop `metrics` recorder is active on this thread
@@ -1032,13 +1045,21 @@ impl QueryProfile {
             merge_ns: AtomicU64::new(0),
             operators: Mutex::new(BTreeMap::new()),
             work_diagnostics: None,
+            emitted: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Reports whether this profile has been emitted, for tests that hold
+    /// a lingering owner across settlement.
+    #[cfg(test)]
+    pub(crate) fn is_emitted(&self) -> bool {
+        self.emitted.load(Ordering::Acquire)
     }
 
     /// Creates a profile with explicit `enabled` and `work_diag` states,
     /// allocating [`WorkDiagnostics`] only when both are `true`.
     #[cfg(test)]
-    fn with_options(enabled: bool, work_diag: bool) -> Self {
+    pub(crate) fn with_options(enabled: bool, work_diag: bool) -> Self {
         Self::with_options_and_trace(enabled, work_diag, None)
     }
 
@@ -1262,7 +1283,9 @@ impl QueryProfile {
     }
 
     /// Records active work diagnostics on the current `bifrost.oracle.stream`
-    /// span and emits the structured `INFO` work-diagnostics record.
+    /// span and emits the structured `INFO` work-diagnostics record; a record
+    /// with evidence also carries the process-wide finalized and emitted
+    /// profile counts, so duplicate or Drop-fallback records are visible.
     fn emit_work_diagnostics(diag: &WorkDiagnostics, substrate: SubstrateDiagnosticsSnapshot) {
         let evidence_status = diag.evidence_status();
         let rss = sample_process_rss();
@@ -1283,6 +1306,8 @@ impl QueryProfile {
             target: "vala_bifrost_redux::oracle::profile",
             trace_id = %trace_id,
             evidence_status = %evidence_status.as_str(),
+            finalized_profiles = FINALIZED_PROFILES.load(Ordering::Relaxed),
+            emitted_profiles = EMITTED_PROFILES.load(Ordering::Relaxed),
             prepared_tiles_consumed = diag.prepared_tiles(),
             generic_decode_spans = diag.generic_spans(),
             code_domain_rows = diag.code_domain_rows(),
@@ -1364,6 +1389,43 @@ impl QueryProfile {
         span.record(PEAK_RSS_BYTES_METRIC, rss.peak_rss_bytes);
     }
 
+    /// Emits this settled profile now, once, whoever else still holds it.
+    ///
+    /// The stream calls this after the executed root is folded and every
+    /// descendant has settled, so emission never waits on the last `Arc`
+    /// drop, which a lingering owner can postpone indefinitely. A later call
+    /// or the `Drop` fallback emits nothing more.
+    pub(crate) fn settle(&self) {
+        self.emit_once(true);
+    }
+
+    /// Emits the profile as [`ProfileFamily::ORACLE_QUERY`] unless profiling
+    /// is disabled or it was already emitted, counting the record in
+    /// [`EMITTED_PROFILES`] and, when `settled`, in [`FINALIZED_PROFILES`].
+    ///
+    /// When opt-in work diagnostics are active, also records all 11 folded
+    /// REQ-011 work-diagnostic totals on the active leader
+    /// `bifrost.oracle.stream` span and emits one structured `INFO`
+    /// work-diagnostics record keyed by `trace_id`, carrying both counts.
+    fn emit_once(&self, settled: bool) {
+        if !self.enabled || self.emitted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if settled {
+            FINALIZED_PROFILES.fetch_add(1, Ordering::Relaxed);
+        }
+        EMITTED_PROFILES.fetch_add(1, Ordering::Relaxed);
+        let substrate = self.substrate_snapshot();
+        if let Some(diag) = self.work_diagnostics.as_deref() {
+            Self::emit_work_diagnostics(diag, substrate);
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            ProfileFamily::ORACLE_QUERY.emit(&self.events());
+            return;
+        }
+        self.emit_fast_path_metrics(substrate);
+    }
+
     /// Emits static Oracle step, substrate, stage, and operator counters
     /// directly without allocating a `BTreeMap` or formatted keys when `DEBUG`
     /// tracing is disabled.
@@ -1426,25 +1488,10 @@ impl QueryProfile {
 }
 
 impl Drop for QueryProfile {
-    /// Emits the profile once as [`ProfileFamily::ORACLE_QUERY`] when enabled.
-    ///
-    /// When opt-in work diagnostics are active, also records all 11 folded
-    /// REQ-011 work-diagnostic totals on the active leader
-    /// `bifrost.oracle.stream` span and emits one structured `INFO`
-    /// work-diagnostics record keyed by `trace_id`.
+    /// Emits the profile if [`QueryProfile::settle`] never did, so an attempt
+    /// abandoned before settlement still reports what it folded.
     fn drop(&mut self) {
-        if !self.enabled {
-            return;
-        }
-        let substrate = self.substrate_snapshot();
-        if let Some(diag) = self.work_diagnostics.as_deref() {
-            Self::emit_work_diagnostics(diag, substrate);
-        }
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            ProfileFamily::ORACLE_QUERY.emit(&self.events());
-            return;
-        }
-        self.emit_fast_path_metrics(substrate);
+        self.emit_once(false);
     }
 }
 

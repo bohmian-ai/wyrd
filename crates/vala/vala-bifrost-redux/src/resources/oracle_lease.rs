@@ -439,6 +439,12 @@ impl GovernedMemoryRoot {
         self.pool.reserved()
     }
 
+    /// Names this pool's `top` largest consumers and their bytes, for
+    /// attributing a residual reservation.
+    pub(crate) fn report_top(&self, top: usize) -> String {
+        self.pool.report_top(top)
+    }
+
     /// Returns the bytes live Oracle query views hold, summed from each
     /// view's own counter; Forge, Scribe, and parked charges are excluded.
     ///

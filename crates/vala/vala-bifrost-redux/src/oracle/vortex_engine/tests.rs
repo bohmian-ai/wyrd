@@ -1014,3 +1014,19 @@ include!("tests/scatter.rs");
 include!("tests/dictionary.rs");
 include!("tests/layouts.rs");
 include!("tests/preaggregation.rs");
+
+/// Phase-1 ingest counters are registered once for the whole ingest, never
+/// under a partition, so a multi-partition string aggregate's work evidence
+/// folds as complete rather than as missing from every partition but the first.
+///
+/// # Panics
+///
+/// Panics if any ingest counter is registered under a partition.
+#[test]
+fn ingest_metrics_are_global() {
+    let metrics = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let _ingest = super::IngestMetrics::new(&metrics, true);
+    let registered = metrics.clone_inner();
+    assert!(registered.iter().next().is_some(), "counters registered");
+    assert!(registered.iter().all(|metric| metric.partition().is_none()));
+}

@@ -843,7 +843,7 @@ fn normalize_scalar_vortex_batch(
 /// propagates scan, decode, or [`DataFusionError::ResourcesExhausted`] errors.
 async fn scan_morsel(
     morsel: Morsel,
-    (cursor, cancel): (&mut WorkerScanCursor, &CancellationToken),
+    (cursor, cancel): (&mut WorkerScanCursor<'_>, &CancellationToken),
     spec: &FusedScalarSpec,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     scan_ctx: &mut ScalarScanBatchCtx<'_>,
@@ -933,9 +933,9 @@ async fn run_scalar_worker(
     };
 
     let mut cursor = WorkerScanCursor::new(
-        Arc::clone(&shared.spec.vortex_source),
+        &shared.spec.vortex_source,
         Arc::clone(&shared.object_store),
-        shared.spec.file_scan_config.clone(),
+        &shared.spec.file_scan_config,
     );
     let mut w_segments_scanned = 0usize;
     let mut w_bytes_read = 0usize;

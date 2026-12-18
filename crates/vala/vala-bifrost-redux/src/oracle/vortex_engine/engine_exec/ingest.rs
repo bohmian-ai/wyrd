@@ -895,10 +895,11 @@ impl WorkerLaunchCtx {
     async fn run(&mut self) -> DataFusionResult<WorkerOutput> {
         let (pco_scratch_res, mut worker_ctx, mut worker) = self.open_light_state();
         let mut t1_runtime: Option<LazyT1Runtime> = None;
+        let spec = Arc::clone(&self.spec);
         let mut cursor = WorkerScanCursor::new(
-            Arc::clone(&self.spec.vortex_source),
+            &spec.vortex_source,
             Arc::clone(&self.object_store),
-            self.spec.file_scan_config.clone(),
+            &spec.file_scan_config,
         );
         let mut bytes_read = 0_usize;
         let allow_coalesce = self.spec.file_scan_config.limit.is_none();

@@ -727,46 +727,22 @@ async fn run_pass1_worker(
     let vx_session = cfg.source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
+    let mut scan = crate::oracle::vortex_scan::WorkerScanCursor::new(
+        &cfg.source,
+        Arc::clone(&cfg.object_store),
+        &cfg.config,
+    );
     let mut w_segments_scanned = 0usize;
     let mut w_bytes_read = 0usize;
     let mut w_input_rows = 0usize;
     let mut next_morsel = Some(seed);
     while let Some(morsel) = next_morsel {
-        if cancel.is_cancelled() {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
+        scan.check_cancel(&cancel)?;
         let morsel_units = morsel.units;
-        w_files_opened = w_files_opened.saturating_add(1);
-        w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-        let open_fut = cfg.source.open_scan_batches(
-            Arc::clone(&cfg.object_store),
-            &cfg.config,
-            morsel.group_idx,
-            morsel.file,
-        )?;
-        let mut batch_stream = tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            res = open_fut => res?,
-        };
+        scan.advance(morsel, &cancel).await?;
         let mut morsel_batches = 0usize;
-        loop {
-            let next_item = tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                item = batch_stream.next() => item,
-            };
-            let Some(item) = next_item else {
-                break;
-            };
-            let scan_batch = item?;
+        while let Some(scan_batch) = scan.next_batch(&cancel).await? {
             morsel_batches = morsel_batches.saturating_add(1);
             w_segments_scanned = w_segments_scanned.saturating_add(1);
             let batch_rows = match &scan_batch {
@@ -790,6 +766,8 @@ async fn run_pass1_worker(
         next_morsel = scheduler.next_for_worker(worker_idx);
     }
 
+    scan.release();
+    let (w_files_opened, w_scans_built) = scan.stats().plan_metrics();
     cfg.substrate.files_opened.add(w_files_opened);
     cfg.substrate.scans_built.add(w_scans_built);
     cfg.substrate.segments_scanned.add(w_segments_scanned);

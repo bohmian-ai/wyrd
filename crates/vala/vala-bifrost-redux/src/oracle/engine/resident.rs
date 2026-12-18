@@ -1,9 +1,10 @@
 //! Phase-1 worker partitions read in place by the owner merge: the blocks a
 //! worker's `T1` spilled into its `BlockStore` during ingest and the
 //! partition chains and live table slots still resident in its `T1` storage.
-//! The merge reads all workers' spills before all resident records when the
-//! fold is order-sensitive (oldest first), and resident records first
-//! otherwise.
+//! When the fold is order-sensitive (oldest first) the merge reads each
+//! worker's spills before that worker's resident records, worker by worker,
+//! so every key folds in ingest order; otherwise it reads all resident
+//! records first.
 //! Owners consume both directly, so a worker's final table and pool are
 //! never drained or copied into the store.
 
@@ -59,9 +60,9 @@ struct ResidentT1 {
 /// One worker's complete Phase-1 output: spilled store blocks plus the
 /// pool chains and live table slots still resident in its `T1` storage.
 ///
-/// Every record the worker ingested is in exactly one of the two, and
-/// [`EnginePartitionInput`] reads them in two global passes ordered by the
-/// fold's order sensitivity.
+/// Every record the worker ingested is in exactly one of the two, and its
+/// spilled records are older than its resident ones; [`EnginePartitionInput`]
+/// orders its reads by the fold's order sensitivity.
 pub(crate) struct WorkerPartitions {
     /// Blocks spilled while ingesting.
     store: BlockStore,
@@ -163,15 +164,15 @@ pub(crate) struct EnginePartitionInput<'a> {
     desc: &'a RecordDesc,
     /// Token polled while walking resident `T1` records.
     pub(crate) cancel: &'a CancellationToken,
-    /// Whether spilled blocks (earlier ingest epochs) are read before
-    /// resident records; derived from `desc` by [`Self::new`].
+    /// Whether each worker's spilled blocks (earlier ingest epochs) are read
+    /// before its resident records; derived from `desc` by [`Self::new`].
     oldest_first: bool,
 }
 
 impl<'a> EnginePartitionInput<'a> {
     /// Reads `workers` under `desc`, polling `cancel`. A layout holding a
-    /// slot that folds oldest first ([`crate::oracle::engine::SlotKind::folds_oldest_first`])
-    /// would read spilled blocks, then resident records; every current
+    /// slot that folds oldest first ([`crate::oracle::engine::SlotKind::folds_oldest_first`]),
+    /// such as a floating sum or average, reads in ingest order; every other
     /// layout reads resident records first, then spilled blocks.
     pub(crate) fn new(
         workers: &'a [WorkerPartitions],
@@ -188,26 +189,34 @@ impl<'a> EnginePartitionInput<'a> {
     }
 
     /// Visits every worker's spilled store blocks of `partition` in worker
-    /// order, polling cancellation before each worker, and returns `Break`
-    /// once `visitor` stops.
+    /// order, polling cancellation before each worker, and returns once
+    /// `visitor` stops. With `in_ingest_order`, each worker's resident
+    /// records follow its own spilled blocks before the next worker starts.
     ///
     /// # Errors
     ///
-    /// Propagates `visitor` errors and cancellation.
+    /// Propagates `visitor` errors, storage/geometry mismatches, and
+    /// cancellation.
     fn visit_spilled(
         &self,
         partition: u32,
+        in_ingest_order: bool,
         stopped: &Cell<bool>,
         visitor: &mut dyn FnMut(&[u64]) -> DataFusionResult<ControlFlow<()>>,
-    ) -> DataFusionResult<ControlFlow<()>> {
+    ) -> DataFusionResult<()> {
         for worker in self.workers {
             check_cancel(self.cancel)?;
             worker.store.visit_partition(partition, &mut *visitor)?;
-            if stopped.get() {
-                return Ok(ControlFlow::Break(()));
+            if stopped.get()
+                || (in_ingest_order
+                    && worker
+                        .visit_resident(partition, self.desc, self.cancel, &mut *visitor)?
+                        .is_break())
+            {
+                return Ok(());
             }
         }
-        Ok(ControlFlow::Continue(()))
+        Ok(())
     }
 
     /// Visits every worker's resident `T1` chain blocks and live slots of
@@ -242,13 +251,13 @@ impl PartitionInput for EnginePartitionInput<'_> {
             .sum()
     }
 
-    /// Visits `partition` in two global passes, each in worker order: every
-    /// worker's spilled store blocks and every worker's resident `T1` chain
-    /// blocks and live slots. An order-sensitive layout reads spills first
-    /// (oldest first); every other reads resident records first. Both
-    /// passes stop once `visitor` returns `ControlFlow::Break(())`.
-    /// Cancellation is polled before each worker's spilled blocks and
-    /// throughout each resident walk.
+    /// Visits `partition` worker by worker. An order-sensitive layout reads
+    /// each worker's spilled store blocks, then its resident `T1` chain
+    /// blocks and live slots, so every key folds in ingest order; every
+    /// other layout reads all workers' resident records, then all spilled
+    /// blocks. The walk stops once `visitor` returns
+    /// `ControlFlow::Break(())`. Cancellation is polled before each worker's
+    /// spilled blocks and throughout each resident walk.
     ///
     /// # Errors
     ///
@@ -265,17 +274,13 @@ impl PartitionInput for EnginePartitionInput<'_> {
             stopped.set(flow.is_break());
             Ok(flow)
         };
-        for spilled in [self.oldest_first, !self.oldest_first] {
-            let flow = if spilled {
-                self.visit_spilled(partition, &stopped, &mut tracked)?
-            } else {
-                self.visit_resident(partition, &mut tracked)?
-            };
-            if flow.is_break() {
-                break;
-            }
+        if self.oldest_first {
+            self.visit_spilled(partition, true, &stopped, &mut tracked)
+        } else if self.visit_resident(partition, &mut tracked)?.is_continue() {
+            self.visit_spilled(partition, false, &stopped, &mut tracked)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 }
 

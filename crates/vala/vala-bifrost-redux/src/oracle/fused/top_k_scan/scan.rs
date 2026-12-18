@@ -96,6 +96,13 @@ impl Phase1WorkerContext {
     ///
     /// # Errors
     ///
+    /// Every claimed morsel reads through one [`WorkerScanCursor`], so
+    /// contiguous granules of a file advance a single reader in place; the
+    /// cursor's reader constructions and fallback spans are the worker's
+    /// `scans_built`.
+    ///
+    /// # Errors
+    ///
     /// Returns a [`DataFusionError`] if opening or decoding a Vortex scan batch
     /// fails, if `self.worker_cancel` is cancelled, or if reserving worker heap
     /// memory exceeds `self.pool`.
@@ -116,14 +123,21 @@ impl Phase1WorkerContext {
             #[cfg(test)]
             lifecycle_observer,
         )?;
+        let mut scan = crate::oracle::vortex_scan::WorkerScanCursor::new(
+            &self.phase1_scan.source,
+            Arc::clone(&self.object_store),
+            &self.phase1_scan.config,
+        );
         while let Some(claimed) =
             self.claim_next_morsel(&morsels, &cursor, &stop_claiming, &local)?
         {
             #[cfg(test)]
             let _claim_guard = claimed.claim_guard;
-            self.process_morsel(worker_slot, claimed.morsel, &mut local)
+            self.process_morsel(worker_slot, claimed.morsel, &mut scan, &mut local)
                 .await?;
         }
+        scan.release();
+        local.scans_built = scan.stats().plan_metrics().1;
         self.finish_worker_local(local)
     }
 
@@ -226,7 +240,8 @@ impl Phase1WorkerContext {
         }
     }
 
-    /// Opens and drains one claimed [`TopKMorsel`] through segment ingestion.
+    /// Advances `scan` onto one claimed, already-unpruned [`TopKMorsel`] and
+    /// drains its window through segment ingestion.
     ///
     /// # Errors
     ///
@@ -235,41 +250,22 @@ impl Phase1WorkerContext {
         &self,
         worker_slot: usize,
         morsel: TopKMorsel,
+        scan: &mut crate::oracle::vortex_scan::WorkerScanCursor<'_>,
         local: &mut Phase1WorkerLocal,
     ) -> DataFusionResult<()> {
         if !self.opened_file_flags[morsel.file_idx as usize].swap(true, AtomicOrdering::AcqRel) {
             local.files_opened = local.files_opened.saturating_add(1);
         }
-        local.scans_built = local.scans_built.saturating_add(1);
         local.bytes_read = local
             .bytes_read
             .saturating_add(file_scanned_bytes(&morsel.file));
-        let open_fut = self.phase1_scan.source.open_scan_batches(
-            Arc::clone(&self.object_store),
-            &self.phase1_scan.config,
-            morsel.group_idx,
-            morsel.file.clone(),
-        )?;
-        let mut stream = tokio::select! {
-            biased;
-            () = self.worker_cancel.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            res = open_fut => res?,
-        };
+        scan.advance(
+            crate::oracle::vortex_engine::morsel::Morsel::new(morsel.group_idx, morsel.file, 1),
+            &self.worker_cancel,
+        )
+        .await?;
         let record_decode_ns = self.substrate.decode_ns.is_some();
-        loop {
-            let next_item = tokio::select! {
-                biased;
-                () = self.worker_cancel.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                item = stream.next() => item,
-            };
-            let Some(item) = next_item else {
-                break;
-            };
-            let batch = item?;
+        while let Some(batch) = scan.next_batch(&self.worker_cancel).await? {
             if self.phase1_scan.lazy_sort_col.is_some()
                 && matches!(batch, vortex_datafusion::VortexScanBatch::Arrow(_))
             {

@@ -1637,46 +1637,31 @@ fn consume_engine_pass2_arrow_batch(
     push_surviving_rows_to_t1(w, surviving, &rider_cols, None, t1, block_store)
 }
 
-/// Streams one claimed [`Morsel`] in Engine Pass 2 into `t1` -> `block_store`,
-/// returning the scanned segment count.
+/// Drains the window `scan` was just advanced onto in Engine Pass 2 into
+/// `t1` -> `block_store`, returning the batch and scanned segment counts.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] on cancellation, scan/decode error, or
+/// memory exhaustion.
 async fn process_engine_pass2_morsel(
-    morsel: Morsel,
+    scan: &mut crate::oracle::vortex_scan::WorkerScanCursor<'_>,
     scalar_scan_col: usize,
     cancel: &CancellationToken,
-    cfg: &EnginePass2ScanShared,
     worker: &mut EnginePass2WorkerState<'_>,
     t1: &mut T1<'_>,
     block_store: &mut BlockStore,
 ) -> DataFusionResult<(usize, usize)> {
-    let open_fut = cfg.spec.vortex_source.open_scan_batches(
-        Arc::clone(&cfg.object_store),
-        &cfg.spec.file_scan_config,
-        morsel.group_idx,
-        morsel.file,
-    )?;
-    let mut batch_stream = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        res = open_fut => res?,
-    };
     let mut morsel_batches = 0usize;
     let mut segments_scanned = 0usize;
     let mut spans = Vec::new();
-    while let Some(batch_res) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
-        next = batch_stream.next() => next,
-    } {
+    while let Some(batch) = scan.next_batch(cancel).await? {
         if cancel.is_cancelled() {
             return Err(DataFusionError::Execution("query cancelled".to_owned()));
         }
         morsel_batches = morsel_batches.saturating_add(1);
         segments_scanned = segments_scanned.saturating_add(1);
-        match batch_res? {
+        match batch {
             VortexScanBatch::Arrow(rb) => {
                 consume_engine_pass2_arrow_batch(
                     &rb,
@@ -1782,24 +1767,23 @@ async fn run_engine_pass2_scan_worker(
     let mut worker = EnginePass2WorkerState::try_new(worker_idx, &cfg)?;
     let (scalar_scan_col, _) = cfg.spec.group_scan_cols[cfg.spec.scalar_group_pos];
 
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
+    let mut scan = crate::oracle::vortex_scan::WorkerScanCursor::new(
+        &cfg.spec.vortex_source,
+        Arc::clone(&cfg.object_store),
+        &cfg.spec.file_scan_config,
+    );
     let mut w_segments_scanned = 0usize;
     let mut w_bytes_read = 0usize;
     let mut next_morsel = Some(seed);
     while let Some(morsel) = next_morsel {
-        if cancel.is_cancelled() {
-            return Err(DataFusionError::Execution("query cancelled".to_owned()));
-        }
+        scan.check_cancel(&cancel)?;
         let morsel_units = morsel.units;
-        w_files_opened = w_files_opened.saturating_add(1);
-        w_scans_built = w_scans_built.saturating_add(1);
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
+        scan.advance(morsel, &cancel).await?;
         let (morsel_batches, segs) = process_engine_pass2_morsel(
-            morsel,
+            &mut scan,
             scalar_scan_col,
             &cancel,
-            &cfg,
             &mut worker,
             &mut t1,
             &mut block_store,
@@ -1818,6 +1802,8 @@ async fn run_engine_pass2_scan_worker(
     let records = spilled
         .saturating_add(usize::try_from(partitions.resident_records()).unwrap_or(usize::MAX));
 
+    scan.release();
+    let (w_files_opened, w_scans_built) = scan.stats().plan_metrics();
     let sub = &cfg.substrate;
     sub.files_opened.add(w_files_opened);
     sub.scans_built.add(w_scans_built);

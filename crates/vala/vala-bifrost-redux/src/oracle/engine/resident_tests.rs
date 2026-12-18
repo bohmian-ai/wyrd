@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow::array::{ArrayRef, Float64Array, UInt64Array};
 use arrow::datatypes::DataType;
 use arrow::record_batch::RecordBatch;
+use datafusion::datasource::MemTable;
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 
 use super::*;
 use crate::oracle::engine::owner::{
@@ -974,6 +975,93 @@ async fn reset_1c_float64_avg_order() -> DataFusionResult<()> {
     Ok(())
 }
 
+/// One key's Float64 `AVG` whose first two values a worker spilled as
+/// separate records (`1e16`, then `1`) and whose last (`-1e16`) stayed
+/// resident folds in ingest order on the owner and the generic fold, to
+/// DataFusion's `AVG` over the same values arriving in that order bit for
+/// bit (`0`); reading the resident tail first would give `1/3`.
+///
+/// # Errors
+///
+/// Propagates a failed descriptor, ingest, fold, or DataFusion query.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[tokio::test]
+async fn reset_1c_float64_avg_asymmetric_spill() -> DataFusionResult<()> {
+    const SEQ: [f64; 3] = [1.0e16, 1.0, -1.0e16];
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let desc = RecordDesc::try_new(1, 1, &[SlotKind::AvgF64, SlotKind::Count], None, true)?;
+    let cancel = CancellationToken::new();
+    let plan = T1Plan {
+        partition_bits: Some(4),
+        pinned_partition_bits: Some(4),
+        groups: 1,
+        table_request_override: Some(1_024 * desc.bytes()),
+        ..T1Plan::default()
+    };
+    let bytes = 8 << 20;
+    let mut res = TrackedReservation::new("t1", &pool);
+    res.sync_exact(bytes)?;
+    let mut buf = vec![0_u64; bytes / 8];
+    let mut t1 = T1::try_open(&mut buf, &desc, plan)?;
+    let parts = t1.geometry().parts;
+    let mut store = BlockStore::new(parts, desc.words(), TrackedReservation::new("bs", &pool))?;
+    for (i, v) in SEQ.iter().enumerate() {
+        t1.push(&[HEAVY, v.to_bits(), 1, 1, 1, 0b111], &mut store)?;
+        if i + 1 < SEQ.len() {
+            t1.flush_and_drain(&mut store)?;
+        }
+    }
+    let state = t1.suspend();
+    let region = RegionDepot::governing(&pool);
+    let workers = [WorkerPartitions::retain(
+        store,
+        T1StorageGuard { buf, res, region },
+        state,
+    )];
+    assert_eq!(workers[0].store.total_records(), 2, "two spilled records");
+    assert_eq!(workers[0].resident_records(), 1, "one resident record");
+
+    // One row per batch on one partition: DataFusion folds batches in
+    // arrival order, while a single batch would sum in SIMD lanes.
+    let arrivals = SEQ.map(|v| {
+        RecordBatch::try_from_iter([("v", Arc::new(Float64Array::from(vec![v])) as ArrayRef)])
+    });
+    let arrivals = arrivals.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let table = MemTable::try_new(arrivals[0].schema(), vec![arrivals])?;
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    ctx.register_table("t", Arc::new(table))?;
+    let out = ctx.sql("SELECT AVG(v) FROM t").await?.collect().await?;
+    let want = out[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .map(|a| a.value(0).to_bits());
+    assert_eq!(want, Some(0.0_f64.to_bits()), "DataFusion AVG");
+
+    let avg = |r: &Vec<u64>| (f64::from_bits(r[1]) / r[2] as f64).to_bits();
+    let input = EnginePartitionInput::new(&workers, &desc, &cancel);
+    let owner = owner_fold(&count_owner_plan(&desc, 4, 16), &input, &pool)?.0;
+    assert_eq!(owner.get(&HEAVY).map(avg), want, "owner fold");
+    assert_eq!(
+        generic_fold(&input)?.get(&HEAVY).map(avg),
+        want,
+        "generic fold"
+    );
+    let resident_first = EnginePartitionInput {
+        oldest_first: false,
+        ..input
+    };
+    let reordered = generic_fold(&resident_first)?.get(&HEAVY).map(avg);
+    assert_eq!(reordered, Some((1.0_f64 / 3.0).to_bits()), "order matters");
+    drop(owner);
+    drop(workers);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
 /// [`PartitionInput`] that cancels `token` on its `after`-th visit.
 struct CancelOnVisit<'a> {
     /// Input read through.
@@ -1162,27 +1250,35 @@ fn decode_runs(words: &[u64], w: usize) -> Vec<Vec<u64>> {
     out
 }
 
-/// [`EnginePartitionInput::new`] reads resident records first for every
-/// layout, floating sums and averages included.
+/// [`EnginePartitionInput::new`] reads counts and integer layouts resident
+/// first, and floating sums and averages in ingest order.
 ///
 /// # Errors
 ///
 /// Propagates a rejected descriptor.
+///
+/// # Panics
+///
+/// Panics when a count layout reads in ingest order or a floating layout
+/// reads resident first.
 #[test]
-fn new_reads_resident_first_for_float_and_count_layouts() -> DataFusionResult<()> {
+fn new_reads_float_layouts_in_ingest_order() -> DataFusionResult<()> {
     let cancel = CancellationToken::new();
     let count = count_desc()?;
-    let kinds = [SlotKind::SumF32, SlotKind::SumF64, SlotKind::AvgF64];
-    let float = RecordDesc::try_new(1, 1, &kinds, None, false)?;
     assert!(!EnginePartitionInput::new(&[], &count, &cancel).oldest_first);
-    assert!(!EnginePartitionInput::new(&[], &float, &cancel).oldest_first);
+    for kind in [SlotKind::SumF32, SlotKind::SumF64, SlotKind::AvgF64] {
+        let float = RecordDesc::try_new(1, 1, &[kind, SlotKind::Count], None, false)?;
+        assert!(
+            EnginePartitionInput::new(&[], &float, &cancel).oldest_first,
+            "{kind:?}"
+        );
+    }
     Ok(())
 }
 
-/// Each pass spans every worker before the other starts: oldest first
-/// reads all spilled blocks before any resident record (a later worker's
-/// spills precede an earlier worker's resident records), and otherwise all
-/// resident records before any spilled block.
+/// Oldest first reads each worker's spilled blocks, then its resident
+/// records, before the next worker starts; otherwise every worker's
+/// resident records precede every spilled block.
 ///
 /// # Errors
 ///
@@ -1192,52 +1288,54 @@ fn new_reads_resident_first_for_float_and_count_layouts() -> DataFusionResult<()
 ///
 /// Panics if an assertion does not hold.
 #[test]
-fn passes_span_all_workers_in_fold_order() -> DataFusionResult<()> {
+fn passes_follow_fold_order() -> DataFusionResult<()> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let desc = count_desc()?;
     let cancel = CancellationToken::new();
-    let workers = [
+    let mixed = || {
         ingest(
             &pool,
             &desc,
             32 << 10,
             counted(1, keys(1)),
             Residency::Mixed,
-        )?,
-        ingest(
-            &pool,
-            &desc,
-            32 << 10,
-            counted(1, keys(1)),
-            Residency::Mixed,
-        )?,
-    ];
-    assert!(workers.iter().all(|w| w.store.estimated_records(0) > 0));
-    let resident = |block: &[u64]| {
-        workers.iter().any(|w| {
-            w.resident
-                .as_ref()
-                .is_some_and(|r| r.storage.buf.as_ptr_range().contains(&block.as_ptr()))
-        })
+        )
     };
-    for oldest_first in [true, false] {
+    let workers = [mixed()?, mixed()?];
+    let (mut spilled, mut resident) = (Vec::new(), Vec::new());
+    for worker in &workers {
+        let (mut s, mut r) = (Vec::new(), Vec::new());
+        worker.store.visit_partition(0, &mut |b: &[u64]| {
+            s.push(b.as_ptr());
+            Ok(ControlFlow::Continue(()))
+        })?;
+        let flow = worker.visit_resident(0, &desc, &cancel, &mut |b| {
+            r.push(b.as_ptr());
+            Ok(ControlFlow::Continue(()))
+        })?;
+        assert!(flow.is_continue(), "a continuing visitor walks every block");
+        assert!(
+            !s.is_empty() && !r.is_empty(),
+            "both tiers hold partition 0"
+        );
+        spilled.push(s);
+        resident.push(r);
+    }
+    let ingest_order: Vec<_> = (0..workers.len())
+        .flat_map(|w| spilled[w].iter().chain(&resident[w]).copied())
+        .collect();
+    let resident_first: Vec<_> = resident.iter().chain(&spilled).flatten().copied().collect();
+    for (oldest_first, want) in [(true, ingest_order), (false, resident_first)] {
         let input = EnginePartitionInput {
             oldest_first,
             ..EnginePartitionInput::new(&workers, &desc, &cancel)
         };
         let mut seen = Vec::new();
         input.visit_partition(0, &mut |block| {
-            seen.push(resident(block));
+            seen.push(block.as_ptr());
             Ok(ControlFlow::Continue(()))
         })?;
-        let spilled = seen.iter().filter(|r| !**r).count();
-        assert!(spilled > 1 && spilled < seen.len(), "both passes run");
-        let passes_in_order = if oldest_first {
-            seen.is_sorted()
-        } else {
-            seen.iter().rev().is_sorted()
-        };
-        assert!(passes_in_order, "oldest_first={oldest_first}: {seen:?}");
+        assert_eq!(seen, want, "oldest_first={oldest_first}");
     }
     Ok(())
 }

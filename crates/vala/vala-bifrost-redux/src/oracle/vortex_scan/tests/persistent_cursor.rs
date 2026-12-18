@@ -144,11 +144,11 @@ impl CursorFixture {
     /// # Errors
     ///
     /// Returns an error when the source is not a [`VortexSource`].
-    fn cursor(&self) -> Result<worker_cursor::WorkerScanCursor, Box<dyn std::error::Error>> {
+    fn cursor(&self) -> Result<worker_cursor::WorkerScanCursor<'_>, Box<dyn std::error::Error>> {
         Ok(worker_cursor::WorkerScanCursor::new(
-            Arc::new(self.vortex()?.clone()),
+            self.vortex()?,
             Arc::clone(&self.store),
-            self.fsc.clone(),
+            &self.fsc,
         ))
     }
 
@@ -251,7 +251,7 @@ fn checked_ids(
 ///
 /// Returns an error when the window fails or a row's values are wrong.
 async fn read_window(
-    cursor: &mut worker_cursor::WorkerScanCursor,
+    cursor: &mut worker_cursor::WorkerScanCursor<'_>,
     morsel: crate::oracle::vortex_engine::morsel::Morsel,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
@@ -273,7 +273,7 @@ async fn read_window(
 async fn drain_worker(
     sched: &Arc<crate::oracle::vortex_engine::morsel::MorselScheduler>,
     worker: usize,
-    cursor: &mut worker_cursor::WorkerScanCursor,
+    cursor: &mut worker_cursor::WorkerScanCursor<'_>,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
     use crate::oracle::vortex_engine::morsel::MorselScheduler;
@@ -776,5 +776,78 @@ async fn reset_1b_cancel_pending_refill() -> Result<(), Box<dyn std::error::Erro
     let next = fx.window(0, 139_264..147_456)?;
     assert!(cursor.advance(next, &cancel).await.is_err(), "no window after cancel");
     assert_eq!(cursor.stats().source_acquisitions, 1, "nothing reopened");
+    Ok(())
+}
+
+/// The grouped, DISTINCT, and Top-K consumers, planned from SQL over three
+/// files on two workers and on one, return exact results, explain every
+/// window as a reader stream or an in-place advance, release every reader,
+/// and report at most each object's size in `bytes_read`, since a row
+/// window reports its prorated share rather than the whole object. The
+/// DISTINCT and Top-K workers advance a reader in place across their
+/// contiguous windows.
+///
+/// # Errors
+///
+/// Returns an error when the fixture cannot be built or a query fails.
+///
+/// # Panics
+///
+/// Panics when a result is wrong, a window is unexplained, a reader stays
+/// live, scanned bytes exceed the objects, or an operator that reads
+/// contiguous windows never advances in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reset_1b_fused_cursor_operators() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::oracle::profile::BYTES_READ_METRIC;
+    use arrow::util::display::array_value_to_string;
+
+    let fx = CursorFixture::new("reset_1b_operators", 3, false).await?;
+    let total = usize::try_from(fx.metas.iter().map(|m| m.size).sum::<u64>())?;
+    // Each file holds 40,000 rows per `s` with `k <> 3`; `v` is distinct
+    // and non-null unless `id % 7 == 0`, leaving 77,142 values for `k = 0`
+    // and 77,143 for every other `k`.
+    let queries = [
+        (
+            "SELECT COUNT(*) AS c FROM t WHERE k <> 3 GROUP BY s",
+            "FusedDictGroupExec",
+            ["40000"; 9].join(","),
+        ),
+        (
+            "SELECT k, COUNT(DISTINCT v) AS d FROM t GROUP BY k",
+            "FusedDistinctRidersExec",
+            "77142,77143,77143,77143,77143".to_owned(),
+        ),
+        (
+            "SELECT s FROM t ORDER BY s LIMIT 3",
+            "VortexTopKScanExec",
+            ["file-0-0"; 3].join(","),
+        ),
+    ];
+    for (sql, exec, want) in queries {
+        let mut in_place_total = 0;
+        for workers in [4, 1] {
+            let before = fx.counters()?;
+            let (batches, plan) = run_fused(&fx, sql, exec, workers).await?;
+            let mut got = Vec::new();
+            for batch in &batches {
+                let column = batch.column(batch.num_columns() - 1);
+                for row in 0..column.len() {
+                    got.push(array_value_to_string(column, row)?);
+                }
+            }
+            got.sort_unstable();
+            assert_eq!(got.join(","), want, "{sql} on {workers} workers");
+            let after = fx.counters()?;
+            let streams = after.stream_creations - before.stream_creations;
+            let in_place = after.in_place_advances - before.in_place_advances;
+            let windows = after.range_schedulings - before.range_schedulings;
+            assert_eq!(in_place + streams, windows, "{sql}: every window is explained");
+            assert_eq!(after.live_ownership_count(), 0, "{sql}: every reader released");
+            let bytes = plan_metric(plan.as_ref(), BYTES_READ_METRIC).ok_or("bytes_read")?;
+            assert!(bytes <= total, "{sql}: {bytes} scanned bytes exceed {total}");
+            in_place_total += in_place;
+        }
+        assert!(in_place_total > 0, "{sql}: expected positive in-place advances");
+    }
     Ok(())
 }

@@ -77,7 +77,7 @@ use crate::oracle::profile::{
     FULL_STRING_FALLBACK_ROWS_METRIC, GENERIC_DECODE_SPANS_METRIC, HASHES_COMPUTED_METRIC,
     INGEST_NS_METRIC, MERGE_NS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
 };
-use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
+use crate::oracle::vortex_engine::morsel::{MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::unwrap_shared;
 
 #[cfg(test)]

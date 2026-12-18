@@ -31,16 +31,41 @@ use datafusion::error::Result as DataFusionResult;
 #[cfg(test)]
 use tokio_util::sync::CancellationToken;
 
-/// Returns the scheduled byte span of `file`: its explicit [`FileRange`] length
-/// when present, otherwise its full `object_meta.size` (saturated to `usize::MAX`).
+/// Returns the scheduled byte span of `file`, saturated to `usize::MAX`: its
+/// explicit [`FileRange`] length when present; for a row window (a
+/// [`VortexAccessPlan`] with row ranges) the object's share of its planned
+/// rows out of the file's row-count statistic, or zero without that
+/// statistic, so the windows of one file sum to at most its size rather
+/// than its size once per window; otherwise its full `object_meta.size`.
 #[inline]
 #[must_use]
 pub(crate) fn file_scanned_bytes(file: &PartitionedFile) -> usize {
+    let size = file.object_meta.size;
     let bytes_u64 = match &file.range {
         Some(range) if range.end >= range.start => (range.end - range.start).cast_unsigned(),
-        _ => file.object_meta.size,
+        Some(_) => size,
+        None => row_window_bytes(file, size).unwrap_or(size),
     };
     usize::try_from(bytes_u64).unwrap_or(usize::MAX)
+}
+
+/// Returns `size` prorated by the rows `file`'s [`VortexAccessPlan`] row
+/// ranges plan out of its row-count statistic, zero when that statistic is
+/// missing or zero, or `None` without row ranges.
+fn row_window_bytes(file: &PartitionedFile, size: u64) -> Option<u64> {
+    let ranges = file.extensions.get::<VortexAccessPlan>()?.row_ranges()?;
+    let Some(total) = file
+        .statistics
+        .as_ref()
+        .and_then(|s| s.num_rows.get_value().copied())
+        .and_then(|rows| u64::try_from(rows).ok())
+        .filter(|&rows| rows > 0)
+    else {
+        return Some(0);
+    };
+    let rows: u64 = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
+    let share = u128::from(size) * u128::from(rows.min(total)) / u128::from(total);
+    Some(u64::try_from(share).unwrap_or(size))
 }
 use datafusion::physical_expr::PhysicalSortExpr;
 use datafusion::scalar::ScalarValue;

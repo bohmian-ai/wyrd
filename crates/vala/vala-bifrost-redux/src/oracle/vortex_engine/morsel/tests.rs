@@ -156,6 +156,25 @@ fn assert_row_range_claim_contract(
     assert_eq!(cursor, 150_000);
 }
 
+/// A row window charges its prorated share of the object when the file
+/// carries a row-count statistic and nothing without one, so a file's
+/// windows never charge its whole size once per window.
+///
+/// # Panics
+///
+/// Panics when a row window charges anything other than its share.
+#[test]
+fn row_window_scanned_bytes_never_charge_the_whole_object() {
+    let mut file = PartitionedFile::new("rows.vortex", 1_000);
+    file.extensions
+        .insert(VortexAccessPlan::default().with_row_range(0..25));
+    assert_eq!(file_scanned_bytes(&file), 0, "no row count charges nothing");
+    let mut stats = datafusion::common::Statistics::new_unknown(&Schema::empty());
+    stats.num_rows = datafusion::common::stats::Precision::Exact(100);
+    let file = file.with_statistics(Arc::new(stats));
+    assert_eq!(file_scanned_bytes(&file), 250, "a quarter of the rows");
+}
+
 /// Checks that small physical byte and row spans split with execution width.
 ///
 /// # Panics

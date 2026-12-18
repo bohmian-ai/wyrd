@@ -1,12 +1,13 @@
 //! One admitted scan worker's resumable reader across its claimed windows.
 //!
-//! A [`WorkerScanCursor`] binds its source, store, and scan configuration at
-//! worker setup, then reads each claimed row window `[lo, hi)` of a file on
+//! A [`WorkerScanCursor`] borrows its scan's source and configuration and
+//! binds its store at worker setup, then reads each claimed row window `[lo, hi)` of a file on
 //! one retained [`RetainedVortexCursor`]: a window that starts where the
 //! previous one drained, on the same file identity, advances that reader in
 //! place instead of building a new range stream. A gap, an undrained window,
 //! or a changed file restarts the reader; windows without provable row
-//! bounds read through the governed range-stream fallback.
+//! bounds, or whose statistics differ from those the anchored file was
+//! pruned against, read through the governed range-stream fallback.
 //!
 //! The retained reader shares one prepared scan across its windows, so a
 //! window it runs carries only its [`VortexAccessPlan`]: the scheduler's
@@ -17,6 +18,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use datafusion::common::Statistics;
 use datafusion::common::extensions::Extensions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileScanConfig;
@@ -79,22 +81,27 @@ impl WorkerCursorStats {
 /// Invariants: at most one of `reader` and `fallback` is live; a live reader
 /// belongs to the source `opener` anchors; `next_row == window.end` exactly
 /// when the current window has drained.
-pub(crate) struct WorkerScanCursor {
-    /// Scan source bound at worker setup.
-    source: Arc<VortexSource>,
+pub(crate) struct WorkerScanCursor<'scan> {
+    /// Scan source, borrowed from the scan every worker shares.
+    source: &'scan VortexSource,
     /// Object store bound at worker setup.
     store: Arc<dyn ObjectStore>,
-    /// Scan configuration bound at worker setup; with the source it is the
-    /// plan identity every window must share.
-    config: FileScanConfig,
+    /// Scan configuration, borrowed from the scan every worker shares rather
+    /// than copied per worker; with the source it is the plan identity every
+    /// window must share.
+    config: &'scan FileScanConfig,
     /// Anchors the retained file scan and its [`LiveFileIdentity`].
     opener: LiveScanRangeOpener,
+    /// Statistics the anchored file was opened and pruned against; a reader
+    /// accepts only windows carrying none or these.
+    proven_statistics: Option<Arc<Statistics>>,
     /// Resumable reader over the anchored file, parked between windows.
     reader: Option<RetainedVortexCursor>,
     /// Range stream of the current fallback window.
     fallback: Option<LiveScanBatchStream>,
-    /// Full extensions of the window the reader runs, held so leases and
-    /// guards the window carries live until the next window or release.
+    /// Full extensions of the current window, reader or fallback, held so
+    /// leases and guards the window carries live until the next window or
+    /// release.
     window_extensions: Extensions,
     /// Current window in file row coordinates.
     window: Range<u64>,
@@ -105,20 +112,22 @@ pub(crate) struct WorkerScanCursor {
     stats: WorkerCursorStats,
 }
 
-impl WorkerScanCursor {
-    /// Creates an idle cursor bound to one worker's `source`, `store`, and
-    /// `config`; nothing opens until the first [`Self::advance`].
+impl<'scan> WorkerScanCursor<'scan> {
+    /// Creates an idle cursor over the scan's shared `source` and `config`
+    /// for one worker reading through `store`; nothing opens until the first
+    /// [`Self::advance`].
     #[must_use]
     pub(crate) fn new(
-        source: Arc<VortexSource>,
+        source: &'scan VortexSource,
         store: Arc<dyn ObjectStore>,
-        config: FileScanConfig,
+        config: &'scan FileScanConfig,
     ) -> Self {
         Self {
             source,
             store,
             config,
             opener: LiveScanRangeOpener::new(),
+            proven_statistics: None,
             reader: None,
             fallback: None,
             window_extensions: Extensions::new(),
@@ -143,9 +152,12 @@ impl WorkerScanCursor {
     /// same file identity, and otherwise restarts the reader, reusing the
     /// anchored source only while its identity still matches. The reader
     /// receives the window without the scheduler's `ScanCache`. A window with
-    /// no provable row bounds, or a file a retained reader cannot run on,
-    /// reads through the range-stream fallback with all its extensions. A
-    /// file the pruner rejects installs an empty window.
+    /// no provable row bounds, a window of the anchored file carrying
+    /// statistics other than those it was pruned against, or a file a
+    /// retained reader cannot run on (dynamic file predicates included)
+    /// reads through the range-stream fallback with all its extensions,
+    /// which re-proves pruning. A file the pruner rejects installs an empty
+    /// window.
     ///
     /// # Errors
     ///
@@ -208,13 +220,21 @@ impl WorkerScanCursor {
             .anchored_identity
             .as_ref()
             .is_some_and(|anchored| {
-                anchored.matches_scan(&self.source, &self.store, &self.config, partition, &file)
+                anchored.matches_scan(self.source, &self.store, self.config, partition, &file)
             });
+        if same_file && !self.proves(&file) {
+            file.extensions = extensions;
+            return self.open_fallback(partition, file, rows, cancel).await;
+        }
         if same_file
             && rows.start == self.next_row
             && let Some(reader) = self.reader.as_mut()
         {
-            reader.advance(file)?;
+            if let Err(file) = advance_or_reject(reader, file)? {
+                return self
+                    .fall_back_unproven(partition, file, extensions, rows, cancel)
+                    .await;
+            }
             self.stats.in_place_advances += 1;
             if let Some(counters) = self.opener.anchor_counters.as_deref() {
                 counters.record_range_scheduled();
@@ -228,9 +248,9 @@ impl WorkerScanCursor {
         if !same_file {
             self.release_source();
             let identity = LiveFileIdentity::from_scan(
-                &self.source,
+                self.source,
                 &self.store,
-                &self.config,
+                self.config,
                 partition,
                 &file,
             );
@@ -238,7 +258,7 @@ impl WorkerScanCursor {
                 cancel,
                 Box::pin(self.source.open_retained_cursor(
                     Arc::clone(&self.store),
-                    &self.config,
+                    self.config,
                     partition,
                     file.clone(),
                 )),
@@ -249,7 +269,7 @@ impl WorkerScanCursor {
                 self.next_row = rows.end;
                 return Ok(());
             };
-            self.anchor(identity, scan);
+            self.anchor(identity, scan, file.statistics.clone());
         }
         let Some(Ok(mut reader)) = self
             .opener
@@ -260,7 +280,11 @@ impl WorkerScanCursor {
             file.extensions = extensions;
             return self.open_fallback(partition, file, rows, cancel).await;
         };
-        reader.advance(file)?;
+        if let Err(file) = advance_or_reject(&mut reader, file)? {
+            return self
+                .fall_back_unproven(partition, file, extensions, rows, cancel)
+                .await;
+        }
         self.reader = Some(reader);
         self.stats.reader_constructions += 1;
         if same_file {
@@ -359,11 +383,23 @@ impl WorkerScanCursor {
         self.window = rows;
     }
 
-    /// Anchors the freshly opened `scan` under `identity` on the opener.
+    /// Returns `true` when the anchored file's reader accepts `file`'s
+    /// statistics: it carries none, or the ones the file was pruned against.
+    fn proves(&self, file: &PartitionedFile) -> bool {
+        match (&file.statistics, &self.proven_statistics) {
+            (None, _) => true,
+            (Some(window), Some(proven)) => Arc::ptr_eq(window, proven) || window == proven,
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Anchors the freshly opened `scan` under `identity` on the opener,
+    /// proven against `statistics`.
     fn anchor(
         &mut self,
         identity: LiveFileIdentity,
         scan: vortex_datafusion::RetainedVortexFileScan,
+        statistics: Option<Arc<Statistics>>,
     ) {
         let counters = self
             .source
@@ -376,6 +412,7 @@ impl WorkerScanCursor {
         self.opener.anchored_identity = Some(identity);
         self.opener.retained_scan = Some(scan);
         self.opener.anchor_counters = counters;
+        self.proven_statistics = statistics;
         self.stats.source_acquisitions += 1;
     }
 
@@ -385,6 +422,28 @@ impl WorkerScanCursor {
             self.stats.source_releases += 1;
         }
         self.opener.release();
+        self.proven_statistics = None;
+    }
+
+    /// Reads `file`, a window the anchored reader rejected for statistics it
+    /// was not proven against, through the fallback with its full
+    /// `extensions`, and stops offering that reader windows carrying
+    /// statistics: a dynamic file-pruning predicate proves none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_fallback`].
+    async fn fall_back_unproven(
+        &mut self,
+        partition: usize,
+        mut file: PartitionedFile,
+        extensions: Extensions,
+        rows: Range<u64>,
+        cancel: &CancellationToken,
+    ) -> DataFusionResult<()> {
+        self.proven_statistics = None;
+        file.extensions = extensions;
+        self.open_fallback(partition, file, rows, cancel).await
     }
 
     /// Reads `file` as one fallback span through the governed range-stream
@@ -403,14 +462,15 @@ impl WorkerScanCursor {
         cancel: &CancellationToken,
     ) -> DataFusionResult<()> {
         self.reader = None;
-        self.window_extensions = Extensions::new();
+        self.window_extensions = file.extensions.clone();
         let had_source = self.opener.retained_scan.is_some();
+        let statistics = file.statistics.clone();
         let (stream, rebound) = until_cancelled(
             cancel,
             Box::pin(self.opener.open_range(
-                &self.source,
+                self.source,
                 &self.store,
-                &self.config,
+                self.config,
                 partition,
                 file,
             )),
@@ -422,8 +482,10 @@ impl WorkerScanCursor {
             if had_source {
                 self.stats.source_releases += 1;
             }
+            self.proven_statistics = None;
             if self.opener.retained_scan.is_some() {
                 self.stats.source_acquisitions += 1;
+                self.proven_statistics = statistics;
             }
         }
         self.fallback = Some(stream);
@@ -433,9 +495,32 @@ impl WorkerScanCursor {
     }
 }
 
-impl Drop for WorkerScanCursor {
+impl Drop for WorkerScanCursor<'_> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Advances `reader` onto `file`, handing `file` back when the reader
+/// rejects it as a plan mismatch. Windows reach the reader with one row
+/// range and no `ScanCache`, so the only such rejection is statistics the
+/// file was not proven against, which a dynamic file-pruning predicate never
+/// proves; the caller reads the window through the fallback instead of
+/// failing the query. The reader is untouched by a rejection.
+///
+/// # Errors
+///
+/// Returns any other error advancing the reader.
+fn advance_or_reject(
+    reader: &mut RetainedVortexCursor,
+    file: PartitionedFile,
+) -> DataFusionResult<Result<(), PartitionedFile>> {
+    // ponytail: clones each statistics-bearing window so a rejection can fall
+    // back; an acceptance check exported by `RetainedVortexCursor` removes it.
+    let retry = file.statistics.is_some().then(|| file.clone());
+    match (reader.advance(file), retry) {
+        (Err(DataFusionError::Plan(_)), Some(file)) => Ok(Err(file)),
+        (result, _) => result.map(Ok),
     }
 }
 
@@ -510,7 +595,7 @@ mod tests {
     ///
     /// Returns any error reading the window.
     async fn drain_ids(
-        cursor: &mut WorkerScanCursor,
+        cursor: &mut WorkerScanCursor<'_>,
         cancel: &CancellationToken,
         ctx: &mut vortex::array::ExecutionCtx,
     ) -> DataFusionResult<Vec<i64>> {
@@ -552,14 +637,19 @@ mod tests {
     /// # Errors
     ///
     /// Returns an error when the fixture cannot be built or a window fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a row is missed or repeated, a count differs, or a
+    /// cancelled cursor reads, advances, or keeps its source.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compatible_windows_share_one_reader_and_release_once()
     -> Result<(), Box<dyn std::error::Error>> {
         const WINDOWS: u64 = 4;
         let fx = RetainedClaimFixture::new("worker_cursor_windows", None).await?;
-        let source = Arc::new(fx.vortex()?.clone());
+        let source = fx.vortex()?;
         let mut ctx = source.vortex_session().create_execution_ctx();
-        let mut cursor = WorkerScanCursor::new(source, Arc::clone(&fx.store), fx.fsc.clone());
+        let mut cursor = WorkerScanCursor::new(source, Arc::clone(&fx.store), &fx.fsc);
         let cancel = CancellationToken::new();
         let mut ids = Vec::new();
         for window in 0..WINDOWS {
@@ -604,13 +694,19 @@ mod tests {
     /// # Errors
     ///
     /// Returns an error when the fixture cannot be built or a window fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a window reads the wrong row count, the fallback is not
+    /// counted as one rebind on the retained source, or a cancelled open is
+    /// accepted or keeps the source.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fallback_on_the_anchored_file_counts_a_rebind()
     -> Result<(), Box<dyn std::error::Error>> {
         let fx = RetainedClaimFixture::new("worker_cursor_fallback", None).await?;
-        let source = Arc::new(fx.vortex()?.clone());
+        let source = fx.vortex()?;
         let mut ctx = source.vortex_session().create_execution_ctx();
-        let mut cursor = WorkerScanCursor::new(source, Arc::clone(&fx.store), fx.fsc.clone());
+        let mut cursor = WorkerScanCursor::new(source, Arc::clone(&fx.store), &fx.fsc);
         let cancel = CancellationToken::new();
         cursor
             .advance(Morsel::new(0, fx.claim(0..3_000, false), 1), &cancel)
@@ -642,6 +738,108 @@ mod tests {
             .await;
         assert!(refused.is_err(), "a cancelled open is refused");
         assert_eq!(cursor.stats().source_releases, 1);
+        Ok(())
+    }
+
+    /// Under a static pruning predicate, a window of the anchored file that
+    /// carries statistics other than those the file was pruned against reads
+    /// as a fallback span on the retained source, re-proving pruning instead
+    /// of failing the query, and the next proven window restarts the reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture cannot be built or a window fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a row is missed or repeated, the changed window does not
+    /// fall back, or the proven window does not restart the reader.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn changed_statistics_fall_back_instead_of_failing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, lit};
+
+        let id = Arc::new(Column::new("id", 0));
+        let predicate = Arc::new(BinaryExpr::new(id, Operator::GtEq, lit(0_i64)));
+        let fx = RetainedClaimFixture::new("worker_cursor_statistics", Some(predicate)).await?;
+        let source = fx.vortex()?;
+        let mut ctx = source.vortex_session().create_execution_ctx();
+        let mut cursor = WorkerScanCursor::new(source, Arc::clone(&fx.store), &fx.fsc);
+        let cancel = CancellationToken::new();
+        let mut ids = Vec::new();
+        for (rows, stats) in [
+            (0..3_000, false),
+            (3_000..6_000, true),
+            (6_000..9_000, false),
+        ] {
+            cursor
+                .advance(Morsel::new(0, fx.claim(rows, stats), 1), &cancel)
+                .await?;
+            ids.extend(drain_ids(&mut cursor, &cancel, &mut ctx).await?);
+        }
+        assert_eq!(ids, (0..9_000).collect::<Vec<i64>>());
+        let stats = cursor.stats();
+        assert_eq!(stats.fallback_spans, 1, "changed statistics fall back");
+        assert_eq!(stats.reader_constructions, 2, "the proven window restarts");
+        assert_eq!((stats.source_acquisitions, stats.source_releases), (1, 0));
+        Ok(())
+    }
+
+    /// Under a dynamic file-only pruning predicate the retained reader proves
+    /// no statistics, so it rejects every window carrying them: the cursor
+    /// reads those windows through the governed fallback on the retained
+    /// source instead of failing the query, and a statistics-free window
+    /// still runs on a reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the fixture cannot be built or a window fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a row is missed or repeated, a rejected window does not
+    /// fall back, or the source is reopened.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dynamic_file_predicate_statistics_fall_back() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use datafusion::datasource::physical_plan::FileSource as _;
+        use datafusion::physical_expr::expressions::{Column, DynamicFilterPhysicalExpr, lit};
+
+        let fx = RetainedClaimFixture::new("worker_cursor_dynamic_file", None).await?;
+        let mut options = vortex_datafusion::VortexTableOptions::default();
+        (options.scan_v2, options.predicate_pushdown) = (true, false);
+        let id = Arc::new(Column::new("id", 0));
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(vec![id], lit(true)));
+        let pushed = fx.vortex()?.clone().with_options(options);
+        let pushed = pushed
+            .try_pushdown_filters(vec![dynamic], &datafusion::config::ConfigOptions::new())?;
+        let file_only = pushed.updated_node.ok_or("pushdown keeps the source")?;
+        let source = file_only
+            .downcast_ref::<VortexSource>()
+            .ok_or("VortexSource")?;
+        let mut ctx = source.vortex_session().create_execution_ctx();
+        let mut cursor = WorkerScanCursor::new(source, Arc::clone(&fx.store), &fx.fsc);
+        let cancel = CancellationToken::new();
+        let mut ids = Vec::new();
+        for (rows, stats) in [
+            (0..3_000, true),
+            (3_000..6_000, true),
+            (6_000..9_000, false),
+        ] {
+            cursor
+                .advance(Morsel::new(0, fx.claim(rows, stats), 1), &cancel)
+                .await?;
+            ids.extend(drain_ids(&mut cursor, &cancel, &mut ctx).await?);
+        }
+        assert_eq!(ids, (0..9_000).collect::<Vec<i64>>());
+        let stats = cursor.stats();
+        assert_eq!(stats.fallback_spans, 2, "both statistics windows fall back");
+        assert_eq!(
+            stats.reader_constructions, 1,
+            "the statistics-free window reads"
+        );
+        assert_eq!((stats.source_acquisitions, stats.source_releases), (1, 0));
         Ok(())
     }
 }

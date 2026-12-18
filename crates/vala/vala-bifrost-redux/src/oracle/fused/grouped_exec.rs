@@ -70,6 +70,7 @@ use crate::oracle::vortex_engine::morsel::{
     Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
 };
 use crate::oracle::vortex_scan::prepared_lanes::df_vortex_err;
+use crate::oracle::vortex_scan::{WorkerScanCursor, partitionable_file_rows};
 
 /// Minimum total cross-worker group count required to trigger parallel
 /// radix-partitioned merging by cached 64-bit hash.
@@ -1353,10 +1354,11 @@ impl SharedFileScanPool {
     }
 }
 
-/// Resolves known row count for `file` from
-/// [`crate::oracle::vortex_engine::morsel::planned_file_rows`], else (only for
-/// an unplanned whole file) already-cached opened Vortex file metadata,
-/// without IO.
+/// Estimates the rows `file` schedules for worker sizing and row-range
+/// eligibility, without IO: [`crate::oracle::vortex_engine::morsel::planned_file_rows`]
+/// (which may be an inexact statistic), else (only for an unplanned whole
+/// file) already-cached opened Vortex file metadata. Never a physical scan
+/// bound: row partitioning uses [`partitionable_file_rows`].
 fn resolve_known_file_rows(
     file: &PartitionedFile,
     vortex_source: &VortexSource,
@@ -1528,7 +1530,7 @@ impl PreparedGroupedScan {
                 worker_budget,
                 seed_bytes,
                 &mut reservation,
-                |file| resolve_known_file_rows(file, vortex_source, object_store),
+                |file| partitionable_file_rows(vortex_source, object_store, file),
             )?);
             let s_pool = Arc::new(SharedFileScanPool::empty());
             let seeds: Vec<(usize, GroupedWorkerSeed)> = (0..worker_budget)
@@ -1574,46 +1576,9 @@ impl PreparedGroupedScan {
     }
 }
 
-/// Computes prorated scanned bytes for a `RowRange` morsel, or full byte-range
-/// size for `ByteRange` / `WholeFile` morsels.
-fn morsel_prorated_bytes(
-    range_rows: Option<u64>,
-    total_rows: Option<u64>,
-    file_size: u64,
-    fallback_bytes: usize,
-    rebound: bool,
-) -> usize {
-    if let (Some(rows), Some(total)) = (range_rows, total_rows)
-        && total > 0
-    {
-        let scaled = (u128::from(file_size).saturating_mul(u128::from(rows))) / u128::from(total);
-        return usize::try_from(scaled).unwrap_or(usize::MAX);
-    }
-    if rebound { 0 } else { fallback_bytes }
-}
-
-/// Polls one batch from a [`crate::oracle::vortex_scan::LiveScanBatchStream`]
-/// while honoring optional cooperative `cancel`.
-async fn next_live_scan_batch(
-    batch_stream: &mut crate::oracle::vortex_scan::LiveScanBatchStream,
-    cancel: Option<&CancellationToken>,
-) -> DataFusionResult<Option<VortexScanBatch>> {
-    let next_item = match cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            item = batch_stream.next() => item,
-        },
-        None => batch_stream.next().await,
-    };
-    next_item.transpose()
-}
-
-/// Per-worker scan cursor managing dynamic [`RunningClaim`] stealing,
-/// [`crate::oracle::vortex_scan::LiveScanRangeOpener`] file-handle retention,
-/// and [`SharedFileScanPool`] dispatch.
+/// Per-worker morsel source managing dynamic [`RunningClaim`] stealing and
+/// [`SharedFileScanPool`] dispatch; [`Self::drain_all`] reads every unpooled
+/// morsel through one [`WorkerScanCursor`].
 struct GroupedMorselCursor {
     worker_idx: usize,
     scheduler: Arc<MorselScheduler>,
@@ -1624,7 +1589,6 @@ struct GroupedMorselCursor {
     seed_claim: Option<RunningClaim>,
     active_claim: Option<RunningClaim>,
     pending_morsel: Option<Morsel>,
-    range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener,
     /// Sequence number of the scheduled claim the current morsel belongs to:
     /// advanced per [`RunningClaim`] under parallel row ranges, else per
     /// morsel (each morsel is its own claim).
@@ -1656,7 +1620,6 @@ impl GroupedMorselCursor {
             seed_claim,
             active_claim: None,
             pending_morsel,
-            range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener::new(),
             claim_seq: 0,
             claim_rows: 0,
         }
@@ -1703,13 +1666,20 @@ impl GroupedMorselCursor {
     /// yielded [`VortexScanBatch`] with the `(`[`Self::claim_seq`]`,
     /// `[`Self::claim_rows`]`)` of the scheduled claim it belongs to.
     ///
+    /// A morsel a [`SharedFileScanPool`] slot covers reads that slot's shared
+    /// stream. Every other morsel reads through one [`WorkerScanCursor`]
+    /// built before the first claim: a row window continuing the previous
+    /// one advances the retained reader in place, and a window without
+    /// provable row bounds reads through the cursor's range-stream fallback.
+    /// Cancellation is checked before each morsel is taken, so a cancelled
+    /// worker leaves unstarted work with the scheduler.
+    ///
     /// Every morsel taken from the scheduler is consumed: claimed units are
     /// never returned for another worker, so an error leaves them unscanned
     /// and the caller must discard this worker's partial state and retry the
-    /// query as a fresh execution. Normal completion and cancellation release
-    /// the retained file handle explicitly; an open, scan, or `on_batch`
-    /// error returns first and the handle is released when this cursor (and
-    /// its active claim) drops with the worker.
+    /// query as a fresh execution. Normal completion releases the cursor
+    /// explicitly; cancellation and scan errors release it inside the cursor,
+    /// and an `on_batch` error releases it as the cursor drops.
     ///
     /// # Errors
     ///
@@ -1723,13 +1693,15 @@ impl GroupedMorselCursor {
         scan_counts: &mut WorkerScanCounts,
         mut on_batch: impl FnMut(VortexScanBatch, (u64, u64)) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
-        while let Some(morsel) = self.next_morsel() {
+        let uncancelled = CancellationToken::new();
+        let token = cancel.unwrap_or(&uncancelled);
+        let mut scan =
+            WorkerScanCursor::new(vortex_source, Arc::clone(object_store), file_scan_config);
+        while let Some(morsel) = {
+            scan.check_cancel(token)?;
+            self.next_morsel()
+        } {
             let claim = (self.claim_seq, self.claim_rows);
-            let mut on_claim_batch = |batch| on_batch(batch, claim);
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                self.range_opener.release();
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
             if let Some(shared_stream) = self
                 .scan_pool
                 .get_or_open(
@@ -1743,37 +1715,20 @@ impl GroupedMorselCursor {
                 .await?
             {
                 while let Some(batch) = next_shared_scan_batch(shared_stream, cancel).await? {
-                    on_claim_batch(batch)?;
+                    on_batch(batch, claim)?;
                 }
                 continue;
             }
             let units = morsel.units;
-            let batches = if self.parallel_row_range {
-                self.drain_parallel_row_morsel(
-                    morsel,
-                    (vortex_source, object_store, file_scan_config),
-                    cancel,
-                    scan_counts,
-                    &mut on_claim_batch,
-                )
-                .await?
-            } else {
-                let mut stream = open_unshared_morsel_stream(
-                    morsel,
-                    vortex_source,
-                    object_store,
-                    file_scan_config,
-                    cancel,
-                    scan_counts,
-                )
-                .await?;
-                let mut cnt = 0_usize;
-                while let Some(batch) = next_unshared_scan_batch(&mut stream, cancel).await? {
-                    cnt = cnt.saturating_add(1);
-                    on_claim_batch(batch)?;
-                }
-                cnt
-            };
+            scan_counts.bytes_read = scan_counts
+                .bytes_read
+                .saturating_add(file_scanned_bytes(&morsel.file));
+            scan.advance(morsel, token).await?;
+            let mut batches = 0_usize;
+            while let Some(batch) = scan.next_batch(token).await? {
+                batches = batches.saturating_add(1);
+                on_batch(batch, claim)?;
+            }
             if batches == 0 {
                 if let Some(ref claim) = self.active_claim {
                     claim.record_skipped(units);
@@ -1783,91 +1738,11 @@ impl GroupedMorselCursor {
                 }
             }
         }
-        self.range_opener.release();
+        scan.release();
+        let (files_opened, scans_built) = scan.stats().plan_metrics();
+        scan_counts.files_opened = scan_counts.files_opened.saturating_add(files_opened);
+        scan_counts.scans_built = scan_counts.scans_built.saturating_add(scans_built);
         Ok(())
-    }
-
-    /// Scans one parallel row-range [`Morsel`] via [`LiveScanRangeOpener`] and
-    /// returns the count of yielded batches.
-    ///
-    /// # Errors
-    ///
-    /// Propagates cancellation, file open, scan, or `on_batch` errors.
-    async fn drain_parallel_row_morsel(
-        &mut self,
-        morsel: Morsel,
-        (vortex_source, object_store, file_scan_config): (
-            &VortexSource,
-            &Arc<dyn ObjectStore>,
-            &FileScanConfig,
-        ),
-        cancel: Option<&CancellationToken>,
-        scan_counts: &mut WorkerScanCounts,
-        on_batch: &mut impl FnMut(VortexScanBatch) -> DataFusionResult<()>,
-    ) -> DataFusionResult<usize> {
-        let range_rows = (morsel.file.range.is_none())
-            .then(|| {
-                morsel
-                    .file
-                    .extensions
-                    .get::<VortexAccessPlan>()
-                    .and_then(VortexAccessPlan::row_range)
-                    .map(|r| r.end.saturating_sub(r.start))
-            })
-            .flatten();
-        let total_rows = range_rows.and_then(|_| {
-            morsel
-                .file
-                .statistics
-                .as_ref()
-                .and_then(|s| s.num_rows.get_value().copied())
-                .map(|r| u64::try_from(r).unwrap_or(u64::MAX))
-                .or_else(|| {
-                    crate::oracle::vortex_scan::lookup_cached_opened_vortex_file(
-                        vortex_source.vortex_session(),
-                        object_store,
-                        &morsel.file,
-                    )
-                    .map(|cached| cached.file().row_count())
-                })
-        });
-        let file_size = morsel.file.object_meta.size;
-        let fallback_bytes = file_scanned_bytes(&morsel.file);
-        let open_fut = self.range_opener.open_range(
-            vortex_source,
-            object_store,
-            file_scan_config,
-            morsel.group_idx,
-            morsel.file,
-        );
-        let (mut stream, rebound) = match cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    self.range_opener.release();
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                res = open_fut => res?,
-            },
-            None => open_fut.await?,
-        };
-        if !rebound {
-            scan_counts.files_opened = scan_counts.files_opened.saturating_add(1);
-        }
-        scan_counts.scans_built = scan_counts.scans_built.saturating_add(1);
-        scan_counts.bytes_read = scan_counts.bytes_read.saturating_add(morsel_prorated_bytes(
-            range_rows,
-            total_rows,
-            file_size,
-            fallback_bytes,
-            rebound,
-        ));
-        let mut batches = 0_usize;
-        while let Some(batch) = next_live_scan_batch(&mut stream, cancel).await? {
-            batches = batches.saturating_add(1);
-            on_batch(batch)?;
-        }
-        Ok(batches)
     }
 }
 
@@ -1924,68 +1799,6 @@ async fn wait_worker_barrier(
         let _ = barrier.wait().await;
         Ok(())
     }
-}
-
-/// Opens a direct (unshared) Vortex scan stream for `morsel`, recording open
-/// counters and honoring optional cooperative `cancel`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
-/// Vortex open error.
-async fn open_unshared_morsel_stream(
-    morsel: Morsel,
-    vortex_source: &VortexSource,
-    object_store: &Arc<dyn ObjectStore>,
-    file_scan_config: &FileScanConfig,
-    cancel: Option<&CancellationToken>,
-    scan_counts: &mut WorkerScanCounts,
-) -> DataFusionResult<BoxedScanBatchStream> {
-    scan_counts.files_opened = scan_counts.files_opened.saturating_add(1);
-    scan_counts.scans_built = scan_counts.scans_built.saturating_add(1);
-    scan_counts.bytes_read = scan_counts
-        .bytes_read
-        .saturating_add(file_scanned_bytes(&morsel.file));
-    let open_fut = vortex_source.open_scan_batches(
-        Arc::clone(object_store),
-        file_scan_config,
-        morsel.group_idx,
-        morsel.file,
-    )?;
-    match cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                Err(DataFusionError::Execution("query cancelled".to_owned()))
-            }
-            res = open_fut => res,
-        },
-        None => open_fut.await,
-    }
-}
-
-/// Polls the next [`VortexScanBatch`] from an unshared `batch_stream` while
-/// honoring optional cooperative `cancel`.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on cancellation or propagates any
-/// stream error.
-async fn next_unshared_scan_batch(
-    batch_stream: &mut BoxedScanBatchStream,
-    cancel: Option<&CancellationToken>,
-) -> DataFusionResult<Option<VortexScanBatch>> {
-    let next_item = match cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            item = batch_stream.next() => item,
-        },
-        None => batch_stream.next().await,
-    };
-    next_item.transpose()
 }
 
 /// Per-worker mutable state owned by [`run_morsel_worker`].

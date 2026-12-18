@@ -700,17 +700,54 @@ pub(crate) fn peel_chunked_and_slice(
     local_start: usize,
     out: &mut Vec<(VortexArrayRef, usize, usize, usize)>,
 ) {
+    let Ok(()) = visit_chunked_and_slice::<std::convert::Infallible>(
+        arr,
+        offset,
+        len,
+        local_start,
+        &mut |leaf, offset, len, local_start| {
+            out.push((leaf.clone(), offset, len, local_start));
+            Ok(())
+        },
+    );
+}
+
+/// Visits, in order and without allocating, each
+/// `(leaf_array, leaf_offset, span_len, local_start)` window that
+/// [`peel_chunked_and_slice`] collects, stopping at the first error `visit`
+/// returns.
+///
+/// # Errors
+///
+/// Returns the first error of `visit`.
+pub(crate) fn visit_chunked_and_slice<E>(
+    arr: &VortexArrayRef,
+    offset: usize,
+    len: usize,
+    local_start: usize,
+    visit: &mut impl FnMut(&VortexArrayRef, usize, usize, usize) -> Result<(), E>,
+) -> Result<(), E> {
     if len == 0 {
-        return;
+        return Ok(());
     }
     if let Some(shared) = arr.as_opt::<Shared>() {
-        peel_chunked_and_slice(shared.current_array_ref(), offset, len, local_start, out);
-        return;
+        return visit_chunked_and_slice(
+            shared.current_array_ref(),
+            offset,
+            len,
+            local_start,
+            visit,
+        );
     }
     if let Some(sliced) = arr.as_opt::<Slice>() {
         let range = sliced.slice_range();
-        peel_chunked_and_slice(sliced.child(), range.start + offset, len, local_start, out);
-        return;
+        return visit_chunked_and_slice(
+            sliced.child(),
+            range.start + offset,
+            len,
+            local_start,
+            visit,
+        );
     }
     if let Some(chunked) = arr.as_opt::<Chunked>() {
         let mut remaining = len;
@@ -723,7 +760,7 @@ pub(crate) fn peel_chunked_and_slice(
                 continue;
             }
             let take = remaining.min(clen - skip);
-            peel_chunked_and_slice(chunk, skip, take, cur_local, out);
+            visit_chunked_and_slice(chunk, skip, take, cur_local, visit)?;
             skip = 0;
             remaining -= take;
             cur_local += take;
@@ -731,9 +768,9 @@ pub(crate) fn peel_chunked_and_slice(
                 break;
             }
         }
-        return;
+        return Ok(());
     }
-    out.push((arr.clone(), offset, len, local_start));
+    visit(arr, offset, len, local_start)
 }
 
 /// Converts one peeled Vortex leaf array window `(offset, len)` into a [`VortexColumn`].

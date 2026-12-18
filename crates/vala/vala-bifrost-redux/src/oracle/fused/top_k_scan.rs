@@ -255,6 +255,8 @@ fn prepared_primitive_aux_bytes_inner<T: FastLanesChunkUnpack>(
 
 include!("top_k_scan/dictionary.rs");
 
+include!("top_k_scan/row_filter.rs");
+
 include!("top_k_scan/deferred_heads.rs");
 
 include!("top_k_scan/ordering.rs");
@@ -496,6 +498,9 @@ impl VortexTopKScanExec {
     /// `OFFSET` (`skip`), and late payload materialization whenever at least
     /// one non-sort payload column exists (including `output_col_count == sort_exprs.len() + 1`,
     /// such as 3 output columns `(key, secondary, id)` with 2 sort columns).
+    /// Dynamic filters the replaced `SortExec` pushed into `vortex_source` are
+    /// dropped ([`without_orphaned_dynamic_filters`]): nothing updates them
+    /// once this exec takes its place.
     ///
     /// Returns `None` when `skip + fetch > MAX_TOP_K_SCAN_FETCH`,
     /// `table_partition_cols` is non-empty, `sort_exprs` is empty, any sort
@@ -512,6 +517,9 @@ impl VortexTopKScanExec {
         output_projection: Option<(SchemaRef, Vec<usize>)>,
     ) -> Option<Self> {
         let heap_limit = skip.checked_add(fetch)?;
+        let vortex_source = without_orphaned_dynamic_filters(vortex_source);
+        let mut file_scan_config = file_scan_config;
+        file_scan_config.file_source = Arc::new(vortex_source.clone());
         if heap_limit > MAX_TOP_K_SCAN_FETCH
             || !file_scan_config.table_partition_cols().is_empty()
             || sort_exprs.is_empty()

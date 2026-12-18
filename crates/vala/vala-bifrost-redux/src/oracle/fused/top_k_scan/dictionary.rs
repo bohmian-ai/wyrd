@@ -98,7 +98,7 @@ impl OrderedCodeCutoff {
 /// byte-sortedness metadata table. Allocated once at initialization with zero
 /// dynamic table growth on insert; each slot holds only a lightweight owner key
 /// (`[u8; 32]` digest or `Weak` owner handle) and a shared single-flight
-/// `OnceLock<bool>` — zero dictionary payload memory is retained.
+/// [`SortednessProof`] — zero dictionary payload memory is retained.
 const IMMUTABLE_SORTEDNESS_CACHE_CAPACITY: usize = 4096;
 
 /// Process-wide test counter of actual adjacent-entry dictionary sortedness
@@ -112,6 +112,18 @@ static SORTEDNESS_PROOF_RUNS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 fn global_sortedness_proof_runs() -> usize {
     SORTEDNESS_PROOF_RUNS.load(AtomicOrdering::Relaxed)
+}
+
+/// Process-wide test counter of lazy front-coded segments whose part cut was
+/// seeded from a full-domain proof.
+#[cfg(test)]
+static SEEDED_CUT_SEGMENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the cumulative count of lazy front-coded segments that seeded their
+/// part cut in this process.
+#[cfg(test)]
+fn seeded_cut_segments() -> usize {
+    SEEDED_CUT_SEGMENTS.load(AtomicOrdering::Relaxed)
 }
 
 /// Lookup key for [`ImmutableDictSortednessCache`].
@@ -128,6 +140,9 @@ enum SortednessLookupKey {
     /// Address of a live [`CachedDecodedVarBinView`], validated against ABA
     /// reuse via [`SortednessOwnerGuard::DecodedVarBinView`].
     DecodedVarBinViewPtr(usize),
+    /// Tenant-qualified identity of an immutable front-coded dictionary slice
+    /// read lazily ([`DeferredFrontCoded`]).
+    FrontCodedSlice(crate::storage::file_cache::FlatDictKey),
 }
 
 impl SortednessLookupKey {
@@ -171,6 +186,9 @@ impl SortednessOwnerGuard {
 enum SortednessOwnerHandle {
     /// Tenant-qualified 32-byte BLAKE3 digest from [`DecodedOnPairCache`].
     CacheDigest([u8; 32]),
+    /// Immutable identity of a lazily read front-coded dictionary slice;
+    /// self-authenticating like [`Self::CacheDigest`].
+    FrontCodedSlice(crate::storage::file_cache::FlatDictKey),
     /// Weak handle and address of a [`ChargedEntry<FlatDict>`] kept alive by
     /// [`RetiringProbeDict::values`].
     CachedFlatDict {
@@ -203,6 +221,7 @@ impl SortednessOwnerHandle {
     const fn lookup_key(&self) -> SortednessLookupKey {
         match self {
             Self::CacheDigest(digest) => SortednessLookupKey::CacheDigest(*digest),
+            Self::FrontCodedSlice(key) => SortednessLookupKey::FrontCodedSlice(*key),
             Self::CachedFlatDict { ptr, .. } => SortednessLookupKey::CachedFlatDictPtr(*ptr),
             Self::UncachedFlatDict { ptr, .. } => SortednessLookupKey::UncachedFlatDictPtr(*ptr),
             Self::DecodedVarBinView { ptr, .. } => SortednessLookupKey::DecodedVarBinViewPtr(*ptr),
@@ -212,7 +231,7 @@ impl SortednessOwnerHandle {
     /// Clones a [`SortednessOwnerGuard`] for storage in a cache slot.
     fn to_guard(&self) -> SortednessOwnerGuard {
         match self {
-            Self::CacheDigest(_) => SortednessOwnerGuard::Digest,
+            Self::CacheDigest(_) | Self::FrontCodedSlice(_) => SortednessOwnerGuard::Digest,
             Self::CachedFlatDict { weak, .. } => SortednessOwnerGuard::CachedFlatDict(weak.clone()),
             Self::UncachedFlatDict { weak, .. } => {
                 SortednessOwnerGuard::UncachedFlatDict(weak.clone())
@@ -226,7 +245,10 @@ impl SortednessOwnerHandle {
     /// Returns `true` when `guard` refers to the exact same live owner as `self`.
     fn matches_guard(&self, guard: &SortednessOwnerGuard) -> bool {
         match (self, guard) {
-            (Self::CacheDigest(_), SortednessOwnerGuard::Digest) => true,
+            (
+                Self::CacheDigest(_) | Self::FrontCodedSlice(_),
+                SortednessOwnerGuard::Digest,
+            ) => true,
             (Self::CachedFlatDict { weak, .. }, SortednessOwnerGuard::CachedFlatDict(slot_w)) => {
                 weak.upgrade()
                     .zip(slot_w.upgrade())
@@ -251,8 +273,42 @@ impl SortednessOwnerHandle {
     }
 }
 
+/// Fallible single-flight byte-sortedness proof shared through
+/// [`ImmutableDictSortednessCache`]. The first caller proves under the cell's
+/// lock while concurrent callers wait on it, and only a successful proof is
+/// published: a failed one leaves the cell unproven, so every waiter and later
+/// caller retries instead of reading a verdict nobody proved.
+#[derive(Default)]
+struct SortednessProof(Mutex<Option<bool>>);
+
+impl SortednessProof {
+    /// Returns the published verdict, else runs `prove` under the cell's lock
+    /// and publishes its verdict only if it succeeds. A panicking `prove`
+    /// poisons nothing observable: the cell stays unproven.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `prove`, leaving the cell unproven.
+    fn get_or_try_prove<E>(&self, prove: impl FnOnce() -> Result<bool, E>) -> Result<bool, E> {
+        let mut verdict = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(sorted) = *verdict {
+            return Ok(sorted);
+        }
+        let sorted = prove()?;
+        *verdict = Some(sorted);
+        Ok(sorted)
+    }
+
+    /// Whether no caller is proving this cell now, so its slot may be
+    /// reclaimed: it holds a published verdict or an unproven (possibly
+    /// failed) proof.
+    fn is_idle(&self) -> bool {
+        !matches!(self.0.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
+}
+
 /// Fixed-table slot pairing an immutable dictionary owner guard with a
-/// single-flight [`OnceLock<bool>`] sortedness proof cell.
+/// single-flight [`SortednessProof`] cell.
 struct SortednessSlot {
     /// Lookup key stored in this slot.
     key: SortednessLookupKey,
@@ -261,12 +317,11 @@ struct SortednessSlot {
     guard: SortednessOwnerGuard,
     /// Single-flight proof cell shared by concurrent cold workers and later
     /// warm executions so the adjacent-entry scan runs at most once per owner.
-    proof: Arc<OnceLock<bool>>,
+    proof: Arc<SortednessProof>,
 }
 
 /// Fixed-capacity pre-sized open-addressed metadata cache mapping immutable
-/// dictionary owners to their single-flight [`OnceLock<bool>`] byte-sortedness
-/// proof cell.
+/// dictionary owners to their single-flight [`SortednessProof`] cell.
 ///
 /// Survives both `retire_span()` across segments and repeated warm queries
 /// without pinning dictionary payload bytes or performing dynamic table growth.
@@ -289,15 +344,15 @@ impl ImmutableDictSortednessCache {
         }
     }
 
-    /// Returns the shared single-flight [`OnceLock<bool>`] proof cell for
+    /// Returns the shared single-flight [`SortednessProof`] cell for
     /// immutable `owner` using open-addressed linear probing in the pre-sized
     /// slot table.
     ///
     /// Probes for an existing live matching key first; otherwise reuses the
     /// first empty or expired-`Weak` slot, or (only if the probe sequence is
-    /// completely full) evicts a completed (`proof.get().is_some()`) slot.
-    /// Never overwrites an in-flight (`proof.get().is_none()`) slot.
-    fn get_or_create_cell(&self, owner: &SortednessOwnerHandle) -> Arc<OnceLock<bool>> {
+    /// completely full) reclaims an idle slot ([`SortednessProof::is_idle`]):
+    /// proven or failed, never one whose proof is in flight.
+    fn get_or_create_cell(&self, owner: &SortednessOwnerHandle) -> Arc<SortednessProof> {
         let key = owner.lookup_key();
         let base = key.slot_index();
         let mask = IMMUTABLE_SORTEDNESS_CACHE_CAPACITY - 1;
@@ -306,7 +361,7 @@ impl ImmutableDictSortednessCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut first_reusable: Option<usize> = None;
-        let mut first_completed: Option<usize> = None;
+        let mut first_idle: Option<usize> = None;
         for step in 0..IMMUTABLE_SORTEDNESS_CACHE_CAPACITY {
             let idx = (base + step) & mask;
             match &slots[idx] {
@@ -317,8 +372,8 @@ impl ImmutableDictSortednessCache {
                     first_reusable.get_or_insert(idx);
                 }
                 Some(slot) => {
-                    if slot.proof.get().is_some() {
-                        first_completed.get_or_insert(idx);
+                    if slot.proof.is_idle() {
+                        first_idle.get_or_insert(idx);
                     }
                 }
                 None => {
@@ -327,8 +382,8 @@ impl ImmutableDictSortednessCache {
                 }
             }
         }
-        let proof = Arc::new(OnceLock::new());
-        if let Some(target) = first_reusable.or(first_completed) {
+        let proof = Arc::new(SortednessProof::default());
+        if let Some(target) = first_reusable.or(first_idle) {
             slots[target] = Some(SortednessSlot {
                 key,
                 guard: owner.to_guard(),
@@ -633,6 +688,18 @@ impl SharedProbeDictCache {
         retained_opt: Option<RetainedFlatDict>,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<(ProbeValues, Mask, Option<SortednessOwnerHandle>, usize)> {
+        let expanded;
+        let source_values = if retained_opt.is_none()
+            && crate::oracle::vortex_scan::DeferredFrontCoded::detect(source_values, ctx).is_some()
+        {
+            expanded = crate::oracle::vortex_scan::expand_front_coded_values_for_arrow(
+                source_values.clone(),
+                ctx,
+            )?;
+            &expanded
+        } else {
+            source_values
+        };
         let values = if let Some(retained) = retained_opt {
             ProbeValues::Shared(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
                 retained,
@@ -812,6 +879,12 @@ pub(super) struct SpanProbeDictResolver {
     /// Reusable `(dictionary id, selected multiplicity)` head window of
     /// entry-level dictionary heads; charged by the worker reservation.
     dict_heads: Vec<(u32, u32)>,
+    /// Worker-local part cutoffs of lazily read sorted front-coded sort keys.
+    part_cuts: PartCuts,
+    /// Front-coded dictionary slices of the current scan batch whose every
+    /// entry is referenced by a valid code of a row this batch delivers
+    /// ([`Self::record_full_domain`]); charged by the worker reservation.
+    full_domain: Vec<crate::storage::file_cache::FlatDictKey>,
     /// Count of string dictionaries decoded and registered by this resolver.
     #[cfg(test)]
     string_registrations: usize,
@@ -1013,6 +1086,8 @@ impl SpanProbeDictResolver {
             verdicts: Some(DictThresholdVerdictCache::new(pool, label)),
             code_ids: Vec::new(),
             dict_heads: Vec::new(),
+            part_cuts: PartCuts::Unopened,
+            full_domain: Vec::new(),
             #[cfg(test)]
             string_registrations: 0,
             #[cfg(test)]
@@ -1026,18 +1101,25 @@ impl SpanProbeDictResolver {
         }
     }
 
-    /// Heap bytes retained by the reusable dictionary-id and head-window scratch.
+    /// Heap bytes retained by the reusable dictionary-id, head-window, and
+    /// full-domain scratch.
     fn code_ids_bytes(&self) -> usize {
         self.code_ids
             .capacity()
             .saturating_mul(size_of::<u32>())
             .saturating_add(self.dict_heads.capacity().saturating_mul(size_of::<(u32, u32)>()))
+            .saturating_add(
+                self.full_domain
+                    .capacity()
+                    .saturating_mul(size_of::<crate::storage::file_cache::FlatDictKey>()),
+            )
     }
 
-    /// Drops the reusable dictionary-id and head-window scratch.
+    /// Drops the reusable dictionary-id, head-window, and full-domain scratch.
     pub(super) fn release_code_scratch(&mut self) {
         self.code_ids = Vec::new();
         self.dict_heads = Vec::new();
+        self.full_domain = Vec::new();
     }
 
     /// Number of adjacent-entry sortedness proofs executed by this resolver.
@@ -1084,12 +1166,44 @@ impl SpanProbeDictResolver {
         };
         let is_sorted = if let Some(owner) = &dict.sortedness_owner {
             let cell = immutable_sortedness_cache().get_or_create_cell(owner);
-            *cell.get_or_init(prove_once)
+            let Ok(sorted) = cell.get_or_try_prove(|| Ok::<_, std::convert::Infallible>({ prove_once }()));
+            sorted
         } else {
             *dict.is_non_null_byte_sorted.get_or_init(prove_once)
         };
         let _ = dict.is_non_null_byte_sorted.set(is_sorted);
         is_sorted
+    }
+
+    /// Resolves whether lazily read front-coded dictionary `dict` is
+    /// all-valid and strictly ascending in byte order, proving it at most once
+    /// per immutable slice identity in the process-wide sortedness cache: the
+    /// traversal runs inside the cell's initializer, so concurrent misses wait
+    /// on one proof instead of repeating it. Decode and rolling buffers are
+    /// charged to a child of the resolver's reservation before they allocate
+    /// and released when the proof completes. A failed proof publishes
+    /// nothing, so concurrent waiters and later calls retry it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
+    /// decode, or a [`DataFusionError`] if decoding fails or an entry is
+    /// corrupt.
+    fn is_deferred_dict_sorted(
+        &mut self,
+        dict: &crate::oracle::vortex_scan::DeferredFrontCoded,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<bool> {
+        let owner = SortednessOwnerHandle::FrontCodedSlice(dict.key());
+        let cell = immutable_sortedness_cache().get_or_create_cell(&owner);
+        cell.get_or_try_prove(|| {
+            #[cfg(test)]
+            {
+                SORTEDNESS_PROOF_RUNS.fetch_add(1, AtomicOrdering::Relaxed);
+                self.sortedness_proof_runs += 1;
+            }
+            dict.is_strictly_sorted(ctx, &self.str_slots)
+        })
     }
 
     /// Number of string dictionaries decoded and registered by this resolver.
@@ -1622,6 +1736,11 @@ impl Phase1SegmentIngestor<'_> {
         else {
             return Ok(false);
         };
+        if compacted.is_none()
+            && self.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values)?
+        {
+            return Ok(true);
+        }
         let (dict_src, remap) = match compacted {
             Some(comp) => (&comp.unique_values, Some(comp.remap.as_slice())),
             None => (values, None),
@@ -1691,6 +1810,180 @@ impl Phase1SegmentIngestor<'_> {
             }
             other => other.map(|()| true),
         }
+    }
+
+    /// Lazy Top-K over a front-coded dictionary the scan left unexpanded
+    /// ([`DeferredFrontCoded`](crate::oracle::vortex_scan::DeferredFrontCoded))
+    /// for a key-only single-key plan, once the dictionary is proven strictly
+    /// sorted ([`SpanProbeDictResolver::is_deferred_dict_sorted`]). One pass
+    /// over the selected rows' codes keeps the `heap_limit` best codes with
+    /// multiplicity (equal codes are equal keys, so only strict losers are
+    /// dropped) and counts NULL rows; only the surviving distinct codes are
+    /// rendered, through their restart blocks, and admitted best first until
+    /// one cannot strictly beat the full heap's worst key. Keys compare by
+    /// actual bytes in the heap, across dictionaries; OFFSET applies at emit.
+    /// Before that pass, the worker's [`PartCutTable`] rejects rows of this
+    /// dictionary slice ranked strictly past the `LIMIT + OFFSET` best codes
+    /// this worker already took from it, across segments. When the scan
+    /// proved every code of the slice stands for a delivered row
+    /// ([`SpanProbeDictResolver::record_full_domain`]), no lifted filter drops
+    /// rows, and the slice holds more than `LIMIT + OFFSET` codes, the cut is
+    /// seeded at the `LIMIT + OFFSET`-th best code before any row is read.
+    ///
+    /// Returns `Ok(false)`, leaving the segment to the expanding path, when the
+    /// plan is not key-only single-key, the values are not deferred, or the
+    /// dictionary is not strictly sorted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on an out-of-range code, a decode or
+    /// unpacking failure, or a memory reservation failure.
+    fn ingest_deferred_front_coded(
+        &mut self,
+        rows: SegmentRows<'_>,
+        code_col: (&DictCodes, &Mask, usize),
+        values: &VortexArrayRef,
+    ) -> DataFusionResult<bool> {
+        if self.spec.direct_emit_map.is_none() || self.spec.sort_options.len() != 1 {
+            return Ok(false);
+        }
+        let Some(dict) = crate::oracle::vortex_scan::DeferredFrontCoded::detect(values, self.ctx)
+        else {
+            return Ok(false);
+        };
+        if !self.resolver.is_deferred_dict_sorted(&dict, self.ctx)? {
+            return Ok(false);
+        }
+        let opts = self.spec.sort_options[0];
+        let limit = self.spec.heap_limit();
+        let scratch = limit.saturating_mul(
+            2 * size_of::<u32>() + size_of::<(u32, u32)>() + size_of::<SortVal>(),
+        );
+        let rows = rows.with_extra_scratch(rows.extra_scratch_bytes.saturating_add(scratch));
+        self.tracked.sync(self.live_heap_bytes(rows.extra_scratch_bytes))?;
+        // Descending ranks invert codes so one max-heap keeps the best codes.
+        let rank = |code: u32| if opts.descending { u32::MAX - code } else { code };
+        let (codes, validity, offset) = code_col;
+        let (all_valid, dict_len) = (validity.all_true(), dict.len());
+        let mut best = BinaryHeap::with_capacity(limit.saturating_add(1));
+        let (mut nulls, mut out_of_range) = (0_usize, None);
+        let resolver = &mut *self.resolver;
+        let n = self.spec.fetch.saturating_add(self.spec.skip);
+        let seed = resolver.cut_seed(&dict.key(), (dict_len, n), opts.descending, rows.selected.is_none());
+        let charge = || resolver.str_slots.new_empty();
+        let mut cut = resolver
+            .part_cuts
+            .get_or_open(self.spec.fetch, self.spec.skip, charge)
+            .and_then(|table| Some((table.part_for(dict.key())?, table)));
+        crate::oracle::vortex_engine::vector::visit_dict_codes(codes, offset, rows.seg.len, self.ctx, |r, code| {
+            if !rows.is_selected(r) {
+                return;
+            }
+            if !all_valid && !validity.value(offset + r) {
+                nulls += 1;
+                return;
+            }
+            let Some(code) = u32::try_from(code).ok().filter(|&c| (c as usize) < dict_len) else {
+                out_of_range = Some(code);
+                return;
+            };
+            if let Some((part, table)) = cut.as_mut()
+                && !table.admit(*part, u64::from(rank(code)), seed)
+            {
+                return;
+            }
+            if best.len() < limit {
+                best.push(rank(code));
+            } else if let Some(mut worst) = best.peek_mut()
+                && rank(code) < *worst
+            {
+                *worst = rank(code);
+            }
+        })?;
+        if let Some(code) = out_of_range {
+            return Err(DataFusionError::Execution(format!(
+                "dictionary code {code} out of range for {dict_len}-entry dictionary"
+            )));
+        }
+        let mut heads: Vec<(u32, u32)> = Vec::with_capacity(best.len());
+        for code in best.into_sorted_vec().into_iter().map(rank) {
+            match heads.last_mut() {
+                Some((head, count)) if *head == code => *count += 1,
+                _ => heads.push((code, 1)),
+            }
+        }
+        let mut ascending: Vec<u32> = heads.iter().map(|&(code, _)| code).collect();
+        if opts.descending {
+            ascending.reverse();
+        }
+        let live = self.live_heap_bytes(rows.extra_scratch_bytes);
+        let (tracked, mut key_bytes) = (&mut *self.tracked, 0_usize);
+        let mut keys = Vec::with_capacity(ascending.len());
+        let decode = self.resolver.str_slots.new_empty();
+        dict.visit_codes(&ascending, self.ctx, &decode, |_, entry| {
+            let bytes = entry.ok_or_else(|| {
+                DataFusionError::Internal("sorted front-coded dictionary holds a NULL".to_owned())
+            })?;
+            key_bytes = key_bytes.saturating_add(bytes.len());
+            tracked.sync(live.saturating_add(key_bytes))?;
+            keys.push(SortVal::Bytes(bytes.to_vec()));
+            Ok(())
+        })?;
+        if opts.descending {
+            keys.reverse();
+        }
+        let rows = rows.with_extra_scratch(rows.extra_scratch_bytes.saturating_add(key_bytes));
+        if opts.nulls_first {
+            self.admit_key_copies(rows, (u64::MAX, &SortVal::Null), nulls)?;
+        }
+        for (&(code, count), key) in heads.iter().zip(&keys) {
+            if !self.admit_key_copies(rows, (u64::from(code), key), count as usize)? {
+                break;
+            }
+        }
+        if !opts.nulls_first {
+            self.admit_key_copies(rows, (u64::MAX, &SortVal::Null), nulls)?;
+        }
+        Ok(true)
+    }
+
+    /// Admits up to `count` copies (at most the heap limit) of key-only
+    /// candidate `key` with tie-break row index `entry.0` while each copy
+    /// strictly beats a full heap's worst key, charging each copy's bytes
+    /// before it is allocated.
+    ///
+    /// Returns `false` when the first copy cannot enter a full heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reserving the copied key bytes fails.
+    fn admit_key_copies(
+        &mut self,
+        rows: SegmentRows<'_>,
+        entry: (u64, &SortVal),
+        count: usize,
+    ) -> DataFusionResult<bool> {
+        let (row_idx, key) = entry;
+        let (limit, opts) = (self.spec.heap_limit(), self.spec.sort_options[0]);
+        let bytes = match key {
+            SortVal::Bytes(b) => Some(b.as_slice()),
+            _ => None,
+        };
+        for copy in 0..count.min(limit) {
+            if self.heap.len() >= limit
+                && let Some(worst) = self.heap.peek()
+                && cmp_opt_against_sort_val(bytes, &worst.keys[0], opts, |x, o| match o {
+                    SortVal::Bytes(y) => x.cmp(y.as_slice()),
+                    _ => Ordering::Equal,
+                }) != Ordering::Less
+            {
+                return Ok(copy > 0);
+            }
+            let live = self.live_heap_bytes(rows.extra_scratch_bytes);
+            self.tracked.sync(live.saturating_add(bytes.map_or(0, <[u8]>::len)))?;
+            self.admit_candidate_row(rows, 0, row_idx, Some(key.clone()))?;
+        }
+        Ok(true)
     }
 
     /// Runs one dictionary-head segment of [`Self::ingest_dict_key`] over the
@@ -2156,306 +2449,4 @@ const fn is_str_or_bin_sort_type(dt: &DataType) -> bool {
             | DataType::LargeBinary
             | DataType::BinaryView
     )
-}
-
-/// Pattern-match (`LIKE` / `ILIKE` / `NOT LIKE`) row filter lifted out of the
-/// Phase 1 Vortex scan so its verdict is judged once per dictionary entry and
-/// reused by every segment and worker that reads the same dictionary values.
-struct Phase1RowFilter {
-    /// Pattern-match expression rebound to column `0` of [`Self::schema`].
-    expr: Arc<dyn PhysicalExpr>,
-    /// One-column schema of the filtered string column.
-    schema: SchemaRef,
-    /// Ordinal of the filtered column inside each Phase 1 segment.
-    seg_col: usize,
-    /// Query-scoped single-flight registry of per-dictionary verdict lanes;
-    /// it pins each judged values array, so address keys stay sound.
-    verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry,
-}
-
-/// Per-entry verdict lane (`1` = selected) of one dictionary, resolved before
-/// a segment's synchronous ingest, plus the charge keeping a lane the registry
-/// did not cache accounted until the segment's rows consume it.
-struct VerdictLane {
-    /// One verdict byte per dictionary entry.
-    lane: vortex::array::arrays::PrimitiveArray,
-    /// Charge for an uncached lane; `None` when the registry holds it.
-    _charge: Option<MemoryReservation>,
-}
-
-impl Phase1RowFilter {
-    /// Registry expression slot holding this filter's verdict lanes.
-    const VERDICT_SLOT: usize = 0;
-
-    /// Resolves the verdict lane of `seg`'s filtered dictionary, judging
-    /// every entry once under the registry's single flight. A worker whose
-    /// peer is judging the same dictionary awaits it (or `cancel`) without
-    /// parking its thread. Returns `None` when the column is not
-    /// dictionary-encoded.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if decoding or evaluation fails, the
-    /// pool refuses the evaluation charge, or `cancel` fires.
-    async fn resolve_lane(
-        &self,
-        seg: &DecodedSegment,
-        ctx: &mut ExecutionCtx,
-        cancel: &CancellationToken,
-    ) -> DataFusionResult<Option<VerdictLane>> {
-        use crate::oracle::vortex_engine::dict_eval::CachedEvalResult;
-        let VortexColumn::Dict { values, .. } = &seg.columns[self.seg_col] else {
-            return Ok(None);
-        };
-        let mut built = None;
-        let charged = self
-            .verdicts
-            .get_or_eval_async(values, Self::VERDICT_SLOT, cancel, |reservation| {
-                let lane = self.judge_dictionary(values, &mut *ctx, reservation)?;
-                // The lane keeps its own charge in case the registry refuses
-                // the cached copy; it is released once the registry holds it.
-                let own = reservation.split(lane.len().min(reservation.size()));
-                built = Some((lane.clone(), own));
-                Ok(Some(CachedEvalResult::Values {
-                    values: lane.into_array(),
-                    compacted: None,
-                }))
-            })
-            .await?;
-        let (lane, charge) = match (charged, built) {
-            (Some(cached), _) => match &**cached {
-                CachedEvalResult::Values { values: lane, .. } => (
-                    lane.clone()
-                        .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                    None,
-                ),
-                CachedEvalResult::Constant(_) => {
-                    return Err(DataFusionError::Internal(
-                        "row filter verdict lane cached as a constant".to_owned(),
-                    ));
-                }
-            },
-            (None, Some((lane, own))) => (lane, Some(own)),
-            (None, None) => {
-                let mut own = self.verdicts.new_eval_scratch_reservation();
-                (self.judge_dictionary(values, ctx, &mut own)?, Some(own))
-            }
-        };
-        Ok(Some(VerdictLane {
-            lane,
-            _charge: charge,
-        }))
-    }
-
-    /// Writes the filter verdict of every row of `seg` into `selected`
-    /// (`true` only where the predicate is `TRUE`; `NULL` rejects) and returns
-    /// the selected row count. A dictionary-encoded column reads `lane`, the
-    /// result of [`Self::resolve_lane`] for the same segment. A plain column
-    /// is converted to Arrow and evaluated under an evaluation-scratch charge
-    /// on the registry's query pool: one view slot plus validity per row and
-    /// the decoded payload bound are admitted before conversion, any cast to
-    /// the predicate's input type before the cast, the converted column plus
-    /// the boolean verdict's value and validity bitmaps before evaluation, and
-    /// the charge is released when the verdict has been read.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if decoding the column, evaluating the
-    /// predicate, or reading dictionary codes fails, if a dictionary-encoded
-    /// column arrives without its lane, or if the pool refuses the plain
-    /// column's evaluation scratch.
-    fn select_rows(
-        &self,
-        seg: &DecodedSegment,
-        lane: Option<&VerdictLane>,
-        selected: &mut Vec<bool>,
-        ctx: &mut ExecutionCtx,
-    ) -> DataFusionResult<usize> {
-        selected.clear();
-        selected.resize(seg.len, false);
-        let VortexColumn::Dict {
-            codes,
-            codes_validity,
-            offset,
-            ..
-        } = &seg.columns[self.seg_col]
-        else {
-            use crate::oracle::vortex_engine::key_layout as kl;
-            let col = &seg.columns[self.seg_col];
-            let bitmap = seg.len.div_ceil(8);
-            let scratch = self.verdicts.new_eval_scratch_reservation();
-            scratch.try_grow(seg.len.saturating_mul(16).saturating_add(bitmap))?;
-            scratch.try_grow(kl::vortex_col_decode_payload_bound(col, &scratch, ctx)?)?;
-            let raw = kl::vortex_col_to_arrow_raw(col, ctx)?;
-            scratch.try_resize(raw.get_array_memory_size())?;
-            let input = self.cast_admitted(raw, &scratch)?;
-            scratch.try_resize(
-                input
-                    .get_array_memory_size()
-                    .saturating_add(bitmap.saturating_mul(2)),
-            )?;
-            let verdict = self.evaluate(input)?;
-            let mut count = 0_usize;
-            for (r, hit) in selected.iter_mut().enumerate() {
-                *hit = verdict.is_valid(r) && verdict.value(r);
-                count += usize::from(*hit);
-            }
-            return Ok(count);
-        };
-        let lane = lane
-            .ok_or_else(|| {
-                DataFusionError::Internal("dictionary row filter without verdict lane".to_owned())
-            })?
-            .lane
-            .as_slice::<u8>();
-        let all_valid = matches!(codes_validity, Mask::AllTrue(_));
-        let mut count = 0_usize;
-        let mut out_of_range = None;
-        crate::oracle::vortex_engine::vector::visit_dict_codes(
-            codes,
-            *offset,
-            seg.len,
-            ctx,
-            |r, code| {
-                if !all_valid && !codes_validity.value(offset + r) {
-                    return;
-                }
-                match lane.get(code) {
-                    Some(&verdict) => {
-                        selected[r] = verdict != 0;
-                        count += usize::from(verdict);
-                    }
-                    None => out_of_range = Some(code),
-                }
-            },
-        )?;
-        match out_of_range {
-            Some(code) => Err(DataFusionError::Execution(format!(
-                "dictionary code {code} out of range for {}-entry dictionary",
-                lane.len()
-            ))),
-            None => Ok(count),
-        }
-    }
-
-    /// Evaluates the predicate over every entry of `values`, charging each
-    /// buffer to `reservation` before it is allocated: one view slot plus
-    /// validity per entry first, then the stored uncompressed lengths when
-    /// `OnPair`- or FSST-compressed (held through decoding, which
-    /// materializes them again), then the decoded payload (bounded by those
-    /// lengths, else by the encoded size), any cast copy (both live
-    /// together), and the boolean verdict and lane.
-    /// On return `reservation` holds exactly the lane's bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if Arrow decoding, casting, evaluation,
-    /// or a memory charge fails.
-    fn judge_dictionary(
-        &self,
-        values: &VortexArrayRef,
-        ctx: &mut ExecutionCtx,
-        reservation: &mut MemoryReservation,
-    ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
-        use vortex::arrow::ExecuteArrowExt as _;
-        let len = values.len();
-        reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
-        let entry_bytes =
-            crate::oracle::vortex_engine::key_layout::vortex_array_decode_payload_bound(
-                values,
-                0..len,
-                reservation,
-                ctx,
-            )?
-            .unwrap_or_else(|| usize::try_from(values.nbytes()).unwrap_or(usize::MAX));
-        reservation.try_grow(entry_bytes)?;
-        let decoded = values
-            .clone()
-            .execute_arrow(None, ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        reservation.try_resize(decoded.get_array_memory_size())?;
-        let decoded = self.cast_admitted(decoded, reservation)?;
-        reservation.try_resize(
-            decoded
-                .get_array_memory_size()
-                .saturating_add(len.div_ceil(8).saturating_mul(2))
-                .saturating_add(len),
-        )?;
-        let verdict = self.evaluate(decoded)?;
-        let lane = (0..verdict.len())
-            .map(|i| u8::from(verdict.is_valid(i) && verdict.value(i)))
-            .collect();
-        drop(verdict);
-        reservation.try_resize(len)?;
-        Ok(lane)
-    }
-
-    /// Casts `decoded` to the predicate's input type, admitting the output to
-    /// `reservation` before it is allocated. `reservation` must already hold
-    /// `decoded`; both stay charged while live together, and on return it
-    /// holds the result alone. String views are bounded by their exact value
-    /// lengths, because views sharing one buffer are copied once per row; any
-    /// other array by its own footprint; both plus one 16-byte slot and
-    /// validity per row.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if the pool refuses the charge or the
-    /// cast fails.
-    fn cast_admitted(
-        &self,
-        decoded: ArrayRef,
-        reservation: &MemoryReservation,
-    ) -> DataFusionResult<ArrayRef> {
-        use arrow::array::{AsArray as _, ByteView};
-        let field_dt = self.schema.field(0).data_type();
-        if decoded.data_type() == field_dt {
-            return Ok(decoded);
-        }
-        let views = decoded
-            .as_string_view_opt()
-            .map(arrow::array::StringViewArray::views)
-            .or_else(|| {
-                decoded
-                    .as_binary_view_opt()
-                    .map(arrow::array::BinaryViewArray::views)
-            });
-        let payload = views.map_or_else(
-            || decoded.get_array_memory_size(),
-            |v| v.iter().map(|&w| ByteView::from(w).length as usize).sum(),
-        );
-        let len = decoded.len();
-        let decoded_bytes = reservation.size();
-        reservation.try_grow(
-            payload
-                .saturating_add(len.saturating_add(1).saturating_mul(16))
-                .saturating_add(len.div_ceil(8)),
-        )?;
-        let cast = arrow::compute::cast(&decoded, field_dt)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-        reservation.try_resize(decoded_bytes.saturating_add(cast.get_array_memory_size()))?;
-        drop(decoded);
-        reservation.try_resize(cast.get_array_memory_size())?;
-        Ok(cast)
-    }
-
-    /// Evaluates the rebound predicate over one input column.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if batch assembly or evaluation fails or
-    /// the predicate does not produce a boolean array.
-    fn evaluate(&self, input: ArrayRef) -> DataFusionResult<arrow::array::BooleanArray> {
-        let len = input.len();
-        let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![input])
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-        let out = self.expr.evaluate(&batch)?.into_array(len)?;
-        out.as_any()
-            .downcast_ref::<arrow::array::BooleanArray>()
-            .cloned()
-            .ok_or_else(|| {
-                DataFusionError::Internal("row filter did not produce booleans".to_owned())
-            })
-    }
 }

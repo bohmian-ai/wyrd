@@ -263,33 +263,78 @@ impl FrontCodedEncodedSource {
         values: &vortex::array::ArrayRef,
         exec_ctx: &mut vortex::array::ExecutionCtx,
     ) -> Option<Self> {
+        Self::borrow_with(values, exec_ctx, None).ok().flatten()
+    }
+
+    /// [`Self::try_borrow`] charging any offset materialization to `charge`
+    /// first: a `VarBin` whose offsets are encoded admits their decoded
+    /// primitive bytes before decoding them. The charge stays held for the
+    /// caller to release with the borrowed source; a decode that fails
+    /// returns it and borrows nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
+    /// offsets.
+    fn try_borrow_charged(
+        values: &vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        charge: &MemoryReservation,
+    ) -> DataFusionResult<Option<Self>> {
+        Self::borrow_with(values, exec_ctx, Some(charge))
+    }
+
+    /// Shared body of [`Self::try_borrow`] and [`Self::try_borrow_charged`];
+    /// `charge`, when present, admits encoded offsets before they decode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `charge` refuses the
+    /// offsets.
+    fn borrow_with(
+        values: &vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        charge: Option<&MemoryReservation>,
+    ) -> DataFusionResult<Option<Self>> {
         use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
         use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
+        use vortex::array::dtype::DType;
 
         if let Some(vbv) = values.as_opt::<VarBinView>() {
-            return Some(Self::VarBinView {
+            return Ok(Some(Self::VarBinView {
                 vbv: vbv.into_owned(),
-            });
+            }));
         }
-        if let Some(vb) = values.as_opt::<VarBin>() {
-            let owned = vb.into_owned();
-            let offsets_ref = owned.offsets();
-            let offsets = if let Some(prim) = offsets_ref.as_opt::<Primitive>() {
-                prim.into_owned()
-            } else {
-                offsets_ref
-                    .clone()
-                    .execute::<PrimitiveArray>(exec_ctx)
-                    .ok()?
+        let Some(vb) = values.as_opt::<VarBin>() else {
+            return Ok(None);
+        };
+        let owned = vb.into_owned();
+        let offsets_ref = owned.offsets();
+        let offsets = if let Some(prim) = offsets_ref.as_opt::<Primitive>() {
+            prim.into_owned()
+        } else {
+            let width = match offsets_ref.dtype() {
+                DType::Primitive(ptype, _) => ptype.byte_width(),
+                _ => size_of::<u64>(),
             };
-            let bytes = owned.bytes().clone();
-            return Some(Self::VarBin {
-                vb: owned,
-                offsets,
-                bytes,
-            });
-        }
-        None
+            let bytes = offsets_ref.len().saturating_mul(width);
+            if let Some(charge) = charge {
+                charge.try_grow(bytes)?;
+            }
+            let Ok(offsets) = offsets_ref.clone().execute::<PrimitiveArray>(exec_ctx) else {
+                if let Some(charge) = charge {
+                    charge.shrink(bytes);
+                }
+                return Ok(None);
+            };
+            offsets
+        };
+        let bytes = owned.bytes().clone();
+        Ok(Some(Self::VarBin {
+            vb: owned,
+            offsets,
+            bytes,
+        }))
     }
 
     /// Decodes an `OnPair`-compressed front-coded dictionary directly into
@@ -484,6 +529,334 @@ impl FrontCodedEncodedSource {
     }
 }
 
+/// Opens `values` for in-place entry reads: `VarBin` (including cached
+/// [`FlatDict`]s) and `VarBinView` values are borrowed, encoded `VarBin`
+/// offsets decoding only after `charge` admits them
+/// ([`FrontCodedEncodedSource::try_borrow_charged`]). Any other encoding is
+/// decoded once, after [`charge_entry_decode`] charges it to `charge`:
+/// `OnPair` into contiguous bytes, every other encoding into a canonical
+/// Vortex `VarBinView`. The charge stays held for the caller to release with
+/// the source.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
+/// charge, or a [`DataFusionError::External`] if decoding fails.
+fn open_entry_source(
+    values: &vortex::array::ArrayRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+    charge: &MemoryReservation,
+) -> DataFusionResult<FrontCodedEncodedSource> {
+    if let Some(borrowed) = FrontCodedEncodedSource::try_borrow_charged(values, exec_ctx, charge)? {
+        return Ok(borrowed);
+    }
+    charge_entry_decode(values, 0..values.len(), charge, exec_ctx)?;
+    match FrontCodedEncodedSource::try_decode_onpair(values, exec_ctx).map_err(vortex_external)? {
+        Some(decoded) => Ok(decoded),
+        None => Ok(FrontCodedEncodedSource::VarBinView {
+            vbv: values
+                .clone()
+                .execute::<vortex::array::arrays::VarBinViewArray>(exec_ctx)
+                .map_err(vortex_external)?,
+        }),
+    }
+}
+
+/// Charges `charge` for decoding entries `rows` of encoded front-coded
+/// `values` before any decode allocates: the exact payload of `OnPair` or FSST
+/// rows ([`vortex_array_decode_payload_bound`](crate::oracle::vortex_engine::key_layout::vortex_array_decode_payload_bound)),
+/// else the whole array's encoded size, plus one 16-byte view and one
+/// validity bit per row.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
+/// charge, or a [`DataFusionError`] if the stored lengths cannot be read.
+fn charge_entry_decode(
+    values: &vortex::array::ArrayRef,
+    rows: std::ops::Range<usize>,
+    charge: &MemoryReservation,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<()> {
+    let len = rows.len();
+    let payload = crate::oracle::vortex_engine::key_layout::vortex_array_decode_payload_bound(
+        values, rows, charge, exec_ctx,
+    )?
+    .unwrap_or_else(|| usize::try_from(values.nbytes()).unwrap_or(usize::MAX));
+    charge.try_grow(
+        payload
+            .saturating_add(len.saturating_mul(16))
+            .saturating_add(len.div_ceil(8)),
+    )
+}
+
+/// Wraps a Vortex error as [`DataFusionError::External`].
+fn vortex_external(err: vortex::error::VortexError) -> DataFusionError {
+    DataFusionError::External(Box::new(err))
+}
+
+/// Returns whether a front-coded entry sharing `shared` leading bytes with
+/// the previous entry `prev` and continuing with `suffix` sorts strictly
+/// after `prev`. The shared prefix is equal, so only the bytes after it
+/// decide; a restart entry shares nothing (`shared == 0`).
+#[inline]
+fn front_coded_follows(prev: &[u8], shared: usize, suffix: &[u8]) -> bool {
+    prev.get(shared..).is_some_and(|tail| tail < suffix)
+}
+
+/// Test-only count of front-coded entries reconstructed by any
+/// [`DeferredFrontCoded`] read: sortedness proofs, whole-dictionary visits,
+/// and per-code restart-block reads alike.
+#[cfg(test)]
+static RENDERED_FRONT_CODED_ENTRIES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the process-wide count of front-coded entries every
+/// [`DeferredFrontCoded`] read has reconstructed.
+#[cfg(test)]
+pub(crate) fn rendered_front_coded_entries() -> usize {
+    RENDERED_FRONT_CODED_ENTRIES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Raw front-coded dictionary values the scan left unexpanded because their
+/// column was bound hash-only ([`scoped_bind_hash_only_cols`]). Entries are
+/// read by rolling prefix reconstruction: a whole-dictionary pass keeps one
+/// entry of scratch, and a per-code read decodes only the code's restart
+/// block. The dictionary is never materialized.
+pub(crate) struct DeferredFrontCoded {
+    /// Raw front-coded values exactly as the dictionary hook returned them.
+    values: vortex::array::ArrayRef,
+    /// Immutable, tenant-qualified identity of this dictionary slice.
+    key: FlatDictKey,
+}
+
+impl DeferredFrontCoded {
+    /// Returns `values` as deferred entries when this session's front-coded
+    /// cache recorded them raw under a live hash-only binding of their
+    /// column, else `None` (decoded values, or no binding).
+    pub(crate) fn detect(
+        values: &vortex::array::ArrayRef,
+        exec_ctx: &vortex::array::ExecutionCtx,
+    ) -> Option<Self> {
+        use vortex::session::SessionExt as _;
+        let fc = exec_ctx
+            .session()
+            .get_opt::<VortexFrontCodedCacheSession>()
+            .map(|var| Arc::clone(&var.0))?;
+        let (key, is_mapped) = fc.resolve_key_mapped(extract_segment_identity_from_array(values)?);
+        (is_mapped && fc.attempt.is_hash_only_col(key.col_id) && fc.is_hash_only_front_coded_key(&key))
+            .then(|| Self {
+                values: values.clone(),
+                key,
+            })
+    }
+
+    /// Immutable identity of this dictionary slice, stable across segments
+    /// and queries, for caching per-dictionary proofs.
+    pub(crate) const fn key(&self) -> FlatDictKey {
+        self.key
+    }
+
+    /// Number of dictionary entries.
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Visits every entry in code order as its reconstructed bytes, `None`
+    /// for a NULL entry, holding one entry of scratch. Encoded values that
+    /// cannot be borrowed are decoded once, and the rolling entry grows,
+    /// only after `charge` admits each allocation; every such charge is
+    /// released on return. Stops at the first error `visit` returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses a
+    /// charge, the first error of `visit`, or a [`DataFusionError`] if
+    /// decoding fails or an entry is corrupt.
+    pub(crate) fn visit_entries(
+        &self,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        charge: &MemoryReservation,
+        mut visit: impl FnMut(usize, Option<&[u8]>) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        let decode = charge.new_empty();
+        let source = open_entry_source(&self.values, exec_ctx, &decode)?;
+        let mask = source.validity_mask(exec_ctx).map_err(vortex_external)?;
+        let mut failed = None;
+        let range = (0..source.len(), 0);
+        roll_front_coded_entries(&source, &mask, range, charge, |idx, entry, _| {
+            visit(idx, entry).map_err(|e| failed = Some(e)).is_ok()
+        })?;
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Proves every entry is valid and strictly ascends in byte order, across
+    /// restart boundaries and including a leading empty entry, without
+    /// materializing the dictionary. Stops at the first violation. Charges
+    /// exactly as [`Self::visit_entries`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::visit_entries`].
+    pub(crate) fn is_strictly_sorted(
+        &self,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        charge: &MemoryReservation,
+    ) -> DataFusionResult<bool> {
+        let decode = charge.new_empty();
+        let source = open_entry_source(&self.values, exec_ctx, &decode)?;
+        let mask = source.validity_mask(exec_ctx).map_err(vortex_external)?;
+        let mut sorted = true;
+        let range = (0..source.len(), 0);
+        roll_front_coded_entries(&source, &mask, range, charge, |idx, entry, follows| {
+            sorted = entry.is_some() && (idx == 0 || follows);
+            sorted
+        })?;
+        Ok(sorted)
+    }
+
+    /// Visits only entries `codes` (strictly ascending) as their bytes,
+    /// `None` for NULL, reconstructing each touched restart block up to its
+    /// last requested code. Borrowable values are read in place, encoded
+    /// offsets decoding once under a charge held for the call; compressed
+    /// values decode just that block's slice, charged to `charge` before it
+    /// decodes and released before the next block. The rolling entry is
+    /// charged as in [`Self::visit_entries`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses a
+    /// charge, the first error of `visit`, or a [`DataFusionError`] if a code
+    /// is out of range, slicing or decoding fails, or an entry is corrupt.
+    pub(crate) fn visit_codes(
+        &self,
+        codes: &[u32],
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+        charge: &MemoryReservation,
+        mut visit: impl FnMut(u32, Option<&[u8]>) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+        let n = self.values.len();
+        let offsets_charge = charge.new_empty();
+        let borrowed = match FrontCodedEncodedSource::try_borrow_charged(
+            &self.values,
+            exec_ctx,
+            &offsets_charge,
+        )? {
+            Some(source) => {
+                let mask = source.validity_mask(exec_ctx).map_err(vortex_external)?;
+                Some((source, mask))
+            }
+            None => None,
+        };
+        let block_decode = charge.new_empty();
+        let mut rest = codes;
+        while let Some(&first) = rest.first() {
+            let start = first as usize / FRONT_CODE_BLOCK_SIZE * FRONT_CODE_BLOCK_SIZE;
+            let in_block = rest.partition_point(|&c| (c as usize) < start + FRONT_CODE_BLOCK_SIZE);
+            let (block, tail) = rest.split_at(in_block);
+            rest = tail;
+            let end = block.last().map_or(start, |&c| c as usize + 1);
+            if end > n {
+                return Err(DataFusionError::Execution(format!(
+                    "dictionary code {} out of range for {n}-entry dictionary",
+                    end - 1
+                )));
+            }
+            let mut wanted = block.iter().copied().peekable();
+            let mut failed = None;
+            let mut on_entry = |idx: usize, entry: Option<&[u8]>, _: bool| match wanted
+                .next_if(|&c| c as usize == idx)
+            {
+                Some(code) => visit(code, entry).map_err(|e| failed = Some(e)).is_ok(),
+                None => true,
+            };
+            if let Some((source, mask)) = &borrowed {
+                roll_front_coded_entries(source, mask, (start..end, 0), charge, &mut on_entry)?;
+            } else {
+                charge_entry_decode(&self.values, start..end, &block_decode, exec_ctx)?;
+                let slice = self.values.slice(start..end).map_err(vortex_external)?;
+                let source = FrontCodedEncodedSource::VarBinView {
+                    vbv: slice
+                        .execute::<vortex::array::arrays::VarBinViewArray>(exec_ctx)
+                        .map_err(vortex_external)?,
+                };
+                let mask = source.validity_mask(exec_ctx).map_err(vortex_external)?;
+                let range = (0..end - start, start);
+                roll_front_coded_entries(&source, &mask, range, charge, &mut on_entry)?;
+                drop((source, mask));
+                block_decode.free();
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reconstructs front-coded entries `range.0` of `source` (validity `mask`)
+/// in order, where `source` entry `i` is dictionary entry `range.1 + i` and
+/// `range.0` starts on a restart entry, calling `visit(idx, entry, follows)`
+/// with the entry's bytes (`None` for NULL) and whether it sorts strictly
+/// after the previous entry. A NULL entry resets the rolling prefix, as the
+/// encoder does. Stops when `visit` returns `false`. The rolling entry grows
+/// only after `charge` admits the growth, held until return.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
+/// rolling entry's growth, or a [`DataFusionError`] if the offsets are
+/// unsupported or an entry is corrupt.
+fn roll_front_coded_entries(
+    source: &FrontCodedEncodedSource,
+    mask: &vortex::mask::Mask,
+    range: (std::ops::Range<usize>, usize),
+    charge: &MemoryReservation,
+    mut visit: impl FnMut(usize, Option<&[u8]>, bool) -> bool,
+) -> DataFusionResult<()> {
+    use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+    let (locals, base) = range;
+    let cursor = source.cursor().ok_or_else(|| {
+        DataFusionError::Internal("unsupported front-coded offset encoding".to_owned())
+    })?;
+    let rolling = charge.new_empty();
+    let mut entry = Vec::new();
+    for local in locals {
+        let idx = base + local;
+        #[cfg(test)]
+        RENDERED_FRONT_CODED_ENTRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !mask.value(local) {
+            entry.clear();
+            if !visit(idx, None, false) {
+                break;
+            }
+            continue;
+        }
+        let encoded = cursor.encoded_slice(local).ok_or_else(|| {
+            DataFusionError::Execution(format!("corrupt front-coded dictionary entry at index {idx}"))
+        })?;
+        let (shared, suffix) = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+            (0, encoded)
+        } else {
+            parse_front_coded_prefix(encoded, idx, entry.len()).map_err(vortex_external)?
+        };
+        let follows = front_coded_follows(&entry, shared, suffix);
+        entry.truncate(shared);
+        let needed = shared.saturating_add(suffix.len());
+        if needed > entry.capacity() {
+            let grown = needed.max(entry.capacity().saturating_mul(2));
+            rolling.try_grow(grown - entry.capacity())?;
+            entry.reserve_exact(grown - shared);
+        }
+        entry.extend_from_slice(suffix);
+        if !visit(idx, Some(&entry), follows) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Computes exact expanded UTF-8 payload byte total for a front-coded
 /// [`FrontCodedEncodedSource`] (all-valid or nullable) directly from prefix
 /// headers without materializing any payload bytes.
@@ -645,9 +1018,9 @@ struct ExpandedFrontCodedEntries {
 }
 
 /// Expands all front-coded entries from `source` into contiguous `(offsets,
-/// bytes)` buffers while tracking strict ascending order (comparing only the
-/// non-shared suffix tail on prefix-coded entries) and the first empty-string
-/// code.
+/// bytes)` buffers while tracking strict ascending order with the same
+/// [`front_coded_follows`] step as [`DeferredFrontCoded::is_strictly_sorted`]
+/// and the first empty-string code.
 ///
 /// # Errors
 ///
@@ -692,14 +1065,14 @@ fn expand_front_coded_entries(
         let cur_start = bytes.len();
         if idx % FRONT_CODE_BLOCK_SIZE == 0 {
             bytes.extend_from_slice(encoded);
-            if idx > 0 && is_sorted && bytes[prev_start..prev_end] >= bytes[cur_start..] {
+            if idx > 0 && is_sorted && !front_coded_follows(&bytes[prev_start..prev_end], 0, encoded) {
                 is_sorted = false;
             }
         } else {
             let prev_len = prev_end.saturating_sub(prev_start);
             let (shared, suffix) = parse_front_coded_prefix(encoded, idx, prev_len)
                 .map_err(FrontCodedDecodeErr::Vortex)?;
-            if is_sorted && bytes[prev_start + shared..prev_end] >= *suffix {
+            if is_sorted && !front_coded_follows(&bytes[prev_start..prev_end], shared, suffix) {
                 is_sorted = false;
             }
             if shared > 0 {
@@ -1466,5 +1839,179 @@ mod front_coded_direct_tests {
                 "sortedness mismatch for case {idx}"
             );
         }
+    }
+}
+
+/// Builds each raw front-coded dictionary `(entries, name)` of `dicts`
+/// (32-entry restart blocks, NULL resetting the shared prefix) as object
+/// `name`'s segment, which one fresh session's [`FrontCodedDictCache`] maps
+/// to slice `i` of column 7 bound hash-only, and returns that session with
+/// the values its dictionary hook left deferred, in `dicts` order. `name`
+/// keys the process-wide sortedness cache, so each case uses its own.
+///
+/// # Errors
+///
+/// Returns an error if a shared prefix overflows the one-byte varint the
+/// fixture writes, or building or hooking the values fails.
+#[cfg(test)]
+pub(crate) fn deferred_front_coded_fixture(
+    dicts: &[(&[Option<&str>], &str)],
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(vortex::session::VortexSession, Vec<vortex::array::ArrayRef>), Box<dyn std::error::Error>>
+{
+    use crate::storage::file_cache::{ImmutableFileCache, ObjectIdentity};
+    use crate::storage::{SegmentExternalOwner, SegmentIdentity};
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    let attempt = VortexAttemptContext::new();
+    attempt.bind(None, Some(Arc::clone(pool)));
+    attempt.bind_hash_only_cols([7]);
+    let mut map = HashMap::new();
+    for (slice, (_, name)) in (0_u32..).zip(dicts) {
+        map.insert((ObjectIdentity::from_path(name, None), 1_u32), (7_u32, slice));
+    }
+    let file_cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+    let fc = Arc::new(FrontCodedDictCache::new(file_cache, attempt, Arc::new(RwLock::new(map))));
+    let session = with_session_front_coded_cache_for_test(oracle_vortex_session().fork(), Arc::clone(&fc));
+    let mut ctx = session.create_execution_ctx();
+    let mut raws = Vec::with_capacity(dicts.len());
+    for &(entries, name) in dicts {
+        let (mut bytes, mut offsets, mut prev) = (Vec::new(), vec![0_u32], "");
+        for (idx, entry) in entries.iter().enumerate() {
+            let cur = entry.unwrap_or("");
+            let shared = if idx % vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE == 0 {
+                0
+            } else {
+                let shared = prev.bytes().zip(cur.bytes()).take_while(|(a, b)| a == b).count();
+                bytes.push(u8::try_from(shared).ok().filter(|&b| b < 0x80).ok_or("short prefixes")?);
+                shared
+            };
+            bytes.extend_from_slice(&cur.as_bytes()[shared..]);
+            offsets.push(u32::try_from(bytes.len())?);
+            prev = cur;
+        }
+        let segment = SegmentIdentity {
+            tenant_id: *crate::oracle::exec::tests::FIXTURE_TENANT,
+            object: ObjectIdentity::from_path(name, None),
+            segment_id: 1,
+        };
+        let hash = *blake3::hash(name.as_bytes()).as_bytes();
+        let tagged = SegmentExternalOwner::tag_buffer(ByteBuffer::from(bytes), segment, hash);
+        let values = vortex::array::arrays::VarBinArray::new(
+            vortex::array::arrays::PrimitiveArray::from_iter(offsets).into_array(),
+            tagged,
+            vortex::dtype::DType::Utf8(vortex::dtype::Nullability::Nullable),
+            vortex::array::validity::Validity::from_iter(entries.iter().map(Option::is_some)),
+            &mut ctx,
+        )
+        .into_array();
+        raws.push(vortex::layout::layouts::dict::FrontCodedDictCache::decode_front_coded(
+            fc.as_ref(),
+            values,
+            &mut ctx,
+        )?);
+    }
+    Ok((session, raws))
+}
+
+#[cfg(test)]
+mod deferred_front_coded_tests {
+    use super::*;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+    /// Returns `n` strictly ascending keys starting with the empty string.
+    fn sorted_keys(n: usize) -> Vec<String> {
+        (0..n).map(|i| if i == 0 { String::new() } else { format!("k-{i:03}") }).collect()
+    }
+
+    /// The deferred order proof accepts a strictly ascending dictionary with
+    /// a leading empty entry and rejects duplicates, an inversion inside a
+    /// block or across a restart boundary, a later empty entry, and NULL, with
+    /// zero full expansions; plain values are never treated as deferred.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a fixture cannot be built or a proof fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a verdict differs or a dictionary was materialized.
+    #[test]
+    fn deferred_front_coded_proves_strict_order_lazily() -> Result<(), Box<dyn std::error::Error>> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let sorted = sorted_keys(70);
+        let mut dup = sorted.clone();
+        dup[5].clone_from(&sorted[4]);
+        let (mut inner, mut boundary, mut empty_later) = (sorted.clone(), sorted.clone(), sorted.clone());
+        inner.swap(10, 11);
+        boundary.swap(FRONT_CODE_BLOCK_SIZE - 1, FRONT_CODE_BLOCK_SIZE);
+        empty_later.swap(0, 1);
+        let cases = [(&sorted, None, true), (&dup, None, false), (&inner, None, false)];
+        let cases = cases.into_iter().chain([
+            (&boundary, None, false),
+            (&empty_later, None, false),
+            (&sorted, Some(40), false),
+        ]);
+        for (case, (keys, null_at, want)) in cases.enumerate() {
+            let mut entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+            if let Some(at) = null_at {
+                entries[at] = None;
+            }
+            let name = format!("deferred-proof-{case}.vortex");
+            let (session, raws) = deferred_front_coded_fixture(&[(&entries, &name)], &pool)?;
+            let raw = &raws[0];
+            let mut ctx = session.create_execution_ctx();
+            let dict = DeferredFrontCoded::detect(raw, &ctx).ok_or("values stay deferred")?;
+            assert_eq!(dict.is_strictly_sorted(&mut ctx, &MemoryConsumer::new("proof").register(&pool))?, want, "case {case}");
+        }
+        let plain = vortex::array::arrays::VarBinViewArray::from_iter_str(["a", "b"]);
+        let ctx = oracle_vortex_session().create_execution_ctx();
+        assert!(DeferredFrontCoded::detect(&plain.into_array(), &ctx).is_none());
+        Ok(())
+    }
+
+    /// Per-code reads render only each touched restart block up to its last
+    /// requested code, match the whole-dictionary visit byte for byte across
+    /// a NULL prefix reset, and reject an out-of-range code.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fixture cannot be built or a visit fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if bytes, the rendered count, or the range check differ.
+    #[test]
+    fn deferred_visit_codes_renders_only_requested_blocks() -> Result<(), Box<dyn std::error::Error>> {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let keys = sorted_keys(100);
+        let mut entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+        entries[40] = None;
+        let (session, raws) =
+            deferred_front_coded_fixture(&[(&entries, "deferred-visit.vortex")], &pool)?;
+        let raw = &raws[0];
+        let mut ctx = session.create_execution_ctx();
+        let dict = DeferredFrontCoded::detect(raw, &ctx).ok_or("values stay deferred")?;
+        let mut all = Vec::new();
+        let charge = MemoryConsumer::new("visit").register(&pool);
+        dict.visit_entries(&mut ctx, &charge, |_, e| {
+            all.push(e.map(<[u8]>::to_vec));
+            Ok(())
+        })?;
+        let want: Vec<_> = entries.iter().map(|e| e.map(|s| s.as_bytes().to_vec())).collect();
+        assert_eq!(all, want);
+        let before = rendered_front_coded_entries();
+        let codes = [0_u32, 3, 33, 40, 41, 99];
+        let mut got = Vec::new();
+        dict.visit_codes(&codes, &mut ctx, &charge, |code, e| {
+            got.push((code, e.map(<[u8]>::to_vec)));
+            Ok(())
+        })?;
+        let want: Vec<_> = codes.iter().map(|&c| (c, want[c as usize].clone())).collect();
+        assert_eq!(got, want);
+        assert_eq!(rendered_front_coded_entries() - before, 4 + 10 + 4);
+        assert!(dict.visit_codes(&[100], &mut ctx, &charge, |_, _| Ok(())).is_err());
+        Ok(())
     }
 }

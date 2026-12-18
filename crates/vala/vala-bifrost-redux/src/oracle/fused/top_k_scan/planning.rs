@@ -89,37 +89,128 @@ struct Phase1ScanHandle {
     /// scan projects its column after the narrow sort columns and every
     /// ingestion path skips rows it rejects.
     row_filter: Option<Phase1RowFilter>,
+    /// Hash-only binding of the sort column ([`lazy_front_coded_col`]) that
+    /// keeps its front-coded dictionaries unexpanded for lazy Top-K; released
+    /// when Phase 1 drops this handle.
+    lazy_sort_col: Option<crate::oracle::vortex_scan::HashOnlyColsGuard>,
+}
+
+/// Returns the stable column id (`PARQUET:field_id`, else the file-schema
+/// index) of `spec`'s sort column when Phase 1 may read its front-coded
+/// dictionaries lazily: a key-only single-key plan over a string column with
+/// no partition columns, whose `pushed` conjuncts all convert to Vortex
+/// filters (so batches stay raw) and never read the sort column (which the
+/// scan then sees unexpanded).
+fn lazy_front_coded_col(spec: &TopKScanSpec, pushed: &[Arc<dyn PhysicalExpr>]) -> Option<u32> {
+    if spec.direct_emit_map.is_none()
+        || spec.sort_options.len() != 1
+        || !spec.file_scan_config.table_partition_cols().is_empty()
+    {
+        return None;
+    }
+    let file_schema = spec.file_scan_config.file_schema();
+    let idx = file_schema.index_of(&spec.leading_col_name).ok()?;
+    let field = file_schema.field(idx);
+    if !matches!(
+        field.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        return None;
+    }
+    let converter = crate::oracle::vortex_scan::oracle_expression_converter();
+    let raw = pushed.iter().all(|pred| {
+        matches!(converter.try_convert(pred, file_schema), Ok(Some(_)))
+            && datafusion::physical_expr::utils::collect_columns(pred)
+                .iter()
+                .all(|col| col.name() != field.name())
+    });
+    raw.then(|| {
+        field
+            .metadata()
+            .get(crate::tables::fields::PARQUET_FIELD_ID)
+            .and_then(|id| id.parse::<u32>().ok())
+            .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX))
+    })
+}
+
+/// Returns `source` without the [`DynamicFilterPhysicalExpr`] conjuncts the
+/// `SortExec(fetch)` that [`VortexTopKScanExec`] replaces pushed into it.
+/// Fusion removes that operator, so nothing ever tightens those filters and
+/// they stay `true`; left in place, one on the sort column would be lifted
+/// and judged against every dictionary entry, and would keep the sort
+/// column's front-coded dictionaries from being read lazily. Phase 1 pushes
+/// its own live bound instead. Keeps `source` unchanged when re-pushing the
+/// remaining conjuncts is rejected.
+fn without_orphaned_dynamic_filters(source: VortexSource) -> VortexSource {
+    let is_dynamic =
+        |expr: &Arc<dyn PhysicalExpr>| (expr.as_ref() as &dyn Any).is::<DynamicFilterPhysicalExpr>();
+    let Some(pred) = source.predicate() else {
+        return source;
+    };
+    let conjuncts = datafusion::physical_expr::utils::split_conjunction(pred);
+    if !conjuncts.iter().any(|expr| is_dynamic(expr)) {
+        return source;
+    }
+    let kept: Vec<_> = conjuncts.into_iter().filter(|expr| !is_dynamic(expr)).map(Arc::clone).collect();
+    let base = source.clone().without_predicates();
+    if kept.is_empty() {
+        return base;
+    }
+    FileSource::try_pushdown_filters(&base, kept, &ConfigOptions::default())
+        .ok()
+        .and_then(|prop| prop.updated_node)
+        .and_then(|node| node.downcast_ref::<VortexSource>().cloned())
+        .unwrap_or(source)
 }
 
 /// Lifts the first `LIKE` / `ILIKE` / `NOT LIKE` conjunct over a bare string
 /// column with a literal pattern out of the Phase 1 scan predicate, so its
 /// verdict is judged once per dictionary entry instead of once per scan split.
+/// Without one, it lifts the first conjunct reading only the sort column when
+/// the rest of the predicate admits lazy front-coded reads
+/// ([`lazy_front_coded_col`]). Either is judged by the ordinary DataFusion
+/// evaluator ([`Phase1RowFilter::judge_dictionary`]).
 ///
 /// Returns the Phase 1 source and config with every other conjunct still
 /// pushed down and the filtered column projected after the narrow sort
 /// columns, plus the [`Phase1RowFilter`]. Returns `None`, keeping the planned
 /// scan with the conjunct pushed into Vortex, when no conjunct qualifies,
 /// rebuilding the scan is rejected, or the plan late-gathers winners: the
-/// trailing `row_index()` projection is not a physical column, so Vortex would
-/// deliver Arrow-converted batches and the dictionary verdicts could never
-/// apply.
+/// trailing `row_index()` projection keeps pushdown pruning inside Vortex.
 fn lift_phase1_row_filter(
     spec: &TopKScanSpec,
     worker_cancel: &CancellationToken,
     pool: &Arc<dyn MemoryPool>,
 ) -> Option<(VortexSource, FileScanConfig, Phase1RowFilter)> {
+    use datafusion::common::tree_node::{Transformed, TreeNode as _};
     use datafusion::physical_expr::expressions::LikeExpr;
     spec.direct_emit_map.as_ref()?;
     let original = (spec.file_scan_config.file_source().as_ref() as &dyn Any)
         .downcast_ref::<VortexSource>()?;
     let conjuncts = datafusion::physical_expr::utils::split_conjunction(original.predicate()?);
-    let (like_pos, like, column) = conjuncts.iter().enumerate().find_map(|(pos, expr)| {
-        let like = (expr.as_ref() as &dyn Any).downcast_ref::<LikeExpr>()?;
-        let column = (like.expr().as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        (like.pattern().as_ref() as &dyn Any)
-            .downcast_ref::<Literal>()
-            .map(|_| (pos, like, column))
+    let others = |skip: usize| -> Vec<Arc<dyn PhysicalExpr>> {
+        let kept = conjuncts.iter().enumerate().filter(|&(pos, _)| pos != skip);
+        kept.map(|(_, expr)| Arc::clone(*expr)).collect()
+    };
+    let like_pos = conjuncts.iter().position(|expr| {
+        (expr.as_ref() as &dyn Any)
+            .downcast_ref::<LikeExpr>()
+            .is_some_and(|like| {
+                (like.expr().as_ref() as &dyn Any).is::<Column>()
+                    && (like.pattern().as_ref() as &dyn Any).is::<Literal>()
+            })
+    });
+    let lift_pos = like_pos.or_else(|| {
+        conjuncts.iter().position(|expr| {
+            let cols = datafusion::physical_expr::utils::collect_columns(expr);
+            !cols.is_empty() && cols.iter().all(|col| col.name() == spec.leading_col_name)
+        })
     })?;
+    let mut columns = datafusion::physical_expr::utils::collect_columns(conjuncts[lift_pos]);
+    let column = columns.drain().next()?;
+    if like_pos.is_none() && lazy_front_coded_col(spec, &others(lift_pos)).is_none() {
+        return None;
+    }
     let scan_schema = spec.file_scan_config.projected_schema().ok()?;
     let scan_idx = scan_schema.index_of(column.name()).ok()?;
     let field = scan_schema.field(scan_idx);
@@ -130,21 +221,19 @@ fn lift_phase1_row_filter(
         return None;
     }
     let schema: SchemaRef = Arc::new(arrow::datatypes::Schema::new(vec![field.clone()]));
-    let expr: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
-        like.negated(),
-        like.case_insensitive(),
-        Arc::new(Column::new(field.name(), 0)),
-        Arc::clone(like.pattern()),
-    ));
+    let expr = Arc::clone(conjuncts[lift_pos])
+        .transform(|node| {
+            Ok(match (node.as_ref() as &dyn Any).downcast_ref::<Column>() {
+                Some(col) => Transformed::yes(Arc::new(Column::new(col.name(), 0)) as _),
+                None => Transformed::no(node),
+            })
+        })
+        .ok()?
+        .data;
     expr.evaluate(&RecordBatch::new_empty(Arc::clone(&schema)))
         .ok()?;
 
-    let remaining: Vec<Arc<dyn PhysicalExpr>> = conjuncts
-        .iter()
-        .enumerate()
-        .filter(|&(pos, _)| pos != like_pos)
-        .map(|(_, expr)| Arc::clone(*expr))
-        .collect();
+    let remaining = others(lift_pos);
     let mut base = original.clone().without_predicates();
     if !remaining.is_empty() {
         let prop =
@@ -493,9 +582,23 @@ fn build_phase1_scan_and_shared_bound(
             Some((source, config, filter)) => (source, config, Some(filter)),
             None => (spec.phase1_source.clone(), spec.phase1_config.clone(), None),
         };
+    // Every eligible plan reads the sort column lazily, filtered or not: a
+    // lifted filter on that column judges its unexpanded dictionaries entry
+    // by entry, and one on another column never touches them.
+    let pushed = phase1_source.predicate().map_or_else(Vec::new, |pred| {
+        datafusion::physical_expr::utils::split_conjunction(pred)
+            .into_iter()
+            .map(Arc::clone)
+            .collect()
+    });
+    let lazy_sort_col = lazy_front_coded_col(spec, &pushed)
+        .map(|col| crate::oracle::vortex_scan::scoped_bind_hash_only_cols(&phase1_source, [col]));
     let mut dynamic_filter = None;
 
-    let supports_dynamic_bound = !matches!(primary_dt, DataType::Float32 | DataType::Float64);
+    // A lazily read sort column cannot be filtered by Vortex: its dictionary
+    // values reach the scan still front-coded.
+    let supports_dynamic_bound = !matches!(primary_dt, DataType::Float32 | DataType::Float64)
+        && lazy_sort_col.is_none();
     if supports_dynamic_bound && let Some(col_idx) = file_col_idx {
         let col_expr: Arc<dyn PhysicalExpr> =
             Arc::new(Column::new(&spec.leading_col_name, col_idx));
@@ -541,6 +644,7 @@ fn build_phase1_scan_and_shared_bound(
         source: phase1_source,
         config: phase1_config,
         row_filter,
+        lazy_sort_col,
     });
     (scan, bound)
 }

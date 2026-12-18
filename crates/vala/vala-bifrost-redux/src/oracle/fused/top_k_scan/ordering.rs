@@ -573,3 +573,290 @@ pub(crate) fn plan_option_a_granule_order(
         declined_parts
     }
 }
+
+/// Codes-held mark of a seeded [`PartCutTable`] entry: past any `n` an entry
+/// holds, so a seeded entry is always full and takes no codes.
+const CUT_LEN_SEEDED: u64 = 1 << 15;
+/// Seed passed to [`PartCutTable::admit`] when the part's cut is not proven
+/// before its rows: the entry starts open and fills from delivered codes.
+const CUT_NO_SEED: u64 = u64::MAX;
+/// Length-word field holding the codes an entry holds.
+const CUT_LEN_MASK: u64 = 0xffff;
+/// Shift of the length-word field counting consecutive new-least replacements.
+const CUT_ROUND_SHIFT: u32 = 16;
+/// Mask of the round field (saturates at its maximum).
+const CUT_ROUND_MASK: u64 = 0xffff;
+/// Shift of the length-word field counting calls left in the current rest.
+const CUT_REST_SHIFT: u32 = 32;
+/// Rest bound: a seeded entry's rest, renewed whenever it runs out.
+const CUT_REST_MAX: u64 = u32::MAX as u64;
+/// Fitted cost of a replacing update relative to a rejected row, per heap
+/// depth `min(floor(log2(n)), 7)`, in 1/65536ths.
+const CUT_REST_Q16: [u64; 8] = [12672, 12921, 13194, 16055, 24798, 38605, 46416, 58474];
+
+/// Returns how many update calls the `round`-th consecutive new-least
+/// replacement of an `n`-code entry rests: `q * (round + 1) / 2^17`, rounded
+/// up, clamped to `1..=u32::MAX`.
+const fn cut_rest_calls(n: u64, round: u64) -> u64 {
+    let depth = if n <= 1 { 0 } else { 63 - n.leading_zeros() as usize };
+    let q = CUT_REST_Q16[if depth < 7 { depth } else { 7 }];
+    let calls = q.saturating_mul(round.saturating_add(1)).saturating_add((1 << 17) - 1) >> 17;
+    if calls == 0 {
+        1
+    } else if calls > CUT_REST_MAX {
+        CUT_REST_MAX
+    } else {
+        calls
+    }
+}
+
+/// Restores max-heap order below `i` (every parent at least its children).
+fn cut_sift_down(heap: &mut [u64], mut i: usize) {
+    loop {
+        let (l, r) = (2 * i + 1, 2 * i + 2);
+        let mut top = i;
+        if l < heap.len() && heap[l] > heap[top] {
+            top = l;
+        }
+        if r < heap.len() && heap[r] > heap[top] {
+            top = r;
+        }
+        if top == i {
+            return;
+        }
+        heap.swap(i, top);
+        i = top;
+    }
+}
+
+/// Worker-local text-first part cutoff for a byte-ranked (strictly sorted)
+/// dictionary's codes, normalized to ascending rank. Once a part (one
+/// dictionary slice) has delivered `n = LIMIT + OFFSET` non-NULL rows to this
+/// worker, any later row of that part ranked strictly past the part's `n`-th
+/// best code can never be among the worker's `n`, so it is rejected before
+/// any heap work. The claim is the worker's own: no other worker changes it.
+///
+/// [`Self::SLOTS`] direct-mapped entries of `4 + n` words
+/// `[cut, owner, len, least, codes[n]]` are keyed by `part & (SLOTS - 1)`; the
+/// owner tag is `part << 32 | 1`, so a zeroed entry owns nothing. A collision
+/// reclaims the entry, and a stale or resting cut only admits more rows:
+/// losing an entry costs work, never rows. A full entry is a max-heap whose
+/// root is the cut. The length word packs the codes held (bits 0..16), the
+/// run of consecutive new-least replacements (16..32), and the calls left in
+/// the current rest (32..64), during which updates skip heap maintenance.
+struct PartCutTable {
+    /// Codes kept per part (`LIMIT + OFFSET`), `1..CUT_LEN_SEEDED`.
+    n: usize,
+    /// `SLOTS * (4 + n)` entry words.
+    words: Vec<u64>,
+    /// Stable part id of every dictionary slice this worker has claimed, in
+    /// first-claim order, so a slice revisited across segments and spans
+    /// keeps its id and its cut.
+    parts: HashMap<crate::storage::file_cache::FlatDictKey, u32>,
+    /// Charge covering [`Self::words`] and [`Self::parts`] for the table's
+    /// lifetime, grown before either allocates.
+    charge: MemoryReservation,
+}
+
+impl PartCutTable {
+    /// Direct-mapped entry count.
+    const SLOTS: usize = 1024;
+    /// Words before an entry's codes: cut, owner, packed length, least.
+    const HEAD_WORDS: usize = 4;
+
+    /// Opens an empty table for `limit + offset` codes per part, charging its
+    /// words to `charge` before allocating them. Returns `None`, leaving the
+    /// governed exact path without cutoffs, when the sum overflows, is zero,
+    /// does not fit the codes field, or the pool refuses the charge.
+    fn try_new(limit: usize, offset: usize, charge: MemoryReservation) -> Option<Self> {
+        let n = limit.checked_add(offset).filter(|&n| n > 0)?;
+        if u64::try_from(n).ok()? >= CUT_LEN_SEEDED {
+            return None;
+        }
+        let words = Self::SLOTS.checked_mul(Self::HEAD_WORDS.checked_add(n)?)?;
+        charge.try_grow(words.checked_mul(size_of::<u64>())?).ok()?;
+        Some(Self {
+            n,
+            words: vec![0; words],
+            parts: HashMap::new(),
+            charge,
+        })
+    }
+
+    /// Conservative `hashbrown` backing bytes of a part map with reported
+    /// capacity `cap`: power-of-two buckets of one entry plus one control
+    /// byte each, and one SIMD group of trailing control bytes.
+    const fn part_map_bytes(cap: usize) -> usize {
+        if cap == 0 {
+            return 0;
+        }
+        cap.saturating_mul(8)
+            .div_ceil(7)
+            .next_power_of_two()
+            .saturating_mul(size_of::<(crate::storage::file_cache::FlatDictKey, u32)>() + 1)
+            .saturating_add(16)
+    }
+
+    /// Returns the stable part id of dictionary slice `key`: the id it was
+    /// first given on this worker, else the next unassigned one, so distinct
+    /// slices never share an owner tag and a returning slice finds its cut.
+    /// Map growth is charged before it allocates. Returns `None` when the pool
+    /// refuses that growth or every `u32` id is taken; the segment then takes
+    /// no cutoff.
+    fn part_for(&mut self, key: crate::storage::file_cache::FlatDictKey) -> Option<u32> {
+        if let Some(&part) = self.parts.get(&key) {
+            return Some(part);
+        }
+        let part = u32::try_from(self.parts.len()).ok()?;
+        let cap = self.parts.capacity();
+        if self.parts.len() == cap {
+            let grown = cap.saturating_mul(2).max(4);
+            let growth = Self::part_map_bytes(grown).saturating_sub(Self::part_map_bytes(cap));
+            self.charge.try_grow(growth).ok()?;
+            self.parts.try_reserve(grown - self.parts.len()).ok()?;
+        }
+        self.parts.insert(key, part);
+        Some(part)
+    }
+
+    /// Returns `false` when ascending `rank` of a row of `part` lies strictly
+    /// past the part's cut under the matching owner tag (equal ranks pass, so
+    /// ties and secondary keys are preserved); otherwise records the rank and
+    /// returns `true`. A claim with `seed` other than [`CUT_NO_SEED`] takes it
+    /// as the cut at once and holds no codes.
+    fn admit(&mut self, part: u32, rank: u64, seed: u64) -> bool {
+        let (n, tag) = (self.n, (u64::from(part) << 32) | 1);
+        let width = Self::HEAD_WORDS + n;
+        let start = (part as usize & (Self::SLOTS - 1)) * width;
+        let entry = &mut self.words[start..start + width];
+        if entry[1] == tag && rank > entry[0] {
+            return false;
+        }
+        Self::update(entry, tag, rank, seed);
+        true
+    }
+
+    /// Enters `code` into `entry` (`[cut, owner, len, least, codes..]`) for
+    /// owner `tag`, reclaiming the entry for a different owner first.
+    fn update(entry: &mut [u64], tag: u64, code: u64, seed: u64) {
+        let (head, codes) = entry.split_at_mut(Self::HEAD_WORDS);
+        let n = codes.len();
+        if head[1] != tag {
+            head[1] = tag;
+            if seed != CUT_NO_SEED {
+                head[0] = seed;
+                head[2] = CUT_LEN_SEEDED | CUT_REST_MAX << CUT_REST_SHIFT;
+                head[3] = 0;
+                return;
+            }
+            head[0] = if n == 1 { code } else { u64::MAX };
+            head[2] = 1;
+            head[3] = code;
+            codes[0] = code;
+            return;
+        }
+        let word = head[2];
+        let len = (word & CUT_LEN_MASK) as usize;
+        if len < n {
+            codes[len] = code;
+            head[2] = word + 1;
+            head[3] = head[3].min(code);
+            if len + 1 == n {
+                for i in (0..n / 2).rev() {
+                    cut_sift_down(codes, i);
+                }
+                head[0] = codes[0];
+            }
+            return;
+        }
+        if word >> CUT_REST_SHIFT != 0 {
+            head[2] = word - (1 << CUT_REST_SHIFT);
+            return;
+        }
+        if code >= head[0] {
+            return;
+        }
+        if word & CUT_LEN_SEEDED != 0 {
+            head[2] = word | CUT_REST_MAX << CUT_REST_SHIFT;
+            return;
+        }
+        codes[0] = code;
+        cut_sift_down(codes, 0);
+        head[0] = codes[0];
+        head[2] = if code < head[3] {
+            head[3] = code;
+            let round = (word >> CUT_ROUND_SHIFT) & CUT_ROUND_MASK;
+            (word & CUT_LEN_MASK)
+                | (round + 1).min(CUT_ROUND_MASK) << CUT_ROUND_SHIFT
+                | cut_rest_calls(n as u64, round) << CUT_REST_SHIFT
+        } else {
+            word & CUT_LEN_MASK
+        };
+    }
+
+    /// Returns the entry words `[cut, owner, len, least, codes..]` of `part`'s
+    /// slot.
+    #[cfg(test)]
+    fn entry(&self, part: u32) -> &[u64] {
+        let width = Self::HEAD_WORDS + self.n;
+        let start = (part as usize & (Self::SLOTS - 1)) * width;
+        &self.words[start..start + width]
+    }
+}
+
+/// Lifecycle of a worker's [`PartCutTable`]: opened on the first eligible
+/// segment, and bypassed for the rest of the worker once it cannot open.
+enum PartCuts {
+    /// No eligible segment has asked for the table yet.
+    Unopened,
+    /// The worker's open table.
+    Open(PartCutTable),
+    /// The plan's width is unsupported or the pool refused the table.
+    Bypassed,
+}
+
+impl PartCuts {
+    /// Returns the worker's table, opening it for `limit + offset` codes per
+    /// part under `charge` on first use; `None` once bypassed.
+    fn get_or_open(
+        &mut self,
+        limit: usize,
+        offset: usize,
+        charge: impl FnOnce() -> MemoryReservation,
+    ) -> Option<&mut PartCutTable> {
+        if matches!(self, Self::Unopened) {
+            *self = PartCutTable::try_new(limit, offset, charge()).map_or(Self::Bypassed, Self::Open);
+        }
+        match self {
+            Self::Open(table) => Some(table),
+            Self::Unopened | Self::Bypassed => None,
+        }
+    }
+}
+
+impl SpanProbeDictResolver {
+    /// Seed rank for the [`PartCutTable`] cut of dictionary slice `key`
+    /// (`len` is `(dict_len, n)` with `n = LIMIT + OFFSET`): the rank of its
+    /// `n`-th best code, inverted when `descending`, when every better code is
+    /// known to stand for a delivered row. That holds only when `unfiltered`
+    /// (no lifted filter or delete drops rows), the scan recorded the slice as
+    /// fully referenced ([`Self::record_full_domain`]), and the slice holds
+    /// more than `n` codes; otherwise [`CUT_NO_SEED`].
+    fn cut_seed(
+        &self,
+        key: &crate::storage::file_cache::FlatDictKey,
+        (dict_len, n): (usize, usize),
+        descending: bool,
+        unfiltered: bool,
+    ) -> u64 {
+        let nth = if descending { dict_len.checked_sub(n) } else { n.checked_sub(1) };
+        match nth.and_then(|nth| u32::try_from(nth).ok()) {
+            Some(nth) if dict_len > n && unfiltered && self.full_domain.contains(key) => {
+                #[cfg(test)]
+                SEEDED_CUT_SEGMENTS.fetch_add(1, AtomicOrdering::Relaxed);
+                u64::from(if descending { u32::MAX - nth } else { nth })
+            }
+            _ => CUT_NO_SEED,
+        }
+    }
+}

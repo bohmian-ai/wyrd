@@ -270,7 +270,27 @@ impl Phase1WorkerContext {
                 break;
             };
             let batch = item?;
+            if self.phase1_scan.lazy_sort_col.is_some()
+                && matches!(batch, vortex_datafusion::VortexScanBatch::Arrow(_))
+            {
+                // Arrow conversion would expose still front-coded sort keys.
+                return Err(DataFusionError::Internal(
+                    "lazily read Top-K sort column reached Arrow conversion".to_owned(),
+                ));
+            }
             let decode_start = record_decode_ns.then(std::time::Instant::now);
+            if self.phase1_scan.lazy_sort_col.is_some()
+                && let vortex_datafusion::VortexScanBatch::Vortex(chunk) = &batch
+            {
+                let col = self.needed_cols[self.spec.sort_narrow_indices[0]];
+                let live = local.live_bytes();
+                local.resolver.record_full_domain(
+                    chunk,
+                    col,
+                    &local.ctx,
+                    (&mut local.tracked, live),
+                )?;
+            }
             let segs = peel_scan_batch(batch, &self.needed_cols, &mut local.ctx)?;
             for seg in &segs {
                 if seg.len == 0 {
@@ -1366,5 +1386,75 @@ fn filter_prepared_primary_tile<T: FastLanesChunkUnpack + PrimarySortInt>(
     {
         let mut run_tile = run_tile;
         run_tile()
+    }
+}
+
+impl SpanProbeDictResolver {
+    /// Replaces the full-domain record with the lazily read front-coded
+    /// dictionary slices of scan batch `chunk` (column `col` of each struct
+    /// leaf) that the batch delivers whole and whose Vortex read proved every
+    /// entry referenced by a valid code
+    /// (`DictArrayExt::has_all_values_referenced`, which slicing and filtering
+    /// reset). A recorded slice's `n` best codes therefore each stand for a
+    /// delivered row, which lets [`TopKIngestor::ingest_deferred_front_coded`]
+    /// seed its part cut before reading any. Nullable rows, slices, and any
+    /// other shape record nothing. The walk allocates nothing but the record,
+    /// whose growth `tracked` admits on top of the worker's `live` bytes
+    /// before it reallocates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `tracked` refuses
+    /// the record's growth.
+    fn record_full_domain(
+        &mut self,
+        chunk: &VortexArrayRef,
+        col: usize,
+        ctx: &ExecutionCtx,
+        (tracked, live): (&mut FusedReservation, usize),
+    ) -> DataFusionResult<()> {
+        use vortex::array::arrays::dict::{DictArrayExt as _, DictArraySlotsExt as _};
+        use vortex::array::arrays::struct_::StructArrayExt as _;
+        use vortex::array::arrays::{Dict, Struct};
+
+        use crate::oracle::vortex_engine::vector::{
+            unwrap_prim_extension, unwrap_shared, visit_chunked_and_slice,
+        };
+        let key_bytes = size_of::<crate::storage::file_cache::FlatDictKey>();
+        let full_domain = &mut self.full_domain;
+        full_domain.clear();
+        let mut grown_bytes = 0_usize;
+        visit_chunked_and_slice(chunk, 0, chunk.len(), 0, &mut |leaf, offset, len, _| {
+            let Some(field) = leaf
+                .as_opt::<Struct>()
+                .filter(|_| !leaf.dtype().is_nullable())
+                .and_then(|row| row.unmasked_field_opt(col).cloned())
+            else {
+                return Ok(());
+            };
+            visit_chunked_and_slice(&field, offset, len, 0, &mut |field, offset, len, _| {
+                let Some(dict) = field.as_opt::<Dict>() else {
+                    return Ok(());
+                };
+                if offset != 0 || len != field.len() || !dict.has_all_values_referenced() {
+                    return Ok(());
+                }
+                let values = unwrap_prim_extension(unwrap_shared(dict.values().clone()));
+                let Some(deferred) =
+                    crate::oracle::vortex_scan::DeferredFrontCoded::detect(&values, ctx)
+                else {
+                    return Ok(());
+                };
+                let cap = full_domain.capacity();
+                if full_domain.len() == cap {
+                    let grown = cap.saturating_mul(2).max(4);
+                    grown_bytes = grown_bytes.saturating_add((grown - cap).saturating_mul(key_bytes));
+                    tracked.try_grow_to(live.saturating_add(grown_bytes))?;
+                    full_domain.reserve_exact(grown - full_domain.len());
+                }
+                full_domain.push(deferred.key());
+                Ok(())
+            })
+        })
     }
 }

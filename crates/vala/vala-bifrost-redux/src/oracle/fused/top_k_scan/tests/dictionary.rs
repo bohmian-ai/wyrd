@@ -1029,10 +1029,10 @@ fn assert_sortedness_cache_linear_probing_collision() {
     let owner_b = SortednessOwnerHandle::CacheDigest(digest_b);
 
     let cell_a_inflight = collision_cache.get_or_create_cell(&owner_a);
-    assert!(cell_a_inflight.get().is_none());
+    assert!(cell_a_inflight.get_or_try_prove(|| Err(())).is_err());
     let cell_b = collision_cache.get_or_create_cell(&owner_b);
     assert!(!Arc::ptr_eq(&cell_a_inflight, &cell_b));
-    assert!(!*cell_b.get_or_init(|| false));
+    assert_eq!(cell_b.get_or_try_prove(|| Ok::<_, ()>(false)), Ok(false));
 
     let barrier_col = Arc::new(std::sync::Barrier::new(2));
     let col_runs = Arc::new(AtomicUsize::new(0));
@@ -1045,10 +1045,10 @@ fn assert_sortedness_cache_linear_probing_collision() {
                 let oa = SortednessOwnerHandle::CacheDigest(digest_a);
                 b.wait();
                 let cell = cache.get_or_create_cell(&oa);
-                *cell.get_or_init(|| {
+                cell.get_or_try_prove(|| {
                     runs.fetch_add(1, AtomicOrdering::Relaxed);
-                    true
-                })
+                    Ok::<_, ()>(true)
+                }) == Ok(true)
             })
         })
         .collect();
@@ -1068,6 +1068,50 @@ fn assert_sortedness_cache_linear_probing_collision() {
         &cell_b,
         &collision_cache.get_or_create_cell(&owner_b)
     ));
+}
+
+/// A proof that fails while a concurrent caller waits on its cell publishes
+/// nothing: the waiter runs its own proof, only that success is published,
+/// and the cell stays in its slot, idle and reclaimable.
+#[test]
+fn sortedness_proof_failure_is_retried_never_published() {
+    let cache = Arc::new(ImmutableDictSortednessCache::new());
+    let owner = SortednessOwnerHandle::CacheDigest([7; 32]);
+    let cell = cache.get_or_create_cell(&owner);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let failing = std::thread::spawn({
+        let cell = Arc::clone(&cell);
+        move || {
+            cell.get_or_try_prove(|| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Err("transient")
+            })
+        }
+    });
+    assert!(entered_rx.recv().is_ok());
+    assert!(!cell.is_idle(), "an in-flight proof must not be reclaimable");
+    let runs = Arc::new(AtomicUsize::new(0));
+    let waiting = std::thread::spawn({
+        let (cell, runs) = (Arc::clone(&cell), Arc::clone(&runs));
+        move || {
+            cell.get_or_try_prove(|| {
+                runs.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok::<_, &str>(true)
+            })
+        }
+    });
+    assert!(release_tx.send(()).is_ok());
+    assert!(matches!(failing.join(), Ok(Err("transient"))));
+    assert!(
+        matches!(waiting.join(), Ok(Ok(true))),
+        "a waiter must retry the failed proof, never read a placeholder verdict"
+    );
+    assert_eq!(runs.load(AtomicOrdering::Relaxed), 1);
+    assert!(cell.is_idle(), "a settled cell stays reclaimable");
+    assert!(Arc::ptr_eq(&cell, &cache.get_or_create_cell(&owner)));
+    assert_eq!(cell.get_or_try_prove(|| Err("unused")), Ok(true));
 }
 
 /// Work-budget contract proving:
@@ -2298,3 +2342,5 @@ async fn top_k_dict_string_threshold_verdict_cache_handles_unsorted_codes_and_ti
     assert_dict_verdict_oom_fallback_and_gen_wrap(&fsc, &vs, &schema, &first_seg, K);
     assert_dict_verdict_malformed_codes_error(&fsc, &vs, &schema, K);
 }
+
+include!("native_dictionary.rs");

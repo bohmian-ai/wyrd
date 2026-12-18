@@ -21,7 +21,7 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray as _, VortexSessionExecute as _};
 use vortex::buffer::{BitBuffer, Buffer};
 use vortex::encodings::fastlanes::{
-    BitPackedArrayExt as _, BitPackedData, BitWidthsView, FoR, RLEData,
+    BitPackedArrayExt as _, BitPackedData, BitWidthsView, FoR, PrimitiveTileScratch, RLEData,
 };
 use vortex::file::OpenOptionsSessionExt as _;
 use vortex::layout::LayoutRef;
@@ -41,11 +41,12 @@ use super::super::prepared_lanes::late_mat::{
     prepare_granule_filter_lane, scan_phase1_granule_tiles, scan_q23_phase1,
 };
 use super::super::prepared_lanes::selection::{
-    FittedCodecKind, LateFillAction, LateLaneState, RowSelection, estimate_touched_frames,
-    gather_pays,
+    FittedCodecKind, LateFillAction, LateLaneState, PreparedSelectionScratch, RowSelection,
+    estimate_touched_frames, gather_pays,
 };
 use super::super::prepared_lanes::{
-    PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS, tile_row_valid,
+    PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS, df_vortex_err,
+    tile_row_valid,
 };
 use super::super::{
     FrontCodedDictCache, FrontCodedLengthDemand, VortexAttemptContext, oracle_vortex_session,
@@ -266,27 +267,106 @@ fn open_zero_alloc_test_lanes(ctx: &mut ExecutionCtx) -> (PreparedPrimitiveAny, 
     (prim, d_lane)
 }
 
-/// Verifies reusable [`PreparedLaneStorage`] allocates once at open (under
-/// `FusedReservation` pre-admission) and performs zero allocations across
-/// repeated 1,024-row primitive and dictionary tiles.
+/// Verifies [`PreparedLaneStorage`] reserves nothing until a decode touches a
+/// buffer, charges exactly the touched `i64` width's scratch, refuses a tight
+/// first-use charge without leaking bytes, and releases everything on drop.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn prepared_storage_charges_each_buffer_on_first_use() {
+    let session = oracle_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let (prim_lane, _) = open_zero_alloc_test_lanes(&mut ctx);
+    let width_bytes = size_of::<PrimitiveTileScratch<i64>>();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let mut storage = PreparedLaneStorage::new(Some(FusedReservation::new("lazy", &pool)));
+    assert_eq!((storage.reserved_bytes(), pool.reserved()), (0, 0));
+    for _ in 0..2 {
+        prim_lane
+            .decode_tile(0..TILE_ROWS, &mut storage)
+            .expect("tile");
+        assert_eq!(storage.reserved_bytes(), width_bytes);
+    }
+    assert_eq!(pool.reserved(), width_bytes);
+    drop(storage);
+    assert_eq!(pool.reserved(), 0, "drop must release every charged byte");
+
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(width_bytes - 1));
+    let mut storage = PreparedLaneStorage::new(Some(FusedReservation::new("tight", &tight)));
+    let err = prim_lane
+        .decode_tile(0..TILE_ROWS, &mut storage)
+        .expect_err("tight pool must refuse first-use scratch");
+    let err = DataFusionError::External(Box::new(err));
+    assert!(matches!(
+        err.find_root(),
+        DataFusionError::ResourcesExhausted(_)
+    ));
+    assert_eq!((storage.reserved_bytes(), tight.reserved()), (0, 0));
+}
+
+/// Verifies the lane error boundary [`df_vortex_err`] surfaces a lane's
+/// first-use reservation refusal directly as
+/// [`DataFusionError::ResourcesExhausted`] and keeps every other Vortex error
+/// as [`DataFusionError::External`].
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn lane_oom_surfaces_as_resources_exhausted() {
+    let session = oracle_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let (prim_lane, _) = open_zero_alloc_test_lanes(&mut ctx);
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+    let mut storage = PreparedLaneStorage::new(Some(FusedReservation::new("tight", &tight)));
+
+    let err = prim_lane
+        .decode_tile(0..TILE_ROWS, &mut storage)
+        .map_err(df_vortex_err)
+        .expect_err("tight pool must refuse first-use scratch");
+
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "{err:?}"
+    );
+    assert_eq!(tight.reserved(), 0);
+    let other = df_vortex_err(vortex::error::vortex_err!("corrupt tile"));
+    assert!(matches!(other, DataFusionError::External(_)), "{other:?}");
+}
+
+/// Verifies reusable [`PreparedLaneStorage`] performs zero allocations and
+/// zero new reservation charges across repeated 1,024-row primitive and
+/// dictionary tiles once each touched buffer has been allocated.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn prepared_tiles_allocate_nothing_after_open() {
     let (_, pos_allocs) = count_thread_allocations(|| Vec::<u8>::with_capacity(64));
     assert!(pos_allocs > 0, "positive control must detect allocation");
 
-    let needed = PreparedLaneStorage::fixed_bytes();
-    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(needed - 1));
-    assert!(PreparedLaneStorage::try_new(Some(FusedReservation::new("tight", &tight))).is_err());
-    assert_eq!(tight.reserved(), 0);
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(needed));
-    let res = FusedReservation::new("prepared_lanes_exact", &pool);
-    let mut storage = PreparedLaneStorage::try_new(Some(res)).expect("exact-fit storage");
-    assert_eq!(storage.reserved_bytes(), needed);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let res = FusedReservation::new("prepared_lanes_warm", &pool);
+    let mut storage = PreparedLaneStorage::new(Some(res));
 
     let session = oracle_vortex_session();
     let mut ctx = session.create_execution_ctx();
     let (prim_lane, dict_lane) = open_zero_alloc_test_lanes(&mut ctx);
+    prim_lane
+        .decode_tile(0..1, &mut storage)
+        .expect("warm tile");
+    dict_lane
+        .decode_fingerprint_tile(0..1, &mut storage)
+        .expect("warm fp");
+    dict_lane
+        .decode_q27_tile(0..1, true, &mut storage)
+        .expect("warm q27");
+    let warmed = storage.reserved_bytes();
+    assert!(warmed > 0);
 
     let (sum, tile_allocs) = count_thread_allocations(|| {
         let mut total = 0_i64;
@@ -314,6 +394,7 @@ fn prepared_tiles_allocate_nothing_after_open() {
     });
     assert!(sum != 0);
     assert_eq!(tile_allocs, 0, "tile loop must allocate zero bytes");
+    assert_eq!(storage.reserved_bytes(), warmed, "warm tiles add no charge");
     drop(storage);
     assert_eq!(pool.reserved(), 0, "drop must release reservation to zero");
 }
@@ -666,14 +747,17 @@ async fn open_q23_counted_part(
 
 /// Runs Q23 Phase 1 across `files`, returning collected `(order_key, RowLocator)`
 /// entries sorted by `(order_key, locator)`.
+///
+/// # Panics
+///
+/// Panics if a batch cannot be built, Phase 1 fails, or Phase 1 emits a slice
+/// of more than two entries.
 async fn collect_q23_phase1_sorted(
     files: &[&vortex::file::VortexFile],
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
 ) -> Vec<Phase1OrderEntry> {
-    let mut storage =
-        PreparedLaneStorage::try_new(Some(FusedReservation::new("q23-storage", pool)))
-            .expect("storage");
+    let mut storage = PreparedLaneStorage::new(Some(FusedReservation::new("q23-storage", pool)));
     let mut batch = Phase1LocatorBatch::try_new(2, Some(FusedReservation::new("q23-batch", pool)))
         .expect("batch");
     let mut emitted = Vec::new();
@@ -793,6 +877,10 @@ fn build_q23_tile_pair(rows: usize, ctx: &mut ExecutionCtx) -> (ArrayRef, ArrayR
 /// Verifies Q23 inner tile loop allocates zero bytes across high-selectivity
 /// dictionary URL + native EventTime lanes, enforces batch admission, and
 /// cancels cleanly.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn q23_tile_loop_allocates_nothing_and_honors_cancel() {
     let session = oracle_vortex_session();
@@ -805,8 +893,7 @@ fn q23_tile_loop_allocates_nothing_and_honors_cancel() {
     let filter = prepare_granule_filter_lane(&url_arr, &[], &pred, Some(&pool), &cancel, &mut ctx)
         .expect("filter");
     let order = open_granule_order_lane(ts_arr, &[], &mut ctx).expect("order");
-    let mut storage =
-        PreparedLaneStorage::try_new(Some(FusedReservation::new("s", &pool))).unwrap();
+    let mut storage = PreparedLaneStorage::new(Some(FusedReservation::new("s", &pool)));
     let mut batch =
         Phase1LocatorBatch::try_new(2, Some(FusedReservation::new("b", &pool))).unwrap();
     assert_eq!(batch.max_entries(), 2);
@@ -816,6 +903,17 @@ fn q23_tile_loop_allocates_nothing_and_honors_cancel() {
         order: &order,
         url_pred: &pred,
     };
+    let mut warm_batch = Phase1LocatorBatch::try_new(2, None).expect("warm batch");
+    scan_phase1_granule_tiles(
+        0,
+        0..rows as u64,
+        &lanes,
+        &cancel,
+        &mut storage,
+        &mut warm_batch,
+        &mut |_| Ok(()),
+    )
+    .expect("first-use lane buffers");
     let mut emitted = Vec::with_capacity(4);
     let (res, tile_allocs) = count_thread_allocations(|| {
         scan_phase1_granule_tiles(
@@ -903,6 +1001,10 @@ fn expected_q27_triples(
 /// Verifies Q27 length and code tiles decode zero output text (`flat_dict_builds == 0`),
 /// allocate zero bytes per tile, and emit exact ordered `(row, code, len)`
 /// triples including the partial tail.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[tokio::test]
 async fn q27_length_and_codes_avoid_output_rendering() {
     let session = oracle_vortex_session();
@@ -930,7 +1032,6 @@ async fn q27_length_and_codes_avoid_output_rendering() {
         file_cache.dict_hot_path_stats().flat_dict_builds,
         flat_before
     );
-
     let total_rows = 1_028_usize;
     let codes = BitPackedData::encode(
         &PrimitiveArray::from_iter((0..u32::try_from(total_rows).expect("u32")).map(|i| i % 4))
@@ -956,6 +1057,7 @@ async fn q27_length_and_codes_avoid_output_rendering() {
         expected_q27_triples(&entries, TILE_ROWS..total_rows),
     ];
     assert_eq!(exp[1], vec![(2, 2, 14), (3, 3, 15)]);
+    assert!(lane.decode_q27_tile(0..0, true, &mut storage).is_ok());
     let (ok, tile_allocs) = count_thread_allocations(|| {
         [0..TILE_ROWS, TILE_ROWS..total_rows]
             .into_iter()
@@ -983,19 +1085,19 @@ async fn q27_length_and_codes_avoid_output_rendering() {
 /// Verifies granule selection scratch, fitted gather-vs-whole thresholds, and
 /// [`LateLaneState`] sparse-to-whole crossover (including empty requests,
 /// zero-survivor fitted fallback, and repeated already-decoded frames).
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn selection_late_fill_and_codes_match_spec() {
-    let mut storage = PreparedLaneStorage::new_unpooled();
-    assert!(storage.selection.allocated_bytes() > 0);
-    let sparse = storage
-        .selection
-        .evaluate_granule(8_192, true, |r| r % 64 == 0);
+    let mut selection = PreparedSelectionScratch::new();
+    assert!(selection.allocated_bytes() > 0);
+    let sparse = selection.evaluate_granule(8_192, true, |r| r % 64 == 0);
     assert!(matches!(sparse, RowSelection::Selected(s) if s.len() == 128));
-    assert!(storage.selection.exact);
+    assert!(selection.exact);
     assert!(matches!(
-        storage
-            .selection
-            .evaluate_granule(8_192, true, |r| r % 2 == 0),
+        selection.evaluate_granule(8_192, true, |r| r % 2 == 0),
         RowSelection::All
     ));
 
@@ -1207,6 +1309,10 @@ fn constant_scalar_borrows_bytes_without_allocation() {
 
 /// Verifies constant URL lanes preserve mixed ancestor validity across sliced
 /// inputs and partial final tiles during direct tile scanning.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn q23_constant_url_preserves_mixed_ancestor_validity_slice_and_tail() {
     let session = oracle_vortex_session();
@@ -1238,8 +1344,7 @@ fn q23_constant_url_preserves_mixed_ancestor_validity_slice_and_tail() {
     )
     .expect("filter");
     let order = open_granule_order_lane(order_arr, anc_slice, &mut ctx).expect("order");
-    let mut storage =
-        PreparedLaneStorage::try_new(Some(FusedReservation::new("s", &pool))).expect("storage");
+    let mut storage = PreparedLaneStorage::new(Some(FusedReservation::new("s", &pool)));
     let mut batch =
         Phase1LocatorBatch::try_new(1, Some(FusedReservation::new("b", &pool))).expect("batch");
     let lanes = Q23GranuleLanes {

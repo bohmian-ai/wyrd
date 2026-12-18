@@ -118,6 +118,30 @@ fn scan_geometry(span: u64, positions: u32) -> (u32, u64) {
 /// (`remaining_ns / 2 >= split_floor_ns`). Matches the 500 µs photo-finish floor.
 pub const DEFAULT_SPLIT_FLOOR_NS: u128 = 500_000;
 
+/// Returns the rows `file` schedules without IO: the sum of its normalized
+/// [`VortexAccessPlan`] row ranges (all of them, not only a single range),
+/// else `None` for a selection-only plan or a byte [`FileRange`] (whose rows
+/// the whole-file statistic does not describe), else the whole-file
+/// row-count statistic.
+#[must_use]
+pub(crate) fn planned_file_rows(file: &PartitionedFile) -> Option<u64> {
+    if let Some(plan) = file.extensions.get::<VortexAccessPlan>() {
+        if let Some(ranges) = plan.row_ranges() {
+            return Some(ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum());
+        }
+        if plan.selection().is_some() {
+            return None;
+        }
+    }
+    if file.range.is_some() {
+        return None;
+    }
+    file.statistics
+        .as_ref()
+        .and_then(|s| s.num_rows.get_value().copied())
+        .map(|r| u64::try_from(r).unwrap_or(u64::MAX))
+}
+
 /// One contiguous scan unit executed directly by a single worker.
 #[derive(Debug, Clone)]
 pub(crate) struct Morsel {
@@ -133,6 +157,13 @@ pub(crate) struct Morsel {
 }
 
 impl Morsel {
+    /// Returns the rows this morsel schedules per [`planned_file_rows`], or
+    /// `0` when they are unknown without IO.
+    #[must_use]
+    pub(crate) fn scheduled_rows(&self) -> u64 {
+        planned_file_rows(&self.file).unwrap_or(0)
+    }
+
     /// Constructs a [`Morsel`] covering `units` scheduler units of `file`
     /// without attaching a scheduler claim guard.
     #[must_use]
@@ -294,8 +325,26 @@ impl ClaimSegment {
         }
     }
 
+    /// Returns the rows global unit range `[lo..hi)` schedules on a
+    /// [`SegmentKind::RowRange`] segment (clipped to its end), or `None` when
+    /// the segment's units are bytes or whole files.
+    fn scheduled_rows(&self, lo: u32, hi: u32) -> Option<u64> {
+        let SegmentKind::RowRange { start, end, step } = self.kind else {
+            return None;
+        };
+        let row_at = |unit: u32| {
+            let rel = u64::from(unit.saturating_sub(self.unit_start));
+            start.saturating_add(rel.saturating_mul(step)).min(end)
+        };
+        Some(row_at(hi) - row_at(lo))
+    }
+
     /// Materializes one contiguous [`Morsel`] covering global unit range
     /// `[lo..hi)` within `[self.unit_start..self.unit_end)`.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if `[lo..hi)` is empty or leaves the segment.
     fn materialize(&self, lo: u32, hi: u32) -> Morsel {
         debug_assert!(lo >= self.unit_start && lo < hi && hi <= self.unit_end);
         let rel_lo = u64::from(lo - self.unit_start);
@@ -669,6 +718,14 @@ impl RunningClaim {
         if units > 0 {
             self.scheduler.slots[self.slot_idx].record_skipped(units);
         }
+    }
+
+    /// Returns the rows this claim was scheduled over when its segment is a
+    /// row range (all its granules, including any a peer later splits away),
+    /// or `None` when its units are bytes or whole files.
+    #[must_use]
+    pub(crate) fn scheduled_rows(&self) -> Option<u64> {
+        self.scheduler.segments[self.seg_idx].scheduled_rows(self.claim_lo, self.claim_hi)
     }
 
     /// Returns the number of unstarted units currently remaining in this claim.

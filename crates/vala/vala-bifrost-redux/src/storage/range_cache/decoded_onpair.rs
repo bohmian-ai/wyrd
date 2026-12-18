@@ -863,6 +863,17 @@ impl DecodedOnPairCache {
         )))
     }
 
+    /// True when `source` carries the stable segment identity this cache keys
+    /// decoded dictionaries by. Without one,
+    /// [`Self::get_or_decode_varbinview_with_context`] materializes the decode
+    /// before anything charges it, so callers decode such a source under
+    /// their own pre-admitted query reservation instead.
+    #[must_use]
+    pub(crate) fn has_stable_identity(&self, source: &VortexArrayRef) -> bool {
+        self.shard_limit > 0
+            && extract_stable_segment_dict_key(source, DecodedDictRepr::Decoded).is_some()
+    }
+
     /// Looks up or decodes `source` into a [`CachedDecodedVarBinView`], using
     /// `col_id` (falling back to the segment's slice identity when unset) and
     /// `cancel` when admitting a [`FlatDict`] into [`ImmutableFileCache`].

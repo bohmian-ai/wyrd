@@ -1,6 +1,11 @@
 /// Resolves `(win_len, tile_validity, dict_validity)` for a single-key tile
 /// in either 4-word non-nullable or 6/7-word nullable mode, returning `None`
 /// when all rows in the tile were `NULL` (already accumulated in `null_rows`).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when a compacted 4-word tile holds a
+/// live code `>= dict_len` (see [`compact_4w_tile_codes`]).
 fn prepare_single_tile_window<'a>(
     key_words: usize,
     validity: OwnedTileValidity,
@@ -11,7 +16,7 @@ fn prepare_single_tile_window<'a>(
         &crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding,
     ),
     null_rows: &mut u64,
-) -> Option<(usize, vortex::encodings::fastlanes::TileValidity<'a>, crate::oracle::engine::front_light::DictEntryValidity)> {
+) -> DataFusionResult<Option<(usize, vortex::encodings::fastlanes::TileValidity<'a>, crate::oracle::engine::front_light::DictEntryValidity)>> {
     use crate::oracle::engine::front_light::DictEntryValidity;
     use vortex::encodings::fastlanes::TileValidity;
 
@@ -21,30 +26,41 @@ fn prepare_single_tile_window<'a>(
             OwnedTileValidity::AllNull => TileValidity::AllNull,
             OwnedTileValidity::Mask(m_len) => TileValidity::Mask(&mask_buf[..m_len]),
         };
-        return Some((len, tv, dv.clone()));
+        return Ok(Some((len, tv, dv.clone())));
     }
     match validity {
         OwnedTileValidity::AllNull => {
             *null_rows = null_rows.saturating_add(len as u64);
-            None
+            Ok(None)
         }
         OwnedTileValidity::AllValid if matches!(dv, DictEntryValidity::AllValid) => {
-            Some((len, TileValidity::AllValid, DictEntryValidity::AllValid))
+            Ok(Some((len, TileValidity::AllValid, DictEntryValidity::AllValid)))
         }
         _ => {
             let mask_opt = match validity {
                 OwnedTileValidity::Mask(m_len) => Some(&mask_buf[..m_len]),
                 _ => None,
             };
-            let valid_len = compact_4w_tile_codes(codes, len, mask_opt, dv, binding, null_rows);
-            (valid_len > 0).then_some((valid_len, TileValidity::AllValid, DictEntryValidity::AllValid))
+            let valid_len = compact_4w_tile_codes(codes, len, mask_opt, dv, binding, null_rows)?;
+            Ok((valid_len > 0).then_some((valid_len, TileValidity::AllValid, DictEntryValidity::AllValid)))
         }
     }
 }
 
 /// Compacts non-null codes in `codes[..len]` in place for 4-word non-nullable
 /// `FrontLight` tiles, accumulating null counts in `null_rows` and returning
-/// the surviving code count.
+/// the surviving code count. Each row checks row validity first, then the
+/// code bound, then dictionary validity, so a masked row's payload is never
+/// inspected and a malformed live code fails exactly as on the Direct route
+/// instead of silently counting as `NULL`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] for a live code `>= dict_len`.
+///
+/// # Panics
+///
+/// Panics if `codes` or `row_mask` is shorter than `len`.
 fn compact_4w_tile_codes(
     codes: &mut [u32],
     len: usize,
@@ -52,27 +68,24 @@ fn compact_4w_tile_codes(
     dv: &crate::oracle::engine::front_light::DictEntryValidity,
     binding: &crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding,
     null_rows: &mut u64,
-) -> usize {
-    use crate::oracle::engine::front_light::DictEntryValidity;
-
-    let dict_mask = match dv {
-        DictEntryValidity::AllValid => None,
-        DictEntryValidity::ArcMask(m) => Some(m.as_ref()),
-    };
+) -> DataFusionResult<usize> {
+    let dict_len = binding.dict_len();
     let mut valid_len = 0_usize;
     for idx in 0..len {
         let code = codes[idx];
-        let row_ok = row_mask.is_none_or(|m| m[idx]);
-        let dict_ok = dict_mask.is_none_or(|m| m.get(code as usize).copied().unwrap_or(false))
-            && binding.is_valid(code);
-        if row_ok && dict_ok {
-            codes[valid_len] = code;
-            valid_len += 1;
-        } else {
-            *null_rows = null_rows.saturating_add(1);
+        if row_mask.is_none_or(|m| m[idx]) {
+            if code as usize >= dict_len {
+                return Err(DataFusionError::Execution(format!("dict code {code} exceeds dict_len {dict_len}")));
+            }
+            if dv.is_valid(code) && binding.is_valid(code) {
+                codes[valid_len] = code;
+                valid_len += 1;
+                continue;
+            }
         }
+        *null_rows = null_rows.saturating_add(1);
     }
-    valid_len
+    Ok(valid_len)
 }
 
 /// Returns `true` when `spec` qualifies for the [`FrontLight`] + `T1` +
@@ -163,14 +176,11 @@ enum ResolvedPartBytes<'a> {
 
 impl RetainedPartSource {
     /// Returns a source deduplication key grouping parts that share the same
-    /// retained dictionary handle (`tag = 0`) vs Arrow buffers (`tag = 1`).
-    fn batch_source_key(&self, part_id: usize) -> (u8, u8, usize, usize) {
+    /// complete dictionary [`DictIdentity`]; each Arrow part is its own source.
+    fn batch_source_key(&self, part_id: usize) -> BatchSourceKey {
         match self {
-            Self::Dict(slice) => {
-                let id = slice.identity_key();
-                (0, id.0, id.1, id.2)
-            }
-            Self::Arrow(_) => (1, 0, part_id, 0),
+            Self::Dict(slice) => (Some(slice.identity_key()), 0),
+            Self::Arrow(_) => (None, part_id),
         }
     }
 
@@ -285,6 +295,9 @@ impl MultiKeyPartSource {
 /// Retained dictionary and Arrow fallback part table exported to multi-key callers.
 pub(crate) struct FrontLightPartTable {
     parts_by_id: Vec<Option<MultiKeyPartSource>>,
+    /// Charges for `parts_by_id` and its retained payloads; held only so they are
+    /// released together with the table.
+    _charges: Vec<FusedReservation>,
 }
 
 impl FrontLightPartTable {
@@ -292,6 +305,7 @@ impl FrontLightPartTable {
     pub(crate) const fn empty() -> Self {
         Self {
             parts_by_id: Vec::new(),
+            _charges: Vec::new(),
         }
     }
 
@@ -511,7 +525,9 @@ const DEFAULT_T1_WORDS: usize = 65_536;
 /// Minimum `T1` workspace size (`8,192` `u64` words = `64 KiB`) on tighter pools.
 const MIN_T1_WORDS: usize = 8_192;
 
-/// Target [`FrontLight`] workspace size (`65,536` `u64` words = `512 KiB`).
+/// Initial [`FrontLight`] slab size (`65,536` `u64` words = `512 KiB`); an
+/// eligible claim over a larger dictionary grows past it through admitted
+/// [`FrontLight::try_grow`](crate::oracle::engine::front_light::FrontLight::try_grow).
 const DEFAULT_FRONT_WORDS: usize = 65_536;
 
 /// Prepared scheduler, pool, worker-seed, and `FrontLightScanShared` builder output.
@@ -537,7 +553,7 @@ struct RawFrontLightWorkersOut {
     stores: Vec<crate::oracle::engine::block_store::BlockStore>,
     pbits: u8,
     total_parts: usize,
-    parts: Vec<(u32, WorkerPartEntry)>,
+    parts: Vec<WorkerParts<WorkerPartEntry>>,
     null_rows: u64,
 }
 
@@ -547,6 +563,8 @@ struct FrontLightScanPhaseOutput {
     pbits: u8,
     stores: Vec<crate::oracle::engine::block_store::BlockStore>,
     parts_by_id: Vec<Option<RetainedPartSource>>,
+    /// Charges for `parts_by_id` and its retained payloads, held through merge.
+    part_charges: Vec<FusedReservation>,
     null_rows: u64,
 }
 
@@ -636,19 +654,138 @@ fn prepare_front_light_seeds(
     }))
 }
 
-/// Maps `(part_id, WorkerPartEntry)` list into an indexed `Vec<Option<T>>`.
-fn pack_parts_table<T>(
-    total_parts: usize,
-    all_parts: Vec<(u32, WorkerPartEntry)>,
-    mut map: impl FnMut(WorkerPartEntry) -> Option<T>,
-) -> Vec<Option<T>> {
-    let mut table: Vec<Option<T>> = (0..total_parts).map(|_| None).collect();
-    for (part_id, entry) in all_parts {
-        if let Some(slot) = table.get_mut(part_id as usize) {
-            *slot = map(entry);
-        }
+/// Pool charge for one worker's retained part directory and the payloads its
+/// entries own exclusively, plus the worker-lifetime metadata (tile scratch and
+/// dictionary/tuple-part cache directories) that dies with the worker.
+///
+/// Arrow fallback conversions are fresh allocations every retained entry keeps
+/// alive through merge, so their bytes are charged when the part registers;
+/// dictionary parts borrow scan-owned backing and charge only their directory
+/// slot. The charge travels with the worker output into [`pack_parts_table`],
+/// which keeps only the payload bytes; the caller holds the returned
+/// reservations until merge drops the index.
+struct RetainedPartCharge {
+    res: FusedReservation,
+    payload_bytes: usize,
+    /// Worker-lifetime metadata bytes released when the directory hands off.
+    worker_bytes: usize,
+}
+
+impl RetainedPartCharge {
+    /// Creates an empty charge against `pool`.
+    fn new(pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> Self {
+        Self { res: FusedReservation::new("FusedDictGroupExec[retained_parts]", pool), payload_bytes: 0, worker_bytes: 0 }
     }
-    table
+
+    /// Admits `bytes` of worker-lifetime metadata before the caller allocates it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses;
+    /// the charge is then unchanged.
+    fn admit_worker_bytes(&mut self, bytes: usize) -> DataFusionResult<()> {
+        self.res.try_grow(bytes)?;
+        self.worker_bytes = self.worker_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Admits one more entry in worker directory `map` plus `key_heap` bytes its
+    /// key owns, growing a full map only after admitting its rehash peak (the old
+    /// and grown tables live together while entries move).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool or the
+    /// allocator refuses; `map` and the charge are then unchanged.
+    fn admit_map_slot<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(&mut self, map: &mut HashMap<K, V, S>, key_heap: usize) -> DataFusionResult<()> {
+        use crate::oracle::engine::{hashmap_backing_bytes, hashmap_next_backing_bytes};
+
+        if map.len() < map.capacity() {
+            return self.admit_worker_bytes(key_heap);
+        }
+        let (before, old) = (self.res.reserved(), hashmap_backing_bytes::<K, V>(map.capacity()));
+        self.res.try_grow(hashmap_next_backing_bytes::<K, V>(map.capacity()).saturating_add(key_heap))?;
+        if let Err(e) = map.try_reserve(1) {
+            let _ = self.res.sync_exact(before);
+            return Err(DataFusionError::ResourcesExhausted(format!("worker directory alloc failed: {e}")));
+        }
+        let grown = hashmap_backing_bytes::<K, V>(map.capacity()).saturating_add(key_heap);
+        self.worker_bytes = self.worker_bytes.saturating_sub(old).saturating_add(grown);
+        self.res.sync_exact(before.saturating_sub(old).saturating_add(grown))
+    }
+
+    /// Appends `(part_id, entry)` to `dir` after admitting `payload_bytes` plus the
+    /// directory's growth peak (its old and doubled backing live together while
+    /// entries move).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool or the allocator
+    /// refuses; `dir` and the charged bytes are then unchanged.
+    fn push<E>(&mut self, dir: &mut Vec<(u32, E)>, part_id: u32, entry: E, payload_bytes: usize) -> DataFusionResult<()> {
+        let slot = size_of::<(u32, E)>();
+        let (len, cap) = (dir.len(), dir.capacity());
+        let grown = if len == cap { cap.saturating_mul(2).max(4) } else { cap };
+        let replaced = if grown > cap { cap } else { 0 };
+        let payload = self.payload_bytes.saturating_add(payload_bytes);
+        let held = payload.saturating_add(self.worker_bytes);
+        self.res.try_grow_to(held.saturating_add(grown.saturating_add(replaced).saturating_mul(slot)))?;
+        if let Err(e) = dir.try_reserve_exact(grown - len) {
+            let _ = self.res.sync_exact(self.payload_bytes.saturating_add(self.worker_bytes).saturating_add(cap.saturating_mul(slot)));
+            return Err(DataFusionError::ResourcesExhausted(format!("part directory alloc failed: {e}")));
+        }
+        dir.push((part_id, entry));
+        self.payload_bytes = payload;
+        self.res.sync_exact(held.saturating_add(dir.capacity().saturating_mul(slot)))
+    }
+
+    /// Returns the payload-only reservation once the directory's entries have moved
+    /// into the merge index, which carries its own charge, and the worker's
+    /// metadata has dropped with it.
+    fn into_payload_reservation(mut self) -> FusedReservation {
+        let _ = self.res.sync_exact(self.payload_bytes);
+        self.res
+    }
+}
+
+/// Returns the bytes of Arrow fallback `cols` a retained part owns exclusively.
+fn arrow_part_bytes(cols: &[arrow::array::ArrayRef]) -> usize {
+    cols.iter().map(|c| c.get_array_memory_size()).fold(0, usize::saturating_add)
+}
+
+/// One worker's retained part directory and the charge covering it.
+type WorkerParts<E> = (Vec<(u32, E)>, RetainedPartCharge);
+
+/// Moves every worker's `(part_id, entry)` directory into one `total_parts`-slot
+/// index mapped through `map`, admitting the index on `pool` before allocating it.
+///
+/// Each worker directory is released after its entries move, so the returned
+/// reservations cover the index plus every retained payload; the caller keeps
+/// them alive for as long as the index.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses the index.
+fn pack_parts_table<E, T>(
+    total_parts: usize,
+    workers: Vec<WorkerParts<E>>,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    mut map: impl FnMut(E) -> Option<T>,
+) -> DataFusionResult<(Vec<Option<T>>, Vec<FusedReservation>)> {
+    let mut index_res = FusedReservation::new("FusedDictGroupExec[part_index]", pool);
+    index_res.try_grow_to(total_parts.saturating_mul(size_of::<Option<T>>()))?;
+    let mut table: Vec<Option<T>> = (0..total_parts).map(|_| None).collect();
+    let mut charges = Vec::with_capacity(workers.len().saturating_add(1));
+    for (parts, charge) in workers {
+        for (part_id, entry) in parts {
+            if let Some(slot) = table.get_mut(part_id as usize) {
+                *slot = map(entry);
+            }
+        }
+        charges.push(charge.into_payload_reservation());
+    }
+    charges.push(index_res);
+    Ok((table, charges))
 }
 
 /// Plans grant- and cardinality-aware `(t1_plan, t1_words, common_pbits)` via
@@ -658,7 +795,8 @@ fn pack_parts_table<T>(
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` headroom cannot
-/// satisfy minimum `T1` storage per worker.
+/// satisfy minimum `T1` storage per worker, or no opening keeps multi-record
+/// blocks under the fitted partition bits.
 fn plan_front_light_t1_budget(
     desc: &crate::oracle::engine::RecordDesc,
     groups_est: u64,
@@ -682,7 +820,7 @@ fn plan_front_light_t1_budget(
             1
         };
     }
-    let phase_plan = T1Plan::plan_phase(
+    let mut phase_plan = T1Plan::plan_phase(
         desc,
         est_rows,
         groups_est.max(16),
@@ -690,16 +828,24 @@ fn plan_front_light_t1_budget(
         per_worker_grant,
         detect_host_machine_facts(),
     )?;
-    let planned_words = phase_plan.worker_storage_bytes / size_of::<u64>();
-    let t1_words = if (has_row_stats && est_rows <= 16_384) || total_file_bytes <= 512 * 1024 {
-        const SMALL_T1_WORDS: usize = 4_096;
-        planned_words.min(SMALL_T1_WORDS)
+    let open_bytes = if (has_row_stats && est_rows <= 16_384) || total_file_bytes <= 512 * 1024 {
+        const SMALL_T1_BYTES: usize = 4_096 * size_of::<u64>();
+        phase_plan.worker_storage_bytes.min(SMALL_T1_BYTES)
     } else {
-        planned_words
+        phase_plan.worker_storage_bytes
     };
+    // Fit the shared geometry to the opening before any worker publishes its
+    // fanout, then admit the opening itself so no worker opens one-record blocks.
+    phase_plan.fit_open_bytes(desc, open_bytes);
+    let admitted = phase_plan.admit_open_bytes(desc, open_bytes).ok_or_else(|| {
+        DataFusionError::ResourcesExhausted(format!(
+            "no multi-record FrontLight T1 opening fits {open_bytes} bytes under {} partition bits",
+            phase_plan.common_pbits
+        ))
+    })?;
     Ok((
         phase_plan.t1_plan,
-        t1_words,
+        admitted / size_of::<u64>(),
         phase_plan.common_pbits,
     ))
 }
@@ -791,7 +937,11 @@ struct EngineCountLayout {
 }
 
 impl EngineCountLayout {
-    /// Builds and validates the engine record and [`FrontPlan`] descriptors for `spec`.
+    /// Builds and validates the engine record and [`FrontPlan`] descriptors for
+    /// `spec` with reference costs, so route-dependent fixtures decide
+    /// identically on every host (production layouts detect host costs
+    /// through [`Self::try_new_with_config`]); see
+    /// [`Self::with_reference_costs`].
     ///
     /// # Errors
     ///
@@ -803,6 +953,16 @@ impl EngineCountLayout {
         having: Option<DictHavingCountFloor>,
     ) -> DataFusionResult<Self> {
         Self::try_new_inner(spec, &spec.file_scan_config, top_k, having, None, false)
+            .map(Self::with_reference_costs)
+    }
+
+    /// Replaces the host-detected [`FrontPlan`] costs with
+    /// [`FrontCostFacts::reference`](crate::oracle::engine::front_light::FrontCostFacts::reference)
+    /// for host-independent route tests.
+    #[cfg(test)]
+    fn with_reference_costs(mut self) -> Self {
+        self.front_plan.cost = crate::oracle::engine::front_light::FrontCostFacts::reference();
+        self
     }
 
     /// Builds and validates descriptors using `filtered_config` and cooperative cancellation.
@@ -1323,121 +1483,78 @@ fn decode_fp_entry_for_arrow(
     crate::oracle::vortex_scan::expand_front_coded_values_for_arrow(arr, ctx)
 }
 
-/// Fast-path drain of precomputed fingerprints through one retained 4-word
-/// bypass [`T1Bypass4Writer`](crate::oracle::engine::t1::T1Bypass4Writer):
-/// the counter's live codes stream as one fixed-width
-/// [`append_run`](crate::oracle::engine::t1::T1Bypass4Writer::append_run),
-/// each valid code's `[fp_lo, fp_hi, count, rep]` record stored straight into
-/// its partition slot (no staging or sorting), adding the NULL rows of codes
-/// whose dictionary entry is NULL to `null_rows` as they are walked.
-///
-/// The walk follows the counter's density policy: a dense counter whose
-/// touched list covers at least a third of the domain walks every code in
-/// order (and may have stopped maintaining the list, see
-/// [`LocalCodeCounter::record_tile_front`]), a sparser dense counter walks
-/// the touched list, and a sparse counter walks its map. Every walked count
-/// is cleared, so a successful drain leaves the counter empty.
-///
-/// A failed drain is retryable: each code walked before the failure is
-/// either stored or added to `null_rows` exactly once, and the one record the
-/// writer refused gets its count back, so draining the counter again through
-/// a fresh writer emits every remaining record exactly once.
-///
-/// # Errors
-///
-/// Propagates cancellation, sink, and pool-exhaustion errors.
-#[inline]
-fn drain_fl_bypass4_fps(
-    fl_cc: &mut LocalCodeCounter,
-    mut writer: crate::oracle::engine::t1::T1Bypass4Writer<'_, '_>,
-    store: &mut crate::oracle::engine::block_store::BlockStore,
-    (part_id, binding, fps): (
-        u32,
-        &crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding,
-        &[[u64; 2]],
-    ),
-    cancel: Option<&CancellationToken>,
-    null_rows: &mut u64,
-) -> DataFusionResult<()> {
-    use crate::oracle::engine::key::CodeRepresentative;
-    use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
+impl FrontLightWorkerState<'_> {
+    /// Streams a poorly amortized claim's rows from `start_off` into `T1`
+    /// without counting: each run of equal valid codes in a tile becomes one
+    /// `[fp_lo, fp_hi, rows, rep]` record through [`FlDrainTarget::push_entry`],
+    /// which writes through the retained 4-word bypass writer and switches to
+    /// it mid-claim once `T1` enters bypass. Row- and dictionary-level NULL
+    /// rows are credited once: to the NULL total for compact records, else as
+    /// NULL engine rows. Returns `false` when a tile is not a `u32` code slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] when the dictionary was bound
+    /// without fingerprints (every single-key binding requests them),
+    /// [`DataFusionError::Execution`] for a code `>= dict_len`, and
+    /// propagates cancellation, tile decode, `T1` append, and NULL-row errors;
+    /// a failed claim fails the query and is never retried.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id_key` is not a member of `self.dict_cache` or the worker
+    /// has no first-key tile scratch. Callers reach this only through
+    /// [`Self::try_consume_single_dict_leaf`], after
+    /// [`Self::ensure_cached_dict_binding`] inserted `id_key` (the worker's
+    /// cache never evicts), and every worker is built with
+    /// one `multi_u32_scratch` tile per key, so index `0` always exists.
+    fn consume_single_direct_from(&mut self, id_key: DictIdentity, prep: &crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveAny, start_off: usize) -> DataFusionResult<bool> {
+        use crate::oracle::engine::front_light::for_each_code_run;
+        use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
 
-    if fl_cc.is_empty() {
-        return Ok(());
-    }
-    let mut record = |code: u32, count: u64| -> Option<DataFusionResult<[u64; 4]>> {
-        if !binding.is_valid(code) {
-            *null_rows = null_rows.saturating_add(count);
-            return None;
+        let part_id = self.register_or_get_tuple_part(&[id_key])?;
+        let (shared, cached) = (self.shared, &self.dict_cache[&id_key]);
+        let (dict_len, binding, dv) = (cached.dict_len, Arc::clone(&cached.binding), cached.dict_validity.clone());
+        let fps = binding.fingerprints_slice().ok_or_else(|| {
+            DataFusionError::Internal("direct single-key claim over a dictionary bound without fingerprints".to_owned())
+        })?;
+        let shape = fl_drain_shape(&shared.layout);
+        let (t1, store, lane, scratch) = (&mut self.t1, &mut self.store, &mut self.lane, &mut self.multi_u32_scratch[0]);
+        let mut target = Some(if shape.0 { t1.open_bypass_4w_or_general().map_or_else(FlDrainTarget::General, FlDrainTarget::Bypass4) } else { FlDrainTarget::General(t1) });
+        #[cfg(test)]
+        let mut obs = (0_usize, 0_usize, 0_usize);
+        let (mut nulls, mut valid, mut off) = (0_u64, 0_u64, start_off);
+        while off < prep.len() {
+            check_cw_cancel(shared.cancel.as_ref())?;
+            let end = (off + TILE_ROWS).min(prep.len());
+            let tile = prep.decode_tile(off..end, lane).map_err(df_vortex_err)?;
+            let Some((codes, validity)) = extract_u32_slice_opt(tile, scratch)? else { return Ok(false) };
+            let tile_nulls = for_each_code_run(codes, validity, fps, |code, rows| {
+                let Some(&fp) = fps.get(code as usize).filter(|_| (code as usize) < dict_len) else {
+                    return Err(DataFusionError::Execution(format!("dict code {code} exceeds dict_len {dict_len}")));
+                };
+                valid += rows;
+                if !dv.is_valid(code) || !binding.is_valid(code) {
+                    nulls += rows;
+                    return Ok(());
+                }
+                FlDrainTarget::push_entry(&mut target, &shared.layout, shape, (part_id, fp, code, rows), store, #[cfg(test)] &mut obs)
+            })?;
+            nulls += tile_nulls as u64;
+            off = end;
         }
-        let fp = fps[code as usize];
-        Some(Ok([fp[0], fp[1], count, CodeRepresentative::new(part_id, code).word()]))
-    };
-    let cancelled = |i: usize| {
-        (i > 0 && i.trailing_zeros() >= 10)
-            .then(|| check_cw_cancel(cancel).err())
-            .flatten()
-    };
-    let LocalCodeCounter { is_dense, dict_len, touched, sparse_counts, dense_counts, .. } = fl_cc;
-    let run = if !*is_dense {
-        let recs = sparse_counts.iter_mut().enumerate().filter_map(|(i, (&code, slot))| {
-            if let Some(err) = cancelled(i) {
-                return Some(Err(err));
-            }
-            let count = std::mem::take(slot);
-            if count == 0 { None } else { record(code, count) }
-        });
-        writer.append_run(recs, store)
-    } else if touched.len().saturating_mul(3) >= *dict_len {
-        let limit = (*dict_len).min(dense_counts.len());
-        let recs = (0_u32..).zip(&mut dense_counts[..limit]).filter_map(|(code, slot)| {
-            let at = code as usize;
-            if let Some(err) = cancelled(at) {
-                return Some(Err(err));
-            }
-            if at + 32 < fps.len() {
-                prefetch_slice_element(fps, at + 32);
-            }
-            let count = std::mem::take(slot);
-            if count == 0 { None } else { record(code, count) }
-        });
-        writer.append_run(recs, store)
-    } else {
-        let t_len = touched.len();
-        let recs = (0..t_len).filter_map(|i| {
-            if let Some(err) = cancelled(i) {
-                return Some(Err(err));
-            }
-            if i + 16 < t_len {
-                prefetch_slice_element(dense_counts, touched[i + 16] as usize);
-            }
-            if i + 32 < t_len && (touched[i + 32] as usize) < fps.len() {
-                prefetch_slice_element(fps, touched[i + 32] as usize);
-            }
-            let code = touched[i];
-            let count = std::mem::take(&mut dense_counts[code as usize]);
-            if count == 0 { None } else { record(code, count) }
-        });
-        writer.append_run(recs, store)
-    };
-    if let Err(err) = run {
-        if let Some([_, _, count, rep]) = writer.take_refused() {
-            let code = CodeRepresentative::from_word(rep).code();
-            if *is_dense {
-                dense_counts[code as usize] = count;
-            } else {
-                sparse_counts.insert(code, count);
-            }
+        drop(target);
+        #[cfg(test)]
+        {
+            let d = &mut self.direct_writes;
+            *d = (d.0 + obs.0, d.1 + obs.1, d.2 + obs.2);
         }
-        return Err(err);
+        if let Some(diag) = shared.work_diag.as_ref() {
+            diag.code_domain_rows.add(usize::try_from(valid).unwrap_or(usize::MAX));
+        }
+        self.push_all_null_rows(usize::try_from(nulls).unwrap_or(usize::MAX))?;
+        Ok(true)
     }
-    if *is_dense {
-        touched.clear();
-    } else {
-        sparse_counts.clear();
-    }
-    writer.finish();
-    Ok(())
 }
 
 /// Unwraps `vortex.shared` and full-length `vortex.slice` shells around a
@@ -1461,29 +1578,29 @@ fn unwrap_dict_values_shell(mut values: vortex::array::ArrayRef) -> vortex::arra
     }
 }
 
-/// Computes a pre-decode identity key `(tag, ptr, len)` for `values` **before**
-/// invoking [`resolve_dict_values_slice`] or [`PreparedDictBinding`] so warm
+/// Computes a pre-decode [`DictIdentity`] for `values` **before** invoking
+/// [`resolve_dict_values_slice`] or [`PreparedDictBinding`] so warm
 /// worker-local cache hits avoid validity-mask execution and cache lookups.
+/// The identity equals the resolved slice's
+/// [`DictValuesSlice::identity_key`] for retained, front-coded, and
+/// `VarBinView` dictionaries, including `VarBinView` validity and data
+/// buffers, so views-sharing dictionaries never alias.
 ///
-/// Callers storing an entry with tag `3` (raw unwrapped [`ArrayRef`]) MUST
-/// retain a clone of the unwrapped `values` inside the cache entry so its
-/// heap address cannot be reused while cached.
+/// Callers MUST retain a clone of the returned unwrapped `values` inside the
+/// cache entry so no identified address can be reused while cached.
 #[must_use]
-fn dict_values_identity_key(values: &vortex::array::ArrayRef) -> (vortex::array::ArrayRef, (u8, usize, usize)) {
+fn dict_values_identity_key(values: &vortex::array::ArrayRef) -> (vortex::array::ArrayRef, DictIdentity) {
     use crate::oracle::vortex_scan::extract_front_coded_fingerprints;
     use crate::storage::file_cache::extract_retained_flat_dict;
-    use vortex::array::arrays::VarBinView;
 
     let unwrapped = unwrap_dict_values_shell(values.clone());
     let key = if let Some(retained) = extract_retained_flat_dict(&unwrapped) {
         let f = retained.flat();
-        (0, std::ptr::from_ref(f) as usize, f.len())
+        DictIdentity::backing(0, std::ptr::from_ref(f) as usize, f.len())
     } else if let Some(entry) = extract_front_coded_fingerprints(&unwrapped) {
-        (2, Arc::as_ptr(&entry) as usize, entry.table.len())
-    } else if let Some(vbv) = unwrapped.as_opt::<VarBinView>() {
-        (1, vbv.views().as_ptr() as usize, vbv.len())
+        DictIdentity::backing(2, Arc::as_ptr(&entry) as usize, entry.table.len())
     } else {
-        (3, unwrapped.addr(), unwrapped.len())
+        DictIdentity::of_values(&unwrapped)
     };
     (unwrapped, key)
 }
@@ -2054,6 +2171,12 @@ mod scan_track2_tests {
         })
     }
 
+    /// A 200,000-entry front-coded dictionary fills the sparse derived cache on its first flush,
+    /// then resolves only unseen codes on later flushes, and releases the pool and slab depot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
     #[test]
     fn countwalk_large_sparse_dict_caches_across_flushes_and_releases_depot() {
         use crate::oracle::engine::block_store::BlockStore;
@@ -2072,27 +2195,23 @@ mod scan_track2_tests {
         let fps = vec![fp128_bytes(b"https://host.example/path"); dict_len].into_boxed_slice();
         let enc: Vec<&[u8]> = vec![b"\0https://host.example/path"; dict_len];
         let vals = VarBinViewArray::from_iter_bin(enc).into_array();
-        let fp_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(
-            DictFingerprintTable { fingerprints: fps, validity: None },
-            vals,
-        ));
+        let fp_entry = Arc::new(CachedFrontCodedFingerprintsEntry::new_for_test(DictFingerprintTable { fingerprints: fps, validity: None }, vals));
         let dict_slice = DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry));
-        let k = dict_slice.identity_key();
-        let id_key = (k.0, k.1, k.2, 0);
+        let id_key = dict_slice.identity_key();
         let mut entry = RetainedCountWalkDict {
             _source: VarBinViewArray::from_iter_str(["x"]).into_array(),
-            dict_slice, dict_len, is_sorted: false, has_newline: false, base_part_id: 0, flushes_done: 0,
+            dict_slice, dict_len, is_sorted: false, has_newline: false, base_part_id: 0, flushes_done: 0, drains_done: 0,
         };
         let mut w = CountWalkWorkerState {
             shared: &shared, t1, cw,
             store: BlockStore::new(1 << FRONT_LIGHT_PBITS, shared.layout.desc.words, FusedReservation::new("b", &pool)).expect("bs"),
-            lane: crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
+            lane: crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage::new(Some(FusedReservation::new("l", &pool))),
             ctx: shared.spec.vortex_source.vortex_session().create_execution_ctx(),
             derived_res: FusedReservation::new("d", &pool),
             derived_caches: DerivedDictCodeCache::new(&pool),
             seen_dicts: HashMap::from([(id_key, entry.clone())]),
             code_counter: LocalCodeCounter::new(), active_cw_dict_key: id_key,
-            decline_counts: CountWalkDeclineCounts::default(), local_parts: Vec::new(),
+            decline_counts: CountWalkDeclineCounts::default(), local_parts: Vec::new(), part_charge: RetainedPartCharge::new(&pool),
             null_group: NullGroupState::with_pool("null", &pool), scan_counts: WorkerScanCounts::default(),
             segments_scanned: 0, input_rows: 0, fc_scratch: None, live_scratch: Vec::new(),
             chunk_scratch: CountWalkChunkScratch::new(&pool), active_borrowed: None, miss_buf: Vec::new(),
@@ -2101,7 +2220,7 @@ mod scan_track2_tests {
         w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 2), (600, 3)], None, true).expect("c0");
         assert_eq!(fp_entry.resolve_block_calls(), 2, "oversized dict populates sparse cache on first flush");
         assert!(w.derived_caches.get(id_key, 10).is_some() && w.derived_caches.get(id_key, 600).is_some());
-        entry.flushes_done = 1;
+        entry.drains_done = 1;
         w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 2), (600, 3)], None, true).expect("c1");
         assert_eq!(fp_entry.resolve_block_calls(), 2, "repeated codes hit prepared cache without re-resolving");
         w.flush_borrowed_live_code_chunk(id_key, &entry, &[(10, 5), (1_200, 1)], None, true).expect("c2");
@@ -2209,253 +2328,63 @@ mod scan_front_words_tests {
     }
 }
 
+/// Claim-level FrontLight admission: every claim is admitted afresh to
+/// `FrontLight` or direct records, including `T1` entering bypass mid-claim.
 #[cfg(test)]
-mod front_light_direct_drain_tests {
-    use super::*;
-    use crate::oracle::engine::block_store::{BlockStore, SlabDepot};
-    use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys};
-    use crate::oracle::engine::owner::PartitionInput as _;
-    use crate::oracle::engine::t1::{T1, T1BypassPolicy, T1Plan};
-    use crate::oracle::engine::{RecordDesc, SlotKind};
-    use crate::oracle::vortex_scan::prepared_lanes::dict::{PreparedDictBinding, PreparedDictOptions};
-    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
-    use vortex::encodings::fastlanes::TileValidity;
+mod front_light_admission_tests {
+    use super::tests::fl_claims_fold;
+    use crate::oracle::engine::t1::T1Plan;
 
-    /// Builds a prepared binding over `n` URL entries, NULL where `null(i)`.
-    fn binding(n: usize, null: impl Fn(usize) -> bool) -> PreparedDictBinding {
-        let entries: Vec<Option<String>> = (0..n).map(|i| (!null(i)).then(|| format!("https://ex.test/p/{i}"))).collect();
-        let vals = VarBinViewArray::from_iter_nullable_str(entries.iter().map(Option::as_deref)).into_array();
-        let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
-        let opts = PreparedDictOptions::new(FingerprintKeys::process(), true, false, false);
-        PreparedDictBinding::from_values_array(&vals, opts, &mut ctx).expect("binding")
+    /// URL dictionary of `len` entries, the first `dup` shared with dictionary 0.
+    fn fl_url_dict(len: u32, dup: u32) -> Vec<String> {
+        (0..len).map(|i| if i < dup { format!("https://ex.test/p/{i}") } else { format!("https://ex.test/{len}/{i}") }).collect()
     }
 
-    /// Counts `codes` through the FrontLight counting path once per part in
-    /// `part_ids` and drains each count into one retained-writer `T1`,
-    /// returning NULL rows, sorted per-partition records, and whether the
-    /// drains flushed partition runs from an exhausted pool. With
-    /// `refuse_cap` (the pool's capacity), each part's drain first runs twice
-    /// against a fully reserved pool and must be refused, then retries.
-    fn drain(binding: &PreparedDictBinding, codes: &[u32], part_ids: &[u32], pool: &Arc<dyn MemoryPool>, refuse_cap: Option<usize>) -> (u64, Vec<Vec<[u64; 4]>>, bool) {
-        let fps = binding.fingerprints_slice().expect("fps");
-        let desc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::MinCode], Some(0), false).expect("4w");
-        let plan = T1Plan { pinned_partition_bits: Some(3), policy: T1BypassPolicy { declared_bypass: true, ..T1BypassPolicy::default() }, ..T1Plan::default() };
-        let (mut cc, mut res) = (LocalCodeCounter::new(), FusedReservation::new("lcc", pool));
-        let mut storage = vec![0_u64; (64 << 10) / 8];
-        let mut t1 = T1::try_open(&mut storage, &desc, plan).expect("t1");
-        let mut store = BlockStore::with_depot(8, 4, FusedReservation::new("bs", pool), Some(SlabDepot::new())).expect("bs");
-        let mut nulls = 0;
-        for &part_id in part_ids {
-            cc.reset_for_dict((0, 1, 0), fps.len(), &mut res).expect("reset");
-            for tile in codes.chunks(1_024) {
-                cc.record_tile_front(fps.len(), tile, TileValidity::AllValid).expect("tile");
-            }
-            if let Some(cap) = refuse_cap {
-                let mut hog = FusedReservation::new("hog", pool);
-                hog.sync_exact(cap - pool.reserved()).expect("hog");
-                for _ in 0..2 {
-                    let writer = t1.open_bypass_4w_or_general().ok().expect("4w writer");
-                    let refused = drain_fl_bypass4_fps(&mut cc, writer, &mut store, (part_id, binding, fps), None, &mut nulls);
-                    assert!(matches!(refused, Err(DataFusionError::ResourcesExhausted(_))), "{refused:?}");
-                }
-            }
-            let writer = t1.open_bypass_4w_or_general().ok().expect("4w writer");
-            drain_fl_bypass4_fps(&mut cc, writer, &mut store, (part_id, binding, fps), None, &mut nulls).expect("direct");
-            assert!(cc.is_empty() && cc.dense_counts.iter().all(|&c| c == 0), "drain leaves a clean reusable counter");
-        }
-        let flushed_runs = t1.flushes() > 0;
-        t1.finish(&mut store).expect("finish");
-        let parts = (0..8_u32).map(|p| {
-            let mut recs = Vec::new();
-            store.visit_partition(p, &mut |sl| { recs.extend_from_slice(sl.as_chunks::<4>().0); Ok(std::ops::ControlFlow::Continue(())) }).expect("visit");
-            recs.sort_unstable();
-            recs
-        }).collect();
-        (nulls, parts, flushed_runs)
+    /// A held `T1` sized to enter 4-word bypass mid-claim (`16,385` planned groups).
+    fn transition_plan() -> T1Plan {
+        T1Plan { groups: 16_385, width: 8, ..T1Plan::default() }
     }
 
-    /// Asserts the drained records hold exactly one `[fp, count, rep]` per
-    /// part and valid code, that equal fingerprints of different parts share
-    /// one `T1` partition, and that NULL entries only count NULL rows.
-    fn check(binding: &PreparedDictBinding, codes: &[u32], part_ids: &[u32], (nulls, parts, _): &(u64, Vec<Vec<[u64; 4]>>, bool)) {
-        let (mut want, mut want_nulls) = (std::collections::BTreeMap::new(), 0_u64);
-        for &part in part_ids {
-            for &code in codes {
-                if binding.is_valid(code) {
-                    *want.entry((part, code)).or_insert(0_u64) += 1;
-                } else {
-                    want_nulls += 1;
-                }
-            }
-        }
-        let (mut got, mut home) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
-        for (t1_part, recs) in parts.iter().enumerate() {
-            for &[fp_lo, fp_hi, count, rep] in recs {
-                let rep = CodeRepresentative::from_word(rep);
-                assert_eq!(binding.fingerprint(rep.code()), Some([fp_lo, fp_hi]));
-                assert!(got.insert((rep.part(), rep.code()), count).is_none(), "one record per part and code");
-                assert_eq!(*home.entry([fp_lo, fp_hi]).or_insert(t1_part), t1_part, "equal fingerprints share a partition");
-            }
-        }
-        assert_eq!((*nulls, got), (want_nulls, want));
-    }
-
-    /// A dense full-domain drain over two parts whose codes share
-    /// fingerprints counts NULL rows, stores one record per part and valid
-    /// code, and reaches the store as flushed partition runs.
+    /// A 1-row-per-code claim over a large dictionary streams straight into
+    /// `T1` (never binding `FrontLight`), switching from the held table to the
+    /// bypass writer mid-claim with exact counts, reps, and partitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
     #[test]
-    fn retained_fp_drain_counts_nulls_and_representatives() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
-        let binding = binding(6_000, |i| i % 7 == 3);
-        let codes: Vec<u32> = (0..6_000).chain((0..6_000).step_by(5)).collect();
-        let drained = drain(&binding, &codes, &[9, 10], &pool, None);
-        assert!(drained.2, "records must reach the store as flushed partition runs");
-        check(&binding, &codes, &[9, 10], &drained);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// A dense counter whose touched list stays under a third of the domain
-    /// drains through the list, and a counter over a domain past the dense
-    /// limit drains its sparse map, both with NULL entries.
-    #[test]
-    fn touched_and_sparse_drains_store_one_record_per_valid_code() {
-        use crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN;
-
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let touched = binding(6_000, |i| i % 7 == 3);
-        let few: Vec<u32> = (0..6_000).step_by(97).cycle().take(186).collect();
-        check(&touched, &few, &[3], &drain(&touched, &few, &[3], &pool, None));
-        let sparse = binding(PERCODE_CODE_DOMAIN + 9_000, |i| i % 11 == 4);
-        let spread: Vec<u32> = (0..u32::try_from(PERCODE_CODE_DOMAIN).expect("u32") + 9_000).step_by(13).chain([4, 15, 15]).collect();
-        check(&sparse, &spread, &[5, 6], &drain(&sparse, &spread, &[5, 6], &pool, None));
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// A drain whose pool flush is refused mid-walk keeps every unplaced
-    /// count, including the refused record's, so retrying through a fresh
-    /// writer after memory frees stores exactly one record per valid code
-    /// and counts every NULL row once, on dense and sparse counters, with no
-    /// reservation left behind.
-    #[test]
-    fn refused_fp_drain_retry_emits_every_record_exactly_once() {
-        use crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN;
-
-        let cap = 64 << 20;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
-        let dense = binding(6_000, |i| i % 7 == 3);
-        let codes: Vec<u32> = (0..6_000).chain((0..6_000).step_by(5)).collect();
-        check(&dense, &codes, &[9], &drain(&dense, &codes, &[9], &pool, Some(cap)));
-        let sparse = binding(PERCODE_CODE_DOMAIN + 9_000, |i| i % 11 == 4);
-        let spread: Vec<u32> = (0..u32::try_from(PERCODE_CODE_DOMAIN).expect("u32") + 9_000).step_by(13).chain([4, 15, 15]).collect();
-        check(&sparse, &spread, &[5], &drain(&sparse, &spread, &[5], &pool, Some(cap)));
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// FrontLight counting stops maintaining the touched list only for
-    /// all-valid tiles once the drain would walk the full domain; masked and
-    /// all-NULL tiles keep their handling, and out-of-range codes fail on
-    /// both paths.
-    #[test]
-    fn front_counting_skips_touched_list_only_for_full_domain_all_valid_tiles() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-        let (mut cc, mut res) = (LocalCodeCounter::new(), FusedReservation::new("lcc", &pool));
-        cc.reset_for_dict((0, 1, 0), 3_000, &mut res).expect("reset");
-        let first: Vec<u32> = (0..999).collect();
-        assert_eq!(cc.record_tile_front(3_000, &first, TileValidity::AllValid).expect("first"), (0, 999));
-        assert!(matches!(cc.record_tile_front(3_000, &[3_000], TileValidity::AllValid), Err(DataFusionError::Execution(_))));
-        cc.record_tile_front(3_000, &[999], TileValidity::AllValid).expect("threshold");
-        let full: Vec<u32> = (1_000..2_000).chain(0..10).collect();
-        assert_eq!(cc.record_tile_front(3_000, &full, TileValidity::AllValid).expect("full"), (0, 1_010));
-        assert_eq!(cc.touched.len(), 1_000, "full-domain walk needs no touched list");
-        assert!(matches!(cc.record_tile_front(3_000, &[3_000], TileValidity::AllValid), Err(DataFusionError::Execution(_))));
-        let mask = cc.record_tile_front(3_000, &[2_000, 2_001], TileValidity::Mask(&[true, false])).expect("mask");
-        assert_eq!((mask, cc.touched.len()), ((1, 1), 1_001), "masked tiles keep the touched list");
-        assert_eq!(cc.record_tile_front(3_000, &[5, 6], TileValidity::AllNull).expect("null"), (2, 0));
-        let want: Vec<u64> = (0..3_000).map(|c| match c { 0..10 => 2, 10..=2_000 => 1, _ => 0 }).collect();
-        assert_eq!(cc.dense_counts[..3_000], want[..]);
-        drop((cc, res));
-        assert_eq!(pool.reserved(), 0);
-    }
-}
-
-#[cfg(test)]
-mod front_light_mid_drain_tests {
-    use super::*;
-
-    /// A FrontLight drain whose general-mode `T1` enters 4-word bypass
-    /// mid-drain switches once to the retained bypass writer, stores exactly
-    /// the records a hosted reference `T1` produces per partition, flushes
-    /// partition runs from the exhausted pool, and settles every reservation.
-    #[test]
-    fn test_fl_mid_drain_transition_to_bypass_4w_preserves_records_and_settles_zero() {
-        use crate::oracle::engine::{block_store::{BlockStore, SlabDepot}, front_light::FrontLight, key::CodeRepresentative, owner::PartitionInput as _, t1::{T1, T1BypassPolicy, T1Plan}};
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
-        use arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-        use vortex::array::{IntoArray as _, arrays::{PrimitiveArray, VarBinViewArray}, validity::Validity};
-
-        let f = Arc::new(Field::new("k", DataType::Utf8, true));
-        let url = datafusion::execution::object_store::ObjectStoreUrl::parse("memory://t").expect("u");
-        let src = Arc::new(vortex_datafusion::VortexSource::new(datafusion_datasource::TableSchema::from(Arc::new(Schema::new(vec![Arc::clone(&f)]))), vortex::session::VortexSession::empty()));
-        let fsc = datafusion_datasource::file_scan_config::FileScanConfigBuilder::new(url, Arc::clone(&src) as Arc<_>).build();
-        let spec = Arc::new(FusedDictGroupSpec {
-            file_scan_config: fsc.clone(), vortex_source: src, source_scan_col: 0, source_field: f,
-            key_expr: None, key_output_type: DataType::Utf8, aggs: vec![DictGroupAggKind::CountStar],
-            output_schema: Arc::new(Schema::new(vec![Field::new("k", DataType::Utf8, true), Field::new("c", DataType::Int64, false)])),
-            output_mode: AggregateOutputMode::Final, has_filter: false,
+    fn test_fl_direct_claim_transitions_to_bypass_mid_claim() {
+        let claim = (0..8_192).chain(0..1_024).collect();
+        fl_claims_fold(64 << 20, &[fl_url_dict(32_768, 32_768)], &[(0, claim)], transition_plan(), |w| {
+            assert!(w.front.bound_counted_rows_mut().is_none(), "low-reuse claim never binds FrontLight");
+            assert!(w.t1.is_bypass_4w_eligible() && w.t1.flushes() > 0);
+            let (general, bypass, transitions) = w.direct_writes;
+            assert!(general > 0, "held table takes the first direct records");
+            assert_eq!(transitions, 1, "exactly one switch to the bypass writer");
+            assert!(bypass > 0, "retained bypass writer takes the rest");
+            assert_eq!(general + bypass, 9_216, "one record per run of the claim");
         });
-        let lay = Arc::new(EngineCountLayout::try_new_with_config(&spec, &fsc, None, None, None).expect("lay"));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let t1_plan = T1Plan { groups: 16_385, width: 8, pinned_partition_bits: Some(FRONT_LIGHT_PBITS), policy: T1BypassPolicy::default(), ..T1Plan::default() };
-        let shared = Arc::new(FrontLightScanShared {
-            scheduler: Arc::new(MorselScheduler::new(&fsc, 1)), scan_pool: Arc::new(SharedFileScanPool::empty()),
-            parallel_row_range: false, vortex_source: Arc::clone(&spec.vortex_source), file_scan_config: fsc,
-            key_scan_cols: vec![0], key_fields: vec![Arc::clone(&spec.source_field)], layout: Arc::clone(&lay),
-            object_store: Arc::new(object_store::memory::InMemory::new()), cancel: None, work_diag: None, substrate: None,
-            pool: Arc::clone(&pool), next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(0)), allow_fp_only: false,
-            t1_plan, pbits: FRONT_LIGHT_PBITS, t1_words: 16_384, front_words: 1_024,
-            slab_depot: SlabDepot::new(), worker_barrier: None, active_workers: None,
+    }
+
+    /// Consecutive claims over the dictionary bound in `FrontLight` are each
+    /// re-admitted: a low-reuse claim between two high-reuse ones streams
+    /// direct (the bound part counts only the high-reuse rows), low-reuse
+    /// direct claims on other dictionaries interleave, and a dictionary
+    /// duplicating front fingerprints merges into
+    /// one group at the minimum rep, all with exact counts and partitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
+    #[test]
+    fn test_fl_same_dictionary_front_then_direct_claims_merge_exactly() {
+        let dicts = [fl_url_dict(1_024, 1_024), fl_url_dict(32_768, 0), fl_url_dict(1_024, 64), fl_url_dict(8_192, 0)];
+        let spread = |n: u32, m: u32| (0..n).map(|i| (i * 7) % m).collect::<Vec<_>>();
+        let claims = [(0, spread(2_048, 1_024)), (1, (0..100).collect()), (0, (0..100).collect()), (2, (0..10).chain(60..70).collect()), (3, spread(2_048, 8_192)), (0, spread(2_048, 1_024))];
+        let (groups, _) = fl_claims_fold(64 << 20, &dicts, &claims, T1Plan::default(), |w| {
+            let bound = w.front.bound_counted_rows_mut().copied();
+            assert_eq!(bound, Some(4_096), "only the two high-reuse claims count in FrontLight");
         });
-        let (mut t1_buf, mut ref_buf, mut fl_buf) = (vec![0_u64; 16_384], vec![0_u64; 16_384], vec![0_u64; 1_024]);
-        let mut w = FrontLightWorkerState {
-            shared: &shared, t1: T1::try_open(&mut t1_buf, &lay.desc, t1_plan).expect("t1"),
-            front: FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
-            store: BlockStore::with_depot(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool), Some(Arc::clone(&shared.slab_depot))).expect("bs"),
-            lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
-            ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
-            dict_cache: HashMap::new(), tuple_part_cache: HashMap::new(), local_parts: Vec::new(),
-            fl_code_counter: LocalCodeCounter::new(), fl_counter_res: FusedReservation::new("c", &pool),
-            local_fp_fold: LocalFrontLightFpFold::new(), active_front_id_key: None, fc_scratch: None,
-            scan_counts: WorkerScanCounts::default(), segments_scanned: 0, input_rows: 0, null_rows: 0,
-            multi_u32_scratch: vec![[0_u32; 1_024]], multi_mask_scratch: vec![[false; 1_024]],
-        };
-        let mut st_ref = BlockStore::new(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("r", &pool)).expect("rs");
-        let mut t1_ref = T1::try_open(&mut ref_buf, &lay.desc, T1Plan { policy: T1BypassPolicy { hosted: true, ..T1BypassPolicy::default() }, ..t1_plan }).expect("ref");
-        assert!(!w.t1.is_bypass() && !w.t1.is_bypass_4w_eligible());
-        let dict: Vec<String> = (0..8_192).map(|i| format!("https://ex.test/p/{i}")).collect();
-        let vals = VarBinViewArray::from_iter_str(dict.iter().map(String::as_str)).into_array();
-        let ca = PrimitiveArray::from_iter((0..8_192_u32).chain(0..1_024_u32)).into_array();
-        assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));
-        let mut obs = (0_usize, 0_usize, 0_usize);
-        w.drain_local_code_counter_inner(&mut obs).expect("drain");
-        assert!(obs.2 == 1 && obs.0 > 0 && obs.1 > obs.0 && obs.0 + obs.1 == 8_192 && w.t1.is_bypass_4w_eligible() && w.t1.flushes() > 0);
-        let binding = &w.dict_cache.values().next().expect("d").binding;
-        for c in 0..8_192_u32 {
-            let fp = binding.fingerprint(c).expect("fp");
-            t1_ref.push(&[fp[0], fp[1], if c < 1_024 { 2 } else { 1 }, CodeRepresentative::new(0, c).word()], &mut st_ref).expect("rp");
-        }
-        let mut st = w.store;
-        w.t1.finish(&mut st).expect("fin");
-        t1_ref.finish(&mut st_ref).expect("rfin");
-        assert_eq!(st.total_records(), 8_192);
-        let sorted = |s: &BlockStore, p| { let mut v = Vec::new(); s.visit_partition(p, &mut |sl| { v.extend_from_slice(sl.as_chunks::<4>().0); Ok(std::ops::ControlFlow::Continue(())) }).expect("vp"); v.sort_unstable(); v };
-        for p in 0..u32::try_from(FRONT_LIGHT_PARTS).expect("u32") {
-            assert_eq!(sorted(&st, p), sorted(&st_ref, p));
-        }
-        w.local_fp_fold.release();
-        let _ = w.fl_counter_res.sync_exact(0);
-        drop((st, st_ref, w.lane, w.fl_counter_res, w.dict_cache, shared));
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!(groups, 1_024 + 100 + 6 + 2_048, "dictionary 2 adds codes 64..70 only");
     }
 }

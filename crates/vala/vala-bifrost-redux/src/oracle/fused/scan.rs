@@ -37,6 +37,7 @@ use super::spec::FusedScalarSpec;
 use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, slice_validity, unwrap_prim_extension, unwrap_shared,
 };
+use crate::oracle::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Minimum governed scratch reservation floor (`4 KiB`) so every active scalar
 /// execution retains a nonzero query memory charge even when no integer
@@ -1303,7 +1304,7 @@ fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
             let end = (row + FL_CHUNK_SIZE).min(len);
             let tile = prepared
                 .decode_tile(row..end, tile_ctx.scratch)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                .map_err(df_vortex_err)?;
             update_tile_signed(tile_ctx.acc.states_mut(), agg_indices, tile);
             if let Some(diag) = tile_ctx.work_diag {
                 diag.prepared_tiles_consumed.add(1);
@@ -1359,7 +1360,7 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
             let end = (row + FL_CHUNK_SIZE).min(len);
             let tile = prepared
                 .decode_tile(row..end, tile_ctx.scratch)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                .map_err(df_vortex_err)?;
             update_tile_unsigned(tile_ctx.acc.states_mut(), agg_indices, tile);
             if let Some(diag) = tile_ctx.work_diag {
                 diag.prepared_tiles_consumed.add(1);

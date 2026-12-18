@@ -279,25 +279,25 @@ impl<T: Pass1ScalarKey> Pass1TopKFloor<T> {
     }
 }
 
-/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// Number of 8-byte raw keys per governed [`RegionDepot`]-backed Pass-1 scatter
 /// block when `num_partitions <= 128` (`4_096 * 8 = 32 KiB`, exact
 /// [`RegionDepot`] power-of-two class, capping active tail residency at `4 MiB`
 /// per worker).
 const PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS: usize = 4_096;
 
-/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// Number of 8-byte raw keys per governed [`RegionDepot`]-backed Pass-1 scatter
 /// block when `128 < num_partitions <= 512` (`2_048 * 8 = 16 KiB`, exact
 /// [`RegionDepot`] power-of-two class, capping active tail residency at `8 MiB`
 /// per worker).
 const PASS1_SCATTER_BLOCK_ELEMS_MEDIUM_PARTS: usize = 2_048;
 
-/// Number of 8-byte raw keys per [`oracle_region_depot`]-backed Pass-1 scatter
+/// Number of 8-byte raw keys per governed [`RegionDepot`]-backed Pass-1 scatter
 /// block when `num_partitions > 512` (`1_024 * 8 = 8 KiB`, exact
 /// [`RegionDepot`] power-of-two class, capping active tail residency at `16 MiB`
 /// per worker at 2,048 partitions).
 const PASS1_SCATTER_BLOCK_ELEMS_LARGE_PARTS: usize = 1_024;
 
-/// Selects the power-of-two [`oracle_region_depot`] block length (in `u64`
+/// Selects the power-of-two governed [`RegionDepot`] block length (in `u64`
 /// elements) for [`Pass1PrimScatter`] from `num_partitions`.
 ///
 /// Every returned element count maps to an exact power-of-two [`RegionDepot`]
@@ -330,7 +330,7 @@ struct Pass1BlockSpan {
 /// Worker-owned reservation-backed slab pool subdivided into `block_elems`
 /// partition blocks for [`Pass1PrimScatter`].
 ///
-/// Slabs are leased from [`oracle_region_depot`] via
+/// Slabs are leased from the query pool's governed [`RegionDepot`] via
 /// [`RegionDepot::try_take_initialized_u64_bounded`] with progressive sizing
 /// (`4 -> 8 -> 16 -> ...` blocks up to `1 MiB` per slab) so small scans keep
 /// capacity proportional to touched partitions while large scans amortize
@@ -347,21 +347,25 @@ struct Pass1SlabPool {
     active_cap_words: usize,
     /// Sum of `slab.capacity()` (in `u64` elements) across [`Self::slabs`].
     total_slab_cap: usize,
+    /// Governed depot slabs are leased from and parked back into.
+    region: Arc<RegionDepot>,
 }
 
 impl Pass1SlabPool {
     /// Maximum target byte size (`1 MiB`) for a single Pass-1 scatter slab.
     const MAX_SLAB_BYTES: usize = 1 << 20;
 
-    /// Creates an empty slab pool subdividing into `block_elems`-word blocks.
+    /// Creates an empty slab pool subdividing into `block_elems`-word blocks
+    /// leased from `region`.
     #[inline]
-    fn new(block_elems: usize) -> Self {
+    fn new(block_elems: usize, region: Arc<RegionDepot>) -> Self {
         Self {
             slabs: Vec::new(),
             block_elems,
             cursor_words: 0,
             active_cap_words: 0,
             total_slab_cap: 0,
+            region,
         }
     }
 
@@ -420,11 +424,12 @@ impl Pass1SlabPool {
 }
 
 impl Drop for Pass1SlabPool {
-    /// Returns all worker-owned slabs back to [`oracle_region_depot`] via a
-    /// single batched [`RegionDepot::put_initialized_u64s`] call on drop.
+    /// Returns all worker-owned slabs back to the governed [`RegionDepot`]
+    /// via a single batched [`RegionDepot::put_initialized_u64s`] call on drop.
     fn drop(&mut self) {
         if !self.slabs.is_empty() {
-            oracle_region_depot().put_initialized_u64s(std::mem::take(&mut self.slabs));
+            self.region
+                .put_initialized_u64s(std::mem::take(&mut self.slabs));
         }
     }
 }
@@ -461,7 +466,9 @@ impl Pass1PrimShard {
     /// Returns the number of non-empty block spans currently held by this shard.
     #[inline]
     fn non_empty_block_count(&self) -> usize {
-        self.full.len().saturating_add(usize::from(self.cur_len > 0))
+        self.full
+            .len()
+            .saturating_add(usize::from(self.cur_len > 0))
     }
 
     /// Returns total scattered key count across [`Self::full`] and the active tail.
@@ -525,12 +532,13 @@ struct Pass1PrimScatter<T: Pass1ScalarKey> {
     floor: Pass1TopKFloor<T>,
     /// `true` if this worker observed at least one SQL `NULL` scalar key.
     has_null: bool,
-    /// Query memory-pool reservation governing [`Self::shards`], [`Self::slabs`],
-    /// and [`Self::floor`]. Declared BEFORE [`Self::slabs`] so on early drop
-    /// pool charges settle strictly before slabs return to `oracle_region_depot`.
-    reservation: FusedReservation,
-    /// Worker-owned reservation-backed slabs subdivided into [`Self::block_elems`] blocks.
+    /// Worker-owned reservation-backed slabs subdivided into [`Self::block_elems`]
+    /// blocks. Declared BEFORE [`Self::reservation`] so on early drop slabs
+    /// park in the governed `RegionDepot` strictly before their charge releases.
     slabs: Pass1SlabPool,
+    /// Query memory-pool reservation governing [`Self::shards`], [`Self::slabs`],
+    /// and [`Self::floor`].
+    reservation: FusedReservation,
 }
 
 impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
@@ -563,7 +571,7 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
             floor: Pass1TopKFloor::new(retention_bound, order),
             has_null: false,
             reservation,
-            slabs: Pass1SlabPool::new(block_elems),
+            slabs: Pass1SlabPool::new(block_elems, RegionDepot::governing(pool)),
         })
     }
 
@@ -670,7 +678,7 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
 
     /// Ensures [`Self::slabs`] has a free `block_elems` block (pre-admitting
     /// any new worker slab and spine growth before leasing from
-    /// [`oracle_region_depot`]), retires `shards[part]`'s filled block span,
+    /// the governed [`RegionDepot`]), retires `shards[part]`'s filled block span,
     /// assigns a fresh subdivided block, pushes `raw`, and reconciles live bytes.
     ///
     /// # Errors
@@ -735,7 +743,9 @@ impl<T: Pass1ScalarKey> Pass1PrimScatter<T> {
                     Err(err) => return Err(err),
                 }
             };
-            let slab = oracle_region_depot()
+            let slab = self
+                .slabs
+                .region
                 .try_take_initialized_u64_bounded(admitted_elems.0, admitted_elems.1)?;
             Some(slab)
         } else {

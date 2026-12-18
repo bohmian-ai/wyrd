@@ -642,156 +642,73 @@ async fn write_subdivision_fixture(
     schema
 }
 
-/// Verifies real [`FusedDistinctRidersExec`] reaches bounded replay and
-/// subdivision when groups exceed initial owner capacity.
+/// Verifies real [`FusedDistinctRidersExec`] recovers through bounded insert
+/// failures and subdivision when groups exceed owner table capacity.
+///
+/// Only the owner table consumer is capped, so every owner gets the same
+/// small table on every run regardless of how the 2 workers interleave.
 ///
 /// # Panics
 ///
 /// Panics if subdivision is never triggered, counts diverge, or memory leaks.
-/// Executes one tight-pool attempt at `limit`, returning `Some(true)` if
-/// subdivision ran and succeeded, `Some(false)` if it succeeded without
-/// subdivision, or `None` on pool exhaustion.
-async fn run_subdivision_budget_limit(
-    store: &Arc<dyn ObjectStore>,
-    session: &VortexSession,
-    schema: &SchemaRef,
-    sql: &str,
-    expected: &TypedResultSet,
-    limit: usize,
-) -> Option<bool> {
-    let tight = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        limit,
-    ))));
-    let t_ctx = register_mem_table(
-        Arc::clone(store),
-        session,
-        Arc::clone(schema),
-        "memory://sub/",
-        2,
-        Arc::clone(&tight) as Arc<dyn MemoryPool>,
-    );
-    let plan = fuse_vortex_plans(
-        t_ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan"),
-    );
-    let exec = find_distinct_exec_node(&plan).expect("FusedDistinctRidersExec");
-    bind_plan_attempt_context(
-        plan.as_ref(),
-        None,
-        Some(Arc::clone(&tight) as Arc<dyn MemoryPool>),
-    );
-    let mut hit = None;
-    if let Ok(batches) = collect(plan, t_ctx.task_ctx()).await {
-        assert_eq!(
-            &collect_typed_results(&batches[0].schema(), &batches, false),
-            expected
-        );
-        let m = exec
-            .downcast_ref::<FusedDistinctRidersExec>()
-            .expect("distinct")
-            .distinct_metrics();
-        hit = Some(m.bounded_insert_failures > 0 && m.subdivision_retries > 0);
-    }
-    assert!(tight.peak_reserved() <= limit);
-    assert_eq!(tight.reserved(), 0);
-    hit
-}
-
-/// Sweeps bounded tight pool limits (with fine refinement around the
-/// exhaustion/no-subdivision boundary) and asserts at least one succeeds after
-/// positive `bounded_insert_failures` and `subdivision_retries`.
-async fn assert_subdivision_budget_sweep(
-    store: &Arc<dyn ObjectStore>,
-    session: &VortexSession,
-    schema: &SchemaRef,
-    sql: &str,
-    expected: &TypedResultSet,
-    peak: usize,
-) {
-    let mut saw_subdivision = false;
-    let mut last_err_limit = None;
-    let mut first_ok_limit = None;
-    for pct in (15_usize..=96).step_by(3) {
-        let limit = (peak * pct) / 100;
-        match run_subdivision_budget_limit(store, session, schema, sql, expected, limit).await {
-            Some(true) => saw_subdivision = true,
-            Some(false) if first_ok_limit.is_none() => first_ok_limit = Some(limit),
-            Some(false) => {}
-            None => last_err_limit = Some(limit),
-        }
-    }
-    if !saw_subdivision {
-        let lo = last_err_limit.unwrap_or((peak * 15) / 100);
-        let hi = first_ok_limit.unwrap_or((peak * 96) / 100);
-        let step = ((hi.saturating_sub(lo)) / 16).max(4096);
-        let mut limit = lo;
-        while limit <= hi {
-            if matches!(
-                run_subdivision_budget_limit(store, session, schema, sql, expected, limit).await,
-                Some(true)
-            ) {
-                saw_subdivision = true;
-                break;
-            }
-            limit = limit.saturating_add(step);
-        }
-    }
-    assert!(
-        saw_subdivision,
-        "tight sweep must hit bounded_insert_failures > 0 && subdivision_retries > 0 (peak={peak})"
-    );
-}
-
 pub(super) async fn run_bounded_owner_recovers_from_underestimated_groups() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let session =
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let schema = write_subdivision_fixture(&store, &session).await;
     let sql = "SELECT g, COUNT(DISTINCT d) AS dc, SUM(r) AS sr FROM t GROUP BY g";
-    let wide = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 << 20,
-    ))));
-    let wide_pool: Arc<dyn MemoryPool> = Arc::clone(&wide) as Arc<dyn MemoryPool>;
-    let w_ctx = register_mem_table(
+    let owner_cap = 4 << 10;
+    let tracker = Arc::new(
+        PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(64 << 20)))
+            .with_consumer_cap("DistinctR1PairTable", owner_cap),
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::clone(&tracker) as Arc<dyn MemoryPool>;
+    let ctx = register_mem_table(
         Arc::clone(&store),
         &session,
         Arc::clone(&schema),
         "memory://sub/",
         2,
-        Arc::clone(&wide_pool),
+        Arc::clone(&pool),
     );
-    let base = w_ctx
+    let base = ctx
         .sql(sql)
         .await
         .expect("sql")
         .create_physical_plan()
         .await
         .expect("plan");
-    let fused = fuse_vortex_plans(
-        w_ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan"),
-    );
     let expected = collect_typed_results(
         &base.schema(),
-        &collect(base, w_ctx.task_ctx()).await.expect("base"),
+        &collect(base, ctx.task_ctx()).await.expect("base"),
         false,
     );
+    let plan = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let plan = fuse_vortex_plans(plan);
+    let exec = find_distinct_exec_node(&plan).expect("FusedDistinctRidersExec");
+    bind_plan_attempt_context(plan.as_ref(), None, Some(Arc::clone(&pool)));
+    let batches = collect(plan, ctx.task_ctx())
+        .await
+        .expect("capped owner run");
     assert_eq!(
-        collect_bound_plan_typed(&fused, &w_ctx, &wide_pool).await,
+        collect_typed_results(&batches[0].schema(), &batches, false),
         expected
     );
-    let peak = wide.peak_reserved();
-    assert_subdivision_budget_sweep(&store, &session, &schema, sql, &expected, peak).await;
+    let m = exec
+        .downcast_ref::<FusedDistinctRidersExec>()
+        .expect("distinct")
+        .distinct_metrics();
+    assert!(
+        m.bounded_insert_failures > 0 && m.subdivision_retries > 0,
+        "capped owner table must force bounded replay and subdivision: {m:?}"
+    );
+    assert_eq!(pool.reserved(), 0);
 }
 
 /// Builds a Vortex `StructArray` backed by a real front-coded dictionary
@@ -941,7 +858,8 @@ async fn assert_warm_worker_repeat_probes(
     );
     drop(pos_scope);
 
-    let warm_base = pool.reserved();
+    // Warm spans register parts: only the registry's exact charge may grow.
+    let warm_base = pool.reserved() - worker.text_reserved();
     let scope = WorkerAllocScope::enter().await;
     for _ in 0..4 {
         worker
@@ -966,8 +884,7 @@ async fn assert_warm_worker_repeat_probes(
         0,
         "warm production worker probes must perform 0 dictionary string decodes"
     );
-    assert_eq!(pool.reserved(), warm_base);
-
+    assert_eq!(pool.reserved() - worker.text_reserved(), warm_base);
     let done = worker.finish().expect("finish");
     let (out, out_res) =
         execute_engine_merge(layout, vec![done], 1, Arc::clone(pool), cancel, None)
@@ -1463,9 +1380,9 @@ fn step4_distinct_common_pbits_and_multirecord_blocks() {
     };
     let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 << 20));
-    let (pbits, t1_bytes) =
-        super::super::ingest::plan_t1_budget(&layout, 1_000_000, 5_000_000, 4, &pool)
-            .expect("budget");
+    let phase = super::super::ingest::plan_t1_budget(&layout, 1_000_000, 5_000_000, 4, &pool)
+        .expect("budget");
+    let (pbits, t1_bytes) = (phase.common_pbits, phase.worker_storage_bytes);
     assert!(
         t1_bytes > (256 << 10),
         "expected multi-block T1, got {t1_bytes}"
@@ -1478,21 +1395,13 @@ fn step4_distinct_common_pbits_and_multirecord_blocks() {
         0,
         1_000_000,
         4,
-        (pbits, t1_bytes),
+        phase,
         &pool,
         cancel.clone(),
     )
     .expect("w0");
-    let w1 = EngineIngestWorker::try_new_with_budget(
-        layout,
-        1,
-        1_000_000,
-        4,
-        (pbits, t1_bytes),
-        &pool,
-        cancel,
-    )
-    .expect("w1");
+    let w1 = EngineIngestWorker::try_new_with_budget(layout, 1, 1_000_000, 4, phase, &pool, cancel)
+        .expect("w1");
     drop((w0, w1));
     assert_eq!(pool.reserved(), 0);
 }
@@ -1613,5 +1522,144 @@ fn dict_task_queue_reservation_refuses_before_growth() {
     assert_eq!(tasks.capacity(), cap_before);
     drop(tasks);
     drop(res);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Three distinct arguments with an all-NULL middle argument and a floating
+/// `SUM` rider: the rider folds only through tag zero, so the duplicated
+/// third-argument identity never re-folds `1e308` into an overflow, and the
+/// fused result matches DataFusion exactly.
+///
+/// # Panics
+///
+/// Panics if planning or execution fails, results diverge, or reservations leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn null_middle_distinct_tag_keeps_float_sum_exact() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("a", DataType::Int64, true),
+        Field::new("b", DataType::Int64, true),
+        Field::new("c", DataType::Int64, true),
+        Field::new("x", DataType::Float64, true),
+    ]));
+    let rb = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1, 1])),
+            Arc::new(Int64Array::from(vec![1, 1, 2])),
+            Arc::new(Int64Array::from(vec![None::<i64>; 3])),
+            Arc::new(Int64Array::from(vec![7, 8, 7])),
+            Arc::new(Float64Array::from(vec![1e308, -1e308, 1e308])),
+        ],
+    )
+    .expect("rb");
+    write_vortex_batch_to_store(&store, &session, "tbl/n.vortex", &rb).await;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let ctx = register_mem_table(
+        store,
+        &session,
+        schema,
+        "memory://null-tag/",
+        1,
+        Arc::clone(&pool),
+    );
+    let sql = "SELECT g, COUNT(DISTINCT a) AS da, COUNT(DISTINCT b) AS db, \
+               COUNT(DISTINCT c) AS dc, SUM(x) AS sx FROM t GROUP BY g";
+    assert_fused_sql_parity(&ctx, sql, "FusedDistinctRidersExec", &pool).await;
+    let batches = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .collect()
+        .await
+        .expect("collect");
+    let sx = batches[0]
+        .column(4)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("f64");
+    assert_eq!(sx.value(0), 1e308);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// An empty filtered partition beside a populated sibling emits Partial
+/// list/accumulator state, so `Final` merges `COUNT(DISTINCT)` and `AVG`
+/// exactly as unfused DataFusion does.
+///
+/// # Panics
+///
+/// Panics if planning or execution fails, results diverge, or reservations leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_partial_partition_merges_through_final() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int64, false),
+        Field::new("u", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+        Field::new("keep", DataType::Int64, false),
+    ]));
+    for f in 0..2_i64 {
+        let g: Vec<i64> = (0..64).map(|i| i % 4).collect();
+        let u: Vec<i64> = (0..64).map(|i| i % 9).collect();
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(g)),
+                Arc::new(Int64Array::from(u)),
+                Arc::new(Int64Array::from((0..64).collect::<Vec<i64>>())),
+                Arc::new(Int64Array::from(vec![1 - f; 64])),
+            ],
+        )
+        .expect("rb");
+        write_vortex_batch_to_store(&store, &session, &format!("tbl/p{f}.vortex"), &rb).await;
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+    let ctx = register_mem_table(
+        store,
+        &session,
+        Arc::clone(&schema),
+        "memory://empty-pf/",
+        2,
+        Arc::clone(&pool),
+    );
+    let sql = "SELECT g, COUNT(DISTINCT u) AS du, AVG(v) AS av, COUNT(*) AS c \
+               FROM t WHERE keep = 1 GROUP BY g";
+    let base = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let base_schema = base.schema();
+    let expected = collect(base, ctx.task_ctx()).await.expect("base");
+    let raw = ctx
+        .sql(sql)
+        .await
+        .expect("sql")
+        .create_physical_plan()
+        .await
+        .expect("plan");
+    let fused = super::fuse_partial_worker_stages(raw);
+    assert!(super::plan_contains_fused_distinct_mode(
+        &fused,
+        AggregateOutputMode::Partial
+    ));
+    let got = collect(fused, ctx.task_ctx())
+        .await
+        .expect("fused Partial->Final");
+    assert_eq!(
+        collect_typed_results(&base_schema, &got, false),
+        collect_typed_results(&base_schema, &expected, false)
+    );
+    assert_eq!(
+        collect_typed_results(&base_schema, &got, false).rows.len(),
+        4
+    );
     assert_eq!(pool.reserved(), 0);
 }

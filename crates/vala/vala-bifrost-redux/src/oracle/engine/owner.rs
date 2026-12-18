@@ -802,26 +802,24 @@ impl OwnerExec<'_> {
         self.direct_obs = (0, 0);
 
         let hot_bytes = self.region.layout().round2_hot_bytes();
-        let r2_state = if self.colocation.is_colocated() {
-            let slices = self.region.split_active_round1(0);
-            self.header.write_to(slices.result);
-            if !slices.marker.is_empty() {
-                slices.marker[0] = 0;
-            }
-            slices.dense.fill(0);
+        let colocated = self.colocation.is_colocated();
+        let slices = if colocated {
+            self.region.split_active_round1(0)
+        } else {
+            self.region.split()
+        };
+        self.header.write_to(slices.result);
+        if !slices.marker.is_empty() {
+            slices.marker[0] = 0;
+        }
+        slices.dense.fill(0);
+        self.round2_t1 = if colocated {
             None
         } else {
-            let slices = self.region.split();
-            self.header.write_to(slices.result);
-            if !slices.marker.is_empty() {
-                slices.marker[0] = 0;
-            }
-            slices.dense.fill(0);
             let state = open_round2_t1(slices.round2, plan, hot_bytes)?;
             self.round2_pbits = state.geo.pbits;
             Some(state)
         };
-        self.round2_t1 = r2_state;
 
         let pair_desc = &plan.fold.record;
         for i in 0..=up_to_idx {
@@ -867,13 +865,8 @@ impl OwnerExec<'_> {
             self.direct_obs.0,
             self.direct_obs.1,
         );
-        let cap = match table_cap_for(state.groups, fit) {
-            Ok(c) => c,
-            Err(e) => {
-                self.last_failure = Some(OwnerFailureKind::TableSaturated);
-                return Err(e);
-            }
-        };
+        let cap = table_cap_for(state.groups, fit)
+            .inspect_err(|_| self.last_failure = Some(OwnerFailureKind::TableSaturated))?;
 
         let final_result = matches!(target, Round1Target::FinalResult);
         let (filled, observed_n, table_len, cands) =
@@ -948,7 +941,7 @@ impl OwnerExec<'_> {
         let room = if final_result { room } else { 0 };
         let dirty_prefix = need_words.min(self.table_dirty_words);
         self.table_dirty_words = self.table_dirty_words.max(need_words + room);
-        self.region.clear_table_sentinels(desc, dirty_prefix);
+        self.region.clear_dirty_table(desc, dirty_prefix);
         let slices = self.region.split_round1_with_scratch(need_words, room);
         let (table, spare) = slices.table.split_at_mut(need_words);
         let pure_dedup = self.dense.is_none()
@@ -997,13 +990,8 @@ impl OwnerExec<'_> {
         }
         let table_bytes = self.region.layout().table_bytes();
         let fit = floor_pow2(table_bytes.saturating_sub(TABLE_HDR_BYTES) / 16);
-        let cap = match table_cap_for(state.groups, fit) {
-            Ok(c) => c,
-            Err(e) => {
-                self.last_failure = Some(OwnerFailureKind::TableSaturated);
-                return Err(e);
-            }
-        };
+        let cap = table_cap_for(state.groups, fit)
+            .inspect_err(|_| self.last_failure = Some(OwnerFailureKind::TableSaturated))?;
         let used_bits = state.used_bits(plan.pbits);
         let full_at = fill_threshold(cap);
         let (filled, observed_n, outcome) =
@@ -1702,19 +1690,14 @@ impl OwnerExec<'_> {
         let rec_bytes = acc_desc.bytes();
         let table_bytes = self.region.layout().table_bytes();
         let fit = floor_pow2(table_bytes.saturating_sub(TABLE_HDR_BYTES) / rec_bytes.max(1));
-        let cap = match table_cap_for(state.groups, fit) {
-            Ok(c) => c,
-            Err(e) => {
-                self.last_failure = Some(OwnerFailureKind::TableSaturated);
-                return Err(e);
-            }
-        };
+        let cap = table_cap_for(state.groups, fit)
+            .inspect_err(|_| self.last_failure = Some(OwnerFailureKind::TableSaturated))?;
         let full_at = fill_threshold(cap);
         let used_bits = state.used_bits(r2_pbits);
         let need_words = cap * rw;
         let dirty_prefix = need_words.min(self.table_dirty_words);
         self.table_dirty_words = self.table_dirty_words.max(need_words);
-        self.region.clear_table_sentinels(acc_desc, dirty_prefix);
+        self.region.clear_dirty_table(acc_desc, dirty_prefix);
         let (filled, observed_n, live) = {
             let slices = self.region.split();
             let table = &mut slices.table[..need_words];

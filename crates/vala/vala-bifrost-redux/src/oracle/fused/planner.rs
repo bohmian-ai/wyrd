@@ -2111,9 +2111,11 @@ fn try_fuse_ordered_top_k_scan(
     //   already read by the pushed filter predicate), or
     // - a numeric/temporal leading sort key with proven exact sort-key bounds
     //   making the scan bound-prunable (ZoneWalk / exact per-granule or per-file
-    //   min/max statistics).
-    // Narrow queries without deferred payload or proven pruning bounds stay on
-    // DataFusion's vectorized `SortExec(fetch=K)`.
+    //   min/max statistics), or
+    // - a key-only order over one bare string/binary column (Q25), which emits
+    //   straight from Phase 1 and ranks dictionary entries instead of rows.
+    // Narrow queries without any of these proofs stay on DataFusion's
+    // vectorized `SortExec(fetch=K)`.
     let leading_dt = leaf
         .raw_schema
         .field(
@@ -2150,7 +2152,10 @@ fn try_fuse_ordered_top_k_scan(
             &leaf.raw_schema,
             &raw_lex_ordering[0],
         );
-        if !has_deferred_payload && !has_numeric_advantage {
+        if !has_deferred_payload
+            && !has_numeric_advantage
+            && !is_key_only_string_top_k(&raw_out_indices, &raw_lex_ordering, &leaf.raw_schema)
+        {
             return None;
         }
     }

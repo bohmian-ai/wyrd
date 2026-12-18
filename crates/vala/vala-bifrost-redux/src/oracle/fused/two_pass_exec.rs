@@ -108,7 +108,7 @@ use super::memory::{
 use super::merge::{RiderKind, RiderState};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
-use crate::oracle::memory::{RegionDepot, oracle_region_depot};
+use crate::oracle::memory::RegionDepot;
 use crate::oracle::profile::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
     GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
@@ -120,6 +120,7 @@ use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
     unwrap_shared,
 };
+use crate::oracle::vortex_scan::prepared_lanes::df_vortex_err;
 use crate::storage::file_cache::extract_retained_flat_dict;
 
 /// Metric name recording Pass-1 projected column count (always `1` because

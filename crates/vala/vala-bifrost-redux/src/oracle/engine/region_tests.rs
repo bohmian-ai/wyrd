@@ -745,6 +745,10 @@ fn tight_pool_refusals_restore_exact_reservations() {
 /// Repeatedly reusing a poisoned region for a small, a large, and a small
 /// count Top-K partition (so candidate ids land where later tables lie) must
 /// emit the identical Top-K exactly once, in rank order, every round.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn reused_poisoned_region_emits_identical_ordered_topk() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
@@ -789,10 +793,46 @@ fn reused_poisoned_region_emits_identical_ordered_topk() {
         assert!(c.scratch_inits > 0 && c.reopen_grows == 0, "round {round}");
         if round > 0 {
             assert_eq!(c.scratch_inits, prev.scratch_inits, "round {round}");
-            assert!(c.sentinel_clears > prev.sentinel_clears, "round {round}");
+            assert!(c.dirty_clears > prev.dirty_clears, "round {round}");
         }
         prev = c;
     }
     drop(reusable);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Clearing a dirtied table prefix zeroes every prefix word for records of at
+/// most 16 words, clears only each slot's sentinel for wider records (keeping
+/// their payload words), honors a prefix ending mid-record, leaves words past
+/// the prefix untouched, and reuses one workspace across record widths.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn dirty_table_clear_vacates_prefix_across_record_widths() {
+    /// Nonzero fill for every table word before clearing, so any word the
+    /// clear zeroes or leaves untouched is distinguishable from a live one.
+    const POISON: u64 = 0x5A5A_5A5A_5A5A_5A5A;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let plan = count_topk_plan(4);
+    let mut region =
+        OwnerRegion::try_open(TrackedReservation::new("clear", &pool), 64 << 10, &plan)
+            .expect("open");
+    for kw in [1, 7, 15, 16, 23] {
+        let desc = RecordDesc::try_new(kw, kw, &[SlotKind::Count], Some(0), false).expect("desc");
+        let (rw, sentinel) = (desc.words(), desc.sentinel());
+        for dirty in [6 * rw, 6 * rw + rw / 2] {
+            region.split_active_round1(dirty + rw).table[..dirty + rw].fill(POISON);
+            region.clear_dirty_table(&desc, dirty);
+            let table = &region.split_active_round1(dirty + rw).table[..dirty + rw];
+            for (i, &w) in table.iter().enumerate() {
+                let cleared = i < dirty && (rw <= 16 || i % rw == sentinel);
+                let want = if cleared { 0 } else { POISON };
+                assert_eq!(w, want, "rw={rw} dirty={dirty} word {i}");
+            }
+        }
+    }
+    drop(region);
     assert_eq!(pool.reserved(), 0);
 }

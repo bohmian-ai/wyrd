@@ -49,6 +49,9 @@ pub struct DistinctMetricsSnapshot {
     pub resplit_triggered: u64,
     /// Number of bounded region-growth retries executed during two-round owner merge.
     pub region_growth_retries: u64,
+    /// Widest pair record, in `u64` words, any ingest worker of the
+    /// execution emitted.
+    pub pair_record_words: u64,
 }
 
 /// Atomic telemetry collector shared across workers and merge owners of one
@@ -73,6 +76,7 @@ pub(crate) struct DistinctExecutionMetrics {
     group_routed: AtomicU64,
     resplit_triggered: AtomicU64,
     region_growth_retries: AtomicU64,
+    pair_record_words: AtomicU64,
 }
 
 /// Converts `usize` to `u64`, saturating at `u64::MAX`.
@@ -101,6 +105,13 @@ impl DistinctExecutionMetrics {
             .fetch_add(to_u64(emitted_pairs), Ordering::Relaxed);
         self.rider_contributions
             .fetch_add(to_u64(rider_contributions), Ordering::Relaxed);
+    }
+
+    /// Records the pair record width, in `u64` words, one ingest worker
+    /// executed with; the snapshot keeps the widest.
+    pub(crate) fn record_pair_record_words(&self, words: usize) {
+        self.pair_record_words
+            .fetch_max(to_u64(words), Ordering::Relaxed);
     }
 
     /// Records scheduled owner-partition volume (`rows` and admitted `bytes`).
@@ -181,6 +192,7 @@ impl DistinctExecutionMetrics {
             group_routed: self.group_routed.load(Ordering::Relaxed),
             resplit_triggered: self.resplit_triggered.load(Ordering::Relaxed),
             region_growth_retries: self.region_growth_retries.load(Ordering::Relaxed),
+            pair_record_words: self.pair_record_words.load(Ordering::Relaxed),
         }
     }
 }

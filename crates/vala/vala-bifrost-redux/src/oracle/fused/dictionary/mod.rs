@@ -33,7 +33,7 @@ use vortex_datafusion::VortexScanBatch;
 
 use self::countwalk::{CodeCountsView, DictGroupAccumulator, DictValuesSlice};
 use crate::oracle::vortex_engine::vector::{peel_chunked_and_slice, slice_validity, unwrap_shared};
-use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
+use crate::oracle::vortex_scan::prepared_lanes::{TILE_ROWS, df_vortex_err};
 use crate::storage::file_cache::extract_retained_flat_dict;
 
 /// Default non-width floor reported by [`CodeTileScratch::default`] (`4 KiB`).
@@ -383,9 +383,7 @@ fn count_prepared_dict_codes(
             while off < len {
                 check_cancelled(cancel)?;
                 let end = (off + TILE_ROWS).min(len);
-                let tile = prep
-                    .decode_tile(off..end, buf)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let tile = prep.decode_tile(off..end, buf).map_err(df_vortex_err)?;
                 counter.consume_tile(tile, |v| Ok(u32::from(v)))?;
                 off = end;
             }
@@ -405,9 +403,7 @@ fn count_prepared_dict_codes(
             while off < len {
                 check_cancelled(cancel)?;
                 let end = (off + TILE_ROWS).min(len);
-                let tile = prep
-                    .decode_tile(off..end, buf)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let tile = prep.decode_tile(off..end, buf).map_err(df_vortex_err)?;
                 counter.consume_tile(tile, |v| Ok(u32::from(v)))?;
                 off = end;
             }
@@ -427,9 +423,7 @@ fn count_prepared_dict_codes(
             while off < len {
                 check_cancelled(cancel)?;
                 let end = (off + TILE_ROWS).min(len);
-                let tile = prep
-                    .decode_tile(off..end, buf)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let tile = prep.decode_tile(off..end, buf).map_err(df_vortex_err)?;
                 counter.consume_tile(tile, Ok)?;
                 off = end;
             }
@@ -449,9 +443,7 @@ fn count_prepared_dict_codes(
             while off < len {
                 check_cancelled(cancel)?;
                 let end = (off + TILE_ROWS).min(len);
-                let tile = prep
-                    .decode_tile(off..end, buf)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let tile = prep.decode_tile(off..end, buf).map_err(df_vortex_err)?;
                 counter.consume_tile(tile, |v| {
                     u32::try_from(v).map_err(|_| {
                         DataFusionError::Execution(format!("u64 dictionary code {v} overflows u32"))

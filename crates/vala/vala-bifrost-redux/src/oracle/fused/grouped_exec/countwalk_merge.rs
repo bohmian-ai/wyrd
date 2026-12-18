@@ -506,82 +506,120 @@ impl<T> MergeWorkerOut<T> {
     }
 }
 
-/// Resolves group key bytes (applying `key_expr` / `PrefixDelimPattern`) and
-/// optional `MIN`/`MAX` payload bytes for one [`CountWalkCandidateRow`].
+/// Copies `orig` into an owned payload after admitting its bytes on `res`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `res` refuses the copy.
+fn admitted_copy(orig: &[u8], res: &mut FusedReservation) -> DataFusionResult<Vec<u8>> {
+    res.try_grow(orig.len())?;
+    Ok(orig.to_vec())
+}
+
+/// Resolves the group key bytes (applying `key_expr` / `PrefixDelimPattern`) of
+/// one [`CountWalkCandidateRow`], admitting the owned copy on `res` before it is
+/// made. A key that resolves to no bytes marks the row `NULL`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Internal`] for a non-`NULL` row without a
+/// representative, or propagates part resolution, expression, and pool refusal.
+fn resolve_countwalk_row_key(
+    row: &mut CountWalkCandidateRow,
+    shared: &CountWalkMergeShared,
+    cmp_scratch: &mut RepCompareScratch,
+    res: &mut FusedReservation,
+) -> DataFusionResult<()> {
+    if row.is_null || row.resolved_key.is_some() {
+        return Ok(());
+    }
+    let Some(rep) = row.min_rep else {
+        return Err(DataFusionError::Internal(
+            "missing representative for non-null CountWalk group".to_owned(),
+        ));
+    };
+    let null_source = |res: &mut FusedReservation| {
+        shared.layout.null_source_bytes.as_deref().map(|b| admitted_copy(b, res)).transpose()
+    };
+    let key_bytes = if rep == crate::oracle::engine::key::CodeRepresentative::new(u32::MAX, 0) {
+        null_source(res)?
+    } else if let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)? {
+        if let Some(pattern) = shared.layout.native_prefix_pattern {
+            let prefix = crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes(orig, pattern, true).0;
+            Some(admitted_copy(prefix, res)?)
+        } else if let Some(expr) = shared.spec.key_expr.as_ref() {
+            let col = build_engine_key_col_from_fn(
+                1,
+                shared.spec.source_field.data_type(),
+                orig.len(),
+                |_| Some(orig),
+            )?;
+            let out = eval_expr_on_arrow_array(&col, &shared.spec.source_field, expr)?;
+            arrow_bytes_at(&out, 0)?.map(|b| admitted_copy(b, res)).transpose()?
+        } else {
+            Some(admitted_copy(orig, res)?)
+        }
+    } else {
+        null_source(res)?
+    };
+    if let Some(bytes) = key_bytes {
+        row.resolved_key = Some(bytes);
+        if let Some(diag) = shared.work_diag.as_ref() {
+            diag.deferred_materializations.add(1);
+        }
+    } else {
+        row.is_null = true;
+    }
+    Ok(())
+}
+
+/// Resolves and admits on `res` the group key and the `MIN`/`MAX` rider payloads
+/// of one [`CountWalkCandidateRow`]; riders are only resolved for rows that are
+/// emitted, never for cutoff-tie candidates that may lose.
+///
+/// # Errors
+///
+/// Propagates [`resolve_countwalk_row_key`] errors, part resolution errors, and
+/// pool refusal of a rider copy.
 fn resolve_countwalk_row_bytes(
     row: &mut CountWalkCandidateRow,
     shared: &CountWalkMergeShared,
     cmp_scratch: &mut RepCompareScratch,
+    res: &mut FusedReservation,
 ) -> DataFusionResult<()> {
-    if !row.is_null && row.resolved_key.is_none() {
-        let Some(rep) = row.min_rep else {
-            return Err(DataFusionError::Internal(
-                "missing representative for non-null CountWalk group".to_owned(),
-            ));
-        };
-        let key_bytes = if rep == crate::oracle::engine::key::CodeRepresentative::new(u32::MAX, 0) {
-            shared.layout.null_source_bytes.clone()
-        } else if let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)? {
-            if let Some(pattern) = shared.layout.native_prefix_pattern {
-                Some(
-                    crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes(
-                        orig, pattern, true,
-                    )
-                    .0
-                    .to_vec(),
-                )
-            } else if let Some(expr) = shared.spec.key_expr.as_ref() {
-                let col = build_engine_key_col_from_fn(
-                    1,
-                    shared.spec.source_field.data_type(),
-                    orig.len(),
-                    |_| Some(orig),
-                )?;
-                let out = eval_expr_on_arrow_array(&col, &shared.spec.source_field, expr)?;
-                arrow_bytes_at(&out, 0)?.map(<[u8]>::to_vec)
-            } else {
-                Some(orig.to_vec())
-            }
-        } else {
-            shared.layout.null_source_bytes.clone()
-        };
-        if let Some(bytes) = key_bytes {
-            row.resolved_key = Some(bytes);
-            if let Some(diag) = shared.work_diag.as_ref() {
-                diag.deferred_materializations.add(1);
-            }
-        } else {
-            row.is_null = true;
-        }
-    }
+    resolve_countwalk_row_key(row, shared, cmp_scratch, res)?;
+    let unbound = crate::oracle::engine::key::CodeRepresentative::new(u32::MAX, 0);
+    let has = |pred: fn(&DictGroupAggKind) -> bool| shared.spec.aggs.iter().any(pred);
     if row.resolved_min.is_none()
         && let Some(rep) = row.min_rep
-        && rep != crate::oracle::engine::key::CodeRepresentative::new(u32::MAX, 0)
-        && shared
-            .spec
-            .aggs
-            .iter()
-            .any(|a| matches!(a, DictGroupAggKind::MinSameCol { .. }))
+        && rep != unbound
+        && has(|a| matches!(a, DictGroupAggKind::MinSameCol { .. }))
         && let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)?
     {
-        row.resolved_min = Some(orig.to_vec());
+        row.resolved_min = Some(admitted_copy(orig, res)?);
     }
     if row.resolved_max.is_none()
         && let Some(rep) = row.max_rep
-        && rep != crate::oracle::engine::key::CodeRepresentative::new(u32::MAX, 0)
-        && shared
-            .spec
-            .aggs
-            .iter()
-            .any(|a| matches!(a, DictGroupAggKind::MaxSameCol { .. }))
+        && rep != unbound
+        && has(|a| matches!(a, DictGroupAggKind::MaxSameCol { .. }))
         && let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)?
     {
-        row.resolved_max = Some(orig.to_vec());
+        row.resolved_max = Some(admitted_copy(orig, res)?);
     }
     Ok(())
 }
 
 /// Builds one [`RecordBatch`] from `rows` charged onto `out_res`.
+///
+/// Every resolved key and `MIN`/`MAX` payload is admitted as it is copied, and the
+/// column build is admitted for those payloads twice (the resolved copies stay live
+/// while the columns copy them) plus the fixed-width columns. The resolved copies
+/// are released once the batch exists, leaving `out_res` at the batch's size.
+///
+/// # Errors
+///
+/// Propagates row resolution, column construction, and pool refusal; a refusal
+/// leaves already-resolved rows resolved and charged, so a retry resumes.
 fn build_countwalk_output_batch(
     rows: &mut [CountWalkCandidateRow],
     shared: &CountWalkMergeShared,
@@ -593,17 +631,16 @@ fn build_countwalk_output_batch(
             &shared.spec.output_schema,
         )));
     }
-    let mut key_payload = 0_usize;
+    let (mut key_payload, mut payload) = (0_usize, 0_usize);
     for r in rows.iter_mut() {
-        resolve_countwalk_row_bytes(r, shared, cmp_scratch)?;
-        if !r.is_null {
-            key_payload =
-                key_payload.saturating_add(r.resolved_key.as_deref().map_or(0, <[u8]>::len));
-        }
+        resolve_countwalk_row_bytes(r, shared, cmp_scratch, out_res)?;
+        let key = if r.is_null { 0 } else { r.resolved_key.as_deref().map_or(0, <[u8]>::len) };
+        let riders = [&r.resolved_min, &r.resolved_max].iter().map(|b| b.as_deref().map_or(0, <[u8]>::len)).sum::<usize>();
+        key_payload = key_payload.saturating_add(key);
+        payload = payload.saturating_add(key).saturating_add(riders);
     }
-    let est_bytes = key_payload
-        .saturating_add(rows.len().saturating_mul(shared.spec.aggs.len() * 8 + 16));
-    out_res.sync(est_bytes)?;
+    let fixed = rows.len().saturating_mul(shared.spec.aggs.len() * 8 + 16);
+    out_res.sync(payload.saturating_mul(2).saturating_add(fixed))?;
 
     let key_col =
         build_engine_key_col_from_fn(rows.len(), &shared.spec.key_output_type, key_payload, |i| {
@@ -617,6 +654,9 @@ fn build_countwalk_output_batch(
     }
 
     let batch = RecordBatch::try_new(Arc::clone(&shared.spec.output_schema), cols)?;
+    for r in rows.iter_mut() {
+        (r.resolved_key, r.resolved_min, r.resolved_max) = (None, None, None);
+    }
     out_res.sync_exact(batch.get_array_memory_size())?;
     Ok(batch)
 }
@@ -1116,18 +1156,18 @@ fn reduce_and_emit_countwalk_top_k(
             && let Some(tie_order) = tk.key_tie_break
         {
             for r in &mut candidates.rows[tie_start..tie_end] {
-                resolve_countwalk_row_bytes(r, shared, &mut cmp_scratch)?;
+                resolve_countwalk_row_key(r, shared, &mut cmp_scratch, &mut out_res)?;
             }
-            candidates.rows[tie_start..tie_end].sort_by(|a, b| cmp_cw_key_tie(a, b, tie_order));
+            candidates.rows[tie_start..tie_end].sort_unstable_by(|a, b| cmp_cw_key_tie(a, b, tie_order));
         }
         candidates.rows.truncate(tk.limit);
     }
 
     if let Some(tie_order) = tk.key_tie_break {
         for r in &mut candidates.rows {
-            resolve_countwalk_row_bytes(r, shared, &mut cmp_scratch)?;
+            resolve_countwalk_row_key(r, shared, &mut cmp_scratch, &mut out_res)?;
         }
-        candidates.rows.sort_by(|a, b| {
+        candidates.rows.sort_unstable_by(|a, b| {
             sort_val(b)
                 .cmp(&sort_val(a))
                 .then_with(|| cmp_cw_key_tie(a, b, tie_order))
@@ -1234,12 +1274,15 @@ fn finalize_countwalk_outputs(
     }
     let total_rows: usize = merged.batches.iter().map(RecordBatch::num_rows).sum();
     if total_rows <= 8_192 {
+        // The concatenated copy coexists with its inputs: admit it (bounded by the
+        // inputs' footprint) before allocating, then settle on its actual size.
+        let input_bytes = merged.batches.iter().map(RecordBatch::get_array_memory_size).fold(0, usize::saturating_add);
+        let mut out_res = FusedReservation::new("FusedDictGroupExec[cw_out]", pool);
+        out_res.sync(input_bytes)?;
         let out_batch = arrow::compute::concat_batches(&ctx.spec.output_schema, &merged.batches)
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-        let bytes = out_batch.get_array_memory_size();
         drop(merged);
-        let mut out_res = FusedReservation::new("FusedDictGroupExec[cw_out]", pool);
-        out_res.sync(bytes)?;
+        out_res.sync_exact(out_batch.get_array_memory_size())?;
         return Ok(RetainedBatches::from_parts(vec![out_batch], vec![out_res]));
     }
     Ok(RetainedBatches::from_parts(merged.batches, merged.batch_res))
@@ -1360,17 +1403,9 @@ async fn execute_countwalk_group(
             Arc::clone(&shared_scan),
         ));
     }
-    let (stores, all_parts, merged_null) =
-        join_countwalk_scan_workers(scan_join, &scan_cancel, worker_count, pool).await?;
+    let (stores, parts_by_id, part_charges, merged_null) =
+        join_countwalk_scan_workers(scan_join, &scan_cancel, worker_count, &next_part_id, pool).await?;
     drop(shared_scan);
-
-    let total_parts = usize::try_from(next_part_id.load(Ordering::Relaxed)).unwrap_or(0);
-    let mut parts_by_id: Vec<Option<RetainedPartSource>> = (0..total_parts).map(|_| None).collect();
-    for (part_id, src) in all_parts {
-        if let Some(slot) = parts_by_id.get_mut(part_id as usize) {
-            *slot = Some(src);
-        }
-    }
 
     let mut floor_res = FusedReservation::new("FusedDictGroupExec[cw_floor]", pool);
     let global_floor = if let Some(tk) = ctx.top_k {
@@ -1402,23 +1437,33 @@ async fn execute_countwalk_group(
         &merge_shared,
         pool,
     )?;
-    drop((merge_shared, floor_res));
+    drop((merge_shared, floor_res, part_charges));
     Ok(result)
 }
 
-/// Joins spawned [`CountWalk`] scan workers and merges their `(store, parts, null_group)`.
+/// Joins spawned [`CountWalk`] scan workers and merges their `(store, parts, null_group)`
+/// into the stores, one admitted by-id part index (shared by `NULL` representative
+/// resolution and merge), the charges the caller holds while the index lives, and the
+/// merged `NULL` group.
+///
+/// # Errors
+///
+/// Propagates cancellation, worker or join errors, and pool refusal of the part index
+/// or `NULL` representative comparison.
 async fn join_countwalk_scan_workers(
     mut scan_join: JoinSet<DataFusionResult<CountWalkWorkerOutput>>,
     exec_cancel: &CancellationToken,
     worker_count: usize,
+    next_part_id: &std::sync::atomic::AtomicU32,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) -> DataFusionResult<(
     Vec<crate::oracle::engine::block_store::BlockStore>,
-    Vec<(u32, RetainedPartSource)>,
+    Vec<Option<RetainedPartSource>>,
+    Vec<FusedReservation>,
     NullGroupState,
 )> {
     let mut stores = Vec::with_capacity(worker_count);
-    let mut all_parts = Vec::new();
+    let mut all_parts = Vec::with_capacity(worker_count);
     let mut null_groups = Vec::new();
     let mut declines = crate::oracle::engine::countwalk::CountWalkDeclineCounts::default();
     while let Some(joined) = tokio::select! {
@@ -1445,7 +1490,7 @@ async fn join_countwalk_scan_workers(
             }
         };
         stores.push(out.store);
-        all_parts.extend(out.parts);
+        all_parts.push(out.parts);
         null_groups.push(out.null_group);
         declines.merge_from(&out.decline_counts);
     }
@@ -1458,32 +1503,14 @@ async fn join_countwalk_scan_workers(
         );
     }
 
-    let mut max_id = 0_usize;
-    for (pid, _) in &all_parts {
-        max_id = max_id.max(*pid as usize + 1);
-    }
-    let mut parts_by_id: Vec<Option<RetainedPartSource>> = (0..max_id).map(|_| None).collect();
+    let total_parts = usize::try_from(next_part_id.load(Ordering::Relaxed)).unwrap_or(0);
+    let (parts_by_id, part_charges) = pack_parts_table(total_parts, all_parts, pool, Some)?;
     let mut merged_null = NullGroupState::default();
     let mut cmp_scratch = RepCompareScratch::new("FusedDictGroupExec[cw_join_null_cmp]", pool);
     for ng in &null_groups {
-        if ng.count_star > 0 && (ng.min_rep.is_some() || ng.max_rep.is_some()) {
-            for (pid, src) in &all_parts {
-                if let Some(slot) = parts_by_id.get_mut(*pid as usize)
-                    && slot.is_none()
-                {
-                    *slot = Some(match src {
-                        RetainedPartSource::Dict(d) => RetainedPartSource::Dict(d.clone()),
-                        RetainedPartSource::Arrow(a) => RetainedPartSource::Arrow(Arc::clone(a)),
-                    });
-                }
-            }
-            break;
-        }
-    }
-    for ng in &null_groups {
         merged_null.merge_from(ng, &parts_by_id, &mut cmp_scratch)?;
     }
-    Ok((stores, all_parts, merged_null))
+    Ok((stores, parts_by_id, part_charges, merged_null))
 }
 
 /// Joins parallel [`CountWalk`] merge workers across `0..64` partitions.
@@ -1664,6 +1691,46 @@ mod fl_cw_tests {
         assert_eq!(tight_pool.reserved(), 0);
         drop((gf, floor_res));
         assert_eq!(ok_pool.reserved(), 0);
+    }
+
+    /// Output construction admits each resolved key copy, then the column build for the
+    /// resolved payloads twice, before allocating: a pool short of that peak refuses
+    /// with the copy kept resolved and charged for a retry, and a sufficient pool
+    /// settles on the batch size with the resolved copies released.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an admission outcome, charge, or output value differs.
+    #[test]
+    fn countwalk_output_batch_admits_resolved_payloads_before_building() {
+        use crate::oracle::engine::key::CodeRepresentative;
+        let key = "k".repeat(100_000);
+        let col: arrow::array::ArrayRef = Arc::new(arrow::array::StringArray::from(vec![key.as_str()]));
+        for (limit, admitted) in [(150_000, false), (1 << 20, true)] {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            let base = Arc::into_inner(make_cw_shared(Arc::clone(&pool), CancellationToken::new(), None)).expect("unique");
+            let shared = CountWalkMergeShared { parts_by_id: vec![Some(RetainedPartSource::Arrow(Arc::clone(&col)))], ..base };
+            let mut rows = vec![CountWalkCandidateRow {
+                is_null: false, count_star: 1, count_nonnull: 1, len_sum: 0, len_min: 0, len_max: 0,
+                min_rep: Some(CodeRepresentative::new(0, 0)), max_rep: None,
+                resolved_key: None, resolved_min: None, resolved_max: None,
+            }];
+            let mut cmp = RepCompareScratch::new("cmp", &pool);
+            let mut res = FusedReservation::new("out", &pool);
+            let built = build_countwalk_output_batch(&mut rows, &shared, &mut cmp, &mut res);
+            if admitted {
+                let batch = built.expect("admitted");
+                assert_eq!(res.reserved(), batch.get_array_memory_size());
+                assert!(rows[0].resolved_key.is_none(), "resolved copy released");
+                let keys = batch.column(0).as_any().downcast_ref::<arrow::array::StringArray>().expect("utf8");
+                assert_eq!(keys.value(0), key);
+            } else {
+                assert!(matches!(built, Err(DataFusionError::ResourcesExhausted(_))));
+                assert_eq!((res.reserved(), rows[0].resolved_key.as_ref().map(Vec::len)), (100_000, Some(100_000)));
+            }
+            drop((rows, res, cmp, shared));
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 
     #[test]
@@ -1959,79 +2026,25 @@ mod fl_cw_tests {
         assert_eq!(pool.reserved(), 0);
     }
 
+    /// Two qualifying claims over one 64-entry dictionary both route to
+    /// `FrontLight`, accumulate in the same bound part over one cached
+    /// fingerprint binding, and drain from `FrontLight` before `T1` into
+    /// exactly one group per code with exact counts, reps, and partitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
     #[test]
-    fn test_b3_front_light_predecode_cache_and_deferred_fp_local_counter() {
-        use crate::oracle::engine::t1::{T1, T1Plan};
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
-        use vortex::array::IntoArray as _;
-        use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
-        use vortex::array::validity::Validity;
-
-        let dict_vals: Vec<String> = (0..4_096).map(|i| format!("v-{i}")).collect();
-        let vals = VarBinViewArray::from_iter_str(dict_vals.iter().map(String::as_str)).into_array();
-        let c1 = PrimitiveArray::from_iter([1_u32, 2, 1]).into_array();
-        let c2 = PrimitiveArray::from_iter([2_u32, 3]).into_array();
-        let spec = test_dict_group_spec();
-        let lay = Arc::new(EngineCountLayout::try_new(&spec, None, None).expect("lay"));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let shared = Arc::new(FrontLightScanShared {
-            scheduler: Arc::new(MorselScheduler::new(&spec.file_scan_config, 1)),
-            scan_pool: Arc::new(SharedFileScanPool::empty()),
-            parallel_row_range: false,
-            vortex_source: Arc::clone(&spec.vortex_source),
-            file_scan_config: spec.file_scan_config.clone(),
-            key_scan_cols: vec![0],
-            key_fields: vec![Arc::clone(&spec.source_field)],
-            layout: Arc::clone(&lay),
-            object_store: Arc::new(object_store::memory::InMemory::new()),
-            cancel: None,
-            work_diag: None,
-            substrate: None,
-            pool: Arc::clone(&pool),
-            next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            allow_fp_only: false,
-            t1_plan: T1Plan::default(),
-            pbits: FRONT_LIGHT_PBITS,
-            t1_words: 4_096,
-            front_words: 1_024,
-            slab_depot: crate::oracle::engine::block_store::SlabDepot::new(),
-            worker_barrier: None,
-            active_workers: None,
+    fn test_b3_front_light_two_claims_reuse_fingerprints_and_drain_exactly() {
+        let dict: Vec<String> = (0..64).map(|i| format!("v-{i}")).collect();
+        let claims = [(0, (0..256).map(|i| (i * 7) % 64).collect()), (0, (0..256).map(|i| i % 16).collect())];
+        let (groups, records) = super::tests::fl_claims_fold(16 << 20, &[dict], &claims, crate::oracle::engine::t1::T1Plan::default(), |w| {
+            assert_eq!(w.front.bound_counted_rows_mut().copied(), Some(512), "both claims count in FrontLight");
+            assert_eq!(w.direct_writes, (0, 0, 0), "neither claim streams direct");
+            assert_eq!(w.dict_cache.len(), 1, "one binding serves both claims");
+            assert!(w.dict_cache.values().all(|c| c.binding.fingerprints_slice().is_some()));
         });
-        let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
-        let mut w = FrontLightWorkerState {
-            shared: &shared,
-            t1: T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1"),
-            front: crate::oracle::engine::front_light::FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
-            store: crate::oracle::engine::block_store::BlockStore::new(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool)).expect("bs"),
-            lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
-            ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
-            dict_cache: HashMap::new(),
-            tuple_part_cache: HashMap::new(),
-            local_parts: Vec::new(),
-            fl_code_counter: LocalCodeCounter::new(),
-            fl_counter_res: FusedReservation::new("c", &pool),
-            local_fp_fold: LocalFrontLightFpFold::new(),
-            active_front_id_key: None,
-            fc_scratch: None,
-            scan_counts: WorkerScanCounts::default(),
-            segments_scanned: 0,
-            input_rows: 0,
-            null_rows: 0,
-            multi_u32_scratch: vec![[0_u32; 1_024]],
-            multi_mask_scratch: vec![[false; 1_024]],
-        };
-        assert!(w.try_consume_single_dict_leaf(&vals, c1, &[Validity::AllValid]).expect("ok1"));
-        assert!(w.try_consume_single_dict_leaf(&vals, c2, &[Validity::AllValid]).expect("ok2"));
-        assert_eq!(w.dict_cache.len(), 1);
-        assert!(w.dict_cache.values().next().expect("cached").binding.fingerprints_slice().is_some());
-        w.flush_local_code_counter().expect("flush");
-        let mut st = w.store;
-        w.t1.finish(&mut st).expect("fin");
-        assert!(st.total_records() <= 5);
-        let _ = w.fl_counter_res.sync_exact(0);
-        drop((st, w.lane, w.fl_counter_res, w.dict_cache, shared));
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!((groups, records), (64, 64));
     }
 
     #[test]
@@ -2182,82 +2195,25 @@ mod fl_cw_tests {
         assert_eq!(tiny_pool.reserved(), 0);
     }
 
+    /// Low-reuse claims over two 4,096-code dictionaries sharing two URLs take
+    /// the direct route: each of the 7 rows lands in `T1` as its own record
+    /// (none is collapsed by `FrontLight`), and the 3 fingerprints keep
+    /// their exact counts, minimum reps, and route partitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
     #[test]
-    fn test_front_light_local_fp_fold_collapses_across_batches_and_dicts() {
-        use crate::oracle::engine::t1::{T1, T1Plan};
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
-        use vortex::array::IntoArray as _;
-        use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
-        use vortex::array::validity::Validity;
-
+    fn test_front_light_low_reuse_claims_stream_direct_with_exact_counts() {
         let dict_a: Vec<String> = (0..4_096).map(|i| format!("url-{i}")).collect();
         let mut dict_b: Vec<String> = (0..4_096).map(|i| format!("other-{i}")).collect();
         dict_b[10] = "url-1".to_owned();
         dict_b[20] = "url-2".to_owned();
-        let vals_a = VarBinViewArray::from_iter_str(dict_a.iter().map(String::as_str)).into_array();
-        let vals_b = VarBinViewArray::from_iter_str(dict_b.iter().map(String::as_str)).into_array();
-        let spec = test_dict_group_spec();
-        let lay = Arc::new(EngineCountLayout::try_new(&spec, None, None).expect("lay"));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-        let shared = Arc::new(FrontLightScanShared {
-            scheduler: Arc::new(MorselScheduler::new(&spec.file_scan_config, 1)),
-            scan_pool: Arc::new(SharedFileScanPool::empty()),
-            parallel_row_range: false,
-            vortex_source: Arc::clone(&spec.vortex_source),
-            file_scan_config: spec.file_scan_config.clone(),
-            key_scan_cols: vec![0],
-            key_fields: vec![Arc::clone(&spec.source_field)],
-            layout: Arc::clone(&lay),
-            object_store: Arc::new(object_store::memory::InMemory::new()),
-            cancel: None,
-            work_diag: None,
-            substrate: None,
-            pool: Arc::clone(&pool),
-            next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            allow_fp_only: false,
-            t1_plan: T1Plan::default(),
-            pbits: FRONT_LIGHT_PBITS,
-            t1_words: 4_096,
-            front_words: 1_024,
-            slab_depot: crate::oracle::engine::block_store::SlabDepot::new(),
-            worker_barrier: None,
-            active_workers: None,
+        let claims = [(0, vec![1, 2, 1, 3]), (1, vec![10, 20, 10])];
+        let (groups, records) = super::tests::fl_claims_fold(64 << 20, &[dict_a, dict_b], &claims, crate::oracle::engine::t1::T1Plan::default(), |w| {
+            assert!(w.front.bound_counted_rows_mut().is_none(), "low-reuse claims never bind FrontLight");
         });
-        let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
-        let mut w = FrontLightWorkerState {
-            shared: &shared,
-            t1: T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1"),
-            front: crate::oracle::engine::front_light::FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
-            store: crate::oracle::engine::block_store::BlockStore::new(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool)).expect("bs"),
-            lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
-            ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
-            dict_cache: HashMap::new(),
-            tuple_part_cache: HashMap::new(),
-            local_parts: Vec::new(),
-            fl_code_counter: LocalCodeCounter::new(),
-            fl_counter_res: FusedReservation::new("c", &pool),
-            local_fp_fold: LocalFrontLightFpFold::new(),
-            active_front_id_key: None,
-            fc_scratch: None,
-            scan_counts: WorkerScanCounts::default(),
-            segments_scanned: 0,
-            input_rows: 0,
-            null_rows: 0,
-            multi_u32_scratch: vec![[0_u32; 1_024]],
-            multi_mask_scratch: vec![[false; 1_024]],
-        };
-        let ca = PrimitiveArray::from_iter([1_u32, 2, 1, 3]).into_array();
-        let cb = PrimitiveArray::from_iter([10_u32, 20, 10]).into_array();
-        assert!(w.try_consume_single_dict_leaf(&vals_a, ca, &[Validity::AllValid]).expect("ok_a"));
-        assert!(w.try_consume_single_dict_leaf(&vals_b, cb, &[Validity::AllValid]).expect("ok_b"));
-        w.flush_local_code_counter().expect("flush");
-        let mut st = w.store;
-        w.t1.finish(&mut st).expect("fin");
-        assert!(st.total_records() <= 5);
-        w.local_fp_fold.release();
-        let _ = w.fl_counter_res.sync_exact(0);
-        drop((st, w.lane, w.fl_counter_res, w.dict_cache, shared));
-        assert_eq!(pool.reserved(), 0);
+        assert_eq!((groups, records), (3, 7));
     }
 
     #[test]
@@ -2400,6 +2356,13 @@ mod fl_cw_tests {
         assert_eq!(tiny_pool.reserved(), 0);
     }
 
+    /// Under a declared 4-word `T1` bypass policy, one low-reuse 8,192-row
+    /// claim over a 32,768-code dictionary streams direct through the bypass writer, forces at
+    /// least one `T1` pool flush, keeps all 8,192 records, and releases the pool.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
     #[test]
     fn test_fl_scoped_bypass_4w_forces_t1_flush_and_preserves_records() {
         use crate::oracle::engine::t1::{T1, T1BypassPolicy, T1Plan};
@@ -2408,11 +2371,12 @@ mod fl_cw_tests {
         use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
         use vortex::array::validity::Validity;
 
-        let dict: Vec<String> = (0..8_192).map(|i| format!("https://ex.test/p/{i}")).collect();
+        let dict: Vec<String> = (0..32_768).map(|i| format!("https://ex.test/p/{i}")).collect();
         let vals = VarBinViewArray::from_iter_str(dict.iter().map(String::as_str)).into_array();
         let spec = test_dict_group_spec();
         let lay = Arc::new(
             EngineCountLayout::try_new_with_config(&spec, &spec.file_scan_config, None, None, None)
+                .map(EngineCountLayout::with_reference_costs)
                 .expect("lay"),
         );
         assert_eq!(lay.desc.words, 4);
@@ -2431,7 +2395,7 @@ mod fl_cw_tests {
             cancel: None, work_diag: None, substrate: None, pool: Arc::clone(&pool),
             next_part_id: Arc::new(std::sync::atomic::AtomicU32::new(0)), allow_fp_only: false,
             t1_plan, pbits: FRONT_LIGHT_PBITS, t1_words: 8_192, front_words: 1_024,
-            slab_depot: crate::oracle::engine::block_store::SlabDepot::new(),
+            slab_depot: crate::oracle::engine::block_store::SlabDepot::new(&pool),
             worker_barrier: None, active_workers: None,
         });
         let (mut t1_buf, mut fl_buf) = (vec![0_u64; 16_384], vec![0_u64; 1_024]);
@@ -2440,26 +2404,21 @@ mod fl_cw_tests {
             t1: T1::try_open(&mut t1_buf, &lay.desc, t1_plan).expect("t1"),
             front: crate::oracle::engine::front_light::FrontLight::try_open(&mut fl_buf, lay.front_plan.clone()).expect("fl"),
             store: crate::oracle::engine::block_store::BlockStore::new(FRONT_LIGHT_PARTS, lay.desc.words, FusedReservation::new("b", &pool)).expect("bs"),
-            lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", &pool))).expect("ln"),
+            lane: PreparedLaneStorage::new(Some(FusedReservation::new("l", &pool))),
             ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
-            dict_cache: HashMap::new(), tuple_part_cache: HashMap::new(), local_parts: Vec::new(),
-            fl_code_counter: LocalCodeCounter::new(), fl_counter_res: FusedReservation::new("c", &pool),
-            local_fp_fold: LocalFrontLightFpFold::new(), active_front_id_key: None, fc_scratch: None,
-            scan_counts: WorkerScanCounts::default(), segments_scanned: 0, input_rows: 0, null_rows: 0,
-            multi_u32_scratch: vec![[0_u32; 1_024]], multi_mask_scratch: vec![[false; 1_024]],
+            dict_cache: HashMap::new(), tuple_part_cache: HashMap::new(), local_parts: Vec::new(), part_charge: super::RetainedPartCharge::new(&pool),
+            scan_counts: WorkerScanCounts::default(), segments_scanned: 0, input_rows: 0, null_rows: 0, claim_seq: 0, claim_rows: 0,
+            multi_u32_scratch: vec![[0_u32; 1_024]], multi_mask_scratch: vec![[false; 1_024]], direct_writes: (0, 0, 0),
         };
         assert!(w.t1.is_bypass_4w_eligible());
         let codes: Vec<u32> = (0..8_192_u32).collect();
         let ca = PrimitiveArray::from_iter(codes).into_array();
         assert!(w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid]).expect("consume"));
-        w.flush_local_code_counter().expect("flush");
-        assert!(w.t1.flushes() > 0, "expected forced T1 pool flush during 4w drain");
+        assert!(w.t1.flushes() > 0, "expected forced T1 pool flush during the direct claim");
         let mut st = w.store;
         w.t1.finish(&mut st).expect("fin");
         assert_eq!(st.total_records(), 8_192);
-        w.local_fp_fold.release();
-        let _ = w.fl_counter_res.sync_exact(0);
-        drop((st, w.lane, w.fl_counter_res, w.dict_cache, shared));
+        drop((st, w.lane, w.dict_cache, w.part_charge, shared));
         assert_eq!(pool.reserved(), 0);
     }
 

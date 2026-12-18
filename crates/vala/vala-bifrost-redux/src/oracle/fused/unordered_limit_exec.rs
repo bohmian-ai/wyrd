@@ -71,7 +71,7 @@ use crate::oracle::vortex_engine::morsel::{
 };
 use crate::oracle::vortex_engine::unordered_limit::scan::VortexBatchStream;
 use crate::oracle::vortex_engine::vector::{
-    DecodedSegment, VortexColumn, peel_scan_batch, read_arrow_bytes,
+    DecodedSegment, VortexColumn, peel_scan_batch, peel_scan_batch_admitted, read_arrow_bytes,
 };
 use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
@@ -94,11 +94,6 @@ type EscapeWorkerResult =
 /// Maximum distinct primary fixed-key values checked via flat L1 linear scan
 /// before switching to the existing group index for O(1) lookup.
 const LINEAR_PRIMARY_FILTER_MAX: usize = 32;
-
-/// Maximum distinct non-null locked primary keys pushed into Phase B's
-/// [`VortexSource`] `IN (...)` predicate so Bloom filters and `Zoned` bounds
-/// skip non-matching granules before decoding.
-const PHASE_B_PUSHDOWN_MAX_KEYS: usize = 1024;
 
 /// Row interval between cooperative cancellation checks inside CPU loops.
 const CANCEL_POLL_ROW_MASK: usize = 0x3ff;
@@ -338,6 +333,12 @@ struct PhaseBStats {
     phase_b_predicate_pushed: AtomicUsize,
     /// Total rows received by Phase B workers from `VortexSource` streams.
     phase_b_rows_received: AtomicUsize,
+    /// File ranges and granules the Phase B source excluded by statistics or
+    /// Bloom filters before decoding any row, folded from its pruning metrics
+    /// after the workers join.
+    phase_b_granules_pruned: AtomicUsize,
+    /// Granules the Phase B source's statistics kept for decoding.
+    phase_b_granules_matched: AtomicUsize,
 }
 
 /// RAII guard tracking simultaneous in-flight Phase B workers in tests.
@@ -1170,26 +1171,42 @@ struct LazySecondarySpan<'a> {
     base_len: usize,
     /// Lazily peeled `(seg_start, seg_end, DecodedSegment)` covering `0..base_len`.
     segments: Option<Vec<(usize, usize, DecodedSegment)>>,
+    /// Charge for the peeled segments' metadata and decoded columns,
+    /// admitted before each is built and held until this span (and so its
+    /// last sub-span) is dropped. Declared after `segments` so it releases
+    /// only once they have dropped; stays empty when no row hits.
+    res: FusedReservation,
 }
 
 impl<'a> LazySecondarySpan<'a> {
-    /// Creates an unpeeled secondary-column handle for one `StructArray` span.
-    fn new(leaf: &'a VortexArrayRef, base_off: usize, base_len: usize) -> Self {
+    /// Creates an unpeeled secondary-column handle for one `StructArray`
+    /// span whose peeling will be charged to `res`, an empty reservation.
+    fn new(
+        leaf: &'a VortexArrayRef,
+        (base_off, base_len): (usize, usize),
+        res: FusedReservation,
+    ) -> Self {
         Self {
             leaf,
             base_off,
             base_len,
             segments: None,
+            res,
         }
     }
 
     /// Ensures secondary columns are peeled for this span and checks whether
     /// `candidate_groups` match at `span_row` (`0..base_len`), incrementing
-    /// `local_counts[g]` on match.
+    /// `local_counts[g]` on match. The first hit peels the whole span once,
+    /// charging its metadata and decode peaks to the span's reservation
+    /// before they are built; a span without hits never peels or charges.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if peeling or row reading fails.
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// the peel (leaving the span unpeeled, with the charges of columns
+    /// already built held until the span drops), and [`DataFusionError`] if
+    /// peeling or row reading fails.
     fn verify_and_count(
         &mut self,
         span_row: usize,
@@ -1226,9 +1243,10 @@ impl<'a> LazySecondarySpan<'a> {
                     .slice(self.base_off..self.base_off + self.base_len)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
-            let peeled = peel_scan_batch(
+            let peeled = peel_scan_batch_admitted(
                 VortexScanBatch::Vortex(sliced),
                 &matcher.secondary_scan_cols,
+                &mut self.res,
                 ctx,
             )?;
             let mut indexed = Vec::with_capacity(peeled.len());
@@ -1314,21 +1332,53 @@ fn unsigned_key_to_scalar(dt: &DataType, v: u64) -> Option<ScalarValue> {
     }
 }
 
+/// Bytes a pushed-down primary predicate over `keys` literals retains
+/// through Phase B: each shared literal and its list slot, the `IN` list's
+/// evaluated value array and membership set, the source's converted copy of
+/// every literal, and a fixed allowance for the column, `OR`, and `IS NULL`
+/// nodes.
+fn pushdown_predicate_bytes(keys: usize) -> usize {
+    let literal = size_of::<Literal>()
+        + 2 * size_of::<usize>()
+        + size_of::<Arc<dyn PhysicalExpr>>()
+        + size_of::<u64>()
+        + size_of::<ScalarValue>();
+    keys.saturating_mul(literal)
+        .saturating_add(keys.div_ceil(8))
+        .saturating_add(hash_map_backing_bytes::<usize, ()>(keys))
+        .saturating_add(4 * size_of::<BinaryExpr>())
+}
+
 /// Builds a Phase B `(VortexSource, FileScanConfig)` with a pushed-down
 /// primary-key `IN (locked_keys)` (and `OR primary_col IS NULL` whenever a
 /// locked candidate has a `NULL` primary key) predicate conjuncted onto any
-/// existing scan predicate.
+/// existing scan predicate, together with the reservation covering the
+/// predicate ([`pushdown_predicate_bytes`]), admitted before any literal is
+/// built. The caller holds the reservation until Phase B's last worker has
+/// dropped the returned source.
 ///
-/// Returns `None` when the locked primary-key count exceeds
-/// [`PHASE_B_PUSHDOWN_MAX_KEYS`], the type is unsupported, or [`VortexSource`]
-/// declines pushdown, allowing callers to fall back cleanly to the original
-/// scan config while retaining the exact downstream matcher.
+/// Pushdown is governed solely by pool admission of the predicate's bytes,
+/// whatever the locked key count. Returns `None` when the pool refuses the
+/// predicate, the type is unsupported, or [`VortexSource`] declines any part
+/// of the pushdown. The
+/// pushdown is only an optimization: callers fall back cleanly to the
+/// original scan config while the exact downstream matcher counts the same
+/// rows, and a declined pushdown leaves nothing charged.
 fn build_phase_b_primary_pushdown(
     spec: &FusedUnorderedLimitSpec,
     filter: &PrimaryFixedFilter,
     worker_cancel: &CancellationToken,
     pool: &Arc<dyn MemoryPool>,
-) -> Option<(Arc<VortexSource>, FileScanConfig)> {
+) -> Option<(Arc<VortexSource>, FileScanConfig, FusedReservation)> {
+    let keys = match filter {
+        PrimaryFixedFilter::Signed { values, .. } => values.len(),
+        PrimaryFixedFilter::Unsigned { values, .. } => values.len(),
+    };
+    let mut predicate_res =
+        FusedReservation::new("FusedUnorderedLimitExec[phase_b_pushdown]", pool);
+    predicate_res
+        .try_grow(pushdown_predicate_bytes(keys))
+        .ok()?;
     let (scan_col, literals, has_nulls) = match filter {
         PrimaryFixedFilter::Signed {
             scan_col,
@@ -1337,9 +1387,6 @@ fn build_phase_b_primary_pushdown(
             null_groups,
             ..
         } => {
-            if values.len() > PHASE_B_PUSHDOWN_MAX_KEYS {
-                return None;
-            }
             let mut lits: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(values.len());
             for &v in values {
                 let sv = signed_key_to_scalar(dt, v)?;
@@ -1354,9 +1401,6 @@ fn build_phase_b_primary_pushdown(
             null_groups,
             ..
         } => {
-            if values.len() > PHASE_B_PUSHDOWN_MAX_KEYS {
-                return None;
-            }
             let mut lits: Vec<Arc<dyn PhysicalExpr>> = Vec::with_capacity(values.len());
             for &v in values {
                 let sv = unsigned_key_to_scalar(dt, v)?;
@@ -1415,7 +1459,7 @@ fn build_phase_b_primary_pushdown(
         Some(worker_cancel.clone()),
         Some(Arc::clone(pool)),
     );
-    Some((updated_vs, updated_fsc))
+    Some((updated_vs, updated_fsc, predicate_res))
 }
 
 /// Substrate diagnostic counter handles emitted by [`FusedUnorderedLimitExec`].

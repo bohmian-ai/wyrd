@@ -95,6 +95,40 @@ fn has_exact_bounded_multi_file_stats(
     exact_bounded_files > 1
 }
 
+/// Returns `true` when an ordered Top-K is a key-only order over one bare
+/// string/binary column: exactly one sort key, a plain scan column, and every
+/// output column is that key.
+///
+/// This is the structural proof [`VortexTopKScanExec`] needs to emit rows
+/// straight from Phase 1 and rank each dictionary-encoded segment by entry
+/// with exact row multiplicities (output rows of equal keys are
+/// indistinguishable). Segments that are not dictionary-encoded keep row
+/// ranking, so the proof never depends on the files' physical encoding.
+fn is_key_only_string_top_k(
+    raw_out_indices: &[usize],
+    raw_lex_ordering: &LexOrdering,
+    raw_schema: &SchemaRef,
+) -> bool {
+    let [key] = raw_lex_ordering.as_ref() else {
+        return false;
+    };
+    let Some(col) = (key.expr.as_ref() as &dyn Any).downcast_ref::<Column>() else {
+        return false;
+    };
+    let string_key = raw_schema.fields().get(col.index()).is_some_and(|f| {
+        matches!(
+            f.data_type(),
+            DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+        )
+    });
+    string_key && !raw_out_indices.is_empty() && raw_out_indices.iter().all(|&i| i == col.index())
+}
+
 /// Returns `true` when a narrow ordered Top-K scan with a numeric/temporal
 /// leading sort key has proven exact sort-key bounds making the scan
 /// bound-prunable in [`VortexTopKScanExec`] (either via Option-A ZoneWalk /

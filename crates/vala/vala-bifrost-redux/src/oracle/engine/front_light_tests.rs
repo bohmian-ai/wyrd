@@ -673,6 +673,15 @@ fn conversion_does_no_decode_scratch_or_allocation() {
     assert_eq!(folded.values().map(|(c, _)| *c).sum::<u64>(), 256);
 }
 
+/// A 30-row claim over a 120-code dictionary is too short for `FrontLight`,
+/// so it declines and the caller's direct `T1` rows count the code exactly 30
+/// times; a 1,500-code window over a 128-byte pool surfaces
+/// `ResourcesExhausted` from the finish instead of dropping rows, and the
+/// tight pool settles to zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn decline_and_pool_exhaustion_preserve_rows() {
     let (desc, plan) = single_str_layout();
@@ -734,7 +743,7 @@ fn decline_and_pool_exhaustion_preserve_rows() {
     let _ = tiny_fl.consume(many_win, &mut tiny_t1, &mut tiny_store);
     let err = tiny_fl
         .finish(&mut tiny_t1, &mut tiny_store)
-        .and_then(|()| tiny_t1.finish(&mut tiny_store))
+        .and_then(|_| tiny_t1.finish(&mut tiny_store))
         .expect_err("tight pool must exhaust");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     drop(tiny_store);
@@ -1139,4 +1148,164 @@ fn machine_cost_ratios_adjust_front_thresholds() {
     assert!(host.light_dense >= 1);
     assert!(host.way_rows_per_code >= 1);
     let _ = CostAnchor::Read;
+}
+
+/// Claim admission is strictly two-path: `FrontLight` takes an amortized
+/// claim over `1..=LIGHT_MAX_CODES` codes whose counts fit its storage, and
+/// every other claim (low reuse, an empty or oversized dictionary, or refused
+/// scratch) streams direct records.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn single_claim_route_admits_by_reuse_and_budget() {
+    use super::SingleClaimRoute::{Direct, Front};
+
+    let (_, plan) = single_str_layout();
+    let max = LIGHT_MAX_CODES;
+    let (max_rows, max_words) = (max as u64, max);
+    for (front_words, rows, dict_len, want) in [
+        (65_536, 4_096, 4_096, Front),
+        (65_536, 1_366, 4_096, Front),
+        (65_536, 1_365, 4_096, Direct),
+        (1_024, 4_096, 4_096, Direct),
+        (0, 4_096, 4_096, Direct),
+        (max_words, max_rows, max, Front),
+        (max_words, max_rows / 3, max, Direct),
+        (max_words - 2, max_rows, max, Direct),
+        (usize::MAX, u64::MAX, max + 1, Direct),
+        (usize::MAX, u64::MAX, 1 << 21, Direct),
+        (65_536, 4_096, 0, Direct),
+    ] {
+        let got = plan.single_claim_route(front_words, rows, dict_len);
+        assert_eq!(got, want, "front={front_words} rows={rows} dict={dict_len}");
+    }
+}
+
+/// Collects `(code, rows)` runs and the row-invalid count from one tile.
+///
+/// # Panics
+///
+/// Panics if [`super::for_each_code_run`] rejects the tile.
+fn collect_code_runs(codes: &[u32], validity: TileValidity<'_>) -> (Vec<(u32, u64)>, usize) {
+    let mut runs = Vec::new();
+    let nulls = super::for_each_code_run(codes, validity, &[], |code, rows| {
+        runs.push((code, rows));
+        Ok(())
+    })
+    .expect("runs");
+    (runs, nulls)
+}
+
+/// A 1-row-per-code tile visits every code once, a highly repeated tile
+/// collapses to one weighted run, masked rows are counted without splitting
+/// the run around them, and codes past a short mask count as invalid.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn code_runs_collapse_repeats_and_count_invalid_rows() {
+    let unique: Vec<u32> = (0..1_024).collect();
+    let (runs, nulls) = collect_code_runs(&unique, TileValidity::AllValid);
+    assert_eq!((runs.len(), nulls), (1_024, 0));
+    assert!(
+        runs.iter()
+            .zip(0_u32..)
+            .all(|(&run, code)| run == (code, 1))
+    );
+    let repeated = [7_u32; 1_024];
+    assert_eq!(
+        collect_code_runs(&repeated, TileValidity::AllValid),
+        (vec![(7, 1_024)], 0)
+    );
+    let mask = [true, false, true, true, true, true];
+    let (runs, nulls) = collect_code_runs(&[3, 3, 9, 3, 3, 5, 5], TileValidity::Mask(&mask));
+    assert_eq!((runs, nulls), (vec![(3, 1), (9, 1), (3, 2), (5, 1)], 2));
+    let gap = [true, false, true];
+    assert_eq!(
+        collect_code_runs(&[4, 8, 4], TileValidity::Mask(&gap)),
+        (vec![(4, 2)], 1)
+    );
+    assert_eq!(
+        collect_code_runs(&[1, 2], TileValidity::AllNull),
+        (Vec::new(), 2)
+    );
+    assert_eq!(
+        collect_code_runs(&[], TileValidity::AllValid),
+        (Vec::new(), 0)
+    );
+}
+
+/// A refusing visitor stops the walk: earlier runs were visited exactly once
+/// and no later run is visited.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn code_runs_stop_at_first_visitor_error() {
+    let mut seen = Vec::new();
+    let res = super::for_each_code_run(
+        &[1, 1, 2, 3, 3],
+        TileValidity::AllValid,
+        &[],
+        |code, rows| {
+            seen.push((code, rows));
+            if code == 2 {
+                return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(res, Err(DataFusionError::ResourcesExhausted(_))));
+    assert_eq!(seen, vec![(1, 2), (2, 1)]);
+}
+
+/// A warm depot slab up to twice the request (3 MiB parked, 1.5 MiB wanted) is
+/// trimmed to exactly the requested words before use, so the warm checkout
+/// charges what a cold one does and the trimmed half returns to the pool for
+/// a peer worker instead of riding along.
+///
+/// # Panics
+///
+/// Panics if a checkout fails or a capacity or charge differs.
+#[test]
+fn bounded_scratch_checkout_trims_oversized_warm_slabs() {
+    use crate::oracle::engine::block_store::SlabDepot;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let words = 196_608;
+    let (cold, cold_res) =
+        super::checkout_bounded_scratch(&SlabDepot::new(&pool), words, "cold", &pool)
+            .expect("cold");
+    assert_eq!((cold.capacity(), cold_res.reserved()), (words, words * 8));
+    drop((cold, cold_res));
+    // Oversized cross-class slab (3 MiB > 2 MiB class) is skipped by the depot.
+    let depot = SlabDepot::new(&pool);
+    let (big, big_res) = depot
+        .checkout_scratch(2 * words, "big", &pool)
+        .expect("big");
+    depot.checkin(big, big_res);
+    let big_total = pool.reserved();
+    let (warm, warm_res) =
+        super::checkout_bounded_scratch(&depot, words, "warm", &pool).expect("warm");
+    assert_eq!((warm.capacity(), warm_res.reserved()), (words, words * 8));
+    assert_eq!(pool.reserved(), big_total + words * 8);
+    drop((warm, warm_res, depot));
+    // Same-4KiB-class larger slab is reused and trimmed in place.
+    let depot2 = SlabDepot::new(&pool);
+    let unaligned = words - 100;
+    let (same, same_res) = depot2.checkout_scratch(words, "same", &pool).expect("same");
+    depot2.checkin(same, same_res);
+    let same_total = pool.reserved();
+    let (trimmed, trim_res) =
+        super::checkout_bounded_scratch(&depot2, unaligned, "trim", &pool).expect("trim");
+    assert_eq!(
+        (trimmed.capacity(), trim_res.reserved()),
+        (unaligned, unaligned * 8)
+    );
+    assert_eq!(pool.reserved(), same_total - (words - unaligned) * 8);
+    drop((trimmed, trim_res, depot2));
+    assert_eq!(pool.reserved(), 0);
 }

@@ -21,17 +21,18 @@ struct Pass1WorkerConfig {
 }
 
 /// Shared Pass-1 merge state tying scan/floor/meta reservations to the
-/// worker scatter slabs and bucket spans in one `Arc` so Rust's guaranteed
-/// forward struct field drop order releases reservations (field 0) strictly
-/// before worker slabs park in [`oracle_region_depot`] (field 1), even on
-/// early cancellation, error, or unstarted-closure drop.
+/// worker scatter slabs and bucket spans in one `Arc` so Rust's forward
+/// struct field drop order parks worker slabs in the governed [`RegionDepot`]
+/// (field 0) and frees bucket spans (field 1) strictly before the
+/// reservations covering them release (field 2), even on early
+/// cancellation, error, or unstarted-closure drop.
 struct Pass1MergeShared {
-    /// Reservations drop FIRST (field 0) before any slabs park in `RegionDepot`.
-    retained_reservations: (Vec<FusedReservation>, FusedReservation, FusedReservation),
-    /// Worker-owned scatter slabs drop SECOND (field 1), parking in `RegionDepot`.
+    /// Worker-owned scatter slabs drop FIRST (field 0), parking in `RegionDepot`.
     worker_slabs: Vec<Pass1SlabPool>,
     /// Consumed Pass-1 buckets referencing [`Self::worker_slabs`].
     worker_batches: Vec<Vec<Pass1PrimBucket>>,
+    /// Reservations drop LAST, after every backing they charge is gone.
+    _retained_reservations: (Vec<FusedReservation>, FusedReservation, FusedReservation),
 }
 
 /// Injects the global top-`K` Pass-1 floor keys twice into their radix
@@ -137,7 +138,11 @@ fn build_pass1_prim_merge_shared(
         .saturating_add(non_empty_count.saturating_mul(size_of::<Pass1PrimBucket>()));
     let live_span_headers_bytes: usize = buckets
         .iter()
-        .map(|b| b.spans.capacity().saturating_mul(size_of::<Pass1BucketSpan>()))
+        .map(|b| {
+            b.spans
+                .capacity()
+                .saturating_mul(size_of::<Pass1BucketSpan>())
+        })
         .sum();
     let peak_meta_bytes = meta_res
         .reserved()
@@ -182,7 +187,7 @@ fn build_pass1_prim_merge_shared(
     }
 
     Ok(Arc::new(Pass1MergeShared {
-        retained_reservations: (scan_reservations, floor_res, meta_res),
+        _retained_reservations: (scan_reservations, floor_res, meta_res),
         worker_slabs,
         worker_batches,
     }))
@@ -230,9 +235,9 @@ fn pre_admit_pass1_prim_buckets<T: Pass1ScalarKey>(
     Ok((part_span_counts, global_floor_cap, buckets_meta_bytes))
 }
 
-/// Runs parallel Pass-1 primitive owner merge tasks over `shared`, releases all
-/// retained reservations strictly before parking consumed slabs back into
-/// [`oracle_region_depot`], and combines the disjoint outputs.
+/// Runs parallel Pass-1 primitive owner merge tasks over `shared`, parks
+/// consumed slabs back into the governed [`RegionDepot`] strictly before releasing
+/// the retained reservations, and combines the disjoint outputs.
 ///
 /// # Errors
 ///
@@ -262,20 +267,7 @@ async fn execute_pass1_prim_owner_merge(
         .collect();
 
     let merge_outputs = run_parallel_owner_tasks(owner_tasks, num_merge_workers, cancel).await?;
-    if let Ok(Pass1MergeShared {
-        retained_reservations,
-        worker_slabs,
-        worker_batches,
-    }) = Arc::try_unwrap(shared)
-    {
-        drop(retained_reservations);
-        drop(worker_batches);
-        oracle_region_depot().put_initialized_u64s(
-            worker_slabs
-                .into_iter()
-                .flat_map(|mut slab_pool| std::mem::take(&mut slab_pool.slabs)),
-        );
-    }
+    drop(shared);
     combine_pass1_u64_merge_outputs(merge_outputs, admit_null, pool, cancel)
 }
 
@@ -288,8 +280,8 @@ async fn execute_pass1_prim_owner_merge(
 ///
 /// Retains all scan-worker reservations, floor-buffer reservations, and merge
 /// metadata reservations continuously while `run_parallel_owner_tasks` reads
-/// scattered spans, and releases those reservations strictly before parking
-/// consumed slabs back into [`oracle_region_depot`] (via [`Pass1MergeShared`]).
+/// scattered spans, and parks consumed slabs back into the governed [`RegionDepot`]
+/// strictly before releasing those reservations (via [`Pass1MergeShared`]).
 ///
 /// # Errors
 ///
@@ -315,10 +307,11 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
     let (part_span_counts, global_floor_cap, buckets_meta_bytes) =
         pre_admit_pass1_prim_buckets(&scatters, p, retention_bound, &mut meta_res)?;
 
-    // Declare `worker_slabs` AFTER `scan_reservations` and `floor_res`? No —
-    // declare `worker_slabs` BEFORE reservations so reverse-order local drop on
-    // early return drops `floor_res` and `scan_reservations` FIRST, then
-    // `worker_slabs` SECOND (parking slabs in `oracle_region_depot`).
+    // Reservations are declared before the backing they charge, so reverse
+    // local drop order on early return parks `worker_slabs` and frees
+    // `buckets` FIRST, then releases `floor_res` and `scan_reservations`.
+    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
+    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
     let mut worker_slabs: Vec<Pass1SlabPool> = Vec::with_capacity(scatters.len());
     let mut buckets: Vec<Pass1PrimBucket> = part_span_counts
         .into_iter()
@@ -328,8 +321,6 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
             total_len: 0,
         })
         .collect();
-    let mut scan_reservations: Vec<FusedReservation> = Vec::with_capacity(scatters.len());
-    let mut floor_res = FusedReservation::new("FusedTwoPassTopK::pass1_floor", pool);
     meta_res.sync_exact(buckets_meta_bytes)?;
     let mut admit_null = false;
     let mut global_floor = Pass1TopKFloor::with_capacity(retention_bound, global_floor_cap, order);
@@ -361,11 +352,11 @@ async fn finalize_pass1_prim_scatter<T: Pass1ScalarKey>(
 
     let non_empty_count = buckets.iter().filter(|b| b.total_len > 0).count();
     if non_empty_count == 0 {
-        drop(meta_res);
+        drop(worker_slabs);
+        drop(buckets);
         drop(floor_res);
         drop(scan_reservations);
-        drop(buckets);
-        drop(worker_slabs);
+        drop(meta_res);
         return FlatU64AdmitSet::try_from_keys(
             Vec::new(),
             admit_null,
@@ -919,7 +910,7 @@ fn decode_pass1_signed_tile<T: FastLanesChunkUnpack + SignedTileInt>(
 ) -> DataFusionResult<(usize, bool)> {
     let tile = prepared
         .decode_tile(range, scratch)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        .map_err(df_vortex_err)?;
     let mut out_len = 0usize;
     let mut saw_null = false;
     match tile.validity {
@@ -1404,7 +1395,7 @@ fn scan_pass1_dict_signed_codes<C: TileScratchSlot + UnsignedTileInt>(
         let mut run_tile = || -> DataFusionResult<(usize, bool, bool)> {
             let tile = prepared
                 .decode_tile(row..end, scratch)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                .map_err(df_vortex_err)?;
             collapse_pass1_dict_signed_tile(
                 tile.values,
                 tile.validity,
@@ -1545,7 +1536,7 @@ fn scan_pass1_dict_unsigned_codes<C: TileScratchSlot + UnsignedTileInt>(
         let end = (row + FL_CHUNK_SIZE).min(len);
         let tile = prepared
             .decode_tile(row..end, scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(df_vortex_err)?;
         if let Some(d) = span_ctx.diag {
             d.pass1_prepared_tiles.add(1);
         }
@@ -2100,7 +2091,7 @@ fn scan_pass1_dict_bytes_codes<C: TileScratchSlot + UnsignedTileInt>(
         let end = (row + FL_CHUNK_SIZE).min(len);
         let tile = prepared
             .decode_tile(row..end, scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(df_vortex_err)?;
         if let Some(d) = span_ctx.diag {
             d.pass1_prepared_tiles.add(1);
         }

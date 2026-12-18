@@ -178,11 +178,28 @@ pub(crate) fn emit_distinct_pairs_prechecked(
 
 /// Shared distinct-pair emission loop avoiding redundant full-buffer zero fills.
 ///
+/// Emits one pair per argument tag: tag zero always (NULL arguments are
+/// flagged), later tags only when non-NULL. Only tag zero carries rider
+/// payload and validity; both are cleared immediately after tag zero is
+/// emitted so no later tag inherits them.
+///
+/// Preconditions, verified by [`validate_emit_inputs`] or
+/// [`validate_distinct_emit_layout`]: `group.len() == group_words`,
+/// `args.len() == tags`, every argument holds `argument_words` words,
+/// `scratch_pair.len() == fold.record.words()`, and `riders` match the
+/// record's rider and validity widths.
+///
+/// # Panics
+///
+/// Panics on slice indexing if a precondition above does not hold.
+///
 /// # Errors
 ///
-/// Returns [`DataFusionError::Plan`] if `fold` is non-distinct, tag indexing
-/// overflows, a null argument lacks `flags_word` + `null_argument_bit`, or
-/// `emit` fails.
+/// Returns [`DataFusionError::Execution`] (via [`non_null_layout_violation`])
+/// before any pair is emitted if any argument, at any tag, is SQL `NULL` on a
+/// proven non-null identity layout (no `flags_word`), and
+/// [`DataFusionError::Plan`] if `fold` is non-distinct, tag indexing
+/// overflows, a null argument lacks `null_argument_bit`, or `emit` fails.
 fn emit_distinct_pairs_inner(
     fold: &FoldDesc,
     group: &[u64],
@@ -196,6 +213,9 @@ fn emit_distinct_pairs_inner(
         .distinct
         .as_ref()
         .ok_or_else(|| DataFusionError::Plan("emit_distinct_pairs requires distinct".to_owned()))?;
+    if distinct.flags_word.is_none() && args.iter().any(|arg| arg.is_null) {
+        return Err(non_null_layout_violation());
+    }
     let pair_desc = &fold.record;
     if args.len() == 1 && distinct.tags == 1 {
         let arg = args[0];
@@ -234,11 +254,6 @@ fn emit_distinct_pairs_inner(
             }
             write_tag0_riders(pair_desc, riders, scratch_pair);
             scratch_pair[sentinel] = 1;
-        } else if tag == 1 {
-            scratch_pair[pair_desc.key_words..sentinel].fill(0);
-            if let Some(v_off) = pair_desc.validity {
-                scratch_pair[v_off..].fill(0);
-            }
         }
         if distinct.tags > 1 {
             scratch_pair[distinct.group_words] = u64::try_from(tag)
@@ -246,6 +261,14 @@ fn emit_distinct_pairs_inner(
         }
         write_distinct_arg(distinct, arg_off, *arg, group_flags, scratch_pair)?;
         emit(scratch_pair)?;
+        if tag == 0 && args.len() > 1 {
+            // Riders belong to tag zero only; clear them before any later tag
+            // is emitted, even when the next tag positions are skipped NULLs.
+            scratch_pair[pair_desc.key_words..sentinel].fill(0);
+            if let Some(v_off) = pair_desc.validity {
+                scratch_pair[v_off..].fill(0);
+            }
+        }
     }
     Ok(())
 }
@@ -305,10 +328,16 @@ fn validate_emit_inputs(
 /// Writes padded argument words (or zero-masked null) and `flags_word` into
 /// `scratch_pair`.
 ///
+/// A layout without `flags_word` is a proven non-null identity layout: it has
+/// no word to record a SQL `NULL` group key or argument, so either is refused
+/// rather than silently folded into the non-null image.
+///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Plan`] if a null argument lacks `flags_word` +
-/// `null_argument_bit` or if `arg.words` exceeds `distinct.argument_words`.
+/// `null_argument_bit` or if `arg.words` exceeds `distinct.argument_words`,
+/// and [`DataFusionError::Execution`] if a `NULL` group key reaches a layout
+/// without `flags_word`.
 fn write_distinct_arg(
     distinct: &DistinctDesc,
     arg_off: usize,
@@ -316,6 +345,9 @@ fn write_distinct_arg(
     group_flags: u64,
     scratch_pair: &mut [u64],
 ) -> DataFusionResult<()> {
+    if group_flags != 0 && distinct.flags_word.is_none() {
+        return Err(non_null_layout_violation());
+    }
     if arg.is_null {
         if distinct.flags_word.is_none() || distinct.null_argument_bit.is_none() {
             return Err(DataFusionError::Plan(
@@ -390,55 +422,81 @@ fn write_tag0_riders(pair_desc: &RecordDesc, riders: &RiderInput<'_>, scratch_pa
     }
 }
 
+/// Returns the error raised when a SQL `NULL` group key or argument reaches a
+/// proven non-null identity layout (one without `flags_word`).
+#[cold]
+#[must_use]
+pub(crate) fn non_null_layout_violation() -> DataFusionError {
+    DataFusionError::Execution(
+        "SQL NULL reached a distinct layout proven non-null by scan statistics".to_owned(),
+    )
+}
+
 /// Maximum pair stride (in `u64` words) a [`SingleArgPairLayout`] binds.
 pub(crate) const SINGLE_ARG_PAIR_MAX_WORDS: usize = 16;
 
 /// Single-argument (`tags == 1`) distinct pair geometry resolved once from a
 /// [`FoldDesc`] so tile loops write only the per-row words of each pair.
 ///
-/// Binds only records whose validity bitmap and `null_seen` byte share one
-/// word (so fewer than 56 slots), the shape [`write_tag0_riders`] writes on
-/// its single-word path. The
-/// record [`Self::write`] produces equals what [`emit_distinct_pairs`] emits
-/// for the same row when no ordinary rider was SQL `NULL`.
+/// Binds nullable records (a `flags_word`) and proven non-null identity
+/// records (none), each either with a trailing validity word whose bitmap and
+/// `null_seen` byte share one word (so fewer than 56 slots), the shape
+/// [`write_tag0_riders`] writes on its single-word path, or without validity
+/// when every rider is self-describing (`MinCode`). The record [`Self::write`]
+/// produces equals what [`emit_distinct_pairs`] emits for the same row when
+/// no ordinary rider was SQL `NULL`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SingleArgPairLayout {
+    /// Pair stride in `u64` words.
     words: usize,
+    /// Leading group-key words.
     group_words: usize,
+    /// Argument words after the group key.
     argument_words: usize,
-    flags_word: usize,
+    /// Null-flags word, absent on proven non-null identity layouts.
+    flags_word: Option<usize>,
+    /// Bit marking a SQL `NULL` argument inside `flags_word`.
     null_argument_mask: u64,
+    /// First rider word (the pair's key width).
     rider_off: usize,
+    /// Implicit occupancy sentinel word.
     sentinel: usize,
-    validity_word: usize,
+    /// Trailing validity word, absent when riders carry no validity.
+    validity_word: Option<usize>,
+    /// Mask of the riding-slot validity bits.
     validity_mask: u64,
 }
 
 impl SingleArgPairLayout {
     /// Binds `fold`'s pair geometry, or returns `None` when the pair is not a
-    /// nullable single-argument distinct record with one validity word and at
-    /// most [`SINGLE_ARG_PAIR_MAX_WORDS`] words.
+    /// single-argument distinct record with at most one trailing validity word
+    /// and at most [`SINGLE_ARG_PAIR_MAX_WORDS`] words.
     #[must_use]
     pub(crate) fn bind(fold: &FoldDesc) -> Option<Self> {
         let distinct = fold.distinct.as_ref()?;
         let pair = &fold.record;
-        let validity_word = pair.validity?;
         let slots = pair.riding_slots();
+        let trailing = pair.validity.unwrap_or(pair.sentinel() + 1);
         if distinct.tags != 1
-            || pair.words() != validity_word + 1
+            || pair.words() != trailing + usize::from(pair.validity.is_some())
             || pair.words() > SINGLE_ARG_PAIR_MAX_WORDS
         {
             return None;
         }
+        let null_argument_mask = match (distinct.flags_word, distinct.null_argument_bit) {
+            (Some(_), Some(bit)) => 1_u64 << bit,
+            (None, None) => 0,
+            _ => return None,
+        };
         Some(Self {
             words: pair.words(),
             group_words: distinct.group_words,
             argument_words: distinct.argument_words,
-            flags_word: distinct.flags_word?,
-            null_argument_mask: 1_u64 << distinct.null_argument_bit?,
+            flags_word: distinct.flags_word,
+            null_argument_mask,
             rider_off: pair.key_words,
             sentinel: pair.sentinel(),
-            validity_word,
+            validity_word: pair.validity,
             validity_mask: (1_u64 << slots) - 1,
         })
     }
@@ -463,6 +521,11 @@ impl SingleArgPairLayout {
     /// rider validity bits into `pair`, a buffer obtained from
     /// [`Self::template`].
     ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a SQL `NULL` group key or
+    /// argument reaches a proven non-null identity layout.
+    ///
     /// # Panics
     ///
     /// Panics if `group`, `arg`, or `riders` exceed the bound group, argument,
@@ -476,7 +539,7 @@ impl SingleArgPairLayout {
         arg: Option<&[u64]>,
         riders: &[u64],
         valid_bits: u64,
-    ) {
+    ) -> DataFusionResult<()> {
         let gw = self.group_words;
         pair[..gw].copy_from_slice(group);
         let arg_words = &mut pair[gw..gw + self.argument_words];
@@ -488,9 +551,16 @@ impl SingleArgPairLayout {
             arg_words.fill(0);
             group_flags | self.null_argument_mask
         };
-        pair[self.flags_word] = flags;
+        match self.flags_word {
+            Some(fw) => pair[fw] = flags,
+            None if flags != 0 || arg.is_none() => return Err(non_null_layout_violation()),
+            None => {}
+        }
         pair[self.rider_off..self.rider_off + riders.len()].copy_from_slice(riders);
-        pair[self.validity_word] = valid_bits & self.validity_mask;
+        if let Some(v) = self.validity_word {
+            pair[v] = valid_bits & self.validity_mask;
+        }
+        Ok(())
     }
 }
 
@@ -1129,6 +1199,12 @@ mod tests {
         assert_eq!(mc_dst, vec![11, 22, 0, 1, 2, 12, 0x0107]);
     }
 
+    /// A nullable single-argument layout's precomputed fast writer produces
+    /// the same pair record as generic emission.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
     #[test]
     fn single_arg_pair_layout_matches_generic_emit() {
         let pair = RecordDesc::try_new(4, 2, &[SlotKind::MinCode], None, true).expect("pair");
@@ -1184,12 +1260,205 @@ mod tests {
                         want.as_ref().map(|w| &w[..]),
                         &[rep],
                         valid,
-                    );
+                    )?;
                     assert_eq!(&fast[..layout.words()], rec);
                     Ok(())
                 },
             )
             .expect("emit");
         }
+    }
+
+    /// A proven non-null identity layout (no flags or validity word) writes
+    /// the same compact record as generic emission and rejects any NULL
+    /// group or argument instead of folding it into a non-null identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
+    #[test]
+    fn identity_pair_layout_matches_generic_emit_and_rejects_nulls() {
+        let pair = RecordDesc::try_new(3, 2, &[SlotKind::MinCode], None, false).expect("pair");
+        let acc = RecordDesc::try_new(
+            2,
+            2,
+            &[SlotKind::Count, SlotKind::Count, SlotKind::MinCode],
+            Some(0),
+            false,
+        )
+        .expect("acc");
+        let dist = DistinctDesc {
+            group_words: 2,
+            argument_words: 1,
+            tags: 1,
+            flags_word: None,
+            null_argument_bit: None,
+            count_slots: Arc::from([1]),
+        };
+        let fold = FoldDesc::try_distinct(pair, acc, dist).expect("fold");
+        let layout = SingleArgPairLayout::bind(&fold).expect("bind");
+        assert_eq!(layout.words(), 5);
+        let mut fast = layout.template();
+        let mut generic = vec![0_u64; layout.words()];
+        let group = [11_u64, 22];
+        let valid_arg = [DistinctArg {
+            words: &[7],
+            is_null: false,
+        }];
+        let riders = RiderInput {
+            words: &[30],
+            valid_words: &[1],
+            null_seen: false,
+        };
+        emit_distinct_pairs(&fold, &group, 0, &valid_arg, &riders, &mut generic, |rec| {
+            layout.write(&mut fast, &group, 0, Some(&[7]), &[30], 1)?;
+            assert_eq!(&fast[..layout.words()], rec);
+            assert_eq!(rec, [11, 22, 7, 30, 1]);
+            Ok(())
+        })
+        .expect("emit");
+        assert!(
+            layout
+                .write(&mut fast, &group, 1, Some(&[7]), &[30], 1)
+                .is_err()
+        );
+        assert!(layout.write(&mut fast, &group, 0, None, &[30], 1).is_err());
+        let null_arg = [DistinctArg {
+            words: &[0],
+            is_null: true,
+        }];
+        let null_emit =
+            emit_distinct_pairs(&fold, &group, 0, &null_arg, &riders, &mut generic, |_| {
+                Ok(())
+            });
+        assert!(null_emit.is_err());
+        let null_group =
+            emit_distinct_pairs(&fold, &group, 1, &valid_arg, &riders, &mut generic, |_| {
+                Ok(())
+            });
+        assert!(null_group.is_err());
+    }
+
+    /// Generic emission on a compact (no `flags_word`) multi-tag layout
+    /// validates every argument before emitting: a SQL `NULL` at tag 0 or at
+    /// a later tag returns the non-null layout violation and emits nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
+    #[test]
+    fn compact_generic_emit_rejects_null_at_any_tag_before_emitting() {
+        let pair = RecordDesc::try_new(3, 1, &[], None, false).expect("pair");
+        let acc_slots = [SlotKind::Count, SlotKind::Count, SlotKind::Count];
+        let acc = RecordDesc::try_new(1, 1, &acc_slots, Some(0), false).expect("acc");
+        let dist = DistinctDesc {
+            group_words: 1,
+            argument_words: 1,
+            tags: 2,
+            flags_word: None,
+            null_argument_bit: None,
+            count_slots: Arc::from([1, 2]),
+        };
+        let fold = FoldDesc::try_distinct(pair, acc, dist).expect("fold");
+        let riders = RiderInput::empty();
+        let mut scratch = vec![0_u64; fold.record.words()];
+        let valid = DistinctArg {
+            words: &[7],
+            is_null: false,
+        };
+        let null = DistinctArg {
+            words: &[0],
+            is_null: true,
+        };
+        let mut emitted = Vec::new();
+        emit_distinct_pairs(
+            &fold,
+            &[5],
+            0,
+            &[valid, valid],
+            &riders,
+            &mut scratch,
+            |rec| {
+                emitted.push(rec.to_vec());
+                Ok(())
+            },
+        )
+        .expect("valid emit");
+        assert_eq!(emitted, vec![vec![5, 0, 7, 1], vec![5, 1, 7, 1]]);
+        let expected = non_null_layout_violation().to_string();
+        for args in [[null, valid], [valid, null]] {
+            let mut calls = 0_usize;
+            let err = emit_distinct_pairs(&fold, &[5], 0, &args, &riders, &mut scratch, |_| {
+                calls += 1;
+                Ok(())
+            })
+            .expect_err("null on compact layout");
+            assert!(matches!(err, DataFusionError::Execution(_)));
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(calls, 0);
+        }
+    }
+
+    /// Three distinct arguments with a NULL middle tag: tag zero carries the
+    /// floating SUM rider and its validity, and tag two (after the skipped
+    /// NULL tag one) emits with cleared rider payload and validity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an emitted record differs.
+    #[test]
+    fn null_middle_tag_does_not_leak_tag_zero_riders() {
+        let pair = RecordDesc::try_new(4, 1, &[SlotKind::SumF64], None, true).expect("pair");
+        let (count, sum) = (SlotKind::Count, SlotKind::SumF64);
+        let acc_slots = [count, count, sum, count, count];
+        let acc = RecordDesc::try_new(2, 1, &acc_slots, Some(0), true).expect("acc");
+        let dist = DistinctDesc {
+            group_words: 1,
+            argument_words: 1,
+            tags: 3,
+            flags_word: Some(3),
+            null_argument_bit: Some(1),
+            count_slots: Arc::from([1, 3, 4]),
+        };
+        let fold = FoldDesc::try_distinct(pair, acc, dist).expect("fold");
+        let mut scratch = vec![0_u64; fold.record.words()];
+        let rows = [(1_u64, 7_u64, 1e308_f64), (1, 8, -1e308), (2, 7, 1e308)];
+        let mut emitted = Vec::new();
+        for (a, c, x) in rows {
+            let args = [
+                DistinctArg {
+                    words: &[a],
+                    is_null: false,
+                },
+                DistinctArg {
+                    words: &[0],
+                    is_null: true,
+                },
+                DistinctArg {
+                    words: &[c],
+                    is_null: false,
+                },
+            ];
+            let riders = RiderInput {
+                words: &[x.to_bits()],
+                valid_words: &[1],
+                null_seen: false,
+            };
+            emit_distinct_pairs(&fold, &[9], 0, &args, &riders, &mut scratch, |rec| {
+                emitted.push(rec.to_vec());
+                Ok(())
+            })
+            .expect("emit");
+        }
+        let expected: Vec<Vec<u64>> = rows
+            .iter()
+            .flat_map(|&(a, c, x)| {
+                [
+                    vec![9, 0, a, 0, x.to_bits(), 1, 1],
+                    vec![9, 2, c, 0, 0, 1, 0],
+                ]
+            })
+            .collect();
+        assert_eq!(emitted, expected);
     }
 }

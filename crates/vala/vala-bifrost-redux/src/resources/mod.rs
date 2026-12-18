@@ -32,6 +32,7 @@ use sysinfo::{MemoryRefreshKind, RefreshKind, System};
 use tokio::sync::Notify;
 use wyrd_spec::vala::api::QueryClass;
 
+use crate::oracle::memory::RegionDepot;
 use crate::oracle::session::OracleSessionTemplate;
 use crate::oracle::spill::{LazySpillDisk, OracleSpillRuntime, build_query_runtime};
 use crate::scan_sizing::{ORACLE_PARTITION_SCAN_BYTES, OraclePartitioning};

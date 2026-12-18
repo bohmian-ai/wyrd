@@ -35,6 +35,7 @@ use vortex_datafusion::VortexScanBatch;
 
 use super::dict_eval::{ChargedDictResult, CompactedDict, SharedDictEvalRegistry};
 use super::german_str::{BorrowedDict, SharedBorrowedDictRegistry, StrArena};
+use crate::oracle::memory::TrackedReservation;
 
 mod dictionary;
 mod packing;
@@ -478,12 +479,123 @@ pub(crate) fn peel_scan_batch(
     needed_cols: &[usize],
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Vec<DecodedSegment>> {
+    peel_scan_batch_inner(batch, needed_cols, None, ctx)
+}
+
+/// Governed [`peel_scan_batch`]: charges `admit` for the segment metadata
+/// once an outer slice's segment boundaries are known, and for each
+/// column's decode bound ([`vortex_column_decode_bound`]) before that column
+/// is built, so a refusal leaves only the charges of the work already done.
+/// Every charge stays held on return; the caller keeps `admit` alive until
+/// the returned segments drop.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `admit` refuses a
+/// charge, and a [`DataFusionError`] if Vortex array execution or Arrow
+/// conversion fails.
+pub(crate) fn peel_scan_batch_admitted(
+    batch: VortexScanBatch,
+    needed_cols: &[usize],
+    admit: &mut TrackedReservation,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Vec<DecodedSegment>> {
+    peel_scan_batch_inner(batch, needed_cols, Some(admit), ctx)
+}
+
+/// Upper bound of the bytes [`build_vortex_column`] allocates for any window
+/// of `arr`, computed without decoding. Constants and `OnPair` columns stay
+/// compressed and streamable packed codes or integers stay packed; every
+/// other decode is not windowed, so canonicalized dictionary codes, run-end
+/// ends and values, and primitive storage cost their whole array's canonical
+/// width plus validity (nothing when already canonical), each validity mask
+/// a bitmap of its decoded array, and the Arrow fallback 16-byte views plus
+/// validity over the whole array.
+pub(crate) fn vortex_column_decode_bound(arr: &VortexArrayRef) -> usize {
+    let bitmap = |a: &VortexArrayRef| a.len().div_ceil(8);
+    let canonical = |a: &VortexArrayRef| {
+        if a.as_opt::<vortex::array::arrays::Primitive>().is_some() {
+            return 0;
+        }
+        let width = match a.dtype() {
+            DType::Primitive(ptype, _) => ptype.byte_width(),
+            _ => 16,
+        };
+        a.len().saturating_mul(width).saturating_add(bitmap(a))
+    };
+    if arr.as_opt::<Constant>().is_some() {
+        return 0;
+    }
+    if let Some(dict) = arr.as_opt::<Dict>() {
+        let vals = unwrap_prim_extension(unwrap_shared(dict.values().clone()));
+        if vals.dtype().is_primitive() || matches!(vals.dtype(), DType::Utf8(_) | DType::Binary(_))
+        {
+            let codes = dict.codes();
+            let decoded = if DictCodes::is_streamable_packed(codes) {
+                0
+            } else if let Some(ree) = codes.as_opt::<RunEnd>()
+                && ree.values().dtype().is_primitive()
+            {
+                canonical(ree.ends()).saturating_add(canonical(ree.values()))
+            } else {
+                canonical(codes)
+            };
+            return decoded.saturating_add(bitmap(codes));
+        }
+    }
+    let mut unwrapped = unwrap_shared(arr.clone());
+    while let Some(sliced) = unwrapped.as_opt::<Slice>() {
+        unwrapped = unwrap_shared(sliced.child().clone());
+    }
+    if unwrapped.as_opt::<vortex_onpair::OnPair>().is_some() {
+        return 0;
+    }
+    let storage = unwrap_prim_extension(unwrapped);
+    if let Some(ree) = storage.as_opt::<RunEnd>()
+        && ree.values().dtype().is_primitive()
+    {
+        return canonical(ree.ends())
+            .saturating_add(canonical(ree.values()))
+            .saturating_add(bitmap(ree.values()));
+    }
+    if storage.dtype().is_primitive() {
+        let decoded = if is_streamable_packed_int(&storage) {
+            0
+        } else {
+            canonical(&storage)
+        };
+        return decoded.saturating_add(bitmap(&storage));
+    }
+    arr.len().saturating_mul(16).saturating_add(bitmap(arr))
+}
+
+/// Body of [`peel_scan_batch`] and [`peel_scan_batch_admitted`]; charges
+/// `admit` when present.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `admit` refuses a
+/// charge, and a [`DataFusionError`] if Vortex array execution or Arrow
+/// conversion fails.
+fn peel_scan_batch_inner(
+    batch: VortexScanBatch,
+    needed_cols: &[usize],
+    mut admit: Option<&mut TrackedReservation>,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Vec<DecodedSegment>> {
+    let mut charge = |bytes: usize| match admit.as_deref_mut() {
+        Some(res) => res.try_grow(bytes),
+        None => Ok(()),
+    };
+    let segment_bytes =
+        size_of::<(usize, usize, DecodedSegment)>() + needed_cols.len() * size_of::<VortexColumn>();
     match batch {
         VortexScanBatch::Arrow(rb) => {
             let len = rb.num_rows();
             if len == 0 {
                 return Ok(Vec::new());
             }
+            charge(segment_bytes)?;
             let columns = needed_cols
                 .iter()
                 .map(|&col_idx| VortexColumn::ArrowFallback {
@@ -544,6 +656,7 @@ pub(crate) fn peel_scan_batch(
                 }
                 boundaries.sort_unstable();
                 boundaries.dedup();
+                charge(boundaries.len().saturating_mul(segment_bytes))?;
 
                 let mut cursors: Vec<(usize, usize)> = vec![(0, 0); needed_cols.len()];
                 for win in boundaries.windows(2) {
@@ -555,6 +668,7 @@ pub(crate) fn peel_scan_batch(
                     for (ci, runs) in col_runs.iter().enumerate() {
                         let (run_idx, run_consumed) = &mut cursors[ci];
                         let (arr_ref, run_off, run_len, _) = &runs[*run_idx];
+                        charge(vortex_column_decode_bound(arr_ref))?;
                         let col =
                             build_vortex_column(arr_ref, *run_off + *run_consumed, seg_len, ctx)?;
                         seg_cols.push(col);
@@ -836,6 +950,58 @@ mod tests {
     use vortex::session::VortexSession;
 
     use super::{peel_chunked_and_slice, slice_validity, unwrap_shared};
+
+    /// Two four-row struct chunks of one `i64` column, sliced to rows `2..7`,
+    /// peel into one segment per chunk; the admitted peel charges two
+    /// segments' metadata per chunk plus each chunk column's validity bound,
+    /// holds the charge on return, and a pool one byte short refuses it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction fails or an assertion does not hold.
+    #[test]
+    fn admitted_peel_charges_sliced_chunks_and_refuses_short_pool() {
+        use std::sync::Arc;
+
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use vortex::array::arrays::StructArray;
+        use vortex::dtype::FieldNames;
+        use vortex_datafusion::VortexScanBatch;
+
+        use super::{DecodedSegment, VortexColumn, peel_scan_batch_admitted};
+        use crate::oracle::memory::TrackedReservation;
+
+        let chunk = |base: i64| {
+            let col = PrimitiveArray::from_iter((base..base + 4).collect::<Vec<_>>()).into_array();
+            StructArray::try_new(FieldNames::from(["a"]), vec![col], 4, Validity::NonNullable)
+                .expect("struct")
+                .into_array()
+        };
+        let dtype = chunk(0).dtype().clone();
+        let chunked = ChunkedArray::try_new(vec![chunk(0), chunk(4)], dtype)
+            .expect("chunked")
+            .into_array();
+        let batch = || VortexScanBatch::Vortex(SliceArray::new(chunked.clone(), 2..7).into_array());
+        let segment = size_of::<(usize, usize, DecodedSegment)>() + size_of::<VortexColumn>();
+        let charge = 2 * (2 * segment + 1);
+        let mut ctx = VortexSession::empty().create_execution_ctx();
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge));
+        let mut res = TrackedReservation::new("peel", &pool);
+        let segs = peel_scan_batch_admitted(batch(), &[0], &mut res, &mut ctx).expect("peel");
+        assert_eq!(segs.iter().map(|s| s.len).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(res.reserved(), charge);
+        drop((segs, res));
+        assert_eq!(pool.reserved(), 0);
+
+        let short: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge - 1));
+        let mut res = TrackedReservation::new("peel", &short);
+        let err = peel_scan_batch_admitted(batch(), &[0], &mut res, &mut ctx);
+        assert!(matches!(err, Err(DataFusionError::ResourcesExhausted(_))));
+        drop(res);
+        assert_eq!(short.reserved(), 0);
+    }
 
     #[test]
     fn unwrap_shared_peels_nested_wrappers() {

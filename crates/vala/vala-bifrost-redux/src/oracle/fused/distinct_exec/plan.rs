@@ -30,6 +30,7 @@ use super::extract::{
     fold_resolved_rider_in_place, is_int_num_slice, read_int_slice_word,
 };
 use super::spec::{DistinctValKind, FusedDistinctSpec, is_str_group_type};
+use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
 
 /// Maximum local dictionary/string parts per scan worker (`1 << 20`).
 pub(crate) const WORKER_PART_STRIDE_SHIFT: u32 = 20;
@@ -85,6 +86,21 @@ impl GroupColRep {
             Self::Bytes { .. } => KeyWordOrder::Fingerprint128,
         }
     }
+}
+
+/// Whether scan statistics prove every grouping and `COUNT(DISTINCT)`
+/// argument column free of SQL `NULL`s, which decides the pair record shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyNullability {
+    /// Some key column may hold SQL `NULL`: pairs carry a null-flags word and
+    /// accumulators key on group words plus that word.
+    Nullable,
+    /// Every grouping and argument column is proven non-null. Grouped
+    /// `Single`/`Final` layouts emit identity pairs without the null-flags
+    /// word (and without a validity word when only representatives ride), and
+    /// accumulators key on group words alone; `Partial` and global layouts
+    /// keep the nullable shape.
+    ProvenNonNull,
 }
 
 /// Physical slot mapping for one ordinary rider aggregate.
@@ -269,15 +285,15 @@ fn classify_group_col(
     }
 }
 
-/// Builds the [`KeyTieCmp`] descriptor matching `group_cols` and trailing null
-/// `flags_word`.
-fn build_key_tie_cmp(group_cols: &[GroupColRep], group_words: usize) -> Option<KeyTieCmp> {
+/// Builds the [`KeyTieCmp`] descriptor matching `group_cols` and the
+/// accumulator's trailing null `flags_word` (`None` for identity layouts).
+fn build_key_tie_cmp(group_cols: &[GroupColRep], flags_word: Option<usize>) -> Option<KeyTieCmp> {
     if group_cols.is_empty() {
         return None;
     }
     let mut comps = Vec::with_capacity(group_cols.len());
     for (g_idx, &rep) in group_cols.iter().enumerate() {
-        let null_bit = u16::try_from(g_idx).ok();
+        let null_bit = flags_word.and(u16::try_from(g_idx).ok());
         match rep {
             GroupColRep::Decimal128 { .. } => {
                 comps.push(KeyComponent {
@@ -297,21 +313,27 @@ fn build_key_tie_cmp(group_cols: &[GroupColRep], group_words: usize) -> Option<K
             }
         }
     }
-    KeyTieCmp::try_composite(&comps, Some(group_words)).ok()
+    KeyTieCmp::try_composite(&comps, flags_word).ok()
 }
 
-/// Builds the accumulator and distinct descriptors for one layout.
+/// Builds the accumulator and distinct descriptors for one layout; a
+/// `flags_word` of `None` builds the identity shape keyed on group words alone.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Plan`] if the accumulator record geometry is
+/// invalid.
 fn build_acc_and_distinct_desc(
     group_cols: &[GroupColRep],
     group_words: usize,
     arg_words: usize,
     pair_slots: &[SlotKind],
     tags: usize,
-    flags_word: usize,
+    flags_word: Option<usize>,
     has_validity: bool,
 ) -> DataFusionResult<(RecordDesc, DistinctDesc)> {
-    let has_group_flags = !group_cols.is_empty();
-    let acc_key_words = if has_group_flags { group_words + 1 } else { 0 };
+    let has_group_flags = !group_cols.is_empty() && flags_word.is_some();
+    let acc_key_words = group_words + usize::from(has_group_flags);
     let mut acc_slots = Vec::with_capacity(2 + pair_slots.len() + (tags - 1));
     acc_slots.push(SlotKind::Count);
     acc_slots.push(SlotKind::Count);
@@ -333,8 +355,8 @@ fn build_acc_and_distinct_desc(
         group_words,
         argument_words: arg_words,
         tags,
-        flags_word: Some(flags_word),
-        null_argument_bit: u32::try_from(group_cols.len()).ok(),
+        flags_word,
+        null_argument_bit: flags_word.and(u32::try_from(group_cols.len()).ok()),
         count_slots: Arc::from(count_slots),
     };
     Ok((acc_desc, distinct_desc))
@@ -452,9 +474,35 @@ impl DistinctEngineLayout {
         group_routed: bool,
         separate_group_riders: bool,
     ) -> DataFusionResult<Self> {
+        Self::try_new_with_nullability(
+            spec,
+            top_k,
+            (group_routed, separate_group_riders),
+            KeyNullability::Nullable,
+        )
+    }
+
+    /// Compiles [`FusedDistinctSpec`] like [`Self::try_new_with_rider_mode`]
+    /// (`mode` is `(group_routed, separate_group_riders)`), emitting identity
+    /// pairs without a null-flags word when `nullability` proves every key
+    /// column non-null for a grouped `Single`/`Final` aggregate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if any column type, rider kind, or
+    /// descriptor invariant is unsupported.
+    pub(crate) fn try_new_with_nullability(
+        spec: &FusedDistinctSpec,
+        top_k: Option<DistinctTopKSpec>,
+        (group_routed, separate_group_riders): (bool, bool),
+        nullability: KeyNullability,
+    ) -> DataFusionResult<Self> {
         let (group_cols, group_words, next_rep_rider, can_separate) =
             classify_group_cols(spec, separate_group_riders)?;
-        let has_group_flags = !group_cols.is_empty();
+        let identity_pairs = nullability == KeyNullability::ProvenNonNull
+            && !spec.output_mode.is_partial()
+            && !group_cols.is_empty();
+        let has_group_flags = !group_cols.is_empty() && !identity_pairs;
         let has_bytes_group = group_cols
             .iter()
             .any(|g| matches!(g, GroupColRep::Bytes { .. }));
@@ -466,8 +514,8 @@ impl DistinctEngineLayout {
         let tags = spec.distincts.len().max(1);
         let tag_words = usize::from(tags > 1);
         let arg_words = if has_bytes_distinct { 2 } else { 1 };
-        let flags_word = group_words + tag_words + arg_words;
-        let pair_key_words = flags_word + 1;
+        let flags_word = (!identity_pairs).then_some(group_words + tag_words + arg_words);
+        let pair_key_words = group_words + tag_words + arg_words + usize::from(!identity_pairs);
         let pair_route_words = if group_words > 0 && group_routed {
             group_words
         } else {
@@ -492,7 +540,9 @@ impl DistinctEngineLayout {
             )
         };
 
-        let has_validity = !pair_slots.is_empty();
+        // Identity pairs whose only slots are representative `MinCode`s mark
+        // emptiness with `MINCODE_NONE` instead of a validity word.
+        let has_validity = !(pair_slots.is_empty() || identity_pairs && riders.is_empty());
         let pair_desc = RecordDesc::try_new(
             pair_key_words,
             pair_route_words,
@@ -520,7 +570,7 @@ impl DistinctEngineLayout {
             [GroupColRep::Bytes { .. }] => GroupKeyKind::Bytes,
             _ => GroupKeyKind::Composite,
         };
-        let key_cmp = build_key_tie_cmp(&group_cols, group_words);
+        let key_cmp = build_key_tie_cmp(&group_cols, has_group_flags.then_some(group_words));
         let native_count_topk = Self::resolve_native_topk(
             top_k,
             &fold,
@@ -557,6 +607,27 @@ impl DistinctEngineLayout {
     pub(crate) fn with_est_rows(mut self, est_rows: Option<u64>) -> Self {
         self.est_rows = est_rows;
         self
+    }
+
+    /// Returns whether pairs are proven non-null identity records without a
+    /// null-flags word, so accumulators key on `group_words` alone and must be
+    /// widened by [`Self::nullable_output_layout`] before output.
+    pub(crate) fn identity_pairs(&self) -> bool {
+        !self.group_cols.is_empty() && !self.has_group_flags
+    }
+
+    /// Returns the nullable carried-rider layout output emission reads, whose
+    /// accumulators key on group words plus a null-flags word. Identity and
+    /// separated-rider layouts project their accumulators into it; Top-K is
+    /// re-applied over the projected records, so native selection is off.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if the nullable layout cannot be compiled.
+    pub(crate) fn nullable_output_layout(&self) -> DataFusionResult<Self> {
+        let mut out = Self::try_new(&self.spec, self.top_k, false)?;
+        out.native_count_topk = None;
+        Ok(out)
     }
 
     /// Returns the active ordinary rider plans (carried on pairs or separated by group).
@@ -835,11 +906,16 @@ impl TextPart {
 
 /// Per-worker registry of [`TextPart`]s producing packed `(worker_idx << 20) | local_idx`
 /// part IDs with zero cross-worker locking.
+///
+/// `heap_bytes` covers the part list and the raw byte arena. Every
+/// mutation is `*_admitted`: it charges that growth to the caller's
+/// reservation before any list grows, so a refusal leaves every accepted part,
+/// entry, and length as it was and the reservation still equal to
+/// `heap_bytes`.
 pub(crate) struct WorkerTextRegistry {
     worker_idx: u32,
     parts: Vec<TextPart>,
     raw_part_idx: Option<u32>,
-    heap_bytes: usize,
 }
 
 impl WorkerTextRegistry {
@@ -850,24 +926,39 @@ impl WorkerTextRegistry {
             worker_idx,
             parts: Vec::new(),
             raw_part_idx: None,
-            heap_bytes: 0,
         }
     }
 
-    /// Returns tracked heap bytes retained by raw byte arenas in this registry.
-    #[inline]
+    /// Returns heap bytes retained by the part list and the raw byte arena,
+    /// which every `*_admitted` mutation keeps equal to its reservation.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) const fn heap_bytes(&self) -> usize {
-        self.heap_bytes
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let list = self.parts.capacity().saturating_mul(size_of::<TextPart>());
+        let raw = match self.raw_part_idx.map(|idx| &self.parts[idx as usize]) {
+            Some(TextPart::RawBytes { offsets, data }) => offsets
+                .capacity()
+                .saturating_mul(size_of::<(u32, u32)>())
+                .saturating_add(data.capacity()),
+            _ => 0,
+        };
+        list.saturating_add(raw)
     }
 
-    /// Registers a dictionary part and returns its global `part_id`.
+    /// Registers a dictionary part after charging any part-list growth to
+    /// `res`, which must already hold `heap_bytes`; on success it
+    /// still does.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if local part count
-    /// exceeds [`WORKER_PART_LOCAL_MASK`].
-    pub(crate) fn push_part(&mut self, part: TextPart) -> DataFusionResult<u32> {
+    /// exceeds [`WORKER_PART_LOCAL_MASK`] or `res` refuses the growth; the
+    /// registry is unchanged either way.
+    pub(crate) fn push_part_admitted(
+        &mut self,
+        part: TextPart,
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<u32> {
         let local = u32::try_from(self.parts.len())
             .ok()
             .filter(|&n| n <= WORKER_PART_LOCAL_MASK)
@@ -876,25 +967,34 @@ impl WorkerTextRegistry {
                     "worker text part count exceeded 20-bit part_id space".to_owned(),
                 )
             })?;
+        res.reserve_list(&mut self.parts, 1)?;
         self.parts.push(part);
         Ok((self.worker_idx << WORKER_PART_STRIDE_SHIFT) | local)
     }
 
-    /// Appends non-dictionary bytes into the worker's [`TextPart::RawBytes`] part
-    /// and returns a packed [`CodeRepresentative`] word.
+    /// Appends non-dictionary bytes into the worker's [`TextPart::RawBytes`]
+    /// part and returns a packed [`CodeRepresentative`] word, charging the
+    /// part-list and arena growth to `res` before either grows. `res` must
+    /// already hold `heap_bytes`; on success it still does.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if part allocation or offset range overflows.
-    pub(crate) fn intern_raw_bytes(&mut self, bytes: &[u8]) -> DataFusionResult<u64> {
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `res` refuses the
+    /// growth or an arena range overflows; accepted entries and lengths are
+    /// unchanged.
+    pub(crate) fn intern_raw_bytes_admitted(
+        &mut self,
+        bytes: &[u8],
+        res: &mut FusedReservation,
+    ) -> DataFusionResult<u64> {
         let local_idx = if let Some(idx) = self.raw_part_idx {
             idx
         } else {
-            let global_id = self.push_part(TextPart::RawBytes {
+            let raw = TextPart::RawBytes {
                 offsets: Vec::new(),
                 data: Vec::new(),
-            })?;
-            let local = global_id & WORKER_PART_LOCAL_MASK;
+            };
+            let local = self.push_part_admitted(raw, res)? & WORKER_PART_LOCAL_MASK;
             self.raw_part_idx = Some(local);
             local
         };
@@ -903,10 +1003,6 @@ impl WorkerTextRegistry {
                 "expected RawBytes text part".to_owned(),
             ));
         };
-        let old_cap_bytes = offsets
-            .capacity()
-            .saturating_mul(size_of::<(u32, u32)>())
-            .saturating_add(data.capacity());
         let start = u32::try_from(data.len()).map_err(|_| {
             DataFusionError::ResourcesExhausted("worker raw text arena exceeded 4 GiB".to_owned())
         })?;
@@ -918,16 +1014,10 @@ impl WorkerTextRegistry {
                 "worker raw text entry count exceeded u32".to_owned(),
             )
         })?;
+        res.reserve_list(offsets, 1)?;
+        res.reserve_list(data, bytes.len())?;
         data.extend_from_slice(bytes);
         offsets.push((start, len));
-        let new_cap_bytes = offsets
-            .capacity()
-            .saturating_mul(size_of::<(u32, u32)>())
-            .saturating_add(data.capacity());
-        self.heap_bytes = self
-            .heap_bytes
-            .saturating_sub(old_cap_bytes)
-            .saturating_add(new_cap_bytes);
         let global_part = (self.worker_idx << WORKER_PART_STRIDE_SHIFT) | local_idx;
         Ok(CodeRepresentative::new(global_part, code).word())
     }
@@ -1402,6 +1492,11 @@ impl GroupRiderTable {
         if let ResolvedTileCol::Numeric { values, validity } = *resolved.get(group_v_pos)
             && is_int_num_slice(values, signed)
         {
+            if matches!(validity, ResolvedValidity::AllValid)
+                && self.try_ingest_dense_typed(values, resolved, rider_v_pos, tile_len)
+            {
+                return Ok(());
+            }
             let plan = Arc::clone(&self.plan);
             let col_at = |pos| resolved.get(pos);
             if let Some(riders) =
@@ -1428,6 +1523,91 @@ impl GroupRiderTable {
             Self::fold_generic_row(&plan, resolved, rider_v_pos, row, dst, !is_new)?;
         }
         Ok(())
+    }
+
+    /// Dense typed tile kernel for all-valid integer groups whose riders are
+    /// all `COUNT(*)`, `COUNT`, integer `SUM`, or integer `AVG` over all-valid
+    /// integer lanes: resolves every row's dense slot once, then folds each
+    /// rider column in one monomorphized loop with no per-row lane dispatch.
+    /// Rows fold in tile order, so floating `AVG` sums match row-at-a-time
+    /// folding. Returns `false` without mutating the table when the storage
+    /// is hashed, a rider shape is unsupported, or a key leaves the domain.
+    ///
+    /// `group` holds at least `tile_len` rows, and `rider_v_pos[i]` is rider
+    /// `i`'s column position in `resolved` (`None` for `COUNT(*)`), with one
+    /// entry per rider.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rider_v_pos` has fewer entries than riders, a position is
+    /// out of bounds for `resolved`, or `group` or a rider lane is shorter
+    /// than `tile_len`.
+    fn try_ingest_dense_typed(
+        &mut self,
+        group: ResolvedNumSlice<'_>,
+        resolved: &ResolvedTileCols<'_>,
+        rider_v_pos: &[Option<usize>],
+        tile_len: usize,
+    ) -> bool {
+        let desc = &self.plan.rider_desc;
+        let (rw, sentinel) = (self.rw, self.sentinel);
+        let GroupRiderStorage::Dense { lo, span, slots } = &mut self.storage else {
+            return false;
+        };
+        let Some(v_off) = desc.validity else {
+            return false;
+        };
+        if tile_len > TILE_ROWS || self.plan.riders.len() > 8 || desc.words() != v_off + 1 {
+            return false;
+        }
+        let mut folds = [None; 8];
+        let mut valid_mask = 0_u64;
+        for (idx, rider) in self.plan.riders.iter().enumerate() {
+            let lane = rider_v_pos[idx].map(|p| resolved.get(p));
+            let Some(fold) = DenseTypedFold::bind(rider, lane) else {
+                return false;
+            };
+            let slot = &desc.slots[idx];
+            folds[idx] = Some((slot.offset, slot.words, fold));
+            valid_mask |= 1_u64 << rider.valid_bit;
+        }
+        let mut offs = [0_u32; TILE_ROWS];
+        for (row, off) in offs[..tile_len].iter_mut().enumerate() {
+            let ri = i64::from_ne_bytes(read_int_slice_word(group, row).to_ne_bytes())
+                .wrapping_sub(*lo)
+                .cast_unsigned();
+            match usize::try_from(ri).ok().filter(|&ri| ri < *span) {
+                Some(ri) => match u32::try_from(ri * rw) {
+                    Ok(o) => *off = o,
+                    Err(_) => return false,
+                },
+                None => return false,
+            }
+        }
+        let offs = &offs[..tile_len];
+        for (row, &off) in offs.iter().enumerate() {
+            let rec = &mut slots[off as usize..off as usize + rw];
+            if rec[sentinel] == 0 {
+                rec[0] = read_int_slice_word(group, row);
+                rec[sentinel] = 1;
+            }
+            let valid = rec[v_off];
+            if valid & valid_mask != valid_mask {
+                // A rider that was never valid starts from zero words.
+                for (rider, &(word, words, _)) in
+                    self.plan.riders.iter().zip(folds.iter().flatten())
+                {
+                    if valid & (1_u64 << rider.valid_bit) == 0 {
+                        rec[word..word + words].fill(0);
+                    }
+                }
+                rec[v_off] = valid | valid_mask;
+            }
+        }
+        for &(word, _, fold) in folds.iter().flatten() {
+            fold.apply(offs, word, slots);
+        }
+        true
     }
 
     /// Integer group tile loop over runs of equal group keys: each run
@@ -1530,14 +1710,144 @@ impl GroupRiderTable {
     }
 }
 
-/// Owned `T1` backing storage that returns resident capacity to [`oracle_region_depot`].
-pub(super) struct T1StorageBuf(pub(super) Vec<u64>);
+/// One rider column of [`GroupRiderTable::try_ingest_dense_typed`], bound to
+/// an all-valid lane so every row contributes.
+#[derive(Clone, Copy)]
+enum DenseTypedFold<'a> {
+    /// `COUNT(*)` or `COUNT(x)` over an all-valid lane: adds one per row.
+    Count,
+    /// Integer `SUM`: wrapping add of the canonical lane word, which equals
+    /// signed `i64` wrapping addition for sign-extended lanes.
+    Sum(ResolvedNumSlice<'a>),
+    /// Integer `AVG`: adds the value as `f64` to the numerator and one to the count.
+    Avg(ResolvedNumSlice<'a>),
+}
+
+impl<'a> DenseTypedFold<'a> {
+    /// Binds `rider` to its tile lane, or returns `None` for nullable lanes,
+    /// float lanes, unsigned 64-bit lanes under signed folds, or any other
+    /// rider kind.
+    fn bind(rider: &RiderPlan, lane: Option<&ResolvedTileCol<'a>>) -> Option<Self> {
+        let numeric = match lane {
+            Some(&ResolvedTileCol::Numeric {
+                values,
+                validity: ResolvedValidity::AllValid,
+            }) => Some(values),
+            _ => None,
+        };
+        match (&rider.kind, rider.slot_kind, numeric) {
+            (RiderKind::CountStar, _, _) | (RiderKind::Count { .. }, _, Some(_)) => {
+                Some(Self::Count)
+            }
+            (RiderKind::Sum { .. }, SlotKind::SumI64, Some(v)) if is_int_num_slice(v, true) => {
+                Some(Self::Sum(v))
+            }
+            (RiderKind::Sum { .. }, SlotKind::SumU64, Some(v)) if is_int_num_slice(v, false) => {
+                Some(Self::Sum(v))
+            }
+            (RiderKind::Avg { .. }, SlotKind::AvgF64, Some(v)) if is_int_num_slice(v, true) => {
+                Some(Self::Avg(v))
+            }
+            _ => None,
+        }
+    }
+
+    /// Folds row `i` of the lane into the rider words at `offs[i] + word`.
+    ///
+    /// `offs` holds one record offset per tile row, the lane holds at least
+    /// as many rows, and `word` is the rider's accumulator word inside each
+    /// record; `AVG` also writes its count to `word + 1`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an offset plus the rider's words is out of bounds for
+    /// `slots`.
+    fn apply(self, offs: &[u32], word: usize, slots: &mut [u64]) {
+        match self {
+            Self::Count => {
+                for &off in offs {
+                    let w = &mut slots[off as usize + word];
+                    *w = w.wrapping_add(1);
+                }
+            }
+            Self::Sum(values) => Self::apply_lane(values, offs, word, slots, false),
+            Self::Avg(values) => Self::apply_lane(values, offs, word, slots, true),
+        }
+    }
+
+    /// Dispatches the lane type once, then folds every row in tile order.
+    ///
+    /// Float lanes fold nothing; [`Self::bind`] never binds them.
+    ///
+    /// # Panics
+    ///
+    /// Panics under the conditions of [`Self::apply`].
+    fn apply_lane(
+        values: ResolvedNumSlice<'_>,
+        offs: &[u32],
+        word: usize,
+        slots: &mut [u64],
+        avg: bool,
+    ) {
+        let s = |v: i64| v.cast_unsigned();
+        match values {
+            ResolvedNumSlice::I8(v) => fold_dense_lane(v, |x| s(x.into()), offs, word, slots, avg),
+            ResolvedNumSlice::I16(v) => fold_dense_lane(v, |x| s(x.into()), offs, word, slots, avg),
+            ResolvedNumSlice::I32(v) => fold_dense_lane(v, |x| s(x.into()), offs, word, slots, avg),
+            ResolvedNumSlice::I64(v) => fold_dense_lane(v, s, offs, word, slots, avg),
+            ResolvedNumSlice::U8(v) => fold_dense_lane(v, u64::from, offs, word, slots, avg),
+            ResolvedNumSlice::U16(v) => fold_dense_lane(v, u64::from, offs, word, slots, avg),
+            ResolvedNumSlice::U32(v) => fold_dense_lane(v, u64::from, offs, word, slots, avg),
+            ResolvedNumSlice::PrimU64(v) | ResolvedNumSlice::ArrowU64(v) => {
+                fold_dense_lane(v, |x| x, offs, word, slots, avg);
+            }
+            ResolvedNumSlice::F32(_) | ResolvedNumSlice::F64(_) => {}
+        }
+    }
+}
+
+/// Folds `vals[i]` (as its canonical word) into the rider at `offs[i] + word`:
+/// a wrapping sum, or for `avg` an `f64` numerator at `word` plus a count at
+/// the second word `word + 1`. Rows beyond the shorter of `vals` and `offs`
+/// are not folded.
+///
+/// # Panics
+///
+/// Panics if `offs[i] + word` (or `offs[i] + word + 1` for `avg`) is out of
+/// bounds for `slots`.
+#[inline]
+fn fold_dense_lane<T: Copy>(
+    vals: &[T],
+    to_word: impl Fn(T) -> u64,
+    offs: &[u32],
+    word: usize,
+    slots: &mut [u64],
+    avg: bool,
+) {
+    for (&v, &off) in vals.iter().zip(offs) {
+        let base = off as usize + word;
+        let w = to_word(v);
+        if avg {
+            slots[base] = (f64::from_bits(slots[base]) + w.cast_signed() as f64).to_bits();
+            slots[base + 1] = slots[base + 1].wrapping_add(1);
+        } else {
+            slots[base] = slots[base].wrapping_add(w);
+        }
+    }
+}
+
+/// Owned `T1` backing storage that returns resident capacity to the query
+/// pool's governed [`RegionDepot`](crate::oracle::memory::RegionDepot).
+pub(super) struct T1StorageBuf(
+    pub(super) Vec<u64>,
+    pub(super) Arc<crate::oracle::memory::RegionDepot>,
+);
 
 impl Drop for T1StorageBuf {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.0);
         if buf.capacity() > 0 {
-            crate::oracle::memory::oracle_region_depot().put_initialized_u64_vec(buf);
+            self.1.put_initialized_u64_vec(buf);
         }
     }
 }
@@ -1568,5 +1878,52 @@ impl GroupRiderTable {
     #[must_use]
     pub(crate) fn is_hash_storage(&self) -> bool {
         matches!(self.storage, GroupRiderStorage::Hash { .. })
+    }
+}
+
+#[cfg(test)]
+mod text_registry_tests {
+    use std::sync::Arc;
+
+    use datafusion::error::DataFusionError;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use super::{FusedReservation, WorkerTextRegistry, with_resolved_rep_bytes};
+
+    /// A refused arena growth leaves accepted entries resolvable and the
+    /// reservation equal to the registry's heap bytes, and smaller entries
+    /// still intern afterwards.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an admitted intern fails or the registry state drifts.
+    #[test]
+    fn refused_raw_growth_preserves_entries_and_charge() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 10));
+        let mut res = FusedReservation::new("text", &pool);
+        let mut reg = WorkerTextRegistry::new(0);
+        let first = reg
+            .intern_raw_bytes_admitted(b"ab", &mut res)
+            .expect("first");
+        assert_eq!(res.reserved(), reg.heap_bytes());
+        let refused = reg.intern_raw_bytes_admitted(&[7_u8; 8 << 10], &mut res);
+        assert!(matches!(
+            refused,
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(res.reserved(), reg.heap_bytes());
+        let second = reg
+            .intern_raw_bytes_admitted(b"cd", &mut res)
+            .expect("second");
+        assert_eq!(res.reserved(), reg.heap_bytes());
+        assert_eq!(pool.reserved(), reg.heap_bytes());
+        let parts = vec![reg.into_parts()];
+        for (word, want) in [(first, b"ab"), (second, b"cd")] {
+            with_resolved_rep_bytes(&parts, word, |got| {
+                assert_eq!(got, want);
+                Ok(())
+            })
+            .expect("resolve");
+        }
     }
 }

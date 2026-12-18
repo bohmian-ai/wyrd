@@ -8,16 +8,12 @@ use arrow::array::{ArrayRef, RecordBatch};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use tokio_util::sync::CancellationToken;
-use vortex::array::arrays::dict::DictArraySlotsExt as _;
-use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Dict, Slice};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::DType;
 use vortex::session::VortexSession;
-use vortex_onpair::OnPair;
 
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::distinct::{
@@ -25,26 +21,31 @@ use crate::oracle::engine::distinct::{
     validate_distinct_emit_layout,
 };
 use crate::oracle::engine::key::FingerprintKeys;
-use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1Plan, T1State, T1Writer};
+use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
 use crate::oracle::fused::memory::FusedReservation;
-use crate::oracle::memory::{TrackedReservation, oracle_region_depot};
+use crate::oracle::memory::{RegionDepot, TrackedReservation};
 use crate::oracle::vortex_engine::vector::peel_chunked_and_slice;
-use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictLane;
-use crate::oracle::vortex_scan::prepared_lanes::{
-    PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS,
+use crate::oracle::vortex_scan::prepared_lanes::dict::{
+    PreparedDictLane, open_prepared_dict_lane_and_part,
 };
-use crate::storage::file_cache::extract_retained_flat_dict_any;
+use crate::oracle::vortex_scan::prepared_lanes::{
+    PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS, df_vortex_err,
+};
 
 use super::extract::{
     DictGroupPairTile, ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols,
-    ResolvedValidity, RunRiders, TileColView, TileViews, extract_resolved_distinct_arg,
+    ResolvedValidity, TileColView, TileViews, extract_resolved_distinct_arg,
     extract_resolved_group_value, extract_resolved_rider_value, fold_resolved_rider_in_place,
-    is_int_num_slice, read_int_slice_word, resolved_col_rows_equal,
+    read_int_slice_word, resolved_col_rows_equal,
 };
 use super::plan::{
     DistinctEngineLayout, GroupRiderTable, TextPart, WorkerTextRegistry, distinct_dict_options,
 };
 use super::spec::DistinctValKind;
+
+mod grouped_int;
+
+use grouped_int::try_ingest_grouped_int_distinct_tile;
 
 /// Completed worker ingest state handed off to the bounded `OwnerFold` merge.
 pub(crate) struct WorkerIngestResult {
@@ -96,6 +97,22 @@ pub(crate) struct WorkerIngestResult {
     pub(crate) forced_composite_hash_hits: usize,
 }
 
+impl WorkerIngestResult {
+    /// Returns the bytes copied into this worker's raw text arenas for
+    /// non-dictionary strings (`0` when every string column stayed on a
+    /// dictionary or fingerprint path).
+    #[must_use]
+    pub(crate) fn arena_copied_bytes(&self) -> usize {
+        self.text_parts
+            .iter()
+            .map(|part| match part {
+                TextPart::RawBytes { data, .. } => data.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+}
+
 /// Prepared column view for one Vortex leaf span (`<= leaf_len` rows).
 enum SpanCol {
     /// Native prepared primitive lane (zero per-tile alloc).
@@ -128,6 +145,9 @@ struct TileIngestSink<'a> {
     scratch_rider_words: &'a mut [u64],
     scratch_valid_words: &'a mut [u64],
     scratch_args: &'a mut [[u64; 2]],
+    scratch_arg_meta: &'a mut [(usize, bool)],
+    scratch_wide_args: &'a mut Vec<DistinctArg<'static>>,
+    scratch_wide_views: &'a mut Vec<TileColView<'static>>,
     carried_pair: &'a mut [u64; 16],
     carried_key: &'a mut Option<(u64, u64, u64)>,
     pub(super) input_rows: &'a mut usize,
@@ -161,6 +181,9 @@ macro_rules! tile_ingest_sink {
             scratch_rider_words: &mut $w.scratch_rider_words,
             scratch_valid_words: &mut $w.scratch_valid_words,
             scratch_args: &mut $w.scratch_args,
+            scratch_arg_meta: &mut $w.scratch_arg_meta,
+            scratch_wide_args: &mut $w.scratch_wide_args,
+            scratch_wide_views: &mut $w.scratch_wide_views,
             carried_pair: &mut $w.carried_pair,
             carried_key: &mut $w.carried_key,
             input_rows: &mut $w.input_rows,
@@ -209,9 +232,11 @@ macro_rules! sink_extract_ctx {
     };
 }
 
-/// Plans common grant-aware `(pbits, t1_bytes)` for all workers within `pool`
-/// via [`T1Plan::plan_phase`], ensuring compatible partition bits across every
-/// worker contributing to a combined `BlockStore`.
+/// Plans the common grant-aware [`T1PhasePlan`] for all workers within `pool`
+/// via [`T1Plan::plan_phase`], fitted with [`T1PhasePlan::fit_open_bytes`] to
+/// the smallest opening a worker backs off to ([`T1_PHASE_MIN_BYTES`]), so
+/// the published partition bits keep multi-record blocks for every worker
+/// contributing to a combined `BlockStore`.
 ///
 /// # Errors
 ///
@@ -223,13 +248,13 @@ pub(crate) fn plan_t1_budget(
     est_rows: u64,
     worker_count: usize,
     pool: &Arc<dyn MemoryPool>,
-) -> DataFusionResult<(u8, usize)> {
+) -> DataFusionResult<T1PhasePlan> {
     let workers = worker_count.max(1);
     let per_worker_grant = match pool.memory_limit() {
         MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / workers,
         MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
     };
-    let phase_plan = T1Plan::plan_phase(
+    let mut phase_plan = T1Plan::plan_phase(
         &layout.fold.record,
         est_rows,
         est_groups.max(16),
@@ -237,7 +262,8 @@ pub(crate) fn plan_t1_budget(
         per_worker_grant,
         DistinctEngineLayout::machine_facts(),
     )?;
-    Ok((phase_plan.common_pbits, phase_plan.worker_storage_bytes))
+    phase_plan.fit_backoff_floor(&layout.fold.record, T1_PHASE_MIN_BYTES);
+    Ok(phase_plan)
 }
 
 /// Per-worker ingest engine driving prepared lanes into `T1` + `BlockStore`.
@@ -259,12 +285,21 @@ pub(crate) struct EngineIngestWorker {
     group_riders: Option<GroupRiderTable>,
     text_reg: WorkerTextRegistry,
     text_res: FusedReservation,
+    /// Charge for primitive and Arrow fallback columns of the current
+    /// sub-span, admitted before materialization and released after ingest.
+    span_fallback_res: FusedReservation,
     partial_arg_reps: HashMap<[u64; 2], u64>,
     scratch_pair: Vec<u64>,
     scratch_group: Vec<u64>,
     scratch_rider_words: Vec<u64>,
     scratch_valid_words: Vec<u64>,
     scratch_args: Vec<[u64; 2]>,
+    scratch_arg_meta: Vec<(usize, bool)>,
+    scratch_wide_args: Vec<DistinctArg<'static>>,
+    scratch_wide_views: Vec<TileColView<'static>>,
+    /// Charge for the per-worker scratch buffers above, admitted before
+    /// they allocate.
+    _scratch_res: FusedReservation,
     carried_pair: [u64; 16],
     carried_key: Option<(u64, u64, u64)>,
     input_rows: usize,
@@ -307,70 +342,79 @@ impl EngineIngestWorker {
         pool: &Arc<dyn MemoryPool>,
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
-        let (pbits, t1_bytes) = plan_t1_budget(&layout, est_groups, est_rows, worker_count, pool)?;
+        let phase = plan_t1_budget(&layout, est_groups, est_rows, worker_count, pool)?;
         Self::try_new_with_budget(
             layout,
             worker_idx,
             est_groups,
             worker_count,
-            (pbits, t1_bytes),
+            phase,
             pool,
             cancel,
         )
     }
 
+    /// Opens one worker's `T1` storage under the common `phase` plan.
+    ///
+    /// The first candidate is the phase's worker storage; a refused charge
+    /// halves the candidate, and every candidate, initial or reduced, passes
+    /// through [`T1PhasePlan::admit_open_bytes`], so the worker never opens
+    /// below [`T1PhasePlan::min_open_bytes`] and keeps the pinned partition
+    /// routing with multi-record blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses
+    /// the phase's minimum opening or no opening gives multi-record blocks,
+    /// and propagates depot allocation and `T1` open errors.
     fn open_worker_t1(
         layout: &DistinctEngineLayout,
         worker_idx: usize,
-        est_groups: u64,
-        worker_count: usize,
-        t1_budget: (u8, usize),
+        phase: T1PhasePlan,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<(super::plan::T1StorageBuf, TrackedReservation, T1State)> {
-        let (pbits, mut t1_bytes) = t1_budget;
+        let desc = &layout.fold.record;
+        let floor = phase.min_open_bytes;
+        let admit = |bytes: usize| {
+            phase.admit_open_bytes(desc, bytes.max(floor)).ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "no distinct T1 opening of {floor}..={} B gives multi-record partition blocks",
+                    phase.worker_storage_bytes
+                ))
+            })
+        };
+        let mut t1_bytes = admit(phase.worker_storage_bytes)?;
         let mut t1_res = TrackedReservation::new(format!("DistinctT1[{worker_idx}]"), pool);
+        let region = RegionDepot::governing(pool);
         let mut buf = loop {
             let words = t1_bytes / 8;
-            let max_bytes = crate::oracle::memory::RegionDepot::region_bytes(t1_bytes);
+            let max_bytes = RegionDepot::region_bytes(t1_bytes);
             match t1_res.sync_exact(max_bytes) {
                 Ok(()) => {
-                    break oracle_region_depot()
-                        .try_take_initialized_u64_bounded(words, max_bytes)?;
+                    break region.try_take_initialized_u64_bounded(words, max_bytes)?;
                 }
-                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > T1_PHASE_MIN_BYTES => {
-                    let next = DistinctEngineLayout::align_u64_words_len(
-                        (t1_bytes / 2).max(T1_PHASE_MIN_BYTES),
-                    ) * 8;
-                    t1_bytes = if next < t1_bytes {
-                        next
-                    } else {
-                        T1_PHASE_MIN_BYTES
-                    };
+                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > floor => {
+                    t1_bytes = admit(t1_bytes / 2)?;
                 }
                 Err(err) => return Err(err),
             }
         };
         buf.truncate(t1_bytes / 8);
-        let mut t1_storage = super::plan::T1StorageBuf(buf);
-        let t1_plan = T1Plan {
-            machine: DistinctEngineLayout::machine_facts(),
-            groups: est_groups.max(16),
-            width: u16::try_from(worker_count.max(1)).unwrap_or(u16::MAX),
-            pinned_partition_bits: Some(pbits),
-            ..T1Plan::default()
-        };
+        let mut t1_storage = super::plan::T1StorageBuf(buf, region);
         #[cfg(test)]
         let t1 = crate::oracle::fused::test_support::run_in_worker_setup_scope(|| {
-            T1::try_open(&mut t1_storage.0, &layout.fold.record, t1_plan)
+            T1::try_open(&mut t1_storage.0, desc, phase.t1_plan)
         })?;
         #[cfg(not(test))]
-        let t1 = T1::try_open(&mut t1_storage.0, &layout.fold.record, t1_plan)?;
+        let t1 = T1::try_open(&mut t1_storage.0, desc, phase.t1_plan)?;
         let t1_state = t1.suspend();
         Ok((t1_storage, t1_res, t1_state))
     }
 
     /// Opens a fresh worker with a pre-planned common `(pbits, t1_bytes)` so
     /// every worker in a multi-worker execution shares compatible partitioning.
+    /// Each needed column's prepared lane storage charges `pool` for its
+    /// buffers on first decode and releases them when the worker drops.
     ///
     /// # Errors
     ///
@@ -381,22 +425,16 @@ impl EngineIngestWorker {
         worker_idx: usize,
         est_groups: u64,
         worker_count: usize,
-        t1_budget: (u8, usize),
+        t1_budget: T1PhasePlan,
         pool: &Arc<dyn MemoryPool>,
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
-        let pbits = t1_budget.0;
+        let pbits = t1_budget.common_pbits;
         let num_parts = 1_usize << pbits;
         let bs_tracked = TrackedReservation::new(format!("DistinctBlockStore[{worker_idx}]"), pool);
         let block_store = BlockStore::new(num_parts, layout.fold.record.words(), bs_tracked)?;
-        let (t1_storage, t1_res, t1_state) = Self::open_worker_t1(
-            &layout,
-            worker_idx,
-            est_groups,
-            worker_count,
-            t1_budget,
-            pool,
-        )?;
+        let (t1_storage, t1_res, t1_state) =
+            Self::open_worker_t1(&layout, worker_idx, t1_budget, pool)?;
         let est_rows = layout
             .est_rows
             .unwrap_or_else(|| est_groups.saturating_mul(4));
@@ -411,13 +449,21 @@ impl EngineIngestWorker {
 
         let needed_cols = collect_needed_cols(&layout);
         let col_storages = (0..needed_cols.len())
-            .map(|_| PreparedLaneStorage::try_new(None))
-            .collect::<DataFusionResult<Vec<_>>>()?;
+            .map(|_| {
+                PreparedLaneStorage::new(Some(FusedReservation::new(
+                    format!("DistinctPreparedLane[{worker_idx}]"),
+                    pool,
+                )))
+            })
+            .collect::<Vec<_>>();
 
         let worker_u32 = u32::try_from(worker_idx)
             .map_err(|_| DataFusionError::Execution("worker index exceeds u32".to_owned()))?;
         let col_pos = resolve_col_positions(&layout, &needed_cols)?;
-        let scratch = WorkerScratch::try_new(&layout)?;
+        let mut scratch_res =
+            FusedReservation::new(format!("DistinctWorkerScratch[{worker_idx}]"), pool);
+        scratch_res.try_grow(WorkerScratch::heap_bytes(&layout, needed_cols.len()))?;
+        let scratch = WorkerScratch::try_new(&layout, needed_cols.len())?;
 
         Ok(Self {
             scratch_pair: scratch.pair,
@@ -425,6 +471,10 @@ impl EngineIngestWorker {
             scratch_rider_words: scratch.rider_words,
             scratch_valid_words: scratch.valid_words,
             scratch_args: scratch.args,
+            scratch_arg_meta: scratch.arg_meta,
+            scratch_wide_args: scratch.wide_args,
+            scratch_wide_views: scratch.wide_views,
+            _scratch_res: scratch_res,
             carried_pair: [0_u64; 16],
             carried_key: None,
             layout,
@@ -444,6 +494,10 @@ impl EngineIngestWorker {
             group_riders,
             text_reg: WorkerTextRegistry::new(worker_u32),
             text_res: FusedReservation::new(format!("DistinctText[{worker_idx}]"), pool),
+            span_fallback_res: FusedReservation::new(
+                format!("DistinctSpanFallback[{worker_idx}]"),
+                pool,
+            ),
             partial_arg_reps: HashMap::new(),
             input_rows: 0,
             qualifying_rows: 0,
@@ -481,7 +535,8 @@ impl EngineIngestWorker {
     }
 
     /// Consumes a proven full-dictionary domain slice directly into `T1` via
-    /// [`PreparedDictBinding`] without decoding per-row codes or text bytes.
+    /// [`PreparedDictBinding`](crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding)
+    /// without decoding per-row codes or text bytes.
     ///
     /// # Errors
     ///
@@ -498,22 +553,14 @@ impl EngineIngestWorker {
                 crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(values_arr, ctx)?
             && self.layout.fp_keys == FingerprintKeys::process()
         {
-            return self.push_dict_fingerprints_into_t1(entry.table.len(), row_count, |code_u32| {
-                Ok(entry.table.fp128(code_u32))
+            return self.push_dict_fingerprints_into_t1(entry.table.len(), 0, row_count, |code| {
+                Ok(entry.table.fp128(code))
             });
         }
-        let decoded_onpair;
-        let bound_values = if !is_front_coded && values_arr.as_opt::<OnPair>().is_some() {
-            use vortex::array::IntoArray as _;
-            decoded_onpair = values_arr
-                .clone()
-                .execute::<vortex::array::arrays::VarBinViewArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .into_array();
-            &decoded_onpair
-        } else {
-            values_arr
-        };
+        // `from_values_array` peels Shared/Slice wrappers, binds
+        // segment-identified `OnPair` values through the session decoded
+        // cache, and decodes ordinary `OnPair` values as plain strings under
+        // admission; only `is_front_coded` selects prefix reconstruction.
         let opts = distinct_dict_options(
             self.layout.fp_keys,
             is_front_coded,
@@ -521,11 +568,12 @@ impl EngineIngestWorker {
             Some(&self.cancel),
         );
         let binding = crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding::from_values_array(
-            bound_values,
+            values_arr,
             opts,
             ctx,
         )?;
-        self.push_dict_fingerprints_into_t1(binding.dict_len(), row_count, |code_u32| {
+        let hashed = binding.hashed_fingerprints();
+        self.push_dict_fingerprints_into_t1(binding.dict_len(), hashed, row_count, |code_u32| {
             if !binding.is_valid(code_u32) {
                 return Ok(None);
             }
@@ -535,7 +583,9 @@ impl EngineIngestWorker {
         })
     }
 
-    /// Pushes `0..dict_len` non-null dictionary fingerprints directly into `T1`.
+    /// Pushes `0..dict_len` non-null dictionary fingerprints directly into `T1`,
+    /// counting only the `hashed` fingerprints the caller's binding actually
+    /// computed (`0` when they were borrowed from a shared cache entry).
     ///
     /// # Errors
     ///
@@ -544,12 +594,13 @@ impl EngineIngestWorker {
     fn push_dict_fingerprints_into_t1(
         &mut self,
         dict_len: usize,
+        hashed: usize,
         row_count: usize,
         fp_at: impl Fn(u32) -> DataFusionResult<Option<[u64; 2]>>,
     ) -> DataFusionResult<()> {
         self.input_rows += row_count;
         self.prepared_tiles_consumed += 1;
-        self.hashes_computed += dict_len;
+        self.hashes_computed += hashed;
         let Some(state) = self.t1_state.take() else {
             return Err(DataFusionError::Internal("missing T1State".to_owned()));
         };
@@ -735,6 +786,8 @@ impl EngineIngestWorker {
                 prepared_cols.push(col);
             }
             self.ingest_prepared_sub_span(&prepared_cols, sub_len, ancestor_mask.as_ref())?;
+            drop(prepared_cols);
+            self.span_fallback_res.sync_exact(0)?;
         }
         Ok(())
     }
@@ -745,7 +798,9 @@ impl EngineIngestWorker {
     /// # Errors
     ///
     /// Returns [`DataFusionError`] if dictionary opening, primitive lane setup,
-    /// or Arrow fallback execution fails.
+    /// or Arrow fallback execution fails, or
+    /// [`DataFusionError::ResourcesExhausted`] if the sub-span fallback
+    /// reservation refuses a primitive or Arrow materialization.
     fn prepare_span_col(
         &mut self,
         col_idx: usize,
@@ -783,6 +838,11 @@ impl EngineIngestWorker {
                 return Ok(SpanCol::Primitive(prim));
             }
             if ptype.is_int() {
+                let len = unwrapped.len();
+                self.span_fallback_res.try_grow(
+                    len.saturating_mul(ptype.byte_width())
+                        .saturating_add(len.div_ceil(8)),
+                )?;
                 let prim_arr = unwrapped
                     .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -795,11 +855,23 @@ impl EngineIngestWorker {
             }
         }
 
+        // Admit a canonical-size bound before decoding, then settle to the
+        // decoded Arrow footprint.
         self.generic_decode_spans += 1;
+        let before = self.span_fallback_res.reserved();
+        let len = field_arr.len();
+        self.span_fallback_res.try_grow(
+            usize::try_from(field_arr.nbytes())
+                .unwrap_or(usize::MAX)
+                .saturating_add(len.saturating_mul(size_of::<i64>()))
+                .saturating_add(len.div_ceil(8)),
+        )?;
         let sliced_arr = field_arr
             .clone()
             .execute_arrow(None, ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        self.span_fallback_res
+            .sync_exact(before.saturating_add(sliced_arr.get_array_memory_size()))?;
         Ok(SpanCol::Arrow(sliced_arr))
     }
 
@@ -830,8 +902,10 @@ impl EngineIngestWorker {
         else {
             return Ok(None);
         };
-        self.hashes_computed += lane.binding().dict_len();
-        let part_id = self.text_reg.push_part(text_part)?;
+        self.hashes_computed += lane.binding().hashed_fingerprints();
+        let part_id = self
+            .text_reg
+            .push_part_admitted(text_part, &mut self.text_res)?;
         Ok(Some(SpanCol::Dict {
             lane,
             part_id,
@@ -841,114 +915,26 @@ impl EngineIngestWorker {
     }
 }
 
-/// Opens a Vortex dictionary column via [`PreparedDictLane`] and produces its
-/// deferred [`TextPart`] without expanding compressed payloads upfront.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] if dictionary decoding, fingerprint resolution,
-/// or memory admission fails.
-pub(crate) fn open_prepared_dict_lane_and_part(
-    field_arr: &VortexArrayRef,
-    ancestors: &[Validity],
-    fp_keys: FingerprintKeys,
-    pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
-    session: &VortexSession,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<(PreparedDictLane, TextPart, bool)>> {
-    let mut cur = field_arr.clone();
-    let mut sliced_ranges = Vec::new();
-    loop {
-        cur = crate::oracle::vortex_engine::vector::unwrap_shared(cur);
-        if let Some(sliced) = cur.as_opt::<Slice>() {
-            sliced_ranges.push(sliced.slice_range().clone());
-            cur = sliced.child().clone();
-            continue;
-        }
-        break;
-    }
-    let Some(dict) = cur.as_opt::<Dict>() else {
-        return Ok(None);
-    };
-    let codes_unwrapped = crate::oracle::vortex_engine::vector::unwrap_shared(dict.codes().clone());
-    let values_unwrapped =
-        crate::oracle::vortex_engine::vector::unwrap_shared(dict.values().clone());
-    let fc_entry =
-        crate::oracle::vortex_scan::try_resolve_front_coded_fingerprints(&values_unwrapped, ctx)?;
-    let is_front_coded = fc_entry.is_some();
-    let lane_values = if !is_front_coded && values_unwrapped.as_opt::<OnPair>().is_some() {
-        use vortex::array::IntoArray as _;
-        values_unwrapped
-            .clone()
-            .execute::<vortex::array::arrays::VarBinViewArray>(ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .into_array()
-    } else {
-        values_unwrapped.clone()
-    };
-    let mut dict_for_lane =
-        vortex::array::arrays::DictArray::try_new(codes_unwrapped.clone(), lane_values.clone())
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .into_array();
-    for range in sliced_ranges.iter().cloned().rev() {
-        dict_for_lane = dict_for_lane
-            .slice(range)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    }
-
-    let lane_opt = {
-        let opts = distinct_dict_options(fp_keys, is_front_coded, Some(pool), Some(cancel));
-        PreparedDictLane::try_open(&dict_for_lane, ancestors, opts, ctx)?
-    };
-    let lane = match lane_opt {
-        Some(lane) => lane,
-        None if codes_unwrapped.dtype().is_unsigned_int() => {
-            let prim_codes = codes_unwrapped
-                .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .into_array();
-            let mut rebuilt =
-                vortex::array::arrays::DictArray::try_new(prim_codes, lane_values.clone())
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-                    .into_array();
-            for range in sliced_ranges.into_iter().rev() {
-                rebuilt = rebuilt
-                    .slice(range)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            }
-            let opts = distinct_dict_options(fp_keys, is_front_coded, Some(pool), Some(cancel));
-            let Some(lane) = PreparedDictLane::try_open(&rebuilt, ancestors, opts, ctx)? else {
-                return Ok(None);
-            };
-            lane
-        }
-        None => return Ok(None),
-    };
-    let text_part = if let Some(entry) = fc_entry {
-        TextPart::FrontCoded(entry)
-    } else if let Some(flat) = extract_retained_flat_dict_any(&values_unwrapped) {
-        TextPart::FlatDict(flat)
-    } else if let Some(vbv) = lane_values.as_opt::<vortex::array::arrays::VarBinView>() {
-        TextPart::DirectVarBinView(vbv.into_owned())
-    } else {
-        TextPart::LazyVortexDict {
-            values: values_unwrapped,
-            session: session.clone(),
-        }
-    };
-    Ok(Some((lane, text_part, is_front_coded)))
-}
-
 /// Flags summarized while decoding one prepared tile across columns.
 #[derive(Default)]
 struct PreparedTileFlags {
+    /// At least one column decoded through a prepared lane (not Arrow).
     any_prepared: bool,
+    /// At least one column decoded dictionary codes or fingerprints.
     has_dict_col: bool,
+    /// At least one dictionary column is front-coded.
     has_front_coded_col: bool,
 }
 
-/// Decodes one prepared column slice into a [`TileColView`] and updates `flags`.
+/// Decodes one prepared column slice into a [`TileColView`] and updates `flags`:
+/// a dictionary group key (or any dictionary column when `need_partial_rep`)
+/// decodes codes so representatives can resolve, other dictionary columns
+/// decode fingerprints only, and Arrow columns are borrowed at `rows.start`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] when the Vortex lane fails to decode `rows`
+/// into `storage`.
 fn decode_one_prepared_col<'a>(
     storage: &'a mut PreparedLaneStorage,
     col: &'a SpanCol,
@@ -960,9 +946,7 @@ fn decode_one_prepared_col<'a>(
     match col {
         SpanCol::Primitive(prim) => {
             flags.any_prepared = true;
-            let tile = prim
-                .decode_tile(rows, storage)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let tile = prim.decode_tile(rows, storage).map_err(df_vortex_err)?;
             Ok(TileColView::Primitive(tile))
         }
         SpanCol::Dict {
@@ -979,7 +963,7 @@ fn decode_one_prepared_col<'a>(
             if *is_group_key || need_partial_rep {
                 let tile = lane
                     .decode_codes_tile(rows, storage)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    .map_err(df_vortex_err)?;
                 Ok(TileColView::DictCodes {
                     tile,
                     lane,
@@ -988,7 +972,7 @@ fn decode_one_prepared_col<'a>(
             } else {
                 let tile = lane
                     .decode_fingerprint_tile(rows, storage)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    .map_err(df_vortex_err)?;
                 Ok(TileColView::DictFingerprints { tile })
             }
         }
@@ -1000,7 +984,9 @@ fn decode_one_prepared_col<'a>(
     }
 }
 
-/// Decodes one `<= 1,024`-row tile across `prepared_cols` into reusable `col_storages`.
+/// Decodes one `<= 1,024`-row tile across `prepared_cols` into reusable
+/// `col_storages`, appending one view per column to the worker-owned
+/// `decoded_views` buffer.
 ///
 /// # Errors
 ///
@@ -1012,8 +998,8 @@ fn decode_prepared_cols<'a>(
     rows: std::ops::Range<usize>,
     ancestor_valid: &'a [bool],
     need_partial_rep: bool,
-) -> DataFusionResult<(Vec<TileColView<'a>>, PreparedTileFlags)> {
-    let mut decoded_views: Vec<TileColView<'a>> = Vec::with_capacity(prepared_cols.len());
+    decoded_views: &mut Vec<TileColView<'a>>,
+) -> DataFusionResult<PreparedTileFlags> {
     let mut flags = PreparedTileFlags::default();
     let mut storages_iter = col_storages.iter_mut();
     for col in prepared_cols {
@@ -1029,7 +1015,7 @@ fn decode_prepared_cols<'a>(
             &mut flags,
         )?);
     }
-    Ok((decoded_views, flags))
+    Ok(flags)
 }
 
 impl EngineIngestWorker {
@@ -1057,6 +1043,13 @@ impl EngineIngestWorker {
                     .get(pos)
                     .is_some_and(|col| !matches!(col, SpanCol::Dict { .. }))
             });
+        // An empty-tile decode through the loop's own path charges and
+        // allocates each column's first-use lane buffers outside the
+        // zero-allocation tile loop.
+        let mut warm_flags = PreparedTileFlags::default();
+        for (storage, col) in self.col_storages.iter_mut().zip(prepared_cols) {
+            decode_one_prepared_col(storage, col, 0..0, &[], need_partial_rep, &mut warm_flags)?;
+        }
         let state = self
             .t1_state
             .take()
@@ -1111,6 +1104,14 @@ impl EngineIngestWorker {
         res
     }
 
+    /// Returns the bytes this worker's text reservation holds for its
+    /// registry's part list and raw arenas.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn text_reserved(&self) -> usize {
+        self.text_res.reserved()
+    }
+
     /// Flushes `T1` into `block_store` and transfers ownership of all retained
     /// state into [`WorkerIngestResult`].
     ///
@@ -1122,16 +1123,24 @@ impl EngineIngestWorker {
             .t1_state
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1State on finish".to_owned()))?;
-        let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
-        if self.carried_key.take().is_some() {
-            let pair_rw = self.layout.fold.record.words();
-            t1.push_cancellable(
-                &self.carried_pair[..pair_rw],
-                &mut self.block_store,
-                Some(&self.cancel),
-            )?;
+        {
+            let mut t1 = T1::resume(&mut self.t1_storage.0, &self.layout.fold.record, state)?;
+            if self.carried_key.take().is_some() {
+                let pair_rw = self.layout.fold.record.words();
+                t1.push_cancellable(
+                    &self.carried_pair[..pair_rw],
+                    &mut self.block_store,
+                    Some(&self.cancel),
+                )?;
+            }
+            t1.flush_and_drain_with_cancel(&mut self.block_store, &self.cancel)?;
         }
-        t1.flush_and_drain_with_cancel(&mut self.block_store, &self.cancel)?;
+        // Destroy (return to the depot) the T1 storage before releasing its charge.
+        let region = Arc::clone(&self.t1_storage.1);
+        drop(std::mem::replace(
+            &mut self.t1_storage,
+            super::plan::T1StorageBuf(Vec::new(), region),
+        ));
         let _ = self.t1_res.sync_exact(0);
         let emitted_pairs = self.block_store.total_records();
         let local_duplicate_hits = self.emitted_pairs.saturating_sub(emitted_pairs);
@@ -1189,27 +1198,29 @@ fn emit_row_to_t1(
             is_null: true,
         }
     }; 8];
-    let heap_args: Vec<DistinctArg<'_>>;
+    // Rows wider than the stack array borrow the worker's admitted buffer,
+    // sized to `num_distincts` at worker open, instead of allocating.
+    let mut wide_args: Vec<DistinctArg<'_>> = recycle_vec(std::mem::take(sink.scratch_wide_args));
+    let scratch_args = &*sink.scratch_args;
+    let args_of = |(d_idx, &(word_count, is_null)): (usize, &(usize, bool))| DistinctArg {
+        words: &scratch_args[d_idx][..word_count],
+        is_null,
+    };
     let args: &[DistinctArg<'_>] = if num_distincts <= 8 {
-        for (d_idx, &(word_count, is_null)) in arg_meta.iter().enumerate() {
-            stack_args[d_idx] = DistinctArg {
-                words: &sink.scratch_args[d_idx][..word_count],
-                is_null,
-            };
+        for (dst, arg) in stack_args
+            .iter_mut()
+            .zip(arg_meta.iter().enumerate().map(args_of))
+        {
+            *dst = arg;
         }
         &stack_args[..num_distincts]
     } else {
-        heap_args = arg_meta
-            .iter()
-            .enumerate()
-            .map(|(d_idx, &(word_count, is_null))| DistinctArg {
-                words: &sink.scratch_args[d_idx][..word_count],
-                is_null,
-            })
-            .collect();
-        &heap_args
+        wide_args.extend(arg_meta.iter().enumerate().map(args_of));
+        &wide_args
     };
-    emit_distinct_pairs_prechecked(
+    let emitted_pairs = &mut *sink.emitted_pairs;
+    let block_store = &mut *sink.block_store;
+    let result = emit_distinct_pairs_prechecked(
         &sink.layout.fold,
         sink.scratch_group,
         group_flags,
@@ -1217,10 +1228,20 @@ fn emit_row_to_t1(
         &rider_in,
         sink.scratch_pair,
         |rec| {
-            *sink.emitted_pairs += 1;
-            t1.push(rec, sink.block_store)
+            *emitted_pairs += 1;
+            t1.push(rec, block_store)
         },
-    )
+    );
+    *sink.scratch_wide_args = recycle_vec(wide_args);
+    result
+}
+
+/// Empties `buf` and re-types it to a new element borrow lifetime, keeping
+/// its allocation: collecting an empty in-place iterator reuses the source
+/// buffer when `T` and `U` share size and alignment.
+fn recycle_vec<T, U>(mut buf: Vec<T>) -> Vec<U> {
+    buf.clear();
+    buf.into_iter().filter_map(|_| None).collect()
 }
 
 /// Pushes `[v, 0, 1]` for each value `value_at` yields over `0..tile_len`,
@@ -1415,6 +1436,17 @@ fn tile_row_group_and_distinct_eq(
 /// Extracts group keys, riders, and the single distinct arg for `row` directly
 /// into `carried[..pair_rw]`, marking `has_carried` and incrementing
 /// `*sink.emitted_pairs` without intermediate `scratch_pair` copies.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if group or argument extraction fails, a SQL
+/// `NULL` reaches a proven non-null identity layout, or a rider value cannot
+/// be extracted.
+///
+/// # Panics
+///
+/// Panics if the layout lacks its distinct descriptor, or a rider-bearing pair
+/// lacks its validity word; distinct layout construction guarantees both.
 fn extract_tile_row_to_carried(
     sink: &mut TileIngestSink<'_>,
     resolved: &ResolvedTileCols<'_>,
@@ -1426,7 +1458,6 @@ fn extract_tile_row_to_carried(
     let distinct = sink.layout.fold.distinct.as_ref().expect("distinct desc");
     let group_words = sink.layout.group_words;
     let arg_words = distinct.argument_words;
-    let flags_word = distinct.flags_word.expect("flags_word");
     let key_words = pair_desc.key_words;
     let sentinel = pair_desc.sentinel();
     let v_off = pair_desc.validity.expect("validity when riders > 0");
@@ -1490,7 +1521,6 @@ fn extract_tile_row_to_carried(
             arg_and_flags_dst[copy_len..arg_words].fill(0);
         }
     }
-    let flags_rel = flags_word - group_words;
     let mut flags = group_flags;
     if let Some(bit) = distinct.null_argument_bit {
         if arg_is_null {
@@ -1499,9 +1529,16 @@ fn extract_tile_row_to_carried(
             flags &= !(1_u64 << bit);
         }
     }
-    arg_and_flags_dst[flags_rel] = flags;
-    if flags_rel + 1 < arg_and_flags_dst.len() {
-        arg_and_flags_dst[flags_rel + 1..].fill(0);
+    match distinct.flags_word {
+        Some(flags_word) => {
+            let flags_rel = flags_word - group_words;
+            arg_and_flags_dst[flags_rel] = flags;
+            arg_and_flags_dst[flags_rel + 1..].fill(0);
+        }
+        None if flags != 0 || arg_is_null => {
+            return Err(crate::oracle::engine::distinct::non_null_layout_violation());
+        }
+        None => arg_and_flags_dst[arg_words..].fill(0),
     }
     if rider_null_seen {
         crate::oracle::engine::set_record_null_seen(pair_desc, carried);
@@ -1633,299 +1670,6 @@ fn flush_carried_pair(
     Ok(())
 }
 
-/// Reads canonical `(group, distinct, flags)` words for one integer tile row, zeroing nulls.
-#[inline]
-fn read_grouped_int_keys(
-    group_lane: GroupedIntLane<'_>,
-    distinct_lane: GroupedIntLane<'_>,
-    row: usize,
-    all_valid: bool,
-) -> (u64, u64, u64) {
-    let (g_vals, g_val) = group_lane;
-    let (d_vals, d_val) = distinct_lane;
-    if all_valid {
-        return (
-            read_int_slice_word(g_vals, row),
-            read_int_slice_word(d_vals, row),
-            0,
-        );
-    }
-    let gv = g_val.is_valid(row);
-    let dv = d_val.is_valid(row);
-    let g = read_int_slice_word(g_vals, row) * u64::from(gv);
-    let d = read_int_slice_word(d_vals, row) * u64::from(dv);
-    (g, d, u64::from(!gv) | (u64::from(!dv) << 1))
-}
-
-/// Pushes an all-valid `(group, distinct)` typed slice pair into `t1` with
-/// adjacent duplicate collapse and zero per-row slice enum dispatch.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] if `t1` insertion fails.
-fn push_grouped_int_all_valid_slices<G: Copy, D: Copy>(
-    g_slice: &[G],
-    d_slice: &[D],
-    tile_len: usize,
-    to_g: impl Fn(G) -> u64,
-    to_d: impl Fn(D) -> u64,
-    t1: &mut T1Writer<'_, '_>,
-    block_store: &mut BlockStore,
-) -> DataFusionResult<()> {
-    let mut prev: Option<(u64, u64)> = None;
-    for (&gr, &dr) in g_slice[..tile_len].iter().zip(&d_slice[..tile_len]) {
-        let g = to_g(gr);
-        let d = to_d(dr);
-        if prev == Some((g, d)) {
-            continue;
-        }
-        prev = Some((g, d));
-        t1.push(&[g, d, 0, 1], block_store)?;
-    }
-    Ok(())
-}
-
-/// One integer lane of the grouped integer distinct tile: values + validity.
-type GroupedIntLane<'a> = (ResolvedNumSlice<'a>, ResolvedValidity<'a>);
-
-/// Resolves single-int group and single-int distinct numeric lanes if eligible.
-fn resolve_grouped_int_lanes<'a>(
-    sink: &TileIngestSink<'_>,
-    resolved: &'a ResolvedTileCols<'a>,
-) -> Option<(GroupedIntLane<'a>, GroupedIntLane<'a>)> {
-    if sink.layout.group_cols.len() != 1
-        || sink.layout.group_words != 1
-        || sink.layout.spec.distincts.len() != 1
-    {
-        return None;
-    }
-    let g_signed = match sink.layout.group_cols[0] {
-        super::plan::GroupColRep::SignedI64 { .. } => true,
-        super::plan::GroupColRep::UnsignedU64 { .. } => false,
-        _ => return None,
-    };
-    let d_signed = match sink.layout.spec.distincts[0].val_kind {
-        DistinctValKind::I32 | DistinctValKind::I64 => true,
-        DistinctValKind::U64 => false,
-        DistinctValKind::Bytes => return None,
-    };
-    let pair_desc = &sink.layout.fold.record;
-    let distinct = sink.layout.fold.distinct.as_ref()?;
-    if pair_desc.key_words != 3
-        || distinct.flags_word != Some(2)
-        || distinct.null_argument_bit != Some(1)
-        || pair_desc.words() > 16
-    {
-        return None;
-    }
-    let ResolvedTileCol::Numeric {
-        values: g_vals,
-        validity: g_val,
-    } = *resolved.get(sink.group_v_pos[0])
-    else {
-        return None;
-    };
-    let ResolvedTileCol::Numeric {
-        values: d_vals,
-        validity: d_val,
-    } = *resolved.get(sink.distinct_v_pos[0])
-    else {
-        return None;
-    };
-    if !is_int_num_slice(g_vals, g_signed) || !is_int_num_slice(d_vals, d_signed) {
-        return None;
-    }
-    Some(((g_vals, g_val), (d_vals, d_val)))
-}
-
-/// Direct fixed-width tile loop for single integer group + single integer `COUNT(DISTINCT)`
-/// with or without riders, bypassing `resolved_col_rows_equal` and `ExtractCtx` setup.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] if carried-pair flush, rider folding, or `t1` insertion fails.
-fn try_ingest_grouped_int_distinct_tile(
-    sink: &mut TileIngestSink<'_>,
-    resolved: &ResolvedTileCols<'_>,
-    tile_len: usize,
-    t1: &mut T1Writer<'_, '_>,
-) -> DataFusionResult<bool> {
-    let Some((group_lane, distinct_lane)) = resolve_grouped_int_lanes(sink, resolved) else {
-        flush_carried_pair(sink, t1)?;
-        return Ok(false);
-    };
-    let (g_vals, g_val) = group_lane;
-    let (d_vals, d_val) = distinct_lane;
-    let pair_desc = &sink.layout.fold.record;
-    let pair_rw = pair_desc.words();
-    let num_riders = sink.layout.carried_riders().len();
-    if num_riders == 0 && pair_rw == 4 && pair_desc.sentinel() == 3 {
-        flush_carried_pair(sink, t1)?;
-        let all_valid = matches!(g_val, ResolvedValidity::AllValid)
-            && matches!(d_val, ResolvedValidity::AllValid);
-        let s32 = |v: i32| i64::from(v).cast_unsigned();
-        let s64 = i64::cast_unsigned;
-        let bs = &mut *sink.block_store;
-        match (g_vals, d_vals) {
-            (ResolvedNumSlice::I32(g), ResolvedNumSlice::I64(d)) if all_valid => {
-                push_grouped_int_all_valid_slices(g, d, tile_len, s32, s64, t1, bs)?;
-            }
-            (ResolvedNumSlice::I64(g), ResolvedNumSlice::I64(d)) if all_valid => {
-                push_grouped_int_all_valid_slices(g, d, tile_len, s64, s64, t1, bs)?;
-            }
-            _ => {
-                let mut prev: Option<(u64, u64, u64)> = None;
-                for row in 0..tile_len {
-                    let k = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-                    if prev != Some(k) {
-                        prev = Some(k);
-                        t1.push(&[k.0, k.1, k.2, 1], bs)?;
-                    }
-                }
-            }
-        }
-        *sink.input_rows += tile_len;
-        *sink.qualifying_rows += tile_len;
-        *sink.emitted_pairs += tile_len;
-        return Ok(true);
-    }
-
-    if num_riders == 0 {
-        flush_carried_pair(sink, t1)?;
-        return Ok(false);
-    }
-    ingest_grouped_int_with_riders(sink, resolved, group_lane, distinct_lane, tile_len, t1)?;
-    Ok(true)
-}
-
-/// Folds grouped integer distinct tiles one run of identical
-/// `(group, distinct, flags)` keys at a time through tile-bound `riders`,
-/// carrying the open pair across tile boundaries.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] on rider fold failure or `T1` insertion failure.
-fn ingest_grouped_int_runs(
-    sink: &mut TileIngestSink<'_>,
-    riders: &RunRiders<'_>,
-    group_lane: GroupedIntLane<'_>,
-    distinct_lane: GroupedIntLane<'_>,
-    tile_len: usize,
-    t1: &mut T1Writer<'_, '_>,
-) -> DataFusionResult<()> {
-    let pair_desc = &sink.layout.fold.record;
-    let (pair_rw, sentinel) = (pair_desc.words(), pair_desc.sentinel());
-    let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
-        && matches!(distinct_lane.1, ResolvedValidity::AllValid);
-    let key_at = |row| read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-    let mut row = 0;
-    while row < tile_len {
-        let key = key_at(row);
-        let mut end = row + 1;
-        while end < tile_len && key_at(end) == key {
-            end += 1;
-        }
-        if *sink.carried_key != Some(key) {
-            flush_carried_pair(sink, t1)?;
-            let carried = &mut sink.carried_pair[..pair_rw];
-            carried.fill(0);
-            (carried[0], carried[1], carried[2], carried[sentinel]) = (key.0, key.1, key.2, 1);
-            *sink.carried_key = Some(key);
-        }
-        riders.fold_run(row..end, &mut sink.carried_pair[..pair_rw])?;
-        row = end;
-    }
-    Ok(())
-}
-
-/// Ingests a single-int group + single-int distinct tile with riders directly into `t1`,
-/// folding adjacent `(group, distinct, flags)` pairs in place and carrying runs across tiles.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError`] if rider folding, carried-pair flush, or `t1` insertion fails.
-fn ingest_grouped_int_with_riders(
-    sink: &mut TileIngestSink<'_>,
-    resolved: &ResolvedTileCols<'_>,
-    group_lane: GroupedIntLane<'_>,
-    distinct_lane: GroupedIntLane<'_>,
-    tile_len: usize,
-    t1: &mut T1Writer<'_, '_>,
-) -> DataFusionResult<()> {
-    let pair_desc = &sink.layout.fold.record;
-    let pair_rw = pair_desc.words();
-    let carried_riders = sink.layout.carried_riders();
-    let num_riders = carried_riders.len();
-    let v_off = pair_desc.validity.expect("validity when riders > 0");
-    if let Some(runs) = RunRiders::bind(
-        carried_riders,
-        sink.rider_v_pos,
-        |pos| resolved.get(pos),
-        pair_desc,
-    ) {
-        ingest_grouped_int_runs(sink, &runs, group_lane, distinct_lane, tile_len, t1)?;
-    } else {
-        let all_valid = matches!(group_lane.1, ResolvedValidity::AllValid)
-            && matches!(distinct_lane.1, ResolvedValidity::AllValid);
-        let sentinel = pair_desc.sentinel();
-        let all_count_star = carried_riders
-            .iter()
-            .all(|r| matches!(r.kind, crate::oracle::fused::merge::RiderKind::CountStar));
-        let mut carried = *sink.carried_pair;
-        let mut prev = *sink.carried_key;
-        for row in 0..tile_len {
-            let (g, d, flags) = read_grouped_int_keys(group_lane, distinct_lane, row, all_valid);
-            if prev == Some((g, d, flags)) {
-                fold_adjacent_riders_into_carried(
-                    sink,
-                    resolved,
-                    row,
-                    all_count_star,
-                    &mut carried[..pair_rw],
-                )?;
-                continue;
-            }
-            if prev.is_some() {
-                t1.push(&carried[..pair_rw], sink.block_store)?;
-            }
-            prev = Some((g, d, flags));
-            carried[..pair_rw].fill(0);
-            (carried[0], carried[1], carried[2], carried[sentinel]) = (g, d, flags, 1);
-            let mut rider_null_seen = false;
-            for (r_idx, rider) in carried_riders.iter().enumerate() {
-                let dst_off = 3 + rider.rider_word_off;
-                let valid = match sink.rider_v_pos[r_idx] {
-                    None => {
-                        carried[dst_off] = 1;
-                        true
-                    }
-                    Some(v_pos) => extract_resolved_rider_value(
-                        &rider.kind,
-                        resolved.get(v_pos),
-                        row,
-                        &mut carried[dst_off..dst_off + rider.word_len],
-                    )?,
-                };
-                if valid {
-                    carried[v_off + (rider.valid_bit / 64)] |= 1_u64 << (rider.valid_bit % 64);
-                } else {
-                    rider_null_seen = true;
-                }
-            }
-            if rider_null_seen {
-                crate::oracle::engine::set_record_null_seen(pair_desc, &mut carried[..pair_rw]);
-            }
-        }
-        *sink.carried_pair = carried;
-        *sink.carried_key = prev;
-    }
-    *sink.input_rows += tile_len;
-    *sink.qualifying_rows += tile_len;
-    *sink.emitted_pairs += tile_len;
-    *sink.rider_contributions += tile_len.saturating_mul(num_riders);
-    Ok(())
-}
-
 /// Accumulates separated group-local ordinary riders for `0..tile_len` rows.
 fn ingest_separated_group_riders(
     sink: &mut TileIngestSink<'_>,
@@ -2030,12 +1774,9 @@ fn ingest_tile_rows(
         return Ok(());
     }
     let num_distincts = sink.layout.spec.distincts.len();
-    let mut stack_meta = [(0_usize, false); 8];
-    let mut heap_meta = (num_distincts > 8).then(|| vec![(0_usize, false); num_distincts]);
-    let arg_meta: &mut [(usize, bool)] = match heap_meta.as_mut() {
-        Some(v) => v.as_mut_slice(),
-        None => &mut stack_meta[..num_distincts],
-    };
+    // The worker's admitted metadata slice is lent out for the tile and
+    // returned on success; an error ends the worker's ingest.
+    let arg_meta = std::mem::take(&mut sink.scratch_arg_meta);
     let carried_riders = sink.layout.carried_riders();
     let num_riders = carried_riders.len();
     let pair_rw = sink.layout.fold.record.words();
@@ -2097,6 +1838,7 @@ fn ingest_tile_rows(
     if has_carried {
         t1.push(&carried[..pair_rw], sink.block_store)?;
     }
+    sink.scratch_arg_meta = arg_meta;
     *sink.input_rows += tile_len;
     *sink.qualifying_rows += tile_len;
     *sink.rider_contributions += tile_len.saturating_mul(num_riders);
@@ -2145,35 +1887,73 @@ fn decode_and_ingest_tile(
         )?;
         return Ok(flags);
     }
-    let (decoded_views, flags) = decode_prepared_cols(
+    let mut decoded_views: Vec<TileColView<'_>> =
+        recycle_vec(std::mem::take(sink.scratch_wide_views));
+    let result = decode_prepared_cols(
         col_storages,
         prepared_cols,
         rows,
         ancestor_valid,
         need_partial_rep,
-    )?;
-    ingest_tile_rows(sink, TileViews::Slice(&decoded_views), tile_len, t1)?;
-    Ok(flags)
+        &mut decoded_views,
+    )
+    .and_then(|flags| {
+        ingest_tile_rows(sink, TileViews::Slice(&decoded_views), tile_len, t1)?;
+        Ok(flags)
+    });
+    *sink.scratch_wide_views = recycle_vec(decoded_views);
+    result
 }
 
 /// Reusable per-worker scratch buffers validated once against `layout`.
+///
+/// `wide_args` and `wide_views` serve rows and tiles wider than the
+/// eight-slot stack arrays; [`recycle_vec`] re-types them per use so no
+/// tile or row allocates.
 struct WorkerScratch {
     pair: Vec<u64>,
     group: Vec<u64>,
     rider_words: Vec<u64>,
     valid_words: Vec<u64>,
     args: Vec<[u64; 2]>,
+    arg_meta: Vec<(usize, bool)>,
+    wide_args: Vec<DistinctArg<'static>>,
+    wide_views: Vec<TileColView<'static>>,
 }
 
 impl WorkerScratch {
+    /// Returns the heap bytes [`Self::try_new`] allocates for `layout` with
+    /// `num_cols` prepared columns, so callers admit them first.
+    fn heap_bytes(layout: &DistinctEngineLayout, num_cols: usize) -> usize {
+        let rider_valid_words = layout.fold.record.riding_slots().div_ceil(64).max(1);
+        let num_d = layout.spec.distincts.len();
+        let words = layout.fold.record.words()
+            + layout.group_words
+            + layout.total_rider_words
+            + rider_valid_words;
+        words * size_of::<u64>()
+            + num_d
+                * (size_of::<[u64; 2]>()
+                    + size_of::<(usize, bool)>()
+                    + size_of::<DistinctArg<'static>>())
+            + num_cols * size_of::<TileColView<'static>>()
+    }
+
     /// Allocates and validates per-row emission scratch buffers once per worker.
-    fn try_new(layout: &DistinctEngineLayout) -> DataFusionResult<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Plan`] if the buffers do not match `layout`.
+    fn try_new(layout: &DistinctEngineLayout, num_cols: usize) -> DataFusionResult<Self> {
         let rider_valid_words = layout.fold.record.riding_slots().div_ceil(64).max(1);
         let pair = vec![0_u64; layout.fold.record.words()];
         let group = vec![0_u64; layout.group_words];
         let rider_words = vec![0_u64; layout.total_rider_words];
         let valid_words = vec![0_u64; rider_valid_words];
         let args = vec![[0_u64; 2]; layout.spec.distincts.len()];
+        let arg_meta = vec![(0_usize, false); layout.spec.distincts.len()];
+        let wide_args = Vec::with_capacity(layout.spec.distincts.len());
+        let wide_views = Vec::with_capacity(num_cols);
         validate_distinct_emit_layout(
             &layout.fold,
             group.len(),
@@ -2188,6 +1968,9 @@ impl WorkerScratch {
             rider_words,
             valid_words,
             args,
+            arg_meta,
+            wide_args,
+            wide_views,
         })
     }
 }
@@ -2488,5 +2271,182 @@ mod c1_tests {
             }
             assert_eq!(slow, fast, "grouped={grouped}");
         }
+    }
+
+    /// A worker's prepared lane storage charges the query pool: an ample pool
+    /// charges the lanes on the first chunk and reuses them unchanged on the
+    /// next, a pool that admits the opened worker but not its first lane
+    /// decode refuses on the lane reservation, and dropping either worker
+    /// settles the pool to zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics if setup or an admitted ingest fails, or if a lane charge,
+    /// refusal, or pool balance differs from the expectation.
+    #[test]
+    fn worker_lane_storage_charges_query_pool_on_first_use() {
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray, VarBinViewArray};
+
+        let n = 2 * TILE_ROWS;
+        let codes = PrimitiveArray::from_iter((0..n).map(|i| u32::from(i % 2 == 1)));
+        let names = VarBinViewArray::from_iter_str(["alpha", "beta"]).into_array();
+        let grp = DictArray::try_new(codes.into_array(), names).expect("dict");
+        let k = PrimitiveArray::from_iter((0..n).map(|i| i64::try_from(i / 2 % 4).expect("k")));
+        let cols = vec![grp.into_array(), k.into_array()];
+        let chunk = StructArray::try_new(["grp", "k"].into(), cols, n, Validity::NonNullable)
+            .expect("struct")
+            .into_array();
+        let spec = FusedDistinctSpec {
+            group_cols: vec![(0, DataType::Utf8)],
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+        let session = crate::oracle::vortex_scan::oracle_vortex_session();
+        let mut ctx = session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let budget = plan_t1_budget(&layout, 16, 64, 1, &pool).expect("budget");
+        let open = |pool: &Arc<dyn MemoryPool>| {
+            let cancel = CancellationToken::new();
+            EngineIngestWorker::try_new_with_budget(
+                Arc::clone(&layout),
+                0,
+                16,
+                1,
+                budget,
+                pool,
+                cancel,
+            )
+            .expect("worker")
+        };
+        let lanes = |w: &EngineIngestWorker| -> usize {
+            w.col_storages
+                .iter()
+                .map(PreparedLaneStorage::reserved_bytes)
+                .sum()
+        };
+        let mut worker = open(&pool);
+        let opened = pool.reserved();
+        assert_eq!(lanes(&worker), 0);
+        worker
+            .consume_vortex_chunk(chunk.clone(), &session, &mut ctx)
+            .expect("cold");
+        let (charged, cold) = (lanes(&worker), pool.reserved());
+        assert!(charged > 0 && cold >= opened + charged, "{charged} {cold}");
+        worker
+            .consume_vortex_chunk(chunk.clone(), &session, &mut ctx)
+            .expect("warm");
+        assert_eq!((lanes(&worker), pool.reserved()), (charged, cold));
+        drop(worker);
+        assert_eq!(pool.reserved(), 0);
+
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(opened + charged - 1));
+        let mut worker = open(&tight);
+        let err = worker
+            .consume_vortex_chunk(chunk, &session, &mut ctx)
+            .expect_err("tight pool refuses the first lane decode");
+        assert!(err.to_string().contains("DistinctPreparedLane[0]"), "{err}");
+        drop(worker);
+        assert_eq!(tight.reserved(), 0);
+    }
+
+    /// A worker on a pool far below the phase's worker storage backs off only
+    /// through admitted openings: it keeps the fitted partition bits, never
+    /// opens below the fitted multi-record minimum, and stores every distinct
+    /// `(group, value)` record exactly once.
+    ///
+    /// # Panics
+    ///
+    /// Panics if planning, opening, ingest, or a geometry or record-count
+    /// assertion fails.
+    #[test]
+    fn tight_pool_worker_opens_only_admitted_phase_geometry() {
+        let spec = FusedDistinctSpec {
+            group_cols: vec![(0, DataType::Int32)],
+            distincts: vec![DistinctColSpec {
+                col_idx: 1,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+        let desc = layout.fold.record.clone();
+        let roomy: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+        let phase = plan_t1_budget(&layout, 1_000_000, 5_000_000, 1, &roomy).expect("phase");
+        let floor = phase
+            .admit_open_bytes(&desc, 0)
+            .expect("multi-record floor");
+        assert!(floor >= phase.min_open_bytes.max(T1_PHASE_MIN_BYTES));
+        assert!(phase.worker_storage_bytes > 2 * floor, "{phase:?}");
+        let region = crate::oracle::memory::RegionDepot::region_bytes;
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(region(floor) + (8 << 20)));
+        let ballast =
+            datafusion::execution::memory_pool::MemoryConsumer::new("ballast").register(&tight);
+        ballast.try_grow(7 << 20).expect("ballast");
+        let mut worker = EngineIngestWorker::try_new_with_budget(
+            Arc::clone(&layout),
+            0,
+            1_000_000,
+            1,
+            phase,
+            &tight,
+            CancellationToken::new(),
+        )
+        .expect("tight worker");
+        let opened = worker.t1_storage.0.len() * 8;
+        assert!(
+            opened >= floor && opened < phase.worker_storage_bytes,
+            "{opened}"
+        );
+        assert_eq!(phase.admit_open_bytes(&desc, opened), Some(opened));
+        drop(ballast);
+        let n = 4_096_i64;
+        let g: Vec<Option<i32>> = (0..n)
+            .map(|i| Some(i32::try_from(i % 7).expect("g")))
+            .collect();
+        let v: ArrayRef = Arc::new(Int64Array::from(
+            (0..n).map(|i| i % 1_000).collect::<Vec<_>>(),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("g", DataType::Int32, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let cols: Vec<ArrayRef> = vec![Arc::new(Int32Array::from(g)), v];
+        let batch = RecordBatch::try_new(schema, cols).expect("batch");
+        worker.consume_arrow_batch(&batch).expect("ingest");
+        let res = worker.finish().expect("finish");
+        assert_eq!(res.pbits, phase.common_pbits);
+        let unique: BTreeSet<(i64, i64)> = (0..n).map(|i| (i % 7, i % 1_000)).collect();
+        assert_eq!(res.block_store.total_records(), unique.len());
+        drop(res);
+        assert_eq!(tight.reserved(), 0);
+    }
+
+    /// Recycling per-row and per-tile scratch across element lifetimes keeps
+    /// the admitted allocation and empties it, so reuse never reallocates.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the recycled buffer is not the original, emptied allocation.
+    #[test]
+    fn recycle_vec_keeps_allocation_across_lifetimes() {
+        let row = String::from("row");
+        let mut buf: Vec<&str> = Vec::with_capacity(16);
+        buf.push(&row);
+        let (ptr, cap) = (buf.as_ptr().cast::<u8>(), buf.capacity());
+        let reused: Vec<&'static str> = super::recycle_vec(buf);
+        assert!(reused.is_empty());
+        assert_eq!(
+            (reused.as_ptr().cast::<u8>(), reused.capacity()),
+            (ptr, cap)
+        );
     }
 }

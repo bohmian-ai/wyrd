@@ -61,6 +61,10 @@ struct Phase1WorkerLocal {
     row_idx_buf: Vec<u64>,
     /// Reusable validity scratch for packed row-index decoding.
     row_idx_valid_buf: Vec<u8>,
+    /// Reusable per-row verdicts of the lifted Phase 1 row filter.
+    selected: Vec<bool>,
+    /// Key-only dictionary-head segments suspended after ranking.
+    deferred: DeferredDictHeads,
     /// Worker-local opened file count flushed into `substrate.files_opened`.
     files_opened: usize,
     /// Worker-local built scan count flushed into `substrate.scans_built`.
@@ -87,8 +91,8 @@ struct ClaimedTopKMorsel {
 
 impl Phase1WorkerContext {
     /// Executes one Phase 1 work-stealing worker, returning its bounded Top-K
-    /// candidate entries, owned candidate-key heap bytes, and retained
-    /// [`FusedReservation`].
+    /// candidate entries, owned candidate-key heap bytes, retained
+    /// [`FusedReservation`], and suspended dictionary-head segments.
     ///
     /// # Errors
     ///
@@ -101,7 +105,7 @@ impl Phase1WorkerContext {
         morsels: Arc<Vec<std::sync::Mutex<Option<TopKMorsel>>>>,
         cursor: Arc<AtomicUsize>,
         stop_claiming: Arc<AtomicBool>,
-    ) -> DataFusionResult<(Vec<HeapEntry>, usize, FusedReservation)> {
+    ) -> DataFusionResult<Phase1WorkerRun> {
         #[cfg(test)]
         let lifecycle_observer = super::test_support::active_execution_lifecycle_observer();
         #[cfg(test)]
@@ -158,6 +162,8 @@ impl Phase1WorkerContext {
             heap_bytes: 0,
             row_idx_buf: Vec::new(),
             row_idx_valid_buf: Vec::new(),
+            selected: Vec::new(),
+            deferred: DeferredDictHeads::default(),
             files_opened: 0,
             scans_built: 0,
             segments_scanned: 0,
@@ -270,7 +276,20 @@ impl Phase1WorkerContext {
                 if seg.len == 0 {
                     continue;
                 }
-                self.ingest_worker_segment(worker_slot, morsel.file_idx, seg, local)?;
+                let lane = match &self.phase1_scan.row_filter {
+                    Some(filter) => {
+                        filter
+                            .resolve_lane(seg, &mut local.ctx, &self.worker_cancel)
+                            .await?
+                    }
+                    None => None,
+                };
+                self.ingest_worker_segment(
+                    worker_slot,
+                    (morsel.file_idx, seg),
+                    lane.as_ref(),
+                    local,
+                )?;
             }
             if let Some(start) = decode_start {
                 local.decode_ns = local
@@ -281,27 +300,54 @@ impl Phase1WorkerContext {
         Ok(())
     }
 
-    /// Ingests one non-empty peeled segment into `local`, retires span-scoped
-    /// dictionaries, syncs memory accounting, and publishes bound updates.
+    /// Ingests one non-empty peeled segment `file_seg.1` of file `file_seg.0`
+    /// into `local`, retires span-scoped dictionaries, syncs memory
+    /// accounting, and publishes bound updates. `lane` is the row filter's
+    /// pre-resolved dictionary verdict lane for this segment.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError`] on decode, cancellation, or reservation error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `seg` lacks its trailing row-index column, which the Phase 1
+    /// projection always appends.
     fn ingest_worker_segment(
         &self,
         worker_slot: usize,
-        file_idx: u32,
-        seg: &DecodedSegment,
+        file_seg: (u32, &DecodedSegment),
+        lane: Option<&VerdictLane>,
         local: &mut Phase1WorkerLocal,
     ) -> DataFusionResult<()> {
+        let (file_idx, seg) = file_seg;
         local.segments_scanned = local.segments_scanned.saturating_add(1);
         check_cancelled(Some(&self.worker_cancel))?;
+        let selected = match &self.phase1_scan.row_filter {
+            Some(filter) => {
+                let growth = seg.len.saturating_sub(local.selected.capacity());
+                local
+                    .tracked
+                    .sync(local.live_bytes().saturating_add(growth))?;
+                local.selected.clear();
+                local.selected.reserve_exact(seg.len);
+                let count = filter.select_rows(seg, lane, &mut local.selected, &mut local.ctx)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                Some(local.selected.as_slice())
+            }
+            None => None,
+        };
+        let selection_bytes = local.selected.capacity();
+        let pre_row_idx_base = local.scratch_bytes();
         let mut ingestor = Phase1SegmentIngestor {
             spec: &self.spec,
             heap: &mut local.heap,
             heap_bytes: &mut local.heap_bytes,
             tracked: &mut local.tracked,
             resolver: &mut local.resolver,
+            deferred: &mut local.deferred,
             ctx: &mut local.ctx,
             cancel: Some(&self.worker_cancel),
         };
@@ -309,15 +355,6 @@ impl Phase1WorkerContext {
             (None, 0_usize)
         } else {
             let row_idx_col = seg.columns.last().expect("row_index column present");
-            let pre_row_idx_base = ingestor
-                .heap_bytes
-                .saturating_add(
-                    ingestor
-                        .heap
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<HeapEntry>()),
-                )
-                .saturating_add(local.primary_tile_scratch.allocated_bytes());
             let (ids, bytes) = ingestor.extract_row_indices(
                 row_idx_col,
                 seg.len,
@@ -328,28 +365,18 @@ impl Phase1WorkerContext {
             (Some(ids), bytes)
         };
 
-        let seg_res = ingestor.ingest_segment(
+        let seg_res = ingestor.ingest_selected_segment(
             seg,
-            row_indices,
+            (row_indices, selected),
             file_idx,
-            row_idx_buf_bytes,
+            row_idx_buf_bytes.saturating_add(selection_bytes),
             &mut local.primary_tile_scratch,
             self.prepared_tiles_metric.as_ref(),
         );
         ingestor.resolver.retire_span();
         seg_res?;
 
-        let total_bytes = local
-            .heap_bytes
-            .saturating_add(
-                local
-                    .heap
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
-            )
-            .saturating_add(local.primary_tile_scratch.allocated_bytes())
-            .saturating_add(row_idx_buf_bytes);
-        local.tracked.sync(total_bytes)?;
+        local.tracked.sync(local.live_bytes())?;
         if local.heap.len() >= self.spec.heap_limit()
             && let Some(worst) = local.heap.peek()
         {
@@ -361,16 +388,21 @@ impl Phase1WorkerContext {
         Ok(())
     }
 
-    /// Flushes worker-local metrics, releases temporary buffers, and shrinks
-    /// the worker reservation to exact retained candidate-entry bytes.
+    /// Releases row scratch, flushes worker-local metrics, releases the
+    /// remaining temporary buffers, and shrinks the worker reservation to
+    /// exact retained candidate-entry bytes. The worker's suspended
+    /// dictionary-head segments are not resumed here: they leave with their
+    /// charge as a [`PendingStore`], so the coordinator counts only those the
+    /// merged global heap still admits.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] if final reservation shrink fails.
-    fn finish_worker_local(
-        &self,
-        mut local: Phase1WorkerLocal,
-    ) -> DataFusionResult<(Vec<HeapEntry>, usize, FusedReservation)> {
+    /// Returns [`DataFusionError`] if the final reservation shrink fails.
+    fn finish_worker_local(&self, mut local: Phase1WorkerLocal) -> DataFusionResult<Phase1WorkerRun> {
+        drop(local.row_idx_buf);
+        drop(local.row_idx_valid_buf);
+        drop(local.selected);
+        drop(local.primary_tile_scratch);
         self.substrate.files_opened.add(local.files_opened);
         self.substrate.scans_built.add(local.scans_built);
         self.substrate.segments_scanned.add(local.segments_scanned);
@@ -380,17 +412,105 @@ impl Phase1WorkerContext {
         }
 
         local.resolver.retire_span();
-        drop(local.row_idx_buf);
-        drop(local.row_idx_valid_buf);
-        drop(local.primary_tile_scratch);
+        local.resolver.release_code_scratch();
         let entries = local.heap.into_vec();
         let retained_bytes = local.heap_bytes.saturating_add(
             entries
                 .capacity()
                 .saturating_mul(std::mem::size_of::<HeapEntry>()),
         );
-        local.tracked.sync_exact(retained_bytes)?;
-        Ok((entries, local.heap_bytes, local.tracked))
+        local
+            .tracked
+            .sync_exact(retained_bytes.saturating_add(local.deferred.charged_bytes()))?;
+        let pending = PendingStore::split_from(local.deferred, &mut local.tracked);
+        Ok((entries, local.heap_bytes, local.tracked, pending))
+    }
+
+    /// Resumes `pending`, every merged worker's suspended dictionary-head
+    /// segments, into global heap `global` best key first across all workers
+    /// ([`PendingDictHeads::drain`]), so a segment the global boundary
+    /// displaces is never read. Settles the global reservation to the heap's
+    /// exact bytes and tightens the shared bound once the heap is full.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, decode, or reservation
+    /// failure; unresumed charges release as `pending` drops.
+    fn drain_pending_dict_heads(
+        &self,
+        pending: PendingDictHeads,
+        global: (&mut BinaryHeap<HeapEntry>, &mut usize, &mut FusedReservation),
+    ) -> DataFusionResult<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let (heap, heap_bytes, tracked) = global;
+        let mut resolver = SpanProbeDictResolver::new(
+            Arc::clone(&self.shared_dicts),
+            &self.pool,
+            "VortexTopKScanExec[prim_dict_probe]",
+        );
+        let mut ctx = self.phase1_scan.source.vortex_session().create_execution_ctx();
+        let mut idle = DeferredDictHeads::default();
+        let drained = pending.drain(&mut Phase1SegmentIngestor {
+            spec: &self.spec,
+            heap,
+            heap_bytes,
+            tracked,
+            resolver: &mut resolver,
+            deferred: &mut idle,
+            ctx: &mut ctx,
+            cancel: Some(&self.worker_cancel),
+        });
+        resolver.retire_span();
+        resolver.release_code_scratch();
+        drained?;
+        tracked.sync_exact(
+            heap_bytes.saturating_add(heap.capacity().saturating_mul(size_of::<HeapEntry>())),
+        )?;
+        if heap.len() >= self.spec.heap_limit()
+            && let Some(worst) = heap.peek()
+        {
+            self.shared_bound.tighten(&worst.keys[0]);
+        }
+        Ok(())
+    }
+}
+
+/// One finished Phase 1 worker: its candidate entries, their owned key
+/// bytes, the reservation holding both, and its suspended dictionary-head
+/// segments awaiting the global drain.
+type Phase1WorkerRun = (Vec<HeapEntry>, usize, FusedReservation, PendingStore);
+
+impl Phase1WorkerLocal {
+    /// Bytes retained across segments by the heap, primary tile scratch,
+    /// row-filter selection, and dictionary-id scratch: everything
+    /// [`Self::live_bytes`] charges except the row-index buffers, which
+    /// [`Phase1SegmentIngestor::extract_row_indices`] sizes on top of this base.
+    fn scratch_bytes(&self) -> usize {
+        self.heap_bytes
+            .saturating_add(
+                self.heap
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
+            )
+            .saturating_add(self.primary_tile_scratch.allocated_bytes())
+            .saturating_add(self.selected.capacity())
+            .saturating_add(self.resolver.code_ids_bytes())
+            .saturating_add(self.deferred.charged_bytes())
+    }
+
+    /// Every byte this worker retains across segments, each buffer counted
+    /// exactly once: [`Self::scratch_bytes`] plus the reusable row-index and
+    /// row-index validity buffers.
+    fn live_bytes(&self) -> usize {
+        self.scratch_bytes()
+            .saturating_add(
+                self.row_idx_buf
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(self.row_idx_valid_buf.capacity())
     }
 }
 
@@ -576,6 +696,8 @@ struct SegmentRows<'a> {
     row_indices: Option<&'a [u64]>,
     /// Physical file index within the query's deduplicated file table.
     file_idx: u32,
+    /// Optional lifted row-filter verdicts; `None` selects every row.
+    selected: Option<&'a [bool]>,
     /// Live scratch bytes (tile scratch, row-index buffers, aux buffers) charged
     /// alongside the bounded heap during candidate admission.
     extra_scratch_bytes: usize,
@@ -586,6 +708,12 @@ impl SegmentRows<'_> {
     #[inline]
     fn row_idx(&self, r: usize) -> u64 {
         self.row_indices.map_or(r as u64, |ids| ids[r])
+    }
+
+    /// Returns `true` when segment-local row `r` passes the lifted row filter.
+    #[inline]
+    fn is_selected(&self, r: usize) -> bool {
+        self.selected.is_none_or(|selected| selected[r])
     }
 
     /// Returns a copy with `extra_scratch_bytes` replaced by `bytes`.
@@ -611,6 +739,8 @@ struct Phase1SegmentIngestor<'a> {
     tracked: &'a mut FusedReservation,
     /// Span-scoped dictionary probe resolver.
     resolver: &'a mut SpanProbeDictResolver,
+    /// Worker-local suspended key-only dictionary-head segments.
+    deferred: &'a mut DeferredDictHeads,
     /// Vortex execution context.
     ctx: &'a mut ExecutionCtx,
     /// Optional query/phase cancellation token.
@@ -618,6 +748,22 @@ struct Phase1SegmentIngestor<'a> {
 }
 
 impl Phase1SegmentIngestor<'_> {
+    /// Bytes retained by the bounded heap, its backing capacity, the
+    /// resolver's dictionary-id scratch, and the suspended dictionary-head
+    /// segments, plus `extra_scratch_bytes` of live segment scratch: the base
+    /// every candidate-admission charge grows from.
+    fn live_heap_bytes(&self, extra_scratch_bytes: usize) -> usize {
+        self.heap_bytes
+            .saturating_add(
+                self.heap
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
+            )
+            .saturating_add(self.resolver.code_ids_bytes())
+            .saturating_add(self.deferred.charged_bytes())
+            .saturating_add(extra_scratch_bytes)
+    }
+
     /// Materializes candidate sort keys for winning row `r` (pre-admitting heap
     /// bytes against `self.tracked` BEFORE allocation, preserving live
     /// `rows.extra_scratch_bytes`) and pushes the entry into `self.heap`.
@@ -630,28 +776,27 @@ impl Phase1SegmentIngestor<'_> {
         rows: SegmentRows<'_>,
         r: usize,
         row_idx: u64,
-        predecoded_primary: Option<SortVal>,
+        mut predecoded_primary: Option<SortVal>,
     ) -> DataFusionResult<Option<HeapEntry>> {
         let heap_limit = self.spec.heap_limit();
         let num_sort_cols = self.spec.sort_options.len();
         let fixed_keys_bytes = num_sort_cols.saturating_mul(std::mem::size_of::<SortVal>());
-        let base_bytes = self
-            .heap_bytes
-            .saturating_add(
-                self.heap
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
-            )
-            .saturating_add(rows.extra_scratch_bytes);
-        let mut pending_bytes = fixed_keys_bytes;
+        let base_bytes = self.live_heap_bytes(rows.extra_scratch_bytes);
+        let mut pending_bytes = fixed_keys_bytes.saturating_add(
+            predecoded_primary
+                .as_ref()
+                .map_or(0, SortVal::heap_bytes),
+        );
         self.tracked
             .sync(base_bytes.saturating_add(pending_bytes))?;
         let mut keys = Vec::with_capacity(num_sort_cols);
         for s_idx in 0..num_sort_cols {
             let val = if s_idx == 0
-                && let Some(primary) = predecoded_primary.clone()
+                && let Some(primary) = predecoded_primary.take()
             {
-                primary
+                // Already counted in `pending_bytes` while it was live.
+                keys.push(primary);
+                continue;
             } else {
                 let ni = self.spec.sort_narrow_indices[s_idx];
                 let dt = &self.spec.narrow_types[ni];
@@ -697,6 +842,9 @@ impl Phase1SegmentIngestor<'_> {
         row_idx: u64,
         row_val: Option<T>,
     ) -> DataFusionResult<()> {
+        if !rows.is_selected(r) {
+            return Ok(());
+        }
         let heap_limit = self.spec.heap_limit();
         let primary_opts = self.spec.sort_options[0];
         if self.heap.len() >= heap_limit
@@ -755,15 +903,8 @@ impl Phase1SegmentIngestor<'_> {
         let extra_scratch_bytes = size_of::<PrimitiveTileScratch<T>>()
             .saturating_add(row_idx_buf_bytes)
             .saturating_add(aux_bytes);
-        let pre_prep_bytes = self
-            .heap_bytes
-            .saturating_add(
-                self.heap
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
-            )
-            .saturating_add(extra_scratch_bytes);
-        self.tracked.sync(pre_prep_bytes)?;
+        self.tracked
+            .sync(self.live_heap_bytes(extra_scratch_bytes))?;
 
         let Some(prepared) = PreparedPrimitive::<T>::try_new(sliced, &[], self.ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?
@@ -1018,12 +1159,12 @@ impl Phase1SegmentIngestor<'_> {
         }
     }
 
-    /// General multi-column / primitive / string segment ingestion.
+    /// [`Self::ingest_selected_segment`] over every row of `seg`.
     ///
     /// # Errors
     ///
-    /// Returns a [`DataFusionError`] if reading or decoding a sort-key value
-    /// fails, on cancellation, or if memory reservation hits the pool limit.
+    /// Same as [`Self::ingest_selected_segment`].
+    #[cfg(test)]
     fn ingest_segment(
         &mut self,
         seg: &DecodedSegment,
@@ -1033,6 +1174,34 @@ impl Phase1SegmentIngestor<'_> {
         primary_tile_scratch: &mut TopKPrimaryScratch,
         prepared_tiles_metric: Option<&datafusion::physical_plan::metrics::Count>,
     ) -> DataFusionResult<()> {
+        self.ingest_selected_segment(
+            seg,
+            (row_indices, None),
+            file_idx,
+            row_idx_buf_bytes,
+            primary_tile_scratch,
+            prepared_tiles_metric,
+        )
+    }
+
+    /// General multi-column / primitive / string segment ingestion over the
+    /// rows `selection.1` admits (`None` admits every row), with physical row
+    /// indices `selection.0` and `row_idx_buf_bytes` of live auxiliary scratch.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reading or decoding a sort-key value
+    /// fails, on cancellation, or if memory reservation hits the pool limit.
+    fn ingest_selected_segment(
+        &mut self,
+        seg: &DecodedSegment,
+        selection: (Option<&[u64]>, Option<&[bool]>),
+        file_idx: u32,
+        row_idx_buf_bytes: usize,
+        primary_tile_scratch: &mut TopKPrimaryScratch,
+        prepared_tiles_metric: Option<&datafusion::physical_plan::metrics::Count>,
+    ) -> DataFusionResult<()> {
+        let (row_indices, selected) = selection;
         let heap_limit = self.spec.heap_limit();
         let primary_narrow = self.spec.sort_narrow_indices[0];
         let primary_dt = &self.spec.narrow_types[primary_narrow];
@@ -1044,6 +1213,7 @@ impl Phase1SegmentIngestor<'_> {
             seg,
             row_indices,
             file_idx,
+            selected,
             extra_scratch_bytes,
         };
 
@@ -1080,7 +1250,7 @@ impl Phase1SegmentIngestor<'_> {
             return Ok(());
         }
 
-        if self.try_ingest_dict_string_primary(rows)? {
+        if self.try_ingest_dict_string_heads(rows)? {
             return Ok(());
         }
 
@@ -1088,6 +1258,9 @@ impl Phase1SegmentIngestor<'_> {
             let row_idx = rows.row_idx(r);
             if (r & CANCEL_POLL_ROW_MASK) == 0 {
                 check_cancelled(self.cancel)?;
+            }
+            if !rows.is_selected(r) {
+                continue;
             }
             if self.heap.len() >= heap_limit
                 && let Some(worst) = self.heap.peek()
@@ -1150,7 +1323,7 @@ fn filter_prepared_primary_tile<T: FastLanesChunkUnpack + PrimarySortInt>(
     let run_tile = || -> DataFusionResult<usize> {
         let tile = prepared
             .decode_tile(tile_start..tile_end, tile_scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(df_vortex_err)?;
         if let Some(counter) = prepared_tiles_metric {
             counter.add(1);
         }

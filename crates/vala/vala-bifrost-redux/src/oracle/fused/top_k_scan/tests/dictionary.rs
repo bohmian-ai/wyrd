@@ -206,6 +206,7 @@ fn assert_numeric_primary_with_str_dict_and_oom(
             heap_bytes: &mut heap_bytes,
             tracked: &mut tracked,
             resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
             ctx: &mut vctx,
             cancel: None,
         }
@@ -252,6 +253,7 @@ fn assert_numeric_primary_tight_pool_oom(
             heap_bytes: &mut heap_bytes,
             tracked: &mut tracked,
             resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
             ctx: &mut vctx,
             cancel: None,
         }
@@ -320,6 +322,7 @@ fn assert_sorted_str_dict_cutoff_ingest(
             heap_bytes: &mut heap_bytes,
             tracked: &mut tracked,
             resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
             ctx: &mut vctx,
             cancel: None,
         }
@@ -576,6 +579,7 @@ fn assert_q25_sorted_dict_cold_run(
                 heap_bytes: &mut heap_bytes,
                 tracked: &mut tracked,
                 resolver: &mut resolver,
+                deferred: &mut DeferredDictHeads::default(),
                 ctx: &mut vctx,
                 cancel: None,
             }
@@ -649,6 +653,7 @@ fn assert_q25_sorted_dict_warm_run(
                 heap_bytes: &mut heap_bytes,
                 tracked: &mut tracked,
                 resolver: &mut resolver,
+                deferred: &mut DeferredDictHeads::default(),
                 ctx: &mut vctx,
                 cancel: None,
             }
@@ -714,6 +719,7 @@ fn assert_q25_sorted_dict_tight_pool_oom(
             heap_bytes: &mut heap_bytes,
             tracked: &mut tracked,
             resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
             ctx: &mut vctx,
             cancel: None,
         }
@@ -903,6 +909,7 @@ fn assert_q26_zero_secondary_sortedness_proofs(
                 heap_bytes: &mut heap_bytes,
                 tracked: &mut tracked,
                 resolver: &mut resolver,
+                deferred: &mut DeferredDictHeads::default(),
                 ctx: &mut vctx,
                 cancel: None,
             }
@@ -1227,6 +1234,7 @@ fn assert_primary_tie_segments_borrow_without_alloc(
             heap_bytes: &mut heap_bytes,
             tracked: &mut tracked,
             resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
             ctx: &mut vctx,
             cancel: None,
         }
@@ -1565,6 +1573,7 @@ fn assert_q23_prepared_event_time_ingestion(
         heap_bytes: &mut heap_bytes,
         tracked: &mut tracked,
         resolver: &mut resolver,
+        deferred: &mut DeferredDictHeads::default(),
         ctx: &mut vctx,
         cancel: None,
     }
@@ -1927,6 +1936,7 @@ fn assert_dict_verdict_order_parity(
             heap_bytes: &mut heap_bytes,
             tracked: &mut tracked,
             resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
             ctx: &mut vctx,
             cancel: None,
         }
@@ -2018,6 +2028,7 @@ fn assert_dict_verdict_oom_fallback_and_gen_wrap(
             heap_bytes: &mut heap_bytes,
             tracked: &mut tracked,
             resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
             ctx: &mut vctx,
             cancel: None,
         }
@@ -2096,6 +2107,7 @@ fn assert_one_malformed_dict_code_case(
         heap_bytes: &mut heap_bytes,
         tracked: &mut tracked,
         resolver: &mut resolver,
+        deferred: &mut DeferredDictHeads::default(),
         ctx: &mut vctx,
         cancel: None,
     }

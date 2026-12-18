@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use datafusion::common::Result as DataFusionResult;
+use datafusion::common::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use futures_util::stream::BoxStream;
 use object_store::path::Path as ObjectPath;
@@ -31,6 +31,39 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use tokio::sync::{Barrier, Notify, watch};
+
+/// Longest a test waits for reads to park, and a parked read waits for its
+/// release, before failing instead of hanging the test binary.
+pub(crate) const PARK_WAIT: Duration = Duration::from_secs(30);
+
+/// Waits for a [`ControlledObjectStore`] park gate's `ready` signal while
+/// `task` runs, so a task that fails before its reads park fails the test
+/// instead of hanging it.
+///
+/// # Panics
+///
+/// Panics if `task` completes first, or if no signal arrives within
+/// [`PARK_WAIT`]; it then releases parked reads, aborts `task`, and joins it
+/// before panicking.
+pub(crate) async fn await_parked<T: fmt::Debug>(
+    ready: &Notify,
+    task: &mut tokio::task::JoinHandle<T>,
+    release: &watch::Sender<bool>,
+) {
+    tokio::select! {
+        () = ready.notified() => {}
+        joined = &mut *task => {
+            let _ = release.send(true);
+            panic!("task finished before its reads parked: {joined:?}");
+        }
+        () = tokio::time::sleep(PARK_WAIT) => {
+            let _ = release.send(true);
+            task.abort();
+            let joined = (&mut *task).await;
+            panic!("reads did not park within {PARK_WAIT:?}: {joined:?}");
+        }
+    }
+}
 
 /// RAII guard that increments an active-worker counter on entry and decrements
 /// it strictly on drop (before any result handoff).
@@ -211,7 +244,8 @@ impl ControlledObjectStore {
     /// # Errors
     ///
     /// Returns [`object_store::Error::Generic`] if the overlap barrier times
-    /// out or if `fail_on_read_ordinal` triggers on this call.
+    /// out, `fail_on_read_ordinal` triggers on this call, or a parked read is
+    /// not released within [`PARK_WAIT`].
     async fn enter_read(&self, location: &ObjectPath) -> object_store::Result<ActiveWorkerGuard> {
         let guard = ActiveWorkerGuard::enter(Arc::clone(&self.active), &self.peak);
         let ordinal = self.read_calls.fetch_add(1, Ordering::SeqCst) + 1;
@@ -251,7 +285,16 @@ impl ControlledObjectStore {
                 ready.notify_one();
             }
             let mut rx = release.clone();
-            let _ = rx.wait_for(|released| *released).await;
+            tokio::time::timeout(PARK_WAIT, rx.wait_for(|released| *released))
+                .await
+                .map_err(|_| object_store::Error::Generic {
+                    store: "ControlledObjectStore",
+                    source: "parked read was never released".into(),
+                })?
+                .map_err(|e| object_store::Error::Generic {
+                    store: "ControlledObjectStore",
+                    source: Box::new(e),
+                })?;
         }
 
         Ok(guard)
@@ -352,6 +395,9 @@ pub(crate) struct PeakTrackingPool {
     grow_calls: AtomicUsize,
     /// Total `shrink` calls observed.
     shrink_calls: AtomicUsize,
+    /// Optional `(consumer name, byte cap)` bounding one consumer's
+    /// reservations independently of every other consumer's interleaving.
+    consumer_cap: Option<(&'static str, usize)>,
 }
 
 impl PeakTrackingPool {
@@ -363,7 +409,16 @@ impl PeakTrackingPool {
             peak: AtomicUsize::new(0),
             grow_calls: AtomicUsize::new(0),
             shrink_calls: AtomicUsize::new(0),
+            consumer_cap: None,
         }
+    }
+
+    /// Refuses `try_grow` for reservations of consumer `name` beyond `cap`
+    /// bytes, so that consumer sees the same budget on every run.
+    #[must_use]
+    pub(crate) const fn with_consumer_cap(mut self, name: &'static str, cap: usize) -> Self {
+        self.consumer_cap = Some((name, cap));
+        self
     }
 
     /// Returns peak reserved bytes observed so far.
@@ -406,7 +461,22 @@ impl MemoryPool for PeakTrackingPool {
         self.shrink_calls.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Refuses growth past the configured per-consumer cap (when set), then
+    /// delegates to the inner pool, counting the grow and tracking the peak.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] past the consumer cap
+    /// or when the inner pool refuses.
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
+        if let Some((name, cap)) = self.consumer_cap
+            && reservation.consumer().name() == name
+            && reservation.size().saturating_add(additional) > cap
+        {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "{name} capped at {cap} bytes"
+            )));
+        }
         self.inner.try_grow(reservation, additional)?;
         self.grow_calls.fetch_add(1, Ordering::SeqCst);
         self.peak.fetch_max(self.inner.reserved(), Ordering::SeqCst);
@@ -1062,12 +1132,12 @@ mod tests {
 
         let s1 = Arc::clone(&store);
         let p1 = path.clone();
-        let h1 = tokio::spawn(async move { s1.get_opts(&p1, GetOptions::default()).await });
+        let mut h1 = tokio::spawn(async move { s1.get_opts(&p1, GetOptions::default()).await });
         let s2 = Arc::clone(&store);
         let p2 = path.clone();
         let h2 = tokio::spawn(async move { s2.get_opts(&p2, GetOptions::default()).await });
 
-        ready.notified().await;
+        await_parked(&ready, &mut h1, &release_tx).await;
         assert_eq!(store.peak_active(), 2);
         let _ = release_tx.send(true);
         assert!(h1.await.expect("join1").is_ok());

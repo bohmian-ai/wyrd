@@ -8,17 +8,15 @@ pub(crate) mod selection;
 
 use std::ops::Range;
 
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::DataFusionError;
 use vortex::array::dtype::{DType, PType};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, ExecutionCtx};
 use vortex::encodings::fastlanes::{
     FL_CHUNK_SIZE, PreparedPrimitive, PrimitiveTile, PrimitiveTileScratch, TileValidity,
 };
-use vortex::error::VortexResult;
+use vortex::error::{VortexError, VortexResult};
 
-#[cfg(test)]
-use self::selection::PreparedSelectionScratch;
 use crate::oracle::fused::memory::FusedReservation;
 
 /// Rows per prepared scan tile (`1,024`).
@@ -38,108 +36,76 @@ pub(crate) const fn tile_row_valid(validity: TileValidity<'_>, idx: usize) -> bo
     }
 }
 
-/// Reusable prepared storage allocated once outside tile loops.
+/// Reusable prepared tile storage whose buffers are allocated on first use.
 ///
-/// Subsequent 1,024-row tile decodes (including partial tails and dictionary
-/// code/fingerprint/Q27 length passes) borrow from these fixed-size buffers with
-/// zero heap allocations.
+/// Each per-width FastLanes scratch and dictionary tile buffer is admitted
+/// against the optional reservation and allocated the first time a decode
+/// touches it, then reused by every later 1,024-row tile (including partial
+/// tails and dictionary code/fingerprint/Q27 length passes) with zero heap
+/// allocations. Widths and dictionary buffers a query never decodes cost 0 B;
+/// dropping the storage releases every charged byte.
 pub(crate) struct PreparedLaneStorage {
-    /// Reusable `i8` FastLanes scratch.
-    pub(crate) i8_scratch: Box<PrimitiveTileScratch<i8>>,
-    /// Reusable `i16` FastLanes scratch.
-    pub(crate) i16_scratch: Box<PrimitiveTileScratch<i16>>,
-    /// Reusable `i32` FastLanes scratch.
-    pub(crate) i32_scratch: Box<PrimitiveTileScratch<i32>>,
-    /// Reusable `i64` FastLanes scratch.
-    pub(crate) i64_scratch: Box<PrimitiveTileScratch<i64>>,
-    /// Reusable `u8` FastLanes scratch.
-    pub(crate) u8_scratch: Box<PrimitiveTileScratch<u8>>,
-    /// Reusable `u16` FastLanes scratch.
-    pub(crate) u16_scratch: Box<PrimitiveTileScratch<u16>>,
-    /// Reusable `u32` FastLanes scratch.
-    pub(crate) u32_scratch: Box<PrimitiveTileScratch<u32>>,
-    /// Reusable `u64` FastLanes scratch.
-    pub(crate) u64_scratch: Box<PrimitiveTileScratch<u64>>,
-    /// Reusable `u32` dictionary codes buffer (`TILE_ROWS`).
-    pub(crate) codes_u32: Box<[u32; TILE_ROWS]>,
-    /// Reusable selected dictionary codes buffer (`TILE_ROWS`).
-    pub(crate) selected_codes: Box<[u32; TILE_ROWS]>,
-    /// Reusable conjoined code validity buffer (`TILE_ROWS`).
-    pub(crate) code_valid: Box<[bool; TILE_ROWS]>,
-    /// Reusable SipHash-2-4-128 fingerprint buffer (`TILE_ROWS`).
-    pub(crate) fingerprints: Box<[[u64; 2]; TILE_ROWS]>,
-    /// Reusable dictionary length buffer (`TILE_ROWS`).
-    pub(crate) lengths: Box<[u32; TILE_ROWS]>,
-    /// Reusable selected tile-local row indices (`TILE_ROWS`).
-    pub(crate) selected_rows: Box<[u32; TILE_ROWS]>,
-    /// Reusable granule-level selection state.
-    #[cfg(test)]
-    pub(crate) selection: PreparedSelectionScratch,
-    /// Optional governed reservation covering all pre-allocated scratch.
+    /// Lazily allocated `i8` FastLanes scratch.
+    i8_scratch: Option<Box<PrimitiveTileScratch<i8>>>,
+    /// Lazily allocated `i16` FastLanes scratch.
+    i16_scratch: Option<Box<PrimitiveTileScratch<i16>>>,
+    /// Lazily allocated `i32` FastLanes scratch.
+    i32_scratch: Option<Box<PrimitiveTileScratch<i32>>>,
+    /// Lazily allocated `i64` FastLanes scratch.
+    i64_scratch: Option<Box<PrimitiveTileScratch<i64>>>,
+    /// Lazily allocated `u8` FastLanes scratch.
+    u8_scratch: Option<Box<PrimitiveTileScratch<u8>>>,
+    /// Lazily allocated `u16` FastLanes scratch.
+    u16_scratch: Option<Box<PrimitiveTileScratch<u16>>>,
+    /// Lazily allocated `u32` FastLanes scratch.
+    u32_scratch: Option<Box<PrimitiveTileScratch<u32>>>,
+    /// Lazily allocated `u64` FastLanes scratch.
+    u64_scratch: Option<Box<PrimitiveTileScratch<u64>>>,
+    /// Lazily allocated `u32` dictionary codes buffer (`TILE_ROWS`).
+    codes_u32: Option<Box<[u32; TILE_ROWS]>>,
+    /// Lazily allocated selected dictionary codes buffer (`TILE_ROWS`).
+    selected_codes: Option<Box<[u32; TILE_ROWS]>>,
+    /// Lazily allocated conjoined code validity buffer (`TILE_ROWS`).
+    code_valid: Option<Box<[bool; TILE_ROWS]>>,
+    /// Lazily allocated SipHash-2-4-128 fingerprint buffer (`TILE_ROWS`).
+    fingerprints: Option<Box<[[u64; 2]; TILE_ROWS]>>,
+    /// Lazily allocated dictionary length buffer (`TILE_ROWS`).
+    lengths: Option<Box<[u32; TILE_ROWS]>>,
+    /// Lazily allocated selected tile-local row indices (`TILE_ROWS`).
+    selected_rows: Option<Box<[u32; TILE_ROWS]>>,
+    /// Optional governed reservation charged once per allocated buffer.
     reservation: Option<FusedReservation>,
 }
 
 impl PreparedLaneStorage {
-    /// Exact byte footprint of the fixed-size heap buffers owned by
-    /// [`PreparedLaneStorage`].
+    /// Creates empty storage that charges each buffer to `reservation` on its
+    /// first use; nothing is reserved or allocated here.
     #[must_use]
-    pub(crate) fn fixed_bytes() -> usize {
-        let base = size_of::<PrimitiveTileScratch<i8>>()
-            .saturating_add(size_of::<PrimitiveTileScratch<i16>>())
-            .saturating_add(size_of::<PrimitiveTileScratch<i32>>())
-            .saturating_add(size_of::<PrimitiveTileScratch<i64>>())
-            .saturating_add(size_of::<PrimitiveTileScratch<u8>>())
-            .saturating_add(size_of::<PrimitiveTileScratch<u16>>())
-            .saturating_add(size_of::<PrimitiveTileScratch<u32>>())
-            .saturating_add(size_of::<PrimitiveTileScratch<u64>>())
-            .saturating_add(size_of::<[u32; TILE_ROWS]>().saturating_mul(3))
-            .saturating_add(size_of::<[bool; TILE_ROWS]>())
-            .saturating_add(size_of::<[[u64; 2]; TILE_ROWS]>())
-            .saturating_add(size_of::<[u32; TILE_ROWS]>());
-        #[cfg(test)]
-        let base = base.saturating_add(GRANULE_ROWS.saturating_mul(size_of::<u32>()));
-        base
-    }
-
-    /// Allocates reusable tile storage once outside tile loops, pre-admitting
-    /// [`Self::fixed_bytes`] against `reservation` when provided.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
-    /// `reservation` refuses the pre-admission charge before allocating.
-    pub(crate) fn try_new(mut reservation: Option<FusedReservation>) -> DataFusionResult<Self> {
-        let needed = Self::fixed_bytes();
-        if let Some(res) = reservation.as_mut() {
-            let target = res.reserved().saturating_add(needed);
-            res.sync_exact(target)?;
-        }
-        Ok(Self {
-            i8_scratch: Box::default(),
-            i16_scratch: Box::default(),
-            i32_scratch: Box::default(),
-            i64_scratch: Box::default(),
-            u8_scratch: Box::default(),
-            u16_scratch: Box::default(),
-            u32_scratch: Box::default(),
-            u64_scratch: Box::default(),
-            codes_u32: Box::new([0_u32; TILE_ROWS]),
-            selected_codes: Box::new([0_u32; TILE_ROWS]),
-            code_valid: Box::new([false; TILE_ROWS]),
-            fingerprints: Box::new([[0_u64, 0_u64]; TILE_ROWS]),
-            lengths: Box::new([0_u32; TILE_ROWS]),
-            selected_rows: Box::new([0_u32; TILE_ROWS]),
-            #[cfg(test)]
-            selection: PreparedSelectionScratch::new(),
+    pub(crate) const fn new(reservation: Option<FusedReservation>) -> Self {
+        Self {
+            i8_scratch: None,
+            i16_scratch: None,
+            i32_scratch: None,
+            i64_scratch: None,
+            u8_scratch: None,
+            u16_scratch: None,
+            u32_scratch: None,
+            u64_scratch: None,
+            codes_u32: None,
+            selected_codes: None,
+            code_valid: None,
+            fingerprints: None,
+            lengths: None,
+            selected_rows: None,
             reservation,
-        })
+        }
     }
 
-    /// Allocates unpooled reusable tile storage for standalone unit tests.
+    /// Creates unpooled storage for standalone unit tests.
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn new_unpooled() -> Self {
-        Self::try_new(None).expect("unpooled PreparedLaneStorage cannot fail admission")
+    pub(crate) const fn new_unpooled() -> Self {
+        Self::new(None)
     }
 
     /// Returns the total heap bytes currently reserved on this storage.
@@ -148,6 +114,68 @@ impl PreparedLaneStorage {
         self.reservation
             .as_ref()
             .map_or(0, FusedReservation::reserved)
+    }
+}
+
+/// Allocates one zeroed `u32` tile buffer (`TILE_ROWS`).
+fn zeroed_u32_tile() -> Box<[u32; TILE_ROWS]> {
+    Box::new([0_u32; TILE_ROWS])
+}
+
+/// Returns the dictionary code and conjoined code-validity buffers, charging
+/// `reservation` and allocating each on first use.
+///
+/// # Errors
+///
+/// Returns a Vortex error if `reservation` refuses a first-use charge.
+fn lazy_code_buffers<'a>(
+    codes: &'a mut Option<Box<[u32; TILE_ROWS]>>,
+    valid: &'a mut Option<Box<[bool; TILE_ROWS]>>,
+    reservation: &mut Option<FusedReservation>,
+) -> VortexResult<(&'a mut [u32; TILE_ROWS], &'a mut [bool; TILE_ROWS])> {
+    let codes = lazy_buffer(codes, reservation, zeroed_u32_tile)?;
+    let valid = lazy_buffer(valid, reservation, || Box::new([false; TILE_ROWS]))?;
+    Ok((codes, valid))
+}
+
+/// Returns the buffer in `slot`, first admitting `size_of::<T>()` against
+/// `reservation` and only then allocating it with `init` when `slot` is empty.
+///
+/// # Errors
+///
+/// Returns a Vortex error wrapping
+/// [`datafusion::error::DataFusionError::ResourcesExhausted`] when
+/// `reservation` refuses the first-use charge; nothing is allocated then.
+fn lazy_buffer<'a, T>(
+    slot: &'a mut Option<Box<T>>,
+    reservation: &mut Option<FusedReservation>,
+    init: impl FnOnce() -> Box<T>,
+) -> VortexResult<&'a mut T> {
+    if slot.is_none()
+        && let Some(res) = reservation.as_mut()
+    {
+        res.try_grow(size_of::<T>())
+            .map_err(VortexError::external)?;
+    }
+    Ok(slot.get_or_insert_with(init).as_mut())
+}
+
+/// Converts a lane or Vortex error into the [`DataFusionError`] an operator
+/// returns.
+///
+/// This is the single Vortex-to-DataFusion boundary for lane work: a
+/// [`DataFusionError::ResourcesExhausted`] refusal that [`lazy_buffer`]
+/// wrapped as a Vortex error is recovered from the source chain and returned
+/// unwrapped, so memory-pressure recovery and callers see the same variant as
+/// a direct pool refusal. Every other error becomes
+/// [`DataFusionError::External`].
+pub(crate) fn df_vortex_err(err: VortexError) -> DataFusionError {
+    let external = DataFusionError::External(Box::new(err));
+    match external.find_root() {
+        DataFusionError::ResourcesExhausted(message) => {
+            DataFusionError::ResourcesExhausted(message.clone())
+        }
+        _ => external,
     }
 }
 
@@ -252,42 +280,84 @@ impl PreparedPrimitiveAny {
     }
 
     /// Decodes logical row range `rows` (`<= 1,024` rows) into `storage` with
-    /// zero heap allocations, zero `ExecutionCtx`, and zero IO.
+    /// zero `ExecutionCtx` and zero IO; only the first decode of a width
+    /// allocates that width's scratch.
     ///
     /// # Errors
     ///
     /// Returns a Vortex error if `rows` is out of bounds, exceeds `TILE_ROWS`,
-    /// or contains an invalid RLE index.
+    /// contains an invalid RLE index, or the storage reservation refuses this
+    /// width's first-use scratch charge.
     pub(crate) fn decode_tile<'a>(
         &self,
         rows: Range<usize>,
         storage: &'a mut PreparedLaneStorage,
     ) -> VortexResult<PreparedPrimitiveTile<'a>> {
         match self {
-            Self::I8(p) => Ok(PreparedPrimitiveTile::I8(
-                p.decode_tile(rows, &mut storage.i8_scratch)?,
-            )),
-            Self::I16(p) => Ok(PreparedPrimitiveTile::I16(
-                p.decode_tile(rows, &mut storage.i16_scratch)?,
-            )),
-            Self::I32(p) => Ok(PreparedPrimitiveTile::I32(
-                p.decode_tile(rows, &mut storage.i32_scratch)?,
-            )),
-            Self::I64(p) => Ok(PreparedPrimitiveTile::I64(
-                p.decode_tile(rows, &mut storage.i64_scratch)?,
-            )),
-            Self::U8(p) => Ok(PreparedPrimitiveTile::U8(
-                p.decode_tile(rows, &mut storage.u8_scratch)?,
-            )),
-            Self::U16(p) => Ok(PreparedPrimitiveTile::U16(
-                p.decode_tile(rows, &mut storage.u16_scratch)?,
-            )),
-            Self::U32(p) => Ok(PreparedPrimitiveTile::U32(
-                p.decode_tile(rows, &mut storage.u32_scratch)?,
-            )),
-            Self::U64(p) => Ok(PreparedPrimitiveTile::U64(
-                p.decode_tile(rows, &mut storage.u64_scratch)?,
-            )),
+            Self::I8(p) => Ok(PreparedPrimitiveTile::I8(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.i8_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
+            Self::I16(p) => Ok(PreparedPrimitiveTile::I16(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.i16_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
+            Self::I32(p) => Ok(PreparedPrimitiveTile::I32(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.i32_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
+            Self::I64(p) => Ok(PreparedPrimitiveTile::I64(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.i64_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
+            Self::U8(p) => Ok(PreparedPrimitiveTile::U8(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.u8_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
+            Self::U16(p) => Ok(PreparedPrimitiveTile::U16(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.u16_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
+            Self::U32(p) => Ok(PreparedPrimitiveTile::U32(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.u32_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
+            Self::U64(p) => Ok(PreparedPrimitiveTile::U64(p.decode_tile(
+                rows,
+                lazy_buffer(
+                    &mut storage.u64_scratch,
+                    &mut storage.reservation,
+                    Box::default,
+                )?,
+            )?)),
         }
     }
 }

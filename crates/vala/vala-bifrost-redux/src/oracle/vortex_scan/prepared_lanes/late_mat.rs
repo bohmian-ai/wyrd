@@ -18,8 +18,8 @@ use vortex::file::VortexFile;
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 
-use super::GRANULE_ROWS;
-use super::dict::{df_vortex_err, poll_cancel};
+use super::dict::poll_cancel;
+use super::{GRANULE_ROWS, df_vortex_err};
 use crate::oracle::fused::memory::FusedReservation;
 
 /// Poll cancellation every `CANCEL_POLL_STRIDE` dictionary entries.
@@ -623,7 +623,8 @@ mod phase1_impl {
         step_front_coded_entry, varbin_offset_pair, with_constant_scalar_bytes,
     };
     use super::super::{
-        PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS, tile_row_valid,
+        PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS,
+        lazy_code_buffers, tile_row_valid,
     };
     use super::*;
 
@@ -793,9 +794,14 @@ mod phase1_impl {
         /// Evaluates matching tile-local row indices for `row_off..tile_end` into
         /// `selected_out` and returns the match count.
         ///
+        /// Dictionary lanes decode codes into `storage`, whose tile buffers are
+        /// admitted and allocated on first use and reused afterwards;
+        /// `VarBinView` and constant lanes read their arrays in place.
+        ///
         /// # Errors
         ///
-        /// Returns [`DataFusionError::External`] if decoding dictionary codes fails.
+        /// Returns [`DataFusionError::External`] if decoding dictionary codes
+        /// fails or the storage reservation refuses a first-use buffer.
         fn eval_tile(
             &self,
             row_off: usize,
@@ -811,12 +817,18 @@ mod phase1_impl {
                         .codes
                         .decode_into_storage(row_off..tile_end, storage)
                         .map_err(df_vortex_err)?;
+                    let (codes, code_valid) = lazy_code_buffers(
+                        &mut storage.codes_u32,
+                        &mut storage.code_valid,
+                        &mut storage.reservation,
+                    )
+                    .map_err(df_vortex_err)?;
                     let mut sel = 0_usize;
-                    for i in 0..decoded_len {
-                        if !mode.is_valid(storage.code_valid.as_ref(), i) {
+                    for (i, &code) in codes[..decoded_len].iter().enumerate() {
+                        if !mode.is_valid(code_valid.as_ref(), i) {
                             continue;
                         }
-                        let code = storage.codes_u32[i] as usize;
+                        let code = code as usize;
                         if code < state.dict_len
                             && (state.matched_words[code / 64] >> (code % 64)) & 1 == 1
                         {
@@ -1151,7 +1163,8 @@ mod phase1_impl {
         ctx: &mut ExecutionCtx,
         words: &mut [u64],
     ) -> DataFusionResult<bool> {
-        let source = open_front_coded_source(values, ctx).map_err(df_vortex_err)?;
+        // `_source_res` binds before `source`, so the source drops first.
+        let (_source_res, source) = open_front_coded_source(values, pool, ctx)?;
         let mask = source.validity_mask(ctx).map_err(df_vortex_err)?;
         let mut scratch_res =
             pool.map(|p| FusedReservation::new("bifrost-vortex-q23-fc-rolling", p));
@@ -1388,13 +1401,16 @@ mod phase1_impl {
     }
 
     /// Walks 1,024-row tiles inside one granule (`g_range`) using reusable
-    /// `storage` and bounded `batch` with zero heap allocations, emitting surviving
-    /// `(order_key, RowLocator)` batches into `on_batch`.
+    /// `storage` and bounded `batch`, emitting surviving `(order_key,
+    /// RowLocator)` batches into `on_batch`. Warm `storage` and `batch` make
+    /// the walk allocation-free; a fresh `storage` admits and allocates its
+    /// tile buffers on first decode.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::Execution`] if cancelled or `on_batch` fails, or
-    /// [`DataFusionError::External`] if tile decoding fails.
+    /// Returns [`DataFusionError::Execution`] if cancelled, the error
+    /// `on_batch` returns, or [`DataFusionError::External`] if filter or order
+    /// tile decoding fails, including a refused first-use buffer charge.
     pub(crate) fn scan_phase1_granule_tiles(
         part_id: u32,
         g_range: Range<u64>,

@@ -901,7 +901,7 @@ fn consume_fp_contract_case4_dicts(
         [0, 0],
         fp128_bytes(strings[1].as_bytes()),
     ]);
-    let vbv_mask = Arc::from(vec![true, false, true]);
+    let vbv_mask = vortex::buffer::BitBuffer::from_iter([true, false, true]);
     let parts_spec = [
         (
             0_u32,
@@ -924,7 +924,7 @@ fn consume_fp_contract_case4_dicts(
             7,
             &[0_u32, 0, 1, 1, 2, 2, 2][..],
             3,
-            DictEntryValidity::ArcMask(vbv_mask),
+            DictEntryValidity::Bits(vbv_mask),
             vbv_fps,
         ),
     ];

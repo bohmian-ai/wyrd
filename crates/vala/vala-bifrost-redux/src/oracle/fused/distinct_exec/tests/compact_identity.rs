@@ -1,0 +1,820 @@
+//! Proven non-null identity pair layouts: scan-statistics nullability proof,
+//! compact pair widths, SQL parity against the unfused plan for identity and
+//! nullable fallback shapes, and prepared dictionary fingerprint reuse.
+
+use std::sync::Arc;
+
+use arrow::array::{Array as _, ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::prelude::SessionContext;
+use object_store::ObjectStore;
+use object_store::memory::InMemory;
+
+use super::super::plan::{DistinctEngineLayout, KeyNullability};
+use super::super::spec::{DistinctColSpec, DistinctValKind, FusedDistinctSpec};
+use super::{
+    assert_sql_parity, find_fused_distinct, make_vortex_listing_ctx, write_vortex_batch_to_store,
+};
+use crate::oracle::fused::planner::fuse_vortex_plans;
+use crate::oracle::fused::spec::AggregateOutputMode;
+
+/// Returns a `pool_bytes` greedy query pool.
+fn pool(pool_bytes: usize) -> Arc<dyn MemoryPool> {
+    Arc::new(GreedyMemoryPool::new(pool_bytes))
+}
+
+/// Builds the `(region, uid, val)` `Int64` schema with `nullable` fields.
+fn int_schema(nullable: bool) -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("region", DataType::Int64, nullable),
+        Field::new("uid", DataType::Int64, nullable),
+        Field::new("val", DataType::Int64, nullable),
+    ]))
+}
+
+/// Builds `(region, uid, val)` columns from optional row triples.
+fn int_cols(rows: &[(Option<i64>, Option<i64>, i64)]) -> Vec<ArrayRef> {
+    vec![
+        Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.0))),
+        Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.1))),
+        Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+    ]
+}
+
+/// Writes one Vortex part per entry of `files` and returns a `width`-partition
+/// listing context named `t` over them.
+///
+/// # Panics
+///
+/// Panics if a part batch cannot be built or written.
+async fn listing_ctx(
+    schema: &SchemaRef,
+    files: Vec<Vec<ArrayRef>>,
+    width: usize,
+    pool: Arc<dyn MemoryPool>,
+) -> SessionContext {
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for (idx, cols) in files.into_iter().enumerate() {
+        let batch = RecordBatch::try_new(Arc::clone(schema), cols).expect("batch");
+        write_vortex_batch_to_store(&store, &session, &format!("ci/p-{idx}.vortex"), &batch).await;
+    }
+    let (url, table) = ("memory://ci/", "memory://ci/ci/");
+    make_vortex_listing_ctx(store, &session, Arc::clone(schema), url, table, width, pool)
+}
+
+/// Plans and executes `sql`, returning the fused node's scan-proven key
+/// nullability and the widest pair record its ingest workers executed with.
+///
+/// # Panics
+///
+/// Panics if planning or execution fails or the plan has no fused distinct
+/// node.
+async fn fused_identity(ctx: &SessionContext, sql: &str) -> (KeyNullability, usize) {
+    let df = ctx.sql(sql).await.expect("sql");
+    let fused = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+    datafusion::physical_plan::collect(Arc::clone(&fused), ctx.task_ctx())
+        .await
+        .expect("fused run");
+    let exec = find_fused_distinct(&fused).expect("fused node");
+    let nullability = super::super::key_nullability_for_spec(exec.spec());
+    let words = exec.distinct_metrics().pair_record_words;
+    (nullability, usize::try_from(words).expect("pair words"))
+}
+
+/// Returns column `idx` of every batch as `i64` values.
+///
+/// # Panics
+///
+/// Panics if column `idx` of any batch is not `Int64`.
+fn i64_col(batches: &[RecordBatch], idx: usize) -> Vec<i64> {
+    batches
+        .iter()
+        .flat_map(|b| {
+            let col = b
+                .column(idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("i64");
+            col.values().to_vec()
+        })
+        .collect()
+}
+
+/// Grouped `Single` layouts over proven non-null keys drop the null-flags
+/// word (and the validity word when only representatives ride): Q08 shrinks
+/// from 4 to 3 words, Q13 from 7 to 5, and composite Q11 from 8 to 6, while
+/// `Partial` and global layouts keep the nullable shape.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn identity_layouts_shrink_q08_q13_q11_pair_records() {
+    let spec = |group_cols: Vec<(usize, DataType)>, output_mode| FusedDistinctSpec {
+        group_cols,
+        distincts: vec![DistinctColSpec {
+            col_idx: 9,
+            data_type: DataType::Int64,
+            val_kind: DistinctValKind::I64,
+        }],
+        riders: Vec::new(),
+        output_mode,
+    };
+    let words = |s: &FusedDistinctSpec, n| {
+        let layout = DistinctEngineLayout::try_new_with_nullability(s, None, (false, false), n)
+            .expect("layout");
+        (layout.identity_pairs(), layout.fold.record.words())
+    };
+    let q08 = vec![(0, DataType::Int64)];
+    let q13 = vec![(0, DataType::Utf8)];
+    let q11 = vec![(0, DataType::Int32), (1, DataType::Utf8)];
+    for (groups, nullable, identity) in [(q08, 4, 3), (q13, 7, 5), (q11, 8, 6)] {
+        let single = spec(groups.clone(), AggregateOutputMode::Single);
+        assert_eq!(words(&single, KeyNullability::Nullable), (false, nullable));
+        assert_eq!(
+            words(&single, KeyNullability::ProvenNonNull),
+            (true, identity)
+        );
+        let partial = spec(groups, AggregateOutputMode::Partial);
+        assert_eq!(
+            words(&partial, KeyNullability::ProvenNonNull),
+            (false, nullable)
+        );
+    }
+    let global = spec(Vec::new(), AggregateOutputMode::Single);
+    assert_eq!(words(&global, KeyNullability::ProvenNonNull), (false, 3));
+}
+
+/// Overlapping `(region, uid)` pairs repeated across four files and four
+/// workers fold to one identity per pair on the 3-word identity layout.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_pairs_dedup_duplicates_across_workers_and_files() {
+    let schema = int_schema(false);
+    let files = (0..4_i64)
+        .map(|f| {
+            let rows: Vec<_> = (0..3_000_i64)
+                .map(|i| (Some(i % 7), Some((i + f) % 11), i))
+                .collect();
+            int_cols(&rows)
+        })
+        .collect();
+    let ctx = listing_ctx(&schema, files, 4, pool(64 << 20)).await;
+    let sql = "SELECT region, COUNT(DISTINCT uid) AS d FROM t GROUP BY region ORDER BY region";
+    let proof = fused_identity(&ctx, sql).await;
+    assert_eq!(proof, (KeyNullability::ProvenNonNull, 3));
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(i64_col(&out, 0), (0..7).collect::<Vec<_>>());
+    assert_eq!(i64_col(&out, 1), vec![11; 7]);
+}
+
+/// All-zero group and argument words stay one live identity: a zero key is
+/// never mistaken for an empty slot. Columns declared nullable but holding no
+/// NULL are proven non-null by exact scan statistics.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_pairs_keep_all_zero_numeric_keys() {
+    let schema = int_schema(true);
+    let rows = vec![(Some(0_i64), Some(0_i64), 0_i64); 2_000];
+    let files = vec![int_cols(&rows), int_cols(&rows)];
+    let ctx = listing_ctx(&schema, files, 4, pool(64 << 20)).await;
+    let sql = "SELECT region, COUNT(DISTINCT uid) AS d, COUNT(*) AS c FROM t GROUP BY region";
+    let (nullability, _) = fused_identity(&ctx, sql).await;
+    assert_eq!(nullability, KeyNullability::ProvenNonNull);
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(i64_col(&out, 0), vec![0]);
+    assert_eq!(i64_col(&out, 1), vec![1]);
+    assert_eq!(i64_col(&out, 2), vec![4_000]);
+}
+
+/// NULL keys keep the flagged layout: a NULL group is its own group, a NULL
+/// argument never counts, and a group whose only argument is NULL counts zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nullable_keys_separate_null_group_from_null_argument() {
+    let schema = int_schema(true);
+    let rows = [
+        (None, Some(1), 0),
+        (Some(1), None, 1),
+        (None, None, 2),
+        (Some(1), Some(1), 3),
+        (Some(2), None, 4),
+        (None, Some(2), 5),
+    ];
+    let ctx = listing_ctx(
+        &schema,
+        vec![int_cols(&rows), int_cols(&rows)],
+        4,
+        pool(64 << 20),
+    )
+    .await;
+    let sql = "SELECT region, COUNT(DISTINCT uid) AS d FROM t GROUP BY region \
+               ORDER BY region NULLS FIRST";
+    assert_eq!(
+        fused_identity(&ctx, sql).await,
+        (KeyNullability::Nullable, 4)
+    );
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert!(out[0].column(0).is_null(0));
+    assert_eq!(i64_col(&out, 1), vec![2, 1, 0]);
+}
+
+/// Groups whose every distinct argument is NULL still emit with a zero
+/// distinct count and their full rider multiplicity on the nullable fallback.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_null_distinct_groups_emit_zero_counts() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("region", DataType::Int64, false),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let rows: Vec<_> = (0..4_000_i64)
+        .map(|i| (Some(i % 4), (i % 4 != 3).then_some(i % 9), i))
+        .collect();
+    let ctx = listing_ctx(&schema, vec![int_cols(&rows)], 4, pool(64 << 20)).await;
+    let sql = "SELECT region, COUNT(*) AS c, COUNT(DISTINCT uid) AS d FROM t \
+               GROUP BY region ORDER BY region";
+    let (nullability, _) = fused_identity(&ctx, sql).await;
+    assert_eq!(nullability, KeyNullability::Nullable);
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(i64_col(&out, 1), vec![1_000; 4]);
+    assert_eq!(i64_col(&out, 2)[3], 0);
+}
+
+/// Ordinary riders count every row while `COUNT(DISTINCT)` counts each
+/// identity once. The executed pairs have the separated (dense typed) rider
+/// layout's width, not the carried layout's, so the riders were dispatched
+/// to the typed group-rider table rather than riding on pairs.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_riders_keep_row_multiplicity_over_distinct_pairs() {
+    let schema = int_schema(false);
+    let files = (0..3_i64)
+        .map(|f| {
+            let rows: Vec<_> = (0..5_000_i64)
+                .map(|i| (Some(i % 5), Some(i % 3), f * 5_000 + i))
+                .collect();
+            int_cols(&rows)
+        })
+        .collect();
+    let ctx = listing_ctx(&schema, files, 4, pool(64 << 20)).await;
+    let sql = "SELECT region, SUM(val) AS s, COUNT(*) AS c, AVG(val) AS a, \
+               COUNT(DISTINCT uid) AS d FROM t GROUP BY region ORDER BY c DESC, region ASC LIMIT 4";
+    let (nullability, executed_words) = fused_identity(&ctx, sql).await;
+    assert_eq!(nullability, KeyNullability::ProvenNonNull);
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(i64_col(&out, 2), vec![3_000; 4]);
+    assert_eq!(i64_col(&out, 4), vec![3; 4]);
+    let df = ctx.sql(sql).await.expect("sql");
+    let fused = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+    let spec = &find_fused_distinct(&fused)
+        .expect("fused")
+        .spec()
+        .distinct_spec;
+    let layout = |separate| {
+        DistinctEngineLayout::try_new_with_nullability(
+            spec,
+            None,
+            (false, separate),
+            KeyNullability::ProvenNonNull,
+        )
+        .expect("layout")
+    };
+    let (carried, separated) = (layout(false), layout(true));
+    assert!(separated.group_rider_plan.is_some() && separated.identity_pairs());
+    assert_eq!(executed_words, separated.fold.record.words());
+    assert_ne!(executed_words, carried.fold.record.words());
+}
+
+/// Equal strings carried under different per-file dictionary codes share one
+/// fingerprint identity on the 5-word identity layout.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identity_pairs_merge_equal_strings_across_dict_codes() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("phrase", DataType::Utf8, false),
+        Field::new("uid", DataType::Int64, false),
+    ]));
+    let orders: [[&str; 4]; 3] = [
+        ["beta", "alpha", "gamma", ""],
+        ["gamma", "", "beta", "alpha"],
+        ["alpha", "gamma", "", "beta"],
+    ];
+    let files = orders
+        .iter()
+        .enumerate()
+        .map(|(f, order)| {
+            let phrases: Vec<&str> = (0..2_000).map(|i| order[i % 4]).collect();
+            let f = i64::try_from(f).expect("file");
+            let uids: Vec<i64> = (0..2_000_i64).map(|i| (i + f) % 13).collect();
+            vec![
+                Arc::new(StringArray::from(phrases)) as ArrayRef,
+                Arc::new(Int64Array::from(uids)) as ArrayRef,
+            ]
+        })
+        .collect();
+    let ctx = listing_ctx(&schema, files, 4, pool(64 << 20)).await;
+    let sql = "SELECT phrase, COUNT(DISTINCT uid) AS d FROM t GROUP BY phrase ORDER BY phrase";
+    let proof = fused_identity(&ctx, sql).await;
+    assert_eq!(proof, (KeyNullability::ProvenNonNull, 5));
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    assert_eq!(i64_col(&out, 1), vec![13; 4]);
+}
+
+/// Composite `Int32` + string groups over proven non-null keys execute on
+/// the 6-word identity layout and fold each `(k, phrase)` group's distinct
+/// identities once across files.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn composite_int32_string_groups_execute_six_word_identity_pairs() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("phrase", DataType::Utf8, false),
+        Field::new("uid", DataType::Int64, false),
+    ]));
+    let files = (0..3_i32)
+        .map(|f| {
+            let phrases: Vec<&str> = (0..2_000).map(|i| ["a", "bb"][i % 2]).collect();
+            vec![
+                Arc::new(arrow::array::Int32Array::from_iter_values(
+                    (0..2_000).map(|i| i % 3),
+                )) as ArrayRef,
+                Arc::new(StringArray::from(phrases)) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values(
+                    (0..2_000_i64).map(|i| (i + i64::from(f)) % 5),
+                )) as ArrayRef,
+            ]
+        })
+        .collect();
+    let ctx = listing_ctx(&schema, files, 4, pool(64 << 20)).await;
+    let sql = "SELECT k, phrase, COUNT(DISTINCT uid) AS d FROM t GROUP BY k, phrase \
+               ORDER BY k, phrase";
+    let proof = fused_identity(&ctx, sql).await;
+    assert_eq!(proof, (KeyNullability::ProvenNonNull, 6));
+    let out = assert_sql_parity(&ctx, sql, true).await;
+    assert_eq!(i64_col(&out, 2), vec![5; 6]);
+}
+
+/// Builds the `GROUP BY g` spec with `COUNT(DISTINCT uid)`, `SUM(val)`, and
+/// `COUNT(*)` over `(g, uid, val)` `Int64` columns.
+fn carried_rider_spec() -> FusedDistinctSpec {
+    use super::super::spec::RiderColSpec;
+    use crate::oracle::fused::merge::RiderKind;
+
+    FusedDistinctSpec {
+        group_cols: vec![(0, DataType::Int64)],
+        distincts: vec![DistinctColSpec {
+            col_idx: 1,
+            data_type: DataType::Int64,
+            val_kind: DistinctValKind::I64,
+        }],
+        riders: vec![
+            RiderColSpec {
+                col_idx: Some(2),
+                kind: RiderKind::Sum {
+                    input_type: DataType::Int64,
+                    output_type: DataType::Int64,
+                },
+            },
+            RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            },
+        ],
+        output_mode: AggregateOutputMode::Single,
+    }
+}
+
+/// Per-group `(COUNT(DISTINCT uid), wrapping SUM(val), COUNT(*))` totals.
+type GroupTotals = std::collections::BTreeMap<i64, (i64, i64, i64)>;
+
+/// Folds `(g, uid, val)` rows one at a time into the exact expected totals.
+///
+/// # Panics
+///
+/// Panics if a group's distinct count overflows `i64`.
+fn oracle_totals(rows: &[(i64, i64, i64)]) -> GroupTotals {
+    let mut acc = std::collections::BTreeMap::<i64, (Vec<i64>, i64, i64)>::new();
+    for &(g, u, v) in rows {
+        let e = acc.entry(g).or_default();
+        e.0.push(u);
+        e.1 = e.1.wrapping_add(v);
+        e.2 += 1;
+    }
+    acc.into_iter()
+        .map(|(g, (mut u, s, c))| {
+            u.sort_unstable();
+            u.dedup();
+            (g, (i64::try_from(u.len()).expect("count"), s, c))
+        })
+        .collect()
+}
+
+/// Ingests `rows` in `chunk_rows` slices, one engine worker per slice, merges
+/// them on `owners` owners with optional `metrics`, and returns the folded
+/// totals of [`carried_rider_spec`].
+///
+/// # Panics
+///
+/// Panics if worker setup, ingest, finish, or merge fails.
+async fn fold_carried_rows(
+    layout: DistinctEngineLayout,
+    rows: &[(i64, i64, i64)],
+    (chunk_rows, owners): (usize, usize),
+    pool: &Arc<dyn MemoryPool>,
+    metrics: Option<Arc<super::super::metrics::DistinctExecutionMetrics>>,
+) -> GroupTotals {
+    use super::super::ingest::EngineIngestWorker;
+    use super::super::merge::execute_engine_merge;
+
+    let (layout, cancel) = (Arc::new(layout), tokio_util::sync::CancellationToken::new());
+    let workers = rows.len().div_ceil(chunk_rows);
+    let mut results = Vec::with_capacity(workers);
+    for (w, chunk) in rows.chunks(chunk_rows).enumerate() {
+        let opt: Vec<_> = chunk
+            .iter()
+            .map(|&(g, u, v)| (Some(g), Some(u), v))
+            .collect();
+        let batch = RecordBatch::try_new(int_schema(false), int_cols(&opt)).expect("batch");
+        let est_rows = u64::try_from(chunk.len()).expect("rows");
+        let mut worker = EngineIngestWorker::try_new(
+            Arc::clone(&layout),
+            w,
+            16,
+            est_rows,
+            workers,
+            pool,
+            cancel.clone(),
+        )
+        .expect("worker");
+        worker.consume_arrow_batch(&batch).expect("ingest");
+        results.push(worker.finish().expect("finish"));
+    }
+    let merged = execute_engine_merge(layout, results, owners, Arc::clone(pool), cancel, metrics);
+    let (out, res) = merged.await.expect("merge");
+    let col = |idx| i64_col(std::slice::from_ref(&out), idx);
+    let (g, d, s, c) = (col(0), col(1), col(2), col(3));
+    let totals = (0..g.len()).map(|i| (g[i], (d[i], s[i], c[i]))).collect();
+    drop((out, res));
+    totals
+}
+
+/// Builds the proven non-null identity layout for [`carried_rider_spec`].
+///
+/// # Panics
+///
+/// Panics if the layout does not compile.
+fn carried_identity_layout(group_routed: bool) -> DistinctEngineLayout {
+    DistinctEngineLayout::try_new_with_nullability(
+        &carried_rider_spec(),
+        None,
+        (group_routed, false),
+        KeyNullability::ProvenNonNull,
+    )
+    .expect("layout")
+}
+
+/// Carried riders on identity pairs fold every row (runs of repeated pairs
+/// included) across two workers, matching a row-at-a-time oracle.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn identity_carried_riders_fold_runs_across_workers() {
+    let layout = carried_identity_layout(false);
+    assert!(layout.identity_pairs() && layout.group_rider_plan.is_none());
+    let pool = pool(16 << 20);
+    let rows: Vec<_> = (0..6_000_i64)
+        .map(|i| (i / 40 % 9, i / 8 % 5, i - 3_000))
+        .collect();
+    let got = fold_carried_rows(layout, &rows, (3_000, 2), &pool, None).await;
+    assert_eq!(got, oracle_totals(&rows));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Group-routed identity pairs folding on one direct owner under a 16 MiB
+/// pool, admitted with a 16-group estimate against 20,000 real groups and
+/// wrapping `SUM` values, exhaust the up-front owner region, recover through
+/// bounded region growth, and still fold exact totals with no leaked
+/// reservation.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn identity_riders_survive_sum_overflow_and_tight_owner_recovery() {
+    use super::super::metrics::DistinctExecutionMetrics;
+
+    let mut layout = carried_identity_layout(true);
+    assert!(layout.identity_pairs() && layout.group_rider_plan.is_none());
+    layout.est_groups = Some(16);
+    let rows: Vec<_> = (0..120_000_i64)
+        .map(|i| {
+            let val = if i % 2 == 0 { i64::MAX - i } else { i * 3 };
+            (i % 20_000, i / 20_000 % 7, val)
+        })
+        .collect();
+    let pool = pool(16 << 20);
+    let metrics = Arc::new(DistinctExecutionMetrics::default());
+    let got = fold_carried_rows(
+        layout,
+        &rows,
+        (30_000, 1),
+        &pool,
+        Some(Arc::clone(&metrics)),
+    )
+    .await;
+    assert_eq!(got, oracle_totals(&rows));
+    let m = metrics.snapshot();
+    assert_eq!(m.group_routed, 1);
+    assert!(
+        m.region_growth_retries > 0 && m.bounded_insert_failures > 0,
+        "under-estimated groups must force owner region growth: {m:?}"
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A NULL group reaching an identity layout fails the query instead of
+/// folding into a non-null identity.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn identity_layout_rejects_null_group_at_ingest() {
+    use super::super::ingest::EngineIngestWorker;
+
+    let layout = DistinctEngineLayout::try_new_with_nullability(
+        &carried_rider_spec(),
+        None,
+        (false, false),
+        KeyNullability::ProvenNonNull,
+    )
+    .expect("layout");
+    let pool = pool(8 << 20);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut worker =
+        EngineIngestWorker::try_new(Arc::new(layout), 0, 16, 16, 1, &pool, cancel).expect("worker");
+    let rows = [(Some(1), Some(2), 3), (None, Some(2), 4)];
+    let batch = RecordBatch::try_new(int_schema(true), int_cols(&rows)).expect("batch");
+    let err = worker
+        .consume_arrow_batch(&batch)
+        .expect_err("NULL group must fail");
+    assert!(err.to_string().contains("proven non-null"), "{err}");
+}
+
+/// Compresses `strings` to `OnPair` with every buffer tagged by one warehouse
+/// segment identity, so the session decoded cache can key it.
+///
+/// # Panics
+///
+/// Panics if compressing, executing a primitive child, or rebuilding the
+/// tagged `OnPair` array fails.
+fn tagged_onpair_values(
+    strings: &[String],
+    obj: crate::storage::file_cache::ObjectIdentity,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> vortex::array::ArrayRef {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::buffer::BufferHandle;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::ByteBuffer;
+    use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
+
+    use crate::storage::file_cache::path_hash_of;
+    use crate::storage::{SegmentExternalOwner, SegmentIdentity};
+
+    let vbv = VarBinViewArray::from_iter_str(strings.iter().map(String::as_str)).into_array();
+    let raw = vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), ctx)
+        .expect("compress onpair")
+        .into_array();
+    let view = raw.as_opt::<OnPair>().expect("onpair array");
+    let seg_id = SegmentIdentity {
+        tenant_id: wyrd_spec::DataTenantId::new_v7(),
+        object: obj,
+        segment_id: 7,
+    };
+    let path_hash = path_hash_of("warehouse/hits/q05_fp_reuse.vortex");
+    let tag = |bytes: &[u8]| {
+        SegmentExternalOwner::tag_buffer(ByteBuffer::copy_from(bytes), seg_id, path_hash)
+    };
+    let mut tag_prim = |child: &vortex::array::ArrayRef| {
+        let prim = child
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .expect("primitive child");
+        let tagged = tag(prim.buffer_handle().as_host().as_slice());
+        PrimitiveArray::from_byte_buffer(tagged, prim.ptype(), Validity::NonNullable).into_array()
+    };
+    OnPair::try_new(
+        view.dtype().clone(),
+        BufferHandle::new_host(tag(view.dict_bytes().as_slice())),
+        tag_prim(view.dict_offsets()),
+        tag_prim(view.codes()),
+        tag_prim(view.codes_offsets()),
+        tag_prim(view.uncompressed_lengths()),
+        view.array().validity().expect("validity"),
+    )
+    .expect("rebuild tagged onpair")
+    .into_array()
+}
+
+/// Session wired to a decoded `OnPair` cache over its own immutable file
+/// cache, plus 128 distinct segment-identified `OnPair` strings it can key.
+struct OnPairSessionFixture {
+    /// Immutable file cache backing `onpair_cache`, kept alive with the session.
+    file_cache: Arc<crate::storage::file_cache::ImmutableFileCache>,
+    /// Decoded `OnPair` cache the session resolves dictionary slices through.
+    onpair_cache: Arc<crate::storage::DecodedOnPairCache>,
+    /// Session carrying `onpair_cache`.
+    session: vortex::session::VortexSession,
+    /// The 128 tagged `OnPair` strings, keyed by the registered segment.
+    values: vortex::array::ArrayRef,
+}
+
+impl OnPairSessionFixture {
+    /// Builds the cache-wired session and its tagged `OnPair` values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if compressing or tagging the values fails.
+    fn new() -> Self {
+        use vortex::array::VortexSessionExecute as _;
+
+        use crate::oracle::vortex_scan::with_session_decoded_onpair_cache;
+        use crate::storage::DecodedOnPairCache;
+        use crate::storage::file_cache::{ImmutableFileCache, ObjectIdentity};
+
+        let file_cache = Arc::new(ImmutableFileCache::new(16 << 20, None));
+        let onpair_cache = Arc::new(
+            DecodedOnPairCache::new(16 << 20, None)
+                .with_immutable_file_cache(Arc::clone(&file_cache)),
+        );
+        let obj = ObjectIdentity::from_path("warehouse/hits/q05_fp_reuse.vortex", None);
+        onpair_cache.register_dict_slices(&[((obj, 7), (42, 0))]);
+        let session = vortex::session::VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let session = with_session_decoded_onpair_cache(session, Arc::clone(&onpair_cache));
+        let strings: Vec<String> = (0..128)
+            .map(|i| format!("https://q05.example.com/search/phrase/{i:04}/tail"))
+            .collect();
+        let values = tagged_onpair_values(&strings, obj, &mut session.create_execution_ctx());
+        Self {
+            file_cache,
+            onpair_cache,
+            session,
+            values,
+        }
+    }
+
+    /// Runs global `COUNT(DISTINCT s)` over two engine workers that each
+    /// ingest through `ingest`, returning every worker's `hashes_computed`
+    /// and the merged count, and asserting no reservation outlives the merge.
+    ///
+    /// # Panics
+    ///
+    /// Panics if worker setup, ingest, finish, or merge fails, or if the
+    /// pool keeps a reservation after the merged output is dropped.
+    async fn count_distinct_on_two_workers(
+        &self,
+        ingest: impl Fn(&mut super::super::ingest::EngineIngestWorker, &mut vortex::array::ExecutionCtx),
+    ) -> (Vec<usize>, Vec<i64>) {
+        use vortex::array::VortexSessionExecute as _;
+
+        use super::super::ingest::EngineIngestWorker;
+        use super::super::merge::execute_engine_merge;
+
+        let spec = FusedDistinctSpec {
+            group_cols: Vec::new(),
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                data_type: DataType::Utf8,
+                val_kind: DistinctValKind::Bytes,
+            }],
+            riders: Vec::new(),
+            output_mode: AggregateOutputMode::Single,
+        };
+        let layout = Arc::new(DistinctEngineLayout::try_new(&spec, None, false).expect("layout"));
+        let (pool, cancel) = (pool(16 << 20), tokio_util::sync::CancellationToken::new());
+        let mut ctx = self.session.create_execution_ctx();
+        let mut results = Vec::new();
+        for w in 0..2 {
+            let mut worker = EngineIngestWorker::try_new(
+                Arc::clone(&layout),
+                w,
+                16,
+                1024,
+                2,
+                &pool,
+                cancel.clone(),
+            )
+            .expect("worker");
+            ingest(&mut worker, &mut ctx);
+            results.push(worker.finish().expect("finish"));
+        }
+        let hashes = results.iter().map(|r| r.hashes_computed).collect();
+        let (out, res) = execute_engine_merge(layout, results, 2, Arc::clone(&pool), cancel, None)
+            .await
+            .expect("merge");
+        let count = i64_col(std::slice::from_ref(&out), 0);
+        drop((out, res));
+        assert_eq!(pool.reserved(), 0);
+        (hashes, count)
+    }
+}
+
+/// Q05 full-dictionary ingest of segment-identified `OnPair` values binds
+/// through the session decoded cache: two workers share one cached flat
+/// dictionary build and its prepared fp128 table, hash none of its entries
+/// themselves, and the distinct count stays exact.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn q05_full_dict_domain_reuses_prepared_session_fingerprints() {
+    use vortex::array::VortexSessionExecute as _;
+
+    let fx = OnPairSessionFixture::new();
+    let (hashes, count) = fx
+        .count_distinct_on_two_workers(|worker, ctx| {
+            worker
+                .ingest_full_dict_domain_values(&fx.values, 400, false, ctx)
+                .expect("full dict ingest");
+        })
+        .await;
+    assert_eq!(fx.file_cache.dict_hot_path_stats().flat_dict_builds, 1);
+    assert_eq!(hashes, vec![0, 0]);
+    assert_eq!(count, vec![128]);
+    let cached = fx
+        .onpair_cache
+        .get_or_decode_varbinview(&fx.values, &mut fx.session.create_execution_ctx())
+        .expect("cached");
+    let flat = cached.retained_flat_dict().expect("cached flat dictionary");
+    assert!(
+        flat.entry_fp128_bytes() > 0,
+        "prepared fp128 table lives on the cache entry"
+    );
+}
+
+/// Ordinary dictionary-coded ingest of the same segment-identified `OnPair`
+/// values resolves the session cache before any decode: both workers bind
+/// the one cached flat dictionary and its shared fingerprints instead of
+/// decoding and re-hashing per worker, and the distinct count stays exact.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_lane_ingest_shares_cached_onpair_fingerprints_across_workers() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::FieldNames;
+
+    let fx = OnPairSessionFixture::new();
+    let codes = PrimitiveArray::from_iter((0..400_u32).map(|i| i % 128)).into_array();
+    let dict = DictArray::try_new(codes, fx.values.clone()).expect("dict");
+    let fields = vec![dict.into_array()];
+    let chunk = StructArray::try_new(FieldNames::from(["s"]), fields, 400, Validity::NonNullable)
+        .expect("struct")
+        .into_array();
+    let (hashes, count) = fx
+        .count_distinct_on_two_workers(|worker, ctx| {
+            worker
+                .consume_vortex_chunk(chunk.clone(), &fx.session, ctx)
+                .expect("dict ingest");
+        })
+        .await;
+    assert_eq!(fx.file_cache.dict_hot_path_stats().flat_dict_builds, 1);
+    assert_eq!(hashes, vec![0, 0]);
+    assert_eq!(count, vec![128]);
+}

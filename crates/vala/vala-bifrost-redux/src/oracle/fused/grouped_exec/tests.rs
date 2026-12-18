@@ -1780,16 +1780,30 @@ async fn live_active_stream_drop_cancels_in_flight_workers_with_closed_gate_and_
     );
 }
 
-/// Runs one `FrontLightWorkerState` over `(vals, codes, validity)` and merges via `OwnerFold`.
-fn run_fl_local_counter_merge(
+/// Runs one `FrontLightWorkerState` over `(vals, codes, validity)` and merges
+/// via `OwnerFold`, returning each group's `(count, sum)` keyed by its string
+/// key (`None` for the NULL group).
+///
+/// # Panics
+///
+/// Panics if the worker cannot open, a leaf is declined, or the merge fails.
+fn run_fl_direct_merge(
     aggs: Vec<DictGroupAggKind>,
     vals: vortex::array::ArrayRef,
     codes: vortex::array::ArrayRef,
     validity: vortex::array::validity::Validity,
 ) -> BTreeMap<Option<String>, (i64, i64)> {
-    run_fl_worker_merge(aggs, vals, codes, validity, false).0
+    run_fl_worker_merge(aggs, (vals, codes, validity), false, false).0
 }
 
+/// Builds the production [`super::FrontLightScanShared`] for one nullable
+/// `url` key with `aggs`, over an empty scan on `pool`, together with its spec
+/// and the 2-word (or, with `use_4w_layout`, wide 4-word) count layout.
+///
+/// # Panics
+///
+/// Panics if the layout or phase plan cannot be built, or if the 4-word
+/// layout does not have two key words and no validity slot.
 fn make_fl_worker_test_shared(
     aggs: Vec<DictGroupAggKind>,
     use_4w_layout: bool,
@@ -1821,6 +1835,7 @@ fn make_fl_worker_test_shared(
     let lay = Arc::new(if use_4w_layout {
         let l =
             EngineCountLayout::try_new_with_config(&spec, &spec.file_scan_config, None, None, None)
+                .map(EngineCountLayout::with_reference_costs)
                 .expect("4w lay");
         assert_eq!((l.desc.words, l.desc.key_words), (4, 2));
         assert!(l.desc.validity.is_none());
@@ -1848,7 +1863,7 @@ fn make_fl_worker_test_shared(
         pbits: FRONT_LIGHT_PBITS,
         t1_words: 4_096,
         front_words: 1_024,
-        slab_depot: crate::oracle::engine::block_store::SlabDepot::new(),
+        slab_depot: crate::oracle::engine::block_store::SlabDepot::new(pool),
         worker_barrier: None,
         active_workers: None,
     });
@@ -1857,6 +1872,11 @@ fn make_fl_worker_test_shared(
 
 /// Opens a [`super::FrontLightWorkerState`] over `shared` writing through
 /// `t1` and `fl_buf`, with every reservation charged to `pool`.
+///
+/// # Panics
+///
+/// Panics if [`FrontLight`](crate::oracle::engine::front_light::FrontLight) or
+/// the block store cannot open.
 fn make_fl_test_worker<'a>(
     shared: &'a super::FrontLightScanShared,
     spec: &FusedDictGroupSpec,
@@ -1865,10 +1885,7 @@ fn make_fl_test_worker<'a>(
     t1: crate::oracle::engine::t1::T1<'a>,
     fl_buf: &'a mut [u64],
 ) -> super::FrontLightWorkerState<'a> {
-    use super::{
-        FRONT_LIGHT_PARTS, FrontLightWorkerState, LocalCodeCounter, LocalFrontLightFpFold,
-        WorkerScanCounts,
-    };
+    use super::{FRONT_LIGHT_PARTS, FrontLightWorkerState, WorkerScanCounts};
     use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
     use vortex::array::VortexSessionExecute as _;
 
@@ -1886,60 +1903,80 @@ fn make_fl_test_worker<'a>(
             FusedReservation::new("b", pool),
         )
         .expect("bs"),
-        lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", pool))).expect("ln"),
+        lane: PreparedLaneStorage::new(Some(FusedReservation::new("l", pool))),
         ctx: spec.vortex_source.vortex_session().create_execution_ctx(),
         dict_cache: HashMap::new(),
         tuple_part_cache: HashMap::new(),
         local_parts: Vec::new(),
-        fl_code_counter: LocalCodeCounter::new(),
-        fl_counter_res: FusedReservation::new("c", pool),
-        local_fp_fold: LocalFrontLightFpFold::new(),
-        active_front_id_key: None,
-        fc_scratch: None,
+        part_charge: super::RetainedPartCharge::new(pool),
         scan_counts: WorkerScanCounts::default(),
         segments_scanned: 0,
         input_rows: 0,
         null_rows: 0,
+        claim_seq: 0,
+        claim_rows: 0,
         multi_u32_scratch: vec![[0_u32; 1_024]],
         multi_mask_scratch: vec![[false; 1_024]],
+        direct_writes: (0, 0, 0),
     }
 }
 
-/// Helper running `FrontLightWorkerState` with optional 4-word non-nullable layout,
-/// returning `(group_map, worker_null_rows)`.
+/// Helper running `FrontLightWorkerState` with optional 4-word non-nullable
+/// layout over a `4,096`-word opened `FrontLight`, returning
+/// `(group_map, worker_null_rows)`. With `decline`, the claim first routes to
+/// `FrontLight` on that storage, then `FrontLight` declines its first
+/// non-skipped tile, so the worker resumes direct from that tile.
+///
+/// # Panics
+///
+/// Panics if opening `T1`, consuming the claim, or finishing `FrontLight` or
+/// `T1` fails, if the worker declines the claim, if a `decline` claim would not
+/// route to `FrontLight` or writes no direct record, or if the merge leaves a
+/// reservation unsettled.
 fn run_fl_worker_merge(
     aggs: Vec<DictGroupAggKind>,
-    vals: vortex::array::ArrayRef,
-    codes: vortex::array::ArrayRef,
-    validity: vortex::array::validity::Validity,
+    (vals, codes, validity): (
+        vortex::array::ArrayRef,
+        vortex::array::ArrayRef,
+        vortex::array::validity::Validity,
+    ),
     use_4w_layout: bool,
+    decline: bool,
 ) -> (BTreeMap<Option<String>, (i64, i64)>, u64) {
+    use crate::oracle::engine::front_light::SingleClaimRoute;
     use crate::oracle::engine::t1::{T1, T1Plan};
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
     let (spec, lay, shared) = make_fl_worker_test_shared(aggs, use_4w_layout, &pool);
-    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
+    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 4_096]);
     let t1 = T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1");
     let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+    if decline {
+        let route = lay.front_plan.single_claim_route(
+            w.front.storage_words(),
+            codes.len() as u64,
+            vals.len(),
+        );
+        assert_eq!(
+            route,
+            SingleClaimRoute::Front,
+            "claim must reach FrontLight before it declines"
+        );
+        w.front.decline_new_parts();
+    }
     assert!(
         w.try_consume_single_dict_leaf(&vals, codes, &[validity])
             .expect("consume")
     );
-    w.flush_local_code_counter().expect("flush");
+    let direct = w.direct_writes.0 + w.direct_writes.1;
+    assert!(!decline || direct > 0, "declined tile resumes direct");
     let null_rows = w.null_rows;
     let (mut st, mut t1, local_parts) = (w.store, w.t1, w.local_parts);
     if use_4w_layout {
         w.front.finish(&mut t1, &mut st).expect("fl finish");
     }
     t1.finish(&mut st).expect("t1 finish");
-    let _ = w.fl_counter_res.sync_exact(0);
-    drop((
-        w.lane,
-        w.fl_counter_res,
-        w.dict_cache,
-        w.local_fp_fold,
-        shared,
-    ));
+    drop((w.lane, w.dict_cache, w.part_charge, shared));
     (
         merge_fl_worker_store_to_map(st, local_parts, lay, spec, &pool),
         null_rows,
@@ -2020,269 +2057,15 @@ fn merge_fl_worker_store_to_map(
     map
 }
 
+/// A Direct `FrontLight` claim counts `COUNT(*)` over every row, including
+/// rows whose dictionary entry is NULL, and `COUNT(col)` only over non-NULL
+/// entries, while rows with an invalid code count under the NULL group.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
-fn test_local_code_counter_record_tile_and_zero_sort_drain() {
-    use super::LocalCodeCounter;
-    use vortex::encodings::fastlanes::TileValidity;
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
-    let mut res = FusedReservation::new("lcc", &pool);
-    let mut counter = LocalCodeCounter::new();
-    counter
-        .reset_for_dict((0, 1, 0), 128, &mut res)
-        .expect("dense reset");
-    let fps: Vec<[u64; 2]> = (0_u64..128).map(|i| [i, 1]).collect();
-    assert_eq!(
-        counter
-            .record_tile(128, &[5, 2, 5], TileValidity::AllValid)
-            .expect("t1"),
-        (0, 3)
-    );
-    assert_eq!(
-        counter
-            .record_tile(128, &[9, 9], TileValidity::AllNull)
-            .expect("t2"),
-        (2, 0)
-    );
-    assert_eq!(
-        counter
-            .record_tile(128, &[2, 7, 8], TileValidity::Mask(&[false, true]))
-            .expect("t3"),
-        (2, 1)
-    );
-    let mut got = Vec::new();
-    counter
-        .for_each_live_and_clear(Some(&fps), None, |c, n| {
-            got.push((c, n));
-            Ok(())
-        })
-        .expect("drain1");
-    got.sort_unstable();
-    assert_eq!(got, vec![(2, 1), (5, 2), (7, 1)]);
-    assert!(counter.is_empty());
-
-    let seq_codes: Vec<u32> = (0..64).collect();
-    assert_eq!(
-        counter
-            .record_tile(128, &seq_codes, TileValidity::AllValid)
-            .expect("seq"),
-        (0, 64)
-    );
-    got.clear();
-    counter
-        .for_each_live_and_clear(Some(&fps), None, |c, n| {
-            got.push((c, n));
-            Ok(())
-        })
-        .expect("drain2");
-    assert_eq!(got.len(), 64);
-    assert!(
-        counter
-            .record_tile(128, &[128], TileValidity::AllValid)
-            .is_err()
-    );
-
-    let big_len = crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN + 64;
-    let last_code = u32::try_from(big_len - 1).expect("u32");
-    counter
-        .reset_for_dict((0, 2, 0), big_len, &mut res)
-        .expect("sparse reset");
-    assert_eq!(
-        counter
-            .record_tile(big_len, &[last_code, 10, last_code], TileValidity::AllValid)
-            .expect("sp"),
-        (0, 3)
-    );
-    let mut sorted = Vec::new();
-    counter.drain_into(&mut sorted);
-    assert_eq!(sorted, vec![(10, 1), (last_code, 2)]);
-    drop(counter);
-    let _ = res.sync_exact(0);
-    drop(res);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// A refused visit keeps the refused code and every unvisited code counted,
-/// and a re-credited (already cleared) code is visited again, so a retried
-/// walk emits every count exactly once on sparse, touched-dense, and
-/// sequential-dense counters.
-#[test]
-fn test_local_code_counter_refused_walk_retries_exactly_once() {
-    use super::LocalCodeCounter;
-    use vortex::encodings::fastlanes::TileValidity;
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
-    let mut res = FusedReservation::new("lcc_retry", &pool);
-    let mut counter = LocalCodeCounter::new();
-    let big_len = crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN + 64;
-    let cases = [
-        (128, vec![3, 9, 9, 40, 77]),
-        (128, (0..128).chain(0..64).collect::<Vec<u32>>()),
-        (big_len, vec![5, 10, 10, 2_000, 99_999]),
-    ];
-    for (i, (dict_len, codes)) in cases.into_iter().enumerate() {
-        counter
-            .reset_for_dict((0, i + 1, 0), dict_len, &mut res)
-            .expect("reset");
-        counter
-            .record_tile(dict_len, &codes, TileValidity::AllValid)
-            .expect("record");
-        let (mut got, mut visits) = (BTreeMap::new(), 0);
-        let refused = counter.for_each_live_and_clear(None, None, |c, n| {
-            visits += 1;
-            if visits == 3 {
-                return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
-            }
-            *got.entry(c).or_insert(0_u64) += n;
-            Ok(())
-        });
-        assert!(refused.is_err(), "case {i}");
-        let mut want = BTreeMap::new();
-        for &c in &codes {
-            *want.entry(c).or_insert(0_u64) += 1;
-        }
-        let first = *got.keys().next().expect("visited before refusal");
-        counter.recredit(first, 4, false);
-        *want.get_mut(&first).expect("live") += 4;
-        counter
-            .for_each_live_and_clear(None, None, |c, n| {
-                *got.entry(c).or_insert(0) += n;
-                Ok(())
-            })
-            .expect("retry");
-        assert_eq!(got, want, "case {i}");
-        assert!(counter.is_empty(), "case {i}");
-    }
-    drop(counter);
-    let _ = res.sync_exact(0);
-    drop(res);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// A drain refused after every walked NULL code is credited back leaves
-/// `touched` at its distinct-code length, never past `dict_len`, however
-/// often the refusal repeats, and the final walk emits each count once.
-#[test]
-fn test_local_code_counter_repeated_refusals_keep_touched_bounded() {
-    use super::LocalCodeCounter;
-    use vortex::encodings::fastlanes::TileValidity;
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
-    let mut res = FusedReservation::new("lcc_refusals", &pool);
-    let mut counter = LocalCodeCounter::new();
-    let dict_len = 128;
-    counter
-        .reset_for_dict((0, 1, 0), dict_len, &mut res)
-        .expect("reset");
-    counter
-        .record_tile(dict_len, &[3, 9, 9, 40, 77], TileValidity::AllValid)
-        .expect("record");
-    let touched = counter.touched.len();
-    for round in 0..2 * dict_len {
-        let mut walked = None;
-        let refused = counter.for_each_live_and_clear(None, None, |c, n| {
-            if walked.is_some() {
-                return Err(DataFusionError::ResourcesExhausted("refused".to_owned()));
-            }
-            walked = Some((c, n));
-            Ok(())
-        });
-        assert!(refused.is_err(), "round {round}");
-        let (code, count) = walked.expect("one code walked before refusal");
-        counter.recredit(code, count, false);
-        assert_eq!(counter.touched.len(), touched, "round {round}");
-    }
-    let mut got = BTreeMap::new();
-    counter
-        .for_each_live_and_clear(None, None, |c, n| {
-            *got.entry(c).or_insert(0_u64) += n;
-            Ok(())
-        })
-        .expect("retry");
-    assert_eq!(got, BTreeMap::from([(3, 1), (9, 2), (40, 1), (77, 1)]));
-    assert!(counter.is_empty());
-    drop(counter);
-    let _ = res.sync_exact(0);
-    drop(res);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// A FrontLight drain whose walk succeeds but whose `T1` refuses the
-/// noncompact all-NULL row keeps the NULL count in the counter, so a retry
-/// after memory frees stores it exactly once and settles every reservation.
-#[test]
-fn test_fl_drain_refused_null_row_push_retries_exactly_once() {
-    use super::FRONT_LIGHT_PARTS;
-    use crate::oracle::engine::open_record_keys;
-    use crate::oracle::engine::owner::PartitionInput as _;
-    use crate::oracle::engine::t1::{T1, T1BypassPolicy, T1Plan, T1PushOutcome};
-    use datafusion::execution::memory_pool::MemoryConsumer;
-    use vortex::array::IntoArray as _;
-    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
-    use vortex::array::validity::Validity;
-    use vortex::dtype::{DType, Nullability};
-
-    let cap = 16 << 20;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
-    let aggs = vec![DictGroupAggKind::CountStar];
-    let (spec, lay, shared) = make_fl_worker_test_shared(aggs, false, &pool);
-    let policy = T1BypassPolicy {
-        declared_bypass: true,
-        ..T1BypassPolicy::default()
-    };
-    let plan = T1Plan {
-        pinned_partition_bits: Some(3),
-        policy,
-        ..T1Plan::default()
-    };
-    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
-    let t1 = T1::try_open(&mut t1_buf, &lay.desc, plan).expect("t1");
-    let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
-    let dict = (0..4_096).map(|i| (i != 1).then_some("v"));
-    let vals = VarBinViewArray::from_iter(dict, DType::Utf8(Nullability::Nullable)).into_array();
-    let codes = PrimitiveArray::from_iter([1_u32, 1, 1]).into_array();
-    let consumed = w.try_consume_single_dict_leaf(&vals, codes, &[Validity::AllValid]);
-    assert!(consumed.expect("consume"));
-    let (kw, words) = (lay.desc.key_words, lay.desc.words);
-    assert_eq!(kw, 3, "noncompact single-key NULL row key");
-    let mut filler = vec![0_u64; words];
-    open_record_keys(&lay.desc, &mut filler, &[0, 0, 1]);
-    let mut fillers = 0_u64;
-    while matches!(
-        w.t1.try_append_record_no_flush(&filler).expect("fill"),
-        T1PushOutcome::Ok
-    ) {
-        fillers += 1;
-    }
-    let hog = MemoryConsumer::new("hog").register(&pool);
-    hog.grow(cap - pool.reserved());
-    assert!(w.flush_local_code_counter().is_err(), "pool refuses");
-    assert!(!w.fl_code_counter.is_empty(), "NULLs stay counted");
-    drop(hog);
-    w.flush_local_code_counter().expect("retry");
-    assert!(w.fl_code_counter.is_empty());
-    let mut st = w.store;
-    w.t1.finish(&mut st).expect("finish");
-    let off = lay.desc.slots[lay.count_slot].offset;
-    let mut got = 0_u64;
-    for p in 0..u32::try_from(FRONT_LIGHT_PARTS).expect("u32") {
-        st.visit_partition(p, &mut |sl| {
-            for r in sl.chunks_exact(words).filter(|r| r[..kw] == filler[..kw]) {
-                got += r[off];
-            }
-            Ok(std::ops::ControlFlow::Continue(()))
-        })
-        .expect("visit");
-    }
-    assert_eq!(got, fillers * filler[off] + 3);
-    let _ = w.fl_counter_res.sync_exact(0);
-    drop((st, w.lane, w.fl_counter_res));
-    drop((w.dict_cache, w.local_fp_fold, shared));
-    assert_eq!(pool.reserved(), 0);
-}
-
-#[test]
-fn test_front_light_local_counter_direct_drain_count_star_and_count_col() {
+fn test_front_light_direct_claim_count_star_and_count_col() {
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
     use vortex::array::validity::Validity;
@@ -2307,7 +2090,7 @@ fn test_front_light_local_counter_direct_drain_count_star_and_count_col() {
             .into_array(),
     );
 
-    let map_star = run_fl_local_counter_merge(
+    let map_star = run_fl_direct_merge(
         vec![DictGroupAggKind::CountStar],
         vals.clone(),
         codes.clone(),
@@ -2316,7 +2099,7 @@ fn test_front_light_local_counter_direct_drain_count_star_and_count_col() {
     assert_eq!(map_star.get(&Some("even".to_owned())), Some(&(3, 3)));
     assert_eq!(map_star.get(&None), Some(&(3, 3)));
 
-    let map_both = run_fl_local_counter_merge(
+    let map_both = run_fl_direct_merge(
         vec![DictGroupAggKind::CountStar, DictGroupAggKind::CountSameCol],
         vals,
         codes,
@@ -2326,8 +2109,15 @@ fn test_front_light_local_counter_direct_drain_count_star_and_count_col() {
     assert_eq!(map_both.get(&None), Some(&(3, 0)));
 }
 
+/// A Direct `FrontLight` claim over a dictionary larger than the per-code
+/// counter domain still merges codes on both sides of the domain boundary
+/// into their exact string groups.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
-fn test_front_light_local_counter_sparse_domain_direct_drain() {
+fn test_front_light_direct_claim_past_percode_domain() {
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
     use vortex::array::validity::Validity;
@@ -2345,7 +2135,7 @@ fn test_front_light_local_counter_sparse_domain_direct_drain() {
     let vals = VarBinViewArray::from_iter_str(dict_vals.iter().map(String::as_str)).into_array();
     let last_code = u32::try_from(big_len - 1).expect("u32");
     let codes = PrimitiveArray::from_iter([5_u32, last_code, 7, 5]).into_array();
-    let map = run_fl_local_counter_merge(
+    let map = run_fl_direct_merge(
         vec![DictGroupAggKind::CountStar],
         vals,
         codes,
@@ -2355,6 +2145,13 @@ fn test_front_light_local_counter_sparse_domain_direct_drain() {
     assert_eq!(map.get(&Some("k-7".to_owned())), Some(&(1, 1)));
 }
 
+/// The compact 4-word `FrontLight` layout counts invalid codes and NULL
+/// dictionary entries as worker NULL rows exactly once and folds the
+/// remaining rows into exact per-string `COUNT(*)` groups.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn test_front_light_compact_4_word_count_star_with_nulls() {
     use vortex::array::IntoArray as _;
@@ -2368,13 +2165,318 @@ fn test_front_light_compact_4_word_count_star_with_nulls() {
     .into_array();
     let codes = PrimitiveArray::from_iter([0_u32, 1, 2, 0, 2]).into_array();
     let val = Validity::Array(BoolArray::from_iter([true, true, true, false, true]).into_array());
-    let (map, null_rows) =
-        run_fl_worker_merge(vec![DictGroupAggKind::CountStar], vals, codes, val, true);
+    let (map, null_rows) = run_fl_worker_merge(
+        vec![DictGroupAggKind::CountStar],
+        (vals, codes, val),
+        true,
+        false,
+    );
     assert_eq!(null_rows, 2);
     assert_eq!(map.get(&Some("a".to_owned())), Some(&(1, 1)));
     assert_eq!(map.get(&Some("b".to_owned())), Some(&(2, 2)));
 }
 
+/// Consumes each `(dict, codes)` claim in order through one 4-word worker
+/// whose held `T1` (`plan`, pinned to [`super::FRONT_LIGHT_PBITS`]) may enter
+/// bypass mid-claim, runs `after`, finishes, and returns `(groups, records)`.
+/// Asserts every fingerprint's records land only in the partition its route
+/// hash selects, with the claims' exact count and minimum rep, and that every
+/// reservation settles. Expected reps assume parts register in first-claim
+/// order. `pool_bytes` sizes the greedy pool.
+///
+/// # Panics
+///
+/// Panics if worker setup, any claim, the drain, or an exactness or
+/// reservation-settlement assertion fails.
+pub(super) fn fl_claims_fold(
+    pool_bytes: usize,
+    dicts: &[Vec<String>],
+    claims: &[(usize, Vec<u32>)],
+    mut plan: crate::oracle::engine::t1::T1Plan,
+    after: impl FnOnce(&mut super::FrontLightWorkerState<'_>),
+) -> (usize, usize) {
+    use crate::oracle::engine::key::{CodeRepresentative, KeyHash, fp128_bytes};
+    use crate::oracle::engine::owner::PartitionInput as _;
+    use crate::oracle::engine::t1::T1;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
+    let (spec, lay, shared) =
+        make_fl_worker_test_shared(vec![DictGroupAggKind::CountStar], true, &pool);
+    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 16_384], vec![0_u64; 1_024]);
+    let pbits = super::FRONT_LIGHT_PBITS;
+    plan.pinned_partition_bits = Some(pbits);
+    let t1 = T1::try_open(&mut t1_buf, &lay.desc, plan).expect("t1");
+    let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+    let vals: Vec<_> = dicts
+        .iter()
+        .map(|d| VarBinViewArray::from_iter_str(d.iter().map(String::as_str)).into_array())
+        .collect();
+    let (mut want, mut parts) = (BTreeMap::new(), Vec::new());
+    for (d, codes) in claims {
+        w.claim_seq += 1;
+        let ca = PrimitiveArray::from_iter(codes.iter().copied()).into_array();
+        let ok = w.try_consume_single_dict_leaf(&vals[*d], ca, &[Validity::AllValid]);
+        assert!(ok.expect("consume"));
+        let part = parts.iter().position(|p| p == d).unwrap_or_else(|| {
+            parts.push(*d);
+            parts.len() - 1
+        });
+        for &c in codes {
+            let rep = CodeRepresentative::new(u32::try_from(part).expect("u32"), c).word();
+            let fp = fp128_bytes(dicts[*d][c as usize].as_bytes());
+            let home = KeyHash::of(&fp[..lay.desc.route_words.min(2)]).partition(u32::from(pbits));
+            let e = want.entry(fp).or_insert((home, 0, u64::MAX));
+            (e.1, e.2) = (e.1 + 1, e.2.min(rep));
+        }
+    }
+    after(&mut w);
+    let mut st = w.store;
+    w.front.finish(&mut w.t1, &mut st).expect("fl finish");
+    w.t1.finish(&mut st).expect("t1 finish");
+    let mut got = BTreeMap::new();
+    for p in 0..u32::try_from(super::FRONT_LIGHT_PARTS).expect("u32") {
+        st.visit_partition(p, &mut |sl| {
+            for &[lo, hi, n, rep] in sl.as_chunks::<4>().0 {
+                let e = got.entry([lo, hi]).or_insert((p, 0, u64::MAX));
+                assert_eq!(e.0, p, "fingerprint split across partitions");
+                (e.1, e.2) = (e.1 + n, e.2.min(rep));
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .expect("visit");
+    }
+    assert_eq!(got, want, "route partition, count, and rep");
+    let (groups, records) = (got.len(), st.total_records());
+    drop((st, w.lane, w.dict_cache, w.part_charge, shared));
+    assert_eq!(pool.reserved(), 0);
+    (groups, records)
+}
+
+/// A short claim on the dictionary bound in `FrontLight` is re-admitted and
+/// streams direct, leaving the bound part untouched and counting its NULL
+/// rows (row-masked and NULL entries) exactly once.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn test_fl_short_claim_on_bound_dictionary_streams_direct_counting_nulls_once() {
+    use crate::oracle::engine::t1::{T1, T1Plan};
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::{DType, Nullability};
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let (spec, lay, shared) =
+        make_fl_worker_test_shared(vec![DictGroupAggKind::CountStar], true, &pool);
+    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
+    let t1 = T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1");
+    let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+    let dict = (0..1_024).map(|i| (i != 1).then(|| format!("v{i}")));
+    let vals = VarBinViewArray::from_iter(dict, DType::Utf8(Nullability::Nullable)).into_array();
+    let first = PrimitiveArray::from_iter((0..2_048_u32).map(|i| (i * 7) % 1_024)).into_array();
+    let ok = w.try_consume_single_dict_leaf(&vals, first, &[Validity::AllValid]);
+    assert!(ok.expect("first"));
+    let bound = w.front.bound_counted_rows_mut().copied();
+    let before = w.null_rows;
+    w.claim_seq += 1;
+    let codes = PrimitiveArray::from_iter([0_u32, 1, 1, 2, 3]).into_array();
+    let mask = Validity::Array(BoolArray::from_iter([true, true, true, false, true]).into_array());
+    let ok = w.try_consume_single_dict_leaf(&vals, codes, &[mask]);
+    assert!(ok.expect("second"));
+    assert_eq!(
+        w.front.bound_counted_rows_mut().copied(),
+        bound,
+        "short claim never reaches FrontLight"
+    );
+    assert_eq!(w.null_rows - before, 3, "2 NULL-entry rows + 1 masked");
+}
+
+/// Four 16,384-row spans of one scheduled 65,536-row claim over a
+/// 131,072-code dictionary (too few rows each, enough together) route to
+/// `FrontLight` from the first span: no record reaches `T1` before
+/// `FrontLight` finishes, and every row is counted exactly once.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn test_fl_split_claim_routes_first_span_front_on_scheduled_claim_rows() {
+    use crate::oracle::engine::owner::PartitionInput as _;
+    use crate::oracle::engine::t1::{T1, T1Plan};
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    let (span_rows, codes_len) = (16_384_u32, 131_072_u32);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+    let (spec, lay, shared) =
+        make_fl_worker_test_shared(vec![DictGroupAggKind::CountStar], true, &pool);
+    let plan = &lay.front_plan;
+    assert!(
+        plan.single_claim_words(u64::from(span_rows), codes_len as usize)
+            .is_none()
+    );
+    assert!(
+        plan.single_claim_words(u64::from(4 * span_rows), codes_len as usize)
+            .is_some()
+    );
+    let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
+    let t1 = T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1");
+    let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+    let dict: Vec<_> = (0..codes_len).map(|i| format!("v{i}")).collect();
+    let vals = VarBinViewArray::from_iter_str(dict.iter().map(String::as_str)).into_array();
+    (w.claim_seq, w.claim_rows) = (1, u64::from(4 * span_rows));
+    for span in 0..4 {
+        let codes = (0..span_rows).map(|i| (span * span_rows + i) * 2 % codes_len);
+        let ca = PrimitiveArray::from_iter(codes).into_array();
+        assert!(
+            w.try_consume_single_dict_leaf(&vals, ca, &[Validity::AllValid])
+                .expect("span")
+        );
+        let direct = (w.t1.len(), w.t1.flushes(), w.store.total_records());
+        assert_eq!(direct, (0, 0, 0), "span {span} routed Direct");
+    }
+    let mut st = w.store;
+    w.front.finish(&mut w.t1, &mut st).expect("fl finish");
+    w.t1.finish(&mut st).expect("t1 finish");
+    let (mut groups, mut rows) = (0_u64, 0_u64);
+    for p in 0..u32::try_from(super::FRONT_LIGHT_PARTS).expect("u32") {
+        st.visit_partition(p, &mut |sl| {
+            for &[_, _, n, _] in sl.as_chunks::<4>().0 {
+                (groups, rows) = (groups + 1, rows + n);
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        })
+        .expect("visit");
+    }
+    assert_eq!(
+        (groups, rows),
+        (u64::from(4 * span_rows), u64::from(4 * span_rows))
+    );
+    drop((st, w.lane, w.dict_cache, w.part_charge, shared));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A claim routed to `FrontLight` whose first tile is all row-NULL (skipped,
+/// its NULLs credited) and whose next tile `FrontLight` genuinely declines
+/// (its decline latch is set after the claim routes to it) resumes direct at
+/// that tile: every non-NULL row is
+/// counted once and NULL rows (row-masked and NULL entries, including the
+/// declined tile's) are credited exactly once.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn test_fl_mid_claim_decline_resumes_direct_without_duplicates() {
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+    use vortex::dtype::{DType, Nullability};
+
+    let dict = (0..2_048).map(|i| (i != 1).then(|| format!("v{i}")));
+    let vals = VarBinViewArray::from_iter(dict, DType::Utf8(Nullability::Nullable)).into_array();
+    let codes: Vec<u32> = (0..1_024)
+        .chain(0..2_048)
+        .chain([1; 10])
+        .chain(0..8)
+        .collect();
+    let mask: Vec<bool> = (0..codes.len()).map(|i| i >= 1_024).collect();
+    let (codes, mask) = (
+        PrimitiveArray::from_iter(codes).into_array(),
+        BoolArray::from_iter(mask).into_array(),
+    );
+    let input = (vals, codes, Validity::Array(mask));
+    let (map, null_rows) =
+        run_fl_worker_merge(vec![DictGroupAggKind::CountStar], input, true, true);
+    assert_eq!(
+        null_rows,
+        1_024 + 12,
+        "skipped tile, then 12 rows of code 1's NULL entry"
+    );
+    assert_eq!(map.len(), 2_047);
+    for i in 0..2_048 {
+        let want = (i != 1).then_some(if i < 8 { (2, 2) } else { (1, 1) });
+        assert_eq!(map.get(&Some(format!("v{i}"))).copied(), want, "v{i}");
+    }
+}
+
+/// A production [`FrontLight`](crate::oracle::engine::front_light::FrontLight)
+/// worker's prepared lane storage charges the query pool: nothing at open,
+/// one charge on the first claim that the second claim reuses, a refusal on
+/// the lane reservation when the pool admits the opened worker but not its
+/// first lane decode, and a zero balance once the worker drops.
+///
+/// # Panics
+///
+/// Panics if a worker cannot open, or if a lane charge, refusal, or pool
+/// balance differs from the expectation.
+#[test]
+fn front_light_worker_lane_storage_charges_query_pool_on_first_use() {
+    use crate::oracle::engine::t1::{T1, T1Plan};
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+    use vortex::array::validity::Validity;
+
+    /// Opens production worker scratch on a `limit`-byte pool, makes two
+    /// claims of `codes` over `vals` through its lane, and returns the pool
+    /// bytes once opened, the claim result, and the pool balance once
+    /// everything drops. The claim result is `Ok([first, second])` with the
+    /// lane charge after each claim, or `Err(text)` with the refusal of the
+    /// first claim the pool declined (the second claim never runs then).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the scratch, `T1`, or the test worker cannot open, if the
+    /// lane is charged before its first claim, or if a claim is declined.
+    fn run(
+        limit: usize,
+        vals: &vortex::array::ArrayRef,
+        codes: &vortex::array::ArrayRef,
+    ) -> (usize, Result<[usize; 2], String>, usize) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let aggs = vec![DictGroupAggKind::CountStar];
+        let (spec, lay, shared) = make_fl_worker_test_shared(aggs, false, &pool);
+        let scratch = super::alloc_worker_engine_scratch(0, &shared).expect("scratch");
+        let (mut t1_buf, mut fl_buf) = (vec![0_u64; 4_096], vec![0_u64; 1_024]);
+        let t1 = T1::try_open(&mut t1_buf, &lay.desc, T1Plan::default()).expect("t1");
+        let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
+        w.lane = scratch.lane;
+        assert_eq!(w.lane.reserved_bytes(), 0);
+        let opened = pool.reserved();
+        let mut claim = || {
+            w.try_consume_single_dict_leaf(vals, codes.clone(), &[Validity::NonNullable])
+                .map(|claimed| {
+                    assert!(claimed);
+                    w.lane.reserved_bytes()
+                })
+                .map_err(|e| e.to_string())
+        };
+        let charged = claim().and_then(|first| claim().map(|second| [first, second]));
+        drop(w);
+        drop((scratch.store, scratch.buf, scratch.reservation, shared));
+        (opened, charged, pool.reserved())
+    }
+    let vals = VarBinViewArray::from_iter_str(["even", "odd"]).into_array();
+    let codes = PrimitiveArray::from_iter((0..2_048).map(|i| u32::from(i % 2 == 1))).into_array();
+    let (opened, charged, settled) = run(16 << 20, &vals, &codes);
+    let [first, second] = charged.expect("ample pool admits both claims");
+    assert!(first > 0, "production lane must charge the query pool");
+    assert_eq!((second, settled), (first, 0));
+    let (_, refused, settled) = run(opened + first - 1, &vals, &codes);
+    let err = refused.expect_err("tight pool refuses the first lane decode");
+    assert!(err.contains("FusedDictGroupExec[prepared_lane:0]"), "{err}");
+    assert_eq!(settled, 0);
+}
+
 include!("tests/top_k.rs");
 include!("tests/fingerprint.rs");
 include!("tests/survivors.rs");
+include!("tests/claims.rs");
+include!("tests/front_codes.rs");
+include!("tests/part_charges.rs");

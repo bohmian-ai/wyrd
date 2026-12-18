@@ -85,6 +85,101 @@ struct Phase1ScanHandle {
     source: VortexSource,
     /// Phase 1 [`FileScanConfig`] referencing [`Self::source`].
     config: FileScanConfig,
+    /// Pattern-match conjunct lifted out of [`Self::source`]; when present the
+    /// scan projects its column after the narrow sort columns and every
+    /// ingestion path skips rows it rejects.
+    row_filter: Option<Phase1RowFilter>,
+}
+
+/// Lifts the first `LIKE` / `ILIKE` / `NOT LIKE` conjunct over a bare string
+/// column with a literal pattern out of the Phase 1 scan predicate, so its
+/// verdict is judged once per dictionary entry instead of once per scan split.
+///
+/// Returns the Phase 1 source and config with every other conjunct still
+/// pushed down and the filtered column projected after the narrow sort
+/// columns, plus the [`Phase1RowFilter`]. Returns `None`, keeping the planned
+/// scan with the conjunct pushed into Vortex, when no conjunct qualifies,
+/// rebuilding the scan is rejected, or the plan late-gathers winners: the
+/// trailing `row_index()` projection is not a physical column, so Vortex would
+/// deliver Arrow-converted batches and the dictionary verdicts could never
+/// apply.
+fn lift_phase1_row_filter(
+    spec: &TopKScanSpec,
+    worker_cancel: &CancellationToken,
+    pool: &Arc<dyn MemoryPool>,
+) -> Option<(VortexSource, FileScanConfig, Phase1RowFilter)> {
+    use datafusion::physical_expr::expressions::LikeExpr;
+    spec.direct_emit_map.as_ref()?;
+    let original = (spec.file_scan_config.file_source().as_ref() as &dyn Any)
+        .downcast_ref::<VortexSource>()?;
+    let conjuncts = datafusion::physical_expr::utils::split_conjunction(original.predicate()?);
+    let (like_pos, like, column) = conjuncts.iter().enumerate().find_map(|(pos, expr)| {
+        let like = (expr.as_ref() as &dyn Any).downcast_ref::<LikeExpr>()?;
+        let column = (like.expr().as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        (like.pattern().as_ref() as &dyn Any)
+            .downcast_ref::<Literal>()
+            .map(|_| (pos, like, column))
+    })?;
+    let scan_schema = spec.file_scan_config.projected_schema().ok()?;
+    let scan_idx = scan_schema.index_of(column.name()).ok()?;
+    let field = scan_schema.field(scan_idx);
+    if !matches!(
+        field.data_type(),
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    ) {
+        return None;
+    }
+    let schema: SchemaRef = Arc::new(arrow::datatypes::Schema::new(vec![field.clone()]));
+    let expr: Arc<dyn PhysicalExpr> = Arc::new(LikeExpr::new(
+        like.negated(),
+        like.case_insensitive(),
+        Arc::new(Column::new(field.name(), 0)),
+        Arc::clone(like.pattern()),
+    ));
+    expr.evaluate(&RecordBatch::new_empty(Arc::clone(&schema)))
+        .ok()?;
+
+    let remaining: Vec<Arc<dyn PhysicalExpr>> = conjuncts
+        .iter()
+        .enumerate()
+        .filter(|&(pos, _)| pos != like_pos)
+        .map(|(_, expr)| Arc::clone(*expr))
+        .collect();
+    let mut base = original.clone().without_predicates();
+    if !remaining.is_empty() {
+        let prop =
+            FileSource::try_pushdown_filters(&base, remaining, &ConfigOptions::default()).ok()?;
+        base = prop.updated_node?.downcast_ref::<VortexSource>()?.clone();
+    }
+    let mut narrow = extract_narrow_sort_columns(&spec.sort_exprs, &scan_schema)?.narrow_scan_cols;
+    let seg_col = narrow.iter().position(|&c| c == scan_idx).unwrap_or_else(|| {
+        narrow.push(scan_idx);
+        narrow.len() - 1
+    });
+    let (source, config) = build_phase1_projection_source(
+        &base,
+        &spec.file_scan_config,
+        &scan_schema,
+        &narrow,
+        false,
+    )?;
+    crate::oracle::vortex_scan::bind_source_attempt_context(
+        &source,
+        Some(worker_cancel.clone()),
+        Some(Arc::clone(pool)),
+    );
+    let verdicts = crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry::new(pool)
+        .with_cancellation(worker_cancel.clone());
+    Some((
+        source,
+        config,
+        Phase1RowFilter {
+            expr,
+            schema,
+            seg_col,
+            verdicts,
+        },
+    ))
 }
 
 /// Memory-governed per-worker partial-match staging state used while
@@ -393,8 +488,11 @@ fn build_phase1_scan_and_shared_bound(
             (Some(idx), file_schema.field(idx).is_nullable())
         });
 
-    let mut phase1_source = spec.phase1_source.clone();
-    let mut phase1_config = spec.phase1_config.clone();
+    let (mut phase1_source, mut phase1_config, row_filter) =
+        match lift_phase1_row_filter(spec, worker_cancel, pool) {
+            Some((source, config, filter)) => (source, config, Some(filter)),
+            None => (spec.phase1_source.clone(), spec.phase1_config.clone(), None),
+        };
     let mut dynamic_filter = None;
 
     let supports_dynamic_bound = !matches!(primary_dt, DataType::Float32 | DataType::Float64);
@@ -442,6 +540,7 @@ fn build_phase1_scan_and_shared_bound(
     let scan = Arc::new(Phase1ScanHandle {
         source: phase1_source,
         config: phase1_config,
+        row_filter,
     });
     (scan, bound)
 }

@@ -1108,26 +1108,41 @@ fn coalesced_claims_cover_each_unit_once() {
 
 /// Runs an active scan worker owning `claim` and [`PreparedLaneStorage`] until
 /// `cancel` triggers an error, verifying automatic release of both claim and
-/// prepared storage on error return.
+/// the prepared scratch its first tile decode charged on error return.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] if [`PreparedLaneStorage::try_new`] fails pool
-/// admission or [`RunningClaim::next_coalesced_morsel_cancellable`] returns an
-/// error on cancellation.
+/// Returns [`DataFusionError`] if the first tile decode fails pool admission
+/// or [`RunningClaim::next_coalesced_morsel_cancellable`] returns an error on
+/// cancellation.
+///
+/// # Panics
+///
+/// Panics if the `i64` test lane cannot be opened or a morsel has the wrong size.
 fn run_cancellable_worker(
     claim: RunningClaim,
     storage_res: FusedReservation,
     cancel: &CancellationToken,
     ready: &std::sync::atomic::AtomicBool,
 ) -> DataFusionResult<()> {
-    use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
 
-    let mut storage = PreparedLaneStorage::try_new(Some(storage_res))?;
+    use crate::oracle::vortex_scan::prepared_lanes::{
+        PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS,
+    };
+
+    let mut ctx = oracle_vortex_session().create_execution_ctx();
+    let values = PrimitiveArray::from_iter(0..1_024_i64).into_array();
+    let lane = PreparedPrimitiveAny::try_open(values, &[], &mut ctx)
+        .expect("open lane")
+        .expect("i64 lane");
+    let mut storage = PreparedLaneStorage::new(Some(storage_res));
     while let Some(morsel) = claim.next_coalesced_morsel_cancellable(1_024, cancel)? {
         assert_eq!(morsel.units, 1_024);
-        assert!(storage.reserved_bytes() >= PreparedLaneStorage::fixed_bytes());
-        let _ = storage.selection.evaluate_granule(64, true, |r| r == 0);
+        lane.decode_tile(0..TILE_ROWS, &mut storage)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert!(storage.reserved_bytes() > 0);
         ready.store(true, Ordering::Release);
         while !cancel.is_cancelled() {
             std::thread::yield_now();
@@ -1138,10 +1153,12 @@ fn run_cancellable_worker(
 
 /// Verifies cancelling an active worker owning [`PreparedLaneStorage`] clears
 /// active scheduler slots and automatically releases prepared storage on error.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn cancelled_claim_releases_prepared_storage() {
-    use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
-
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
     let source = Arc::new(VortexSource::new(schema.into(), oracle_vortex_session()));
     let cfg = FileScanConfigBuilder::new(
@@ -1169,7 +1186,7 @@ fn cancelled_claim_releases_prepared_storage() {
         while !ready.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
-        assert!(pool.reserved() >= PreparedLaneStorage::fixed_bytes());
+        assert!(pool.reserved() > sched_res.reserved());
         assert_eq!(sched.active_slot_count(), 1);
         cancel.cancel();
         let err = h.join().expect("worker joins").expect_err("must cancel");

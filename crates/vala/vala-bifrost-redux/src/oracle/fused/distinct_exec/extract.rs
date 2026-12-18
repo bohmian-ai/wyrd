@@ -529,8 +529,9 @@ fn extract_bytes_group_value(
             };
             *ctx.fallback_rows += 1;
             let fp = ctx.fp_keys.fingerprint(bytes);
-            let rep_word = ctx.text_reg.intern_raw_bytes(bytes)?;
-            ctx.text_res.sync_exact(ctx.text_reg.heap_bytes())?;
+            let rep_word = ctx
+                .text_reg
+                .intern_raw_bytes_admitted(bytes, ctx.text_res)?;
             ctx.scratch_group[key_word] = fp[0];
             ctx.scratch_group[key_word + 1] = fp[1];
             ctx.scratch_rider_words[rep_word_off] = rep_word;
@@ -920,8 +921,9 @@ fn extract_bytes_distinct_arg(
             let fp = ctx.fp_keys.fingerprint(bytes);
             *dst = fp;
             if ctx.record_partial_rep && !ctx.partial_arg_reps.contains_key(&fp) {
-                let rep_word = ctx.text_reg.intern_raw_bytes(bytes)?;
-                ctx.text_res.sync_exact(ctx.text_reg.heap_bytes())?;
+                let rep_word = ctx
+                    .text_reg
+                    .intern_raw_bytes_admitted(bytes, ctx.text_res)?;
                 ctx.partial_arg_reps.insert(fp, rep_word);
             }
             Ok((2, false))
@@ -2486,7 +2488,7 @@ impl<'a> DictGroupPairTile<'a> {
             };
             let arg_words = arg.as_ref().map(|w| &w[..arg_len]);
             self.pair
-                .write(&mut pair, &group, flags, arg_words, &[rep], flags ^ 1);
+                .write(&mut pair, &group, flags, arg_words, &[rep], flags ^ 1)?;
             push(&pair[..self.pair.words()])?;
         }
         Ok(())

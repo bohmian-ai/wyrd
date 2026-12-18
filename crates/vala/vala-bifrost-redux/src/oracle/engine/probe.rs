@@ -91,6 +91,37 @@ fn hash_fixed<const KW: usize>(words: &[u64]) -> KeyHash {
     }
 }
 
+/// Most slots a [`FastFoldKind::ValidAdds`] record carries: every validity
+/// bit and the `null_seen` byte then share the first validity word.
+const MAX_VALID_ADDS: usize = 8;
+
+/// One preclassified [`FastFoldKind::ValidAdds`] slot fold at its record word
+/// offset.
+#[derive(Clone, Copy)]
+enum SlotAdd {
+    /// `Count`: adds the source count without its moving bit.
+    Count(u8),
+    /// `SumI64` / `SumU64`: wrapping two's-complement add.
+    Sum(u8),
+    /// `AvgF64`: adds the `f64` sum (taking it on an invalid destination) and
+    /// the count word after it.
+    Avg(u8),
+}
+
+impl SlotAdd {
+    /// Classifies `kind` at word offset `off`, or `None` for other kinds or an
+    /// offset past `u8`.
+    fn of(kind: SlotKind, off: usize) -> Option<Self> {
+        let off = u8::try_from(off).ok()?;
+        match kind {
+            SlotKind::Count => Some(Self::Count(off)),
+            SlotKind::SumI64 | SlotKind::SumU64 => Some(Self::Sum(off)),
+            SlotKind::AvgF64 => Some(Self::Avg(off)),
+            _ => None,
+        }
+    }
+}
+
 /// Pre-decoded record fold specialization for non-distinct, non-implicit-sentinel
 /// tables so hot probe hits avoid repeated `RecordDesc` slot traversal.
 #[derive(Clone, Copy)]
@@ -116,10 +147,27 @@ enum FastFoldKind {
         s_off: usize,
         v_off: usize,
     },
+    /// Up to [`MAX_VALID_ADDS`] `Count`, integer sum, and `AvgF64` slots under
+    /// the validity word at `v_off`, folded in slot order as `ops[..n]`.
+    ValidAdds {
+        /// Word offset of the validity word whose bit `j` marks slot `j`
+        /// valid and whose `0xff00` byte is `null_seen`.
+        v_off: usize,
+        /// Count of live entries in `ops`, equal to the record's slot count.
+        n: usize,
+        /// Slot folds in slot order; entries at `n..` are unused padding.
+        ops: [SlotAdd; MAX_VALID_ADDS],
+    },
+    /// Any layout no specialization represents, folded by [`fold_record`].
     Generic,
 }
 
 impl FastFoldKind {
+    /// Classifies `desc` once per table into the narrowest specialization
+    /// whose fold matches [`fold_record`] word-for-word, falling back to
+    /// [`Self::Generic`] for distinct sentinels, implicit counts, more than
+    /// [`MAX_VALID_ADDS`] validity-tracked slots, or any slot kind or offset
+    /// a specialization cannot represent.
     #[inline]
     fn from_desc(desc: &RecordDesc) -> Self {
         if desc.group_sentinel || desc.implicit_count {
@@ -157,6 +205,20 @@ impl FastFoldKind {
                     v_off,
                 }
             }
+            (slots, Some(v_off)) if slots.len() <= MAX_VALID_ADDS => {
+                let mut ops = [SlotAdd::Count(0); MAX_VALID_ADDS];
+                for (op, slot) in ops.iter_mut().zip(slots) {
+                    let Some(add) = SlotAdd::of(slot.kind, slot.offset) else {
+                        return Self::Generic;
+                    };
+                    *op = add;
+                }
+                Self::ValidAdds {
+                    v_off,
+                    n: slots.len(),
+                    ops,
+                }
+            }
             _ => Self::Generic,
         }
     }
@@ -165,9 +227,17 @@ impl FastFoldKind {
 /// Folds `src` into `dst` using the pre-decoded [`FastFoldKind`] fast path,
 /// falling back to [`fold_record`] for general slot layouts.
 ///
+/// `kind` must come from [`FastFoldKind::from_desc`] on `desc`, and `dst` and
+/// `src` must each hold at least `desc.words()` words, so every slot and
+/// validity offset `kind` carries indexes inside both records.
+///
 /// # Errors
 ///
 /// Propagates floating-point overflow errors from [`fold_record`].
+///
+/// # Panics
+///
+/// Panics if either record is shorter than an offset `kind` carries.
 #[inline]
 fn fold_probe_record(
     desc: &RecordDesc,
@@ -221,7 +291,60 @@ fn fold_probe_record(
             }
             Ok(())
         }
+        FastFoldKind::ValidAdds { v_off, n, ops } => {
+            fold_valid_adds(dst, src, v_off, &ops[..n]);
+            Ok(())
+        }
         FastFoldKind::Generic => fold_record(desc, dst, src),
+    }
+}
+
+/// Folds `src` into `dst` through preclassified `ops` under the validity word
+/// at `v_off`, matching [`fold_record`]: slots invalid in `src` are skipped,
+/// folded slots turn valid, and the `null_seen` byte merges.
+///
+/// Op `j` is slot `j`, so its validity bit is `1 << j` (`ops.len()` is at
+/// most [`MAX_VALID_ADDS`]); `v_off` and every op offset (plus one word for
+/// `Avg`'s count) must index inside both records.
+///
+/// # Panics
+///
+/// Panics if `v_off` or an op offset falls outside `dst` or `src`.
+#[inline]
+fn fold_valid_adds(dst: &mut [u64], src: &[u64], v_off: usize, ops: &[SlotAdd]) {
+    let sv = src[v_off];
+    let prev_dv = dst[v_off];
+    let mut dv = prev_dv | (u64::from((sv & 0xff00) != 0) << 8);
+    for (j, op) in ops.iter().enumerate() {
+        let bit = 1_u64 << j;
+        if (sv & bit) == 0 {
+            continue;
+        }
+        match *op {
+            SlotAdd::Count(off) => {
+                let o = usize::from(off);
+                dst[o] = dst[o].wrapping_add(src[o] & !MOVING_BIT);
+            }
+            SlotAdd::Sum(off) => {
+                let o = usize::from(off);
+                dst[o] = dst[o].wrapping_add(src[o]);
+            }
+            SlotAdd::Avg(off) => {
+                let o = usize::from(off);
+                let sum = f64::from_bits(src[o]);
+                let folded = if (prev_dv & bit) == 0 {
+                    sum
+                } else {
+                    f64::from_bits(dst[o]) + sum
+                };
+                dst[o] = folded.to_bits();
+                dst[o + 1] = dst[o + 1].wrapping_add(src[o + 1]);
+            }
+        }
+        dv |= bit;
+    }
+    if dv != prev_dv {
+        dst[v_off] = dv;
     }
 }
 
@@ -277,6 +400,39 @@ struct ProbeLoopParams {
     used_bits: u32,
     full_at: usize,
     fold_kind: FastFoldKind,
+}
+
+impl ProbeLoopParams {
+    /// Returns `rec`'s home slot, or `None` when subdivision routing at
+    /// `depth > 0` sends it to another sub-partition.
+    ///
+    /// `rec` must hold at least `KW` key words and `KW` must equal the
+    /// descriptor's key width; routing hashes the first `route_words` key
+    /// words when that prefix is narrower than the key, else the full key.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rec` is shorter than `KW` words (or `route_words` when that
+    /// is narrower).
+    #[inline]
+    fn home_of<const KW: usize>(&self, rec: &[u64]) -> Option<usize> {
+        let full_hash = if self.depth == 0 {
+            hash_fixed::<KW>(rec)
+        } else if self.route_words >= KW {
+            let h = hash_fixed::<KW>(rec);
+            if h.sub(self.pbits, self.depth) != self.sub {
+                return None;
+            }
+            h
+        } else {
+            let rh = KeyHash::of(&rec[..self.route_words]);
+            if rh.sub(self.pbits, self.depth) != self.sub {
+                return None;
+            }
+            hash_fixed::<KW>(rec)
+        };
+        Some(full_hash.home(self.cap_bits, self.used_bits))
+    }
 }
 
 /// Reusable linear-probing table visitor folding blocks from [`super::owner::PartitionInput`]
@@ -464,12 +620,8 @@ impl TableProbe<'_> {
             (4, 6) => self.visit_block_spec_pipelined::<4, 6, false>(block),
             (5, 6) => self.visit_block_spec_pipelined::<5, 6, false>(block),
             (5, 7) => self.visit_block_spec_pipelined::<5, 7, false>(block),
-            (4, 7) if self.depth == 0 && is_count_rep_layout(self.desc) => {
-                self.fold_count_rep_block::<4, 7>(block)
-            }
-            (5, 8) if self.depth == 0 && is_count_rep_layout(self.desc) => {
-                self.fold_count_rep_block::<5, 8>(block)
-            }
+            (4, 7) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<4, 7>(block),
+            (5, 8) if is_count_rep_layout(self.desc) => self.fold_count_rep_block::<5, 8>(block),
             (5, 8) => self.visit_block_spec_pipelined::<5, 8, false>(block),
             (1, _) => self.visit_block_spec::<1, 0, false>(block),
             (2, _) => self.visit_block_spec::<2, 0, false>(block),
@@ -501,6 +653,11 @@ impl TableProbe<'_> {
 
     /// Checks cancellation cadence, filters `rec` by subdivision when
     /// `params.depth > 0`, and returns its home slot on match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] when the cadence check observes
+    /// cancellation, before `rec` is counted as processed or routed.
     #[inline]
     fn prepare_slot<const KW: usize>(
         &mut self,
@@ -511,23 +668,7 @@ impl TableProbe<'_> {
             self.cancel.check_hot(self.processed)?;
         }
         self.processed += 1;
-
-        let full_hash = if params.depth == 0 {
-            hash_fixed::<KW>(rec)
-        } else if params.route_words >= KW {
-            let h = hash_fixed::<KW>(rec);
-            if h.sub(params.pbits, params.depth) != params.sub {
-                return Ok(None);
-            }
-            h
-        } else {
-            let rh = KeyHash::of(&rec[..params.route_words]);
-            if rh.sub(params.pbits, params.depth) != params.sub {
-                return Ok(None);
-            }
-            hash_fixed::<KW>(rec)
-        };
-        Ok(Some(full_hash.home(params.cap_bits, params.used_bits)))
+        Ok(params.home_of::<KW>(rec))
     }
 
     /// Probes `self.table` starting at `home_slot` and inserts or folds `rec`,
@@ -650,17 +791,17 @@ impl TableProbe<'_> {
         Ok(ControlFlow::Continue(()))
     }
 
-    /// Fused depth-zero probe loop for `[key; KW][Count][MinCode][validity]`
-    /// records that [`is_count_rep_layout`] validated, so `RW == KW + 3` and
-    /// every offset is a compile-time constant.
+    /// Fused probe loop for `[key; KW][Count][MinCode][validity]` records that
+    /// [`is_count_rep_layout`] validated, so `RW == KW + 3` and every offset
+    /// is a compile-time constant.
     ///
-    /// Each iteration hashes the record [`PROBE_RING_LEN`] positions ahead,
-    /// prefetches its home slot, and parks that slot in a ring indexed by
-    /// record position, then probes the record whose home slot it displaced:
-    /// sentinel check, key comparison, count and representative fold, and
-    /// candidate notification all run inline. Depth zero admits every record,
-    /// so no subdivision routing runs and the ring needs no occupancy
-    /// bookkeeping. Cancellation cadence, saturation, collision handling, and
+    /// Each iteration routes and hashes the record [`PROBE_RING_LEN`]
+    /// positions ahead, prefetches its home slot, and parks that slot in a
+    /// ring indexed by record position, then probes the record whose home slot
+    /// it displaced: sentinel check, key comparison, count and representative
+    /// fold, and candidate notification all run inline. A record that
+    /// subdivision routing sends to another sub-partition parks `None` and is
+    /// skipped. Cancellation cadence, saturation, collision handling, and
     /// counters match [`Self::visit_block_spec_pipelined`].
     ///
     /// # Errors
@@ -670,10 +811,11 @@ impl TableProbe<'_> {
         &mut self,
         block: &[u64],
     ) -> DataFusionResult<ControlFlow<()>> {
-        let (cap_bits, mask) = (self.cap.trailing_zeros(), self.cap - 1);
+        let params = self.loop_params::<RW>();
+        let mask = params.mask;
         let recs = block.as_chunks::<RW>().0;
         let table = self.table.as_chunks_mut::<RW>().0;
-        let mut ring = [0_usize; PROBE_RING_LEN];
+        let mut ring = [None::<usize>; PROBE_RING_LEN];
         for i in 0..recs.len() + PROBE_RING_LEN {
             let ring_slot = &mut ring[i & PROBE_RING_MASK];
             let home = *ring_slot;
@@ -682,10 +824,12 @@ impl TableProbe<'_> {
                     self.cancel.check_hot(self.processed)?;
                 }
                 self.processed += 1;
-                *ring_slot = hash_fixed::<KW>(ahead).home(cap_bits, self.used_bits);
-                prefetch_slice_element(table, *ring_slot);
+                *ring_slot = params.home_of::<KW>(ahead);
+                if let Some(slot) = *ring_slot {
+                    prefetch_slice_element(table, slot);
+                }
             }
-            let Some(j) = i.checked_sub(PROBE_RING_LEN) else {
+            let (Some(j), Some(home)) = (i.checked_sub(PROBE_RING_LEN), home) else {
                 continue;
             };
             let rec = &recs[j];
@@ -1629,13 +1773,17 @@ mod tests {
         }
     }
 
-    /// Narrow routing prefixes keep fused depth-zero folding; subdivided folds
-    /// fall back to the scalar runtime-width loop for 4x7 and the pipelined
-    /// loop for 5x8, all matching the scalar and generic loops.
+    /// Subdivided count/representative folds through `visit_block` match the
+    /// scalar loop word-for-word for both key widths, narrow and full routing
+    /// prefixes, and depths zero through two.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a probe fails or the loops disagree.
     #[test]
     fn count_rep_subdivision_with_narrow_route_matches_scalar() {
-        for kw in [4_usize, 5] {
-            let desc = count_rep_desc(kw, 2);
+        for (kw, route_words) in [(4_usize, 2), (4, 4), (5, 2), (5, 5)] {
+            let desc = count_rep_desc(kw, route_words);
             let rows = (0_u64..70).map(|i| (i % 23, 1 + i % 2, 700 - i, 0x0003));
             let block = count_rep_rows(kw, rows);
             let full = fill_threshold(32);
@@ -1645,6 +1793,148 @@ mod tests {
                 assert_pipelined_matches_scalar(&desc, 32, full, route, &block);
             }
         }
+    }
+
+    /// Subdivided count/representative blocks dispatch to the fused loop,
+    /// whose ring advances by record position: cancellation observed while
+    /// routing record `CANCEL_POLL_INTERVAL - 1` leaves exactly the rows
+    /// [`PROBE_RING_LEN`] positions behind it folded. Neither the scalar loop
+    /// (no lookahead) nor the pipelined loop (lookahead over accepted rows
+    /// only) stops there. Covered for both key widths, narrow and full
+    /// routes, and depths one and two over alternating accepted and skipped
+    /// rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an uncancelled probe fails or an assertion does not hold.
+    #[test]
+    fn count_rep_subdivision_dispatches_fused_loop() {
+        let token = CancellationToken::new();
+        token.cancel();
+        let cancelled = CancelFlag::new(token);
+        let open = CancelFlag::new(CancellationToken::new());
+        let folded = CANCEL_POLL_INTERVAL - 1 - PROBE_RING_LEN;
+        let cap = 4_096;
+        for (kw, route_words, depth, sub) in [4_usize, 5]
+            .into_iter()
+            .flat_map(|kw| [(kw, 2), (kw, kw)])
+            .flat_map(|(kw, r)| [(kw, r, 1_u8, 3_u64), (kw, r, 2, 41)])
+        {
+            let desc = count_rep_desc(kw, route_words);
+            let used_bits = 2 + 3 * u32::from(depth);
+            let accepted =
+                |r: &[u64]| KeyHash::of(&r[..route_words]).sub(2, u32::from(depth)) == sub;
+            let (mut acc, mut skip) = (Vec::new(), Vec::new());
+            for k in 0_u64.. {
+                let row = count_rep_rows(kw, std::iter::once((k, 1, k, 3)));
+                let list = if accepted(&row) { &mut acc } else { &mut skip };
+                list.push(row);
+                if acc.len() >= 600 && skip.len() >= 600 {
+                    break;
+                }
+            }
+            let block: Vec<u64> = acc
+                .iter()
+                .zip(&skip)
+                .flat_map(|(a, s)| [a, s])
+                .flatten()
+                .copied()
+                .collect();
+            let run = |cancel: &CancelFlag, block: &[u64], loop_kind: u8| {
+                let mut table = vec![0_u64; cap * desc.words()];
+                let geometry = (cap, fill_threshold(cap), used_bits);
+                let mut probe =
+                    fresh_probe(&mut table, &desc, cancel, geometry, CountCandidates::none());
+                (probe.pbits, probe.depth, probe.sub) = (2, depth, sub);
+                (probe.processed, probe.ops) = (1, 1);
+                let flow = match (loop_kind, kw) {
+                    (0, _) => probe.visit_block(block),
+                    (1, 4) => probe.visit_block_spec::<4, 7, false>(block),
+                    (1, _) => probe.visit_block_spec::<5, 8, false>(block),
+                    (_, 4) => probe.visit_block_spec_pipelined::<4, 7, false>(block),
+                    (_, _) => probe.visit_block_spec_pipelined::<5, 8, false>(block),
+                };
+                (flow.is_err(), probe.observed_n, table)
+            };
+            let fused = run(&cancelled, &block, 0);
+            let prefix = run(&open, &block[..folded * desc.words()], 1);
+            assert!(
+                fused.0 && !prefix.0,
+                "kw={kw} route={route_words} depth={depth}"
+            );
+            assert_eq!(
+                (fused.1, &fused.2),
+                (prefix.1, &prefix.2),
+                "kw={kw} depth={depth}"
+            );
+            for other in [1, 2] {
+                let state = run(&cancelled, &block, other);
+                assert!(
+                    state.0 && state.1 != fused.1,
+                    "loop {other} kw={kw} depth={depth}"
+                );
+            }
+        }
+    }
+
+    /// Preclassified validity-tracked `Count` / sum / `AvgF64` folds must match
+    /// [`fold_record`] word-for-word across invalid slots, `null_seen`, invalid
+    /// destinations, moving-bit counts, and wrapping sums; other kinds keep
+    /// the generic fold.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
+    #[test]
+    fn valid_adds_fold_matches_generic_fold() {
+        let slots = [
+            SlotKind::Count,
+            SlotKind::SumI64,
+            SlotKind::AvgF64,
+            SlotKind::SumU64,
+        ];
+        let desc = RecordDesc::try_new(2, 2, &slots, Some(0), true).expect("q30 shape");
+        let kind = FastFoldKind::from_desc(&desc);
+        assert!(matches!(kind, FastFoldKind::ValidAdds { n: 4, .. }));
+        let float = [SlotKind::Count, SlotKind::SumI64, SlotKind::SumF64];
+        let float_desc = RecordDesc::try_new(1, 1, &float, Some(0), true).expect("float");
+        assert!(matches!(
+            FastFoldKind::from_desc(&float_desc),
+            FastFoldKind::Generic
+        ));
+        let v_off = desc.validity.expect("validity");
+        let sums = [-0.0_f64, 0.0, 2.5, -1e300, 1e300, 7.0, -3.25];
+        let rec = |i: usize, valid: u64| {
+            let mut r = vec![0_u64; desc.words()];
+            r[..2].copy_from_slice(&[7, 9]);
+            let offs: Vec<usize> = desc.slots.iter().map(|s| s.offset).collect();
+            let i64w = u64::try_from(i).expect("small");
+            r[offs[0]] = (i64w + 1) | if i.is_multiple_of(2) { MOVING_BIT } else { 0 };
+            r[offs[1]] = u64::MAX - i64w;
+            r[offs[2]] = sums[i % sums.len()].to_bits();
+            r[offs[2] + 1] = i64w + 1;
+            r[offs[3]] = u64::MAX / 2 + i64w;
+            r[v_off] = valid;
+            r
+        };
+        let masks = [0x0000, 0x0001, 0x0004, 0x0105, 0x000F, 0x010A, 0x000C];
+        for (d, &dv) in masks.iter().enumerate() {
+            for (s, &sv) in masks.iter().enumerate() {
+                let src = rec(s, sv);
+                let mut fast = rec(d + 3, dv);
+                let mut generic = fast.clone();
+                fold_probe_record(&desc, kind, &mut fast, &src).expect("fast");
+                fold_record(&desc, &mut generic, &src).expect("generic");
+                assert_eq!(fast, generic, "dst {dv:#x} src {sv:#x}");
+            }
+        }
+        let avg = desc.slots[2].offset;
+        let src = rec(7, 0x0004);
+        let mut dst = rec(1, 0x0001);
+        assert_eq!(src[avg], (-0.0_f64).to_bits());
+        fold_probe_record(&desc, kind, &mut dst, &src).expect("signed zero");
+        assert_eq!(dst[avg], (-0.0_f64).to_bits(), "invalid dst takes -0.0");
+        assert_eq!(dst[v_off] & 0x0004, 0x0004);
     }
 
     /// Reduces `block` folded by the fused loop through its candidate list,

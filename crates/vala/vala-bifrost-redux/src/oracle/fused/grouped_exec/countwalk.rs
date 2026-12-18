@@ -207,19 +207,28 @@ struct RetainedCountWalkDict {
     has_newline: bool,
     base_part_id: u32,
     flushes_done: usize,
+    /// Completed counter drains, counted apart from `flushes_done`'s emitted `MIN` parts.
+    drains_done: usize,
 }
 
 impl RetainedCountWalkDict {
     /// Returns `true` when live codes are expected to recur in later drains: after a
-    /// first flush, or for a dictionary past the dense counter domain, whose sparse
-    /// counter drains every [`COUNTWALK_SPARSE_FLUSH_CODES`] live codes.
-    fn expects_code_reuse(&self) -> bool {
-        self.flushes_done > 0 || self.dict_len > crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN
+    /// completed drain (`drains_done`, counted even when every code was filtered or NULL
+    /// and no bucket or `MIN` part was emitted), or for a dictionary past the mandatory
+    /// dense domain whose counter stayed sparse (`!counter_dense`) and so drains every
+    /// [`COUNTWALK_SPARSE_FLUSH_CODES`] live codes. A dense-counted first drain visits each
+    /// code once, so it prepares none.
+    fn expects_code_reuse(&self, counter_dense: bool) -> bool {
+        self.drains_done > 0 || (self.dict_len > crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN && !counter_dense)
     }
 }
 
-/// Sparse live-code flush threshold so oversized dictionaries (`> 131,072`) stay
-/// strictly bounded in worker-local evaluation memory.
+#[path = "countwalk_counter.rs"]
+mod countwalk_counter;
+use countwalk_counter::ensure_live_scratch_reserved;
+
+/// Sparse live-code flush threshold so dictionaries counted sparsely (past the dense
+/// counter admission) stay strictly bounded in worker-local evaluation memory.
 const COUNTWALK_SPARSE_FLUSH_CODES: usize = 16_384;
 
 /// Live codes looked up ahead of their fold, so the prepared mapping decides which
@@ -254,11 +263,12 @@ impl std::hash::Hasher for CodeMixHasher {
 /// across consecutive batches sharing the same dictionary before derived-key
 /// evaluation or length measurement.
 struct LocalCodeCounter {
-    id_key: (u8, usize, usize),
+    id_key: DictIdentity,
     dict_len: usize,
     is_dense: bool,
-    sparse_flush_codes: usize,
-    touched: Vec<u32>,
+    /// Distinct codes the dense counter holds since its last drain; the dense
+    /// counter keeps no touched list and drains by walking its code domain.
+    dense_live: usize,
     sparse_counts: HashMap<u32, u64, std::hash::BuildHasherDefault<CodeMixHasher>>,
     dense_counts: Vec<u64>,
 }
@@ -267,11 +277,10 @@ impl LocalCodeCounter {
     /// Creates an empty [`LocalCodeCounter`].
     fn new() -> Self {
         Self {
-            id_key: (u8::MAX, 0, 0),
+            id_key: DictIdentity::UNBOUND,
             dict_len: 0,
             is_dense: false,
-            sparse_flush_codes: COUNTWALK_SPARSE_FLUSH_CODES,
-            touched: Vec::new(),
+            dense_live: 0,
             sparse_counts: HashMap::with_hasher(std::hash::BuildHasherDefault::default()),
             dense_counts: Vec::new(),
         }
@@ -279,32 +288,16 @@ impl LocalCodeCounter {
 
     /// Returns `true` when at least one code has been counted since the last flush.
     fn is_empty(&self) -> bool {
-        self.touched.is_empty() && self.sparse_counts.is_empty()
+        self.dense_live == 0 && self.sparse_counts.is_empty()
     }
 
     /// Returns the number of distinct live codes accumulated since the last flush.
     fn live_len(&self) -> usize {
         if self.is_dense {
-            self.touched.len()
+            self.dense_live
         } else {
             self.sparse_counts.len()
         }
-    }
-
-    /// Prepares the counter for `(id_key, dict_len)` when the active dictionary changes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `derived_res` refuses
-    /// buffer growth.
-    #[cfg(test)]
-    fn reset_for_dict(
-        &mut self,
-        id_key: (u8, usize, usize),
-        dict_len: usize,
-        derived_res: &mut FusedReservation,
-    ) -> DataFusionResult<()> {
-        self.reset_for_dict_with_live(id_key, dict_len, 0, derived_res)
     }
 
     /// Counts valid codes in one decoded tile (`codes`, `validity`) with
@@ -349,7 +342,7 @@ impl LocalCodeCounter {
                 "LocalCodeCounter dense buffer smaller than dict_len".to_owned(),
             ));
         };
-        let touched = &mut self.touched;
+        let live = &mut self.dense_live;
         match validity {
             TileValidity::AllNull => Ok((codes.len(), 0)),
             TileValidity::AllValid => {
@@ -359,9 +352,7 @@ impl LocalCodeCounter {
                             "dict code {code} exceeds dict_len {dict_len}"
                         )));
                     };
-                    if *slot == 0 {
-                        touched.push(code);
-                    }
+                    *live += usize::from(*slot == 0);
                     *slot += 1;
                 }
                 Ok((0, codes.len()))
@@ -379,9 +370,7 @@ impl LocalCodeCounter {
                             "dict code {code} exceeds dict_len {dict_len}"
                         )));
                     };
-                    if *slot == 0 {
-                        touched.push(code);
-                    }
+                    *live += usize::from(*slot == 0);
                     *slot += 1;
                     valid_rows += 1;
                 }
@@ -434,140 +423,6 @@ impl LocalCodeCounter {
             }
         }
     }
-
-    /// Visits each live `(code, count)` in place, retaining buffers; dense walks
-    /// prefetch `fps` ahead. A count is zeroed only once `f` accepts it, so on
-    /// `Err` the refused and unvisited entries keep theirs and a retry visits each once.
-    ///
-    /// # Errors
-    /// Propagates cancellation or visitor errors.
-    #[inline]
-    fn for_each_live_and_clear(
-        &mut self,
-        fps: Option<&[[u64; 2]]>,
-        cancel: Option<&CancellationToken>,
-        mut f: impl FnMut(u32, u64) -> DataFusionResult<()>,
-    ) -> DataFusionResult<()> {
-        if self.is_empty() {
-            return Ok(());
-        }
-        if self.is_dense {
-            if self.touched.len().saturating_mul(3) >= self.dict_len {
-                self.for_each_dense_seq_and_clear(fps, cancel, &mut f)
-            } else {
-                self.for_each_dense_touched_and_clear(fps, cancel, &mut f)
-            }
-        } else {
-            let (mut idx, mut res) = (0_usize, Ok(()));
-            self.sparse_counts.retain(|&code, &mut cnt| {
-                if res.is_ok() {
-                    idx += 1;
-                    res = check_cw_cancel(cancel.filter(|_| idx.trailing_zeros() >= 10))
-                        .and_then(|()| if cnt > 0 { f(code, cnt) } else { Ok(()) });
-                }
-                res.is_err()
-            });
-            res
-        }
-    }
-
-    /// Walks `dense_counts[..dict_len]` sequentially, prefetching `fps` ahead.
-    ///
-    /// # Errors
-    /// Propagates cancellation or `f` errors; unvisited counts are kept.
-    #[inline]
-    fn for_each_dense_seq_and_clear(
-        &mut self,
-        fps: Option<&[[u64; 2]]>,
-        cancel: Option<&CancellationToken>,
-        f: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
-    ) -> DataFusionResult<()> {
-        use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
-
-        let limit = self.dict_len.min(self.dense_counts.len());
-        let counts = &mut self.dense_counts[..limit];
-        for (code, slot) in counts.iter_mut().enumerate() {
-            if code > 0 && code.trailing_zeros() >= 10 {
-                check_cw_cancel(cancel)?;
-            }
-            if let Some(fp_slice) = fps {
-                let pf = code + 32;
-                if pf < fp_slice.len() {
-                    prefetch_slice_element(fp_slice, pf);
-                }
-            }
-            let cnt = *slot;
-            if cnt == 0 {
-                continue;
-            }
-            let code_u32 = u32::try_from(code)
-                .map_err(|_| DataFusionError::Internal("code index exceeds u32".to_owned()))?;
-            f(code_u32, cnt)?;
-            *slot = 0;
-        }
-        self.touched.clear();
-        Ok(())
-    }
-
-    /// Walks `touched` directly, prefetching `dense_counts` and `fps` ahead.
-    ///
-    /// # Errors
-    /// Propagates cancellation or `f` errors; unvisited counts are kept.
-    #[inline]
-    fn for_each_dense_touched_and_clear(
-        &mut self,
-        fps: Option<&[[u64; 2]]>,
-        cancel: Option<&CancellationToken>,
-        f: &mut impl FnMut(u32, u64) -> DataFusionResult<()>,
-    ) -> DataFusionResult<()> {
-        use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
-
-        let Self {
-            touched,
-            dense_counts,
-            ..
-        } = self;
-        let t_len = touched.len();
-        for i in 0..t_len {
-            if i > 0 && i.trailing_zeros() >= 10 {
-                check_cw_cancel(cancel)?;
-            }
-            if i + 16 < t_len {
-                prefetch_slice_element(dense_counts, touched[i + 16] as usize);
-            }
-            if let Some(fp_slice) = fps
-                && i + 32 < t_len
-            {
-                let pf_code = touched[i + 32] as usize;
-                if pf_code < fp_slice.len() {
-                    prefetch_slice_element(fp_slice, pf_code);
-                }
-            }
-            let code = touched[i];
-            let idx = code as usize;
-            let cnt = dense_counts[idx];
-            if cnt == 0 {
-                continue;
-            }
-            f(code, cnt)?;
-            dense_counts[idx] = 0;
-        }
-        touched.clear();
-        Ok(())
-    }
-
-    /// Drains all accumulated `(code, count)` pairs into `out` in ascending code
-    /// order and resets counts while retaining allocated backing buffers.
-    #[cfg(test)]
-    fn drain_into(&mut self, out: &mut Vec<(u32, u64)>) {
-        out.clear();
-        let mut cursor = self.begin_drain();
-        let mut chunk = Vec::new();
-        while self.next_live_chunk(&mut cursor, &mut chunk).unwrap_or(false) {
-            out.extend_from_slice(&chunk);
-        }
-        out.sort_unstable_by_key(|&(code, _)| code);
-    }
 }
 
 /// Shared immutable inputs across [`run_countwalk_scan_worker`] tasks.
@@ -595,7 +450,7 @@ struct CountWalkScanShared {
 /// Worker-local output returned from [`run_countwalk_scan_worker`].
 struct CountWalkWorkerOutput {
     store: crate::oracle::engine::block_store::BlockStore,
-    parts: Vec<(u32, RetainedPartSource)>,
+    parts: WorkerParts<RetainedPartSource>,
     null_group: NullGroupState,
     decline_counts: crate::oracle::engine::countwalk::CountWalkDeclineCounts,
 }
@@ -615,6 +470,8 @@ struct CountWalkWorkerState<'a> {
     active_cw_dict_key: DictCacheKey,
     decline_counts: crate::oracle::engine::countwalk::CountWalkDeclineCounts,
     local_parts: Vec<(u32, RetainedPartSource)>,
+    /// Charge for `local_parts` and the Arrow fallback conversions it retains.
+    part_charge: RetainedPartCharge,
     null_group: NullGroupState,
     scan_counts: WorkerScanCounts,
     segments_scanned: usize,
@@ -627,40 +484,39 @@ struct CountWalkWorkerState<'a> {
 }
 
 impl CountWalkWorkerState<'_> {
-    /// Registers `source` and allocates its globally unique `part_id`.
+    /// Registers `source` and allocates its globally unique `part_id`, charging its
+    /// directory slot plus the `payload_bytes` it owns exclusively.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if `u32` part IDs are exhausted.
-    fn register_part(&mut self, source: RetainedPartSource) -> DataFusionResult<u32> {
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `u32` part IDs are exhausted
+    /// or the pool refuses the retained part.
+    fn register_part(&mut self, source: RetainedPartSource, payload_bytes: usize) -> DataFusionResult<u32> {
         let part_id = self.shared.next_part_id.fetch_add(1, Ordering::Relaxed);
         if part_id == u32::MAX {
             return Err(DataFusionError::ResourcesExhausted(
                 "part_id space exhausted".to_owned(),
             ));
         }
-        self.local_parts.push((part_id, source));
+        self.part_charge.push(&mut self.local_parts, part_id, source, payload_bytes)?;
         Ok(part_id)
     }
 
-    /// Resolves and pins `values` once per unique dictionary identity key across batches.
+    /// Resolves and pins `values` once per unique dictionary identity key across
+    /// batches, admitting the dictionary directory's growth before inserting.
     ///
     /// # Errors
     ///
-    /// Propagates dictionary slice resolution or `part_id` exhaustion errors.
+    /// Propagates dictionary slice resolution, directory or part admission
+    /// refusals ([`DataFusionError::ResourcesExhausted`]), and `part_id`
+    /// exhaustion errors.
     fn retain_dict_entry(
         &mut self,
         values: &vortex::array::ArrayRef,
     ) -> DataFusionResult<Option<(DictCacheKey, RetainedCountWalkDict)>> {
         use crate::oracle::fused::dictionary::resolve_dict_values_slice;
 
-        let (unwrapped, base_key) = dict_values_identity_key(values);
-        let extra = if base_key.0 == 1 {
-            varbin_view_extra_id(&unwrapped)
-        } else {
-            0
-        };
-        let id_key: DictCacheKey = (base_key.0, base_key.1, base_key.2, extra);
+        let (unwrapped, id_key) = dict_values_identity_key(values);
         if let Some(existing) = self.seen_dicts.get(&id_key) {
             return Ok(Some((id_key, existing.clone())));
         }
@@ -680,7 +536,8 @@ impl CountWalkWorkerState<'_> {
             DictValuesSlice::Flat(retained) => retained.flat().bytes.contains(&b'\n'),
             DictValuesSlice::VarBinView { .. } | DictValuesSlice::FrontCodedFingerprints(_) => true,
         };
-        let base_part_id = self.register_part(RetainedPartSource::Dict(dict_slice.clone()))?;
+        self.part_charge.admit_map_slot(&mut self.seen_dicts, 0)?;
+        let base_part_id = self.register_part(RetainedPartSource::Dict(dict_slice.clone()), 0)?;
         let entry = RetainedCountWalkDict {
             _source: unwrapped,
             dict_slice,
@@ -689,6 +546,7 @@ impl CountWalkWorkerState<'_> {
             has_newline,
             base_part_id,
             flushes_done: 0,
+            drains_done: 0,
         };
         self.seen_dicts.insert(id_key, entry.clone());
         Ok(Some((id_key, entry)))
@@ -699,7 +557,7 @@ impl CountWalkWorkerState<'_> {
         self.seen_dicts.clear();
         self.derived_caches.clear();
         self.code_counter = LocalCodeCounter::new();
-        self.active_cw_dict_key = (u8::MAX, 0, 0, 0);
+        self.active_cw_dict_key = DictIdentity::UNBOUND;
         self.live_scratch = Vec::new();
         self.active_borrowed = None;
         self.miss_buf = Vec::new();
@@ -965,7 +823,7 @@ impl CountWalkWorkerState<'_> {
             let end = (off + TILE_ROWS).min(span_len);
             let q27 = lane
                 .decode_q27_tile(off..end, false, &mut self.lane)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                .map_err(df_vortex_err)?;
             let null_rows = q27.tile_rows.saturating_sub(q27.selected_rows.len());
             total_source_nulls = total_source_nulls.saturating_add(null_rows as u64);
             if !q27.selected_codes.is_empty() {
@@ -1017,26 +875,24 @@ impl CountWalkWorkerState<'_> {
             }
             self.flush_active_borrowed()?;
             self.active_cw_dict_key = id_key;
-            let live_bytes = self
-                .live_scratch
-                .capacity()
-                .saturating_mul(size_of::<(u32, u64)>())
-                .saturating_add(self.miss_buf.capacity());
-            self.code_counter.reset_for_dict_with_live(
-                (id_key.0, id_key.1, id_key.2),
-                entry.dict_len,
-                live_bytes,
-                &mut self.derived_res,
-            )?;
+            let live_bytes = self.counter_live_bytes();
+            let key = (id_key, entry.dict_len);
+            self.code_counter.reset_for_dict_with_live(key, live_bytes, &self.shared.pool, &mut self.derived_res)?;
         }
         let (span_len, mut local_u32, mut off) = (prep.len(), [0_u32; TILE_ROWS], 0_usize);
+        const { assert!(TILE_ROWS <= COUNTWALK_SPARSE_FLUSH_CODES, "one tile fits an empty sparse chunk") };
         while off < span_len {
             check_cw_cancel(self.shared.cancel.as_ref())?;
             let end = (off + TILE_ROWS).min(span_len);
+            if !self.code_counter.is_dense
+                && self.code_counter.live_len().saturating_add(end - off) > COUNTWALK_SPARSE_FLUSH_CODES
+            {
+                self.flush_pending_counter()?;
+            }
             let (source_nulls, valid_rows) = {
                 let tile = prep
                     .decode_tile(off..end, &mut self.lane)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    .map_err(df_vortex_err)?;
                 let Some((codes, validity)) = extract_u32_slice_opt(tile, &mut local_u32)? else {
                     self.decline_counts
                         .record(CountWalkDeclineReason::UnsupportedEncoding);
@@ -1053,14 +909,18 @@ impl CountWalkWorkerState<'_> {
             {
                 diag.code_domain_rows.add(valid_rows);
             }
-            if !self.code_counter.is_dense
-                && self.code_counter.live_len() >= COUNTWALK_SPARSE_FLUSH_CODES
-            {
-                self.flush_pending_counter()?;
-            }
             off = end;
         }
         Ok(true)
+    }
+
+    /// Returns the live-code scratch and miss-buffer bytes charged beside the
+    /// counter on `derived_res`.
+    fn counter_live_bytes(&self) -> usize {
+        self.live_scratch
+            .capacity()
+            .saturating_mul(size_of::<(u32, u64)>())
+            .saturating_add(self.miss_buf.capacity())
     }
 
     /// Evaluates derived keys and lengths once per distinct live code in
@@ -1130,7 +990,7 @@ impl CountWalkWorkerState<'_> {
             && lay.has_min_same_col
             && self.shared.spec.key_expr.is_some();
         let part_id = if distinct_per_flush && entry.flushes_done > 0 {
-            self.register_part(RetainedPartSource::Dict(entry.dict_slice.clone()))?
+            self.register_part(RetainedPartSource::Dict(entry.dict_slice.clone()), 0)?
         } else {
             entry.base_part_id
         };
@@ -1177,17 +1037,17 @@ impl CountWalkWorkerState<'_> {
             self.flush_active_borrowed()?;
         }
         let distinct_per_flush = !entry.is_sorted && lay.has_min_same_col && spec.key_expr.is_some();
+        self.derived_caches.drain_live = if entry.drains_done > 0 { self.code_counter.live_len() } else { 0 };
         let mut cursor = self.code_counter.begin_drain();
         while self.code_counter.next_live_chunk(&mut cursor, live)? {
             check_cw_cancel(self.shared.cancel.as_ref())?;
             if use_borrowed {
                 self.flush_borrowed_live_code_chunk(id_key, entry, live, pred, has_derived)?;
-                entry.flushes_done = self.seen_dicts.get(&id_key).map_or(entry.flushes_done, |s| s.flushes_done).max(1);
                 continue;
             }
             let cur_flushes = self.seen_dicts.get(&id_key).map_or(entry.flushes_done, |s| s.flushes_done);
             let flush_part_id = if distinct_per_flush && cur_flushes > 0 {
-                self.register_part(RetainedPartSource::Dict(entry.dict_slice.clone()))?
+                self.register_part(RetainedPartSource::Dict(entry.dict_slice.clone()), 0)?
             } else {
                 entry.base_part_id
             };
@@ -1203,6 +1063,9 @@ impl CountWalkWorkerState<'_> {
             } else {
                 self.flush_arena_live_code_chunk(entry, flush_part_id, live, pred, has_derived)?;
             }
+        }
+        if let Some(slot) = self.seen_dicts.get_mut(&id_key) {
+            slot.drains_done = slot.drains_done.saturating_add(1);
         }
         Ok(())
     }
@@ -1375,7 +1238,7 @@ impl CountWalkWorkerState<'_> {
             self.chunk_scratch.prepare_for_borrowed_chunk(live_chunk.len())?;
             self.active_borrowed = Some((id_key, has_derived));
         }
-        let mut cache = if entry.expects_code_reuse() { self.derived_caches.activate_dict(id_key, entry.dict_len) } else { None };
+        let mut cache = if entry.expects_code_reuse(self.code_counter.is_dense) { self.derived_caches.activate_dict(id_key, entry.dict_len) } else { None };
         let (shape, fast_pred) = ((lay.as_ref(), entry.is_sorted, has_derived), pred.and_then(|p| classify_inline_str_pred(p, col_name)));
         let mut walk = BorrowedCodeWalk {
             scratch: &mut self.chunk_scratch, dict_slice: &entry.dict_slice, has_newline: entry.has_newline, col_name, pred, fast_pred, shape,
@@ -1460,7 +1323,7 @@ impl CountWalkWorkerState<'_> {
         if let Some(diag) = self.shared.work_diag.as_ref() {
             diag.full_string_fallback_rows.add(len);
         }
-        let part_id = self.register_part(RetainedPartSource::Arrow(Arc::clone(col)))?;
+        let part_id = self.register_part(RetainedPartSource::Arrow(Arc::clone(col)), arrow_part_bytes(std::slice::from_ref(col)))?;
         let (spec, lay) = (&self.shared.spec, &self.shared.layout);
         let exact_min = lay.has_min_same_col && spec.key_expr.is_some() && len > 1;
         let tag = "FusedDictGroupExec[cw_arrow_exact_min]";
@@ -1953,12 +1816,48 @@ where
     Ok(Some((orig_bytes, row_len, row_u32, derived_opt)))
 }
 
-/// Borrows `u32` codes directly for native `u32` tiles or widens `u8`/`u16`/`u64`
-/// tiles into `local_u32`, returning `Ok(None)` for unsupported code widths.
+/// Narrows a decoded `u64` code tile into `dst[..values.len()]`, writing `0`
+/// into every slot `validity` masks so an arbitrary physical payload under a
+/// NULL row never overflows, while a live code above `u32::MAX` still errors.
+/// Shared by the CountWalk, Direct, and `FrontLight` code-tile decoders.
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::Execution`] on `u64` code overflow.
+/// Returns [`DataFusionError::Execution`] when a live code exceeds `u32::MAX`.
+///
+/// # Panics
+///
+/// Panics if `dst` is shorter than `values` or a validity mask is shorter
+/// than `values`.
+fn narrow_u64_codes(
+    values: &[u64],
+    validity: &vortex::encodings::fastlanes::TileValidity<'_>,
+    dst: &mut [u32],
+) -> DataFusionResult<()> {
+    use vortex::encodings::fastlanes::TileValidity;
+
+    for (idx, (d, &v)) in dst[..values.len()].iter_mut().zip(values).enumerate() {
+        let live = match validity {
+            TileValidity::AllValid => true,
+            TileValidity::AllNull => false,
+            TileValidity::Mask(m) => m[idx],
+        };
+        *d = if live {
+            u32::try_from(v).map_err(|_| DataFusionError::Execution(format!("u64 dict code {v} overflows u32")))?
+        } else {
+            0
+        };
+    }
+    Ok(())
+}
+
+/// Borrows `u32` codes directly for native `u32` tiles or widens `u8`/`u16`/`u64`
+/// tiles into `local_u32` (masked `u64` slots normalized by
+/// [`narrow_u64_codes`]), returning `Ok(None)` for unsupported code widths.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when a live `u64` code overflows.
 fn extract_u32_slice_opt<'a>(
     tile: crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveTile<'a>,
     local_u32: &'a mut [u32; crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS],
@@ -1979,9 +1878,7 @@ fn extract_u32_slice_opt<'a>(
         }
         PreparedPrimitiveTile::U64(t) => {
             let len = t.values.len();
-            for (d, &v) in local_u32[..len].iter_mut().zip(t.values) {
-                *d = u32::try_from(v).map_err(|_| DataFusionError::Execution(format!("u64 dict code {v} overflows u32")))?;
-            }
+            narrow_u64_codes(t.values, &t.validity, &mut local_u32[..])?;
             Some((&local_u32[..len], t.validity))
         }
         _ => None,
@@ -2196,6 +2093,13 @@ fn dispatch_q27_tile(
 
 /// Executes one [`CountWalk`] scan worker over claimed [`GroupedWorkerSeed`]s.
 ///
+/// The seed and every later claim are consumed by this worker and never
+/// rescheduled. On early error or when the owning execution drops this
+/// future, the worker's partial `CountWalk/T1` state, retained part charges, and
+/// reservations are discarded with it (returning their memory to the pool
+/// and slabs to the depot); the query must then be retried as a fresh
+/// execution rather than resumed.
+///
 /// # Errors
 ///
 /// Propagates memory reservation, scan, `CountWalk`, or `T1` errors.
@@ -2222,7 +2126,7 @@ async fn run_countwalk_scan_worker(
     t1_res.sync_exact(shared.t1_words * size_of::<u64>())?;
     cw_res.sync_exact(shared.cw_words * size_of::<u64>())?;
     let (mut t1_buf, mut cw_buf) = (vec![0_u64; shared.t1_words], vec![0_u64; shared.cw_words]);
-    let lane = PreparedLaneStorage::try_new(Some(mk_res("cw_lane")))?;
+    let lane = PreparedLaneStorage::new(Some(mk_res("cw_lane")));
     let store = BlockStore::new(
         COUNTWALK_PARTS,
         shared.layout.desc.words,
@@ -2268,9 +2172,10 @@ async fn run_countwalk_scan_worker(
         derived_caches: DerivedDictCodeCache::new(&shared.pool),
         seen_dicts: HashMap::new(),
         code_counter: LocalCodeCounter::new(),
-        active_cw_dict_key: (u8::MAX, 0, 0, 0),
+        active_cw_dict_key: DictIdentity::UNBOUND,
         decline_counts: CountWalkDeclineCounts::default(),
         local_parts: Vec::new(),
+        part_charge: RetainedPartCharge::new(&shared.pool),
         null_group: NullGroupState::with_pool(null_tag, &shared.pool),
         scan_counts: WorkerScanCounts::default(),
         segments_scanned: 0,
@@ -2292,6 +2197,10 @@ async fn run_countwalk_scan_worker(
 }
 
 /// Runs the worker morsel loop, finishes [`CountWalk`] + [`T1`], and returns worker output.
+///
+/// Consumes `worker`: an error from the morsel loop or the final
+/// [`CountWalk`]/[`T1`] drain drops it unfinished, so no partial output
+/// escapes and the caller retries with a fresh execution.
 ///
 /// # Errors
 ///
@@ -2317,7 +2226,7 @@ async fn drain_and_finish_cw_worker(
             &shared.spec.file_scan_config,
             shared.cancel.as_ref(),
             &mut scan_counts,
-            |batch| worker.record_and_consume_batch(batch),
+            |batch, _| worker.record_and_consume_batch(batch),
         )
         .await?;
     worker.flush_pending_counter()?;
@@ -2343,6 +2252,7 @@ async fn drain_and_finish_cw_worker(
         derived_res,
         derived_caches,
         local_parts,
+        part_charge,
         null_group,
         decline_counts,
         ..
@@ -2353,7 +2263,7 @@ async fn drain_and_finish_cw_worker(
     drop(derived_res);
     Ok(CountWalkWorkerOutput {
         store,
-        parts: local_parts,
+        parts: (local_parts, part_charge),
         null_group,
         decline_counts,
     })

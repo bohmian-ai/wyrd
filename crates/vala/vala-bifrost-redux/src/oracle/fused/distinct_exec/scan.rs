@@ -850,8 +850,8 @@ struct DistinctScanWorker {
     worker_count: usize,
     /// Estimated total input records across the scan.
     estimated_records: u64,
-    /// Pre-planned common `(pbits, t1_bytes)` shared across all workers.
-    t1_budget: (u8, usize),
+    /// Pre-planned common fitted `T1` phase shared across all workers.
+    t1_budget: crate::oracle::engine::t1::T1PhasePlan,
     /// Optional initial running claim seeded before spawning.
     first_claim: Option<crate::oracle::vortex_engine::morsel::RunningClaim>,
     /// Optional morsel scheduler for subsequent claim steals.
@@ -1478,7 +1478,7 @@ struct WorkerSpawnCtx<'a> {
     object_store: &'a Arc<dyn ObjectStore>,
     invocation_cancel: &'a CancellationToken,
     layout: &'a Arc<plan::DistinctEngineLayout>,
-    t1_budget: (u8, usize),
+    t1_budget: crate::oracle::engine::t1::T1PhasePlan,
     substrate: &'a DistinctSubstrateMetrics,
 }
 
@@ -1809,6 +1809,9 @@ impl DistinctScanWorker {
             res.emitted_pairs,
             res.rider_contributions,
         );
+        self.substrate
+            .exec_metrics
+            .record_pair_record_words(self.layout.fold.record.words());
         self.substrate.files_opened.add(counts.files_opened);
         self.substrate.scans_built.add(counts.scans_built);
         self.substrate.segments_scanned.add(counts.segments_scanned);
@@ -1828,7 +1831,7 @@ impl DistinctScanWorker {
         }
         self.substrate
             .arena_copied_bytes
-            .add(res.text_res.reserved());
+            .add(res.arena_copied_bytes());
         #[cfg(any(test, feature = "test-support"))]
         if let Some(ref probe) = self.probe {
             probe
@@ -1848,7 +1851,7 @@ impl DistinctScanWorker {
                 .fetch_add(res.forced_composite_hash_hits, AtomicOrdering::Relaxed);
             probe
                 .arena_copied_bytes
-                .fetch_add(res.text_res.reserved(), AtomicOrdering::Relaxed);
+                .fetch_add(res.arena_copied_bytes(), AtomicOrdering::Relaxed);
         }
     }
 }
@@ -2243,6 +2246,44 @@ fn build_routed_layout_for_spec(
     )
 }
 
+/// Proves every grouping and `COUNT(DISTINCT)` argument column free of SQL
+/// `NULL` from a non-nullable raw schema field or exact zero-null scan
+/// statistics; any unproven column keeps the nullable pair layout.
+fn key_nullability_for_spec(spec: &FusedDistinctRidersSpec) -> plan::KeyNullability {
+    let stats = spec.file_scan_config.statistics();
+    let d = &spec.distinct_spec;
+    let proven = d
+        .group_cols
+        .iter()
+        .map(|&(idx, _)| idx)
+        .chain(d.distincts.iter().map(|c| c.col_idx))
+        .all(|idx| {
+            spec.raw_schema.fields().get(idx).is_some_and(|f| {
+                !f.is_nullable()
+                    || crate::oracle::vortex_engine::planner::scan_col_has_exact_zero_nulls(
+                        &spec.file_scan_config,
+                        &spec.raw_schema,
+                        Some(&stats),
+                        idx,
+                    )
+            })
+        });
+    if proven {
+        plan::KeyNullability::ProvenNonNull
+    } else {
+        plan::KeyNullability::Nullable
+    }
+}
+
+/// Compiles the scan's [`plan::DistinctEngineLayout`] for `shape`
+/// (`(est_rows, est_groups, top_q16)`), choosing group-hash or full-pair
+/// routing, separated group riders, and proven key nullability, and sizing
+/// single-group safety against `pool` when one is bound.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if the provisional or final layout fails to
+/// compile.
 fn build_routed_layout_with_pool(
     spec: &FusedDistinctRidersSpec,
     effective_top_k: Option<DistinctTopKSpec>,
@@ -2253,11 +2294,12 @@ fn build_routed_layout_with_pool(
 ) -> DataFusionResult<Arc<plan::DistinctEngineLayout>> {
     let (est_rows, est_groups, top_q16) = shape;
     let separate_group_riders = is_separated_group_rider_eligible(spec, est_groups, dense_domain);
-    let provisional = plan::DistinctEngineLayout::try_new_with_rider_mode(
+    let nullability = key_nullability_for_spec(spec);
+    let provisional = plan::DistinctEngineLayout::try_new_with_nullability(
         &spec.distinct_spec,
         effective_top_k,
-        false,
-        separate_group_riders,
+        (false, separate_group_riders),
+        nullability,
     )?;
     let pair_rec_bytes =
         u64::try_from(provisional.fold.record.bytes().max(8)).unwrap_or(u64::MAX);
@@ -2316,11 +2358,11 @@ fn build_routed_layout_with_pool(
             top_q16,
         );
     let chosen = if group_routed {
-        plan::DistinctEngineLayout::try_new_with_rider_mode(
+        plan::DistinctEngineLayout::try_new_with_nullability(
             &spec.distinct_spec,
             effective_top_k,
-            true,
-            separate_group_riders,
+            (true, separate_group_riders),
+            nullability,
         )?
     } else {
         provisional

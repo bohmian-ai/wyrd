@@ -926,76 +926,44 @@ fn build_capability_admission_batch() -> RecordBatch {
     .expect("batch")
 }
 
+/// Narrow Q24/Q26 orders without deferred payload or pruning proofs keep
+/// `SortExec`; the key-only string order (Q25, with and without `OFFSET`),
+/// Q23, and deferred-payload orders admit [`VortexTopKScanExec`]. Every plan
+/// must return DataFusion's exact rows.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[tokio::test]
 async fn capability_admission_admits_q24_q25_q26_q23_and_deferred_payload() {
     let batch = build_capability_admission_batch();
     let (ctx, _, _, _) = setup_vortex_scan_fixture(&[batch], None).await;
-
-    for (label, sql, expected_phrases) in [
-        (
-            "Q24",
-            "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time LIMIT 2",
-            vec!["alpha", "beta"],
-        ),
-        (
-            "Q25",
-            "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 2",
-            vec!["alpha", "beta"],
-        ),
-        (
-            "Q26",
-            "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 2",
-            vec!["alpha", "beta"],
-        ),
-    ] {
-        let plan = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        assert!(
-            !plan_contains_top_k(&fused),
-            "{label} unbounded narrow query without deferred payload must retain SortExec: {sql}"
-        );
-        let out_schema = fused.schema();
-        let batches = collect(fused, ctx.task_ctx()).await.expect("collect");
-        let combined = concat_batches(&out_schema, &batches).expect("concat");
-        let phrases = combined
-            .column(0)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .expect("search_phrase");
-        let got: Vec<&str> = (0..combined.num_rows()).map(|r| phrases.value(r)).collect();
-        assert_eq!(
-            got, expected_phrases,
-            "{label} plan must preserve exact ordered result parity"
-        );
-    }
-
-    for (label, sql) in [
-        (
-            "Q23",
-            "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time LIMIT 2",
-        ),
+    let narrow = "SELECT search_phrase FROM t WHERE search_phrase <> ''";
+    for (label, sql, admit) in [
+        ("Q24", format!("{narrow} ORDER BY event_time LIMIT 2"), false),
+        ("Q25", format!("{narrow} ORDER BY search_phrase LIMIT 2"), true),
+        ("Q25o", format!("{narrow} ORDER BY search_phrase DESC LIMIT 2 OFFSET 1"), true),
+        ("Q26", format!("{narrow} ORDER BY event_time, search_phrase LIMIT 2"), false),
+        ("Q23", "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time LIMIT 2".to_owned(), true),
         (
             "deferred_payload",
-            "SELECT payload1 FROM t WHERE keep = true ORDER BY search_phrase ASC, event_time ASC LIMIT 2 OFFSET 1",
+            "SELECT payload1 FROM t WHERE keep = true ORDER BY search_phrase ASC, event_time ASC LIMIT 2 OFFSET 1".to_owned(),
+            true,
         ),
     ] {
-        let plan = ctx
-            .sql(sql)
-            .await
-            .expect("sql")
-            .create_physical_plan()
-            .await
-            .expect("plan");
-        let fused = super::super::planner::fuse_vortex_plans(plan);
-        assert!(
-            plan_contains_top_k(&fused),
-            "{label} query with deferred payload must admit VortexTopKScanExec: {sql}"
+        let plan = || async {
+            let df = ctx.sql(&sql).await.expect("sql");
+            df.create_physical_plan().await.expect("plan")
+        };
+        let fused = super::super::planner::fuse_vortex_plans(plan().await);
+        assert_eq!(plan_contains_top_k(&fused), admit, "{label}: {sql}");
+        let schema = fused.schema();
+        let got = collect(fused, ctx.task_ctx()).await.expect("collect");
+        let want = collect(plan().await, ctx.task_ctx()).await.expect("reference");
+        assert_eq!(
+            concat_batches(&schema, &got).expect("concat"),
+            concat_batches(&schema, &want).expect("concat"),
+            "{label} must match DataFusion's ordered rows"
         );
     }
 }
@@ -1138,3 +1106,1379 @@ include!("tests/lifecycle.rs");
 include!("tests/admission.rs");
 
 include!("tests/zoned.rs");
+
+/// Builds a one-column dictionary segment over `values` with `codes`, where a
+/// `None` code is a NULL row.
+fn make_code_segment(values: &VortexArrayRef, codes: &[Option<u32>]) -> DecodedSegment {
+    let len = codes.len();
+    DecodedSegment {
+        len,
+        columns: vec![VortexColumn::Dict {
+            codes: DictCodes::Primitive(PrimitiveArray::from_iter(
+                codes.iter().map(|c| c.unwrap_or(0)),
+            )),
+            codes_validity: Mask::from_iter(codes.iter().map(Option::is_some)),
+            values: values.clone(),
+            compacted: None,
+            offset: 0,
+            len,
+        }],
+    }
+}
+
+/// A lifted Q23 `LIKE` / `NOT LIKE` row filter must judge each dictionary once
+/// and reuse that verdict lane across segments sharing the dictionary, reject
+/// NULL rows under both polarities, match plain-column evaluation, and settle
+/// the pool once dropped.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn phase1_row_filter_reuses_dictionary_verdicts_and_rejects_nulls() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+
+    /// Resolves `seg`'s verdict lane and returns its per-row selection.
+    ///
+    /// # Panics
+    ///
+    /// Panics if lane resolution or row selection fails, or if the returned
+    /// count disagrees with the selection.
+    async fn select(filter: &Phase1RowFilter, seg: &DecodedSegment) -> Vec<bool> {
+        let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+        let lane = filter
+            .resolve_lane(seg, &mut ctx, &CancellationToken::new())
+            .await
+            .expect("verdict lane");
+        let mut selected = Vec::new();
+        let count = filter
+            .select_rows(seg, lane.as_ref(), &mut selected, &mut ctx)
+            .expect("select rows");
+        assert_eq!(count, selected.iter().filter(|&&s| s).count());
+        selected
+    }
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let filter = |negated: bool| Phase1RowFilter {
+        expr: Arc::new(LikeExpr::new(
+            negated,
+            false,
+            Arc::new(Column::new("url", 0)),
+            lit("%google%"),
+        )),
+        schema: Arc::clone(&schema),
+        seg_col: 0,
+        verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+    };
+    let urls = [
+        "https://google.com/a",
+        "https://example.com/b",
+        "maps.google.com",
+    ];
+    let values = VarBinViewArray::from_iter_str(urls).into_array();
+    let seg_a = make_code_segment(&values, &[Some(0), Some(1), Some(2), None, Some(0)]);
+    let seg_b = make_code_segment(&values, &[Some(1), Some(1), Some(2)]);
+    let plain = DecodedSegment {
+        len: 3,
+        columns: vec![VortexColumn::ArrowFallback {
+            array: Arc::new(StringArray::from(vec![Some(urls[0]), None, Some(urls[1])])),
+            offset: 0,
+            len: 3,
+        }],
+    };
+    let like = filter(false);
+    assert_eq!(
+        select(&like, &seg_a).await,
+        [true, false, true, false, true]
+    );
+    assert_eq!(like.verdicts.entry_count(), 1);
+    assert_eq!(select(&like, &seg_b).await, [false, false, true]);
+    assert_eq!(like.verdicts.entry_count(), 1, "verdict lane is reused");
+    assert_eq!(select(&like, &plain).await, [true, false, false]);
+    let not_like = filter(true);
+    let negated = select(&not_like, &seg_a).await;
+    assert_eq!(negated, [false, true, false, false, false]);
+    assert_eq!(select(&not_like, &plain).await, [false, false, true]);
+    drop((like, not_like));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Q23 `LIKE` over mixed dictionary and plain segments admits the plain
+/// column's whole conversion peak before allocating it: 512 `OnPair`
+/// strings of about 1 KiB decode into views plus payload and are then cast
+/// to `Utf8`. A pool that admits the view slots but not the decoded payload,
+/// and one that admits the decoded column but not the overlapping cast,
+/// both refuse without leaking a charge; an ample pool evaluates exactly and
+/// releases the scratch once the verdict is read.
+///
+/// # Panics
+///
+/// Panics if compression, lane resolution, or an admitted evaluation fails,
+/// or if a verdict, refusal, or pool balance differs from the expectation.
+#[tokio::test]
+async fn phase1_row_filter_admits_plain_column_conversion_peak() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let values = VarBinViewArray::from_iter_str(["https://google.com/a", "b"]).into_array();
+    let dict_seg = make_code_segment(&values, &[Some(0), Some(1), None]);
+    let pad = "p".repeat(1_000);
+    let rows: Vec<Option<String>> = (0..512)
+        .map(|i| (i % 7 != 6).then(|| format!("https://{i}.{}/{pad}", ["google", "bing"][i % 2])))
+        .collect();
+    let want: Vec<bool> = rows
+        .iter()
+        .map(|r| r.as_ref().is_some_and(|u| u.contains("google")))
+        .collect();
+    let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let raw =
+        VarBinViewArray::from_iter_nullable_str(rows.iter().map(Option::as_deref)).into_array();
+    let array = vortex_onpair::onpair_compress(&raw, vortex_onpair::Config::default(), &mut ctx)
+        .expect("compress");
+    assert!(array.as_opt::<vortex_onpair::OnPair>().is_some());
+    let plain = DecodedSegment {
+        len: rows.len(),
+        columns: vec![VortexColumn::OnPair {
+            array,
+            offset: 0,
+            len: rows.len(),
+        }],
+    };
+    for (limit, admits_plain) in [(64 << 10, false), (768 << 10, false), (4 << 20, true)] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let filter = Phase1RowFilter {
+            expr: Arc::new(LikeExpr::new(
+                false,
+                false,
+                Arc::new(Column::new("url", 0)),
+                lit("%google%"),
+            )),
+            schema: Arc::clone(&schema),
+            seg_col: 0,
+            verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+        };
+        let lane = filter
+            .resolve_lane(&dict_seg, &mut ctx, &CancellationToken::new())
+            .await
+            .expect("lane");
+        let mut selected = Vec::new();
+        let count = filter.select_rows(&dict_seg, lane.as_ref(), &mut selected, &mut ctx);
+        assert_eq!(
+            (count.expect("dict rows"), selected.as_slice()),
+            (1, [true, false, false].as_slice())
+        );
+        let resident = pool.reserved();
+        let got = filter.select_rows(&plain, None, &mut selected, &mut ctx);
+        assert_eq!(
+            pool.reserved(),
+            resident,
+            "limit={limit}: plain scratch released"
+        );
+        if admits_plain {
+            assert_eq!(
+                got.expect("plain rows"),
+                want.iter().filter(|&&w| w).count()
+            );
+            assert_eq!(selected, want);
+        } else {
+            assert!(
+                matches!(got, Err(DataFusionError::ResourcesExhausted(_))),
+                "limit={limit}: {got:?}"
+            );
+        }
+        drop((lane, filter));
+        assert_eq!(pool.reserved(), 0, "limit={limit}");
+    }
+}
+
+/// Q23 `LIKE` over an `OnPair`-compressed dictionary admits one view slot
+/// plus validity per entry, then the staged `uncompressed_lengths`, before
+/// either is materialized: a pool that fits the slots but not the lengths
+/// refuses with exactly the slots charged and leaks nothing, and an ample
+/// pool judges every entry exactly and settles to zero once dropped.
+///
+/// # Panics
+///
+/// Panics if compression or an admitted evaluation fails, or if a verdict,
+/// refusal, or pool balance differs from the expectation.
+#[tokio::test]
+async fn phase1_row_filter_admits_onpair_dictionary_lengths_before_execution() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+    use vortex_onpair::OnPairArraySlotsExt as _;
+
+    let entries: Vec<String> = (0..1024)
+        .map(|i| format!("https://{i}.{}/x", ["google", "bing"][i % 2]))
+        .collect();
+    let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let raw = VarBinViewArray::from_iter_str(entries.iter().map(String::as_str)).into_array();
+    let values = vortex_onpair::onpair_compress(&raw, vortex_onpair::Config::default(), &mut ctx)
+        .expect("compress");
+    let op = values.as_opt::<vortex_onpair::OnPair>().expect("onpair");
+    let width = op.uncompressed_lengths().dtype().as_ptype().byte_width();
+    let staged = entries.len() * width + entries.len().div_ceil(8);
+    let seg = make_code_segment(&values, &[Some(0), Some(1), None, Some(2)]);
+    let slots = entries.len() * 16 + entries.len().div_ceil(8);
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    for (limit, admits) in [(slots + 1024, false), (4 << 20, true)] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let filter = Phase1RowFilter {
+            expr: Arc::new(LikeExpr::new(
+                false,
+                false,
+                Arc::new(Column::new("url", 0)),
+                lit("%google%"),
+            )),
+            schema: Arc::clone(&schema),
+            seg_col: 0,
+            verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+        };
+        let lane = filter
+            .resolve_lane(&seg, &mut ctx, &CancellationToken::new())
+            .await;
+        if admits {
+            let mut selected = Vec::new();
+            let lane = lane.expect("lane");
+            let count = filter.select_rows(&seg, lane.as_ref(), &mut selected, &mut ctx);
+            assert_eq!(count.expect("rows"), 2);
+            assert_eq!(selected, [true, false, false, true]);
+        } else {
+            let size = datafusion::common::human_readable_size;
+            let asked = format!("additional {} for", size(staged));
+            let held = format!("with {} already allocated", size(slots));
+            assert!(
+                matches!(&lane, Err(DataFusionError::ResourcesExhausted(m))
+                    if m.contains(&asked) && m.contains(&held)),
+                "{:?}",
+                lane.err()
+            );
+        }
+        drop(filter);
+        assert_eq!(pool.reserved(), 0, "limit={limit}");
+    }
+}
+
+/// `OnPair`-compresses `entries` and re-encodes its `uncompressed_lengths`
+/// child with `Pco`, so reading or decoding the array materializes fresh
+/// primitive lengths.
+///
+/// # Panics
+///
+/// Panics if compression, primitive execution, or rebuilding the array fails.
+fn onpair_with_pco_lengths(entries: &[String], ctx: &mut ExecutionCtx) -> VortexArrayRef {
+    use vortex::encodings::pco::Pco;
+    use vortex_onpair::{OnPair, OnPairArrayExt as _, OnPairArraySlotsExt as _};
+
+    let raw = VarBinViewArray::from_iter_str(entries.iter().map(String::as_str)).into_array();
+    let array = vortex_onpair::onpair_compress(&raw, vortex_onpair::Config::default(), ctx)
+        .expect("compress");
+    let op = array.as_opt::<OnPair>().expect("onpair");
+    let lengths = op
+        .uncompressed_lengths()
+        .clone()
+        .execute::<PrimitiveArray>(ctx)
+        .expect("lengths");
+    let lengths = Pco::from_primitive(lengths.as_view(), 3, 256, ctx).expect("pco lengths");
+    OnPair::try_new(
+        op.dtype().clone(),
+        op.dict_bytes_handle().clone(),
+        op.dict_offsets().clone(),
+        op.codes().clone(),
+        op.codes_offsets().clone(),
+        lengths.into_array(),
+        op.array_validity().clone(),
+    )
+    .expect("rebuild onpair")
+    .into_array()
+}
+
+/// Q23 `LIKE` over an `OnPair` column whose lengths are `Pco`-encoded keeps
+/// the staged lengths charged while the payload decodes, for both the
+/// dictionary judge and the plain-column filter: a pool that fits the views,
+/// validity, and payload but not the lengths as well refuses the payload
+/// with views and lengths held and leaks nothing, and an ample pool selects
+/// exactly and settles to zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup or an admitted evaluation fails, or if a verdict,
+/// refusal, or pool balance differs from the expectation.
+#[tokio::test]
+async fn phase1_row_filter_holds_encoded_onpair_lengths_through_decode() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+
+    let entries: Vec<String> = (0..1024)
+        .map(|i| format!("https://{i}.{}/x", ["google", "bing"][i % 2]))
+        .collect();
+    let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let values = onpair_with_pco_lengths(&entries, &mut ctx);
+    let n = entries.len();
+    let (slots, staged) = (n * 16 + n.div_ceil(8), n * 4 + n.div_ceil(8));
+    let payload = entries.iter().map(String::len).sum::<usize>() + vortex_onpair::MAX_TOKEN_SIZE;
+    let dict = make_code_segment(&values, &[Some(0), Some(1), None, Some(2)]);
+    let column = VortexColumn::OnPair {
+        array: values,
+        offset: 0,
+        len: n,
+    };
+    let plain = DecodedSegment {
+        len: n,
+        columns: vec![column],
+    };
+    let want: Vec<bool> = (0..n).map(|i| i % 2 == 0).collect();
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let size = datafusion::common::human_readable_size;
+    let refusal = (
+        format!("additional {} for", size(payload)),
+        format!("with {} already allocated", size(slots + staged)),
+    );
+    for (limit, admits) in [(slots + payload + staged - 1, false), (4 << 20, true)] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let filter = Phase1RowFilter {
+            expr: Arc::new(LikeExpr::new(
+                false,
+                false,
+                Arc::new(Column::new("url", 0)),
+                lit("%google%"),
+            )),
+            schema: Arc::clone(&schema),
+            seg_col: 0,
+            verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+        };
+        let mut selected = Vec::new();
+        let rows = filter.select_rows(&plain, None, &mut selected, &mut ctx);
+        assert_eq!(pool.reserved(), 0, "limit={limit}: plain scratch released");
+        let lane = filter
+            .resolve_lane(&dict, &mut ctx, &CancellationToken::new())
+            .await;
+        if admits {
+            assert_eq!((rows.expect("plain rows"), &selected), (n / 2, &want));
+            let lane = lane.expect("lane");
+            let count = filter.select_rows(&dict, lane.as_ref(), &mut selected, &mut ctx);
+            assert_eq!(
+                (count.expect("dict rows"), selected),
+                (2, vec![true, false, false, true])
+            );
+        } else {
+            for got in [rows.map(|_| ()), lane.map(|_| ())] {
+                assert!(
+                    matches!(&got, Err(DataFusionError::ResourcesExhausted(m))
+                        if m.contains(&refusal.0) && m.contains(&refusal.1)),
+                    "{got:?}"
+                );
+            }
+        }
+        drop(filter);
+        assert_eq!(pool.reserved(), 0, "limit={limit}");
+    }
+}
+
+/// Q25 dictionary-head ingestion over an unordered dictionary must keep the
+/// exact row multiplicity of repeated head strings, place NULLs last, reject
+/// losing codes through the cached verdict table, and settle the pool.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_string_heads_keep_exact_multiplicity_on_unordered_dictionary() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("search_phrase", DataType::Utf8, true),
+    ]));
+    let seed = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec![Some("a"), None])),
+        ],
+    )
+    .expect("seed batch");
+    let (_ctx, fsc, vs, _) = setup_vortex_scan_fixture(&[seed], None).await;
+    let sort = LexOrdering::new(vec![PhysicalSortExpr::new(
+        Arc::new(Column::new("search_phrase", 1)),
+        SortOptions {
+            descending: false,
+            nulls_first: false,
+        },
+    )])
+    .expect("lex");
+    let exec = VortexTopKScanExec::try_new(sort, 1, 4, fsc, vs, schema, None).expect("try_new");
+    let values =
+        VarBinViewArray::from_iter_str(["delta", "bravo", "alpha", "charlie"]).into_array();
+    let codes: Vec<_> = (0..1024_u32)
+        .map(|r| match r {
+            100 | 500 | 900 => Some(2),
+            _ if r % 41 == 0 => None,
+            _ if r % 97 == 0 => Some(1),
+            _ => Some([0, 3][r as usize % 2]),
+        })
+        .collect();
+    let seg = make_code_segment(&values, &codes);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    {
+        let mut tracked = FusedReservation::new("dict_heads", &pool);
+        let (mut heap, mut heap_bytes) = (BinaryHeap::with_capacity(6), 0_usize);
+        let shared_dicts = Arc::new(SharedProbeDictCache::new(&pool, None, None));
+        let mut resolver = SpanProbeDictResolver::new(shared_dicts, &pool, "dict_heads");
+        let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+        let mut vctx = exec
+            .spec
+            .phase1_source
+            .vortex_session()
+            .create_execution_ctx();
+        let row_ids: Vec<u64> = (0..1024).collect();
+        Phase1SegmentIngestor {
+            spec: &exec.spec,
+            heap: &mut heap,
+            heap_bytes: &mut heap_bytes,
+            tracked: &mut tracked,
+            resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
+            ctx: &mut vctx,
+            cancel: None,
+        }
+        .ingest_segment(&seg, Some(&row_ids), 0, 0, &mut scratch, None)
+        .expect("dict head ingest");
+        resolver.retire_span();
+        assert_eq!(
+            resolver.verdict_entries(),
+            1,
+            "unordered dictionary uses verdicts"
+        );
+        assert!(resolver.verdict_cache_rejections() > 500);
+        let expected = ["alpha", "alpha", "bravo", "bravo"].map(|s| Some(s.to_owned()));
+        assert_eq!(extract_q25_string_window(heap, 1, 4), expected);
+    }
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Builds file `f` of the dictionary-heads fixture: the minimum phrase `aa`
+/// repeats inside every file, a few NULL and many empty phrases, a per-file
+/// first-appearance word order, and `google` URLs on every third row.
+///
+/// # Panics
+///
+/// Panics if the fixture batch cannot be built.
+fn build_heads_file(f: usize) -> RecordBatch {
+    let words = ["kilo", "bravo", "zulu", "delta", "mike", "echo"];
+    let phrase = |i: usize| match i {
+        _ if i % 997 == 3 * f => Some("aa".to_owned()),
+        _ if i % 409 == 1 => None,
+        _ if i.is_multiple_of(11) => Some(String::new()),
+        _ => Some(words[(i / 7 + f * 5) % words.len()].to_owned()),
+    };
+    let url = |i: usize| format!("https://{}.com/{i}", ["google", "a", "b"][i % 3]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("search_phrase", DataType::Utf8, true),
+        Field::new("url", DataType::Utf8, false),
+    ]));
+    let rows = 0..4096_usize;
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values(
+                rows.clone()
+                    .map(|i| i64::try_from(i + f * 4096).expect("event time")),
+            )),
+            Arc::new(StringArray::from_iter(rows.clone().map(phrase))),
+            Arc::new(StringArray::from_iter_values(rows.map(url))),
+        ],
+    )
+    .expect("heads batch")
+}
+
+/// Returns DataFusion's unfused plan for `sql` and its fused counterpart.
+///
+/// # Panics
+///
+/// Panics if `sql` fails to plan.
+async fn reference_and_fused_plans(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
+    let plan = || async {
+        let df = ctx.sql(sql).await.expect("sql");
+        df.create_physical_plan().await.expect("plan")
+    };
+    let fused = super::super::planner::fuse_vortex_plans(plan().await);
+    (plan().await, fused)
+}
+
+/// Key-only Q25 orders over overlapping files rank dictionary entries, not
+/// rows: repeated minima keep their exact multiplicity across files, NULLs
+/// rank first or last as ordered, `OFFSET` skips exact copies, and a lifted
+/// row filter counts only selected rows. A second sort key keeps the
+/// row-level fallback. Every result must equal DataFusion's.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn q25_entry_heads_match_datafusion_across_files_nulls_offset_and_filters() {
+    let files: Vec<_> = (0..3).map(build_heads_file).collect();
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
+    let key_only = "SELECT search_phrase FROM t";
+    for (sql, entry_level) in [
+        (
+            format!("{key_only} WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 20"),
+            true,
+        ),
+        (
+            format!("{key_only} ORDER BY search_phrase DESC LIMIT 8 OFFSET 5"),
+            true,
+        ),
+        (
+            format!("{key_only} ORDER BY search_phrase NULLS FIRST LIMIT 40 OFFSET 25"),
+            true,
+        ),
+        (
+            format!("{key_only} ORDER BY search_phrase DESC NULLS LAST LIMIT 3"),
+            true,
+        ),
+        (
+            format!("{key_only} WHERE url LIKE '%google%' ORDER BY search_phrase LIMIT 12"),
+            true,
+        ),
+        (
+            "SELECT search_phrase, event_time FROM t ORDER BY search_phrase, event_time LIMIT 6"
+                .to_owned(),
+            false,
+        ),
+    ] {
+        let (reference, fused) = reference_and_fused_plans(&ctx, &sql).await;
+        assert!(
+            !entry_level || plan_contains_top_k(&fused),
+            "{sql}: admitted"
+        );
+        let work = find_top_k(&fused).map(|exec| Arc::clone(&exec.spec.head_work));
+        let schema = fused.schema();
+        let got = collect(fused, ctx.task_ctx()).await.expect("collect");
+        let ranked = work.map_or(0, |work| work.snapshot()[0]);
+        assert_eq!(ranked > 0, entry_level, "{sql}: entry-level heads");
+        let want = collect(reference, ctx.task_ctx()).await.expect("reference");
+        assert_eq!(
+            concat_batches(&schema, &got).expect("concat"),
+            concat_batches(&schema, &want).expect("concat"),
+            "{sql}"
+        );
+    }
+}
+
+/// Builds file `f` of a wide-dictionary Q25 fixture: 4,096 rows over 400
+/// distinct phrases (each repeating about ten times), the minimum `aa`
+/// repeating inside every file, and a few NULL and empty phrases.
+///
+/// # Panics
+///
+/// Panics if the fixture batch cannot be built.
+fn build_wide_heads_file(f: usize) -> RecordBatch {
+    let phrase = |i: usize| match i {
+        _ if i % 997 == 3 * f => Some("aa".to_owned()),
+        _ if i % 409 == 1 => None,
+        _ if i.is_multiple_of(13) => Some(String::new()),
+        _ => Some(format!("w{:04}", (i * 37 + f * 101) % 400)),
+    };
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "search_phrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let phrases = StringArray::from_iter((0..4096).map(phrase));
+    RecordBatch::try_new(schema, vec![Arc::new(phrases)]).expect("wide heads batch")
+}
+
+/// Q25 over wide dictionaries ranks entries before counting rows: each
+/// ranking pass of the execution counts at most `heap_limit` head entries
+/// (never the full dictionary domain), and losing entries are neither counted
+/// nor expanded.
+/// Only a predicate that empties the head window falls back to rows for what
+/// the window cannot cover. Results equal DataFusion's across repeated
+/// minima, NULLs, DESC, and OFFSET, and the query pool settles to zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn q25_heads_rank_entries_before_counting_and_bound_work() {
+    let files: Vec<_> = (0..3).map(build_wide_heads_file).collect();
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
+    let q = "SELECT search_phrase FROM t";
+    for (sql, heap_limit, falls_back) in [
+        (
+            format!("{q} WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 10"),
+            10,
+            false,
+        ),
+        (
+            format!("{q} ORDER BY search_phrase NULLS FIRST LIMIT 5 OFFSET 3"),
+            8,
+            false,
+        ),
+        (
+            format!("{q} WHERE search_phrase > 'w0300' ORDER BY search_phrase LIMIT 7"),
+            7,
+            true,
+        ),
+        (
+            format!("{q} ORDER BY search_phrase DESC LIMIT 6 OFFSET 4"),
+            10,
+            false,
+        ),
+    ] {
+        let (reference, fused) = reference_and_fused_plans(&ctx, &sql).await;
+        let schema = fused.schema();
+        let work = Arc::clone(&find_top_k(&fused).expect("fused top-k").spec.head_work);
+        let got = collect(fused, ctx.task_ctx()).await.expect("collect");
+        let [segments, domain, counted, _, fallbacks, _] = work.snapshot();
+        assert!(segments > 0, "{sql}: entry-level heads");
+        assert!(
+            counted <= heap_limit * segments,
+            "{sql}: {counted} counted over {segments} passes"
+        );
+        assert!(
+            counted * 10 < domain,
+            "{sql}: {counted} of {domain} counted"
+        );
+        assert_eq!(fallbacks > 0, falls_back, "{sql}: row fallback");
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0, "{sql}: leak");
+        let want = collect(reference, ctx.task_ctx()).await.expect("reference");
+        assert_eq!(
+            concat_batches(&schema, &got).expect("concat"),
+            concat_batches(&schema, &want).expect("concat"),
+            "{sql}"
+        );
+    }
+}
+
+/// Builds a key-only `ORDER BY search_phrase LIMIT fetch` exec over one
+/// nullable string column, so dictionary segments rank entry-level heads.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails.
+async fn key_only_heads_exec(fetch: usize, nulls_first: bool) -> VortexTopKScanExec {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "search_phrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let seed = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(StringArray::from(vec![Some("a")]))],
+    )
+    .expect("seed batch");
+    let (_ctx, fsc, vs, _) = setup_vortex_scan_fixture(&[seed], None).await;
+    let opts = SortOptions {
+        descending: false,
+        nulls_first,
+    };
+    let sort = LexOrdering::new(vec![PhysicalSortExpr::new(
+        Arc::new(Column::new("search_phrase", 0)),
+        opts,
+    )])
+    .expect("lex");
+    VortexTopKScanExec::try_new(sort, 0, fetch, fsc, vs, schema, None).expect("try_new")
+}
+
+/// Ingests `segs` in order through one worker charged against `pool`
+/// (consumer `dict_heads_worker`), each filtered by `selected` when given,
+/// drains its suspended dictionary-head segments under `drain_cancel`, and
+/// returns the heap's keys best first. After every segment the worker's
+/// reservation must cover each byte it retains: heap, backing, both
+/// dictionary scratch buffers, and the suspended segments.
+///
+/// # Errors
+///
+/// Returns the first segment ingestion or drain error.
+///
+/// # Panics
+///
+/// Panics if the reservation falls below the retained bytes.
+fn ingest_heads_segments(
+    exec: &VortexTopKScanExec,
+    segs: &[DecodedSegment],
+    pool: &Arc<dyn MemoryPool>,
+    (selected, drain_cancel): (Option<&[bool]>, Option<&CancellationToken>),
+) -> DataFusionResult<Vec<Option<String>>> {
+    let heap_limit = exec.spec.heap_limit();
+    let mut tracked = FusedReservation::new("dict_heads_worker", pool);
+    let (mut heap, mut heap_bytes) = (BinaryHeap::with_capacity(heap_limit + 1), 0_usize);
+    let shared_dicts = Arc::new(SharedProbeDictCache::new(pool, None, None));
+    let mut resolver = SpanProbeDictResolver::new(shared_dicts, pool, "dict_heads");
+    let mut deferred = DeferredDictHeads::default();
+    let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+    let session = exec.spec.phase1_source.vortex_session();
+    let mut vctx = session.create_execution_ctx();
+    for seg in segs.iter().map(Some).chain([None]) {
+        let mut ingestor = Phase1SegmentIngestor {
+            spec: &exec.spec,
+            heap: &mut heap,
+            heap_bytes: &mut heap_bytes,
+            tracked: &mut tracked,
+            resolver: &mut resolver,
+            deferred: &mut deferred,
+            ctx: &mut vctx,
+            cancel: None,
+        };
+        let Some(seg) = seg else {
+            ingestor.cancel = drain_cancel;
+            ingestor.drain_deferred_dict_heads(0)?;
+            break;
+        };
+        let row_ids: Vec<u64> = (0..seg.len as u64).collect();
+        let selection = (Some(row_ids.as_slice()), selected);
+        ingestor.ingest_selected_segment(seg, selection, 0, 0, &mut scratch, None)?;
+        let retained = heap_bytes
+            + heap.capacity() * size_of::<HeapEntry>()
+            + resolver.code_ids_bytes()
+            + deferred.charged_bytes();
+        assert!(tracked.reserved() >= retained, "uncharged scratch");
+    }
+    resolver.retire_span();
+    Ok(extract_q25_string_window(heap, 0, heap_limit))
+}
+
+/// A row-fallback segment grows both dictionary scratch buffers; the next,
+/// entry-level segment must keep charging both while they are out of the
+/// resolver. Sweeping the pool limit, a tight pool refuses with
+/// `ResourcesExhausted`, a sufficient one returns the exact heads, and every
+/// outcome releases the pool.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_heads_charge_both_scratch_buffers_across_row_fallback() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let exec = key_only_heads_exec(4, false).await;
+    let values = VarBinViewArray::from_iter_str(["a", "b", "c", "d", "e", "f", "g", "h"]);
+    let values = values.into_array();
+    // Only losing entries hold rows: the a..d window spills to the row path.
+    let fallback: Vec<_> = (0..512_u32).map(|r| Some(4 + r % 4)).collect();
+    let heads: Vec<_> = (0..512_u32)
+        .map(|r| Some(if r % 200 == 0 { 1 } else { 7 }))
+        .collect();
+    let segs = [
+        make_code_segment(&values, &fallback),
+        make_code_segment(&values, &heads),
+    ];
+    let expected = ["b", "b", "b", "e"].map(|s| Some(s.to_owned()));
+    let mut outcomes = Vec::new();
+    for limit in (0..32_768).step_by(128) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let outcome = match ingest_heads_segments(&exec, &segs, &pool, (None, None)) {
+            Err(DataFusionError::ResourcesExhausted(_)) => "refused",
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(got) => {
+                assert_eq!(got, expected, "limit {limit}");
+                "ok"
+            }
+        };
+        assert_eq!(pool.reserved(), 0, "limit {limit}: {outcome}");
+        outcomes.push(outcome);
+    }
+    outcomes.dedup();
+    assert_eq!(outcomes, ["refused", "ok"]);
+    assert!(exec.spec.head_work.snapshot()[4] > 0, "row fallback");
+}
+
+/// Once the heap is full, a segment whose dictionary entries and NULLs all
+/// lose to its boundary is never read: only the winning segment's three head
+/// entries and 64 codes are counted, on byte-sorted and unordered
+/// dictionaries alike. When NULLs rank first the NULL segment resumes first
+/// and wins, so the other segment is never read.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_heads_skip_code_visits_on_losing_segments() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let sorted = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let unordered = ["e", "b", "h", "a", "g", "c", "f", "d"];
+    let winners: Vec<_> = (0..64_u32).map(|r| Some(r % 2)).collect();
+    let losers: Vec<_> = (0..64_u32)
+        .map(|r| (r % 9 != 0).then_some(4 + r % 4))
+        .collect();
+    for (dict, nulls_first) in [(sorted, false), (unordered, false), (sorted, true)] {
+        let exec = key_only_heads_exec(3, nulls_first).await;
+        let values = VarBinViewArray::from_iter_str(dict).into_array();
+        let pos = |s: &str| u32::try_from(dict.iter().position(|v| *v == s).expect("entry"));
+        let remap = |codes: &[Option<u32>], base: &[&str; 8]| -> Vec<_> {
+            let id = |c: u32| pos(base[c as usize]).expect("code");
+            codes.iter().map(|c| c.map(id)).collect()
+        };
+        let segs = [
+            make_code_segment(&values, &remap(&winners, &sorted)),
+            make_code_segment(&values, &remap(&losers, &sorted)),
+        ];
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let got = ingest_heads_segments(&exec, &segs, &pool, (None, None)).expect("ingest");
+        let [_, _, counted, visits, _, _] = exec.spec.head_work.snapshot();
+        assert_eq!((counted, visits), (3, 64), "{dict:?}: only the winner read");
+        let want = if nulls_first {
+            None
+        } else {
+            Some("a".to_owned())
+        };
+        assert_eq!(got, [want.clone(), want.clone(), want]);
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+/// Progressively better segments (`z`, then `m`, then `a`, each filling the
+/// heap alone) rank and suspend without reading a code, at `LIMIT 1` as at
+/// `LIMIT 4`; the drain resumes the best first, so the displaced `z` and `m`
+/// segments drop without ranking or a code visit. The heads equal
+/// DataFusion's and the pool settles to zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_heads_defer_counts_past_progressively_better_segments() {
+    use arrow::array::AsArray as _;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let phrases = ["z", "m", "a"];
+    let segs = phrases.map(|p| {
+        let values = VarBinViewArray::from_iter_str([p]).into_array();
+        make_code_segment(&values, &[Some(0); 64])
+    });
+    let ctx = datafusion::prelude::SessionContext::new();
+    let rows = phrases.iter().flat_map(|p| std::iter::repeat_n(*p, 64));
+    let batch = RecordBatch::try_from_iter([(
+        "search_phrase",
+        Arc::new(StringArray::from_iter_values(rows)) as ArrayRef,
+    )])
+    .expect("reference batch");
+    ctx.register_batch("t", batch).expect("register");
+    for limit in [1, 4] {
+        let exec = key_only_heads_exec(limit, false).await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let got = ingest_heads_segments(&exec, &segs, &pool, (None, None)).expect("ingest");
+        let [ranked, _, counted, visits, fallbacks, _] = exec.spec.head_work.snapshot();
+        assert_eq!(ranked, 4, "LIMIT {limit}: three suspensions, one resume");
+        assert_eq!(
+            (counted, visits),
+            (1, 64),
+            "LIMIT {limit}: only `a` is read"
+        );
+        assert_eq!(fallbacks, 0, "LIMIT {limit}: no row fallback");
+        assert_eq!(pool.reserved(), 0);
+
+        let sql = format!("SELECT search_phrase FROM t ORDER BY search_phrase LIMIT {limit}");
+        let want = ctx.sql(&sql).await.expect("sql").collect().await;
+        let want: Vec<_> = want
+            .expect("reference")
+            .iter()
+            .flat_map(|b| {
+                let col = b.column(0).as_string::<i32>();
+                col.iter().map(|s| s.map(str::to_owned)).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(got, want, "LIMIT {limit}");
+    }
+}
+
+/// Ingests `seg` on its own worker charged against `pool`, as
+/// [`Phase1WorkerContext::finish_worker_local`] does, and returns the
+/// worker's suspended segments with their charge.
+///
+/// # Panics
+///
+/// Panics if ingestion fails or the worker counts a row.
+fn suspend_on_own_worker(
+    exec: &VortexTopKScanExec,
+    seg: &DecodedSegment,
+    pool: &Arc<dyn MemoryPool>,
+    shared_dicts: &Arc<SharedProbeDictCache>,
+) -> PendingStore {
+    let mut tracked = FusedReservation::new("dict_heads_worker", pool);
+    let (mut heap, mut heap_bytes) = (BinaryHeap::with_capacity(2), 0_usize);
+    let mut resolver = SpanProbeDictResolver::new(Arc::clone(shared_dicts), pool, "w");
+    let mut deferred = DeferredDictHeads::default();
+    let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+    let mut vctx = exec
+        .spec
+        .phase1_source
+        .vortex_session()
+        .create_execution_ctx();
+    let row_ids: Vec<u64> = (0..seg.len as u64).collect();
+    Phase1SegmentIngestor {
+        spec: &exec.spec,
+        heap: &mut heap,
+        heap_bytes: &mut heap_bytes,
+        tracked: &mut tracked,
+        resolver: &mut resolver,
+        deferred: &mut deferred,
+        ctx: &mut vctx,
+        cancel: None,
+    }
+    .ingest_selected_segment(seg, (Some(&row_ids), None), 0, 0, &mut scratch, None)
+    .expect("ingest");
+    resolver.retire_span();
+    assert!(heap.is_empty(), "the worker suspends instead of counting");
+    PendingStore::split_from(deferred, &mut tracked)
+}
+
+/// `z`, `m`, and `a` suspend on three separate workers at `LIMIT 1`; no code
+/// is read before the global merge, and the global drain resumes `a` first,
+/// so `z` and `m` drop with zero code reads. A cancelled drain refuses, and
+/// either way the pool settles to zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_heads_defer_counts_across_workers_until_global_merge() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    for cancelled in [false, true] {
+        let exec = key_only_heads_exec(1, false).await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+        let shared_dicts = Arc::new(SharedProbeDictCache::new(&pool, None, None));
+        let mut pending = PendingDictHeads::new(&pool);
+        for phrase in ["z", "m", "a"] {
+            let values = VarBinViewArray::from_iter_str([phrase]).into_array();
+            let seg = make_code_segment(&values, &[Some(0); 64]);
+            let store = suspend_on_own_worker(&exec, &seg, &pool, &shared_dicts);
+            pending.push(store, None).expect("push");
+        }
+        assert_eq!(
+            exec.spec.head_work.snapshot()[3],
+            0,
+            "no code read before merge"
+        );
+        let mut global_res = FusedReservation::new("global_heap", &pool);
+        global_res
+            .sync_exact(2 * size_of::<HeapEntry>())
+            .expect("global");
+        let (mut heap, mut heap_bytes) = (BinaryHeap::with_capacity(2), 0_usize);
+        let mut resolver = SpanProbeDictResolver::new(Arc::clone(&shared_dicts), &pool, "g");
+        let mut vctx = exec
+            .spec
+            .phase1_source
+            .vortex_session()
+            .create_execution_ctx();
+        let cancel = CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let drained = pending.drain(&mut Phase1SegmentIngestor {
+            spec: &exec.spec,
+            heap: &mut heap,
+            heap_bytes: &mut heap_bytes,
+            tracked: &mut global_res,
+            resolver: &mut resolver,
+            deferred: &mut DeferredDictHeads::default(),
+            ctx: &mut vctx,
+            cancel: Some(&cancel),
+        });
+        resolver.retire_span();
+        let [_, _, counted, visits, fallbacks, _] = exec.spec.head_work.snapshot();
+        if cancelled {
+            assert!(drained.is_err(), "cancelled drain refuses");
+        } else {
+            drained.expect("drain");
+            assert_eq!((counted, visits, fallbacks), (1, 64, 0), "only `a` is read");
+            let got = extract_q25_string_window(std::mem::take(&mut heap), 0, 1);
+            assert_eq!(got, [Some("a".to_owned())]);
+        }
+        drop((heap, global_res, resolver, shared_dicts));
+        assert_eq!(pool.reserved(), 0, "cancelled={cancelled}");
+    }
+}
+
+/// Exercises the production `execute_phase1_scan` coordinator when the startup
+/// wave claims a losing dictionary segment (`"zz"`) and the parallel wave
+/// claims the winner (`"aa"`): startup counting stays deferred until global
+/// merge, so `"zz"` reads zero codes and only `"aa"` is counted.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn q25_coordinator_defers_startup_wave_counting_past_parallel_merge() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "search_phrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let make_file = |prefix: &str| {
+        let vals =
+            StringArray::from_iter((0..4096).map(|i| Some(format!("{prefix}{:03}", i % 200))));
+        RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(vals)]).expect("batch")
+    };
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&[make_file("z"), make_file("a")], None).await;
+    let sql = "SELECT search_phrase FROM t ORDER BY search_phrase LIMIT 1";
+    let (_, fused) = reference_and_fused_plans(&ctx, sql).await;
+    let exec = find_top_k_exec(&fused).expect("VortexTopKScanExec");
+    let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    let store = ctx
+        .runtime_env()
+        .object_store(&exec.spec.file_scan_config.object_store_url)
+        .expect("store");
+    let metrics = ExecutionPlanMetricsSet::new();
+    let run_metrics = TopKRunMetrics::new(&metrics);
+    let cancel = CancellationToken::new();
+    let mut schedule = build_top_k_schedule(&exec.spec, &store, &pool, 2, &run_metrics, &cancel)
+        .await
+        .expect("schedule")
+        .expect("non-empty");
+    assert_eq!(schedule.scheduled_morsels.len(), 2);
+    // Place `"zz"` (file 0) first as ordered-prunable so the startup wave runs
+    // on `"zz"` and the parallel wave runs on `"aa"`.
+    schedule.scheduled_morsels.sort_by_key(|m| m.file_idx);
+    schedule.scheduled_morsels[0].ordered_prunable = true;
+    let (winners, global_res) = execute_phase1_scan(
+        &exec.spec,
+        &mut schedule,
+        (&store, &pool, 2, None, cancel),
+        &run_metrics,
+    )
+    .await
+    .expect("phase1");
+    let [_, _, counted, visits, fallbacks, _] = exec.spec.head_work.snapshot();
+    assert_eq!((counted, visits, fallbacks), (1, 4096, 0));
+    assert_eq!(winners.len(), 1);
+    assert_eq!(winners[0].keys[0], SortVal::Bytes(b"a000".to_vec()));
+    drop((winners, global_res, schedule));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Pruning against an improved boundary drops exactly the suspended records
+/// it displaces (ties included), releasing each record and the shared
+/// dictionary values only with their last retaining record.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn deferred_dict_heads_prune_releases_displaced_records() {
+    let values = VarBinViewArray::from_iter_str(["k"]).into_array();
+    let token = Arc::new(100_usize);
+    let mut store = DeferredDictHeads {
+        charged: 100,
+        ..DeferredDictHeads::default()
+    };
+    for (seq, key) in ["m", "a", "z"].into_iter().enumerate() {
+        store.segments.push(DeferredDictSegment {
+            key: make_code_segment(&values, &[Some(0); 4]),
+            selected: None,
+            file_idx: 0,
+            best: SortVal::Bytes(key.as_bytes().to_vec()),
+            opts: SortOptions::default(),
+            seq,
+            bytes: 10,
+            values: Arc::clone(&token),
+        });
+        store.charged += 10;
+    }
+    drop(token);
+    store.prune(None);
+    assert_eq!(store.segments.len(), 3, "a heap with room prunes nothing");
+    store.prune(Some(&SortVal::Bytes(b"m".to_vec())));
+    assert_eq!(store.segments.len(), 1, "`m` ties and `z` loses");
+    assert_eq!(store.charged, 110, "the values stay with `a`");
+    store.prune(Some(&SortVal::Bytes(b"a".to_vec())));
+    assert_eq!((store.segments.len(), store.charged), (0, 0));
+}
+
+/// Unbounded pool recording the lowest non-zero level consumer `name`'s
+/// reservation shrinks to once it has held `floor` bytes, so a test proves
+/// retained bytes stay charged until the reservation is freed.
+#[derive(Debug)]
+struct FloorPool {
+    /// Pool doing the accounting.
+    inner: datafusion::execution::memory_pool::UnboundedMemoryPool,
+    /// Consumer whose level is watched.
+    name: &'static str,
+    /// Level that arms the watch once reached.
+    floor: usize,
+    /// Whether `name` has held `floor` bytes.
+    armed: AtomicBool,
+    /// Lowest non-zero level `name` shrank to once armed.
+    lowest: AtomicUsize,
+}
+
+impl FloorPool {
+    /// Watches consumer `name` against `floor` bytes.
+    fn new(name: &'static str, floor: usize) -> Self {
+        Self {
+            inner: datafusion::execution::memory_pool::UnboundedMemoryPool::default(),
+            name,
+            floor,
+            armed: AtomicBool::new(false),
+            lowest: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Arms the watch once `reservation`, grown by `additional`, holds the floor.
+    fn note_grow(&self, reservation: &MemoryReservation, additional: usize) {
+        if reservation.consumer().name() == self.name
+            && reservation.size().saturating_add(additional) >= self.floor
+        {
+            self.armed.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+}
+
+impl Display for FloorPool {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "FloorPool({})", self.name)
+    }
+}
+
+impl MemoryPool for FloorPool {
+    fn name(&self) -> &'static str {
+        "FloorPool"
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        self.note_grow(reservation, additional);
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+        let level = reservation.size();
+        if reservation.consumer().name() == self.name
+            && self.armed.load(AtomicOrdering::SeqCst)
+            && level > 0
+        {
+            self.lowest.fetch_min(level, AtomicOrdering::SeqCst);
+        }
+    }
+
+    /// Delegates to the inner pool, then arms the watch.
+    ///
+    /// # Errors
+    ///
+    /// Never fails: the inner pool is unbounded.
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
+        self.inner.try_grow(reservation, additional)?;
+        self.note_grow(reservation, additional);
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+}
+
+/// Two filtered segments share one large dictionary values array; the first
+/// to arrive (and to resume) charges it. Until the reservation is freed the
+/// worker never drops below the bytes the drain still holds, counted from
+/// the inputs: the shared values, the last segment's copied selection, and
+/// both records' backing. A drain cancelled before it resumes anything
+/// fails and settles the pool to zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_heads_drain_keeps_shared_values_and_selections_charged() {
+    let exec = key_only_heads_exec(4, false).await;
+    let entries: Vec<String> = (0..64_u8)
+        .map(|i| format!("{:04}{}", i, "x".repeat(4096)))
+        .collect();
+    let values = VarBinViewArray::from_iter_str(entries.iter().map(String::as_str)).into_array();
+    let segs = [0, 1].map(|code| make_code_segment(&values, &[Some(code); 64]));
+    let selected: Vec<bool> = (0..64).map(|r| r % 2 == 0).collect();
+    let values_bytes = usize::try_from(values.nbytes()).expect("values bytes");
+    let floor = values_bytes + selected.len() + 2 * size_of::<DeferredDictSegment>();
+    assert!(
+        values_bytes > 64 << 10,
+        "values dominate the heap's four keys"
+    );
+
+    let watch = Arc::new(FloorPool::new("dict_heads_worker", floor));
+    let pool: Arc<dyn MemoryPool> = Arc::clone(&watch) as _;
+    let got = ingest_heads_segments(&exec, &segs, &pool, (Some(&selected), None)).expect("ingest");
+    assert_eq!(got, vec![Some(entries[0].clone()); 4]);
+    assert!(
+        watch.armed.load(AtomicOrdering::SeqCst),
+        "shared values were charged"
+    );
+    let lowest = watch.lowest.load(AtomicOrdering::SeqCst);
+    assert!(
+        lowest >= floor,
+        "released retained bytes mid-drain: {lowest} < {floor}"
+    );
+    assert_eq!(pool.reserved(), 0);
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let pool: Arc<dyn MemoryPool> = Arc::new(FloorPool::new("dict_heads_worker", floor));
+    let cancelled = ingest_heads_segments(&exec, &segs, &pool, (Some(&selected), Some(&cancel)));
+    assert!(
+        matches!(&cancelled, Err(DataFusionError::Execution(m)) if m == "query cancelled"),
+        "{cancelled:?}"
+    );
+    assert_eq!(pool.reserved(), 0, "cancelled drain released everything");
+}
+
+/// With `NULLS FIRST`, a segment proven NULL-free (all-valid codes and
+/// dictionary values) that the heap has displaced resumes without reading a
+/// code: only the winning segment's 64 codes are counted.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn dict_heads_nulls_first_skip_displaced_non_null_segments() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let exec = key_only_heads_exec(3, true).await;
+    let values = VarBinViewArray::from_iter_str(["a", "b", "y", "z"]).into_array();
+    let winners: Vec<_> = (0..64_u32).map(|r| Some(r % 2)).collect();
+    let losers: Vec<_> = (0..64_u32).map(|r| Some(2 + r % 2)).collect();
+    let segs = [
+        make_code_segment(&values, &winners),
+        make_code_segment(&values, &losers),
+    ];
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
+    let got = ingest_heads_segments(&exec, &segs, &pool, (None, None)).expect("ingest");
+    let [_, _, _, visits, fallbacks, _] = exec.spec.head_work.snapshot();
+    assert_eq!(
+        (visits, fallbacks),
+        (64, 0),
+        "displaced segment read no code"
+    );
+    assert_eq!(
+        got,
+        [Some("a"), Some("a"), Some("a")].map(|s| s.map(str::to_owned))
+    );
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Finds the [`VortexTopKScanExec`] inside `plan`.
+fn find_top_k(plan: &Arc<dyn ExecutionPlan>) -> Option<&VortexTopKScanExec> {
+    plan.downcast_ref::<VortexTopKScanExec>()
+        .or_else(|| plan.children().into_iter().find_map(find_top_k))
+}
+
+/// Q23 (`SELECT *`) late-gathers winners through `row_index()`, which Vortex
+/// cannot deliver as raw dictionary columns, so its `LIKE` stays pushed into
+/// the Phase 1 scan. A direct-emit plan whose output columns are all sort keys
+/// lifts the `LIKE` into the Phase 1 row filter while every other conjunct
+/// stays pushed. Both fused plans return exactly DataFusion's rows.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn q23_like_lifts_only_for_raw_capable_projections() {
+    let files: Vec<_> = (0..2).map(build_heads_file).collect();
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
+    let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    let pred = "WHERE url LIKE '%google%' AND event_time > 100 ORDER BY event_time DESC";
+    for (select, lifted) in [("*", false), ("event_time, url", true)] {
+        let sql = format!("SELECT {select} FROM t {pred}, url LIMIT 5");
+        let (reference, fused) = reference_and_fused_plans(&ctx, &sql).await;
+        let exec = find_top_k(&fused).expect("Q23 admits VortexTopKScanExec");
+        let lift = lift_phase1_row_filter(&exec.spec, &CancellationToken::new(), &pool);
+        assert_eq!(lift.is_some(), lifted, "{sql}");
+        if let Some((source, _, filter)) = lift {
+            assert_eq!(filter.schema.field(0).name(), "url");
+            let pushed = format!("{}", source.predicate().expect("remaining predicate"));
+            assert!(pushed.contains("event_time"), "remaining pushed: {pushed}");
+            assert!(!pushed.contains("google"), "LIKE leaves the scan: {pushed}");
+        }
+        let schema = fused.schema();
+        let got = collect(fused, ctx.task_ctx()).await.expect("collect");
+        let want = collect(reference, ctx.task_ctx()).await.expect("reference");
+        assert_eq!(
+            concat_batches(&schema, &got).expect("concat"),
+            concat_batches(&schema, &want).expect("concat"),
+            "{sql}"
+        );
+    }
+}
+
+/// Sweeps the pool limit under one lifted row filter whose registry already
+/// caches three dictionaries: below the evaluation peak the fourth lane is
+/// refused with nothing left reserved; once the cache cannot grow to admit
+/// it, the lane is judged uncached and stays charged until its rows are
+/// selected; above, the registry holds the charge. Every outcome selects the
+/// same rows and releases the pool.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test]
+async fn row_filter_lane_stays_charged_through_cache_refusal_and_releases() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+
+    let dict = |tag: &str| {
+        let urls = [
+            format!("google.{tag}"),
+            format!("example.{tag}"),
+            "maps.google".to_owned(),
+        ];
+        make_code_segment(
+            &VarBinViewArray::from_iter_str(urls).into_array(),
+            &[Some(0), Some(1), Some(2), None, Some(1)],
+        )
+    };
+    let (cached_segs, seg) = (["a", "b", "c"].map(dict), dict("d"));
+    let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let mut outcomes = Vec::new();
+    for limit in (0..16_384).step_by(8) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let filter = Phase1RowFilter {
+            expr: Arc::new(LikeExpr::new(
+                false,
+                false,
+                Arc::new(Column::new("url", 0)),
+                lit("%google%"),
+            )),
+            schema: Arc::clone(&schema),
+            seg_col: 0,
+            verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&pool),
+        };
+        let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+        let cancel = CancellationToken::new();
+        for pre in &cached_segs {
+            drop(filter.resolve_lane(pre, &mut ctx, &cancel).await);
+        }
+        if filter.verdicts.entry_count() < cached_segs.len() {
+            continue;
+        }
+        let held = pool.reserved();
+        let outcome = match filter.resolve_lane(&seg, &mut ctx, &cancel).await {
+            Err(DataFusionError::ResourcesExhausted(_)) => "refused",
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(lane) => {
+                let lane = lane.expect("dictionary lane");
+                assert!(pool.reserved() >= held + 3, "live lane is charged");
+                let mut selected = Vec::new();
+                let count = filter.select_rows(&seg, Some(&lane), &mut selected, &mut ctx);
+                assert_eq!(count.expect("select"), 2);
+                let cached = filter.verdicts.entry_count() > cached_segs.len();
+                drop(lane);
+                assert!(
+                    cached || pool.reserved() == held,
+                    "uncached lane releases its charge"
+                );
+                if cached { "cached" } else { "uncached" }
+            }
+        };
+        drop(filter);
+        assert_eq!(pool.reserved(), 0, "limit {limit}: {outcome}");
+        outcomes.push(outcome);
+    }
+    outcomes.dedup();
+    assert_eq!(outcomes, ["refused", "uncached", "cached"]);
+}

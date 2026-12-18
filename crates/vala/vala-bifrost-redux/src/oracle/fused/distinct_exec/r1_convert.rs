@@ -19,7 +19,7 @@ use crate::oracle::engine::key::{KeyHash, KeyHashStream, MAX_ROUTE_BITS, SUB_SPL
 use crate::oracle::engine::owner::{DENSE_SPAN_MAX, PartitionInput, dense_pays, fill_threshold};
 use crate::oracle::engine::region::{GRANT_FLOOR_BYTES, GroupKeyKind, OWNER_TABLE_CAP_DEFAULT};
 use crate::oracle::engine::t1::{
-    BLOCK_HALVED_MIN, T1, T1_HDR_BYTES, T1Plan, T1PushOutcome, T1State, t1_open_bytes,
+    BLOCK_HALVED_MIN, T1, T1_HDR_BYTES, T1PhasePlan, T1Plan, T1PushOutcome, T1State, t1_open_bytes,
     t1_request_bytes,
 };
 use crate::oracle::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag};
@@ -179,6 +179,42 @@ impl DenseDomainSpec {
             flags_word: distinct.flags_word,
             null_arg_bit: distinct.null_argument_bit,
         })
+    }
+}
+
+/// Returns the accumulator width of a rider-free single-tag dense fold whose
+/// accumulator is `[group, group_flags, sentinel, count]` (4 words) or the
+/// identity `[group, sentinel, count]` (3 words), or `None` otherwise.
+fn rider_free_acc_words(fold: &FoldDesc, distinct: &DistinctDesc) -> Option<usize> {
+    let acc = &fold.accumulator;
+    let kw = 1 + usize::from(distinct.flags_word.is_some());
+    (fold.record.riding_slots() == 0
+        && distinct.tags == 1
+        && distinct.group_words == 1
+        && acc.validity.is_none()
+        && acc.key_words == kw
+        && acc.words() == kw + 2)
+        .then_some(kw + 2)
+}
+
+/// Opens a rider-free accumulator for `pair` with distinct `count`; the first
+/// `acc_rw` words (from [`rider_free_acc_words`]) are the record.
+///
+/// `pair` starts with the group word and, when `distinct.flags_word` is set,
+/// carries the pair flags at that word; the `NULL`-argument bit is cleared
+/// so only group nullness reaches the accumulator.
+///
+/// # Panics
+///
+/// Panics if `pair` is empty or shorter than `distinct.flags_word + 1`.
+#[inline]
+fn rider_free_acc_init(pair: &[u64], distinct: &DistinctDesc, count: u64) -> [u64; 4] {
+    match distinct.flags_word {
+        Some(fw) => {
+            let clear = distinct.null_argument_bit.map_or(0, |bit| 1_u64 << bit);
+            [pair[0], pair[fw] & !clear, 1, count]
+        }
+        None => [pair[0], 1, count, 0],
     }
 }
 
@@ -679,28 +715,33 @@ impl TentativeDenseTarget<'_> {
         }
     }
 
-    /// Rider-free single-group accumulator update for 4-word dense accumulators
-    /// (`[group, group_flags, sentinel=1, distinct_count]`).
+    /// Rider-free single-group accumulator update for `acc_rw`-word dense
+    /// accumulators laid out by [`rider_free_acc_words`].
+    ///
+    /// `ri` is the pair's dense domain slot, and the accumulator's distinct
+    /// count is its last word. A `TableTail` target's `accs` holds one
+    /// `acc_rw`-word record per domain slot that can open.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ri` is out of bounds for the slot table, `acc_rw` exceeds
+    /// `4`, or a `TableTail` target's `accs` cannot hold the next record.
     #[inline]
     fn note_pair_rider_free(
         &mut self,
-        ri: usize,
-        pair: &[u64],
+        (ri, pair): (usize, &[u64]),
         distinct: &DistinctDesc,
+        acc_rw: usize,
         is_new_pair: bool,
     ) {
         let slot_1based = self.read_slot(ri);
         if slot_1based == 0 {
-            let g_flags = match (distinct.flags_word, distinct.null_argument_bit) {
-                (Some(fw), Some(bit)) => pair[fw] & !(1_u64 << bit),
-                (Some(fw), None) => pair[fw],
-                _ => 0,
-            };
-            let words = [pair[0], g_flags, 1, u64::from(is_new_pair)];
+            let init = rider_free_acc_init(pair, distinct, u64::from(is_new_pair));
+            let words = &init[..acc_rw];
             match self {
                 Self::Owned { slots, accs } => {
-                    let next_g = accs.len() / 4 + 1;
-                    accs.extend_from_slice(&words);
+                    let next_g = accs.len() / acc_rw + 1;
+                    accs.extend_from_slice(words);
                     slots[ri] = u32::try_from(next_g).unwrap_or(u32::MAX);
                 }
                 Self::TableTail {
@@ -708,7 +749,7 @@ impl TentativeDenseTarget<'_> {
                     accs,
                     groups,
                 } => {
-                    let start = *groups * 4;
+                    let start = *groups * acc_rw;
                     *groups += 1;
                     T1::write_u32(
                         slots_words,
@@ -716,13 +757,13 @@ impl TentativeDenseTarget<'_> {
                         ri,
                         u32::try_from(*groups).unwrap_or(u32::MAX),
                     );
-                    accs[start..start + 4].copy_from_slice(&words);
+                    accs[start..start + acc_rw].copy_from_slice(words);
                 }
             }
             return;
         }
         if is_new_pair {
-            let off = (slot_1based as usize - 1) * 4 + 3;
+            let off = slot_1based as usize * acc_rw - 1;
             match self {
                 Self::Owned { accs, .. } => accs[off] = accs[off].wrapping_add(1),
                 Self::TableTail { accs, .. } => accs[off] = accs[off].wrapping_add(1),
@@ -730,6 +771,13 @@ impl TentativeDenseTarget<'_> {
         }
     }
 
+    /// Folds one Round-1 `pair` into the dense accumulator for domain slot
+    /// `ri`, initializing the slot on first sight, counting `is_new_pair`
+    /// distinct identities, and folding ordinary riders.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if a rider slot fold fails.
     fn note_pair(
         &mut self,
         ri: usize,
@@ -740,13 +788,8 @@ impl TentativeDenseTarget<'_> {
     ) -> DataFusionResult<()> {
         let pair_desc = &fold.record;
         let acc_desc = &fold.accumulator;
-        if pair_desc.riding_slots() == 0
-            && distinct.tags == 1
-            && acc_desc.validity.is_none()
-            && acc_desc.key_words == 2
-            && acc_desc.words() == 4
-        {
-            self.note_pair_rider_free(ri, pair, distinct, is_new_pair);
+        if let Some(acc_rw) = rider_free_acc_words(fold, distinct) {
+            self.note_pair_rider_free((ri, pair), distinct, acc_rw, is_new_pair);
             return Ok(());
         }
         let acc_rw = acc_desc.words();
@@ -845,6 +888,13 @@ struct R1DenseIdentProbe<'a> {
 }
 
 impl R1DenseIdentProbe<'_> {
+    /// Probes every pair in `block` through the key-width-specialized
+    /// [`Self::visit_block_spec`], breaking when the identity table fills or a
+    /// key leaves the dense domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation or accumulator fold failure.
     fn visit_block(&mut self, block: &[u64]) -> DataFusionResult<ControlFlow<()>> {
         match self.fold.record.key_words {
             2 => self.visit_block_spec::<2>(block),
@@ -853,6 +903,15 @@ impl R1DenseIdentProbe<'_> {
         }
     }
 
+    /// [`Self::visit_block`] specialized for `KW` key words (`0` = any width):
+    /// skips pairs outside this probe's sub-partition, folds flagged (NULL-argument)
+    /// pairs into their tentative accumulator, and inserts the rest into the dense
+    /// identity table, breaking when the table reaches `full_at` or a key leaves
+    /// the dense domain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation or accumulator fold failure.
     fn visit_block_spec<const KW: usize>(
         &mut self,
         block: &[u64],
@@ -863,11 +922,7 @@ impl R1DenseIdentProbe<'_> {
         let cap_bits = cap.trailing_zeros();
         let mask = cap - 1;
         let full_at = self.full_at;
-        let rider_free = self.fold.record.riding_slots() == 0
-            && self.distinct.tags == 1
-            && self.fold.accumulator.validity.is_none()
-            && self.fold.accumulator.key_words == 2
-            && self.fold.accumulator.words() == 4;
+        let rider_free = rider_free_acc_words(self.fold, self.distinct);
 
         for rec in block.chunks_exact(pair_rw) {
             if self.processed.is_multiple_of(CANCEL_POLL_INTERVAL) {
@@ -899,10 +954,10 @@ impl R1DenseIdentProbe<'_> {
             };
             if flagged {
                 self.observed_n += 1;
-                if rider_free {
+                if let Some(acc_rw) = rider_free {
                     if self.tent.read_slot(ri) == 0 {
                         self.tent
-                            .note_pair_rider_free(ri, rec, self.distinct, false);
+                            .note_pair_rider_free((ri, rec), self.distinct, acc_rw, false);
                     }
                 } else {
                     self.tent
@@ -927,8 +982,9 @@ impl R1DenseIdentProbe<'_> {
                     self.ident_table[off + 1] = rec[1];
                     self.table_len += 1;
                     self.observed_n += 1;
-                    if rider_free {
-                        self.tent.note_pair_rider_free(ri, rec, self.distinct, true);
+                    if let Some(acc_rw) = rider_free {
+                        self.tent
+                            .note_pair_rider_free((ri, rec), self.distinct, acc_rw, true);
                     } else {
                         self.tent
                             .note_pair(ri, rec, self.fold, self.distinct, true)?;
@@ -937,7 +993,7 @@ impl R1DenseIdentProbe<'_> {
                 }
                 if self.ident_table[off] == id && self.ident_table[off + 1] == rec[1] {
                     self.observed_n += 1;
-                    if !rider_free {
+                    if rider_free.is_none() {
                         self.tent
                             .note_pair(ri, rec, self.fold, self.distinct, false)?;
                     }
@@ -1457,9 +1513,11 @@ struct R2DenseSink {
     r2_target: (u8, usize),
     owners: usize,
     pool: Arc<dyn MemoryPool>,
-    res: FusedReservation,
     slots: Vec<u32>,
     accs: Vec<u64>,
+    /// Charge for `slots` and `accs`; declared last so both vectors drop
+    /// before it releases on every exit, including `finish` and errors.
+    res: FusedReservation,
 }
 
 impl R2DenseSink {
@@ -1629,6 +1687,16 @@ impl R2DenseSink {
     /// Consumes deduplicated pairs directly from `table[..cap * pair_rw]`, or
     /// falls back to [`R2AccumulatorSink`] replaying accumulated dense slots
     /// plus remaining `table` slots if an out-of-domain key appears.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] on cancellation, accumulator init or fold
+    /// failure, or when draining into the ordinary sink fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the layout lacks its distinct descriptor, which every distinct
+    /// layout carries.
     fn push_dedup_table_or_fallback(
         &mut self,
         table: &[u64],
@@ -1642,11 +1710,7 @@ impl R2DenseSink {
         let sentinel = pair_desc.sentinel();
         let acc_rw = acc_desc.words();
         let has_group_flags = self.layout.has_group_flags;
-        let rider_free_4w = pair_desc.riding_slots() == 0
-            && distinct.tags == 1
-            && acc_desc.validity.is_none()
-            && acc_desc.key_words == 2
-            && acc_rw == 4;
+        let rider_free = rider_free_acc_words(&self.layout.fold, distinct).is_some();
         let mut miss_slot = None;
 
         for (slot_idx, pair) in table[..cap * pair_rw].chunks_exact(pair_rw).enumerate() {
@@ -1663,23 +1727,18 @@ impl R2DenseSink {
                 break;
             };
             let s = self.slots[ri];
-            if rider_free_4w {
+            if rider_free {
                 let flagged = match (distinct.flags_word, distinct.null_argument_bit) {
                     (Some(fw), Some(bit)) => ((pair[fw] >> bit) & 1) != 0,
                     _ => false,
                 };
                 if s == 0 {
-                    let g_flags = match (distinct.flags_word, distinct.null_argument_bit) {
-                        (Some(fw), Some(bit)) => pair[fw] & !(1_u64 << bit),
-                        (Some(fw), None) => pair[fw],
-                        _ => 0,
-                    };
-                    let next_idx = self.accs.len() / 4;
-                    self.accs
-                        .extend_from_slice(&[pair[0], g_flags, 1, u64::from(!flagged)]);
+                    let next_idx = self.accs.len() / acc_rw;
+                    let init = rider_free_acc_init(pair, distinct, u64::from(!flagged));
+                    self.accs.extend_from_slice(&init[..acc_rw]);
                     self.slots[ri] = u32::try_from(next_idx + 1).unwrap_or(u32::MAX);
                 } else if !flagged {
-                    let off = (s as usize - 1) * 4 + 3;
+                    let off = s as usize * acc_rw - 1;
                     self.accs[off] = self.accs[off].wrapping_add(1);
                 }
                 continue;
@@ -1746,6 +1805,103 @@ impl R2DenseSink {
     }
 }
 
+/// Builds the Round-2 accumulator [`T1PhasePlan`] for `owners` owners
+/// sharing `pool`, starting from `r2_pbits` and fitted with
+/// [`T1PhasePlan::fit_open_bytes`] to the smallest opening an owner backs off
+/// to.
+///
+/// The merge calls this once before dispatch and routes every owner by the
+/// fitted [`T1PhasePlan::common_pbits`]; each owner rebuilds it to size its
+/// own opening and admits every candidate through
+/// [`T1PhasePlan::admit_open_bytes`].
+///
+/// The floor opening shrinks with the partition count, so the fit repeats at
+/// each lowered width until the bits hold. Bits only fall and stop at the
+/// partition minimum, so the loop ends; the fit reads the layout, estimate,
+/// and bits but never the pool, so an owner rebuilding at the returned bits
+/// gets the same bits.
+pub(super) fn r2_accumulator_phase(
+    layout: &DistinctEngineLayout,
+    r2_pbits: u8,
+    est_groups: u64,
+    owners: usize,
+    pool: &Arc<dyn MemoryPool>,
+) -> T1PhasePlan {
+    let mut bits = r2_pbits;
+    loop {
+        let phase = r2_accumulator_phase_at(layout, bits, est_groups, owners, pool);
+        if phase.common_pbits == bits {
+            return phase;
+        }
+        bits = phase.common_pbits;
+    }
+}
+
+/// One fit of [`r2_accumulator_phase`] whose floor is sized for `r2_pbits`
+/// partitions; the fit may return fewer bits than it was sized for.
+fn r2_accumulator_phase_at(
+    layout: &DistinctEngineLayout,
+    r2_pbits: u8,
+    est_groups: u64,
+    owners: usize,
+    pool: &Arc<dyn MemoryPool>,
+) -> T1PhasePlan {
+    let acc_desc = &layout.fold.accumulator;
+    let machine = DistinctEngineLayout::machine_facts();
+    let r2_num_parts = 1_usize << r2_pbits;
+    let rec_bytes = acc_desc.bytes().max(8);
+    let meta_bytes = T1_HDR_BYTES.saturating_add(12_usize.saturating_mul(r2_num_parts));
+    let min_fixed = 3_usize.saturating_mul(rec_bytes).saturating_add(40);
+    let min_t1 = DistinctEngineLayout::align_u64_words_len(
+        meta_bytes
+            .saturating_add(2_usize.saturating_mul(min_fixed))
+            .saturating_add(2_usize.saturating_mul(rec_bytes))
+            .saturating_add(64),
+    ) * 8;
+    let table_open = t1_open_bytes(est_groups.max(16), rec_bytes, &machine);
+    let table_req = t1_request_bytes(est_groups.max(16), rec_bytes, &machine);
+    let slots_est = (table_req / rec_bytes).max(2);
+    let side_est = 4_usize
+        .saturating_mul(slots_est)
+        .saturating_add(4_usize.saturating_mul((slots_est / 8).max(2)))
+        .saturating_add(24)
+        .saturating_add(rec_bytes);
+    let pool_target = r2_num_parts
+        .saturating_mul(2 * BLOCK_HALVED_MIN)
+        .min(4 << 20)
+        .max(table_req.saturating_mul(2));
+    let ideal_t1 = meta_bytes
+        .saturating_add(table_req)
+        .saturating_add(side_est)
+        .saturating_add(pool_target)
+        .max(table_open);
+    let avail = pool_available_bytes(pool);
+    let div = if avail < (8 << 20) {
+        owners.max(1).saturating_mul(4)
+    } else {
+        owners.max(1)
+    };
+    let per_owner_cap = (avail / div).max(min_t1);
+    let max_t1_bytes =
+        DistinctEngineLayout::align_u64_words_len(ideal_t1.min(per_owner_cap).max(min_t1)) * 8;
+    let t1_plan = T1Plan {
+        machine,
+        groups: est_groups.max(16),
+        width: 1,
+        pinned_partition_bits: Some(r2_pbits),
+        ..T1Plan::default()
+    };
+    let mut phase = T1PhasePlan {
+        t1_plan,
+        worker_storage_bytes: max_t1_bytes,
+        common_pbits: r2_pbits,
+        min_open_bytes: max_t1_bytes,
+    };
+    phase.fit_open_bytes(acc_desc, max_t1_bytes);
+    phase.fit_backoff_floor(acc_desc, min_t1);
+    phase
+}
+
 /// Owner-local Round-2 accumulator [`T1`] + partitioned [`BlockStore`] sink
 /// consuming deduplicated Round-1 owner-table slots directly in place.
 ///
@@ -1765,13 +1921,19 @@ struct R2AccumulatorSink {
 }
 
 impl R2AccumulatorSink {
-    /// Opens an owner-local Round-2 accumulator [`T1`] and [`BlockStore`],
-    /// halving the `T1` reservation toward its minimum while the pool refuses.
+    /// Opens an owner-local Round-2 accumulator [`T1`] and [`BlockStore`]
+    /// under the common Round-2 routing `r2_target`.
+    ///
+    /// The phase comes from [`r2_accumulator_phase`]; a refused charge halves
+    /// the opening, and every candidate, initial or reduced, passes through
+    /// [`T1PhasePlan::admit_open_bytes`], so no owner opens one-record blocks
+    /// or changes the pinned partition bits other owners route by.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] when even the minimum
-    /// `T1` reservation or its allocation fails, or propagates `T1` and
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// the admitted minimum, no opening under the pinned bits gives
+    /// multi-record blocks, or allocation fails, or propagates `T1` and
     /// [`BlockStore`] open errors.
     fn try_open(
         layout: Arc<DistinctEngineLayout>,
@@ -1782,51 +1944,31 @@ impl R2AccumulatorSink {
     ) -> DataFusionResult<Self> {
         let (r2_pbits, r2_num_parts) = r2_target;
         let acc_desc = &layout.fold.accumulator;
-        let machine = DistinctEngineLayout::machine_facts();
-        let rec_bytes = acc_desc.bytes().max(8);
-        let meta_bytes = T1_HDR_BYTES.saturating_add(12_usize.saturating_mul(r2_num_parts));
-        let min_fixed = 3_usize.saturating_mul(rec_bytes).saturating_add(40);
-        let min_t1 = DistinctEngineLayout::align_u64_words_len(
-            meta_bytes
-                .saturating_add(2_usize.saturating_mul(min_fixed))
-                .saturating_add(2_usize.saturating_mul(rec_bytes))
-                .saturating_add(64),
-        ) * 8;
-        let table_open = t1_open_bytes(est_groups.max(16), rec_bytes, &machine);
-        let table_req = t1_request_bytes(est_groups.max(16), rec_bytes, &machine);
-        let slots_est = (table_req / rec_bytes).max(2);
-        let side_est = 4_usize
-            .saturating_mul(slots_est)
-            .saturating_add(4_usize.saturating_mul((slots_est / 8).max(2)))
-            .saturating_add(24)
-            .saturating_add(rec_bytes);
-        let pool_target = r2_num_parts
-            .saturating_mul(2 * BLOCK_HALVED_MIN)
-            .min(4 << 20)
-            .max(table_req.saturating_mul(2));
-        let ideal_t1 = meta_bytes
-            .saturating_add(table_req)
-            .saturating_add(side_est)
-            .saturating_add(pool_target)
-            .max(table_open);
-        let avail = pool_available_bytes(pool);
-        let div = if avail < (8 << 20) {
-            owners.max(1).saturating_mul(4)
-        } else {
-            owners.max(1)
-        };
-        let per_owner_cap = (avail / div).max(min_t1);
-        let max_t1_bytes =
-            DistinctEngineLayout::align_u64_words_len(ideal_t1.min(per_owner_cap).max(min_t1)) * 8;
-        let mut t1_bytes = max_t1_bytes;
+        let mut phase = r2_accumulator_phase(&layout, r2_pbits, est_groups, owners, pool);
+        if phase.common_pbits != r2_pbits {
+            // Routing is pinned across owners: keep the bits and search the
+            // backoff floor under them so valid smaller openings still admit.
+            phase.common_pbits = r2_pbits;
+            phase.t1_plan.pinned_partition_bits = Some(r2_pbits);
+            phase.fit_backoff_floor(acc_desc, crate::oracle::engine::t1::T1_PHASE_MIN_BYTES);
+        }
+        let floor = phase.min_open_bytes;
+        let admit =
+            |bytes: usize| {
+                phase.admit_open_bytes(acc_desc, bytes.max(floor)).ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "no R2 T1 opening of {floor}..={} B gives multi-record partition blocks",
+                    phase.worker_storage_bytes
+                ))
+            })
+            };
+        let mut t1_bytes = admit(phase.worker_storage_bytes)?;
         let mut t1_res = FusedReservation::new("DistinctR2T1", pool);
         loop {
             match t1_res.sync_exact(t1_bytes) {
                 Ok(()) => break,
-                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > min_t1 => {
-                    let next =
-                        DistinctEngineLayout::align_u64_words_len((t1_bytes / 2).max(min_t1)) * 8;
-                    t1_bytes = if next >= t1_bytes { min_t1 } else { next };
+                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > floor => {
+                    t1_bytes = admit(t1_bytes / 2)?;
                 }
                 Err(err) => return Err(err),
             }
@@ -1836,14 +1978,7 @@ impl R2AccumulatorSink {
             .try_reserve_exact(t1_bytes / 8)
             .map_err(|e| DataFusionError::ResourcesExhausted(format!("R2 T1 alloc failed: {e}")))?;
         t1_storage.resize(t1_bytes / 8, 0);
-        let t1_plan = T1Plan {
-            machine,
-            groups: est_groups.max(16),
-            width: 1,
-            pinned_partition_bits: Some(r2_pbits),
-            ..T1Plan::default()
-        };
-        let r2_t1 = T1::try_open(&mut t1_storage, acc_desc, t1_plan)?;
+        let r2_t1 = T1::try_open(&mut t1_storage, acc_desc, phase.t1_plan)?;
         let t1_state = r2_t1.suspend();
         let r2_store = BlockStore::new(
             r2_num_parts,
@@ -2135,5 +2270,62 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn r1_convert_cancel_during_r2_drain_with_tokio_watcher() {
         assert_r1_convert_cancel_during_r2_drain();
+    }
+
+    /// The Round-2 phase fitted before dispatch lowers partition bits until
+    /// its minimum opening holds multi-record blocks; an owner rebuilding it
+    /// under the fitted bits keeps them and admits no opening below the floor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a fitted geometry assertion does not hold.
+    #[test]
+    fn r2_phase_fits_common_bits_and_admits_only_multi_record_openings() {
+        let layout = build_r1_rider_pair_layout(None);
+        let acc = &layout.fold.accumulator;
+        let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 10));
+        let fitted = super::r2_accumulator_phase(&layout, 11, 1 << 20, 8, &tiny);
+        assert!(fitted.common_pbits < 11, "{fitted:?}");
+        let floor = fitted.admit_open_bytes(acc, 0).expect("multi-record floor");
+        assert!(floor >= fitted.min_open_bytes);
+        let owner = super::r2_accumulator_phase(&layout, fitted.common_pbits, 1 << 20, 8, &tiny);
+        assert_eq!(owner.common_pbits, fitted.common_pbits);
+        let lowest = owner.admit_open_bytes(acc, 0).expect("owner floor");
+        assert!(lowest >= owner.min_open_bytes);
+        assert_eq!(owner.admit_open_bytes(acc, lowest / 2), Some(lowest));
+    }
+
+    /// When shrinking headroom forces `r2_accumulator_phase` to lower bits
+    /// after dispatch pinned `r2_pbits`, restoring `r2_pbits` and calling
+    /// `fit_backoff_floor` still admits a multi-record opening across a
+    /// non-monotonic capacity boundary (e.g., 33,696 -> 33,688 for 32B/64p).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the boundary opening is rejected or has single-record blocks.
+    #[test]
+    fn r2_pinned_restore_admits_multi_record_opening_across_boundary() {
+        use super::{RecordDesc, SlotKind, T1PhasePlan, T1Plan};
+        let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count, SlotKind::Count], None, false)
+            .expect("32B desc");
+        assert_eq!(desc.bytes(), 32);
+        let mut phase = T1PhasePlan {
+            t1_plan: T1Plan {
+                groups: 16,
+                width: 1,
+                pinned_partition_bits: Some(6),
+                ..T1Plan::default()
+            },
+            worker_storage_bytes: 33_696,
+            common_pbits: 6,
+            min_open_bytes: 33_696,
+        };
+        phase.fit_open_bytes(&desc, 33_696);
+        assert!(phase.common_pbits < 6, "33,696 is single-record at pbits=6");
+        phase.common_pbits = 6;
+        phase.t1_plan.pinned_partition_bits = Some(6);
+        phase.fit_backoff_floor(&desc, crate::oracle::engine::t1::T1_PHASE_MIN_BYTES);
+        let admitted = phase.admit_open_bytes(&desc, 33_696).expect("admits 33688");
+        assert_eq!(admitted, 33_688);
     }
 }

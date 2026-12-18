@@ -960,17 +960,69 @@ fn snapshot_phase_b_stats(matcher: &LockedGroupMatcher) -> Arc<PhaseBStats> {
                 .phase_b_rows_received
                 .load(AtomicOrdering::Relaxed),
         ),
+        phase_b_granules_pruned: AtomicUsize::new(
+            matcher
+                .stats
+                .phase_b_granules_pruned
+                .load(AtomicOrdering::Relaxed),
+        ),
+        phase_b_granules_matched: AtomicUsize::new(
+            matcher
+                .stats
+                .phase_b_granules_matched
+                .load(AtomicOrdering::Relaxed),
+        ),
     })
 }
 
-/// Builds the shared immutable [`PhaseBShared`] context for parallel workers,
-/// attempting optional primary-key pushdown into `VortexSource`.
+/// Folds the Phase B source's pre-filter granule pruning metrics into the
+/// test-only [`PhaseBStats`] once every worker has joined, so tests observe
+/// what the source skipped rather than inferring it from surviving rows.
+#[cfg(test)]
+fn record_phase_b_granules(stats: &PhaseBStats, source: &vortex_datafusion::VortexSource) {
+    use datafusion::datasource::physical_plan::FileSource as _;
+    use datafusion::physical_plan::metrics::MetricValue;
+    for metric in source.metrics().clone_inner().iter() {
+        if let MetricValue::PruningMetrics {
+            name,
+            pruning_metrics,
+        } = metric.value()
+        {
+            match name.as_ref() {
+                "row_groups_pruned_statistics" => {
+                    stats
+                        .phase_b_granules_pruned
+                        .fetch_add(pruning_metrics.pruned(), AtomicOrdering::Relaxed);
+                    stats
+                        .phase_b_granules_matched
+                        .fetch_add(pruning_metrics.matched(), AtomicOrdering::Relaxed);
+                }
+                "files_ranges_pruned_statistics" | "row_groups_pruned_bloom_filter" => {
+                    stats
+                        .phase_b_granules_pruned
+                        .fetch_add(pruning_metrics.pruned(), AtomicOrdering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Builds the shared immutable [`PhaseBShared`] context for parallel workers.
+///
+/// The locked primary set is offered to `VortexSource` as `IN (...)` /
+/// `IS NULL` so granule pruning skips disjoint ranges inside overlapping
+/// files, unless the pool refuses the predicate's charge or the source
+/// declines it; the predicate's charge is
+/// held in the returned context through Phase B. Either way workers test
+/// every surviving row in their prepared integer tiles (a branchless compare
+/// for at most [`LINEAR_PRIMARY_FILTER_MAX`] values, else the hashed lookup).
 fn build_phase_b_shared(
     env: &UnorderedLimitRunEnv<'_>,
     matcher: &Arc<LockedGroupMatcher>,
     pilot_morsels_scanned: usize,
 ) -> Arc<PhaseBShared> {
-    let (phase_b_source, phase_b_config, pushed_primary_pred) = matcher
+    let (phase_b_source, phase_b_config, pushdown_res) = matcher
         .primary_fixed
         .as_ref()
         .and_then(|filter| {
@@ -981,11 +1033,12 @@ fn build_phase_b_shared(
                 (
                     Arc::clone(&env.spec.vortex_source),
                     Arc::new(env.spec.file_scan_config.clone()),
-                    false,
+                    None,
                 )
             },
-            |(vs, fsc)| (vs, Arc::new(fsc), true),
+            |(vs, fsc, res)| (vs, Arc::new(fsc), Some(res)),
         );
+    let pushed_primary_pred = pushdown_res.is_some();
     #[cfg(test)]
     {
         if let Some(overlap) = env
@@ -1021,6 +1074,7 @@ fn build_phase_b_shared(
         spec: Arc::clone(&env.spec),
         phase_b_source,
         phase_b_config,
+        _pushdown_res: pushdown_res,
         matcher: Arc::clone(matcher),
         object_store: Arc::clone(&env.object_store),
         shared_dicts,
@@ -1126,12 +1180,16 @@ async fn run_phase_b_fanout(
             Arc::clone(&shared),
         ));
     }
+    #[cfg(test)]
+    let phase_b_source = Arc::clone(&shared.phase_b_source);
     drop(shared);
 
     join_phase_b_workers(&mut join_set, &mut pilot_counts, &env.worker_cancel).await?;
     drop(env.scheduler);
     drop(env.sched_res);
 
+    #[cfg(test)]
+    record_phase_b_granules(&matcher.stats, &phase_b_source);
     #[cfg(test)]
     let out_stats = Some(snapshot_phase_b_stats(&matcher));
     #[cfg(not(test))]

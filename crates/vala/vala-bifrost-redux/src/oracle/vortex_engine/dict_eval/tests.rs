@@ -1423,3 +1423,222 @@ fn front_coded_fingerprints_shares_lengths_and_emptiness() {
     ));
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Opens a [`DictValueLane`] over `values` and gathers `anc.len()` rows of
+/// `codes` with ancestor validity `anc`, returning the entry type, raw bits,
+/// and row validity.
+///
+/// # Errors
+///
+/// Returns the gather error, e.g. a code past the dictionary.
+///
+/// # Panics
+///
+/// Panics if the lane does not open.
+fn gather_dict_values(
+    codes: VortexArrayRef,
+    values: VortexArrayRef,
+    anc: &[bool],
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<(PType, Vec<u64>, Vec<bool>)> {
+    let pool: Arc<dyn MemoryPool> = Arc::new(
+        datafusion::execution::memory_pool::GreedyMemoryPool::new(1 << 20),
+    );
+    let mut window = TrackedReservation::new("dict_values", &pool);
+    let lane = DictValueLane::try_open(codes, &[], &values, &mut window, ctx)
+        .expect("open")
+        .expect("primitive dictionary lane");
+    let mut storage = PreparedLaneStorage::new(None);
+    let (mut bits, mut valid) = (vec![0_u64; anc.len()], vec![true; anc.len()]);
+    lane.gather_tile(0..anc.len(), anc, &mut storage, (&mut bits, &mut valid))?;
+    Ok((lane.ptype(), bits, valid))
+}
+
+/// Dictionary value lanes must gather signed, unsigned, and float entries as
+/// raw run-end bits, valid only where code, entry, and ancestor are valid,
+/// decline non-primitive entries or float codes, and refuse a code past the
+/// dictionary.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn dict_value_lane_gathers_entry_bits_and_conjoined_validity() {
+    let session = crate::oracle::vortex_scan::oracle_vortex_session();
+    let mut ctx = session.create_execution_ctx();
+    let codes = || {
+        PrimitiveArray::from_option_iter([Some(0_u8), Some(2), None, Some(1), Some(2)]).into_array()
+    };
+    let anc = [true, true, true, true, false];
+    let signed = PrimitiveArray::from_option_iter([Some(-7_i32), None, Some(i32::MIN)]);
+    let (ptype, bits, valid) =
+        gather_dict_values(codes(), signed.into_array(), &anc, &mut ctx).expect("signed");
+    assert_eq!(ptype, PType::I32);
+    assert_eq!(valid, [true, true, false, false, false]);
+    let sign_ext = |v: i32| i64::from(v).cast_unsigned();
+    assert_eq!(bits[..2], [sign_ext(-7), sign_ext(i32::MIN)]);
+    let unsigned = PrimitiveArray::from_iter([1_u64, 0, u64::MAX]).into_array();
+    let (ptype, bits, valid) =
+        gather_dict_values(codes(), unsigned, &anc, &mut ctx).expect("unsigned");
+    assert_eq!(ptype, PType::U64);
+    assert_eq!(valid, [true, true, false, true, false]);
+    assert_eq!([bits[0], bits[1], bits[3]], [1, u64::MAX, 0]);
+    let floats = PrimitiveArray::from_iter([1.5_f32, -0.0, f32::INFINITY]).into_array();
+    let (ptype, bits, _) = gather_dict_values(codes(), floats, &anc, &mut ctx).expect("f32");
+    assert_eq!(ptype, PType::F32);
+    let f32_bits = |v: f32| u64::from(v.to_bits());
+    assert_eq!(
+        [bits[0], bits[1], bits[3]],
+        [1.5, f32::INFINITY, -0.0].map(f32_bits)
+    );
+    let short = PrimitiveArray::from_iter([10_i64, 20]).into_array();
+    let err = gather_dict_values(codes(), short, &anc, &mut ctx).expect_err("code 2 of 2");
+    assert!(
+        err.to_string()
+            .contains("dictionary code 2 exceeds 2 entries")
+    );
+    let strings = VarBinViewArray::from_iter_str(["a", "b", "c"]).into_array();
+    let float_codes = PrimitiveArray::from_iter([0.0_f64]).into_array();
+    let ints = PrimitiveArray::from_iter([1_i64]).into_array();
+    let pool: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(0));
+    let mut window = TrackedReservation::new("declined", &pool);
+    assert!(
+        DictValueLane::try_open(codes(), &[], &strings, &mut window, &mut ctx)
+            .expect("strings")
+            .is_none()
+    );
+    assert!(
+        DictValueLane::try_open(float_codes, &[], &ints, &mut window, &mut ctx)
+            .expect("float codes")
+            .is_none()
+    );
+}
+
+/// A dictionary value lane over 65,536 non-canonical `i64` entries charges
+/// their decoded values and validity to the span window before decoding
+/// them: a pool one byte short refuses with nothing reserved, and an exact
+/// pool holds the charge while the lane gathers and settles to zero once the
+/// lane and window drop.
+///
+/// # Panics
+///
+/// Panics if an admitted open or gather fails, or if a refusal, gathered
+/// entry, or pool balance differs from the expectation.
+#[test]
+fn dict_value_lane_admits_decoded_entries_before_decoding() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+    let entries = 65_536_usize;
+    let values = vortex::array::arrays::ConstantArray::new(7_i64, entries).into_array();
+    let codes = || PrimitiveArray::from_iter([0_u16, 65_535]).into_array();
+    let charge = entries * size_of::<i64>() + entries.div_ceil(8);
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge - 1));
+    let mut window = TrackedReservation::new("tight", &tight);
+    let refused = DictValueLane::try_open(codes(), &[], &values, &mut window, &mut ctx);
+    assert!(matches!(
+        refused,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!(tight.reserved(), 0);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge));
+    let mut window = TrackedReservation::new("exact", &pool);
+    let lane = DictValueLane::try_open(codes(), &[], &values, &mut window, &mut ctx)
+        .expect("open")
+        .expect("primitive dictionary lane");
+    assert_eq!(pool.reserved(), charge);
+    let mut storage = PreparedLaneStorage::new_unpooled();
+    let (mut bits, mut valid) = ([0_u64; 2], [false; 2]);
+    lane.gather_tile(0..2, &[true; 2], &mut storage, (&mut bits, &mut valid))
+        .expect("gather");
+    assert_eq!((bits, valid), ([7, 7], [true, true]));
+    drop((lane, window));
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// On an async-waiter registry, synchronous lookups run through
+/// `run_awaiting_flights` on one Tokio thread await a leader parked on
+/// another thread instead of blocking: an unrelated timer still fires, a
+/// cancelled waiter returns while the leader stays parked, and a concurrent
+/// miss reuses the leader's published entry without building.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "current_thread")]
+async fn async_waiters_await_parked_leader_and_cancel_without_blocking() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let registry = Arc::new(SharedDictEvalRegistry::new(&pool).with_async_waiters());
+    let source = VarBinViewArray::from_iter_str(["one", "two"]).into_array();
+    let (entered, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let leader = {
+        let (registry, source) = (Arc::clone(&registry), source.clone());
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        std::thread::spawn(move || {
+            registry.get_or_eval(&source, 0, |_| {
+                entered.store(true, Ordering::Release);
+                // Bounded so a blocking regression fails instead of hanging.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !release.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                Ok(Some(CachedEvalResult::Constant(ScalarValue::Int32(Some(
+                    7,
+                )))))
+            })
+        })
+    };
+    while !entered.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    let builds = AtomicUsize::new(0);
+    let lookup = |cancel: CancellationToken| {
+        let (registry, source, builds) = (&registry, &source, &builds);
+        async move {
+            let build = |_: &mut MemoryReservation| {
+                builds.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            };
+            let op = || registry.get_or_eval_with_cancel(source, 0, Some(&cancel), build);
+            registry.run_awaiting_flights(&cancel, op).await
+        }
+    };
+    let waiter_cancel = CancellationToken::new();
+    let (hit, (cancelled, parked)) = tokio::join!(lookup(CancellationToken::new()), async {
+        let (cancelled, ()) = tokio::join!(lookup(waiter_cancel.clone()), async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(
+                !release.load(Ordering::Acquire),
+                "timer fires while leader parks"
+            );
+            waiter_cancel.cancel();
+        });
+        let parked = !release.load(Ordering::Acquire);
+        release.store(true, Ordering::Release);
+        (cancelled, parked)
+    });
+    assert!(
+        parked,
+        "the cancelled waiter returned while the leader was parked"
+    );
+    assert!(matches!(cancelled, Err(DataFusionError::Execution(_))));
+    let published = leader.join().expect("leader thread").expect("leader");
+    let published = published.expect("entry");
+    assert!(Arc::ptr_eq(
+        &published,
+        &hit.expect("miss").expect("shared entry")
+    ));
+    assert_eq!(builds.load(Ordering::Relaxed), 0, "waiters never build");
+    drop((published, registry));
+    assert_eq!(pool.reserved(), 0);
+}

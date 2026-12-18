@@ -106,7 +106,7 @@ where
 
 /// Sums a primitive `lengths` array into `usize` with zero heap allocation,
 /// returning `None` on negative values, unsupported `PType`, or overflow.
-fn sum_primitive_lengths(
+pub(crate) fn sum_primitive_lengths(
     lengths: &vortex::array::ArrayView<'_, vortex::array::arrays::Primitive>,
 ) -> Option<usize> {
     use vortex::array::dtype::PType;

@@ -277,6 +277,7 @@ impl OracleMetadataResources {
                     .try_transfer_query_memory_to_oracle_lease(governed, headroom)?;
                 let _ = ledger.release(consumer_id, bytes);
                 ledger.total = ledger.total.saturating_sub(bytes);
+                view.set_reserved(ledger.total);
                 let pending = ledger
                     .transferred_to_metadata
                     .entry(consumer_id)
@@ -360,17 +361,59 @@ pub(crate) struct GovernedMemoryRoot {
     /// is that a charge another query is about to roll back can refuse a
     /// concurrent growth near the cap, which `DataFusion` handles by spilling.
     limit_bytes: usize,
+    /// The pod's one cross-query Oracle parking depot.
+    ///
+    /// Parked buffers stay charged to this root's pool and governor through
+    /// [`GovernedParkingPool`], [`Self::try_grow`] trims them before refusing
+    /// any view, and dropping the root frees them and settles the charge.
+    region_depot: Arc<RegionDepot>,
 }
 
 impl GovernedMemoryRoot {
     /// Builds the pod's one pool at the shared Bifrost cap.
     fn new(governor: BifrostResourceGovernor) -> Self {
         let limit_bytes = governor.plan().managed_memory_bytes;
+        let pool = tracked_pool(limit_bytes);
+        let parking = Arc::new(GovernedParkingPool {
+            pool: Arc::clone(&pool),
+            governor: governor.clone(),
+            limit_bytes,
+            ledger: Mutex::new(GovernedMemoryLedger::default()),
+        });
         Self {
-            pool: tracked_pool(limit_bytes),
+            pool,
             governor,
             limit_bytes,
+            region_depot: RegionDepot::governed_by(parking),
         }
+    }
+
+    /// Returns this root's cross-query Oracle parking depot.
+    #[cfg(test)]
+    pub(crate) const fn region_depot(&self) -> &Arc<RegionDepot> {
+        &self.region_depot
+    }
+
+    /// Composes a fresh governed root at a `limit_bytes` shared cap and
+    /// issues one full-ceiling view over it, for unit tests that need the
+    /// production parking path.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the injected observation cannot compose a Forge role.
+    #[cfg(test)]
+    pub(crate) fn view_for_test(limit_bytes: usize) -> (Arc<Self>, Arc<dyn MemoryPool>) {
+        let roles =
+            BifrostRuntimeResources::composed_for_test(limit_bytes, 1 << 30, [BifrostRole::Forge]);
+        let forge = roles.forge().expect("Forge capability");
+        (Arc::clone(&forge.memory_root), forge.rewrite_memory_pool())
+    }
+
+    /// Trims parked buffers so `additional` more bytes may fit, reporting
+    /// whether anything was released and a retry is worthwhile.
+    fn reclaim_parked(&self, additional: usize) -> bool {
+        let parked = self.region_depot.parked_bytes();
+        parked > 0 && self.region_depot.trim_to(parked.saturating_sub(additional)) > 0
     }
 
     /// Returns the immutable cooperative maximum this root arbitrates.
@@ -400,19 +443,21 @@ impl GovernedMemoryRoot {
             holder,
             ceiling_bytes,
             ledger: Mutex::new(GovernedMemoryLedger::default()),
+            reserved_bytes: AtomicUsize::new(0),
             peak_bytes: Arc::clone(peak_bytes),
         });
         if let Ok(mut views) = self.governor.inner.query_views.lock() {
             views.retain(|w| w.strong_count() > 0);
             views.push(Arc::downgrade(&view));
         }
-        view
+        self.region_depot.attach_pool(view)
     }
 
     /// Grows one consumer fallibly through query, governor, and pool in order.
     ///
     /// Refusal happens before any mutation when the query ceiling cannot cover
-    /// the request; a later refusal from the governor or the shared pool rolls
+    /// the request. A refusal from the governor or the shared pool first trims
+    /// parked [`RegionDepot`] buffers and retries once; a final refusal rolls
     /// the completed steps back in reverse order, so a refused growth retains
     /// no bytes anywhere.
     ///
@@ -440,17 +485,23 @@ impl GovernedMemoryRoot {
                 self.pool.report_top(5)
             )));
         }
-        let charge = self
-            .governor
-            .try_reserve_pool_memory(view.holder, additional)
-            .map_err(|error| root_growth_refusal(&error))?;
-        if let Err(error) = self.pool.try_grow(reservation, additional) {
+        let charge = match self.governor.try_reserve_pool_memory(view.holder, additional) {
+            Err(_) if self.reclaim_parked(additional) => {
+                self.governor.try_reserve_pool_memory(view.holder, additional)
+            }
+            charged => charged,
+        }
+        .map_err(|error| root_growth_refusal(&error))?;
+        if let Err(error) = self.pool.try_grow(reservation, additional)
+            && !(self.reclaim_parked(additional) && self.pool.try_grow(reservation, additional).is_ok())
+        {
             // Reverse order: the governor charge is the only completed step.
             let _ = self.governor.release_pool_memory(view.holder, charge);
             return Err(error);
         }
         ledger.charge(reservation.consumer().id(), charge);
         ledger.total = next_total;
+        view.set_reserved(ledger.total);
         view.observe(ledger.total);
         Ok(())
     }
@@ -483,6 +534,7 @@ impl GovernedMemoryRoot {
         self.pool.grow(reservation, additional);
         ledger.charge(reservation.consumer().id(), charge);
         ledger.total = ledger.total.saturating_add(additional);
+        view.set_reserved(ledger.total);
         view.observe(ledger.total);
     }
 
@@ -505,6 +557,7 @@ impl GovernedMemoryRoot {
                 tracing::error!(%error, "Oracle memory release could not be reconciled");
             }
             ledger.total = ledger.total.saturating_sub(remaining_shrink);
+            view.set_reserved(ledger.total);
         }
     }
 }
@@ -585,11 +638,18 @@ struct GovernedMemoryView {
     ceiling_bytes: usize,
     /// This query's consumer split and aggregate counter.
     ledger: Mutex<GovernedMemoryLedger>,
+    /// Lock-free mirror of `ledger.total` updated while holding `ledger`.
+    reserved_bytes: AtomicUsize,
     /// Query-local observed peak, read by capacity journeys.
     peak_bytes: Arc<AtomicUsize>,
 }
 
 impl GovernedMemoryView {
+    /// Updates the lock-free reserved mirror while holding [`Self::ledger`].
+    fn set_reserved(&self, total: usize) {
+        self.reserved_bytes
+            .store(total, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Locks this view's ledger, refusing rather than panicking on poison.
     fn lock_ledger(
         &self,
@@ -658,7 +718,8 @@ impl MemoryPool for GovernedMemoryView {
 
     /// Returns every byte this query holds, governed or headroom.
     fn reserved(&self) -> usize {
-        self.lock_ledger().map_or(0, |ledger| ledger.total)
+        self.reserved_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Reports the immutable maximum governed allocation for this query.
@@ -676,6 +737,115 @@ impl Drop for GovernedMemoryView {
                 .governor
                 .poison("Oracle query memory view dropped while holding bytes");
         }
+    }
+}
+
+/// Pool the root's [`RegionDepot`] charges parked buffers through.
+///
+/// Every byte goes to the same governor holder and shared pool a query view
+/// charges, so parked buffers count against the pod cap exactly as the query
+/// bytes they replaced did. It never reclaims on refusal: a park the root
+/// cannot admit drops its buffer instead. `reserved()` reports the whole root
+/// so the depot's half-pool budget sees pod-wide pressure.
+#[derive(Debug)]
+struct GovernedParkingPool {
+    /// The root's shared spill-fair pool.
+    pool: Arc<TrackConsumersPool<FairSpillPool>>,
+    /// The root's process ledger.
+    governor: BifrostResourceGovernor,
+    /// The root's cooperative maximum.
+    limit_bytes: usize,
+    /// Governed/headroom split of the depot's consumer.
+    ledger: Mutex<GovernedMemoryLedger>,
+}
+
+impl std::fmt::Display for GovernedParkingPool {
+    /// Renders the pool name `DataFusion` reports in exhaustion errors.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("oracle_parked_regions")
+    }
+}
+
+impl MemoryPool for GovernedParkingPool {
+    /// Returns the stable pool name parked charges are attributed to.
+    fn name(&self) -> &'static str {
+        "oracle_parked_regions"
+    }
+
+    /// Registers the depot's consumer with the shared root pool.
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.pool.register(consumer);
+    }
+
+    /// Unregisters the depot's consumer from the shared root pool.
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.pool.unregister(consumer);
+    }
+
+    /// Charges infallible growth, recording any overshoot as headroom.
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        let Ok(mut ledger) = self.ledger.lock() else {
+            return;
+        };
+        let ceiling = self.limit_bytes.saturating_sub(ledger.governed);
+        match self
+            .governor
+            .reserve_pool_memory_infallible(MemoryHolder::Oracle, additional, ceiling)
+        {
+            Ok(charge) => {
+                self.pool.grow(reservation, additional);
+                ledger.charge(reservation.consumer().id(), charge);
+            }
+            Err(error) => tracing::error!(%error, "Oracle parked growth could not be accounted"),
+        }
+    }
+
+    /// Returns parked bytes to the shared pool and the governor.
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        let Ok(mut ledger) = self.ledger.lock() else {
+            return;
+        };
+        self.pool.shrink(reservation, shrink);
+        let released = ledger.release(reservation.consumer().id(), shrink);
+        if let Err(error) = self.governor.release_pool_memory(MemoryHolder::Oracle, released) {
+            tracing::error!(%error, "Oracle parked release could not be reconciled");
+        }
+    }
+
+    /// Admits a park against the governor, then the shared pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DataFusion` resource exhaustion when either refuses; nothing
+    /// stays charged.
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        let mut ledger = self.ledger.lock().map_err(|_| {
+            DataFusionError::ResourcesExhausted("Oracle parking ledger is poisoned".to_owned())
+        })?;
+        let charge = self
+            .governor
+            .try_reserve_pool_memory(MemoryHolder::Oracle, additional)
+            .map_err(|error| root_growth_refusal(&error))?;
+        if let Err(error) = self.pool.try_grow(reservation, additional) {
+            let _ = self.governor.release_pool_memory(MemoryHolder::Oracle, charge);
+            return Err(error);
+        }
+        ledger.charge(reservation.consumer().id(), charge);
+        Ok(())
+    }
+
+    /// Returns every byte the shared root pool holds.
+    fn reserved(&self) -> usize {
+        self.pool.reserved()
+    }
+
+    /// Reports the root's cooperative maximum.
+    fn memory_limit(&self) -> MemoryLimit {
+        MemoryLimit::Finite(self.limit_bytes)
     }
 }
 

@@ -521,7 +521,9 @@ fn admit_or_drop_retained_footers(
 
 /// Runs the 1-granule startup bound-establishment wave when ordered zone stats
 /// lead a multi-worker scan, merging its candidates and pruning strictly worse
-/// tail morsels before parallel fan-out.
+/// tail morsels before parallel fan-out. Its suspended dictionary-head
+/// segments join `pending` undrained, so the parallel workers' winners can
+/// displace them before any code is read.
 ///
 /// # Errors
 ///
@@ -532,10 +534,13 @@ async fn run_phase1_startup_bound(
     remaining_owned_bytes: usize,
     retained_file_handles_bytes: usize,
     sched_res: &mut FusedReservation,
-    global: (
-        &mut BinaryHeap<HeapEntry>,
-        &mut usize,
-        &mut FusedReservation,
+    (global, pending): (
+        (
+            &mut BinaryHeap<HeapEntry>,
+            &mut usize,
+            &mut FusedReservation,
+        ),
+        &mut PendingDictHeads,
     ),
 ) -> DataFusionResult<(Vec<TopKMorsel>, usize)> {
     let tail_count = remaining_morsels.len().saturating_sub(1);
@@ -570,11 +575,11 @@ async fn run_phase1_startup_bound(
     let startup_out = Arc::clone(worker_ctx)
         .run_worker(0, startup_morsels, startup_cursor, startup_stop)
         .await?;
-    merge_worker_entries_into_global_heap(
+    merge_worker_run_and_pending(
         startup_out,
-        worker_ctx.spec.heap_limit(),
+        &worker_ctx.spec,
         (global.0, global.1, global.2),
-        &worker_ctx.shared_bound,
+        (pending, &worker_ctx.shared_bound),
     )?;
 
     if let Some(first_pruned_idx) = tail_morsels.iter().position(|m| {
@@ -603,9 +608,43 @@ async fn run_phase1_startup_bound(
     Ok((tail_morsels, next_owned_bytes))
 }
 
+/// Merges finished worker run `worker_run`'s entries into `global`, then
+/// hands its suspended dictionary-head segments to `pending`, pruning every
+/// worker's held segments against the merged global boundary.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if a reservation cannot
+/// resize.
+fn merge_worker_run_and_pending(
+    worker_run: Phase1WorkerRun,
+    spec: &TopKScanSpec,
+    global: (
+        &mut BinaryHeap<HeapEntry>,
+        &mut usize,
+        &mut FusedReservation,
+    ),
+    (pending, shared_bound): (&mut PendingDictHeads, &SharedTopKBound),
+) -> DataFusionResult<()> {
+    let (entries, heap_bytes, tracked, store) = worker_run;
+    let heap_limit = spec.heap_limit();
+    merge_worker_entries_into_global_heap(
+        (entries, heap_bytes, tracked),
+        heap_limit,
+        (&mut *global.0, &mut *global.1, &mut *global.2),
+        shared_bound,
+    )?;
+    let worst = (global.0.len() >= heap_limit)
+        .then(|| global.0.peek())
+        .flatten()
+        .map(|w| &w.keys[0]);
+    pending.push(store, worst)
+}
+
 /// Dispatches bounded Phase 1 work-stealing workers across `remaining_morsels`,
-/// drains their per-worker heaps into `global`, cancels & drains siblings on
-/// error, and returns the number of claimed parallel morsels.
+/// merges their per-worker heaps into `global` and their suspended
+/// dictionary-head segments into `pending` (left undrained), cancels & drains
+/// siblings on error, and returns the number of claimed parallel morsels.
 ///
 /// # Errors
 ///
@@ -617,10 +656,13 @@ async fn run_phase1_parallel_workers(
     retained_file_handles_bytes: usize,
     target_partitions: usize,
     sched_res: &mut FusedReservation,
-    global: (
-        &mut BinaryHeap<HeapEntry>,
-        &mut usize,
-        &mut FusedReservation,
+    (global, pending): (
+        (
+            &mut BinaryHeap<HeapEntry>,
+            &mut usize,
+            &mut FusedReservation,
+        ),
+        &mut PendingDictHeads,
     ),
 ) -> DataFusionResult<usize> {
     if remaining_morsels.is_empty() {
@@ -670,17 +712,16 @@ async fn run_phase1_parallel_workers(
         });
     }
 
-    let heap_limit = worker_ctx.spec.heap_limit();
     let merge_result: DataFusionResult<()> = async {
         while let Some(joined) = join_set.join_next().await {
             let worker_out = joined.map_err(|e| {
                 DataFusionError::Execution(format!("top-k worker join error: {e}"))
             })??;
-            merge_worker_entries_into_global_heap(
+            merge_worker_run_and_pending(
                 worker_out,
-                heap_limit,
-                (global.0, global.1, global.2),
-                &worker_ctx.shared_bound,
+                &worker_ctx.spec,
+                (&mut *global.0, &mut *global.1, &mut *global.2),
+                (&mut *pending, &worker_ctx.shared_bound),
             )?;
         }
         Ok(())
@@ -789,11 +830,14 @@ fn build_phase1_worker_context(
         decoded_onpair_cache,
         Some(worker_cancel.clone()),
     ));
-    let needed_cols: Arc<[usize]> = if spec.direct_emit_map.is_some() {
-        Arc::from((0..spec.narrow_types.len()).collect::<Vec<_>>())
-    } else {
-        Arc::from((0..=spec.narrow_types.len()).collect::<Vec<_>>())
-    };
+    let projected_cols = phase1_scan
+        .row_filter
+        .as_ref()
+        .map_or(spec.narrow_types.len(), |filter| {
+            spec.narrow_types.len().max(filter.seg_col + 1)
+        });
+    let row_index_cols = usize::from(spec.direct_emit_map.is_none());
+    let needed_cols: Arc<[usize]> = (0..projected_cols + row_index_cols).collect();
     Arc::new(Phase1WorkerContext {
         spec: Arc::clone(spec),
         phase1_scan,
@@ -812,7 +856,9 @@ fn build_phase1_worker_context(
 
 /// Runs Phase 1 workers (optional startup bound wave + parallel work-stealing
 /// fan-out), merges all worker entries into a sorted global winner list, and
-/// records `granules_claimed` and `input_rows` metrics.
+/// records `granules_claimed` and `input_rows` metrics. Every wave's suspended
+/// dictionary-head segments are held until all workers finish, then pruned
+/// against the final global boundary and resumed once.
 ///
 /// # Errors
 ///
@@ -837,6 +883,7 @@ async fn execute_phase1_scan(
     )?;
     let mut global_heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(heap_limit + 1);
     let mut global_bytes = 0usize;
+    let mut pending = PendingDictHeads::new(pool);
 
     let mut total_granules_claimed = 0usize;
     let mut remaining_morsels = std::mem::take(&mut schedule.scheduled_morsels);
@@ -849,7 +896,10 @@ async fn execute_phase1_scan(
             remaining_owned_bytes,
             schedule.retained_file_handles_bytes,
             &mut schedule.sched_res,
-            (&mut global_heap, &mut global_bytes, &mut global_res),
+            (
+                (&mut global_heap, &mut global_bytes, &mut global_res),
+                &mut pending,
+            ),
         )
         .await?;
         total_granules_claimed = total_granules_claimed.saturating_add(1);
@@ -862,10 +912,19 @@ async fn execute_phase1_scan(
         schedule.retained_file_handles_bytes,
         target_partitions,
         &mut schedule.sched_res,
-        (&mut global_heap, &mut global_bytes, &mut global_res),
+        (
+            (&mut global_heap, &mut global_bytes, &mut global_res),
+            &mut pending,
+        ),
     )
     .await?;
     total_granules_claimed = total_granules_claimed.saturating_add(claimed_parallel);
+    // Every wave's heap has merged and every held segment is pruned against
+    // the final global boundary: resume the survivors once.
+    worker_ctx.drain_pending_dict_heads(
+        pending,
+        (&mut global_heap, &mut global_bytes, &mut global_res),
+    )?;
     drop(worker_ctx);
 
     record_phase1_completion_metrics(

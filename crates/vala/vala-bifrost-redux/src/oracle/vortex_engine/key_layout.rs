@@ -2011,7 +2011,28 @@ pub(crate) fn vortex_col_to_arrow_slice(
     target_type: &DataType,
     ctx: &mut vortex::array::ExecutionCtx,
 ) -> DataFusionResult<ArrayRef> {
-    let raw: ArrayRef = match col {
+    let raw = vortex_col_to_arrow_raw(col, ctx)?;
+    if raw.data_type() == target_type {
+        Ok(raw)
+    } else {
+        arrow::compute::cast(&raw, target_type)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}
+
+/// Converts one [`VortexColumn`] segment slice into Arrow in the array's
+/// preferred Arrow type, without casting. Callers that govern memory admit
+/// the decode with [`vortex_col_decode_payload_bound`] first and then charge
+/// any cast to their target type separately.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if slicing or Arrow conversion fails.
+pub(crate) fn vortex_col_to_arrow_raw(
+    col: &VortexColumn,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<ArrayRef> {
+    Ok(match col {
         VortexColumn::ArrowFallback { array, offset, len } => array.slice(*offset, *len),
         VortexColumn::OnPair { array, offset, len } => {
             let sliced = if *offset == 0 && *len == array.len() {
@@ -2100,15 +2121,113 @@ pub(crate) fn vortex_col_to_arrow_slice(
                     .map_err(|e| DataFusionError::External(Box::new(e)))?
             }
         }
-    };
-    if raw.data_type() == target_type {
-        Ok(raw)
-    } else {
-        arrow::compute::cast(&raw, target_type)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    })
+}
+
+/// Upper bound of the variable-length payload bytes that
+/// [`vortex_col_to_arrow_raw`] allocates for `col` beyond one 16-byte view
+/// slot plus validity per row, computed before anything is decoded.
+///
+/// An `OnPair` slice decodes into fresh buffers bounded by
+/// [`vortex_array_decode_payload_bound`]. Arrow fallback slices are
+/// zero-copy and constants adopt their scalar buffer, so they and every
+/// fixed-width primitive decode add no payload. Dictionary columns are
+/// rejected: their entries are judged once through the shared dictionary
+/// path. Reading an `OnPair` bound charges its staged lengths to
+/// `reservation` and leaves them charged, because decoding materializes them
+/// again; the caller resizes `reservation` to the decoded footprint after
+/// [`vortex_col_to_arrow_raw`] returns.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if `col` is dictionary-encoded, the pool
+/// refuses the staged lengths, or the `OnPair` bound cannot be read.
+pub(crate) fn vortex_col_decode_payload_bound(
+    col: &VortexColumn,
+    reservation: &datafusion::execution::memory_pool::MemoryReservation,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<usize> {
+    match col {
+        VortexColumn::OnPair { array, offset, len } => {
+            vortex_array_decode_payload_bound(array, *offset..*offset + *len, reservation, ctx)?
+                .ok_or_else(|| {
+                    DataFusionError::Internal("OnPair column without OnPair array".to_owned())
+                })
+        }
+        VortexColumn::Dict { .. } => Err(DataFusionError::Internal(
+            "dictionary column has no plain decode bound".to_owned(),
+        )),
+        _ => Ok(0),
     }
 }
 
+/// Exact decoded string payload of `rows` of an `OnPair` or FSST `array`,
+/// plus the decoder's trailing token padding, read from the stored
+/// `uncompressed_lengths` without decompressing; `None` for any other
+/// encoding. The lengths may themselves be compressed, so their primitive
+/// footprint (values plus validity) is charged to `reservation` before they
+/// execute. Compressed lengths decode whole physical chunks or pages around
+/// even a one-row slice, and their page boundaries are not exposed, so a
+/// compressed lengths child is additionally charged its whole canonical
+/// footprint; already canonical lengths slice zero-copy, and a slice of all
+/// rows decodes exactly once, so neither adds anything.
+/// `OnPair` and FSST canonicalization materialize those lengths
+/// again while building the payload and views, so the charge stays held on
+/// return; the caller releases it by resizing `reservation` to the decoded
+/// Arrow footprint once decoding finishes.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if the pool refuses the staged lengths,
+/// slicing or executing them fails, or a length is negative or overflows.
+pub(crate) fn vortex_array_decode_payload_bound(
+    array: &vortex::array::ArrayRef,
+    rows: std::ops::Range<usize>,
+    reservation: &datafusion::execution::memory_pool::MemoryReservation,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<Option<usize>> {
+    use vortex::array::dtype::DType;
+    use vortex::encodings::fsst::{FSST, FSSTArraySlotsExt as _};
+    use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
+    let lengths = if let Some(op) = array.as_opt::<OnPair>() {
+        op.uncompressed_lengths().clone()
+    } else if let Some(fsst) = array.as_opt::<FSST>() {
+        fsst.uncompressed_lengths().clone()
+    } else {
+        return Ok(None);
+    };
+    let width = match lengths.dtype() {
+        DType::Primitive(pt, _) => pt.byte_width(),
+        _ => size_of::<u64>(),
+    };
+    let canonical = |n: usize| n.saturating_mul(width).saturating_add(n.div_ceil(8));
+    let whole = rows.len() == lengths.len();
+    let physical = if whole
+        || lengths
+            .as_opt::<vortex::array::arrays::Primitive>()
+            .is_some()
+    {
+        0
+    } else {
+        canonical(lengths.len())
+    };
+    reservation.try_grow(canonical(rows.len()).saturating_add(physical))?;
+    lengths
+        .slice(rows)
+        .and_then(|l| l.execute::<vortex::array::arrays::PrimitiveArray>(ctx))
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+        .map(|l| crate::oracle::vortex_scan::sum_primitive_lengths(&l.as_view()))?
+        .map(|payload| Some(payload.saturating_add(vortex_onpair::MAX_TOKEN_SIZE)))
+        .ok_or_else(|| {
+            DataFusionError::Execution(
+                "string uncompressed lengths are negative or overflow".to_owned(),
+            )
+        })
+}
+
+/// Tests that slicing a Vortex key column to Arrow narrows run-end and
+/// dictionary encodings to the requested rows without executing the full
+/// column.
 #[cfg(test)]
 mod slice_tests {
     use arrow::array::{Int32Array, StringArray};
@@ -2170,5 +2289,99 @@ mod slice_tests {
         let got: Vec<&str> = (0..str_arr.len()).map(|i| str_arr.value(i)).collect();
         assert_eq!(got, vec!["b", "c", "a"]);
         let _ = Validity::NonNullable;
+    }
+
+    /// Bitpacks primitive `lengths` so slicing them decodes whole chunks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lengths` cannot be decoded or bitpacked.
+    fn bitpacked(
+        lengths: &vortex::array::ArrayRef,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> vortex::array::ArrayRef {
+        use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+        let prim = lengths
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .expect("lengths");
+        bitpack_encode(&prim, 6, None, ctx)
+            .expect("bitpack")
+            .into_array()
+    }
+
+    /// A two-row slice of `OnPair` and FSST strings whose uncompressed lengths
+    /// are bitpacked charges the lengths child's whole canonical decode before
+    /// executing it: a pool one byte short refuses with nothing reserved, and
+    /// an exact pool returns the slice's payload plus token padding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or a charge, refusal, or bound differs.
+    #[test]
+    fn decode_payload_bound_charges_compressed_length_pages() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        use vortex::encodings::fsst::{FSST, FSSTArrayExt as _, fsst_compress};
+        use vortex::encodings::fsst::{FSSTArraySlotsExt as _, fsst_train_compressor};
+        use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
+
+        let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
+        let strs: Vec<String> = (0..3000).map(|i| "ab".repeat(i % 20 + 1)).collect();
+        let vbv = VarBinViewArray::from_iter_str(strs.iter().map(String::as_str)).into_array();
+        let op = vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut ctx)
+            .expect("onpair");
+        let op = op.as_opt::<OnPair>().expect("onpair view");
+        let onpair = OnPair::try_new(
+            vbv.dtype().clone(),
+            op.dict_bytes_handle().clone(),
+            op.dict_offsets().clone(),
+            op.codes().clone(),
+            op.codes_offsets().clone(),
+            bitpacked(op.uncompressed_lengths(), &mut ctx),
+            Validity::NonNullable,
+        )
+        .expect("rebuild onpair");
+        let compressor = fsst_train_compressor(&vbv, &mut ctx).expect("train");
+        let fsst = fsst_compress(&vbv, &compressor, &mut ctx).expect("fsst");
+        let lengths = bitpacked(fsst.uncompressed_lengths(), &mut ctx);
+        let fsst = FSST::try_new_with_symbol_table(
+            vbv.dtype().clone(),
+            fsst.symbol_table(),
+            fsst.codes(),
+            lengths,
+            &mut ctx,
+        )
+        .expect("rebuild fsst");
+        let rows = 5..7;
+        let payload = strs[rows.clone()].iter().map(String::len).sum::<usize>();
+        for array in [onpair.into_array(), fsst.into_array()] {
+            let lengths = match array.as_opt::<OnPair>() {
+                Some(op) => op.uncompressed_lengths().clone(),
+                None => array
+                    .as_opt::<FSST>()
+                    .expect("fsst")
+                    .uncompressed_lengths()
+                    .clone(),
+            };
+            let vortex::dtype::DType::Primitive(ptype, _) = lengths.dtype() else {
+                panic!("primitive lengths");
+            };
+            let width = ptype.byte_width();
+            let charge = 2 * width + 1 + 3000 * width + 3000_usize.div_ceil(8);
+            let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge - 1));
+            let res = MemoryConsumer::new("tight").register(&tight);
+            let refused = vortex_array_decode_payload_bound(&array, rows.clone(), &res, &mut ctx);
+            assert!(matches!(
+                refused,
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            assert_eq!(tight.reserved(), 0);
+            let exact: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge));
+            let res = MemoryConsumer::new("exact").register(&exact);
+            let bound = vortex_array_decode_payload_bound(&array, rows.clone(), &res, &mut ctx);
+            let want = payload + vortex_onpair::MAX_TOKEN_SIZE;
+            assert_eq!(bound.expect("bound"), Some(want));
+            assert_eq!(exact.reserved(), charge);
+        }
     }
 }

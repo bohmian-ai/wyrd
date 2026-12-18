@@ -439,24 +439,32 @@ async fn assert_bounded_topk_admission_and_parity(
 ///   [`VortexTopKScanExec`] and stay on DataFusion's `SortExec`.
 /// - Multi-file Q24/Q26 WITH exact per-file sort-key bounds admit
 ///   [`VortexTopKScanExec`] and match DataFusion baseline.
-/// - Multi-file Q25 (`ORDER BY search_phrase LIMIT 2`, leading key `Utf8`)
-///   declines [`VortexTopKScanExec`] even when bounds exist.
+/// - Multi-file Q25 (`ORDER BY search_phrase LIMIT 2`, a key-only `Utf8`
+///   order) admits [`VortexTopKScanExec`] by its structural proof, with or
+///   without bounds, and matches DataFusion's baseline.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[tokio::test]
 async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
     let ctx = build_narrow_topk_vortex_ctx().await;
 
-    for (label, sql) in [
+    for (label, sql, expect_admitted) in [
         (
             "Q24_unbounded",
             "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time LIMIT 2",
+            false,
         ),
         (
             "Q26_unbounded",
             "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY event_time, search_phrase LIMIT 2",
+            false,
         ),
         (
             "Q25_unbounded",
             "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 2",
+            true,
         ),
     ] {
         let plan = strip_file_statistics(
@@ -468,9 +476,10 @@ async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
                 .expect("plan"),
         );
         let fused = fuse_vortex_plans(plan);
-        assert!(
-            !plan_contains_top_k(&fused),
-            "{label}: narrow Top-K without exact bounds must NOT admit VortexTopKScanExec"
+        assert_eq!(
+            plan_contains_top_k(&fused),
+            expect_admitted,
+            "{label}: unexpected VortexTopKScanExec admission without exact bounds"
         );
     }
 
@@ -489,7 +498,7 @@ async fn narrow_numeric_top_k_requires_exact_sort_key_bounds() {
         (
             "Q25",
             "SELECT search_phrase FROM t WHERE search_phrase <> '' ORDER BY search_phrase LIMIT 2",
-            false,
+            true,
         ),
     ] {
         assert_bounded_topk_admission_and_parity(&ctx, &file_bounds, case).await;

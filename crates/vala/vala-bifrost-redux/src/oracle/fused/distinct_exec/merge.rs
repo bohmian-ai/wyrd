@@ -14,23 +14,24 @@ use tokio_util::sync::CancellationToken;
 
 use crate::oracle::engine::RecordDesc;
 use crate::oracle::engine::block_store::BlockStore;
+use crate::oracle::engine::fold_record;
 use crate::oracle::engine::region::{
-    OWNER_HDR_BYTES, OWNER_TABLE_CAP_DEFAULT, OwnedOutput, OwnerPlan, OwnerRegion, RUN_DIR_OFF,
-    RegionLayout, ResultForm,
+    OWNER_TABLE_CAP_DEFAULT, OwnedOutput, OwnerPlan, OwnerRegion, RegionLayout, ResultForm,
 };
 use crate::oracle::engine::t1::{BlockSink, PARTITION_MIN_BITS, partition_bits};
 use crate::oracle::engine::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, check_cancel, unpack_u32_pair,
 };
-use crate::oracle::engine::{
-    fold_record, record_null_seen, record_valid, set_record_null_seen, set_record_valid,
-};
 use crate::oracle::fused::memory::{FusedReservation, abort_and_drain_join_set};
-use crate::oracle::memory::TrackedReservation;
+use crate::oracle::memory::{RegionDepot, TrackedReservation};
+
+mod final_emit;
+
+use final_emit::{emit_empty_final_batch, emit_final_distinct_batch};
 
 use super::ingest::WorkerIngestResult;
 use super::metrics::DistinctExecutionMetrics;
-use super::output::{emit_acc_output_batch, emit_partial_output_batch, visit_owned_output_records};
+use super::output::{emit_partial_output_batch, visit_owned_output_records};
 use super::plan::{DistinctEngineLayout, GroupRiderTable, TextPart};
 
 use crate::oracle::engine::key::{KeyHash, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
@@ -363,6 +364,59 @@ fn open_owner_fold_two_round<'a>(
     }
 }
 
+/// Owner-major partition directory shared by every owner task of one merge
+/// phase: one admitted allocation replaces a partition list per owner.
+struct OwnerPartitionDirectory {
+    /// Partitions grouped by owner (`p % owners`), ascending within an owner;
+    /// `starts[o]..starts[o + 1]` spans owner `o`'s partitions.
+    parts: Vec<u32>,
+    starts: Vec<usize>,
+    /// Charge for `parts` and `starts`, released after both drop.
+    _res: TrackedReservation,
+}
+
+impl OwnerPartitionDirectory {
+    /// Admits and builds the directory of `num_parts` partitions striped
+    /// across `owners` (at least one).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses the
+    /// directory, or [`DataFusionError::Plan`] if `num_parts` exceeds `u32`.
+    fn try_new(
+        num_parts: usize,
+        owners: usize,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> DataFusionResult<Arc<Self>> {
+        let owners = owners.max(1);
+        let mut res = TrackedReservation::new("DistinctOwnerPartitions", pool);
+        let n = u32::try_from(num_parts)
+            .map_err(|_| DataFusionError::Plan(format!("{num_parts} partitions exceed u32")))?;
+        let (mut parts, mut starts) = (Vec::new(), Vec::new());
+        res.reserve_list(&mut parts, num_parts)?;
+        res.reserve_list(&mut starts, owners + 1)?;
+        for owner in 0..owners {
+            starts.push(parts.len());
+            parts.extend((0..n).skip(owner).step_by(owners));
+        }
+        starts.push(parts.len());
+        Ok(Arc::new(Self {
+            parts,
+            starts,
+            _res: res,
+        }))
+    }
+
+    /// Returns owner `owner`'s partitions.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `owner` is not below the directory's owner count.
+    fn owner(&self, owner: usize) -> &[u32] {
+        &self.parts[self.starts[owner]..self.starts[owner + 1]]
+    }
+}
+
 /// Executes a two-round [`OwnerFold`] over `parts` with a bounded [`BlockStore`]
 /// Round-2 spill store and bounded retry when growing the region expands the
 /// region's result, table, or Round-2 capacity.
@@ -384,13 +438,13 @@ pub(crate) fn fold_two_round_with_retry(
     #[cfg(not(test))]
     let total_sub_retries = 0_u64;
     let mut total_region_growth_retries = 0_u64;
-    let schedule: Vec<PartitionEntry<'_>> = parts
-        .iter()
-        .map(|&p| PartitionEntry {
-            partition: p,
-            input,
-        })
-        .collect();
+    let mut schedule_res = TrackedReservation::new("DistinctTwoRoundSchedule", pool);
+    let mut schedule: Vec<PartitionEntry<'_>> = Vec::new();
+    schedule_res.reserve_list(&mut schedule, parts.len())?;
+    schedule.extend(parts.iter().map(|&p| PartitionEntry {
+        partition: p,
+        input,
+    }));
     let r2_parts = 1_usize << plan.pbits.clamp(3, 11);
     let acc_words = plan.fold.accumulator.words();
 
@@ -546,235 +600,6 @@ fn collect_worker_inputs(
     })
 }
 
-type CombinedGroupEntries<'a> = Vec<(Option<&'a [u64]>, Option<&'a [u64]>)>;
-
-fn count_and_collect_owned_records<'a>(
-    outputs: &'a [OwnedOutput],
-    form: ResultForm,
-    rw: usize,
-    dst: Option<&mut Vec<&'a [u64]>>,
-) -> usize {
-    let mut total = 0_usize;
-    let mut out_vec = dst;
-    for out in outputs {
-        let words = out.words();
-        if words.is_empty() {
-            continue;
-        }
-        let (len, _) = unpack_u32_pair(words[0]);
-        if len == 0 {
-            continue;
-        }
-        match form {
-            ResultForm::CountTopK { .. } => {
-                let start = OWNER_HDR_BYTES / 8;
-                let end = start + (len as usize) * rw;
-                total = total.saturating_add(len as usize);
-                if let Some(v) = out_vec.as_deref_mut() {
-                    v.extend(words[start..end].chunks_exact(rw));
-                }
-            }
-            ResultForm::Runs => {
-                let (_, num_runs) = unpack_u32_pair(words[1]);
-                for r in 0..num_runs as usize {
-                    let (off_bytes, count) = unpack_u32_pair(words[RUN_DIR_OFF / 8 + r]);
-                    if count == 0 {
-                        continue;
-                    }
-                    let start = (off_bytes as usize) / 8;
-                    let end = start + (count as usize) * rw;
-                    total = total.saturating_add(count as usize);
-                    if let Some(v) = out_vec.as_deref_mut() {
-                        v.extend(words[start..end].chunks_exact(rw));
-                    }
-                }
-            }
-            #[cfg(test)]
-            ResultForm::KeyTopK { .. } => unreachable!("distinct_exec never uses KeyTopK"),
-        }
-    }
-    total
-}
-
-/// Collects combined `(dist_acc_opt, rider_rec_opt)` entries preserving all
-/// DISTINCT groups and all rider-only groups (whose distinct args were all
-/// NULL), charging all temporary buffers against [`FusedReservation`] before allocating.
-fn build_combined_group_entries<'a>(
-    outputs: &'a [OwnedOutput],
-    form: ResultForm,
-    dist_rw: usize,
-    group_riders: &'a GroupRiderTable,
-    pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
-) -> DataFusionResult<(CombinedGroupEntries<'a>, FusedReservation)> {
-    let dist_count = count_and_collect_owned_records(outputs, form, dist_rw, None);
-    let gr_count = group_riders.occupied_count();
-    let max_entries = dist_count.saturating_add(gr_count);
-    let mut tmp_res = FusedReservation::new("DistinctCombinedMergeTmp", pool);
-    let dist_vec_bytes = dist_count.saturating_mul(std::mem::size_of::<&[u64]>());
-    let map_bytes = crate::oracle::engine::hashmap_backing_bytes::<(u64, u64), usize>(dist_count);
-    let entries_bytes = max_entries
-        .saturating_mul(std::mem::size_of::<(Option<&[u64]>, Option<&[u64]>)>())
-        .saturating_add(dist_count);
-    tmp_res.sync_exact(dist_vec_bytes + map_bytes + entries_bytes)?;
-
-    let mut entries = Vec::new();
-    entries
-        .try_reserve_exact(max_entries)
-        .map_err(|e| DataFusionError::ResourcesExhausted(format!("combined vec alloc: {e}")))?;
-    if dist_count == 0 {
-        for rider_rec in group_riders.iter_occupied() {
-            entries.push((None, Some(rider_rec)));
-        }
-        return Ok((entries, tmp_res));
-    }
-
-    let mut dist_records = Vec::new();
-    dist_records.try_reserve_exact(dist_count).map_err(|e| {
-        DataFusionError::ResourcesExhausted(format!("combined dist vec alloc: {e}"))
-    })?;
-    count_and_collect_owned_records(outputs, form, dist_rw, Some(&mut dist_records));
-
-    let mut dist_map = HashMap::new();
-    dist_map
-        .try_reserve(dist_count)
-        .map_err(|e| DataFusionError::ResourcesExhausted(format!("combined map alloc: {e}")))?;
-    for (idx, d) in dist_records.iter().enumerate() {
-        dist_map.insert((d[0], d[1] & 1), idx);
-    }
-    let mut matched = Vec::new();
-    matched
-        .try_reserve_exact(dist_count)
-        .map_err(|e| DataFusionError::ResourcesExhausted(format!("combined flags alloc: {e}")))?;
-    matched.resize(dist_count, false);
-    for (idx, rider_rec) in group_riders.iter_occupied().enumerate() {
-        if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
-            check_cancel(cancel)?;
-        }
-        if let Some(&d_idx) = dist_map.get(&(rider_rec[0], rider_rec[1])) {
-            matched[d_idx] = true;
-            entries.push((Some(dist_records[d_idx]), Some(rider_rec)));
-        } else {
-            entries.push((None, Some(rider_rec)));
-        }
-    }
-    for (idx, &d) in dist_records.iter().enumerate() {
-        if !matched[idx] {
-            entries.push((Some(d), None));
-        }
-    }
-    Ok((entries, tmp_res))
-}
-
-fn combine_separated_group_riders(
-    layout: &DistinctEngineLayout,
-    outputs: Vec<OwnedOutput>,
-    form: ResultForm,
-    group_riders: GroupRiderTable,
-    pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
-) -> DataFusionResult<(DistinctEngineLayout, Vec<OwnedOutput>, ResultForm)> {
-    let mut output_layout = DistinctEngineLayout::try_new(&layout.spec, layout.top_k, false)?;
-    output_layout.native_count_topk = None;
-    let dist_acc_desc = &layout.fold.accumulator;
-    let dist_distinct = layout
-        .fold
-        .distinct
-        .as_ref()
-        .ok_or_else(|| DataFusionError::Internal("missing distinct desc".to_owned()))?;
-    let (entries, tmp_res) = build_combined_group_entries(
-        &outputs,
-        form,
-        dist_acc_desc.words(),
-        &group_riders,
-        pool,
-        cancel,
-    )?;
-    let n = entries.len();
-    if n == 0 {
-        drop(entries);
-        drop(tmp_res);
-        drop(outputs);
-        drop(group_riders);
-        return Ok((output_layout, Vec::new(), ResultForm::Runs));
-    }
-
-    let out_acc_desc = &output_layout.fold.accumulator;
-    let out_rw = out_acc_desc.words();
-    let out_distinct = output_layout
-        .fold
-        .distinct
-        .as_ref()
-        .ok_or_else(|| DataFusionError::Internal("missing output distinct desc".to_owned()))?;
-    let rider_desc = group_riders.rider_desc();
-    let out_form = ResultForm::CountTopK {
-        k: n,
-        count_slot: 0,
-    };
-    let plan = output_layout.one_round_owner_plan(
-        out_acc_desc.clone(),
-        n,
-        Some(u64::try_from(n).unwrap_or(u64::MAX)),
-        0,
-        out_form,
-        1,
-    );
-    let bytes = plan.min_bytes()?;
-    let mut region = OwnerRegion::try_open(
-        TrackedReservation::new("DistinctCombinedAcc", pool),
-        bytes,
-        &plan,
-    )?;
-    let hdr_words = OWNER_HDR_BYTES / 8;
-    {
-        let result = region.split().result;
-        result[0] = u64::from(u32::try_from(n).unwrap_or(u32::MAX));
-        for (idx, &(dist_opt, rider_opt)) in entries.iter().enumerate() {
-            if idx.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                check_cancel(cancel)?;
-            }
-            let dst = &mut result[hdr_words + idx * out_rw..hdr_words + (idx + 1) * out_rw];
-            dst.fill(0);
-            let (g_word, g_flag) = match (dist_opt, rider_opt) {
-                (Some(d), _) => (d[0], d[1]),
-                (None, Some(r)) => (r[0], r[1]),
-                (None, None) => continue,
-            };
-            dst[0] = g_word;
-            dst[1] = g_flag;
-            dst[out_acc_desc.slots[0].offset] = 1;
-            set_record_valid(out_acc_desc, dst, 0);
-            for (d_idx, &dist_c_slot) in dist_distinct.count_slots.iter().enumerate() {
-                let out_c_slot = out_distinct.count_slots[d_idx];
-                dst[out_acc_desc.slots[out_c_slot].offset] = dist_opt.map_or(0, |dist_acc| {
-                    dist_acc[dist_acc_desc.slots[dist_c_slot].offset]
-                });
-                set_record_valid(out_acc_desc, dst, out_c_slot);
-            }
-            if let Some(rider_rec) = rider_opt {
-                if record_null_seen(rider_desc, rider_rec) {
-                    set_record_null_seen(out_acc_desc, dst);
-                }
-                for (j, rider) in output_layout.riders.iter().enumerate() {
-                    if record_valid(rider_desc, rider_rec, j) {
-                        let s = &rider_desc.slots[j];
-                        let d = &out_acc_desc.slots[rider.acc_slot_idx];
-                        dst[d.offset..d.offset + d.words]
-                            .copy_from_slice(&rider_rec[s.offset..s.offset + s.words]);
-                        set_record_valid(out_acc_desc, dst, rider.acc_slot_idx);
-                    }
-                }
-            }
-        }
-    }
-    drop(entries);
-    drop(tmp_res);
-    drop(outputs);
-    drop(group_riders);
-    let combined = region.into_output(hdr_words + n * out_rw)?;
-    Ok((output_layout, vec![combined], out_form))
-}
-
 /// Builds test-only [`MergeProbeStats`] from completed final merge telemetry.
 #[cfg(any(test, feature = "test-support"))]
 fn build_merge_probe_stats(
@@ -817,56 +642,52 @@ fn build_merge_shape(
     }
 }
 
-fn emit_final_distinct_batch(
+/// Emits the merge output for workers that produced no pair records.
+///
+/// Partial output always carries its list/accumulator state columns, even for
+/// an empty partition, so the Final consumer can merge it. Final output keeps
+/// occupied group riders (groups whose distinct arguments were all `NULL`) and
+/// otherwise emits the empty Final batch.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] when building the batch fails, its memory is
+/// refused, or the query is cancelled.
+fn emit_empty_merge_output(
     layout: &Arc<DistinctEngineLayout>,
-    outputs: Vec<OwnedOutput>,
-    form: ResultForm,
     group_riders: Option<GroupRiderTable>,
     text_parts: &[Vec<TextPart>],
+    partial_arg_reps: &HashMap<[u64; 2], u64>,
     pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
 ) -> DataFusionResult<(RecordBatch, FusedReservation)> {
-    if let Some(gr) = group_riders {
-        let (out_layout, combined_outputs, combined_form) =
-            combine_separated_group_riders(layout, outputs, form, gr, pool, cancel)?;
-        emit_acc_output_batch(
-            &out_layout,
-            combined_outputs,
-            combined_form,
+    if layout.spec.output_mode.is_partial() {
+        drop(group_riders);
+        return emit_partial_output_batch(
+            layout,
+            Vec::new(),
+            text_parts,
+            partial_arg_reps,
+            pool,
+            cancel,
+        );
+    }
+    if group_riders
+        .as_ref()
+        .is_some_and(|gr| gr.occupied_count() > 0)
+    {
+        return emit_final_distinct_batch(
+            layout,
+            Vec::new(),
+            ResultForm::Runs,
+            group_riders,
             text_parts,
             pool,
             cancel,
-        )
-    } else {
-        emit_acc_output_batch(layout, outputs, form, text_parts, pool, cancel)
+        );
     }
-}
-
-/// Emits an empty batch matching `layout.spec` (expanding separated group
-/// riders when `layout.group_rider_plan` is active).
-fn emit_empty_final_batch(
-    layout: &Arc<DistinctEngineLayout>,
-    text_parts: &[Vec<TextPart>],
-    pool: &Arc<dyn MemoryPool>,
-    cancel: &CancellationToken,
-) -> DataFusionResult<(RecordBatch, FusedReservation)> {
-    let out_layout = if layout.group_rider_plan.is_some() {
-        Arc::new(DistinctEngineLayout::try_new(
-            &layout.spec,
-            layout.top_k,
-            false,
-        )?)
-    } else {
-        Arc::clone(layout)
-    };
-    emit_acc_output_batch(
-        &out_layout,
-        Vec::new(),
-        out_layout.final_result_form(),
-        text_parts,
-        pool,
-        cancel,
-    )
+    drop(group_riders);
+    emit_empty_final_batch(layout, text_parts, pool, cancel)
 }
 
 /// Executes [`execute_engine_merge`] while optionally collecting test probe stats.
@@ -881,36 +702,28 @@ pub(crate) async fn execute_engine_merge_with_stats(
 ) -> DataFusionResult<(RecordBatch, FusedReservation, MergeProbeStats)> {
     check_cancel(&cancel)?;
     let pbits = workers.first().map_or(PARTITION_MIN_BITS, |w| w.pbits);
+    // `text_reservations` binds before `text_parts` so every exit, including
+    // `?` early returns, destroys the parts before releasing their charge.
     let CollectedWorkerInputs {
         stores,
         group_riders,
-        text_parts,
         text_reservations,
+        text_parts,
         partial_arg_reps,
         total_records,
     } = collect_worker_inputs(&layout, workers, metrics.as_deref())?;
 
     if total_records == 0 {
         drop(stores);
-        if !layout.spec.output_mode.is_partial()
-            && group_riders
-                .as_ref()
-                .is_some_and(|gr| gr.occupied_count() > 0)
-        {
-            let (batch, out_res) = emit_final_distinct_batch(
-                &layout,
-                Vec::new(),
-                ResultForm::Runs,
-                group_riders,
-                &text_parts,
-                &pool,
-                &cancel,
-            )?;
-            drop(text_reservations);
-            return Ok((batch, out_res, MergeProbeStats::default()));
-        }
-        drop((group_riders, text_reservations));
-        let (batch, out_res) = emit_empty_final_batch(&layout, &text_parts, &pool, &cancel)?;
+        let (batch, out_res) = emit_empty_merge_output(
+            &layout,
+            group_riders,
+            &text_parts,
+            &partial_arg_reps,
+            &pool,
+            &cancel,
+        )?;
+        drop((text_parts, text_reservations));
         return Ok((batch, out_res, MergeProbeStats::default()));
     }
 
@@ -935,7 +748,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
             &pool,
             &cancel,
         )?;
-        drop(text_reservations);
+        drop((text_parts, text_reservations));
         return Ok((batch, out_res, MergeProbeStats::default()));
     }
 
@@ -972,7 +785,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
         &pool,
         &cancel,
     )?;
-    drop(text_reservations);
+    drop((text_parts, text_reservations));
     #[cfg(any(test, feature = "test-support"))]
     let probe_stats = build_merge_probe_stats(unique_non_null_pairs, agg_stats, batch.num_rows());
     #[cfg(not(any(test, feature = "test-support")))]
@@ -1203,19 +1016,18 @@ async fn run_partial_dedup_owners(
         ResultForm::Runs,
         shape.owners,
     );
+    let dir = OwnerPartitionDirectory::try_new(shape.num_parts, shape.owners, pool)?;
     let mut join_set = tokio::task::JoinSet::new();
     for owner_id in 0..shape.owners {
-        let parts: Vec<u32> = (0..shape.num_parts)
-            .filter(|p| p % shape.owners == owner_id)
-            .map(|p| u32::try_from(p).unwrap_or(0))
-            .collect();
+        let dir_o = Arc::clone(&dir);
         let plan_o = plan.clone();
         let stores_o = Arc::clone(&stores);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         join_set.spawn_blocking(move || {
+            let parts = dir_o.owner(owner_id);
             let input = CombinedBlockStores { stores: &stores_o };
-            fold_one_round_batches(&plan_o, &input, &parts, &pool_o, &cancel_o)
+            fold_one_round_batches(&plan_o, &input, parts, &pool_o, &cancel_o)
         });
     }
     collect_owner_outputs(&mut join_set, cancel, metrics).await
@@ -1241,26 +1053,25 @@ async fn run_two_round_owners(
         shape.pbits,
         shape.owners,
     );
+    let dir = OwnerPartitionDirectory::try_new(shape.num_parts, shape.owners, pool)?;
     let mut join_set = tokio::task::JoinSet::new();
     for owner_id in 0..shape.owners {
-        let parts: Vec<u32> = (0..shape.num_parts)
-            .filter(|p| p % shape.owners == owner_id)
-            .map(|p| u32::try_from(p).unwrap_or(0))
-            .collect();
+        let dir_o = Arc::clone(&dir);
         let mut plan_o = plan.clone();
         let stores_o = Arc::clone(&stores);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         join_set.spawn_blocking(move || {
+            let parts = dir_o.owner(owner_id);
             let input = CombinedBlockStores { stores: &stores_o };
-            match fold_two_round_with_retry(plan_o.clone(), &input, &parts, &pool_o, &cancel_o) {
+            match fold_two_round_with_retry(plan_o.clone(), &input, parts, &pool_o, &cancel_o) {
                 Ok((out, stats)) => Ok((vec![out], stats)),
                 Err(DataFusionError::ResourcesExhausted(_))
                     if plan_o.fold.record.route_words < plan_o.fold.record.key_words =>
                 {
                     plan_o.fold.record.route_words = plan_o.fold.record.key_words;
                     let (out, stats) =
-                        fold_two_round_with_retry(plan_o, &input, &parts, &pool_o, &cancel_o)?;
+                        fold_two_round_with_retry(plan_o, &input, parts, &pool_o, &cancel_o)?;
                     Ok((vec![out], stats))
                 }
                 Err(err) => Err(err),
@@ -1708,18 +1519,17 @@ async fn run_global_single_distinct_scalar(
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<(RecordBatch, FusedReservation, MergeProbeStats)> {
     let stores = Arc::new(stores);
+    let dir = OwnerPartitionDirectory::try_new(shape.num_parts, shape.owners, pool)?;
     let mut join_set = tokio::task::JoinSet::new();
     for owner_id in 0..shape.owners {
-        let parts: Vec<u32> = (0..shape.num_parts)
-            .filter(|p| p % shape.owners == owner_id)
-            .map(|p| u32::try_from(p).unwrap_or(0))
-            .collect();
+        let dir_o = Arc::clone(&dir);
         let layout_o = Arc::clone(layout);
         let stores_o = Arc::clone(&stores);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         join_set.spawn_blocking(move || {
-            count_plain_distinct_owner(&layout_o, &stores_o, &parts, shape, &pool_o, &cancel_o)
+            let parts = dir_o.owner(owner_id);
+            count_plain_distinct_owner(&layout_o, &stores_o, parts, shape, &pool_o, &cancel_o)
         });
     }
 
@@ -1821,12 +1631,24 @@ impl PartitionInput for ShardedBlockStores<'_> {
 /// Reservation-backed flat-slab per-partition batcher avoiding 1-record
 /// `BlockStore` span fragmentation and per-push governor contention while
 /// admitting all retained slab capacity once under [`FusedReservation`].
+///
+/// The staging slab is checked out of the process [`RegionDepot`] without
+/// re-zeroing and parked back on drop, so successive resplits reuse faulted
+/// pages. Slab contents are unspecified: every record slot is written by
+/// [`Self::push`] before any flush reads it, and per-partition lengths start
+/// at zero for each batcher.
+///
+/// [`RegionDepot`]: crate::oracle::memory::RegionDepot
 pub(super) struct ResplitPartBatcher {
     data: Vec<u64>,
     lens: Vec<u16>,
     pair_rw: usize,
     batch_recs: usize,
     batch_words: usize,
+    /// Region depot `data` is checked out from and parked back into.
+    depot: Arc<RegionDepot>,
+    /// Charge for `data` and `lens`, declared last so it is released only
+    /// after both are freed.
     _res: FusedReservation,
 }
 
@@ -1837,74 +1659,104 @@ impl ResplitPartBatcher {
     const TARGET_SLAB_BYTES: usize = 4 << 20;
     const MAX_BATCH_RECS: usize = 64;
 
+    /// Opens a batcher staging up to [`Self::MAX_BATCH_RECS`] records of
+    /// `pair_rw` words for each of `num_parts` partitions, charging the
+    /// reused or freshly allocated slab plus its length table to `pool`
+    /// before use and halving the per-partition batch on refusal down to
+    /// unbuffered pass-through.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] for any pool failure other than
+    /// [`DataFusionError::ResourcesExhausted`], which only shrinks the batch.
     pub(super) fn try_new(
         num_parts: usize,
         pair_rw: usize,
         label: &str,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Self> {
+        Self::try_new_in(
+            num_parts,
+            pair_rw,
+            label,
+            pool,
+            RegionDepot::governing(pool),
+        )
+    }
+
+    /// [`Self::try_new`] checking out from and parking into `depot`.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::try_new`].
+    fn try_new_in(
+        num_parts: usize,
+        pair_rw: usize,
+        label: &str,
+        pool: &Arc<dyn MemoryPool>,
+        depot: Arc<RegionDepot>,
+    ) -> DataFusionResult<Self> {
         let mut res = FusedReservation::new(label, pool);
-        let word_bytes = size_of::<u64>();
-        let per_rec_bytes = num_parts.saturating_mul(pair_rw).saturating_mul(word_bytes);
         let lens_bytes = num_parts.saturating_mul(size_of::<u16>());
         let max_u16_recs = usize::from(u16::MAX) / pair_rw.max(1);
-        let mut batch_recs = if per_rec_bytes == 0 || num_parts == 0 {
+        let per_rec_words = num_parts.saturating_mul(pair_rw);
+        let mut batch_recs = if per_rec_words == 0 {
             0
         } else {
-            (Self::TARGET_SLAB_BYTES / per_rec_bytes)
+            (Self::TARGET_SLAB_BYTES / per_rec_words.saturating_mul(size_of::<u64>()))
                 .clamp(1, Self::MAX_BATCH_RECS)
                 .min(max_u16_recs)
         };
+        let mut data = Vec::new();
         while batch_recs > 0 {
-            let slab_bytes = batch_recs
-                .saturating_mul(per_rec_bytes)
-                .saturating_add(lens_bytes);
-            match res.sync_exact(slab_bytes) {
-                Ok(()) => break,
-                Err(DataFusionError::ResourcesExhausted(_)) => {
-                    batch_recs /= 2;
+            match depot
+                .try_take_initialized_u64_vec(batch_recs.saturating_mul(per_rec_words), &mut res)
+                .and_then(|buf| {
+                    let bytes = buf.capacity().saturating_mul(size_of::<u64>());
+                    match res.sync_exact(bytes.saturating_add(lens_bytes)) {
+                        Ok(()) => Ok(buf),
+                        Err(err) => {
+                            depot.put_initialized_u64_vec(buf);
+                            res.sync_exact(0)?;
+                            Err(err)
+                        }
+                    }
+                }) {
+                Ok(buf) => {
+                    data = buf;
+                    break;
                 }
+                Err(DataFusionError::ResourcesExhausted(_)) => batch_recs /= 2,
                 Err(err) => return Err(err),
             }
         }
-        if batch_recs == 0 {
-            res.sync_exact(0)?;
-            return Ok(Self {
-                data: Vec::new(),
-                lens: Vec::new(),
-                pair_rw,
-                batch_recs: 0,
-                batch_words: 0,
-                _res: res,
-            });
-        }
-        let batch_words = batch_recs.saturating_mul(pair_rw);
-        let total_words = num_parts.saturating_mul(batch_words);
-        let mut data = Vec::new();
-        data.try_reserve_exact(total_words).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("resplit batcher slab alloc failed: {e}"))
-        })?;
-        data.resize(total_words, 0);
-        let mut lens = Vec::new();
-        lens.try_reserve_exact(num_parts).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("resplit batcher lens alloc failed: {e}"))
-        })?;
-        lens.resize(num_parts, 0);
-        let actual_bytes = data
-            .capacity()
-            .saturating_mul(word_bytes)
-            .saturating_add(lens.capacity().saturating_mul(size_of::<u16>()));
-        res.sync_exact(actual_bytes)?;
+        let lens = if batch_recs == 0 {
+            Vec::new()
+        } else {
+            vec![0; num_parts]
+        };
         Ok(Self {
             data,
             lens,
             pair_rw,
             batch_recs,
-            batch_words,
+            batch_words: batch_recs.saturating_mul(pair_rw),
+            depot,
             _res: res,
         })
     }
 
+    /// Stages `pair` for partition `part`, flushing that partition's full
+    /// batch into `out` (or `pair` alone when unbuffered).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] when `out` cannot grow.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `part` is outside the batcher's partition count or `pair`
+    /// is not `pair_rw` words.
     pub(super) fn push(
         &mut self,
         part: u32,
@@ -1960,10 +1812,30 @@ impl ResplitPartBatcher {
     }
 }
 
+impl Drop for ResplitPartBatcher {
+    /// Parks the staging slab in its region depot for the next
+    /// resplit (or frees it when the depot declines it); field drop order
+    /// then frees `lens` before `res` releases the charge covering both, so
+    /// the pool never admits either allocation's bytes while it is live.
+    fn drop(&mut self) {
+        self.depot
+            .put_initialized_u64_vec(std::mem::take(&mut self.data));
+    }
+}
+
 /// Splits runtime-skewed group-routed worker [`BlockStore`]s across owners by
 /// worker store shard, deduplicating pairs per shard and repartitioning by full
 /// pair key so pair-routed Round 1 + Round 2 execute without collapsing onto 1
 /// thread and without double-counting pairs present in multiple stores.
+/// Each owner folds its shard on a blocking task and stages pairs through a
+/// [`ResplitPartBatcher`]; the first failure cancels `cancel` and aborts and
+/// drains the remaining owners before returning, so no partial store escapes.
+///
+/// # Errors
+///
+/// Propagates owner store and batcher admission, Round-1 fold, cancellation,
+/// and block-flush errors, and returns [`DataFusionError::Execution`] when an
+/// owner task fails to join.
 async fn resplit_skewed_group_stores(
     layout: Arc<DistinctEngineLayout>,
     stores: Arc<Vec<BlockStore>>,
@@ -1982,17 +1854,17 @@ async fn resplit_skewed_group_stores(
         ResultForm::Runs,
         shape.owners,
     );
+    let dir = OwnerPartitionDirectory::try_new(shape.num_parts, 1, pool)?;
     let mut join_set = tokio::task::JoinSet::new();
     for owner_id in 0..shape.owners {
-        let parts: Vec<u32> = (0..shape.num_parts)
-            .map(|p| u32::try_from(p).unwrap_or(0))
-            .collect();
+        let dir_o = Arc::clone(&dir);
         let layout_o = Arc::clone(&layout);
         let plan_o = r1_plan.clone();
         let stores_o = Arc::clone(&stores);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         join_set.spawn_blocking(move || {
+            let parts = dir_o.owner(0);
             let input = ShardedBlockStores {
                 stores: &stores_o,
                 owner_id,
@@ -2017,7 +1889,7 @@ async fn resplit_skewed_group_stores(
                 "DistinctSkewResplitOwner",
                 &plan_o,
                 &input,
-                &parts,
+                parts,
                 &pool_o,
                 &cancel_o,
                 |r1_out| {
@@ -2080,23 +1952,22 @@ async fn run_r1_pair_dedup_and_convert_stage(
     metrics: Option<&DistinctExecutionMetrics>,
 ) -> DataFusionResult<Vec<BlockStore>> {
     let (r2_pbits, r2_num_parts) = r2_target;
+    let dir = OwnerPartitionDirectory::try_new(shape.num_parts, shape.owners, pool)?;
     let mut r1_set = tokio::task::JoinSet::new();
     for owner_id in 0..shape.owners {
-        let parts: Vec<u32> = (0..shape.num_parts)
-            .filter(|p| p % shape.owners == owner_id)
-            .map(|p| u32::try_from(p).unwrap_or(0))
-            .collect();
+        let dir_o = Arc::clone(&dir);
         let layout_o = Arc::clone(layout);
         let stores_o = Arc::clone(&stores);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         r1_set.spawn_blocking(move || {
+            let parts = dir_o.owner(owner_id);
             let input = CombinedBlockStores { stores: &stores_o };
             super::r1_convert::fold_and_convert_owner_r1(
                 &layout_o,
                 (shape.pbits, shape.owners),
                 &input,
-                &parts,
+                parts,
                 (r2_pbits, r2_num_parts),
                 &pool_o,
                 &cancel_o,
@@ -2153,6 +2024,16 @@ async fn run_parallel_pair_routed_two_stage(
         )
         .max(PARTITION_MIN_BITS)
     };
+    // Fit the common Round-2 geometry once before dispatch so every owner
+    // routes by the same bits and admits multi-record openings under them.
+    let r2_pbits = super::r1_convert::r2_accumulator_phase(
+        &layout,
+        r2_pbits,
+        shape.est_groups,
+        shape.owners,
+        pool,
+    )
+    .common_pbits;
     let r2_num_parts = 1_usize << r2_pbits;
     let r2_stores = run_r1_pair_dedup_and_convert_stage(
         &layout,
@@ -2190,19 +2071,18 @@ async fn run_parallel_pair_routed_two_stage(
         r2_owners,
     );
 
+    let r2_dir = OwnerPartitionDirectory::try_new(r2_num_parts, r2_owners, pool)?;
     let mut r2_set = tokio::task::JoinSet::new();
     for owner_id in 0..r2_owners {
-        let parts: Vec<u32> = (0..r2_num_parts)
-            .filter(|p| p % r2_owners == owner_id)
-            .map(|p| u32::try_from(p).unwrap_or(0))
-            .collect();
+        let dir_o = Arc::clone(&r2_dir);
         let plan_o = r2_plan.clone();
         let stores_o = Arc::clone(&r2_stores);
         let pool_o = Arc::clone(pool);
         let cancel_o = cancel.clone();
         r2_set.spawn_blocking(move || {
+            let parts = dir_o.owner(owner_id);
             let input = CombinedBlockStores { stores: &stores_o };
-            fold_one_round_batches(&plan_o, &input, &parts, &pool_o, &cancel_o)
+            fold_one_round_batches(&plan_o, &input, parts, &pool_o, &cancel_o)
         });
     }
     let (outs, stats) = collect_owner_outputs(&mut r2_set, cancel, metrics).await?;
@@ -2302,164 +2182,4 @@ async fn collect_owner_outputs(
 }
 
 #[cfg(test)]
-mod c3_tests {
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-
-    use super::*;
-    use crate::oracle::engine::t1::BlockSink;
-    use crate::oracle::fused::distinct_exec::spec::{
-        DistinctColSpec, DistinctValKind, FusedDistinctSpec,
-    };
-    use crate::oracle::fused::spec::AggregateOutputMode;
-
-    #[test]
-    fn compact_int_plain_distinct_owner_handles_zero_nulls_and_multi_partitions() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
-        let spec = FusedDistinctSpec {
-            group_cols: Vec::new(),
-            distincts: vec![DistinctColSpec {
-                col_idx: 0,
-                val_kind: DistinctValKind::I64,
-                data_type: arrow::datatypes::DataType::Int64,
-            }],
-            riders: Vec::new(),
-            output_mode: AggregateOutputMode::Single,
-        };
-        let layout = DistinctEngineLayout::try_new(&spec, None, false).expect("layout");
-        let mut store = BlockStore::new(4, 3, TrackedReservation::new("bs", &pool)).expect("bs");
-        // Partition 0: 0, 0 (dup), -7, NULL ([0, 1, 1]) -> 2 distinct non-null
-        store
-            .flush_block(
-                0,
-                &[0, 0, 1, 0, 0, 1, (-7_i64).cast_unsigned(), 0, 1, 0, 1, 1],
-                4,
-            )
-            .expect("p0");
-        // Partition 2: 0 (must not leak from p0!), 42 -> 2 distinct non-null
-        store
-            .flush_block(2, &[0, 0, 1, 42, 0, 1, 42, 0, 1], 3)
-            .expect("p2");
-        let shape = MergeShape {
-            pbits: 2,
-            num_parts: 4,
-            owners: 1,
-            est_groups: 16,
-            total_rows: 7,
-        };
-        let cancel = CancellationToken::new();
-        let (cnt, stats) =
-            count_plain_distinct_owner(&layout, &[store], &[0, 1, 2, 3], shape, &pool, &cancel)
-                .expect("count");
-        assert_eq!(cnt, 4);
-        assert_eq!(stats.groups_folded, 4);
-        assert_eq!(stats.scratch_reuses, 3);
-    }
-
-    #[test]
-    fn resplit_part_batcher_respects_tight_pool_and_releases_to_zero() {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 << 10));
-        let mut store = BlockStore::new(16, 4, TrackedReservation::new("rbs", &pool)).expect("bs");
-        let mut batcher =
-            ResplitPartBatcher::try_new(16, 4, "batcher_tight", &pool).expect("batcher");
-        for i in 0..4_000_u64 {
-            let part = u32::try_from(i % 16).unwrap_or(0);
-            batcher
-                .push(part, &[i, i + 1, 0, 1], &mut store)
-                .expect("push");
-            assert!(pool.reserved() <= (512 << 10));
-        }
-        batcher
-            .flush_all(&mut store, &CancellationToken::new())
-            .expect("flush");
-        drop(batcher);
-        assert_eq!(store.total_records(), 4_000);
-        drop(store);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    #[test]
-    fn resplit_part_batcher_backs_off_under_tight_pool_and_releases_to_zero() {
-        let cap = 128 << 10;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
-        let mut store = BlockStore::new(4, 4, TrackedReservation::new("rbs_t", &pool)).expect("bs");
-        store.flush_block(0, &[1, 2, 0, 1], 1).expect("warm_0");
-        store.flush_block(1, &[1, 2, 0, 1], 1).expect("warm_1");
-        store.flush_block(2, &[1, 2, 0, 1], 1).expect("warm_2");
-        let mut hold = TrackedReservation::new("filler", &pool);
-        hold.sync_exact(cap - pool.reserved() - 512).expect("hold");
-        let before = pool.reserved();
-        let mut batcher =
-            ResplitPartBatcher::try_new(4, 4, "batcher_backoff", &pool).expect("batcher");
-        assert!(batcher.batch_recs < ResplitPartBatcher::MAX_BATCH_RECS);
-        let expected_bytes = batcher
-            .data
-            .capacity()
-            .saturating_mul(size_of::<u64>())
-            .saturating_add(batcher.lens.capacity().saturating_mul(size_of::<u16>()));
-        assert_eq!(pool.reserved() - before, expected_bytes);
-        batcher.push(1, &[1, 2, 0, 1], &mut store).expect("p1_a");
-        batcher.push(2, &[3, 4, 0, 1], &mut store).expect("p2_a");
-        batcher.push(1, &[5, 6, 0, 1], &mut store).expect("p1_b");
-        batcher.push(1, &[7, 8, 0, 1], &mut store).expect("p1_c");
-        drop(hold);
-        batcher
-            .flush_all(&mut store, &CancellationToken::new())
-            .expect("flush");
-        drop(batcher);
-        assert_eq!(store.total_records(), 7);
-        drop(store);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// Verifies the owner-load skew gate keeps evenly spread and moderately
-    /// skewed group partitions colocated and re-splits only one dominant
-    /// partition or an oversized partition whose own owner exceeds twice the
-    /// mean owner load.
-    #[test]
-    fn group_partition_skew_tracks_owner_load_not_partition_mean() {
-        let even = vec![4_096_usize; 256];
-        assert!(!group_partitions_skewed(&even, 16, 32_768));
-
-        let mut moderate = even.clone();
-        moderate[7] = 40_000;
-        assert!(!group_partitions_skewed(&moderate, 16, 32_768));
-
-        let mut dominant = vec![100_usize; 64];
-        dominant[3] = 20_000;
-        assert!(group_partitions_skewed(&dominant, 4, 32_768));
-
-        let mut hot_owner = vec![4_500_usize; 8];
-        hot_owner[1] = 26_000;
-        assert!(group_partitions_skewed(&hot_owner, 4, 8_192));
-        assert!(!group_partitions_skewed(&hot_owner, 1, 8_192));
-        assert!(group_partitions_skewed(&[8_192, 8_192], 2, 32_768));
-    }
-
-    /// Verifies the gate correlates each oversized partition with its own
-    /// owner: independent partition and owner maxima on different owners stay
-    /// colocated, and the strict table-capacity and twice-mean owner-load
-    /// boundaries each flip the decision by one record.
-    #[test]
-    fn group_partition_skew_correlates_oversized_partition_with_its_owner() {
-        // Owner 0 holds four table-sized partitions (32,000); owner 1 holds the
-        // only oversized partition (9,000) at below-mean load.
-        let mut split = vec![0_usize; 13];
-        split[1] = 9_000;
-        for p in [0, 4, 8, 12] {
-            split[p] = 8_000;
-        }
-        assert!(!group_partitions_skewed(&split, 4, 8_192));
-
-        // Owner 0 = parts 0 and 4; 2 * owner load vs total meets at a = 3,000.
-        let with_owner_peer = |a: usize| {
-            let mut v = vec![2_000_usize; 8];
-            v[0] = 9_000;
-            v[4] = a;
-            v
-        };
-        assert!(!group_partitions_skewed(&with_owner_peer(3_000), 4, 8_192));
-        assert!(group_partitions_skewed(&with_owner_peer(3_001), 4, 8_192));
-        assert!(group_partitions_skewed(&with_owner_peer(3_001), 4, 8_999));
-        assert!(!group_partitions_skewed(&with_owner_peer(3_001), 4, 9_000));
-    }
-}
+mod c3_tests;

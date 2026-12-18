@@ -16,10 +16,11 @@ use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricB
 use futures_util::StreamExt;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use vortex::array::arrays::dict::DictArraySlotsExt as _;
 use vortex::array::arrays::runend::RunEndArraySlotsExt as _;
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Constant, PrimitiveArray, RunEnd, Slice};
+use vortex::array::arrays::{Constant, Dict, DictArray, Filter, PrimitiveArray, RunEnd, Slice};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
@@ -35,14 +36,17 @@ use crate::oracle::engine::t1::{PARTITION_MIN_BITS, T1, T1PhasePlan, T1Plan, T1S
 use crate::oracle::fused::distinct_exec::ingest::peel_single_field_span;
 use crate::oracle::fused::distinct_exec::plan::{TextPart, WorkerTextRegistry};
 use crate::oracle::fused::memory::{FusedReservation, abort_and_drain_join_set};
-use crate::oracle::memory::{TrackedReservation, oracle_region_depot};
+use crate::oracle::memory::{RegionDepot, TrackedReservation};
 use crate::oracle::profile::work_diagnostics_enabled;
-use crate::oracle::vortex_engine::agg_state::AggKind;
 use crate::oracle::vortex_engine::dict_eval::{
-    DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
+    DictEvalCache, DictEvalCtx, DictValueLane, SharedDictEvalRegistry, admit_lane_validity,
+    canonical_primitive_bytes, materialize_computed_cols,
 };
 use crate::oracle::vortex_engine::ingest::create_worker_execution_session;
-use crate::oracle::vortex_engine::key_layout::{KeyLayout, vortex_col_to_arrow_slice};
+use crate::oracle::vortex_engine::key_layout::{
+    KeyLayout, vortex_array_decode_payload_bound, vortex_col_decode_payload_bound,
+    vortex_col_to_arrow_raw,
+};
 use crate::oracle::vortex_engine::morsel::{
     Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
 };
@@ -60,20 +64,40 @@ use crate::oracle::vortex_scan::prepared_lanes::dict::{
     PreparedDictLane, open_prepared_dict_lane_and_part,
 };
 use crate::oracle::vortex_scan::prepared_lanes::{
-    PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS,
+    PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS, df_vortex_err,
 };
 use crate::oracle::vortex_scan::{LiveScanRangeOpener, PreparedDecodeLane};
 
-use super::EngineAggPlan;
 use super::tile_ingest::{
     CarryKey, DenseTileBuf, TileCol, TileIngestBuffers, TileSink, decode_run_end_tile,
     push_decoded_tile_fast,
 };
-#[cfg(test)]
-use super::tile_ingest::{extract_f64_value, extract_numeric_slot_bits};
+use super::{EngineAggPlan, arrow_type_for_proj_col};
 
 /// Minimum `T1` allocation accepted during OOM backoff (`32 KiB`).
 const MIN_T1_STORAGE_BYTES: usize = 32 * 1024;
+
+/// Largest initial `T1` storage an unfiltered worker opens (`1.5 MiB` for
+/// records wider than 48 bytes, else `1 MiB`): its table and partition chains
+/// stay within the core's cache working set.
+const fn t1_open_cap_bytes(rec_bytes: usize) -> usize {
+    if rec_bytes > 48 { 1536 << 10 } else { 1 << 20 }
+}
+
+/// Smallest `T1` storage a worker of `spec` opens, before or after pool
+/// backoff: [`MIN_T1_STORAGE_BYTES`] for a keyless aggregate, `128 KiB` when a
+/// pushed predicate admits a short first batch, else `512 KiB`. The phase's
+/// partition bits are fitted to this floor so every opening keeps
+/// multi-record partition blocks.
+fn t1_open_floor_bytes(spec: &VortexAggregateSpec) -> usize {
+    if matches!(spec.layout, KeyLayout::Empty) {
+        MIN_T1_STORAGE_BYTES
+    } else if spec.vortex_source.predicate().is_some() {
+        128 << 10
+    } else {
+        512 << 10
+    }
+}
 
 /// Maximum rows coalesced into one contiguous scan claim for eligible
 /// aggregate work (matching `VORTEX_EXECUTION_BATCH_ROWS`).
@@ -100,6 +124,14 @@ pub(crate) struct EngineIngestOutput {
     pub(crate) _reservations: Vec<FusedReservation>,
 }
 
+/// Per-execution count of tiles gathered through dictionary value lanes
+/// ([`SpanCol::DictValues`]), one per lane per tile.
+pub(super) const DICT_VALUE_GATHERS_METRIC: &str = "vortex_engine_dict_value_gathers";
+
+/// Per-execution count of projected span columns skipped unread
+/// ([`SpanCol::Unread`]) because only computed columns consume them.
+pub(super) const UNREAD_SPAN_COLS_METRIC: &str = "vortex_engine_unread_span_cols";
+
 /// Metrics updated by Phase-1 ingest workers matching legacy `IngestMetrics`.
 #[derive(Clone)]
 struct EngineIngestMetrics {
@@ -111,6 +143,8 @@ struct EngineIngestMetrics {
     dict_slices: Count,
     full_string_fallback_rows: Count,
     generic_decode_spans: Count,
+    dict_value_gathers: Count,
+    unread_span_cols: Count,
     run_end_cache_hits: Option<Count>,
     run_end_decodes: Option<Count>,
     ingest_ns: Option<Count>,
@@ -129,6 +163,8 @@ impl EngineIngestMetrics {
                 .counter(FULL_STRING_FALLBACK_ROWS_METRIC, 0),
             generic_decode_spans: MetricBuilder::new(metrics)
                 .counter(GENERIC_DECODE_SPANS_METRIC, 0),
+            dict_value_gathers: MetricBuilder::new(metrics).counter(DICT_VALUE_GATHERS_METRIC, 0),
+            unread_span_cols: MetricBuilder::new(metrics).counter(UNREAD_SPAN_COLS_METRIC, 0),
             run_end_cache_hits: diag_timings.then(|| {
                 MetricBuilder::new(metrics).counter("vortex_engine_run_end_cache_hits", 0)
             }),
@@ -151,6 +187,8 @@ struct WorkerOutput {
     dict_slices: usize,
     fallback_rows: usize,
     arrow_fallback_spans: usize,
+    dict_value_gathers: usize,
+    unread_span_cols: usize,
     run_end_cache_hits: usize,
     run_end_decodes: usize,
     files_opened: usize,
@@ -250,29 +288,55 @@ impl WorkerRunEndCache {
 
 /// Prepared column source for one Vortex leaf span (`<= leaf_len` rows).
 enum SpanCol {
+    /// Prepared primitive or FastLanes-packed lane decoded tile by tile.
     Primitive(PreparedPrimitiveAny),
+    /// Decoded run-end ends and values, with the span's offset into the runs.
     RunEnd {
         ends: PrimitiveArray,
         values: PrimitiveArray,
         values_validity: Mask,
         offset: usize,
     },
-    Constant {
-        scalar: Scalar,
-    },
+    /// One scalar repeated over every span row.
+    Constant { scalar: Scalar },
+    /// String/binary key dictionary codes with their registered text part.
     DictCodes {
         lane: PreparedDictLane,
         part_id: u32,
     },
+    /// Primitive dictionary whose entries are gathered through prepared codes.
+    DictValues(DictValueLane),
+    /// Generic Arrow array (the materializing fallback).
     Arrow(ArrayRef),
+    /// Projected column no tile consumer reads (a source column used only by
+    /// completed computed columns); keeps projection indices without decoding.
+    Unread,
 }
 
 /// Executes Phase-1 parallel scan ingest once for `spec` onto `T1` + `BlockStore`.
 ///
+/// Spawns one worker task per scan lane; each claims morsels, opens its `T1`
+/// lazily on its first non-empty batch, and returns its spilled store and
+/// text parts. The result is all-or-nothing: partial progress lives only in
+/// worker-owned stores and reservations, never in the returned output, so a
+/// failed or cancelled run publishes nothing.
+///
+/// Cancellation is cooperative. `cancel` (or the first worker failure, which
+/// cancels it) stops workers at their next batch, segment, or tile-group
+/// check and wakes workers awaiting a shared dictionary evaluation; the
+/// remaining workers are then aborted and drained, so every worker's storage
+/// and reservations are released before this returns. Dropping the returned
+/// future aborts the workers the same way. If `aborted` is set by the time
+/// the workers finish, the run fails instead of publishing their output.
+///
+/// A run is not resumable: retry by calling again, which rescans `spec`'s
+/// files from the start with fresh workers and reservations. A refused memory
+/// admission leaves the pool exactly as before the call.
+///
 /// # Errors
 ///
-/// Returns [`DataFusionError`] on scan, decoding, cancellation, or memory
-/// admission failure.
+/// Returns [`DataFusionError`] on scan, decoding, cancellation, abort, worker
+/// join, or memory admission failure; the first failing worker's error wins.
 pub(crate) async fn run_engine_ingest(
     spec: &Arc<VortexAggregateSpec>,
     plan: &Arc<EngineAggPlan>,
@@ -328,7 +392,7 @@ pub(crate) async fn run_engine_ingest(
     } else {
         (est_rows / 4).max(16)
     };
-    let phase_plan = T1Plan::plan_phase(
+    let mut phase_plan = T1Plan::plan_phase(
         &plan.record,
         est_rows,
         est_groups,
@@ -336,8 +400,14 @@ pub(crate) async fn run_engine_ingest(
         per_worker_grant,
         detect_host_machine_facts(),
     )?;
+    phase_plan.fit_backoff_floor(&plan.record, t1_open_floor_bytes(spec));
     let num_parts = 1_usize << phase_plan.common_pbits;
-    let shared_eval = Arc::new(SharedDictEvalRegistry::new(&pool));
+    let shared_eval = Arc::new(
+        SharedDictEvalRegistry::new(&pool)
+            .with_cancellation(cancel.clone())
+            .with_async_waiters()
+            .with_full_string_fallback_rows(ingest_metrics.full_string_fallback_rows.clone()),
+    );
     let object_store = context
         .runtime_env()
         .object_store(&spec.file_scan_config.object_store_url)?;
@@ -378,6 +448,24 @@ pub(crate) async fn run_engine_ingest(
         &ingest_metrics,
         start,
     ))
+}
+
+/// Rounds `bytes` down to a whole number of depot regions
+/// ([`crate::oracle::memory::REGION_MIN`]), never below one region.
+///
+/// Worker `T1` openings are charged at
+/// [`crate::oracle::memory::RegionDepot::region_bytes`], which rounds up to
+/// whole regions. Capping phase storage at a region multiple keeps every
+/// opening's charge inside the worker's half-grant, so all workers opening at
+/// once never exceed the phase allowance.
+#[cfg(test)]
+const fn region_floor_bytes(bytes: usize) -> usize {
+    use crate::oracle::memory::REGION_MIN;
+    if bytes < REGION_MIN {
+        REGION_MIN
+    } else {
+        bytes / REGION_MIN * REGION_MIN
+    }
 }
 
 /// Estimates row count from attached [`VortexAccessPlan`] bounds or file
@@ -455,6 +543,8 @@ fn finalize_ingest_outputs(
         metrics.dict_slices.add(w.dict_slices);
         metrics.full_string_fallback_rows.add(w.fallback_rows);
         metrics.generic_decode_spans.add(w.arrow_fallback_spans);
+        metrics.dict_value_gathers.add(w.dict_value_gathers);
+        metrics.unread_span_cols.add(w.unread_span_cols);
         if let Some(counter) = &metrics.run_end_cache_hits {
             counter.add(w.run_end_cache_hits);
         }
@@ -493,20 +583,24 @@ struct WorkerLaunchCtx {
     shared_eval: Arc<SharedDictEvalRegistry>,
 }
 
-/// Guarded `T1` backing storage that returns its buffer to
-/// [`oracle_region_depot`] after releasing its reservation on drop.
+/// Guarded `T1` backing storage that parks its buffer in the query pool's
+/// governed [`RegionDepot`] on drop.
+///
+/// The buffer is parked first and `res` releases afterwards, so the query
+/// charge covers the backing until the depot owns it.
 struct T1StorageGuard {
-    res: TrackedReservation,
     buf: Vec<u64>,
+    res: TrackedReservation,
+    region: Arc<RegionDepot>,
 }
 
 impl Drop for T1StorageGuard {
     fn drop(&mut self) {
         if !self.buf.is_empty() {
-            let buf = std::mem::take(&mut self.buf);
-            let _ = self.res.sync_exact(0);
-            oracle_region_depot().put_initialized_u64_vec(buf);
+            self.region
+                .put_initialized_u64_vec(std::mem::take(&mut self.buf));
         }
+        let _ = self.res.sync_exact(0);
     }
 }
 
@@ -633,33 +727,59 @@ impl WorkerLaunchCtx {
             prepared_lanes: (0..self.spec.needed_scan_cols.len())
                 .map(|_| PreparedDecodeLane::new())
                 .collect(),
-            text_res: FusedReservation::new("VortexAggregateExec[text]", &self.pool),
+            window_res: FusedReservation::new("VortexAggregateExec[span_window]", &self.pool),
             col_storages: (0..col_count).map(|_| None).collect(),
             bufs: TileIngestBuffers {
                 dict_cache: DictValuesCache::new(&self.pool),
                 text_reg: WorkerTextRegistry::new(u32::try_from(self.worker_idx).unwrap_or(0)),
+                text_res: FusedReservation::new("VortexAggregateExec[text]", &self.pool),
                 carry_rec: Vec::new(),
                 carry_key: CarryKey::default(),
                 carry_open: false,
                 scratch_fixed: Vec::new(),
                 scratch_valid: Vec::new(),
+                agg_ops: Vec::new(),
                 hashes: 0,
                 fallback_rows: 0,
                 short_runs: false,
             },
+            tile_cols: Vec::new(),
+            scratch_res: FusedReservation::new("VortexAggregateExec[tile_scratch]", &self.pool),
             rows: 0,
             segments: 0,
             dict_slices: 0,
             arrow_fallback_spans: 0,
+            dict_value_gathers: 0,
+            unread_span_cols: 0,
             run_end_cache_hits: 0,
             run_end_decodes: 0,
         };
         (pco_scratch_res, worker_ctx, worker)
     }
 
-    /// Lazily allocates `T1`, `BlockStore`, and `carry_rec` upon first non-empty batch,
-    /// sizing initial `T1` storage to first-batch demand instead of eagerly zero-filling
-    /// the full `worker_storage_bytes` ceiling while preserving `t1_plan` partition bits.
+    /// Lazily allocates `T1`, `BlockStore`, and the worker's tile scratch
+    /// ([`EngineWorkerState::admit_tile_scratch`]) upon first non-empty batch,
+    /// preserving `t1_plan` partition bits.
+    ///
+    /// Initial `T1` storage follows first-batch demand, at most
+    /// [`t1_open_cap_bytes`] and never past `worker_storage_bytes`, so every
+    /// worker touches a cache-sized working set. The phase's partition bits
+    /// were fitted to [`t1_open_floor_bytes`] (raised for wide records) by
+    /// [`T1PhasePlan::fit_open_bytes`]; a refused charge halves the opening
+    /// but never below [`T1PhasePlan::min_open_bytes`], and every candidate,
+    /// initial or backoff, passes through [`T1PhasePlan::admit_open_bytes`],
+    /// so every worker keeps the phase's partition routing with multi-record
+    /// blocks even where a hash-table doubling shrinks the block pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// even [`T1PhasePlan::min_open_bytes`] (nothing stays charged, so a
+    /// later attempt may succeed) or when no opening within the phase's
+    /// worker storage gives multi-record blocks
+    /// ([`T1PhasePlan::admit_open_bytes`] returns `None`), or when the pool
+    /// refuses the tile scratch, and propagates allocation, `T1` open, and
+    /// `BlockStore` construction errors. A refusal releases every charge.
     fn open_t1_runtime(
         &self,
         first_batch_rows: usize,
@@ -670,30 +790,34 @@ impl WorkerLaunchCtx {
         let target = if matches!(self.spec.layout, KeyLayout::Empty) {
             MIN_T1_STORAGE_BYTES
         } else if self.spec.vortex_source.predicate().is_some() && first_batch_rows <= 4_096 {
-            est_first_batch.clamp(128 << 10, 1 << 20)
+            est_first_batch.clamp(t1_open_floor_bytes(&self.spec), 1 << 20)
         } else {
-            let initial_cap = if rec_bytes > 48 { 1536 << 10 } else { 1 << 20 };
-            est_first_batch.clamp(512 << 10, initial_cap)
+            est_first_batch.clamp(512 << 10, t1_open_cap_bytes(rec_bytes))
         };
-        let mut t1_bytes = self
-            .phase_plan
-            .worker_storage_bytes
-            .min(target)
-            .max(MIN_T1_STORAGE_BYTES);
-        t1_bytes = (t1_bytes / 8 * 8).max(MIN_T1_STORAGE_BYTES);
+        let floor = self.phase_plan.min_open_bytes.max(MIN_T1_STORAGE_BYTES);
+        let admit = |bytes: usize| {
+            self.phase_plan
+                .admit_open_bytes(&self.plan.record, bytes.max(floor))
+                .ok_or_else(|| {
+                    DataFusionError::ResourcesExhausted(format!(
+                        "no T1 opening of {floor}..={} B gives multi-record partition blocks",
+                        self.phase_plan.worker_storage_bytes
+                    ))
+                })
+        };
+        let mut t1_bytes = admit(target)?;
         let mut t1_res = TrackedReservation::new("VortexAggregateExec[T1]", &self.pool);
+        let region = RegionDepot::governing(&self.pool);
         let (words, mut t1_storage) = loop {
             let words = t1_bytes / 8;
-            let max_bytes = crate::oracle::memory::RegionDepot::region_bytes(t1_bytes);
+            let max_bytes = RegionDepot::region_bytes(t1_bytes);
             match t1_res.sync_exact(max_bytes) {
                 Ok(()) => {
-                    let v =
-                        oracle_region_depot().try_take_initialized_u64_bounded(words, max_bytes)?;
+                    let v = region.try_take_initialized_u64_bounded(words, max_bytes)?;
                     break (words, v);
                 }
-                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > MIN_T1_STORAGE_BYTES => {
-                    let next = (t1_bytes / 2).max(MIN_T1_STORAGE_BYTES);
-                    t1_bytes = (next.div_ceil(8) * 8).max(MIN_T1_STORAGE_BYTES);
+                Err(DataFusionError::ResourcesExhausted(_)) if t1_bytes > floor => {
+                    t1_bytes = admit(t1_bytes / 2)?;
                 }
                 Err(err) => return Err(err),
             }
@@ -705,12 +829,14 @@ impl WorkerLaunchCtx {
             1_usize << self.phase_plan.common_pbits,
             self.plan.record.words(),
             TrackedReservation::new("VortexAggregateExec[store]", &self.pool),
+            Arc::clone(&region),
         )?;
-        worker.bufs.carry_rec = vec![0_u64; self.plan.record.words()];
+        worker.admit_tile_scratch()?;
         Ok(LazyT1Runtime {
             t1_buf: T1StorageGuard {
-                res: t1_res,
                 buf: t1_storage,
+                res: t1_res,
+                region,
             },
             t1_state: Some(t1_state),
             store,
@@ -781,7 +907,9 @@ impl WorkerLaunchCtx {
                         t1_storage: &mut rt.t1_buf.buf,
                         store: &mut rt.store,
                     };
-                    self.ingest_one_batch(batch, &mut worker, &mut worker_ctx, &mut sink)?;
+                    worker
+                        .ingest_scan_batch(batch, &mut worker_ctx, &mut sink)
+                        .await?;
                 }
                 if morsel_batches == 0 && units > 0 {
                     claim.record_skipped(units);
@@ -808,29 +936,40 @@ impl WorkerLaunchCtx {
             None
         };
 
-        worker.finish_output(
+        Ok(worker.finish_output(
             self.worker_idx,
             store,
             (files_opened, scans_built, bytes_read),
             worker_ctx,
             pco_scratch_res,
-        )
+        ))
     }
+}
 
-    fn ingest_one_batch(
-        &self,
-        batch: VortexScanBatch,
-        worker: &mut EngineWorkerState,
-        ctx: &mut ExecutionCtx,
-        sink: &mut WorkerT1Sink<'_>,
-    ) -> DataFusionResult<()> {
-        let state = sink
+impl WorkerT1Sink<'_> {
+    /// Resumes the worker's suspended `T1` over its storage for `f`, then
+    /// suspends it again whether or not `f` succeeds, so no borrowed `T1`
+    /// state is held across an await.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] when no suspended state is
+    /// present, propagates `T1` resume errors, and returns `f`'s error.
+    fn with_t1<R>(
+        &mut self,
+        record: &crate::oracle::engine::RecordDesc,
+        f: impl FnOnce(
+            &mut T1<'_>,
+            &mut crate::oracle::engine::block_store::BlockStore,
+        ) -> DataFusionResult<R>,
+    ) -> DataFusionResult<R> {
+        let state = self
             .t1_state
             .take()
             .ok_or_else(|| DataFusionError::Internal("missing T1 state".to_owned()))?;
-        let mut t1 = T1::resume(sink.t1_storage, &self.plan.record, state)?;
-        let res = worker.ingest_scan_batch(batch, ctx, &mut t1, sink.store);
-        *sink.t1_state = Some(t1.suspend());
+        let mut t1 = T1::resume(self.t1_storage, record, state)?;
+        let res = f(&mut t1, self.store);
+        *self.t1_state = Some(t1.suspend());
         res
     }
 }
@@ -855,45 +994,98 @@ struct EngineWorkerState {
     run_end_cache: WorkerRunEndCache,
     dense_bufs: Vec<Option<DenseTileBuf>>,
     prepared_lanes: Vec<PreparedDecodeLane>,
-    text_res: FusedReservation,
+    /// Template for each span's materialization charge: filtered windows and
+    /// decoded dictionary entries are admitted to a fresh child before they
+    /// decode, and the child is held until the span's tiles are ingested.
+    window_res: FusedReservation,
+    /// One lazily admitted prepared-lane decode storage per projected column,
+    /// taken by each tile ingest and restored afterwards for reuse.
     col_storages: Vec<Option<PreparedLaneStorage>>,
     bufs: TileIngestBuffers,
+    /// Reused per-tile column descriptors (empty between tiles).
+    tile_cols: Vec<TileCol<'static>>,
     rows: u64,
     segments: usize,
     dict_slices: usize,
     arrow_fallback_spans: usize,
+    /// Tiles gathered through dictionary value lanes, one per lane per tile.
+    dict_value_gathers: usize,
+    /// Projected span columns skipped unread.
+    unread_span_cols: usize,
     run_end_cache_hits: usize,
     run_end_decodes: usize,
+    /// Charge for the reusable tile scratch in `bufs` and `tile_cols`,
+    /// admitted by [`Self::admit_tile_scratch`]. Declared last so it releases
+    /// only after the scratch it covers has dropped.
+    scratch_res: FusedReservation,
 }
 
 impl EngineWorkerState {
+    /// Admits, then allocates, the worker-owned scratch every tile reuses:
+    /// the carry record, [`TILE_ROWS`] packed fixed keys and validity bytes
+    /// for fixed-key layouts, one column descriptor per projected or computed
+    /// column, and one prepared operation per aggregate. Wide projections and
+    /// many aggregates therefore cost one admitted allocation per worker, not
+    /// one per tile. The charge lives in `scratch_res` until the worker drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// the scratch; nothing is allocated or left charged.
+    fn admit_tile_scratch(&mut self) -> DataFusionResult<()> {
+        /// Bytes of `n` elements of `v`'s element type.
+        const fn elems_bytes<T>(_: &Vec<T>, n: usize) -> usize {
+            n.saturating_mul(size_of::<T>())
+        }
+        let words = self.plan.record.words();
+        let key_rows = if self.plan.fixed_schema().is_some() {
+            TILE_ROWS
+        } else {
+            0
+        };
+        let (cols, aggs) = (self.dense_bufs.len(), self.spec.aggs.len());
+        let bufs = &mut self.bufs;
+        let bytes = elems_bytes(&bufs.carry_rec, words)
+            + elems_bytes(&bufs.scratch_fixed, key_rows)
+            + elems_bytes(&bufs.scratch_valid, key_rows)
+            + elems_bytes(&bufs.agg_ops, aggs)
+            + elems_bytes(&self.tile_cols, cols);
+        self.scratch_res.sync_exact(bytes)?;
+        bufs.carry_rec = vec![0_u64; words];
+        bufs.scratch_fixed = Vec::with_capacity(key_rows);
+        bufs.scratch_valid = Vec::with_capacity(key_rows);
+        bufs.agg_ops = Vec::with_capacity(aggs);
+        self.tile_cols = Vec::with_capacity(cols);
+        Ok(())
+    }
+
+    /// Consumes the worker into its [`WorkerOutput`], handing the text parts
+    /// and the reservation that already admits them to the coordinator.
     fn finish_output(
-        mut self,
+        self,
         worker_idx: usize,
         store: Option<crate::oracle::engine::block_store::BlockStore>,
         scan_stats: (usize, usize, usize),
         worker_ctx: ExecutionCtx,
         pco_scratch_res: Option<MemoryReservation>,
-    ) -> DataFusionResult<WorkerOutput> {
+    ) -> WorkerOutput {
         let (files_opened, scans_built, bytes_read) = scan_stats;
-        let heap_bytes = self.bufs.text_reg.heap_bytes();
-        if heap_bytes > 0 {
-            self.text_res.sync_exact(heap_bytes)?;
-        }
-        let text_res = self.text_res;
+        let text_res = self.bufs.text_res;
         let parts = self.bufs.text_reg.into_parts();
         let segments = self.segments;
         let hashes = self.bufs.hashes;
         let dict_slices = self.dict_slices;
         let fallback_rows = self.bufs.fallback_rows;
         let arrow_fallback_spans = self.arrow_fallback_spans;
+        let (dict_value_gathers, unread_span_cols) =
+            (self.dict_value_gathers, self.unread_span_cols);
         let run_end_cache_hits = self.run_end_cache_hits;
         let run_end_decodes = self.run_end_decodes;
         drop(self.run_end_cache);
         drop(worker_ctx);
         drop(self.vx_session);
         drop(pco_scratch_res);
-        Ok(WorkerOutput {
+        WorkerOutput {
             worker_idx,
             store,
             parts,
@@ -903,36 +1095,58 @@ impl EngineWorkerState {
             dict_slices,
             fallback_rows,
             arrow_fallback_spans,
+            dict_value_gathers,
+            unread_span_cols,
             run_end_cache_hits,
             run_end_decodes,
             files_opened,
             scans_built,
             bytes_read,
+        }
+    }
+
+    /// Folds one scan batch into the worker's `T1` through `sink`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates decoding, computed-column evaluation, cancellation, memory
+    /// admission, and `T1` spill errors.
+    async fn ingest_scan_batch(
+        &mut self,
+        batch: VortexScanBatch,
+        ctx: &mut ExecutionCtx,
+        sink: &mut WorkerT1Sink<'_>,
+    ) -> DataFusionResult<()> {
+        if !self.spec.computed_cols.is_empty() {
+            return self.ingest_with_computed_cols(batch, ctx, sink).await;
+        }
+        let plan = Arc::clone(&self.plan);
+        sink.with_t1(&plan.record, |t1, store| match batch {
+            VortexScanBatch::Arrow(rb) => self.ingest_arrow_batch(&rb, ctx, t1, store),
+            VortexScanBatch::Vortex(arr) => self.ingest_vortex_array(arr, ctx, t1, store),
         })
     }
 
-    fn ingest_scan_batch(
+    /// Peels `batch` into decoded segments and, per segment, materializes the
+    /// computed columns before folding the segment into `T1`.
+    ///
+    /// Materialization runs under
+    /// [`SharedDictEvalRegistry::run_awaiting_flights`]: when a peer worker
+    /// leads a needed dictionary evaluation, this task awaits that flight
+    /// (or cancellation) instead of parking its Tokio thread, and `T1` is
+    /// resumed only after the segment's columns are complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when the worker is cancelled
+    /// while awaiting a flight, and propagates decoding, evaluation, memory
+    /// admission, and `T1` spill errors. Segments folded before an error
+    /// stay in `T1` for the caller to drop with the worker.
+    async fn ingest_with_computed_cols(
         &mut self,
         batch: VortexScanBatch,
         ctx: &mut ExecutionCtx,
-        t1: &mut T1<'_>,
-        store: &mut crate::oracle::engine::block_store::BlockStore,
-    ) -> DataFusionResult<()> {
-        if !self.spec.computed_cols.is_empty() {
-            return self.ingest_with_computed_cols(batch, ctx, t1, store);
-        }
-        match batch {
-            VortexScanBatch::Arrow(rb) => self.ingest_arrow_batch(&rb, ctx, t1, store),
-            VortexScanBatch::Vortex(arr) => self.ingest_vortex_array(arr, ctx, t1, store),
-        }
-    }
-
-    fn ingest_with_computed_cols(
-        &mut self,
-        batch: VortexScanBatch,
-        ctx: &mut ExecutionCtx,
-        t1: &mut T1<'_>,
-        store: &mut crate::oracle::engine::block_store::BlockStore,
+        sink: &mut WorkerT1Sink<'_>,
     ) -> DataFusionResult<()> {
         let segs = peel_scan_batch_with_prepared_lanes(
             batch,
@@ -941,18 +1155,26 @@ impl EngineWorkerState {
             &mut self.prepared_lanes,
             ctx,
         )?;
+        let (shared_eval, cancel) = (Arc::clone(&self.shared_eval), self.cancel.clone());
+        let plan = Arc::clone(&self.plan);
         for mut seg in segs {
             self.segments += 1;
             self.rows = self.rows.saturating_add(seg.len as u64);
-            let mut eval_ctx = DictEvalCtx {
-                cache: &mut self.eval_cache,
-                shared_eval: &self.shared_eval,
-                shared_dicts: None,
-                session: &self.vx_session,
-                ctx,
-            };
-            materialize_computed_cols(&mut seg, &self.spec.computed_cols, &mut eval_ctx)?;
-            self.ingest_decoded_segment(&seg, ctx, t1, store)?;
+            shared_eval
+                .run_awaiting_flights(&cancel, || {
+                    let mut eval_ctx = DictEvalCtx {
+                        cache: &mut self.eval_cache,
+                        shared_eval: &shared_eval,
+                        shared_dicts: None,
+                        session: &self.vx_session,
+                        ctx,
+                    };
+                    materialize_computed_cols(&mut seg, &self.spec.computed_cols, &mut eval_ctx)
+                })
+                .await?;
+            sink.with_t1(&plan.record, |t1, store| {
+                self.ingest_decoded_segment(&seg, ctx, t1, store)
+            })?;
             self.eval_cache.release_segment_reservations();
         }
         Ok(())
@@ -979,6 +1201,20 @@ impl EngineWorkerState {
         self.ingest_span_cols(&cols, rb.num_rows(), None, ctx, t1, store)
     }
 
+    /// Ingests one Vortex scan batch: peels its `Chunked`/`Slice` layers into
+    /// struct leaves, opens each projected column over the leaf as the
+    /// cheapest [`SpanCol`] its encoding admits (charging any materialized
+    /// window to `window_res` while the span is live), and pushes the
+    /// leaf's rows through [`Self::ingest_span_cols`] into `t1`, spilling to
+    /// `store`. Counts every non-empty leaf in `segments` and its rows in
+    /// `rows`; cancellation is checked once per leaf, so a cancelled scan
+    /// leaves earlier leaves' records in `t1`/`store` for the caller to drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation or a non-struct
+    /// leaf, and propagates validity slicing, column-window preparation, and
+    /// span ingest (tile decode, aggregate, `T1` spill) errors.
     fn ingest_vortex_array(
         &mut self,
         arr: vortex::array::ArrayRef,
@@ -1016,6 +1252,8 @@ impl EngineWorkerState {
             self.rows = self.rows.saturating_add(leaf_len as u64);
 
             let num_cols = self.spec.needed_scan_cols.len();
+            // Declared before `span_cols` so it drops after them.
+            let mut window = self.window_res.new_empty();
             let mut span_cols = Vec::with_capacity(num_cols);
             for proj_col in 0..num_cols {
                 let scan_idx = self.spec.needed_scan_cols[proj_col];
@@ -1028,7 +1266,7 @@ impl EngineWorkerState {
                         proj_col,
                         field_leaf,
                         (*off, *len),
-                        &leaf_valid,
+                        (&leaf_valid, &mut window),
                         ctx,
                     )?
                 } else {
@@ -1037,7 +1275,7 @@ impl EngineWorkerState {
                         proj_col,
                         &peeled_field,
                         (0, leaf_len),
-                        &leaf_valid,
+                        (&leaf_valid, &mut window),
                         ctx,
                     )?
                 };
@@ -1048,12 +1286,24 @@ impl EngineWorkerState {
         Ok(())
     }
 
+    /// Opens projected column `proj_col` over `span` of `field_arr` as the
+    /// cheapest [`SpanCol`] its encoding admits under `ancestors`, falling
+    /// back to Arrow. A materialized filtered window, decoded dictionary
+    /// entries, conjoined lane validity masks, and an Arrow fallback decode
+    /// are charged to `window` before they are built; the caller holds
+    /// `window` until the returned column is consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] when `window` refuses a materialization, or
+    /// when slicing, prepared-lane opening, text part registration, run-end
+    /// decoding, or Arrow execution fails.
     fn prepare_span_col_window(
         &mut self,
         proj_col: usize,
         field_arr: &vortex::array::ArrayRef,
         span: (usize, usize),
-        ancestors: &[Validity],
+        (ancestors, window): (&[Validity], &mut FusedReservation),
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<SpanCol> {
         let (mut cur_off, len) = span;
@@ -1062,14 +1312,10 @@ impl EngineWorkerState {
             cur_off += sliced.slice_range().start;
             cur = unwrap_shared(sliced.child().clone());
         }
-        let slice_if_needed = |base: VortexArrayRef| -> DataFusionResult<VortexArrayRef> {
-            if cur_off == 0 && len == base.len() {
-                Ok(base)
-            } else {
-                base.slice(cur_off..(cur_off + len))
-                    .map_err(|e| DataFusionError::External(Box::new(e)))
-            }
-        };
+        if let Some(filtered) = materialize_filtered_window(&cur, (cur_off, len), window, ctx)? {
+            (cur, cur_off) = (filtered, 0);
+        }
+        let slice_if_needed = |base| narrow_window(base, (cur_off, len));
         let is_str_key = self.plan.str_proj_col == Some(proj_col);
         if is_str_key {
             let narrowed = slice_if_needed(cur.clone())?;
@@ -1083,7 +1329,10 @@ impl EngineWorkerState {
                 ctx,
             )? {
                 self.dict_slices += 1;
-                let part_id = self.bufs.text_reg.push_part(text_part)?;
+                let bufs = &mut self.bufs;
+                let part_id = bufs
+                    .text_reg
+                    .push_part_admitted(text_part, &mut bufs.text_res)?;
                 return Ok(SpanCol::DictCodes { lane, part_id });
             }
         }
@@ -1121,20 +1370,40 @@ impl EngineWorkerState {
             });
         }
         if !is_str_key
-            && matches!(unwrapped.dtype(), DType::Primitive(_, _))
-            && let Some(prim) =
-                PreparedPrimitiveAny::try_open(slice_if_needed(unwrapped)?, ancestors, ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            && let Some(dict) = unwrapped.as_opt::<Dict>()
+            && let Some(lane) = DictValueLane::try_open(
+                slice_if_needed(dict.codes().clone())?,
+                ancestors,
+                &unwrap_prim_extension(unwrap_shared(dict.values().clone())),
+                window,
+                ctx,
+            )?
         {
-            return Ok(SpanCol::Primitive(prim));
+            return Ok(SpanCol::DictValues(lane));
+        }
+        if !is_str_key && matches!(unwrapped.dtype(), DType::Primitive(_, _)) {
+            let narrowed = slice_if_needed(unwrapped)?;
+            let transient = admit_lane_validity(window, &narrowed, ancestors)?;
+            let prim = PreparedPrimitiveAny::try_open(narrowed, ancestors, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)));
+            window.shrink_up_to(transient);
+            if let Some(prim) = prim? {
+                return Ok(SpanCol::Primitive(prim));
+            }
         }
         self.arrow_fallback_spans += 1;
-        let arr = slice_if_needed(cur)?
-            .execute_arrow(None, ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let arr =
+            vortex_array_to_arrow_admitted(&slice_if_needed(cur)?, (window, &self.pool), ctx)?;
         Ok(SpanCol::Arrow(arr))
     }
 
+    /// Ingests one segment carrying materialized computed columns. A source
+    /// column only computed columns read (e.g. the raw string behind a
+    /// completed dictionary length) is never opened or converted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] when opening a span column or tile ingest fails.
     fn ingest_decoded_segment(
         &mut self,
         seg: &DecodedSegment,
@@ -1145,19 +1414,43 @@ impl EngineWorkerState {
         if seg.len == 0 {
             return Ok(());
         }
+        // Declared before `span_cols` so it drops after them.
+        let mut window = self.window_res.new_empty();
         let mut span_cols = Vec::with_capacity(seg.columns.len());
         for (col_idx, col) in seg.columns.iter().enumerate() {
+            if !tile_reads_proj_col(&self.spec, col_idx) {
+                span_cols.push(SpanCol::Unread);
+                continue;
+            }
             let is_str_key = self.plan.str_proj_col == Some(col_idx);
-            span_cols.push(self.vortex_col_to_span_col(col, col_idx, is_str_key, ctx)?);
+            span_cols.push(self.vortex_col_to_span_col(
+                col,
+                col_idx,
+                is_str_key,
+                &mut window,
+                ctx,
+            )?);
         }
         self.ingest_span_cols(&span_cols, seg.len, None, ctx, t1, store)
     }
 
+    /// Adapts decoded segment column `col` (projected column `proj_col`) to a
+    /// [`SpanCol`], preferring prepared lanes over Arrow materialization.
+    /// Decoded dictionary entries and any Arrow fallback decode or cast are
+    /// charged to `window` (an Arrow fallback alias charges nothing), which
+    /// the caller holds until the returned column is consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] when `window` refuses decoded entries, or
+    /// when slicing, prepared-lane opening, text part registration, or Arrow
+    /// conversion fails.
     fn vortex_col_to_span_col(
         &mut self,
         col: &VortexColumn,
         proj_col: usize,
         is_str_key: bool,
+        window: &mut FusedReservation,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<SpanCol> {
         if is_str_key
@@ -1170,14 +1463,7 @@ impl EngineWorkerState {
                 ..
             } = col
         {
-            let raw_codes = codes.to_array_ref();
-            let sliced_codes = if *offset == 0 && *d_len == raw_codes.len() {
-                raw_codes
-            } else {
-                raw_codes
-                    .slice(*offset..(*offset + *d_len))
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-            };
+            let sliced_codes = narrow_window(codes.to_array_ref(), (*offset, *d_len))?;
             if let Ok(dict_arr) =
                 vortex::array::arrays::DictArray::try_new(sliced_codes, values.clone())
                 && let Some((lane, text_part, _)) = open_prepared_dict_lane_and_part(
@@ -1191,16 +1477,19 @@ impl EngineWorkerState {
                 )?
             {
                 self.dict_slices += 1;
-                let part_id = self.bufs.text_reg.push_part(text_part)?;
+                let bufs = &mut self.bufs;
+                let part_id = bufs
+                    .text_reg
+                    .push_part_admitted(text_part, &mut bufs.text_res)?;
                 return Ok(SpanCol::DictCodes { lane, part_id });
             }
         }
-        if !is_str_key && let Some(span_col) = try_vortex_non_str_col_to_span(col, ctx)? {
+        if !is_str_key && let Some(span_col) = try_vortex_non_str_col_to_span(col, window, ctx)? {
             return Ok(span_col);
         }
         self.arrow_fallback_spans += 1;
         let target_dt = arrow_type_for_proj_col(&self.spec, proj_col);
-        let arr = vortex_col_to_arrow_slice(col, &target_dt, ctx)?;
+        let arr = vortex_col_to_arrow_slice_admitted(col, &target_dt, (window, &self.pool), ctx)?;
         Ok(SpanCol::Arrow(arr))
     }
 
@@ -1218,6 +1507,9 @@ impl EngineWorkerState {
             ancs.iter()
                 .any(|v| !matches!(v, Validity::NonNullable | Validity::AllValid))
         });
+        let count = |want: fn(&SpanCol) -> bool| cols.iter().filter(|c| want(c)).count();
+        let dict_lanes = count(|c| matches!(c, SpanCol::DictValues(_)));
+        self.unread_span_cols += count(|c| matches!(c, SpanCol::Unread));
         let mut tile_off = 0_usize;
         while tile_off < len {
             if tile_off > 0 && tile_off.is_multiple_of(8 * TILE_ROWS) && self.cancel.is_cancelled()
@@ -1244,15 +1536,25 @@ impl EngineWorkerState {
                 t1,
                 store,
             )?;
+            self.dict_value_gathers += dict_lanes;
             tile_off = tile_end;
-        }
-        let heap_bytes = self.bufs.text_reg.heap_bytes();
-        if heap_bytes > 0 {
-            self.text_res.sync_exact(heap_bytes)?;
         }
         Ok(())
     }
 
+    /// Decodes `rows` (at most one tile) of every projected column in `cols`
+    /// under `ancestor_valid` into borrowed [`TileCol`]s over the worker's
+    /// reusable lane storages and dense buffers, then folds the tile into
+    /// `t1` through a tile-scoped [`T1`] writer that spills to `store`. The
+    /// storages and the admitted column descriptor buffer are taken for the
+    /// call and always restored, including on error, so the next tile reuses
+    /// them without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first column's decode or scratch-admission error (no row
+    /// of the tile is folded), and propagates aggregate evaluation and `T1`
+    /// spill errors from the fold.
     fn ingest_tile(
         &mut self,
         cols: &[SpanCol],
@@ -1270,17 +1572,8 @@ impl EngineWorkerState {
         let tile_len = rows.len();
         let mut storages_vec = std::mem::take(&mut self.col_storages);
         let mut dense_bufs_vec = std::mem::take(&mut self.dense_bufs);
-        let mut stack_cols = [DUMMY_TILE_COL; 16];
-        let mut heap_cols = if cols.len() > stack_cols.len() {
-            vec![DUMMY_TILE_COL; cols.len()]
-        } else {
-            Vec::new()
-        };
-        let tile_cols_buf = if cols.len() <= stack_cols.len() {
-            &mut stack_cols[..cols.len()]
-        } else {
-            &mut heap_cols[..cols.len()]
-        };
+        let mut tile_cols_buf: Vec<TileCol<'_>> = std::mem::take(&mut self.tile_cols);
+        tile_cols_buf.resize(cols.len(), DUMMY_TILE_COL);
         let mut open_res = Ok(());
         for (idx, (col, (storage_opt, re_buf_opt))) in cols
             .iter()
@@ -1306,22 +1599,48 @@ impl EngineWorkerState {
             Ok(()) => push_decoded_tile_fast(
                 &self.plan,
                 &self.spec.aggs,
-                tile_cols_buf,
+                &tile_cols_buf,
                 tile_len,
                 &mut self.bufs,
                 ctx,
-                TileSink { t1, store },
+                TileSink {
+                    t1: t1.writer(None),
+                    store,
+                },
             ),
             Err(e) => Err(e),
         };
+        self.tile_cols = recycle_vec(tile_cols_buf);
         self.col_storages = storages_vec;
         self.dense_bufs = dense_bufs_vec;
         res
     }
 }
 
+/// Empties `buf` and returns its allocation retyped as `Vec<U>`, so a
+/// per-tile buffer of borrowed views (`U` is the same type with a longer
+/// lifetime) is kept between tiles without reallocating.
+///
+/// The standard library collects a mapped `vec::IntoIter` in place when the
+/// element layouts match, so no allocation occurs for same-layout types.
+pub(super) fn recycle_vec<T, U>(mut buf: Vec<T>) -> Vec<U> {
+    buf.clear();
+    buf.into_iter().filter_map(|_| None).collect()
+}
+
 /// Decodes one [`SpanCol`] range into a borrowed [`TileCol`], lazily admitting
 /// and allocating `storage_opt` or `re_buf_opt` on demand against `pool`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] when `pool` refuses scratch admission or tile
+/// decoding fails (including a dictionary code past its entries).
+///
+/// # Panics
+///
+/// Panics if a run-end or dictionary-values tile reads its bit buffer before
+/// initializing it; each arm decodes or ensures the bits first, so this is an
+/// internal invariant.
 fn open_tile_col<'a>(
     col: &'a SpanCol,
     rows: std::ops::Range<usize>,
@@ -1333,13 +1652,10 @@ fn open_tile_col<'a>(
     let tile_len = rows.len();
     match col {
         SpanCol::Primitive(prim) => {
-            let storage = match storage_opt {
-                Some(s) => s,
-                None => storage_opt.insert(PreparedLaneStorage::try_new(None)?),
-            };
+            let storage = lane_storage(storage_opt, pool);
             prim.decode_tile(rows, storage)
                 .map(TileCol::Primitive)
-                .map_err(|e| DataFusionError::External(Box::new(e)))
+                .map_err(df_vortex_err)
         }
         SpanCol::RunEnd {
             ends,
@@ -1364,22 +1680,41 @@ fn open_tile_col<'a>(
                 ptype: values.ptype(),
             })
         }
+        SpanCol::DictValues(lane) => {
+            let storage = lane_storage(storage_opt, pool);
+            let re_buf = match re_buf_opt {
+                Some(b) => b,
+                None => re_buf_opt.insert(DenseTileBuf::try_new_valid(pool)?),
+            };
+            re_buf.try_ensure_bits()?;
+            let bits = re_buf.bits.as_deref_mut().expect("bits initialized");
+            let out = (&mut bits[..tile_len], &mut re_buf.valid[..tile_len]);
+            lane.gather_tile(rows, ancestor_valid, storage, out)?;
+            let bits = re_buf.bits.as_deref().expect("DictValues bits initialized");
+            Ok(TileCol::RunEnd {
+                bits: &bits[..tile_len],
+                valid: &re_buf.valid[..tile_len],
+                ptype: lane.ptype(),
+            })
+        }
         SpanCol::Constant { scalar } => Ok(TileCol::Constant {
             scalar,
             ancestor_valid,
         }),
+        SpanCol::Unread => Ok(TileCol::RunEnd {
+            bits: &[],
+            valid: &[],
+            ptype: PType::U64,
+        }),
         SpanCol::DictCodes { lane, part_id } => {
-            let storage = match storage_opt {
-                Some(s) => s,
-                None => storage_opt.insert(PreparedLaneStorage::try_new(None)?),
-            };
+            let storage = lane_storage(storage_opt, pool);
             lane.decode_codes_tile(rows, storage)
                 .map(|tile| TileCol::Dict {
                     tile,
                     lane,
                     part_id: *part_id,
                 })
-                .map_err(|e| DataFusionError::External(Box::new(e)))
+                .map_err(df_vortex_err)
         }
         SpanCol::Arrow(arr) => {
             let arr = arr.as_ref();
@@ -1396,6 +1731,36 @@ fn open_tile_col<'a>(
             )
         }
     }
+}
+
+/// Returns `true` when a group key or aggregate input of `spec` reads
+/// projected column `proj_col`; a column only computed columns read is unread.
+fn tile_reads_proj_col(spec: &VortexAggregateSpec, proj_col: usize) -> bool {
+    let fixed = |cols: &[crate::oracle::vortex_engine::key_layout::FixedKeyCol]| {
+        cols.iter().any(|c| c.proj_col == proj_col)
+    };
+    let key = match &spec.layout {
+        KeyLayout::Empty => false,
+        KeyLayout::FixedU32(s) | KeyLayout::FixedU64(s) | KeyLayout::FixedU128(s) => fixed(&s.cols),
+        KeyLayout::GermanStr(s) => s.proj_col == proj_col,
+        KeyLayout::FixedPlusStr(s) => s.str_col.proj_col == proj_col || fixed(&s.fixed_schema.cols),
+        KeyLayout::RowBytes(s) => s.proj_cols.contains(&proj_col),
+    };
+    key || spec.aggs.iter().any(|agg| agg.proj_col() == Some(proj_col))
+}
+
+/// Returns the worker's reusable prepared lane storage, creating it on first
+/// use with a reservation against `pool` (when given) that each lane buffer
+/// charges on its own first decode.
+fn lane_storage<'s>(
+    storage_opt: &'s mut Option<PreparedLaneStorage>,
+    pool: Option<&Arc<dyn MemoryPool>>,
+) -> &'s mut PreparedLaneStorage {
+    storage_opt.get_or_insert_with(|| {
+        PreparedLaneStorage::new(
+            pool.map(|p| FusedReservation::new("EngineExec[prepared_lane]", p)),
+        )
+    })
 }
 
 /// Borrowed inputs for [`bind_arrow_tile`].
@@ -1497,9 +1862,16 @@ fn bind_arrow_tile<'a, T: arrow::datatypes::ArrowPrimitiveType>(
 }
 
 /// Tries to adapt a non-string [`VortexColumn`] directly to [`SpanCol`]
-/// without Arrow materialization.
+/// without Arrow materialization, charging decoded dictionary entries to
+/// `window`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] when `window` refuses decoded entries, or when
+/// slicing or opening a prepared lane fails.
 fn try_vortex_non_str_col_to_span(
     col: &VortexColumn,
+    window: &mut FusedReservation,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<SpanCol>> {
     match col {
@@ -1544,12 +1916,218 @@ fn try_vortex_non_str_col_to_span(
         } if matches!(array.dtype(), DType::Primitive(_, _)) => {
             open_prepared_primitive_window(array.clone(), validity, (*offset, *len), ctx)
         }
+        VortexColumn::Dict {
+            codes,
+            values,
+            compacted: None,
+            offset,
+            len,
+            ..
+        } => {
+            let codes = narrow_window(codes.to_array_ref(), (*offset, *len))?;
+            Ok(DictValueLane::try_open(codes, &[], values, window, ctx)?.map(SpanCol::DictValues))
+        }
         _ => Ok(None),
     }
 }
 
+/// Materializes window `span` of a lazily filtered primitive span, or of a
+/// dictionary whose codes are lazily filtered (keeping its entries), into
+/// canonical primitive storage, so a filtered scan still opens prepared
+/// primitive and dictionary-value lanes instead of the Arrow fallback. Only
+/// the window's rows are decoded, after their canonical values and validity
+/// are charged to `window`; the caller holds `window` until the window's last
+/// consumer finishes. A compressed filter child decodes every physical row
+/// between the window's first and last survivor, so that transient decode is
+/// charged too and released once the window is canonical. Returns `None` for
+/// any other array.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] when `window` refuses the materialization or
+/// slicing or executing the window fails.
+fn materialize_filtered_window(
+    cur: &VortexArrayRef,
+    span: (usize, usize),
+    window: &mut FusedReservation,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<VortexArrayRef>> {
+    let ext = |e| DataFusionError::External(Box::new(e));
+    let is_filter = |a: &VortexArrayRef| unwrap_shared(a.clone()).as_opt::<Filter>().is_some();
+    if is_filter(cur) && matches!(cur.dtype(), DType::Primitive(_, _)) {
+        let rows = narrow_window(cur.clone(), span)?;
+        let transient = admit_filtered_primitive(window, &rows)?;
+        let rows = rows.execute::<PrimitiveArray>(ctx).map_err(ext);
+        window.shrink_up_to(transient);
+        return Ok(Some(rows?.into_array()));
+    }
+    let Some(dict) = cur.as_opt::<Dict>() else {
+        return Ok(None);
+    };
+    if !is_filter(dict.codes()) {
+        return Ok(None);
+    }
+    let codes = narrow_window(dict.codes().clone(), span)?;
+    let transient = admit_filtered_primitive(window, &codes)?;
+    let codes = codes.execute::<PrimitiveArray>(ctx).map_err(ext);
+    window.shrink_up_to(transient);
+    let dict = DictArray::try_new(codes?.into_array(), dict.values().clone()).map_err(ext)?;
+    Ok(Some(dict.into_array()))
+}
+
+/// Governed [`vortex_col_to_arrow_slice`](crate::oracle::vortex_engine::key_layout::vortex_col_to_arrow_slice) for engine ingest: charges
+/// `window` for every buffer the conversion allocates before it runs and
+/// leaves those charges held for the caller to release with the returned
+/// array. An Arrow fallback slice is an alias of the scan's batch and charges
+/// nothing to decode; every other column charges `target_type`'s fixed-width
+/// buffers (16-byte views for variable-width types) plus validity, and an
+/// `OnPair` or FSST column its decoded payload, whose staged lengths stay
+/// charged to `pool` until decoding finishes. A dictionary column's decode
+/// gathers views over its entries' buffers and adds no payload. A cast to
+/// `target_type` charges its output again before casting, plus the raw
+/// payload when `target_type` is variable-width.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `window` or `pool`
+/// refuses a charge, and propagates decode-bound, Arrow conversion, and cast
+/// failures.
+fn vortex_col_to_arrow_slice_admitted(
+    col: &VortexColumn,
+    target_type: &DataType,
+    (window, pool): (&mut TrackedReservation, &Arc<dyn MemoryPool>),
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<ArrayRef> {
+    let rows = match col {
+        VortexColumn::ArrowFallback { len, .. }
+        | VortexColumn::OnPair { len, .. }
+        | VortexColumn::Primitive { len, .. }
+        | VortexColumn::PackedPrimitive { len, .. }
+        | VortexColumn::RunEnd { len, .. }
+        | VortexColumn::Constant { len, .. }
+        | VortexColumn::Dict { len, .. } => *len,
+    };
+    let fixed = target_type
+        .primitive_width()
+        .unwrap_or(16)
+        .saturating_mul(rows)
+        .saturating_add(rows.div_ceil(8));
+    let staged =
+        datafusion::execution::memory_pool::MemoryConsumer::new("vortex_col_decode_lengths")
+            .register(pool);
+    match col {
+        VortexColumn::ArrowFallback { .. } => {}
+        VortexColumn::Dict { .. } => window.try_grow(fixed)?,
+        _ => {
+            let payload = vortex_col_decode_payload_bound(col, &staged, ctx)?;
+            window.try_grow(fixed.saturating_add(payload))?;
+        }
+    }
+    let raw = vortex_col_to_arrow_raw(col, ctx)?;
+    drop(staged);
+    if raw.data_type() == target_type {
+        return Ok(raw);
+    }
+    let payload = if target_type.primitive_width().is_some() {
+        0
+    } else {
+        raw.get_buffer_memory_size()
+    };
+    window.try_grow(fixed.saturating_add(payload))?;
+    arrow::compute::cast(&raw, target_type)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+}
+
+/// Governed `execute_arrow` of Vortex `array` for engine ingest: a canonical
+/// primitive array converts zero-copy and charges nothing; any other array
+/// charges `window` its physical width per row (16-byte views for
+/// non-primitive types) plus validity, and an `OnPair` or FSST array its
+/// decoded payload, before converting. The window charge stays held for the
+/// caller to release with the returned array; staged lengths stay charged to
+/// `pool` until conversion finishes.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `window` or `pool`
+/// refuses a charge, and propagates decode-bound and Arrow conversion failures.
+fn vortex_array_to_arrow_admitted(
+    array: &vortex::array::ArrayRef,
+    (window, pool): (&mut TrackedReservation, &Arc<dyn MemoryPool>),
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<ArrayRef> {
+    use vortex::array::dtype::DType;
+    let rows = array.len();
+    let staged =
+        datafusion::execution::memory_pool::MemoryConsumer::new("vortex_array_decode_lengths")
+            .register(pool);
+    if array.as_opt::<vortex::array::arrays::Primitive>().is_none() {
+        let width = match array.dtype() {
+            DType::Primitive(ptype, _) => ptype.byte_width(),
+            DType::Bool(_) => 1,
+            _ => 16,
+        };
+        let payload = vortex_array_decode_payload_bound(array, 0..rows, &staged, ctx)?;
+        let fixed = rows.saturating_mul(width).saturating_add(rows.div_ceil(8));
+        window.try_grow(fixed.saturating_add(payload.unwrap_or(0)))?;
+    }
+    let arrow = array
+        .clone()
+        .execute_arrow(None, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)));
+    drop(staged);
+    arrow
+}
+
+/// Charges `window` for executing filtered primitive `rows`: its canonical
+/// output and, when `rows` is a lazy filter over a child that is not
+/// canonical, the child's canonical decode across the physical rows its
+/// survivors span. Returns the transient child bytes, which the caller
+/// releases once execution finishes; the output charge stays.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `window` refuses
+/// either charge, leaving nothing of this call reserved.
+fn admit_filtered_primitive(
+    window: &mut FusedReservation,
+    rows: &VortexArrayRef,
+) -> DataFusionResult<usize> {
+    use vortex::array::arrays::filter::FilterArraySlotsExt as _;
+    let output = canonical_primitive_bytes(rows);
+    let rows = unwrap_shared(rows.clone());
+    let transient = rows
+        .as_opt::<Filter>()
+        .map(|f| unwrap_shared(f.child().clone()))
+        .filter(|child| child.as_opt::<vortex::array::arrays::Primitive>().is_none())
+        .map_or(0, |child| canonical_primitive_bytes(&child));
+    window.try_grow(output.saturating_add(transient))?;
+    Ok(transient)
+}
+
+/// Narrows `array` to the `(offset, len)` window, returning it unchanged when
+/// the window covers the whole array.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] when Vortex slicing fails.
+fn narrow_window(
+    array: VortexArrayRef,
+    (offset, len): (usize, usize),
+) -> DataFusionResult<VortexArrayRef> {
+    if offset == 0 && len == array.len() {
+        return Ok(array);
+    }
+    array
+        .slice(offset..offset + len)
+        .map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
 /// Opens a [`PreparedPrimitiveAny`] window from an already-peeled primitive
 /// or FastLanes-packed source array and aligned validity mask.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] when slicing or opening the lane fails.
 fn open_prepared_primitive_window(
     array: VortexArrayRef,
     validity: &Mask,
@@ -1557,13 +2135,7 @@ fn open_prepared_primitive_window(
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<SpanCol>> {
     let (offset, len) = span;
-    let narrowed = if offset == 0 && len == array.len() {
-        array
-    } else {
-        array
-            .slice(offset..(offset + len))
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-    };
+    let narrowed = narrow_window(array, span)?;
     let anc = (!validity.all_true()).then(|| {
         [Validity::from_mask(
             validity.slice(offset..(offset + len)),
@@ -1574,44 +2146,6 @@ fn open_prepared_primitive_window(
     Ok(PreparedPrimitiveAny::try_open(narrowed, anc_slice, ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
         .map(SpanCol::Primitive))
-}
-
-fn arrow_type_for_proj_col(spec: &VortexAggregateSpec, proj_col: usize) -> DataType {
-    for agg in &spec.aggs {
-        if agg.proj_col() == Some(proj_col) {
-            match agg {
-                AggKind::Sum { input_type, .. } | AggKind::Avg { input_type, .. } => {
-                    return input_type.clone();
-                }
-                AggKind::Min { data_type, .. }
-                | AggKind::Max { data_type, .. }
-                | AggKind::Count {
-                    input_type: data_type,
-                    ..
-                } => return data_type.clone(),
-                _ => {}
-            }
-        }
-    }
-    if let Some(cols) = match &spec.layout {
-        KeyLayout::FixedU32(s) | KeyLayout::FixedU64(s) | KeyLayout::FixedU128(s) => Some(&s.cols),
-        KeyLayout::FixedPlusStr(s) => Some(&s.fixed_schema.cols),
-        _ => None,
-    } && let Some(c) = cols.iter().find(|c| c.proj_col == proj_col)
-    {
-        return c.data_type.clone();
-    }
-    if let KeyLayout::GermanStr(s) = &spec.layout
-        && s.proj_col == proj_col
-    {
-        return s.data_type.clone();
-    }
-    if let KeyLayout::FixedPlusStr(s) = &spec.layout
-        && s.str_col.proj_col == proj_col
-    {
-        return s.str_col.data_type.clone();
-    }
-    DataType::Utf8
 }
 
 /// Evaluates combined validity across ancestor Vortex masks for `range`.
@@ -1646,850 +2180,9 @@ fn compute_ancestor_valid_slice(
 /// `T1` phase planning and decoded-tile ingest tests, plus plan and ingest
 /// helpers shared with sibling tile-ingest tests.
 #[cfg(test)]
-pub(super) mod t1_phase_tests {
-    use super::*;
-    use crate::oracle::engine::t1::{MachineFacts, PARTITION_WIDE_MIN_BITS};
-    use crate::oracle::engine::{RecordDesc, SlotKind};
+pub(super) mod t1_phase_tests;
 
-    #[test]
-    fn plan_phase_exercises_32_48_64_byte_records_and_reduces_flushes() {
-        for rec_words in [4_usize, 6, 8] {
-            let slots = vec![SlotKind::Count; rec_words - 1];
-            let desc = RecordDesc::try_new(1, 1, &slots, Some(0), false).expect("desc");
-            assert_eq!(desc.bytes(), rec_words * 8);
-            for width in [2_u16, 8, 16] {
-                let p = T1Plan::plan_phase(
-                    &desc,
-                    5_000_000,
-                    1_250_000,
-                    width,
-                    1 << 30,
-                    MachineFacts::reference(),
-                )
-                .expect("plan_phase");
-                assert!(p.worker_storage_bytes >= (2 << 20));
-                assert_eq!(p.t1_plan.width, width);
-                assert_eq!(p.t1_plan.pinned_partition_bits, Some(p.common_pbits));
-                let mut buf = vec![0_u64; p.worker_storage_bytes / 8];
-                let t1 = T1::try_open(&mut buf, &desc, p.t1_plan).expect("open");
-                assert!(t1.geometry().block_recs >= 100);
-                assert!(t1.geometry().cap >= 1024);
-            }
-        }
-    }
-
-    #[test]
-    fn plan_phase_handles_missing_stats_and_tight_grants_safely() {
-        let desc = RecordDesc::try_new(1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
-        let missing = T1Plan::plan_phase(&desc, 0, 0, 16, 1 << 30, MachineFacts::reference())
-            .expect("missing stats");
-        assert!(missing.common_pbits >= PARTITION_WIDE_MIN_BITS);
-        let mut buf = vec![0_u64; missing.worker_storage_bytes / 8];
-        let mut t1_a = T1::try_open(&mut buf, &desc, missing.t1_plan).expect("open a");
-        let mut buf_b = vec![0_u64; missing.worker_storage_bytes / 8];
-        let t1_b = T1::try_open(&mut buf_b, &desc, missing.t1_plan).expect("open b");
-        assert_eq!(t1_a.geometry().parts, t1_b.geometry().parts);
-
-        let mut sink = crate::oracle::engine::block_store::BlockStore::new(
-            t1_a.geometry().parts,
-            desc.words(),
-            TrackedReservation::new(
-                "test_sink",
-                &(Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
-                    16 << 20,
-                )) as Arc<dyn MemoryPool>),
-            ),
-        )
-        .expect("sink");
-        for i in 0..5_000_u64 {
-            t1_a.push(&[i, 1], &mut sink).expect("push");
-        }
-        assert!(t1_a.flushes() <= 1);
-        assert!(
-            T1Plan::plan_phase(&desc, 1_000, 100, 4, 8 << 10, MachineFacts::reference()).is_err()
-        );
-    }
-
-    /// Verifies run-end decodes are cached per worker and run-end and constant
-    /// tiles extract the same slot bits and `f64` values as Arrow.
-    #[test]
-    fn run_end_and_constant_span_cols_cache_and_match_arrow_extraction() {
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use vortex::array::VortexSessionExecute as _;
-        let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        let mut cache = WorkerRunEndCache::new(&pool);
-        let ends = PrimitiveArray::from_iter([3_u64, 6, 10]).into_array();
-        let vals = PrimitiveArray::from_iter([100_i32, -50, 200]).into_array();
-        let ree = RunEnd::try_new(ends, vals, &mut ctx)
-            .expect("r")
-            .into_array();
-        let view = ree.as_opt::<RunEnd>().expect("view");
-        let (e1, v1, m1, h1) = cache.get_or_decode(&view, &mut ctx).expect("d1");
-        assert!(!h1 && cache.get_or_decode(&view, &mut ctx).expect("d2").3);
-        let (mut buf, anc) = (DenseTileBuf::default(), [true; 4]);
-        decode_run_end_tile((&e1, &v1, &m1, 2), 0..4, &anc, &mut buf).expect("tile");
-        let tile = TileCol::RunEnd {
-            bits: &buf.bits.as_deref().expect("RunEnd bits")[..4],
-            valid: &buf.valid[..4],
-            ptype: PType::I32,
-        };
-        assert_eq!(
-            extract_numeric_slot_bits(&tile, 0, &DataType::Int32, &DataType::Int64).expect("0"),
-            Some(100)
-        );
-        assert_eq!(
-            extract_numeric_slot_bits(&tile, 2, &DataType::Int32, &DataType::Int64).expect("2"),
-            Some((-50_i64).cast_unsigned())
-        );
-        assert_eq!(
-            extract_f64_value(&tile, 1, &DataType::Int32).expect("f"),
-            Some(-50.0)
-        );
-        let c_scalar = Scalar::from(42_i64);
-        let c_tile = TileCol::Constant {
-            scalar: &c_scalar,
-            ancestor_valid: &anc,
-        };
-        assert_eq!(
-            extract_numeric_slot_bits(&c_tile, 2, &DataType::Int64, &DataType::Int64).expect("c"),
-            Some(42)
-        );
-    }
-
-    /// Verifies coalesced claims cap a morsel at [`MAX_COALESCED_AGG_ROWS`]
-    /// and uncoalesced claims keep one 8,192-unit morsel.
-    #[test]
-    fn coalesced_claim_morsels_cap_rows_and_uncoalesced_claims_do_not_merge() {
-        let mut file = datafusion::datasource::listing::PartitionedFile::new("a4.vortex", 4 << 20);
-        file.extensions
-            .insert(VortexAccessPlan::default().with_row_range(0..600_000));
-        let spec = test_agg_spec(
-            &[("v", DataType::Int64, false)],
-            vec![file],
-            KeyLayout::Empty,
-            (vec![], 1),
-        );
-        let sched = Arc::new(MorselScheduler::new(&spec.file_scan_config, 2));
-        let c0 = MorselScheduler::claim_for_worker(&sched, 0).expect("c0");
-        let mut hint = None;
-        let m1 = next_coalesced_claim_morsel(&c0, true, &mut hint).expect("m1");
-        let r1 = m1
-            .file
-            .extensions
-            .get::<VortexAccessPlan>()
-            .and_then(VortexAccessPlan::row_range)
-            .expect("r");
-        assert_eq!(r1.end - r1.start, MAX_COALESCED_AGG_ROWS);
-        assert_eq!(m1.units, 65_536);
-        let c1 = MorselScheduler::claim_for_worker(&sched, 1).expect("c1");
-        let m2 = next_coalesced_claim_morsel(&c1, false, &mut None).expect("m2");
-        assert_eq!(m2.units, 8_192);
-    }
-
-    /// Row estimates use the access plan's row range, not the file's exact row statistics.
-    #[test]
-    fn estimate_rows_respects_vortex_access_plan_bounds() {
-        let mut f = datafusion::datasource::listing::PartitionedFile::new("bounded.vortex", 1024);
-        f.statistics = Some(Arc::new(datafusion::common::Statistics {
-            num_rows: datafusion::common::stats::Precision::Exact(1_000_000),
-            ..Default::default()
-        }));
-        f.extensions
-            .insert(VortexAccessPlan::default().with_row_range(25..125));
-        let fields = [("v", DataType::Int64, false)];
-        let spec = test_agg_spec(&fields, vec![f], KeyLayout::Empty, (vec![], 1));
-        assert_eq!(estimate_rows(&spec), 100);
-    }
-
-    /// Final spec over in-memory `files` of `(name, type, nullable)` `fields`, keyed by `layout`,
-    /// that averages every field after the first as nullable `Int64`, then counts rows.
-    ///
-    /// # Panics
-    /// Panics if the in-memory store URL fails to parse.
-    fn test_agg_spec(
-        fields: &[(&str, DataType, bool)],
-        files: Vec<datafusion::datasource::listing::PartitionedFile>,
-        layout: KeyLayout,
-        (needed_scan_cols, output_partitions): (Vec<usize>, usize),
-    ) -> VortexAggregateSpec {
-        use arrow::datatypes::{Field, Schema};
-        use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder};
-        use vortex_datafusion::VortexSource;
-        let field = |(n, dt, null): &(&str, DataType, bool)| Field::new(*n, dt.clone(), *null);
-        let schema = Arc::new(Schema::new(fields.iter().map(field).collect::<Vec<_>>()));
-        let session = crate::oracle::vortex_scan::oracle_vortex_session();
-        let source = Arc::new(VortexSource::new(Arc::clone(&schema).into(), session));
-        let url = datafusion::datasource::object_store::ObjectStoreUrl::parse("memory://t");
-        let cfg = FileScanConfigBuilder::new(url.expect("url"), Arc::clone(&source) as _)
-            .with_file_groups(vec![FileGroup::new(files)])
-            .build();
-        let aggs = (1..schema.fields().len()).map(|proj_col| AggKind::Avg {
-            proj_col,
-            input_type: DataType::Int64,
-            input_nullable: true,
-        });
-        let aggs: Vec<_> = aggs.chain([AggKind::CountStar]).collect();
-        VortexAggregateSpec {
-            file_scan_config: cfg,
-            vortex_source: source,
-            needed_scan_cols,
-            computed_cols: vec![],
-            layout,
-            scatter_spec: crate::oracle::vortex_engine::agg_state::ScatterSpec::build(&aggs),
-            aggs,
-            output_mode: crate::oracle::vortex_engine::agg_state::AggregateOutputMode::Final,
-            having: vec![],
-            top_k: None,
-            unordered_limit: None,
-            output_partitions,
-            output_schema: schema,
-        }
-    }
-
-    /// Fixed-plus-string plan over a nullable `Int64` key and a Utf8 key with `COUNT(*)`, then
-    /// `SUM`, `AVG`, `MIN`, and `MAX` riders over an `Int64` value (proj col 2).
-    ///
-    /// # Panics
-    /// Panics if the six-slot record layout is invalid.
-    fn build_register_tile_test_plan() -> (EngineAggPlan, Vec<AggKind>) {
-        let slots = [
-            SlotKind::Count,
-            SlotKind::SumI64,
-            SlotKind::AvgF64,
-            SlotKind::MinI64,
-            SlotKind::MaxI64,
-            SlotKind::MinCode,
-        ];
-        let plan = EngineAggPlan {
-            str_rep_slot_idx: Some(5),
-            agg_slot_indices: vec![0, 1, 2, 3, 4],
-            record: RecordDesc::try_new(5, 5, &slots, Some(0), true).expect("desc"),
-            ..dict_count_plan(&[(0, DataType::Int64, true)])
-        };
-        let aggs = vec![
-            AggKind::CountStar,
-            AggKind::Sum {
-                proj_col: 2,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                input_nullable: true,
-            },
-            AggKind::Avg {
-                proj_col: 2,
-                input_type: DataType::Int64,
-                input_nullable: true,
-            },
-            AggKind::Min {
-                proj_col: 2,
-                data_type: DataType::Int64,
-                input_nullable: true,
-            },
-            AggKind::Max {
-                proj_col: 2,
-                data_type: DataType::Int64,
-                input_nullable: true,
-            },
-        ];
-        (plan, aggs)
-    }
-
-    /// `[COUNT(*)]` plan keyed by `fixed` plus a Utf8 key projected after them,
-    /// laid out as `EngineAggPlan::try_compile` lays out that shape.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `fixed` is not a valid fixed-key schema within 128 bits.
-    pub(in super::super) fn dict_count_plan(fixed: &[(usize, DataType, bool)]) -> EngineAggPlan {
-        use crate::oracle::vortex_engine::engine_exec::FingerprintKeys;
-        use crate::oracle::vortex_engine::key_layout::FixedPlusStrOutputSlot as Slot;
-        use crate::oracle::vortex_engine::key_layout::{
-            FixedKeySchema, FixedPlusStrSchema, StrKeySchema,
-        };
-        let fixed_schema = FixedKeySchema::try_new(fixed, 128, false).expect("fixed");
-        let fixed_words = if fixed_schema.total_bits <= 64 { 1 } else { 2 };
-        let kw = fixed_words + 3;
-        let str_col = StrKeySchema {
-            proj_col: fixed.len(),
-            data_type: DataType::Utf8,
-            nullable: true,
-        };
-        let output_order = (0..fixed.len()).map(Slot::Fixed).chain([Slot::Str]);
-        let layout = KeyLayout::FixedPlusStr(FixedPlusStrSchema {
-            fixed_schema,
-            str_col,
-            output_order: output_order.collect(),
-        });
-        let slots = [SlotKind::Count, SlotKind::MinCode];
-        EngineAggPlan {
-            layout,
-            fp_keys: FingerprintKeys::process(),
-            fixed_words,
-            str_proj_col: Some(fixed.len()),
-            str_rep_slot_idx: Some(1),
-            agg_slot_indices: vec![0],
-            record: RecordDesc::try_new(kw, kw, &slots, Some(0), true).expect("desc"),
-        }
-    }
-
-    /// Opens the five-row nullable id, dictionary (`""`, `"a"`, NULL), and value lanes of the
-    /// register tile test.
-    ///
-    /// # Panics
-    /// Panics if any lane fails to open.
-    fn open_register_tile_sources(
-        plan: &EngineAggPlan,
-        pool: &Arc<dyn MemoryPool>,
-        cancel: &CancellationToken,
-        vx_session: &VortexSession,
-        ctx: &mut ExecutionCtx,
-    ) -> (
-        crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveAny,
-        crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveAny,
-        PreparedDictLane,
-        TextPart,
-    ) {
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedPrimitiveAny;
-        use vortex::array::arrays::{DictArray, VarBinViewArray};
-        let ids = PrimitiveArray::from_option_iter([Some(7_i64), Some(7), None, None, Some(9)])
-            .into_array();
-        let dict_vals = VarBinViewArray::from_iter_nullable_str([Some(""), Some("a")]).into_array();
-        let dict_codes =
-            PrimitiveArray::from_option_iter([Some(0_u32), Some(0), Some(1), Some(1), None])
-                .into_array();
-        let dict = DictArray::try_new(dict_codes, dict_vals)
-            .expect("dict")
-            .into_array();
-        let vals =
-            PrimitiveArray::from_option_iter([Some(10_i64), Some(20), Some(5), None, Some(-3)])
-                .into_array();
-        let p_id = PreparedPrimitiveAny::try_open(ids, &[], ctx)
-            .expect("i")
-            .expect("p");
-        let p_val = PreparedPrimitiveAny::try_open(vals, &[], ctx)
-            .expect("v")
-            .expect("p");
-        let (dict_lane, text_part, _) = open_prepared_dict_lane_and_part(
-            &dict,
-            &[],
-            plan.fp_keys,
-            pool,
-            cancel,
-            vx_session,
-            ctx,
-        )
-        .expect("d")
-        .expect("lane");
-        (p_id, p_val, dict_lane, text_part)
-    }
-
-    /// Pushes `tiles` (`(columns, rows)`) through one dirty-started carry and `T1`, forcing
-    /// `short_runs` before each tile when `force_rows` is set, and returns the drained records
-    /// (sorted, or with `bypass` every unmerged pushed record in push order per partition),
-    /// closed-run `T1` pushes, and the open carry record after each tile.
-    ///
-    /// # Panics
-    /// Panics if phase planning, `T1` or store setup, any tile push, the
-    /// carry flush, or the drain fails.
-    pub(in super::super) fn ingest_tiles_sorted(
-        (plan, aggs): (&EngineAggPlan, &[AggKind]),
-        tiles: &[(Vec<TileCol<'_>>, usize)],
-        (force_rows, bypass): (Option<bool>, bool),
-        pool: &Arc<dyn MemoryPool>,
-    ) -> (Vec<Vec<u64>>, usize, Vec<Vec<u64>>) {
-        use crate::oracle::engine::owner::PartitionInput as _;
-        use vortex::array::VortexSessionExecute as _;
-        let mut ctx = crate::oracle::vortex_scan::oracle_vortex_session().create_execution_ctx();
-        let rows = tiles.iter().map(|t| t.1 as u64).sum::<u64>().max(1);
-        let facts = MachineFacts::reference();
-        let mut phase =
-            T1Plan::plan_phase(&plan.record, rows, rows, 1, 1 << 26, facts).expect("phase");
-        phase.t1_plan.policy.declared_bypass = bypass;
-        let mut t1_storage = vec![0_u64; phase.worker_storage_bytes / 8];
-        let mut t1 = T1::try_open(&mut t1_storage, &plan.record, phase.t1_plan).expect("t1");
-        assert_eq!(t1.is_bypass(), bypass, "declared bypass opens T1 in bypass");
-        let mut store = crate::oracle::engine::block_store::BlockStore::new(
-            1_usize << phase.common_pbits,
-            plan.record.words(),
-            TrackedReservation::new("test_store", pool),
-        )
-        .expect("store");
-        let mut bufs = TileIngestBuffers {
-            dict_cache: DictValuesCache::new(pool),
-            text_reg: WorkerTextRegistry::new(0),
-            carry_rec: vec![u64::MAX; plan.record.words()],
-            carry_key: CarryKey::default(),
-            carry_open: false,
-            scratch_fixed: Vec::new(),
-            scratch_valid: Vec::new(),
-            hashes: 0,
-            fallback_rows: 0,
-            short_runs: false,
-        };
-        let mut carries = Vec::new();
-        for (cols, len) in tiles {
-            bufs.short_runs = force_rows.unwrap_or(bufs.short_runs);
-            let sink = TileSink {
-                t1: &mut t1,
-                store: &mut store,
-            };
-            push_decoded_tile_fast(plan, aggs, cols, *len, &mut bufs, &mut ctx, sink)
-                .expect("push");
-            carries.extend(bufs.carry_open.then(|| bufs.carry_rec.clone()));
-        }
-        let hashes = bufs.hashes;
-        if bufs.carry_open {
-            t1.push(&bufs.carry_rec, &mut store).expect("flush carry");
-        }
-        t1.flush_and_drain_with_cancel(&mut store, &CancellationToken::new())
-            .expect("drain");
-        let mut recs = Vec::new();
-        for part in 0..u32::try_from(1_usize << phase.common_pbits).expect("p") {
-            store
-                .visit_partition(part, &mut |span| {
-                    recs.extend(span.chunks_exact(plan.record.words()).map(<[u64]>::to_vec));
-                    Ok(std::ops::ControlFlow::Continue(()))
-                })
-                .expect("visit");
-        }
-        let flushed = hashes + usize::from(bufs.carry_open);
-        assert!(
-            !bypass || recs.len() == flushed,
-            "bypass keeps every pushed record"
-        );
-        if !bypass {
-            recs.sort_unstable();
-        }
-        (recs, hashes, carries)
-    }
-
-    /// One dictionary count tile of the kernel parity tests.
-    #[derive(Clone)]
-    pub(in super::super) struct DictTile {
-        /// Fixed-key column arrays.
-        pub(in super::super) fixed: Vec<ArrayRef>,
-        /// Dictionary values the codes index.
-        pub(in super::super) dict: Vec<&'static str>,
-        /// Per-row dictionary codes; `None` is a NULL string.
-        pub(in super::super) codes: Vec<Option<u32>>,
-    }
-
-    /// Runs `tiles` (tile `i` is part `i % 2`; an empty tile follows the first) through the
-    /// `[COUNT(*)]` kernel with `short_runs` off, on, and adaptive, and through the general row
-    /// path folding `COUNT` of an all-valid constant into the same layout, all through bypass
-    /// `T1`. Asserts each kernel run emits the general path's closed records word for word in
-    /// push order, the same `T1` push count, and the same carry record after every tile, and
-    /// returns their per-key `(count, minimum representative)` fold and closed-run `T1` pushes.
-    ///
-    /// # Panics
-    /// Panics if lane setup or ingest fails, or any kernel run diverges from the general path.
-    pub(in super::super) fn dict_count_differential(
-        plan: &EngineAggPlan,
-        tiles: &[DictTile],
-    ) -> (std::collections::BTreeMap<Vec<u64>, (u64, u64)>, usize) {
-        use crate::oracle::engine::MINCODE_NONE;
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use vortex::array::VortexSessionExecute as _;
-        use vortex::array::arrays::{DictArray, VarBinViewArray};
-        let session = crate::oracle::vortex_scan::oracle_vortex_session();
-        let mut ctx = session.create_execution_ctx();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let cancel = CancellationToken::new();
-        let mut lane = |t: &DictTile| {
-            let codes = PrimitiveArray::from_option_iter(t.codes.iter().copied()).into_array();
-            let values = VarBinViewArray::from_iter_str(t.dict.iter().copied()).into_array();
-            let dict = DictArray::try_new(codes, values).expect("dict");
-            let (fp, dict) = (plan.fp_keys, dict.into_array());
-            open_prepared_dict_lane_and_part(&dict, &[], fp, &pool, &cancel, &session, &mut ctx)
-                .expect("open")
-                .expect("lane")
-                .0
-        };
-        let lanes: Vec<_> = tiles.iter().map(&mut lane).collect();
-        let (one, ancestor_valid) = (Scalar::from(1_i64), [true; TILE_ROWS]);
-        let mut storages = Vec::new();
-        storages.resize_with(tiles.len(), PreparedLaneStorage::new_unpooled);
-        let mut int_bufs: Vec<Vec<_>> = (tiles.iter())
-            .map(|t| t.fixed.iter().map(|_| None).collect())
-            .collect();
-        let (mut cols, slots) = (Vec::new(), storages.iter_mut().zip(&mut int_bufs));
-        for (i, (t, (s, fb))) in tiles.iter().zip(slots).enumerate() {
-            let n = t.codes.len();
-            let mut tile: Vec<_> = (t.fixed.iter().zip(fb.iter_mut()))
-                .map(|(a, b)| bind_arrow_int_tile(a.as_ref(), 0..n, &ancestor_valid[..n], b))
-                .map(|bound| TileCol::Primitive(bound.expect("int")))
-                .collect();
-            let (lane, part_id) = (&lanes[i], u32::try_from(i % 2).expect("part"));
-            let codes = lane.decode_codes_tile(0..n, s).expect("codes");
-            tile.push(TileCol::Dict {
-                tile: codes,
-                lane,
-                part_id,
-            });
-            tile.push(TileCol::Constant {
-                scalar: &one,
-                ancestor_valid: &ancestor_valid,
-            });
-            cols.push((tile, n));
-        }
-        cols.insert(1, (cols[0].0.clone(), 0));
-        let proj_col = plan.str_proj_col.expect("str") + 1;
-        let general = [AggKind::Count {
-            proj_col,
-            input_type: DataType::Int64,
-        }];
-        let general_run = ingest_tiles_sorted((plan, &general), &cols, (None, true), &pool);
-        // The kernel always collapses runs, whatever the string-free `short_runs` flag says.
-        for f in [Some(false), Some(true), None] {
-            let kernel =
-                ingest_tiles_sorted((plan, &[AggKind::CountStar]), &cols, (f, true), &pool);
-            assert_eq!(kernel, general_run, "force_rows = {f:?}");
-        }
-        let (d, mut groups) = (&plan.record, std::collections::BTreeMap::new());
-        let (count, rep) = (d.slots[0].offset, d.slots[1].offset);
-        for rec in general_run.0 {
-            let key = rec[..d.key_words].to_vec();
-            let e = groups.entry(key).or_insert((0, MINCODE_NONE));
-            *e = (e.0 + rec[count], e.1.min(rec[rep]));
-        }
-        (groups, general_run.1)
-    }
-
-    /// Register tile ingest must collapse equal dictionary codes, NULL and empty
-    /// strings into distinct valid groups and release all reserved memory.
-    #[test]
-    fn register_ingest_tile_collapses_dict_nulls_empty_and_riders() {
-        use crate::oracle::engine::record_valid;
-        use crate::oracle::vortex_scan::prepared_lanes::PreparedLaneStorage;
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use vortex::array::VortexSessionExecute as _;
-        let vx_session = crate::oracle::vortex_scan::oracle_vortex_session();
-        let mut ctx = vx_session.create_execution_ctx();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        let (plan, aggs) = build_register_tile_test_plan();
-        let cancel = CancellationToken::new();
-        let (p_id, p_val, dict_lane, _text_part) =
-            open_register_tile_sources(&plan, &pool, &cancel, &vx_session, &mut ctx);
-        let mut st = [(); 3].map(|()| PreparedLaneStorage::new_unpooled());
-        let [s0, s1, s2] = &mut st;
-        let tile_cols = vec![
-            TileCol::Primitive(p_id.decode_tile(0..5, s0).expect("t0")),
-            TileCol::Dict {
-                tile: dict_lane.decode_codes_tile(0..5, s1).expect("t1"),
-                lane: &dict_lane,
-                part_id: 0,
-            },
-            TileCol::Primitive(p_val.decode_tile(0..5, s2).expect("t2")),
-        ];
-        let (recs, ..) =
-            ingest_tiles_sorted((&plan, &aggs), &[(tile_cols, 5)], (None, false), &pool);
-        assert_eq!(recs.len(), 3);
-        assert!(recs.iter().all(|rec| record_valid(&plan.record, rec, 0)));
-        drop((st, dict_lane));
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// Builds a `FixedU64` plan over an `Int64` key (proj col 0) with
-    /// `COUNT(*)`, `COUNT`, `SUM` and `AVG` over an `Int64` value (proj col 1)
-    /// and a `Float64` `SUM` (proj col 2) that takes the generic prepared op.
-    fn build_numeric_tile_test_plan() -> (EngineAggPlan, Vec<AggKind>) {
-        use crate::oracle::vortex_engine::engine_exec::FingerprintKeys;
-        use crate::oracle::vortex_engine::key_layout::FixedKeySchema;
-        let schema =
-            FixedKeySchema::try_new(&[(0, DataType::Int64, false)], 64, false).expect("fixed");
-        let slots = [
-            SlotKind::Count,
-            SlotKind::Count,
-            SlotKind::SumI64,
-            SlotKind::AvgF64,
-            SlotKind::SumF64,
-        ];
-        let plan = EngineAggPlan {
-            layout: KeyLayout::FixedU64(schema),
-            fp_keys: FingerprintKeys::process(),
-            fixed_words: 1,
-            str_proj_col: None,
-            str_rep_slot_idx: None,
-            agg_slot_indices: vec![0, 1, 2, 3, 4],
-            record: RecordDesc::try_new(1, 1, &slots, Some(0), true).expect("desc"),
-        };
-        let sum = |proj_col, dt: DataType| AggKind::Sum {
-            proj_col,
-            input_type: dt.clone(),
-            output_type: dt,
-            input_nullable: true,
-        };
-        let aggs = vec![
-            AggKind::CountStar,
-            AggKind::Count {
-                proj_col: 1,
-                input_type: DataType::Int64,
-            },
-            sum(1, DataType::Int64),
-            AggKind::Avg {
-                proj_col: 1,
-                input_type: DataType::Int64,
-                input_nullable: true,
-            },
-            sum(2, DataType::Float64),
-        ];
-        (plan, aggs)
-    }
-
-    /// Typed Arrow tile folds must match the generic path across key shapes, tile
-    /// boundaries, ingest modes, NULLs, and wrapping `SUM` overflow.
-    #[test]
-    fn typed_tile_folds_match_generic_across_key_shapes_tiles_and_overflow() {
-        use arrow::array::{Float64Array, Int64Array};
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let (plan, aggs) = build_numeric_tile_test_plan();
-        let n = 2500_i64;
-        let vals: Vec<Option<i64>> = (0..n)
-            .map(|r| (r % 7 != 0).then_some(if r % 11 == 0 { i64::MAX - r } else { r - 1000 }))
-            .collect();
-        let v_arrow = Int64Array::from(vals.clone());
-        let f_arrow = Float64Array::from_iter((0..n).map(|r| (r % 5 != 0).then_some(r as f64)));
-        let all_valid = vec![true; 1024];
-        let ranges = [0..1024_usize, 1024..1500, 1500..2500];
-        let key_fns: [fn(i64) -> i64; 4] = [|_| 3, |r| r / 300, |r| (r * 7919) % 1009, |r| r % 2];
-        for key_of in key_fns {
-            let k_arrow = Int64Array::from_iter_values((0..n).map(key_of));
-            let run = |typed: bool, force: Option<bool>| {
-                let mut bufs: Vec<Option<DenseTileBuf>> = (0..6).map(|_| None).collect();
-                let mut tiles: Vec<_> = ranges
-                    .iter()
-                    .zip(bufs.as_chunks_mut::<2>().0)
-                    .map(|(rows, [kb, vb])| {
-                        let anc = &all_valid[..rows.len()];
-                        let bind = |arr, buf| {
-                            TileCol::Primitive(
-                                bind_arrow_int_tile(arr, rows.clone(), anc, buf).expect("int"),
-                            )
-                        };
-                        let generic = |arr| TileCol::Arrow {
-                            arr,
-                            offset: rows.start,
-                            ancestor_valid: anc,
-                        };
-                        let v = if typed {
-                            bind(&v_arrow, vb)
-                        } else {
-                            generic(&v_arrow)
-                        };
-                        (vec![bind(&k_arrow, kb), v, generic(&f_arrow)], rows.len())
-                    })
-                    .collect();
-                tiles.push((Vec::new(), 0));
-                ingest_tiles_sorted((&plan, &aggs), &tiles, (force, false), &pool).0
-            };
-            // Adaptive, forced per-row, and forced run-collapse modes.
-            for force in [None, Some(true), Some(false)] {
-                assert_eq!(run(true, force), run(false, force));
-            }
-            let typed = run(true, None);
-            let total = |slot: usize| {
-                let off = plan.record.slots[slot].offset;
-                typed
-                    .iter()
-                    .fold(0_u64, |acc, rec| acc.wrapping_add(rec[off]))
-            };
-            assert_eq!(total(0), 2500);
-            assert_eq!(total(1), vals.iter().flatten().count() as u64);
-            let sum = vals
-                .iter()
-                .flatten()
-                .fold(0_i64, |acc, v| acc.wrapping_add(*v));
-            assert_eq!(total(2), sum.cast_unsigned());
-        }
-    }
-
-    /// Arrow `Int32` byte-length tiles must bind zero-copy with combined Arrow and
-    /// ancestor validity, reject non-integer arrays, and fold `AVG` exactly.
-    #[test]
-    fn arrow_byte_length_tile_binds_typed_and_folds_avg() {
-        use crate::oracle::engine::record_valid;
-        use arrow::array::{Float64Array, Int32Array, Int64Array};
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        // Byte lengths of "", "ascii", a 3-char CJK string, one emoji, a NULL
-        // URL, and a row whose ancestor struct is NULL.
-        let lens = Int32Array::from(vec![Some(0), Some(5), Some(9), Some(4), None, Some(7)]);
-        let anc = [true, true, true, true, true, false];
-        let (mut buf, mut all_buf) = (None, None);
-        let bound = bind_arrow_int_tile(&lens, 0..6, &anc, &mut buf).expect("typed");
-        let PreparedPrimitiveTile::I32(t) = bound else {
-            panic!("i32 tile")
-        };
-        assert!(std::ptr::eq(t.values.as_ptr(), lens.values().as_ptr()));
-        let mask = [true, true, true, true, false, false];
-        assert_eq!(t.validity, TileValidity::Mask(&mask));
-        let all = bind_arrow_int_tile(&lens, 0..4, &anc[..4], &mut all_buf).expect("typed");
-        assert!(
-            matches!(all, PreparedPrimitiveTile::I32(t) if t.validity == TileValidity::AllValid)
-        );
-        assert!(all_buf.is_none());
-        let floats = Float64Array::from(vec![1.0; 6]);
-        assert!(bind_arrow_int_tile(&floats, 0..6, &anc, &mut None).is_none());
-        let (plan, aggs) = build_numeric_tile_test_plan();
-        let keys = Int64Array::from(vec![1_i64; 6]);
-        let (mut kb, mut vb) = (None, None);
-        let k = bind_arrow_int_tile(&keys, 0..6, &[true; 6], &mut kb).expect("k");
-        let v = bind_arrow_int_tile(&lens, 0..6, &anc, &mut vb).expect("v");
-        let f = TileCol::Arrow {
-            arr: &floats,
-            offset: 0,
-            ancestor_valid: &anc,
-        };
-        let cols = vec![TileCol::Primitive(k), TileCol::Primitive(v), f];
-        let (recs, ..) = ingest_tiles_sorted((&plan, &aggs), &[(cols, 6)], (None, false), &pool);
-        let [rec] = recs.as_slice() else {
-            panic!("one group")
-        };
-        let slot = |i: usize| plan.record.slots[i].offset;
-        assert_eq!((rec[slot(0)], rec[slot(1)], rec[slot(2)]), (6, 4, 18));
-        assert_eq!((f64::from_bits(rec[slot(3)]), rec[slot(3) + 1]), (18.0, 4));
-        assert!(record_valid(&plan.record, rec, 3));
-    }
-
-    /// Equal dictionary codes from different parts must group by their string
-    /// value, not their code, across a carry spanning both parts.
-    #[test]
-    fn equal_dict_codes_in_different_parts_resolve_by_string() {
-        use crate::oracle::engine::record_valid;
-        use arrow::array::Int64Array;
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use vortex::array::VortexSessionExecute as _;
-        use vortex::array::arrays::{DictArray, VarBinViewArray};
-        let vx_session = crate::oracle::vortex_scan::oracle_vortex_session();
-        let mut ctx = vx_session.create_execution_ctx();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        let (plan, aggs) = build_register_tile_test_plan();
-        let cancel = CancellationToken::new();
-        let mut lane = |strs: [&str; 2], codes: [u32; 3]| {
-            let vals = VarBinViewArray::from_iter_str(strs).into_array();
-            let codes = PrimitiveArray::from_iter(codes).into_array();
-            let dict = DictArray::try_new(codes, vals).expect("dict").into_array();
-            open_prepared_dict_lane_and_part(
-                &dict,
-                &[],
-                plan.fp_keys,
-                &pool,
-                &cancel,
-                &vx_session,
-                &mut ctx,
-            )
-            .expect("d")
-            .expect("lane")
-            .0
-        };
-        // Part 0 ends on code 0 = "x"; part 1 starts on code 0 = "y".
-        let lane_a = lane(["x", "y"], [1, 1, 0]);
-        let lane_b = lane(["y", "x"], [0, 0, 1]);
-        let (ids, vals) = (
-            Int64Array::from(vec![7_i64; 3]),
-            Int64Array::from(vec![1_i64, 2, 3]),
-        );
-        let mut st: Vec<_> = (0..2)
-            .map(|_| PreparedLaneStorage::new_unpooled())
-            .collect();
-        let mut bufs: Vec<Option<DenseTileBuf>> = (0..4).map(|_| None).collect();
-        let tiles: Vec<_> = [(&lane_a, 0_u32), (&lane_b, 1)]
-            .into_iter()
-            .zip(st.iter_mut().zip(bufs.as_chunks_mut::<2>().0))
-            .map(|((lane, part_id), (s, [ib, vb]))| {
-                let bind = |arr, buf| {
-                    TileCol::Primitive(bind_arrow_int_tile(arr, 0..3, &[true; 3], buf).expect("i"))
-                };
-                let tile = lane.decode_codes_tile(0..3, s).expect("codes");
-                let dict = TileCol::Dict {
-                    tile,
-                    lane,
-                    part_id,
-                };
-                (vec![bind(&ids, ib), dict, bind(&vals, vb)], 3)
-            })
-            .collect();
-        let (recs, ..) = ingest_tiles_sorted((&plan, &aggs), &tiles, (None, false), &pool);
-        let slot = |i: usize| plan.record.slots[i].offset;
-        let mut groups: Vec<_> = recs
-            .iter()
-            .map(|rec| (rec[slot(0)], rec[slot(1)]))
-            .collect();
-        groups.sort_unstable();
-        // "x": row 2 of each part (3 + 3); "y": rows 0 and 1 of each part.
-        assert_eq!(groups, [(2, 6), (4, 6)]);
-        assert!(recs.iter().all(|rec| record_valid(&plan.record, rec, 5)));
-    }
-
-    /// A worker over zero files opens no stores and leaves no memory reserved.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lazy_worker_zero_files_reserves_zero_bytes() {
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let runtime = Arc::new(
-            RuntimeEnvBuilder::new()
-                .with_memory_pool(Arc::clone(&pool))
-                .build()
-                .expect("rt"),
-        );
-        let task_ctx = TaskContext::default().with_runtime(runtime);
-        let fields = [("v", DataType::Int64, false)];
-        let layout = KeyLayout::Empty;
-        let spec = Arc::new(test_agg_spec(&fields, vec![], layout, (vec![], 1)));
-        let plan = Arc::new(EngineAggPlan::try_compile(&spec).expect("compile"));
-        let metrics = ExecutionPlanMetricsSet::new();
-        let aborted = AtomicBool::new(false);
-        let out = run_engine_ingest(
-            &spec,
-            &plan,
-            &Arc::new(task_ctx),
-            &metrics,
-            &aborted,
-            &CancellationToken::new(),
-        )
-        .await
-        .expect("ingest");
-        assert!(out.stores.is_empty());
-        drop(out);
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    /// `T1` opens with at most 1 MiB of its 32 MiB phase storage, on the phase's partition bits,
-    /// and releases every reservation on drop.
-    #[test]
-    fn open_t1_runtime_right_sizes_initial_storage_within_phase_plan() {
-        use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
-        use datafusion::execution::memory_pool::GreedyMemoryPool;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-        let fixed = FixedKeySchema::try_new(&[(0, DataType::Int32, false)], 64, false).expect("f");
-        let fields = [("k", DataType::Int32, false), ("v", DataType::Int64, true)];
-        let layout = KeyLayout::FixedU32(fixed);
-        let spec = Arc::new(test_agg_spec(&fields, vec![], layout, (vec![0, 1], 16)));
-        let plan = Arc::new(EngineAggPlan::try_compile(&spec).expect("compile"));
-        let (rows, groups, facts) = (100_000_000, 25_000_000, MachineFacts::reference());
-        let phase_plan = T1Plan::plan_phase(&plan.record, rows, groups, 16, 1 << 30, facts);
-        let phase_plan = phase_plan.expect("phase");
-        assert_eq!(phase_plan.worker_storage_bytes, 32 << 20);
-        let ctx = WorkerLaunchCtx {
-            worker_idx: 0,
-            phase_plan,
-            spec: Arc::clone(&spec),
-            plan: Arc::clone(&plan),
-            scheduler: Arc::new(MorselScheduler::new(&spec.file_scan_config, 16)),
-            object_store: Arc::new(object_store::memory::InMemory::new()),
-            vx_session: crate::oracle::vortex_scan::oracle_vortex_session(),
-            pool: Arc::clone(&pool),
-            cancel: CancellationToken::new(),
-            shared_eval: Arc::new(SharedDictEvalRegistry::new(&pool)),
-        };
-        let (pco_res, wctx, mut worker) = ctx.open_light_state();
-        let rt = ctx.open_t1_runtime(8_192, &mut worker).expect("open_t1");
-        assert!(rt.t1_buf.buf.len() * 8 <= (1 << 20));
-        let state = rt.t1_state.expect("state");
-        assert_eq!(state.geo.pbits, phase_plan.common_pbits);
-        drop((rt, worker, wctx, pco_res));
-        assert_eq!(pool.reserved(), 0);
-    }
-}
+/// Production SQL ingest tests: filtered dictionary-length averages and
+/// dictionary-encoded integer aggregates over two fixed keys.
+#[cfg(test)]
+mod prepared_sql_tests;

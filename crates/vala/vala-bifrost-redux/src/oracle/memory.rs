@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Debug, Formatter};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{
@@ -41,15 +41,6 @@ pub const REGION_MAX: usize = REGION_MIN << (REGION_CLASSES - 1);
 /// Soft retention cap (`4 GiB`) when the owning memory pool has unset or
 /// infinite capacity.
 pub(crate) const UNSET_CAPACITY_DEPOT_BYTES: usize = 4usize << 30;
-
-/// Process-wide [`RegionDepot`] shared across Oracle queries so consecutive
-/// executions reuse already-faulted resident scratch and radix buffers instead
-/// of returning pages to the OS between queries.
-#[must_use]
-pub fn oracle_region_depot() -> &'static RegionDepot {
-    static DEPOT: OnceLock<RegionDepot> = OnceLock::new();
-    DEPOT.get_or_init(RegionDepot::new)
-}
 
 /// Mutex-protected internal size-class queues, depot pool reservation, and
 /// monotonic LRU clock for [`RegionDepot`].
@@ -197,13 +188,45 @@ impl fmt::Display for ReclaimingMemoryPool {
     }
 }
 
+impl ReclaimingMemoryPool {
+    /// Trims parked buffers by the deficit needed to admit `additional` bytes.
+    fn trim_for(&self, additional: usize) -> usize {
+        let Some(depot) = self.depot.upgrade() else {
+            return 0;
+        };
+        let parked = depot.parked_bytes();
+        if parked == 0 {
+            return 0;
+        }
+        let deficit = match self.inner.memory_limit() {
+            MemoryLimit::Finite(limit) => self
+                .inner
+                .reserved()
+                .saturating_add(additional)
+                .saturating_sub(limit)
+                .max(1),
+            MemoryLimit::Infinite | MemoryLimit::Unknown => additional,
+        };
+        depot.trim_to(parked.saturating_sub(deficit))
+    }
+}
+
 impl MemoryPool for ReclaimingMemoryPool {
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+
     fn name(&self) -> &str {
         self.inner.name()
     }
 
     fn grow(&self, reservation: &MemoryReservation, additional: usize) {
         self.inner.grow(reservation, additional);
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(depot) = self.depot.upgrade() {
             depot.record_pool_reserved(self.inner.reserved());
         }
@@ -214,50 +237,14 @@ impl MemoryPool for ReclaimingMemoryPool {
     }
 
     fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
-        if let MemoryLimit::Finite(limit) = self.inner.memory_limit() {
-            let needed = self.inner.reserved().saturating_add(additional);
-            if needed > limit {
-                if let Some(depot) = self.depot.upgrade() {
-                    let parked = depot.parked_bytes();
-                    if parked > 0 {
-                        let deficit = needed.saturating_sub(limit).max(1);
-                        let _ = depot.trim_to(parked.saturating_sub(deficit));
-                    }
-                }
-                if self.inner.reserved().saturating_add(additional) > limit {
-                    return Err(DataFusionError::ResourcesExhausted(String::new()));
-                }
-            }
-        }
         let result = match self.inner.try_grow(reservation, additional) {
             Ok(()) => Ok(()),
-            Err(DataFusionError::ResourcesExhausted(msg)) => {
-                if let Some(depot) = self.depot.upgrade() {
-                    let parked = depot.parked_bytes();
-                    if parked > 0 {
-                        let deficit = match self.inner.memory_limit() {
-                            MemoryLimit::Finite(limit) => self
-                                .inner
-                                .reserved()
-                                .saturating_add(additional)
-                                .saturating_sub(limit)
-                                .max(1),
-                            MemoryLimit::Infinite | MemoryLimit::Unknown => additional,
-                        };
-                        let freed = depot.trim_to(parked.saturating_sub(deficit));
-                        if freed > 0 {
-                            let retry = self.inner.try_grow(reservation, additional);
-                            if retry.is_ok() {
-                                depot.record_pool_reserved(self.inner.reserved());
-                            }
-                            return retry;
-                        }
-                    }
-                }
-                Err(DataFusionError::ResourcesExhausted(msg))
+            Err(DataFusionError::ResourcesExhausted(_)) if self.trim_for(additional) > 0 => {
+                self.inner.try_grow(reservation, additional)
             }
             Err(other) => Err(other),
         };
+        #[cfg(any(test, feature = "test-support"))]
         if result.is_ok()
             && let Some(depot) = self.depot.upgrade()
         {
@@ -301,9 +288,6 @@ pub struct RegionDepotStats {
     pub entries: usize,
 }
 
-/// Process-wide or pool-governed size-classed pool of already-faulted resident
-/// buffers with global oldest-first LRU eviction and pressure-driven reclaim.
-///
 /// Search-bound policy for [`RegionDepot::pop_parked_bytes_deferred`].
 ///
 /// Separates raw byte-region checkout (which retains the nearby-class `<= 4x`
@@ -320,6 +304,9 @@ enum ByteCheckoutPolicy {
     MaxBytes(usize),
 }
 
+/// Pool-governed size-classed pool of already-faulted resident buffers with
+/// global oldest-first LRU eviction and pressure-driven reclaim.
+///
 /// Buffers below [`REGION_MIN`] (`4 KiB`) are never parked. [`Self::take`] pops
 /// the most recently parked near-fit (`<= 1/8` slack) or smallest covering
 /// (`<= 4x` ask) buffer from neighboring power-of-two classes and clears its
@@ -384,25 +371,24 @@ impl Debug for RegionDepot {
     }
 }
 
-impl Default for RegionDepot {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl RegionDepot {
-    /// Creates a new [`RegionDepot`] bounded by [`UNSET_CAPACITY_DEPOT_BYTES`].
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self::with_max_bytes(UNSET_CAPACITY_DEPOT_BYTES)
-    }
-
-    /// Creates a new standalone [`RegionDepot`] bounded by `max_bytes`.
+    /// Creates a new standalone ungoverned [`RegionDepot`] bounded by
+    /// `max_bytes`; production parking always goes through [`Self::governing`].
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_max_bytes(max_bytes: usize) -> Self {
+        Self::with_owner(max_bytes, None)
+    }
+
+    /// Creates an empty depot with soft cap `max_bytes`, optionally governed
+    /// by `pool` through a depot reservation registered against it.
+    fn with_owner(max_bytes: usize, pool: Option<Arc<dyn MemoryPool>>) -> Self {
+        let reservation = pool
+            .as_ref()
+            .map(|pool| MemoryConsumer::new("Oracle::RegionDepot").register(pool));
         Self {
             max_bytes,
-            pool: None,
+            pool,
             beside_bytes: AtomicUsize::new(0),
             parked_bytes: AtomicUsize::new(0),
             entries: AtomicUsize::new(0),
@@ -417,7 +403,7 @@ impl RegionDepot {
             peak_reserved: AtomicUsize::new(0),
             #[cfg(test)]
             lookup_probes: AtomicU64::new(0),
-            state: Mutex::new(RegionDepotState::new(None)),
+            state: Mutex::new(RegionDepotState::new(reservation)),
         }
     }
 
@@ -431,36 +417,42 @@ impl RegionDepot {
     /// returned pool handle before returning OOM.
     #[must_use]
     pub fn for_pool(pool: Arc<dyn MemoryPool>) -> (Arc<Self>, Arc<dyn MemoryPool>) {
+        let depot = Self::governed_by(Arc::clone(&pool));
+        let reclaiming = depot.attach_pool(pool);
+        (depot, reclaiming)
+    }
+
+    /// Creates a depot charging parked bytes to `pool` (half-pool budget,
+    /// `C / 6` retention); the owner of `pool` trims it under pressure.
+    #[must_use]
+    pub(crate) fn governed_by(pool: Arc<dyn MemoryPool>) -> Arc<Self> {
         let soft_cap = match pool.memory_limit() {
             MemoryLimit::Finite(limit) => limit / 6,
             MemoryLimit::Infinite => UNSET_CAPACITY_DEPOT_BYTES,
             MemoryLimit::Unknown => UNKNOWN_POOL_FALLBACK_GRANT_BYTES / 6,
         };
-        let reservation = MemoryConsumer::new("Oracle::RegionDepot").register(&pool);
-        let depot = Arc::new(Self {
-            max_bytes: soft_cap,
-            pool: Some(Arc::clone(&pool)),
-            beside_bytes: AtomicUsize::new(0),
-            parked_bytes: AtomicUsize::new(0),
-            entries: AtomicUsize::new(0),
-            takes: AtomicU64::new(0),
-            allocs: AtomicU64::new(0),
-            bypasses: AtomicU64::new(0),
-            misses_by_class: std::array::from_fn(|_| AtomicU64::new(0)),
-            returned_bytes: AtomicU64::new(0),
-            reservation_growth_bytes: AtomicU64::new(0),
-            evictions: AtomicU64::new(0),
-            trims: AtomicU64::new(0),
-            peak_reserved: AtomicUsize::new(0),
-            #[cfg(test)]
-            lookup_probes: AtomicU64::new(0),
-            state: Mutex::new(RegionDepotState::new(Some(reservation))),
-        });
-        let reclaiming: Arc<dyn MemoryPool> = Arc::new(ReclaimingMemoryPool {
-            inner: pool,
-            depot: Arc::downgrade(&depot),
-        });
-        (depot, reclaiming)
+        Arc::new(Self::with_owner(soft_cap, Some(pool)))
+    }
+
+    /// Wraps `inner` so [`Self::governing`] resolves to `self` without cycles.
+    #[must_use]
+    pub(crate) fn attach_pool(self: &Arc<Self>, inner: Arc<dyn MemoryPool>) -> Arc<dyn MemoryPool> {
+        Arc::new(ReclaimingMemoryPool {
+            inner,
+            depot: Arc::downgrade(self),
+        })
+    }
+
+    /// Returns the innermost governing [`RegionDepot`] attached to `pool`, or
+    /// an empty depot that admits no park so unbound buffers are freed.
+    #[must_use]
+    pub(crate) fn governing(pool: &Arc<dyn MemoryPool>) -> Arc<Self> {
+        let (mut cur, mut found) = (pool, None);
+        while let Some(r) = cur.as_ref().downcast_ref::<ReclaimingMemoryPool>() {
+            found = r.depot.upgrade().or(found);
+            cur = &r.inner;
+        }
+        found.unwrap_or_else(|| Arc::new(Self::with_owner(0, None)))
     }
 
     /// Returns the governed pool capacity `C` (`0` when unset or infinite).
@@ -2133,32 +2125,40 @@ impl RegionDepot {
     }
 }
 
-/// RAII initialized `Vec<u64>` leased from [`oracle_region_depot`] and
-/// governed by [`TrackedReservation`], parking initialized pages before
-/// releasing the reservation on drop.
+/// RAII initialized `Vec<u64>` leased from a [`RegionDepot`] and governed by
+/// [`TrackedReservation`], parking initialized pages back in that depot
+/// before releasing the reservation on drop.
 pub(crate) struct PooledInitializedU64 {
     /// Backing initialized `u64` buffer returned without clearing on drop.
     pub(crate) buf: Vec<u64>,
+    /// Depot the lease came from and parks back into.
+    region: Arc<RegionDepot>,
     /// Query-owned reservation dropped after parking [`Self::buf`].
     res: TrackedReservation,
 }
 
 impl PooledInitializedU64 {
     /// Leases an initialized `Vec<u64>` with `len() >= min_words` from
-    /// [`oracle_region_depot`], admitting full backing capacity on `pool`.
+    /// `region` (production passes [`RegionDepot::governing`] of `pool`),
+    /// charging `pool` its class-rounded capacity first and never reusing a
+    /// larger parked buffer, so concurrent leases sized by one plan stay
+    /// within the bytes it budgeted.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if admission or
-    /// allocation fails.
+    /// allocation fails; nothing stays charged on refusal.
     pub(crate) fn try_take(
+        region: Arc<RegionDepot>,
         min_words: usize,
         name: impl Into<String>,
         pool: &Arc<dyn MemoryPool>,
     ) -> DataFusionResult<Self> {
+        let max_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(min_words);
         let mut res = TrackedReservation::new(name, pool);
-        let buf = oracle_region_depot().try_take_initialized_u64_vec(min_words, &mut res)?;
-        Ok(Self { buf, res })
+        res.sync_exact(max_bytes)?;
+        let buf = region.try_take_initialized_u64_bounded(min_words, max_bytes)?;
+        Ok(Self { buf, region, res })
     }
 }
 
@@ -2166,17 +2166,14 @@ impl Drop for PooledInitializedU64 {
     fn drop(&mut self) {
         let buf = std::mem::take(&mut self.buf);
         if !std::thread::panicking() && buf.capacity() > 0 {
-            oracle_region_depot().put_initialized_u64_vec(buf);
+            self.region.put_initialized_u64_vec(buf);
         }
         let _ = &self.res;
     }
 }
 
-/// RAII byte buffer leased from a [`RegionDepot`] and governed by a query-owned
-/// [`TrackedReservation`].
-///
-/// Alias for [`PooledVec<'a, u8>`] backed directly by [`RegionDepot`]'s
-/// size-classed `Vec<u8>` buckets.
+/// RAII [`PooledVec<'a, u8>`] byte buffer over [`RegionDepot`]'s size-classed
+/// `Vec<u8>` buckets, governed by a query-owned [`TrackedReservation`].
 #[cfg(test)]
 pub(crate) type PooledBytes<'a> = PooledVec<'a, u8>;
 

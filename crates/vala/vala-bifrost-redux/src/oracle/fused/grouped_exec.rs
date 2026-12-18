@@ -45,8 +45,8 @@ use vortex::encodings::fastlanes::PrimitiveTileScratch;
 use vortex_datafusion::{VortexAccessPlan, VortexScanBatch, VortexSource};
 
 use super::dictionary::countwalk::{
-    DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor, DictTopKSpec, DictValuesSlice,
-    EmitBatchOpts, MergeSlotRemapScratch,
+    DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor, DictIdentity, DictTopKSpec,
+    DictValuesSlice, EmitBatchOpts, MergeSlotRemapScratch,
 };
 use super::dictionary::{
     CodeTileScratch, DictFlushCtx, DictScanBatchCtx, DictWorkDiagnosticCounts, RetainedDictState,
@@ -69,6 +69,7 @@ use crate::oracle::profile::{
 use crate::oracle::vortex_engine::morsel::{
     Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
 };
+use crate::oracle::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Minimum total cross-worker group count required to trigger parallel
 /// radix-partitioned merging by cached 64-bit hash.
@@ -1352,28 +1353,24 @@ impl SharedFileScanPool {
     }
 }
 
-/// Resolves known row count for `file` from [`VortexAccessPlan`], attached
-/// statistics, or already-cached opened Vortex file metadata without IO.
+/// Resolves known row count for `file` from
+/// [`crate::oracle::vortex_engine::morsel::planned_file_rows`], else (only for
+/// an unplanned whole file) already-cached opened Vortex file metadata,
+/// without IO.
 fn resolve_known_file_rows(
     file: &PartitionedFile,
     vortex_source: &VortexSource,
     object_store: &Arc<dyn ObjectStore>,
 ) -> Option<u64> {
-    if let Some(plan) = file.extensions.get::<VortexAccessPlan>() {
-        if let Some(ranges) = plan.row_ranges() {
-            let sum: u64 = ranges.iter().map(|r| r.end.saturating_sub(r.start)).sum();
-            return Some(sum);
-        }
-        if plan.selection().is_some() {
-            return None;
-        }
+    if let Some(rows) = crate::oracle::vortex_engine::morsel::planned_file_rows(file) {
+        return Some(rows);
     }
-    if let Some(rows) = file
-        .statistics
-        .as_ref()
-        .and_then(|s| s.num_rows.get_value().copied())
-    {
-        return Some(u64::try_from(rows).unwrap_or(u64::MAX));
+    let planned = file
+        .extensions
+        .get::<VortexAccessPlan>()
+        .is_some_and(|p| p.selection().is_some());
+    if planned || file.range.is_some() {
+        return None;
     }
     crate::oracle::vortex_scan::lookup_cached_opened_vortex_file(
         vortex_source.vortex_session(),
@@ -1622,9 +1619,20 @@ struct GroupedMorselCursor {
     scheduler: Arc<MorselScheduler>,
     scan_pool: Arc<SharedFileScanPool>,
     parallel_row_range: bool,
+    /// Seeded parallel claim not yet started; [`Self::next_morsel`] starts it
+    /// exactly like a later [`MorselScheduler::claim_for_worker`] acquisition.
+    seed_claim: Option<RunningClaim>,
     active_claim: Option<RunningClaim>,
     pending_morsel: Option<Morsel>,
     range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener,
+    /// Sequence number of the scheduled claim the current morsel belongs to:
+    /// advanced per [`RunningClaim`] under parallel row ranges, else per
+    /// morsel (each morsel is its own claim).
+    claim_seq: u64,
+    /// Rows the current scheduled claim spans, known when it starts (`0` when
+    /// its geometry carries no row count), so a dictionary's first span
+    /// routes on the whole claim rather than the rows delivered so far.
+    claim_rows: u64,
 }
 
 impl GroupedMorselCursor {
@@ -1636,7 +1644,7 @@ impl GroupedMorselCursor {
         scan_pool: Arc<SharedFileScanPool>,
         parallel_row_range: bool,
     ) -> Self {
-        let (active_claim, pending_morsel) = match seed {
+        let (seed_claim, pending_morsel) = match seed {
             GroupedWorkerSeed::Claim(c) => (Some(c), None),
             GroupedWorkerSeed::Morsel(m) => (None, Some(*m)),
         };
@@ -1645,36 +1653,63 @@ impl GroupedMorselCursor {
             scheduler,
             scan_pool,
             parallel_row_range,
-            active_claim,
+            seed_claim,
+            active_claim: None,
             pending_morsel,
             range_opener: crate::oracle::vortex_scan::LiveScanRangeOpener::new(),
+            claim_seq: 0,
+            claim_rows: 0,
         }
     }
 
     /// Claims the next [`Morsel`] for this worker, preserving bounded granules
-    /// and dynamic running-claim tail stealing.
+    /// and dynamic running-claim tail stealing, and advances
+    /// [`Self::claim_seq`] and [`Self::claim_rows`] whenever the morsel starts
+    /// a new scheduled claim. The seeded claim starts through the same path
+    /// as every later acquisition, so its first bounded morsel already carries
+    /// the whole claim's scheduled rows.
     fn next_morsel(&mut self) -> Option<Morsel> {
         if self.parallel_row_range {
+            let mut started = false;
             loop {
                 if let Some(ref claim) = self.active_claim
                     && let Some(m) =
                         claim.next_bounded_morsel(GROUPED_CLAIM_MAX_ROWS, GROUPED_CLAIM_MAX_BYTES)
                 {
+                    if started {
+                        self.claim_rows =
+                            claim.scheduled_rows().unwrap_or_else(|| m.scheduled_rows());
+                    }
                     return Some(m);
                 }
-                self.active_claim =
-                    MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx);
+                self.active_claim = self.seed_claim.take().or_else(|| {
+                    MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx)
+                });
                 self.active_claim.as_ref()?;
+                self.claim_seq = self.claim_seq.wrapping_add(1);
+                started = true;
             }
         }
-        if let Some(m) = self.pending_morsel.take() {
-            return Some(m);
-        }
-        self.scheduler.next_for_worker(self.worker_idx)
+        self.claim_seq = self.claim_seq.wrapping_add(1);
+        let m = self
+            .pending_morsel
+            .take()
+            .or_else(|| self.scheduler.next_for_worker(self.worker_idx))?;
+        self.claim_rows = m.scheduled_rows();
+        Some(m)
     }
 
     /// Scans all remaining morsels for this worker, invoking `on_batch` on every
-    /// yielded [`VortexScanBatch`], and releases retained file handles on exit.
+    /// yielded [`VortexScanBatch`] with the `(`[`Self::claim_seq`]`,
+    /// `[`Self::claim_rows`]`)` of the scheduled claim it belongs to.
+    ///
+    /// Every morsel taken from the scheduler is consumed: claimed units are
+    /// never returned for another worker, so an error leaves them unscanned
+    /// and the caller must discard this worker's partial state and retry the
+    /// query as a fresh execution. Normal completion and cancellation release
+    /// the retained file handle explicitly; an open, scan, or `on_batch`
+    /// error returns first and the handle is released when this cursor (and
+    /// its active claim) drops with the worker.
     ///
     /// # Errors
     ///
@@ -1686,9 +1721,11 @@ impl GroupedMorselCursor {
         file_scan_config: &FileScanConfig,
         cancel: Option<&CancellationToken>,
         scan_counts: &mut WorkerScanCounts,
-        mut on_batch: impl FnMut(VortexScanBatch) -> DataFusionResult<()>,
+        mut on_batch: impl FnMut(VortexScanBatch, (u64, u64)) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
         while let Some(morsel) = self.next_morsel() {
+            let claim = (self.claim_seq, self.claim_rows);
+            let mut on_claim_batch = |batch| on_batch(batch, claim);
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 self.range_opener.release();
                 return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -1706,7 +1743,7 @@ impl GroupedMorselCursor {
                 .await?
             {
                 while let Some(batch) = next_shared_scan_batch(shared_stream, cancel).await? {
-                    on_batch(batch)?;
+                    on_claim_batch(batch)?;
                 }
                 continue;
             }
@@ -1717,7 +1754,7 @@ impl GroupedMorselCursor {
                     (vortex_source, object_store, file_scan_config),
                     cancel,
                     scan_counts,
-                    &mut on_batch,
+                    &mut on_claim_batch,
                 )
                 .await?
             } else {
@@ -1733,7 +1770,7 @@ impl GroupedMorselCursor {
                 let mut cnt = 0_usize;
                 while let Some(batch) = next_unshared_scan_batch(&mut stream, cancel).await? {
                     cnt = cnt.saturating_add(1);
-                    on_batch(batch)?;
+                    on_claim_batch(batch)?;
                 }
                 cnt
             };
@@ -2014,6 +2051,11 @@ impl DictMorselWorkerState<'_> {
 /// worker-local [`DictGroupAccumulator`] with [`RetainedDictState`] retained
 /// across consecutive spans and morsels sharing the same dictionary identity.
 ///
+/// The seed and every later claim are consumed by this worker. On error the
+/// accumulator, retained dictionary state, and reservation are dropped with
+/// the future (returning their memory to the pool), claimed rows are not
+/// rescheduled, and the query must be retried as a fresh execution.
+///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if the memory pool rejects
@@ -2067,7 +2109,7 @@ async fn run_morsel_worker(
             &shared.spec.file_scan_config,
             shared.cancel.as_ref(),
             &mut scan_counts,
-            |batch| worker.consume_batch(batch),
+            |batch, _| worker.consume_batch(batch),
         )
         .await?;
     worker.scan_counts = scan_counts;

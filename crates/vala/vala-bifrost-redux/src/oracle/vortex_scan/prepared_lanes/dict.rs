@@ -19,7 +19,7 @@ use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::buffer::BitBuffer;
 use vortex::encodings::fastlanes::{PreparedPrimitive, PrimitiveTileScratch, TileValidity};
-use vortex::error::{VortexError, VortexResult, vortex_ensure, vortex_err};
+use vortex::error::{VortexResult, vortex_ensure, vortex_err};
 use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
 use vortex::mask::Mask;
 use vortex::session::{SessionExt as _, VortexSession};
@@ -31,7 +31,9 @@ use super::super::{
     extract_front_coded_lengths, extract_segment_identity_from_array, session_decoded_onpair_cache,
     try_resolve_front_coded_fingerprints,
 };
-use super::{PreparedLaneStorage, TILE_ROWS};
+use super::{
+    PreparedLaneStorage, TILE_ROWS, df_vortex_err, lazy_buffer, lazy_code_buffers, zeroed_u32_tile,
+};
 use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::fused::distinct_exec::plan::TextPart;
 use crate::oracle::fused::memory::FusedReservation;
@@ -145,6 +147,9 @@ enum FingerprintsBacking {
     FlatDict {
         table: Arc<FlatDictFp128Table>,
         range: Range<usize>,
+        /// Fingerprints this binding hashed building the pool-governed table
+        /// itself; `0` when it borrows the cache entry's shared table.
+        hashed: usize,
     },
     /// Zero-copy borrow of a `CachedFrontCodedFingerprintsEntry`.
     FrontCoded {
@@ -155,6 +160,9 @@ enum FingerprintsBacking {
     Owned {
         owned: OwnedAdmittedVec<[u64; 2]>,
         range: Range<usize>,
+        /// Fingerprints actually hashed to fill `owned`: a constant hashes
+        /// once, and `NULL` entries and `NULL` constants are never hashed.
+        hashed: usize,
     },
 }
 
@@ -163,26 +171,46 @@ impl FingerprintsBacking {
     #[inline]
     fn as_slice(&self) -> &[[u64; 2]] {
         match self {
-            Self::FlatDict { table, range } => &table.as_slice()[range.clone()],
+            Self::FlatDict { table, range, .. } => &table.as_slice()[range.clone()],
             Self::FrontCoded { entry, range } => &entry.table.fingerprints[range.clone()],
-            Self::Owned { owned, range } => &owned.buf[range.clone()],
+            Self::Owned { owned, range, .. } => &owned.buf[range.clone()],
+        }
+    }
+
+    /// Returns how many fingerprints were hashed when this backing was bound,
+    /// counted before any slicing, and `0` for shared cache-entry tables it
+    /// only borrows.
+    const fn hashed_len(&self) -> usize {
+        match self {
+            Self::FlatDict { hashed, .. } | Self::Owned { hashed, .. } => *hashed,
+            Self::FrontCoded { .. } => 0,
         }
     }
 
     /// Narrows the borrowed range without copying or releasing the backing handle.
     fn slice(self, sub: Range<usize>) -> Self {
         match self {
-            Self::FlatDict { table, range } => Self::FlatDict {
+            Self::FlatDict {
+                table,
+                range,
+                hashed,
+            } => Self::FlatDict {
                 table,
                 range: (range.start + sub.start)..(range.start + sub.end),
+                hashed,
             },
             Self::FrontCoded { entry, range } => Self::FrontCoded {
                 entry,
                 range: (range.start + sub.start)..(range.start + sub.end),
             },
-            Self::Owned { owned, range } => Self::Owned {
+            Self::Owned {
+                owned,
+                range,
+                hashed,
+            } => Self::Owned {
                 owned,
                 range: (range.start + sub.start)..(range.start + sub.end),
+                hashed,
             },
         }
     }
@@ -210,7 +238,7 @@ impl ByteLengthsBacking {
     fn as_slice(&self) -> &[u32] {
         match self {
             Self::Charged { owner, range } => &owner.as_slice()[range.clone()],
-            Self::Owned { owned, range } => &owned.buf[range.clone()],
+            Self::Owned { owned, range, .. } => &owned.buf[range.clone()],
         }
     }
 
@@ -227,12 +255,6 @@ impl ByteLengthsBacking {
             },
         }
     }
-}
-
-/// Converts a [`VortexError`] into [`DataFusionError::External`].
-#[inline]
-pub(super) fn df_vortex_err(err: VortexError) -> DataFusionError {
-    DataFusionError::External(Box::new(err))
 }
 
 /// Polls `cancel` and returns an execution error if cancelled.
@@ -446,9 +468,19 @@ impl PreparedDictBinding {
                     .transpose()?,
             };
             if let Some(table) = table {
+                let self_built = matches!(
+                    retained,
+                    RetainedFlatDict::Uncached(_) | RetainedFlatDict::UncachedNullable(_)
+                );
+                let hashed = if self_built {
+                    table.as_slice().len()
+                } else {
+                    0
+                };
                 return Ok(Some(FingerprintsBacking::FlatDict {
                     table,
                     range: 0..dict_len,
+                    hashed,
                 }));
             }
         }
@@ -472,6 +504,7 @@ impl PreparedDictBinding {
         Ok(Some(FingerprintsBacking::Owned {
             owned: finish_owned_vec(fps, charge),
             range: 0..dict_len,
+            hashed: validity.map_or(dict_len, BitBuffer::true_count),
         }))
     }
 
@@ -633,59 +666,50 @@ impl PreparedDictBinding {
         {
             return Self::from_retained_flat_dict(&retained, opts).map(Some);
         }
-        let Some((flat, validity, est_bytes)) = build_flat_dict_parts_for_cache(values, ctx)?
-        else {
+        // Measure first so the cache admits the exact retained size before any
+        // offsets or payload allocation; the build runs inside the cache's
+        // single-flight leader, so concurrent misses never duplicate backing.
+        let Some(sizing) = FlatDictSizing::measure(values, ctx)? else {
             return Ok(None);
         };
-        if let Some(bits) = validity {
-            let mut opt = Some(NullableFlatDict {
-                flat,
-                validity: Some(bits),
-            });
+        let est_bytes = sizing.estimated_bytes();
+        let retained = if sizing.mask.all_true() {
+            match file_cache.try_get_or_insert_flat_dict_cancellable(
+                flat_key,
+                est_bytes,
+                opts.cancel,
+                || {
+                    file_cache.record_flat_dict_build();
+                    sizing.build(values)
+                },
+            ) {
+                Ok(CacheAdmissionOutcome::Cached(entry)) => RetainedFlatDict::Cached(entry),
+                Ok(CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused) => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(flat_dict_admission_error(err)),
+            }
+        } else {
             match file_cache.try_get_or_insert_nullable_flat_dict_cancellable(
                 flat_key,
                 est_bytes,
                 opts.cancel,
-                || -> Result<NullableFlatDict, std::convert::Infallible> {
+                || {
                     file_cache.record_flat_dict_build();
-                    Ok(opt.take().expect("nullable flat dict moved once"))
+                    Ok(NullableFlatDict {
+                        flat: sizing.build(values)?,
+                        validity: Some(sizing.mask.to_bit_buffer()),
+                    })
                 },
             ) {
-                Ok(CacheAdmissionOutcome::Cached(entry)) => {
-                    let retained = RetainedFlatDict::CachedNullable(entry);
-                    return Self::from_retained_flat_dict(&retained, opts).map(Some);
-                }
+                Ok(CacheAdmissionOutcome::Cached(entry)) => RetainedFlatDict::CachedNullable(entry),
                 Ok(CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused) => {
                     return Ok(None);
                 }
-                Err(CacheAdmissionError::Cancelled) => {
-                    return Err(DataFusionError::Execution(
-                        "dictionary binding cancelled".to_owned(),
-                    ));
-                }
-                Err(CacheAdmissionError::Build(never)) => match never {},
+                Err(err) => return Err(flat_dict_admission_error(err)),
             }
-        }
-        let mut opt = Some(flat);
-        match file_cache.try_get_or_insert_flat_dict_cancellable(
-            flat_key,
-            est_bytes,
-            opts.cancel,
-            || -> Result<FlatDict, std::convert::Infallible> {
-                file_cache.record_flat_dict_build();
-                Ok(opt.take().expect("flat dict moved once"))
-            },
-        ) {
-            Ok(CacheAdmissionOutcome::Cached(entry)) => {
-                let retained = RetainedFlatDict::Cached(entry);
-                Self::from_retained_flat_dict(&retained, opts).map(Some)
-            }
-            Ok(CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused) => Ok(None),
-            Err(CacheAdmissionError::Cancelled) => Err(DataFusionError::Execution(
-                "dictionary binding cancelled".to_owned(),
-            )),
-            Err(CacheAdmissionError::Build(never)) => match never {},
-        }
+        };
+        Self::from_retained_flat_dict(&retained, opts).map(Some)
     }
 
     /// Resolves an unsliced dictionary `values` array.
@@ -727,7 +751,11 @@ impl PreparedDictBinding {
         if let Some(cached_binding) = Self::try_bind_from_retained_session(values, opts, ctx)? {
             return Ok(cached_binding);
         }
-        if opts.front_coded || values.as_opt::<OnPair>().is_some() {
+        // Prefix reconstruction is selected only by proven front-coding
+        // metadata (`opts.front_coded` from the dictionary layout, or the
+        // resolved front-coded cache entries above), never by the physical
+        // `OnPair` encoding: ordinary `OnPair` values decode as plain strings.
+        if opts.front_coded {
             return Self::from_front_coded(values, opts, ctx);
         }
         if let Some(vbv) = values.as_opt::<VarBinView>() {
@@ -736,11 +764,11 @@ impl PreparedDictBinding {
         if let Some(vb) = values.as_opt::<VarBin>() {
             return Self::from_varbin(&vb.into_owned(), opts, ctx);
         }
-        let vbv = values
-            .clone()
-            .execute::<VarBinViewArray>(ctx)
-            .map_err(df_vortex_err)?;
-        Self::from_varbinview(&vbv, opts, ctx)
+        let (vbv, charge) = decode_plain_admitted(values, opts.pool, opts.cancel, ctx)?;
+        let binding = Self::from_varbinview(&vbv, opts, ctx);
+        drop(vbv);
+        drop(charge);
+        binding
     }
 
     /// Wraps [`CachedFrontCodedLengths`] zero-copy without touching row strings.
@@ -811,6 +839,7 @@ impl PreparedDictBinding {
             Some(FingerprintsBacking::Owned {
                 owned: finish_owned_vec(fps, charge),
                 range: 0..len,
+                hashed: usize::from(!is_null),
             })
         } else {
             None
@@ -875,6 +904,7 @@ impl PreparedDictBinding {
             Some(FingerprintsBacking::Owned {
                 owned: finish_owned_vec(fps, charge),
                 range: 0..len,
+                hashed: mask.true_count(),
             })
         } else {
             None
@@ -975,6 +1005,7 @@ impl PreparedDictBinding {
                 .then(|| FingerprintsBacking::Owned {
                     owned: finish_owned_vec(fps, fp_charge),
                     range: 0..len,
+                    hashed: mask.true_count(),
                 }),
             byte_lengths: opts
                 .compute_byte_lengths
@@ -1002,7 +1033,8 @@ impl PreparedDictBinding {
         opts: PreparedDictOptions<'_>,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<Self> {
-        let source = open_front_coded_source(values, ctx).map_err(df_vortex_err)?;
+        // `_source_res` binds before `source`, so the source drops first.
+        let (_source_res, source) = open_front_coded_source(values, opts.pool, ctx)?;
         let len = values.len();
         let mask = source.validity_mask(ctx).map_err(df_vortex_err)?;
         let (validity, all_valid) = mask_to_bit_buffer(&mask, len);
@@ -1063,6 +1095,7 @@ impl PreparedDictBinding {
                 .then(|| FingerprintsBacking::Owned {
                     owned: finish_owned_vec(fps, fp_charge),
                     range: 0..len,
+                    hashed: mask.true_count(),
                 }),
             byte_lengths: opts
                 .compute_byte_lengths
@@ -1122,6 +1155,19 @@ impl PreparedDictBinding {
                     .copied()
             })
             .flatten()
+    }
+
+    /// Returns how many dictionary fingerprints binding this dictionary hashed:
+    /// `0` when they are borrowed from a shared cache entry (a front-coded or
+    /// retained flat-dictionary table whose single-flight build is owned by
+    /// the cache and shared across workers and queries), otherwise the number
+    /// of entries this binding hashed itself.
+    #[inline]
+    #[must_use]
+    pub(crate) fn hashed_fingerprints(&self) -> usize {
+        self.fingerprints
+            .as_ref()
+            .map_or(0, FingerprintsBacking::hashed_len)
     }
 
     /// Returns the bound `[lo, hi]` 128-bit fingerprint slice when computed.
@@ -1187,23 +1233,57 @@ pub(super) fn with_constant_scalar_bytes<R>(
     }
 }
 
-/// Borrows or decodes a [`FrontCodedEncodedSource`] for `values`.
+/// Borrows or decodes a [`FrontCodedEncodedSource`] for `values`, charging
+/// any decoded staging to `pool`.
+///
+/// A borrowed source charges nothing. An `OnPair` decode admits its length
+/// staging, then its decoded payload and offsets, before decoding; any other
+/// encoding (or an `OnPair` payload too large for `u32` offsets) decodes to a
+/// plain `VarBinView` through [`decode_plain_admitted`]. The charge settles to
+/// the source's staged bytes. The reservation comes first in the returned
+/// pair, so a caller binding `let (res, source)` drops the source first.
 ///
 /// # Errors
 ///
-/// Returns a Vortex error if decoding `OnPair` or executing `VarBinView` fails.
+/// Returns [`DataFusionError::ResourcesExhausted`] if `pool` refuses the
+/// staging, or [`DataFusionError::External`] if decoding `OnPair` or
+/// executing `VarBinView` fails.
 pub(super) fn open_front_coded_source(
     values: &ArrayRef,
+    pool: Option<&Arc<dyn MemoryPool>>,
     ctx: &mut ExecutionCtx,
-) -> VortexResult<FrontCodedEncodedSource> {
+) -> DataFusionResult<(Option<FusedReservation>, FrontCodedEncodedSource)> {
     if let Some(borrowed) = FrontCodedEncodedSource::try_borrow(values, ctx) {
-        return Ok(borrowed);
+        return Ok((None, borrowed));
     }
-    if let Some(decoded) = FrontCodedEncodedSource::try_decode_onpair(values, ctx)? {
-        return Ok(decoded);
+    if let Some(onpair) = values.as_opt::<OnPair>() {
+        let mut charge =
+            pool.map(|p| FusedReservation::new("bifrost-vortex-front-coded-source", p));
+        if let Some(res) = charge.as_mut() {
+            res.try_grow_to(super::super::onpair_uncompressed_lengths_staging_bytes(
+                onpair,
+            ))?;
+        }
+        let plan = super::super::compute_onpair_staging_plan(onpair, ctx).map_err(df_vortex_err)?;
+        if u32::try_from(plan.decoded_payload_bytes).is_ok() {
+            if let Some(res) = charge.as_mut() {
+                res.try_grow_to(plan.pre_decode_bytes)?;
+            }
+            if let Some(decoded) =
+                FrontCodedEncodedSource::try_decode_onpair(values, ctx).map_err(df_vortex_err)?
+            {
+                if let Some(res) = charge.as_mut()
+                    && let Err(err) = res.sync_exact(decoded.staged_bytes())
+                {
+                    drop(decoded);
+                    return Err(err);
+                }
+                return Ok((charge, decoded));
+            }
+        }
     }
-    let vbv = values.clone().execute::<VarBinViewArray>(ctx)?;
-    Ok(FrontCodedEncodedSource::VarBinView { vbv })
+    let (vbv, charge) = decode_plain_admitted(values, pool, None, ctx)?;
+    Ok((charge, FrontCodedEncodedSource::VarBinView { vbv }))
 }
 
 /// Advances front-coded entry `idx`, updating `rolling` (with pre-admitted
@@ -1243,6 +1323,61 @@ pub(super) fn step_front_coded_entry(
             parse_front_coded_prefix(encoded, idx, prev_len).map_err(df_vortex_err)?;
         Ok(shared.saturating_add(suffix.len()))
     }
+}
+
+/// Canonicalizes ordinary (not front-coded) `values` such as `OnPair` into a
+/// transient plain `VarBinViewArray` under `pool`.
+///
+/// Admits transient `OnPair` length staging before summing lengths, then the
+/// decoded payload, decompress padding, 16-byte views, and validity bound
+/// before decoding, and settles the charge to the decoded array size. The
+/// caller drops the array before the returned reservation.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the pool refuses the
+/// bound, [`DataFusionError::Execution`] if cancelled, or
+/// [`DataFusionError::External`] if summing lengths or decoding fails.
+fn decode_plain_admitted(
+    values: &ArrayRef,
+    pool: Option<&Arc<dyn MemoryPool>>,
+    cancel: Option<&CancellationToken>,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<(VarBinViewArray, Option<FusedReservation>)> {
+    poll_cancel(cancel, "plain dictionary decode")?;
+    let len = values.len();
+    let views = len
+        .saturating_mul(size_of::<vortex::array::arrays::varbinview::BinaryView>())
+        .saturating_add(len.div_ceil(8));
+    let mut charge = pool.map(|p| FusedReservation::new("bifrost-vortex-prepared-plain-decode", p));
+    let bound = if let Some(onpair) = values.as_opt::<OnPair>() {
+        if let Some(res) = charge.as_mut() {
+            res.try_grow_to(super::super::onpair_uncompressed_lengths_staging_bytes(
+                onpair,
+            ))?;
+        }
+        let plan = super::super::compute_onpair_staging_plan(onpair, ctx).map_err(df_vortex_err)?;
+        plan.pre_decode_bytes.saturating_add(views)
+    } else {
+        usize::try_from(values.nbytes())
+            .unwrap_or(usize::MAX)
+            .saturating_add(views)
+    };
+    if let Some(res) = charge.as_mut() {
+        res.try_grow_to(bound)?;
+    }
+    let vbv = values
+        .clone()
+        .execute::<VarBinViewArray>(ctx)
+        .map_err(df_vortex_err)?;
+    if let Some(res) = charge.as_mut() {
+        let actual = usize::try_from(vbv.nbytes()).unwrap_or(bound);
+        if let Err(err) = res.sync_exact(actual) {
+            drop(vbv);
+            return Err(err);
+        }
+    }
+    Ok((vbv, charge))
 }
 
 /// Converts a Vortex `Mask` into `(Option<BitBuffer>, all_valid)`.
@@ -1355,13 +1490,15 @@ impl PreparedDictCodes {
         }
     }
 
-    /// Decodes `rows` (`<= 1,024`) into `storage.codes_u32` and `storage.code_valid`
-    /// with zero heap allocations.
+    /// Decodes `rows` (`<= 1,024`) into the storage code and code-validity
+    /// buffers; only first use allocates those buffers and the code width's
+    /// scratch.
     ///
     /// # Errors
     ///
     /// Returns a Vortex error if `rows` is out of bounds, exceeds `TILE_ROWS`,
-    /// or a `u64` code overflows `u32`.
+    /// a `u64` code overflows `u32`, or the storage reservation refuses a
+    /// first-use buffer charge.
     pub(super) fn decode_into_storage(
         &self,
         rows: Range<usize>,
@@ -1372,35 +1509,34 @@ impl PreparedDictCodes {
             tile_len <= TILE_ROWS,
             "tile length {tile_len} exceeds {TILE_ROWS}"
         );
+        let PreparedLaneStorage {
+            u8_scratch,
+            u16_scratch,
+            u32_scratch,
+            u64_scratch,
+            codes_u32,
+            code_valid,
+            reservation,
+            ..
+        } = storage;
+        let (codes, valid) = lazy_code_buffers(codes_u32, code_valid, reservation)?;
         match self {
-            Self::U8(p) => decode_u8_codes(
-                p,
-                rows,
-                &mut storage.u8_scratch,
-                &mut storage.codes_u32,
-                &mut storage.code_valid,
-            ),
-            Self::U16(p) => decode_u16_codes(
-                p,
-                rows,
-                &mut storage.u16_scratch,
-                &mut storage.codes_u32,
-                &mut storage.code_valid,
-            ),
-            Self::U32(p) => decode_u32_codes(
-                p,
-                rows,
-                &mut storage.u32_scratch,
-                &mut storage.codes_u32,
-                &mut storage.code_valid,
-            ),
-            Self::U64(p) => decode_u64_codes(
-                p,
-                rows,
-                &mut storage.u64_scratch,
-                &mut storage.codes_u32,
-                &mut storage.code_valid,
-            ),
+            Self::U8(p) => {
+                let scratch = lazy_buffer(u8_scratch, reservation, Box::default)?;
+                decode_u8_codes(p, rows, scratch, codes, valid)
+            }
+            Self::U16(p) => {
+                let scratch = lazy_buffer(u16_scratch, reservation, Box::default)?;
+                decode_u16_codes(p, rows, scratch, codes, valid)
+            }
+            Self::U32(p) => {
+                let scratch = lazy_buffer(u32_scratch, reservation, Box::default)?;
+                decode_u32_codes(p, rows, scratch, codes, valid)
+            }
+            Self::U64(p) => {
+                let scratch = lazy_buffer(u64_scratch, reservation, Box::default)?;
+                decode_u64_codes(p, rows, scratch, codes, valid)
+            }
         }
     }
 }
@@ -1549,6 +1685,9 @@ fn decode_u64_codes(
 pub(crate) struct PreparedDictLane {
     codes: PreparedDictCodes,
     binding: PreparedDictBinding,
+    /// Query charge for codes decoded to primitives because their encoding
+    /// has no prepared lane; released with the lane.
+    decoded_codes_charge: Option<FusedReservation>,
 }
 
 impl PreparedDictLane {
@@ -1598,7 +1737,11 @@ impl PreparedDictLane {
         let values_unwrapped =
             crate::oracle::vortex_engine::vector::unwrap_shared(dict.values().clone());
         let binding = PreparedDictBinding::from_values_array(&values_unwrapped, opts, ctx)?;
-        Ok(Some(Self { codes, binding }))
+        Ok(Some(Self {
+            codes,
+            binding,
+            decoded_codes_charge: None,
+        }))
     }
 
     /// Returns the number of logical rows in this dictionary lane.
@@ -1616,12 +1759,17 @@ impl PreparedDictLane {
     }
 
     /// Decodes `rows` (`<= 1,024`) into `storage` and conjoins ancestor, code,
-    /// and dictionary-value validity with zero heap allocations.
+    /// and dictionary-value validity.
+    ///
+    /// The first call on a fresh `storage` admits and allocates its tile
+    /// buffers through the storage reservation; warm calls reuse them
+    /// without allocating.
     ///
     /// # Errors
     ///
     /// Returns a Vortex error if `rows` is out of bounds, exceeds `TILE_ROWS`,
-    /// or decoding the underlying dictionary codes fails.
+    /// decoding the underlying dictionary codes fails, or the storage
+    /// reservation refuses a first-use buffer.
     fn decode_conjoined_mode(
         &self,
         rows: Range<usize>,
@@ -1641,12 +1789,17 @@ impl PreparedDictLane {
         if self.binding.all_valid {
             return Ok((tile_len, mode));
         }
+        let (codes, code_valid) = lazy_code_buffers(
+            &mut storage.codes_u32,
+            &mut storage.code_valid,
+            &mut storage.reservation,
+        )?;
         let mut all_valid = true;
         let mut any_valid = false;
         for i in 0..tile_len {
-            let code_ok = mode.is_valid(storage.code_valid.as_ref(), i);
-            let ok = code_ok && self.binding.is_valid(storage.codes_u32[i]);
-            storage.code_valid[i] = ok;
+            let code_ok = mode.is_valid(code_valid.as_ref(), i);
+            let ok = code_ok && self.binding.is_valid(codes[i]);
+            code_valid[i] = ok;
             all_valid &= ok;
             any_valid |= ok;
         }
@@ -1660,31 +1813,45 @@ impl PreparedDictLane {
         Ok((tile_len, out_mode))
     }
 
-    /// Decodes a 1,024-row tile of dictionary codes + conjoined validity with
-    /// zero heap allocations.
+    /// Decodes a 1,024-row tile of dictionary codes + conjoined validity.
+    ///
+    /// The first call on a fresh `storage` admits and allocates its tile
+    /// buffers through the storage reservation; warm calls reuse them
+    /// without allocating.
     ///
     /// # Errors
     ///
-    /// Returns a Vortex error if `rows` is out of bounds or exceeds 1,024 rows.
+    /// Returns a Vortex error if `rows` is out of bounds or exceeds 1,024
+    /// rows, or the storage reservation refuses a first-use buffer.
     pub(crate) fn decode_codes_tile<'a>(
         &self,
         rows: Range<usize>,
         storage: &'a mut PreparedLaneStorage,
     ) -> VortexResult<PreparedDictCodeTile<'a>> {
         let (tile_len, mode) = self.decode_conjoined_mode(rows, storage)?;
+        let (codes, code_valid) = lazy_code_buffers(
+            &mut storage.codes_u32,
+            &mut storage.code_valid,
+            &mut storage.reservation,
+        )?;
         Ok(PreparedDictCodeTile {
-            codes: &storage.codes_u32[..tile_len],
-            validity: mode.as_tile_validity(&storage.code_valid[..tile_len]),
+            codes: &codes[..tile_len],
+            validity: mode.as_tile_validity(&code_valid[..tile_len]),
         })
     }
 
-    /// Decodes a 1,024-row tile of SipHash-2-4-128 fingerprints with zero heap
-    /// allocations and zero output text decoding.
+    /// Decodes a 1,024-row tile of SipHash-2-4-128 fingerprints with zero
+    /// output text decoding.
+    ///
+    /// The first call on a fresh `storage` admits and allocates its tile
+    /// buffers through the storage reservation; warm calls reuse them
+    /// without allocating.
     ///
     /// # Errors
     ///
     /// Returns a Vortex error if fingerprints were not bound, `rows` is
-    /// invalid, or a decoded code is out of bounds.
+    /// invalid, a decoded code is out of bounds, or the storage reservation
+    /// refuses a first-use buffer.
     pub(crate) fn decode_fingerprint_tile<'a>(
         &self,
         rows: Range<usize>,
@@ -1697,29 +1864,45 @@ impl PreparedDictLane {
             .map(FingerprintsBacking::as_slice)
             .ok_or_else(|| vortex_err!("dictionary fingerprints were not bound"))?;
         let (tile_len, mode) = self.decode_conjoined_mode(rows, storage)?;
+        let PreparedLaneStorage {
+            codes_u32,
+            code_valid,
+            fingerprints,
+            reservation,
+            ..
+        } = storage;
+        let (codes, code_valid) = lazy_code_buffers(codes_u32, code_valid, reservation)?;
+        let fingerprints = lazy_buffer(fingerprints, reservation, || {
+            Box::new([[0_u64, 0_u64]; TILE_ROWS])
+        })?;
         for i in 0..tile_len {
-            if mode.is_valid(storage.code_valid.as_ref(), i) {
-                let code = storage.codes_u32[i] as usize;
-                storage.fingerprints[i] = *fps_table
+            if mode.is_valid(code_valid.as_ref(), i) {
+                let code = codes[i] as usize;
+                fingerprints[i] = *fps_table
                     .get(code)
                     .ok_or_else(|| vortex_err!("dictionary code {code} out of bounds"))?;
             } else {
-                storage.fingerprints[i] = [0_u64, 0_u64];
+                fingerprints[i] = [0_u64, 0_u64];
             }
         }
         Ok(PreparedFingerprintTile {
-            fingerprints: &storage.fingerprints[..tile_len],
-            validity: mode.as_tile_validity(&storage.code_valid[..tile_len]),
+            fingerprints: &fingerprints[..tile_len],
+            validity: mode.as_tile_validity(&code_valid[..tile_len]),
         })
     }
 
     /// Decodes a Q27 1,024-row tile producing selected dictionary codes and
-    /// exact byte lengths with zero heap allocations and zero text rendering.
+    /// exact byte lengths with zero text rendering.
+    ///
+    /// The first call on a fresh `storage` admits and allocates its tile
+    /// buffers through the storage reservation; warm calls reuse them
+    /// without allocating.
     ///
     /// # Errors
     ///
     /// Returns a Vortex error if byte lengths were not bound, `rows` is invalid,
-    /// or a decoded code is out of bounds.
+    /// a decoded code is out of bounds, or the storage reservation refuses a
+    /// first-use buffer.
     pub(crate) fn decode_q27_tile<'a>(
         &self,
         rows: Range<usize>,
@@ -1733,176 +1916,253 @@ impl PreparedDictLane {
             .map(ByteLengthsBacking::as_slice)
             .ok_or_else(|| vortex_err!("dictionary byte lengths were not bound"))?;
         let (tile_len, mode) = self.decode_conjoined_mode(rows, storage)?;
+        let PreparedLaneStorage {
+            codes_u32,
+            code_valid,
+            selected_rows,
+            selected_codes,
+            lengths,
+            reservation,
+            ..
+        } = storage;
+        let (codes, code_valid) = lazy_code_buffers(codes_u32, code_valid, reservation)?;
+        let selected_rows = lazy_buffer(selected_rows, reservation, zeroed_u32_tile)?;
+        let selected_codes = lazy_buffer(selected_codes, reservation, zeroed_u32_tile)?;
+        let lengths = lazy_buffer(lengths, reservation, zeroed_u32_tile)?;
         let mut sel = 0_usize;
-        for i in 0..tile_len {
-            if !mode.is_valid(storage.code_valid.as_ref(), i) {
+        for (i, &code) in codes[..tile_len].iter().enumerate() {
+            if !mode.is_valid(code_valid.as_ref(), i) {
                 continue;
             }
-            let code = storage.codes_u32[i];
             let byte_len = *len_table
                 .get(code as usize)
                 .ok_or_else(|| vortex_err!("dictionary code {code} out of bounds"))?;
             if filter_non_empty && byte_len == 0 {
                 continue;
             }
-            storage.selected_rows[sel] = u32::try_from(i).unwrap_or(u32::MAX);
-            storage.selected_codes[sel] = code;
-            storage.lengths[sel] = byte_len;
+            selected_rows[sel] = u32::try_from(i).unwrap_or(u32::MAX);
+            selected_codes[sel] = code;
+            lengths[sel] = byte_len;
             sel += 1;
         }
         Ok(PreparedQ27Tile {
-            selected_rows: &storage.selected_rows[..sel],
-            selected_codes: &storage.selected_codes[..sel],
-            selected_lengths: &storage.lengths[..sel],
+            selected_rows: &selected_rows[..sel],
+            selected_codes: &selected_codes[..sel],
+            selected_lengths: &lengths[..sel],
             tile_rows: tile_len,
         })
     }
 }
 
-/// Unpacked flat-dictionary `(offsets, bytes, mask, empty_code)` buffers.
-type FlatDictParts = (Vec<u32>, Vec<u8>, Mask, Option<u32>);
-
-/// Extracts `(offsets, bytes, mask, empty_code)` from an unsliced `VarBinView`,
-/// returning `Ok(None)` if payload bytes exceed `u32::MAX`.
-fn build_flat_parts_from_vbv(
-    vbv: &vortex::array::ArrayView<'_, vortex::array::arrays::VarBinView>,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<FlatDictParts>> {
-    let len = vbv.len();
-    let mask = vbv
-        .validity()
-        .map_err(df_vortex_err)?
-        .execute_mask(len, ctx)
-        .map_err(df_vortex_err)?;
-    let all_valid = mask.all_true();
-    let mut total_bytes = 0_usize;
-    for (i, view) in vbv.views().iter().enumerate() {
-        if all_valid || mask.value(i) {
-            total_bytes = total_bytes.saturating_add(view.len() as usize);
-        }
-    }
-    if u32::try_from(total_bytes).is_err() {
-        return Ok(None);
-    }
-    let mut offsets = Vec::with_capacity(len.saturating_add(1));
-    offsets.push(0_u32);
-    let mut bytes = Vec::with_capacity(total_bytes);
-    let mut empty_code = None;
-    for i in 0..len {
-        if !all_valid && !mask.value(i) {
-            offsets.push(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-            continue;
-        }
-        let slice = vbv.bytes_at(i);
-        if slice.is_empty() && empty_code.is_none() {
-            empty_code = u32::try_from(i).ok();
-        }
-        bytes.extend_from_slice(slice.as_slice());
-        let Ok(end) = u32::try_from(bytes.len()) else {
-            return Ok(None);
-        };
-        offsets.push(end);
-    }
-    Ok(Some((offsets, bytes, mask, empty_code)))
+/// Validity and exact payload size of an unsliced `VarBin` or `VarBinView`
+/// dictionary, measured without allocating flat offsets or payload so
+/// [`ImmutableFileCache`] admission precedes [`FlatDict`] construction.
+struct FlatDictSizing {
+    /// Entry validity; NULL entries contribute no payload bytes.
+    mask: Mask,
+    /// Exact payload bytes of all valid entries (always `<= u32::MAX`).
+    total_bytes: usize,
+    /// Executed `VarBin` offsets reused by [`Self::build`]; `None` for
+    /// `VarBinView` sources.
+    varbin_offsets: Option<PrimitiveArray>,
 }
 
-/// Extracts `(offsets, bytes, mask, empty_code)` from an unsliced `VarBin`,
-/// returning `Ok(None)` if payload bytes exceed `u32::MAX`.
-fn build_flat_parts_from_vb(
-    vb: &vortex::array::ArrayView<'_, vortex::array::arrays::VarBin>,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<FlatDictParts>> {
-    let len = vb.len();
-    let mask = vb
-        .validity()
-        .map_err(df_vortex_err)?
-        .execute_mask(len, ctx)
-        .map_err(df_vortex_err)?;
-    let all_valid = mask.all_true();
-    let src_offsets = vb
-        .offsets()
-        .clone()
-        .execute::<PrimitiveArray>(ctx)
-        .map_err(df_vortex_err)?;
-    let src_bytes = vb.bytes();
-    let mut total_bytes = 0_usize;
-    for i in 0..len {
-        if all_valid || mask.value(i) {
-            let (s, e) = varbin_offset_pair(&src_offsets, i).map_err(df_vortex_err)?;
-            total_bytes = total_bytes.saturating_add(e.saturating_sub(s));
-        }
-    }
-    if u32::try_from(total_bytes).is_err() {
-        return Ok(None);
-    }
-    let mut offsets = Vec::with_capacity(len.saturating_add(1));
-    offsets.push(0_u32);
-    let mut bytes = Vec::with_capacity(total_bytes);
-    let mut empty_code = None;
-    for i in 0..len {
-        if !all_valid && !mask.value(i) {
-            offsets.push(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-            continue;
-        }
-        let (s, e) = varbin_offset_pair(&src_offsets, i).map_err(df_vortex_err)?;
-        let slice = src_bytes
-            .get(s..e)
-            .ok_or_else(|| df_vortex_err(vortex_err!("VarBin offsets {s}..{e} out of bounds")))?;
-        if slice.is_empty() && empty_code.is_none() {
-            empty_code = u32::try_from(i).ok();
-        }
-        bytes.extend_from_slice(slice);
-        let Ok(end) = u32::try_from(bytes.len()) else {
+impl FlatDictSizing {
+    /// Measures `values`, returning `Ok(None)` for encodings other than
+    /// `VarBin`/`VarBinView` or payloads exceeding `u32` offsets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if validity, offsets, or offset bounds
+    /// cannot be evaluated.
+    fn measure(values: &ArrayRef, ctx: &mut ExecutionCtx) -> DataFusionResult<Option<Self>> {
+        let len = values.len();
+        let (mask, total_bytes, varbin_offsets) = if let Some(vbv) = values.as_opt::<VarBinView>() {
+            let mask = vbv
+                .validity()
+                .map_err(df_vortex_err)?
+                .execute_mask(len, ctx)
+                .map_err(df_vortex_err)?;
+            let all_valid = mask.all_true();
+            let total = vbv
+                .views()
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| all_valid || mask.value(i))
+                .fold(0_usize, |acc, (_, view)| {
+                    acc.saturating_add(view.len() as usize)
+                });
+            (mask, total, None)
+        } else if let Some(vb) = values.as_opt::<VarBin>() {
+            let mask = vb
+                .validity()
+                .map_err(df_vortex_err)?
+                .execute_mask(len, ctx)
+                .map_err(df_vortex_err)?;
+            let offsets = vb
+                .offsets()
+                .clone()
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(df_vortex_err)?;
+            let all_valid = mask.all_true();
+            let mut total = 0_usize;
+            for i in (0..len).filter(|&i| all_valid || mask.value(i)) {
+                let (s, e) = varbin_offset_pair(&offsets, i).map_err(df_vortex_err)?;
+                total = total.saturating_add(e.saturating_sub(s));
+            }
+            (mask, total, Some(offsets))
+        } else {
             return Ok(None);
         };
-        offsets.push(end);
+        if u32::try_from(total_bytes).is_err() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            mask,
+            total_bytes,
+            varbin_offsets,
+        }))
     }
-    Ok(Some((offsets, bytes, mask, empty_code)))
+
+    /// Returns the retained bytes the built entry charges, matching
+    /// [`FlatDict::retained_bytes`] when all-valid and
+    /// [`NullableFlatDict::retained_bytes`] otherwise.
+    fn estimated_bytes(&self) -> usize {
+        let len = self.mask.len();
+        let flat_heap = len
+            .saturating_add(1)
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(self.total_bytes);
+        if self.mask.all_true() {
+            return size_of::<FlatDict>().saturating_add(flat_heap);
+        }
+        size_of::<NullableFlatDict>()
+            .saturating_add(flat_heap)
+            .saturating_add(len.div_ceil(8))
+            .saturating_add(len.saturating_mul(size_of::<u64>()))
+    }
+
+    /// Builds the measured [`FlatDict`] from the same `values`, allocating
+    /// exactly the admitted offsets and payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if `values` is not the measured encoding
+    /// or a `VarBin` offset is out of bounds.
+    fn build(&self, values: &ArrayRef) -> DataFusionResult<FlatDict> {
+        let len = self.mask.len();
+        let all_valid = self.mask.all_true();
+        let mut offsets = Vec::with_capacity(len.saturating_add(1));
+        offsets.push(0_u32);
+        let mut bytes = Vec::with_capacity(self.total_bytes);
+        let mut empty_code = None;
+        let vbv = values.as_opt::<VarBinView>();
+        let vb = values.as_opt::<VarBin>();
+        for i in 0..len {
+            if all_valid || self.mask.value(i) {
+                let start = bytes.len();
+                match (&vbv, &vb, &self.varbin_offsets) {
+                    (Some(vbv), _, None) => bytes.extend_from_slice(vbv.bytes_at(i).as_slice()),
+                    (None, Some(vb), Some(src)) => {
+                        let (s, e) = varbin_offset_pair(src, i).map_err(df_vortex_err)?;
+                        let slice = vb.bytes().as_slice().get(s..e).ok_or_else(|| {
+                            df_vortex_err(vortex_err!("VarBin offsets {s}..{e} out of bounds"))
+                        })?;
+                        bytes.extend_from_slice(slice);
+                    }
+                    _ => {
+                        return Err(df_vortex_err(vortex_err!(
+                            "flat dictionary source changed encoding after measurement"
+                        )));
+                    }
+                }
+                if bytes.len() == start && empty_code.is_none() {
+                    empty_code = u32::try_from(i).ok();
+                }
+            }
+            offsets.push(u32::try_from(bytes.len()).map_err(|_| {
+                df_vortex_err(vortex_err!("flat dictionary payload exceeds u32 offsets"))
+            })?);
+        }
+        Ok(FlatDict {
+            offsets: vortex::buffer::Buffer::<u32>::from(offsets),
+            bytes,
+            is_sorted: false,
+            empty_code,
+            is_binary: matches!(values.dtype(), DType::Binary(_)),
+        })
+    }
 }
 
-/// Builds a [`FlatDict`] (and optional validity bitmask) from an unsliced
-/// `VarBin` or `VarBinView` dictionary values array for single-owner
-/// [`ImmutableFileCache`] admission, returning `Ok(None)` when unsupported or
-/// exceeding `u32` offsets.
-fn build_flat_dict_parts_for_cache(
-    values: &ArrayRef,
-    ctx: &mut ExecutionCtx,
-) -> DataFusionResult<Option<(FlatDict, Option<BitBuffer>, usize)>> {
-    let is_binary = matches!(values.dtype(), DType::Binary(_));
-    let parts = if let Some(vbv) = values.as_opt::<VarBinView>() {
-        build_flat_parts_from_vbv(&vbv, ctx)?
-    } else if let Some(vb) = values.as_opt::<VarBin>() {
-        build_flat_parts_from_vb(&vb, ctx)?
-    } else {
-        None
-    };
-    let Some((offsets_vec, bytes, mask, empty_code)) = parts else {
-        return Ok(None);
-    };
-    let flat = FlatDict {
-        offsets: vortex::buffer::Buffer::<u32>::from(offsets_vec),
-        bytes,
-        is_sorted: false,
-        empty_code,
-        is_binary,
-    };
-    let (validity, est_bytes) = if mask.all_true() {
-        (None, flat.retained_bytes())
-    } else {
-        let nfd = NullableFlatDict {
-            flat: flat.clone(),
-            validity: Some(mask.to_bit_buffer()),
-        };
-        let b = nfd.retained_bytes();
-        (nfd.validity, b)
-    };
-    Ok(Some((flat, validity, est_bytes)))
+/// Maps a flat-dictionary cache admission failure onto the binding error.
+fn flat_dict_admission_error(err: CacheAdmissionError<DataFusionError>) -> DataFusionError {
+    match err {
+        CacheAdmissionError::Cancelled => {
+            DataFusionError::Execution("dictionary binding cancelled".to_owned())
+        }
+        CacheAdmissionError::Build(err) => err,
+    }
+}
+
+/// Views-buffer owner keeping the charge behind a decoded `OnPair` dictionary
+/// alive for as long as any clone of the extracted `VarBinViewArray` lives.
+struct ChargedViewsOwner<C> {
+    /// Host views buffer backing the extracted array.
+    views: vortex::buffer::ByteBuffer,
+    /// Cache entry or query reservation released with the last views reference.
+    _charge: C,
+}
+
+impl<C> AsRef<[u8]> for ChargedViewsOwner<C> {
+    /// Exposes the views bytes to Vortex's external buffer owner.
+    fn as_ref(&self) -> &[u8] {
+        self.views.as_slice()
+    }
+}
+
+/// Rebuilds `vbv` zero-copy with its views buffer owned by `charge`, so the
+/// charged wrapper outlives extraction instead of dropping at the call site.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if `vbv` validity cannot be read.
+fn pin_views_charge<C: Send + Sync + 'static>(
+    vbv: &VarBinViewArray,
+    charge: C,
+) -> DataFusionResult<VarBinViewArray> {
+    use vortex::array::buffer::BufferHandle;
+
+    let views = vbv.views_handle().to_host_sync();
+    let alignment = views.alignment();
+    let owned = vortex::buffer::ByteBuffer::from_external_owner(
+        ChargedViewsOwner {
+            views,
+            _charge: charge,
+        },
+        alignment,
+    );
+    Ok(VarBinViewArray::new_handle(
+        BufferHandle::new_host(owned),
+        Arc::clone(vbv.data_buffers()),
+        vbv.dtype().clone(),
+        vbv.validity().map_err(df_vortex_err)?,
+    ))
 }
 
 /// Resolves `values_unwrapped` ahead of `OnPair` decompression and builds both
 /// the `ArrayRef` passed to [`PreparedDictLane`] and its deferred [`TextPart`].
+///
+/// Cached `OnPair` decodes keep their charged cache entry pinned in the
+/// returned array. An `OnPair` without a stable cache identity (or with no
+/// session cache) bypasses the cache: its decoded bound is admitted against
+/// `pool` before decoding and settled to the exact bytes after.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError`] if decoding, cancellation, or admission fails.
 fn resolve_lane_values_and_part(
     values_unwrapped: &ArrayRef,
+    pool: &Arc<dyn MemoryPool>,
     cancel: &CancellationToken,
     session: &VortexSession,
     ctx: &mut ExecutionCtx,
@@ -1918,7 +2178,9 @@ fn resolve_lane_values_and_part(
         ));
     }
     if values_unwrapped.as_opt::<OnPair>().is_some() {
-        if let Some(onpair_cache) = session_decoded_onpair_cache(ctx.session()) {
+        let vbv = if let Some(onpair_cache) = session_decoded_onpair_cache(ctx.session())
+            && onpair_cache.has_stable_identity(values_unwrapped)
+        {
             let cached = onpair_cache.get_or_decode_varbinview_with_context(
                 values_unwrapped,
                 ctx,
@@ -1932,17 +2194,22 @@ fn resolve_lane_values_and_part(
                 );
                 return Ok((arr, TextPart::FlatDict(retained.clone()), false));
             }
+            // A decode the cache did not charge is charged to the query
+            // before it is shared, alongside the cache entry itself.
+            let query_charge = if cached.is_cache_charged() {
+                None
+            } else {
+                let mut res = FusedReservation::new("bifrost-vortex-prepared-onpair-decode", pool);
+                res.try_grow(cached.retained_bytes())?;
+                Some(res)
+            };
             let arr = cached.array().clone();
-            return Ok((
-                arr.clone().into_array(),
-                TextPart::DirectVarBinView(arr),
-                false,
-            ));
-        }
-        let vbv = values_unwrapped
-            .clone()
-            .execute::<VarBinViewArray>(ctx)
-            .map_err(df_vortex_err)?;
+            pin_views_charge(&arr, (cached, query_charge))?
+        } else {
+            let (vbv, charge) =
+                decode_plain_admitted(values_unwrapped, Some(pool), Some(cancel), ctx)?;
+            pin_views_charge(&vbv, charge)?
+        };
         return Ok((
             vbv.clone().into_array(),
             TextPart::DirectVarBinView(vbv),
@@ -1995,7 +2262,7 @@ pub(crate) fn open_prepared_dict_lane_and_part(
     let values_unwrapped =
         crate::oracle::vortex_engine::vector::unwrap_shared(dict.values().clone());
     let (lane_values, text_part, is_front_coded) =
-        resolve_lane_values_and_part(&values_unwrapped, cancel, session, ctx)?;
+        resolve_lane_values_and_part(&values_unwrapped, pool, cancel, session, ctx)?;
     let mut dict_for_lane =
         vortex::array::arrays::DictArray::try_new(codes_unwrapped.clone(), lane_values.clone())
             .map_err(df_vortex_err)?
@@ -2010,19 +2277,43 @@ pub(crate) fn open_prepared_dict_lane_and_part(
     let lane = match PreparedDictLane::try_open(&dict_for_lane, ancestors, opts, ctx)? {
         Some(lane) => lane,
         None if codes_unwrapped.dtype().is_unsigned_int() => {
-            let prim_codes = codes_unwrapped
+            // Slice before decoding so only the addressed rows materialize,
+            // and admit those primitive codes before executing them.
+            let range = sliced_ranges
+                .iter()
+                .fold(None, |acc: Option<Range<usize>>, r| {
+                    Some(match acc {
+                        None => r.clone(),
+                        Some(outer) => (r.start + outer.start)..(r.start + outer.end),
+                    })
+                });
+            let codes = match range {
+                Some(range) => codes_unwrapped.slice(range).map_err(df_vortex_err)?,
+                None => codes_unwrapped,
+            };
+            let width = match codes.dtype() {
+                DType::Primitive(ptype, _) => ptype.byte_width(),
+                _ => return Ok(None),
+            };
+            let mut charge = FusedReservation::new("bifrost-vortex-prepared-dict-codes", pool);
+            charge.try_grow(
+                codes
+                    .len()
+                    .saturating_mul(width)
+                    .saturating_add(codes.len().div_ceil(8)),
+            )?;
+            let prim_codes = codes
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(df_vortex_err)?
                 .into_array();
-            let mut rebuilt = vortex::array::arrays::DictArray::try_new(prim_codes, lane_values)
+            charge.sync_exact(usize::try_from(prim_codes.nbytes()).unwrap_or(usize::MAX))?;
+            let rebuilt = vortex::array::arrays::DictArray::try_new(prim_codes, lane_values)
                 .map_err(df_vortex_err)?
                 .into_array();
-            for range in sliced_ranges.into_iter().rev() {
-                rebuilt = rebuilt.slice(range).map_err(df_vortex_err)?;
-            }
-            let Some(lane) = PreparedDictLane::try_open(&rebuilt, ancestors, opts, ctx)? else {
+            let Some(mut lane) = PreparedDictLane::try_open(&rebuilt, ancestors, opts, ctx)? else {
                 return Ok(None);
             };
+            lane.decoded_codes_charge = Some(charge);
             lane
         }
         None => return Ok(None),
@@ -2031,139 +2322,5 @@ pub(crate) fn open_prepared_dict_lane_and_part(
 }
 
 #[cfg(test)]
-mod a1_a2_tests {
-    use std::sync::Arc;
-
-    use datafusion::execution::memory_pool::GreedyMemoryPool;
-    use tokio_util::sync::CancellationToken;
-    use vortex::array::VortexSessionExecute as _;
-    use vortex::array::arrays::{DictArray, PrimitiveArray};
-    use vortex::dtype::{DType, Nullability};
-    use vortex::layout::arrays::shared::Shared;
-    use wyrd_spec::DataTenantId;
-
-    use super::*;
-    use crate::oracle::vortex_scan::{ObjectIdentity, oracle_vortex_session};
-    use crate::storage::file_cache::{
-        CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, flat_dict_fp128_builds,
-    };
-
-    fn make_test_flat_dict(entries: &[&str]) -> FlatDict {
-        let mut offsets = Vec::with_capacity(entries.len() + 1);
-        let mut bytes = Vec::new();
-        offsets.push(0_u32);
-        for s in entries {
-            bytes.extend_from_slice(s.as_bytes());
-            offsets.push(u32::try_from(bytes.len()).expect("u32 offset"));
-        }
-        FlatDict {
-            offsets: vortex::buffer::Buffer::from(offsets),
-            bytes,
-            is_sorted: false,
-            empty_code: None,
-            is_binary: false,
-        }
-    }
-
-    #[test]
-    fn prepared_dict_reuses_retained_flat_dict_slices_and_fp128_once() {
-        let session = oracle_vortex_session();
-        let mut ctx = session.create_execution_ctx();
-        let file_cache = Arc::new(ImmutableFileCache::new(64 << 20, None));
-        let flat = make_test_flat_dict(&["alpha", "beta", "gamma", "delta", "epsilon"]);
-        let CacheOutcome::Cached(entry) = file_cache
-            .get_or_insert_flat_dict(
-                FlatDictKey {
-                    tenant_id: DataTenantId::new_v7(),
-                    object: ObjectIdentity::from_path("tenant/a1_test.vortex", None),
-                    col_id: 7,
-                    dict_slice_id: 0,
-                },
-                flat.retained_bytes(),
-                || Ok::<_, ()>(flat),
-            )
-            .expect("admit")
-        else {
-            panic!("expected cached flat dict");
-        };
-        let parent = varbin_array_from_retained_flat_dict(
-            RetainedFlatDict::Cached(Arc::clone(&entry)),
-            DType::Utf8(Nullability::NonNullable),
-        );
-        let wrapped_parent = Shared::new(parent.clone()).into_array();
-        let builds_before = flat_dict_fp128_builds();
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-        let opts = PreparedDictOptions::new(FingerprintKeys::process(), true, false, false)
-            .with_pool(&pool);
-
-        let b1 = PreparedDictBinding::from_values_array(
-            &parent.slice(1..4).expect("s1"),
-            opts,
-            &mut ctx,
-        )
-        .expect("b1");
-        let b2 = PreparedDictBinding::from_values_array(
-            &Shared::new(wrapped_parent.slice(2..5).expect("s2")).into_array(),
-            opts,
-            &mut ctx,
-        )
-        .expect("b2");
-        assert_eq!(flat_dict_fp128_builds() - builds_before, 1);
-        assert_eq!(b1.fingerprint(1), b2.fingerprint(0));
-        assert_eq!(
-            b1.fingerprint(1),
-            Some(entry.entry_fp128(None).expect("fp")[2])
-        );
-
-        let codes = PrimitiveArray::from_iter([1_u32, 2, 3, 4]).into_array();
-        let dict = DictArray::try_new(codes, wrapped_parent)
-            .expect("dict")
-            .into_array();
-        let sliced_dict = Shared::new(dict.slice(1..3).expect("sd")).into_array();
-        let cancel = CancellationToken::new();
-        let (lane, part, is_fc) = open_prepared_dict_lane_and_part(
-            &sliced_dict,
-            &[],
-            FingerprintKeys::process(),
-            &pool,
-            &cancel,
-            &session,
-            &mut ctx,
-        )
-        .expect("open")
-        .expect("some lane");
-        assert!(!is_fc);
-        assert!(matches!(part, TextPart::FlatDict(_)));
-        assert_eq!(lane.binding().fingerprint(2), b2.fingerprint(0));
-    }
-
-    #[test]
-    fn prepared_dict_fp128_slot_retries_cleanly_after_cancelled_build() {
-        let cache = ImmutableFileCache::new(64 << 20, None);
-        let flat = make_test_flat_dict(&["k0", "k1", "k2"]);
-        let CacheOutcome::Cached(entry) = cache
-            .get_or_insert_flat_dict(
-                FlatDictKey {
-                    tenant_id: DataTenantId::new_v7(),
-                    object: ObjectIdentity::from_path("tenant/a1_retry.vortex", None),
-                    col_id: 9,
-                    dict_slice_id: 0,
-                },
-                flat.retained_bytes(),
-                || Ok::<_, ()>(flat),
-            )
-            .expect("admit")
-        else {
-            panic!("expected cached");
-        };
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        let builds_before = flat_dict_fp128_builds();
-        assert!(entry.entry_fp128(Some(&cancelled)).is_err());
-        let ok_table = entry
-            .entry_fp128(None)
-            .expect("retry after cancel succeeds");
-        assert_eq!(ok_table.len(), 3);
-        assert_eq!(flat_dict_fp128_builds() - builds_before, 1);
-    }
-}
+#[path = "dict_tests.rs"]
+mod a1_a2_tests;

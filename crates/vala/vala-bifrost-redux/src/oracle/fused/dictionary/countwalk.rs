@@ -291,20 +291,20 @@ impl DictValuesSlice {
         }
     }
 
-    /// Returns a tagged pointer/length identity triple for deduplicating
-    /// identical dictionary slices inside [`DictRegistry`] and across
-    /// consecutive spans in worker-retained code counters.
+    /// Returns the complete [`DictIdentity`] for deduplicating identical
+    /// dictionary slices inside [`DictRegistry`] and across consecutive spans
+    /// in worker-retained code counters and caches.
     #[inline]
     #[must_use]
-    pub(crate) fn identity_key(&self) -> (u8, usize, usize) {
+    pub(crate) fn identity_key(&self) -> DictIdentity {
         match self {
             Self::Flat(retained) => {
                 let f = retained.flat();
-                (0, std::ptr::from_ref(f) as usize, f.len())
+                DictIdentity::backing(0, std::ptr::from_ref(f) as usize, f.len())
             }
-            Self::VarBinView { values, .. } => (1, values.views().as_ptr() as usize, values.len()),
+            Self::VarBinView { values, .. } => DictIdentity::of_values(values.as_ref()),
             Self::FrontCodedFingerprints(entry) => {
-                (2, Arc::as_ptr(entry) as usize, entry.table.len())
+                DictIdentity::backing(2, Arc::as_ptr(entry) as usize, entry.table.len())
             }
         }
     }
@@ -616,6 +616,80 @@ impl MergeSlotRemapScratch {
     }
 }
 
+/// Complete identity of one pinned dictionary backing: a kind `tag`
+/// (`0` retained flat, `1` `VarBinView`, `2` front-coded fingerprints, `3` a
+/// raw array address), the primary backing address, and the entry count, plus
+/// for `VarBinView` the validity and referenced data-buffer identities. Two
+/// `VarBinView` dictionaries may share one `views` buffer while differing in
+/// validity or out-of-line payload buffers, so every component participates.
+///
+/// Addresses identify a dictionary only while its backing stays pinned; every
+/// cache keyed by a [`DictIdentity`] retains the identified array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct DictIdentity {
+    /// Backing kind tag.
+    pub(crate) tag: u8,
+    /// Primary backing address (flat dictionary, `views`, fingerprint entry,
+    /// or raw array).
+    pub(crate) ptr: usize,
+    /// Dictionary entry count.
+    pub(crate) len: usize,
+    /// `VarBinView` validity identity (`1`/`2`/`3` for non-nullable, all-valid,
+    /// all-invalid; the validity array address otherwise); `0` for other tags.
+    validity: usize,
+    /// `VarBinView` data-buffer list `(address, count)`; zero for other tags.
+    buffers: (usize, usize),
+}
+
+impl DictIdentity {
+    /// Identity that never matches a real dictionary (no backing has a null
+    /// address), marking "no active dictionary".
+    pub(crate) const UNBOUND: Self = Self::backing(u8::MAX, 0, 0);
+
+    /// Identity of a non-`VarBinView` backing `(tag, ptr, len)`.
+    #[must_use]
+    pub(crate) const fn backing(tag: u8, ptr: usize, len: usize) -> Self {
+        Self {
+            tag,
+            ptr,
+            len,
+            validity: 0,
+            buffers: (0, 0),
+        }
+    }
+
+    /// Identity of a dictionary `values` array before or after resolution: a
+    /// `VarBinView` (tag `1`) keys on its views, validity, and data buffers,
+    /// matching [`DictValuesSlice::identity_key`] for the slice it resolves to;
+    /// any other array, or one whose validity cannot be read, keys on its own
+    /// address (tag `3`), which the caller must keep pinned.
+    #[must_use]
+    pub(crate) fn of_values(values: &vortex::array::ArrayRef) -> Self {
+        use vortex::array::arrays::VarBinView;
+        use vortex::array::validity::Validity;
+
+        let raw = Self::backing(3, values.addr(), values.len());
+        let Some(vbv) = values.as_opt::<VarBinView>() else {
+            return raw;
+        };
+        let validity = match values.validity() {
+            Ok(Validity::NonNullable) => 1,
+            Ok(Validity::AllValid) => 2,
+            Ok(Validity::AllInvalid) => 3,
+            Ok(Validity::Array(arr)) => arr.addr(),
+            Err(_) => return raw,
+        };
+        let bufs = vbv.data_buffers();
+        Self {
+            tag: 1,
+            ptr: vbv.views().as_ptr() as usize,
+            len: vbv.len(),
+            validity,
+            buffers: (Arc::as_ptr(bufs).cast::<u8>() as usize, bufs.len()),
+        }
+    }
+}
+
 /// Execution-local registry pinning [`DictValuesSlice`] entries referenced by
 /// zero-copy [`crate::oracle::fused::keys::strings::DictStringKey`] group keys
 /// and deferred `(dict_slot, code)` extremum locators.
@@ -623,9 +697,9 @@ impl MergeSlotRemapScratch {
 pub(crate) struct DictRegistry {
     /// Pinned dictionary slices indexed by `dict_slot`.
     dicts: Vec<DictValuesSlice>,
-    /// O(1) `(tag, ptr, len) -> dict_slot` index preventing quadratic scans
+    /// O(1) [`DictIdentity`] `-> dict_slot` index preventing quadratic scans
     /// when registering many file dictionaries.
-    index: HashMap<(u8, usize, usize), u32>,
+    index: HashMap<DictIdentity, u32>,
     /// Incremental heap byte total for decoded non-`FlatDict`
     /// [`DictValuesSlice::VarBinView`] payloads pinned in [`Self::dicts`],
     /// keeping [`Self::allocated_bytes`] `O(1)`.
@@ -647,7 +721,7 @@ impl Drop for DictRegistry {
 impl DictRegistry {
     /// Conservative per-bucket byte cost for [`Self::index`] (`HashMap` entry
     /// plus 1-byte SIMD control tag).
-    const INDEX_ENTRY_BYTES: usize = size_of::<((u8, usize, usize), u32)>() + 1;
+    const INDEX_ENTRY_BYTES: usize = size_of::<(DictIdentity, u32)>() + 1;
 
     /// Conservative physical SwissTable bucket allocation for [`Self::index`]
     /// at logical capacity `cap` (`max(16, ceil(8 * cap / 7)).next_power_of_two()

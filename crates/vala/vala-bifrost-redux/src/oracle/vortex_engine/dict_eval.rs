@@ -27,6 +27,7 @@
 //!   columns for the segment and evaluates `expr.evaluate(&batch)` directly.
 
 use std::any::Any;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use arrow::array::{
@@ -51,10 +52,11 @@ use datafusion::physical_plan::metrics::Count;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::{PrimitiveArray, VarBinView, VarBinViewArray};
 use vortex::array::builders::{ArrayBuilder as _, VarBinViewBuilder};
+use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::{ArrowSessionExt as _, ExecuteArrowExt as _};
 use vortex::buffer::BufferAllocatorRef;
-use vortex::dtype::{DType, Nullability, PType};
+use vortex::dtype::{DType, NativePType, Nullability, PType};
 use vortex::expr::{ArrayExprExt as _, byte_length, root};
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
@@ -66,8 +68,13 @@ use super::german_str::{
 };
 use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
 use super::vector::{DecodedSegment, DictCodes, VortexColumn};
+use crate::oracle::fused::distinct_exec::extract::prim_tile_u64;
 use crate::oracle::memory::{
-    estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, vec_growth_bytes_for,
+    TrackedReservation, estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak,
+    vec_growth_bytes_for,
+};
+use crate::oracle::vortex_scan::prepared_lanes::{
+    PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, df_vortex_err,
 };
 use crate::storage::DecodedOnPairCache;
 
@@ -696,6 +703,236 @@ pub(crate) fn optional_cache<T>(admission: DataFusionResult<T>) -> DataFusionRes
     }
 }
 
+/// Charges `window` for canonicalizing primitive `array`: one value of its
+/// physical width per row plus a validity bitmap, before anything decodes.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `window` refuses the
+/// charge.
+pub(crate) fn admit_canonical_primitive(
+    window: &mut TrackedReservation,
+    array: &VortexArrayRef,
+) -> DataFusionResult<()> {
+    window.try_grow(canonical_primitive_bytes(array))
+}
+
+/// Bytes canonical primitive storage of `array` occupies: one value of its
+/// physical width (eight bytes for a non-primitive dtype) per row plus a
+/// validity bitmap.
+#[must_use]
+pub(crate) fn canonical_primitive_bytes(array: &VortexArrayRef) -> usize {
+    let width = match array.dtype() {
+        DType::Primitive(ptype, _) => ptype.byte_width(),
+        _ => size_of::<u64>(),
+    };
+    let len = array.len();
+    len.saturating_mul(width).saturating_add(len.div_ceil(8))
+}
+
+/// Charges `window` for the validity masks a prepared lane over `array`
+/// builds under `ancestors`: when `array` or an ancestor is nullable, the
+/// lane's own mask, one ancestor's mask, and their conjunction are live at
+/// once, each a bitmap of `array.len()` rows. Returns the transient bytes
+/// beyond the one conjoined bitmap the lane retains; the caller releases them
+/// once the lane is open.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `window` refuses the
+/// masks.
+pub(crate) fn admit_lane_validity(
+    window: &mut TrackedReservation,
+    array: &VortexArrayRef,
+    ancestors: &[Validity],
+) -> DataFusionResult<usize> {
+    let nullable = ancestors
+        .iter()
+        .filter(|v| !matches!(v, Validity::NonNullable | Validity::AllValid))
+        .count()
+        + usize::from(array.dtype().is_nullable());
+    if nullable == 0 {
+        return Ok(0);
+    }
+    let bitmap = array.len().div_ceil(8);
+    let peak = bitmap.saturating_mul((nullable + 1).min(3));
+    window.try_grow(peak)?;
+    Ok(peak - bitmap)
+}
+
+/// Prepared tile lane over a primitive `Dict(codes, values)` column (cached
+/// byte or character lengths, or a dictionary-encoded integer or float
+/// column) that reads each row's entry through its code, so the span is never
+/// canonicalized into a dense copy by a per-row dictionary `take`.
+pub(crate) struct DictValueLane {
+    /// Prepared code lane over the span, its validity conjoined with the span's ancestors.
+    codes: PreparedPrimitiveAny,
+    /// Canonical dictionary entries indexed by code.
+    values: PrimitiveArray,
+    /// Validity of each dictionary entry.
+    values_validity: Mask,
+}
+
+impl DictValueLane {
+    /// Opens a lane when `values` holds non-`F16` primitive entries and
+    /// `codes`, already narrowed to the span, admit a prepared integer lane
+    /// under `ancestors`. Entries keep their physical type, exactly as the
+    /// primitive and run-end span lanes do. Entries that are not already
+    /// canonical are charged to `window` before they are decoded, as are the
+    /// code lane's conjoined validity masks ([`admit_lane_validity`]) and the
+    /// entries' validity mask; the caller keeps `window` alive until the
+    /// lane's last tile is gathered.
+    ///
+    /// Returns `Ok(None)` for any other shape, leaving the caller's general path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when `window` refuses
+    /// the masks or decoded entries, or [`DataFusionError::External`] when decoding the
+    /// entries, their validity, or the code lane fails.
+    pub(crate) fn try_open(
+        codes: VortexArrayRef,
+        ancestors: &[Validity],
+        values: &VortexArrayRef,
+        window: &mut TrackedReservation,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<Option<Self>> {
+        if !matches!(values.dtype(), DType::Primitive(p, _) if *p != PType::F16) {
+            return Ok(None);
+        }
+        let ext = |e| DataFusionError::External(Box::new(e));
+        let transient = admit_lane_validity(window, &codes, ancestors)?;
+        let codes = PreparedPrimitiveAny::try_open(codes, ancestors, ctx).map_err(ext);
+        window.shrink_up_to(transient);
+        let Some(codes) = codes? else {
+            return Ok(None);
+        };
+        if values
+            .as_opt::<vortex::array::arrays::Primitive>()
+            .is_none()
+        {
+            admit_canonical_primitive(window, values)?;
+        }
+        if values.dtype().is_nullable() {
+            window.try_grow(values.len().div_ceil(8))?;
+        }
+        let values = values.clone().execute::<PrimitiveArray>(ctx).map_err(ext)?;
+        let values_validity = values
+            .as_ref()
+            .validity()
+            .map_err(ext)?
+            .execute_mask(values.len(), ctx)
+            .map_err(ext)?;
+        Ok(Some(Self {
+            codes,
+            values,
+            values_validity,
+        }))
+    }
+
+    /// Physical type of the dictionary entries written by [`Self::gather_tile`].
+    #[must_use]
+    pub(crate) fn ptype(&self) -> PType {
+        self.values.ptype()
+    }
+
+    /// Decodes span rows `rows` (at most one prepared tile, inside the span
+    /// the lane was opened over) and writes each row's entry as raw 64-bit
+    /// bits (signed sign-extended, floats by bit pattern) into `bits`, with
+    /// `valid` set only where the code, its entry, and `ancestor_valid` are
+    /// all valid. Invalid rows leave their `bits` slot unchanged. The entry
+    /// type is dispatched once per tile from [`Self::ptype`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Internal`] unless `bits`, `valid`, and
+    /// `ancestor_valid` are each `rows.len()` long, and
+    /// [`DataFusionError`] when code decoding fails (including `rows` outside
+    /// the span or longer than a tile) or a code indexes past the dictionary.
+    pub(crate) fn gather_tile(
+        &self,
+        rows: std::ops::Range<usize>,
+        ancestor_valid: &[bool],
+        storage: &mut PreparedLaneStorage,
+        (bits, valid): (&mut [u64], &mut [bool]),
+    ) -> DataFusionResult<()> {
+        let len = rows.len();
+        if bits.len() != len || valid.len() != len || ancestor_valid.len() != len {
+            return Err(DataFusionError::Internal(format!(
+                "dictionary value gather of {len} rows got {} bits, {} validity, {} ancestor slots",
+                bits.len(),
+                valid.len(),
+                ancestor_valid.len()
+            )));
+        }
+        let tile = self
+            .codes
+            .decode_tile(rows, storage)
+            .map_err(df_vortex_err)?;
+        let out = (&tile, ancestor_valid, bits, valid);
+        match self.values.ptype() {
+            PType::I8 => self.gather_typed::<i8>(out, |v| i64::from(v).cast_unsigned()),
+            PType::I16 => self.gather_typed::<i16>(out, |v| i64::from(v).cast_unsigned()),
+            PType::I32 => self.gather_typed::<i32>(out, |v| i64::from(v).cast_unsigned()),
+            PType::I64 => self.gather_typed::<i64>(out, i64::cast_unsigned),
+            PType::U8 => self.gather_typed::<u8>(out, u64::from),
+            PType::U16 => self.gather_typed::<u16>(out, u64::from),
+            PType::U32 => self.gather_typed::<u32>(out, u64::from),
+            PType::U64 => self.gather_typed::<u64>(out, |v| v),
+            PType::F32 => self.gather_typed::<f32>(out, |v| u64::from(v.to_bits())),
+            PType::F64 => self.gather_typed::<f64>(out, f64::to_bits),
+            PType::F16 => Err(DataFusionError::Execution(
+                "F16 dictionary lane unsupported".to_owned(),
+            )),
+        }
+    }
+
+    /// Typed body of [`Self::gather_tile`], binding the entry slice once.
+    /// `V` is the entries' physical type ([`Self::ptype`]), and the three
+    /// slices share the decoded tile's length, both checked by
+    /// [`Self::gather_tile`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `V` differs from the entries' physical type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when a code indexes past the dictionary.
+    fn gather_typed<V: NativePType>(
+        &self,
+        (tile, ancestor_valid, bits, valid): (
+            &PreparedPrimitiveTile<'_>,
+            &[bool],
+            &mut [u64],
+            &mut [bool],
+        ),
+        to_bits: impl Fn(V) -> u64,
+    ) -> DataFusionResult<()> {
+        let entries = self.values.as_slice::<V>();
+        for (r, (&av, (b, v))) in ancestor_valid
+            .iter()
+            .zip(bits.iter_mut().zip(valid.iter_mut()))
+            .enumerate()
+        {
+            *v = false;
+            let Some(code) = prim_tile_u64(tile, r).filter(|_| av) else {
+                continue;
+            };
+            let idx = usize::try_from(code).unwrap_or(usize::MAX);
+            let entry = entries.get(idx).ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "dictionary code {code} exceeds {} entries",
+                    entries.len()
+                ))
+            })?;
+            *b = to_bits(*entry);
+            *v = self.values_validity.value(idx);
+        }
+        Ok(())
+    }
+}
+
 /// Fast-path check avoiding `DataFusionError::ResourcesExhausted(format!(...))`
 /// heap allocations on expected optional-cache refusals when a finite pool
 /// already lacks headroom for `delta` bytes.
@@ -847,6 +1084,9 @@ struct InFlightGuard<'a> {
 }
 
 impl Drop for InFlightGuard<'_> {
+    /// Removes the key from `in_flight` unless the completion path already did,
+    /// recovering a poisoned lock so a panicking builder still frees its slot,
+    /// then wakes every parked and async waiter.
     fn drop(&mut self) {
         if !self.removed {
             let mut guard = self
@@ -856,7 +1096,7 @@ impl Drop for InFlightGuard<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.finish_eval(self.key);
         }
-        self.registry.flight_done.notify_all();
+        self.registry.notify_settled();
     }
 }
 
@@ -884,7 +1124,7 @@ impl Drop for OnPairFlightGuard<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.finish_onpair(self.key);
         }
-        self.registry.flight_done.notify_all();
+        self.registry.notify_settled();
     }
 }
 
@@ -910,7 +1150,25 @@ impl Drop for LengthFlightGuard<'_> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.finish_length(self.key);
         }
-        self.registry.flight_done.notify_all();
+        self.registry.notify_settled();
+    }
+}
+
+/// A single-flight lookup found a peer leading its key on a registry built
+/// [`SharedDictEvalRegistry::with_async_waiters`]; carries the settle epoch
+/// observed under the registry lock. Only
+/// [`SharedDictEvalRegistry::run_awaiting_flights`] consumes it.
+#[derive(Debug, thiserror::Error)]
+#[error("dictionary evaluation flight pending (epoch {0})")]
+pub(crate) struct FlightPending(u64);
+
+impl FlightPending {
+    /// Returns the observed settle epoch when `error` is a [`FlightPending`].
+    fn epoch_of(error: &DataFusionError) -> Option<u64> {
+        match error.find_root() {
+            DataFusionError::External(inner) => inner.downcast_ref::<Self>().map(|p| p.0),
+            _ => None,
+        }
     }
 }
 
@@ -941,6 +1199,16 @@ pub struct SharedDictEvalRegistry {
     inner: Mutex<DictEvalRegistryState>,
     /// Condition variable signaled whenever any in-flight leader settles.
     flight_done: Condvar,
+    /// Async counterpart of `flight_done`, so Tokio workers await a peer's
+    /// leader in [`Self::run_awaiting_flights`] instead of parking a thread.
+    flight_settled: tokio::sync::Notify,
+    /// Count of settled flights of every kind, bumped before each wake-up so
+    /// an async waiter that observed a busy flight never misses its settling.
+    settled_epoch: AtomicU64,
+    /// When set, a lookup that finds a peer leading its flight returns
+    /// [`FlightPending`] instead of blocking, for
+    /// [`Self::run_awaiting_flights`] to await.
+    async_waiters: bool,
     /// Test-only condition variable signaled whenever a peer parks on a flight.
     #[cfg(test)]
     waiter_arrived: Condvar,
@@ -983,6 +1251,9 @@ impl SharedDictEvalRegistry {
                 waiters: 0,
             }),
             flight_done: Condvar::new(),
+            flight_settled: tokio::sync::Notify::new(),
+            settled_epoch: AtomicU64::new(0),
+            async_waiters: false,
             #[cfg(test)]
             waiter_arrived: Condvar::new(),
             #[cfg(test)]
@@ -1005,6 +1276,71 @@ impl SharedDictEvalRegistry {
     pub(crate) fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
         self.cancellation = Some(cancellation);
         self
+    }
+
+    /// Makes every single-flight lookup that finds a peer leading the same
+    /// key return [`FlightPending`] instead of parking the calling thread.
+    /// Callers on Tokio workers wrap their evaluation in
+    /// [`Self::run_awaiting_flights`], which awaits the flight and retries.
+    #[must_use]
+    pub(crate) fn with_async_waiters(mut self) -> Self {
+        self.async_waiters = true;
+        self
+    }
+
+    /// Runs the synchronous evaluation `op` to completion on a Tokio task
+    /// without parking its worker thread behind a peer's flight.
+    ///
+    /// With [`Self::with_async_waiters`], a lookup that finds a peer leading
+    /// its key makes `op` fail with [`FlightPending`]; this method then
+    /// awaits that flight settling (or `cancel`) and reruns `op`. `op` must
+    /// therefore be retryable: [`materialize_computed_cols`] publishes a
+    /// segment's columns only after every computed column evaluates, and
+    /// any results it already produced stay cached for the rerun.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when `cancel` fires while
+    /// awaiting a flight, and otherwise the first error `op` returns.
+    pub(crate) async fn run_awaiting_flights<T>(
+        &self,
+        cancel: &CancellationToken,
+        mut op: impl FnMut() -> DataFusionResult<T>,
+    ) -> DataFusionResult<T> {
+        loop {
+            let observed = match op() {
+                Err(error) => match FlightPending::epoch_of(&error) {
+                    Some(epoch) => epoch,
+                    None => return Err(error),
+                },
+                done => return done,
+            };
+            loop {
+                // Register before re-reading the epoch so a settle in between is never missed.
+                let settled = self.flight_settled.notified();
+                tokio::pin!(settled);
+                settled.as_mut().enable();
+                if self.settled_epoch.load(AtomicOrdering::Acquire) != observed {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(DataFusionError::Execution(
+                            "dictionary evaluation cancelled".to_owned(),
+                        ));
+                    }
+                    () = &mut settled => {}
+                }
+            }
+        }
+    }
+
+    /// Records a settled flight and wakes every parked and async waiter.
+    fn notify_settled(&self) {
+        self.settled_epoch.fetch_add(1, AtomicOrdering::AcqRel);
+        self.flight_done.notify_all();
+        self.flight_settled.notify_waiters();
     }
 
     /// Attaches a per-operator `full_string_fallback_rows` counter incremented
@@ -1139,12 +1475,21 @@ impl SharedDictEvalRegistry {
 
     /// Waits on `self.flight_done` until an in-flight leader settles, polling
     /// periodically when `cancel` is attached so cancellation interrupts promptly.
+    ///
+    /// # Errors
+    ///
+    /// With [`Self::with_async_waiters`], returns [`FlightPending`] carrying
+    /// the settle epoch read under `guard` instead of waiting.
     fn wait_for_flight<'a>(
         &self,
         guard: std::sync::MutexGuard<'a, DictEvalRegistryState>,
         cancel: Option<&CancellationToken>,
-    ) -> std::sync::MutexGuard<'a, DictEvalRegistryState> {
-        if cancel.is_some() {
+    ) -> DataFusionResult<std::sync::MutexGuard<'a, DictEvalRegistryState>> {
+        if self.async_waiters {
+            let epoch = self.settled_epoch.load(AtomicOrdering::Acquire);
+            return Err(DataFusionError::External(Box::new(FlightPending(epoch))));
+        }
+        Ok(if cancel.is_some() {
             let (next_guard, _) = self
                 .flight_done
                 .wait_timeout(
@@ -1157,66 +1502,88 @@ impl SharedDictEvalRegistry {
             self.flight_done
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-        }
+        })
     }
 
     /// Resolves a single-flight dictionary evaluation slot under lock: returns
-    /// a cache hit, declines optional admission, or registers this thread as leader.
+    /// a cache hit, declines optional admission, or registers this thread as
+    /// leader, parking the thread while a peer leads.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::poll_eval_flight`], plus [`FlightPending`] from
+    /// [`Self::wait_for_flight`] under [`Self::with_async_waiters`].
     fn acquire_eval_flight(
         &self,
         key: DictEvalKey,
         cancel: Option<&CancellationToken>,
     ) -> DataFusionResult<FlightAcquire<Arc<ChargedDictResult>>> {
-        let current_tid = std::thread::current().id();
         let mut guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
         })?;
         loop {
-            if let Some(existing) = guard.entries.get(&key) {
-                return Ok(FlightAcquire::Hit(Arc::clone(existing)));
+            if let Some(acquired) = self.poll_eval_flight(&mut guard, key, cancel)? {
+                return Ok(acquired);
             }
-            if let Some(&owner) = guard.in_flight.get(&key) {
-                if owner == current_tid {
-                    return Err(DataFusionError::Execution(
-                        "re-entrant dictionary evaluation on same thread".to_owned(),
-                    ));
-                }
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(DataFusionError::Execution(
-                        "dictionary evaluation cancelled".to_owned(),
-                    ));
-                }
-                #[cfg(test)]
-                {
-                    guard.waiters += 1;
-                    self.waiter_arrived.notify_all();
-                }
-                guard = self.wait_for_flight(guard, cancel);
-                #[cfg(test)]
-                {
-                    guard.waiters = guard.waiters.saturating_sub(1);
-                }
-            } else {
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(DataFusionError::Execution(
-                        "dictionary evaluation cancelled".to_owned(),
-                    ));
-                }
-                if !pool_can_fit(&self.pool, ChargedDictResult::HANDLE_BYTES) {
-                    return Ok(FlightAcquire::Declined);
-                }
-                let DictEvalRegistryState {
-                    in_flight,
-                    reservation,
-                    ..
-                } = &mut *guard;
-                if optional_cache(in_flight.try_reserve_slot(reservation))?.is_none() {
-                    return Ok(FlightAcquire::Declined);
-                }
-                in_flight.insert(key, current_tid);
-                return Ok(FlightAcquire::Leader);
+            #[cfg(test)]
+            {
+                guard.waiters += 1;
+                self.waiter_arrived.notify_all();
+            }
+            guard = self.wait_for_flight(guard, cancel)?;
+            #[cfg(test)]
+            {
+                guard.waiters = guard.waiters.saturating_sub(1);
             }
         }
+    }
+
+    /// One non-blocking step of the evaluation single flight under the held
+    /// registry lock: `None` while a peer leads `key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on same-thread re-entry or
+    /// cancellation, or a reservation error from the in-flight slot charge.
+    fn poll_eval_flight(
+        &self,
+        guard: &mut DictEvalRegistryState,
+        key: DictEvalKey,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<Option<FlightAcquire<Arc<ChargedDictResult>>>> {
+        let current_tid = std::thread::current().id();
+        if let Some(existing) = guard.entries.get(&key) {
+            return Ok(Some(FlightAcquire::Hit(Arc::clone(existing))));
+        }
+        let busy = match guard.in_flight.get(&key) {
+            Some(&owner) if owner == current_tid => {
+                return Err(DataFusionError::Execution(
+                    "re-entrant dictionary evaluation on same thread".to_owned(),
+                ));
+            }
+            owner => owner.is_some(),
+        };
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DataFusionError::Execution(
+                "dictionary evaluation cancelled".to_owned(),
+            ));
+        }
+        if busy {
+            return Ok(None);
+        }
+        if !pool_can_fit(&self.pool, ChargedDictResult::HANDLE_BYTES) {
+            return Ok(Some(FlightAcquire::Declined));
+        }
+        let DictEvalRegistryState {
+            in_flight,
+            reservation,
+            ..
+        } = guard;
+        if optional_cache(in_flight.try_reserve_slot(reservation))?.is_none() {
+            return Ok(Some(FlightAcquire::Declined));
+        }
+        in_flight.insert(key, current_tid);
+        Ok(Some(FlightAcquire::Leader))
     }
 
     /// Checks cancellation before starting work and before publishing a built
@@ -1236,11 +1603,73 @@ impl SharedDictEvalRegistry {
     ) -> DataFusionResult<Option<Arc<ChargedDictResult>>> {
         let key = (source_values.addr(), expr_idx);
         match self.acquire_eval_flight(key, cancel)? {
-            FlightAcquire::Hit(existing) => return Ok(Some(existing)),
-            FlightAcquire::Declined => return Ok(None),
-            FlightAcquire::Leader => {}
+            FlightAcquire::Hit(existing) => Ok(Some(existing)),
+            FlightAcquire::Declined => Ok(None),
+            FlightAcquire::Leader => self.lead_eval(source_values, key, cancel, build),
         }
+    }
 
+    /// Async [`Self::get_or_eval_with_cancel`] for callers on Tokio workers:
+    /// while a peer leads the same key, the task awaits that flight settling
+    /// (or `cancel`) instead of parking its worker thread. The leader still
+    /// evaluates `build` inline.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_or_eval_with_cancel`].
+    pub(crate) async fn get_or_eval_async(
+        &self,
+        source_values: &VortexArrayRef,
+        expr_idx: usize,
+        cancel: &CancellationToken,
+        build: impl FnOnce(&mut MemoryReservation) -> DataFusionResult<Option<CachedEvalResult>>,
+    ) -> DataFusionResult<Option<Arc<ChargedDictResult>>> {
+        let key = (source_values.addr(), expr_idx);
+        loop {
+            // Register for the wake-up before reading the flight table so a
+            // leader settling in between is never missed.
+            let settled = self.flight_settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let acquired = {
+                let mut guard = self.inner.lock().map_err(|_| {
+                    DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+                })?;
+                self.poll_eval_flight(&mut guard, key, Some(cancel))?
+            };
+            match acquired {
+                Some(FlightAcquire::Hit(existing)) => return Ok(Some(existing)),
+                Some(FlightAcquire::Declined) => return Ok(None),
+                Some(FlightAcquire::Leader) => {
+                    return self.lead_eval(source_values, key, Some(cancel), build);
+                }
+                None => tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Err(DataFusionError::Execution(
+                            "dictionary evaluation cancelled".to_owned(),
+                        ));
+                    }
+                    () = &mut settled => {}
+                },
+            }
+        }
+    }
+
+    /// Leader half of the evaluation single flight: runs `build`, then
+    /// publishes the charged result and retires the flight under one lock
+    /// before peers wake. A refused cache admission returns `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::get_or_eval_with_cancel`].
+    fn lead_eval(
+        &self,
+        source_values: &VortexArrayRef,
+        key: DictEvalKey,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce(&mut MemoryReservation) -> DataFusionResult<Option<CachedEvalResult>>,
+    ) -> DataFusionResult<Option<Arc<ChargedDictResult>>> {
         let mut flight_guard = InFlightGuard {
             registry: self,
             key,
@@ -1250,7 +1679,7 @@ impl SharedDictEvalRegistry {
         let mut eval_reservation = self.new_eval_scratch_reservation();
         let built = build(&mut eval_reservation);
         // Publish the entry and remove `in_flight` under `self.inner` BEFORE
-        // `flight_guard` drops and wakes waiting peers via `flight_done.notify_all()`.
+        // `flight_guard` drops and wakes waiting peers.
         let mut guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
         })?;
@@ -1324,7 +1753,7 @@ impl SharedDictEvalRegistry {
                             "dictionary evaluation cancelled".to_owned(),
                         ));
                     }
-                    guard = self.wait_for_flight(guard, cancel);
+                    guard = self.wait_for_flight(guard, cancel)?;
                 } else {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
                         return Err(DataFusionError::Execution(
@@ -1408,7 +1837,7 @@ impl SharedDictEvalRegistry {
                         "dictionary evaluation cancelled".to_owned(),
                     ));
                 }
-                guard = self.wait_for_flight(guard, cancel);
+                guard = self.wait_for_flight(guard, cancel)?;
             } else {
                 if cancel.is_some_and(CancellationToken::is_cancelled) {
                     return Err(DataFusionError::Execution(

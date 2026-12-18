@@ -940,12 +940,16 @@ fn bypass_plan_8_parts() -> T1Plan {
     }
 }
 
-/// Packed-head appends of 3/4/7/8-word records cross block boundaries over
+/// Packed-head appends of every record width (`2..=10` words) cross block boundaries over
 /// dirty storage whose stale chain links look valid, and flush skips empty
 /// buckets while delivering full and partial buckets exactly once in order.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn packed_head_appends_cross_blocks_and_flush_empty_and_partial_buckets() {
-    for rw in [3_usize, 4, 7, 8] {
+    for rw in 2..=10_usize {
         let desc =
             RecordDesc::try_new(rw - 1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
         let mut storage = vec![0x0000_0001_0000_0001_u64; (256 << 10) / 8];
@@ -1016,6 +1020,10 @@ fn table_mode_over_dirty_storage_matches_zeroed_storage() {
 /// A retained 4-word writer flushing into a refusing `BlockStore` surfaces
 /// `ResourcesExhausted` from a refused pool flush, keeps every accepted record
 /// exactly once (stored or still buffered), and settles to zero.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn retained_4w_writer_refusal_during_transition_settles_zero() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(160 << 10));
@@ -1023,7 +1031,7 @@ fn retained_4w_writer_refusal_during_transition_settles_zero() {
         .expect("4w");
     let mut storage = vec![0_u64; (64 << 10) / 8];
     let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
-    let depot = crate::oracle::engine::block_store::SlabDepot::new();
+    let depot = crate::oracle::engine::block_store::SlabDepot::new(&pool);
     let res = TrackedReservation::new("refusing_store", &pool);
     let mut store = BlockStore::with_depot(8, 4, res, Some(depot)).expect("store");
     let mut writer = t1.open_bypass_4w_or_general().ok().expect("eligible");
@@ -1036,7 +1044,7 @@ fn retained_4w_writer_refusal_during_transition_settles_zero() {
         }
         accepted.push(rec);
     }
-    writer.finish();
+    drop(writer);
     assert!(matches!(
         failure,
         Some(DataFusionError::ResourcesExhausted(_))
@@ -1127,6 +1135,10 @@ fn sorted_store_recs_4w(store: &BlockStore) -> Vec<[u64; 4]> {
 /// `BlockStore` that refuses admission mid-flush; a cancelled flush and a
 /// retry of the refused record then deliver exactly the input multiset once,
 /// with no reservation left behind.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
     let cap = 4 << 20;
@@ -1146,7 +1158,7 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
         .collect();
     let mut storage = vec![0x0000_0001_0000_0001_u64; (64 << 10) / 8];
     let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
-    let depot = crate::oracle::engine::block_store::SlabDepot::new();
+    let depot = crate::oracle::engine::block_store::SlabDepot::new(&pool);
     let res = TrackedReservation::new("diff_store", &pool);
     let mut store = BlockStore::with_depot(8, 4, res, Some(depot)).expect("store");
     let mut hog = TrackedReservation::new("diff_hog", &pool);
@@ -1164,7 +1176,7 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
             }
         }
     }
-    writer.finish();
+    drop(writer);
     assert!(matches!(
         refused,
         Some(DataFusionError::ResourcesExhausted(_))
@@ -1183,7 +1195,7 @@ fn retained_4w_drain_differential_skew_refusal_cancel_retry() {
     for rec in &input[next..] {
         writer.append(*rec, &mut store).expect("retry append");
     }
-    writer.finish();
+    drop(writer);
     t1.finish(&mut store).expect("finish");
     assert!(
         store.estimated_records(0) * 2 > input.len(),
@@ -1681,5 +1693,366 @@ impl T1<'_> {
             self.run_closes,
             self.straight_pushes,
         )
+    }
+}
+
+/// A 64-byte record: seven key words plus a count.
+///
+/// # Panics
+///
+/// Panics if the fixed seven-key-word descriptor is rejected.
+fn wide64_desc() -> RecordDesc {
+    RecordDesc::try_new(7, 7, &[SlotKind::Count], Some(0), false).expect("64B")
+}
+
+/// Phase storage stays row-derived and capped instead of growing with
+/// fanout: 100M 64-byte rows over 16 workers plan 32 MiB at 9 bits under a
+/// 1 GiB grant, a 16 MiB grant caps storage at its 8 MiB share, and small
+/// inputs keep row-sized storage even under an unlimited grant.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn plan_phase_storage_is_row_derived_and_grant_capped() {
+    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
+    assert_eq!(desc.bytes(), 64);
+    let wide =
+        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 30, facts).expect("wide");
+    assert_eq!(
+        (wide.common_pbits, wide.worker_storage_bytes),
+        (9, 32 << 20)
+    );
+    let mut storage = vec![0_u64; wide.worker_storage_bytes / 8];
+    let geo = T1::try_open(&mut storage, &desc, wide.t1_plan)
+        .expect("open")
+        .geometry();
+    assert_eq!(geo.parts, 1 << 9);
+    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
+
+    let tight =
+        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 24, facts).expect("tight");
+    assert_eq!(tight.worker_storage_bytes, 8 << 20);
+
+    let small = T1Plan::plan_phase(&desc, 10_000, 2_500, 16, 1 << 30, facts).expect("small");
+    assert_eq!(small.common_pbits, PARTITION_WIDE_MIN_BITS);
+    assert!(small.worker_storage_bytes < 1 << 20, "{small:?}");
+
+    let narrow = RecordDesc::try_new(4, 4, &[SlotKind::Count], Some(0), false).expect("40B");
+    let fits = T1Plan::plan_phase(&narrow, 8_192, 2_048, 4, usize::MAX, facts).expect("fits");
+    assert_eq!(fits.common_pbits, PARTITION_MIN_BITS);
+    assert!(fits.worker_storage_bytes < 1 << 20, "{fits:?}");
+}
+
+/// A non-page-aligned 66 KiB per-worker grant plans 32 KiB of storage (its
+/// 33 KiB half aligned down to whole pages) with multi-record blocks at the
+/// common bits, and eight simultaneous leases charge the same bytes from a
+/// cold depot and from one holding an oversized warm buffer, all within
+/// `8 x 33 KiB`.
+///
+/// # Panics
+///
+/// Panics if planning or a lease fails, or an assertion does not hold.
+#[test]
+fn plan_phase_page_aligns_half_grant_for_warm_and_cold_leases() {
+    use crate::oracle::memory::{PooledInitializedU64, RegionDepot};
+    let region = Arc::new(RegionDepot::with_max_bytes(4 << 20));
+    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
+    let (grant, workers) = (66 << 10, 8_usize);
+    let phase = T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, grant, facts).expect("plan");
+    assert_eq!(phase.worker_storage_bytes, 32 << 10);
+    let geo =
+        compute_t1_geometry(phase.worker_storage_bytes, &desc, &phase.t1_plan).expect("geometry");
+    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
+    let words = phase.worker_storage_bytes / 8;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(workers * grant));
+    let open_all = || {
+        let leases: Vec<_> = (0..workers)
+            .map(|w| {
+                PooledInitializedU64::try_take(
+                    Arc::clone(&region),
+                    words,
+                    format!("t1[{w}]"),
+                    &pool,
+                )
+            })
+            .collect::<DataFusionResult<_>>()
+            .expect("every planned lease is admitted");
+        let reserved = pool.reserved();
+        drop(leases);
+        reserved
+    };
+    let cold = open_all();
+    region.put_initialized_u64_vec(vec![7_u64; 2 * words + 512]);
+    let warm = open_all();
+    assert_eq!(warm, cold, "oversized warm buffer changes no admission");
+    assert!(cold <= workers * (33 << 10), "{cold}");
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A small worker opening keeps the most partition bits whose chain blocks
+/// still hold [`T1_MIN_BLOCK_RECS`] records: each halving of a 512 KiB
+/// opening drops one bit, one more bit would leave one-record blocks, and a
+/// 1.5 MiB opening keeps the planned 9 bits.
+///
+/// # Panics
+///
+/// Panics if planning fails or an assertion does not hold.
+#[test]
+fn fit_open_bytes_drops_bits_only_to_avoid_one_record_blocks() {
+    let (desc, facts) = (wide64_desc(), MachineFacts::reference());
+    let phase =
+        T1Plan::plan_phase(&desc, 100_000_000, 25_000_000, 16, 1 << 30, facts).expect("plan");
+    for (open, bits) in [
+        (32 << 10, 5),
+        (128 << 10, 7),
+        (512 << 10, 9),
+        (1536 << 10, 9),
+    ] {
+        let mut fitted = phase;
+        fitted.fit_open_bytes(&desc, open);
+        assert_eq!(fitted.common_pbits, bits, "{open}");
+        let geo = compute_t1_geometry(open, &desc, &fitted.t1_plan).expect("geometry");
+        assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{open}: {geo:?}");
+        if bits < phase.common_pbits {
+            let mut wider = fitted.t1_plan;
+            wider.pinned_partition_bits = Some(bits + 1);
+            let geo = compute_t1_geometry(open, &desc, &wider).map(|g| g.block_recs);
+            assert!(!matches!(geo, Ok(r) if r >= T1_MIN_BLOCK_RECS), "{open}");
+        }
+    }
+}
+
+/// A 512-byte record whose 32 KiB opening still gives one-record blocks at
+/// [`PARTITION_MIN_BITS`] raises the fitted opening within worker storage
+/// until blocks hold [`T1_MIN_BLOCK_RECS`] records, and a phase whose worker
+/// storage admits no such opening refuses every admission candidate.
+///
+/// # Panics
+///
+/// Panics if planning fails or an assertion does not hold.
+#[test]
+fn fit_open_bytes_raises_wide_record_floor_or_refuses_admission() {
+    let (desc, facts) = (
+        RecordDesc::try_new(63, 63, &[SlotKind::Count], Some(0), false).expect("512B"),
+        MachineFacts::reference(),
+    );
+    assert_eq!(desc.bytes(), 512);
+    let mut phase = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 1 << 30, facts).expect("plan");
+    phase.fit_open_bytes(&desc, 32 << 10);
+    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
+    assert!(phase.min_open_bytes > 32 << 10, "{phase:?}");
+    let open = phase.admit_open_bytes(&desc, 32 << 10).expect("admitted");
+    let geo = compute_t1_geometry(open, &desc, &phase.t1_plan).expect("geometry");
+    assert!(geo.block_recs >= T1_MIN_BLOCK_RECS, "{geo:?}");
+
+    let mut tight = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 64 << 10, facts).expect("plan");
+    tight.fit_open_bytes(&desc, 32 << 10);
+    assert_eq!(tight.admit_open_bytes(&desc, 32 << 10), None, "{tight:?}");
+}
+
+/// A 504-byte record at [`PARTITION_MIN_BITS`] under a 64 KiB storage
+/// ceiling gives one-record blocks at 32 and 64 KiB but two-record blocks
+/// just below the 64-slot table step: the fitted floor is the smallest
+/// multi-record opening, admission opens the largest, and a worker opened
+/// there drains with every reservation released.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn fit_open_bytes_finds_multi_record_opening_below_table_step() {
+    let (desc, facts) = (
+        RecordDesc::try_new(62, 62, &[SlotKind::Count], Some(0), false).expect("504B"),
+        MachineFacts::reference(),
+    );
+    assert_eq!(desc.bytes(), 504);
+    let mut phase = T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 128 << 10, facts).expect("plan");
+    assert_eq!(phase.worker_storage_bytes, 64 << 10);
+    phase.fit_open_bytes(&desc, 32 << 10);
+    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
+    let recs = |bytes: usize| {
+        compute_t1_geometry(bytes, &desc, &phase.t1_plan).map_or(0, |geo| geo.block_recs)
+    };
+    assert_eq!((recs(32 << 10), recs(60 << 10), recs(64 << 10)), (1, 2, 1));
+    let fitting: Vec<usize> = ((32 << 10)..=(64 << 10))
+        .step_by(8)
+        .filter(|&bytes| recs(bytes) >= T1_MIN_BLOCK_RECS)
+        .collect();
+    assert_eq!(Some(&phase.min_open_bytes), fitting.first(), "{phase:?}");
+    let open = phase.admit_open_bytes(&desc, 64 << 10).expect("admitted");
+    assert_eq!(Some(&open), fitting.last());
+    assert_eq!(
+        phase.admit_open_bytes(&desc, 32 << 10),
+        fitting.first().copied()
+    );
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    let mut storage = vec![0_u64; open / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, phase.t1_plan).expect("open");
+    assert!(t1.geometry().block_recs >= T1_MIN_BLOCK_RECS);
+    let res = TrackedReservation::new("wide504", &pool);
+    let mut store = BlockStore::new(1 << phase.common_pbits, desc.words(), res).expect("store");
+    let mut rec = [0_u64; 63];
+    rec[62] = 1;
+    for k in 0..2_000_u64 {
+        rec[0] = k;
+        t1.push(&rec, &mut store).expect("push");
+    }
+    t1.finish(&mut store).expect("finish");
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// A 6,144-byte record at [`PARTITION_MIN_BITS`] under a 728 KiB storage
+/// ceiling gives two-record blocks at 640 KiB but one-record blocks at the
+/// same table capacity once the pool crosses the eight-blocks-per-partition
+/// threshold: the fitted floor and the admitted opening are the smallest
+/// and largest multi-record openings, and a worker opened there drains with
+/// every reservation released.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn fit_open_bytes_splits_runs_at_block_halving_threshold() {
+    let (desc, facts) = (
+        RecordDesc::try_new(767, 767, &[SlotKind::Count], Some(0), false).expect("6144B"),
+        MachineFacts::reference(),
+    );
+    assert_eq!(desc.bytes(), 6_144);
+    let mut phase =
+        T1Plan::plan_phase(&desc, 100_000_000, 1, 16, 1_456 << 10, facts).expect("plan");
+    assert_eq!(phase.worker_storage_bytes, 728 << 10);
+    phase.fit_open_bytes(&desc, 32 << 10);
+    assert_eq!(phase.common_pbits, PARTITION_MIN_BITS);
+    let recs = |bytes: usize| {
+        compute_t1_geometry(bytes, &desc, &phase.t1_plan).map_or(0, |geo| geo.block_recs)
+    };
+    assert_eq!(
+        (recs(32 << 10), recs(640 << 10), recs(728 << 10)),
+        (1, 2, 1)
+    );
+    let fitting: Vec<usize> = ((32 << 10)..=(728 << 10))
+        .step_by(8)
+        .filter(|&bytes| recs(bytes) >= T1_MIN_BLOCK_RECS)
+        .collect();
+    assert_eq!(
+        (fitting.first(), fitting.last()),
+        (Some(&596_392), Some(&727_456))
+    );
+    assert_eq!(phase.min_open_bytes, 596_392, "{phase:?}");
+    let open = phase.admit_open_bytes(&desc, 728 << 10).expect("admitted");
+    assert_eq!(open, 727_456);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let mut storage = vec![0_u64; open / 8];
+    let mut t1 = T1::try_open(&mut storage, &desc, phase.t1_plan).expect("open");
+    assert!(t1.geometry().block_recs >= T1_MIN_BLOCK_RECS);
+    let res = TrackedReservation::new("wide6144", &pool);
+    let mut store = BlockStore::new(1 << phase.common_pbits, desc.words(), res).expect("store");
+    let mut rec = vec![0_u64; desc.words()];
+    rec[767] = 1;
+    for k in 0..2_000_u64 {
+        rec[0] = k;
+        t1.push(&rec, &mut store).expect("push");
+    }
+    t1.finish(&mut store).expect("finish");
+    drop(store);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Workers opened at a small fitted size from one phase plan route every key
+/// to the partition its route hash names, and their drains reach per-worker
+/// block stores exactly once with every reservation released.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn fitted_phase_workers_route_identically_and_drain_exactly_once() {
+    let desc = wide64_desc();
+    let facts = MachineFacts::reference();
+    let mut phase =
+        T1Plan::plan_phase(&desc, 6_000_000, 1_500_000, 4, 1 << 28, facts).expect("plan");
+    phase.fit_open_bytes(&desc, 128 << 10);
+    assert_eq!(phase.common_pbits, 7);
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let parts = 1_usize << phase.common_pbits;
+    let mut stores = Vec::new();
+    for worker in 0..2_u64 {
+        let mut storage = vec![0_u64; (128 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, phase.t1_plan).expect("open");
+        assert_eq!(t1.geometry().pbits, phase.common_pbits);
+        let res = TrackedReservation::new("lifted", &pool);
+        let mut store = BlockStore::new(parts, 8, res).expect("store");
+        for k in 0..20_000_u64 {
+            let rec = [k + worker * 10_000, 3, 5, 7, 11, 13, 17, 1];
+            t1.push(&rec, &mut store).expect("push");
+        }
+        t1.finish(&mut store).expect("finish");
+        stores.push(store);
+    }
+    let mut counts = BTreeMap::new();
+    for store in &stores {
+        for p in 0..u32::try_from(parts).expect("u32") {
+            let mut visit = |words: &[u64]| {
+                for rec in words.as_chunks::<8>().0 {
+                    let routed = KeyHash::of(&rec[..7]).partition(u32::from(phase.common_pbits));
+                    assert_eq!(routed, p, "key {} routed off its partition", rec[0]);
+                    *counts.entry(rec[0]).or_insert(0_u64) += rec[7];
+                }
+                Ok(ControlFlow::Continue(()))
+            };
+            store.visit_partition(p, &mut visit).expect("visit");
+        }
+    }
+    let expected: BTreeMap<u64, u64> = (0..30_000_u64)
+        .map(|k| (k, if (10_000..20_000).contains(&k) { 2 } else { 1 }))
+        .collect();
+    assert_eq!(counts, expected);
+    drop(stores);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Every record width, fixed (`2..=8` words) and runtime (`9`, `10`), crosses
+/// partial blocks and pool exhaustion over dirty bypass storage and reaches a
+/// block store exactly once, releasing every reservation.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn every_record_width_flushes_exactly_once_into_block_store() {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
+    for words in 2..=10_usize {
+        let desc =
+            RecordDesc::try_new(words - 1, 1, &[SlotKind::Count], Some(0), false).expect("desc");
+        assert_eq!(desc.words(), words);
+        let mut storage = vec![u64::MAX; (64 << 10) / 8];
+        let mut t1 = T1::try_open(&mut storage, &desc, bypass_plan_8_parts()).expect("open");
+        let geo = t1.geometry();
+        let n = (2 * geo.nblocks * geo.block_recs + geo.block_recs / 2 + 1) as u64;
+        let res = TrackedReservation::new("widths", &pool);
+        let mut store = BlockStore::new(geo.parts, words, res).expect("store");
+        let mut rec = vec![1_u64; words];
+        for i in 0..n {
+            rec[..words - 1].fill(i);
+            t1.push(&rec, &mut store).expect("push");
+        }
+        assert!(t1.flushes() >= 2, "{words}-word pool never exhausted");
+        t1.finish(&mut store).expect("finish");
+        let mut seen = Vec::new();
+        for p in 0..u32::try_from(geo.parts).expect("u32") {
+            let mut visit = |w: &[u64]| {
+                seen.extend(w.chunks_exact(words).map(|r| (r[0], r[words - 1])));
+                Ok(ControlFlow::Continue(()))
+            };
+            store.visit_partition(p, &mut visit).expect("visit");
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (0..n).map(|i| (i, 1)).collect::<Vec<_>>(), "{words}");
+        drop(store);
+        assert_eq!(pool.reserved(), 0, "{words}-word store leaked");
     }
 }

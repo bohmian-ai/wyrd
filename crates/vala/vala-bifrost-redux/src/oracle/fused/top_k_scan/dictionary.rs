@@ -81,6 +81,17 @@ impl OrderedCodeCutoff {
             }
         }
     }
+
+    /// Dictionary codes strictly better than the bound: a prefix of
+    /// `0..dict_len` under ASC, a suffix under DESC.
+    const fn better_codes(self, dict_len: usize) -> std::ops::Range<usize> {
+        match self {
+            Self::RejectAll => 0..0,
+            Self::AcceptAll => 0..dict_len,
+            Self::Asc { first_eq, .. } => 0..first_eq,
+            Self::Desc { first_gt, .. } => first_gt..dict_len,
+        }
+    }
 }
 
 /// Fixed power-of-two capacity for the process-wide immutable dictionary
@@ -795,6 +806,12 @@ pub(super) struct SpanProbeDictResolver {
     /// Worker-local string/binary Top-K code verdict cache; `None` only while
     /// a segment ingest has temporarily taken ownership of it.
     verdicts: Option<DictThresholdVerdictCache>,
+    /// Reusable per-row resolved dictionary ids for dictionary-head ingestion
+    /// (`NULL_DICT_ID` marks a NULL row); charged by the worker reservation.
+    code_ids: Vec<u32>,
+    /// Reusable `(dictionary id, selected multiplicity)` head window of
+    /// entry-level dictionary heads; charged by the worker reservation.
+    dict_heads: Vec<(u32, u32)>,
     /// Count of string dictionaries decoded and registered by this resolver.
     #[cfg(test)]
     string_registrations: usize,
@@ -994,6 +1011,8 @@ impl SpanProbeDictResolver {
             prim_cache: DictValuesCache::new(pool),
             str_slots: MemoryConsumer::new(label).register(pool),
             verdicts: Some(DictThresholdVerdictCache::new(pool, label)),
+            code_ids: Vec::new(),
+            dict_heads: Vec::new(),
             #[cfg(test)]
             string_registrations: 0,
             #[cfg(test)]
@@ -1005,6 +1024,20 @@ impl SpanProbeDictResolver {
             #[cfg(test)]
             rejected_row_byte_reads: 0,
         }
+    }
+
+    /// Heap bytes retained by the reusable dictionary-id and head-window scratch.
+    fn code_ids_bytes(&self) -> usize {
+        self.code_ids
+            .capacity()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(self.dict_heads.capacity().saturating_mul(size_of::<(u32, u32)>()))
+    }
+
+    /// Drops the reusable dictionary-id and head-window scratch.
+    pub(super) fn release_code_scratch(&mut self) {
+        self.code_ids = Vec::new();
+        self.dict_heads = Vec::new();
     }
 
     /// Number of adjacent-entry sortedness proofs executed by this resolver.
@@ -1277,5 +1310,1152 @@ impl SpanProbeDictResolver {
             | VortexColumn::PackedPrimitive { .. }
             | VortexColumn::RunEnd { .. } => Ok(f(None)),
         }
+    }
+}
+
+/// Resolved dictionary id marking a NULL row in decoded id scratch.
+const NULL_DICT_ID: u32 = u32::MAX;
+
+/// Decodes `codes[offset..offset + len]` once into `ids`, applying code
+/// validity and the optional compacted `remap`, so per-row ingestion compares
+/// integers instead of re-reading packed codes row by row.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when a code or resolved id falls
+/// outside the dictionary, or a [`DataFusionError`] if unpacking fails.
+fn decode_dict_ids(
+    code_col: (&DictCodes, &Mask, usize, usize),
+    dict: (Option<&[u32]>, usize),
+    ctx: &mut ExecutionCtx,
+    ids: &mut Vec<u32>,
+) -> DataFusionResult<()> {
+    let (codes, codes_validity, offset, len) = code_col;
+    let (remap, dict_len) = dict;
+    ids.clear();
+    ids.reserve_exact(len);
+    ids.resize(len, NULL_DICT_ID);
+    let all_valid = matches!(codes_validity, Mask::AllTrue(_));
+    let mut out_of_range = None;
+    crate::oracle::vortex_engine::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+        if !all_valid && !codes_validity.value(offset + r) {
+            return;
+        }
+        let id = match remap.map(|map| map.get(code)) {
+            None => code,
+            Some(Some(&cid)) if cid == COMPACT_NULL_ID => return,
+            Some(Some(&cid)) => cid as usize,
+            Some(None) => {
+                out_of_range = Some(code);
+                return;
+            }
+        };
+        match u32::try_from(id) {
+            Ok(id32) if id < dict_len => ids[r] = id32,
+            _ => out_of_range = Some(id),
+        }
+    })?;
+    match out_of_range {
+        Some(code) => Err(DataFusionError::Execution(format!(
+            "dictionary code {code} out of range for {dict_len}-entry dictionary"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Returns the length of the direct slot table [`push_head_table`] builds for
+/// head window `heads` (sorted by id): `0` when the window is empty or a
+/// contiguous id range, else one entry per id from its first to its last head.
+fn head_table_len(heads: &[(u32, u32)]) -> usize {
+    match (heads.first(), heads.last()) {
+        (Some(&(first, _)), Some(&(last, _))) if (last - first) as usize + 1 != heads.len() => {
+            (last - first) as usize + 1
+        }
+        _ => 0,
+    }
+}
+
+/// Appends to `table` the [`head_table_len`] entries of head window `heads`
+/// (sorted by id): `slot + 1` at each head's offset from the first head and
+/// `0` at every other id, so membership is one indexed read per row. The
+/// caller charges the table's capacity before calling; it is reserved exactly.
+fn push_head_table(heads: &[(u32, u32)], table: &mut Vec<u32>) {
+    let len = head_table_len(heads);
+    let Some(&(first, _)) = heads.first().filter(|_| len > 0) else {
+        return;
+    };
+    let start = table.len();
+    table.reserve_exact(len);
+    table.resize(start + len, 0);
+    for ((id, _), slot) in heads.iter().zip(1_u32..) {
+        table[start + (id - first) as usize] = slot;
+    }
+}
+
+/// Returns the slot of dictionary id `id` in head window `heads` (sorted by
+/// id): its offset from the first head when the window is a contiguous id
+/// range (`table` empty), else the entry of its [`push_head_table`] `table`.
+#[inline]
+fn head_slot(heads: &[(u32, u32)], table: &[u32], id: usize) -> Option<usize> {
+    let (&(first, _), &(last, _)) = (heads.first()?, heads.last()?);
+    let id = u32::try_from(id).ok()?;
+    if id < first || id > last {
+        return None;
+    }
+    let offset = (id - first) as usize;
+    if table.is_empty() {
+        return Some(offset);
+    }
+    table.get(offset)?.checked_sub(1).map(|slot| slot as usize)
+}
+
+/// Counts the selected rows of `codes[offset..offset + len]` holding each
+/// entry of head window `heads` (sorted by id, counts zeroed), applying code
+/// validity and the optional compacted `remap`. Each row finds its head
+/// through one indexed read of the window's direct slot `table`
+/// ([`push_head_table`]), never a search. No other entry is counted: a
+/// row with a NULL code or a NULL dictionary value (`classify.0`) adds to the
+/// NULL count, and any other row only asks `classify.1` whether it still
+/// competes beyond the window.
+///
+/// Returns the selected NULL rows and whether a competing row lies beyond
+/// `heads` ([`DictHeadCount`]).
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when a code or resolved id falls
+/// outside the dictionary, or a [`DataFusionError`] if unpacking fails.
+fn count_dict_heads(
+    code_col: (&DictCodes, &Mask, usize, usize),
+    dict: (Option<&[u32]>, usize),
+    selected: Option<&[bool]>,
+    ctx: &mut ExecutionCtx,
+    heads: &mut [(u32, u32)],
+    table: &[u32],
+    classify: (impl Fn(usize) -> bool, impl Fn(usize) -> bool),
+) -> DataFusionResult<DictHeadCount> {
+    let (codes, codes_validity, offset, len) = code_col;
+    let (remap, dict_len) = dict;
+    let (null_entry, spills) = classify;
+    let all_valid = matches!(codes_validity, Mask::AllTrue(_));
+    let (mut nulls, mut spilled) = (0_usize, false);
+    let mut out_of_range = None;
+    #[cfg(test)]
+    let mut visits = 0_usize;
+    crate::oracle::vortex_engine::vector::visit_dict_codes(codes, offset, len, ctx, |r, code| {
+        #[cfg(test)]
+        {
+            visits += 1;
+        }
+        if selected.is_some_and(|sel| !sel[r]) {
+            return;
+        }
+        if !all_valid && !codes_validity.value(offset + r) {
+            nulls += 1;
+            return;
+        }
+        let id = match remap.map(|map| map.get(code)) {
+            None => code,
+            Some(Some(&cid)) if cid == COMPACT_NULL_ID => {
+                nulls += 1;
+                return;
+            }
+            Some(Some(&cid)) => cid as usize,
+            Some(None) => {
+                out_of_range = Some(code);
+                return;
+            }
+        };
+        if id >= dict_len {
+            out_of_range = Some(id);
+        } else if let Some(slot) = head_slot(heads, table, id) {
+            heads[slot].1 = heads[slot].1.saturating_add(1);
+        } else if null_entry(id) {
+            nulls += 1;
+        } else {
+            spilled = spilled || spills(id);
+        }
+    })?;
+    match out_of_range {
+        Some(code) => Err(DataFusionError::Execution(format!(
+            "dictionary code {code} out of range for {dict_len}-entry dictionary"
+        ))),
+        None => Ok(DictHeadCount {
+            nulls,
+            spilled,
+            #[cfg(test)]
+            visits,
+        }),
+    }
+}
+
+/// Outcome of [`count_dict_heads`] over one head window.
+struct DictHeadCount {
+    /// Selected NULL rows (NULL codes or NULL dictionary values).
+    nulls: usize,
+    /// Whether a competing row lies beyond the head window.
+    spilled: bool,
+    /// Codes read while counting.
+    #[cfg(test)]
+    visits: usize,
+}
+
+/// Per-code admission verdicts for one dictionary-encoded primary segment.
+enum CodeVerdicts<'c> {
+    /// Byte-sorted dictionary: O(1) integer cutoff recomputed only when the
+    /// full heap's worst primary key moves (`None` until first needed).
+    Sorted(Option<OrderedCodeCutoff>),
+    /// Unordered dictionary: worker-local threshold verdicts for table `entry`.
+    Cached(&'c mut DictThresholdVerdictCache, usize),
+}
+
+impl CodeVerdicts<'_> {
+    /// Classifies non-null dictionary id `id` against the full heap's worst
+    /// primary key, reading dictionary bytes only for codes not yet judged.
+    fn judge(
+        &mut self,
+        id: usize,
+        worst: &SortVal,
+        dict_bytes: &RetiringProbeDict,
+        opts: SortOptions,
+    ) -> Ordering {
+        match self {
+            Self::Sorted(cutoff) => cutoff
+                .get_or_insert_with(|| dict_bytes.ordered_code_cutoff(worst, opts))
+                .classify(id),
+            Self::Cached(cache, entry) => {
+                if cache.is_rejected(*entry, id) {
+                    cache.cache_rejections += 1;
+                    return Ordering::Greater;
+                }
+                let ord =
+                    cmp_opt_against_sort_val(dict_bytes.bytes_opt(id), worst, opts, |x, o| match o {
+                        SortVal::Bytes(y) => x.cmp(y.as_slice()),
+                        _ => Ordering::Equal,
+                    });
+                if ord == Ordering::Greater {
+                    cache.reject(*entry, id);
+                }
+                ord
+            }
+        }
+    }
+
+    /// Whether non-null dictionary id `id` is already proven strictly worse
+    /// than the full heap's worst primary key (only cached verdicts remember).
+    fn rejects(&self, id: usize) -> bool {
+        match self {
+            Self::Sorted(_) => false,
+            Self::Cached(cache, entry) => cache.is_rejected(*entry, id),
+        }
+    }
+
+    /// Drops verdicts made against a worst primary key that has since moved.
+    fn bound_moved(&mut self) {
+        match self {
+            Self::Sorted(cutoff) => *cutoff = None,
+            Self::Cached(cache, _) => cache.bound_changed(),
+        }
+    }
+}
+
+impl Phase1SegmentIngestor<'_> {
+    /// Dictionary-head ingestion for a dictionary-encoded string/binary
+    /// primary key: the single owner of dictionary primary-key ingestion.
+    /// Sortedness is proven per dictionary; nothing is assumed across files or
+    /// parts.
+    ///
+    /// When every output column is the single sort key (rows with equal keys
+    /// are indistinguishable), it ranks entries before rows (see
+    /// [`Self::ingest_dict_head_entries`]): an unordered dictionary only when
+    /// it is no longer than the segment, since ranking it judges every entry.
+    /// Otherwise, and for the rows a head window cannot cover, it decodes the
+    /// codes once, rejects rows whose code cannot beat the full heap's worst
+    /// key by integer verdict alone, and admits each surviving row.
+    ///
+    /// A key-only segment whose entries still compete after ranking is
+    /// suspended rather than counted ([`DeferredDictHeads`]); suspended
+    /// segments the heap's boundary displaces are pruned first.
+    ///
+    /// Returns `Ok(false)` when the primary column is not dictionary-encoded or
+    /// an unordered dictionary's verdict table cannot be admitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation, dictionary decode
+    /// failure, out-of-range codes, tie-break read failure, or memory
+    /// reservation failure.
+    fn try_ingest_dict_string_heads(&mut self, rows: SegmentRows<'_>) -> DataFusionResult<bool> {
+        let primary_narrow = self.spec.sort_narrow_indices[0];
+        if !is_str_or_bin_sort_type(&self.spec.narrow_types[primary_narrow]) {
+            return Ok(false);
+        }
+        self.prune_deferred_dict_heads();
+        self.ingest_dict_key(rows, &rows.seg.columns[primary_narrow], true)
+    }
+
+    /// Ingests dictionary key `column` of `rows` for
+    /// [`Self::try_ingest_dict_string_heads`]; `suspend` lets an entry-level
+    /// segment be suspended after ranking, its retained bytes charged while
+    /// it ranks. A suspension the pool refuses reads nothing and changes no
+    /// state, so the store drains and the segment is counted directly.
+    ///
+    /// Returns `Ok(false)` as [`Self::try_ingest_dict_string_heads`] does.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::try_ingest_dict_string_heads`].
+    fn ingest_dict_key(
+        &mut self,
+        rows: SegmentRows<'_>,
+        column: &VortexColumn,
+        suspend: bool,
+    ) -> DataFusionResult<bool> {
+        let VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            compacted,
+            offset,
+            ..
+        } = column
+        else {
+            return Ok(false);
+        };
+        let (dict_src, remap) = match compacted {
+            Some(comp) => (&comp.unique_values, Some(comp.remap.as_slice())),
+            None => (values, None),
+        };
+        let dict_len = dict_src.len();
+        if u32::try_from(dict_len).is_err() {
+            return Ok(false);
+        }
+        let dict_bytes = self.resolver.get_str_dict_shared(dict_src, self.ctx)?;
+        let mut cache = None;
+        if !self
+            .resolver
+            .is_primary_dict_non_null_byte_sorted(&dict_bytes)
+        {
+            let Some(mut taken) = self.resolver.verdicts.take() else {
+                return Ok(false);
+            };
+            let Ok(entry) = taken.entry_index(dict_src) else {
+                self.resolver.verdicts = Some(taken);
+                return Ok(false);
+            };
+            cache = Some((taken, entry));
+        }
+        let entry_level = self.spec.direct_emit_map.is_some()
+            && self.spec.sort_options.len() == 1
+            && (cache.is_none() || dict_len <= rows.seg.len);
+        let pass = match (entry_level, suspend) {
+            (false, _) => DictHeadsPass::Rows,
+            (true, false) => DictHeadsPass::Entries,
+            (true, true) => DictHeadsPass::Suspend,
+        };
+        let table_bound = if cache.is_some() { dict_len } else { 0 };
+        let resume = DeferredDictHeads::resume_bytes(rows, self.spec.heap_limit(), table_bound);
+        let retained = match pass {
+            DictHeadsPass::Suspend => self.deferred.suspension_bytes(column, rows, resume),
+            DictHeadsPass::Rows | DictHeadsPass::Entries => 0,
+        };
+        let mut heads = std::mem::take(&mut self.resolver.dict_heads);
+        let mut ids = std::mem::take(&mut self.resolver.code_ids);
+        let code_col = ((codes, codes_validity, *offset, rows.seg.len), remap);
+        let mut verdicts = match &mut cache {
+            Some((taken, entry)) => CodeVerdicts::Cached(taken, *entry),
+            None => CodeVerdicts::Sorted(None),
+        };
+        let outcome = self.ingest_dict_heads(
+            rows.with_extra_scratch(rows.extra_scratch_bytes.saturating_add(retained)),
+            &dict_bytes,
+            code_col,
+            pass,
+            (&mut heads, &mut ids),
+            &mut verdicts,
+        );
+        self.resolver.dict_heads = heads;
+        self.resolver.code_ids = ids;
+        if let Some((taken, _)) = cache {
+            self.resolver.verdicts = Some(taken);
+        }
+        let suspended = match outcome {
+            Ok(Some(best)) => self.suspend_dict_heads(rows, column, (best, resume)),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        match suspended {
+            Err(DataFusionError::ResourcesExhausted(_)) if pass == DictHeadsPass::Suspend => {
+                self.drain_deferred_dict_heads(rows.extra_scratch_bytes)?;
+                self.ingest_dict_key(rows, column, false)
+            }
+            other => other.map(|()| true),
+        }
+    }
+
+    /// Runs one dictionary-head segment of [`Self::ingest_dict_key`] over the
+    /// taken `scratch` head window and id buffer: entry-level heads first
+    /// unless `pass` is [`DictHeadsPass::Rows`], then the row loop over
+    /// decoded ids for every row the heads did not cover. Both taken buffers
+    /// stay charged ([`Self::charge_dict_scratch`]) while either path runs.
+    ///
+    /// Returns the segment's best ranked key when [`DictHeadsPass::Suspend`]
+    /// suspended it before any code was read.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::try_ingest_dict_string_heads`].
+    fn ingest_dict_heads(
+        &mut self,
+        rows: SegmentRows<'_>,
+        dict_bytes: &RetiringProbeDict,
+        code_col: ((&DictCodes, &Mask, usize, usize), Option<&[u32]>),
+        pass: DictHeadsPass,
+        scratch_bufs: (&mut Vec<(u32, u32)>, &mut Vec<u32>),
+        verdicts: &mut CodeVerdicts<'_>,
+    ) -> DataFusionResult<Option<SortVal>> {
+        let (heads, ids) = scratch_bufs;
+        let entry_level = pass != DictHeadsPass::Rows;
+        if entry_level {
+            #[cfg(test)]
+            DictHeadWork::add(&self.spec.head_work.entry_segments, 1);
+            let suspend = pass == DictHeadsPass::Suspend;
+            match self.ingest_dict_head_entries(rows, dict_bytes, code_col, (heads, ids), verdicts, suspend)? {
+                EntryHeads::Complete => return Ok(None),
+                EntryHeads::Suspended(best) => return Ok(Some(best)),
+                EntryHeads::Fallback => {}
+            }
+            #[cfg(test)]
+            DictHeadWork::add(&self.spec.head_work.row_fallbacks, 1);
+        }
+        let len = rows.seg.len;
+        let table_len = if entry_level { head_table_len(heads) } else { 0 };
+        let id_rows = self.charge_dict_scratch(
+            rows,
+            heads.capacity(),
+            ids.capacity().max(len.saturating_add(table_len)),
+        )?;
+        ids.clear();
+        ids.reserve_exact(len.saturating_add(table_len));
+        let dict_len = dict_bytes.validity.len();
+        decode_dict_ids(code_col.0, (code_col.1, dict_len), self.ctx, ids)?;
+        if entry_level {
+            #[cfg(test)]
+            DictHeadWork::add(&self.spec.head_work.fallback_visits, len);
+            push_head_table(heads, ids);
+        }
+        let (row_ids, table) = ids.split_at(len);
+        let covered = entry_level.then_some(heads.as_slice());
+        self.ingest_dict_head_rows(id_rows, dict_bytes, row_ids, covered, table, verdicts)?;
+        Ok(None)
+    }
+
+    /// Charges the worker's live bytes plus BOTH taken dictionary scratch
+    /// buffers at `head_slots` head-window and `id_slots` id capacity, so
+    /// neither allocation escapes the reservation while it is out of the
+    /// resolver. Returns `rows` with that scratch added to its live extra
+    /// scratch for every later admission charge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the reservation
+    /// cannot grow.
+    fn charge_dict_scratch<'r>(
+        &mut self,
+        rows: SegmentRows<'r>,
+        head_slots: usize,
+        id_slots: usize,
+    ) -> DataFusionResult<SegmentRows<'r>> {
+        let scratch = head_slots
+            .saturating_mul(size_of::<(u32, u32)>())
+            .saturating_add(id_slots.saturating_mul(size_of::<u32>()));
+        let extra = rows.extra_scratch_bytes.saturating_add(scratch);
+        self.tracked.sync(self.live_heap_bytes(extra))?;
+        Ok(rows.with_extra_scratch(extra))
+    }
+
+    /// Returns the full heap's worst primary key: the boundary a row must
+    /// strictly beat to enter, or `None` while the heap still has room.
+    fn full_heap_worst_primary(&self) -> Option<&SortVal> {
+        (self.heap.len() >= self.spec.heap_limit())
+            .then(|| self.heap.peek())
+            .flatten()
+            .map(|w| &w.keys[0])
+    }
+
+    /// Ranks dictionary entries before any row is read: fills `heads`, sorted
+    /// by id with zeroed counts, with up to `heap_limit` non-null entries that
+    /// rank first under the primary order and strictly beat a full heap's
+    /// worst key. A byte-sorted dictionary takes that window from its integer
+    /// cutoff without reading bytes; an unordered dictionary keeps a bounded
+    /// best-entries selection, judging each entry once through its cached
+    /// verdicts.
+    ///
+    /// Returns the eligible id range and whether eligible entries were left
+    /// outside the window.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation.
+    fn rank_dict_heads(
+        &self,
+        dict_bytes: &RetiringProbeDict,
+        heads: &mut Vec<(u32, u32)>,
+        verdicts: &mut CodeVerdicts<'_>,
+    ) -> DataFusionResult<(std::ops::Range<usize>, bool)> {
+        let opts = self.spec.sort_options[0];
+        let window = self.spec.heap_limit().max(1);
+        let dict_len = dict_bytes.validity.len();
+        let worst = self.full_heap_worst_primary();
+        heads.clear();
+        heads.reserve_exact(window.saturating_mul(2));
+        if matches!(verdicts, CodeVerdicts::Sorted(_)) {
+            let eligible = worst
+                .map_or(OrderedCodeCutoff::AcceptAll, |w| {
+                    dict_bytes.ordered_code_cutoff(w, opts)
+                })
+                .better_codes(dict_len);
+            let ranked = if opts.descending {
+                eligible.end.saturating_sub(window).max(eligible.start)..eligible.end
+            } else {
+                eligible.start..eligible.end.min(eligible.start.saturating_add(window))
+            };
+            let truncated = ranked.len() < eligible.len();
+            heads.extend(ranked.filter_map(|id| Some((u32::try_from(id).ok()?, 0))));
+            return Ok((eligible, truncated));
+        }
+        let rank = |a: &(u32, u32), b: &(u32, u32)| {
+            let ord = dict_bytes
+                .values
+                .bytes_at(a.0 as usize)
+                .cmp(dict_bytes.values.bytes_at(b.0 as usize));
+            if opts.descending { ord.reverse() } else { ord }
+        };
+        let mut truncated = false;
+        for (id, id32) in (0..dict_len).zip(0_u32..) {
+            if (id & CANCEL_POLL_ROW_MASK) == 0 {
+                check_cancelled(self.cancel)?;
+            }
+            if !dict_bytes.validity.value(id)
+                || worst.is_some_and(|w| verdicts.judge(id, w, dict_bytes, opts) != Ordering::Less)
+            {
+                continue;
+            }
+            if heads.len() == window.saturating_mul(2) {
+                heads.select_nth_unstable_by(window - 1, rank);
+                heads.truncate(window);
+                truncated = true;
+            }
+            heads.push((id32, 0));
+        }
+        if heads.len() > window {
+            heads.select_nth_unstable_by(window - 1, rank);
+            heads.truncate(window);
+            truncated = true;
+        }
+        heads.sort_unstable_by_key(|&(id, _)| id);
+        Ok((0..dict_len, truncated))
+    }
+
+    /// Entry-level head selection of [`Self::try_ingest_dict_string_heads`]:
+    /// ranks entries first ([`Self::rank_dict_heads`]), counts only the head
+    /// window's selected multiplicities in one pass over the codes, then
+    /// expands each head into that many candidates best entry first. NULL
+    /// rows (NULL codes or NULL dictionary values) form one entry ranked first
+    /// or last by `nulls_first`. Losing entries are never counted or expanded.
+    ///
+    /// No competing entry leaves the segment without a single code visit
+    /// when its rows are proven non-NULL (all-valid codes and dictionary
+    /// values, no compacted remap) or a full heap's boundary no NULL can
+    /// strictly beat. Otherwise each row
+    /// finds its head through the window's direct slot table, built in the
+    /// taken `ids` buffer.
+    ///
+    /// When `suspend`, a segment that still competes after ranking returns
+    /// [`EntryHeads::Suspended`] with its best key before any code is read.
+    ///
+    /// Returns [`EntryHeads::Fallback`] when the window cannot prove it holds
+    /// the segment's first `heap_limit` rows: heads without selected rows left
+    /// it short while a competing row lies beyond it. `heads` is then sorted
+    /// by id and admitted, so the row fallback skips its entries and NULL
+    /// rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] on cancellation, out-of-range codes,
+    /// unpacking failure, or memory reservation failure.
+    fn ingest_dict_head_entries(
+        &mut self,
+        rows: SegmentRows<'_>,
+        dict_bytes: &RetiringProbeDict,
+        code_col: ((&DictCodes, &Mask, usize, usize), Option<&[u32]>),
+        scratch_bufs: (&mut Vec<(u32, u32)>, &mut Vec<u32>),
+        verdicts: &mut CodeVerdicts<'_>,
+        suspend: bool,
+    ) -> DataFusionResult<EntryHeads> {
+        let (heads, table) = scratch_bufs;
+        let opts = self.spec.sort_options[0];
+        let sorted = matches!(verdicts, CodeVerdicts::Sorted(_));
+        let window_slots = self.spec.heap_limit().max(1).saturating_mul(2);
+        self.charge_dict_scratch(rows, heads.capacity().max(window_slots), table.capacity())?;
+        let (eligible, truncated) = self.rank_dict_heads(dict_bytes, heads, verdicts)?;
+        let dict_len = dict_bytes.validity.len();
+        #[cfg(test)]
+        DictHeadWork::add(&self.spec.head_work.domain_entries, dict_len);
+        let dict_nulls = !dict_bytes.validity.all_true();
+        let may_null = dict_nulls || !code_col.0.1.all_true() || code_col.1.is_some();
+        if heads.is_empty()
+            && (!may_null
+                || self.full_heap_worst_primary().is_some_and(|worst| {
+                    cmp_opt_against_sort_val(None::<&[u8]>, worst, opts, |_, _| Ordering::Equal)
+                        != Ordering::Less
+                }))
+        {
+            return Ok(EntryHeads::Complete);
+        }
+        if suspend {
+            let rows = self.charge_dict_scratch(rows, heads.capacity(), table.capacity())?;
+            let best = self.best_dict_head(rows, heads, dict_bytes, (sorted, may_null))?;
+            return Ok(EntryHeads::Suspended(best));
+        }
+        let table_len = head_table_len(heads);
+        let rows = self.charge_dict_scratch(rows, heads.capacity(), table.capacity().max(table_len))?;
+        table.clear();
+        push_head_table(heads, table);
+        let judged = &*verdicts;
+        let count = count_dict_heads(
+            code_col.0,
+            (code_col.1, dict_len),
+            rows.selected,
+            self.ctx,
+            heads,
+            table,
+            (
+                |id| dict_nulls && !dict_bytes.validity.value(id),
+                |id| truncated && eligible.contains(&id) && !judged.rejects(id),
+            ),
+        )?;
+        #[cfg(test)]
+        {
+            DictHeadWork::add(&self.spec.head_work.counted_entries, heads.len());
+            DictHeadWork::add(&self.spec.head_work.code_visits, count.visits);
+        }
+        let DictHeadCount { nulls, spilled, .. } = count;
+        let leading_nulls = if opts.nulls_first { nulls } else { 0 };
+        let covered = heads.iter().map(|&(_, n)| n as usize).sum::<usize>() + leading_nulls;
+        let mut complete = !spilled || covered >= self.spec.heap_limit();
+        let by_value = |a: &(u32, u32), b: &(u32, u32)| {
+            let bytes = |h: &(u32, u32)| dict_bytes.values.bytes_at(h.0 as usize);
+            bytes(a).cmp(bytes(b))
+        };
+        if !sorted {
+            heads.sort_unstable_by(by_value);
+        }
+        if opts.nulls_first {
+            self.admit_dict_entry(rows, dict_bytes, None, nulls, verdicts)?;
+        }
+        for step in 0..heads.len() {
+            if (step & CANCEL_POLL_ROW_MASK) == 0 {
+                check_cancelled(self.cancel)?;
+            }
+            let slot = if opts.descending { heads.len() - 1 - step } else { step };
+            let (id, count) = heads[slot];
+            if count == 0 {
+                continue;
+            }
+            let id = Some(id as usize);
+            if !self.admit_dict_entry(rows, dict_bytes, id, count as usize, verdicts)? {
+                #[cfg(test)]
+                if sorted {
+                    self.resolver.sorted_cutoff_rejections += 1;
+                }
+                // Every later head and every row beyond the window ranks no better.
+                complete = true;
+                break;
+            }
+        }
+        if !opts.nulls_first {
+            self.admit_dict_entry(rows, dict_bytes, None, nulls, verdicts)?;
+        }
+        if complete {
+            return Ok(EntryHeads::Complete);
+        }
+        if !sorted {
+            heads.sort_unstable_by_key(|&(id, _)| id);
+        }
+        Ok(EntryHeads::Fallback)
+    }
+
+    /// Admits up to `count` copies (at most the heap limit) of dictionary
+    /// entry `id` (`None` = NULL) while each copy strictly beats a full heap's
+    /// worst key. Equal keys are skipped: with key-only output they are
+    /// indistinguishable from the entries already held.
+    ///
+    /// Returns `false` when the first copy cannot enter a full heap.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reserving the copied key bytes fails.
+    fn admit_dict_entry(
+        &mut self,
+        rows: SegmentRows<'_>,
+        dict_bytes: &RetiringProbeDict,
+        id: Option<usize>,
+        count: usize,
+        verdicts: &mut CodeVerdicts<'_>,
+    ) -> DataFusionResult<bool> {
+        let heap_limit = self.spec.heap_limit();
+        let opts = self.spec.sort_options[0];
+        let bytes = id.and_then(|i| dict_bytes.bytes_opt(i));
+        let row_idx = id.map_or(u64::MAX, |i| u64::try_from(i).unwrap_or(u64::MAX));
+        for copy in 0..count.min(heap_limit) {
+            if self.heap.len() >= heap_limit
+                && let Some(worst) = self.heap.peek()
+            {
+                let ord = match id {
+                    Some(i) => verdicts.judge(i, &worst.keys[0], dict_bytes, opts),
+                    None => cmp_opt_against_sort_val(
+                        None::<&[u8]>,
+                        &worst.keys[0],
+                        opts,
+                        |_, _| Ordering::Equal,
+                    ),
+                };
+                if ord != Ordering::Less {
+                    return Ok(copy > 0);
+                }
+            }
+            let key = match bytes {
+                Some(b) => {
+                    let live = self.live_heap_bytes(rows.extra_scratch_bytes);
+                    self.tracked.sync(live.saturating_add(b.len()))?;
+                    SortVal::Bytes(b.to_vec())
+                }
+                None => SortVal::Null,
+            };
+            let evicted = self.admit_candidate_row(rows, 0, row_idx, Some(key))?;
+            if let Some(old_worst) = evicted
+                && self
+                    .heap
+                    .peek()
+                    .is_some_and(|w| w.keys[0] != old_worst.keys[0])
+            {
+                verdicts.bound_moved();
+            }
+        }
+        Ok(true)
+    }
+
+    /// Row loop of [`Self::try_ingest_dict_string_heads`] over decoded
+    /// `ids`, skipping NULL rows and rows of the `covered` head window (with
+    /// its [`push_head_table`] slot `table`) that entry-level heads already
+    /// admitted.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::try_ingest_dict_string_heads`].
+    fn ingest_dict_head_rows(
+        &mut self,
+        rows: SegmentRows<'_>,
+        dict_bytes: &RetiringProbeDict,
+        ids: &[u32],
+        covered: Option<&[(u32, u32)]>,
+        table: &[u32],
+        verdicts: &mut CodeVerdicts<'_>,
+    ) -> DataFusionResult<()> {
+        let heap_limit = self.spec.heap_limit();
+        let primary_opts = self.spec.sort_options[0];
+        for (r, &id) in ids.iter().enumerate() {
+            if (r & CANCEL_POLL_ROW_MASK) == 0 {
+                check_cancelled(self.cancel)?;
+            }
+            if !rows.is_selected(r) {
+                continue;
+            }
+            if covered.is_some_and(|heads| {
+                id == NULL_DICT_ID
+                    || !dict_bytes.validity.value(id as usize)
+                    || head_slot(heads, table, id as usize).is_some()
+            }) {
+                continue;
+            }
+            let row_idx = rows.row_idx(r);
+            if self.heap.len() >= heap_limit
+                && let Some(worst) = self.heap.peek()
+            {
+                let ord = if id == NULL_DICT_ID {
+                    cmp_opt_against_sort_val(
+                        None::<&[u8]>,
+                        &worst.keys[0],
+                        primary_opts,
+                        |_, _| Ordering::Equal,
+                    )
+                } else {
+                    #[cfg(test)]
+                    let reads_before = dict_bytes.bytes_opt_calls();
+                    let ord =
+                        verdicts.judge(id as usize, &worst.keys[0], dict_bytes, primary_opts);
+                    #[cfg(test)]
+                    if ord == Ordering::Greater && matches!(verdicts, CodeVerdicts::Sorted(_)) {
+                        self.resolver.sorted_cutoff_rejections += 1;
+                        self.resolver.rejected_row_byte_reads +=
+                            dict_bytes.bytes_opt_calls().saturating_sub(reads_before);
+                    }
+                    ord
+                };
+                if ord == Ordering::Greater {
+                    continue;
+                }
+                if ord == Ordering::Equal
+                    && !tie_beats_worst(
+                        rows.seg,
+                        r,
+                        (rows.file_idx, row_idx),
+                        self.spec,
+                        worst,
+                        self.resolver,
+                        self.ctx,
+                    )?
+                {
+                    continue;
+                }
+            }
+            let primary = match (id != NULL_DICT_ID)
+                .then(|| dict_bytes.bytes_opt(id as usize))
+                .flatten()
+            {
+                Some(bytes) => {
+                    let live = self.live_heap_bytes(rows.extra_scratch_bytes);
+                    self.tracked.sync(live.saturating_add(bytes.len()))?;
+                    SortVal::Bytes(bytes.to_vec())
+                }
+                None => SortVal::Null,
+            };
+            let evicted = self.admit_candidate_row(rows, r, row_idx, Some(primary))?;
+            if let Some(old_worst) = evicted
+                && self
+                    .heap
+                    .peek()
+                    .is_some_and(|w| w.keys[0] != old_worst.keys[0])
+            {
+                verdicts.bound_moved();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Returns `true` for string/binary primary sort key types.
+const fn is_str_or_bin_sort_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
+/// Pattern-match (`LIKE` / `ILIKE` / `NOT LIKE`) row filter lifted out of the
+/// Phase 1 Vortex scan so its verdict is judged once per dictionary entry and
+/// reused by every segment and worker that reads the same dictionary values.
+struct Phase1RowFilter {
+    /// Pattern-match expression rebound to column `0` of [`Self::schema`].
+    expr: Arc<dyn PhysicalExpr>,
+    /// One-column schema of the filtered string column.
+    schema: SchemaRef,
+    /// Ordinal of the filtered column inside each Phase 1 segment.
+    seg_col: usize,
+    /// Query-scoped single-flight registry of per-dictionary verdict lanes;
+    /// it pins each judged values array, so address keys stay sound.
+    verdicts: crate::oracle::vortex_engine::dict_eval::SharedDictEvalRegistry,
+}
+
+/// Per-entry verdict lane (`1` = selected) of one dictionary, resolved before
+/// a segment's synchronous ingest, plus the charge keeping a lane the registry
+/// did not cache accounted until the segment's rows consume it.
+struct VerdictLane {
+    /// One verdict byte per dictionary entry.
+    lane: vortex::array::arrays::PrimitiveArray,
+    /// Charge for an uncached lane; `None` when the registry holds it.
+    _charge: Option<MemoryReservation>,
+}
+
+impl Phase1RowFilter {
+    /// Registry expression slot holding this filter's verdict lanes.
+    const VERDICT_SLOT: usize = 0;
+
+    /// Resolves the verdict lane of `seg`'s filtered dictionary, judging
+    /// every entry once under the registry's single flight. A worker whose
+    /// peer is judging the same dictionary awaits it (or `cancel`) without
+    /// parking its thread. Returns `None` when the column is not
+    /// dictionary-encoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if decoding or evaluation fails, the
+    /// pool refuses the evaluation charge, or `cancel` fires.
+    async fn resolve_lane(
+        &self,
+        seg: &DecodedSegment,
+        ctx: &mut ExecutionCtx,
+        cancel: &CancellationToken,
+    ) -> DataFusionResult<Option<VerdictLane>> {
+        use crate::oracle::vortex_engine::dict_eval::CachedEvalResult;
+        let VortexColumn::Dict { values, .. } = &seg.columns[self.seg_col] else {
+            return Ok(None);
+        };
+        let mut built = None;
+        let charged = self
+            .verdicts
+            .get_or_eval_async(values, Self::VERDICT_SLOT, cancel, |reservation| {
+                let lane = self.judge_dictionary(values, &mut *ctx, reservation)?;
+                // The lane keeps its own charge in case the registry refuses
+                // the cached copy; it is released once the registry holds it.
+                let own = reservation.split(lane.len().min(reservation.size()));
+                built = Some((lane.clone(), own));
+                Ok(Some(CachedEvalResult::Values {
+                    values: lane.into_array(),
+                    compacted: None,
+                }))
+            })
+            .await?;
+        let (lane, charge) = match (charged, built) {
+            (Some(cached), _) => match &**cached {
+                CachedEvalResult::Values { values: lane, .. } => (
+                    lane.clone()
+                        .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                    None,
+                ),
+                CachedEvalResult::Constant(_) => {
+                    return Err(DataFusionError::Internal(
+                        "row filter verdict lane cached as a constant".to_owned(),
+                    ));
+                }
+            },
+            (None, Some((lane, own))) => (lane, Some(own)),
+            (None, None) => {
+                let mut own = self.verdicts.new_eval_scratch_reservation();
+                (self.judge_dictionary(values, ctx, &mut own)?, Some(own))
+            }
+        };
+        Ok(Some(VerdictLane {
+            lane,
+            _charge: charge,
+        }))
+    }
+
+    /// Writes the filter verdict of every row of `seg` into `selected`
+    /// (`true` only where the predicate is `TRUE`; `NULL` rejects) and returns
+    /// the selected row count. A dictionary-encoded column reads `lane`, the
+    /// result of [`Self::resolve_lane`] for the same segment. A plain column
+    /// is converted to Arrow and evaluated under an evaluation-scratch charge
+    /// on the registry's query pool: one view slot plus validity per row and
+    /// the decoded payload bound are admitted before conversion, any cast to
+    /// the predicate's input type before the cast, the converted column plus
+    /// the boolean verdict's value and validity bitmaps before evaluation, and
+    /// the charge is released when the verdict has been read.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if decoding the column, evaluating the
+    /// predicate, or reading dictionary codes fails, if a dictionary-encoded
+    /// column arrives without its lane, or if the pool refuses the plain
+    /// column's evaluation scratch.
+    fn select_rows(
+        &self,
+        seg: &DecodedSegment,
+        lane: Option<&VerdictLane>,
+        selected: &mut Vec<bool>,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<usize> {
+        selected.clear();
+        selected.resize(seg.len, false);
+        let VortexColumn::Dict {
+            codes,
+            codes_validity,
+            offset,
+            ..
+        } = &seg.columns[self.seg_col]
+        else {
+            use crate::oracle::vortex_engine::key_layout as kl;
+            let col = &seg.columns[self.seg_col];
+            let bitmap = seg.len.div_ceil(8);
+            let scratch = self.verdicts.new_eval_scratch_reservation();
+            scratch.try_grow(seg.len.saturating_mul(16).saturating_add(bitmap))?;
+            scratch.try_grow(kl::vortex_col_decode_payload_bound(col, &scratch, ctx)?)?;
+            let raw = kl::vortex_col_to_arrow_raw(col, ctx)?;
+            scratch.try_resize(raw.get_array_memory_size())?;
+            let input = self.cast_admitted(raw, &scratch)?;
+            scratch.try_resize(
+                input
+                    .get_array_memory_size()
+                    .saturating_add(bitmap.saturating_mul(2)),
+            )?;
+            let verdict = self.evaluate(input)?;
+            let mut count = 0_usize;
+            for (r, hit) in selected.iter_mut().enumerate() {
+                *hit = verdict.is_valid(r) && verdict.value(r);
+                count += usize::from(*hit);
+            }
+            return Ok(count);
+        };
+        let lane = lane
+            .ok_or_else(|| {
+                DataFusionError::Internal("dictionary row filter without verdict lane".to_owned())
+            })?
+            .lane
+            .as_slice::<u8>();
+        let all_valid = matches!(codes_validity, Mask::AllTrue(_));
+        let mut count = 0_usize;
+        let mut out_of_range = None;
+        crate::oracle::vortex_engine::vector::visit_dict_codes(
+            codes,
+            *offset,
+            seg.len,
+            ctx,
+            |r, code| {
+                if !all_valid && !codes_validity.value(offset + r) {
+                    return;
+                }
+                match lane.get(code) {
+                    Some(&verdict) => {
+                        selected[r] = verdict != 0;
+                        count += usize::from(verdict);
+                    }
+                    None => out_of_range = Some(code),
+                }
+            },
+        )?;
+        match out_of_range {
+            Some(code) => Err(DataFusionError::Execution(format!(
+                "dictionary code {code} out of range for {}-entry dictionary",
+                lane.len()
+            ))),
+            None => Ok(count),
+        }
+    }
+
+    /// Evaluates the predicate over every entry of `values`, charging each
+    /// buffer to `reservation` before it is allocated: one view slot plus
+    /// validity per entry first, then the stored uncompressed lengths when
+    /// `OnPair`- or FSST-compressed (held through decoding, which
+    /// materializes them again), then the decoded payload (bounded by those
+    /// lengths, else by the encoded size), any cast copy (both live
+    /// together), and the boolean verdict and lane.
+    /// On return `reservation` holds exactly the lane's bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Arrow decoding, casting, evaluation,
+    /// or a memory charge fails.
+    fn judge_dictionary(
+        &self,
+        values: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+        reservation: &mut MemoryReservation,
+    ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
+        use vortex::arrow::ExecuteArrowExt as _;
+        let len = values.len();
+        reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
+        let entry_bytes =
+            crate::oracle::vortex_engine::key_layout::vortex_array_decode_payload_bound(
+                values,
+                0..len,
+                reservation,
+                ctx,
+            )?
+            .unwrap_or_else(|| usize::try_from(values.nbytes()).unwrap_or(usize::MAX));
+        reservation.try_grow(entry_bytes)?;
+        let decoded = values
+            .clone()
+            .execute_arrow(None, ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        reservation.try_resize(decoded.get_array_memory_size())?;
+        let decoded = self.cast_admitted(decoded, reservation)?;
+        reservation.try_resize(
+            decoded
+                .get_array_memory_size()
+                .saturating_add(len.div_ceil(8).saturating_mul(2))
+                .saturating_add(len),
+        )?;
+        let verdict = self.evaluate(decoded)?;
+        let lane = (0..verdict.len())
+            .map(|i| u8::from(verdict.is_valid(i) && verdict.value(i)))
+            .collect();
+        drop(verdict);
+        reservation.try_resize(len)?;
+        Ok(lane)
+    }
+
+    /// Casts `decoded` to the predicate's input type, admitting the output to
+    /// `reservation` before it is allocated. `reservation` must already hold
+    /// `decoded`; both stay charged while live together, and on return it
+    /// holds the result alone. String views are bounded by their exact value
+    /// lengths, because views sharing one buffer are copied once per row; any
+    /// other array by its own footprint; both plus one 16-byte slot and
+    /// validity per row.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if the pool refuses the charge or the
+    /// cast fails.
+    fn cast_admitted(
+        &self,
+        decoded: ArrayRef,
+        reservation: &MemoryReservation,
+    ) -> DataFusionResult<ArrayRef> {
+        use arrow::array::{AsArray as _, ByteView};
+        let field_dt = self.schema.field(0).data_type();
+        if decoded.data_type() == field_dt {
+            return Ok(decoded);
+        }
+        let views = decoded
+            .as_string_view_opt()
+            .map(arrow::array::StringViewArray::views)
+            .or_else(|| {
+                decoded
+                    .as_binary_view_opt()
+                    .map(arrow::array::BinaryViewArray::views)
+            });
+        let payload = views.map_or_else(
+            || decoded.get_array_memory_size(),
+            |v| v.iter().map(|&w| ByteView::from(w).length as usize).sum(),
+        );
+        let len = decoded.len();
+        let decoded_bytes = reservation.size();
+        reservation.try_grow(
+            payload
+                .saturating_add(len.saturating_add(1).saturating_mul(16))
+                .saturating_add(len.div_ceil(8)),
+        )?;
+        let cast = arrow::compute::cast(&decoded, field_dt)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        reservation.try_resize(decoded_bytes.saturating_add(cast.get_array_memory_size()))?;
+        drop(decoded);
+        reservation.try_resize(cast.get_array_memory_size())?;
+        Ok(cast)
+    }
+
+    /// Evaluates the rebound predicate over one input column.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if batch assembly or evaluation fails or
+    /// the predicate does not produce a boolean array.
+    fn evaluate(&self, input: ArrayRef) -> DataFusionResult<arrow::array::BooleanArray> {
+        let len = input.len();
+        let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![input])
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        let out = self.expr.evaluate(&batch)?.into_array(len)?;
+        out.as_any()
+            .downcast_ref::<arrow::array::BooleanArray>()
+            .cloned()
+            .ok_or_else(|| {
+                DataFusionError::Internal("row filter did not produce booleans".to_owned())
+            })
     }
 }

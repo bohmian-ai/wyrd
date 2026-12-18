@@ -130,10 +130,14 @@ async fn engine_pass2_desc_nulls_first_offset_and_bytes_ties() {
     )
     .await;
 
+    let text_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut text_res = FusedReservation::new("test_text", &text_pool);
     let mut reg = WorkerTextRegistry::new(0);
     let (rep_a, rep_z) = (
-        reg.intern_raw_bytes(b"alpha").expect("a"),
-        reg.intern_raw_bytes(b"zeta").expect("z"),
+        reg.intern_raw_bytes_admitted(b"alpha", &mut text_res)
+            .expect("a"),
+        reg.intern_raw_bytes_admitted(b"zeta", &mut text_res)
+            .expect("z"),
     );
     let parts = vec![reg.into_parts()];
     let desc = RecordDesc::try_new(3, 3, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
@@ -212,13 +216,31 @@ async fn engine_pass2_riders_all_null_and_mixed_values_parity() {
             ),
             Arc::new(Int64Array::from(vec![10, 10, 10, 20, 20, 30, 40])),
             Arc::new(StringArray::from(vec![
-                Some("a"), Some("a"), Some("a"), Some("b"), Some("b"), None, Some("d"),
+                Some("a"),
+                Some("a"),
+                Some("a"),
+                Some("b"),
+                Some("b"),
+                None,
+                Some("d"),
             ])),
             Arc::new(Int32Array::from(vec![
-                Some(5), None, Some(15), None, None, Some(9), Some(1),
+                Some(5),
+                None,
+                Some(15),
+                None,
+                None,
+                Some(9),
+                Some(1),
             ])),
             Arc::new(Float64Array::from(vec![
-                Some(1.5), Some(2.5), None, None, None, Some(3.0), Some(4.0),
+                Some(1.5),
+                Some(2.5),
+                None,
+                None,
+                None,
+                Some(3.0),
+                Some(4.0),
             ])),
         ],
     )
@@ -249,13 +271,13 @@ async fn engine_pass2_riders_all_null_and_mixed_values_parity() {
     .await;
 }
 
-/// Verifies `resolve_winning_bytes_verified` fails closed with `Internal` if a
-/// resolved string representative mismatches the stored 128-bit fingerprint.
-#[test]
-fn engine_pass2_fingerprint_mismatch_returns_internal_error() {
-    let mut reg = WorkerTextRegistry::new(0);
-    let rep_word = reg.intern_raw_bytes(b"actual_value").expect("intern");
-    let worker_parts = vec![reg.into_parts()];
+/// Builds the single-`Bytes`-key Engine Pass-2 layout whose 5-word records
+/// are `[fp_lo, fp_hi, flags, count, min_code]`.
+///
+/// # Panics
+///
+/// Panics if the record descriptor or tie comparator is rejected.
+fn bytes_key_layout() -> EnginePass2Layout {
     let desc = RecordDesc::try_new(3, 3, &[SlotKind::Count, SlotKind::MinCode], Some(0), false)
         .expect("desc");
     let key_cmp = KeyTieCmp::try_composite(
@@ -266,7 +288,7 @@ fn engine_pass2_fingerprint_mismatch_returns_internal_error() {
         Some(2),
     )
     .expect("cmp");
-    let layout = EnginePass2Layout {
+    EnginePass2Layout {
         record_desc: desc,
         key_cmp,
         flags_word: Some(2),
@@ -282,11 +304,193 @@ fn engine_pass2_fingerprint_mismatch_returns_internal_error() {
         min_code_slot: Some(1),
         rider_slots: Vec::new(),
         scalar_is_bytes: true,
+    }
+}
+
+/// Sixty-four count-tied winners with long distinct strings, broken lexically,
+/// are charged together: a pool admitting any single copy but not all of
+/// them refuses and releases everything, while a pool covering the combined
+/// footprint returns the eight smallest strings and keeps them charged until
+/// the winners drop.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn long_tied_winners_refuse_between_individual_and_combined_footprints() {
+    let text_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut text_res = FusedReservation::new("test_text", &text_pool);
+    let mut reg = WorkerTextRegistry::new(0);
+    let names: Vec<Vec<u8>> = (0..64_u8)
+        .map(|i| vec![b'a' + i % 26; 512 + usize::from(i)])
+        .collect();
+    let rows: Vec<[u64; 5]> = names
+        .iter()
+        .map(|name| {
+            let [lo, hi] = fp128_bytes(name);
+            let rep = reg.intern_raw_bytes_admitted(name, &mut text_res);
+            [lo, hi, 0, 5, rep.expect("intern")]
+        })
+        .collect();
+    let parts = vec![reg.into_parts()];
+    let layout = bytes_key_layout();
+    let cand_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let resolve = |pool: &Arc<dyn MemoryPool>| {
+        let mut cands = EngineCandidateBuf::new(5, "test_cands", &cand_pool);
+        for row in &rows {
+            cands.extend_records(row).expect("cand");
+        }
+        let order = SecondaryScalarOrder::Asc { nulls_first: false };
+        resolve_final_winners_slice(&layout, order, 8, 0, &parts, cands, pool)
     };
+    let largest_copy = names.iter().map(Vec::len).max().expect("names");
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 10));
+    assert!(largest_copy < 16 << 10 && names.concat().len() > 16 << 10);
+    let refused = resolve(&tight);
+    assert!(matches!(refused, Err(DataFusionError::ResourcesExhausted(_))));
+    assert_eq!(tight.reserved(), 0, "a refused resolution keeps nothing charged");
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let out = resolve(&pool).expect("combined footprint fits");
+    let mut want = names.clone();
+    want.sort_unstable();
+    let got: Vec<&[u8]> = out.entries.iter().filter_map(|(_, b)| b.as_deref()).collect();
+    assert_eq!(got, want[..8].iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let kept: usize = got.iter().map(|b| b.len()).sum();
+    assert!(pool.reserved() >= kept, "kept copies stay charged");
+    drop(out);
+    assert_eq!(pool.reserved(), 0);
+}
+
+/// Decoded string staging admits both columns before growing: a pool one
+/// byte short of the combined fingerprint and representative columns
+/// refuses, leaving the representative column unallocated and only the
+/// backed fingerprint column charged, and a pool of exactly the combined
+/// footprint admits both.
+///
+/// # Panics
+///
+/// Panics if an assertion does not hold.
+#[test]
+fn decoded_str_col_admits_combined_growth_before_allocating() {
+    let rows = 1_000;
+    let fps_bytes = rows * size_of::<[u64; 2]>();
+    let both = fps_bytes + rows * size_of::<u64>();
+    let stage = |cap: usize| {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
+        let mut res = FusedReservation::new("test_str_col", &pool);
+        let mut col = DecodedStrCol {
+            fps: Vec::new(),
+            reps: Vec::new(),
+        };
+        let outcome = col.try_reset(rows, &mut res);
+        let caps = (col.fps.capacity(), col.reps.capacity(), res.reserved());
+        (outcome, caps)
+    };
+    let (refused, caps) = stage(both - 1);
+    assert!(matches!(refused, Err(DataFusionError::ResourcesExhausted(_))));
+    assert_eq!(caps, (rows, 0, fps_bytes));
+    let (admitted, caps) = stage(both);
+    admitted.expect("combined footprint fits");
+    assert_eq!(caps, (rows, rows, both));
+}
+
+/// Verifies `resolve_winning_bytes_verified` fails closed with `Internal` if a
+/// resolved string representative mismatches the stored 128-bit fingerprint.
+#[test]
+fn engine_pass2_fingerprint_mismatch_returns_internal_error() {
+    let text_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut text_res = FusedReservation::new("test_text", &text_pool);
+    let mut reg = WorkerTextRegistry::new(0);
+    let rep_word = reg
+        .intern_raw_bytes_admitted(b"actual_value", &mut text_res)
+        .expect("intern");
+    let worker_parts = vec![reg.into_parts()];
+    let layout = bytes_key_layout();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut res = FusedReservation::new("test_winner_bytes", &pool);
     let rec = vec![0xDEAD_BEEF_u64, 0xCAFE_BABE_u64, 0_u64, 5_u64, rep_word];
-    let err = resolve_winning_bytes_verified(&layout, &worker_parts, &rec)
+    let err = resolve_winning_bytes_verified(&layout, &worker_parts, &rec, &mut res)
         .expect_err("fingerprint mismatch must error");
     assert!(matches!(err, DataFusionError::Internal(_)));
+    assert_eq!(
+        res.reserved(),
+        0,
+        "a rejected representative charges nothing"
+    );
+
+    let [lo, hi] = fp128_bytes(b"actual_value");
+    let rec = vec![lo, hi, 0_u64, 5_u64, rep_word];
+    let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4));
+    let mut tight = FusedReservation::new("test_winner_bytes_tight", &tiny);
+    let refused = resolve_winning_bytes_verified(&layout, &worker_parts, &rec, &mut tight);
+    assert!(matches!(
+        refused,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    let copy = resolve_winning_bytes_verified(&layout, &worker_parts, &rec, &mut res)
+        .expect("admitted copy");
+    assert_eq!(copy.as_deref(), Some(&b"actual_value"[..]));
+    assert!(res.reserved() >= b"actual_value".len(), "copy is charged");
+}
+
+/// Executes Pass 1, `execute_engine_pass2`, and `run_pass2_parallel_topk` on
+/// `tp`, asserting identical output batches and zero residual memory charges.
+async fn assert_engine_matches_composite(
+    ctx: &SessionContext,
+    tp: &FusedTwoPassTopKExec,
+    partitions: usize,
+) -> usize {
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+    let store = ctx
+        .runtime_env()
+        .object_store(&tp.spec.file_scan_config.object_store_url)
+        .expect("os");
+    let admit = Arc::new(
+        run_pass1_parallel(
+            &tp.spec,
+            &store,
+            None,
+            &pool,
+            partitions,
+            None,
+            &TwoPassSubstrateMetrics::default(),
+        )
+        .await
+        .expect("p1"),
+    );
+    let (eng_batch, eng_res) = execute_engine_pass2(EnginePass2Args {
+        spec: Arc::clone(&tp.spec),
+        object_store: Arc::clone(&store),
+        pool: Arc::clone(&pool),
+        admission: Arc::clone(&admit),
+        diag_metrics: None,
+        substrate: TwoPassSubstrateMetrics::default(),
+        attempt_cancel: None,
+        target_partitions: partitions,
+    })
+    .await
+    .expect("eng");
+    let pass2_cfg = Arc::new(Pass2WorkerConfig {
+        rider_kinds: Arc::from([]),
+        spec: Arc::clone(&tp.spec),
+        object_store: store,
+        pool: Arc::clone(&pool),
+        admission: admit,
+        diag: None,
+        substrate: TwoPassSubstrateMetrics::default(),
+    });
+    let comp_wins = run_pass2_parallel_topk(pass2_cfg, None, partitions)
+        .await
+        .expect("comp");
+    let (comp_batch, comp_res) =
+        emit_two_pass_output_batch(&tp.spec, comp_wins, &pool, None).expect("emit");
+    let rows = eng_batch.num_rows();
+    assert_eq!(rows, comp_batch.num_rows());
+    assert_eq!(format!("{eng_batch:?}"), format!("{comp_batch:?}"));
+    drop((eng_batch, eng_res, comp_batch, comp_res));
+    assert_eq!(pool.reserved(), 0);
+    rows
 }
 
 /// Verifies non-null Q18 schemas compact `EnginePass2Layout` to 6 words and
@@ -297,16 +501,22 @@ async fn engine_pass2_nonnull_6_words_and_composite_equivalence() {
     let fixture = ParityFixture::new();
     let tenant = DataTenantId::new_v7();
     let schema = Arc::new(Schema::new(vec![
-        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
         Field::new("user_id", DataType::Int64, false),
         Field::new("event_time", DataType::Int32, false),
         Field::new("phrase", DataType::Utf8, false),
     ]));
     let (mut uids, mut etimes, mut phrases) = (Vec::new(), Vec::new(), Vec::new());
     for g in 0..16_i64 {
-        let uid = g / 6;
-        let m = i32::try_from((g / 2) % 3).unwrap_or(0) * 60;
-        let p = format!("p{}", g % 2);
+        let (uid, m, p) = (
+            g / 6,
+            i32::try_from((g / 2) % 3).unwrap_or(0) * 60,
+            format!("p{}", g % 2),
+        );
         for _ in 0..=(g * 3 + 5) {
             uids.push(uid);
             etimes.push(m);
@@ -322,8 +532,11 @@ async fn engine_pass2_nonnull_6_words_and_composite_equivalence() {
             Arc::new(Int32Array::from(etimes)),
             Arc::new(StringArray::from(phrases)),
         ],
-    ).expect("batch");
-    let file = fixture.write_vortex_batch(tenant, "q18_nonnull.vortex", &b).await;
+    )
+    .expect("batch");
+    let file = fixture
+        .write_vortex_batch(tenant, "q18_nonnull.vortex", &b)
+        .await;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(4));
     MultiFileTable {
         schema,
@@ -342,36 +555,19 @@ async fn engine_pass2_nonnull_6_words_and_composite_equivalence() {
         false,
     ));
     let tp = exec.downcast_ref::<FusedTwoPassTopKExec>().expect("tp");
-    let layout = EnginePass2Layout::try_from_spec(&tp.spec).expect("l").expect("e");
+    let layout = EnginePass2Layout::try_from_spec(&tp.spec)
+        .expect("l")
+        .expect("e");
     assert_eq!(layout.record_desc.words, 6);
     assert!(layout.flags_word.is_none());
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-    let store = ctx.runtime_env().object_store(&tp.spec.file_scan_config.object_store_url).expect("os");
-    let admit = Arc::new(run_pass1_parallel(&tp.spec, &store, None, &pool, 4, None, &TwoPassSubstrateMetrics::default()).await.expect("p1"));
-    let (eng_batch, eng_res) = execute_engine_pass2(EnginePass2Args {
-        spec: Arc::clone(&tp.spec), object_store: Arc::clone(&store), pool: Arc::clone(&pool),
-        admission: Arc::clone(&admit), diag_metrics: None, substrate: TwoPassSubstrateMetrics::default(),
-        attempt_cancel: None, target_partitions: 4,
-    }).await.expect("eng");
-    let pass2_cfg = Arc::new(Pass2WorkerConfig {
-        rider_kinds: Arc::from([]), spec: Arc::clone(&tp.spec), object_store: store,
-        pool: Arc::clone(&pool), admission: admit, diag: None, substrate: TwoPassSubstrateMetrics::default(),
-    });
-    let comp_wins = run_pass2_parallel_topk(pass2_cfg, None, 4).await.expect("comp");
-    let (comp_batch, comp_res) = emit_two_pass_output_batch(&tp.spec, comp_wins, &pool, None).expect("emit");
-    assert_eq!(eng_batch.num_rows(), comp_batch.num_rows());
-    assert_eq!(format!("{eng_batch:?}"), format!("{comp_batch:?}"));
-    drop((eng_batch, eng_res, comp_batch, comp_res));
-    assert_eq!(pool.reserved(), 0);
+    assert_engine_matches_composite(&ctx, tp, 4).await;
 }
 
 fn find_two_pass_exec(plan: &Arc<dyn ExecutionPlan>) -> Option<&FusedTwoPassTopKExec> {
     if let Some(tp) = plan.downcast_ref::<FusedTwoPassTopKExec>() {
         return Some(tp);
     }
-    plan.children()
-        .into_iter()
-        .find_map(find_two_pass_exec)
+    plan.children().into_iter().find_map(find_two_pass_exec)
 }
 
 /// Verifies leading unprojected columns do not misalign `flags_word` detection
@@ -381,7 +577,11 @@ async fn engine_pass2_projected_nullable_tail_separates_null_and_zero_at_16_part
     let fixture = ParityFixture::new();
     let tenant = DataTenantId::new_v7();
     let schema = Arc::new(Schema::new(vec![
-        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
         Field::new("pad_unproj", DataType::Int64, false),
         Field::new("user_id", DataType::Int64, false),
         Field::new("event_time", DataType::Int32, false),
@@ -391,8 +591,7 @@ async fn engine_pass2_projected_nullable_tail_separates_null_and_zero_at_16_part
     let (mut uids, mut etimes, mut phrases, mut tags) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for g in 0..24_i64 {
-        let uid = g / 2;
-        let t = if g % 2 == 0 { None } else { Some(0_i32) };
+        let (uid, t) = (g / 2, if g % 2 == 0 { None } else { Some(0_i32) });
         for _ in 0..=(g * 2 + 3) {
             uids.push(uid);
             etimes.push(0);
@@ -413,10 +612,18 @@ async fn engine_pass2_projected_nullable_tail_separates_null_and_zero_at_16_part
         ],
     )
     .expect("batch");
-    let file = fixture.write_vortex_batch(tenant, "q18_null_zero.vortex", &b).await;
+    let file = fixture
+        .write_vortex_batch(tenant, "q18_null_zero.vortex", &b)
+        .await;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(16));
-    MultiFileTable { schema, warehouse: Arc::clone(&fixture.warehouse), tenant, files: vec![file], max_partitions: Some(16) }
-        .register(&ctx, "hits");
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files: vec![file],
+        max_partitions: Some(16),
+    }
+    .register(&ctx, "hits");
     let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                phrase, tag, COUNT(*) AS c FROM hits \
                GROUP BY user_id, m, phrase, tag ORDER BY c DESC, user_id ASC LIMIT 12";
@@ -426,28 +633,16 @@ async fn engine_pass2_projected_nullable_tail_separates_null_and_zero_at_16_part
         false,
     ));
     let tp = find_two_pass_exec(&exec).unwrap_or_else(|| {
-        panic!("expected FusedTwoPassTopKExec in:\n{}", displayable(exec.as_ref()).indent(true));
+        panic!(
+            "expected FusedTwoPassTopKExec in:\n{}",
+            displayable(exec.as_ref()).indent(true)
+        );
     });
-    let layout = EnginePass2Layout::try_from_spec(&tp.spec).expect("l").expect("e");
+    let layout = EnginePass2Layout::try_from_spec(&tp.spec)
+        .expect("l")
+        .expect("e");
     assert!(layout.flags_word.is_some());
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
-    let store = ctx.runtime_env().object_store(&tp.spec.file_scan_config.object_store_url).expect("os");
-    let admit = Arc::new(run_pass1_parallel(&tp.spec, &store, None, &pool, 16, None, &TwoPassSubstrateMetrics::default()).await.expect("p1"));
-    let (eng_batch, eng_res) = execute_engine_pass2(EnginePass2Args {
-        spec: Arc::clone(&tp.spec), object_store: Arc::clone(&store), pool: Arc::clone(&pool),
-        admission: Arc::clone(&admit), diag_metrics: None, substrate: TwoPassSubstrateMetrics::default(),
-        attempt_cancel: None, target_partitions: 16,
-    }).await.expect("eng");
-    let pass2_cfg = Arc::new(Pass2WorkerConfig {
-        rider_kinds: Arc::from([]), spec: Arc::clone(&tp.spec), object_store: store,
-        pool: Arc::clone(&pool), admission: admit, diag: None, substrate: TwoPassSubstrateMetrics::default(),
-    });
-    let comp_wins = run_pass2_parallel_topk(pass2_cfg, None, 16).await.expect("comp");
-    let (comp_batch, comp_res) = emit_two_pass_output_batch(&tp.spec, comp_wins, &pool, None).expect("emit");
-    assert_eq!(eng_batch.num_rows(), 12);
-    assert_eq!(format!("{eng_batch:?}"), format!("{comp_batch:?}"));
-    drop((eng_batch, eng_res, comp_batch, comp_res));
-    assert_eq!(pool.reserved(), 0);
+    assert_eq!(assert_engine_matches_composite(&ctx, tp, 16).await, 12);
 }
 
 /// Builds a mixed-admission nullable `i64` admit set containing `0`, `42`, and
@@ -504,7 +699,10 @@ fn run_direct_i64_scalar_probe(
         unreachable!("expected I64 DecodedFixedCol");
     };
     let peak_ok = aux_res.reserved() >= vals.capacity().saturating_mul(size_of::<Option<i64>>());
-    assert!(peak_ok, "aux_reservation must cover DecodedFixedCol capacity");
+    assert!(
+        peak_ok,
+        "aux_reservation must cover DecodedFixedCol capacity"
+    );
     drop(scratch);
     drop(aux_res);
     Ok(DirectProbeTestResult {
@@ -544,7 +742,10 @@ fn pass2_prepared_probe_direct_i64_partial_tiles_nulls_zero_and_offset() {
         )
         .expect("probe ok");
         assert!(res.arrow_arr.is_none());
-        assert!(res.populated, "prepared primitive span must populate DecodedFixedCol");
+        assert!(
+            res.populated,
+            "prepared primitive span must populate DecodedFixedCol"
+        );
         let expected: Vec<(u32, Option<i64>)> = raw[base_off..base_off + base_len]
             .iter()
             .enumerate()
@@ -559,6 +760,58 @@ fn pass2_prepared_probe_direct_i64_partial_tiles_nulls_zero_and_offset() {
         let actual: Vec<(u32, Option<i64>)> = res.rows.into_iter().zip(res.vals).collect();
         assert_eq!(actual, expected);
     }
+}
+
+/// Compacting admitted rows keeps ancestor NULLs: two ancestor-invalid rows
+/// with different hidden values, interleaved with rejected rows, decode to
+/// the same `NULL` key (for both plain and computed columns) as the unpruned
+/// span read at the same rows, so they fold into one `NULL` group.
+///
+/// # Panics
+///
+/// Panics if decoding fails or an assertion does not hold.
+#[test]
+fn compacted_columns_keep_ancestor_nulls_like_unpruned_span() {
+    use arrow::array::{Array, Int64Array, UInt32Array};
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut res = FusedReservation::new("test_b05_aux", &pool);
+    let full: ArrayRef = Arc::new(Int64Array::from_iter_values(10..18));
+    let span_mask = Mask::from_iter([true, false, true, true, true, false, true, true]);
+    let admitted = [1_u32, 2, 5, 7];
+    let taken = arrow::compute::take(full.as_ref(), &UInt32Array::from(admitted.to_vec()), None)
+        .expect("take");
+    let projected = project_ancestor_mask(&span_mask, &admitted);
+    let decode =
+        |arr: &dyn Array, rows: Option<&[u32]>, mask: &Mask, res: &mut FusedReservation| {
+            let mut col = DecodedFixedCol::I64 { vals: Vec::new() };
+            fill_fixed_col_from_arrow(arr, rows, Some(mask), None, &mut col, res).expect("fill");
+            let DecodedFixedCol::I64 { vals } = col else {
+                unreachable!("I64 column");
+            };
+            vals
+        };
+    let unpruned = decode(full.as_ref(), Some(&admitted), &span_mask, &mut res);
+    let pruned = decode(taken.as_ref(), None, &projected, &mut res);
+    assert_eq!(unpruned, [None, Some(12), None, Some(17)]);
+    assert_eq!(pruned, unpruned, "hidden 11 and 15 stay one NULL key");
+
+    let computed_in = null_ancestor_rows(&taken, Some(&projected)).expect("nullif");
+    let nulls: Vec<bool> = (0..computed_in.len())
+        .map(|i| computed_in.is_null(i))
+        .collect();
+    assert_eq!(
+        nulls,
+        [true, false, true, false],
+        "computed input sees NULL, not 11/15"
+    );
+    let unpruned_in = null_ancestor_rows(&full, Some(&span_mask)).expect("nullif");
+    let unpruned_taken = arrow::compute::take(
+        unpruned_in.as_ref(),
+        &UInt32Array::from(admitted.to_vec()),
+        None,
+    )
+    .expect("take");
+    assert_eq!(computed_in.as_ref(), unpruned_taken.as_ref());
 }
 
 /// Verifies `DecodedFixedCol::U64` direct population on partial tiles with
@@ -599,9 +852,14 @@ fn pass2_prepared_probe_direct_u64_partial_tile_and_offset() {
         cancel: None,
     };
     let _ = pre_admit_aux_buffers(&mut pctx, (1, 0), 1_050, true).expect("pre_admit");
-    let (arrow_opt, populated) =
-        probe_vortex_scalar_column(&arr, 23, 1_050, &vortex::array::validity::Validity::AllValid, &mut pctx)
-            .expect("probe");
+    let (arrow_opt, populated) = probe_vortex_scalar_column(
+        &arr,
+        23,
+        1_050,
+        &vortex::array::validity::Validity::AllValid,
+        &mut pctx,
+    )
+    .expect("probe");
     assert!(arrow_opt.is_none() && populated);
     let DecodedFixedCol::U64 { vals } = fixed else {
         unreachable!("expected U64");
@@ -625,14 +883,21 @@ fn pass2_prepared_probe_mixed_chunked_and_fallback_clear_fixed_col() {
     let admit = build_mixed_i64_admit_set(true, &pool);
     let vx_session = vortex::session::VortexSession::empty();
     let mut vx_ctx = vx_session.create_execution_ctx();
-    let prim_chunk = PrimitiveArray::from_option_iter([Some(0_i64), Some(1), None, Some(42)]).into_array();
+    let prim_chunk =
+        PrimitiveArray::from_option_iter([Some(0_i64), Some(1), None, Some(42)]).into_array();
     let ends = PrimitiveArray::from_iter([2_u32, 4]).into_array();
     let ree_vals = PrimitiveArray::from_option_iter([Some(42_i64), None]).into_array();
-    let ree_chunk = RunEnd::try_new_offset_length(ends, ree_vals, 0, 4, &mut vx_ctx).expect("ree").into_array();
-    let chunked = ChunkedArray::try_new(vec![prim_chunk.clone(), ree_chunk], DType::Primitive(vortex::dtype::PType::I64, true.into()))
-        .expect("chunked")
+    let ree_chunk = RunEnd::try_new_offset_length(ends, ree_vals, 0, 4, &mut vx_ctx)
+        .expect("ree")
         .into_array();
-    let res = run_direct_i64_scalar_probe(&chunked, 0, 8, &Validity::AllValid, &admit, &pool).expect("probe");
+    let chunked = ChunkedArray::try_new(
+        vec![prim_chunk.clone(), ree_chunk],
+        DType::Primitive(vortex::dtype::PType::I64, true.into()),
+    )
+    .expect("chunked")
+    .into_array();
+    let res = run_direct_i64_scalar_probe(&chunked, 0, 8, &Validity::AllValid, &admit, &pool)
+        .expect("probe");
     assert!(res.arrow_arr.is_none() && !res.populated && res.vals.is_empty());
     assert_eq!(res.rows, vec![0, 2, 3, 4, 5, 6, 7]);
 
@@ -661,10 +926,7 @@ fn pass2_prepared_probe_mixed_chunked_and_fallback_clear_fixed_col() {
         !native_ok
             && !populated
             && pctx.admitted_rows.is_empty()
-            && pctx
-                .admitted_fixed
-                .as_deref()
-                .is_some_and(|c| c.len() == 0)
+            && pctx.admitted_fixed.as_deref().is_some_and(|c| c.len() == 0)
     );
 
     pctx.admitted_rows.push(99);
@@ -697,14 +959,21 @@ async fn engine_pass2_mixed_nullable_zero_and_partial_tile_sql_parity() {
     let fixture = ParityFixture::new();
     let tenant = DataTenantId::new_v7();
     let schema = Arc::new(Schema::new(vec![
-        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
         Field::new("user_id", DataType::Int64, true),
         Field::new("event_time", DataType::Int32, false),
         Field::new("phrase", DataType::Utf8, false),
     ]));
     let total = 2_111_usize;
-    let (mut uids, mut etimes, mut phrases) =
-        (Vec::with_capacity(total), Vec::with_capacity(total), Vec::with_capacity(total));
+    let (mut uids, mut etimes, mut phrases) = (
+        Vec::with_capacity(total),
+        Vec::with_capacity(total),
+        Vec::with_capacity(total),
+    );
     for i in 0..total {
         let (uid, m, p) = match i {
             0..400 => (Some(0_i64), 0, "p0"),
@@ -730,11 +999,20 @@ async fn engine_pass2_mixed_nullable_zero_and_partial_tile_sql_parity() {
             Arc::new(Int32Array::from(etimes)),
             Arc::new(StringArray::from(phrases)),
         ],
-    ).expect("batch");
-    let file = fixture.write_vortex_batch(tenant, "q18_partial_null_zero.vortex", &batch).await;
+    )
+    .expect("batch");
+    let file = fixture
+        .write_vortex_batch(tenant, "q18_partial_null_zero.vortex", &batch)
+        .await;
     let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
-    MultiFileTable { schema, warehouse: Arc::clone(&fixture.warehouse), tenant, files: vec![file], max_partitions: Some(2) }
-        .register(&ctx, "hits");
+    MultiFileTable {
+        schema,
+        warehouse: Arc::clone(&fixture.warehouse),
+        tenant,
+        files: vec![file],
+        max_partitions: Some(2),
+    }
+    .register(&ctx, "hits");
     let sql = "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, \
                phrase, COUNT(*) AS c FROM hits GROUP BY user_id, m, phrase \
                ORDER BY c DESC, user_id ASC NULLS LAST LIMIT 5";

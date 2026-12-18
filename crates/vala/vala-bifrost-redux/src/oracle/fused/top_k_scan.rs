@@ -40,7 +40,7 @@
 //!    gathered payload rows under [`TOPK_PAYLOAD_ROWS_GATHERED_METRIC`].
 
 use std::any::Any;
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BinaryHeap, HashMap};
 use std::fmt::{Debug, Display, Formatter};
@@ -120,6 +120,7 @@ use crate::oracle::vortex_engine::vector::{
     DecodedEntries, DecodedSegment, DictCodes, DictValuesCache, VortexColumn, peel_scan_batch,
     read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_u64_col_row, resolve_u64_segment,
 };
+use crate::oracle::vortex_scan::prepared_lanes::df_vortex_err;
 use crate::storage::file_cache::{
     ChargedEntry, FlatDict, GranuleStats, PreparedFileIndex, RetainedFlatDict, StatScalar,
     UncachedFlatDictReservation,
@@ -254,6 +255,8 @@ fn prepared_primitive_aux_bytes_inner<T: FastLanesChunkUnpack>(
 
 include!("top_k_scan/dictionary.rs");
 
+include!("top_k_scan/deferred_heads.rs");
+
 include!("top_k_scan/ordering.rs");
 
 /// One candidate row inside a bounded Top-K max-heap (`heap.peek()` is the worst).
@@ -383,6 +386,9 @@ struct TopKScanSpec {
     skip: usize,
     /// Maximum number of rows to return (`LIMIT`, including `0`).
     fetch: usize,
+    /// Dictionary-head work counters of this execution's workers.
+    #[cfg(test)]
+    head_work: Arc<DictHeadWork>,
 }
 
 impl TopKScanSpec {
@@ -585,6 +591,8 @@ impl VortexTopKScanExec {
             direct_emit_map,
             skip,
             fetch,
+            #[cfg(test)]
+            head_work: Arc::default(),
         });
 
         Some(Self {

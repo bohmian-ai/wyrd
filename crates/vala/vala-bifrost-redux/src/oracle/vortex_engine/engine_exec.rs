@@ -49,13 +49,43 @@ use super::agg_state::{AccSlot, AggKind, emit_agg_arrays_cancellable};
 use super::german_str::StrStore;
 use super::having::matches_all_having;
 use super::key_layout::{
-    CompositeDictKeySchema, CompositeOutputSlot, FixedKeySchema, FixedPlusStrOutputSlot, KeyLayout,
+    CompositeDictKeySchema, CompositeOutputSlot, FixedKeyCol, FixedKeySchema,
+    FixedPlusStrOutputSlot, KeyLayout,
 };
 use super::output::{OUTPUT_BATCH_ROWS, claim_batch_output_charge};
 use super::top_k::{BorrowedSortVal, TopKSortCol, TopKSpec};
 use super::{AggregateOutputMode, MERGE_NS_METRIC, VortexAggregateSpec};
 
 use self::ingest::{EngineIngestOutput, run_engine_ingest};
+
+/// Arrow type the generic span path casts projected column `proj_col` to:
+/// the first aggregate input type over it, else its key column type, else `Utf8`.
+fn arrow_type_for_proj_col(spec: &VortexAggregateSpec, proj_col: usize) -> DataType {
+    /// Type of the fixed key column projected at `proj_col`, if any.
+    fn fixed(cols: &[FixedKeyCol], proj_col: usize) -> Option<&DataType> {
+        let col = cols.iter().find(|c| c.proj_col == proj_col);
+        col.map(|c| &c.data_type)
+    }
+    let agg_type = spec.aggs.iter().find_map(|agg| match agg {
+        _ if agg.proj_col() != Some(proj_col) => None,
+        AggKind::Sum { input_type: t, .. }
+        | AggKind::Avg { input_type: t, .. }
+        | AggKind::Count { input_type: t, .. }
+        | AggKind::Min { data_type: t, .. }
+        | AggKind::Max { data_type: t, .. } => Some(t),
+        _ => None,
+    });
+    let key_type = match &spec.layout {
+        KeyLayout::FixedU32(s) | KeyLayout::FixedU64(s) | KeyLayout::FixedU128(s) => {
+            fixed(&s.cols, proj_col)
+        }
+        KeyLayout::FixedPlusStr(s) => fixed(&s.fixed_schema.cols, proj_col)
+            .or_else(|| (s.str_col.proj_col == proj_col).then_some(&s.str_col.data_type)),
+        KeyLayout::GermanStr(s) => (s.proj_col == proj_col).then_some(&s.data_type),
+        _ => None,
+    };
+    agg_type.or(key_type).cloned().unwrap_or(DataType::Utf8)
+}
 
 /// Returns `true` when `spec` is eligible for direct `oracle/engine/`
 /// execution (`Empty`, `FixedU32`, `FixedU64`, `FixedU128`, `GermanStr`,

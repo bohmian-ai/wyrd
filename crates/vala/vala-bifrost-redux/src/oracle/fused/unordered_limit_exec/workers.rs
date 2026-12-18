@@ -28,16 +28,17 @@ use vortex_datafusion::{VortexScanBatch, VortexSource};
 use super::{ActiveWorkerGuard, PhaseBStats};
 use super::{
     CANCEL_POLL_ROW_MASK, CompositeKeyVal, EscapeWorkerResult, FusedReservation,
-    FusedUnorderedLimitSpec, LazySecondarySpan, LockedGroupMatcher, Morsel, MorselScheduler,
-    PHASE_B_CLAIM_MAX_BYTES, PHASE_B_CLAIM_MAX_ROWS, PrimaryFilterInt, PrimaryFixedFilter,
-    PrimaryTileScratch, RunningClaim, SharedProbeDictCache, SpanProbeDictResolver,
-    UnorderedLimitSubstrateMetrics, VortexBatchStream, admit_and_decode_scan_batch,
-    arrow_col_row_eq_key_val, arrow_varlen_byte_len, check_cancelled, composite_key_owned_bytes,
-    extract_composite_key_val, file_scanned_bytes, hash_map_backing_bytes, peel_chunked_and_slice,
-    peel_scan_batch, prepared_primitive_aux_bytes, read_arrow_i64, read_arrow_u64,
-    reserve_count_entry, slice_validity, unwrap_prim_extension, unwrap_shared,
-    vortex_col_row_eq_key_val,
+    FusedUnorderedLimitSpec, LINEAR_PRIMARY_FILTER_MAX, LazySecondarySpan, LockedGroupMatcher,
+    Morsel, MorselScheduler, PHASE_B_CLAIM_MAX_BYTES, PHASE_B_CLAIM_MAX_ROWS, PrimaryFilterInt,
+    PrimaryFixedFilter, PrimaryTileScratch, RunningClaim, SharedProbeDictCache,
+    SpanProbeDictResolver, UnorderedLimitSubstrateMetrics, VortexBatchStream,
+    admit_and_decode_scan_batch, arrow_col_row_eq_key_val, arrow_varlen_byte_len, check_cancelled,
+    composite_key_owned_bytes, extract_composite_key_val, file_scanned_bytes,
+    hash_map_backing_bytes, peel_chunked_and_slice, peel_scan_batch, prepared_primitive_aux_bytes,
+    read_arrow_i64, read_arrow_u64, reserve_count_entry, slice_validity, unwrap_prim_extension,
+    unwrap_shared, vortex_col_row_eq_key_val,
 };
+use crate::oracle::vortex_scan::prepared_lanes::df_vortex_err;
 
 /// Shared immutable state owned by every spawned Phase B parallel worker.
 pub(super) struct PhaseBShared {
@@ -49,6 +50,10 @@ pub(super) struct PhaseBShared {
     pub(super) phase_b_source: Arc<VortexSource>,
     /// File scan config paired with `phase_b_source`.
     pub(super) phase_b_config: Arc<FileScanConfig>,
+    /// Charge for the pushed-down primary predicate inside `phase_b_source`,
+    /// held until the last worker drops this context; `None` without
+    /// pushdown.
+    pub(super) _pushdown_res: Option<FusedReservation>,
     /// Locked candidate group matcher shared read-only across workers.
     pub(super) matcher: Arc<LockedGroupMatcher>,
     /// Object store backing the selected Vortex files.
@@ -165,92 +170,164 @@ fn scan_all_null_tile(
     }
 }
 
+/// Locked primary values narrowed once per prepared span to the span's
+/// physical tile width `T`, so tile membership is a branchless compare of
+/// every row against every key that the compiler vectorizes in `T`'s lanes.
+///
+/// Values outside `T`'s range are dropped: no row of width `T` can equal them.
+/// Only sets of at most [`LINEAR_PRIMARY_FILTER_MAX`] distinct values are
+/// narrowed; larger sets keep the filter's hashed lookup.
+pub(super) struct LaneKeys<T> {
+    /// Narrowed locked values; only `keys[..len]` are live.
+    keys: [T; LINEAR_PRIMARY_FILTER_MAX],
+    /// Number of live narrowed keys.
+    len: usize,
+}
+
+impl<T: Copy + Default + PartialEq + TryFrom<i64> + TryFrom<u64>> LaneKeys<T> {
+    /// Narrows the distinct non-null locked values of `filter` to `T`, or
+    /// returns `None` when the set exceeds [`LINEAR_PRIMARY_FILTER_MAX`].
+    pub(super) fn narrow(filter: &PrimaryFixedFilter) -> Option<Self> {
+        let lane = Self {
+            keys: [T::default(); LINEAR_PRIMARY_FILTER_MAX],
+            len: 0,
+        };
+        match filter {
+            PrimaryFixedFilter::Signed { values, .. } => {
+                lane.extend(values.len(), values.iter().map(|&v| T::try_from(v).ok()))
+            }
+            PrimaryFixedFilter::Unsigned { values, .. } => {
+                lane.extend(values.len(), values.iter().map(|&v| T::try_from(v).ok()))
+            }
+        }
+    }
+
+    /// Appends every representable value of `narrowed`, which yields exactly
+    /// the filter's `count` locked values (`None` for one outside `T`'s
+    /// range). A set larger than [`LINEAR_PRIMARY_FILTER_MAX`] returns `None`
+    /// before any key is stored, so the live keys always fit the fixed array.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `narrowed` yields more representable values than
+    /// [`LINEAR_PRIMARY_FILTER_MAX`], i.e. more than its declared `count`.
+    fn extend(mut self, count: usize, narrowed: impl Iterator<Item = Option<T>>) -> Option<Self> {
+        if count > LINEAR_PRIMARY_FILTER_MAX {
+            return None;
+        }
+        for key in narrowed.flatten() {
+            self.keys[self.len] = key;
+            self.len += 1;
+        }
+        Some(self)
+    }
+
+    /// Sets `hits[r]` exactly when `values[r]` equals a live key, ignoring
+    /// validity; `hits[values.len()..]` is left untouched.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `hits` is shorter than `values`; callers pass a full
+    /// `FL_CHUNK_SIZE` hit buffer for tiles of at most `FL_CHUNK_SIZE` rows.
+    pub(super) fn mark_hits(&self, values: &[T], hits: &mut [bool]) {
+        let hits = &mut hits[..values.len()];
+        hits.fill(false);
+        for &key in &self.keys[..self.len] {
+            for (hit, &v) in hits.iter_mut().zip(values) {
+                *hit |= v == key;
+            }
+        }
+    }
+}
+
 /// Scans one decoded primitive tile against `filter`, updating `local_counts`
 /// directly when there are no secondary columns or recording matching local
 /// row indices into `matched_local_rows` otherwise.
-fn scan_primary_tile_matches<T: FastLanesChunkUnpack + PrimaryFilterInt>(
-    values: &[T],
-    validity: TileValidity<'_>,
-    filter: &PrimaryFixedFilter,
+///
+/// Membership uses the branchless `lane` compare when the locked set was
+/// narrowed, else the filter's hashed lookup; both are exact.
+///
+/// `values` is one decoded tile of at most `FL_CHUNK_SIZE` rows, a
+/// [`TileValidity::Mask`] covers at least `values.len()` rows, `local_counts`
+/// holds one slot per locked group, and the returned count of indices
+/// written to `matched_local_rows` never exceeds `values.len()`.
+///
+/// # Panics
+///
+/// Panics if `values` is longer than `FL_CHUNK_SIZE`, a validity mask is
+/// shorter than `values`, or a filter group indexes past `local_counts`.
+fn scan_primary_tile_matches<T>(
+    (values, validity): (&[T], TileValidity<'_>),
+    (filter, lane): (&PrimaryFixedFilter, Option<&LaneKeys<T>>),
     matcher: &LockedGroupMatcher,
     local_counts: &mut [i64],
     matched_local_rows: &mut [u16; FL_CHUNK_SIZE],
-) -> usize {
+) -> usize
+where
+    T: FastLanesChunkUnpack + PrimaryFilterInt + Default + PartialEq + TryFrom<i64> + TryFrom<u64>,
+{
     let has_null = filter.has_null();
     let has_secondary = !matcher.secondary_positions.is_empty();
     let mut matched_len = 0_usize;
-    match validity {
-        TileValidity::AllNull => {
-            return scan_all_null_tile(
-                values.len(),
-                filter,
-                matcher,
-                local_counts,
-                matched_local_rows,
-            );
-        }
-        TileValidity::AllValid => {
-            #[cfg(test)]
-            let mut rejected = 0usize;
-            for (local_r, &raw_v) in values.iter().enumerate() {
-                if raw_v.matches_filter(filter) {
-                    record_primary_cands(
-                        raw_v.filter_groups(filter),
-                        has_secondary,
-                        local_r,
-                        local_counts,
-                        matched_local_rows,
-                        &mut matched_len,
-                    );
-                } else {
-                    #[cfg(test)]
-                    {
-                        rejected += 1;
-                    }
-                }
+    if matches!(validity, TileValidity::AllNull) {
+        return scan_all_null_tile(
+            values.len(),
+            filter,
+            matcher,
+            local_counts,
+            matched_local_rows,
+        );
+    }
+    let mut hits = [false; FL_CHUNK_SIZE];
+    match lane {
+        Some(lane) => lane.mark_hits(values, &mut hits),
+        None => {
+            for (hit, &v) in hits.iter_mut().zip(values) {
+                *hit = v.matches_filter(filter);
             }
-            #[cfg(test)]
-            matcher
-                .stats
-                .rows_rejected_on_fixed_key
-                .fetch_add(rejected, AtomicOrdering::Relaxed);
-        }
-        TileValidity::Mask(mask) => {
-            #[cfg(test)]
-            let mut rejected = 0usize;
-            for (local_r, (&raw_v, &is_valid)) in values.iter().zip(mask.iter()).enumerate() {
-                if is_valid && raw_v.matches_filter(filter) {
-                    record_primary_cands(
-                        raw_v.filter_groups(filter),
-                        has_secondary,
-                        local_r,
-                        local_counts,
-                        matched_local_rows,
-                        &mut matched_len,
-                    );
-                } else if !is_valid && has_null {
-                    record_primary_cands(
-                        filter.null_groups(),
-                        has_secondary,
-                        local_r,
-                        local_counts,
-                        matched_local_rows,
-                        &mut matched_len,
-                    );
-                } else {
-                    #[cfg(test)]
-                    {
-                        rejected += 1;
-                    }
-                }
-            }
-            #[cfg(test)]
-            matcher
-                .stats
-                .rows_rejected_on_fixed_key
-                .fetch_add(rejected, AtomicOrdering::Relaxed);
         }
     }
+    let mask = match validity {
+        TileValidity::Mask(mask) => Some(mask),
+        _ => None,
+    };
+    if !hits[..values.len()].contains(&true) && (mask.is_none() || !has_null) {
+        #[cfg(test)]
+        matcher
+            .stats
+            .rows_rejected_on_fixed_key
+            .fetch_add(values.len(), AtomicOrdering::Relaxed);
+        return 0;
+    }
+    #[cfg(test)]
+    let mut rejected = 0usize;
+    for (local_r, (&raw_v, &hit)) in values.iter().zip(&hits).enumerate() {
+        let is_valid = mask.is_none_or(|m| m[local_r]);
+        let cands = if is_valid && hit {
+            raw_v.filter_groups(filter)
+        } else if !is_valid && has_null {
+            filter.null_groups()
+        } else {
+            #[cfg(test)]
+            {
+                rejected += 1;
+            }
+            continue;
+        };
+        record_primary_cands(
+            cands,
+            has_secondary,
+            local_r,
+            local_counts,
+            matched_local_rows,
+            &mut matched_len,
+        );
+    }
+    #[cfg(test)]
+    matcher
+        .stats
+        .rows_rejected_on_fixed_key
+        .fetch_add(rejected, AtomicOrdering::Relaxed);
     matched_len
 }
 
@@ -266,13 +343,21 @@ impl PhaseBScanState<'_> {
     ///
     /// Returns [`DataFusionError`] on cancellation, Vortex decoding failure,
     /// or memory-pool exhaustion.
-    fn try_consume_primary_tile<T: FastLanesChunkUnpack + PrimaryFilterInt>(
+    fn try_consume_primary_tile<T>(
         &mut self,
         (array, ancestor, local_start): (&VortexArrayRef, &Validity, usize),
         filter: &PrimaryFixedFilter,
         lazy_sec: &mut LazySecondarySpan<'_>,
         tile_scratch: &mut PrimitiveTileScratch<T>,
-    ) -> DataFusionResult<bool> {
+    ) -> DataFusionResult<bool>
+    where
+        T: FastLanesChunkUnpack
+            + PrimaryFilterInt
+            + Default
+            + PartialEq
+            + TryFrom<i64>
+            + TryFrom<u64>,
+    {
         let aux_bytes = prepared_primitive_aux_bytes::<T>(array, ancestor);
         self.worker_res
             .sync(self.base_bytes.saturating_add(aux_bytes))?;
@@ -286,6 +371,7 @@ impl PhaseBScanState<'_> {
         };
 
         let len = prepared.len();
+        let lane = LaneKeys::<T>::narrow(filter);
         let mut row = 0_usize;
         let mut matched_local_rows = [0_u16; FL_CHUNK_SIZE];
         while row < len {
@@ -294,16 +380,15 @@ impl PhaseBScanState<'_> {
             let run_tile = || -> DataFusionResult<usize> {
                 let tile = prepared
                     .decode_tile(row..end, tile_scratch)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    .map_err(df_vortex_err)?;
                 #[cfg(test)]
                 self.matcher
                     .stats
                     .prepared_tiles
                     .fetch_add(1, AtomicOrdering::Relaxed);
                 Ok(scan_primary_tile_matches(
-                    tile.values,
-                    tile.validity,
-                    filter,
+                    (tile.values, tile.validity),
+                    (filter, lane.as_ref()),
                     self.matcher,
                     &mut self.local_counts,
                     &mut matched_local_rows,
@@ -320,7 +405,7 @@ impl PhaseBScanState<'_> {
             if matched_len > 0 {
                 let tile = prepared
                     .decode_tile(row..end, tile_scratch)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    .map_err(df_vortex_err)?;
                 for &local_r_u16 in &matched_local_rows[..matched_len] {
                     let local_r = usize::from(local_r_u16);
                     let is_valid = match tile.validity {
@@ -441,7 +526,8 @@ impl PhaseBScanState<'_> {
                 &mut col_spans,
             );
 
-            let mut lazy_sec = LazySecondarySpan::new(&leaf, base_off, base_len);
+            let mut lazy_sec =
+                LazySecondarySpan::new(&leaf, (base_off, base_len), self.worker_res.new_empty());
             let span_res = self.consume_outer_span_col_spans(
                 (&leaf, base_off, base_len, &base_ancestor),
                 &col_spans,
@@ -691,6 +777,8 @@ fn consume_arrow_batch_fixed_first(
     let single_col = matcher.secondary_positions.is_empty();
 
     let mut run_rows = || -> DataFusionResult<()> {
+        #[cfg(test)]
+        let mut passed = 0_usize;
         for row in 0..rb.num_rows() {
             if (row & CANCEL_POLL_ROW_MASK) == 0 {
                 check_cancelled(cancel)?;
@@ -721,6 +809,10 @@ fn consume_arrow_batch_fixed_first(
             if cands.is_empty() {
                 continue;
             }
+            #[cfg(test)]
+            {
+                passed += 1;
+            }
             if single_col {
                 let slot = cands[0];
                 local_counts[slot] = local_counts[slot].saturating_add(1);
@@ -744,6 +836,11 @@ fn consume_arrow_batch_fixed_first(
                 break;
             }
         }
+        #[cfg(test)]
+        matcher
+            .stats
+            .rows_rejected_on_fixed_key
+            .fetch_add(rb.num_rows() - passed, AtomicOrdering::Relaxed);
         Ok(())
     };
     #[cfg(any(test, feature = "test-support"))]

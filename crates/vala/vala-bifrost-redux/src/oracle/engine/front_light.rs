@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use vortex::encodings::fastlanes::TileValidity;
 
 use super::key::{CodeRepresentative, write_str_image};
-use super::t1::{BlockSink, MachineFacts, T1};
+use super::t1::{BlockSink, MachineFacts, T1, T1Writer};
 use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
 use super::{
     MINCODE_NONE, RecordDesc, SlotKind, open_record_keys, set_record_null_seen, set_record_valid,
@@ -305,6 +305,18 @@ pub(crate) enum FrontDecision {
     Consumed,
     /// Window was declined and must be routed through the shared row path once.
     Declined,
+}
+
+/// Aggregation route for one single-key dictionary claim, chosen afresh for
+/// every claim by [`FrontPlan::single_claim_route`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SingleClaimRoute {
+    /// [`FrontLight`] counts the claim in its storage.
+    Front,
+    /// Each run of equal codes is written straight into `T1` as one weighted
+    /// record (see [`for_each_code_run`]): the claim is poorly amortized, its
+    /// dictionary exceeds [`LIGHT_MAX_CODES`], or its counts do not fit.
+    Direct,
 }
 
 /// Machine-adjusted cost thresholds governing [`FrontLight`] admission, dense
@@ -624,6 +636,64 @@ impl FrontPlan {
         self.keys.len() > 1 && self.groups > LIGHT_KEYS_MAX_GROUPS
     }
 
+    /// Returns the [`FrontLight`] storage words a single-key claim of
+    /// `claim_rows` rows over `ncodes` codes binds: `2 * ncodes` when it counts
+    /// in 4 ways, else `ncodes` packed `u32` counts rounded to whole word pairs.
+    #[inline]
+    #[must_use]
+    const fn single_front_words(&self, claim_rows: u64, ncodes: usize) -> usize {
+        if self.cost.ways_eligible(1, claim_rows, ncodes, self.groups) {
+            ncodes.saturating_mul(2)
+        } else {
+            ncodes.div_ceil(2).saturating_mul(2)
+        }
+    }
+
+    /// Chooses how one single-key dictionary claim of `claim_rows` rows over a
+    /// `dict_len`-code dictionary is aggregated, given `front_words` of
+    /// [`FrontLight`] storage.
+    ///
+    /// The claim takes [`SingleClaimRoute::Front`] only when `dict_len` is in
+    /// `1..=`[`LIGHT_MAX_CODES`], [`FrontCostFacts::claim_takes`] holds (its
+    /// rows touch codes densely enough that counting then walking the counts
+    /// beats a record per run), and its counts fit `front_words`. Every other
+    /// claim takes [`SingleClaimRoute::Direct`]. Passing `front_words = 0`
+    /// therefore always yields `Direct`.
+    #[must_use]
+    pub(crate) const fn single_claim_route(
+        &self,
+        front_words: usize,
+        claim_rows: u64,
+        dict_len: usize,
+    ) -> SingleClaimRoute {
+        match self.single_claim_words(claim_rows, dict_len) {
+            Some(words) if words <= front_words => SingleClaimRoute::Front,
+            _ => SingleClaimRoute::Direct,
+        }
+    }
+
+    /// Returns the [`FrontLight`] storage words a single-key claim of
+    /// `claim_rows` rows over a `dict_len`-code dictionary needs, or `None`
+    /// when the claim is not eligible for [`SingleClaimRoute::Front`] at any
+    /// storage size (an empty dictionary, one past [`LIGHT_MAX_CODES`], or
+    /// rows too few to amortize the counts). Callers grow storage to this
+    /// size before [`Self::single_claim_route`] decides.
+    #[must_use]
+    pub(crate) const fn single_claim_words(
+        &self,
+        claim_rows: u64,
+        dict_len: usize,
+    ) -> Option<usize> {
+        if dict_len != 0
+            && dict_len <= LIGHT_MAX_CODES
+            && self.cost.claim_takes(claim_rows, dict_len)
+        {
+            Some(self.single_front_words(claim_rows, dict_len))
+        } else {
+            None
+        }
+    }
+
     /// Attaches an optional cooperative [`CancellationToken`] polled on entry
     /// and within every `<= 1,024` visited codes during accumulation/conversion.
     #[inline]
@@ -739,23 +809,26 @@ impl CodeFingerprints {
     }
 }
 
-/// Retained dictionary-value validity mask matching [`CodeFingerprints`].
+/// Retained dictionary-value validity matching [`CodeFingerprints`].
 #[derive(Clone, Default)]
 pub(crate) enum DictEntryValidity {
     /// All entries are non-null (or validity is checked via [`PreparedDictBinding`]).
     #[default]
     AllValid,
-    /// Shared boolean validity mask indexed by dictionary code.
-    ArcMask(Arc<[bool]>),
+    /// The dictionary's own retained validity bitmap indexed by code, shared
+    /// (not copied) with the values it describes.
+    Bits(vortex::buffer::BitBuffer),
 }
 
 impl DictEntryValidity {
-    /// Returns `true` when dictionary entry `code` is valid (`Some`).
+    /// Returns `true` when dictionary entry `code` is valid (`Some`); a code
+    /// past the bitmap is invalid.
     #[inline]
-    fn is_valid(&self, code: u32) -> bool {
+    #[must_use]
+    pub(crate) fn is_valid(&self, code: u32) -> bool {
         match self {
             Self::AllValid => true,
-            Self::ArcMask(mask) => mask.get(code as usize).copied().unwrap_or(false),
+            Self::Bits(bits) => (code as usize) < bits.len() && bits.value(code as usize),
         }
     }
 }
@@ -832,10 +905,71 @@ impl BoundPart {
     }
 }
 
+/// Admitted [`FrontLight`] storage grown past the caller's slab: a
+/// depot-checked-out buffer and the reservation charged to its capacity.
+pub(crate) type GrownFrontStorage = (Vec<u64>, crate::oracle::memory::TrackedReservation);
+
+/// Checks out `words` of scratch from `depot`, trimming an oversized warm slab
+/// (the depot may return up to twice the request) to exactly `words` and
+/// releasing the trimmed bytes, so a warm depot admits the same worker and
+/// Front geometry as a cold one and a parked slab never takes a peer's share.
+///
+/// The shrink returns the slab's tail in place, so it needs no extra memory and
+/// keeps the faulted head pages that make warm reuse worthwhile.
+///
+/// # Errors
+///
+/// Propagates the depot's checkout errors, including pool refusal of a miss.
+pub(crate) fn checkout_bounded_scratch(
+    depot: &super::block_store::SlabDepot,
+    words: usize,
+    label: &str,
+    pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> DataFusionResult<GrownFrontStorage> {
+    let (mut buf, mut res) = depot.checkout_scratch(words, label, pool)?;
+    if buf.capacity() > words {
+        buf.truncate(words);
+        buf.shrink_to(words);
+        res.sync_exact(buf.capacity().saturating_mul(size_of::<u64>()))?;
+    }
+    Ok((buf, res))
+}
+
+/// Counter storage behind one [`FrontLight`]: the caller's slab until a claim
+/// needs more words, then an admitted grown buffer.
+enum FrontStorage<'a> {
+    /// Caller-owned slab handed to [`FrontLight::try_open`].
+    Borrowed(&'a mut [u64]),
+    /// Buffer checked out by [`FrontLight::try_grow`] and owned until
+    /// [`FrontLight::finish`] returns it.
+    Grown(GrownFrontStorage),
+}
+
+impl FrontStorage<'_> {
+    /// Returns the active counter words.
+    fn words(&mut self) -> &mut [u64] {
+        match self {
+            Self::Borrowed(words) => words,
+            Self::Grown((buf, _)) => buf,
+        }
+    }
+
+    /// Returns the active counter word count.
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(words) => words.len(),
+            Self::Grown((buf, _)) => buf.len(),
+        }
+    }
+}
+
 /// High-speed dictionary-code front counter writing counted groups directly
 /// into [`T1`] on part change or finish.
 pub(crate) struct FrontLight<'a> {
-    storage: &'a mut [u64],
+    /// Count and code-list words: the caller's borrowed slice until a claim
+    /// grows them into a pool-charged depot slab returned by `finish`.
+    storage: FrontStorage<'a>,
+    /// Admission, growth, and conversion thresholds shared by every claim.
     plan: FrontPlan,
     /// Leading `u64` words of `storage` guaranteed to contain all `0`s.
     clean_cnt_words: usize,
@@ -863,7 +997,7 @@ impl<'a> FrontLight<'a> {
             )));
         }
         Ok(Self {
-            storage,
+            storage: FrontStorage::Borrowed(storage),
             plan,
             clean_cnt_words: 0,
             declined,
@@ -877,6 +1011,22 @@ impl<'a> FrontLight<'a> {
     #[must_use]
     pub(crate) const fn is_declined(&self) -> bool {
         self.declined
+    }
+
+    /// Latches the decline flag so every later [`Self::consume`] returns
+    /// [`FrontDecision::Declined`] and [`Self::try_grow`] keeps storage
+    /// unchanged, letting tests reach a caller's decline-replay path with
+    /// storage that already admits the claim.
+    #[cfg(test)]
+    pub(crate) fn decline_new_parts(&mut self) {
+        self.declined = true;
+    }
+
+    /// Returns the bound part's counted-row total, letting tests drive it to
+    /// the `u32` rollover without counting `u32::MAX` rows.
+    #[cfg(test)]
+    pub(crate) fn bound_counted_rows_mut(&mut self) -> Option<&mut u64> {
+        self.bound.as_mut().map(|b| &mut b.counted_rows)
     }
 
     /// Consumes one code window, either accumulating it in `storage` (returning
@@ -915,7 +1065,63 @@ impl<'a> FrontLight<'a> {
         self.accumulate_bound(&window, producer, sink)
     }
 
-    /// Flushes any retained counts into `producer` and consumes `self`.
+    /// Returns the counter words currently available to a claim.
+    #[inline]
+    #[must_use]
+    pub(crate) fn storage_words(&self) -> usize {
+        self.storage.len()
+    }
+
+    /// Grows counter storage to hold at least `words` before a claim binds.
+    ///
+    /// Returns `Ok(true)` when storage already holds `words` or grew to the
+    /// next power of two at or above `words` (at most [`LIGHT_MAX_CODES`]
+    /// words unless `words` itself is larger). Growth flushes any bound part
+    /// into `producer`, then checks out a dirty buffer from `depot`, which
+    /// charges `pool` before allocating; a refused charge returns `Ok(false)`
+    /// with nothing charged, leaving the current storage in place so the
+    /// caller routes the claim direct. A previously grown buffer returns to
+    /// `depot`. A declined (bypass-only) operator never grows.
+    ///
+    /// # Errors
+    ///
+    /// Propagates flush errors from `producer` and non-refusal checkout
+    /// errors from `depot`.
+    pub(crate) fn try_grow(
+        &mut self,
+        words: usize,
+        (producer, sink): (&mut T1<'_>, &mut impl BlockSink),
+        depot: &super::block_store::SlabDepot,
+        (label, pool): (
+            &str,
+            &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        ),
+    ) -> DataFusionResult<bool> {
+        if words <= self.storage.len() {
+            return Ok(true);
+        }
+        if self.declined {
+            return Ok(false);
+        }
+        self.flush_bound(producer, sink)?;
+        let target = words.next_power_of_two().min(LIGHT_MAX_CODES).max(words);
+        let grown = match checkout_bounded_scratch(depot, target, label, pool) {
+            Ok(grown) => grown,
+            Err(DataFusionError::ResourcesExhausted(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if let FrontStorage::Grown((buf, res)) =
+            std::mem::replace(&mut self.storage, FrontStorage::Grown(grown))
+        {
+            depot.checkin(buf, res);
+        }
+        self.clean_cnt_words = 0;
+        Ok(true)
+    }
+
+    /// Flushes any retained counts into `producer` and consumes `self`,
+    /// returning storage grown by [`Self::try_grow`] so the caller can check
+    /// it back into its depot.
     ///
     /// # Errors
     ///
@@ -924,9 +1130,13 @@ impl<'a> FrontLight<'a> {
         mut self,
         producer: &mut T1<'_>,
         sink: &mut impl BlockSink,
-    ) -> DataFusionResult<()> {
+    ) -> DataFusionResult<Option<GrownFrontStorage>> {
         check_cancel_opt(self.plan.cancel.as_ref())?;
-        self.flush_bound(producer, sink)
+        self.flush_bound(producer, sink)?;
+        Ok(match self.storage {
+            FrontStorage::Borrowed(_) => None,
+            FrontStorage::Grown(grown) => Some(grown),
+        })
     }
 
     /// Validates `window` shapes and ranges against `self.plan`.
@@ -975,19 +1185,8 @@ impl<'a> FrontLight<'a> {
         }
         if nkeys == 1 {
             let ncodes = window.keys[0].dict_len;
-            if !self.plan.cost.claim_takes(window.claim_rows, ncodes) {
-                return false;
-            }
-            let four_way =
-                self.plan
-                    .cost
-                    .ways_eligible(1, window.claim_rows, ncodes, self.plan.groups);
-            let words_needed = if four_way {
-                ncodes.saturating_mul(2)
-            } else {
-                ncodes.div_ceil(2).saturating_mul(2)
-            };
-            return words_needed <= self.storage.len();
+            return self.plan.cost.claim_takes(window.claim_rows, ncodes)
+                && self.plan.single_front_words(window.claim_rows, ncodes) <= self.storage.len();
         }
         if (product as u64).saturating_mul(LIGHT_ROWS_A_COUNT) > window.claim_rows {
             return false;
@@ -1020,7 +1219,7 @@ impl<'a> FrontLight<'a> {
             product.div_ceil(2)
         };
         if cnt_words > self.clean_cnt_words {
-            self.storage[self.clean_cnt_words..cnt_words].fill(0);
+            self.storage.words()[self.clean_cnt_words..cnt_words].fill(0);
         }
         self.clean_cnt_words = if four_way {
             self.clean_cnt_words.max(cnt_words)
@@ -1071,13 +1270,20 @@ impl<'a> FrontLight<'a> {
         };
         if bound.nkeys == 1 {
             if bound.four_way {
-                accumulate_single_four_way(self.storage, bound, window, cancel)?;
+                accumulate_single_four_way(self.storage.words(), bound, window, cancel)?;
             } else {
-                accumulate_single_one_way(self.storage, bound, window, cancel)?;
+                accumulate_single_one_way(self.storage.words(), bound, window, cancel)?;
             }
             return Ok(FrontDecision::Consumed);
         }
-        accumulate_multi_key(self.storage, &self.plan, bound, window, producer, sink)?;
+        accumulate_multi_key(
+            self.storage.words(),
+            &self.plan,
+            bound,
+            window,
+            producer,
+            sink,
+        )?;
         Ok(FrontDecision::Consumed)
     }
 
@@ -1098,9 +1304,10 @@ impl<'a> FrontLight<'a> {
             return Ok(());
         };
         if bound.nkeys == 1 {
-            flush_single_key(self.storage, &self.plan, &bound, producer, sink)?;
+            flush_single_key(self.storage.words(), &self.plan, &bound, producer, sink)?;
         } else {
-            let retain_ok = flush_multi_key(self.storage, &self.plan, &bound, producer, sink)?;
+            let retain_ok =
+                flush_multi_key(self.storage.words(), &self.plan, &bound, producer, sink)?;
             if !retain_ok {
                 self.declined = true;
             }
@@ -1350,9 +1557,16 @@ fn accumulate_single_one_way(
 }
 
 /// Target producer sink pair shared by internal flush and fallback emitters.
+///
+/// `producer` is one [`T1Writer`] held across the whole walk, the same
+/// held-to-bypass writer Direct drains use: while `T1` probes it pushes exactly
+/// as [`T1::push_cancellable`], and once `T1` enters bypass every later record
+/// is appended straight into its partition slot instead of re-entering the
+/// generic push per code. Cancellation is polled by its general pushes and
+/// cold-path flushes, on top of the walk's own interval checks.
 struct EmitTarget<'a, 't, S: BlockSink> {
     plan: &'a FrontPlan,
-    producer: &'a mut T1<'t>,
+    producer: T1Writer<'a, 't>,
     sink: &'a mut S,
     rec: &'a mut [u64; MAX_STACK_RECORD_WORDS],
 }
@@ -1376,7 +1590,7 @@ fn accumulate_multi_key(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer,
+        producer: producer.writer(plan.cancel.as_ref()),
         sink,
         rec: &mut rec,
     };
@@ -1516,7 +1730,7 @@ fn flush_single_key(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer,
+        producer: producer.writer(plan.cancel.as_ref()),
         sink,
         rec: &mut rec,
     };
@@ -1698,7 +1912,7 @@ fn flush_multi_key(
     let mut rec = [0_u64; MAX_STACK_RECORD_WORDS];
     let mut target = EmitTarget {
         plan,
-        producer,
+        producer: producer.writer(plan.cancel.as_ref()),
         sink,
         rec: &mut rec,
     };
@@ -1889,6 +2103,68 @@ fn emit_single_null_record<S: BlockSink>(
     write_min_code_null(&plan.desc, rec_slice, kd.rep_slot);
     set_record_null_seen(&plan.desc, rec_slice);
     target.producer.push(rec_slice, target.sink)
+}
+
+/// Visits each maximal run of equal row-valid codes in `codes` as
+/// `(code, rows)`, collapsing adjacent repeats in registers so a
+/// [`SingleClaimRoute::Direct`] claim writes one weighted record per run
+/// instead of one per row, while prefetching the `fps` entry of the code
+/// [`LIGHT_FP_PF`] rows ahead. Row-invalid entries (`validity`, plus any codes
+/// past a shorter mask) are counted, not visited, and do not split the run
+/// around them. Codes are passed through unchecked; `f` owns range and
+/// dictionary-entry validity checks.
+///
+/// Returns the number of row-invalid entries.
+///
+/// # Errors
+///
+/// Propagates the first error returned by `f`; runs before it were visited
+/// exactly once and later runs not at all.
+pub(crate) fn for_each_code_run(
+    codes: &[u32],
+    validity: TileValidity<'_>,
+    fps: &[[u64; 2]],
+    mut f: impl FnMut(u32, u64) -> DataFusionResult<()>,
+) -> DataFusionResult<usize> {
+    let (mut run, mut nulls) = ((0_u32, 0_u64), 0_usize);
+    let mut step = |code: u32| -> DataFusionResult<()> {
+        if run.1 > 0 && run.0 != code {
+            f(run.0, run.1)?;
+            run.1 = 0;
+        }
+        run = (code, run.1 + 1);
+        Ok(())
+    };
+    let ahead = |row: usize| {
+        if let Some(&code) = codes.get(row + LIGHT_FP_PF) {
+            prefetch_slice_element(fps, code as usize);
+        }
+    };
+    match validity {
+        TileValidity::AllNull => return Ok(codes.len()),
+        TileValidity::AllValid => {
+            for (row, &code) in codes.iter().enumerate() {
+                ahead(row);
+                step(code)?;
+            }
+        }
+        TileValidity::Mask(mask) => {
+            let len = codes.len().min(mask.len());
+            nulls = codes.len() - len;
+            for (row, (&code, &valid)) in codes[..len].iter().zip(&mask[..len]).enumerate() {
+                ahead(row);
+                if valid {
+                    step(code)?;
+                } else {
+                    nulls += 1;
+                }
+            }
+        }
+    }
+    if run.1 > 0 {
+        f(run.0, run.1)?;
+    }
+    Ok(nulls)
 }
 
 /// Increments a packed `u32` counter at `idx` inside `storage[base_word..]`.

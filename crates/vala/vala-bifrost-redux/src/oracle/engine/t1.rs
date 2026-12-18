@@ -334,8 +334,14 @@ pub(crate) struct T1BypassPolicy {
 /// Minimum per-worker `T1` phase storage allocation (`32 KiB`).
 pub(crate) const T1_PHASE_MIN_BYTES: usize = 32 << 10;
 
-/// Maximum per-worker `T1` phase storage target (`32 MiB`).
+/// Maximum row-derived per-worker `T1` phase storage target (`32 MiB`).
 const T1_PHASE_MAX_BYTES: usize = 32 << 20;
+
+/// Fewest whole records a pool block must hold for a partition chain to be
+/// effective (`2`): a one-record block flushes on every record its partition
+/// receives, so [`T1PhasePlan::fit_open_bytes`] lowers partition bits or
+/// raises the opening rather than open such a geometry.
+pub(crate) const T1_MIN_BLOCK_RECS: usize = 2;
 
 /// Phase-level worker `T1` geometry derived from machine cache topology,
 /// concurrency width, record layout, and per-worker memory grant.
@@ -348,6 +354,152 @@ pub(crate) struct T1PhasePlan {
     pub(crate) worker_storage_bytes: usize,
     /// Shared radix partition exponent (`1 << common_pbits` partitions).
     pub(crate) common_pbits: u8,
+    /// Smallest `T1` storage (bytes, 8-byte aligned) a worker may open under
+    /// [`Self::t1_plan`]: [`Self::worker_storage_bytes`] from
+    /// [`T1Plan::plan_phase`], refitted to the opening
+    /// [`Self::fit_open_bytes`] chose. Admission backoff never opens less,
+    /// so no worker reopens the pinned bits with one-record blocks.
+    pub(crate) min_open_bytes: usize,
+}
+
+impl T1PhasePlan {
+    /// Whether a worker opening `bytes` of `T1` storage under
+    /// [`Self::t1_plan`] gives every partition chain blocks of at least
+    /// [`T1_MIN_BLOCK_RECS`] records.
+    fn multi_record(&self, desc: &RecordDesc, bytes: usize) -> bool {
+        compute_t1_geometry(bytes, desc, &self.t1_plan)
+            .is_ok_and(|geo| geo.block_recs >= T1_MIN_BLOCK_RECS)
+    }
+
+    /// Splits the 8-byte-aligned openings `lo..=hi` into ascending
+    /// `(start, end)` runs that share one hash-table capacity and one
+    /// blocks-per-chain divisor.
+    ///
+    /// The table capacity of an opening of `limit` bytes doubles to `c` once
+    /// `limit >= meta + 2 * c * rec`, and each doubling takes `c * rec / 2`
+    /// bytes from the block pool. Between doublings the pool grows byte for
+    /// byte with the opening, and a run also ends just below the first
+    /// opening whose pool reaches [`halved_pool_bytes`], where
+    /// [`block_size_for`] halves blocks to eight per chain. Inside a run
+    /// [`T1Geometry::block_recs`] therefore only grows with the opening, so
+    /// a run's `end` holds the most records per block within that run. A
+    /// capacity the hot-table request caps never doubles; splitting there
+    /// anyway only adds a run.
+    fn capacity_runs<'d>(
+        &self,
+        desc: &'d RecordDesc,
+        lo: usize,
+        hi: usize,
+    ) -> impl Iterator<Item = (usize, usize)> + use<'d> {
+        let (rec, plan) = (desc.bytes().max(1), self.t1_plan);
+        let parts = 1_usize << fold_bits(&plan, lo, rec);
+        let meta = T1_HDR_BYTES + 12 * parts;
+        let (mut cap, mut start) = (4_usize, (lo <= hi).then_some(lo));
+        std::iter::from_fn(move || {
+            let run_start = start?;
+            let mut step = meta.saturating_add(cap.saturating_mul(2 * rec));
+            while step <= run_start {
+                cap = cap.saturating_mul(2);
+                step = meta.saturating_add(cap.saturating_mul(2 * rec));
+            }
+            let cap_end = ((step - 1) & !7).min(hi);
+            // Table, side words, and carry scratch (`pool_off - table_off`)
+            // stay fixed across the run, so the pool is the opening less
+            // `meta` and those bytes.
+            let end = compute_t1_geometry(cap_end, desc, &plan)
+                .ok()
+                .map(|geo| {
+                    let fixed = geo.pool_off - geo.table_off;
+                    (meta + fixed + halved_pool_bytes(parts) + 7) & !7
+                })
+                .filter(|&halved| run_start < halved && halved <= cap_end)
+                .map_or(cap_end, |halved| halved - 8);
+            start = (end < hi).then_some(end + 8);
+            Some((run_start, end))
+        })
+    }
+
+    /// Fits the phase to a worker opening of `open_bytes` of `T1` storage (at
+    /// most [`Self::worker_storage_bytes`]) so every partition chain block
+    /// holds at least [`T1_MIN_BLOCK_RECS`] records, and records the fitted
+    /// opening as [`Self::min_open_bytes`].
+    ///
+    /// The common partition bits drop first, stopping at
+    /// [`PARTITION_MIN_BITS`]; when even that geometry gives one-record blocks
+    /// (wide records), the opening rises to the smallest opening up to
+    /// [`Self::worker_storage_bytes`] that fits. Block capacity falls where
+    /// the hash table doubles or blocks halve to eight per chain, so the
+    /// search walks [`Self::capacity_runs`]
+    /// and bisects inside the first run whose largest opening fits. When no
+    /// opening fits, [`Self::min_open_bytes`] keeps the requested opening and
+    /// [`Self::admit_open_bytes`] refuses every candidate.
+    ///
+    /// Every worker and downstream owner keeps one compatible geometry, and
+    /// workers open small first-batch-sized storage instead of the storage
+    /// their full fanout would need: fewer partitions cost owner merge work,
+    /// while one-record blocks would flush on every record.
+    pub(crate) fn fit_open_bytes(&mut self, desc: &RecordDesc, open_bytes: usize) {
+        let requested = open_bytes.min(self.worker_storage_bytes) & !7;
+        while !self.multi_record(desc, requested) && self.common_pbits > PARTITION_MIN_BITS {
+            self.common_pbits -= 1;
+            self.t1_plan.pinned_partition_bits = Some(self.common_pbits);
+        }
+        self.fit_backoff_floor(desc, requested);
+    }
+
+    /// Lowers [`Self::min_open_bytes`] toward `floor_bytes` without reducing
+    /// [`Self::common_pbits`], preserving the planned partition fanout while
+    /// finding the smallest multi-record backoff opening up to
+    /// [`Self::worker_storage_bytes`].
+    pub(crate) fn fit_backoff_floor(&mut self, desc: &RecordDesc, floor_bytes: usize) {
+        let requested = floor_bytes.min(self.worker_storage_bytes) & !7;
+        let fitted = self
+            .capacity_runs(desc, requested, self.worker_storage_bytes & !7)
+            .find(|&(_, end)| self.multi_record(desc, end))
+            .map_or(requested, |(mut lo, mut hi)| {
+                if self.multi_record(desc, lo) {
+                    return lo;
+                }
+                while hi - lo > 8 {
+                    let mid = (lo + (hi - lo) / 2) & !7;
+                    if self.multi_record(desc, mid) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                hi
+            });
+        self.min_open_bytes = fitted;
+    }
+
+    /// Returns the `T1` storage (bytes, 8-byte aligned) a worker opens for a
+    /// candidate of `bytes`, or `None` when [`Self::min_open_bytes`] itself
+    /// gives one-record blocks (no opening [`Self::fit_open_bytes`] tried
+    /// fits, so the worker must refuse admission).
+    ///
+    /// The candidate is clamped to [`Self::min_open_bytes`] through
+    /// [`Self::worker_storage_bytes`] and lowered to the largest opening
+    /// between the two that keeps multi-record blocks: the largest fitting
+    /// run end of [`Self::capacity_runs`].
+    ///
+    /// Block capacity is not monotonic in storage size: doubling the hash
+    /// table shrinks the block pool and a larger pool can halve blocks to
+    /// eight per chain, so every admission candidate, initial or
+    /// backoff, passes through here. The pinned partition bits never change,
+    /// so every worker keeps the phase's routing.
+    pub(crate) fn admit_open_bytes(&self, desc: &RecordDesc, bytes: usize) -> Option<usize> {
+        let lo = self.min_open_bytes;
+        if !self.multi_record(desc, lo) {
+            return None;
+        }
+        let hi = (bytes.min(self.worker_storage_bytes) & !7).max(lo);
+        self.capacity_runs(desc, lo, hi)
+            .map(|(_, end)| end)
+            .filter(|&end| self.multi_record(desc, end))
+            .last()
+            .or(Some(lo))
+    }
 }
 
 /// Planner inputs controlling [`T1`] sizing, partitioning, and bypass policy.
@@ -383,6 +535,13 @@ impl T1Plan {
     /// Computes grant-aware shared `T1` fanout (`machine_bits`, `granted_bits`,
     /// `fit_bits`, `opened_bits`) and per-worker storage sizing once for a phase.
     ///
+    /// Storage is row-derived, capped at [`T1_PHASE_MAX_BYTES`] and the
+    /// worker's grant share (half of `per_worker_grant`, aligned down to whole
+    /// 4 KiB pages because checkout charges page-rounded backing), and the
+    /// common partition bits are those that storage admits with
+    /// multi-record blocks ([`T1PhasePlan::fit_open_bytes`] at the target).
+    /// Callers that open less storage refit the bits to their opening.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `per_worker_grant`
@@ -397,7 +556,7 @@ impl T1Plan {
     ) -> DataFusionResult<T1PhasePlan> {
         let rec = desc.bytes().max(1);
         let eff_width = width.max(1);
-        let budget = per_worker_grant / 2;
+        let budget = (per_worker_grant / 2) & !(crate::oracle::memory::REGION_MIN - 1);
         if budget < T1_PHASE_MIN_BYTES {
             return Err(DataFusionError::ResourcesExhausted(format!(
                 "insufficient per-worker grant ({per_worker_grant} B) for T1 storage"
@@ -441,11 +600,14 @@ impl T1Plan {
             }
             common_pbits -= 1;
         }
-        Ok(T1PhasePlan {
+        let mut phase = T1PhasePlan {
             t1_plan: plan,
             worker_storage_bytes,
             common_pbits,
-        })
+            min_open_bytes: worker_storage_bytes,
+        };
+        phase.fit_open_bytes(desc, worker_storage_bytes);
+        Ok(phase)
     }
 }
 
@@ -574,13 +736,19 @@ impl T1State {
     }
 }
 
+/// Smallest block pool (bytes) at which [`block_size_for`] sizes eight
+/// blocks per partition chain instead of four (`8 * parts *
+/// BLOCK_HALVED_MIN`), below the full-chain cut.
+const fn halved_pool_bytes(parts: usize) -> usize {
+    parts.saturating_mul(8).saturating_mul(BLOCK_HALVED_MIN)
+}
+
 /// Computes the block size (`max(rec, floor(min(full, pool / (per * parts)) / rec) * rec)`).
 #[inline]
 fn block_size_for(pool: usize, parts: usize, rec: usize) -> usize {
     let full = BLOCK_BYTES - BLOCK_STAGGER;
-    let eight_parts = parts.saturating_mul(8).max(1);
     let per: usize = if pool < BLOCK_FULL_CHAIN.saturating_mul(parts).saturating_mul(full)
-        && pool / eight_parts >= BLOCK_HALVED_MIN
+        && pool >= halved_pool_bytes(parts)
     {
         8
     } else {
@@ -1047,13 +1215,18 @@ impl T1PoolRef<'_, '_> {
         self.meta_words[T1_HDR_BYTES / 8 + part as usize] = head;
     }
 
-    /// Appends `src` (`N` compile-time-constant words) to `part`'s block chain.
+    /// Appends `src` (`N` compile-time-constant words) to `part`'s block chain
+    /// as a constant-length copy, so it never dispatches on a runtime width.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `src` holds fewer than `N` words.
     #[inline]
     fn try_append_fixed<const N: usize>(&mut self, part: u32, src: &[u64]) -> bool {
         let Some((head, off)) = self.reserve_packed(part, N) else {
             return false;
         };
-        super::t1_batch::copy_t1_words(&mut self.pool_words[off..off + N], &src[..N]);
+        self.pool_words[off..off + N].copy_from_slice(&src[..N]);
         self.publish_slot(part, head);
         *self.buffered += 1;
         true

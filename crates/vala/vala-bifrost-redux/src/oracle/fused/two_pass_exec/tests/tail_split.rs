@@ -236,7 +236,8 @@ fn assert_scatter_block_capacities(scatter: &Pass1PrimScatter<i64>, expected_blo
 
 /// Verifies `Pass1PrimScatter` subdivides worker slabs into fixed 32 KiB blocks
 /// with pointer stability, admits repeated + NULL keys, settles to 0, and
-/// parks consumed slabs in `oracle_region_depot`.
+/// parks consumed slabs in the governed root's depot, which keeps them
+/// charged on the root after the query view settles to 0.
 ///
 /// # Panics
 ///
@@ -244,7 +245,7 @@ fn assert_scatter_block_capacities(scatter: &Pass1PrimScatter<i64>, expected_blo
 async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
     let expected_block_elems = pass1_scatter_block_elems(4);
     assert_eq!(expected_block_elems, PASS1_SCATTER_BLOCK_ELEMS_SMALL_PARTS);
-    let scatter_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let (root, scatter_pool) = crate::resources::GovernedMemoryRoot::view_for_test(16 << 20);
     let mut scatter = Pass1PrimScatter::<i64>::try_new(
         4,
         8,
@@ -298,7 +299,9 @@ async fn assert_pass1_prim_scatter_pointer_stability_and_depot() {
     assert_eq!(admit_set.admitted_key_count(), 11);
     drop(admit_set);
     assert_eq!(scatter_pool.reserved(), 0);
-    assert!(oracle_region_depot().parked_bytes() >= expected_block_elems * size_of::<u64>());
+    let parked = root.region_depot().parked_bytes();
+    assert!(parked >= expected_block_elems * size_of::<u64>());
+    assert_eq!(root.reserved(), parked);
 }
 
 /// Verifies tight-pool OOM refuses `Pass1PrimScatter` block leases before allocation and settles to 0.
@@ -634,7 +637,7 @@ async fn assert_real_row_range_tail_split_identity() {
 ///    files into 8 contiguous byte-range slices each (and with 4 files / 16
 ///    workers splits all 4 files into 4 slices each), with exact
 ///    `FusedReservation` pre-admission and zero leaks.
-/// 2. [`Pass1PrimScatter`] chains partition-count-adaptive [`oracle_region_depot`]
+/// 2. [`Pass1PrimScatter`] chains partition-count-adaptive governed [`RegionDepot`]
 ///    blocks (`32 KiB` for `<= 128` partitions) with zero geometric
 ///    reallocation, returns blocks to the depot during merge and drop,
 ///    matches DataFusion SQL parity end-to-end across tail-split files, and
@@ -1092,9 +1095,14 @@ fn scatter_region_subdivision_and_tight_oom_cleanup() {
     assert_eq!(pool.reserved(), 0);
 
     let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let err = crate::oracle::memory::PooledInitializedU64::try_take(4_096, "tight_t1", &tight)
-        .err()
-        .expect("32 KiB checkout must fail under 4 KiB limit");
+    let err = crate::oracle::memory::PooledInitializedU64::try_take(
+        RegionDepot::governing(&tight),
+        4_096,
+        "tight_t1",
+        &tight,
+    )
+    .err()
+    .expect("32 KiB checkout must fail under 4 KiB limit");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     assert_eq!(tight.reserved(), 0);
 
@@ -1115,14 +1123,18 @@ fn scatter_region_subdivision_and_tight_oom_cleanup() {
 
 /// Verifies recycled `t1_storage` preserves stale non-zero tail words without
 /// full-buffer `memset(0)` while `T1::try_open` produces exact group sums.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn recycled_t1_storage_stale_data_safety() {
     use crate::oracle::engine::block_store::BlockStore;
     use crate::oracle::engine::owner::PartitionInput;
     use crate::oracle::engine::{RecordDesc, SlotKind};
 
-    let depot = crate::oracle::memory::oracle_region_depot();
-    let parked_words = 8_192_usize;
+    let depot = Arc::new(RegionDepot::with_max_bytes(4 << 30));
+    let parked_words = 6_144_usize;
     let t1_words = 6_144_usize;
     let stale_word = 0xDEAD_BEEF_CAFE_BABE_u64;
     let stale_vec = vec![stale_word; parked_words];
@@ -1130,9 +1142,13 @@ fn recycled_t1_storage_stale_data_safety() {
     depot.put_initialized_u64_vec(stale_vec);
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
-    let mut storage =
-        crate::oracle::memory::PooledInitializedU64::try_take(t1_words, "stale_t1", &pool)
-            .expect("checkout recycled t1_storage");
+    let mut storage = crate::oracle::memory::PooledInitializedU64::try_take(
+        Arc::clone(&depot),
+        t1_words,
+        "stale_t1",
+        &pool,
+    )
+    .expect("checkout recycled t1_storage");
     assert_eq!(storage.buf.as_ptr() as usize, stale_ptr);
     assert_eq!(storage.buf[t1_words - 1], stale_word);
 

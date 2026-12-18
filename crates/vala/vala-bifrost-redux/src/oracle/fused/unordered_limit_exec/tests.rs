@@ -126,6 +126,27 @@ fn extract_sorted_user_phrase_counts(batch: &RecordBatch) -> Vec<((i64, String),
     rows
 }
 
+/// Extracts sorted `(Option<user_id>, search_phrase, count)` rows from a
+/// 3-column output [`RecordBatch`] whose user column may hold `NULL`.
+///
+/// # Panics
+///
+/// Panics unless the columns are `Int64`, `Utf8`, and `Int64`.
+fn nullable_user_phrase_counts(batch: &RecordBatch) -> Vec<(Option<i64>, String, i64)> {
+    let column = |i: usize| batch.column(i).as_any();
+    let uids = column(0).downcast_ref::<Int64Array>().expect("user_id");
+    let phrases = column(1).downcast_ref::<StringArray>().expect("phrase");
+    let cnts = column(2).downcast_ref::<Int64Array>().expect("count");
+    let mut rows: Vec<(Option<i64>, String, i64)> = (0..batch.num_rows())
+        .map(|r| {
+            let user = uids.is_valid(r).then(|| uids.value(r));
+            (user, phrases.value(r).to_owned(), cnts.value(r))
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
 /// Holds the first delivered batch until a different worker has a batch too.
 pub(super) struct BatchOverlap {
     /// Only the first pair participates, even if workers scan uneven tails.
@@ -301,6 +322,15 @@ async fn write_q17_parallel_fixture(
     expected_sorted
 }
 
+/// Q17 Phase B at widths 1, 2, and 4 must push the two locked users into the
+/// source, test surviving rows in prepared integer tiles, probe strings only
+/// for primary hits, count each locked group exactly, and overlap workers.
+/// Every file's single granule holds a locked key, so the source prunes no
+/// granule before decode and the row filter alone drops the misses.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unordered_limit_parallel_fixed_key_first_skips_strings_and_counts_pilot_once() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -351,16 +381,17 @@ async fn unordered_limit_parallel_fixed_key_first_skips_strings_and_counts_pilot
             baseline_rows = Some(got_rows);
         }
 
-        assert_eq!(stats.in_flight_workers.load(AtomicOrdering::Relaxed), 0);
-        assert_eq!(
-            stats.phase_b_predicate_pushed.load(AtomicOrdering::Relaxed),
-            1
-        );
-        assert!(stats.prepared_tiles.load(AtomicOrdering::Relaxed) > 0);
-        assert!(stats.phase_b_rows_received.load(AtomicOrdering::Relaxed) < 256);
-        assert!(stats.secondary_probes.load(AtomicOrdering::Relaxed) <= 64);
-        max_peak_concurrent =
-            max_peak_concurrent.max(stats.peak_concurrent_workers.load(AtomicOrdering::Relaxed));
+        let load = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+        assert_eq!(load(&stats.in_flight_workers), 0);
+        assert_eq!(load(&stats.phase_b_predicate_pushed), 1, "keeps pruning");
+        assert!(load(&stats.prepared_tiles) > 0);
+        assert_eq!(load(&stats.phase_b_granules_pruned), 0, "hit in each");
+        assert!(load(&stats.phase_b_granules_matched) >= 8, "all decode");
+        let received = load(&stats.phase_b_rows_received);
+        let rejected = load(&stats.rows_rejected_on_fixed_key);
+        assert!(received - rejected <= 64, "only primary hits pass the lane");
+        assert!(load(&stats.secondary_probes) <= 64);
+        max_peak_concurrent = max_peak_concurrent.max(load(&stats.peak_concurrent_workers));
 
         drop(res);
         assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
@@ -1357,8 +1388,13 @@ async fn write_q17_null_pushdown_fixture(
 }
 
 /// Verifies Q17 Phase-B primary-key `IN (...)` pushdown skips non-matching
-/// files/granules in `VortexSource` while preserving exact counts, AND
-/// preserves `NULL` primary keys via `IS NULL OR col IN (...)`.
+/// files/granules in `VortexSource` while the prepared lane probes strings
+/// only for primary hits and `NULL` primary keys, counts stay exact across
+/// files, and `NULL` primary keys stay distinct groups (`IS NULL OR IN`).
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unordered_limit_phase_b_pushdown_skips_non_matching_files_and_preserves_null_keys() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1398,39 +1434,20 @@ async fn unordered_limit_phase_b_pushdown_skips_non_matching_files_and_preserves
             .expect("execute");
     let stats = stats.expect("Phase B stats");
 
-    assert_eq!(
-        stats.phase_b_predicate_pushed.load(AtomicOrdering::Relaxed),
-        1
+    let load = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    assert_eq!(load(&stats.phase_b_predicate_pushed), 1);
+    let pruned = load(&stats.phase_b_granules_pruned);
+    assert!(pruned > 0, "non-matching granules skipped before decode");
+    let received = load(&stats.phase_b_rows_received);
+    let rejected = load(&stats.rows_rejected_on_fixed_key);
+    assert!(
+        received - rejected <= 24,
+        "only key-42 and NULL rows pass the lane: received {received}, rejected {rejected}"
     );
-    assert!(stats.phase_b_rows_received.load(AtomicOrdering::Relaxed) < 128);
+    assert!(stats.secondary_probes.load(AtomicOrdering::Relaxed) <= 24);
     assert_eq!(batch.num_rows(), 2);
 
-    let uids = batch
-        .column(0)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("user_id");
-    let phrases = batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .expect("search_phrase");
-    let cnts = batch
-        .column(2)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .expect("count");
-    let mut got: Vec<(Option<i64>, String, i64)> = (0..batch.num_rows())
-        .map(|r| {
-            (
-                uids.is_valid(r).then(|| uids.value(r)),
-                phrases.value(r).to_owned(),
-                cnts.value(r),
-            )
-        })
-        .collect();
-    got.sort();
-    assert_eq!(got, expected);
+    assert_eq!(nullable_user_phrase_counts(&batch), expected);
 
     drop(res);
     assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
@@ -1799,4 +1816,356 @@ async fn phase_b_census_retains_files_whose_reused_name_has_another_field_id() {
             Some(f.excludes_file_stats(&other_column_stats, 10_000))
         })
     }));
+}
+
+/// Lane narrowing keeps exactly the locked values representable in the tile
+/// width and marks every row equal to one of them, including repeats.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn lane_keys_narrow_to_tile_width_and_mark_exact_hits() {
+    let keys = |vals: &[i64]| -> Vec<Vec<CompositeKeyVal>> {
+        vals.iter()
+            .map(|&v| vec![CompositeKeyVal::Int64(v)])
+            .collect()
+    };
+    let signed = build_primary_fixed_filter(0, 0, &DataType::Int8, &keys(&[5, 300, -3]));
+    let lane = workers::LaneKeys::<i8>::narrow(&signed).expect("small set narrows");
+    let mut hits = [true; 6];
+    lane.mark_hits(&[5, -3, 44, 5, i8::MIN], &mut hits);
+    assert_eq!(hits, [true, true, false, true, false, true]);
+
+    let unsigned = build_primary_fixed_filter(
+        0,
+        0,
+        &DataType::UInt8,
+        &[
+            vec![CompositeKeyVal::UInt64(255)],
+            vec![CompositeKeyVal::UInt64(256)],
+            vec![CompositeKeyVal::Null],
+        ],
+    );
+    let lane = workers::LaneKeys::<u8>::narrow(&unsigned).expect("small set narrows");
+    let mut hits = [false; 3];
+    lane.mark_hits(&[255, 0, 0], &mut hits);
+    assert_eq!(
+        hits,
+        [true, false, false],
+        "256 and NULL never match a u8 value"
+    );
+
+    let wide: Vec<i64> = (0..=i64::try_from(LINEAR_PRIMARY_FILTER_MAX).expect("fits")).collect();
+    let large = build_primary_fixed_filter(0, 0, &DataType::Int64, &keys(&wide));
+    assert!(workers::LaneKeys::<i64>::narrow(&large).is_none());
+}
+
+/// Writes three `lanes/part-*.vortex` files repeating the same 60 users
+/// (every tenth user under two phrases), a `NULL` user, and unique filler,
+/// plus a fourth whose users all lie above every other file's, returning
+/// exact counts for every group of the first three.
+///
+/// # Panics
+///
+/// Panics if a part batch cannot be built or written.
+async fn write_lane_sweep_parts(
+    store: &Arc<dyn ObjectStore>,
+    session: &vortex::session::VortexSession,
+    schema: &SchemaRef,
+) -> HashMap<(Option<i64>, String), i64> {
+    let mut truth: HashMap<(Option<i64>, String), i64> = HashMap::new();
+    for part in 0..3_i64 {
+        let mut rows: Vec<(Option<i64>, String)> = Vec::with_capacity(2048);
+        for u in 0..60_i64 {
+            rows.push((Some(u), format!("p{u}")));
+            if u % 10 == 0 {
+                rows.push((Some(u), "alt".to_owned()));
+            }
+        }
+        rows.push((None, "nul".to_owned()));
+        for i in 0..1800_i64 {
+            rows.push((Some(1_000_000 + part * 10_000 + i), format!("m{i}")));
+        }
+        for row in &rows {
+            *truth.entry(row.clone()).or_default() += 1;
+        }
+        let (users, phrases): (Vec<Option<i64>>, Vec<String>) = rows.into_iter().unzip();
+        let batch = RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from(users)),
+                Arc::new(StringArray::from(phrases)),
+            ],
+        )
+        .expect("batch");
+        write_vortex_part(store, session, &format!("lanes/part-{part}.vortex"), &batch).await;
+    }
+    let users = Int64Array::from_iter_values(2_000_000..2_001_800);
+    let phrases = StringArray::from_iter_values((0..1800).map(|i| format!("d{i}")));
+    let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(users), Arc::new(phrases)])
+        .expect("disjoint batch");
+    write_vortex_part(store, session, "lanes/part-3.vortex", &batch).await;
+    truth
+}
+
+/// Phase B must push every locked primary set into the scan and then test
+/// it in prepared tiles through the branchless lane (at most
+/// [`LINEAR_PRIMARY_FILTER_MAX`] users, `LIMIT 10`) or the hashed lookup (more,
+/// `LIMIT 50`), emitting distinct complete groups with exact counts summed
+/// across the three mixed files, including users locked under two phrases.
+/// Both lanes consume prepared tiles and probe secondaries for hits while
+/// the pushed predicate leaves them no unlocked row to reject, and a fourth
+/// file whose users are provably disjoint from every locked key is pruned by
+/// the source before any of its rows is received.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_b_lane_and_pushdown_count_locked_groups_exactly() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("search_phrase", DataType::Utf8, false),
+    ]));
+    let truth = write_lane_sweep_parts(&store, &session, &schema).await;
+    for (limit, hashed) in [(10_usize, false), (50, true)] {
+        let ctx = register_vortex_table_ctx(
+            Arc::clone(&store),
+            session.clone(),
+            Arc::clone(&schema),
+            ("memory://lanes/", "memory://lanes/lanes/", "hits"),
+            SessionConfig::new().with_target_partitions(2),
+            None,
+        );
+        let sql = format!(
+            "SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT {limit}"
+        );
+        let plan = plan_fused_unordered_limit(&ctx, &sql).await;
+        let exec = plan
+            .downcast_ref::<FusedUnorderedLimitExec>()
+            .expect("exec");
+        let metrics = ExecutionPlanMetricsSet::new();
+        let (batch, res, stats) =
+            execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
+                .await
+                .expect("execute");
+        let stats = stats.expect("Phase B executed");
+        let rows = nullable_user_phrase_counts(&batch);
+        let groups: std::collections::HashSet<_> = rows
+            .iter()
+            .map(|(user, phrase, _)| (*user, phrase))
+            .collect();
+        assert_eq!(
+            (rows.len(), groups.len()),
+            (limit, limit),
+            "distinct groups"
+        );
+        let users: std::collections::HashSet<_> = rows.iter().filter_map(|r| r.0).collect();
+        assert_eq!(
+            users.len() > LINEAR_PRIMARY_FILTER_MAX,
+            hashed,
+            "limit={limit}"
+        );
+        assert!(
+            rows.iter().any(|r| r.2 == 3),
+            "a locked group spans all files"
+        );
+        for (user, phrase, count) in rows {
+            let key = (user, phrase);
+            assert_eq!(Some(&count), truth.get(&key), "limit={limit} {key:?}");
+        }
+        let load = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+        assert_eq!(load(&stats.phase_b_predicate_pushed), 1);
+        assert!(load(&stats.prepared_tiles) > 0);
+        assert_eq!(
+            load(&stats.rows_rejected_on_fixed_key),
+            0,
+            "source filters rows"
+        );
+        assert!(load(&stats.secondary_probes) > 0, "limit={limit}");
+        let pruned = load(&stats.phase_b_granules_pruned);
+        assert!(pruned > 0, "limit={limit}: disjoint file pruned pre-decode");
+        drop(res);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+}
+
+/// When the pool refuses the Phase B pushdown predicate, the source prunes
+/// no granule and the prepared-tile lane alone rejects every unlocked row it
+/// receives, so the counts stay exact without the pushed filter.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_b_refused_pushdown_rejects_unlocked_rows_in_the_lane() {
+    use super::super::test_support::PeakTrackingPool;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("search_phrase", DataType::Utf8, false),
+    ]));
+    let truth = write_lane_sweep_parts(&store, &session, &schema).await;
+    let pool = PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(1 << 30)))
+        .with_consumer_cap("FusedUnorderedLimitExec[phase_b_pushdown]", 0);
+    let ctx = register_vortex_table_ctx(
+        store,
+        session,
+        schema,
+        ("memory://lanes/", "memory://lanes/lanes/", "hits"),
+        SessionConfig::new().with_target_partitions(2),
+        Some(Arc::new(pool)),
+    );
+    let sql = "SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT 10";
+    let plan = plan_fused_unordered_limit(&ctx, sql).await;
+    let exec = plan
+        .downcast_ref::<FusedUnorderedLimitExec>()
+        .expect("exec");
+    let metrics = ExecutionPlanMetricsSet::new();
+    let (batch, res, stats) =
+        execute_unordered_limit_inner(Arc::clone(&exec.spec), ctx.task_ctx(), &metrics, 0)
+            .await
+            .expect("execute");
+    let stats = stats.expect("Phase B executed");
+    let rows = nullable_user_phrase_counts(&batch);
+    assert_eq!(rows.len(), 10);
+    for (user, phrase, count) in rows {
+        let key = (user, phrase);
+        assert_eq!(Some(&count), truth.get(&key), "{key:?}");
+    }
+    let load = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    assert_eq!(load(&stats.phase_b_predicate_pushed), 0, "pool refused it");
+    assert_eq!(load(&stats.phase_b_granules_pruned), 0, "no predicate");
+    let rejected = load(&stats.rows_rejected_on_fixed_key);
+    assert!(rejected > 0, "the lane rejects unlocked rows");
+    assert!(rejected < load(&stats.phase_b_rows_received));
+    drop(res);
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+}
+
+/// The Phase B pushdown predicate is admitted before any literal is built
+/// and declined when the pool refuses it, leaving nothing charged so the
+/// exact matcher runs alone; an admitted predicate holds its charge until the
+/// pushed source and its reservation drop.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or a charge or pushdown verdict differs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phase_b_pushdown_admits_predicate_or_declines_on_refusal() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("search_phrase", DataType::Utf8, false),
+    ]));
+    write_q17_null_pushdown_fixture(&store, &session, &schema).await;
+    let ctx = register_vortex_table_ctx(
+        store,
+        session,
+        schema,
+        (
+            "memory://q17-null/",
+            "memory://q17-null/q17_null_pushdown/",
+            "hits",
+        ),
+        SessionConfig::new().with_target_partitions(2),
+        None,
+    );
+    let sql =
+        "SELECT user_id, search_phrase, COUNT(*) FROM hits GROUP BY user_id, search_phrase LIMIT 2";
+    let plan = plan_fused_unordered_limit(&ctx, sql).await;
+    let exec = plan
+        .downcast_ref::<FusedUnorderedLimitExec>()
+        .expect("exec");
+    let matcher = user_id_matcher(&[Some(42), Some(7), None], &exec.spec.file_scan_config);
+    let filter = matcher.primary_fixed.as_ref().expect("primary filter");
+    let cancel = CancellationToken::new();
+    let charge = pushdown_predicate_bytes(2);
+    let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge - 1));
+    assert!(build_phase_b_primary_pushdown(&exec.spec, filter, &cancel, &tight).is_none());
+    assert_eq!(tight.reserved(), 0);
+    let exact: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(charge));
+    let pushed = build_phase_b_primary_pushdown(&exec.spec, filter, &cancel, &exact);
+    assert_eq!(exact.reserved(), charge);
+    drop(pushed.expect("pushed"));
+    assert_eq!(exact.reserved(), 0);
+}
+
+/// A secondary span charges nothing until a row hits: a probe without
+/// candidates peels nothing, a refused peel leaves the span unpeeled and
+/// counts nothing, and an admitted peel decodes the sliced secondary column
+/// across its chunk boundary, counts the hit, and holds its charge until the
+/// span drops, which releases every byte.
+///
+/// # Panics
+///
+/// Panics if fixture construction fails or an assertion does not hold.
+#[tokio::test]
+async fn lazy_secondary_span_admits_peel_only_on_hit_and_releases_on_drop() {
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{ChunkedArray, PrimitiveArray};
+    use vortex::dtype::FieldNames;
+
+    let (_, config, _res) = phase_b_scheduler(&[("hits/s.vortex", 8, None)], 1);
+    let keys = vec![vec![CompositeKeyVal::Int64(1), CompositeKeyVal::Int64(13)]];
+    let cols = vec![(0, DataType::Int64), (1, DataType::Int64)];
+    let matcher = LockedGroupMatcher::new(cols, keys, &config);
+    let prim = |v: Vec<i64>| PrimitiveArray::from_iter(v).into_array();
+    let secondary = ChunkedArray::try_new(
+        vec![prim((10..14).collect()), prim((14..18).collect())],
+        prim(vec![0]).dtype().clone(),
+    )
+    .expect("chunked")
+    .into_array();
+    let leaf = StructArray::try_new(
+        FieldNames::from(["user_id", "phrase"]),
+        vec![prim(vec![1; 8]), secondary],
+        8,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let big: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let shared = Arc::new(SharedProbeDictCache::new(&big, None, None));
+    let mut resolver = SpanProbeDictResolver::new(shared, &big, "test");
+    let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+    let mut counts = [0_i64];
+
+    let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8));
+    let mut span = LazySecondarySpan::new(&leaf, (2, 5), FusedReservation::new("span", &tiny));
+    span.verify_and_count(1, &[], &matcher, &mut counts, &mut resolver, &mut ctx)
+        .expect("no candidates");
+    assert!(span.segments.is_none());
+    let refused = span.verify_and_count(1, &[0], &matcher, &mut counts, &mut resolver, &mut ctx);
+    assert!(matches!(
+        refused,
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert!(span.segments.is_none());
+    drop(span);
+    assert_eq!((tiny.reserved(), counts), (0, [0]));
+
+    let span_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let res = FusedReservation::new("span", &span_pool);
+    let mut span = LazySecondarySpan::new(&leaf, (2, 5), res);
+    for row in 0..5 {
+        span.verify_and_count(row, &[0], &matcher, &mut counts, &mut resolver, &mut ctx)
+            .expect("verify");
+    }
+    assert_eq!(counts, [1], "only phrase 13, span row 1, matches");
+    assert_eq!(span.segments.as_ref().map(Vec::len), Some(2));
+    assert!(span_pool.reserved() > 0);
+    drop(span);
+    assert_eq!(span_pool.reserved(), 0);
 }

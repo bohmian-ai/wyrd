@@ -2281,3 +2281,145 @@ fn empty_u64_checkout_reuses_parked_initialized_buffer_with_exact_charge() {
     depot.trim();
     assert_eq!(pool.reserved(), 0);
 }
+
+/// Eight overlapping page-aligned 36 KiB `T1` leases planned against a
+/// half-grant of eight such leases stay within it after a warm 68 KiB buffer
+/// is parked in an isolated depot: the warm buffer is never reused for the
+/// smaller lease (which would charge 68 + 7 x 36 KiB, past the half-grant),
+/// stays parked through the bounded checkouts, and is still retrievable
+/// afterwards; every charge is released.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn warm_depot_t1_leases_stay_within_half_grant() {
+    use super::PooledInitializedU64;
+    let region = Arc::new(RegionDepot::with_max_bytes(4 << 20));
+    let (lease_bytes, workers) = (9 * REGION_MIN, 8_usize);
+    let half_grant = workers * lease_bytes;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * half_grant));
+    let warm_words = (2 * lease_bytes - REGION_MIN) / 8;
+    let warm = vec![7_u64; warm_words];
+    let warm_ptr = warm.as_ptr();
+    region.put_initialized_u64_vec(warm);
+    let leases: Vec<_> = (0..workers)
+        .map(|w| {
+            PooledInitializedU64::try_take(
+                Arc::clone(&region),
+                lease_bytes / 8,
+                format!("t1[{w}]"),
+                &pool,
+            )
+        })
+        .collect::<DataFusionResult<_>>()
+        .expect("every planned lease is admitted");
+    assert!(
+        pool.reserved() <= half_grant,
+        "{} > {half_grant}",
+        pool.reserved()
+    );
+    for lease in &leases {
+        assert!(lease.buf.len() >= lease_bytes / 8);
+        assert!(lease.buf.capacity() * 8 <= lease_bytes);
+        assert_ne!(lease.buf.as_ptr(), warm_ptr, "warm 68 KiB buffer reused");
+    }
+    assert_eq!(region.entries(), 1, "warm buffer stays parked");
+    drop(leases);
+    assert_eq!(pool.reserved(), 0);
+    let back = region
+        .try_take_initialized_u64_bounded(warm_words, warm_words * 8)
+        .expect("warm buffer retrievable");
+    assert_eq!(back.as_ptr(), warm_ptr);
+    assert!(
+        back.iter().all(|&w| w == 7),
+        "parked warm buffer kept dirty"
+    );
+}
+
+/// Production `T1` and [`SlabDepot`] parking lands in the governed Oracle
+/// root's one depot, including through a [`RegionDepot::for_pool`] handle,
+/// and the parked bytes stay charged on the root after every query
+/// reservation settles to zero.
+///
+/// [`SlabDepot`]: crate::oracle::engine::block_store::SlabDepot
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn governed_root_keeps_parked_t1_and_slabs_charged_after_queries_settle() {
+    use crate::oracle::engine::block_store::SlabDepot;
+    let (root, pool) = crate::resources::GovernedMemoryRoot::view_for_test(64 << 20);
+    let depot = root.region_depot();
+    let (_, wrapped) = RegionDepot::for_pool(Arc::clone(&pool));
+    assert!(Arc::ptr_eq(&RegionDepot::governing(&pool), depot));
+    assert!(Arc::ptr_eq(&RegionDepot::governing(&wrapped), depot));
+    let t1 =
+        super::PooledInitializedU64::try_take(RegionDepot::governing(&pool), 64 << 10, "t1", &pool)
+            .expect("t1 lease");
+    let t1_bytes = t1.buf.capacity() * 8;
+    drop(t1);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(depot.parked_bytes(), t1_bytes);
+    assert_eq!(
+        root.reserved(),
+        t1_bytes,
+        "parked T1 stays charged on the root"
+    );
+    let slabs = SlabDepot::new(&pool);
+    let (scratch, res) = slabs
+        .checkout_scratch(128 << 10, "scratch", &pool)
+        .expect("scratch");
+    let scratch_bytes = scratch.capacity() * 8;
+    slabs.checkin(scratch, res);
+    drop(slabs);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(depot.parked_bytes(), t1_bytes + scratch_bytes);
+    assert_eq!(root.reserved(), depot.parked_bytes());
+    assert_eq!(depot.trim(), t1_bytes + scratch_bytes);
+    assert_eq!(root.reserved(), 0);
+}
+
+/// Another reservation on the same root trims parked buffers, oldest first
+/// and only as far as its growth needs, before the root refuses it; a final
+/// refusal holds nothing, and dropping the root frees the depot.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
+#[test]
+fn governed_root_reclaims_parked_buffers_before_refusing_and_drops_to_zero() {
+    const MIB: usize = 1 << 20;
+    let (root, pool) = crate::resources::GovernedMemoryRoot::view_for_test(64 * MIB);
+    let depot = Arc::clone(root.region_depot());
+    for _ in 0..4 {
+        depot.put_initialized_u64_vec(vec![0_u64; 2 * MIB / 8]);
+    }
+    assert_eq!((depot.parked_bytes(), root.reserved()), (8 * MIB, 8 * MIB));
+    let mut occupant = TrackedReservation::new("occupant", &pool);
+    occupant.sync_exact(56 * MIB).expect("fits beside parked");
+    assert_eq!(depot.parked_bytes(), 8 * MIB, "no reclaim while it fits");
+    occupant
+        .sync_exact(59 * MIB)
+        .expect("reclaims parked bytes");
+    assert_eq!(depot.parked_bytes(), 4 * MIB, "trims only the deficit");
+    assert_eq!(root.reserved(), 63 * MIB);
+    occupant.sync_exact(64 * MIB).expect("reclaims the rest");
+    assert_eq!((depot.parked_bytes(), root.reserved()), (0, 64 * MIB));
+    assert!(matches!(
+        occupant.sync_exact(64 * MIB + 1),
+        Err(DataFusionError::ResourcesExhausted(_))
+    ));
+    assert_eq!(root.reserved(), 64 * MIB, "a refusal holds nothing");
+    drop(occupant);
+    assert_eq!(root.reserved(), 0);
+    depot.put_initialized_u64_vec(vec![0_u64; 2 * MIB / 8]);
+    assert_eq!(root.reserved(), 2 * MIB);
+    let weak = Arc::downgrade(&depot);
+    drop((depot, pool, root));
+    assert!(
+        weak.upgrade().is_none(),
+        "dropping the root frees parked buffers"
+    );
+}

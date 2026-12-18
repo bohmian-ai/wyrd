@@ -23,7 +23,7 @@ const SLAB_DEPOT_MAX_SLAB_WORDS: usize = 4_194_304;
 /// Maximum total bytes retained in a query-scoped slab depot (`64 MiB`).
 const SLAB_DEPOT_MAX_BYTES: usize = 64 << 20;
 
-/// Minimum capacity (`4 KiB` in `u64` words) pooled in the process-wide region depot.
+/// Minimum capacity (`4 KiB` in `u64` words) pooled in the governed region depot.
 const DEPOT_MIN_WORDS: usize = crate::oracle::memory::REGION_MIN / size_of::<u64>();
 
 /// Entry held in [`SlabDepot`] pairing a recycled `Vec<u64>` with the live
@@ -38,9 +38,9 @@ struct SlabEntry {
 /// slab's exact capacity charged to its [`TrackedReservation`].
 pub(crate) struct SlabDepot {
     inner: Mutex<SlabDepotInner>,
-    /// Process depot serving scratch misses and parking slabs this depot
+    /// Governed depot serving scratch misses and parking slabs this depot
     /// cannot retain (or still holds when it drops) for the next query.
-    region: &'static RegionDepot,
+    region: Arc<RegionDepot>,
 }
 
 struct SlabDepotInner {
@@ -50,17 +50,17 @@ struct SlabDepotInner {
 }
 
 impl SlabDepot {
-    /// Creates an empty query-scoped [`SlabDepot`] parking in the process
-    /// [`oracle_region_depot`](crate::oracle::memory::oracle_region_depot).
+    /// Creates an empty query-scoped [`SlabDepot`] parking in the
+    /// [`RegionDepot::governing`] depot of the query's `pool`.
     #[must_use]
-    pub(crate) fn new() -> Arc<Self> {
-        Self::parking_in(crate::oracle::memory::oracle_region_depot())
+    pub(crate) fn new(pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> Arc<Self> {
+        Self::parking_in(RegionDepot::governing(pool))
     }
 
     /// Creates an empty query-scoped [`SlabDepot`] whose scratch misses and
     /// unretained slabs go through `region`.
     #[must_use]
-    fn parking_in(region: &'static RegionDepot) -> Arc<Self> {
+    fn parking_in(region: Arc<RegionDepot>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(SlabDepotInner {
                 slabs: Vec::new(),
@@ -136,8 +136,13 @@ impl SlabDepot {
     /// Warm reuse keeps the buffer's initialized length, so a recycled slab
     /// or parked initialized region is never re-zeroed; only the shortfall
     /// below `words` is zero-filled (safe Rust never reads past `len()`).
-    /// Misses are admitted before allocation through
-    /// [`RegionDepot::try_take_initialized_u64_vec`].
+    /// Both this depot and the process [`RegionDepot`] reuse only slabs no
+    /// larger than the class-rounded request
+    /// ([`RegionDepot::pooled_vec_capacity_bytes`]), and a miss charges that
+    /// class before [`RegionDepot::try_take_initialized_u64_bounded`] takes or
+    /// allocates, so a worker admits the same bytes from a cold or an
+    /// oversized warm depot. Block chunks keep the wider
+    /// [`Self::checkout_chunk`] policy.
     ///
     /// # Errors
     ///
@@ -149,12 +154,16 @@ impl SlabDepot {
         res_label: &str,
         pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     ) -> DataFusionResult<(Vec<u64>, TrackedReservation)> {
-        let max_words = words.saturating_mul(2).max(INITIAL_CHUNK_WORDS);
+        let max_bytes = RegionDepot::pooled_vec_capacity_bytes::<u64>(words);
+        let max_words = max_bytes / size_of::<u64>();
         let (mut buf, mut res) = if let Some(hit) = self.checkout(words, words, max_words) {
             hit
         } else {
             let mut res = TrackedReservation::new(res_label, pool);
-            let buf = self.region.try_take_initialized_u64_vec(words, &mut res)?;
+            res.sync_exact(max_bytes)?;
+            let buf = self
+                .region
+                .try_take_initialized_u64_bounded(words, max_bytes)?;
             (buf, res)
         };
         if buf.len() < words {
@@ -171,32 +180,37 @@ impl SlabDepot {
     /// reuse, keeping its initialized length.
     ///
     /// A slab this depot cannot retain (outside the slab size range, over the
-    /// depot byte cap, or refused directory growth) releases `res` and parks
-    /// in the process [`RegionDepot`] under its own bound, so the next
-    /// query's scratch checkout reuses its faulted pages instead of
-    /// allocating and zero-filling fresh ones.
+    /// depot byte cap, or refused directory growth) parks in the governed
+    /// [`RegionDepot`] under its own bound and only then releases `res`, so
+    /// its bytes are never uncharged and the next query's scratch checkout
+    /// reuses its faulted pages instead of allocating fresh ones.
     pub(crate) fn checkin(&self, buf: Vec<u64>, res: TrackedReservation) {
-        if let Some(buf) = self.try_retain(buf, res) {
+        if let Err((buf, res)) = self.try_retain(buf, res) {
             self.region.put_initialized_u64_vec(buf);
+            drop(res);
         }
     }
 
-    /// Retains `buf` with `res` in this depot, or releases `res` and hands
-    /// `buf` back when the depot cannot hold it.
-    fn try_retain(&self, buf: Vec<u64>, mut res: TrackedReservation) -> Option<Vec<u64>> {
+    /// Retains `buf` with `res` in this depot, or hands both back when the
+    /// depot cannot hold it.
+    fn try_retain(
+        &self,
+        buf: Vec<u64>,
+        mut res: TrackedReservation,
+    ) -> Result<(), (Vec<u64>, TrackedReservation)> {
         let cap = buf.capacity();
         if !(INITIAL_CHUNK_WORDS..=SLAB_DEPOT_MAX_SLAB_WORDS).contains(&cap) {
-            return Some(buf);
+            return Err((buf, res));
         }
         let cap_bytes = cap.saturating_mul(size_of::<u64>());
         if res.reserved() != cap_bytes && res.sync_exact(cap_bytes).is_err() {
-            return Some(buf);
+            return Err((buf, res));
         }
         let Ok(mut inner) = self.inner.lock() else {
-            return Some(buf);
+            return Err((buf, res));
         };
         if inner.total_bytes.saturating_add(cap_bytes) > SLAB_DEPOT_MAX_BYTES {
-            return Some(buf);
+            return Err((buf, res));
         }
         if inner.slabs.len() == inner.slabs.capacity() {
             let add = inner.slabs.len().max(4);
@@ -217,7 +231,8 @@ impl SlabDepot {
                 if let Some(dir_res) = inner.dir_res.as_mut() {
                     let _ = dir_res.sync_exact(actual_dir_bytes);
                 }
-                return Some(buf);
+                drop(inner);
+                return Err((buf, res));
             }
             let actual_dir_bytes = inner
                 .slabs
@@ -234,38 +249,38 @@ impl SlabDepot {
                     .capacity()
                     .saturating_mul(size_of::<SlabEntry>());
                 let _ = dir_res.sync_exact(shrunk_bytes);
-                return Some(buf);
+                drop(inner);
+                return Err((buf, res));
             }
         }
         inner.total_bytes = inner.total_bytes.saturating_add(cap_bytes);
         inner.slabs.push(SlabEntry { buf, res });
-        None
+        Ok(())
     }
 }
 
-/// Releases the depot's reservations and parks its slabs in the process
-/// region depot with their initialized length intact, so the next query's
-/// scratch checkout reuses faulted pages without zero-filling them.
+/// Parks the depot's slabs in the governed region depot with their
+/// initialized length intact, then releases their reservations, so the next
+/// query's scratch checkout reuses faulted pages without zero-filling them.
 impl Drop for SlabDepot {
-    /// Releases the directory and per-slab reservations, then parks the slabs
-    /// in the process region depot; a poisoned depot lock skips all of it.
+    /// Parks the slabs in the governed region depot, then releases the
+    /// per-slab and directory reservations; a poisoned depot lock skips all
+    /// of it.
     fn drop(&mut self) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
-        inner.dir_res.take();
-        if !inner.slabs.is_empty() {
-            let parked: Vec<Vec<u64>> = inner
-                .slabs
-                .drain(..)
-                .map(|entry| {
-                    drop(entry.res);
-                    entry.buf
-                })
-                .collect();
-            drop(inner);
-            self.region.put_initialized_u64s(parked);
+        let (bufs, reservations): (Vec<_>, Vec<_>) = inner
+            .slabs
+            .drain(..)
+            .map(|entry| (entry.buf, entry.res))
+            .unzip();
+        let dir_res = inner.dir_res.take();
+        drop(inner);
+        if !bufs.is_empty() {
+            self.region.put_initialized_u64s(bufs);
         }
+        drop((reservations, dir_res));
     }
 }
 
@@ -302,7 +317,8 @@ pub(crate) struct BlockStore {
     parts: Vec<PartSlabs>,
     chunks: Vec<BlockChunk>,
     shared_chunk: Option<u32>,
-    use_region_depot: bool,
+    /// Governed depot chunks are taken from and parked into, when region-backed.
+    region: Option<Arc<RegionDepot>>,
     reservation: TrackedReservation,
     total_records: usize,
     depot: Option<Arc<SlabDepot>>,
@@ -324,11 +340,11 @@ impl BlockStore {
         rec_words: usize,
         reservation: TrackedReservation,
     ) -> DataFusionResult<Self> {
-        Self::with_options(num_parts, rec_words, reservation, None, false)
+        Self::with_options(num_parts, rec_words, reservation, None, None)
     }
 
     /// Creates an empty [`BlockStore`] whose chunks are checked out from and
-    /// returned to the process-wide [`oracle_region_depot`].
+    /// returned to the governed `region` (see [`RegionDepot::governing`]).
     ///
     /// # Errors
     ///
@@ -337,8 +353,9 @@ impl BlockStore {
         num_parts: usize,
         rec_words: usize,
         reservation: TrackedReservation,
+        region: Arc<RegionDepot>,
     ) -> DataFusionResult<Self> {
-        Self::with_options(num_parts, rec_words, reservation, None, true)
+        Self::with_options(num_parts, rec_words, reservation, None, Some(region))
     }
 
     /// Creates an empty [`BlockStore`] optionally backed by a query-scoped
@@ -353,7 +370,7 @@ impl BlockStore {
         reservation: TrackedReservation,
         depot: Option<Arc<SlabDepot>>,
     ) -> DataFusionResult<Self> {
-        Self::with_options(num_parts, rec_words, reservation, depot, false)
+        Self::with_options(num_parts, rec_words, reservation, depot, None)
     }
 
     fn with_options(
@@ -361,7 +378,7 @@ impl BlockStore {
         rec_words: usize,
         reservation: TrackedReservation,
         depot: Option<Arc<SlabDepot>>,
-        use_region_depot: bool,
+        region: Option<Arc<RegionDepot>>,
     ) -> DataFusionResult<Self> {
         if num_parts == 0 || rec_words == 0 {
             return Err(DataFusionError::Plan(format!(
@@ -374,7 +391,7 @@ impl BlockStore {
             parts: Vec::new(),
             chunks: Vec::new(),
             shared_chunk: None,
-            use_region_depot,
+            region,
             reservation,
             total_records: 0,
             depot,
@@ -436,8 +453,8 @@ impl BlockStore {
     /// `desired_words` (backing off by halves under tight memory pools).
     ///
     /// A charged slab retained by `self.depot` is reused first. Otherwise
-    /// the chunk comes through the depot's process [`RegionDepot`] (or
-    /// [`oracle_region_depot`] for region-backed stores), so a warm query
+    /// the chunk comes through the depot's governed [`RegionDepot`] (or this
+    /// store's own region when region-backed), so a warm query
     /// reuses the faulted slabs an earlier query parked instead of
     /// allocating fresh pages; only a region miss allocates. When the pool
     /// refuses the page-rounded region size even at `min_words`, the chunk
@@ -463,10 +480,8 @@ impl BlockStore {
             return Ok(self.chunks.len() - 1);
         }
         let region = match self.depot.as_ref() {
-            Some(depot) => Some(depot.region),
-            None => self
-                .use_region_depot
-                .then(crate::oracle::memory::oracle_region_depot),
+            Some(depot) => Some(&*depot.region),
+            None => self.region.as_deref(),
         };
 
         let mut chunk_res = self.reservation.new_empty();
@@ -767,13 +782,16 @@ impl Drop for BlockStore {
             for chunk in self.chunks.drain(..) {
                 depot.checkin(chunk.buf, chunk.res);
             }
-        } else if self.use_region_depot && !self.chunks.is_empty() {
-            crate::oracle::memory::oracle_region_depot().put_vecs(self.chunks.drain(..).map(
-                |chunk| {
-                    drop(chunk.res);
-                    chunk.buf
-                },
-            ));
+        } else if let Some(region) = self.region.as_ref()
+            && !self.chunks.is_empty()
+        {
+            let (bufs, reservations): (Vec<_>, Vec<_>) = self
+                .chunks
+                .drain(..)
+                .map(|chunk| (chunk.buf, chunk.res))
+                .unzip();
+            region.put_vecs(bufs);
+            drop(reservations);
         }
     }
 }
@@ -817,7 +835,7 @@ impl PartitionInput for BlockStore {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
@@ -867,7 +885,7 @@ mod tests {
     #[test]
     fn slab_depot_transfers_reservations_and_releases_to_zero() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 << 10));
-        let depot = SlabDepot::new();
+        let depot = SlabDepot::new(&pool);
         let store1 = BlockStore::with_depot(
             2,
             4,
@@ -941,13 +959,12 @@ mod tests {
     /// checkout leaves nothing charged.
     #[test]
     fn scratch_checkout_reuses_dirty_initialized_length_across_layouts() {
-        static REGION: OnceLock<RegionDepot> = OnceLock::new();
-        let region = REGION.get_or_init(|| RegionDepot::with_max_bytes(64 << 20));
+        let region = Arc::new(RegionDepot::with_max_bytes(64 << 20));
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
         let exact = |buf: &Vec<u64>, res: &TrackedReservation| {
             assert_eq!(res.reserved(), buf.capacity() * size_of::<u64>());
         };
-        let depot = SlabDepot::parking_in(region);
+        let depot = SlabDepot::parking_in(Arc::clone(&region));
         let (mut wide, res) = depot.checkout_scratch(16_384, "wide", &pool).expect("wide");
         exact(&wide, &res);
         assert!(wide.len() >= 16_384);
@@ -955,7 +972,7 @@ mod tests {
         let wide_len = wide.len();
         depot.checkin(wide, res);
         let (narrow, res) = depot
-            .checkout_scratch(12_000, "narrow", &pool)
+            .checkout_scratch(16_000, "narrow", &pool)
             .expect("narrow");
         exact(&narrow, &res);
         assert_eq!(
@@ -971,7 +988,7 @@ mod tests {
         drop(depot);
         assert_eq!(pool.reserved(), 0);
 
-        let next_query = SlabDepot::parking_in(region);
+        let next_query = SlabDepot::parking_in(Arc::clone(&region));
         let (warm, res) = next_query
             .checkout_scratch(16_384, "warm", &pool)
             .expect("warm");
@@ -990,7 +1007,8 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
 
         let tiny: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 10));
-        let refused = SlabDepot::parking_in(region).checkout_scratch(16_384, "refused", &tiny);
+        let refused =
+            SlabDepot::parking_in(Arc::clone(&region)).checkout_scratch(16_384, "refused", &tiny);
         assert!(matches!(
             refused,
             Err(DataFusionError::ResourcesExhausted(_))
@@ -998,17 +1016,77 @@ mod tests {
         assert_eq!(tiny.reserved(), 0);
     }
 
+    /// Worker scratch never adopts a slab above its class-rounded request:
+    /// with a 3x-oversized slab parked in the query depot and another in the
+    /// process depot, two workers under a grant fitting exactly two classes
+    /// admit the same bytes as from cold depots, and both oversized slabs
+    /// stay parked and retrievable afterwards.
+    #[test]
+    fn scratch_checkout_admits_cold_and_oversized_warm_workers_identically() {
+        let region = Arc::new(RegionDepot::with_max_bytes(64 << 20));
+        let words = 3 * INITIAL_CHUNK_WORDS / 2;
+        let class = RegionDepot::pooled_vec_capacity_bytes::<u64>(words);
+        let wide = 3 * class / size_of::<u64>();
+        let admit = |depot: &SlabDepot, grant: usize| {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(grant));
+            let a = depot.checkout_scratch(words, "a", &pool).expect("first");
+            let b = depot.checkout_scratch(words, "b", &pool).expect("second");
+            let third = depot.checkout_scratch(words, "c", &pool);
+            assert!(matches!(third, Err(DataFusionError::ResourcesExhausted(_))));
+            let caps = (a.0.capacity(), b.0.capacity(), pool.reserved());
+            drop((a, b));
+            assert_eq!(pool.reserved(), 0);
+            caps
+        };
+        let cold = admit(&SlabDepot::parking_in(Arc::clone(&region)), 2 * class);
+        assert_eq!(cold, (class / 8, class / 8, 2 * class));
+
+        let parker: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let warm = SlabDepot::parking_in(Arc::clone(&region));
+        let (local, local_res) = warm
+            .checkout_scratch(wide, "local", &parker)
+            .expect("local");
+        let (parked, parked_res) = warm
+            .checkout_scratch(wide, "parked", &parker)
+            .expect("park");
+        warm.checkin(local, local_res);
+        drop(parked_res);
+        region.put_initialized_u64_vec(parked);
+        assert_eq!(
+            admit(&warm, 2 * class),
+            cold,
+            "oversized warm slabs are refused"
+        );
+        let (back, res) = warm
+            .checkout_scratch(wide, "back", &parker)
+            .expect("local back");
+        assert_eq!(
+            back.capacity(),
+            wide,
+            "local oversized slab stays retrievable"
+        );
+        let region_back = region
+            .try_take_initialized_u64_bounded(wide, wide * 8)
+            .expect("region");
+        assert_eq!(
+            region_back.capacity(),
+            wide,
+            "parked oversized slab stays retrievable"
+        );
+        drop((back, res, warm, region_back));
+        assert_eq!(parker.reserved(), 0);
+    }
+
     /// Slabs the query depot cannot retain release their charge and park
     /// dirty in a bounded process depot: parking past the bound evicts the
     /// oldest slab, and the next query's checkout reuses the newest one dirty.
     #[test]
     fn unretained_checkin_parks_bounded_and_serves_next_query_dirty() {
-        static REGION: OnceLock<RegionDepot> = OnceLock::new();
         let words = INITIAL_CHUNK_WORDS / 4;
         let bound = words * size_of::<u64>() * 3 / 2;
-        let region = REGION.get_or_init(|| RegionDepot::with_max_bytes(bound));
+        let region = Arc::new(RegionDepot::with_max_bytes(bound));
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let depot = SlabDepot::parking_in(region);
+        let depot = SlabDepot::parking_in(Arc::clone(&region));
         let (mut older, older_res) = depot
             .checkout_scratch(words, "older", &pool)
             .expect("older");
@@ -1031,7 +1109,7 @@ mod tests {
         );
         drop(depot);
 
-        let next_query = SlabDepot::parking_in(region);
+        let next_query = SlabDepot::parking_in(Arc::clone(&region));
         let (warm, res) = next_query
             .checkout_scratch(words, "warm", &pool)
             .expect("warm");
@@ -1123,7 +1201,7 @@ mod tests {
     #[test]
     fn chunk_checkout_prefers_covering_slab_then_largest_charged() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
-        let depot = SlabDepot::new();
+        let depot = SlabDepot::new(&pool);
         for words in [9_000, 20_000, 40_000] {
             let mut res = TrackedReservation::new("slab", &pool);
             res.sync_exact(words * size_of::<u64>()).expect("charge");
@@ -1167,7 +1245,7 @@ mod tests {
     fn tight_pool_admits_exact_fit_flush_when_region_rounding_refuses() {
         let cap = 1 << 20;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
-        let depot = SlabDepot::new();
+        let depot = SlabDepot::new(&pool);
         let res = TrackedReservation::new("bs_exact", &pool);
         let mut store = BlockStore::with_depot(1, 4, res, Some(Arc::clone(&depot))).expect("store");
         let mut hog = TrackedReservation::new("hog", &pool);
@@ -1195,12 +1273,11 @@ mod tests {
     /// charges its exact capacity, and leaks no reservation.
     #[test]
     fn warm_store_reuses_region_parked_chunk_on_depot_miss() {
-        static REGION: OnceLock<RegionDepot> = OnceLock::new();
-        let region = REGION.get_or_init(|| RegionDepot::with_max_bytes(64 << 20));
+        let region = Arc::new(RegionDepot::with_max_bytes(64 << 20));
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
         let block: Vec<u64> = (0..16_000).collect();
         let flush = |label: &str| {
-            let depot = SlabDepot::parking_in(region);
+            let depot = SlabDepot::parking_in(Arc::clone(&region));
             let res = TrackedReservation::new(label, &pool);
             let mut store = BlockStore::with_depot(4, 4, res, Some(depot)).expect("store");
             store.flush_block(1, &block, 4_000).expect("flush");

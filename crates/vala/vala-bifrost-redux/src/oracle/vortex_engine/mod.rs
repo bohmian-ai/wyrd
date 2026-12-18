@@ -98,6 +98,7 @@ use self::top_k::TopKSpec;
 use self::unordered_limit::{PilotContext, run_unordered_limit_pilot};
 use self::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 use super::fused::memory::FusedReservation;
+use super::vortex_scan::prepared_lanes::df_vortex_err;
 use crate::oracle::hash_partition::{PartitionPlan, T1_DEFAULT_BYTES};
 use crate::oracle::profile::{
     BYTES_READ_METRIC, DICT_SLICES_MATERIALIZED_METRIC, FILES_OPENED_METRIC,
@@ -907,11 +908,6 @@ fn is_streamable_packed_int_col(arr: &vortex::array::ArrayRef) -> bool {
     cur.as_opt::<BitPacked>().is_some() || cur.as_opt::<FoR>().is_some()
 }
 
-/// Converts a Vortex error into a [`DataFusionError::External`].
-fn vx_err(err: vortex::error::VortexError) -> DataFusionError {
-    DataFusionError::External(Box::new(err))
-}
-
 /// Converts a native Vortex `Dict` leaf into [`vector::VortexColumn::Dict`]
 /// when its values are primitive or utf8/binary.
 ///
@@ -939,9 +935,9 @@ fn try_build_dict_column_native(
     let raw_codes = dict.codes();
     let codes_validity = raw_codes
         .validity()
-        .map_err(vx_err)?
+        .map_err(df_vortex_err)?
         .execute_mask(raw_codes.len(), ctx)
-        .map_err(vx_err)?;
+        .map_err(df_vortex_err)?;
     let codes = if is_streamable_packed_int_col(raw_codes) {
         vector::DictCodes::Packed(raw_codes.clone())
     } else if let Some(ree) = raw_codes.as_opt::<RunEnd>()
@@ -952,12 +948,12 @@ fn try_build_dict_column_native(
                 .ends()
                 .clone()
                 .execute::<PrimitiveArray>(ctx)
-                .map_err(vx_err)?,
+                .map_err(df_vortex_err)?,
             values: ree
                 .values()
                 .clone()
                 .execute::<PrimitiveArray>(ctx)
-                .map_err(vx_err)?,
+                .map_err(df_vortex_err)?,
             ree_offset: ree.offset(),
             source: raw_codes.clone(),
         }
@@ -966,7 +962,7 @@ fn try_build_dict_column_native(
             raw_codes
                 .clone()
                 .execute::<PrimitiveArray>(ctx)
-                .map_err(vx_err)?,
+                .map_err(df_vortex_err)?,
         )
     };
     Ok(Some(vector::VortexColumn::Dict {
@@ -1027,18 +1023,18 @@ fn try_build_native_column_without_lane(
             .ends()
             .clone()
             .execute::<PrimitiveArray>(ctx)
-            .map_err(vx_err)?;
+            .map_err(df_vortex_err)?;
         let values = ree
             .values()
             .clone()
             .execute::<PrimitiveArray>(ctx)
-            .map_err(vx_err)?;
+            .map_err(df_vortex_err)?;
         let values_validity = values
             .as_ref()
             .validity()
-            .map_err(vx_err)?
+            .map_err(df_vortex_err)?
             .execute_mask(values.len(), ctx)
-            .map_err(vx_err)?;
+            .map_err(df_vortex_err)?;
         return Ok(Some(vector::VortexColumn::RunEnd {
             ends,
             values,
@@ -1052,9 +1048,9 @@ fn try_build_native_column_without_lane(
     if is_streamable_packed_int_col(&storage) {
         let validity = storage
             .validity()
-            .map_err(vx_err)?
+            .map_err(df_vortex_err)?
             .execute_mask(storage.len(), ctx)
-            .map_err(vx_err)?;
+            .map_err(df_vortex_err)?;
         return Ok(Some(vector::VortexColumn::PackedPrimitive {
             array: storage,
             validity,
@@ -1123,7 +1119,7 @@ fn decode_column_with_prepared_lane(
             } else {
                 let sliced_storage = storage
                     .slice(unwrapped_off..(unwrapped_off + len))
-                    .map_err(vx_err)?;
+                    .map_err(df_vortex_err)?;
                 let sliced_parent = parent_mask.slice(struct_win_start..(struct_win_start + len));
                 (sliced_storage, 0..len, Some(sliced_parent))
             }
@@ -1137,17 +1133,19 @@ fn decode_column_with_prepared_lane(
         owned_parent.as_ref(),
         ctx,
     )
-    .map_err(vx_err)?;
-    let decoded = lane.decode_window(win_range, ctx).map_err(vx_err)?;
+    .map_err(df_vortex_err)?;
+    let decoded = lane.decode_window(win_range, ctx).map_err(df_vortex_err)?;
 
     if decoded.dtype().is_primitive() {
-        let prim = decoded.execute::<PrimitiveArray>(ctx).map_err(vx_err)?;
+        let prim = decoded
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(df_vortex_err)?;
         let validity = prim
             .as_ref()
             .validity()
-            .map_err(vx_err)?
+            .map_err(df_vortex_err)?
             .execute_mask(prim.len(), ctx)
-            .map_err(vx_err)?;
+            .map_err(df_vortex_err)?;
         return Ok(vector::VortexColumn::Primitive {
             array: prim,
             validity,
@@ -1156,7 +1154,7 @@ fn decode_column_with_prepared_lane(
         });
     }
     Ok(vector::VortexColumn::ArrowFallback {
-        array: decoded.execute_arrow(None, ctx).map_err(vx_err)?,
+        array: decoded.execute_arrow(None, ctx).map_err(df_vortex_err)?,
         offset: 0,
         len,
     })
@@ -1181,7 +1179,7 @@ fn peel_struct_leaf_with_prepared_lanes(
     use vortex::array::arrays::struct_::StructArrayExt as _;
 
     let (base_off, base_len) = (base_range.start, base_range.len());
-    let struct_arr = leaf.execute::<StructArray>(ctx).map_err(vx_err)?;
+    let struct_arr = leaf.execute::<StructArray>(ctx).map_err(df_vortex_err)?;
     if needed_cols.is_empty() {
         segments.push(vector::DecodedSegment {
             len: base_len,
@@ -1192,9 +1190,9 @@ fn peel_struct_leaf_with_prepared_lanes(
     let struct_mask = struct_arr
         .as_ref()
         .validity()
-        .map_err(vx_err)?
+        .map_err(df_vortex_err)?
         .execute_mask(struct_arr.len(), ctx)
-        .map_err(vx_err)?;
+        .map_err(df_vortex_err)?;
     let parent_mask = (!struct_mask.all_true()).then_some(struct_mask);
 
     let mut col_runs: Vec<Vec<(vortex::array::ArrayRef, usize, usize, usize)>> =

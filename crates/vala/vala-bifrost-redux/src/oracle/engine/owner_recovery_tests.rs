@@ -362,6 +362,15 @@ fn skips_useless_same_depth_reread_when_cap_cannot_grow() {
     assert_eq!(pool.reserved(), 0);
 }
 
+/// Reusing one owner region across three partitions (20, 500, then 50 keys)
+/// regrows it only for the larger partition, reuses it for the smaller one by
+/// clearing the dirty table prefix (one contiguous clear for these two-word
+/// records) instead of reinitializing the table, emits exactly each
+/// partition's keys and counts, and releases the pool.
+///
+/// # Panics
+///
+/// Panics if fixture setup fails or an assertion does not hold.
 #[test]
 fn fold_one_round_with_recovery_reusing_avoids_reinit_and_grows() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
@@ -382,8 +391,9 @@ fn fold_one_round_with_recovery_reusing_avoids_reinit_and_grows() {
     input.push_block(0, (0..20_u64).flat_map(|k| [k, 1]).collect());
     input.push_block(1, (100..600_u64).flat_map(|k| [k, 2]).collect());
     input.push_block(2, (1_000..1_050_u64).flat_map(|k| [k, 3]).collect());
-    let (mut reusable, mut collected, mut counts) = (None, Vec::new(), Vec::new());
+    let (mut reusable, mut emitted, mut counts) = (None, Vec::new(), Vec::new());
     for p in 0..3_u32 {
+        let mut part = BTreeMap::new();
         fold_one_round_with_recovery_reusing(
             "reuse_runs",
             &plan,
@@ -392,21 +402,29 @@ fn fold_one_round_with_recovery_reusing_avoids_reinit_and_grows() {
             (&pool, &CancellationToken::new()),
             &mut reusable,
             |words| {
-                collected.extend(decode_runs_u64(words, 2));
+                for (k, c) in runs_map(words) {
+                    assert!(part.insert(k, c).is_none(), "partition {p} re-emits {k}");
+                }
                 Ok(())
             },
         )
         .expect("reuse fold");
+        emitted.push(part);
         counts.push(reusable.as_ref().expect("reusable").init_counts());
     }
+    let want = |keys: std::ops::Range<u64>, c| keys.map(|k| (k, c)).collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        emitted,
+        [want(0..20, 1), want(100..600, 2), want(1_000..1_050, 3)]
+    );
     // The larger partition 1 regrows the region; the smaller partition 2
-    // reuses it, clearing dirty sentinels without zeroing fresh table words.
+    // reuses it, clearing only its dirty prefix without zeroing fresh words.
     assert!(counts[1].reopen_grows > counts[0].reopen_grows);
     assert_eq!(counts[2].reopen_grows, counts[1].reopen_grows);
     assert_eq!(counts[2].table_inits, counts[1].table_inits);
-    assert!(counts[2].sentinel_clears > counts[1].sentinel_clears);
+    assert!(counts[2].dirty_clears > counts[1].dirty_clears);
     let cap_after_p1 = reusable.as_ref().expect("reusable").reserved_bytes();
-    assert!(cap_after_p1 > 0 && collected.len() == 570);
+    assert!(cap_after_p1 > 0);
     drop(reusable);
     assert_eq!(pool.reserved(), 0);
 }

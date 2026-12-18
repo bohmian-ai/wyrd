@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow::array::{Array as _, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -7,10 +6,8 @@ use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use vortex::array::arrays::{DictArray, PrimitiveArray, StructArray as VortexStructArray};
 use vortex::array::validity::Validity;
 use vortex::array::{IntoArray as _, VortexSessionExecute as _};
-use vortex::buffer::Buffer;
 use vortex::dtype::{DType, FieldNames, Nullability};
-use vortex::file::WriteOptionsSessionExt as _;
-use vortex::session::VortexSession;
+use vortex::{buffer::Buffer, file::WriteOptionsSessionExt as _, session::VortexSession};
 
 use super::ingest::EngineIngestWorker;
 use super::merge::execute_engine_merge;
@@ -993,7 +990,12 @@ async fn assert_topk_in_flight_cancel_settles(
 }
 
 /// Asserts that live boundary OOM under fused Top-K occurs after `>= 2`
-/// workers overlap in I/O and settles active reads and memory reservations to 0.
+/// workers overlap in I/O (the tight budget is both parked workers' footprint,
+/// so both open and the next charge fails) and settles reads and reservations.
+///
+/// # Panics
+///
+/// Panics if the OOM, the overlap, or the settlement assertion fails.
 async fn assert_topk_live_boundary_oom_settles(
     raw_store: &Arc<dyn object_store::ObjectStore>,
     oom_exec_template: &FusedDistinctRidersExec,
@@ -1004,9 +1006,10 @@ async fn assert_topk_live_boundary_oom_settles(
     use datafusion::physical_plan::{ExecutionPlan, collect};
     use datafusion::prelude::{SessionConfig, SessionContext};
     use object_store::ObjectStore;
+    use tokio::sync::{Notify, watch};
     use url::Url;
 
-    use crate::oracle::fused::test_support::{ControlledObjectStore, PeakTrackingPool};
+    use crate::oracle::fused::test_support::{self as support, ControlledObjectStore};
 
     let run_topk = |store: Arc<dyn ObjectStore>, pool: Arc<dyn MemoryPool>| {
         let exec: Arc<dyn ExecutionPlan> = Arc::new(oom_exec_template.with_top_k_cloned(Some(tk)));
@@ -1024,25 +1027,27 @@ async fn assert_topk_live_boundary_oom_settles(
         }
     };
 
-    let baseline_tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        64 * 1024 * 1024,
-    ))));
-    let baseline_pool: Arc<dyn MemoryPool> = baseline_tracker.clone();
-    let ok_batches = run_topk(Arc::clone(raw_store), Arc::clone(&baseline_pool))
-        .await
-        .expect("baseline top-k run");
+    let parked = Arc::new(Notify::new());
+    let (release, release_rx) = watch::channel(false);
+    let open_store = ControlledObjectStore::with_overlap_barrier(Arc::clone(raw_store), 2)
+        .with_park_gate(2, Arc::clone(&parked), release_rx);
+    let baseline_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let mut baseline = tokio::spawn(run_topk(Arc::new(open_store), Arc::clone(&baseline_pool)));
+    support::await_parked(&parked, &mut baseline, &release).await;
+    let open_bytes = baseline_pool.reserved();
+    release.send(true).expect("release parked reads");
+    let ok_batches = baseline.await.expect("join").expect("baseline top-k run");
     assert_eq!(ok_batches[0].num_rows(), 10);
     assert_eq!(baseline_pool.reserved(), 0);
-    let peak = baseline_tracker.peak_reserved();
-    assert!(peak > 1024);
+    assert!(open_bytes > 0);
 
     let oom_controlled = Arc::new(ControlledObjectStore::with_overlap_barrier(
         Arc::clone(raw_store),
         2,
     ));
-    let oom_tracker = Arc::new(PeakTrackingPool::new(Arc::new(GreedyMemoryPool::new(
-        (peak / 4).max(4096),
-    ))));
+    let oom_tracker = Arc::new(support::PeakTrackingPool::new(Arc::new(
+        GreedyMemoryPool::new(open_bytes),
+    )));
     let tight_pool: Arc<dyn MemoryPool> = oom_tracker.clone();
     let err = run_topk(
         Arc::clone(&oom_controlled) as Arc<dyn ObjectStore>,
@@ -1698,6 +1703,7 @@ async fn composite_grouped_distinct_materializes_only_winners() {
 }
 
 include!("tests/projection_and_domains.rs");
+mod compact_identity;
 mod composite_distinct_contracts;
 mod owner_reuse_and_riders;
 mod wave2_contracts;

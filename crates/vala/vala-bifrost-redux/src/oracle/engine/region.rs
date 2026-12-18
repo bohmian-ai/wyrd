@@ -61,6 +61,11 @@ pub(crate) const DENSE_MARKER_BYTES: usize = 8;
 /// Minimum remaining table bytes (`1 MiB`) required for dense round-1 layout.
 pub(crate) const DENSE_TABLE_FLOOR: usize = 1 << 20;
 
+/// Widest record, in words, whose dirty table prefix is zeroed contiguously:
+/// up to two 64-byte cache lines per record a sentinel walk skips too few
+/// lines to beat a bulk store that never reads them.
+const CONTIGUOUS_CLEAR_MAX_WORDS: usize = 16;
+
 /// Minimum round-2 region size (`4 KiB`).
 pub(crate) const ROUND2_MIN_BYTES: usize = 4096;
 
@@ -1193,8 +1198,8 @@ pub(crate) struct RegionInitCounts {
     /// Zero-initializations of fresh body words (`marker`, `dense`, `table`,
     /// `round2`) other than count Top-K candidate scratch.
     pub(crate) table_inits: usize,
-    /// Sentinel clears of a dirty `table` prefix left by an earlier table.
-    pub(crate) sentinel_clears: usize,
+    /// Clears of a dirty `table` prefix left by an earlier table.
+    pub(crate) dirty_clears: usize,
     /// Zero-initializations of fresh count Top-K candidate scratch words
     /// after a table.
     pub(crate) scratch_inits: usize,
@@ -1327,29 +1332,38 @@ impl OwnerRegion {
         self.init_counts
     }
 
-    /// Clears only the occupancy sentinel of every `desc`-sized `table` slot
-    /// whose sentinel word lies inside the dirty prefix `table[..dirty_words]`.
+    /// Clears the dirty prefix `table[..dirty_words]` an earlier table left so
+    /// every `desc`-sized slot inside it reads vacant.
     ///
-    /// Sound only for tables whose inserts overwrite the whole record and whose
-    /// readers skip vacant slots by sentinel alone. The stale non-sentinel words
-    /// left behind stay inside the caller's dirty high-water mark, so a later
-    /// layout that requires zeroed slots still clears them in full. Dirty words
-    /// are always initialized, so this never initializes storage.
-    pub(crate) fn clear_table_sentinels(&mut self, desc: &RecordDesc, dirty_words: usize) {
+    /// Records of at most [`CONTIGUOUS_CLEAR_MAX_WORDS`] words put a sentinel
+    /// on every cache line or every other one, so a strided sentinel walk would
+    /// read and write nearly every line anyway; those prefixes are zeroed
+    /// contiguously, which a bulk store does without reading the lines. Wider
+    /// records clear only each slot's sentinel word, leaving whole cache lines
+    /// untouched. That is sound only for tables whose inserts overwrite the
+    /// whole record and whose readers skip vacant slots by sentinel alone; the
+    /// stale non-sentinel words left behind stay inside the caller's dirty
+    /// high-water mark, so a later layout that requires zeroed slots still
+    /// clears them in full. Dirty words are always initialized, so this never
+    /// initializes storage.
+    pub(crate) fn clear_dirty_table(&mut self, desc: &RecordDesc, dirty_words: usize) {
         if dirty_words == 0 {
             return;
         }
         #[cfg(test)]
         {
-            self.init_counts.sentinel_clears += 1;
+            self.init_counts.dirty_clears += 1;
         }
         let off = self.layout.table_body_offset();
         let end = (off + dirty_words.min(self.layout.table_words)).min(self.words.len());
-        let dirty = self.words.get_mut(off..end);
-        if let Some(tail) = dirty.and_then(|t| t.get_mut(desc.sentinel()..)) {
-            tail.iter_mut()
-                .step_by(desc.words().max(1))
-                .for_each(|w| *w = 0);
+        let Some(dirty) = self.words.get_mut(off..end) else {
+            return;
+        };
+        let stride = desc.words().max(1);
+        if stride <= CONTIGUOUS_CLEAR_MAX_WORDS {
+            dirty.fill(0);
+        } else if let Some(tail) = dirty.get_mut(desc.sentinel()..) {
+            tail.iter_mut().step_by(stride).for_each(|w| *w = 0);
         }
     }
 
@@ -2242,6 +2256,14 @@ mod execution_sizing_tests {
         assert_eq!(pool.reserved(), 0);
     }
 
+    /// A reopened region keeps its initialized words and marks exactly the 1,024
+    /// written table words dirty; folding a 40-key and then a 20,000-key partition
+    /// through it returns only each partition's keys with exact counts (no stale
+    /// keys), grows its capacity and charge, and releases the pool.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture setup fails or an assertion does not hold.
     #[test]
     fn reused_region_clears_exact_dirty_prefix_and_grows_without_stale_keys() {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
@@ -2292,7 +2314,7 @@ mod execution_sizing_tests {
         let grown = reusable.as_ref().expect("reused");
         assert!(grown.words.capacity() * 8 > cap_before && grown.reserved_bytes() > 32 << 10);
         let c = grown.init_counts();
-        assert!(c.sentinel_clears > 0 && c.reopen_grows > 0, "{c:?}");
+        assert!(c.dirty_clears > 0 && c.reopen_grows > 0, "{c:?}");
         drop(reusable);
         assert_eq!(pool.reserved(), 0);
     }

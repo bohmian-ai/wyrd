@@ -225,7 +225,7 @@ fn try_pass1_prepared_signed<T: FastLanesChunkUnpack + SignedTileInt>(
         let end = (row + FL_CHUNK_SIZE).min(len);
         let tile = prepared
             .decode_tile(row..end, scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(df_vortex_err)?;
         if let Some(d) = diag {
             d.pass1_prepared_tiles.add(1);
         }
@@ -315,7 +315,7 @@ fn try_pass1_prepared_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
         let end = (row + FL_CHUNK_SIZE).min(len);
         let tile = prepared
             .decode_tile(row..end, scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            .map_err(df_vortex_err)?;
         if let Some(d) = diag {
             d.pass1_prepared_tiles.add(1);
         }

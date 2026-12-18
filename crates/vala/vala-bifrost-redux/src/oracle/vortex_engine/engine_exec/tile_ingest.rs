@@ -20,16 +20,13 @@ use datafusion::common::DataFusionError;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::memory_pool::MemoryPool;
 use num_traits::ToPrimitive as _;
-use vortex::array::ExecutionCtx;
-use vortex::array::arrays::PrimitiveArray;
-use vortex::dtype::PType;
+use vortex::array::{ExecutionCtx, arrays::PrimitiveArray};
 use vortex::encodings::fastlanes::TileValidity;
-use vortex::mask::Mask;
-use vortex::scalar::Scalar;
+use vortex::{dtype::PType, mask::Mask, scalar::Scalar};
 
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::key::CodeRepresentative;
-use crate::oracle::engine::t1::T1;
+use crate::oracle::engine::t1::T1Writer;
 use crate::oracle::engine::{
     MINCODE_NONE, RecordDesc, SlotKind, float4_pl, float8_pl, record_valid, set_record_valid,
 };
@@ -48,6 +45,7 @@ use crate::oracle::vortex_scan::prepared_lanes::{
 };
 
 use super::EngineAggPlan;
+use super::ingest::recycle_vec;
 
 /// Dispatches once on a [`PreparedPrimitiveTile`] and calls
 /// `$f(values[..$len], validity, to_u64, $args..)`, `to_u64` widening the native
@@ -201,11 +199,16 @@ pub(super) struct CarryKey {
 pub(super) struct TileIngestBuffers {
     pub(super) dict_cache: DictValuesCache,
     pub(super) text_reg: WorkerTextRegistry,
+    /// Admits every [`Self::text_reg`] mutation; declared after it so the
+    /// registry's backing frees before this charge releases.
+    pub(super) text_res: FusedReservation,
     pub(super) carry_rec: Vec<u64>,
     pub(super) carry_key: CarryKey,
     pub(super) carry_open: bool,
     pub(super) scratch_fixed: Vec<u128>,
     pub(super) scratch_valid: Vec<u8>,
+    /// Reused per-tile aggregate operations (empty between tiles).
+    pub(super) agg_ops: Vec<PreparedAggOp<'static>>,
     pub(super) hashes: usize,
     pub(super) fallback_rows: usize,
     /// Observed shape of the previous string-free tile: `true` when its mean
@@ -214,9 +217,11 @@ pub(super) struct TileIngestBuffers {
     pub(super) short_runs: bool,
 }
 
-/// Sink parameters for pushing completed carry records into `T1`.
+/// Tile-scoped [`T1Writer`] and block store receiving completed carry records.
 pub(super) struct TileSink<'a, 'b> {
-    pub(super) t1: &'a mut T1<'b>,
+    /// Writer folding this tile's carry records into the worker's `T1`.
+    pub(super) t1: T1Writer<'a, 'b>,
+    /// Block store receiving records `T1` spills while the tile folds.
     pub(super) store: &'a mut BlockStore,
 }
 
@@ -230,7 +235,7 @@ struct TileInputs<'a> {
 
 /// Hoisted per-tile validity view for `COUNT(col)`.
 #[derive(Clone, Copy)]
-enum PreparedColValidity<'a> {
+pub(super) enum PreparedColValidity<'a> {
     AllValid,
     AllNull,
     Mask(&'a [bool]),
@@ -274,7 +279,7 @@ impl<'a> From<TileValidity<'a>> for PreparedColValidity<'a> {
 
 /// Hoisted per-tile numeric primitive slice for `SUM`/`MIN`/`MAX`.
 #[derive(Clone, Copy)]
-enum PrimNumTile<'a> {
+pub(super) enum PrimNumTile<'a> {
     I8(&'a [i8], TileValidity<'a>),
     I16(&'a [i16], TileValidity<'a>),
     I32(&'a [i32], TileValidity<'a>),
@@ -297,7 +302,7 @@ enum PrimNumTile<'a> {
 
 /// Hoisted per-tile aggregate operation resolved once per 1,024-row tile.
 #[derive(Clone, Copy)]
-enum PreparedAggOp<'a> {
+pub(super) enum PreparedAggOp<'a> {
     CountStar {
         off: usize,
         slot_idx: usize,
@@ -501,34 +506,27 @@ pub(super) fn push_decoded_tile_fast(
         fixed: prepare_fixed_access(plan, tile_cols, tile_len, bufs, ctx)?,
         str_access: prepare_str_access(plan, tile_cols)?,
     };
-    let mut stack_ops = [DUMMY_AGG_OP; 8];
-    let mut heap_ops = if aggs.len() > stack_ops.len() {
-        vec![DUMMY_AGG_OP; aggs.len()]
-    } else {
-        Vec::new()
-    };
-    let agg_ops_buf = if aggs.len() <= stack_ops.len() {
-        &mut stack_ops[..aggs.len()]
-    } else {
-        &mut heap_ops[..aggs.len()]
-    };
-    prepare_agg_ops(plan, aggs, tile_cols, agg_ops_buf);
+    let mut agg_ops: Vec<PreparedAggOp<'_>> = std::mem::take(&mut bufs.agg_ops);
+    agg_ops.resize(aggs.len(), DUMMY_AGG_OP);
+    prepare_agg_ops(plan, aggs, tile_cols, &mut agg_ops);
     let inputs = TileInputs {
         plan,
         tile_cols,
-        agg_ops: agg_ops_buf,
+        agg_ops: &agg_ops,
         tile_len,
     };
-    if !matches!(keys.str_access, StrTileAccess::None) {
-        return push_general_tile_rows(&inputs, &keys, bufs, &mut sink);
-    }
-    if !bufs.short_runs {
-        return push_tile_runs(&inputs, &keys.fixed, bufs, &mut sink);
-    }
-    let pushed_before = bufs.hashes;
-    push_general_tile_rows(&inputs, &keys, bufs, &mut sink)?;
-    bufs.short_runs = (bufs.hashes - pushed_before) * 2 > tile_len;
-    Ok(())
+    let res = if !matches!(keys.str_access, StrTileAccess::None) {
+        push_general_tile_rows(&inputs, &keys, bufs, &mut sink)
+    } else if !bufs.short_runs {
+        push_tile_runs(&inputs, &keys.fixed, bufs, &mut sink)
+    } else {
+        let pushed_before = bufs.hashes;
+        let res = push_general_tile_rows(&inputs, &keys, bufs, &mut sink);
+        bufs.short_runs = (bufs.hashes - pushed_before) * 2 > tile_len;
+        res
+    };
+    bufs.agg_ops = recycle_vec(agg_ops);
+    res
 }
 
 /// Collapses consecutive equal fixed keys of a string-free tile into runs and
@@ -1470,7 +1468,9 @@ fn write_str_key_words(
             bufs.carry_rec[*kw] = fp[0];
             bufs.carry_rec[*kw + 1] = fp[1];
             bufs.carry_rec[*kw + 2] = 0;
-            bufs.carry_rec[rep_off] = bufs.text_reg.intern_raw_bytes(bytes)?;
+            bufs.carry_rec[rep_off] = bufs
+                .text_reg
+                .intern_raw_bytes_admitted(bytes, &mut bufs.text_res)?;
             set_record_valid(&plan.record, &mut bufs.carry_rec, rep_slot);
             *kw += 3;
             bufs.carry_key.str_fp = fp;

@@ -13,11 +13,12 @@ use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys, fp128_byte
 use crate::oracle::engine::owner::{fold_one_round_with_recovery_reusing, owned_result_records};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
 use crate::oracle::engine::t1::{T1, T1PhasePlan, T1Plan};
-use crate::oracle::engine::topk::{KeyComponent, KeyTieCmp, KeyWordOrder, check_cancel, compare_keys};
+use crate::oracle::engine::topk::{
+    KeyComponent, KeyTieCmp, KeyWordOrder, check_cancel, compare_keys,
+};
 use crate::oracle::engine::{
     MINCODE_NONE, MOVING_BIT, RecordDesc, SlotKind, record_valid, set_record_valid,
 };
-use crate::oracle::fused::distinct_exec::ingest::open_prepared_dict_lane_and_part;
 use crate::oracle::fused::distinct_exec::merge::CombinedBlockStores;
 use crate::oracle::fused::distinct_exec::plan::{
     TextPart, WorkerTextRegistry, with_resolved_rep_bytes,
@@ -25,6 +26,7 @@ use crate::oracle::fused::distinct_exec::plan::{
 use crate::oracle::memory::{PooledInitializedU64, TrackedReservation};
 use crate::oracle::vortex_scan::extract_front_coded_fingerprints;
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding;
+use crate::oracle::vortex_scan::prepared_lanes::dict::open_prepared_dict_lane_and_part;
 
 /// Maximum logical `GROUP BY` columns supported in one 64-bit `flags_word`.
 const MAX_ENGINE_PASS2_GROUP_COLS: usize = 64;
@@ -328,8 +330,9 @@ impl EnginePass2Layout {
         match secondary_order {
             SecondaryScalarOrder::Unspecified => true,
             SecondaryScalarOrder::Asc { nulls_first: false } => !self.scalar_is_bytes,
-            SecondaryScalarOrder::Asc { nulls_first: true }
-            | SecondaryScalarOrder::Desc { .. } => false,
+            SecondaryScalarOrder::Asc { nulls_first: true } | SecondaryScalarOrder::Desc { .. } => {
+                false
+            }
         }
     }
 
@@ -470,36 +473,119 @@ struct WorkerDictCacheEntry {
     _keep_alive: VortexArrayRef,
 }
 
+/// Worker dictionary-cache key: `(identity tag, values address, values length)`.
+type WorkerDictKey = (u8, usize, usize);
+
+/// Admits one more [`WorkerDictCacheEntry`] slot into `res` before `cache`
+/// can grow, charging the old and replacement tables together and then
+/// settling the actual replacement capacity.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when `res` refuses the
+/// replacement peak; `cache` is left unchanged.
+fn reserve_dict_cache_slot(
+    cache: &mut HashMap<WorkerDictKey, WorkerDictCacheEntry>,
+    res: &mut FusedReservation,
+) -> DataFusionResult<()> {
+    use crate::oracle::engine::{hashmap_backing_bytes, hashmap_next_backing_bytes};
+    let cap = cache.capacity();
+    if cache.len() < cap {
+        return Ok(());
+    }
+    let before = res.reserved();
+    res.try_grow_to(before.saturating_add(hashmap_next_backing_bytes::<
+        WorkerDictKey,
+        WorkerDictCacheEntry,
+    >(cap)))?;
+    cache.reserve(1);
+    let settled = before
+        .saturating_sub(hashmap_backing_bytes::<WorkerDictKey, WorkerDictCacheEntry>(cap))
+        .saturating_add(
+            hashmap_backing_bytes::<WorkerDictKey, WorkerDictCacheEntry>(cache.capacity()),
+        );
+    res.sync_exact(settled)
+}
+
 /// Decoded single string/binary key values for surviving rows of a span/batch.
 struct DecodedStrCol {
     fps: Vec<[u64; 2]>,
     reps: Vec<u64>,
 }
 
+impl DecodedStrCol {
+    /// Clears both columns and admits room for `rows` values into `res`
+    /// before growing, charging each replacement while its old backing is
+    /// still live. Capacity never shrinks, so the high-water charge persists
+    /// across smaller later spans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if `res` refuses the
+    /// growth; refused columns keep their previous capacity and charge.
+    fn try_reset(&mut self, rows: usize, res: &mut FusedReservation) -> DataFusionResult<()> {
+        self.fps.clear();
+        self.reps.clear();
+        res.reserve_list(&mut self.fps, rows)?;
+        res.reserve_list(&mut self.reps, rows)
+    }
+}
+
 /// Reusable worker-local buffers across spans to keep per-span allocations low.
+///
+/// Fields drop in declaration order, so every charged buffer is declared
+/// before the reservations: backing frees strictly before its charge
+/// releases, and the pool never reports bytes free that are still resident.
 struct EnginePass2WorkerState<'a> {
     cfg: &'a EnginePass2ScanShared,
     vortex_session: vortex::session::VortexSession,
     vx_ctx: ExecutionCtx,
     scratch: ScalarTileScratch,
     admitted_rows: Vec<u32>,
-    aux_reservation: FusedReservation,
     text_reg: WorkerTextRegistry,
-    text_res: FusedReservation,
-    dict_cache: HashMap<(u8, usize, usize), WorkerDictCacheEntry>,
+    dict_cache: HashMap<WorkerDictKey, WorkerDictCacheEntry>,
     rec_buf: Vec<u64>,
     fixed_cols: Vec<DecodedFixedCol>,
     str_col: DecodedStrCol,
+    /// Charges [`Self::scratch`], [`Self::admitted_rows`], and fixed-column
+    /// values; declared after them so it releases last.
+    aux_reservation: FusedReservation,
+    /// Charges `rec_buf`, the decoded-column directory, [`Self::str_col`],
+    /// and [`Self::dict_cache`] backing at their high-water capacity;
+    /// declared after them so it releases last.
+    scratch_res: FusedReservation,
+    /// Charges [`Self::text_reg`] arena bytes; declared after it so it
+    /// releases last.
+    text_res: FusedReservation,
 }
 
 impl<'a> EnginePass2WorkerState<'a> {
     /// Initializes worker state (`aux_reservation`, `text_res`, `text_reg`, and
-    /// reusable decoded-column staging vectors).
+    /// reusable decoded-column staging vectors), admitting the record buffer
+    /// and decoded-column directory into `scratch_res` before allocating them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when `worker_idx` exceeds `u32`
+    /// and [`DataFusionError::ResourcesExhausted`] when the pool refuses the
+    /// worker scratch.
     fn try_new(worker_idx: usize, cfg: &'a EnginePass2ScanShared) -> DataFusionResult<Self> {
         let worker_u32 = u32::try_from(worker_idx).map_err(|_| {
             DataFusionError::Execution("engine pass2 worker index exceeds u32".to_owned())
         })?;
-        let rw = cfg.layout.record_desc.words;
+        let rec_words = cfg.layout.record_desc.words.max(INLINE_RECORD_WORDS);
+        let mut scratch_res = FusedReservation::new(
+            format!("FusedTwoPassTopK::engine_scratch[{worker_idx}]"),
+            &cfg.pool,
+        );
+        scratch_res.sync_exact(
+            rec_words.saturating_mul(size_of::<u64>()).saturating_add(
+                cfg.layout
+                    .fixed_col_positions
+                    .len()
+                    .saturating_mul(size_of::<DecodedFixedCol>()),
+            ),
+        )?;
         let fixed_cols = cfg
             .layout
             .fixed_col_positions
@@ -514,32 +600,31 @@ impl<'a> EnginePass2WorkerState<'a> {
         Ok(Self {
             cfg,
             vortex_session: cfg.spec.vortex_source.vortex_session().clone(),
-            vx_ctx: cfg.spec.vortex_source.vortex_session().create_execution_ctx(),
+            vx_ctx: cfg
+                .spec
+                .vortex_source
+                .vortex_session()
+                .create_execution_ctx(),
             scratch: ScalarTileScratch::default(),
             admitted_rows: Vec::new(),
             aux_reservation: FusedReservation::new(
                 format!("FusedTwoPassTopK::engine_aux[{worker_idx}]"),
                 &cfg.pool,
             ),
+            scratch_res,
             text_reg: WorkerTextRegistry::new(worker_u32),
             text_res: FusedReservation::new(
                 format!("FusedTwoPassTopK::engine_text[{worker_idx}]"),
                 &cfg.pool,
             ),
             dict_cache: HashMap::new(),
-            rec_buf: vec![0_u64; rw.max(INLINE_RECORD_WORDS)],
+            rec_buf: vec![0_u64; rec_words],
             fixed_cols,
             str_col: DecodedStrCol {
                 fps: Vec::new(),
                 reps: Vec::new(),
             },
         })
-    }
-
-    /// Synchronizes worker raw text arena bytes onto `text_res`.
-    #[inline]
-    fn sync_text_res(&mut self) -> DataFusionResult<()> {
-        self.text_res.sync_exact(self.text_reg.heap_bytes())
     }
 }
 
@@ -641,19 +726,21 @@ fn eval_masked_layers(
 }
 
 /// Decodes a small surviving-row primitive dictionary `codes` array using
-/// `binding` and `part_id`, filling `out.fps` and `out.reps`.
+/// `binding` and `part_id`, filling `out.fps` and `out.reps` after admitting
+/// their growth into `res`.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] on out-of-bounds valid dictionary
-/// codes or Vortex decode failure.
+/// codes or Vortex decode failure, and
+/// [`DataFusionError::ResourcesExhausted`] when `res` refuses the columns.
 fn decode_dict_codes_into_str_col(
     codes: &VortexArrayRef,
     binding: &PreparedDictBinding,
     part_id: u32,
     masks: (Option<&Mask>, Option<&Mask>, Option<&[u32]>),
     ctx: &mut ExecutionCtx,
-    out: &mut DecodedStrCol,
+    (out, res): (&mut DecodedStrCol, &mut FusedReservation),
 ) -> DataFusionResult<()> {
     let (ancestor_mask, inner_mask, admitted_rows) = masks;
     let fps_slice = binding.fingerprints_slice().ok_or_else(|| {
@@ -670,10 +757,7 @@ fn decode_dict_codes_into_str_col(
         .execute_mask(prim.len(), ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
     let code_all_valid = code_mask.all_true();
-    out.fps.clear();
-    out.reps.clear();
-    out.fps.reserve(prim.len());
-    out.reps.reserve(prim.len());
+    out.try_reset(prim.len(), res)?;
 
     let n = prim.len();
     for i in 0..n {
@@ -687,7 +771,9 @@ fn decode_dict_codes_into_str_col(
             continue;
         }
         let code_u64 = prim_array_u64(&prim, i).ok_or_else(|| {
-            DataFusionError::Execution("dictionary codes array must have unsigned integer type".to_owned())
+            DataFusionError::Execution(
+                "dictionary codes array must have unsigned integer type".to_owned(),
+            )
         })?;
         let code_usize = usize::try_from(code_u64).map_err(|_| {
             DataFusionError::Execution(format!(
@@ -718,7 +804,14 @@ fn decode_dict_codes_into_str_col(
 
 /// Fills `w.str_col` from an Arrow string/binary array of surviving rows (or
 /// full span indexed by `w.admitted_rows` when `use_admitted_rows` is `true`),
-/// updating `text_reg` and `text_res`.
+/// updating `text_reg` and `text_res`. `ancestor_mask` is indexed like the
+/// rows read from `arr`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] when the decoded column or
+/// raw text growth is refused, and [`DataFusionError::Internal`] on a
+/// non-byte value.
 fn fill_str_col_from_arrow(
     arr: &dyn Array,
     use_admitted_rows: bool,
@@ -730,10 +823,7 @@ fn fill_str_col_from_arrow(
     } else {
         arr.len()
     };
-    w.str_col.fps.clear();
-    w.str_col.reps.clear();
-    w.str_col.fps.reserve(n);
-    w.str_col.reps.reserve(n);
+    w.str_col.try_reset(n, &mut w.scratch_res)?;
     for i in 0..n {
         let row = if use_admitted_rows {
             w.admitted_rows[i] as usize
@@ -753,7 +843,8 @@ fn fill_str_col_from_arrow(
             }
             BorrowedKeyVal::Bytes(b) | BorrowedKeyVal::DictBytes { bytes: b, .. } => {
                 w.str_col.fps.push(fp128_bytes(b));
-                w.str_col.reps.push(w.text_reg.intern_raw_bytes(b)?);
+                let rep = w.text_reg.intern_raw_bytes_admitted(b, &mut w.text_res)?;
+                w.str_col.reps.push(rep);
             }
             other => {
                 return Err(DataFusionError::Internal(format!(
@@ -762,19 +853,62 @@ fn fill_str_col_from_arrow(
             }
         }
     }
-    w.sync_text_res()
+    Ok(())
+}
+
+/// Returns `arr` with every row `mask` marks invalid set to `NULL`, so a
+/// computed expression evaluates ancestor-masked rows as `NULL` instead of
+/// their hidden child values. `mask` must be indexed like `arr`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ArrowError`] if the Arrow `nullif` kernel fails.
+fn null_ancestor_rows(arr: &ArrayRef, mask: Option<&Mask>) -> DataFusionResult<ArrayRef> {
+    match mask {
+        None => Ok(Arc::clone(arr)),
+        Some(m) if m.all_true() => Ok(Arc::clone(arr)),
+        Some(m) => {
+            let invalid =
+                arrow::array::BooleanArray::from_iter((0..arr.len()).map(|i| Some(!m.value(i))));
+            arrow::compute::nullif(arr.as_ref(), &invalid)
+                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+        }
+    }
+}
+
+/// Projects span-indexed ancestor validity `mask` through `rows` (the span
+/// rows that survived admission, in output order), so columns compacted by
+/// the same rows read it by output position.
+///
+/// # Panics
+///
+/// Panics if a row in `rows` is outside `mask`.
+fn project_ancestor_mask(mask: &Mask, rows: &[u32]) -> Mask {
+    Mask::from_iter(rows.iter().map(|&row| mask.value(row as usize)))
 }
 
 /// Decodes all Vortex fixed/computed group columns for surviving rows in `span`.
+///
+/// `ancestors` is `(span_mask, taken_mask)`: the ancestor validity indexed by
+/// span row, and the same validity projected through `w.admitted_rows` for
+/// columns compacted by `take_indices`. Ancestor-invalid rows become `NULL`
+/// before a computed expression sees them, so hidden child values never
+/// split a `NULL` group.
+///
+/// # Errors
+///
+/// Propagates Vortex slice/take/decode, computed-expression, and fixed
+/// column admission errors.
 fn decode_engine_vortex_fixed_cols(
     struct_arr: &StructArray,
     span: std::ops::Range<usize>,
     take_indices: Option<&VortexArrayRef>,
     scalar_arrow: Option<&ArrayRef>,
     populated_scalar_slot: Option<usize>,
-    ancestor_mask: Option<&Mask>,
+    ancestors: (Option<&Mask>, Option<&Mask>),
     w: &mut EnginePass2WorkerState<'_>,
 ) -> DataFusionResult<(Option<usize>, Option<ArrayRef>)> {
+    let (ancestor_mask, taken_ancestor) = ancestors;
     let base_off = span.start;
     let base_len = span.len();
     let use_take = take_indices.is_some();
@@ -790,52 +924,58 @@ fn decode_engine_vortex_fixed_cols(
         let comp = w.cfg.spec.group_computed_col(orig_pos);
         let native_kernel = comp.and_then(|c| c.native_kernel);
 
-        let (arr, row_indices, reuse_candidate): (ArrayRef, Option<&[u32]>, bool) =
-            if orig_pos == scalar_orig_pos
-                && comp.is_none()
-                && let Some(sa) = scalar_arrow
-            {
-                (
-                    Arc::clone(sa),
-                    use_take.then_some(w.admitted_rows.as_slice()),
-                    true,
-                )
+        let (arr, row_indices, reuse_candidate): (ArrayRef, Option<&[u32]>, bool) = if orig_pos
+            == scalar_orig_pos
+            && comp.is_none()
+            && let Some(sa) = scalar_arrow
+        {
+            (
+                Arc::clone(sa),
+                use_take.then_some(w.admitted_rows.as_slice()),
+                true,
+            )
+        } else {
+            let field_arr = struct_arr.unmasked_field(scan_col);
+            let sliced = if base_off == 0 && base_len == field_arr.len() {
+                field_arr.clone()
             } else {
-                let field_arr = struct_arr.unmasked_field(scan_col);
-                let sliced = if base_off == 0 && base_len == field_arr.len() {
-                    field_arr.clone()
-                } else {
-                    field_arr
-                        .slice(base_off..base_off + base_len)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?
-                };
-                let target = if let Some(idx_arr) = take_indices {
-                    sliced
-                        .take(idx_arr.clone())
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?
-                } else {
-                    sliced
-                };
-                let raw_arrow = target
-                    .execute_arrow(None, &mut w.vx_ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                if let Some(c) = comp
-                    && c.native_kernel.is_none()
-                {
-                    let evaluated = eval_computed_group_arrow(c, &raw_arrow)?;
-                    (evaluated, None, false)
-                } else {
-                    if comp.is_none() && cached_scalar_scan.is_none() && !use_take {
-                        cached_scalar_scan = Some((scan_col, Arc::clone(&raw_arrow)));
-                    }
-                    (raw_arrow, None, comp.is_none())
-                }
+                field_arr
+                    .slice(base_off..base_off + base_len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
             };
+            let target = if let Some(idx_arr) = take_indices {
+                sliced
+                    .take(idx_arr.clone())
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            } else {
+                sliced
+            };
+            let raw_arrow = target
+                .execute_arrow(None, &mut w.vx_ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if let Some(c) = comp
+                && c.native_kernel.is_none()
+            {
+                let anc = if use_take {
+                    taken_ancestor
+                } else {
+                    ancestor_mask
+                };
+                let evaluated =
+                    eval_computed_group_arrow(c, &null_ancestor_rows(&raw_arrow, anc)?)?;
+                (evaluated, None, false)
+            } else {
+                if comp.is_none() && cached_scalar_scan.is_none() && !use_take {
+                    cached_scalar_scan = Some((scan_col, Arc::clone(&raw_arrow)));
+                }
+                (raw_arrow, None, comp.is_none())
+            }
+        };
 
         let anc_for_col = if row_indices.is_some() || !use_take {
             ancestor_mask
         } else {
-            None
+            taken_ancestor
         };
         let eval_kernel = if comp.is_some() { native_kernel } else { None };
         fill_fixed_col_from_arrow(
@@ -860,14 +1000,24 @@ fn decode_engine_vortex_fixed_cols(
 /// Decodes the single optional Vortex string/binary group column for surviving
 /// rows of `struct_arr` over `span`, using cached [`PreparedDictBinding`] +
 /// [`TextPart`] when dictionary-encoded.
+///
+/// `ancestors` is `(span_mask, taken_mask)` as in
+/// [`decode_engine_vortex_fixed_cols`]: the dictionary path indexes the span
+/// mask through `w.admitted_rows`, and the compacted fallback uses the
+/// projected mask.
+///
+/// # Errors
+///
+/// Propagates Vortex decode, dictionary lane, and admission errors.
 fn decode_engine_vortex_str_col(
     struct_arr: &StructArray,
     span: std::ops::Range<usize>,
     take_indices: Option<&VortexArrayRef>,
-    ancestor_mask: Option<&Mask>,
+    ancestors: (Option<&Mask>, Option<&Mask>),
     cancel: Option<&CancellationToken>,
     w: &mut EnginePass2WorkerState<'_>,
 ) -> DataFusionResult<()> {
+    let (ancestor_mask, taken_ancestor) = ancestors;
     let Some(str_pos) = w.cfg.layout.str_col_pos else {
         return Ok(());
     };
@@ -903,7 +1053,7 @@ fn decode_engine_vortex_str_col(
                 part_id,
                 row_masks,
                 &mut w.vx_ctx,
-                &mut w.str_col,
+                (&mut w.str_col, &mut w.scratch_res),
             );
         }
 
@@ -922,7 +1072,8 @@ fn decode_engine_vortex_str_col(
             &mut w.vx_ctx,
         )? {
             let binding = lane.binding().clone();
-            let part_id = w.text_reg.push_part(text_part)?;
+            reserve_dict_cache_slot(&mut w.dict_cache, &mut w.scratch_res)?;
+            let part_id = w.text_reg.push_part_admitted(text_part, &mut w.text_res)?;
             w.dict_cache.insert(
                 val_key,
                 WorkerDictCacheEntry {
@@ -937,7 +1088,7 @@ fn decode_engine_vortex_str_col(
                 part_id,
                 row_masks,
                 &mut w.vx_ctx,
-                &mut w.str_col,
+                (&mut w.str_col, &mut w.scratch_res),
             );
         }
     }
@@ -963,7 +1114,11 @@ fn decode_engine_vortex_str_col(
     if let Some(d) = &w.cfg.diag {
         d.full_string_fallback_rows.add(surviving);
     }
-    let anc = if use_take { None } else { ancestor_mask };
+    let anc = if use_take {
+        taken_ancestor
+    } else {
+        ancestor_mask
+    };
     fill_str_col_from_arrow(arrow_str.as_ref(), false, anc, w)
 }
 
@@ -986,10 +1141,15 @@ fn decode_engine_vortex_riders(
             out.push(None);
             continue;
         };
-        if let Some(prev) = w.cfg.layout.rider_slots[..idx]
-            .iter()
-            .enumerate()
-            .find_map(|(pi, pr)| (pr.col_idx == Some(scan_col)).then(|| out[pi].as_ref()).flatten())
+        if let Some(prev) =
+            w.cfg.layout.rider_slots[..idx]
+                .iter()
+                .enumerate()
+                .find_map(|(pi, pr)| {
+                    (pr.col_idx == Some(scan_col))
+                        .then(|| out[pi].as_ref())
+                        .flatten()
+                })
         {
             out.push(Some(prev.clone()));
             continue;
@@ -1246,7 +1406,10 @@ fn probe_engine_pass2_vortex_scalar(
         ctx: &mut w.vx_ctx,
         cancel,
     };
-    let counts = (w.cfg.spec.group_scan_cols.len(), w.cfg.layout.rider_slots.len());
+    let counts = (
+        w.cfg.spec.group_scan_cols.len(),
+        w.cfg.layout.rider_slots.len(),
+    );
     let _base_aux = pre_admit_aux_buffers(&mut probe_ctx, counts, base_len, true)?;
     let (scalar_arrow, scalar_populated) = probe_vortex_scalar_column(
         struct_arr.unmasked_field(scalar_scan_col),
@@ -1313,13 +1476,6 @@ fn consume_engine_pass2_vortex_span(
             || w.cfg.layout.fixed_col_positions.len() > 1
             || w.cfg.layout.str_col_pos.is_some()
             || !w.cfg.layout.rider_slots.is_empty());
-    let take_bytes = if need_take { surviving.saturating_mul(size_of::<u32>()) } else { 0 };
-    if take_bytes > 0 {
-        w.aux_reservation.try_grow(take_bytes)?;
-    }
-    let take_indices = need_take
-        .then(|| PrimitiveArray::from_iter(w.admitted_rows.iter().copied()).into_array());
-
     let ancestor_mask = match &base_ancestor {
         Validity::NonNullable | Validity::AllValid => None,
         _ => Some(
@@ -1328,6 +1484,18 @@ fn consume_engine_pass2_vortex_span(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?,
         ),
     };
+    let mask_bytes = ancestor_mask.as_ref().map_or(0, |_| surviving.div_ceil(8));
+    let take_bytes = usize::from(need_take) * (surviving * size_of::<u32>() + mask_bytes);
+    if take_bytes > 0 {
+        w.aux_reservation.try_grow(take_bytes)?;
+    }
+    let take_indices =
+        need_take.then(|| PrimitiveArray::from_iter(w.admitted_rows.iter().copied()).into_array());
+    let taken_ancestor = ancestor_mask
+        .as_ref()
+        .filter(|_| need_take)
+        .map(|m| project_ancestor_mask(m, &w.admitted_rows));
+    let ancestors = (ancestor_mask.as_ref(), taken_ancestor.as_ref());
 
     let reused_group = decode_engine_vortex_fixed_cols(
         &struct_arr,
@@ -1335,14 +1503,14 @@ fn consume_engine_pass2_vortex_span(
         take_indices.as_ref(),
         scalar_arrow.as_ref(),
         populated_scalar_slot,
-        ancestor_mask.as_ref(),
+        ancestors,
         w,
     )?;
     decode_engine_vortex_str_col(
         &struct_arr,
         base_span.clone(),
         take_indices.as_ref(),
-        ancestor_mask.as_ref(),
+        ancestors,
         cancel,
         w,
     )?;
@@ -1353,12 +1521,8 @@ fn consume_engine_pass2_vortex_span(
         reused_group,
         w,
     )?;
-    drop(take_indices);
-    if take_bytes > 0 {
-        let _ = w
-            .aux_reservation
-            .sync(w.aux_reservation.reserved().saturating_sub(take_bytes));
-    }
+    drop((take_indices, taken_ancestor));
+    w.aux_reservation.shrink_up_to(take_bytes);
     push_surviving_rows_to_t1(
         w,
         surviving,
@@ -1419,6 +1583,8 @@ fn consume_engine_pass2_arrow_batch(
     if surviving == 0 {
         return Ok(());
     }
+    let take_bytes = surviving.saturating_mul(size_of::<u32>());
+    w.aux_reservation.try_grow(take_bytes)?;
     let take_idx = UInt32Array::from_iter_values(w.admitted_rows.iter().copied());
     for slot_i in 0..w.cfg.layout.fixed_col_positions.len() {
         let orig_pos = w.cfg.layout.fixed_col_positions[slot_i];
@@ -1447,17 +1613,14 @@ fn consume_engine_pass2_arrow_batch(
             )?;
         }
     }
+    drop(take_idx);
+    w.aux_reservation.shrink_up_to(take_bytes);
     if let Some(str_pos) = w.cfg.layout.str_col_pos {
         let scan_col = w.cfg.layout.cols_by_orig_pos[str_pos].scan_col;
         if let Some(d) = &w.cfg.diag {
             d.full_string_fallback_rows.add(surviving);
         }
-        fill_str_col_from_arrow(
-            rb.column(scan_col).as_ref(),
-            true,
-            None,
-            w,
-        )?;
+        fill_str_col_from_arrow(rb.column(scan_col).as_ref(), true, None, w)?;
     }
     let rider_cols: Vec<Option<(ArrayRef, bool)>> = w
         .cfg
@@ -1556,26 +1719,31 @@ async fn run_engine_pass2_scan_worker(
     cfg: Arc<EnginePass2ScanShared>,
 ) -> DataFusionResult<EnginePass2WorkerOutput> {
     let _overlap_guard = cfg.diag.as_ref().map(TwoPassDiagCounters::enter_worker);
-    let phase_plan = {
-        let guard = cfg
-            .t1_phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.as_ref() {
-            Some(Ok(p)) => *p,
-            Some(Err(e)) => return Err(DataFusionError::ResourcesExhausted(e.to_string())),
-            None => {
-                return Err(DataFusionError::Internal(
-                    "engine pass2 missing T1PhasePlan".to_owned(),
-                ));
-            }
-        }
+    let missing = || DataFusionError::Internal("engine pass2 missing T1 plan".to_owned());
+    let phase_plan = match cfg
+        .t1_phase
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .ok_or_else(missing)?
+    {
+        Ok(p) => *p,
+        Err(e) => return Err(DataFusionError::ResourcesExhausted(e.to_string())),
     };
 
     let num_parts = 1_usize << phase_plan.common_pbits;
-    let t1_bytes = phase_plan.worker_storage_bytes;
+    let desc = &cfg.layout.record_desc;
+    let t1_bytes = phase_plan
+        .admit_open_bytes(desc, phase_plan.worker_storage_bytes)
+        .ok_or_else(|| {
+            DataFusionError::ResourcesExhausted(format!(
+                "no T1 opening of {}..={} B gives multi-record partition blocks",
+                phase_plan.min_open_bytes, phase_plan.worker_storage_bytes
+            ))
+        })?;
     let t1_words = t1_bytes / size_of::<u64>();
     let mut t1_storage = PooledInitializedU64::try_take(
+        crate::oracle::memory::RegionDepot::governing(&cfg.pool),
         t1_words,
         format!("FusedTwoPassTopK::t1[{worker_idx}]"),
         &cfg.pool,
@@ -1817,7 +1985,11 @@ fn cmp_engine_records(
     let nb = layout.key_is_null(b, layout.spec_scalar_pos_dummy());
     if na != nb {
         return if nulls_first {
-            if na { Ordering::Less } else { Ordering::Greater }
+            if na {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
         } else if na {
             Ordering::Greater
         } else {
@@ -1873,7 +2045,8 @@ fn run_engine_pass2_merge_worker(
     let need_byte_ties = shared.layout.scalar_is_bytes
         && !matches!(shared.secondary_order, SecondaryScalarOrder::Unspecified);
     let mut reusable_region: Option<OwnerRegion> = None;
-    let mut candidates = EngineCandidateBuf::new(rw, "FusedTwoPassTopK::engine_cands", &shared.pool);
+    let mut candidates =
+        EngineCandidateBuf::new(rw, "FusedTwoPassTopK::engine_cands", &shared.pool);
     let prune_trigger = shared.retention.saturating_mul(2).max(64);
 
     loop {
@@ -1916,7 +2089,12 @@ fn run_engine_pass2_merge_worker(
                 }
                 candidates.extend_records(rec_words)?;
                 if !need_byte_ties && candidates.len() >= prune_trigger {
-                    candidates.prune(&shared.layout, shared.secondary_order, shared.retention, false)?;
+                    candidates.prune(
+                        &shared.layout,
+                        shared.secondary_order,
+                        shared.retention,
+                        false,
+                    )?;
                 }
                 Ok(())
             },
@@ -1931,332 +2109,6 @@ fn run_engine_pass2_merge_worker(
         need_byte_ties,
     )?;
     Ok(candidates)
-}
-
-/// Resolves a packed string representative word for a winning record, checking
-/// byte equality against the stored `[fp_lo, fp_hi]` 128-bit fingerprint.
-fn resolve_winning_bytes_verified(
-    layout: &EnginePass2Layout,
-    worker_parts: &[Vec<TextPart>],
-    rec: &[u64],
-) -> DataFusionResult<Option<Vec<u8>>> {
-    let Some(str_pos) = layout.str_col_pos else {
-        return Ok(None);
-    };
-    if layout.key_is_null(rec, str_pos) {
-        return Ok(None);
-    }
-    let rep_word = layout.record_min_code(rec).ok_or_else(|| {
-        DataFusionError::Internal("engine pass2 missing MinCode representative slot".to_owned())
-    })?;
-    let info = &layout.cols_by_orig_pos[str_pos];
-    let expected_fp = [rec[info.key_word], rec[info.key_word + 1]];
-    let bytes = with_resolved_rep_bytes(worker_parts, rep_word, |bs| {
-        if fp128_bytes(bs) != expected_fp {
-            return Err(DataFusionError::Internal(
-                "resolved string bytes mismatch stored 128-bit fingerprint".to_owned(),
-            ));
-        }
-        Ok(bs.to_vec())
-    })?;
-    Ok(Some(bytes))
-}
-
-/// Converts a single engine rider accumulator slot from folded record `rec`
-/// into a [`RiderState`] compatible with [`emit_rider_column`].
-fn decode_engine_rider_state(
-    desc: &RecordDesc,
-    slot_info: &EngineRiderSlot,
-    rec: &[u64],
-) -> DataFusionResult<RiderState> {
-    let s_off = desc.slots[slot_info.slot_idx].offset;
-    let valid = record_valid(desc, rec, slot_info.slot_idx);
-    match &slot_info.kind {
-        RiderKind::CountStar | RiderKind::Count { .. } => {
-            let v = if valid {
-                i64::from_ne_bytes((rec[s_off] & !MOVING_BIT).to_ne_bytes())
-            } else {
-                0
-            };
-            Ok(RiderState::Count(v))
-        }
-        RiderKind::Sum { output_type, .. } => match output_type {
-            DataType::UInt64 => Ok(RiderState::SumU64 {
-                sum: rec[s_off],
-                has_value: valid,
-            }),
-            DataType::Float64 => Ok(RiderState::SumF64 {
-                sum: f64::from_bits(rec[s_off]),
-                has_value: valid,
-            }),
-            _ => Ok(RiderState::SumI64 {
-                sum: i64::from_ne_bytes(rec[s_off].to_ne_bytes()),
-                has_value: valid,
-            }),
-        },
-        RiderKind::Avg { .. } => Ok(RiderState::Avg {
-            sum: if valid { f64::from_bits(rec[s_off]) } else { 0.0 },
-            count: if valid { rec[s_off + 1] } else { 0 },
-        }),
-        RiderKind::Min { .. } => match slot_info.slot_kind {
-            SlotKind::MinI64 => Ok(RiderState::MinI64 {
-                value: i64::from_ne_bytes(rec[s_off].to_ne_bytes()),
-                has_value: valid,
-            }),
-            SlotKind::MinU64 => Ok(RiderState::MinU64 {
-                value: rec[s_off],
-                has_value: valid,
-            }),
-            SlotKind::MinF64 => Ok(RiderState::MinF64 {
-                value: f64::from_bits(rec[s_off]),
-                has_value: valid,
-            }),
-            other => Err(DataFusionError::Internal(format!(
-                "unexpected MIN slot kind {other:?}"
-            ))),
-        },
-        RiderKind::Max { .. } => match slot_info.slot_kind {
-            SlotKind::MaxI64 => Ok(RiderState::MaxI64 {
-                value: i64::from_ne_bytes(rec[s_off].to_ne_bytes()),
-                has_value: valid,
-            }),
-            SlotKind::MaxU64 => Ok(RiderState::MaxU64 {
-                value: rec[s_off],
-                has_value: valid,
-            }),
-            SlotKind::MaxF64 => Ok(RiderState::MaxF64 {
-                value: f64::from_bits(rec[s_off]),
-                has_value: valid,
-            }),
-            other => Err(DataFusionError::Internal(format!(
-                "unexpected MAX slot kind {other:?}"
-            ))),
-        },
-    }
-}
-
-/// Resolved winning row indices into [`EngineCandidateBuf`] paired with their
-/// optional materialized string bytes, with both entry metadata and retained
-/// string allocations governed by [`FusedReservation`].
-struct ResolvedWinners {
-    cands: EngineCandidateBuf,
-    entries: Vec<(usize, Option<Vec<u8>>)>,
-    res: FusedReservation,
-}
-
-/// Allocates and populates `(cand_idx, Option<bytes>)` across `range`, charging
-/// vector capacity and resolved string buffers under `res` before retaining them.
-fn collect_winner_entries(
-    layout: &EnginePass2Layout,
-    worker_parts: &[Vec<TextPart>],
-    cands: &EngineCandidateBuf,
-    range: std::ops::Range<usize>,
-    res: &mut FusedReservation,
-) -> DataFusionResult<Vec<(usize, Option<Vec<u8>>)>> {
-    let count = range.len();
-    let mut live_bytes = count.saturating_mul(size_of::<(usize, Option<Vec<u8>>)>());
-    res.try_grow_to(live_bytes)?;
-    let mut entries = Vec::new();
-    entries.try_reserve_exact(count).map_err(|e| {
-        DataFusionError::ResourcesExhausted(format!("winner entries alloc failed: {e}"))
-    })?;
-    live_bytes = entries
-        .capacity()
-        .saturating_mul(size_of::<(usize, Option<Vec<u8>>)>());
-    res.sync_exact(live_bytes)?;
-    for i in range {
-        let bytes = resolve_winning_bytes_verified(layout, worker_parts, cands.row(i))?;
-        if let Some(b) = bytes.as_ref() {
-            live_bytes = live_bytes.saturating_add(b.capacity());
-            res.sync_exact(live_bytes)?;
-        }
-        entries.push((i, bytes));
-    }
-    Ok(entries)
-}
-
-/// Breaks remaining boundary ties lexically when the secondary scalar key is a
-/// [`EngineGroupKind::Bytes`] column, resolving strings for candidates as needed.
-fn resolve_final_winners_slice(
-    layout: &EnginePass2Layout,
-    secondary_order: SecondaryScalarOrder,
-    retention: usize,
-    offset: usize,
-    worker_parts: &[Vec<TextPart>],
-    mut all_candidates: EngineCandidateBuf,
-    pool: &Arc<dyn MemoryPool>,
-) -> DataFusionResult<ResolvedWinners> {
-    let mut res = FusedReservation::new("FusedTwoPassTopK::resolved_winners", pool);
-    let need_byte_ties =
-        layout.scalar_is_bytes && !matches!(secondary_order, SecondaryScalarOrder::Unspecified);
-    all_candidates.prune(layout, secondary_order, retention, need_byte_ties)?;
-    if offset >= all_candidates.len() {
-        return Ok(ResolvedWinners {
-            cands: all_candidates,
-            entries: Vec::new(),
-            res,
-        });
-    }
-    if !need_byte_ties {
-        let slice_end = all_candidates.len().min(retention);
-        let entries = collect_winner_entries(
-            layout,
-            worker_parts,
-            &all_candidates,
-            offset..slice_end,
-            &mut res,
-        )?;
-        return Ok(ResolvedWinners {
-            cands: all_candidates,
-            entries,
-            res,
-        });
-    }
-
-    let (desc, nulls_first) = match secondary_order {
-        SecondaryScalarOrder::Asc { nulls_first } => (false, nulls_first),
-        SecondaryScalarOrder::Desc { nulls_first } => (true, nulls_first),
-        SecondaryScalarOrder::Unspecified => unreachable!(),
-    };
-    let mut with_bytes = collect_winner_entries(
-        layout,
-        worker_parts,
-        &all_candidates,
-        0..all_candidates.len(),
-        &mut res,
-    )?;
-    with_bytes.sort_unstable_by(|(ia, ba), (ib, bb)| {
-        let c_ord = layout
-            .record_count(all_candidates.row(*ib))
-            .cmp(&layout.record_count(all_candidates.row(*ia)));
-        if c_ord != Ordering::Equal {
-            return c_ord;
-        }
-        match (ba.as_deref(), bb.as_deref()) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => if nulls_first { Ordering::Less } else { Ordering::Greater },
-            (Some(_), None) => if nulls_first { Ordering::Greater } else { Ordering::Less },
-            (Some(sa), Some(sb)) => if desc { sa.cmp(sb).reverse() } else { sa.cmp(sb) },
-        }
-    });
-    let keep_n = with_bytes.len().min(retention).saturating_sub(offset);
-    let mut entries = Vec::new();
-    res.try_grow(keep_n.saturating_mul(size_of::<(usize, Option<Vec<u8>>)>()))?;
-    entries.try_reserve_exact(keep_n).map_err(|e| {
-        DataFusionError::ResourcesExhausted(format!("winner slice alloc failed: {e}"))
-    })?;
-    entries.extend(with_bytes.into_iter().skip(offset).take(keep_n));
-    let kept_str: usize = entries
-        .iter()
-        .filter_map(|(_, b)| b.as_ref().map(Vec::capacity))
-        .sum();
-    let kept_vec = entries
-        .capacity()
-        .saturating_mul(size_of::<(usize, Option<Vec<u8>>)>());
-    res.sync_exact(kept_vec.saturating_add(kept_str))?;
-    Ok(ResolvedWinners {
-        cands: all_candidates,
-        entries,
-        res,
-    })
-}
-
-/// Converts resolved [`ResolvedWinners`] rows into a single [`WinningRows`]
-/// container and emits the final Arrow [`RecordBatch`] under
-/// `output_reservation`.
-fn build_engine_winning_output(
-    spec: &FusedTwoPassTopKSpec,
-    layout: &EnginePass2Layout,
-    winners: ResolvedWinners,
-    pool: &Arc<dyn MemoryPool>,
-) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
-    if winners.entries.is_empty() {
-        return Ok((RecordBatch::new_empty(Arc::clone(&spec.output_schema)), None));
-    }
-    let n = winners.entries.len();
-    let mut cols: Vec<CompactKeyCol> = spec
-        .group_scan_cols
-        .iter()
-        .map(|(_, dt)| {
-            let fam = ScalarKeyFamily::from_data_type(dt)?;
-            Ok(CompactKeyCol::with_capacity(fam, n))
-        })
-        .collect::<DataFusionResult<Vec<_>>>()?;
-
-    let mut total_oob_bytes = 0_usize;
-    for (_, bytes_opt) in &winners.entries {
-        if let Some(bs) = bytes_opt
-            && bs.len() > INLINE_STR_MAX
-        {
-            total_oob_bytes = total_oob_bytes.saturating_add(bs.len());
-        }
-    }
-    let mut arena = StringArena::with_capacity(total_oob_bytes);
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let mut counts = Vec::with_capacity(n);
-    let num_riders = layout.rider_slots.len();
-    let mut riders = Vec::with_capacity(n.saturating_mul(num_riders));
-
-    for &(idx, ref resolved_bytes) in &winners.entries {
-        let rec = winners.cands.row(idx);
-        counts.push(layout.record_count(rec));
-        for (orig_pos, info) in layout.cols_by_orig_pos.iter().enumerate() {
-            let is_null = layout.key_is_null(rec, orig_pos);
-            match (&mut cols[orig_pos], info.kind) {
-                (CompactKeyCol::Int64(v), EngineGroupKind::SignedI64) => {
-                    v.push((!is_null).then(|| i64::from_ne_bytes(rec[info.key_word].to_ne_bytes())));
-                }
-                (CompactKeyCol::UInt64(v), EngineGroupKind::UnsignedU64) => {
-                    v.push((!is_null).then_some(rec[info.key_word]));
-                }
-                (CompactKeyCol::Bool(v), EngineGroupKind::Boolean) => {
-                    v.push((!is_null).then_some(rec[info.key_word] != 0));
-                }
-                (CompactKeyCol::Bytes(v), EngineGroupKind::Bytes) => {
-                    if is_null {
-                        v.push(None);
-                    } else {
-                        let bs = resolved_bytes.as_deref().ok_or_else(|| {
-                            DataFusionError::Internal(
-                                "missing resolved bytes for non-null Bytes key".to_owned(),
-                            )
-                        })?;
-                        let hk = HashedStringKey::from_bytes(bs, &mut arena, &hasher);
-                        v.push(Some(CompactBytesKey::Arena(hk)));
-                    }
-                }
-                _ => {
-                    return Err(DataFusionError::Internal(
-                        "mismatched CompactKeyCol and EngineGroupKind".to_owned(),
-                    ));
-                }
-            }
-        }
-        for r_slot in &layout.rider_slots {
-            riders.push(decode_engine_rider_state(&layout.record_desc, r_slot, rec)?);
-        }
-    }
-
-    let winning_rows = WinningRows {
-        cols,
-        counts,
-        riders,
-        num_riders,
-        arena,
-        dicts: DictRegistry::default(),
-        reservation: FusedReservation::new("FusedTwoPassTopK::engine_winners", pool),
-    };
-    let slice_indices: Vec<usize> = (0..n).collect();
-    let mut output_reservation = FusedReservation::new("FusedTwoPassTopK::output", pool);
-    let output_est = winning_rows
-        .estimate_emit_bytes(spec, &slice_indices)
-        .saturating_add(slice_indices.capacity().saturating_mul(size_of::<usize>()));
-    output_reservation.sync_exact(output_est)?;
-    let batch = emit_winning_rows_batch(spec, &winning_rows, &slice_indices)?;
-    drop(winning_rows);
-    let _ = winners.res.reserved();
-    drop(winners);
-    Ok((batch, Some(output_reservation)))
 }
 
 /// Arguments bundled for [`execute_engine_pass2`] (`T1` + [`BlockStore`] +
@@ -2293,10 +2145,10 @@ async fn execute_engine_pass2(
         attempt_cancel,
         target_partitions,
     } = args;
-    let layout = Arc::new(
-        EnginePass2Layout::try_from_spec(&spec)?
-            .ok_or_else(|| DataFusionError::Internal("spec ineligible for engine pass2".to_owned()))?,
-    );
+    let layout =
+        Arc::new(EnginePass2Layout::try_from_spec(&spec)?.ok_or_else(|| {
+            DataFusionError::Internal("spec ineligible for engine pass2".to_owned())
+        })?);
     let admitted_key_count = admission.admitted_key_count();
     let eliminated_rows = admission.eliminated_rows();
     let scan_shared = Arc::new(EnginePass2ScanShared {
@@ -2308,7 +2160,7 @@ async fn execute_engine_pass2(
         diag: diag_metrics.clone(),
         substrate,
         t1_phase: std::sync::Mutex::new(None),
-        slab_depot: SlabDepot::new(),
+        slab_depot: SlabDepot::new(&pool),
     });
 
     let spec_for_parts = Arc::clone(&spec);
@@ -2352,10 +2204,6 @@ async fn execute_engine_pass2(
         diag.publish_peak_overlap();
     }
 
-    if worker_outputs.is_empty() {
-        return Ok((RecordBatch::new_empty(Arc::clone(&spec.output_schema)), None));
-    }
-
     let parts_len = worker_outputs
         .iter()
         .map(|w| w.worker_idx + 1)
@@ -2373,10 +2221,11 @@ async fn execute_engine_pass2(
     }
 
     if total_records == 0 || spec.admission_spec.limit() == 0 {
-        drop(stores);
-        drop(worker_parts);
-        drop(text_reservations);
-        return Ok((RecordBatch::new_empty(Arc::clone(&spec.output_schema)), None));
+        drop((stores, worker_parts, text_reservations));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
     merge_and_emit_engine_pass2(
@@ -2472,3 +2321,5 @@ async fn merge_and_emit_engine_pass2(
     drop(text_reservations);
     result
 }
+
+include!("engine_pass2_winners.rs");

@@ -1752,6 +1752,10 @@ fn make_q28_cw_worker_parts(
 }
 
 /// Opens one CountWalk worker over `shared`, charging every reservation to `pool`.
+///
+/// # Panics
+///
+/// Panics if `T1`, CountWalk, or the block store cannot open.
 pub(super) fn open_cw_test_worker<'a>(
     shared: &'a super::CountWalkScanShared,
     t1_buf: &'a mut [u64],
@@ -1766,22 +1770,17 @@ pub(super) fn open_cw_test_worker<'a>(
         shared,
         t1: T1::try_open(t1_buf, &shared.layout.desc, T1Plan::default()).expect("t1"),
         cw: crate::oracle::engine::countwalk::CountWalk::try_open(cw_buf, cw_plan).expect("cw"),
-        store: crate::oracle::engine::block_store::BlockStore::new(super::COUNTWALK_PARTS, words, FusedReservation::new("b", pool))
-            .expect("bs"),
-        lane: PreparedLaneStorage::try_new(Some(FusedReservation::new("l", pool))).expect("ln"),
+        store: crate::oracle::engine::block_store::BlockStore::new(super::COUNTWALK_PARTS, words, FusedReservation::new("b", pool)).expect("bs"),
+        lane: PreparedLaneStorage::new(Some(FusedReservation::new("l", pool))),
         ctx: shared.spec.vortex_source.vortex_session().create_execution_ctx(),
         derived_res: FusedReservation::new("d", pool),
         derived_caches: super::DerivedDictCodeCache::new(pool),
-        seen_dicts: HashMap::new(),
-        code_counter: super::LocalCodeCounter::new(),
-        active_cw_dict_key: (u8::MAX, 0, 0, 0),
-        decline_counts: crate::oracle::engine::countwalk::CountWalkDeclineCounts::default(),
-        local_parts: Vec::new(),
+        seen_dicts: HashMap::new(), code_counter: super::LocalCodeCounter::new(), active_cw_dict_key: super::DictIdentity::UNBOUND,
+        decline_counts: crate::oracle::engine::countwalk::CountWalkDeclineCounts::default(), local_parts: Vec::new(), part_charge: super::RetainedPartCharge::new(pool),
         null_group: super::NullGroupState::with_pool("n", pool),
         scan_counts: super::WorkerScanCounts::default(),
         segments_scanned: 0, input_rows: 0, fc_scratch: None, live_scratch: Vec::new(),
-        chunk_scratch: super::CountWalkChunkScratch::new(pool),
-        active_borrowed: None, miss_buf: Vec::new(),
+        chunk_scratch: super::CountWalkChunkScratch::new(pool), active_borrowed: None, miss_buf: Vec::new(),
     }
 }
 
@@ -1844,8 +1843,8 @@ fn q28_entry(dict_slice: DictValuesSlice, is_sorted: bool, has_newline: bool) ->
     use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
     let k = dict_slice.identity_key();
     let (source, dict_len) = (VarBinViewArray::from_iter_str(["x"]).into_array(), dict_slice.len());
-    let entry = super::RetainedCountWalkDict { _source: source, dict_len, dict_slice, is_sorted, has_newline, base_part_id: 0, flushes_done: 0 };
-    ((k.0, k.1, k.2, 0), entry)
+    let entry = super::RetainedCountWalkDict { _source: source, dict_len, dict_slice, is_sorted, has_newline, base_part_id: 0, flushes_done: 0, drains_done: 0 };
+    (k, entry)
 }
 
 /// Builds a front-coded fingerprint dictionary over `raw` whose block resolutions are counted.
@@ -1859,6 +1858,11 @@ fn q28_fc_entry(raw: &[&str]) -> Arc<crate::oracle::vortex_scan::CachedFrontCode
     Arc::new(crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry::new_for_test(table, vals))
 }
 
+/// A dictionary's first drain bypasses the sparse derived cache and its second populates it; the
+/// third hits it for every code without revisiting the original bytes, and the pool settles.
+///
+/// # Panics
+/// Panics if worker setup or a flush fails, a pass resolves unexpected blocks, or the pool leaks.
 #[test]
 fn q28_sparse_cache_hit_skips_original_bytes_and_reuses_entries() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
@@ -1872,7 +1876,7 @@ fn q28_sparse_cache_hit_skips_original_bytes_and_reuses_entries() {
     assert_eq!(fp_entry.resolve_block_calls(), 3);
     assert!(w.derived_caches.get(id_key, 0).is_none(), "first pass must bypass sparse cache");
     w.flush_active_borrowed().expect("flush0");
-    entry.flushes_done = 1;
+    entry.drains_done = 1;
     fp_entry.reset_resolve_block_calls();
     w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 2), (1, 3), (2, 4)], pred, true).expect("c1");
     assert_eq!(fp_entry.resolve_block_calls(), 3);
@@ -1891,7 +1895,7 @@ fn q28_sparse_cache_hit_skips_original_bytes_and_reuses_entries() {
 fn q28_sparse_cache_budget_ceiling_falls_back_to_streaming() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
     let mut cache = super::DerivedDictCodeCache::new(&pool);
-    let id_key = (1_u8, 0x1234, 2_000_000, 0);
+    let id_key = super::DictIdentity::backing(1, 0x1234, 2_000_000);
     assert!(cache.activate_dict(id_key, 2_000_000).is_some());
     for code in 0..550_000_u32 {
         let valid = super::DerivedCodeCacheEntry::STATE_VALID;
@@ -1904,36 +1908,36 @@ fn q28_sparse_cache_budget_ceiling_falls_back_to_streaming() {
     assert_eq!(pool.reserved(), 0, "drop must release cache reservation without clear()");
 }
 
+/// A consistent 8-entry dictionary caches its first chunk's codes; once the pool's half headroom
+/// is taken, the full sparse map's refused growth freezes it: cached codes still hit, later codes
+/// stream uncached, and every group matches the unrefused run exactly.
+/// # Panics
+/// Panics if worker setup or a flush fails, the freeze or hits differ, or a group differs.
 #[test]
 fn q28_frozen_cache_streaming_preserves_exact_row_counts() {
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
-    let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
-    let dict_slice = q28_vbv_slice(&["https://www.alpha.example/z", "http://alpha.example/a", "https://beta.example/b"]);
-    let (id_key, mut entry) = q28_entry(dict_slice, false, false);
-    entry.flushes_done = 1;
-    let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
-    assert!(w.derived_caches.activate_dict(id_key, 2_000_000).is_some());
-    for code in 512..550_000_u32 {
-        w.derived_caches.insert(id_key, super::DerivedCodeCacheEntry {
-            fp: [u64::from(code), 1], orig_len_u32: 16, rep_code: code,
-            predicate_pass: super::DerivedCodeCacheEntry::STATE_VALID,
-        });
-    }
-    assert!(w.derived_caches.get(id_key, 0).is_none());
-    w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 4), (1, 5)], None, true).expect("c1");
-    w.flush_borrowed_live_code_chunk(id_key, &entry, &[(1, 2), (2, 7)], None, true).expect("c2");
-    assert!(w.derived_caches.get(id_key, 0).is_none());
-    w.flush_active_borrowed().expect("flush");
-    let map = merge_q28_worker_batches(w, &shared, &pool);
-    assert_eq!(map.len(), 2);
-    let alpha = map.get("alpha.example").expect("alpha");
-    assert!((alpha.0 - (262.0 / 11.0)).abs() < 1e-9);
-    assert_eq!((alpha.1, alpha.2.as_str()), (11, "http://alpha.example/a"));
-    let beta = map.get("beta.example").expect("beta");
-    assert!((beta.0 - 22.0).abs() < 1e-9);
-    assert_eq!((beta.1, beta.2.as_str()), (7, "https://beta.example/b"));
-    drop(shared);
-    assert_eq!(pool.reserved(), 0);
+    let vals = ["https://www.alpha.example/z", "http://alpha.example/a", "https://beta.example/b", "https://beta.example/c", "http://alpha.example/d", "https://gamma.example/e", "https://beta.example/f", "http://gamma.example/g"];
+    let run = |hold: bool| {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 << 20));
+        let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
+        let (id_key, mut entry) = q28_entry(q28_vbv_slice(&vals), false, false);
+        entry.drains_done = 1;
+        let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
+        w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 4), (1, 5), (2, 3)], None, true).expect("c1");
+        let mut held = FusedReservation::new("hold", &pool);
+        held.try_grow(if hold { (16_usize << 20).checked_sub(pool.reserved()).expect("under half") } else { 0 }).expect("hold");
+        w.flush_borrowed_live_code_chunk(id_key, &entry, &[(0, 1), (3, 2), (4, 6), (5, 1), (6, 2), (7, 3)], None, true).expect("c2");
+        let (frozen, cached) = (w.derived_caches.active.as_ref().is_some_and(|a| a.1.frozen), (0..8).filter(|&c| w.derived_caches.get(id_key, c).is_some()).count());
+        w.flush_active_borrowed().expect("flush");
+        let map = merge_q28_worker_batches(w, &shared, &pool);
+        drop((shared, held));
+        assert_eq!(pool.reserved(), 0);
+        (map, frozen, cached)
+    };
+    let ((roomy, roomy_frozen, roomy_cached), (tight, frozen, cached)) = (run(false), run(true));
+    assert_eq!([(roomy_frozen, roomy_cached), (frozen, cached)], [(false, 8), (true, 3)], "only the refused growth freezes");
+    assert_eq!(roomy, tight);
+    let groups = ["alpha.example", "beta.example", "gamma.example"].map(|h| tight.get(h).map(|g| (g.1, g.2.clone())).expect("host"));
+    assert_eq!(groups, [(16, "http://alpha.example/a"), (7, "https://beta.example/b"), (4, "http://gamma.example/g")].map(|(n, m)| (n, m.to_owned())));
 }
 
 #[test]
@@ -2134,11 +2138,15 @@ const Q28_TIGHT_POOL_BYTES: usize = 1 << 20;
 /// Rounds of `(dictionary index, live (code, count) chunk)` drained by [`q28_flush_rounds`].
 type Q28Rounds = [(usize, Vec<(u32, u64)>)];
 
-/// Runs each round as one borrowed flush of its dictionary under a `pool_bytes` pool,
-/// calling `before(i, pool)` ahead of round `i` and of the merge (`i == rounds.len()`); `cached`
-/// lets a round see its dictionary's earlier flushes (else a dictionary within the dense
-/// counter domain never caches, as the exact reference). Returns the merged groups and the
-/// derived cache's final pool reservation, asserting every reservation is released.
+/// Runs each round as one borrowed flush of its dictionary under a `pool_bytes` pool, calling
+/// `before(i, pool)` ahead of round `i` and of the merge (`i == rounds.len()`); `cached` lets a
+/// round see its dictionary's earlier flushes (else a dictionary within the dense counter domain
+/// never caches, as the exact reference). Returns the merged groups and the derived cache's final
+/// pool reservation, asserting every reservation is released.
+///
+/// # Panics
+///
+/// Panics if registration, a round's flush, or the merge fails, or a reservation outlives the run.
 fn q28_flush_rounds(pool_bytes: usize, dicts: Vec<(DictValuesSlice, bool, bool)>, rounds: &Q28Rounds, cached: bool, before: &dyn Fn(usize, &Arc<dyn MemoryPool>)) -> (HashMap<String, (f64, i64, String)>, usize) {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_bytes));
     let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
@@ -2146,7 +2154,7 @@ fn q28_flush_rounds(pool_bytes: usize, dicts: Vec<(DictValuesSlice, bool, bool)>
     let mut entries = Vec::new();
     for (slice, is_sorted, has_newline) in dicts {
         let (id_key, mut entry) = q28_entry(slice, is_sorted, has_newline);
-        entry.base_part_id = w.register_part(super::RetainedPartSource::Dict(entry.dict_slice.clone())).expect("part");
+        entry.base_part_id = w.register_part(super::RetainedPartSource::Dict(entry.dict_slice.clone()), 0).expect("part");
         w.seen_dicts.insert(id_key, entry.clone());
         entries.push((id_key, entry));
     }
@@ -2156,7 +2164,7 @@ fn q28_flush_rounds(pool_bytes: usize, dicts: Vec<(DictValuesSlice, bool, bool)>
         let (id_key, entry) = &mut entries[*d];
         w.flush_borrowed_live_code_chunk(*id_key, entry, live, pred, true).expect("round");
         w.flush_active_borrowed().expect("flush");
-        entry.flushes_done += usize::from(cached);
+        entry.drains_done += usize::from(cached);
     }
     let cache_bytes = w.derived_caches.budget.res.reserved();
     w.clear_segment_derived_state();
@@ -2285,7 +2293,7 @@ fn q28_promotion_admission_refusal_keeps_identical_sparse_output() {
     assert_eq!(roomy, tight);
     assert_eq!(tight.get("h0.example").map(|g| (g.1, g.2.as_str())), Some((8_750, "https://h0.example/p00000")));
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
-    let (mut cache, key) = (super::DerivedDictCodeCache::new(&pool), (1_u8, 0, 80_000, 0));
+    let (mut cache, key) = (super::DerivedDictCodeCache::new(&pool), super::DictIdentity::backing(1, 1, 80_000));
     let valid = super::DerivedCodeCacheEntry::STATE_VALID;
     let entry = |c: u32| super::DerivedCodeCacheEntry { fp: [u64::from(c), 1], orig_len_u32: 8, rep_code: c, predicate_pass: valid };
     assert!(cache.activate_dict(key, 80_000).is_some());
@@ -2426,7 +2434,7 @@ fn q28_dense_walk_carries_run_across_chunks_without_source_reads() {
     let (shared, mut t1_buf, mut cw_buf) = make_q28_cw_worker_parts(&pool, None);
     let fp_entry = q28_fc_entry(&["", "http://alpha.example/a", "http://alpha.example/b", "http://www.alpha.example/z", "https://beta.example/b"]);
     let (id_key, mut entry) = q28_entry(DictValuesSlice::FrontCodedFingerprints(Arc::clone(&fp_entry)), true, false);
-    entry.flushes_done = 1;
+    entry.drains_done = 1;
     let mut w = open_q28_test_worker(&shared, &mut t1_buf, &mut cw_buf, &pool, id_key, entry.clone());
     let (pred, chunks) = (shared.spec.vortex_source.predicate(), [vec![(1, 1), (2, 2)], vec![(3, 3)], vec![(4, 4)]]);
     for round in 0_u64..3 {
@@ -2476,7 +2484,7 @@ fn q28_all_rejected_predicate_yields_no_groups_on_every_walk() {
 #[test]
 fn q28_capped_sparse_mapping_promotes_on_reuse_of_prepared_codes() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-    let (mut cache, key) = (super::DerivedDictCodeCache::new(&pool), (1_u8, 0, 80_000, 0));
+    let (mut cache, key) = (super::DerivedDictCodeCache::new(&pool), super::DictIdentity::backing(1, 1, 80_000));
     let entry = |c: u32| super::DerivedCodeCacheEntry { fp: [u64::from(c), 1], orig_len_u32: 8, rep_code: c, predicate_pass: super::DerivedCodeCacheEntry::STATE_VALID };
     assert!(cache.activate_dict(key, 80_000).is_some());
     (0..80_000).for_each(|c| cache.insert(key, entry(c)));

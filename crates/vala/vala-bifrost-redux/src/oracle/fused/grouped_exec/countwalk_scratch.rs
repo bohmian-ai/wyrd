@@ -85,7 +85,7 @@ impl CountWalkBucketTable {
 
     /// Computes total allocated backing bytes across bucket containers.
     fn backing_bytes(&self) -> usize {
-        let map = self.fp_map.capacity().saturating_mul(size_of::<([u64; 2], u32)>().saturating_add(8));
+        let map = hash_map_cap_bytes(&self.fp_map);
         let slots = self.buckets.capacity().saturating_mul(size_of::<DerivedBucketSlot>());
         map.saturating_add(slots).saturating_add(self.bucket_bytes.capacity())
     }
@@ -132,37 +132,63 @@ impl CountWalkBucketTable {
         Ok((off_u32, len_u32))
     }
 
-    /// Ensures `buckets` and `fp_map` have room for one more distinct bucket.
-    fn reserve_new_bucket_slot(&mut self, arena_bytes: usize) -> DataFusionResult<()> {
-        let extra_buckets = if self.buckets.len() == self.buckets.capacity() {
-            self.buckets
-                .capacity()
-                .max(64)
-                .saturating_mul(size_of::<DerivedBucketSlot>())
+    /// Returns peak backing bytes while growing `buckets` to `bucket_cap` and
+    /// `fp_map` to `map_cap` slots.
+    ///
+    /// Each replaced allocation stays live beside its successor until the
+    /// move completes, so the peak is the current backing plus every new
+    /// allocation; targets at or below current capacity add nothing.
+    fn growth_peak_bytes(&self, bucket_cap: usize, map_cap: usize) -> usize {
+        let buckets = if bucket_cap > self.buckets.capacity() {
+            bucket_cap.saturating_mul(size_of::<DerivedBucketSlot>())
         } else {
             0
         };
-        let extra_map = if self.fp_map.len() >= self.fp_map.capacity() {
-            self.fp_map
-                .capacity()
-                .max(64)
-                .saturating_mul(size_of::<([u64; 2], u32)>().saturating_add(8))
+        let map = if map_cap > self.fp_map.capacity() {
+            crate::oracle::engine::hashmap_backing_bytes::<Fp128Key, u32>(map_cap)
         } else {
             0
         };
-        let extra = extra_buckets.saturating_add(extra_map);
-        if extra > 0 {
-            self.ensure_reserved_bytes(
-                self.backing_bytes().saturating_add(arena_bytes).saturating_add(extra),
-            )?;
-            if self.buckets.len() == self.buckets.capacity() {
-                self.buckets.reserve(self.buckets.capacity().max(64));
-            }
-            if self.fp_map.len() >= self.fp_map.capacity() {
-                self.fp_map.reserve(self.fp_map.capacity().max(64));
-            }
+        self.backing_bytes().saturating_add(buckets).saturating_add(map)
+    }
+
+    /// Grows `buckets` and `fp_map` to at least `bucket_cap` and `map_cap`
+    /// slots after admitting their replacement peak plus `arena_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// the replacement peak; no container grows in that case.
+    fn grow_to(&mut self, bucket_cap: usize, map_cap: usize, arena_bytes: usize) -> DataFusionResult<()> {
+        if bucket_cap <= self.buckets.capacity() && map_cap <= self.fp_map.capacity() {
+            return Ok(());
         }
+        self.ensure_reserved_bytes(
+            self.growth_peak_bytes(bucket_cap, map_cap).saturating_add(arena_bytes),
+        )?;
+        self.buckets.reserve_exact(bucket_cap.saturating_sub(self.buckets.len()));
+        self.fp_map.reserve(map_cap.saturating_sub(self.fp_map.len()));
         Ok(())
+    }
+
+    /// Ensures `buckets` and `fp_map` have room for one more distinct bucket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// the doubled containers' replacement peak.
+    fn reserve_new_bucket_slot(&mut self, arena_bytes: usize) -> DataFusionResult<()> {
+        let bucket_cap = if self.buckets.len() == self.buckets.capacity() {
+            self.buckets.capacity().saturating_add(self.buckets.capacity().max(64))
+        } else {
+            0
+        };
+        let map_cap = if self.fp_map.len() >= self.fp_map.capacity() {
+            self.fp_map.len().saturating_add(self.fp_map.capacity().max(64))
+        } else {
+            0
+        };
+        self.grow_to(bucket_cap, map_cap, arena_bytes)
     }
 
     /// Clears bucket and arena lengths while retaining backing allocations.
@@ -478,30 +504,15 @@ impl CountWalkChunkScratch {
     }
 
     /// Pre-admits bucket-table capacity for `live_len` without clearing active state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when the pool refuses
+    /// the replacement peak of the presized containers.
     fn ensure_borrowed_table_capacity(&mut self, live_len: usize) -> DataFusionResult<()> {
         let est_buckets = live_len.min(1_024);
-        let need_buckets = est_buckets.saturating_sub(self.table.buckets.capacity());
-        let need_map = est_buckets.saturating_sub(self.table.fp_map.capacity());
-        let extra = need_buckets
-            .saturating_mul(size_of::<DerivedBucketSlot>())
-            .saturating_add(
-                need_map.saturating_mul(size_of::<([u64; 2], u32)>().saturating_add(8)),
-            );
-        if extra > 0 {
-            self.table
-                .ensure_reserved_bytes(self.backing_bytes().saturating_add(extra))?;
-            if self.table.buckets.capacity() < est_buckets {
-                self.table
-                    .buckets
-                    .reserve(est_buckets - self.table.buckets.len());
-            }
-            if self.table.fp_map.capacity() < est_buckets {
-                self.table
-                    .fp_map
-                    .reserve(est_buckets - self.table.fp_map.len());
-            }
-        }
-        Ok(())
+        let arena = self.arena_backing_bytes();
+        self.table.grow_to(est_buckets, est_buckets, arena)
     }
 
     /// Pre-admits initial bucket-table capacity for a zero-copy borrowed chunk.
@@ -1482,23 +1493,6 @@ fn flush_derived_buckets(
     Ok(())
 }
 
-/// Worker-local scratch buffer for [`FrontLightWorkerState`] local code draining.
-struct LocalFrontLightFpFold {
-    tmp_buf: Vec<u8>,
-}
-
-impl LocalFrontLightFpFold {
-    /// Creates an empty [`LocalFrontLightFpFold`].
-    fn new() -> Self {
-        Self { tmp_buf: Vec::new() }
-    }
-
-    /// Releases all retained memory.
-    fn release(&mut self) {
-        self.tmp_buf = Vec::new();
-    }
-}
-
 /// Hard 16 MiB memory ceiling governing [`DerivedDictCodeCache`].
 const MAX_DERIVED_DICT_CACHE_BYTES: usize = 16 << 20;
 
@@ -1608,14 +1602,17 @@ impl PreparedDictCodes {
     }
 
     /// Records `class` as the canonical class of fingerprint `fp` unless frozen or past the
-    /// sparse cap; a refused admission freezes the mapping.
+    /// sparse cap. A refused admission freezes a sparse mapping; once promoted, a refused
+    /// class growth (its rehash briefly holding the old and grown tables beside the dense
+    /// array can exceed the cache ceiling) only declines this optional class, exactly as
+    /// the sparse cap does, so dense entry writes continue.
     fn insert_class(&mut self, fp: [u64; 2], class: u32, budget: &mut DerivedCacheBudget, inactive: &mut HashMap<DictCacheKey, Self>) {
         if self.frozen || !self.sparse_fits(&self.classes) {
             return;
         }
         if admit_map_slot(&mut self.classes, budget, inactive) {
             self.classes.insert(Fp128Key(fp), class);
-        } else {
+        } else if self.dense.is_empty() {
             self.frozen = true;
         }
     }
@@ -1627,13 +1624,20 @@ impl PreparedDictCodes {
     /// refusal freezes the map lookup-only. Misses never veto: past the sparse cap they are
     /// codes the cap kept unprepared, which only the dense array can prepare. A recurring
     /// small subset of a large dictionary lacks coverage and stays sparse; one-touch codes
-    /// lack reuse.
+    /// lack reuse. A dictionary with a completed prior drain whose current drain alone holds
+    /// `drain_live >= dict_len / 8` live codes is admitted dense directly, skipping sparse
+    /// probes and inserts that the coverage would only outgrow. Either way the array plus
+    /// its canonical classes' bound ([`Self::sparse_cap_bytes`]) must fit the cache ceiling,
+    /// so class growth after promotion never meets a ceiling refusal that freezes the array
+    /// unfilled; a dictionary too large for that headroom keeps sparse preparation.
     #[cold]
-    fn promote_if_reused(&mut self, budget: &mut DerivedCacheBudget, inactive: &mut HashMap<DictCacheKey, Self>) {
+    fn promote_if_reused(&mut self, drain_live: usize, budget: &mut DerivedCacheBudget, inactive: &mut HashMap<DictCacheKey, Self>) {
         let (hits, dict_len) = (self.hits, self.dict_len);
+        let fits = self.dense_bytes().saturating_add(self.sparse_cap_bytes()) <= MAX_DERIVED_DICT_CACHE_BYTES;
+        let direct = drain_live.saturating_mul(8) >= dict_len;
         let covered = self.map_bytes().saturating_mul(8) >= self.dense_bytes();
         let reused = hits >= (self.sparse.len() as u64).max(1) && hits.saturating_mul(8) >= dict_len as u64;
-        if self.frozen || !self.dense.is_empty() || !covered || !reused {
+        if self.frozen || !self.dense.is_empty() || !fits || !(direct || (covered && reused)) {
             return;
         }
         let mut dense = Vec::new();
@@ -1658,7 +1662,7 @@ impl PreparedDictCodes {
 /// Returns the grown table bytes one more entry needs in a full `map`, `None` while it
 /// has spare capacity.
 fn map_slot_growth<K, V, S>(map: &HashMap<K, V, S>) -> Option<usize> {
-    (map.len() >= map.capacity()).then(|| hash_map_bytes_for::<K, V>(map.capacity().saturating_add(1)))
+    (map.len() >= map.capacity()).then(|| crate::oracle::engine::hashmap_backing_bytes::<K, V>(map.capacity().saturating_add(1)))
 }
 
 /// Admits one more entry into `map`, growing a full map only after `budget` admits the
@@ -1705,23 +1709,32 @@ impl DerivedCacheBudget {
         let _ = self.res.sync_exact(self.current_bytes());
     }
 
-    /// Grows [`Self::res`] to `peak` bytes when `peak` fits the per-worker ceiling and
-    /// leaves at least half of a finite pool limit unreserved; `false` on refusal. The
-    /// bound is rechecked after growth, which is rolled back when racing workers sharing
-    /// the pool pushed it past half, so concurrent admissions never jointly exceed it.
+    /// Grows [`Self::res`] to `peak` bytes within the per-worker ceiling and the
+    /// half-pool bound of [`try_grow_within_half_pool`]; `false` on refusal.
     fn try_admit(&mut self, peak: usize) -> bool {
-        let before = self.res.reserved();
-        let half = match self.pool.memory_limit() { MemoryLimit::Finite(limit) => limit / 2, _ => usize::MAX };
-        let over = |b: &Self, delta: usize| b.pool.reserved().saturating_add(delta) > half;
-        if peak > MAX_DERIVED_DICT_CACHE_BYTES || over(self, peak.saturating_sub(before)) || self.res.try_grow_to(peak).is_err() {
-            return false;
-        }
-        if over(self, 0) {
-            let _ = self.res.sync_exact(before);
-            return false;
-        }
-        true
+        peak <= MAX_DERIVED_DICT_CACHE_BYTES && try_grow_within_half_pool(&mut self.res, &self.pool, peak)
     }
+}
+
+/// Grows optional `res` to `peak` bytes only while at least half of `pool`'s finite limit
+/// stays unreserved; `false` on refusal. The bound is rechecked after growth, which is
+/// rolled back when racing workers sharing `pool` pushed it past half, so concurrent
+/// optional admissions never jointly take the headroom mandatory growth needs.
+fn try_grow_within_half_pool(res: &mut FusedReservation, pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>, peak: usize) -> bool {
+    let before = res.reserved();
+    let half = match pool.memory_limit() { MemoryLimit::Finite(limit) => limit / 2, _ => usize::MAX };
+    let over = |delta: usize| pool.reserved().saturating_add(delta) > half;
+    if over(peak.saturating_sub(before)) || res.try_grow_to(peak).is_err() {
+        return false;
+    }
+    if over(0) {
+        let _ = res.sync_exact(before);
+        return false;
+    }
+    true
+}
+
+impl DerivedCacheBudget {
 
     /// Admits `extra` bytes beside the current charge, evicting every inactive mapping and
     /// retrying once on refusal; `false` leaves the reservation at the current charge.
@@ -1731,8 +1744,9 @@ impl DerivedCacheBudget {
     }
 }
 
-/// Dictionary cache key including `VarBinView` validity and backing-buffer identity.
-type DictCacheKey = (u8, usize, usize, usize);
+/// Dictionary cache key: the complete [`DictIdentity`], including
+/// `VarBinView` validity and backing-buffer identity.
+type DictCacheKey = DictIdentity;
 
 /// Drops every inactive prepared mapping and releases its bytes from `budget`.
 fn evict_inactive_dicts(
@@ -1746,18 +1760,11 @@ fn evict_inactive_dicts(
     budget.sync();
 }
 
-/// Estimates hashbrown table + payload byte capacity for a `(K, V)` table of capacity `cap`.
-fn hash_map_bytes_for<K, V>(cap: usize) -> usize {
-    if cap == 0 {
-        return 0;
-    }
-    let buckets = cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(8);
-    buckets.saturating_mul(size_of::<(K, V)>().saturating_add(1))
-}
-
-/// Estimates live hashbrown table + payload byte capacity for `HashMap<K, V, S>`.
+/// Returns the physical hashbrown backing bytes of `map` (entries, per-bucket control
+/// bytes, and the 16 trailing control bytes) via the shared
+/// [`crate::oracle::engine::hashmap_backing_bytes`].
 pub(super) fn hash_map_cap_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
-    hash_map_bytes_for::<K, V>(map.capacity())
+    crate::oracle::engine::hashmap_backing_bytes::<K, V>(map.capacity())
 }
 
 /// Active dictionary cache handle hoisted once per chunk to eliminate
@@ -1782,13 +1789,17 @@ struct DerivedDictCodeCache {
     dicts: HashMap<DictCacheKey, PreparedDictCodes>,
     /// Accounting for `active`, `dicts`, and the `dicts` table itself.
     budget: DerivedCacheBudget,
+    /// Distinct live codes of the drain in progress when its dictionary completed a prior
+    /// drain, else `0` (no observed reuse); set once per drain by the worker and gating
+    /// direct dense admission in [`PreparedDictCodes::promote_if_reused`].
+    drain_live: usize,
 }
 
 impl DerivedDictCodeCache {
     /// Creates an empty cache charging `pool`.
     fn new(pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>) -> Self {
         let res = FusedReservation::new("cw_derived_dict_cache", pool);
-        Self { active: None, dicts: HashMap::new(), budget: DerivedCacheBudget { table_bytes: 0, map_bytes: 0, res, pool: Arc::clone(pool) } }
+        Self { active: None, dicts: HashMap::new(), budget: DerivedCacheBudget { table_bytes: 0, map_bytes: 0, res, pool: Arc::clone(pool) }, drain_live: 0 }
     }
 
     /// Parks the active mapping among the inactive ones. Growing a full inactive map admits
@@ -1815,7 +1826,8 @@ impl DerivedDictCodeCache {
     }
 
     /// Activates `id_key`'s prepared mapping once per chunk with zero `HashMap` hashing
-    /// on the steady-state active dictionary, promoting it to dense entries when reused.
+    /// on the steady-state active dictionary, promoting it to dense entries when reused
+    /// or when [`Self::drain_live`] proves a repeat drain covers an eighth of the domain.
     fn activate_dict(&mut self, id_key: DictCacheKey, dict_len: usize) -> Option<ActiveDictCacheHandle<'_>> {
         if dict_len == 0 {
             return None;
@@ -1827,7 +1839,7 @@ impl DerivedDictCodeCache {
         }
         let table = &mut self.active.as_mut()?.1;
         table.dict_len = dict_len;
-        table.promote_if_reused(&mut self.budget, &mut self.dicts);
+        table.promote_if_reused(self.drain_live, &mut self.budget, &mut self.dicts);
         Some(ActiveDictCacheHandle { table, budget: &mut self.budget, inactive: &mut self.dicts })
     }
 
@@ -2074,235 +2086,6 @@ impl BorrowedCodeWalk<'_> {
     }
 }
 
-/// Cursor state for streaming live `(code, count)` entries out of
-/// [`LocalCodeCounter`] in bounded [`COUNTWALK_SPARSE_FLUSH_CODES`] chunks.
-enum LocalCodeDrainKind {
-    DenseSeq { idx: usize, limit: usize },
-    DenseTouched { idx: usize },
-    SparseMap,
-}
-
-/// Pre-admits and reserves the reusable [`COUNTWALK_SPARSE_FLUSH_CODES`] live-code
-/// buffer through `derived_res` before allocating, preserving `miss_buf_bytes`.
-fn ensure_live_scratch_reserved(
-    live_scratch: &mut Vec<(u32, u64)>,
-    counter: &LocalCodeCounter,
-    miss_buf_bytes: usize,
-    derived_res: &mut FusedReservation,
-) -> DataFusionResult<()> {
-    if live_scratch.capacity() >= COUNTWALK_SPARSE_FLUSH_CODES {
-        return Ok(());
-    }
-    let counter_bytes = counter.counter_backing_bytes().saturating_add(miss_buf_bytes);
-    let cap_bytes = COUNTWALK_SPARSE_FLUSH_CODES.saturating_mul(size_of::<(u32, u64)>());
-    derived_res.try_grow_to(counter_bytes.saturating_add(cap_bytes))?;
-    live_scratch.clear();
-    live_scratch
-        .try_reserve_exact(COUNTWALK_SPARSE_FLUSH_CODES)
-        .map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("live code scratch alloc failed: {e}"))
-        })?;
-    let actual = counter_bytes.saturating_add(live_scratch.capacity().saturating_mul(size_of::<(u32, u64)>()));
-    derived_res.sync_exact(actual)
-}
-
-impl LocalCodeCounter {
-    /// Returns the currently reserved counter backing bytes (`dense_counts`, `touched`, and `sparse_counts`).
-    fn counter_backing_bytes(&self) -> usize {
-        self.dense_counts
-            .capacity()
-            .saturating_mul(size_of::<u64>())
-            .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()))
-            .saturating_add(crate::oracle::fused::grouped_exec::hash_map_cap_bytes(
-                &self.sparse_counts,
-            ))
-    }
-
-    /// Prepares the counter for `(id_key, dict_len)` when the active dictionary
-    /// changes, charging `dense_counts`, `touched`, and `sparse_counts` while
-    /// preserving any existing `live_bytes` reservation.
-    fn reset_for_dict_with_live(
-        &mut self,
-        id_key: (u8, usize, usize),
-        dict_len: usize,
-        live_bytes: usize,
-        derived_res: &mut FusedReservation,
-    ) -> DataFusionResult<()> {
-        self.reset_for_dict_inner(id_key, dict_len, COUNTWALK_SPARSE_FLUSH_CODES, live_bytes, derived_res)
-    }
-
-    /// Prepares [`LocalCodeCounter`] for `(id_key, dict_len)`, expanding sparse
-    /// capacity up to `preferred_sparse` when admitted, or falling back to
-    /// [`COUNTWALK_SPARSE_FLUSH_CODES`] under memory pressure.
-    fn reset_for_dict_with_sparse_cap(
-        &mut self,
-        id_key: (u8, usize, usize),
-        dict_len: usize,
-        preferred_sparse: usize,
-        res: &mut FusedReservation,
-    ) -> DataFusionResult<()> {
-        self.reset_for_dict_inner(id_key, dict_len, preferred_sparse, 0, res)
-    }
-
-    /// Shared dictionary reset charging `dense_counts`, `touched`, and `sparse_counts`.
-    fn reset_for_dict_inner(
-        &mut self,
-        id_key: (u8, usize, usize),
-        dict_len: usize,
-        preferred_sparse: usize,
-        live_bytes: usize,
-        derived_res: &mut FusedReservation,
-    ) -> DataFusionResult<()> {
-        use crate::oracle::engine::countwalk::PERCODE_CODE_DOMAIN;
-
-        self.id_key = id_key;
-        self.dict_len = dict_len;
-        self.is_dense = dict_len <= PERCODE_CODE_DOMAIN;
-        let cur_sparse = crate::oracle::fused::grouped_exec::hash_map_cap_bytes(&self.sparse_counts);
-        if self.is_dense && (self.dense_counts.len() < dict_len || self.touched.capacity() < dict_len)
-        {
-            let need_dense = self.dense_counts.capacity().max(dict_len).saturating_mul(size_of::<u64>());
-            let need_touched = self.touched.capacity().max(dict_len).saturating_mul(size_of::<u32>());
-            let need_total = need_dense.saturating_add(need_touched).saturating_add(cur_sparse).saturating_add(live_bytes);
-            derived_res.try_grow_to(need_total)?;
-            if self.dense_counts.len() < dict_len {
-                self.dense_counts.try_reserve_exact(dict_len - self.dense_counts.len()).map_err(|e| {
-                    DataFusionError::ResourcesExhausted(format!("dense code counter alloc failed: {e}"))
-                })?;
-                self.dense_counts.resize(dict_len, 0);
-            }
-            if self.touched.capacity() < dict_len {
-                self.touched.try_reserve_exact(dict_len - self.touched.len()).map_err(|e| {
-                    DataFusionError::ResourcesExhausted(format!("dense touched counter alloc failed: {e}"))
-                })?;
-            }
-            let actual = self.counter_backing_bytes().saturating_add(live_bytes);
-            derived_res.sync_exact(actual)?;
-        } else if !self.is_dense {
-            let target = preferred_sparse.max(COUNTWALK_SPARSE_FLUSH_CODES);
-            if self.sparse_counts.capacity() >= target
-                || (target > COUNTWALK_SPARSE_FLUSH_CODES
-                    && self
-                        .reserve_sparse_codes(target, live_bytes, derived_res)
-                        .is_ok())
-            {
-                self.sparse_flush_codes = target;
-            } else if self.sparse_counts.capacity() == 0 {
-                self.reserve_sparse_codes(COUNTWALK_SPARSE_FLUSH_CODES, live_bytes, derived_res)?;
-                self.sparse_flush_codes = COUNTWALK_SPARSE_FLUSH_CODES;
-            }
-        }
-        Ok(())
-    }
-
-    /// Reserves `sparse_counts` for `target_codes` live entries under `derived_res`.
-    fn reserve_sparse_codes(
-        &mut self,
-        target_codes: usize,
-        live_bytes: usize,
-        derived_res: &mut FusedReservation,
-    ) -> DataFusionResult<()> {
-        let est_buckets = target_codes.saturating_mul(8).div_ceil(7).next_power_of_two().max(8);
-        let est_sparse = est_buckets.saturating_mul(size_of::<(u32, u64)>().saturating_add(1));
-        let cur_dt = self.dense_counts.capacity().saturating_mul(size_of::<u64>())
-            .saturating_add(self.touched.capacity().saturating_mul(size_of::<u32>()));
-        derived_res.try_grow_to(cur_dt.saturating_add(est_sparse).saturating_add(live_bytes))?;
-        self.sparse_counts.try_reserve(target_codes.saturating_sub(self.sparse_counts.len())).map_err(|e| {
-            DataFusionError::ResourcesExhausted(format!("sparse code counter alloc failed: {e}"))
-        })?;
-        let actual = self.counter_backing_bytes().saturating_add(live_bytes);
-        derived_res.sync_exact(actual)
-    }
-
-    /// Initializes a bounded streaming drain cursor over live entries.
-    fn begin_drain(&self) -> LocalCodeDrainKind {
-        if self.is_dense {
-            if self.touched.len().saturating_mul(3) >= self.dict_len {
-                LocalCodeDrainKind::DenseSeq {
-                    idx: 0,
-                    limit: self.dict_len.min(self.dense_counts.len()),
-                }
-            } else {
-                LocalCodeDrainKind::DenseTouched { idx: 0 }
-            }
-        } else {
-            LocalCodeDrainKind::SparseMap
-        }
-    }
-
-    /// Fills `out` with up to [`COUNTWALK_SPARSE_FLUSH_CODES`] live `(code, count)`
-    /// pairs and clears their counter slots, returning `Ok(false)` when exhausted.
-    fn next_live_chunk(
-        &mut self,
-        cursor: &mut LocalCodeDrainKind,
-        out: &mut Vec<(u32, u64)>,
-    ) -> DataFusionResult<bool> {
-        out.clear();
-        match cursor {
-            LocalCodeDrainKind::DenseSeq { idx, limit } => {
-                while *idx < *limit {
-                    let code = *idx;
-                    *idx += 1;
-                    let cnt = self.dense_counts[code];
-                    if cnt == 0 {
-                        continue;
-                    }
-                    self.dense_counts[code] = 0;
-                    let code_u32 = u32::try_from(code).map_err(|_| {
-                        DataFusionError::Internal("code index exceeds u32".to_owned())
-                    })?;
-                    out.push((code_u32, cnt));
-                    if out.len() == COUNTWALK_SPARSE_FLUSH_CODES {
-                        return Ok(true);
-                    }
-                }
-                self.touched.clear();
-                Ok(!out.is_empty())
-            }
-            LocalCodeDrainKind::DenseTouched { idx } => {
-                while *idx < self.touched.len() {
-                    let code = self.touched[*idx];
-                    *idx += 1;
-                    let cnt = self.dense_counts[code as usize];
-                    self.dense_counts[code as usize] = 0;
-                    if cnt == 0 {
-                        continue;
-                    }
-                    out.push((code, cnt));
-                    if out.len() == COUNTWALK_SPARSE_FLUSH_CODES {
-                        out.sort_unstable_by_key(|&(c, _)| c);
-                        return Ok(true);
-                    }
-                }
-                self.touched.clear();
-                out.sort_unstable_by_key(|&(c, _)| c);
-                Ok(!out.is_empty())
-            }
-            LocalCodeDrainKind::SparseMap => {
-                if self.sparse_counts.is_empty() {
-                    return Ok(false);
-                }
-                if self.sparse_counts.len() <= COUNTWALK_SPARSE_FLUSH_CODES {
-                    out.extend(self.sparse_counts.drain().filter(|&(_, cnt)| cnt > 0));
-                } else {
-                    self.sparse_counts.retain(|&code, &mut cnt| {
-                        if out.len() < COUNTWALK_SPARSE_FLUSH_CODES {
-                            if cnt > 0 {
-                                out.push((code, cnt));
-                            }
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-                out.sort_unstable_by_key(|&(c, _)| c);
-                Ok(!out.is_empty())
-            }
-        }
-    }
-}
-
 /// Borrow resolution state for [`RepCompareScratch`], separating borrowed
 /// slices from scratch-copied front-coded entries without extending mutable
 /// borrows across sibling slots.
@@ -2407,27 +2190,6 @@ impl RepCompareScratch {
     }
 }
 
-/// Computes validity + backing-buffer identity for `VarBinView` dictionaries so
-/// views sharing a `views` pointer with distinct validity or backing buffers
-/// never alias in [`DerivedDictCodeCache`].
-fn varbin_view_extra_id(unwrapped: &vortex::array::ArrayRef) -> usize {
-    use vortex::array::arrays::VarBinView;
-    use vortex::array::validity::Validity;
-
-    let Some(vbv) = unwrapped.as_opt::<VarBinView>() else {
-        return 0;
-    };
-    let val_tag = match unwrapped.validity() {
-        Ok(Validity::NonNullable) => 1_usize,
-        Ok(Validity::AllValid) => 2_usize,
-        Ok(Validity::AllInvalid) => 3_usize,
-        Ok(Validity::Array(arr)) => arr.addr() ^ arr.len().rotate_left(7),
-        Err(_) => 0_usize,
-    };
-    let bufs = vbv.data_buffers();
-    val_tag.rotate_left(17) ^ (bufs.as_ptr() as usize) ^ bufs.len().rotate_left(9)
-}
-
 /// Invokes `f` with directly borrowed dictionary entry bytes (`Option<&[u8]>`)
 /// without copying into an intermediate scratch vector.
 ///
@@ -2483,7 +2245,8 @@ fn resolve_dict_code_opt_bytes_opt<'a>(
                     if let Some(r) = res {
                         r.try_grow(next_cap - scratch_buf.capacity())?;
                     }
-                    scratch_buf.clear();
+                    // Drop the old buffer first so its bytes never overlap the replacement.
+                    *scratch_buf = Vec::new();
                     scratch_buf.try_reserve_exact(next_cap).map_err(|e| {
                         DataFusionError::ResourcesExhausted(format!("miss_buf alloc failed: {e}"))
                     })?;

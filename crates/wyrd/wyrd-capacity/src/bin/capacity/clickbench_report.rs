@@ -1007,21 +1007,28 @@ pub(super) fn render_diagnostics_console_table(
             )
         {
             let c = &rep.counts;
+            let count = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
+            let ms = |v: Option<u64>| {
+                v.map_or_else(
+                    || "-".to_owned(),
+                    |ns| format!("{:.2}", ns as f64 / 1_000_000.0),
+                )
+            };
             let _ = writeln!(
                 out,
-                "| Q{:02} | {} | {} | {} | {} | {} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+                "| Q{:02} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 timing.query_id,
                 best_ms,
-                c.scans_built,
-                c.files_opened,
-                c.segments_scanned,
-                c.bytes_read,
-                c.hashes_computed,
-                c.dict_slices_materialized,
-                c.scan_schedule_ns as f64 / 1_000_000.0,
-                c.decode_ns as f64 / 1_000_000.0,
-                c.ingest_ns as f64 / 1_000_000.0,
-                c.merge_ns as f64 / 1_000_000.0,
+                count(c.scans_built),
+                count(c.files_opened),
+                count(c.segments_scanned),
+                count(c.bytes_read),
+                count(c.hashes_computed),
+                count(c.dict_slices_materialized),
+                ms(c.scan_schedule_ns),
+                ms(c.decode_ns),
+                ms(c.ingest_ns),
+                ms(c.merge_ns),
             );
         } else {
             let _ = writeln!(

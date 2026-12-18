@@ -140,27 +140,6 @@ const ALL_WORK_COUNTER_KEYS: [&str; 23] = [
     PEAK_RSS_BYTES_KEY,
 ];
 
-/// Bitmask flag for explicit observation of [`SCANS_BUILT_KEY`].
-const BIT_SCANS_BUILT: u16 = 1 << 0;
-/// Bitmask flag for explicit observation of [`FILES_OPENED_KEY`].
-const BIT_FILES_OPENED: u16 = 1 << 1;
-/// Bitmask flag for explicit observation of [`SEGMENTS_SCANNED_KEY`].
-const BIT_SEGMENTS_SCANNED: u16 = 1 << 2;
-/// Bitmask flag for explicit observation of [`BYTES_READ_KEY`].
-const BIT_BYTES_READ: u16 = 1 << 3;
-/// Bitmask flag for explicit observation of [`HASHES_COMPUTED_KEY`].
-const BIT_HASHES_COMPUTED: u16 = 1 << 4;
-/// Bitmask flag for explicit observation of [`DICT_SLICES_MATERIALIZED_KEY`].
-const BIT_DICT_SLICES_MATERIALIZED: u16 = 1 << 5;
-/// Bitmask flag for explicit observation of [`SCAN_SCHEDULE_NS_KEY`].
-const BIT_SCAN_SCHEDULE_NS: u16 = 1 << 6;
-/// Bitmask flag for explicit observation of [`DECODE_NS_KEY`].
-const BIT_DECODE_NS: u16 = 1 << 7;
-/// Bitmask flag for explicit observation of [`INGEST_NS_KEY`].
-const BIT_INGEST_NS: u16 = 1 << 8;
-/// Bitmask flag for explicit observation of [`MERGE_NS_KEY`].
-const BIT_MERGE_NS: u16 = 1 << 9;
-
 /// Message of the one settled work-diagnostics record a query emits.
 const WORK_DIAGNOSTICS_MESSAGE: &str = "Oracle query work diagnostics";
 
@@ -233,35 +212,25 @@ pub struct WorkCounts {
     /// Groups locked early under unordered grouped `LIMIT` execution.
     pub unordered_limit_locked_groups: Option<u64>,
     /// Physical scans built during query execution.
-    #[serde(default)]
-    pub scans_built: u64,
+    pub scans_built: Option<u64>,
     /// Storage files opened during query execution.
-    #[serde(default)]
-    pub files_opened: u64,
+    pub files_opened: Option<u64>,
     /// Column segments scanned during query execution.
-    #[serde(default)]
-    pub segments_scanned: u64,
+    pub segments_scanned: Option<u64>,
     /// Encoded bytes read during query execution.
-    #[serde(default)]
-    pub bytes_read: u64,
+    pub bytes_read: Option<u64>,
     /// Group/distinct hashes computed during query execution.
-    #[serde(default)]
-    pub hashes_computed: u64,
+    pub hashes_computed: Option<u64>,
     /// Dictionary slices materialized during query execution.
-    #[serde(default)]
-    pub dict_slices_materialized: u64,
+    pub dict_slices_materialized: Option<u64>,
     /// Nanoseconds spent scheduling scan work.
-    #[serde(default)]
-    pub scan_schedule_ns: u64,
+    pub scan_schedule_ns: Option<u64>,
     /// Nanoseconds spent decoding storage segments.
-    #[serde(default)]
-    pub decode_ns: u64,
+    pub decode_ns: Option<u64>,
     /// Nanoseconds spent ingesting rows/tiles into operators.
-    #[serde(default)]
-    pub ingest_ns: u64,
+    pub ingest_ns: Option<u64>,
     /// Nanoseconds spent merging partial operator states.
-    #[serde(default)]
-    pub merge_ns: u64,
+    pub merge_ns: Option<u64>,
     /// Server process current resident set size in bytes at query settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_rss_bytes: Option<u64>,
@@ -275,12 +244,11 @@ pub struct WorkCounts {
 }
 
 impl WorkCounts {
-    /// Returns the mandatory producer counters this observation lacks: every
-    /// REQ-011 work counter, then every substrate and stage field whose
-    /// `substrate_present` bit is clear. The settled work-diagnostics record
-    /// always carries all of them; process RSS is optional.
-    fn missing_mandatory(&self, substrate_present: u16) -> Vec<&'static str> {
-        let work = [
+    /// Returns the 21 additive producer counters (11 REQ-011 work counters,
+    /// six substrate counters, four stage timings) in
+    /// [`ALL_WORK_COUNTER_KEYS`] order; process RSS is excluded.
+    fn producer_counters(&self) -> [(&'static str, Option<u64>); 21] {
+        [
             (PREPARED_TILES_CONSUMED_KEY, self.prepared_tiles_consumed),
             (GENERIC_DECODE_SPANS_KEY, self.generic_decode_spans),
             (CODE_DOMAIN_ROWS_KEY, self.code_domain_rows),
@@ -307,53 +275,65 @@ impl WorkCounts {
                 UNORDERED_LIMIT_LOCKED_GROUPS_KEY,
                 self.unordered_limit_locked_groups,
             ),
-        ];
-        let substrate = [
-            (SCANS_BUILT_KEY, BIT_SCANS_BUILT),
-            (FILES_OPENED_KEY, BIT_FILES_OPENED),
-            (SEGMENTS_SCANNED_KEY, BIT_SEGMENTS_SCANNED),
-            (BYTES_READ_KEY, BIT_BYTES_READ),
-            (HASHES_COMPUTED_KEY, BIT_HASHES_COMPUTED),
-            (DICT_SLICES_MATERIALIZED_KEY, BIT_DICT_SLICES_MATERIALIZED),
-            (SCAN_SCHEDULE_NS_KEY, BIT_SCAN_SCHEDULE_NS),
-            (DECODE_NS_KEY, BIT_DECODE_NS),
-            (INGEST_NS_KEY, BIT_INGEST_NS),
-            (MERGE_NS_KEY, BIT_MERGE_NS),
-        ];
-        let work = work.into_iter().filter(|(_, value)| value.is_none());
-        let substrate = substrate
+            (SCANS_BUILT_KEY, self.scans_built),
+            (FILES_OPENED_KEY, self.files_opened),
+            (SEGMENTS_SCANNED_KEY, self.segments_scanned),
+            (BYTES_READ_KEY, self.bytes_read),
+            (HASHES_COMPUTED_KEY, self.hashes_computed),
+            (DICT_SLICES_MATERIALIZED_KEY, self.dict_slices_materialized),
+            (SCAN_SCHEDULE_NS_KEY, self.scan_schedule_ns),
+            (DECODE_NS_KEY, self.decode_ns),
+            (INGEST_NS_KEY, self.ingest_ns),
+            (MERGE_NS_KEY, self.merge_ns),
+        ]
+    }
+
+    /// Returns the slot of the additive producer counter named `key`, or
+    /// `None` for process RSS and unknown names.
+    fn producer_counter_mut(&mut self, key: &str) -> Option<&mut Option<u64>> {
+        Some(match key {
+            PREPARED_TILES_CONSUMED_KEY => &mut self.prepared_tiles_consumed,
+            GENERIC_DECODE_SPANS_KEY => &mut self.generic_decode_spans,
+            CODE_DOMAIN_ROWS_KEY => &mut self.code_domain_rows,
+            DEFERRED_MATERIALIZATIONS_KEY => &mut self.deferred_materializations,
+            FULL_STRING_FALLBACK_ROWS_KEY => &mut self.full_string_fallback_rows,
+            FUSED_DISTINCT_RIDER_ROWS_KEY => &mut self.fused_distinct_rider_rows,
+            TWO_PASS_ADMITTED_KEYS_KEY => &mut self.two_pass_admitted_keys,
+            TWO_PASS_ELIMINATED_ROWS_KEY => &mut self.two_pass_eliminated_rows,
+            TWO_PASS_DECLINED_KEY => &mut self.two_pass_declined,
+            TOPK_PAYLOAD_ROWS_GATHERED_KEY => &mut self.topk_payload_rows_gathered,
+            UNORDERED_LIMIT_LOCKED_GROUPS_KEY => &mut self.unordered_limit_locked_groups,
+            SCANS_BUILT_KEY => &mut self.scans_built,
+            FILES_OPENED_KEY => &mut self.files_opened,
+            SEGMENTS_SCANNED_KEY => &mut self.segments_scanned,
+            BYTES_READ_KEY => &mut self.bytes_read,
+            HASHES_COMPUTED_KEY => &mut self.hashes_computed,
+            DICT_SLICES_MATERIALIZED_KEY => &mut self.dict_slices_materialized,
+            SCAN_SCHEDULE_NS_KEY => &mut self.scan_schedule_ns,
+            DECODE_NS_KEY => &mut self.decode_ns,
+            INGEST_NS_KEY => &mut self.ingest_ns,
+            MERGE_NS_KEY => &mut self.merge_ns,
+            _ => return None,
+        })
+    }
+
+    /// Returns the mandatory producer counters this observation lacks. The
+    /// settled work-diagnostics record always carries all 21; process RSS is
+    /// optional.
+    fn missing_mandatory(&self) -> Vec<&'static str> {
+        self.producer_counters()
             .into_iter()
-            .filter(|&(_, bit)| substrate_present & bit == 0);
-        work.map(|(key, _)| key)
-            .chain(substrate.map(|(key, _)| key))
+            .filter_map(|(key, value)| value.is_none().then_some(key))
             .collect()
     }
 
-    /// Returns `true` if at least one REQ-011 work counter, substrate counter,
-    /// per-stage timing, or extra counter was observed on the settled profile.
+    /// Returns `true` if at least one producer counter (including an explicit
+    /// `0`) or extra counter was observed on the settled profile.
     #[must_use]
     fn has_any_counter(&self) -> bool {
-        self.prepared_tiles_consumed.is_some()
-            || self.generic_decode_spans.is_some()
-            || self.code_domain_rows.is_some()
-            || self.deferred_materializations.is_some()
-            || self.full_string_fallback_rows.is_some()
-            || self.fused_distinct_rider_rows.is_some()
-            || self.two_pass_admitted_keys.is_some()
-            || self.two_pass_eliminated_rows.is_some()
-            || self.two_pass_declined.is_some()
-            || self.topk_payload_rows_gathered.is_some()
-            || self.unordered_limit_locked_groups.is_some()
-            || self.scans_built > 0
-            || self.files_opened > 0
-            || self.segments_scanned > 0
-            || self.bytes_read > 0
-            || self.hashes_computed > 0
-            || self.dict_slices_materialized > 0
-            || self.scan_schedule_ns > 0
-            || self.decode_ns > 0
-            || self.ingest_ns > 0
-            || self.merge_ns > 0
+        self.producer_counters()
+            .iter()
+            .any(|(_, value)| value.is_some())
             || !self.extra.is_empty()
     }
 }
@@ -373,9 +353,6 @@ pub enum SettledProfileEvidence {
     Observed {
         /// Typed work counts extracted from the settled profile record.
         counts: Box<WorkCounts>,
-        /// Bitmask of substrate/stage fields explicitly observed on this record
-        /// (distinguishing an explicit `0` from an omitted field during merge).
-        substrate_present: u16,
         /// True when the settled record reported `partial` status or a missing
         /// remote contribution / incomplete distributed fold.
         partial: bool,
@@ -498,7 +475,6 @@ enum SettledState {
     /// Settled profile observed counter evidence (complete or partial).
     Observed {
         counts: Box<WorkCounts>,
-        substrate_present: u16,
         partial: bool,
         conflict: bool,
         detail: Option<String>,
@@ -513,12 +489,10 @@ impl SettledState {
             SettledProfileEvidence::Unavailable { detail } => Self::Unavailable { detail },
             SettledProfileEvidence::Observed {
                 counts,
-                substrate_present,
                 partial,
                 detail,
             } => Self::Observed {
                 counts,
-                substrate_present,
                 partial,
                 conflict: false,
                 detail,
@@ -540,13 +514,11 @@ impl SettledState {
             }
             SettledProfileEvidence::Observed {
                 counts: inc_counts,
-                substrate_present: inc_present,
                 partial: inc_partial,
                 detail: inc_detail,
             } => {
                 let Self::Observed {
                     counts,
-                    substrate_present,
                     partial,
                     conflict,
                     detail,
@@ -558,13 +530,7 @@ impl SettledState {
                 if detail.is_none() {
                     *detail = inc_detail;
                 }
-                merge_work_counts(
-                    counts,
-                    substrate_present,
-                    *inc_counts,
-                    inc_present,
-                    conflict,
-                );
+                merge_work_counts(counts, *inc_counts, conflict);
                 if *conflict && detail.is_none() {
                     *detail = Some(
                         "conflicting settled profile records observed for trace_id".to_owned(),
@@ -804,7 +770,7 @@ impl WorkDiagnosticsCollector {
         entry: &SettledState,
         shared: bool,
     ) -> (EvidenceStatus, WorkCounts, Option<String>) {
-        let (counts, substrate_present, partial, detail) = match entry {
+        let (counts, partial, detail) = match entry {
             SettledState::Unavailable { detail } => {
                 return (
                     EvidenceStatus::Unavailable,
@@ -814,11 +780,10 @@ impl WorkDiagnosticsCollector {
             }
             SettledState::Observed {
                 counts,
-                substrate_present,
                 partial,
                 conflict,
                 detail,
-            } => (counts, *substrate_present, *partial || *conflict, detail),
+            } => (counts, *partial || *conflict, detail),
         };
         let partial_because =
             |reason: Option<String>| (EvidenceStatus::Partial, (**counts).clone(), reason);
@@ -834,7 +799,7 @@ impl WorkDiagnosticsCollector {
                 "trace_id registered for more than one repetition".to_owned(),
             ));
         }
-        if !counts.has_any_counter() && substrate_present == 0 {
+        if !counts.has_any_counter() {
             let reason = detail.clone().unwrap_or_else(|| {
                 "matched settled profile carried no work-diagnostic counters".to_owned()
             });
@@ -844,7 +809,7 @@ impl WorkDiagnosticsCollector {
                 Some(reason),
             );
         }
-        let missing = counts.missing_mandatory(substrate_present);
+        let missing = counts.missing_mandatory();
         if !missing.is_empty() {
             return partial_because(Some(format!(
                 "settled profile omitted mandatory producer counters: {}",
@@ -1040,148 +1005,12 @@ fn merge_evidence_status(
 /// Merges all work-diagnostic counter fields from `incoming` into `target`,
 /// flagging `conflict` when both records explicitly provide differing values
 /// for the same counter (including `0` vs non-zero).
-fn merge_work_counts(
-    target: &mut WorkCounts,
-    target_present: &mut u16,
-    incoming: WorkCounts,
-    incoming_present: u16,
-    conflict: &mut bool,
-) {
-    merge_counter_field(
-        &mut target.prepared_tiles_consumed,
-        incoming.prepared_tiles_consumed,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.generic_decode_spans,
-        incoming.generic_decode_spans,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.code_domain_rows,
-        incoming.code_domain_rows,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.deferred_materializations,
-        incoming.deferred_materializations,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.full_string_fallback_rows,
-        incoming.full_string_fallback_rows,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.fused_distinct_rider_rows,
-        incoming.fused_distinct_rider_rows,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.two_pass_admitted_keys,
-        incoming.two_pass_admitted_keys,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.two_pass_eliminated_rows,
-        incoming.two_pass_eliminated_rows,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.two_pass_declined,
-        incoming.two_pass_declined,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.topk_payload_rows_gathered,
-        incoming.topk_payload_rows_gathered,
-        conflict,
-    );
-    merge_counter_field(
-        &mut target.unordered_limit_locked_groups,
-        incoming.unordered_limit_locked_groups,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.scans_built,
-        target_present,
-        incoming.scans_built,
-        incoming_present,
-        BIT_SCANS_BUILT,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.files_opened,
-        target_present,
-        incoming.files_opened,
-        incoming_present,
-        BIT_FILES_OPENED,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.segments_scanned,
-        target_present,
-        incoming.segments_scanned,
-        incoming_present,
-        BIT_SEGMENTS_SCANNED,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.bytes_read,
-        target_present,
-        incoming.bytes_read,
-        incoming_present,
-        BIT_BYTES_READ,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.hashes_computed,
-        target_present,
-        incoming.hashes_computed,
-        incoming_present,
-        BIT_HASHES_COMPUTED,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.dict_slices_materialized,
-        target_present,
-        incoming.dict_slices_materialized,
-        incoming_present,
-        BIT_DICT_SLICES_MATERIALIZED,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.scan_schedule_ns,
-        target_present,
-        incoming.scan_schedule_ns,
-        incoming_present,
-        BIT_SCAN_SCHEDULE_NS,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.decode_ns,
-        target_present,
-        incoming.decode_ns,
-        incoming_present,
-        BIT_DECODE_NS,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.ingest_ns,
-        target_present,
-        incoming.ingest_ns,
-        incoming_present,
-        BIT_INGEST_NS,
-        conflict,
-    );
-    merge_u64_field(
-        &mut target.merge_ns,
-        target_present,
-        incoming.merge_ns,
-        incoming_present,
-        BIT_MERGE_NS,
-        conflict,
-    );
+fn merge_work_counts(target: &mut WorkCounts, incoming: WorkCounts, conflict: &mut bool) {
+    for (key, value) in incoming.producer_counters() {
+        if let Some(slot) = target.producer_counter_mut(key) {
+            merge_counter_field(slot, value, conflict);
+        }
+    }
     if target.current_rss_bytes.is_none() {
         target.current_rss_bytes = incoming.current_rss_bytes;
     }
@@ -1209,7 +1038,6 @@ fn merge_work_counts(
 fn build_settled_profile_record(
     trace_id: String,
     counts: WorkCounts,
-    substrate_present: u16,
     evidence_status: Option<EvidenceStatus>,
     remote_contribution_missing: bool,
     detail: Option<String>,
@@ -1234,7 +1062,6 @@ fn build_settled_profile_record(
         });
         SettledProfileEvidence::Observed {
             counts: Box::new(counts),
-            substrate_present,
             partial,
             detail,
         }
@@ -1253,28 +1080,6 @@ fn merge_counter_field(target: &mut Option<u64>, incoming: Option<u64>, conflict
         (None, Some(v)) => *target = Some(v),
         (Some(prev), Some(next)) if prev != next => *conflict = true,
         _ => {}
-    }
-}
-
-/// Merges one substrate counter or stage timing using explicit presence bits
-/// so an omitted field fills in while two explicitly reported differing values
-/// (including `0` vs non-zero) flag `conflict`.
-fn merge_u64_field(
-    target: &mut u64,
-    target_present: &mut u16,
-    incoming: u64,
-    incoming_present: u16,
-    bit: u16,
-    conflict: &mut bool,
-) {
-    if incoming_present & bit == 0 {
-        return;
-    }
-    if *target_present & bit == 0 {
-        *target = incoming;
-        *target_present |= bit;
-    } else if *target != incoming {
-        *conflict = true;
     }
 }
 
@@ -1334,13 +1139,12 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
         .to_ascii_lowercase();
 
     let mut counts = WorkCounts::default();
-    let mut substrate_present = 0_u16;
     if let Some(profile_str) = lookup_json_str(obj, fields, "profile") {
-        apply_profile_events_blob(&profile_str, &mut counts, &mut substrate_present);
+        apply_profile_events_blob(&profile_str, &mut counts);
     }
     for key in ALL_WORK_COUNTER_KEYS {
         if let Some(v) = lookup_json_u64(obj, fields, key) {
-            set_named_counter(key, v, &mut counts, &mut substrate_present);
+            set_named_counter(key, v, &mut counts);
         }
     }
 
@@ -1353,14 +1157,8 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
     let evidence_status =
         lookup_json_str(obj, fields, "evidence_status").and_then(|s| parse_evidence_status(&s));
 
-    let mut record = build_settled_profile_record(
-        trace_id,
-        counts,
-        substrate_present,
-        evidence_status,
-        remote_missing,
-        detail,
-    );
+    let mut record =
+        build_settled_profile_record(trace_id, counts, evidence_status, remote_missing, detail);
     record.settled = message.contains(WORK_DIAGNOSTICS_MESSAGE);
     Some(record)
 }
@@ -1493,14 +1291,13 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
         .to_ascii_lowercase();
 
     let mut counts = WorkCounts::default();
-    let mut substrate_present = 0_u16;
     let mut evidence_status: Option<EvidenceStatus> = None;
     let mut remote_missing = false;
     let mut detail: Option<String> = None;
 
     for (key, value) in &kvs {
         match *key {
-            "profile" => apply_profile_events_blob(value, &mut counts, &mut substrate_present),
+            "profile" => apply_profile_events_blob(value, &mut counts),
             PREPARED_TILES_CONSUMED_KEY
             | GENERIC_DECODE_SPANS_KEY
             | CODE_DOMAIN_ROWS_KEY
@@ -1525,7 +1322,7 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
             | CURRENT_RSS_BYTES_KEY
             | PEAK_RSS_BYTES_KEY => {
                 if let Some(parsed) = parse_u64_or_ns(value) {
-                    set_named_counter(key, parsed, &mut counts, &mut substrate_present);
+                    set_named_counter(key, parsed, &mut counts);
                 }
             }
             "remote_contribution_missing" | "remote_missing" | "remote_fold_incomplete" => {
@@ -1541,88 +1338,35 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
                 detail = Some((*value).to_owned());
             }
             other => {
-                apply_named_counter(other, value, &mut counts, &mut substrate_present);
+                apply_named_counter(other, value, &mut counts);
             }
         }
     }
 
-    let mut record = build_settled_profile_record(
-        trace_id,
-        counts,
-        substrate_present,
-        evidence_status,
-        remote_missing,
-        detail,
-    );
+    let mut record =
+        build_settled_profile_record(trace_id, counts, evidence_status, remote_missing, detail);
     record.settled = line.contains(WORK_DIAGNOSTICS_MESSAGE);
     Some(record)
 }
 
 /// Parses a `ProfileFamily::emit` `profile="..."` whitespace-separated event
 /// blob (`Operator.metric=123` or `metric=123`) into `counts`.
-fn apply_profile_events_blob(blob: &str, counts: &mut WorkCounts, substrate_present: &mut u16) {
+fn apply_profile_events_blob(blob: &str, counts: &mut WorkCounts) {
     for token in blob.split_whitespace() {
         if let Some((key, value)) = token.split_once('=') {
-            apply_named_counter(key, value, counts, substrate_present);
+            apply_named_counter(key, value, counts);
         }
     }
 }
 
-/// Sets a single top-level pinned work-diagnostic, substrate counter, or
-/// per-stage timing on `counts`, recording its explicit presence bit.
-fn set_named_counter(key: &str, value: u64, counts: &mut WorkCounts, substrate_present: &mut u16) {
+/// Sets a single top-level pinned work-diagnostic, substrate counter,
+/// per-stage timing, or process RSS value on `counts`.
+fn set_named_counter(key: &str, value: u64, counts: &mut WorkCounts) {
+    if let Some(slot) = counts.producer_counter_mut(key) {
+        *slot = Some(value);
+        return;
+    }
     match key {
-        PREPARED_TILES_CONSUMED_KEY => counts.prepared_tiles_consumed = Some(value),
-        GENERIC_DECODE_SPANS_KEY => counts.generic_decode_spans = Some(value),
-        CODE_DOMAIN_ROWS_KEY => counts.code_domain_rows = Some(value),
-        DEFERRED_MATERIALIZATIONS_KEY => counts.deferred_materializations = Some(value),
-        FULL_STRING_FALLBACK_ROWS_KEY => counts.full_string_fallback_rows = Some(value),
-        FUSED_DISTINCT_RIDER_ROWS_KEY => counts.fused_distinct_rider_rows = Some(value),
-        TWO_PASS_ADMITTED_KEYS_KEY => counts.two_pass_admitted_keys = Some(value),
-        TWO_PASS_ELIMINATED_ROWS_KEY => counts.two_pass_eliminated_rows = Some(value),
-        TWO_PASS_DECLINED_KEY => counts.two_pass_declined = Some(value),
-        TOPK_PAYLOAD_ROWS_GATHERED_KEY => counts.topk_payload_rows_gathered = Some(value),
-        UNORDERED_LIMIT_LOCKED_GROUPS_KEY => counts.unordered_limit_locked_groups = Some(value),
-        SCANS_BUILT_KEY => {
-            counts.scans_built = value;
-            *substrate_present |= BIT_SCANS_BUILT;
-        }
-        FILES_OPENED_KEY => {
-            counts.files_opened = value;
-            *substrate_present |= BIT_FILES_OPENED;
-        }
-        SEGMENTS_SCANNED_KEY => {
-            counts.segments_scanned = value;
-            *substrate_present |= BIT_SEGMENTS_SCANNED;
-        }
-        BYTES_READ_KEY => {
-            counts.bytes_read = value;
-            *substrate_present |= BIT_BYTES_READ;
-        }
-        HASHES_COMPUTED_KEY => {
-            counts.hashes_computed = value;
-            *substrate_present |= BIT_HASHES_COMPUTED;
-        }
-        DICT_SLICES_MATERIALIZED_KEY => {
-            counts.dict_slices_materialized = value;
-            *substrate_present |= BIT_DICT_SLICES_MATERIALIZED;
-        }
-        SCAN_SCHEDULE_NS_KEY => {
-            counts.scan_schedule_ns = value;
-            *substrate_present |= BIT_SCAN_SCHEDULE_NS;
-        }
-        DECODE_NS_KEY => {
-            counts.decode_ns = value;
-            *substrate_present |= BIT_DECODE_NS;
-        }
-        INGEST_NS_KEY => {
-            counts.ingest_ns = value;
-            *substrate_present |= BIT_INGEST_NS;
-        }
-        MERGE_NS_KEY => {
-            counts.merge_ns = value;
-            *substrate_present |= BIT_MERGE_NS;
-        }
         CURRENT_RSS_BYTES_KEY => counts.current_rss_bytes = Some(value),
         PEAK_RSS_BYTES_KEY => counts.peak_rss_bytes = Some(value),
         _ => {}
@@ -1631,142 +1375,18 @@ fn set_named_counter(key: &str, value: u64, counts: &mut WorkCounts, substrate_p
 
 /// Accumulates a single `key=value` counter or stage timing into `counts` when
 /// `key` matches one of the pinned diagnostic metric names (bare or
-/// `<Operator>.<name>`), recording its explicit presence bit.
-fn apply_named_counter(
-    key: &str,
-    value: &str,
-    counts: &mut WorkCounts,
-    substrate_present: &mut u16,
-) {
+/// `<Operator>.<name>`), summing per-operator contributions.
+fn apply_named_counter(key: &str, value: &str, counts: &mut WorkCounts) {
     let metric_name = key.rsplit_once('.').map_or(key, |(_, suffix)| suffix);
     let Some(parsed) = parse_u64_or_ns(value) else {
         return;
     };
+    if let Some(slot) = counts.producer_counter_mut(metric_name) {
+        *slot = Some(slot.unwrap_or(0).saturating_add(parsed));
+        return;
+    }
     match metric_name {
-        PREPARED_TILES_CONSUMED_KEY => {
-            counts.prepared_tiles_consumed = Some(
-                counts
-                    .prepared_tiles_consumed
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        GENERIC_DECODE_SPANS_KEY => {
-            counts.generic_decode_spans = Some(
-                counts
-                    .generic_decode_spans
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        CODE_DOMAIN_ROWS_KEY => {
-            counts.code_domain_rows =
-                Some(counts.code_domain_rows.unwrap_or(0).saturating_add(parsed));
-        }
-        DEFERRED_MATERIALIZATIONS_KEY => {
-            counts.deferred_materializations = Some(
-                counts
-                    .deferred_materializations
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        FULL_STRING_FALLBACK_ROWS_KEY => {
-            counts.full_string_fallback_rows = Some(
-                counts
-                    .full_string_fallback_rows
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        FUSED_DISTINCT_RIDER_ROWS_KEY => {
-            counts.fused_distinct_rider_rows = Some(
-                counts
-                    .fused_distinct_rider_rows
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        TWO_PASS_ADMITTED_KEYS_KEY => {
-            counts.two_pass_admitted_keys = Some(
-                counts
-                    .two_pass_admitted_keys
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        TWO_PASS_ELIMINATED_ROWS_KEY => {
-            counts.two_pass_eliminated_rows = Some(
-                counts
-                    .two_pass_eliminated_rows
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        TWO_PASS_DECLINED_KEY => {
-            counts.two_pass_declined =
-                Some(counts.two_pass_declined.unwrap_or(0).saturating_add(parsed));
-        }
-        TOPK_PAYLOAD_ROWS_GATHERED_KEY => {
-            counts.topk_payload_rows_gathered = Some(
-                counts
-                    .topk_payload_rows_gathered
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        UNORDERED_LIMIT_LOCKED_GROUPS_KEY => {
-            counts.unordered_limit_locked_groups = Some(
-                counts
-                    .unordered_limit_locked_groups
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        SCANS_BUILT_KEY => {
-            counts.scans_built = counts.scans_built.saturating_add(parsed);
-            *substrate_present |= BIT_SCANS_BUILT;
-        }
-        FILES_OPENED_KEY => {
-            counts.files_opened = counts.files_opened.saturating_add(parsed);
-            *substrate_present |= BIT_FILES_OPENED;
-        }
-        SEGMENTS_SCANNED_KEY => {
-            counts.segments_scanned = counts.segments_scanned.saturating_add(parsed);
-            *substrate_present |= BIT_SEGMENTS_SCANNED;
-        }
-        BYTES_READ_KEY => {
-            counts.bytes_read = counts.bytes_read.saturating_add(parsed);
-            *substrate_present |= BIT_BYTES_READ;
-        }
-        HASHES_COMPUTED_KEY => {
-            counts.hashes_computed = counts.hashes_computed.saturating_add(parsed);
-            *substrate_present |= BIT_HASHES_COMPUTED;
-        }
-        DICT_SLICES_MATERIALIZED_KEY => {
-            counts.dict_slices_materialized =
-                counts.dict_slices_materialized.saturating_add(parsed);
-            *substrate_present |= BIT_DICT_SLICES_MATERIALIZED;
-        }
-        SCAN_SCHEDULE_NS_KEY => {
-            counts.scan_schedule_ns = counts.scan_schedule_ns.saturating_add(parsed);
-            *substrate_present |= BIT_SCAN_SCHEDULE_NS;
-        }
-        DECODE_NS_KEY => {
-            counts.decode_ns = counts.decode_ns.saturating_add(parsed);
-            *substrate_present |= BIT_DECODE_NS;
-        }
-        INGEST_NS_KEY => {
-            counts.ingest_ns = counts.ingest_ns.saturating_add(parsed);
-            *substrate_present |= BIT_INGEST_NS;
-        }
-        MERGE_NS_KEY => {
-            counts.merge_ns = counts.merge_ns.saturating_add(parsed);
-            *substrate_present |= BIT_MERGE_NS;
-        }
-        CURRENT_RSS_BYTES_KEY => {
-            counts.current_rss_bytes = Some(parsed);
-        }
+        CURRENT_RSS_BYTES_KEY => counts.current_rss_bytes = Some(parsed),
         PEAK_RSS_BYTES_KEY => {
             counts.peak_rss_bytes = Some(
                 counts

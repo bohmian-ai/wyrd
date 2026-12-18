@@ -301,8 +301,9 @@ fn cpu_summary_markdown(report: &super::work_diagnostics::WorkDiagnosticsReport)
     )
 }
 
-/// Builds counts carrying the eleven Phase 3 counters in summary column
-/// order, every other counter at its default.
+/// Builds complete-record counts carrying the eleven Phase 3 counters in
+/// summary column order, every substrate counter and stage timing explicitly
+/// `0`, and RSS unknown.
 fn phase3_counts(values: [u64; 11]) -> super::work_diagnostics::WorkCounts {
     let [
         prepared_tiles_consumed,
@@ -329,13 +330,23 @@ fn phase3_counts(values: [u64; 11]) -> super::work_diagnostics::WorkCounts {
         two_pass_declined,
         topk_payload_rows_gathered,
         unordered_limit_locked_groups,
+        scans_built: Some(0),
+        files_opened: Some(0),
+        segments_scanned: Some(0),
+        bytes_read: Some(0),
+        hashes_computed: Some(0),
+        dict_slices_materialized: Some(0),
+        scan_schedule_ns: Some(0),
+        decode_ns: Some(0),
+        ingest_ns: Some(0),
+        merge_ns: Some(0),
         ..Default::default()
     }
 }
 
 /// Returns `counts`' six substrate counters and four stage timings in
 /// console column order.
-const fn substrate_counts(counts: &super::work_diagnostics::WorkCounts) -> [u64; 10] {
+const fn substrate_counts(counts: &super::work_diagnostics::WorkCounts) -> [Option<u64>; 10] {
     [
         counts.scans_built,
         counts.files_opened,
@@ -1020,7 +1031,7 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
     ];
     for (repetition, values) in report.repetitions.iter().zip(expected) {
         assert_eq!(repetition.status, EvidenceStatus::Complete);
-        assert_eq!(substrate_counts(&repetition.counts), values);
+        assert_eq!(substrate_counts(&repetition.counts), values.map(Some));
     }
     assert_json_round_trip(&report);
 
@@ -1048,14 +1059,14 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
     );
 }
 
-/// Verifies backward-compatible deserialization: legacy counts JSON that
-/// omits the substrate counters and stage timings defaults each to `0`.
+/// Verifies that counts JSON omitting the substrate counters and stage
+/// timings keeps each one unknown instead of defaulting it to `0`.
 ///
 /// # Panics
 ///
-/// Panics when the legacy JSON fails to parse or an omitted field is not `0`.
+/// Panics when the JSON fails to parse or an omitted field is not `None`.
 #[test]
-fn work_diagnostics_defaults_omitted_substrate_counters_to_zero() {
+fn work_diagnostics_keeps_omitted_substrate_counters_unknown() {
     let legacy_json = r#"{
         "prepared_tiles_consumed": 7,
         "generic_decode_spans": 1,
@@ -1073,7 +1084,63 @@ fn work_diagnostics_defaults_omitted_substrate_counters_to_zero() {
         serde_json::from_str(legacy_json).expect("legacy JSON parses");
     assert_eq!(legacy.prepared_tiles_consumed, Some(7));
     assert_eq!(legacy.generic_decode_spans, Some(1));
-    assert_eq!(substrate_counts(&legacy), [0; 10]);
+    assert_eq!(substrate_counts(&legacy), [None; 10]);
+}
+
+/// Verifies that unmatched and explicitly unavailable repetitions keep all 21
+/// producer counters unknown (`null` in `work_diagnostics.json`) while a
+/// complete all-zero record keeps explicit `Some(0)` and matches its
+/// repetition whatever the log arrival order.
+///
+/// # Panics
+///
+/// Panics when an unknown counter becomes `0`, serializes as non-`null`, or
+/// the complete match depends on log order.
+///
+/// # Errors
+///
+/// Returns an error when the report fails to serialize to JSON.
+#[test]
+fn work_diagnostics_keeps_unavailable_counters_null_and_matches_any_order()
+-> Result<(), serde_json::Error> {
+    use super::work_diagnostics::{EvidenceStatus, WorkCounts};
+
+    let (complete, unavailable, unmatched) = (
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+    );
+    let repetitions = [(0, 0, complete), (0, 1, unavailable), (0, 2, unmatched)];
+    let mut lines = vec![
+        settled_complete("2026-12-18T20:00:00.000Z", complete, ""),
+        format!(
+            "2026-12-18T20:00:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={unavailable} evidence_status=unavailable"
+        ),
+    ];
+    let forward = collect_report(&repetitions, &lines);
+    lines.reverse();
+    let reversed = collect_report(&repetitions, &lines);
+    assert_eq!(
+        serde_json::to_value(&forward)?,
+        serde_json::to_value(&reversed)?
+    );
+
+    assert_eq!(forward.repetitions[0].status, EvidenceStatus::Complete);
+    assert_eq!(forward.repetitions[0].counts.scans_built, Some(0));
+    let json = serde_json::to_value(&forward)?;
+    for idx in [1, 2] {
+        assert_eq!(forward.repetitions[idx].status, EvidenceStatus::Unavailable);
+        assert_eq!(forward.repetitions[idx].counts, WorkCounts::default());
+        let counts = &json["repetitions"][idx]["counts"];
+        for key in MANDATORY_COUNTERS {
+            assert_eq!(
+                counts.get(key),
+                Some(&serde_json::Value::Null),
+                "{key} must be an explicit JSON null"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Verifies that `--diagnostics` parses independently of `--profile`, defaults
@@ -1125,6 +1192,10 @@ fn work_diagnostics_cli_flag_is_opt_in_and_independent_of_profile() {
 /// while still filling in genuinely omitted fields cleanly; and verifies that
 /// [`render_diagnostics_console_table`] never pairs a different repetition's
 /// counters beside the fastest run's latency when the fastest run is unavailable.
+///
+/// # Panics
+///
+/// Panics if a settled record is not merged or rendered as expected.
 #[test]
 fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatched_run() {
     use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsCollector};
@@ -1181,8 +1252,8 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
 
     // Omitted field filled by secondary record stays Complete.
     assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
-    assert_eq!(report.repetitions[1].counts.scans_built, 4);
-    assert_eq!(report.repetitions[1].counts.decode_ns, 500_000);
+    assert_eq!(report.repetitions[1].counts.scans_built, Some(4));
+    assert_eq!(report.repetitions[1].counts.decode_ns, Some(500_000));
 
     // Console table for Q02 must NOT display cold run 0's counters beside hot run 1's 2.0ms.
     let timings = [query_timing(

@@ -13,7 +13,6 @@ use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
-use futures_util::StreamExt;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::dict::DictArraySlotsExt as _;
@@ -66,7 +65,7 @@ use crate::oracle::vortex_scan::prepared_lanes::dict::{
 use crate::oracle::vortex_scan::prepared_lanes::{
     PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS, df_vortex_err,
 };
-use crate::oracle::vortex_scan::{LiveScanRangeOpener, PreparedDecodeLane};
+use crate::oracle::vortex_scan::{PreparedDecodeLane, WorkerScanCursor, partitionable_file_rows};
 
 use super::tile_ingest::{
     CarryKey, DenseTileBuf, TileCol, TileIngestBuffers, TileSink, decode_run_end_tile,
@@ -376,12 +375,16 @@ pub(crate) async fn run_engine_ingest(
         target_parts
     };
     let pool = Arc::clone(context.memory_pool());
+    let object_store = context
+        .runtime_env()
+        .object_store(&spec.file_scan_config.object_store_url)?;
     let mut scheduler_res = FusedReservation::new("VortexAggregateExec[scheduler]", &pool);
-    let scheduler = Arc::new(MorselScheduler::try_new_reserved(
+    let scheduler = Arc::new(MorselScheduler::try_new_row_partitioned_reserved(
         &spec.file_scan_config,
         worker_count,
         0,
         &mut scheduler_res,
+        |file| partitionable_file_rows(&spec.vortex_source, &object_store, file),
     )?);
     let per_worker_grant = match pool.memory_limit() {
         MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()) / worker_count,
@@ -404,9 +407,6 @@ pub(crate) async fn run_engine_ingest(
             .with_async_waiters()
             .with_full_string_fallback_rows(ingest_metrics.full_string_fallback_rows.clone()),
     );
-    let object_store = context
-        .runtime_env()
-        .object_store(&spec.file_scan_config.object_store_url)?;
     let vx_session = spec.vortex_source.vortex_session().clone();
     let _hash_only_guard =
         crate::oracle::vortex_scan::scoped_hash_only_guard_from_session(&vx_session);
@@ -732,7 +732,7 @@ impl WorkerLaunchCtx {
             prepared_lanes: (0..self.spec.needed_scan_cols.len())
                 .map(|_| PreparedDecodeLane::new())
                 .collect(),
-            window_res: FusedReservation::new("VortexAggregateExec[span_window]", &self.pool),
+            span_window: FusedReservation::new("VortexAggregateExec[span_window]", &self.pool),
             col_storages: (0..col_count).map(|_| None).collect(),
             bufs: TileIngestBuffers {
                 dict_cache: DictValuesCache::new(&self.pool),
@@ -749,6 +749,7 @@ impl WorkerLaunchCtx {
                 short_runs: false,
             },
             tile_cols: Vec::new(),
+            span_cols: Vec::new(),
             scratch_res: FusedReservation::new("VortexAggregateExec[tile_scratch]", &self.pool),
             rows: 0,
             segments: 0,
@@ -876,53 +877,47 @@ impl WorkerLaunchCtx {
         Ok(WorkerPartitions::retain(rt.store, rt.t1_buf, state))
     }
 
+    /// Drains every claim this worker wins through one [`WorkerScanCursor`]
+    /// built before the first claim: each granted window advances the
+    /// retained reader in place when it continues the previous one, so
+    /// contiguous work reuses one source, reader, and the worker's prepared
+    /// lanes, and only a gap, steal, or file change rebuilds. Cancellation
+    /// is checked before each claim and morsel is taken, so a cancelled
+    /// worker leaves unstarted work with the scheduler. Folds every batch
+    /// into the worker's lazily opened `T1`, then retains its partitions for
+    /// the owner merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation and propagates
+    /// scan, decode, memory admission, and `T1` errors; every error releases
+    /// the cursor's source and reader.
     async fn run(&mut self) -> DataFusionResult<WorkerOutput> {
         let (pco_scratch_res, mut worker_ctx, mut worker) = self.open_light_state();
         let mut t1_runtime: Option<LazyT1Runtime> = None;
-
-        let mut range_opener = LiveScanRangeOpener::new();
-        let mut files_opened = 0_usize;
-        let mut scans_built = 0_usize;
+        let mut cursor = WorkerScanCursor::new(
+            Arc::clone(&self.spec.vortex_source),
+            Arc::clone(&self.object_store),
+            self.spec.file_scan_config.clone(),
+        );
         let mut bytes_read = 0_usize;
         let allow_coalesce = self.spec.file_scan_config.limit.is_none();
 
-        while let Some(claim) = MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx)
-        {
+        while let Some(claim) = {
+            cursor.check_cancel(&self.cancel)?;
+            MorselScheduler::claim_for_worker(&self.scheduler, self.worker_idx)
+        } {
             let mut coalesce_units_hint = None;
-            while let Some(morsel) =
+            while let Some(morsel) = {
+                cursor.check_cancel(&self.cancel)?;
                 next_coalesced_claim_morsel(&claim, allow_coalesce, &mut coalesce_units_hint)
-            {
-                if self.cancel.is_cancelled() {
-                    range_opener.release();
-                    return Err(DataFusionError::Execution(
-                        "VortexAggregateExec cancelled".to_owned(),
-                    ));
-                }
+            } {
                 let units = morsel.units;
-                scans_built = scans_built.saturating_add(1);
                 bytes_read = bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
-                let (mut stream, rebound) = range_opener
-                    .open_range(
-                        &self.spec.vortex_source,
-                        &self.object_store,
-                        &self.spec.file_scan_config,
-                        morsel.group_idx,
-                        morsel.file,
-                    )
-                    .await?;
-                if !rebound {
-                    files_opened = files_opened.saturating_add(1);
-                }
+                cursor.advance(morsel, &self.cancel).await?;
                 let mut morsel_batches = 0_usize;
-                while let Some(item) = stream.next().await {
-                    if self.cancel.is_cancelled() {
-                        range_opener.release();
-                        return Err(DataFusionError::Execution(
-                            "VortexAggregateExec cancelled".to_owned(),
-                        ));
-                    }
+                while let Some(batch) = cursor.next_batch(&self.cancel).await? {
                     morsel_batches = morsel_batches.saturating_add(1);
-                    let batch = item?;
                     let batch_rows = batch_row_count(&batch);
                     if batch_rows == 0 {
                         continue;
@@ -949,7 +944,8 @@ impl WorkerLaunchCtx {
                 }
             }
         }
-        range_opener.release();
+        cursor.release();
+        let (files_opened, scans_built) = cursor.stats().plan_metrics();
 
         let store = t1_runtime
             .map(|rt| self.retain_partitions(rt, &mut worker))
@@ -1013,10 +1009,16 @@ struct EngineWorkerState {
     run_end_cache: WorkerRunEndCache,
     dense_bufs: Vec<Option<DenseTileBuf>>,
     prepared_lanes: Vec<PreparedDecodeLane>,
-    /// Template for each span's materialization charge: filtered windows and
-    /// decoded dictionary entries are admitted to a fresh child before they
-    /// decode, and the child is held until the span's tiles are ingested.
-    window_res: FusedReservation,
+    /// Reused per-span prepared columns, empty between spans, so a span
+    /// allocates no column vector of its own. Declared before `span_window`
+    /// so a failed worker drops any columns before releasing their charge.
+    span_cols: Vec<SpanCol>,
+    /// The worker's one span materialization charge, reused by every span:
+    /// filtered windows, decoded dictionary entries, lane validity masks, and
+    /// Arrow fallback decodes are admitted here before they decode, held
+    /// while the span's tiles are ingested, and released once `span_cols`
+    /// has been cleared.
+    span_window: FusedReservation,
     /// One lazily admitted prepared-lane decode storage per projected column,
     /// taken by each tile ingest and restored afterwards for reuse.
     col_storages: Vec<Option<PreparedLaneStorage>>,
@@ -1042,10 +1044,10 @@ struct EngineWorkerState {
 impl EngineWorkerState {
     /// Admits, then allocates, the worker-owned scratch every tile reuses:
     /// the carry record, [`TILE_ROWS`] packed fixed keys and validity bytes
-    /// for fixed-key layouts, one column descriptor per projected or computed
-    /// column, and one prepared operation per aggregate. Wide projections and
-    /// many aggregates therefore cost one admitted allocation per worker, not
-    /// one per tile. The charge lives in `scratch_res` until the worker drops.
+    /// for fixed-key layouts, one column descriptor and one span column per
+    /// projected or computed column, and one prepared operation per
+    /// aggregate. Wide projections and many aggregates therefore cost one
+    /// admitted allocation per worker, not one per tile or span. The charge lives in `scratch_res` until the worker drops.
     ///
     /// # Errors
     ///
@@ -1068,13 +1070,15 @@ impl EngineWorkerState {
             + elems_bytes(&bufs.scratch_fixed, key_rows)
             + elems_bytes(&bufs.scratch_valid, key_rows)
             + elems_bytes(&bufs.agg_ops, aggs)
-            + elems_bytes(&self.tile_cols, cols);
+            + elems_bytes(&self.tile_cols, cols)
+            + elems_bytes(&self.span_cols, cols);
         self.scratch_res.sync_exact(bytes)?;
         bufs.carry_rec = vec![0_u64; words];
         bufs.scratch_fixed = Vec::with_capacity(key_rows);
         bufs.scratch_valid = Vec::with_capacity(key_rows);
         bufs.agg_ops = Vec::with_capacity(aggs);
         self.tile_cols = Vec::with_capacity(cols);
+        self.span_cols = Vec::with_capacity(cols);
         Ok(())
     }
 
@@ -1199,6 +1203,21 @@ impl EngineWorkerState {
         Ok(())
     }
 
+    /// Folds one Arrow scan batch into `t1` as a single span: every projected
+    /// column is aliased as a [`SpanCol::Arrow`] (no decode, no charge) and
+    /// ingested through [`Self::ingest_retained_span`], spilling to `store`.
+    /// An empty batch is a no-op; otherwise it counts one segment and its rows.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::ingest_retained_span`] errors: tile decode or
+    /// scratch admission, aggregate evaluation, cancellation, and `T1` spill.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a `needed_scan_cols` index is outside `rb`'s columns; the
+    /// spec derives those indices from the scan's projected schema, so this is
+    /// an internal invariant.
     fn ingest_arrow_batch(
         &mut self,
         rb: &arrow::record_batch::RecordBatch,
@@ -1211,13 +1230,10 @@ impl EngineWorkerState {
         }
         self.segments += 1;
         self.rows = self.rows.saturating_add(rb.num_rows() as u64);
-        let cols: Vec<SpanCol> = self
-            .spec
-            .needed_scan_cols
-            .iter()
-            .map(|&idx| SpanCol::Arrow(Arc::clone(rb.column(idx))))
-            .collect();
-        self.ingest_span_cols(&cols, rb.num_rows(), None, ctx, t1, store)
+        let cols = self.spec.needed_scan_cols.iter();
+        let cols = cols.map(|&idx| SpanCol::Arrow(Arc::clone(rb.column(idx))));
+        self.span_cols.extend(cols);
+        self.ingest_retained_span(rb.num_rows(), None, ctx, t1, store)
     }
 
     /// Ingests one Vortex scan batch: peels its `Chunked`/`Slice` layers into
@@ -1270,11 +1286,7 @@ impl EngineWorkerState {
             let leaf_valid = [struct_valid];
             self.rows = self.rows.saturating_add(leaf_len as u64);
 
-            let num_cols = self.spec.needed_scan_cols.len();
-            // Declared before `span_cols` so it drops after them.
-            let mut window = self.window_res.new_empty();
-            let mut span_cols = Vec::with_capacity(num_cols);
-            for proj_col in 0..num_cols {
+            for proj_col in 0..self.spec.needed_scan_cols.len() {
                 let scan_idx = self.spec.needed_scan_cols[proj_col];
                 let raw_field = struct_arr.unmasked_field(scan_idx);
                 field_spans.clear();
@@ -1285,7 +1297,7 @@ impl EngineWorkerState {
                         proj_col,
                         field_leaf,
                         (*off, *len),
-                        (&leaf_valid, &mut window),
+                        &leaf_valid,
                         ctx,
                     )?
                 } else {
@@ -1294,13 +1306,13 @@ impl EngineWorkerState {
                         proj_col,
                         &peeled_field,
                         (0, leaf_len),
-                        (&leaf_valid, &mut window),
+                        &leaf_valid,
                         ctx,
                     )?
                 };
-                span_cols.push(col);
+                self.span_cols.push(col);
             }
-            self.ingest_span_cols(&span_cols, leaf_len, Some(&leaf_valid), ctx, t1, store)?;
+            self.ingest_retained_span(leaf_len, Some(&leaf_valid), ctx, t1, store)?;
         }
         Ok(())
     }
@@ -1309,12 +1321,12 @@ impl EngineWorkerState {
     /// cheapest [`SpanCol`] its encoding admits under `ancestors`, falling
     /// back to Arrow. A materialized filtered window, decoded dictionary
     /// entries, conjoined lane validity masks, and an Arrow fallback decode
-    /// are charged to `window` before they are built; the caller holds
-    /// `window` until the returned column is consumed.
+    /// are charged to the worker's `span_window` before they are built; the
+    /// charge is held until the span is ingested.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] when `window` refuses a materialization, or
+    /// Returns [`DataFusionError`] when `span_window` refuses a materialization, or
     /// when slicing, prepared-lane opening, text part registration, run-end
     /// decoding, or Arrow execution fails.
     fn prepare_span_col_window(
@@ -1322,9 +1334,10 @@ impl EngineWorkerState {
         proj_col: usize,
         field_arr: &vortex::array::ArrayRef,
         span: (usize, usize),
-        (ancestors, window): (&[Validity], &mut FusedReservation),
+        ancestors: &[Validity],
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<SpanCol> {
+        let window = &mut self.span_window;
         let (mut cur_off, len) = span;
         let mut cur = unwrap_shared(field_arr.clone());
         while let Some(sliced) = cur.as_opt::<Slice>() {
@@ -1403,8 +1416,7 @@ impl EngineWorkerState {
         if !is_str_key && matches!(unwrapped.dtype(), DType::Primitive(_, _)) {
             let narrowed = slice_if_needed(unwrapped)?;
             let transient = admit_lane_validity(window, &narrowed, ancestors)?;
-            let prim = PreparedPrimitiveAny::try_open(narrowed, ancestors, ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)));
+            let prim = PreparedPrimitiveAny::try_open_admitted(narrowed, ancestors, window, ctx);
             window.shrink_up_to(transient);
             if let Some(prim) = prim? {
                 return Ok(SpanCol::Primitive(prim));
@@ -1440,35 +1452,53 @@ impl EngineWorkerState {
         if seg.len == 0 {
             return Ok(());
         }
-        // Declared before `span_cols` so it drops after them.
-        let mut window = self.window_res.new_empty();
-        let mut span_cols = Vec::with_capacity(seg.columns.len());
         for (col_idx, col) in seg.columns.iter().enumerate() {
             if !tile_reads_proj_col(&self.spec, col_idx) {
-                span_cols.push(SpanCol::Unread);
+                self.span_cols.push(SpanCol::Unread);
                 continue;
             }
             let is_str_key = self.plan.str_proj_col == Some(col_idx);
-            span_cols.push(self.vortex_col_to_span_col(
-                col,
-                col_idx,
-                is_str_key,
-                &mut window,
-                ctx,
-            )?);
+            let span_col = self.vortex_col_to_span_col(col, col_idx, is_str_key, ctx)?;
+            self.span_cols.push(span_col);
         }
-        self.ingest_span_cols(&span_cols, seg.len, None, ctx, t1, store)
+        self.ingest_retained_span(seg.len, None, ctx, t1, store)
+    }
+
+    /// Ingests the span opened into `span_cols`, then clears `span_cols` and
+    /// releases the span's `span_window` charge, keeping both (and the
+    /// vector's capacity) for the worker's next span whether or not ingest
+    /// succeeds. A span whose opening fails leaves its columns for the
+    /// failing worker to drop.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::ingest_span_cols`] errors.
+    fn ingest_retained_span(
+        &mut self,
+        len: usize,
+        ancestors: Option<&[Validity]>,
+        ctx: &mut ExecutionCtx,
+        t1: &mut T1<'_>,
+        store: &mut crate::oracle::engine::block_store::BlockStore,
+    ) -> DataFusionResult<()> {
+        let mut cols = std::mem::take(&mut self.span_cols);
+        let ingested = self.ingest_span_cols(&cols, len, ancestors, ctx, t1, store);
+        cols.clear();
+        self.span_cols = cols;
+        let held = self.span_window.reserved();
+        self.span_window.shrink_up_to(held);
+        ingested
     }
 
     /// Adapts decoded segment column `col` (projected column `proj_col`) to a
     /// [`SpanCol`], preferring prepared lanes over Arrow materialization.
     /// Decoded dictionary entries and any Arrow fallback decode or cast are
-    /// charged to `window` (an Arrow fallback alias charges nothing), which
-    /// the caller holds until the returned column is consumed.
+    /// charged to the worker's `span_window` (an Arrow fallback alias charges
+    /// nothing), held until the span is ingested.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError`] when `window` refuses decoded entries, or
+    /// Returns [`DataFusionError`] when `span_window` refuses decoded entries, or
     /// when slicing, prepared-lane opening, text part registration, or Arrow
     /// conversion fails.
     fn vortex_col_to_span_col(
@@ -1476,7 +1506,6 @@ impl EngineWorkerState {
         col: &VortexColumn,
         proj_col: usize,
         is_str_key: bool,
-        window: &mut FusedReservation,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<SpanCol> {
         if is_str_key
@@ -1510,6 +1539,7 @@ impl EngineWorkerState {
                 return Ok(SpanCol::DictCodes { lane, part_id });
             }
         }
+        let window = &mut self.span_window;
         if !is_str_key && let Some(span_col) = try_vortex_non_str_col_to_span(col, window, ctx)? {
             return Ok(span_col);
         }
@@ -1937,6 +1967,7 @@ fn try_vortex_non_str_col_to_span(
             array.clone().into_array(),
             validity,
             (*offset, *len),
+            window,
             ctx,
         ),
         VortexColumn::PackedPrimitive {
@@ -1945,7 +1976,7 @@ fn try_vortex_non_str_col_to_span(
             offset,
             len,
         } if matches!(array.dtype(), DType::Primitive(_, _)) => {
-            open_prepared_primitive_window(array.clone(), validity, (*offset, *len), ctx)
+            open_prepared_primitive_window(array.clone(), validity, (*offset, *len), window, ctx)
         }
         VortexColumn::Dict {
             codes,
@@ -2154,15 +2185,19 @@ fn narrow_window(
 }
 
 /// Opens a [`PreparedPrimitiveAny`] window from an already-peeled primitive
-/// or FastLanes-packed source array and aligned validity mask.
+/// or FastLanes-packed source array and aligned validity mask, decoding an
+/// encoding no prepared lane reads through
+/// [`PreparedPrimitiveAny::try_open_admitted`].
 ///
 /// # Errors
 ///
-/// Returns [`DataFusionError::External`] when slicing or opening the lane fails.
+/// Returns [`DataFusionError`] when `window` refuses a canonical decode, or
+/// when slicing, decoding, or opening the lane fails.
 fn open_prepared_primitive_window(
     array: VortexArrayRef,
     validity: &Mask,
     span: (usize, usize),
+    window: &mut FusedReservation,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<SpanCol>> {
     let (offset, len) = span;
@@ -2174,9 +2209,10 @@ fn open_prepared_primitive_window(
         )]
     });
     let anc_slice = anc.as_ref().map_or(&[][..], |a| &a[..]);
-    Ok(PreparedPrimitiveAny::try_open(narrowed, anc_slice, ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?
-        .map(SpanCol::Primitive))
+    Ok(
+        PreparedPrimitiveAny::try_open_admitted(narrowed, anc_slice, window, ctx)?
+            .map(SpanCol::Primitive),
+    )
 }
 
 /// Evaluates combined validity across ancestor Vortex masks for `range`.

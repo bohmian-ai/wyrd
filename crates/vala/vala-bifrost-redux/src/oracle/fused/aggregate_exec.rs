@@ -68,6 +68,7 @@ use crate::oracle::vortex_engine::morsel::{
     Morsel, MorselScheduler, RunningClaim, file_scanned_bytes,
 };
 use crate::oracle::vortex_engine::vector::unwrap_shared;
+use crate::oracle::vortex_scan::{WorkerScanCursor, partitionable_file_rows};
 
 use super::aggregate::output::emit_scalar_batch;
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
@@ -830,9 +831,11 @@ fn normalize_scalar_vortex_batch(
     Ok((VortexScanBatch::Vortex(norm_chunk), norm_res))
 }
 
-/// Scans one [`Morsel`] into the caller's worker-local accumulator and scratch,
-/// checking cancellation across open and batch-stream polls while retaining
-/// worker high-water memory headroom across batches.
+/// Scans one [`Morsel`] through the worker's retained `cursor` into the
+/// caller's worker-local accumulator and scratch, retaining worker
+/// high-water memory headroom across batches. A window continuing the
+/// cursor's previous one advances its reader in place; the cursor checks
+/// `cancel` before installing the window and around every batch poll.
 ///
 /// # Errors
 ///
@@ -840,49 +843,15 @@ fn normalize_scalar_vortex_batch(
 /// propagates scan, decode, or [`DataFusionError::ResourcesExhausted`] errors.
 async fn scan_morsel(
     morsel: Morsel,
+    (cursor, cancel): (&mut WorkerScanCursor, &CancellationToken),
     spec: &FusedScalarSpec,
-    object_store: &Arc<dyn ObjectStore>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     scan_ctx: &mut ScalarScanBatchCtx<'_>,
 ) -> DataFusionResult<usize> {
-    if scan_ctx.cancel.is_some_and(CancellationToken::is_cancelled) {
-        return Err(DataFusionError::Execution("query cancelled".to_owned()));
-    }
-
-    let open_fut = spec.vortex_source.open_scan_batches(
-        Arc::clone(object_store),
-        &spec.file_scan_config,
-        morsel.group_idx,
-        morsel.file,
-    )?;
-
-    let mut batch_stream = match scan_ctx.cancel {
-        Some(token) => tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
-            }
-            res = open_fut => res?,
-        },
-        None => open_fut.await?,
-    };
-
+    cursor.advance(morsel, cancel).await?;
     let mut segments_scanned = 0usize;
-    loop {
-        let next_item = match scan_ctx.cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    return Err(DataFusionError::Execution("query cancelled".to_owned()));
-                }
-                item = batch_stream.next() => item,
-            },
-            None => batch_stream.next().await,
-        };
-        let Some(item) = next_item else {
-            break;
-        };
-        let (batch, norm_res) = normalize_scalar_vortex_batch(item?, spec, scan_ctx.ctx, pool)?;
+    while let Some(item) = cursor.next_batch(cancel).await? {
+        let (batch, norm_res) = normalize_scalar_vortex_batch(item, spec, scan_ctx.ctx, pool)?;
         segments_scanned = segments_scanned.saturating_add(1);
         consume_scan_batch(batch, spec, scan_ctx)?;
         drop(norm_res);
@@ -906,6 +875,8 @@ async fn scan_morsel(
 /// `shared.scheduler`, retains high-water headroom across all morsels, and
 /// releases scratch headroom once on teardown before handing the local
 /// accumulator and its retained reservation back to the coordinator.
+/// Cancellation is checked before each narrowed file, claim, and morsel is
+/// taken, so a cancelled worker leaves unstarted work with the scheduler.
 ///
 /// # Errors
 ///
@@ -914,7 +885,7 @@ async fn scan_morsel(
 /// underlying object-store / Vortex decoding error.
 async fn run_scalar_worker(
     worker_idx: usize,
-    first_claim: Option<RunningClaim>,
+    mut first_claim: Option<RunningClaim>,
     shared: Arc<ScalarWorkerShared>,
 ) -> DataFusionResult<(ScalarAggAccumulator, FusedReservation)> {
     #[cfg(test)]
@@ -961,21 +932,25 @@ async fn run_scalar_worker(
         work_diag: shared.work_diag.as_ref(),
     };
 
-    let mut w_files_opened = 0usize;
-    let mut w_scans_built = 0usize;
+    let mut cursor = WorkerScanCursor::new(
+        Arc::clone(&shared.spec.vortex_source),
+        Arc::clone(&shared.object_store),
+        shared.spec.file_scan_config.clone(),
+    );
     let mut w_segments_scanned = 0usize;
     let mut w_bytes_read = 0usize;
 
     // 1. Drain pre-narrowed mixed-zone files once per file (one file open +
     //    one Vortex Scan covering all mixed zones of that file).
-    while let Some((group_idx, file)) = shared.pop_narrowed_file() {
-        w_files_opened = w_files_opened.saturating_add(1);
-        w_scans_built = w_scans_built.saturating_add(1);
+    while let Some((group_idx, file)) = {
+        cursor.check_cancel(&shared.cancel)?;
+        shared.pop_narrowed_file()
+    } {
         w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&file));
         let segs = scan_morsel(
             Morsel::new(group_idx, file, 0),
+            (&mut cursor, &shared.cancel),
             &shared.spec,
-            &shared.object_store,
             &shared.pool,
             &mut scan_ctx,
         )
@@ -985,26 +960,27 @@ async fn run_scalar_worker(
 
     // Projected scans expose unopened granules until the worker advances.
     // A count-only window has no column decoding and runs as one source step.
-    let mut current_claim = first_claim.or_else(|| {
-        shared
-            .scheduler
-            .as_ref()
-            .and_then(|s| MorselScheduler::claim_for_worker(s, worker_idx))
-    });
-    while let Some(claim) = current_claim {
-        while let Some(morsel) = if shared.spec.needed_scan_cols.is_empty() {
-            claim.take_coalesced_morsel()
-        } else {
-            claim.next_morsel()
+    while let Some(claim) = {
+        cursor.check_cancel(&shared.cancel)?;
+        first_claim.take().or_else(|| {
+            let scheduler = shared.scheduler.as_ref()?;
+            MorselScheduler::claim_for_worker(scheduler, worker_idx)
+        })
+    } {
+        while let Some(morsel) = {
+            cursor.check_cancel(&shared.cancel)?;
+            if shared.spec.needed_scan_cols.is_empty() {
+                claim.take_coalesced_morsel()
+            } else {
+                claim.next_morsel()
+            }
         } {
             let morsel_units = morsel.units;
-            w_files_opened = w_files_opened.saturating_add(1);
-            w_scans_built = w_scans_built.saturating_add(1);
             w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
             let segs = scan_morsel(
                 morsel,
+                (&mut cursor, &shared.cancel),
                 &shared.spec,
-                &shared.object_store,
                 &shared.pool,
                 &mut scan_ctx,
             )
@@ -1014,15 +990,11 @@ async fn run_scalar_worker(
             }
             w_segments_scanned = w_segments_scanned.saturating_add(segs);
         }
-        drop(claim);
-        current_claim = shared
-            .scheduler
-            .as_ref()
-            .and_then(|s| MorselScheduler::claim_for_worker(s, worker_idx));
     }
-
-    shared.substrate.files_opened.add(w_files_opened);
-    shared.substrate.scans_built.add(w_scans_built);
+    cursor.release();
+    let (files_opened, scans_built) = cursor.stats().plan_metrics();
+    shared.substrate.files_opened.add(files_opened);
+    shared.substrate.scans_built.add(scans_built);
     shared.substrate.segments_scanned.add(w_segments_scanned);
     shared.substrate.bytes_read.add(w_bytes_read);
 

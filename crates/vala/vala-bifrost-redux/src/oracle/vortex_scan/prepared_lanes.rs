@@ -11,7 +11,7 @@ use std::ops::Range;
 use datafusion::error::DataFusionError;
 use vortex::array::dtype::{DType, PType};
 use vortex::array::validity::Validity;
-use vortex::array::{ArrayRef, ExecutionCtx};
+use vortex::array::{ArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::encodings::fastlanes::{
     FL_CHUNK_SIZE, PreparedPrimitive, PrimitiveTile, PrimitiveTileScratch, TileValidity,
 };
@@ -261,6 +261,43 @@ impl PreparedPrimitiveAny {
             }
             PType::F16 | PType::F32 | PType::F64 => Ok(None),
         }
+    }
+
+    /// Prepares integer `array` like [`Self::try_open`], first decoding an
+    /// encoding no prepared lane reads directly (for example `ZigZag`,
+    /// `Sparse`, `Delta`, or `Masked`) to canonical primitive storage. The
+    /// canonical values and validity are charged to `window` before they are
+    /// built and stay charged until the caller releases `window`, so an
+    /// integer span never needs the generic Arrow decode. Floating-point and
+    /// non-primitive arrays return `Ok(None)` and keep the caller's governed
+    /// fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] when `window` refuses
+    /// the canonical decode, and a converted Vortex error when decoding or
+    /// preparing the lane fails.
+    pub(crate) fn try_open_admitted(
+        array: ArrayRef,
+        ancestors: &[Validity],
+        window: &mut FusedReservation,
+        ctx: &mut ExecutionCtx,
+    ) -> Result<Option<Self>, DataFusionError> {
+        if let Some(lane) = Self::try_open(array.clone(), ancestors, ctx).map_err(df_vortex_err)? {
+            return Ok(Some(lane));
+        }
+        let DType::Primitive(ptype, _) = array.dtype() else {
+            return Ok(None);
+        };
+        if !ptype.is_int() {
+            return Ok(None);
+        }
+        let rows = array.len();
+        window.try_grow(rows.saturating_mul(ptype.byte_width()) + rows.div_ceil(8))?;
+        let canonical = array
+            .execute::<vortex::array::arrays::PrimitiveArray>(ctx)
+            .map_err(df_vortex_err)?;
+        Self::try_open(canonical.into_array(), ancestors, ctx).map_err(df_vortex_err)
     }
 
     /// Returns the total number of logical rows in this prepared lane.

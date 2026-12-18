@@ -1527,8 +1527,8 @@ fn collect_dict_slice_coords(
 
 /// Separate execution-level counters tracking reader creation, validated file
 /// creation, seal validation, segment-source creation, range stream creation,
-/// range scheduling, resident rebinds, live-source ownership, and actual
-/// object-store bytes read.
+/// range scheduling, resident rebinds, in-place advances, live-source
+/// ownership, and actual object-store bytes read.
 #[derive(Debug, Default)]
 pub struct ScanLifecycleCounters {
     /// Number of underlying `VortexReadAt` readers constructed.
@@ -1543,8 +1543,12 @@ pub struct ScanLifecycleCounters {
     stream_creations: std::sync::atomic::AtomicU64,
     /// Number of ranges scheduled onto scan workers.
     range_schedulings: std::sync::atomic::AtomicU64,
-    /// Number of compatible successive ranges that rebound onto a live file.
+    /// Number of ranges that built a new stream or reader on an already
+    /// anchored live file.
     resident_rebinds: std::sync::atomic::AtomicU64,
+    /// Number of contiguous windows installed on an already running retained
+    /// reader, building nothing.
+    in_place_advances: std::sync::atomic::AtomicU64,
     /// Number of currently anchored live sources held by [`LiveScanRangeOpener`].
     active_live_sources: std::sync::atomic::AtomicUsize,
     /// Number of currently active [`LiveScanBatchStream`] range streams.
@@ -1569,8 +1573,12 @@ pub struct ScanLifecycleSnapshot {
     pub stream_creations: u64,
     /// Number of ranges scheduled onto scan workers.
     pub range_schedulings: u64,
-    /// Number of compatible successive ranges that rebound onto a live file.
+    /// Number of ranges that built a new stream or reader on an already
+    /// anchored live file.
     pub resident_rebinds: u64,
+    /// Number of contiguous windows installed on an already running retained
+    /// reader, building nothing.
+    pub in_place_advances: u64,
     /// Number of currently anchored live sources held by [`LiveScanRangeOpener`].
     pub active_live_sources: usize,
     /// Number of currently active [`LiveScanBatchStream`] range streams.
@@ -1633,9 +1641,16 @@ impl ScanLifecycleCounters {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Records one resident live-file rebind.
+    /// Records one resident live-file rebind: a new stream or reader built
+    /// on an already anchored file.
     pub(crate) fn record_resident_rebind(&self) {
         self.resident_rebinds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Records one window advanced in place on a running retained reader.
+    pub(crate) fn record_in_place_advance(&self) {
+        self.in_place_advances
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1704,6 +1719,7 @@ impl ScanLifecycleCounters {
             stream_creations: self.stream_creations.load(Relaxed),
             range_schedulings: self.range_schedulings.load(Relaxed),
             resident_rebinds: self.resident_rebinds.load(Relaxed),
+            in_place_advances: self.in_place_advances.load(Relaxed),
             active_live_sources: self.active_live_sources.load(Acquire),
             active_range_streams: self.active_range_streams.load(Acquire),
             bytes_read: self.bytes_read.load(Relaxed),
@@ -2435,10 +2451,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             )
         {
             self.register_dict_slice_entries(cached.dict_slice_coords());
-            // Prepare using the live governed `vortex_file` (not the cache-only
-            // `cached.file()` sizing handle) so uncached zoned statistics
-            // segments are fetched and published onto the shared opened-file
-            // metadata for all consumers.
+            // Prepare via live governed `vortex_file` so uncached zoned stats publish cleanly.
             if cached.prepared_index().is_none()
                 && let Some(prepared) = self
                     .ensure_prepared_index(

@@ -802,14 +802,15 @@ async fn assert_multi_mixed_zone_opens_once(
 }
 
 /// Verifies that a 16-unit row-range file under `target_partitions = 2`
-/// (`startup_claim_units = 2`, 8 claims) opens and builds 1 scan per claim
-/// (`8`) instead of once per morsel (`16`).
+/// (`startup_claim_units = 2`, 8 claims) builds 1 scan per claim (`8`)
+/// instead of once per morsel (`16`), and that each of the 2 workers opens
+/// the file once and keeps it across its claims (`2` opens).
 ///
 /// # Panics
 ///
 /// Panics if file writing, count parity, open/scan metrics, or memory
 /// settlement fails.
-async fn assert_multi_morsel_claim_opens_once_per_claim(
+async fn assert_multi_morsel_claim_scans_once_per_claim(
     vx_session: &VortexSession,
     store: &Arc<InMemory>,
     vortex_source: Arc<VortexSource>,
@@ -863,8 +864,8 @@ async fn assert_multi_morsel_claim_opens_once_per_claim(
     );
     assert_eq!(
         metric_usize(&exec_big, FILES_OPENED_METRIC),
-        8,
-        "16 units with startup_claim_units=2 must open once per claim (8), not once per morsel (16)"
+        2,
+        "each of 2 workers must open the file once across its claims, not once per claim (8)"
     );
     assert_eq!(
         metric_usize(&exec_big, SCANS_BUILT_METRIC),
@@ -875,16 +876,17 @@ async fn assert_multi_morsel_claim_opens_once_per_claim(
     assert_eq!(pool.reserved(), 0);
 }
 
-/// Verifies that `FusedScalarAggregateExec` opens and scans each file once
-/// per claim rather than once per morsel or once per mixed zone:
+/// Verifies that `FusedScalarAggregateExec` scans each file once per claim
+/// rather than once per morsel or once per mixed zone, opening it at most once
+/// per worker:
 ///
 /// 1. A `Zoned` file with 4 non-contiguous mixed zones under `col <> 0`
 ///    (`Q01` pattern) opens and builds a scan exactly once (`files_opened == 1`,
 ///    `scans_built == 1`) instead of 4 times.
 /// 2. A multi-morsel `VortexAccessPlan` row-range file with 16 atomic
 ///    morsel units across 2 workers (`startup_claim_units = 2`, 8 claims)
-///    opens and builds a scan once per claim (`files_opened == 8`,
-///    `scans_built == 8`) instead of once per morsel (`16`).
+///    builds a scan once per claim (`scans_built == 8`) instead of once per
+///    morsel (`16`), and opens once per worker (`files_opened == 2`).
 ///
 /// # Panics
 ///
@@ -913,7 +915,7 @@ async fn multi_morsel_and_multi_mixed_zone_scan_once_per_claim() {
     .await;
 
     // Part 2: 1 file with 16 atomic row-morsel units across 8 claims.
-    assert_multi_morsel_claim_opens_once_per_claim(
+    assert_multi_morsel_claim_scans_once_per_claim(
         &vx_session,
         &store,
         vortex_source,
@@ -921,4 +923,37 @@ async fn multi_morsel_and_multi_mixed_zone_scan_once_per_claim() {
         &pool,
     )
     .await;
+}
+
+/// A query cancelled during the asynchronous work that precedes seed
+/// collection takes no seed claim: building the scheduler and its seeds
+/// returns the cancellation error instead of handing claims to workers.
+///
+/// # Panics
+///
+/// Panics if seed collection ignores the cancelled token.
+#[test]
+fn cancelled_scan_takes_no_seed_claims() {
+    let source = build_adv_engine_not_eq_zero_source(oracle_vortex_session());
+    let files = (0..4).map(|i| PartitionedFile::new(format!("t/{i}.vortex"), 1_024));
+    let exec = build_q01_count_star_exec(
+        "memory://",
+        source,
+        vec![FileGroup::new(files.collect())],
+    );
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mut reservation = FusedReservation::new("seed_cancel_test", &pool);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let seeded = build_scalar_scheduler_and_seeds(
+        &exec.spec.file_scan_config,
+        4,
+        &mut reservation,
+        &cancel,
+        |_| None,
+    );
+    let Err(err) = seeded else {
+        panic!("a cancelled query takes no seed claim");
+    };
+    assert!(err.to_string().contains("query cancelled"), "{err}");
 }

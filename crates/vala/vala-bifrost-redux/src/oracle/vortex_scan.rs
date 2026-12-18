@@ -528,6 +528,33 @@ pub(crate) fn lookup_cached_opened_vortex_file(
     )
 }
 
+/// Returns `file`'s whole-object row count when it is proven without IO and
+/// spans more than one zone granule, so row windows can advance a retained
+/// reader in place. The count comes from exact file statistics, else the
+/// validated footer of a file this source's tenant already opened.
+///
+/// Returns `None` while the count is only estimated (the catalog's inexact
+/// statistics) or not yet known, so schedulers keep byte-range units rather
+/// than bound row windows on a guess, and for a file of at most one granule,
+/// which a single window covers whole.
+///
+/// Performs zero object-store IO.
+#[must_use]
+pub(crate) fn partitionable_file_rows(
+    source: &VortexSource,
+    store: &Arc<dyn ObjectStore>,
+    file: &PartitionedFile,
+) -> Option<u64> {
+    use datafusion::common::stats::Precision;
+
+    let rows = match file.statistics.as_ref().map(|s| s.num_rows) {
+        Some(Precision::Exact(rows)) => u64::try_from(rows).ok(),
+        _ => lookup_cached_opened_vortex_file(source.vortex_session(), store, file)
+            .map(|cached| cached.file().row_count()),
+    };
+    rows.filter(|&rows| rows > crate::vortex::bloom::MAX_ZONE_ROWS as u64)
+}
+
 /// Opens a [`vortex::file::VortexFile`] using the warehouse [`ObjectStore`]
 /// bound onto `session` via [`VortexStoreSession`] when present, falling back
 /// to `fallback_store` for plain listing-table [`VortexSource`]s.
@@ -711,10 +738,9 @@ pub(super) fn bind_plan_attempt_context(
 }
 
 pub(crate) mod prepared_lanes;
-/// Compiled with the test targets until its first scan consumer adopts it,
-/// which removes this gate.
-#[cfg(test)]
 pub(crate) mod worker_cursor;
+
+pub(crate) use worker_cursor::WorkerScanCursor;
 
 include!("vortex_scan/segments.rs");
 include!("vortex_scan/front_coded.rs");
@@ -1387,6 +1413,7 @@ pub(crate) mod tests {
     include!("vortex_scan/tests/fingerprint_cache.rs");
     include!("vortex_scan/tests/restart_blocks.rs");
     include!("vortex_scan/tests/dictionary_consumers.rs");
+    include!("vortex_scan/tests/persistent_cursor.rs");
     mod prepared_lanes;
 
     /// Segment source wrapper counting every segment read triggered by

@@ -248,33 +248,54 @@ async fn try_run_zoned_summary_pass<'a>(
 /// (`W = worker_budget.min(claims)`) BEFORE spawning any worker so fast workers
 /// cannot steal sibling seeds and reduce effective parallelism below `W`.
 ///
+/// Explicit [`VortexAccessPlan`] row ranges are scheduled as planned. When
+/// `rows` proves a partitionable count for every whole file, the files become
+/// row windows that each worker's [`WorkerScanCursor`] advances in place;
+/// otherwise each file, with any byte
+/// [`FileRange`](datafusion::datasource::listing::FileRange) slices reunited,
+/// is one scan unit. `cancel` is checked before every seed claim, so a
+/// query cancelled during the preceding asynchronous work claims nothing.
+///
 /// # Errors
 ///
 /// Returns [`DataFusionError::ResourcesExhausted`] if `scheduler_reservation`
-/// cannot admit the scheduler and seed claims.
+/// cannot admit the scheduler and seed claims, and
+/// [`DataFusionError::Execution`] when `cancel` fires before a seed claim;
+/// claims already taken drop with the returned error.
 fn build_scalar_scheduler_and_seeds(
     scan_config: &FileScanConfig,
     worker_budget: usize,
     scheduler_reservation: &mut FusedReservation,
+    cancel: &CancellationToken,
+    mut rows: impl FnMut(&PartitionedFile) -> Option<u64>,
 ) -> DataFusionResult<(Arc<MorselScheduler>, Vec<RunningClaim>)> {
     let seed_bytes = worker_budget.saturating_mul(size_of::<(usize, RunningClaim)>());
-    let has_row_range_access_plan = scan_config.file_groups.iter().any(|fg| {
-        fg.files().iter().any(|f| {
-            f.extensions
-                .get::<VortexAccessPlan>()
-                .and_then(VortexAccessPlan::row_ranges)
-                .is_some()
-        })
+    let files = || {
+        scan_config
+            .file_groups
+            .iter()
+            .flat_map(datafusion::datasource::physical_plan::FileGroup::files)
+    };
+    let has_row_range_access_plan = files().any(|f| {
+        f.extensions
+            .get::<VortexAccessPlan>()
+            .and_then(VortexAccessPlan::row_ranges)
+            .is_some()
     });
-    // Coalesce contiguous/overlapping byte `FileRange`s into one scan unit
-    // per physical file; preserve explicit `VortexAccessPlan` row ranges
-    // (and disconnected byte ranges) verbatim.
     let sched = Arc::new(if has_row_range_access_plan {
         MorselScheduler::try_new_reserved(
             scan_config,
             worker_budget,
             seed_bytes,
             scheduler_reservation,
+        )?
+    } else if files().all(|f| f.range.is_none() && rows(f).is_some()) {
+        MorselScheduler::try_new_row_partitioned_reserved(
+            scan_config,
+            worker_budget,
+            seed_bytes,
+            scheduler_reservation,
+            rows,
         )?
     } else {
         MorselScheduler::try_new_per_file_reserved(
@@ -286,6 +307,9 @@ fn build_scalar_scheduler_and_seeds(
     });
     let mut seeds = Vec::with_capacity(worker_budget);
     for worker_idx in 0..worker_budget {
+        if cancel.is_cancelled() {
+            return Err(DataFusionError::Execution("query cancelled".to_owned()));
+        }
         let Some(first_claim) = MorselScheduler::claim_for_worker(&sched, worker_idx) else {
             break;
         };
@@ -361,24 +385,29 @@ async fn drain_scalar_workers(
 }
 
 impl ScalarScanRemainder<'_> {
-    /// Builds the optional [`MorselScheduler`] and bounded seed claims, then
-    /// reverses/shrinks `partial_narrowed_files` and syncs
+    /// Builds the optional [`MorselScheduler`] and bounded seed claims, bounding
+    /// row windows by the counts `rows` proves, then reverses/shrinks `partial_narrowed_files` and syncs
     /// `retained_zoned_sched_res` to the exact retained narrowed-file bytes.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if
-    /// `scheduler_reservation` cannot admit the scheduler and seed claims.
+    /// `scheduler_reservation` cannot admit the scheduler and seed claims, and
+    /// [`DataFusionError::Execution`] when `cancel` fires before a seed claim.
     fn build_scheduler_and_prepare(
         &mut self,
         worker_budget: usize,
         scheduler_reservation: &mut FusedReservation,
+        cancel: &CancellationToken,
+        rows: impl FnMut(&PartitionedFile) -> Option<u64>,
     ) -> DataFusionResult<(Option<Arc<MorselScheduler>>, Vec<RunningClaim>)> {
         let pair = if self.has_morsel_files {
             let (sched, seeds) = build_scalar_scheduler_and_seeds(
                 self.scan_config.as_ref(),
                 worker_budget,
                 scheduler_reservation,
+                cancel,
+                rows,
             )?;
             (Some(sched), seeds)
         } else {
@@ -514,8 +543,12 @@ async fn execute_scalar_scan(
 
     let mut scheduler_reservation =
         FusedReservation::new("FusedScalarAggregateExec[scheduler]", &pool);
-    let (scheduler, seed_claims) =
-        remainder.build_scheduler_and_prepare(worker_budget, &mut scheduler_reservation)?;
+    let (scheduler, seed_claims) = remainder.build_scheduler_and_prepare(
+        worker_budget,
+        &mut scheduler_reservation,
+        &exec_cancel,
+        |file| partitionable_file_rows(&spec.vortex_source, &object_store, file),
+    )?;
     let ScalarScanRemainder {
         scan_config,
         mut final_acc,

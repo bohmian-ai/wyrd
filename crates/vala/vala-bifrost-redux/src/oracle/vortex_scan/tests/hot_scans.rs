@@ -3,6 +3,14 @@
 pub(crate) struct ReadLog {
     ranges: Mutex<Vec<object_store::GetRange>>,
     heads: std::sync::atomic::AtomicUsize,
+    /// While set, every ranged read parks until [`Self::release_reads`].
+    held: std::sync::atomic::AtomicBool,
+    /// Ranged reads parked on `held` right now; a dropped read unparks.
+    parked: std::sync::atomic::AtomicUsize,
+    /// Wakes parked reads on release.
+    released: tokio::sync::Notify,
+    /// Wakes [`Self::read_parked`] whenever a read parks.
+    parked_changed: tokio::sync::Notify,
 }
 
 impl ReadLog {
@@ -22,6 +30,62 @@ impl ReadLog {
     /// Number of `HEAD` requests served so far.
     pub(crate) fn head_count(&self) -> usize {
         self.heads.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Parks every later ranged read until [`Self::release_reads`].
+    pub(crate) fn hold_reads(&self) {
+        self.held.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Releases every parked and later ranged read.
+    pub(crate) fn release_reads(&self) {
+        self.held.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.released.notify_waiters();
+    }
+
+    /// Ranged reads parked right now.
+    pub(crate) fn parked_reads(&self) -> usize {
+        self.parked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolves once at least one ranged read is parked.
+    pub(crate) async fn read_parked(&self) {
+        loop {
+            let changed = self.parked_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.parked_reads() > 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Parks the calling read while reads are held, counting it in `parked`
+    /// until it is released or dropped.
+    async fn gate(&self) {
+        /// Uncounts a parked read however it ends.
+        struct Parked<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for Parked<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if !self.held.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        self.parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _parked = Parked(&self.parked);
+        self.parked_changed.notify_waiters();
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self.held.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            released.await;
+        }
     }
 
     /// Logs `range`.
@@ -79,6 +143,7 @@ impl ObjectStore for LoggedStore {
         }
         if let Some(range) = &options.range {
             self.log.push(range.clone());
+            self.log.gate().await;
         }
         self.inner.get_opts(location, options).await
     }
@@ -91,6 +156,7 @@ impl ObjectStore for LoggedStore {
         for range in ranges {
             self.log.push(range.clone().into());
         }
+        self.log.gate().await;
         self.inner.get_ranges(location, ranges).await
     }
 

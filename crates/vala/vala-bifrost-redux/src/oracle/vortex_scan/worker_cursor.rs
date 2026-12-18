@@ -7,10 +7,17 @@
 //! place instead of building a new range stream. A gap, an undrained window,
 //! or a changed file restarts the reader; windows without provable row
 //! bounds read through the governed range-stream fallback.
+//!
+//! The retained reader shares one prepared scan across its windows, so a
+//! window it runs carries only its [`VortexAccessPlan`]: the scheduler's
+//! per-file `ScanCache` is dropped from it, while the cursor holds the
+//! window's full extensions until the next window. Fallback windows keep
+//! every extension, including the `ScanCache` their range streams share.
 
 use std::ops::Range;
 use std::sync::Arc;
 
+use datafusion::common::extensions::Extensions;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -51,6 +58,21 @@ pub(crate) struct WorkerCursorStats {
     pub(crate) fallback_spans: u64,
 }
 
+impl WorkerCursorStats {
+    /// The `(files_opened, scans_built)` plan metrics these counts report:
+    /// sources anchored, and reader constructions plus fallback spans. A
+    /// rebind builds a reader, so it counts as one scan built; an in-place
+    /// advance builds nothing and counts in neither.
+    #[must_use]
+    pub(crate) fn plan_metrics(&self) -> (usize, usize) {
+        let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        (
+            count(self.source_acquisitions),
+            count(self.reader_constructions + self.fallback_spans),
+        )
+    }
+}
+
 /// One admitted worker's scan reader, reused across every compatible window
 /// it claims.
 ///
@@ -71,6 +93,9 @@ pub(crate) struct WorkerScanCursor {
     reader: Option<RetainedVortexCursor>,
     /// Range stream of the current fallback window.
     fallback: Option<LiveScanBatchStream>,
+    /// Full extensions of the window the reader runs, held so leases and
+    /// guards the window carries live until the next window or release.
+    window_extensions: Extensions,
     /// Current window in file row coordinates.
     window: Range<u64>,
     /// First physical row not yet drained: `window.start` once a window is
@@ -84,7 +109,7 @@ impl WorkerScanCursor {
     /// Creates an idle cursor bound to one worker's `source`, `store`, and
     /// `config`; nothing opens until the first [`Self::advance`].
     #[must_use]
-    pub(crate) const fn new(
+    pub(crate) fn new(
         source: Arc<VortexSource>,
         store: Arc<dyn ObjectStore>,
         config: FileScanConfig,
@@ -96,6 +121,7 @@ impl WorkerScanCursor {
             opener: LiveScanRangeOpener::new(),
             reader: None,
             fallback: None,
+            window_extensions: Extensions::new(),
             window: 0..0,
             next_row: 0,
             stats: WorkerCursorStats {
@@ -115,10 +141,11 @@ impl WorkerScanCursor {
     /// A window with one planned row range `[lo, hi)` advances the running
     /// reader in place when `lo` is the previous window's drained `hi` on the
     /// same file identity, and otherwise restarts the reader, reusing the
-    /// anchored source only while its identity still matches. A window with
+    /// anchored source only while its identity still matches. The reader
+    /// receives the window without the scheduler's `ScanCache`. A window with
     /// no provable row bounds, or a file a retained reader cannot run on,
-    /// reads through the range-stream fallback. A file the pruner rejects
-    /// installs an empty window.
+    /// reads through the range-stream fallback with all its extensions. A
+    /// file the pruner rejects installs an empty window.
     ///
     /// # Errors
     ///
@@ -130,6 +157,7 @@ impl WorkerScanCursor {
         morsel: Morsel,
         cancel: &CancellationToken,
     ) -> DataFusionResult<()> {
+        self.check_cancel(cancel)?;
         let result = self.try_advance(morsel, cancel).await;
         if result.is_err() {
             self.release();
@@ -137,7 +165,24 @@ impl WorkerScanCursor {
         result
     }
 
-    /// Body of [`Self::advance`], leaving release on error to the caller.
+    /// Refuses further work once `cancel` has fired, releasing the cursor.
+    /// Consumers call this before taking each claim or morsel, so a cancelled
+    /// worker never advances ownership of work it will not read and the
+    /// unstarted units stay with the scheduler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] when `cancel` has fired.
+    pub(crate) fn check_cancel(&mut self, cancel: &CancellationToken) -> DataFusionResult<()> {
+        let live = check_cancel(cancel);
+        if live.is_err() {
+            self.release();
+        }
+        live
+    }
+
+    /// Body of [`Self::advance`] after its cancellation check, leaving
+    /// release on error to the caller.
     ///
     /// # Errors
     ///
@@ -147,7 +192,6 @@ impl WorkerScanCursor {
         morsel: Morsel,
         cancel: &CancellationToken,
     ) -> DataFusionResult<()> {
-        check_cancel(cancel)?;
         self.stats.scheduled_windows += 1;
         self.fallback = None;
         let Morsel {
@@ -158,6 +202,7 @@ impl WorkerScanCursor {
         let Some(rows) = window_rows(&file) else {
             return self.open_fallback(partition, file, 0..0, cancel).await;
         };
+        let (mut file, extensions) = reader_window(file);
         let same_file = self
             .opener
             .anchored_identity
@@ -171,6 +216,11 @@ impl WorkerScanCursor {
         {
             reader.advance(file)?;
             self.stats.in_place_advances += 1;
+            if let Some(counters) = self.opener.anchor_counters.as_deref() {
+                counters.record_range_scheduled();
+                counters.record_in_place_advance();
+            }
+            self.window_extensions = extensions;
             self.install(rows);
             return Ok(());
         }
@@ -186,12 +236,12 @@ impl WorkerScanCursor {
             );
             let opened = until_cancelled(
                 cancel,
-                self.source.open_retained_cursor(
+                Box::pin(self.source.open_retained_cursor(
                     Arc::clone(&self.store),
                     &self.config,
                     partition,
                     file.clone(),
-                ),
+                )),
             )
             .await?;
             let Some(scan) = opened else {
@@ -207,6 +257,7 @@ impl WorkerScanCursor {
             .as_ref()
             .map(vortex_datafusion::RetainedVortexFileScan::cursor)
         else {
+            file.extensions = extensions;
             return self.open_fallback(partition, file, rows, cancel).await;
         };
         reader.advance(file)?;
@@ -215,6 +266,14 @@ impl WorkerScanCursor {
         if same_file {
             self.stats.rebinds += 1;
         }
+        if let Some(counters) = self.opener.anchor_counters.as_deref() {
+            counters.record_range_scheduled();
+            counters.record_stream_creation();
+            if same_file {
+                counters.record_resident_rebind();
+            }
+        }
+        self.window_extensions = extensions;
         self.install(rows);
         Ok(())
     }
@@ -231,10 +290,7 @@ impl WorkerScanCursor {
         &mut self,
         cancel: &CancellationToken,
     ) -> DataFusionResult<Option<VortexScanBatch>> {
-        if let Err(err) = check_cancel(cancel) {
-            self.release();
-            return Err(err);
-        }
+        self.check_cancel(cancel)?;
         let item = if let Some(stream) = self.fallback.as_mut() {
             tokio::select! {
                 biased;
@@ -274,6 +330,7 @@ impl WorkerScanCursor {
     pub(crate) fn release(&mut self) {
         self.reader = None;
         self.fallback = None;
+        self.window_extensions = Extensions::new();
         self.release_source();
         self.window = 0..0;
         self.next_row = 0;
@@ -283,6 +340,17 @@ impl WorkerScanCursor {
     #[must_use]
     pub(crate) const fn stats(&self) -> WorkerCursorStats {
         self.stats
+    }
+
+    /// Returns the driver counts of the running reader's retained file scan
+    /// (prepared roots admitted, IO sessions, streams, and in-place advances
+    /// across every reader that scan built), or `None` without a reader.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn reader_driver_stats(
+        &self,
+    ) -> Option<vortex::scan::execution::driver::ScanDriverStats> {
+        self.reader.as_ref().map(RetainedVortexCursor::stats)
     }
 
     /// Makes `rows` the current, undrained window.
@@ -335,11 +403,17 @@ impl WorkerScanCursor {
         cancel: &CancellationToken,
     ) -> DataFusionResult<()> {
         self.reader = None;
+        self.window_extensions = Extensions::new();
         let had_source = self.opener.retained_scan.is_some();
         let (stream, rebound) = until_cancelled(
             cancel,
-            self.opener
-                .open_range(&self.source, &self.store, &self.config, partition, file),
+            Box::pin(self.opener.open_range(
+                &self.source,
+                &self.store,
+                &self.config,
+                partition,
+                file,
+            )),
         )
         .await?;
         if rebound {
@@ -375,8 +449,21 @@ fn window_rows(file: &PartitionedFile) -> Option<Range<u64>> {
     }
 }
 
+/// Splits `file` into the window a retained reader runs, carrying only its
+/// [`VortexAccessPlan`], and `file`'s full extensions. The reader refuses a
+/// window with its own `ScanCache` and reads no other extension;
+/// [`Extensions`] cannot remove one entry, so the plan is moved alone.
+fn reader_window(mut file: PartitionedFile) -> (PartitionedFile, Extensions) {
+    let extensions = std::mem::take(&mut file.extensions);
+    if let Some(plan) = extensions.get_arc::<VortexAccessPlan>() {
+        file.extensions.insert_arc(plan);
+    }
+    (file, extensions)
+}
+
 /// Awaits `open` unless `cancel` fires first, preferring cancellation when
 /// both are ready; a cancelled open is dropped with its in-flight reads.
+/// Callers pass a boxed open so the cursor's own future stays small.
 ///
 /// # Errors
 ///

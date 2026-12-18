@@ -1733,6 +1733,76 @@ fn retained_claim_predicate(dynamic: bool) -> Arc<dyn datafusion::physical_expr:
     Arc::new(BinaryExpr::new(id, Operator::GtEq, lit(0_i64)))
 }
 
+/// Test-local phase timings for the thirty claims after a retained file's
+/// first: synchronous rebinds, async fallbacks split into preparation and
+/// stream creation, and drains.
+#[derive(Default)]
+struct ClaimPhases {
+    sync: u32,
+    rebind: std::time::Duration,
+    fallback_prepare: std::time::Duration,
+    fallback_create: std::time::Duration,
+    drain: std::time::Duration,
+}
+
+impl ClaimPhases {
+    /// Claims rows `400..12_400` of `fx` from `retained` in 400-row windows,
+    /// carrying proven statistics when `stats`, appending each claim's ids to
+    /// `ids` and timing each phase.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a claim cannot be rebound, opened, or streamed.
+    async fn claim_rest(
+        fx: &RetainedClaimFixture,
+        retained: &vortex_datafusion::RetainedVortexFileScan,
+        stats: bool,
+        ctx: &mut vortex::array::ExecutionCtx,
+        ids: &mut Vec<i64>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        use std::time::Instant;
+
+        let mut phases = Self::default();
+        for start in (400..12_400).step_by(400) {
+            let claim = fx.claim(start..start + 400, stats);
+            let started = Instant::now();
+            let stream = if let Some(stream) = retained.try_open_range_sync(&claim)? {
+                (phases.sync, phases.rebind) = (phases.sync + 1, phases.rebind + started.elapsed());
+                stream
+            } else {
+                let started = Instant::now();
+                let future = retained.open_range(claim)?;
+                phases.fallback_prepare += started.elapsed();
+                let started = Instant::now();
+                let stream = future.await?;
+                phases.fallback_create += started.elapsed();
+                stream
+            };
+            let started = Instant::now();
+            ids.extend(
+                collect_scan_batch_ids(&mut LiveScanBatchStream::untracked(stream), ctx).await,
+            );
+            phases.drain += started.elapsed();
+        }
+        Ok(phases)
+    }
+}
+
+impl std::fmt::Display for ClaimPhases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fallback = 30 - self.sync;
+        write!(
+            f,
+            "sync={}/30 rebind/claim={:?} fallback={fallback}/30 fallback_prepare/claim={:?} fallback_create/claim={:?} drain/claim={:?}",
+            self.sync,
+            self.rebind / self.sync.max(1),
+            self.fallback_prepare / fallback.max(1),
+            self.fallback_create / fallback.max(1),
+            self.drain / 30
+        )
+    }
+}
+
 /// Test-local phase measurement over one retained file. The initial open is
 /// split into its synchronous preparation and its awaited open (reads, seal
 /// validation, template build, first stream). Each later claim is counted
@@ -1759,7 +1829,7 @@ fn retained_claim_predicate(dynamic: bool) -> Arc<dyn datafusion::physical_expr:
 /// opened or streamed, or the cache or lifecycle counters are unavailable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn std::error::Error>> {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let shapes = [
         (None, false),
@@ -1784,42 +1854,9 @@ async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn st
         let retained = retained.ok_or("unpruned file is retained")?;
         let (heads, reads) = (fx.log.head_count(), fx.log.ranges(fx.meta.size).len());
         let (resident, charged) = (cache.accounted_bytes().0, fx.charged()?);
-        let (mut sync, mut rebind, mut fallback_prepare, mut fallback_create, mut drain) = (
-            0_u32,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-        );
-        for start in (400..12_400).step_by(400) {
-            let claim = fx.claim(start..start + 400, stats);
-            let started = Instant::now();
-            let stream = if let Some(stream) = retained.try_open_range_sync(&claim)? {
-                (sync, rebind) = (sync + 1, rebind + started.elapsed());
-                stream
-            } else {
-                let started = Instant::now();
-                let future = retained.open_range(claim)?;
-                fallback_prepare += started.elapsed();
-                let started = Instant::now();
-                let stream = future.await?;
-                fallback_create += started.elapsed();
-                stream
-            };
-            let started = Instant::now();
-            ids.extend(
-                collect_scan_batch_ids(&mut LiveScanBatchStream::untracked(stream), &mut ctx).await,
-            );
-            drain += started.elapsed();
-        }
-        let fallback = 30 - sync;
-        eprintln!(
-            "dynamic={dynamic:?} stats={stats}: prepare={prepare:?} open={open:?} sync={sync}/30 rebind/claim={:?} fallback={fallback}/30 fallback_prepare/claim={:?} fallback_create/claim={:?} drain/claim={:?}",
-            rebind / sync.max(1),
-            fallback_prepare / fallback.max(1),
-            fallback_create / fallback.max(1),
-            drain / 30
-        );
+        let phases = ClaimPhases::claim_rest(&fx, &retained, stats, &mut ctx, &mut ids).await?;
+        let sync = phases.sync;
+        eprintln!("dynamic={dynamic:?} stats={stats}: prepare={prepare:?} open={open:?} {phases}");
         assert_eq!(ids, (0..12_000).collect::<Vec<i64>>());
         assert_eq!(
             (fx.log.head_count(), fx.log.ranges(fx.meta.size).len()),
@@ -1835,17 +1872,11 @@ async fn retained_claims_measure_phases_and_fallbacks() -> Result<(), Box<dyn st
             "claims reuse charged segments"
         );
         assert_eq!(fx.charged()?, charged, "later claims add no charge");
-        match (dynamic, stats) {
-            (Some(true), _) => assert_eq!(sync, 0, "a dynamic filter must take the async fallback"),
-            (_, false) => assert_eq!(
-                sync, 30,
-                "a static claim without statistics must rebind synchronously"
-            ),
-            (_, true) => assert_eq!(
-                sync, 30,
-                "proven static statistics must rebind synchronously"
-            ),
-        }
+        let expected = if dynamic == Some(true) { 0 } else { 30 };
+        assert_eq!(
+            sync, expected,
+            "dynamic filters take the async fallback; static claims rebind synchronously with or without proven statistics"
+        );
         drop(retained);
         opened_vortex_file_cache().invalidate_and_sync(&fx.meta.location, *FIXTURE_TENANT);
         let held = fx.charged()?;

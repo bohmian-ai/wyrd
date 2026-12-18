@@ -636,6 +636,59 @@ async fn front_coded_dict_cache_onpair_inflight_abort_releases_staging_reservati
     );
 }
 
+/// Decodes `persisted` through a fresh dictionary cache whose memory pool
+/// grants `pool_limit` bytes, synchronously or asynchronously per
+/// `is_async`, and asserts it refuses before allocating any of the
+/// `decoded_payload_bytes` payload, settling the pool to zero.
+///
+/// # Panics
+///
+/// Panics when the decode succeeds, allocates the decoded payload (or, for
+/// primitive lengths without `pco_children`, any payload byte), exceeds the
+/// pool grant, stages a view copy, or leaves a pool reservation.
+async fn assert_refuses_before_payload(
+    base_session: &VortexSession,
+    persisted: vortex::array::ArrayRef,
+    pco_children: bool,
+    is_async: bool,
+    pool_limit: usize,
+    decoded_payload_bytes: usize,
+) {
+    use vortex::array::memory::{MemorySessionExt as _, RecyclingBufferAllocator};
+
+    let alloc = RecyclingBufferAllocator::new(0);
+    let session = base_session
+        .clone()
+        .with_allocator(alloc.as_allocator_ref());
+    let (file_cache, pool, fc_cache) =
+        make_cache_fixture(64 << 20, pool_limit, CancellationToken::new());
+    let res = run_dict_cache_decode(&fc_cache, &session, persisted, is_async).await;
+    assert!(
+        res.is_err(),
+        "compressible OnPair (pco={pco_children}, is_async={is_async}) must refuse"
+    );
+    let stats = alloc.stats();
+    assert!(
+        stats.backing_alloc_bytes < decoded_payload_bytes as u64,
+        "refusal must occur before allocating decoded payload ({} B >= {} B, pco={pco_children}, is_async={is_async})",
+        stats.backing_alloc_bytes,
+        decoded_payload_bytes
+    );
+    if !pco_children {
+        assert_eq!(
+            stats.backing_alloc_bytes, 0,
+            "primitive lengths refusal must allocate 0 payload bytes"
+        );
+    }
+    assert!(pool.peak() <= pool_limit);
+    assert_eq!(file_cache.dict_hot_path_stats().staged_varbinview_copies, 0);
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "refused compressible OnPair decode must settle pool.reserved() to 0"
+    );
+}
+
 /// Proves that a highly compressible `OnPair` (both plain and `OnPair+PCO`)
 /// front-coded dictionary under a memory-pool grant larger than its
 /// compressed bytes but smaller than its exact decoded payload bytes
@@ -643,8 +696,6 @@ async fn front_coded_dict_cache_onpair_inflight_abort_releases_staging_reservati
 /// the decoded payload buffer and settles `pool.reserved() == 0`.
 #[tokio::test]
 async fn front_coded_dict_cache_onpair_highly_compressible_refuses_before_payload_alloc() {
-    use vortex::array::memory::{MemorySessionExt as _, RecyclingBufferAllocator};
-
     let base_session = ORACLE_VORTEX_SESSION.clone();
     let repeated_tail = concat!(
         "https://cdn.wyrd-verification.example.org/assets/telemetry/",
@@ -694,37 +745,12 @@ async fn front_coded_dict_cache_onpair_highly_compressible_refuses_before_payloa
         );
 
         for is_async in [false, true] {
-            let alloc = RecyclingBufferAllocator::new(0);
-            let session = base_session
-                .clone()
-                .with_allocator(alloc.as_allocator_ref());
-            let (file_cache, pool, fc_cache) =
-                make_cache_fixture(64 << 20, pool_limit, CancellationToken::new());
-            let res = run_dict_cache_decode(&fc_cache, &session, persisted.clone(), is_async).await;
-            assert!(
-                res.is_err(),
-                "compressible OnPair (pco={pco_children}, is_async={is_async}) must refuse"
-            );
-            let stats = alloc.stats();
-            assert!(
-                stats.backing_alloc_bytes < plan.decoded_payload_bytes as u64,
-                "refusal must occur before allocating decoded payload ({} B >= {} B, pco={pco_children}, is_async={is_async})",
-                stats.backing_alloc_bytes,
-                plan.decoded_payload_bytes
-            );
-            if !pco_children {
-                assert_eq!(
-                    stats.backing_alloc_bytes, 0,
-                    "primitive lengths refusal must allocate 0 payload bytes"
-                );
-            }
-            assert!(pool.peak() <= pool_limit);
-            assert_eq!(file_cache.dict_hot_path_stats().staged_varbinview_copies, 0);
-            assert_eq!(
-                pool.reserved(),
-                0,
-                "refused compressible OnPair decode must settle pool.reserved() to 0"
-            );
+            let decoded = plan.decoded_payload_bytes;
+            let persisted = persisted.clone();
+            assert_refuses_before_payload(
+                &base_session, persisted, pco_children, is_async, pool_limit, decoded,
+            )
+            .await;
         }
     }
 }

@@ -1785,19 +1785,11 @@ async fn prepared_index_ptype_dispatch_and_unsigned_sum_exceeding_i64_max() {
 }
 
 /// Verifies `StaleMarkingReads` disables coalescing for local filesystem
-/// stores (including wrapped stores) while keeping `CoalesceConfig::object_storage()`
-/// intact for stream-backed remote stores (`InMemory`), and verifies both
-/// uncoalesced zero-copy admission and coalesced sub-slice isolation over
-/// `GetResultPayload::Stream`.
+/// stores, including wrapped stores.
 #[tokio::test]
-async fn stale_marking_reads_coalesce_policy_by_backend_and_stream_adoption() {
+async fn stale_marking_reads_skip_coalescing_on_local_stores() {
     use object_store::limit::LimitStore;
     use object_store::local::LocalFileSystem;
-    use object_store::memory::InMemory;
-    use vortex::io::CoalesceConfig;
-    use vortex::io::segments::{FileSegmentSource, RequestMetrics, SegmentLocation};
-    use vortex::layout::segments::SegmentCacheSourceAdapter;
-    use vortex::metrics::DefaultMetricsRegistry;
 
     let session = bifrost_session(laned_vortex_runtime());
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1816,7 +1808,23 @@ async fn stale_marking_reads_coalesce_policy_by_backend_and_stream_adoption() {
         let reads = StaleMarkingReads::for_store(store, &path, session.handle(), None, false, None);
         assert!(reads.coalesce_config().is_none());
     }
+}
 
+/// Verifies `StaleMarkingReads` keeps `CoalesceConfig::object_storage()` for
+/// stream-backed remote stores (`InMemory`), with uncoalesced zero-copy
+/// admission and coalesced sub-slice isolation over
+/// `GetResultPayload::Stream`.
+#[tokio::test]
+async fn stale_marking_reads_coalesce_and_adopt_remote_streams() {
+    use object_store::limit::LimitStore;
+    use object_store::memory::InMemory;
+    use vortex::io::CoalesceConfig;
+    use vortex::io::segments::{FileSegmentSource, RequestMetrics, SegmentLocation};
+    use vortex::layout::segments::SegmentCacheSourceAdapter;
+    use vortex::metrics::DefaultMetricsRegistry;
+
+    let session = bifrost_session(laned_vortex_runtime());
+    let path = Path::from("tenant/policy_check.vortex");
     let oracle = crate::resources::OracleResources::for_test();
     let cache = Arc::new(RangeCache::new(1 << 20, oracle.metadata()));
     let mem: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(InMemory::new(), 16));

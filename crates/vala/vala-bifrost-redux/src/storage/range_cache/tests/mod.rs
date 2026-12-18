@@ -273,17 +273,15 @@ fn range_cache_charges_full_backing_capacity_for_unique_spare_capacity_buffer() 
 }
 
 /// Proves `prepare_segment_read` lets `put_segment_buffer` adopt an active
-/// scan buffer zero-copy even while the caller holds a clone, shares one
-/// ledger reservation across eviction until the final owner drops, and
-/// copies sub-slices of coalesced reads so small segments never pin larger
-/// parent allocations.
+/// scan buffer zero-copy even while the caller holds a clone, and shares one
+/// ledger reservation across eviction until the final owner drops.
 ///
 /// # Panics
 ///
-/// Panics if pointer identity, single-charge accounting, eviction
-/// retention, or coalesced sub-slice isolation fails.
+/// Panics if pointer identity, single-charge accounting, or eviction
+/// retention fails.
 #[test]
-fn range_cache_prepare_segment_read_zero_copy_shared_lifetime_and_subslice_isolation() {
+fn range_cache_prepare_segment_read_zero_copy_shared_lifetime() {
     use vortex::buffer::{Alignment, BufferMut};
 
     let oracle = crate::resources::OracleResources::for_test();
@@ -348,9 +346,32 @@ fn range_cache_prepare_segment_read_zero_copy_shared_lifetime_and_subslice_isola
     );
     drop(held);
     assert_eq!(used(), idle, "final owner drop returns full charge");
+    cache.clear();
+    assert_eq!(used(), idle);
+}
 
-    // Coalesced read sub-slice must copy into an exact allocation so it
-    // never pins the parent read after the scan drops it.
+/// Proves `put_segment_buffer` copies a sub-slice of a coalesced read
+/// staged by `prepare_segment_read` into an exact allocation, so a small
+/// segment never pins its larger parent read after the scan drops it.
+///
+/// # Panics
+///
+/// Panics if the cached sub-slice shares the parent allocation or any
+/// charge survives the cache clear.
+#[test]
+fn range_cache_prepare_segment_read_subslice_isolation() {
+    use vortex::buffer::{Alignment, BufferMut};
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || {
+        oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes
+    };
+    let idle = used();
+    let cache = RangeCache::new(1 << 20, oracle.metadata());
+    let path = Path::from("tenant/spans/staged.vortex");
     let mut coalesced = BufferMut::<u8>::with_capacity_aligned(4_096, Alignment::new(64));
     coalesced.extend_from_slice(&[0xCD_u8; 4_096]);
     let staged_parent = cache.prepare_segment_read(coalesced.freeze());
@@ -845,6 +866,23 @@ async fn local_cold_vortex_read_admits_zero_copy_and_large_prefix_bytes_never_pi
     assert_eq!(used(), idle);
 }
 
+/// Returns the `range` slice of a native `len`-byte buffer of `fill`,
+/// allocated with capacity `len.next_multiple_of(1_024)` at `alignment`,
+/// after its parent handle drops, so the slice uniquely owns the allocation.
+fn owned_slice(
+    fill: u8,
+    len: usize,
+    range: std::ops::Range<usize>,
+    alignment: vortex::buffer::Alignment,
+) -> ByteBuffer {
+    let mut buffer = vortex::buffer::ByteBufferMut::with_capacity_aligned(
+        len.next_multiple_of(1_024),
+        alignment,
+    );
+    buffer.push_n(fill, len);
+    buffer.freeze().slice_with_alignment(range, alignment)
+}
+
 /// Verifies uniquely owned end-of-allocation suffixes (`capacity() <= 2 * len`)
 /// never pin an uncharged prefix for either `Bytes` or native Vortex
 /// `ByteBuffer` backings (including through `prepare_segment_read`).
@@ -870,14 +908,8 @@ fn end_of_allocation_suffix_never_pins_uncharged_prefix() {
     assert!(cache.total_bytes() < 4 * 1024);
     drop(hit);
 
-    let mut native_mut = vortex::buffer::ByteBufferMut::with_capacity_aligned(
-        64 * 1024,
-        vortex::buffer::Alignment::new(64),
-    );
-    native_mut.push_n(0xCD_u8, 64 * 1024);
-    let native_frozen = native_mut.freeze();
-    let native_suffix = native_frozen.slice(62 * 1024..64 * 1024);
-    drop(native_frozen);
+    let align_64 = vortex::buffer::Alignment::new(64);
+    let native_suffix = owned_slice(0xCD, 64 * 1024, 62 * 1024..64 * 1024, align_64);
     let native_ptr = native_suffix.as_ptr();
     cache.put_segment_buffer_arc(&key, 1000, native_suffix);
     let (hit2, _, _) = cache.get_segment_arc(&key, 1000).expect("native suffix");
@@ -885,14 +917,7 @@ fn end_of_allocation_suffix_never_pins_uncharged_prefix() {
     assert!(cache.total_bytes() < 8 * 1024);
     drop(hit2);
 
-    let mut staged_mut = vortex::buffer::ByteBufferMut::with_capacity_aligned(
-        64 * 1024,
-        vortex::buffer::Alignment::new(64),
-    );
-    staged_mut.push_n(0xEF_u8, 64 * 1024);
-    let staged_frozen = staged_mut.freeze();
-    let staged_suffix = staged_frozen.slice(62 * 1024..64 * 1024);
-    drop(staged_frozen);
+    let staged_suffix = owned_slice(0xEF, 64 * 1024, 62 * 1024..64 * 1024, align_64);
     let staged_ptr = staged_suffix.as_ptr();
     let prepared = cache.prepare_segment_read(staged_suffix);
     assert_ne!(prepared.as_ptr(), staged_ptr);
@@ -902,21 +927,13 @@ fn end_of_allocation_suffix_never_pins_uncharged_prefix() {
     // plus <= (align - 1) realignment shift at align 256): charge covers >= 2,751
     // bytes on both native adoption paths.
     let align_256 = vortex::buffer::Alignment::new(256);
-    let mut small_put = vortex::buffer::ByteBufferMut::with_capacity_aligned(3_072, align_256);
-    small_put.push_n(0x42_u8, 2_304);
-    let small_put_frozen = small_put.freeze();
-    let small_put_slice = small_put_frozen.slice_with_alignment(256..2_304, align_256);
-    drop(small_put_frozen);
+    let small_put_slice = owned_slice(0x42, 2_304, 256..2_304, align_256);
     let before_put = used();
     cache.put_segment_buffer_arc(&key, 1001, small_put_slice);
     assert_eq!(cache.aligned_copy_count(), 1);
     assert!(used() - before_put >= 2_751);
 
-    let mut small_stage = vortex::buffer::ByteBufferMut::with_capacity_aligned(3_072, align_256);
-    small_stage.push_n(0x43_u8, 2_304);
-    let small_stage_frozen = small_stage.freeze();
-    let small_stage_slice = small_stage_frozen.slice_with_alignment(256..2_304, align_256);
-    drop(small_stage_frozen);
+    let small_stage_slice = owned_slice(0x43, 2_304, 256..2_304, align_256);
     let before_stage = used();
     let prepared_small = cache.prepare_segment_read(small_stage_slice);
     assert!(used() - before_stage >= 2_751);

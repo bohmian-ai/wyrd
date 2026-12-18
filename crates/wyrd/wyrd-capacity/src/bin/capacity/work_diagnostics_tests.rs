@@ -89,12 +89,165 @@ fn collect_report(
     collector.finalize()
 }
 
-/// Returns the settled `evidence_status=complete` record for `trace_id`
-/// that a supplementary profile line completes, logged at `timestamp`.
-fn settled_complete(timestamp: &str, trace_id: &str) -> String {
-    format!(
-        "{timestamp}  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete"
+/// Every mandatory producer counter a settled `QueryProfile::drop` record
+/// carries: the eleven work counters, six substrate counters, and four stage
+/// timings.
+const MANDATORY_COUNTERS: [&str; 21] = [
+    "prepared_tiles_consumed",
+    "generic_decode_spans",
+    "code_domain_rows",
+    "deferred_materializations",
+    "full_string_fallback_rows",
+    "fused_distinct_rider_rows",
+    "two_pass_admitted_keys",
+    "two_pass_eliminated_rows",
+    "two_pass_declined",
+    "topk_payload_rows_gathered",
+    "unordered_limit_locked_groups",
+    "scans_built",
+    "files_opened",
+    "segments_scanned",
+    "bytes_read",
+    "hashes_computed",
+    "dict_slices_materialized",
+    "scan_schedule_ns",
+    "decode_ns",
+    "ingest_ns",
+    "merge_ns",
+];
+
+/// Returns the settled record `line` completed with an explicit zero for
+/// every mandatory counter neither it nor the `supplied` profile line names,
+/// as `name=0` on a text line or `"name":0` inside a JSON line's `fields`.
+fn fill_mandatory(line: &str, supplied: &str) -> String {
+    let named = |name: &str| {
+        [line, supplied]
+            .iter()
+            .any(|text| text.contains(&format!("{name}=")) || text.contains(&format!("\"{name}\"")))
+    };
+    let (mut filled, json) = match line.strip_suffix("}}") {
+        Some(body) => (body.to_owned(), true),
+        None => (line.to_owned(), false),
+    };
+    for name in MANDATORY_COUNTERS.into_iter().filter(|name| !named(name)) {
+        let field = if json {
+            format!(",\"{name}\":0")
+        } else {
+            format!(" {name}=0")
+        };
+        filled.push_str(&field);
+    }
+    if json {
+        filled.push_str("}}");
+    }
+    filled
+}
+
+/// Returns the settled `evidence_status=complete` record for `trace_id`,
+/// logged at `timestamp`, that the `supplied` profile line completes.
+fn settled_complete(timestamp: &str, trace_id: &str, supplied: &str) -> String {
+    fill_mandatory(
+        &format!(
+            "{timestamp}  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete"
+        ),
+        supplied,
     )
+}
+
+/// Calls `f` with a verified, clean report context for `timings` under
+/// `profile`.
+fn with_report_context<R>(
+    timings: &[QueryTiming],
+    profile: Option<ProfileMode>,
+    f: impl FnOnce(&ReportContext<'_>) -> R,
+) -> R {
+    let (load, host) = (sample_load_metrics(), sample_host());
+    let (config, profile_note) = (sample_config(profile), ProfileNote::default());
+    f(&ReportContext {
+        host: &host,
+        commit: "deadbeef",
+        dirty: false,
+        config: &config,
+        load: &load,
+        timings,
+        profile_note: &profile_note,
+        verified: true,
+        failures: &[],
+    })
+}
+
+/// In-memory `tracing_subscriber::fmt` writer shared with the test.
+#[derive(Clone, Default)]
+struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log lock").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
+    type Writer = Self;
+
+    fn make_writer(&self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Returns the plain-text `tracing_subscriber::fmt` lines `emit` logs.
+///
+/// # Panics
+///
+/// Panics when the capture lock is poisoned or the output is not UTF-8.
+fn capture_tracing(emit: impl FnOnce()) -> Vec<String> {
+    let log = CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(log.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, emit);
+    let captured = log.0.lock().expect("log lock").clone();
+    let text = String::from_utf8(captured).expect("captured tracing output is UTF-8");
+    text.lines().map(str::to_owned).collect()
+}
+
+/// Emits the `QueryProfile::drop` settled record for `trace_id` with
+/// `status`, the eleven work counters `work` in summary column order, and
+/// every substrate counter and stage timing at zero.
+fn emit_settled_profile(trace_id: &str, status: &str, work: [u64; 11]) {
+    tracing::info!(
+        target: "vala_bifrost_redux::oracle::profile",
+        trace_id = %trace_id,
+        evidence_status = %status,
+        prepared_tiles_consumed = work[0],
+        generic_decode_spans = work[1],
+        code_domain_rows = work[2],
+        deferred_materializations = work[3],
+        full_string_fallback_rows = work[4],
+        fused_distinct_rider_rows = work[5],
+        two_pass_admitted_keys = work[6],
+        two_pass_eliminated_rows = work[7],
+        two_pass_declined = work[8],
+        topk_payload_rows_gathered = work[9],
+        unordered_limit_locked_groups = work[10],
+        scans_built = 0_u64,
+        files_opened = 0_u64,
+        segments_scanned = 0_u64,
+        bytes_read = 0_u64,
+        hashes_computed = 0_u64,
+        dict_slices_materialized = 0_u64,
+        scan_schedule_ns = 0_u64,
+        decode_ns = 0_u64,
+        ingest_ns = 0_u64,
+        merge_ns = 0_u64,
+        "Oracle query work diagnostics"
+    );
 }
 
 /// Asserts `report` survives a `work_diagnostics.json` write and re-read.
@@ -456,13 +609,19 @@ fn work_diagnostics_joins_delayed_out_of_order_profiles_by_trace_id() {
     // and run 0 settles AFTER run 1 and after response delivery (2 prepared tiles, 1 generic span).
     let log_lines = [
         "2026-12-09T18:56:51.000001Z  INFO wyrd_server: unrelated startup line".to_owned(),
-        format!(
-            "2026-12-09T18:56:51.100000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=7 generic_decode_spans=0",
-            trace_run_1.trace_id
+        fill_mandatory(
+            &format!(
+                "2026-12-09T18:56:51.100000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=7 generic_decode_spans=0",
+                trace_run_1.trace_id
+            ),
+            "",
         ),
-        format!(
-            "2026-12-09T18:56:51.250000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=2 generic_decode_spans=1",
-            trace_run_0.trace_id
+        fill_mandatory(
+            &format!(
+                "2026-12-09T18:56:51.250000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=2 generic_decode_spans=1",
+                trace_run_0.trace_id
+            ),
+            "",
         ),
     ];
 
@@ -527,12 +686,13 @@ fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_c
     collector.register_repetition(0, 2, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned());
     collector.register_not_applicable(1, 0, "query skipped before execution");
 
+    // Supplementary counters in ProfileFamily profile="..." format.
+    let supplied = format!(
+        "2026-12-09T18:56:51.010Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_complete} profile=\"Oracle.cut_read=100ns FusedScanExec.prepared_tiles_consumed=5 FusedScanExec.generic_decode_spans=0\""
+    );
     let log_lines = [
-        // Supplementary counters in ProfileFamily profile="..." format.
-        format!(
-            "2026-12-09T18:56:51.010Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_complete} profile=\"Oracle.cut_read=100ns FusedScanExec.prepared_tiles_consumed=5 FusedScanExec.generic_decode_spans=0\""
-        ),
-        settled_complete("2026-12-09T18:56:51.011Z", trace_complete),
+        supplied.clone(),
+        settled_complete("2026-12-09T18:56:51.011Z", trace_complete, &supplied),
         // Partial record: remote worker contribution missing (JSON format).
         format!(
             "{{\"message\":\"Oracle query work diagnostics\",\"fields\":{{\"trace_id\":\"{trace_partial_remote}\",\"prepared_tiles_consumed\":3,\"remote_contribution_missing\":true}}}}"
@@ -592,24 +752,30 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
     let trace_json = "22222222222222222222222222222222";
     let trace_blob = "33333333333333333333333333333333";
     let trace_partial = "44444444444444444444444444444444";
-    // Emit records out of registration order to confirm strict trace_id joins.
+    // Out-of-order records join by trace_id; the blob sums two operators.
+    let blob = format!(
+        "2026-12-09T20:10:00.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=2 ScanB.prepared_tiles_consumed=3 ScanA.generic_decode_spans=1 ScanA.code_domain_rows=50 ScanB.code_domain_rows=70 ScanA.deferred_materializations=4 ScanA.full_string_fallback_rows=6 ScanA.fused_distinct_rider_rows=8 ScanA.two_pass_admitted_keys=9 ScanA.two_pass_eliminated_rows=11 ScanA.two_pass_declined=1 ScanA.topk_payload_rows_gathered=13 ScanA.unordered_limit_locked_groups=14\""
+    );
     let log_lines = [
         // 1. JSON log line with all 11 counters.
-        format!(
-            "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"prepared_tiles_consumed\":10,\"generic_decode_spans\":0,\"code_domain_rows\":1000,\"deferred_materializations\":25,\"full_string_fallback_rows\":0,\"fused_distinct_rider_rows\":500,\"two_pass_admitted_keys\":12,\"two_pass_eliminated_rows\":4000,\"two_pass_declined\":0,\"topk_payload_rows_gathered\":10,\"unordered_limit_locked_groups\":0}}}}"
+        fill_mandatory(
+            &format!(
+                "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"prepared_tiles_consumed\":10,\"generic_decode_spans\":0,\"code_domain_rows\":1000,\"deferred_materializations\":25,\"full_string_fallback_rows\":0,\"fused_distinct_rider_rows\":500,\"two_pass_admitted_keys\":12,\"two_pass_eliminated_rows\":4000,\"two_pass_declined\":0,\"topk_payload_rows_gathered\":10,\"unordered_limit_locked_groups\":0}}}}"
+            ),
+            "",
         ),
-        // 2. Profile blob accumulating across two operators for all 11 counters.
-        format!(
-            "2026-12-09T20:10:00.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=2 ScanB.prepared_tiles_consumed=3 ScanA.generic_decode_spans=1 ScanA.code_domain_rows=50 ScanB.code_domain_rows=70 ScanA.deferred_materializations=4 ScanA.full_string_fallback_rows=6 ScanA.fused_distinct_rider_rows=8 ScanA.two_pass_admitted_keys=9 ScanA.two_pass_eliminated_rows=11 ScanA.two_pass_declined=1 ScanA.topk_payload_rows_gathered=13 ScanA.unordered_limit_locked_groups=14\""
-        ),
-        settled_complete("2026-12-09T20:10:00.001Z", trace_blob),
+        blob.clone(),
+        settled_complete("2026-12-09T20:10:00.001Z", trace_blob, &blob),
         // 3. Partial record carrying only one Phase 3 counter (no baseline prepared/generic).
         format!(
             "2026-12-09T20:10:00.050Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_partial} two_pass_declined=1"
         ),
         // 4. Plain tracing::info! line matching QueryProfile::drop emission format.
-        format!(
-            "2026-12-09T20:10:00.100Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_text} prepared_tiles_consumed=7 generic_decode_spans=1 code_domain_rows=350 deferred_materializations=10 full_string_fallback_rows=6 fused_distinct_rider_rows=30 two_pass_admitted_keys=14 two_pass_eliminated_rows=100 two_pass_declined=2 topk_payload_rows_gathered=5 unordered_limit_locked_groups=10"
+        fill_mandatory(
+            &format!(
+                "2026-12-09T20:10:00.100Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_text} prepared_tiles_consumed=7 generic_decode_spans=1 code_domain_rows=350 deferred_materializations=10 full_string_fallback_rows=6 fused_distinct_rider_rows=30 two_pass_admitted_keys=14 two_pass_eliminated_rows=100 two_pass_declined=2 topk_payload_rows_gathered=5 unordered_limit_locked_groups=10"
+            ),
+            "",
         ),
     ];
     let report = collect_report(
@@ -747,171 +913,51 @@ fn work_diagnostics_honors_settled_partial_and_unavailable_evidence_status() {
 /// lines directly into [`WorkDiagnosticsCollector::ingest_log_lines`].
 #[test]
 fn work_diagnostics_correlates_real_tracing_subscriber_output_out_of_order() {
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
+    use super::work_diagnostics::{EvidenceStatus, generate_trace_context};
 
-    use super::work_diagnostics::{
-        EvidenceStatus, WorkDiagnosticsCollector, generate_trace_context,
-    };
-
-    /// Shared in-memory `MakeWriter` capturing `tracing_subscriber::fmt` lines.
-    #[derive(Clone, Default)]
-    struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
-
-    struct GuardWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for GuardWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().expect("buf lock").extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBufWriter {
-        type Writer = GuardWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            GuardWriter(Arc::clone(&self.0))
-        }
-    }
-
-    let emit_query_profile_events =
-        |trace_run_0: &str, trace_run_1: &str, trace_partial: &str, trace_unavailable: &str| {
-            // Emit run 1 BEFORE run 0 (reversed settlement order).
-            tracing::info!(
-                target: "vala_bifrost_redux::oracle::profile",
-                trace_id = %trace_run_1,
-                evidence_status = %"complete",
-                prepared_tiles_consumed = 7_u64,
-                generic_decode_spans = 0_u64,
-                code_domain_rows = 420_u64,
-                deferred_materializations = 12_u64,
-                full_string_fallback_rows = 0_u64,
-                fused_distinct_rider_rows = 80_u64,
-                two_pass_admitted_keys = 10_u64,
-                two_pass_eliminated_rows = 500_u64,
-                two_pass_declined = 0_u64,
-                topk_payload_rows_gathered = 5_u64,
-                unordered_limit_locked_groups = 0_u64,
-                "Oracle query work diagnostics"
-            );
-            tracing::info!(
-                target: "vala_bifrost_redux::oracle::profile",
-                trace_id = %trace_run_0,
-                evidence_status = %"complete",
-                prepared_tiles_consumed = 2_u64,
-                generic_decode_spans = 1_u64,
-                code_domain_rows = 110_u64,
-                deferred_materializations = 3_u64,
-                full_string_fallback_rows = 4_u64,
-                fused_distinct_rider_rows = 15_u64,
-                two_pass_admitted_keys = 6_u64,
-                two_pass_eliminated_rows = 40_u64,
-                two_pass_declined = 1_u64,
-                topk_payload_rows_gathered = 2_u64,
-                unordered_limit_locked_groups = 9_u64,
-                "Oracle query work diagnostics"
-            );
-            tracing::info!(
-                target: "vala_bifrost_redux::oracle::profile",
-                trace_id = %trace_partial,
-                evidence_status = %"partial",
-                prepared_tiles_consumed = 3_u64,
-                generic_decode_spans = 0_u64,
-                code_domain_rows = 0_u64,
-                deferred_materializations = 0_u64,
-                full_string_fallback_rows = 0_u64,
-                fused_distinct_rider_rows = 0_u64,
-                two_pass_admitted_keys = 0_u64,
-                two_pass_eliminated_rows = 0_u64,
-                two_pass_declined = 0_u64,
-                topk_payload_rows_gathered = 0_u64,
-                unordered_limit_locked_groups = 0_u64,
-                "Oracle query work diagnostics"
-            );
-            tracing::info!(
-                target: "vala_bifrost_redux::oracle::profile",
-                trace_id = %trace_unavailable,
-                evidence_status = %"unavailable",
-                "Oracle query work diagnostics"
-            );
-        };
-
-    let trace_run_0 = generate_trace_context().trace_id;
-    let trace_run_1 = generate_trace_context().trace_id;
-    let trace_partial = generate_trace_context().trace_id;
-    let trace_unavailable = generate_trace_context().trace_id;
-
-    let buf = SharedBufWriter::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
-        .with_ansi(false)
-        .with_writer(buf.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        emit_query_profile_events(
-            &trace_run_0,
-            &trace_run_1,
-            &trace_partial,
-            &trace_unavailable,
+    const RUN_0: [u64; 11] = [2, 1, 110, 3, 4, 15, 6, 40, 1, 2, 9];
+    const RUN_1: [u64; 11] = [7, 0, 420, 12, 0, 80, 10, 500, 0, 5, 0];
+    let [run_0, run_1, partial, unavailable] =
+        std::array::from_fn(|_| generate_trace_context().trace_id);
+    let captured = capture_tracing(|| {
+        // Run 1 settles BEFORE run 0 (reversed settlement order).
+        emit_settled_profile(&run_1, "complete", RUN_1);
+        emit_settled_profile(&run_0, "complete", RUN_0);
+        emit_settled_profile(&partial, "partial", [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        tracing::info!(
+            target: "vala_bifrost_redux::oracle::profile",
+            trace_id = %unavailable,
+            evidence_status = %"unavailable",
+            "Oracle query work diagnostics"
         );
     });
+    assert_eq!(captured.len(), 4, "captured: {captured:?}");
 
-    let captured = String::from_utf8(buf.0.lock().expect("buf lock").clone())
-        .expect("captured tracing output is UTF-8");
-    assert!(
-        !captured.trim().is_empty(),
-        "tracing_subscriber must capture emitted QueryProfile lines"
+    let report = collect_report(
+        &[
+            (0, 0, &run_0),
+            (0, 1, &run_1),
+            (1, 0, &partial),
+            (1, 1, &unavailable),
+        ],
+        &captured,
     );
-
-    let mut collector = WorkDiagnosticsCollector::new();
-    collector.register_repetition(0, 0, trace_run_0.clone());
-    collector.register_repetition(0, 1, trace_run_1.clone());
-    collector.register_repetition(1, 0, trace_partial.clone());
-    collector.register_repetition(1, 1, trace_unavailable.clone());
-    collector.ingest_log_lines(captured.lines());
-    let report = collector.finalize();
-
-    assert_eq!(report.unmatched_profile_records, 0, "captured:\n{captured}");
+    assert_eq!(
+        report.unmatched_profile_records, 0,
+        "captured: {captured:?}"
+    );
     assert_eq!(report.repetitions.len(), 4);
-
-    // Run 0 received its own counts despite settling AFTER run 1.
-    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
-    assert_eq!(
-        report.repetitions[0].counts.prepared_tiles_consumed,
-        Some(2)
-    );
-    assert_eq!(report.repetitions[0].counts.generic_decode_spans, Some(1));
-    assert_eq!(report.repetitions[0].counts.code_domain_rows, Some(110));
-    assert_eq!(
-        report.repetitions[0].counts.unordered_limit_locked_groups,
-        Some(9)
-    );
-
-    // Run 1 received its own counts despite settling BEFORE run 0.
-    assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
-    assert_eq!(
-        report.repetitions[1].counts.prepared_tiles_consumed,
-        Some(7)
-    );
-    assert_eq!(report.repetitions[1].counts.generic_decode_spans, Some(0));
-    assert_eq!(report.repetitions[1].counts.code_domain_rows, Some(420));
-    assert_eq!(
-        report.repetitions[1].counts.topk_payload_rows_gathered,
-        Some(5)
-    );
-
+    // Each run receives its own counts whatever the settlement order.
+    for (repetition, work) in report.repetitions.iter().zip([RUN_0, RUN_1]) {
+        assert_eq!(repetition.status, EvidenceStatus::Complete);
+        assert_eq!(repetition.counts, phase3_counts(work));
+    }
     // Partial remote capture stays Partial (never Complete).
     assert_eq!(report.repetitions[2].status, EvidenceStatus::Partial);
     assert_eq!(
         report.repetitions[2].counts.prepared_tiles_consumed,
         Some(3)
     );
-
     // Unavailable stays Unavailable with None counts (never Complete or 0).
     assert_eq!(report.repetitions[3].status, EvidenceStatus::Unavailable);
     assert_eq!(report.repetitions[3].counts.prepared_tiles_consumed, None);
@@ -933,20 +979,27 @@ fn work_diagnostics_round_trips_and_aggregates_substrate_counters_and_stage_timi
     let trace_info = "aaaa1111aaaa1111aaaa1111aaaa1111";
     let trace_json = "bbbb2222bbbb2222bbbb2222bbbb2222";
     let trace_blob = "cccc3333cccc3333cccc3333cccc3333";
+    // 3. ProfileFamily DEBUG blob with `ns` suffixes and multi-operator accumulation.
+    let blob = format!(
+        "2026-12-10T22:40:00.003Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=1 ScanA.generic_decode_spans=0 ScanA.scans_built=1 ScanB.scans_built=2 ScanA.files_opened=3 ScanB.files_opened=4 ScanA.segments_scanned=10 ScanB.segments_scanned=15 ScanA.bytes_read=1000 ScanB.bytes_read=2500 ScanA.hashes_computed=40 ScanB.hashes_computed=60 ScanA.dict_slices_materialized=2 ScanB.dict_slices_materialized=1 Oracle.scan_schedule_ns=100000ns Oracle.decode_ns=200000ns Oracle.ingest_ns=300000ns Oracle.merge_ns=400000ns\""
+    );
     let log_lines = [
         // 1. Plain INFO work diagnostics line carrying substrate counters + stage ns.
-        format!(
-            "2026-12-10T22:40:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_info} evidence_status=complete prepared_tiles_consumed=4 generic_decode_spans=0 scans_built=2 files_opened=6 segments_scanned=48 bytes_read=1048576 hashes_computed=12000 dict_slices_materialized=3 scan_schedule_ns=150000 decode_ns=1200000 ingest_ns=450000 merge_ns=200000"
+        fill_mandatory(
+            &format!(
+                "2026-12-10T22:40:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_info} evidence_status=complete prepared_tiles_consumed=4 generic_decode_spans=0 scans_built=2 files_opened=6 segments_scanned=48 bytes_read=1048576 hashes_computed=12000 dict_slices_materialized=3 scan_schedule_ns=150000 decode_ns=1200000 ingest_ns=450000 merge_ns=200000"
+            ),
+            "",
         ),
         // 2. JSON log line carrying substrate counters + stage ns.
-        format!(
-            "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"evidence_status\":\"complete\",\"prepared_tiles_consumed\":5,\"generic_decode_spans\":0,\"scans_built\":3,\"files_opened\":8,\"segments_scanned\":64,\"bytes_read\":2097152,\"hashes_computed\":25000,\"dict_slices_materialized\":5,\"scan_schedule_ns\":250000,\"decode_ns\":1800000,\"ingest_ns\":600000,\"merge_ns\":350000}}}}"
+        fill_mandatory(
+            &format!(
+                "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"evidence_status\":\"complete\",\"prepared_tiles_consumed\":5,\"generic_decode_spans\":0,\"scans_built\":3,\"files_opened\":8,\"segments_scanned\":64,\"bytes_read\":2097152,\"hashes_computed\":25000,\"dict_slices_materialized\":5,\"scan_schedule_ns\":250000,\"decode_ns\":1800000,\"ingest_ns\":600000,\"merge_ns\":350000}}}}"
+            ),
+            "",
         ),
-        // 3. ProfileFamily DEBUG blob with `ns` suffixes and multi-operator accumulation.
-        format!(
-            "2026-12-10T22:40:00.003Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=1 ScanA.generic_decode_spans=0 ScanA.scans_built=1 ScanB.scans_built=2 ScanA.files_opened=3 ScanB.files_opened=4 ScanA.segments_scanned=10 ScanB.segments_scanned=15 ScanA.bytes_read=1000 ScanB.bytes_read=2500 ScanA.hashes_computed=40 ScanB.hashes_computed=60 ScanA.dict_slices_materialized=2 ScanB.dict_slices_materialized=1 Oracle.scan_schedule_ns=100000ns Oracle.decode_ns=200000ns Oracle.ingest_ns=300000ns Oracle.merge_ns=400000ns\""
-        ),
-        settled_complete("2026-12-10T22:40:00.004Z", trace_blob),
+        blob.clone(),
+        settled_complete("2026-12-10T22:40:00.004Z", trace_blob, &blob),
     ];
     let report = collect_report(
         &[(0, 0, trace_info), (0, 1, trace_json), (1, 0, trace_blob)],
@@ -1087,6 +1140,9 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
     collector.register_repetition(2, 0, trace_cold.clone());
     collector.register_repetition(2, 1, trace_hot_missing);
 
+    let fill_supplied = format!(
+        "2026-12-10T22:55:00.004Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_fill} profile=\"Oracle.scans_built=4 Oracle.decode_ns=500000ns\""
+    );
     let log_lines = [
         // 1. Conflict: record A explicitly reports scans_built=0, record B reports scans_built=100.
         format!(
@@ -1096,12 +1152,13 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
             "2026-12-10T22:55:00.002Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_conflict} profile=\"Oracle.scans_built=100\""
         ),
         // 2. Clean fill: record A omits scans_built, record B supplies scans_built=4 -> Complete.
-        format!(
-            "2026-12-10T22:55:00.003Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_fill} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0"
+        fill_mandatory(
+            &format!(
+                "2026-12-10T22:55:00.003Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_fill} evidence_status=complete prepared_tiles_consumed=2 generic_decode_spans=0"
+            ),
+            &fill_supplied,
         ),
-        format!(
-            "2026-12-10T22:55:00.004Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_fill} profile=\"Oracle.scans_built=4 Oracle.decode_ns=500000ns\""
-        ),
+        fill_supplied.clone(),
         // 3. Q02 run 0 (cold) has complete diagnostics, while run 1 (hot, fastest) has none.
         format!(
             "2026-12-10T22:55:00.005Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_cold} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=9 files_opened=12 segments_scanned=30 bytes_read=8192 hashes_computed=400 dict_slices_materialized=2 scan_schedule_ns=100000 decode_ns=200000 ingest_ns=300000 merge_ns=400000"
@@ -1128,21 +1185,74 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
     assert_eq!(report.repetitions[1].counts.decode_ns, 500_000);
 
     // Console table for Q02 must NOT display cold run 0's counters beside hot run 1's 2.0ms.
-    let timings = vec![QueryTiming {
-        query_id: 2,
-        sql: "SELECT COUNT(*) FROM bifrost.datasets.hits".to_owned(),
-        run_secs: vec![Some(0.020), Some(0.002)],
-        rows: Some(1),
-        error: None,
-        rss: None,
-        run_rows: vec![None, None],
-        sample_col_names: None,
-    }];
+    let timings = [query_timing(
+        2,
+        "SELECT COUNT(*) FROM bifrost.datasets.hits",
+        vec![Some(0.020), Some(0.002)],
+    )];
     let table = render_diagnostics_console_table(&timings, &report);
     assert!(
         table.contains("| Q02 | 2.0 | - | - | - | - | - | - | - | - | - | - |"),
         "unavailable fastest run must render '-' rather than substituting cold run counters:\n{table}"
     );
+}
+
+/// One registered ClickBench repetition: query, run, `trace_id`, and the
+/// current and peak RSS its settled record reports.
+type Registered = (usize, usize, String, u64, u64);
+
+/// Registers all 43 ClickBench queries x 3 repetitions on `collector`,
+/// returning each registration and the per-query timings.
+fn register_clickbench_runs(
+    collector: &mut super::work_diagnostics::WorkDiagnosticsCollector,
+) -> (Vec<Registered>, Vec<QueryTiming>) {
+    let mut registered = Vec::with_capacity(43 * 3);
+    let timings = (0..43_usize)
+        .map(|query_id| {
+            for run_idx in 0..3_usize {
+                let trace_id = super::work_diagnostics::generate_trace_context().trace_id;
+                let curr_rss = 1_000_000_000_u64 + ((query_id * 3 + run_idx) as u64) * 1_048_576;
+                collector.register_repetition(query_id, run_idx, trace_id.clone());
+                registered.push((
+                    query_id,
+                    run_idx,
+                    trace_id,
+                    curr_rss,
+                    curr_rss + 64 * 1_048_576,
+                ));
+            }
+            let run_secs = vec![Some(0.050), Some(0.010), Some(0.008)];
+            query_timing(query_id, &format!("SELECT {query_id}"), run_secs)
+        })
+        .collect();
+    (registered, timings)
+}
+
+/// Prepared tiles the settled record for `query_id` run `run_idx` reports.
+const fn expected_tiles(query_id: usize, run_idx: usize) -> u64 {
+    (query_id as u64) * 10 + (run_idx as u64) + 1
+}
+
+/// Renders `registered`'s settled record in the tracing shape `idx` selects:
+/// ANSI-styled, behind an enclosing span's `trace_id`, or plain.
+fn settled_query_line(idx: usize, registered: &Registered) -> String {
+    let (query_id, run_idx, trace_id, curr_rss, peak_rss) = registered;
+    let tiles = expected_tiles(*query_id, *run_idx);
+    let fields = format!(
+        "evidence_status=complete prepared_tiles_consumed={tiles} generic_decode_spans=0 scans_built=2 files_opened=4 segments_scanned=8 bytes_read=4096 hashes_computed=16 dict_slices_materialized=1 scan_schedule_ns=1000 decode_ns=2000 ingest_ns=3000 merge_ns=4000 current_rss_bytes={curr_rss} peak_rss_bytes={peak_rss}"
+    );
+    let line = match idx % 3 {
+        0 => format!(
+            "\x1b[2m2026-12-10T23:00:01.000Z\x1b[0m \x1b[32m INFO\x1b[0m vala_bifrost_redux::oracle::profile: Oracle query work diagnostics \x1b[3mtrace_id\x1b[0m={trace_id} {fields}"
+        ),
+        1 => format!(
+            "2026-12-10T23:00:01.001Z  INFO outer_span{{trace_id=00000000000000000000000000000001}}:bifrost.oracle.stream{{query_class=\"analytical\"}}: vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} {fields}"
+        ),
+        _ => format!(
+            "2026-12-10T23:00:01.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} {fields}"
+        ),
+    };
+    fill_mandatory(&line, "")
 }
 
 /// Verifies that all 43 ClickBench queries x 3 repetitions (129 settled
@@ -1154,34 +1264,11 @@ fn work_diagnostics_detects_explicit_zero_conflict_and_never_substitutes_mismatc
 #[test]
 fn work_diagnostics_matches_all_settled_query_records() {
     use super::work_diagnostics::{
-        EvidenceStatus, WorkDiagnosticsCollector, WorkDiagnosticsReport, generate_trace_context,
-        write_work_diagnostics_json,
+        EvidenceStatus, WorkDiagnosticsCollector, generate_trace_context,
     };
 
     let mut collector = WorkDiagnosticsCollector::new();
-    let mut registered: Vec<(usize, usize, String, u64, u64)> = Vec::with_capacity(43 * 3);
-    let mut timings = Vec::with_capacity(43);
-
-    for query_id in 0..43_usize {
-        for run_idx in 0..3_usize {
-            let trace_id = generate_trace_context().trace_id;
-            let curr_rss = 1_000_000_000_u64 + ((query_id * 3 + run_idx) as u64) * 1_048_576;
-            let peak_rss = curr_rss + 64 * 1_048_576;
-            collector.register_repetition(query_id, run_idx, trace_id.clone());
-            registered.push((query_id, run_idx, trace_id, curr_rss, peak_rss));
-        }
-        timings.push(QueryTiming {
-            query_id,
-            sql: format!("SELECT {query_id}"),
-            run_secs: vec![Some(0.050), Some(0.010), Some(0.008)],
-            rows: Some(1),
-            error: None,
-            rss: None,
-            run_rows: vec![None, None, None],
-            sample_col_names: None,
-        });
-    }
-
+    let (registered, mut timings) = register_clickbench_runs(&mut collector);
     // Register an ignored post-query harness probe and a failed extra repetition.
     let probe_trace = generate_trace_context().trace_id;
     collector.register_ignored_trace_id(probe_trace.clone());
@@ -1195,41 +1282,23 @@ fn work_diagnostics_matches_all_settled_query_records() {
 
     // Emit settled records out-of-order (interleaving reverse order, ANSI
     // escapes, enclosing span trace_id, and unrelated stream log lines).
-    let mut log_lines: Vec<String> = Vec::with_capacity(registered.len() + 4);
-    log_lines.push(
+    let mut log_lines = vec![
         "2026-12-10T23:00:00.000Z  INFO bifrost.oracle.stream{query_class=\"interactive\"}: vala_bifrost_redux::oracle: query stream opened trace_id=99999999999999999999999999999999"
             .to_owned(),
+        format!(
+            "2026-12-10T23:00:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={probe_trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=1 current_rss_bytes=900000000 peak_rss_bytes=950000000"
+        ),
+        format!(
+            "2026-12-10T23:00:00.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={failed_trace} evidence_status=unavailable current_rss_bytes=910000000 peak_rss_bytes=950000000"
+        ),
+    ];
+    log_lines.extend(
+        registered
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(idx, r)| settled_query_line(idx, r)),
     );
-    log_lines.push(format!(
-        "2026-12-10T23:00:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={probe_trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=1 current_rss_bytes=900000000 peak_rss_bytes=950000000"
-    ));
-    log_lines.push(format!(
-        "2026-12-10T23:00:00.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={failed_trace} evidence_status=unavailable current_rss_bytes=910000000 peak_rss_bytes=950000000"
-    ));
-
-    for (idx, (query_id, run_idx, trace_id, curr_rss, peak_rss)) in
-        registered.iter().enumerate().rev()
-    {
-        let tiles = (*query_id as u64) * 10 + (*run_idx as u64) + 1;
-        let line = if idx % 3 == 0 {
-            // ANSI-styled tracing line.
-            format!(
-                "\x1b[2m2026-12-10T23:00:01.000Z\x1b[0m \x1b[32m INFO\x1b[0m vala_bifrost_redux::oracle::profile: Oracle query work diagnostics \x1b[3mtrace_id\x1b[0m={trace_id} evidence_status=complete prepared_tiles_consumed={tiles} generic_decode_spans=0 scans_built=2 files_opened=4 segments_scanned=8 bytes_read=4096 hashes_computed=16 dict_slices_materialized=1 scan_schedule_ns=1000 decode_ns=2000 ingest_ns=3000 merge_ns=4000 current_rss_bytes={curr_rss} peak_rss_bytes={peak_rss}"
-            )
-        } else if idx % 3 == 1 {
-            // Line with an outer span trace_id preceding the event trace_id.
-            format!(
-                "2026-12-10T23:00:01.001Z  INFO outer_span{{trace_id=00000000000000000000000000000001}}:bifrost.oracle.stream{{query_class=\"analytical\"}}: vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete prepared_tiles_consumed={tiles} generic_decode_spans=0 scans_built=2 files_opened=4 segments_scanned=8 bytes_read=4096 hashes_computed=16 dict_slices_materialized=1 scan_schedule_ns=1000 decode_ns=2000 ingest_ns=3000 merge_ns=4000 current_rss_bytes={curr_rss} peak_rss_bytes={peak_rss}"
-            )
-        } else {
-            // Standard plain INFO line.
-            format!(
-                "2026-12-10T23:00:01.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_id} evidence_status=complete prepared_tiles_consumed={tiles} generic_decode_spans=0 scans_built=2 files_opened=4 segments_scanned=8 bytes_read=4096 hashes_computed=16 dict_slices_materialized=1 scan_schedule_ns=1000 decode_ns=2000 ingest_ns=3000 merge_ns=4000 current_rss_bytes={curr_rss} peak_rss_bytes={peak_rss}"
-            )
-        };
-        log_lines.push(line);
-    }
-
     collector.ingest_log_lines(log_lines.iter().map(String::as_str));
     let report = collector.finalize();
     assert_eq!(
@@ -1237,63 +1306,39 @@ fn work_diagnostics_matches_all_settled_query_records() {
         "all 43x3 settled records + probe + failed attempt must match with 0 unmatched"
     );
     assert_eq!(report.repetitions.len(), 43 * 3 + 1);
-
     for (query_id, run_idx, trace_id, curr_rss, peak_rss) in &registered {
         let rep = report
             .repetition_for_query(*query_id, *run_idx)
             .expect("repetition present");
         assert_eq!(rep.status, EvidenceStatus::Complete);
         assert_eq!(rep.trace_id.as_deref(), Some(trace_id.as_str()));
-        let expected_tiles = (*query_id as u64) * 10 + (*run_idx as u64) + 1;
-        assert_eq!(rep.counts.prepared_tiles_consumed, Some(expected_tiles));
+        let tiles = expected_tiles(*query_id, *run_idx);
+        assert_eq!(rep.counts.prepared_tiles_consumed, Some(tiles));
         assert_eq!(rep.counts.current_rss_bytes, Some(*curr_rss));
         assert_eq!(rep.counts.peak_rss_bytes, Some(*peak_rss));
     }
-
-    // Round-trip work_diagnostics.json on disk.
-    let dir = tempfile::tempdir().expect("tempdir for work_diagnostics.json");
-    let json_path =
-        write_work_diagnostics_json(dir.path(), &report).expect("write work_diagnostics.json");
-    let parsed: WorkDiagnosticsReport =
-        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read json"))
-            .expect("parse work_diagnostics.json");
-    assert_eq!(parsed.unmatched_profile_records, 0);
-    assert_eq!(parsed.repetitions.len(), 43 * 3 + 1);
+    assert_json_round_trip(&report);
 
     // Merge RSS into timings and verify ClickBench result.json records per-query
     // and whole-run server RSS/HWM.
-    super::merge_work_diagnostics_rss(&mut timings, &parsed);
-    let load = sample_load_metrics();
-    let host = sample_host();
-    let cfg = sample_config(None);
-    let profile_note = ProfileNote::default();
-    let result_json = build_result_json(&ReportContext {
-        host: &host,
-        commit: "deadbeef",
-        dirty: false,
-        config: &cfg,
-        load: &load,
-        timings: &timings,
-        profile_note: &profile_note,
-        verified: true,
-        failures: &[],
-    });
+    super::merge_work_diagnostics_rss(&mut timings, &report);
+    let result_json = with_report_context(&timings, None, build_result_json);
     assert_eq!(result_json.wyrd.query_rss.len(), 43);
     let last = registered.last().expect("last registered");
     assert_eq!(result_json.wyrd.server_current_rss_bytes, Some(last.3));
     assert_eq!(result_json.wyrd.server_peak_rss_bytes, Some(last.4));
-    for query_id in 0..43_usize {
-        let q_rss = result_json.wyrd.query_rss[query_id].expect("per-query RSS recorded");
-        let run2_curr = 1_000_000_000_u64 + ((query_id * 3 + 2) as u64) * 1_048_576;
-        let run2_peak = run2_curr + 64 * 1_048_576;
-        assert_eq!(q_rss.current_rss_bytes, Some(run2_curr));
-        assert_eq!(q_rss.peak_rss_bytes, Some(run2_peak));
+    for (query_id, q_rss) in result_json.wyrd.query_rss.iter().enumerate() {
+        let q_rss = q_rss.as_ref().expect("per-query RSS recorded");
+        let run2 = &registered[query_id * 3 + 2];
+        assert_eq!(q_rss.current_rss_bytes, Some(run2.3));
+        assert_eq!(q_rss.peak_rss_bytes, Some(run2.4));
     }
 }
 
-/// Only evidence settled once for one registered trace completes a
-/// repetition: missing, duplicate, supplementary-only, and shared-trace
-/// evidence never does.
+/// Only evidence settled once with every mandatory producer counter for one
+/// registered trace completes a repetition: missing, duplicate,
+/// supplementary-only, shared-trace, and truncated evidence never does, and a
+/// truncated record names the counters it lacks.
 ///
 /// # Panics
 /// Panics when incomplete evidence classifies as complete.
@@ -1304,11 +1349,14 @@ fn reset_1a_profile_requires_complete_trace() {
     };
 
     let settled = |trace: &str| {
-        format!(
-            "2026-12-10T23:00:01.000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=2"
+        fill_mandatory(
+            &format!(
+                "2026-12-10T23:00:01.000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace} evidence_status=complete prepared_tiles_consumed=1 generic_decode_spans=0 scans_built=2"
+            ),
+            "",
         )
     };
-    let [clean, missing, duplicate, supplementary, shared] =
+    let [clean, missing, duplicate, supplementary, shared, truncated] =
         std::array::from_fn(|_| generate_trace_context().trace_id);
     let mut collector = WorkDiagnosticsCollector::new();
     collector.register_repetition(0, 0, clean.clone());
@@ -1317,6 +1365,10 @@ fn reset_1a_profile_requires_complete_trace() {
     collector.register_repetition(3, 0, supplementary.clone());
     collector.register_repetition(4, 0, shared.clone());
     collector.register_repetition(4, 1, shared.clone());
+    collector.register_repetition(5, 0, truncated.clone());
+    let truncated_line = settled(&truncated)
+        .replace(" two_pass_declined=0", "")
+        .replace(" merge_ns=0", "");
     let lines = [
         settled(&clean),
         settled(&duplicate),
@@ -1325,6 +1377,7 @@ fn reset_1a_profile_requires_complete_trace() {
             "2026-12-10T23:00:01.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={supplementary} profile=\"FusedScanExec.prepared_tiles_consumed=1 FusedScanExec.generic_decode_spans=0\""
         ),
         settled(&shared),
+        truncated_line,
     ];
     collector.ingest_log_lines(lines.iter().map(String::as_str));
     let report = collector.finalize();
@@ -1332,14 +1385,78 @@ fn reset_1a_profile_requires_complete_trace() {
     let status = |query, run| report.repetition_for_query(query, run).map(|r| r.status);
     assert_eq!(status(0, 0), Some(EvidenceStatus::Complete));
     assert_eq!(status(1, 0), Some(EvidenceStatus::Unavailable));
-    for (query, run) in [(2, 0), (3, 0), (4, 0), (4, 1)] {
+    for (query, run) in [(2, 0), (3, 0), (4, 0), (4, 1), (5, 0)] {
         assert_eq!(
             status(query, run),
             Some(EvidenceStatus::Partial),
             "Q{query} run {run} must not complete"
         );
     }
+    let reason = report
+        .repetition_for_query(5, 0)
+        .and_then(|r| r.reason.as_deref());
+    assert_eq!(
+        reason,
+        Some("settled profile omitted mandatory producer counters: two_pass_declined, merge_ns")
+    );
     assert_eq!(report.unmatched_profile_records, 0);
+}
+
+/// Incomplete work diagnostics fail qualification only after `result.json`
+/// and `summary.md` are flushed: a truncated record and an absent server log
+/// both fail, while complete evidence qualifies.
+///
+/// # Errors
+/// Returns an error when the scratch directory or artifact read fails.
+///
+/// # Panics
+/// Panics when incomplete diagnostics qualify or their evidence is missing.
+#[test]
+fn reset_1a_incomplete_diagnostics_fail_after_artifacts() -> Result<(), Box<dyn std::error::Error>>
+{
+    use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsCollector};
+
+    let (trace, timings) = ("0123456789abcdef0123456789abcdef", sample_timings());
+    let complete = settled_complete("2026-12-10T23:00:01.000Z", trace, "");
+    let truncated = collect_report(&[(0, 0, trace)], &[complete.replace(" decode_ns=0", "")]);
+    let mut absent_log = WorkDiagnosticsCollector::new();
+    absent_log.register_repetition(0, 0, trace.to_owned());
+    let absent_log = absent_log.finalize();
+    assert_eq!(
+        absent_log.repetitions[0].status,
+        EvidenceStatus::Unavailable
+    );
+
+    let out = tempfile::tempdir()?;
+    let (result, summary) = with_report_context(&timings, Some(ProfileMode::Cpu), |ctx| {
+        (build_result_json(ctx), render_summary_markdown(ctx))
+    });
+    let work_path = out.path().join("work_diagnostics.json");
+    let qualify = |report: &super::work_diagnostics::WorkDiagnosticsReport| {
+        let work = Some((work_path.as_path(), report));
+        publish_and_qualify(out.path(), &result, &summary, "", work, None, false)
+    };
+    for (report, missing) in [(&truncated, "decode_ns"), (&absent_log, "")] {
+        std::fs::remove_file(out.path().join("result.json")).ok();
+        let error = qualify(report)
+            .err()
+            .ok_or("incomplete diagnostics must not qualify")?;
+        assert!(
+            error.starts_with("work diagnostics incomplete: "),
+            "{error}"
+        );
+        assert!(error.contains(missing), "{error}");
+        let flushed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out.path().join("result.json"))?)?;
+        assert_eq!(flushed, serde_json::to_value(&result)?);
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("summary.md"))?,
+            summary
+        );
+    }
+    let complete = collect_report(&[(0, 0, trace)], &[complete]);
+    assert_eq!(qualify(&complete), Ok(0));
+    Ok(())
 }
 
 /// A failed server stop fails qualification only after `result.json` and

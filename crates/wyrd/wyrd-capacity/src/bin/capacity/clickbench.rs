@@ -817,7 +817,9 @@ impl ClickBenchRunner {
             &result_json,
             &summary_md,
             &console,
-            work_diagnostics_path.as_deref(),
+            work_diagnostics_path
+                .as_deref()
+                .zip(work_diagnostics.as_ref()),
             stop_error.map(|error| error.to_string()),
             !failures.is_empty(),
         )

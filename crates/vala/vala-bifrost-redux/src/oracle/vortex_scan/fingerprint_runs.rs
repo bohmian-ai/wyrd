@@ -39,12 +39,12 @@ pub(crate) struct FingerprintRuns {
     records: Box<[[u64; 2]]>,
     /// Bucket `b` is `records[offsets[b]..offsets[b + 1]]`.
     offsets: Box<[u32]>,
-    /// Metadata-ledger charge for `offsets`, reserved before the counting
-    /// traversal allocates them.
-    _index_reservation: MetadataReservation,
-    /// Metadata-ledger charge for `records`, this struct, and its `Arc`
-    /// header, reserved once the counting traversal sizes them.
-    _records_reservation: MetadataReservation,
+    /// Ledger and store-ceiling charge for `offsets`, reserved before the
+    /// counting traversal allocates them.
+    _index_reservation: CeilingCharge,
+    /// Ledger and store-ceiling charge for `records`, this struct, and its
+    /// `Arc` header, reserved once the counting traversal sizes them.
+    _records_reservation: CeilingCharge,
 }
 
 impl FingerprintRuns {
@@ -88,7 +88,7 @@ impl FingerprintRuns {
     fn build(
         table: &DictFingerprintTable,
         cancel: &CancellationToken,
-        reserve: impl FnMut(usize) -> Option<MetadataReservation>,
+        reserve: impl FnMut(usize) -> Option<CeilingCharge>,
     ) -> DataFusionResult<Option<Self>> {
         Self::build_visiting(table, cancel, reserve, || {})
     }
@@ -106,7 +106,7 @@ impl FingerprintRuns {
     fn build_visiting(
         table: &DictFingerprintTable,
         cancel: &CancellationToken,
-        mut reserve: impl FnMut(usize) -> Option<MetadataReservation>,
+        mut reserve: impl FnMut(usize) -> Option<CeilingCharge>,
         mut visit: impl FnMut(),
     ) -> DataFusionResult<Option<Self>> {
         let mut poll = |idx: usize| {
@@ -238,8 +238,8 @@ struct RunsFlight {
     id: u64,
     /// Gate every waiter of this build awaits.
     gate: Arc<SingleFlightGate<RunsOutcome>>,
-    /// Ledger charge for this flight's registration.
-    _reservation: MetadataReservation,
+    /// Ledger and store-ceiling charge for this flight's registration.
+    _reservation: CeilingCharge,
 }
 
 /// What a caller of [`ResidentFrontCodedFingerprints::fingerprint_runs`] does
@@ -278,16 +278,12 @@ struct RunsLeader {
 }
 
 impl RunsLeader {
-    /// Reserves `bytes` against `resources`, evicting unpinned store slots
-    /// under memory pressure. Returns `None` once the store is gone or the
-    /// ledger still refuses.
-    fn reserve(
-        &self,
-        resources: &OracleMetadataResources,
-        bytes: usize,
-    ) -> Option<MetadataReservation> {
+    /// Reserves `bytes` against `resources` and the store ceiling, evicting
+    /// unpinned store slots under pressure. Returns `None` once the store is
+    /// gone or retired, or the ledger or ceiling still refuses.
+    fn reserve(&self, resources: &OracleMetadataResources, bytes: usize) -> Option<CeilingCharge> {
         let store = self.store.upgrade()?;
-        reserve_unpinned_with_eviction(&store, resources, bytes)
+        reserve_unpinned_with_eviction(&store, resources, bytes, bytes)
     }
 
     /// Builds the runs of `table` outside every lock and publishes them once.
@@ -358,7 +354,8 @@ impl RunsLeader {
             let (flight, victim, installed) = {
                 let mut state = lock_fingerprint_store(&store);
                 check_runs_cancel(cancel)?;
-                let current = state.generation == self.generation
+                let current = !state.retired
+                    && state.generation == self.generation
                     && state
                         .flights
                         .get(&self.key)
@@ -408,7 +405,188 @@ impl Drop for RunsLeader {
     }
 }
 
+/// Combined byte ceiling one [`FrontCodedFingerprintsStore`] enforces across
+/// its fingerprint tables, runs, map capacity, and flights.
+///
+/// Every [`CeilingCharge`] holds the ceiling and releases its bytes only
+/// when it drops, so evicted backing a borrower still pins keeps counting.
+#[derive(Debug)]
+struct FingerprintCeiling {
+    /// Owning cache's byte budget.
+    limit: usize,
+    /// Bytes every live charge holds.
+    used: std::sync::atomic::AtomicUsize,
+}
+
+impl FingerprintCeiling {
+    /// Charges `ceiling_bytes` against the ceiling, then `ledger_bytes`
+    /// (at most `ceiling_bytes`) against `resources`, returning `None` and
+    /// rolling the ceiling back when either refuses.
+    fn try_charge(
+        self: &Arc<Self>,
+        resources: &OracleMetadataResources,
+        ledger_bytes: usize,
+        ceiling_bytes: usize,
+    ) -> Option<CeilingCharge> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.used
+            .try_update(AcqRel, Acquire, |used| {
+                used.checked_add(ceiling_bytes)
+                    .filter(|&next| next <= self.limit)
+            })
+            .ok()?;
+        let Ok(reservation) = resources.try_reserve_metadata(ledger_bytes) else {
+            self.used.fetch_sub(ceiling_bytes, AcqRel);
+            return None;
+        };
+        Some(CeilingCharge {
+            bytes: ceiling_bytes,
+            ceiling: Arc::clone(self),
+            _reservation: reservation,
+        })
+    }
+}
+
+/// One ledger reservation plus its share of a [`FingerprintCeiling`],
+/// released together when the last holder drops.
+#[derive(Debug)]
+struct CeilingCharge {
+    /// Bytes counted against `ceiling`.
+    bytes: usize,
+    /// Ceiling the bytes count against.
+    ceiling: Arc<FingerprintCeiling>,
+    /// Ledger reservation for the charged allocation.
+    _reservation: MetadataReservation,
+}
+
+impl CeilingCharge {
+    /// Wraps `reservation` in its own unbounded ceiling, for builds driven
+    /// outside a store.
+    #[cfg(test)]
+    fn detached(reservation: MetadataReservation) -> Self {
+        let bytes = reservation.bytes();
+        Self {
+            bytes,
+            ceiling: Arc::new(FingerprintCeiling {
+                limit: usize::MAX,
+                used: std::sync::atomic::AtomicUsize::new(bytes),
+            }),
+            _reservation: reservation,
+        }
+    }
+}
+
+impl Drop for CeilingCharge {
+    fn drop(&mut self) {
+        self.ceiling
+            .used
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// `entries` map growth reserved before a slot insert, applied once the
+/// insert is certain.
+struct MapGrowth {
+    /// Capacity `entries` grows to.
+    cap: usize,
+    /// Ledger bytes `cap` occupies.
+    bytes: usize,
+    /// Charge replacing `map_reservation`.
+    reservation: CeilingCharge,
+}
+
+/// Reserves `ledger_bytes` against `resources` and `ceiling_bytes` against
+/// the store ceiling, unlinking unpinned least-recently-used slots under
+/// pressure. Each attempt takes the store lock once; a victim is unlinked
+/// under it and dropped after it releases, before the next attempt.
+/// Returns `None` once the store is retired or no unpinned slot remains.
+fn reserve_unpinned_with_eviction(
+    shared: &FingerprintStoreShared,
+    resources: &OracleMetadataResources,
+    ledger_bytes: usize,
+    ceiling_bytes: usize,
+) -> Option<CeilingCharge> {
+    loop {
+        let victim = {
+            let mut state = lock_fingerprint_store(shared);
+            if state.retired {
+                return None;
+            }
+            if let Some(charge) = state
+                .ceiling
+                .try_charge(resources, ledger_bytes, ceiling_bytes)
+            {
+                return Some(charge);
+            }
+            let victim = state.unlink_lru(true)?;
+            state.release_empty_map();
+            victim
+        };
+        drop(victim);
+    }
+}
+
 impl FrontCodedFingerprintsStoreState {
+    /// Creates empty live state bounded by `limit_bytes` combined.
+    fn new(limit_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            map_reservation: None,
+            map_reserved_bytes: 0,
+            clock: 0,
+            flights: HashMap::new(),
+            generation: 0,
+            epoch: 0,
+            next_flight: 0,
+            retired: false,
+            ceiling: Arc::new(FingerprintCeiling {
+                limit: limit_bytes,
+                used: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// Returns the `entries` growth one more slot needs, `Ok(None)` when
+    /// capacity remains, reserving it without eviction.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(())` when the store is retired or the ledger or ceiling
+    /// refuses the growth.
+    fn reserve_map_growth(
+        &self,
+        resources: &OracleMetadataResources,
+    ) -> Result<Option<MapGrowth>, ()> {
+        if self.retired {
+            return Err(());
+        }
+        if self.entries.len() < self.entries.capacity() {
+            return Ok(None);
+        }
+        let cap = self.entries.capacity().saturating_mul(2).max(8);
+        let bytes = FrontCodedFingerprintsStore::map_capacity_bytes(cap);
+        let reservation = self.ceiling.try_charge(resources, bytes, bytes).ok_or(())?;
+        Ok(Some(MapGrowth {
+            cap,
+            bytes,
+            reservation,
+        }))
+    }
+
+    /// Grows `entries` to `growth`'s reserved capacity.
+    fn apply_map_growth(&mut self, growth: Option<MapGrowth>) {
+        if let Some(MapGrowth {
+            cap,
+            bytes,
+            reservation,
+        }) = growth
+        {
+            self.entries.reserve(cap.saturating_sub(self.entries.len()));
+            self.map_reservation = Some(reservation);
+            self.map_reserved_bytes = bytes;
+        }
+    }
+
     /// Removes `key`'s flight only when it is flight `id`.
     fn detach_flight(&mut self, key: FlatDictKey, id: u64) -> Option<RunsFlight> {
         if self.flights.get(&key).is_none_or(|flight| flight.id != id) {
@@ -430,10 +608,11 @@ impl FrontCodedFingerprintsStoreState {
         }
     }
 
-    /// Returns whether `entry` belongs to the current generation and was not
-    /// retired, so runs may be elected for or handed to it.
+    /// Returns whether `entry` belongs to the current generation of a live
+    /// store and was not retired, so runs may be elected for or handed to it.
     fn admits(&self, entry: &ResidentFrontCodedFingerprints) -> bool {
-        entry.generation == self.generation
+        !self.retired
+            && entry.generation == self.generation
             && !entry.retired.load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -445,7 +624,7 @@ impl FrontCodedFingerprintsStoreState {
         &mut self,
         entry: &ResidentFrontCodedFingerprints,
         store: &Arc<FingerprintStoreShared>,
-        flight_bytes: &mut Option<MetadataReservation>,
+        flight_bytes: &mut Option<CeilingCharge>,
     ) -> RunsRole {
         if !self.admits(entry) {
             return RunsRole::Refused;
@@ -458,10 +637,10 @@ impl FrontCodedFingerprintsStoreState {
         if let Some(flight) = self.flights.get(&entry.key) {
             return RunsRole::Wait(Arc::clone(&flight.gate));
         }
-        let Some(reservation) = flight_bytes
-            .take()
-            .or_else(|| entry.resources.try_reserve_metadata(RUNS_FLIGHT_BYTES).ok())
-        else {
+        let Some(reservation) = flight_bytes.take().or_else(|| {
+            self.ceiling
+                .try_charge(&entry.resources, RUNS_FLIGHT_BYTES, RUNS_FLIGHT_BYTES)
+        }) else {
             return RunsRole::Reserve;
         };
         let id = self.next_flight;
@@ -522,8 +701,12 @@ impl ResidentFrontCodedFingerprints {
                     return leader.build(&self.table, &self.resources, cancel);
                 }
                 RunsRole::Reserve => {
-                    flight_bytes =
-                        reserve_unpinned_with_eviction(&store, &self.resources, RUNS_FLIGHT_BYTES);
+                    flight_bytes = reserve_unpinned_with_eviction(
+                        &store,
+                        &self.resources,
+                        RUNS_FLIGHT_BYTES,
+                        RUNS_FLIGHT_BYTES,
+                    );
                     if flight_bytes.is_none() {
                         return Ok(None);
                     }
@@ -659,6 +842,94 @@ mod fingerprint_store_tests {
         Ok(())
     }
 
+    /// Retiring the owning cache resolves a pending runs flight, and a
+    /// borrower that begins preparation afterwards is refused at lookup,
+    /// election, reservation, and publication, leaving nothing charged once
+    /// the last handle drops.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failed admission or runs build.
+    #[tokio::test]
+    async fn reset_1a_retired_store_refuses_late_preparation() -> DataFusionResult<()> {
+        let resources = crate::resources::OracleResources::for_test().metadata();
+        let before = resources.process_memory_used_bytes();
+        let cache = ImmutableFileCache::new(64 << 20, Some(resources.clone()));
+        let store = cache.front_coded_fingerprints();
+        let (table, held) = test_entry();
+        let epoch = store.admission_epoch();
+        let resident = store
+            .insert_governed(test_key("tenant/held.vortex"), &held, &resources, epoch)
+            .ok_or_else(|| DataFusionError::Internal("admission refused".to_owned()))?;
+        let role =
+            lock_fingerprint_store(&store.state).elect_runs(&resident, &store.state, &mut None);
+        let RunsRole::Lead(leader) = role else {
+            return Err(DataFusionError::Internal("expected a leader".to_owned()));
+        };
+        let gate = Arc::clone(&leader.gate);
+
+        cache.retire();
+        let waited = tokio::time::timeout(Duration::from_secs(5), gate.wait_async(None)).await;
+        assert!(matches!(waited, Ok(Ok(RunsOutcome::Refused))));
+        let cancel = CancellationToken::new();
+        assert!(leader.build(&table, &resources, &cancel)?.is_none());
+        assert!(resident.fingerprint_runs(&cancel).await?.is_none());
+
+        let key = test_key("tenant/late.vortex");
+        let (_, late) = test_entry();
+        let epoch = store.admission_epoch();
+        assert!(store.insert_governed(key, &late, &resources, epoch).is_none());
+        assert!(store.get(key).is_none());
+        assert_eq!(store.resident_bytes(), 0);
+        drop((resident, held, late, cache));
+        assert_eq!(resources.process_memory_used_bytes(), before);
+        Ok(())
+    }
+
+    /// With abundant process memory, the owner's small budget still bounds
+    /// tables, runs, and flights combined: a pinned table keeps a second
+    /// table and its own runs out, and once unpinned it is evicted for the
+    /// second table.
+    ///
+    /// # Errors
+    ///
+    /// Propagates a failed admission, ledger reservation, or runs build.
+    #[tokio::test]
+    async fn reset_1a_fingerprint_ceiling_binds_before_process_memory() -> DataFusionResult<()> {
+        let resources = crate::resources::OracleResources::for_test().metadata();
+        let refused = || DataFusionError::Internal("admission refused".to_owned());
+        let admit = |store: &FrontCodedFingerprintsStore, path: &str| {
+            let (_, entry) = test_entry();
+            store.insert_governed(test_key(path), &entry, &resources, store.admission_epoch())
+        };
+        let probe = FrontCodedFingerprintsStore::new();
+        drop(admit(&probe, "tenant/probe.vortex").ok_or_else(refused)?);
+        let one = probe.resident_bytes();
+        let limit = one + (one - FrontCodedFingerprintsStore::map_capacity_bytes(8)) / 2;
+        let cache = ImmutableFileCache::new(limit, Some(resources.clone()));
+        let store = cache.front_coded_fingerprints();
+        let charged = || {
+            let state = lock_fingerprint_store(&store.state);
+            state.ceiling.used.load(std::sync::atomic::Ordering::Acquire)
+        };
+        drop(resources.try_reserve_metadata(64 * limit).map_err(|e| {
+            DataFusionError::Internal(format!("process memory is not abundant: {e}"))
+        })?);
+
+        let first = admit(store, "tenant/a.vortex").ok_or_else(refused)?;
+        assert!(admit(store, "tenant/b.vortex").is_none(), "pinned table holds");
+        let cancel = CancellationToken::new();
+        assert!(first.fingerprint_runs(&cancel).await?.is_none(), "runs exceed");
+        assert!(charged() <= limit);
+
+        drop(first);
+        let second = admit(store, "tenant/b.vortex").ok_or_else(refused)?;
+        assert_eq!(store.resident_count(), 1, "the unpinned table was evicted");
+        assert!(charged() <= limit);
+        drop(second);
+        Ok(())
+    }
+
     /// Cancellation that lands after the build but before publication is
     /// observed under the store lock: nothing is installed, the flight
     /// detaches, waiters see `Retry`, and every charge is released.
@@ -724,7 +995,12 @@ mod fingerprint_store_tests {
         let resources = crate::resources::OracleResources::for_test().metadata();
         let before = resources.process_memory_used_bytes();
         let cancel = CancellationToken::new();
-        let reserve = |bytes| resources.try_reserve_metadata(bytes).ok();
+        let reserve = |bytes| {
+            resources
+                .try_reserve_metadata(bytes)
+                .ok()
+                .map(CeilingCharge::detached)
+        };
         let fingerprints: Box<[[u64; 2]]> = (1..=5_000_u64).map(|i| [i, !i]).collect();
         let nullable = DictFingerprintTable {
             fingerprints: fingerprints.clone(),
@@ -758,16 +1034,7 @@ mod fingerprint_store_tests {
     /// are charged for, while flights register and detach in any order.
     #[test]
     fn flight_charges_cover_the_flight_map() {
-        let mut state = FrontCodedFingerprintsStoreState {
-            entries: HashMap::new(),
-            map_reservation: None,
-            map_reserved_bytes: 0,
-            clock: 0,
-            flights: HashMap::new(),
-            generation: 0,
-            epoch: 0,
-            next_flight: 0,
-        };
+        let mut state = FrontCodedFingerprintsStoreState::new(usize::MAX);
         let map_bytes = |cap: usize| {
             if cap == 0 {
                 return 0;
@@ -787,7 +1054,7 @@ mod fingerprint_store_tests {
                 RunsFlight {
                     id,
                     gate: Arc::new(SingleFlightGate::new()),
-                    _reservation: reservation,
+                    _reservation: CeilingCharge::detached(reservation),
                 },
             );
             let live = state.flights.len();
@@ -864,13 +1131,14 @@ pub(crate) mod runs_harness {
         fps: &[[u64; 2]],
         validity: Option<Vec<bool>>,
         cancel: &CancellationToken,
-        reserve: impl FnMut(usize) -> Option<MetadataReservation>,
+        mut reserve: impl FnMut(usize) -> Option<MetadataReservation>,
         visit: impl FnMut(),
     ) -> DataFusionResult<Option<FingerprintRuns>> {
         let table = DictFingerprintTable {
             fingerprints: fps.into(),
             validity: validity.map(|v| v.into_iter().collect()),
         };
+        let reserve = |bytes| reserve(bytes).map(CeilingCharge::detached);
         FingerprintRuns::build_visiting(&table, cancel, reserve, visit)
     }
 

@@ -100,7 +100,8 @@ pub struct ImmutableFileCache {
     /// Atomic counters tracking hot-path dictionary build, fallback, and prefix-scan activity.
     dict_hot_path_stats: DictHotPathStats,
     /// Per-owner ledger-governed cross-query store of 16-byte-per-code
-    /// front-coded dictionary fingerprint tables.
+    /// front-coded dictionary fingerprint tables and their runs, bounded
+    /// independently by `budget_bytes` combined.
     front_coded_fingerprints: crate::oracle::vortex_scan::FrontCodedFingerprintsStore,
     /// Optional test-only per-class pause hooks for deterministic single-flight tests.
     #[cfg(test)]
@@ -146,8 +147,8 @@ impl ImmutableFileCache {
             stats,
             secondary_owner,
             dict_hot_path_stats: DictHotPathStats::default(),
-            front_coded_fingerprints: crate::oracle::vortex_scan::FrontCodedFingerprintsStore::new(
-            ),
+            front_coded_fingerprints:
+                crate::oracle::vortex_scan::FrontCodedFingerprintsStore::with_limit(budget_bytes),
             #[cfg(test)]
             flight_pause: std::array::from_fn(|_| Mutex::new(None)),
             #[cfg(test)]
@@ -1436,12 +1437,15 @@ impl ImmutableFileCache {
     /// The fence is set under the state write lock, and admission checks it
     /// under that lock, so a build still running when its Oracle retires
     /// either publishes before the clear drains it or returns uncached and
-    /// releases its charge with its last borrower.
+    /// releases its charge with its last borrower. The fingerprint store is
+    /// fenced permanently the same way, so a fingerprint preparation that
+    /// begins after retirement never publishes.
     pub fn retire(&self) {
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retired = true;
+        self.front_coded_fingerprints.retire();
         self.clear();
     }
 

@@ -1040,18 +1040,21 @@ pub(super) fn render_diagnostics_console_table(
 /// diagnostics, and artifact paths are printed before anything can fail the
 /// run, so a dirty teardown still leaves its evidence. A `stop_error` (the
 /// server exited unsuccessfully, for example on a fatal shutdown residual)
-/// then fails qualification; otherwise query failures map to exit code `2`.
+/// then fails qualification, as does `work_diagnostics` evidence that is
+/// incomplete for any repetition; otherwise query failures map to exit code
+/// `2`.
 ///
 /// # Errors
 ///
 /// Returns an error when an artifact cannot be serialized or written, or
-/// carries `stop_error` once every artifact is flushed.
+/// once every artifact is flushed, carries `stop_error` or names the
+/// repetitions whose work diagnostics are incomplete.
 pub(super) fn publish_and_qualify(
     out_dir: &Path,
     result_json: &ClickBenchResultJson,
     summary_md: &str,
     console: &str,
-    work_diagnostics_path: Option<&Path>,
+    work_diagnostics: Option<(&Path, &WorkDiagnosticsReport)>,
     stop_error: Option<String>,
     queries_failed: bool,
 ) -> Result<u8, String> {
@@ -1068,12 +1071,15 @@ pub(super) fn publish_and_qualify(
     println!();
     println!("result:  {}", json_path.display());
     println!("summary: {}", md_path.display());
-    if let Some(path) = work_diagnostics_path {
+    if let Some((path, _)) = work_diagnostics {
         println!("work:    {}", path.display());
     }
 
     if let Some(error) = stop_error {
         return Err(format!("stop wyrd-server after queries: {error}"));
+    }
+    if let Some(defect) = work_diagnostics.and_then(|(_, report)| report.incomplete()) {
+        return Err(format!("work diagnostics incomplete: {defect}"));
     }
     Ok(if queries_failed { 2 } else { 0 })
 }

@@ -28,13 +28,15 @@
 //! ledger-admitted cut resolved to. When a replacement cut materializes to a
 //! different set, the files that left it are dead objects, so their dictionary
 //! fingerprints are retired from the [`ImmutableFileCache`] while every
-//! surviving file stays cached. Live sets are bounded like the cuts: an
-//! eviction or notification drops the named table's set (every set when the
-//! payload names none) and a reset drops them all, so a replacement read after
-//! one retires nothing and the file cache's own eviction reclaims those files.
+//! surviving file stays cached. Each table keeps one ledger-charged set, the
+//! previous generation its next materialization diffs against, so an
+//! eviction or a notification naming the table drops its cut but keeps its
+//! set until that authoritative replacement. A reset, retirement, or a
+//! payload naming no table drops every set, so a replacement read after one
+//! retires nothing and the file cache's own eviction reclaims those files.
 
 use std::borrow::Borrow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -44,6 +46,7 @@ use uuid::Uuid;
 use vala_sql::queries::oracle_reader_authority::{CutTableRef, TableCut};
 use wyrd_spec::DataTenantId;
 
+use crate::oracle::vortex_scan::warehouse_object_identity;
 use crate::storage::file_cache::{ImmutableFileCache, ObjectIdentity};
 
 /// Postgres channel the `vala.file_list` trigger notifies on.
@@ -199,18 +202,13 @@ struct LiveFiles {
     /// snapshot cache.
     snapshot: Arc<BTreeSet<String>>,
     /// Hot files the snapshot does not yet represent.
-    hot: BTreeSet<String>,
+    hot: Arc<BTreeSet<String>>,
     /// Ledger reservation covering this retained live-file set; `None` only
     /// in unit tests without an Oracle metadata governor.
     _reservation: Option<crate::resources::MetadataReservation>,
 }
 
 impl LiveFiles {
-    /// Returns whether `path` is read by this cut.
-    fn contains(&self, path: &str) -> bool {
-        self.snapshot.contains(path) || self.hot.contains(path)
-    }
-
     /// Estimates the retained heap bytes of one [`CutKey`] and [`LiveFiles`]
     /// entry before constructing or inserting it.
     fn estimate_bytes<'a>(
@@ -237,8 +235,9 @@ impl LiveFiles {
 pub(crate) struct CutCache {
     /// Cached cuts by table, fenced by the listener lifecycle.
     cuts: ListenedCache<HashMap<CutKey, CachedCut>>,
-    /// Last materialized live file set per table, dropped with the table's
-    /// cut on eviction, invalidation, and reset so it never outlives them.
+    /// Last materialized live file set per table, kept across the table's
+    /// cut eviction and notifications until its replacement materializes,
+    /// and dropped on reset, retirement, or an unparseable payload.
     live_files: RwLock<HashMap<CutKey, LiveFiles>>,
     /// Set once by [`Self::retire`] at Oracle shutdown so an in-flight
     /// materialization cannot repopulate `live_files` afterwards.
@@ -317,8 +316,9 @@ impl CutCache {
         )));
     }
 
-    /// Drops the cut and live file set a notification names, or every cut
-    /// and set when the payload is not `tenant|namespace|table`.
+    /// Drops the cut a notification names, keeping its live file set for
+    /// the replacement to diff against, or every cut and set when the
+    /// payload is not `tenant|namespace|table`.
     pub(crate) fn invalidate(&self, payload: &str) {
         let mut parts = payload.splitn(3, '|');
         let named = match (
@@ -348,18 +348,17 @@ impl CutCache {
         self.reset(false);
     }
 
-    /// Drops `table`'s cut and live file set, or every one when `None`,
-    /// bumping the fill generation so an in-flight read cannot refill the cut.
+    /// Drops `table`'s cut, keeping its live file set, or every cut and set
+    /// when `None`, bumping the fill generation so an in-flight read cannot
+    /// refill the cut.
     fn drop_table(&self, table: Option<BorrowedCutKey<'_>>) {
-        /// Removes `table`'s entry from `entries`, or every entry when `None`.
-        fn remove<V>(entries: &mut HashMap<CutKey, V>, table: Option<&BorrowedCutKey<'_>>) {
-            match table {
-                Some(lookup) => drop(entries.remove(lookup as &dyn CutKeyLookup)),
-                None => entries.clear(),
-            }
+        if let Some(lookup) = table {
+            self.cuts
+                .invalidate(|cuts| drop(cuts.remove(&lookup as &dyn CutKeyLookup)));
+        } else {
+            self.cuts.invalidate(HashMap::clear);
+            self.prune_live_files(HashMap::clear);
         }
-        self.cuts.invalidate(|cuts| remove(cuts, table.as_ref()));
-        self.prune_live_files(|sets| remove(sets, table.as_ref()));
     }
 
     /// Applies `prune` to the live file sets and releases the map's capacity
@@ -383,9 +382,10 @@ impl CutCache {
     /// their cached fingerprints.
     ///
     /// An unchanged set returns under a read lock without allocating, so
-    /// repeated queries over one cut add no work beyond the comparison.
-    /// A poisoned lock skips the update: retirement only reclaims memory
-    /// early, and the cache's own eviction still bounds dead entries.
+    /// repeated queries over one cut add no work beyond the comparison. The
+    /// write lock only swaps the set; the departed files are found after it
+    /// releases. A poisoned lock skips the update: retirement only reclaims
+    /// memory early, and the cache's own eviction still bounds dead entries.
     // ponytail: last materialization wins, so a query that materializes an
     // older cut after a newer one retires the newer cut's new files once;
     // order by snapshot sequence number if that churn ever shows up.
@@ -430,10 +430,11 @@ impl CutCache {
         };
         let next = LiveFiles {
             snapshot: Arc::clone(snapshot),
-            hot: hot.map(str::to_owned).collect(),
+            hot: Arc::new(hot.map(str::to_owned).collect()),
             _reservation: reservation,
         };
-        let dead: HashSet<ObjectIdentity> = {
+        let next_hot = Arc::clone(&next.hot);
+        let previous = {
             let Ok(mut sets) = self.live_files.write() else {
                 return;
             };
@@ -441,14 +442,7 @@ impl CutCache {
                 return;
             }
             if let Some(live) = sets.get_mut(&lookup as &dyn CutKeyLookup) {
-                let previous = std::mem::replace(live, next);
-                previous
-                    .snapshot
-                    .iter()
-                    .chain(&previous.hot)
-                    .filter(|path| !live.contains(path))
-                    .map(|path| ObjectIdentity::from_path(path, None))
-                    .collect()
+                Some(std::mem::replace(live, next))
             } else {
                 sets.insert(
                     CutKey {
@@ -458,14 +452,56 @@ impl CutCache {
                     },
                     next,
                 );
-                HashSet::new()
+                None
             }
         };
-        if !dead.is_empty() {
-            files.retire_fingerprints_where(|key| {
-                key.tenant_id == tenant && dead.contains(&key.object)
-            });
+        if let Some(previous) = previous {
+            previous.retire_departed(tenant, snapshot, &next_hot, files, resources);
         }
+    }
+}
+
+impl LiveFiles {
+    /// Retires from `files` the fingerprints of `tenant`'s files this
+    /// previous set read that `snapshot` and `hot` no longer do, comparing
+    /// the identities scans admit cached entries under.
+    ///
+    /// The departed identities are counted, charged to `resources`, then
+    /// collected and sorted, so the diff never allocates ungoverned memory;
+    /// a refused charge skips retirement, which only reclaims memory early.
+    fn retire_departed(
+        &self,
+        tenant: DataTenantId,
+        snapshot: &Arc<BTreeSet<String>>,
+        hot: &BTreeSet<String>,
+        files: &ImmutableFileCache,
+        resources: Option<&crate::resources::OracleMetadataResources>,
+    ) {
+        let moved = !Arc::ptr_eq(&self.snapshot, snapshot);
+        let departed = || {
+            moved
+                .then_some(self.snapshot.iter())
+                .into_iter()
+                .flatten()
+                .chain(self.hot.iter())
+                .filter(|path| !snapshot.contains(*path) && !hot.contains(*path))
+        };
+        let count = departed().count();
+        if count == 0 {
+            return;
+        }
+        let bytes = count.saturating_mul(std::mem::size_of::<ObjectIdentity>());
+        let charge = match resources.map(|issuer| issuer.try_reserve_metadata(bytes)) {
+            Some(Err(_)) => return,
+            charge => charge,
+        };
+        let mut dead: Vec<[u8; 32]> = Vec::with_capacity(count);
+        dead.extend(departed().map(|path| warehouse_object_identity(path).to_bytes()));
+        dead.sort_unstable();
+        files.retire_fingerprints_where(|key| {
+            key.tenant_id == tenant && dead.binary_search(&key.object.to_bytes()).is_ok()
+        });
+        drop((dead, charge));
     }
 }
 
@@ -474,6 +510,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::file_cache::{DictFingerprintTable, FlatDictKey};
     use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
 
     /// Builds a shared cut for `table` of `tenant` with no hot candidates.
@@ -599,49 +637,117 @@ mod tests {
         );
     }
 
-    /// Proves a table's live file set is dropped with its cut on eviction
-    /// and on a notification naming it, every set on an unparseable payload
-    /// or a reset, and the emptied map releases its capacity.
+    /// The table every live-set test materializes.
+    const EVENTS: CutTableRef<'static> = CutTableRef {
+        namespace_name: "bifrost.events",
+        table_name: "events",
+    };
+
+    /// Returns the dictionary key a scan admits `path`'s fingerprints under.
+    fn key(tenant: DataTenantId, path: &str) -> FlatDictKey {
+        FlatDictKey {
+            tenant_id: tenant,
+            object: warehouse_object_identity(path),
+            col_id: 0,
+            dict_slice_id: 0,
+        }
+    }
+
+    /// Seeds one resident fingerprint table per `(tenant, path)` into a fresh
+    /// file cache and returns it with the handles that pin those tables.
+    ///
+    /// # Panics
+    /// Panics when a fingerprint admission is refused.
+    fn seeded(
+        objects: &[(DataTenantId, &str)],
+    ) -> (
+        ImmutableFileCache,
+        Vec<Arc<CachedFrontCodedFingerprintsEntry>>,
+    ) {
+        use vortex::array::IntoArray as _;
+
+        let resources = crate::resources::OracleResources::for_test().metadata();
+        let files = ImmutableFileCache::new(1 << 20, None);
+        let held = objects
+            .iter()
+            .map(|&(tenant, path)| {
+                let table = DictFingerprintTable {
+                    fingerprints: vec![[1_u64, 2]].into_boxed_slice(),
+                    validity: None,
+                };
+                let raw = vortex::array::arrays::VarBinViewArray::from_iter_str(["a"]);
+                CachedFrontCodedFingerprintsEntry::new_for_test(table, raw.into_array())
+                    .resident_for_test(
+                        key(tenant, path),
+                        files.front_coded_fingerprints(),
+                        &resources,
+                    )
+                    .unwrap_or_else(|| panic!("fingerprint admission refused"))
+            })
+            .collect();
+        (files, held)
+    }
+
+    /// Records `snapshot` plus `hot` as [`EVENTS`]'s materialized cut.
+    fn record(
+        cache: &CutCache,
+        files: &ImmutableFileCache,
+        tenant: DataTenantId,
+        snapshot: &[&str],
+        hot: &[&str],
+    ) {
+        let snapshot = Arc::new(snapshot.iter().map(|path| (*path).to_owned()).collect());
+        cache.retire_dropped_files(tenant, &EVENTS, &snapshot, hot.iter().copied(), files, None);
+    }
+
+    /// Returns whether `tenant`'s fingerprints of `path` were resident,
+    /// retiring them to find out.
+    fn take_resident(files: &ImmutableFileCache, tenant: DataTenantId, path: &str) -> bool {
+        let before = files.resident_fingerprint_count();
+        files.retire_fingerprints_where(|retired| *retired == key(tenant, path));
+        files.resident_fingerprint_count() < before
+    }
+
+    /// Proves an eviction or a notification naming a table keeps its live
+    /// file set, while an unparseable payload, a reset, and retirement drop
+    /// every set and release the emptied map's capacity.
     ///
     /// # Panics
     /// Panics when a live-set count or capacity assertion fails.
     #[test]
-    fn cut_cache_prunes_live_files_with_their_cuts() {
-        let files = ImmutableFileCache::new(1 << 20, None);
+    fn cut_cache_keeps_live_files_until_reset() {
+        let (files, _held) = seeded(&[]);
         let cache = CutCache::default();
         let tenant = DataTenantId::new_v7();
-        let table = |name| CutTableRef {
-            namespace_name: "bifrost.events",
-            table_name: name,
-        };
-        let snapshot = Arc::new(BTreeSet::from(["t/a.vortex".to_owned()]));
-        let record = |name| {
-            cache.retire_dropped_files(
-                tenant,
-                &table(name),
-                &snapshot,
-                std::iter::empty(),
-                &files,
-                None,
-            );
-        };
         let live = || cache.live_files.read().expect("live files").len();
         let capacity = || cache.live_files.read().expect("live files").capacity();
+        let other = CutTableRef {
+            table_name: "other",
+            ..EVENTS
+        };
+        let snapshot = Arc::new(BTreeSet::from(["t/a.vortex".to_owned()]));
+        let record_other = || {
+            cache.retire_dropped_files(tenant, &other, &snapshot, std::iter::empty(), &files, None);
+        };
 
-        record("events");
-        record("other");
-        cache.evict(tenant, &table("events"));
-        assert_eq!(live(), 1, "eviction drops only the named table's set");
+        record(&cache, &files, tenant, &["t/a.vortex"], &[]);
+        record_other();
+        cache.evict(tenant, &EVENTS);
         cache.invalidate(&format!("{}|bifrost.events|other", tenant.as_uuid()));
-        assert_eq!((live(), capacity()), (0, 0), "notification drops the set");
-
-        record("events");
+        assert_eq!(live(), 2, "evictions and notifications keep the sets");
         cache.invalidate("not-a-table");
-        assert_eq!(live(), 0, "an unparseable payload drops every set");
+        assert_eq!(
+            (live(), capacity()),
+            (0, 0),
+            "an unparseable payload drops all"
+        );
 
-        record("events");
+        record_other();
         cache.reset(true);
         assert_eq!((live(), capacity()), (0, 0), "reset drops every set");
+        cache.retire();
+        record_other();
+        assert_eq!(live(), 0, "a retired cache records nothing");
     }
 
     /// Proves replacing a table's cut retires the fingerprints of the file
@@ -653,87 +759,114 @@ mod tests {
     /// Panics when a fingerprint admission is refused or a residency
     /// assertion fails.
     #[test]
-    fn replacing_a_cut_retires_only_files_that_left_it() {
-        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
-        use crate::storage::file_cache::{DictFingerprintTable, FlatDictKey};
-        use vortex::array::IntoArray as _;
-
-        let resources = crate::resources::OracleResources::for_test().metadata();
-        let files = ImmutableFileCache::new(1 << 20, None);
+    fn cut_cache_replacement_retires_only_files_that_left_it() {
+        let (tenant, other) = (DataTenantId::new_v7(), DataTenantId::new_v7());
+        let (files, _held) = seeded(&[
+            (tenant, "t/gone.vortex"),
+            (tenant, "t/kept.vortex"),
+            (tenant, "t/hot.vortex"),
+            (other, "t/gone.vortex"),
+        ]);
         let cache = CutCache::default();
-        let tenant = DataTenantId::new_v7();
-        let table = CutTableRef {
-            namespace_name: "bifrost.events",
-            table_name: "events",
-        };
-        let key = |tenant, path| FlatDictKey {
-            tenant_id: tenant,
-            object: ObjectIdentity::from_path(path, None),
-            col_id: 0,
-            dict_slice_id: 0,
-        };
-        let seed = |key| {
-            let table = DictFingerprintTable {
-                fingerprints: vec![[1_u64, 2]].into_boxed_slice(),
-                validity: None,
-            };
-            let raw = vortex::array::arrays::VarBinViewArray::from_iter_str(["a"]).into_array();
-            CachedFrontCodedFingerprintsEntry::new_for_test(table, raw)
-                .resident_for_test(key, files.front_coded_fingerprints(), &resources)
-                .unwrap_or_else(|| panic!("fingerprint admission refused"))
-        };
-        let other_tenant = DataTenantId::new_v7();
-        let _held = [
-            seed(key(tenant, "t/gone.vortex")),
-            seed(key(tenant, "t/kept.vortex")),
-            seed(key(tenant, "t/hot.vortex")),
-            seed(key(other_tenant, "t/gone.vortex")),
-        ];
-        let paths = |list: &[&str]| Arc::new(list.iter().map(|p| (*p).to_owned()).collect());
 
-        cache.retire_dropped_files(
-            tenant,
-            &table,
-            &paths(&["t/gone.vortex", "t/kept.vortex"]),
-            ["t/hot.vortex"].into_iter(),
+        record(
+            &cache,
             &files,
-            None,
+            tenant,
+            &["t/gone.vortex", "t/kept.vortex"],
+            &["t/hot.vortex"],
         );
         assert_eq!(
             files.resident_fingerprint_count(),
             4,
             "first cut retires nothing"
         );
-
-        cache.retire_dropped_files(
-            tenant,
-            &table,
-            &paths(&["t/kept.vortex", "t/hot.vortex"]),
-            std::iter::empty(),
+        record(
+            &cache,
             &files,
-            None,
+            tenant,
+            &["t/kept.vortex", "t/hot.vortex"],
+            &[],
+        );
+        assert_eq!(files.resident_fingerprint_count(), 3, "one file left");
+
+        assert!(
+            !take_resident(&files, tenant, "t/gone.vortex"),
+            "dropped retires"
+        );
+        assert!(
+            take_resident(&files, tenant, "t/kept.vortex"),
+            "kept survives"
+        );
+        assert!(
+            take_resident(&files, tenant, "t/hot.vortex"),
+            "absorbed survives"
+        );
+        assert!(
+            take_resident(&files, other, "t/gone.vortex"),
+            "other tenant survives"
+        );
+    }
+
+    /// Proves a notification and a Scribe-driven eviction keep the previous
+    /// generation, so each authoritative replacement retires the files that
+    /// left it while a pending hot file published into the snapshot stays,
+    /// and a reconnect drops the generation, so the next read retires nothing.
+    ///
+    /// # Panics
+    /// Panics when a fingerprint admission is refused or a residency
+    /// assertion fails.
+    #[test]
+    fn cut_cache_notification_keeps_the_previous_generation() {
+        let tenant = DataTenantId::new_v7();
+        let (files, _held) = seeded(&[
+            (tenant, "t/a.vortex"),
+            (tenant, "t/b.vortex"),
+            (tenant, "t/pending.vortex"),
+        ]);
+        let cache = CutCache::default();
+        cache.reset(true);
+
+        record(
+            &cache,
+            &files,
+            tenant,
+            &["t/a.vortex"],
+            &["t/pending.vortex"],
+        );
+        cache.invalidate(&format!("{}|bifrost.events|events", tenant.as_uuid()));
+        record(
+            &cache,
+            &files,
+            tenant,
+            &["t/b.vortex"],
+            &["t/pending.vortex"],
         );
         assert_eq!(
             files.resident_fingerprint_count(),
-            3,
-            "only the dropped file retires"
+            2,
+            "notified replacement"
         );
 
-        files.retire_fingerprints_where(|retired| {
-            retired.tenant_id == tenant
-                && (retired.object == ObjectIdentity::from_path("t/kept.vortex", None)
-                    || retired.object == ObjectIdentity::from_path("t/hot.vortex", None))
-        });
+        cache.evict(tenant, &EVENTS);
+        record(
+            &cache,
+            &files,
+            tenant,
+            &["t/b.vortex", "t/pending.vortex"],
+            &[],
+        );
         assert_eq!(
             files.resident_fingerprint_count(),
-            1,
-            "the survivors were the kept and absorbed hot files"
+            2,
+            "publication keeps it"
         );
-        files.retire_fingerprints_where(|retired| retired.tenant_id == other_tenant);
-        assert_eq!(
-            files.resident_fingerprint_count(),
-            0,
-            "the other tenant's same-path entry survived"
-        );
+
+        cache.reset(true);
+        record(&cache, &files, tenant, &[], &[]);
+        assert_eq!(files.resident_fingerprint_count(), 2, "reconnect forgets");
+        assert!(!take_resident(&files, tenant, "t/a.vortex"));
+        assert!(take_resident(&files, tenant, "t/b.vortex"));
+        assert!(take_resident(&files, tenant, "t/pending.vortex"));
     }
 }

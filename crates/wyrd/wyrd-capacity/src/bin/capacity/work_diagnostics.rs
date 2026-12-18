@@ -275,6 +275,60 @@ pub struct WorkCounts {
 }
 
 impl WorkCounts {
+    /// Returns the mandatory producer counters this observation lacks: every
+    /// REQ-011 work counter, then every substrate and stage field whose
+    /// `substrate_present` bit is clear. The settled work-diagnostics record
+    /// always carries all of them; process RSS is optional.
+    fn missing_mandatory(&self, substrate_present: u16) -> Vec<&'static str> {
+        let work = [
+            (PREPARED_TILES_CONSUMED_KEY, self.prepared_tiles_consumed),
+            (GENERIC_DECODE_SPANS_KEY, self.generic_decode_spans),
+            (CODE_DOMAIN_ROWS_KEY, self.code_domain_rows),
+            (
+                DEFERRED_MATERIALIZATIONS_KEY,
+                self.deferred_materializations,
+            ),
+            (
+                FULL_STRING_FALLBACK_ROWS_KEY,
+                self.full_string_fallback_rows,
+            ),
+            (
+                FUSED_DISTINCT_RIDER_ROWS_KEY,
+                self.fused_distinct_rider_rows,
+            ),
+            (TWO_PASS_ADMITTED_KEYS_KEY, self.two_pass_admitted_keys),
+            (TWO_PASS_ELIMINATED_ROWS_KEY, self.two_pass_eliminated_rows),
+            (TWO_PASS_DECLINED_KEY, self.two_pass_declined),
+            (
+                TOPK_PAYLOAD_ROWS_GATHERED_KEY,
+                self.topk_payload_rows_gathered,
+            ),
+            (
+                UNORDERED_LIMIT_LOCKED_GROUPS_KEY,
+                self.unordered_limit_locked_groups,
+            ),
+        ];
+        let substrate = [
+            (SCANS_BUILT_KEY, BIT_SCANS_BUILT),
+            (FILES_OPENED_KEY, BIT_FILES_OPENED),
+            (SEGMENTS_SCANNED_KEY, BIT_SEGMENTS_SCANNED),
+            (BYTES_READ_KEY, BIT_BYTES_READ),
+            (HASHES_COMPUTED_KEY, BIT_HASHES_COMPUTED),
+            (DICT_SLICES_MATERIALIZED_KEY, BIT_DICT_SLICES_MATERIALIZED),
+            (SCAN_SCHEDULE_NS_KEY, BIT_SCAN_SCHEDULE_NS),
+            (DECODE_NS_KEY, BIT_DECODE_NS),
+            (INGEST_NS_KEY, BIT_INGEST_NS),
+            (MERGE_NS_KEY, BIT_MERGE_NS),
+        ];
+        let work = work.into_iter().filter(|(_, value)| value.is_none());
+        let substrate = substrate
+            .into_iter()
+            .filter(|&(_, bit)| substrate_present & bit == 0);
+        work.map(|(key, _)| key)
+            .chain(substrate.map(|(key, _)| key))
+            .collect()
+    }
+
     /// Returns `true` if at least one REQ-011 work counter, substrate counter,
     /// per-stage timing, or extra counter was observed on the settled profile.
     #[must_use]
@@ -376,6 +430,28 @@ pub struct WorkDiagnosticsReport {
 }
 
 impl WorkDiagnosticsReport {
+    /// Returns why this report cannot qualify a run: how many repetitions
+    /// lack complete evidence and the first one's reason, or `None` when
+    /// every repetition is complete or not applicable.
+    #[must_use]
+    pub fn incomplete(&self) -> Option<String> {
+        let mut lacking = self.repetitions.iter().filter(|r| {
+            matches!(
+                r.status,
+                EvidenceStatus::Partial | EvidenceStatus::Unavailable
+            )
+        });
+        let first = lacking.next()?;
+        Some(format!(
+            "{} of {} repetitions lack complete work diagnostics; first Q{} run {}: {}",
+            1 + lacking.count(),
+            self.repetitions.len(),
+            first.query_id,
+            first.run_idx,
+            first.reason.as_deref().unwrap_or(first.status.as_str()),
+        ))
+    }
+
     /// Returns the repetition evidence matching exact `(query_id, run_idx)`.
     #[must_use]
     pub fn repetition_for_query(
@@ -629,9 +705,10 @@ impl WorkDiagnosticsCollector {
     /// `trace_id` and builds the final [`WorkDiagnosticsReport`].
     ///
     /// A repetition is complete only when its `trace_id` matched evidence,
-    /// settled at most once, was registered by no other repetition, and
-    /// reports every expected counter. Missing evidence is `unavailable`;
-    /// duplicate or shared evidence is at best `partial`.
+    /// settled exactly once, was registered by no other repetition, and
+    /// reports the whole mandatory producer counter set. Missing evidence is
+    /// `unavailable`; duplicate, shared, or truncated evidence is at best
+    /// `partial`.
     #[must_use]
     pub fn finalize(&self) -> WorkDiagnosticsReport {
         let mut matched_trace_ids: HashSet<&str> = HashSet::new();
@@ -672,86 +749,18 @@ impl WorkDiagnosticsCollector {
                     run_idx,
                     trace_id,
                 } => {
-                    let Some(entry) = self.settled_by_trace_id.get(trace_id.as_str()) else {
-                        repetitions.push(RepetitionWorkEvidence {
-                            query_id: *query_id,
-                            run_idx: *run_idx,
-                            trace_id: Some(trace_id.clone()),
-                            status: EvidenceStatus::Unavailable,
-                            counts: WorkCounts::default(),
-                            reason: Some(
-                                "no settled QueryProfile record matched trace_id".to_owned(),
-                            ),
-                        });
-                        continue;
-                    };
-                    matched_trace_ids.insert(trace_id.as_str());
-
-                    let (status, counts, reason) = match entry {
-                        SettledState::Unavailable { detail } => (
-                            EvidenceStatus::Unavailable,
-                            WorkCounts::default(),
-                            detail.clone(),
-                        ),
-                        SettledState::Observed {
-                            counts,
-                            substrate_present,
-                            partial,
-                            conflict,
-                            detail,
-                        } => {
-                            let has_prepared = counts.prepared_tiles_consumed.is_some();
-                            let has_generic = counts.generic_decode_spans.is_some();
-                            if *conflict || *partial {
-                                (EvidenceStatus::Partial, (**counts).clone(), detail.clone())
-                            } else if let Some(detail) = settled_record_defect(
-                                self.settled_counts
-                                    .get(trace_id.as_str())
-                                    .copied()
-                                    .unwrap_or(0),
-                            ) {
-                                (
-                                    EvidenceStatus::Partial,
-                                    (**counts).clone(),
-                                    Some(detail.to_owned()),
-                                )
-                            } else if shared_trace_ids.contains(trace_id.as_str()) {
-                                (
-                                    EvidenceStatus::Partial,
-                                    (**counts).clone(),
-                                    Some(
-                                        "trace_id registered for more than one repetition"
-                                            .to_owned(),
-                                    ),
-                                )
-                            } else if !counts.has_any_counter() && *substrate_present == 0 {
-                                (
-                                    EvidenceStatus::Unavailable,
-                                    WorkCounts::default(),
-                                    detail.clone().or_else(|| {
-                                        Some(
-                                            "matched settled profile carried no work-diagnostic counters"
-                                                .to_owned(),
-                                        )
-                                    }),
-                                )
-                            } else if !has_prepared || !has_generic {
-                                (
-                                    EvidenceStatus::Partial,
-                                    (**counts).clone(),
-                                    detail.clone().or_else(|| {
-                                        Some(
-                                            "settled profile omitted one or more expected work counters"
-                                                .to_owned(),
-                                        )
-                                    }),
-                                )
-                            } else {
-                                (EvidenceStatus::Complete, (**counts).clone(), None)
-                            }
-                        }
-                    };
-
+                    let (status, counts, reason) =
+                        if let Some(entry) = self.settled_by_trace_id.get(trace_id.as_str()) {
+                            matched_trace_ids.insert(trace_id.as_str());
+                            let shared = shared_trace_ids.contains(trace_id.as_str());
+                            self.classify(trace_id, entry, shared)
+                        } else {
+                            (
+                                EvidenceStatus::Unavailable,
+                                WorkCounts::default(),
+                                Some("no settled QueryProfile record matched trace_id".to_owned()),
+                            )
+                        };
                     repetitions.push(RepetitionWorkEvidence {
                         query_id: *query_id,
                         run_idx: *run_idx,
@@ -778,6 +787,71 @@ impl WorkDiagnosticsCollector {
             repetitions,
             unmatched_profile_records,
         }
+    }
+}
+
+impl WorkDiagnosticsCollector {
+    /// Classifies the settled evidence `entry` matched for `trace_id`,
+    /// registered by more than one repetition when `shared`.
+    ///
+    /// Partial, conflicting, duplicate, or shared evidence is `partial`; an
+    /// observation without any counter is `unavailable`; an observation
+    /// missing part of the mandatory producer counter set is `partial` and
+    /// names the missing counters, whose counts stay unobserved.
+    fn classify(
+        &self,
+        trace_id: &str,
+        entry: &SettledState,
+        shared: bool,
+    ) -> (EvidenceStatus, WorkCounts, Option<String>) {
+        let (counts, substrate_present, partial, detail) = match entry {
+            SettledState::Unavailable { detail } => {
+                return (
+                    EvidenceStatus::Unavailable,
+                    WorkCounts::default(),
+                    detail.clone(),
+                );
+            }
+            SettledState::Observed {
+                counts,
+                substrate_present,
+                partial,
+                conflict,
+                detail,
+            } => (counts, *substrate_present, *partial || *conflict, detail),
+        };
+        let partial_because =
+            |reason: Option<String>| (EvidenceStatus::Partial, (**counts).clone(), reason);
+        if partial {
+            return partial_because(detail.clone());
+        }
+        let settled = self.settled_counts.get(trace_id).copied().unwrap_or(0);
+        if let Some(defect) = settled_record_defect(settled) {
+            return partial_because(Some(defect.to_owned()));
+        }
+        if shared {
+            return partial_because(Some(
+                "trace_id registered for more than one repetition".to_owned(),
+            ));
+        }
+        if !counts.has_any_counter() && substrate_present == 0 {
+            let reason = detail.clone().unwrap_or_else(|| {
+                "matched settled profile carried no work-diagnostic counters".to_owned()
+            });
+            return (
+                EvidenceStatus::Unavailable,
+                WorkCounts::default(),
+                Some(reason),
+            );
+        }
+        let missing = counts.missing_mandatory(substrate_present);
+        if !missing.is_empty() {
+            return partial_because(Some(format!(
+                "settled profile omitted mandatory producer counters: {}",
+                missing.join(", ")
+            )));
+        }
+        (EvidenceStatus::Complete, (**counts).clone(), None)
     }
 }
 

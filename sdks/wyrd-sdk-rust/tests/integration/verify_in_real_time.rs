@@ -315,13 +315,7 @@ impl Assistant {
             .await
             .expect("access token mints");
         let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/verification/execute",
-                self.deployment
-                    .server()
-                    .base_url()
-                    .expect("bound server has a URL")
-            ))
+            .post(self.deployment.tenant_url("/verification/execute"))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .header("traceparent", traceparent)
             .json(&json!({
@@ -1450,7 +1444,7 @@ pub(crate) async fn enqueue_as(
         .expect("the response names its execution")
 }
 
-/// The status and JSON body `POST /v1/verification/enqueue` answers `body`
+/// The status and JSON body `POST /v1/tenants/{tenantKey}/verification/enqueue` answers `body`
 /// with as `client` under `idempotency_key`.
 ///
 /// # Errors
@@ -1466,13 +1460,7 @@ pub(crate) async fn enqueue_response(
 ) -> reqwest::Result<(u16, serde_json::Value)> {
     let token = client.access_token().await.expect("access token mints");
     let response = reqwest::Client::new()
-        .post(format!(
-            "{}/v1/verification/enqueue",
-            deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-        ))
+        .post(deployment.tenant_url("/verification/enqueue"))
         .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
         .header("idempotency-key", idempotency_key)
         .timeout(Duration::from_secs(5))
@@ -1641,13 +1629,7 @@ async fn grouped_support_resumes() {
         .expect("access token mints");
     let register_raw = async |card: serde_json::Value| {
         let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/cards",
-                deployment
-                    .server()
-                    .base_url()
-                    .expect("bound server has a URL")
-            ))
+            .post(deployment.tenant_url("/cards"))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .header(
                 "idempotency-key",
@@ -2441,13 +2423,7 @@ async fn grouped_coding_uses_declared_sources() {
             "artifacts": [],
         });
         let response = reqwest::Client::new()
-            .post(format!(
-                "{}/v1/cards",
-                deployment
-                    .server()
-                    .base_url()
-                    .expect("bound server has a URL")
-            ))
+            .post(deployment.tenant_url("/cards"))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .header("Idempotency-Key", relative)
             .json(&json!({ "submissions": [card] }))

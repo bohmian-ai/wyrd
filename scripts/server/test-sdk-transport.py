@@ -1,6 +1,7 @@
 """Exercise actual SDK writes through a selected listener and observe alternate dials."""
 
 import asyncio
+import json
 import os
 import socket
 import ssl
@@ -63,35 +64,45 @@ async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> No
         writer.close()
 
 
-def gateway(base_url: str, home: Path) -> None:
-    """Check HTTP/2 and upstream TLS trust independently of SDK transport."""
-    cert, key = home / "gateway.pem", home / "gateway.key"
-    subprocess.run(
-        [
-            "openssl",
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-days",
-            "1",
-            "-subj",
-            "/CN=localhost",
-            "-addext",
-            "subjectAltName=IP:127.0.0.1",
-            "-addext",
-            "basicConstraints=critical,CA:FALSE",
-            "-keyout",
-            str(key),
-            "-out",
-            str(cert),
-        ],
-        check=True,
-        stderr=subprocess.PIPE,
+def openssl(*args: str) -> None:
+    subprocess.run(["openssl", *args], check=True, stderr=subprocess.PIPE)
+
+
+def gateway(server: WyrdTestServer, env: dict[str, str], home: Path) -> None:
+    """Drive real SDK traffic through a public HTTPS gateway and its trust controls.
+
+    The public listener terminates TLS and forwards over a verified, encrypted
+    hop to a same-host proxy, which reaches the server over loopback only:
+    `application/grpc*` as h2c to the gRPC listener, everything else to HTTP.
+    """
+    ca, ca_key = home / "ca.pem", home / "ca.key"
+    cert, key, csr = home / "gateway.pem", home / "gateway.key", home / "gateway.csr"
+    extensions = home / "gateway.ext"
+    extensions.write_text(
+        "subjectAltName=IP:127.0.0.1\n"
+        "basicConstraints=critical,CA:FALSE\n"
+        "extendedKeyUsage=serverAuth\n"
     )
+    openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=wyrd-gateway-test-ca",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-keyout", str(ca_key), "-out", str(ca),
+    )  # fmt: skip
+    openssl(
+        "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1",
+        "-keyout", str(key), "-out", str(csr),
+    )  # fmt: skip
+    openssl(
+        "x509", "-req", "-in", str(csr), "-CA", str(ca), "-CAkey", str(ca_key),
+        "-CAcreateserial", "-days", "1", "-extfile", str(extensions), "-out", str(cert),
+    )  # fmt: skip
+    grpc = urlsplit(server.grpc_url)
+    access_log = home / "access.log"
     config = home / "Caddyfile"
-    config.write_text(f"""{{
+    config.write_text(
+        f"""{{
     admin off
     auto_https off
     servers {{
@@ -101,9 +112,15 @@ def gateway(base_url: str, home: Path) -> None:
 https://127.0.0.1:18443 {{
     bind 127.0.0.1
     tls {cert} {key}
+    log {{
+        output file {access_log}
+        format json
+    }}
     reverse_proxy https://127.0.0.1:18445 {{
+        flush_interval -1
         transport http {{
-            tls_trust_pool file {cert}
+            tls_trust_pool file {ca}
+            versions 2
         }}
     }}
 }}
@@ -115,10 +132,21 @@ https://127.0.0.1:18446 {{
 https://127.0.0.1:18445 {{
     bind 127.0.0.1
     tls {cert} {key}
-    reverse_proxy {base_url}
+    @grpc header Content-Type application/grpc*
+    handle @grpc {{
+        reverse_proxy h2c://{grpc.hostname}:{grpc.port} {{
+            flush_interval -1
+        }}
+    }}
+    handle {{
+        reverse_proxy {server.base_url} {{
+            flush_interval -1
+        }}
+    }}
 }}
-""")
-    ctx = ssl.create_default_context(cafile=str(cert))
+"""
+    )
+    ctx = ssl.create_default_context(cafile=str(ca))
     ctx.set_alpn_protocols(["h2"])
     with subprocess.Popen(
         ["caddy", "run", "--config", str(config)],
@@ -145,7 +173,7 @@ https://127.0.0.1:18445 {{
                 http = HTTPSConnection(
                     "127.0.0.1",
                     port,
-                    context=ssl.create_default_context(cafile=str(cert)),
+                    context=ssl.create_default_context(cafile=str(ca)),
                     timeout=5,
                 )
                 try:
@@ -159,8 +187,73 @@ https://127.0.0.1:18445 {{
                 "Loopback, verified upstream and untrusted upstream controls passed",
                 flush=True,
             )
+            native_health(ca, home)
+            print(
+                "Native gRPC completed with grpc-status 0 through the gateway",
+                flush=True,
+            )
+            public = {k: v for k, v in env.items() if k != "WYRD_GRPC_URL"}
+            public.update(
+                WYRD_SERVER_URL="https://127.0.0.1:18443",
+                SSL_CERT_FILE=str(ca),
+                NODE_EXTRA_CA_CERTS=str(ca),
+            )
+            for name, command in CLIENTS.items():
+                before = gateway_rpcs(access_log)
+                print(name, "append and query through the gateway", flush=True)
+                subprocess.run(command, env=public, check=True, timeout=300)
+                assert (
+                    gateway_rpcs(access_log) > before
+                ), f"{name} sent no gRPC through the gateway"
+            print(
+                "SDK appends and queries round-tripped through the gateway", flush=True
+            )
         finally:
             proxy.terminate()
+
+
+def native_health(ca: Path, home: Path) -> None:
+    """Call `grpc.health.v1.Health/Check` through the public gateway over HTTP/2."""
+    service = b"wyrd.v1.HealthSentinel"
+    message = b"\x0a" + bytes([len(service)]) + service
+    request = home / "health.req"
+    request.write_bytes(b"\x00" + len(message).to_bytes(4, "big") + message)
+    headers, body = home / "health.headers", home / "health.body"
+    subprocess.run(
+        [
+            "curl", "--http2", "--silent", "--show-error", "--fail",
+            "--cacert", str(ca), "--max-time", "10",
+            "-H", "content-type: application/grpc", "-H", "te: trailers",
+            "--data-binary", f"@{request}", "--dump-header", str(headers), "--output", str(body),
+            "https://127.0.0.1:18443/grpc.health.v1.Health/Check",
+        ],
+        check=True,
+    )  # fmt: skip
+    lines = [line.strip().lower() for line in headers.read_text().splitlines()]
+    assert lines[0].startswith("http/2 200"), lines
+    assert "content-type: application/grpc" in lines, lines
+    # Trailers follow the body: a buffering or h1-downgrading proxy drops them.
+    assert "grpc-status: 0" in lines, lines
+    assert body.read_bytes() == b"\x00\x00\x00\x00\x02\x08\x01", body.read_bytes()
+
+
+def gateway_rpcs(access_log: Path) -> int:
+    """Completed gRPC requests the public gateway logged, health checks excluded."""
+    if not access_log.exists():
+        return 0
+    count = 0
+    for line in access_log.read_text().splitlines():
+        entry = json.loads(line)
+        request = entry.get("request", {})
+        kind = request.get("headers", {}).get("Content-Type", [""])[0]
+        if (
+            kind.startswith("application/grpc")
+            and entry.get("status") == 200
+            and request.get("proto") == "HTTP/2.0"
+            and not request.get("uri", "").startswith("/grpc.health.v1.")
+        ):
+            count += 1
+    return count
 
 
 async def local(server: WyrdTestServer, env: dict[str, str]) -> None:
@@ -261,6 +354,6 @@ if __name__ == "__main__":
                 WYRD_API_KEY=fixture.api_key,
             )
             if sys.argv[1:] == ["gateway"]:
-                gateway(fixture.base_url, Path(home))
+                gateway(fixture, clean, Path(home))
             else:
                 asyncio.run(local(fixture, clean))

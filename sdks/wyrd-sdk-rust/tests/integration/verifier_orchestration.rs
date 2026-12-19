@@ -42,7 +42,7 @@ use crate::local_development::configure_gateway;
 use crate::support::{Deployment, declare, fixture, pull};
 use crate::verifier_building_blocks::{completion, grants, requirement, step};
 
-/// The JSON body of `GET /v1/verification/executions/{path}`, read as
+/// The JSON body of `GET /v1/tenants/{tenantKey}/verification/executions/{path}`, read as
 /// `desk`'s admin over HTTP.
 ///
 /// # Panics
@@ -55,13 +55,10 @@ async fn http(path: &str, desk: &Desk) -> Value {
         .await
         .expect("the administrator token mints");
     reqwest::Client::new()
-        .get(format!(
-            "{}/v1/verification/executions/{path}",
+        .get(
             desk.deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-        ))
+                .tenant_url(&format!("/verification/executions/{path}")),
+        )
         .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
         .send()
         .await

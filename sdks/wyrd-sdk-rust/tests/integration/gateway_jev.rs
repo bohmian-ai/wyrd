@@ -897,13 +897,7 @@ async fn jev_registration_refuses_policies_no_local_graph_can_check() {
          "artifacts": []},
     ]});
     let response = reqwest::Client::new()
-        .post(format!(
-            "{}/v1/cards",
-            jev.deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-        ))
+        .post(jev.deployment.tenant_url("/cards"))
         .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
         .header("idempotency-key", "bypass-policy")
         .json(&raw)
@@ -1898,13 +1892,7 @@ async fn jev_all_policy_is_corrected_while_authoring() {
          "artifacts": []},
     ]});
     let response = reqwest::Client::new()
-        .post(format!(
-            "{}/v1/cards",
-            jev.deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-        ))
+        .post(jev.deployment.tenant_url("/cards"))
         .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
         .header("idempotency-key", "bypass-all")
         .json(&raw)

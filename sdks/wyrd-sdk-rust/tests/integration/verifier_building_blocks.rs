@@ -3218,18 +3218,14 @@ async fn file_inputs_use_shared_uploads() {
         .access_token()
         .await
         .expect("access token mints");
-    let base_url = desk
-        .deployment
-        .server()
-        .base_url()
-        .expect("bound server has a URL");
+    let evidence = desk.deployment.tenant_url("/verification/evidence");
     for bytes in [std::fs::read(&path).expect("the sample reads"), in_memory] {
         let files = json!({ "files": [{
             "sha256": wyrd_spec::auth::Sha256Hex::digest(&bytes).to_string(),
             "size_bytes": bytes.len(),
         }] });
         let planned: Value = reqwest::Client::new()
-            .post(format!("{base_url}/v1/verification/evidence"))
+            .post(&evidence)
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .json(&files)
             .send()

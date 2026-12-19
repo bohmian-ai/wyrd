@@ -475,13 +475,7 @@ async fn another_tenant_cannot_read_the_timeline() {
         .await
         .expect("access token mints");
     let listed: Value = reqwest::Client::new()
-        .get(format!(
-            "{}/v1/bifrost/tables",
-            deployment
-                .server()
-                .base_url()
-                .expect("bound server has a URL")
-        ))
+        .get(deployment.tenant_url("/bifrost/tables"))
         .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
         .header("traceparent", format!("00-{CALLER_TRACE}-{CALLER_SPAN}-01"))
         .send()

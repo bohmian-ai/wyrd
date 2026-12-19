@@ -100,6 +100,20 @@ impl Deployment {
         &self.server
     }
 
+    /// The absolute URL of the product `path`, such as `/cards`, under the
+    /// fixture tenant's `/v1/tenants/{tenantKey}` mount, for a raw request
+    /// whose status, headers or body a journey inspects.
+    ///
+    /// # Panics
+    /// Panics when the server is not bound to a socket.
+    pub fn tenant_url(&self, path: &str) -> String {
+        format!(
+            "{}/v1/tenants/{}{path}",
+            self.server.base_url().expect("bound server has a URL"),
+            self.server.pg_fixture().tenant_slug()
+        )
+    }
+
     /// A client of this deployment that authenticates with `key`.
     ///
     /// Built through the public `WyrdClient::with_config` spelling: the
@@ -342,7 +356,7 @@ impl Deployment {
     }
 
     /// `binding`'s status, read as the administrator through
-    /// `GET /v1/verification/bindings/{binding_id}`.
+    /// `GET /v1/tenants/{tenantKey}/verification/bindings/{binding_id}`.
     ///
     /// # Panics
     /// Panics when the token exchange or the read fails.
@@ -356,10 +370,7 @@ impl Deployment {
             .await
             .expect("the administrator token mints");
         reqwest::Client::new()
-            .get(format!(
-                "{}/v1/verification/bindings/{binding}",
-                self.server.base_url().expect("bound server has a URL")
-            ))
+            .get(self.tenant_url(&format!("/verification/bindings/{binding}")))
             .header("x-wyrd-access-token", format!("Bearer {}", token.expose()))
             .send()
             .await

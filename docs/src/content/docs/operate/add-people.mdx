@@ -27,7 +27,7 @@ export WYRD_SERVER_URL=https://wyrd.example.com
 export WYRD_API_KEY=<admin_credential>
 TENANT_API="$WYRD_SERVER_URL/v1/tenants/acme"
 TOKEN="$(wyrd auth access-token)"
-curl -s -H "Authorization: Bearer $TOKEN" "$TENANT_API/identity/oidc/connections"
+curl -s -H "X-Wyrd-Access-Token: Bearer $TOKEN" "$TENANT_API/identity/oidc/connections"
 ```
 
 ```json
@@ -99,7 +99,7 @@ Save the connection as `connection.json`:
 Stage it:
 
 ```bash
-curl -s -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -s -X PUT -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
   --data @connection.json "$TENANT_API/identity/oidc/candidate"
 ```
 
@@ -108,7 +108,7 @@ The response shows the connection with `"state":"Candidate"` and a `revision`, s
 ## 4. Test it with a real sign-in
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -s -X POST -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"expected_revision": 1}' "$TENANT_API/identity/oidc/candidate/test"
 ```
 
@@ -123,7 +123,7 @@ Wyrd has already checked that the issuer answers and publishes signing keys. Ope
 Within 15 minutes of the test:
 
 ```bash
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+curl -s -X POST -H "X-Wyrd-Access-Token: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d "{\"expected_revision\": 1, \"recovery_api_key\": \"$WYRD_API_KEY\"}" \
   "$TENANT_API/identity/oidc/candidate/activate"
 ```

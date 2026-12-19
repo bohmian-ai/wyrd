@@ -36,10 +36,11 @@ trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # The container superuser plays the DBA; Wyrd never receives its credential.
 psql_owner() { docker exec -i "$pg" psql -v ON_ERROR_STOP=1 -qAt -U wyrd_owner -d wyrd "$@"; }
+readonly acme_admin_username=acme-admin acme_admin_password=acme-admin-local
 # `wyrd-server setup` for tenant acme with its first human administrator, whose password comes from stdin.
 setup_acme() {
-  printf 'acme-admin-local\n' \
-    | docker exec -i "$app" wyrd-server setup --tenant acme --admin-username acme-admin --admin-password-stdin
+  printf '%s\n' "$acme_admin_password" \
+    | docker exec -i "$app" wyrd-server setup --tenant acme --admin-username "$acme_admin_username" --admin-password-stdin
 }
 
 serving_mounts=(-v "$volume:/var/lib/wyrd" -v "$keys:/run/wyrd:ro")
@@ -58,17 +59,38 @@ start_app() {
 }
 
 # The production UI at nginx's public origin, as a browser uses it: the
-# authorization server's device page answers there, and API-key recovery
-# sign-in with tenant acme's key opens the tenant's page.
+# authorization server's device page answers there, browser API-key sign-in is
+# refused without setting a session cookie, and human password sign-in opens
+# tenant acme's page.
 ui_sign_in() {
-  local key=$1 jar="$work/ui-cookies" answer
+  local key=$1 jar="$work/ui-cookies" headers="$work/ui-headers" answer code
   curl -fsS -H 'accept: text/html' "$http/" | grep -i '<html' >/dev/null || fail "UI root through nginx"
   curl -fsS "$http/auth/device?tenant=acme" | grep 'Approve a Wyrd CLI login' >/dev/null \
     || fail "device page at the UI origin through nginx"
-  answer="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" \
+  if curl -fsS -H 'accept: text/html' "$http/t/acme/login" | grep -q 'login/api-key'; then
+    fail "login page still links to browser API-key sign-in"
+  fi
+  code="$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' -X POST \
+    -H "origin: $http" -H 'content-type: application/json' \
+    -d "{\"tenant\":\"acme\",\"api_key\":\"$key\"}" "$http/auth/browser/api-key")"
+  [[ $code == 40[1345] ]] || fail "/auth/browser/api-key was not refused through nginx: $code"
+  if grep -qi '^set-cookie:.*wyrd_session_' "$headers"; then
+    fail "/auth/browser/api-key set a session cookie"
+  fi
+  code="$(curl -sS -o /dev/null -D "$headers" -w '%{http_code}' -X POST \
     -H "origin: $http" -H 'accept: text/html' --data-urlencode "apiKey=$key" \
     "$http/t/acme/login/api-key")"
-  [[ $answer == "303 $http/t/acme" ]] || fail "API-key sign-in through nginx: $answer"
+  [[ $code == 40[1345] ]] || fail "/t/acme/login/api-key was not refused through nginx: $code"
+  if grep -qi '^set-cookie:.*wyrd_session_' "$headers"; then
+    fail "/t/acme/login/api-key set a session cookie"
+  fi
+  answer="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' -c "$jar" \
+    -H "origin: $http" -H 'accept: text/html' \
+    -d intent=password \
+    --data-urlencode "username=$acme_admin_username" \
+    --data-urlencode "password=$acme_admin_password" \
+    "$http/t/acme/login")"
+  [[ $answer == "303 $http/t/acme" ]] || fail "human password sign-in through nginx: $answer"
   [[ "$(curl -sS -o /dev/null -w '%{http_code}' -b "$jar" -H 'accept: text/html' "$http/t/acme")" == 200 ]] \
     || fail "signed-in tenant page through nginx"
 }

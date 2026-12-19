@@ -201,15 +201,64 @@ function experimentUrl(tenantKey: string, exp: CardFixture, params: Record<strin
   return `/t/${tenantKey}/cards/detail?${search.toString()}`;
 }
 
-/** Sign into one or more workspaces with API keys and track BFF Experiment/Artifact requests. */
-async function signIn(credentials: Array<{ key: string; apiKey: string }>): Promise<Session> {
+const UI_PASSWORD = 'experiment-ui-password-1';
+const uiUsers = new Map<string, Promise<string>>();
+
+/** Create and cache a local human User in `tenant` via its headless admin API key, for browser password sign-in. */
+function uiHuman(
+  tenant: { key: string; adminKey: string },
+  label: string,
+  assignments: Array<{ role: string; scope: string }>,
+): Promise<string> {
+  const cacheKey = `${tenant.key}:${label}`;
+  let existing = uiUsers.get(cacheKey);
+  if (!existing) {
+    const username = `${tenant.key}-${label}-${crypto.randomUUID().slice(0, 8)}`;
+    existing = (async () => {
+      const exchanged = await fetch(`${fixture.server}/auth/token`, {
+        method: 'POST',
+        body: new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+          subject_token: tenant.adminKey,
+          subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
+        }),
+      });
+      expect(exchanged.status).toBe(200);
+      const { access_token } = (await exchanged.json()) as { access_token: string };
+      const created = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/principals/users`, {
+        method: 'POST',
+        headers: {
+          'x-wyrd-access-token': `Bearer ${access_token}`,
+          'content-type': 'application/json',
+          'idempotency-key': crypto.randomUUID(),
+        },
+        body: JSON.stringify({ username, password: UI_PASSWORD, assignments }),
+      });
+      expect(created.status, await created.clone().text()).toBeLessThan(300);
+      return username;
+    })();
+    uiUsers.set(cacheKey, existing);
+  }
+  return existing;
+}
+
+/** Sign into one or more workspaces by local human password and track BFF Experiment/Artifact requests. */
+async function signIn(
+  credentials: Array<{ key: string; apiKey: string; label?: string; assignments?: Array<{ role: string; scope: string }> }>,
+): Promise<Session> {
   const context = await chrome.newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
   for (const cred of credentials) {
-    await page.goto(`${fixture.origin}/t/${cred.key}/login/api-key`, { waitUntil: 'networkidle' });
-    await page.getByLabel('API key').fill(cred.apiKey);
-    await page.getByRole('button', { name: 'Sign in with API key' }).click();
+    const username = await uiHuman(
+      { key: cred.key, adminKey: cred.apiKey },
+      cred.label ?? 'admin',
+      cred.assignments ?? [{ role: 'admin', scope: 'all' }],
+    );
+    await page.goto(`${fixture.origin}/t/${cred.key}/login`, { waitUntil: 'networkidle' });
+    await page.getByLabel('Username').fill(username);
+    await page.getByLabel('Password').fill(UI_PASSWORD);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await page.waitForURL(`${fixture.origin}/t/${cred.key}`);
   }
   const bffCalls: BffExperimentCall[] = [];
@@ -885,7 +934,7 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
 
 test('Scenario 4: unauthorized scoped principal and second tenant cannot read another tenant listings, bytes, or tables', async () => {
   // 1. Unauthorized scoped principal in Tenant A (zero roles).
-  const denied = await signIn([{ key: A.key, apiKey: A.deniedKey }]);
+  const denied = await signIn([{ key: A.key, apiKey: A.adminKey, label: 'denied', assignments: [] }]);
   try {
     const bffDenied = await browserPost(denied.page, `/t/${A.key}/cards/experiment`, {
       reads: [

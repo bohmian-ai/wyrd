@@ -26,7 +26,6 @@ export default [
     route('traces/:traceId', 'routes/platform-trace-detail.tsx'),
   ]),
   route('t/:tenantKey/login', 'routes/tenant-login.tsx'),
-  route('t/:tenantKey/login/api-key', 'routes/tenant-login-api-key.tsx'),
   route('t/:tenantKey/signup', 'routes/tenant-signup.tsx'),
   route('t/:tenantKey/reset', 'routes/tenant-reset.tsx'),
   route('t/:tenantKey/contact/verify', 'routes/tenant-contact-verify.tsx'),

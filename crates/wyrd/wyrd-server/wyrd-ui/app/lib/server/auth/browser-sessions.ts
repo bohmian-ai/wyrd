@@ -239,23 +239,6 @@ export class BrowserSessions {
     return (await response.json()) as LoginMethods;
   }
 
-  /** Recovery sign-in: the server verifies the API key and sets the tenant session cookie. */
-  async signInWithApiKey(
-    tenantKey: string,
-    apiKey: string,
-    url: URL,
-    cookies: CookieJar
-  ): Promise<string> {
-    this.cookieName(tenantKey);
-    const response = await call('/auth/browser/api-key', url, {
-      method: 'POST',
-      body: { tenant: tenantKey, api_key: apiKey }
-    });
-    if (!response.ok) await refuse(response);
-    relayCookies(response, cookies);
-    return `/t/${encodeURIComponent(tenantKey)}`;
-  }
-
   /**
    * Local password sign-in or invitation signup: the server verifies the
    * password (the BFF never does), creates the session and sets its cookie.

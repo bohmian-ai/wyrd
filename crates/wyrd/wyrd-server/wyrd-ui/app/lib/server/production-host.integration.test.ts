@@ -68,10 +68,39 @@ function cookieHeader(response: Response): string {
     .join('; ');
 }
 
-/** Sign in to `tenantKey` on the BFF with `apiKey` and return the session cookie header. */
-async function signIn(origin: string, tenantKey: string, apiKey: string): Promise<string> {
-  const body = new URLSearchParams({ apiKey });
-  const response = await fetch(`${origin}/t/${tenantKey}/login/api-key`, {
+const HUMAN_PASSWORD = 'ui-host-human-password-1';
+
+/** Create a local human User via the tenant's headless admin key, sign in by password on the BFF, and return the session cookie header. */
+async function signIn(
+  serverUrl: string,
+  origin: string,
+  tenantKey: string,
+  adminKey: string,
+  username: string,
+  assignments: Array<{ role: string; scope: string }>,
+): Promise<string> {
+  const exchanged = await fetch(`${serverUrl}/auth/token`, {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+      subject_token: adminKey,
+      subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
+    }),
+  });
+  expect(exchanged.status).toBe(200);
+  const { access_token } = (await exchanged.json()) as { access_token: string };
+  const created = await fetch(`${serverUrl}/v1/tenants/${tenantKey}/principals/users`, {
+    method: 'POST',
+    headers: {
+      'x-wyrd-access-token': `Bearer ${access_token}`,
+      'content-type': 'application/json',
+      'idempotency-key': crypto.randomUUID(),
+    },
+    body: JSON.stringify({ username, password: HUMAN_PASSWORD, assignments }),
+  });
+  expect(created.status, await created.clone().text()).toBeLessThan(300);
+  const body = new URLSearchParams({ intent: 'password', username, password: HUMAN_PASSWORD });
+  const response = await fetch(`${origin}/t/${tenantKey}/login`, {
     method: 'POST',
     headers: { origin, 'content-type': 'application/x-www-form-urlencoded' },
     body,
@@ -91,7 +120,6 @@ test('merged React production host serves authenticated pages, Bifrost query, fi
   const tenantAId = server.seedTenant(tenantA);
   const tenantBId = server.seedTenant(tenantB);
   const adminAKey = server.bootstrapServiceInTenant(tenantAId, ['admin'], 'ui-host-a-admin');
-  const viewerAKey = server.bootstrapServiceInTenant(tenantAId, [], 'ui-host-a-none');
   const adminBKey = server.bootstrapServiceInTenant(tenantBId, ['admin'], 'ui-host-b-admin');
 
   const clientA = WyrdClient.connect({ credential: adminAKey });
@@ -127,9 +155,9 @@ test('merged React production host serves authenticated pages, Bifrost query, fi
 
   const bff = await startBff(server.baseUrl);
   try {
-    const cookieA = await signIn(bff.origin, tenantA, adminAKey);
-    const cookieViewerA = await signIn(bff.origin, tenantA, viewerAKey);
-    const cookieB = await signIn(bff.origin, tenantB, adminBKey);
+    const cookieA = await signIn(server.baseUrl, bff.origin, tenantA, adminAKey, 'ui-host-a-human-admin', [{ role: 'admin', scope: 'all' }]);
+    const cookieViewerA = await signIn(server.baseUrl, bff.origin, tenantA, adminAKey, 'ui-host-a-human-none', []);
+    const cookieB = await signIn(server.baseUrl, bff.origin, tenantB, adminBKey, 'ui-host-b-human-admin', [{ role: 'admin', scope: 'all' }]);
 
     // 1. Authenticated page and Card detail loading.
     const home = await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA } });

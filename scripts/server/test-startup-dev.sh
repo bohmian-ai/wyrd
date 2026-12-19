@@ -3,9 +3,10 @@
 # run against the official image. One ordinary login named `wyrd` owns its
 # database; migrate, serve, and setup run with only WYRD_DATABASE_URL, and
 # storage defaults to `.wyrd/storage` under the working directory. The login shares its name with Wyrd's `wyrd` schema, which
-# puts that schema on its default search path. The tenant key then signs in
-# to the production UI through nginx, the platform console's pages answer
-# from the UI there, and killing the UI stops the container.
+# puts that schema on its default search path. The first human administrator
+# then signs in to the production UI through nginx while browser API-key login
+# is refused, the platform console's pages answer from the UI there, and
+# killing the UI stops the container.
 startup_journey=dev
 source "$(dirname "${BASH_SOURCE[0]}")/startup-common.sh"
 readonly dev_pw=dev_pw_startup

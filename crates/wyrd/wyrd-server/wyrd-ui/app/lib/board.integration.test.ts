@@ -54,8 +54,28 @@ afterAll(async () => {
 /** A signed-in page, its BFF data and support requests, and the requests a scenario holds. */
 type Board = { context: BrowserContext; page: Page; requests: string[]; held: Set<Request>; idle: () => Promise<void>; forget: (request: Request) => void };
 
+const adminUsers = new Map<string, Promise<string>>();
+
+/** Create and cache one local admin User per tenant via its headless admin API key, for browser password sign-in. */
+function adminHuman(tenant: Tenant): Promise<string> {
+  let existing = adminUsers.get(tenant.key);
+  if (!existing) {
+    const username = `${tenant.service}-admin-ui-${crypto.randomUUID().slice(0, 8)}`;
+    existing = api(tenant, 'POST', '/principals/users', {
+      username,
+      password: fixture.humanPassword,
+      assignments: [{ role: 'admin', scope: 'all' }],
+    }).then(({ status, body }) => {
+      expect(status, JSON.stringify(body)).toBeLessThan(300);
+      return username;
+    });
+    adminUsers.set(tenant.key, existing);
+  }
+  return existing;
+}
+
 /**
- * A page signed in to both workspaces with their API keys, recording every
+ * A page signed in to both workspaces as local human admins, recording every
  * BFF data or support request. `idle` resolves once no request but a held
  * one (or route discovery's) has been in flight for half a second.
  */
@@ -64,9 +84,11 @@ async function signedIn(): Promise<Board> {
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
   for (const tenant of [B, A]) {
-    await page.goto(`${fixture.origin}/t/${tenant.key}/login/api-key`, { waitUntil: 'networkidle' });
-    await page.getByLabel('API key').fill(tenant.adminKey);
-    await page.getByRole('button', { name: 'Sign in with API key' }).click();
+    const username = await adminHuman(tenant);
+    await page.goto(`${fixture.origin}/t/${tenant.key}/login`, { waitUntil: 'networkidle' });
+    await page.getByLabel('Username').fill(username);
+    await page.getByLabel('Password').fill(fixture.humanPassword);
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await page.waitForURL(`${fixture.origin}/t/${tenant.key}`);
   }
   const requests: string[] = [];
@@ -527,7 +549,7 @@ test('03: the execution resource refuses a cancel from another origin before rea
   }
 }, timeout);
 
-/** A browser context signed in to `A` as its local User by password and to `B` with its API key. */
+/** A browser context signed in to `A` as its local User by password and to `B` as its local admin User by password. */
 async function humanInA() {
   const context = await chrome.newContext(browserContext);
   const page = await context.newPage();
@@ -537,9 +559,11 @@ async function humanInA() {
   await page.getByLabel('Password').fill(fixture.humanPassword);
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.waitForURL(`${fixture.origin}/t/${A.key}`);
-  await page.goto(`${fixture.origin}/t/${B.key}/login/api-key`, { waitUntil: 'networkidle' });
-  await page.getByLabel('API key').fill(B.adminKey);
-  await page.getByRole('button', { name: 'Sign in with API key' }).click();
+  const adminB = await adminHuman(B);
+  await page.goto(`${fixture.origin}/t/${B.key}/login`, { waitUntil: 'networkidle' });
+  await page.getByLabel('Username').fill(adminB);
+  await page.getByLabel('Password').fill(fixture.humanPassword);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.waitForURL(`${fixture.origin}/t/${B.key}`);
   return { context, page };
 }
@@ -568,11 +592,12 @@ test('05: Home and Account documents read the selected session and the profile o
       expect(count(upstream, 'GET /auth/browser/session'), path).toBe(path.endsWith('/account') ? 1 : 0);
       if (path.endsWith('/account')) expect(html).toContain(B.key);
     }
-    // A principal that is not a User shows as its API key.
+    // The local human admin in B shows as its username.
+    const adminB = await adminHuman(B);
     const { html, upstream } = await documentOf(context, `/t/${B.key}`);
     expect(count(upstream, selected(B))).toBe(1);
     expect(count(upstream, `GET ${v1(B, '/principals/me')}`)).toBe(1);
-    expect(html).toContain('aria-label="Signed in as API key"');
+    expect(html).toContain(`aria-label="Signed in as ${adminB}"`);
   } finally {
     await context.close();
   }
@@ -2881,12 +2906,9 @@ const t2Cookie = (tenant: Tenant) => `wyrd_session_${tenant.key}`;
 /** The names of the session cookies `context` holds for this origin. */
 const t2CookieNames = (context: BrowserContext) => context.cookies(fixture.origin).then((cookies) => cookies.map(({ name }) => name).filter((name) => name.startsWith('wyrd_session_')));
 
-/** Sign `page` in to `tenant` with its admin API key, landing on its Home. */
-async function t2ApiKey(page: Page, tenant: Tenant) {
-  await page.goto(`${fixture.origin}/t/${tenant.key}/login/api-key`, { waitUntil: 'networkidle' });
-  await page.getByLabel('API key').fill(tenant.adminKey);
-  await page.getByRole('button', { name: 'Sign in with API key' }).click();
-  await page.waitForURL(`${fixture.origin}/t/${tenant.key}`);
+/** Sign `page` in to `tenant` as its local human admin, landing on its Home. */
+async function t2AdminSignIn(page: Page, tenant: Tenant) {
+  await s5SignIn(page, tenant, await adminHuman(tenant), `/t/${tenant.key}`);
 }
 
 /** The visible current-tenant name in the shell: exactly one plain text element titled with the tenant key, outside any control. */
@@ -2973,8 +2995,8 @@ test('only Account switches live workspaces', async () => {
     expect(count(upstream, selectedA), upstream.join(', ')).toBe(1);
     await t2NoSwitch(page);
 
-    // Add B with its API key; A's Home still reads only its own session and offers no switch.
-    await t2ApiKey(page, B);
+    // Add B as its local human admin; A's Home still reads only its own session and offers no switch.
+    await t2AdminSignIn(page, B);
     const nameB = await t2TenantText(page, B);
     expect((await t2CookieNames(context)).sort()).toEqual([t2Cookie(A), t2Cookie(B)].sort());
     expect(await t2Home(page, A, 1440, [B])).toBe(nameA);

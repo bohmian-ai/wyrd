@@ -175,7 +175,6 @@ export default function TenantLogin() {
               </h2>
               <EntryLink href={`${base}/signup`}>Sign up with an invitation</EntryLink>
               {password && <EntryLink href={`${base}/reset`}>Reset your password</EntryLink>}
-              <EntryLink href={`${base}/login/api-key`}>Sign in with an API key</EntryLink>
             </nav>
           </>
         )}

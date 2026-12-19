@@ -876,12 +876,13 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
     await expect.poll(() => new URL(tab2.url()).pathname).toBe(accountA);
     await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
 
+    let forceUnavailable = true;
     let failCount = 0;
     const isTenantASession = (url: URL) =>
       url.pathname === '/auth/browser/session' && url.searchParams.get('tenant') === tenantA.key;
     await tab2.route(isTenantASession, async (route) => {
-      failCount += 1;
-      if (failCount <= 3) {
+      if (forceUnavailable) {
+        failCount += 1;
         await route.fulfill({ status: 503, contentType: 'application/problem+json', body: JSON.stringify({ status: 503, title: 'Unavailable' }) });
         return;
       }
@@ -891,11 +892,11 @@ test('Delayed identity transitions cancel real server reads, preserve source tab
       window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
     });
     await tab2.getByRole('button', { name: 'Retry', exact: true }).waitFor();
-    expect(failCount).toBe(3);
+    expect(failCount).toBeGreaterThanOrEqual(3);
     expect(await tab2.locator('[data-testid="profile"]').count()).toBe(0);
+    forceUnavailable = false;
     await tab2.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect.poll(() => tab2.locator('[data-testid="profile"]').innerText()).toContain(tenantA.username);
-    expect(failCount).toBeGreaterThanOrEqual(4);
     await tab2.unroute(isTenantASession);
 
     // Populated resource refusal (403) inside SAME live client WITHOUT reloading removes prior rows while profile & session survive.

@@ -230,10 +230,14 @@ def native_health(ca: Path, home: Path) -> None:
         check=True,
     )  # fmt: skip
     lines = [line.strip().lower() for line in headers.read_text().splitlines()]
-    assert lines[0].startswith("http/2 200"), lines
-    assert "content-type: application/grpc" in lines, lines
+    assert "" in lines, lines
+    blank = lines.index("")
+    initial, trailers = lines[:blank], [line for line in lines[blank + 1 :] if line]
+    assert initial and initial[0].startswith("http/2 200"), initial
+    assert "content-type: application/grpc" in initial, initial
+    assert not any(line.startswith("grpc-status:") for line in initial), initial
     # Trailers follow the body: a buffering or h1-downgrading proxy drops them.
-    assert "grpc-status: 0" in lines, lines
+    assert "grpc-status: 0" in trailers, trailers
     assert body.read_bytes() == b"\x00\x00\x00\x00\x02\x08\x01", body.read_bytes()
 
 

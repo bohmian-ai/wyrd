@@ -1,14 +1,16 @@
 ---
 id: TASK-003B
 kind: implementation
-status: proposed
+status: ready
 spec: SPEC-platform-console
-spec_revision: 4
+spec_revision: 5
 requirements: [RT-1, RT-2, RT-3, RT-4, RT-5, RT-6, VIS-1, AC-1, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-003]
 ---
 
 # Give the console one application, one contract projection and one production host
+
+Start only after TASK-003 passes independent review. Revision 5 supersedes its temporary mixed-host requirement. Keep this one checkpoint and require independent PASS before 004.
 
 Use 003’s Rust-served TanStack application, 002’s human authentication and authorization, and 001’s transport. Remove the unshipped React Router application before 004 introduces the next set of analytical reads. A developer adding a console capability must find one existing application, one source for its wire types, one way to load data and one browser harness.
 
@@ -53,7 +55,7 @@ Paths below are relative to the repository root unless introduced by one of thes
 
 | Responsibility | Single owner | Consumers and constraints |
 | --- | --- | --- |
-| Tenant slug syntax and reserved values | `SPEC`’s existing `TenantSlug` implementation | Rust route admission, clients and server. Generate or derive browser validation inputs from this owner. Browser validation is advisory. |
+| Tenant route syntax | `SPEC/ids.rs::TenantSlug` | Rust route admission, clients and server. Generate or derive browser validation inputs from this owner. Browser validation is advisory. |
 | Bare HTTP(S) origin validation | `SPEC/auth/browser.rs::is_bare_http_origin` | `CLIENT/transport/credential.rs` and `SERVER/src/config.rs`. Each retains its own error and stricter transport policy. |
 | Browser login, proof, discovery, session and password contracts | `SPEC/auth/browser.rs` | Rust handlers and generated browser contracts. |
 | Social provider and advertised login methods | `SPEC/auth/social.rs` | Login, signup, invitations and Account. |
@@ -75,7 +77,7 @@ Paths below are relative to the repository root unless introduced by one of thes
 | TypeScript lowering and emission | `scripts/gen_ts_types.py` | One lowering implementation for SDK and browser outputs. |
 | Regeneration and drift detection | `mise.toml` tasks `codegen:regen`, `codegen:check` | Every committed generated projection participates in drift detection. |
 
-The existing Rust consolidations for DUP-05, DUP-06, DUP-09 and DUP-10 should survive intact where they meet these responsibilities. Do not introduce another authentication abstraction to reorganize already-correct code.
+Keep `SERVER/src/auth/browser.rs` responsible for session selection and `SERVER/src/http/middleware/authenticate.rs` responsible for authentication and route verification. The existing Rust consolidations for DUP-05, DUP-06, DUP-09 and DUP-10 should survive intact where they meet these responsibilities. Do not introduce another authentication abstraction to reorganize already-correct code.
 
 ### Target application structure
 
@@ -95,6 +97,7 @@ crates/wyrd/wyrd-server/wyrd-ui/
 │   ├── generated/
 │   │   └── contracts.ts
 │   ├── lib/
+│   │   ├── http.ts
 │   │   ├── tenant.ts
 │   │   ├── tenant-navigation.ts
 │   │   ├── session.ts
@@ -132,7 +135,7 @@ crates/wyrd/wyrd-server/wyrd-ui/
 └── vitest.config.ts
 ```
 
-Keep existing brand sources and assets omitted from the abbreviated tree. Colocate unit and component tests with the code they exercise. Keep real-server Chromium tests under `tests/`. Create feature directories only when they have a consumer.
+Add `spa/routes/platform/` with 008. Keep existing brand sources and assets omitted from the abbreviated tree. Colocate unit and component tests with the code they exercise. Keep real-server Chromium tests under `tests/`. Create feature directories only when they have a consumer.
 
 There is no `app/`, `packages/ui/`, second application configuration, package distribution or production Node entry point.
 
@@ -149,7 +152,8 @@ There is no `app/`, `packages/ui/`, second application configuration, package di
 | QueryClient construction and policy | `SPA/lib/query.ts` | One factory, RT-4 freshness and retention categories, cancellation and bounded retry policy. |
 | Shared session and Account query options | `SPA/lib/queries.ts` | Selected session, advertised methods, profile, credential pages and authenticated session enumeration. Route and component call the same options factory. |
 | Domain query options | `SPA/features/<domain>/queries.ts` | Tenant, viewer, operation and normalized input keys. Typed requests, shared options, cancellation and domain invalidation. |
-| HTTP and problem handling | `SPA/lib/problems.ts` | Consolidate the existing problem projection and SPA error handling. Own fallback lookup, narrowing, `SpaHttpError`, refusal classification, retry extraction and user-facing guidance. |
+| Same-origin JSON transport | `SPA/lib/http.ts` | Move transport out of session. Own credentials, AbortSignal forwarding, status, empty bodies and the sole reviewed JSON decode boundary. |
+| Problem handling | `SPA/lib/problems.ts` | Consolidate the existing problem projection and SPA error handling. Own fallback lookup, narrowing, `SpaHttpError`, refusal classification, retry extraction and user-facing guidance. |
 | Workspace creation and human entry | `SPA/lib/onboarding.ts` | Signup, challenge, verification, discovery, invitations, recovery and browser proof requests. Preserve browser-bound cookies and generic outcomes. |
 | Entry presentation | `SPA/components/onboarding.tsx` | One entry layout, proof controls, notices, links and completion states. |
 | Account lifecycle | `SPA/lib/account.ts` | Credential paths, scopes, validity bounds, issuance and revocation behavior, one-time secret presentation rules. |
@@ -162,6 +166,10 @@ There is no `app/`, `packages/ui/`, second application configuration, package di
 | Browser test setup | `UI/tests/support/browser.ts` | `createHumanUser`, `submitPasswordLogin`, browser/context setup and common human setup. Callers own navigation and assertions. |
 | Browser request measurement | `UI/tests/support/recorder.ts` | Move `app/lib/spa-recorder.ts`. Own capture, timing, wave calculation, cancellation, failures and request normalization. |
 | Owner and import checks | `UI/tests/boundaries.test.ts` | Enforce browser dependency and generated-contract boundaries through the existing Vitest lane. |
+
+Replace `session.ts::sameOriginJson<T>` and `app/lib/onboarding.ts::auth` together. Domain request functions bind method, path, generated query/body and allowed status-specific result at the transport boundary. Remove unrestricted caller-chosen response types, unknown bodies, inline wire assertions and the independent onboarding fetch. Decode untrusted JSON once, narrow problems through `problems.ts` and surface malformed replies, network failure and cancellation distinctly. Replace `AuthAnswer`, `DiscoveryWorkspace`, local `DiscoveryPage` and `worded` with generated payloads and local display state. Preserve flow cookies, proof fragments, one-use binding, redirects and generic anti-enumeration results.
+
+`lib/queries.ts` owns identity and Account keys, page options and invalidation prefixes. Remove both literal credential prefixes in `AccountPage.tsx`. Issue and revoke through the same factories. With two viewers and warmed unrelated reads, show the changed viewer’s credential pages become stale and active data refreshes without refreshing profile, session enumeration or the other viewer. Prove shell and Account join one pending profile and reuse the fresh result. In 004 repeat across Home and Verify with one execution ID.
 
 Keep browser-safe renderer implementations under `SPA/components/` when shared across domains. Place domain-specific rendering, parsing, layout and presentation under `SPA/features/<domain>/`. Preserve existing useful implementations and their behavioral tests. Do not preserve a package facade, executor interface or universal view-document abstraction to reach them.
 
@@ -180,7 +188,7 @@ Use `@spa/*` for application imports. Remove `~`, `$lib`, the package self-impor
 | 010 | `features/usage/` | Existing tenant-policy and approved hosted-operation owners |
 | 011 | `features/quickstarts/` | Existing example, installation, distribution and onboarding owners |
 
-A route composes its feature and shared components. Add a feature-level `queries.ts` when the feature introduces remote reads. Keep presentation-only state and derived view models local. Do not introduce a generic repository, service, DTO or query abstraction between generated contracts and the domain options.
+A route composes its feature and shared components. The originating feature’s `queries.ts` alone normalizes inputs and defines keys, options and invalidation for each operation. Routes, components and other domains import these factories, including Review’s use of execution reads. Keep mutation functions in `mutations.ts` when needed. Keep hooks local until a second consumer justifies sharing. Add no global hooks directory or speculative feature scaffolding. Add a feature-level `queries.ts` when the feature introduces remote reads. Keep presentation-only state and derived view models local. Do not introduce a generic repository, service, DTO or query abstraction between generated contracts and the domain options.
 
 ## Exact codegen design
 
@@ -210,35 +218,46 @@ Do not commit the transient schema bundle. Do not introduce a second schema pars
 
 ### 2. Register public roots once in Rust
 
-Extend `gen_schemas.rs::contracts()` to distinguish the SDK and browser audiences while continuing to populate a single schema graph.
+Extend the existing `roots!` registrations in `gen_schemas.rs::contracts()` with audience (SDK, SPA, both or schema-only) and wire direction (input, output or split input with shared output definitions). Retain the transient `roots` mapping and shared `$defs`. Derive all four Python selections from this metadata. Preserve `WIRE_ROOTS` exports, `REQUEST_ROOTS` input traversal, `SPLIT_REQUEST_ROOTS` mode-sensitive traversal and `SUPPORTED_KINDS` specialization. Register the existing typed Card kinds in Rust once, including Audit, Trigger and Operator until 005. Keep the untyped fallback and SDK public names. Compute each audience’s reachable graph separately. Shared mode-sensitive definitions keep required output fields and gain input variants through the existing lowering. Preserve SDK behavior even where the SPA has a different reachable subset.
 
-Use the existing root registration mechanism to record each root’s exposure alongside its schema registration. Support SDK-only, browser-only and shared roots. Emit the selected root names in the transient bundle.
+This is the complete 003B SPA root set. Input includes query parameters. “Both” means SDK and SPA. A repeated response is registered once. Select nested types transitively, without making them independent roots.
 
-Move the SDK root selection currently maintained in `scripts/gen_ts_types.py::WIRE_ROOTS` to this Rust registration. Preserve the current SDK public selection and its existing envelope behavior. Do not broaden the public SDK to expose internal analytical read operations.
+| Rust root | Audience | Direction | First consumer |
+| --- | --- | --- | --- |
+| `LoginMethodsQuery` | SPA | Input | Entry and workspace login |
+| `LoginMethodsResponse` | SPA | Output | Advertised methods and provider order |
+| `BrowserLoginRequest` | SPA | Input | Company, social and invitation login |
+| `BrowserLoginResponse` | SPA | Output | Login and social signup authorization URL, 200 |
+| `SignupBeginRequest`, `SignupVerifyRequest`, `SignupCompleteRequest` | SPA | Input | Workspace creation and proof |
+| `ProofStatusResponse` | SPA | Output | Email signup, contact, discovery and reset request 202, signup verification 200 |
+| `SignupProofResponse`, `SignupCompleteResponse` | SPA | Output | Live proof and created workspace |
+| `DiscoveryRequest`, `DiscoveryVerifyRequest`, `DiscoveryQuery` | SPA | Input | Discovery email, proof and continuation |
+| `DiscoveryPage` | SPA | Output | First and subsequent workspace pages |
+| `ContactRequest`, `ContactVerifyRequest` | SPA | Input | Recovery address request and verification |
+| `PasswordSignupRequest`, `PasswordLoginRequest` | SPA | Input | Invitation enrollment and local login |
+| `PasswordChangeRequest`, `PasswordResetCodeRequest`, `PasswordResetRequest` | SPA | Input | Account change, mailed code and reset |
+| `BrowserSessionQuery`, `BrowserLogoutRequest` | SPA | Input | Tenant selection, permission catalog query and logout |
+| `BrowserSessionView`, `BrowserSessionsResponse` | SPA | Output | Enrollment 201, login 200, selected and enumerated sessions |
+| `CurrentUserProfile` | Both | Output | Shell and Account identity and permissions |
+| `CredentialListQuery` | Both | Input | Account cursor |
+| `CredentialListResponse`, `IssuedCredential` | Both | Output | Account metadata pages and one-time issuance |
+| `CreateUserCredentialRequest` | SPA | Input | Personal key issuance |
+| `PermissionCatalog` | SPA | Output | Retained access vocabulary checks, authorized picker in 008 |
+| `WyrdProblem` | SPA | Output | Shared refusal handling and example validation |
 
-The Python emitter consumes the audience selections from the bundle. It does not maintain another list of browser roots.
+Use nested `SocialProvider`, `LocalCredentials`, `DiscoveredWorkspace`, `BrowserCredential`, `AccountAuthentication`, `CredentialMetadata` and `PermissionCatalogEntry` from those roots. Account scopes use the authenticated profile. Add no catalog read to Account. Keep `CatalogTenantSelector` private. Contact verification, password change/reset, logout and credential DELETE succeed with empty 204. Do not generate `CredentialRevoked` as that DELETE’s body. Callbacks, bytes and redirects have no invented JSON wrapper.
 
-For 003B include the following coverage.
+The remaining roots are for retained, tested presentation logic only. They authorize no page loads.
 
-| Contract family | Required roots and reachable definitions |
-| --- | --- |
-| Browser entry | Browser login requests and responses, advertised methods, social providers, local credentials, signup begin/complete, proof status and verification |
-| Discovery and recovery | Contact request and verification, discovery request/query/page, discovered workspace, password signup/login/change/reset requests and responses |
-| Sessions | `BrowserSessionQuery`, `BrowserLogoutRequest`, `BrowserSessionsResponse`, `BrowserSessionView`, `BrowserCredential`, tenant and principal identities |
-| Account | `AccountAuthentication`, `CurrentUserProfile`, `CredentialListQuery`, `CredentialListResponse`, `CredentialMetadata`, `CreateUserCredentialRequest`, `IssuedCredential`, `CredentialRevoked` |
-| Access | Browser-consumed permission catalog, access vocabulary, scopes, invitation and principal contracts |
-| Registry | Existing Card envelopes, identity, references, summaries, supported specs, file metadata and inventory contracts |
-| Verification | Existing execution state, execution paging, result, evidence, approval, cancellation, plan and related request/response contracts |
-| Analytical reads | Existing browser-consumed analytics, query, dashboard and file-read contracts |
-| Problems | `WyrdProblem`, emitted stable code union and safe catalog examples |
+| Rust root | Audience | Direction | First consumer |
+| --- | --- | --- | --- |
+| `Card` | Both | Output with existing Card specialization | Card and Verifier rendering, including referenced specs and relationships |
+| `CardSummary`, `RelatedCardsResponse` | Both | Output | Version and relationship presentation |
+| `VerificationExecutionState`, `VerificationDetails`, `InvocationPage` | Both | Output | Execution state, steps and progress |
+| `Publication`, `PublicationPage`, `FindingFeedbackPage` | Both | Output | Evidence, producer and feedback presentation |
+| `RunRecord`, `RunFile`, `RunArtifact`, `MetricPoint` | Both | Output | Run values, files, artifacts and metric rendering |
 
-Register actual Rust wire roots. Do not manufacture a name for an endpoint returning an empty response, a redirect, bytes or an existing shared envelope.
-
-For 004–011, introducing a new browser-facing typed read requires its Rust owner to register its request and response roots with the browser audience in the same change. Every reachable nested type follows automatically. Adding a field to an already registered type requires no further registration.
-
-No new Python root list, UI declaration, SDK export, runtime adapter or handwritten type assertion is permitted.
-
-Where a handler currently owns a public serialized contract outside `wyrd-spec`, relocate that exact contract to its narrow domain owner before registering it. Preserve its wire behavior. Do not expose private handler state, sessions, secrets or internal database rows through generation.
+Keep layout and plot calculations on local presentation inputs. No legacy package executor, analytics request inventory or handler-local type moves in 003B. For 004–011 register the exact additional request, query and response roots for each first browser read **and mutation** in its delivery task. This includes 004’s analytical and saved asset operations, 006’s registry, file and Run operations and 008’s access writes. Reuse existing shared registrations. Move only an actually consumed public handler-local wire type to its narrow `wyrd-spec` domain before registration. Keep internal rows, secrets and server state private. No parallel Python list, browser DTO hierarchy, Rust UI service or production adapter.
 
 ### 3. Emit the actual serialized representation
 
@@ -255,7 +274,7 @@ Preserve:
 
 Fail generation on missing roots, unresolved references, incompatible duplicate names and unsupported schema constructs. Do not silently substitute `any`, `unknown`, `Record<string, unknown>` or a generic response envelope for a known wire type.
 
-Use the same Rust-derived Card inventory and existing envelope logic for the browser. TASK-005 owns the approved declaration cutover. Regenerate both audiences there without maintaining an independent UI list of supported kinds.
+Derive the browser’s specialized Card inventory from the same Rust registrations and existing envelope logic. TASK-005 owns the approved declaration cutover. Regenerate both audiences there without maintaining an independent UI list of supported kinds.
 
 `SPA/generated/contracts.ts` exports named types directly. Browser modules import them using `import type`. The only runtime data exports are generated, browser-safe constants required by the application.
 
@@ -282,15 +301,13 @@ A network failure, cancellation or chunk-loading failure may carry a local prese
 
 ### 5. Keep tenant syntax aligned
 
-Expose the existing `TenantSlug` wire constraint and reserved values through the generator. Where those constraints are implemented entirely in Rust, factor their declarative inputs into the existing `TenantSlug` owner and emit those inputs alongside the browser projection.
+Generate route grammar from `SPEC/ids.rs::validate_tenant_slug` for `TenantSlug`. Factor shared declarative inputs there as needed. `SPA/lib/tenant.ts` alone validates and extracts route keys, 1–63 ASCII characters starting with lowercase alphanumeric, then lowercase alphanumeric, underscore or hyphen. Preserve short and underscore keys, reject malformed, encoded separator and cross-tenant targets, and keep pasted navigation on the current origin. Rust still verifies access.
 
-`SPA/lib/tenant.ts` is the sole browser predicate and extractor. It consumes the generated inputs. It cannot grant access or replace server verification.
-
-Exercise valid, malformed, reserved, encoded and cross-tenant inputs in both owners using matching observable examples. Preserve the target tenant on pasted URLs and never navigate to the pasted origin.
+Keep narrower creation guidance in onboarding. Only `SERVER/src/components/platform/provisioning.rs::RESERVED_SIGNUP_SLUGS` reserves names for self-service signup. Test public refusal for an unclaimed reserved name such as `admin` with the same unavailable response as a taken name. Provision it as an operator, then sign in and navigate there. Never filter it from discovery or routing.
 
 ### 6. Prove contract drift is visible
 
-Extend `mise.toml`’s `GENERATED` list with `spa/generated/contracts.ts`. Preserve the existing before/after digest comparison, theme generation tests and SDK checks.
+Extend `mise.toml`’s `GENERATED` list with the repository-relative browser output above and remove all deleted package outputs. Preserve the existing before/after digest comparison, theme generation tests and SDK checks.
 
 Generate both TypeScript outputs from the same transient bundle in one Python invocation. Keep code generation independent of the SDK native build and any running server.
 
@@ -307,7 +324,9 @@ At minimum prove:
 7. Every generated fallback example conforms to `WyrdProblem` and uses a real catalog code.
 8. A second regeneration produces no differences.
 
-Use the generator’s existing tests and strict TypeScript checks for these properties. Do not add runtime schema parsing to production requests solely to prove generated type compatibility.
+Add generator regression tests beside `scripts/gen_ts_types.py` and run them from `codegen:check` with strict TypeScript consumption tests in the owning UI and SDK lanes. Include a shared nested field defaulted on request and required on response (exercise `AlterTableRequest` and `BifrostTableDescription` through `FieldSpec`). Reject omitted required output while accepting omitted input, and distinguish null from omission. Check both audiences, SDK export parity, Card specialization, unresolved refs and conflicting names.
+
+Replace unconditional `TS_OUT.write_text` with byte comparison for both outputs. Verify a second run preserves bytes and mtimes and an existing required embed stays fresh. Change a reachable input and prove regeneration invalidates the old embed until rebuilt. Run `mise run docs:test` against the transient bundle. Preserve `docs/src/lib/diagrams/diagrams.test.ts` lookups of `VerificationExecutionStatus`, `OperatorDispatchStatus` and `VerificationVerdict` under `$defs`. Do not add runtime schema parsing to production requests solely to prove generated type compatibility.
 
 ## Exact deletion inventory and impact matrix
 
@@ -330,7 +349,8 @@ The following dispositions cover entire subtrees. Extract the explicitly retaine
 | `UI/app/components/onboarding.tsx` | Move to `SPA/components/onboarding.tsx`. |
 | `UI/app/lib/spa-recorder.ts` | Move to `UI/tests/support/recorder.ts`. Update the existing recorder tests. |
 | `UI/app/lib/board-test-support.ts` | Retain browser setup and human-login helpers under `tests/support/browser.ts`. Delete proxy startup, BFF startup and upstream SQL classification. |
-| `UI/app/lib/*-host.ts`, server-facing domain orchestration and route-data helpers | Delete. Later tasks implement domain reads through their typed Rust owners. |
+| `UI/app/lib/*-host.ts`, server-facing domain orchestration and route-data helpers | Before deletion, transfer filter, ordering, scope, cursor, partial-result and cancellation assertions to executable Rust owner tests and pure presentation tests. Record selectors and corresponding feature handoffs in the ledger. Retire only host mechanics. |
+| `UI/app/app.css` | Move to `spa/app.css`. Replace `~/app.css` in `spa/main.tsx` with the local import. Point Tailwind discovery at SPA routes, features, components and helpers only. Retain `../brand/theme.css` and verify both themes in the compiled application. |
 | Remaining `UI/app/**` | Delete after preserving reusable browser presentation, domain logic and behavioral tests at the owners above. |
 | `UI/react-router.config.ts` | Delete. |
 | `UI/scripts/emit-entry.mjs` | Delete. |
@@ -396,6 +416,12 @@ Keep `dist-spa/` as the single ignored output directory. Keep hashed asset filen
 
 A missing or incompatible system Node must have no effect on an installed `wyrd init` or server startup. Node-dependent SDK and development commands retain their own prerequisites.
 
+Use `CLI/src/server/install.rs::check_payload` on the authenticated staged executable after signature, digest and safe extraction checks, before rename or `activate`. Cover reuse of previously extracted versions too. Have the executable exercise `SpaAssets::embedded().router()` in-process through a bounded local verification mode without starting product services. Require successful HTML entry and resolve a referenced hashed script through that same router with successful JavaScript content type and nonempty bytes. Fail closed on 503, missing/replaced asset, HTML fallback, timeout or process failure. Keep ordinary server-only builds possible. No new network endpoint.
+
+In `server_install.rs` present a correctly signed, checksum-valid executable built without assets and a valid embedded control. Verify failure cleans staging, leaves `current` and the prior runnable version unchanged and cannot activate a cached incomplete version. In `pg_tests.rs` prove the previous installation still starts and serves the console. Run the same executable check from `scripts/build.sh bundle` and on the extracted final archive for every target in `.github/workflows/release.yml` before publication. Run it inside each actual release image before publication too. Archive listings and version output alone prove neither.
+
+For each clean `mise run dev:backend`, `mise run dev:both` and `mise run dev:full`, start without dist or cached embed. Build the SPA before compiling with `WYRD_REQUIRE_SPA=1`. Resolve one public origin from `WYRD_PUBLIC_URL` or the server default `http://localhost:8080` in mise and `scripts/postgres/dev-server.sh`. Use it for setup, callbacks, displayed links and review links. A loopback readiness probe may use the bind address. Open the displayed URL in Chromium, fetch its hashed asset, sign in, reload the selected workspace and log out. Repeat with a configured 127.0.0.1 origin and reject the other Origin. Preserve fixture startup and cleanup without waiting for a frontend port.
+
 ### Official images and deployment
 
 | Consumer | Required change |
@@ -411,6 +437,10 @@ A missing or incompatible system Node must have no effect on an installed `wyrd 
 | `crates/shared/wyrd-client/tests/integration/startup_image_journey.rs` | Retain real SDK write/read, replay and gRPC assertions. Remove NGINX-specific assumptions. |
 | `docker-compose.yml`, `deploy/**`, local cluster deployment and startup consumers | Preserve public service ports, distinct peer mTLS, storage and gateway configuration. Remove any remaining BFF listener, proxy-only environment, UI payload mount or bundled proxy health assumption. Verify manifests already using the correct public ports without unnecessary edits. |
 
+Define one optional `WYRD_STARTUP_IMAGE_ID` in `startup-common.sh` shared by dev, prod and identity, passed unchanged through all startup and container mise wrappers. When supplied, require a complete local immutable sha256 ID, verify by inspect and bypass all builds. Invalid or missing images fail without fallback. Only when unset build Debian via `scripts/build.sh image`. Track ownership and remove only lane-created tags and resources on all exits. Record image ID and revision, compare the running container’s image before and after restart and prove caller-owned images survive success and failure. Verify `scripts/server/test-kind-autoscale.sh` still consumes `scripts/build.sh image`.
+
+In `test-startup-identity.sh` run the existing TCP forwarding logic in a dedicated test-only Node helper image, separate from the product. Attach the app to the provider network. Share its network stack for loopback 8180 → keycloak:8080 and 5556 → dex:5556. Check both discovery issuers match the browser’s URLs before login. Stop the helper before app restart, recreate it against the restarted container, recheck readiness and issuers, then test persisted session, fresh login, refusal and logout at the same public origin. Clean up the helper even on failure. Never pull Node from the server image.
+
 Implement the document routing required by the deployment authority for `/platform`, `/platform/ui` and its registered page subtree without allowing platform APIs, authentication callbacks or protocol failures to fall through to HTML. TASK-008 owns the functional platform pages and their authenticated navigation.
 
 Keep `/auth/device` with its existing Rust owner. Remove assumptions that a tenant login form POST is handled by an SSR action. Exercise the real browser authentication API with the correct Origin and cookie behavior.
@@ -418,6 +448,21 @@ Keep `/auth/device` with its existing Rust owner. Remove assumptions that a tena
 003B proves the new bundle and both image definitions work. TASK-011 repeats the complete release matrix against the integrated candidate, including supported architectures, gateway deployment, certificate rotation and deployment continuity.
 
 ### Mise, CI and generated artifacts
+
+Pin these isolated path selections in `.github/scripts/tests/test-detect-changes.sh`. Trace `.github/scripts/select-ci.py` outputs through required jobs and `ci-complete` in `.github/workflows/lints-test.yml`. Combine selections for mixed changes and full gates. B and I are the [real Chromium lanes](../acceptance.md#command-key). UI checks alone exclude them.
+
+| Isolated change | Required selection and observation |
+| --- | --- |
+| SPA source, styles, brand, configuration or browser harness | `ui:check`, B and I, required embedded server build and server packaging for shipped inputs. Token changes also select drift checks. |
+| Only `spa/generated/contracts.ts` | `codegen:check`, UI, B, I and embedded packaging. A manually altered field fails drift before regeneration can hide it. |
+| Rust wire type, error catalog or schema registration | Owning Rust tests, codegen drift, docs diagrams, SDK checks, UI, B, I and embedded packaging |
+| Python lowering or generator tests | Generator tests and drift, SDK checks, docs diagrams, UI, B, I and embedded packaging |
+| Installer, init or bundle | CLI install suite, local development journey and actual bundle verification. Shared image inputs also select image lanes. |
+| Dockerfiles, entrypoint, startup or provider forwarding | Server packaging, applicable image builds, both startup modes and container identity using the exact IDs |
+| Independent TypeScript SDK/addon | Retain native build, N-API, type and journey prerequisites. No UI coupling from addon alone. |
+
+Run drift comparison against checkout before overwriting tracked output. Order generation before SPA build before required Rust builds with `WYRD_REQUIRE_SPA=1`, including browser, development, local, packaging and release jobs. In `SERVER/build.rs` and `SERVER/src/http/spa.rs` update watched paths, isolated fixtures, rebuild diagnostic and assertion to the sole package command `pnpm --dir crates/wyrd/wyrd-server/wyrd-ui run build`. Remove obsolete package freshness exceptions. Verify `docs/PRODUCT.md` and deployment authoring sources, preserve independent docs tooling and historical benchmark SQL fixtures.
+
 
 | Owner | Required change |
 | --- | --- |
@@ -435,6 +480,7 @@ Keep `/auth/device` with its existing Rust owner. Remove assumptions that a tena
 | `.github/scripts/tests/test-detect-changes.sh` | Replace deleted application-path fixtures. Cover SPA, generator, Rust contract, build script and image changes. Remove UI-only dependence on native addon changes. |
 | `.github/workflows/lints-test.yml` | Remove UI job assumptions about a built N-API addon and its cache. Retain the independent SDK and image jobs. |
 | `UI/brand/gen-theme.mjs` and tests | Stop emitting `packages/ui/src/lib/theme.css`. Preserve `brand/theme.css`, documentation token output and their drift checks. |
+| `UI/brand/gen-theme.test.mjs` | Remove package theme comparisons and the external export/catalog assertion reading `packages/ui/src/lib/{index.ts,catalog.json}`. Keep contrast, typography, both modes, scrollbar and native control styling, generated theme and `docs/src/styles/wyrd-tokens.css` checks. Reconcile `brand/components.json`, `brand/brand-skill.md` and `brand/DESIGN.md` with actual internal components and routes. |
 | `UI/.gitignore`, repository `.gitignore` | Retain `dist-spa`, dependency and tooling output exclusions. Remove obsolete application/package build entries. |
 | `docs/` | Preserve the independent documentation application, React Router dependencies and documentation build. Correct console deployment instructions and generated references through their authoring owners. |
 | `.agents/skills/wyrd-ui/references/wyrd-working-map.md` and related UI guidance | Point contributors at the single SPA, generated contracts, internal components and Rust browser harness. Remove instructions to extend deleted hosts. |
@@ -447,6 +493,14 @@ The existing browser suite mixes product behavior, stale product assumptions and
 
 A retained Rust HTTP or SDK test proves the server behavior it exercises. It cannot establish a browser outcome. Record displaced browser coverage as outstanding until its assigned SPA task passes.
 
+### Shared launcher
+
+Generalize `SERVER/tests/integration/identity_ui_e2e.rs::run_board_vitest` into the single crate-visible Vitest invocation owner. Replace every independent pnpm spawn in that file and `pg_experiment_ui_e2e.rs`. Domain fixtures keep seeds, provider lifecycle, journey data, orchestration and teardown. The launcher receives an explicit active suite, fixture environment, bound origin and optional name filter. Require successful embedded entry and its script at that origin, matching `WYRD_PUBLIC_URL`, before running `pnpm exec vitest run` in UI with `WYRD_UI_INTEGRATION=1` and the exact file under `tests/`.
+
+B selects the eight provider-independent Account cases and active Board transfers. I supplies Mailpit, Keycloak and Dex for the remaining two Account cases through the same Account fixture, plus onboarding and production auth, adding platform performance in 008 and Usage in 009. Experiment in 006 uses the same owner. Keep `WYRD_UI_BOARD_FILTER`, `WYRD_UI_FILTER` and `WYRD_UI_EXPERIMENT_FILTER` scoped to their families. Apply a supplied pattern to case names across that family, launch only matching files with `-t`, and run the full active set without a filter. Reject unknown suites, missing prerequisites, invalid or unmatched filters, zero tests, skipped-only runs, missing required cases and nonzero exits. Compare machine-readable per-case results to selection, record executed names and counts, and fail missing fixture branches instead of returning early. Prove failures with wrong name, skipped suite and absent provider controls.
+
+Use real Chromium for navigation, forms, rendered controls and session transitions. Direct HTTP supplements protocol, Origin, cookie, callback and refusal proof. Route login start, callback and subsequent reads deliberately across two real Rust replicas behind one stable test-only origin, recording which replica handled each. Preserve negative retired OAuth client checks in `identity_e2e.rs`.
+
 ### Rust integration fixtures
 
 | Current fixture | Disposition |
@@ -455,10 +509,10 @@ A retained Rust HTTP or SDK test proves the server behavior it exercises. It can
 | `identity_ui_e2e.rs::production_ui_bff_journey` | Replace with `production_ui_journey`. Preserve real provider configuration, two Rust replicas, shared identity state, callback continuity, refusal, expiry and logout. Remove `Bff`, `start_bff`, BFF URL arrays, Node server invocation and BFF-only TLS forwarding. |
 | `identity_ui_e2e.rs::bff_preserves_trusted_sources` | Replace the BFF hop assertion with direct Rust trusted/untrusted ingress and spoofed-header cases using the existing transport fixtures. |
 | `identity_ui_e2e.rs::onboarding_ui_journey` | Keep signup, discovery, invitations, reset, recovery, contact and provider cases. Use the embedded SPA and actual browser auth endpoints. |
-| `identity_ui_e2e.rs::usage_ui_journey` | Remove the BFF invocation and browser API-key bootstrap. Preserve accounting seed and refusal/outage behavior through the existing Rust usage owners. Restore Chromium execution in 009 using a human with the required grant. |
+| `identity_ui_e2e.rs::usage_ui_journey` | Keep the Rust selector executable as a direct report journey in 003B. Remove the BFF invocation and browser API-key bootstrap. Preserve accounting seed and refusal/outage behavior through the existing Rust usage owners. Restore Chromium execution in 009 using a human with the required grant. |
 | `identity_ui_e2e.rs::production_ui_nginx_journey` | Replace with `production_ui_container_journey` at the Rust public origin. Preserve real Keycloak, restart, cookie continuity, refusals and logout. |
 | `identity_ui_e2e.rs` board, pull-request and account seed helpers | Keep reusable real-server seeds needed by active tests. Move domain-only seeds to their existing Rust fixture owners when retained there. Do not retain unused BFF fixture structures. |
-| `pg_experiment_ui_e2e.rs::experiment_ui_journey` | Remove the obsolete Vitest invocation and distinct free-port BFF origin. Retain the SDK-created Experiment and Run fixture through executable Rust reads and authorization assertions. Restore the Chromium invocation in 006 using the bound Rust origin and `tests/experiment.integration.test.ts`. |
+| `pg_experiment_ui_e2e.rs::experiment_ui_journey` | Remove the obsolete Vitest invocation and distinct free-port BFF origin. Keep the same Rust selector active in 003B and retain the SDK-created Experiment and Run fixture through executable Rust reads and authorization assertions. Restore the Chromium invocation in 006 using the bound Rust origin and `tests/experiment.integration.test.ts`. |
 
 A browser test requiring provider routing across replicas may use a test-only transport fixture for a stable public origin. It must forward real Rust requests without rendering pages, interpreting session state or executing production application logic.
 
@@ -466,46 +520,38 @@ A browser test requiring provider routing across replicas may use a test-only tr
 
 | Existing file | Run in 003B | Retained or restored later |
 | --- | --- | --- |
-| `app/lib/account.integration.test.ts` | Move to `tests/account.integration.test.ts`. Preserve all five existing cases, including shell geometry, exact cold reads, key lifecycle, entry/dirty state and cross-tab isolation. | 004 adds populated Recent and linked investigation behavior. |
+| `app/lib/account.integration.test.ts` | Move to `tests/account.integration.test.ts`. Preserve all ten current cases across B and I, including shell geometry, exact cold reads, key lifecycle, entry/dirty state and cross-tab isolation. | 004 adds populated Recent and linked investigation behavior. |
 | `app/lib/board.integration.test.ts` | Preserve direct Rust deep-link login, Account switching, sign-out isolation, Account key paging and applicable human-authentication assertions. | 004 restores investigation, Home, Observe, dashboards, query and linked execution cases. 006 restores Card-dependent cases. 007 restores review cases. 008 restores authorization and Gateway pages. |
 | `app/lib/experiment.integration.test.ts` | Preserve Run, file, tenant and authorization behavior through the real SDK and `pg_experiment_tracking.rs`. | 006 restores the four Chromium scenarios covering tabs/comparison, file isolation and downloads, bounded loading and unauthorized/second-tenant access. |
 | `app/lib/server/auth/onboarding.integration.test.ts` | Move human entry cases to `tests/onboarding.integration.test.ts`. Keep supported signup, discovery, email proof, password reset, contact verification, invitation acceptance, social proof and challenge behavior. | 008 restores platform administration and invitation creation through administrator pages. Use existing authenticated setup for invitation acceptance now. |
 | `app/lib/server/auth/production-auth.integration.test.ts` | Move human SSO, advertised methods, required SSO, cross-replica continuity and Account entry to `tests/production-auth.integration.test.ts`. | 008 restores provider replacement, tenant administrator configuration and enforced company SSO settings pages. |
-| `app/lib/server/production-host.integration.test.ts` | Retire the merged SSR host assertion. Preserve direct document, session, API and failure behavior in Rust host and browser tests. | 004 restores query interaction. 006 restores file preview/download and Card navigation. 008 restores administration-dependent behavior. |
+| `app/lib/server/production-host.integration.test.ts` | Retire the merged SSR host assertion. Preserve direct document, session, API and failure behavior in Rust host and browser tests. | 004 restores query interaction. 006 restores file preview/download and Card navigation. |
 | `app/lib/server/usage.integration.test.ts` | Preserve exact usage, denial and outage semantics in Rust accounting and tenant-policy tests. | 009 restores month selection, export, denial and unavailable states in `tests/usage.integration.test.ts`. 010 extends the same suite for hosted lifecycle. |
 | `app/lib/platform-performance.integration.test.ts` | Preserve existing platform authorization and telemetry behavior at the Rust owners. | 008 restores configured and unconfigured telemetry journeys, replica selection, Back and changed-range reads. |
-| `app/lib/spike.integration.test.ts` | Preserve the pure time-bound predicate assertion at its actual Rust or browser owner. Preserve supported approval, publication and cursor behavior through the existing HTTP tests. | 004 restores cursor and investigation behavior. 007 restores completed pull-request feedback. Retire assertions invalidated by the approved declaration cutover. |
+| `app/lib/spike.integration.test.ts` | Preserve the pure time-bound predicate assertion at its actual Rust or browser owner. Preserve supported approval, publication and cursor behavior through the existing HTTP tests. | 004 restores invocation cursors, approval, publication and analytical plans. 007 restores latest and pinned membership cursors and completed pull-request feedback. Use supported declarations for these outcomes after 005. |
 | `packages/ui/src/lib/mcp.integration.test.ts` | Retire interactive MCP App executor parity assertions. Keep existing headless MCP and SDK reads, authorized and refused. | 011 confirms absence of the interactive App and continued headless discovery and execution. |
 
 ### Board outcome ownership
 
-Move the following observable outcomes into the acceptance ledger before deleting the original board file.
-
-| Owner | Outcomes |
-| --- | --- |
-| 003B | Rust login deep link, human authentication, browser-key refusal, Account-only workspace switching, personal key paging without unrelated totals, session selection, logout and empty Recent |
-| 004 | Populated workspace isolation, late replies, execution detail, approved cancellation, board support, filters, exact WHERE result sets, cursor reset, Live arrivals, trace selection, correlated logs, graph topology, scoped service display, Home partial results and retry, executed queries, dashboards, layout editing and responsive behavior |
-| 006 | Linked Card version identity, service relationships, registered files and Experiment navigation |
-| 007 | Exact Verifier version, review generation, selected pull request, review report and history reuse |
-| 008 | Changed grants, platform entry, Gateway sibling panels, model paging and frozen usage windows |
+The [assertion ledger](../acceptance.md#browser-assertion-transfer) assigns all 32 Board cases and every other integration case, including mixed outcomes. Reconcile against the actual passed 003 tree before deleting any source. Preserve the current Account fixture’s real 55-row continuation and separately exercise 51 active personal credentials across the 50-row boundary. Capture exact ordered IDs and names independently, follow the real returned cursor to the last key and return to newest. Require one initial workspace enumeration, none on paging and zero unrelated administration counts. Synthetic cursors, empty second pages or checking row counts alone fail.
 
 Retire only implementation-specific observations such as React Router `.data` requests, SSR loader counts, BFF upstream SQL snapshots, Node process ownership, server action redirect mechanics and application-package imports.
 
 Replace obsolete behavior with the approved behavior. In particular, Recent is empty after identity replacement, browser API keys cannot establish a session, and analytical work is measured through typed operations and actual server submissions.
 
-Before retiring a product assertion, identify the existing executable lower-tier equivalent or add the missing assertion to the established Rust owner. Record its exact test selector and the future browser task. Do not leave ignored copies, skipped suites, empty tests or commands that succeed with zero selected tests.
+Before displacing a supported server assertion, identify the existing executable lower-tier equivalent or add the missing assertion to the established Rust owner. Record its exact test selector and the future browser task. Do not leave ignored copies, skipped suites, empty tests or commands that succeed with zero selected tests.
 
 ## Implementation path
 
 1. **Record the coverage transfer.**
 
-   Reconcile the duplication audit with the current working tree. Inventory the remaining SSR consumers and record every displaced product assertion in `acceptance.md` with its current Rust proof, future browser owner and expected observable result.
+   Reconcile the duplication audit with the current working tree. Inventory the remaining SSR consumers and reconcile every displaced product assertion in `acceptance.md` with its current Rust proof, future browser owner and expected observable result.
 
    Establish the required Rust HTTP/SDK coverage before removing its only browser implementation. Preserve current uncommitted consolidation work where it establishes the designated owner.
 
 2. **Generate the browser contract surface.**
 
-   Extend `gen_schemas.rs`, `gen_ts_types.py` and the two codegen tasks. Add browser session, account, entry, problem and existing domain roots. Regenerate and consume the new module from the existing SPA.
+   Extend `gen_schemas.rs`, `gen_ts_types.py` and the two codegen tasks. Add only the enumerated SPA roots. Regenerate and consume the new module from the existing SPA.
 
    Remove handwritten DTOs, structural SDK comparisons, independent code inventories and copied fallback JSON. Demonstrate the `BrowserCredential` mismatch is rejected.
 
@@ -553,7 +599,7 @@ Before retiring a product assertion, identify the existing executable lower-tier
 
 Use the generator’s existing deterministic lowering and error handling. The browser generation path must reject incomplete registrations and unsupported shapes.
 
-A browser-facing typed operation is incomplete until its request and response have generated consumers. Review the Rust route signature, schema registration and consuming query options together.
+Each actual typed request or response of a browser operation must have a generated consumer. Review the Rust route signature, schema registration and consuming query options together.
 
 ### 2. Browser dependency boundary
 
@@ -571,7 +617,7 @@ Fail when:
 - A browser source introduces a `WYRD_*` error-code literal absent from the generated Rust catalog.
 - A generated file imports application code, SDK runtime code or Node APIs.
 
-Use strict TypeScript and the generated types at the HTTP boundary. Fail direct browser request/response DTO declarations and inline response assertions at the shared fetch boundary. Allow local form state, rendering models, query keys, test fixtures and presentation-only types.
+Use strict TypeScript and the generated types at the HTTP boundary. Trace resolved types through aliases to generated declarations at operation boundaries. Reject renamed or inline wire DTOs, unrestricted generic results, feature response casts, independent JSON fetch/decoding outside `http.ts` and fabricated problems. Exercise each violation with a failing control. Allow local form state, rendering models, query keys, test fixtures and presentation-only types.
 
 Do not attempt to detect arbitrary semantic duplication through source-text similarity. Use the checks for enforceable ownership and review for behavioral duplication.
 
@@ -693,8 +739,9 @@ Run from the repository root. These commands describe the completed 003B candida
 ### Code generation and UI
 
 ```bash
-mise run codegen:regen
 mise run codegen:check
+mise run codegen:regen
+mise run docs:test
 mise run ui:check
 mise run ui:build:spa
 
@@ -743,6 +790,8 @@ WYRD_REQUIRE_SPA=1 cargo nextest run --locked \
 '
 ```
 
+In the same migrated integration lifecycle, run the direct server transfers with `WYRD_REQUIRE_SPA=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=identity_ui_e2e::usage_ui_journey) | test(=pg_experiment_ui_e2e::experiment_ui_journey)"` before their browser phases return in 009 and 006 respectively. Use authenticated fixture setup without requiring UI-specific inputs for these direct runs.
+
 Run the exact nextest selectors for changed authentication, cookie extraction, installer and replacement HTTP/SDK cases. Record actual selected counts. Require a nonempty selection for every claimed proof.
 
 ### Browser, installation and distribution
@@ -763,12 +812,12 @@ mise exec -- bash -n scripts/server/test-startup-prod.sh
 mise exec -- bash -n scripts/server/test-startup-identity.sh
 
 mise exec -- scripts/build.sh bundle
-mise run test:server:startup
-mise run test:identity:ui:container
+WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:server:startup
+WYRD_STARTUP_IMAGE_ID="$image_id" mise run test:identity:ui:container
 mise exec -- git diff --check
 ```
 
-Run distribution checks on the appropriate Linux build hosts. Supply each built image ID to the startup and identity checks through the updated selector. A Debian rebuild cannot establish evidence for a Rocky image.
+Set `image_id` to each actual supported build result for the last two image commands. Run distribution checks on the appropriate Linux build hosts. Supply each built image ID to the startup and identity checks through the updated selector. A Debian rebuild cannot establish evidence for a Rocky image.
 
 Record the actual archive contents, executable version, image IDs, active browser cases and startup results. Preserve independent SDK and headless MCP verification for affected boundaries.
 
@@ -792,156 +841,6 @@ Record the actual archive contents, executable version, image IDs, active browse
 
 No benchmark is requested. Preserve the current source-based wait audit. This task authorizes no new PostgreSQL, Scribe, object-storage or Vault wait.
 
-## Required packet amendments
-
-**SPEC_REVISION_REQUIRED before execution.** RT-1 and RT-2 already authorize the final architecture and removal. Revision 4 explicitly approves eleven sequential tasks and the current 003 handoff retains the old application for subsequent browser cases. Inserting a twelfth checkpoint and changing the timing of removal requires an explicit maintainer amendment to the delivery agreement.
-
-The following amendments preserve product requirements, the six outcomes, all approved studies, analytical budgets and release obligations. They change sequencing and evidence ownership only.
-
-Keep this proposal against revision 4 until the amendment is approved. Apply the approved revision number consistently to active task metadata when the amendment is recorded.
-
-### `spec.md`
-
-Replace the first two sentences of the approval paragraph with:
-
-> The maintainer approved twelve sequential implementation tasks, numbered 001–003, 003B and 004–011. TASK-003B removes the unshipped React Router application, Node BFF, published UI package and production proxy before analytical page implementation begins. Product requirements, evidence and limits remain unchanged.
-
-In **How to apply this contract**, replace:
-
-> Implement eleven tasks in order.
-
-with:
-
-> Implement Tasks 001–003, 003B and 004–011 in order. TASK-003B establishes the single Rust-hosted SPA and generated browser contracts. Preserve existing server behavior and assign displaced browser assertions to the first task delivering the corresponding SPA page. Every assigned browser assertion must pass before integrated change review.
-
-Keep RT-1 through RT-7 unchanged.
-
-### `design/delivery-sequence.md`
-
-Replace both references to eleven sequential assignments with twelve. Insert after 003:
-
-| Task | Outcome | Acceptance |
-| --- | --- | --- |
-| 003B | [Give the console one application, one contract projection and one production host](../tasks/TASK-003B-single-console.md) | AC-1 foundation, RT-1/2 distribution cleanup and shared proof |
-
-Add:
-
-> 003B deletes the former application and production runtime. Subsequent tasks build missing pages in the existing TanStack SPA. Historical UI sources identify prior behavior only. Every task consumes the generated browser contracts, shared Query lifecycle and Rust-hosted Chromium harness.
-
-Preserve the existing 78-study assignment. Introduce no new visual study.
-
-### `acceptance.md`
-
-Retain the historical approval and execution evidence for 001–003. Add a separate handoff after the existing 003 boundary:
-
-> TASK-003B is the required predecessor of 004. Start only after 003 has passed independent review and the amended sequence is approved. Remove React Router, SSR, the Node BFF, bundled NGINX, the external UI package and interactive MCP App. Run the currently available browser journeys against the embedded application. Record every displaced browser assertion with its executable server proof and first required SPA task. Do not count server proof as browser coverage. Require independent PASS before 004.
-
-Replace the **002–004** coverage bullet with:
-
-> 002–003B retain authentication, grants, session isolation, shell, Account and installed-host coverage. 003B removes the former host. 004 adds populated investigation, Home and analytical identity transitions through the existing Rust browser harness.
-
-Replace the command-key description for B and I with:
-
-> B runs `mise run test:board:ui` against the embedded SPA and a bound Wyrd server. I runs `mise run test:identity:ui` against the embedded application and real identity fixtures. Neither command builds or starts a Node application server. Browser selections expand as their assigned pages become available.
-
-Replace the current browser conversion table with the **Browser journey disposition** and **Board outcome ownership** tables from 003B, retaining prior line numbers only as historical references to the pre-deletion revision.
-
-Add columns for the exact retained Rust selector, owning SPA task and completed browser proof. A missing required proof remains open.
-
-Replace the 006 Experiment invocation’s application path with `tests/experiment.integration.test.ts`. Keep `pg_experiment_ui_e2e::experiment_ui_journey` as the 006 Rust entry point when restored.
-
-Add to **Proof applied to each task entry**:
-
-> Every browser-facing Rust request and response is registered with the shared generator and consumed through `spa/generated/contracts.ts`. Every feature uses the shared session, Query policy, problem handling, primitives and Chromium helpers. Review rejects duplicated owners and removed-host dependencies. Final integrated review requires all transferred browser outcomes to have passed on the candidate.
-
-### `tasks/TASK-003-spa-shell.md`
-
-Preserve the reviewed implementation evidence and historical instructions. Add the following handoff after **Completion**:
-
-> TASK-003B supersedes the temporary requirement to retain the React Router build and its mixed browser harness. The passed SPA, human Account journey and Rust host are the inputs to 003B. No later task may depend on the former host.
-
-### `tasks/TASK-004-investigation.md`
-
-Change:
-
-```yaml
-depends_on: [TASK-003B]
-```
-
-Replace references to the 003 application, legacy board classifier and `app/lib/{verify,observe}-host.ts` with:
-
-> Begin with 003B’s embedded SPA, generated browser contracts, session-owned QueryClient, `tests/support/browser.ts` and `tests/support/recorder.ts`. Add typed Rust read roots to the shared generator. Implement Verify, execution, Observe, Trace, Home, Query and dashboard behavior under `spa/features/`. Restore the assigned board outcomes in `tests/board.integration.test.ts` using seeded direct executions and independent expected identities. Measure actual typed requests, SQL statements and Oracle submissions. No browser-side SQL for built-in widgets, host loaders or upstream proxy classification.
-
-Replace historical `packages/ui/src/lib/{observe,execution,schemas}.ts` references with the retained presentation owners under `spa/features/` and actual Rust analytical owners.
-
-Preserve every approved investigation budget, negative case, cancellation check and virtualization requirement.
-
-### `tasks/TASK-005-declaration-cutover.md`
-
-Add:
-
-> Regenerate both selected TypeScript audiences from the changed Rust declarations. Update existing SPA consumers through the generated projection. Remove retired Card, binding and delivery variants from the authoritative generator selection and wire owners. Do not maintain a separate UI inventory or edit generated declarations.
-
-Preserve the existing cutover, historical access and persisted-state obligations.
-
-### `tasks/TASK-006-registry-experiments.md`
-
-Replace `app/lib/{cards,service}-host.ts`, `tenant-cards*` and `app/lib/experiment-host.ts` with:
-
-> Use `spa/features/{cards,service,experiments}/`, generated contracts and shared domain Query options. Restore all four Experiment Chromium scenarios in `tests/experiment.integration.test.ts` through `pg_experiment_ui_e2e::experiment_ui_journey` at the bound Rust origin. Reuse the preserved SDK seeds and shared browser support.
-
-Preserve the existing Card, Run, file, authorization and read-budget assertions.
-
-### `tasks/TASK-007-verification-workflows.md`
-
-Replace `app/routes/tenant-repositor*` and the old mixed board-harness instruction with:
-
-> Implement repository, review and delivery presentation under `spa/features/{repositories,review,delivery}/`. Extend `tests/board.integration.test.ts` through the existing Rust harness. Restore execution-to-Verifier, selected generation, report, pull request and history-reuse outcomes using actual identities and the 004 return path.
-
-Preserve the GitHub mock, extraction, delivery, readiness and exact-version requirements.
-
-### `tasks/TASK-008-administration-gateway.md`
-
-Replace `app/lib/access.ts`, `tenant-settings-roles*` and `app/lib/gateway.ts` with:
-
-> Consume the authorized Rust catalog under `spa/features/access/`. Implement membership, Gateway and platform presentation under `spa/features/{members,gateway,platform}/`. Keep Gateway usage queries in the assigned Rust service owners. Restore administrator invitation creation, provider configuration, changed grants, platform entry and isolation, configured and unconfigured performance, and Gateway browser outcomes through the shared harness.
-
-Keep the existing administration, authorization, Gateway and deployment-performance budgets.
-
-### `tasks/TASK-009-usage-capacity.md`
-
-Add:
-
-> Implement usage and capacity presentation under `spa/features/{usage,capacity}/`. Restore `tests/usage.integration.test.ts` against the Rust server using a human session with explicit usage access. Preserve exact month selection, export, denial and unavailable-state behavior. Reuse the accounting fixtures preserved by 003B.
-
-Keep the current storage, replay, outage, pricing and measured-zero requirements.
-
-### `tasks/TASK-010-hosted-lifecycle.md`
-
-Replace `tenant-settings-usage.tsx` and the former usage test path with:
-
-> Extend `spa/features/usage/` and `tests/usage.integration.test.ts` through 009’s existing options, presentation and human administrator journey. Add the hosted-operation contracts to the shared Rust generator. Browser history reconciles server state through the existing session-owned QueryClient.
-
-Keep the hosted provider, reservation, idempotency and recovery requirements unchanged.
-
-### `tasks/TASK-011-onboarding-release.md`
-
-Replace the opening ownership sentence with:
-
-> This task owns developer onboarding, integrated product journeys and final distribution verification. TASK-003B owns removal of the previous application and production runtime.
-
-Replace acceptance section 2 with:
-
-> **2. Verify the single distribution (RT-1/2)**
->
-> Inventory live navigation from every rail entry, shared link and callback. Compare anonymous, authenticated and denied deep links. Inspect the application manifest, browser dependency graph, generated contracts, compiled SPA, signed bundle, MCP resources and official images. Confirm the absence of React Router, runtime SSR, a Node application server, bundled NGINX, the interactive MCP App, external UI package exports and executors. Verify internal rendering, headless MCP discovery and both retained operations. Confirm every browser outcome transferred by 003B has passed through its assigned SPA journey.
-
-Replace the removal instructions in acceptance section 3 with:
-
-> Use the single-process packaging and image selectors delivered by 003B. Test each actual immutable release image on its supported platform. Exercise direct and gateway deployment, authenticated encrypted upstreams, native certificate rotation, browser cookies, provider continuity, spoofed headers, streaming disconnect, restart and shutdown. Confirm no release step restores a separate frontend payload, listener or runtime.
-
-Keep the quickstart matrix, all four connected journeys, old-tab behavior, compatibility proof, final image matrix and integrated change review.
-
 ## Completion
 
 A clean installation serves the interactive console from `wyrd-server` alone. The official image definitions contain the same application and no Node or bundled NGINX runtime. The browser consumes generated Rust contracts, uses one session and Query lifecycle, and exercises real human journeys through one Chromium harness.
@@ -949,5 +848,3 @@ A clean installation serves the interactive console from `wyrd-server` alone. Th
 All eighteen audit findings have a named owner and observable disposition. The retired application has no remaining build, runtime, test or downstream task dependency. Every displaced browser outcome has an assigned delivery task and preserved server proof where applicable.
 
 Hand 004 the actual application, generated contracts, internal primitives, real-server fixtures, request recorder and coverage ledger. Require independent task review before investigation work begins.
-
-**Planning status — SPEC_REVISION_REQUIRED.** The proposed task preserves revision 4’s product contract and advances its runtime removal. The sequencing and coverage amendments above require maintainer approval. No repository files were modified and no implementation or verification commands were executed.

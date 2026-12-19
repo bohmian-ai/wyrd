@@ -1,6 +1,6 @@
 # Console rebuild delivery sequence
 
-The [finalized design](notes.md#rebuild-handoff) defines six product outcomes. Revision 4 delivers them through eleven sequential assignments. Each task consumes the reviewed result of its predecessor. The order governs development only. Concurrent reads, cancellation and race tests remain mandatory.
+The [finalized design](notes.md#rebuild-handoff) defines six product outcomes. Revision 5 delivers them through twelve sequential assignments. Each task consumes the reviewed result of its predecessor. The order governs development only. Concurrent reads, cancellation and race tests remain mandatory.
 
 ## Spec-driven delivery and test-driven tasks
 
@@ -8,7 +8,7 @@ Follow [SDD](../../../spec-driven-development.md) and the
 [task handoff](../acceptance.md#before-starting-a-task). Each task owns
 its scenarios from the first focused test through independent review of
 the complete result. Use existing capabilities or the named predecessor
-output. Keep each task intact and run the eleven tasks sequentially.
+output. Keep each task intact and run the twelve tasks sequentially.
 
 Include [AC-P and AC-I](../spec.md#evidence) with the initial tests.
 Pin the inherited per-owner costs before recomposition. Use positive controls
@@ -29,6 +29,7 @@ Read down the table. Each link names one complete assignment. Its completion sec
 | 001 | [Connect to one Rust server](../tasks/TASK-001-transport-host.md) | AC-1 |
 | 002 | [Sign in, recover access and enforce explicit grants](../tasks/TASK-002-identity-authorization.md) | AC-1, AC-5 |
 | 003 | [Enter the TanStack console and manage your account](../tasks/TASK-003-spa-shell.md) | AC-1 |
+| 003B | [Cut over to the embedded SPA and generated contracts](../tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md) | AC-1 foundation, RT-1/2 distribution removal and assertion transfer |
 | 004 | [Investigate a recorded result without losing context](../tasks/TASK-004-investigation.md) | AC-2 |
 | 005 | [Register supported Cards and dispatch from their bindings](../tasks/TASK-005-declaration-cutover.md) | AC-3, AC-4, AC-5 |
 | 006 | [Inspect exact Card versions and compare Runs](../tasks/TASK-006-registry-experiments.md) | AC-3 |
@@ -38,7 +39,11 @@ Read down the table. Each link names one complete assignment. Its completion sec
 | 010 | [Manage simulated subscriptions and workspace recovery](../tasks/TASK-010-hosted-lifecycle.md) | AC-6 |
 | 011 | [Run the guides and release the Rust-hosted console](../tasks/TASK-011-onboarding-release.md) | AC-1–6 integrated |
 
-Transport is verified through existing callers before browser boot. Account exercises the shell before Verify. The declaration change includes its grant encodings and delivery snapshots. Registry consumes that model before review uses it. Administration provides measured sources before Usage composes Overview. Policy and cleanup precede hosted simulation. Release removes remaining distribution artifacts after checking all routes.
+Transport is verified through existing callers before browser boot. Account exercises the shell before Verify. The declaration change includes its grant encodings and delivery snapshots. Registry consumes that model before review uses it. Administration provides measured sources before Usage composes Overview. Policy and cleanup precede hosted simulation. 011 verifies the integrated distribution across all release targets.
+
+003B follows independent 003 PASS immediately and supersedes temporary host retention. It owns removal, adds no study and hands 004 the Rust-served SPA, generated wire contracts, shared Query lifecycle and Chromium harness. Require independent 003B PASS before 004. No intermediate release. Use the [assertion ledger](../acceptance.md#browser-assertion-transfer) for each task’s first available browser proof.
+
+Throughout the incorporated designs, earlier task counts, deleted UI source links, loader diagrams and host commands describe the historical baseline only. Resolve historical files against the ledger revision. Use the [003B owner map](../tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md#canonical-single-owner-map) and current tasks for implementation. Product decisions, study assignments, read contracts and limits still apply.
 
 ## Integration responsibilities
 
@@ -51,7 +56,7 @@ Transport is verified through existing callers before browser boot. Account exer
 
 ## Integration rule
 
-Build each Rust read before switching its consumer. Move the corresponding SQL evidence into Rust and remove the old client SQL together. Keep one owner for each shared registration point. Integrate small verifiable changes frequently within an assignment, following [DORA’s small-batch guidance](https://dora.dev/capabilities/working-in-small-batches/). No compatibility layer or separately released transition is needed.
+003B preserves SQL correctness evidence with executable server checks before deleting client SQL. Each later task builds its typed Rust read before attaching the corresponding SPA consumer and measures the actual plan there. Keep one owner for each shared registration point. Integrate small verifiable changes frequently within an assignment, following [DORA’s small-batch guidance](https://dora.dev/capabilities/working-in-small-batches/). No compatibility layer or separately released transition is needed.
 
 ## Study coverage
 

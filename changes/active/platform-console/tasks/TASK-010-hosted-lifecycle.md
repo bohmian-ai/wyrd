@@ -3,7 +3,7 @@ id: TASK-010
 kind: implementation
 status: proposed
 spec: SPEC-platform-console
-spec_revision: 4
+spec_revision: 5
 requirements: [BILL-2, BILL-3, BILL-4, BILL-5, ADM-3, STORE-1, STORE-2, VIS-1, AC-6, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-009]
 ---
@@ -16,13 +16,15 @@ Follow the [task handoff](../acceptance.md#before-starting-a-task) and
 [approved requirements](../spec.md). Use the [study assignments](../design/delivery-sequence.md#study-coverage)
 and [command key](../acceptance.md#command-key). Record proof in each journey.
 
+Extend 009’s `spa/features/usage/` and `tests/usage.integration.test.ts` through the same human administrator journey. Register hosted reads and mutations in the shared Rust generator. Invalidate through 009’s option factories and reconcile history from the session-owned QueryClient.
+
 ## Acceptance in delivery order
 
 ### 1. Confirm one provider operation across restart (BILL-3, STORE-1)
 
 Reuse `wyrd-testing/src/{github.rs,bin/dev_github.rs}` as the lifecycle pattern for one test-only authenticated loopback simulator. Observe start, isolated state, request log, shutdown and repeat. Assert no contact during ingest, query, execution, Gateway or storage admission. Prove normal `mise run test:wyrd` discovers hosted and metering cases without UI or opt-in.
 
-Deliver the generic provider boundary, durable operation record and simulator together. Wire ordinary integration discovery and default dev:full startup here. Drive the first transition by authenticated server calls through `components/tenant_policy/routes.rs` and the new subscription behavior beside the existing policy owner. Keep typed contracts in `crates/wyrd-spec`, local terms and idempotency in `wyrd-sql` under STORE-1 and remote effects outside transactions. Extend `platform_admin_e2e/tenant_policy.rs`, `tenant-settings-usage.tsx` and `usage.integration.test.ts` for the real admin path. Reserve exactly one pending operation before external I/O. Persist request identity, expected revision, pinned prices, pending uniqueness and confirmation version. Release transaction, use only approved redirect, then apply authenticated confirmation and local terms atomically. Race two admins, wrong tenant, tampered browser return, stale session, reordered delivery, provider outage and interruption between confirmation and commit. Restart, replay and inspect persisted changes and simulator requests for exactly one application. Browser history only reconciles. Keep hosted portal financial details external.
+Deliver the generic provider boundary, durable operation record and simulator together. Wire ordinary integration discovery and default dev:full startup here. Drive the first transition by authenticated server calls through `components/tenant_policy/routes.rs` and the new subscription behavior beside the existing policy owner. Keep typed contracts in `crates/wyrd-spec`, local terms and idempotency in `wyrd-sql` under STORE-1 and remote effects outside transactions. Extend `platform_admin_e2e/tenant_policy.rs`, `spa/features/usage/` and `tests/usage.integration.test.ts` for the real admin path. Reserve exactly one pending operation before external I/O. Persist request identity, expected revision, pinned prices, pending uniqueness and confirmation version. Release transaction, use only approved redirect, then apply authenticated confirmation and local terms atomically. Race two admins, wrong tenant, tampered browser return, stale session, reordered delivery, provider outage and interruption between confirmation and commit. Restart, replay and inspect persisted changes and simulator requests for exactly one application. Browser history only reconciles. Keep hosted portal financial details external.
 
 ### 2. Compare, quote and change plans (BILL-3)
 

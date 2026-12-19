@@ -1,11 +1,10 @@
-# Console task handoff · revision 4
+# Console task handoff · revision 5
 
 ## Before starting a task
 
-Follow the [eleven assignments in order](design/delivery-sequence.md#execution-target-after-approval).
+Follow the [twelve assignments in order](design/delivery-sequence.md#execution-target-after-approval).
 The maintainer approved Tasks 001–003 on 2026-12-18 for sequential
-implementation against spec revision 4. Their status remains `ready` until
-each task starts. Tasks 004–011 remain proposed. Use the
+implementation against spec revision 4. Their original instructions and evidence remain historical. TASK-003B is ready under revision 5, contingent on independent 003 PASS. Tasks 004–011 remain proposed. Use the
 [repository workflow](../../spec-driven-development.md#implementation-and-verification).
 
 1. Check the task against the spec, design and actual predecessor output.
@@ -39,9 +38,11 @@ the task. No separate test approval or parallel task starts.
 
 For `FIX_REQUIRED`, implement the review's bounded correction and recheck
 closure before advancing. On `BLOCKED` or `SPEC_REVISION_REQUIRED`, return
-the exact unresolved dependency or decision. Stop after 003 passes and
-report each candidate, verdict, evidence and remaining limitations. Leave
-004 and integrated change review for their assigned stages.
+the exact unresolved dependency or decision. Report 003’s candidate, verdict and limitations at the end of the original batch.
+
+### Revision 5 cutover
+
+Immediately after independent 003 PASS, [003B](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md) supersedes 003’s temporary host retention. Use the passed SPA, Account journey and Rust host. Remove React Router, runtime SSR, Node BFF, bundled NGINX, external UI package and interactive MCP App together. Preserve server proof before deletion and run every available browser journey against the embedded application. Require independent 003B PASS before 004. No intermediate release. Earlier source links and browser filters in historical results and incorporated designs identify prior behavior only. Use the active [owner map](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md#canonical-single-owner-map) and ledger for implementation.
 
 ### Focused checks for the first three tasks
 
@@ -61,7 +62,7 @@ mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:mig
 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && WYRD_UI_BOARD_FILTER="^Workspace shell keeps" cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-fail-fast -E "test(=pg_router_smoke::console_deep_link) | test(=identity_ui_e2e::board_ui_journey)"'
 ```
 
-Keep the populated `Rust deep link` Verify case in the board file for 004.
+003B preserves interactive deep-link login. 004 restores populated Verify entry.
 The Rust fixture seeds existing records through public APIs. No Verify or
 Home page is needed to complete the Account journey.
 
@@ -93,9 +94,7 @@ gaps during implementation without separate test submissions.
   origin, directory and Oracle measurements and deployment controls. Rust
   endpoint cases share one test. Gateway health checks prove upstream TLS
   only. The removed SDK loop shared proxy connections across HTTPS cases.
-- **002–004** retain session, grant, asset and browser assertions. Port them
-  to the SPA with each page. Test Account entry in 003 and populated Verify
-  entry in 004.
+- **002–003B** retain authentication, grants, session isolation, assets, shell, Account and installed-host coverage. **004** adds populated investigation, Home and analytical identity transitions in the same harness.
 - **005–008** retain wire and registration, exact Run, review, delivery,
   platform isolation and Gateway pressure tests. Preserve the measured
   Overview owner counts for 009.
@@ -110,8 +109,8 @@ The following evidence predates revision 4. It records measured behavior and reu
 
 | Prior findings | Current owners |
 | --- | --- |
-| 001-1 | 001 transport and 011 image and distribution checks |
-| 001-2 | 002 human authentication, 003 host and Account, 004 populated identity changes |
+| 001-1 | 001 transport, 003B distribution cutover and 011 release verification |
+| 001-2 | 002 human authentication, 003 host and Account, 003B browser transfer, 004 populated identity changes |
 | 001-3 | 001 Oracle submission observation, 003 browser recorder, 004 cancellation, each affected server owner for its statements and waits |
 | 002-1 | 004 typed reads and investigation |
 | 003-1, 004-1 | 005 coordinated declaration change, 006 selected version and binding |
@@ -163,11 +162,12 @@ edge=$?
 cargo nextest run --locked -p wyrd-testing --test scribe -P journey --run-ignored=all -E "test(=usage::console_capacity_is_not_history) |
   test(=usage::a_read_resolves_its_principal_state_and_accounting_start_once)" || exit 1
 exit "$edge"'
-# B, focused board case through identity_ui_e2e::board_ui_journey
-WYRD_UI_BOARD_FILTER='^(Rust deep link|Verify loads the seeded|Verify opens the one|Workspace shell keeps)' mise run test:board:ui
+# B and I, current embedded Chromium journeys
+mise run test:board:ui
+mise run test:identity:ui
 ```
 
-For adjacent browser regressions B uses `mise run test:board:ui` with `WYRD_UI_BOARD_FILTER` set to the case under review. I uses `mise run test:identity:ui` with real providers, mail and Chromium via `identity_ui_e2e.rs` and `app/lib/server/{auth/*.integration.test.ts,usage.integration.test.ts}`. For added Rust integration cases use E’s lifecycle with `-E "test(=module::case)"` for the actual module and function. Record concrete selectors in the corresponding task during implementation. Never count an empty selection, compilation error or setup failure as RED.
+B runs `identity_ui_e2e::board_ui_journey` against the bound Rust server. I uses real mail and identity providers with the embedded SPA. Neither starts a Node host. Follow [shared launcher rules](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md#shared-launcher) for focused names and full active selections. Expand suites with each assigned task. For added Rust integration cases use E’s lifecycle with `-E "test(=module::case)"` for the actual module and function. Record concrete selectors in the corresponding task during implementation. Never count an empty selection, compilation error or setup failure as RED.
 
 ### Original results at 543bef88
 
@@ -246,13 +246,7 @@ cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -
   test(=platform_admin_e2e::tenant_policy::member_limit_refuses_users_and_pricing_is_operator_scheduled)"
 cargo nextest run --locked -p wyrd-testing --test scribe -P journey --test-threads=1 --run-ignored=all -E "test(=usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage) |
   test(=usage::staged_summaries_survive_restart_and_an_ambiguous_publication_once)"'
-# Retained board cases
-WYRD_UI_BOARD_FILTER='^(metrics isolates|only Account|either sign out|account pages|execution opens|board support|verify searches|verify holds|trace selection|explorers preserve|home streams|home retries|10: an execution|review opens|gateway streams|05: the next request|05: Gateway Overview|07 dashboard|graph keeps|09: Older)' mise run test:board:ui
-# Focused Chromium checks using the existing built host
-mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc '
-mise run db:migrate:all:inner || exit 1
-export WYRD_UI_BOARD_FILTER="^(Verify loads the seeded|Verify opens the one|Workspace shell keeps)"
-WYRD_UI_INTEGRATION=1 cargo nextest run --locked -p wyrd-server --test integration --test-threads=1 --run-ignored=all --no-capture -E "test(=identity_ui_e2e::board_ui_journey) | test(=pg_experiment_ui_e2e::experiment_ui_journey) | test(=identity_ui_e2e::usage_ui_journey) | test(=identity_ui_e2e::onboarding_ui_journey)"'
+# Historical browser selections are indexed by original title in the ledger.
 ```
 
 - X passed 36 of 38 integration cases. Both the deep link and the missing chunk returned 401. The app script and API miss checks require a second run after the host changes. Overview access counts grew from 1 to 50 active people while the eight owner counts remained fixed. Other collections did not grow. The composed page, SQL plans and cancellation still require their own proof.
@@ -262,7 +256,7 @@ WYRD_UI_INTEGRATION=1 cargo nextest run --locked -p wyrd-server --test integrati
 
 ### R · Corrections after review 01
 
-Run C1, C3–5 and B above. The direct Rust page check uses the fixture server origin. The remaining browser checks use the production Node build until the host changes. Type-check with `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec tsc --noEmit`. The focused PostgreSQL selections below combine the filters run in separate migrated lifecycles. The Overview rerun replaced a fixture error by supplying an absolute invitation URI. A missing selector, incomplete run, leaky result or absent sample provides no passing evidence.
+Run C1, C3–5 and B above. The direct Rust page check uses the fixture server origin. The earlier runs used the production Node build. Current browser checks use B and I only where their suites are active. Type-check with `mise exec -- pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec tsc --noEmit`. The focused PostgreSQL selections below combine the filters run in separate migrated lifecycles. The Overview rerun replaced a fixture error by supplying an absolute invitation URI. A missing selector, incomplete run, leaky result or absent sample provides no passing evidence.
 
 ```sh
 mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc '
@@ -328,29 +322,196 @@ The following observations supersede the earlier results for these selectors onl
 | 006-2 | Lost acknowledgement without restart passed. The separate restart case timed out retiring WAL. The outage case reached both recovered totals and cleared its watermark. The blocked emitter fired, but the unaffected tenant had no acknowledgement and reported zero during the outage. | WAL recovery and independent delivery during outage, acceptance across plan boundaries. |
 | 006-3 | The real policy update rejected a stale operator revision and retained the tighter tenant refusal. C6 is arithmetic evidence only. | Stale deletion, exact counters, priced OSS isolation, hosted simulator transitions, recovery, deletion, normal-lane and dev startup. |
 
-### Preserve the browser journeys
+## Browser assertion transfer
 
-Use these existing Chromium assertion sites when converting the harness. Keep the user-visible outcomes and replace checks of the removed SSR internals. Rerun B with the matching filter below and I for the authentication and usage cases. The original assertions provide regression coverage only for behavior they exercise.
+Baseline `97039274a1c3faab4f1fed40702ef2500df977fd`, relative to `crates/wyrd/wyrd-server/wyrd-ui/`. Each heading and exact title locates a historical case. Lines are supplementary. Reconcile any 003 changes before deletion. Each row lists the **first** task responsible for its observations. Split mixed cases by outcome. Preserve all supported assertions inside each named case, including negative controls. Retire only superseded mechanics such as SSR action responses, proxy SQL strings and interactive executor parity. Apply RT-4 identity clearing and human-only access even where an old case assumed otherwise.
 
-| Task | Browser selection and assertion sites | What to retain |
-| --- | --- | --- |
-| 003, 004 | B `^(metrics isolates\|only Account\|either sign out\|account pages)` at lines 1045, 2951, 3105, 2559. I in `auth/onboarding.integration.test.ts:215–445`, `auth/production-auth.integration.test.ts:407–926` | Tenant change, tab isolation, keys, signup, recovery, invitations, provider ordering and SSO |
-| 004 | B `^(execution opens\|board support\|verify searches\|verify holds\|trace selection\|explorers preserve\|home streams\|home retries)` at lines 1187, 1380, 1538, 2761, 2092, 2277, 1747, 1924 | Progressive evidence, independent support, exact WHERE result set, Live, correlated logs, saved work and partial Home |
-| 006 | `app/lib/experiment.integration.test.ts:412,558,642,883` through `pg_experiment_ui_e2e.rs:771` | Real SDK seeds, all tabs, file bytes, bounded reads, unauthorized and second-tenant denial |
-| 007 | B `^(10: an execution\|review opens)` at lines 638, 1252 | Pinned version, generation, report and fresh history reuse |
-| 008 | B `^(gateway streams\|account pages\|05: the next request)` at lines 2439, 2559, 584. I in `auth/onboarding.integration.test.ts:185` | Independent panels, credentials, grant change, platform entry |
-| 009, 010 | I in `usage.integration.test.ts:68,117,132` | Exact month, export, refusal and unavailable state |
+The server column identifies focused anchors to retain or extend. It does not claim the selector already proves every listed observation. Before deleting the source, 003B must run each applicable server assertion, add missing cases at the indicated owner and record exact selectors, observed results and revision per row. UI means browser-only. Pure and MCP identify explicit non-browser dispositions. All other rows remain **open** until the assigned task replaces Open with the actual SPA file, case, command, revision and passing observations. A shared replacement may cover multiple rows only with independently identifiable assertions. 011 reruns all on one candidate. Skips, early returns, missing fixtures, server-only proof or an unassigned assertion block closure.
 
-For 006 run the following with the UI built and Chromium installed as in B.
+Use B for Board, Account and Spike interactions, I for provider-dependent Account, onboarding, production auth, telemetry and Usage. Split merged-host outcomes across those suites and the corresponding feature journeys. Move files under `tests/` as assigned by [003B](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md#typescript-integration-tests). The source now has ten Account cases, including real 55-key paging. Preserve that control alongside Board’s 51 active keys.
+
+### Server evidence key
+
+Use B and I for browser fixtures and the [003B direct transfers](tasks/TASK-003B-single-owner-contracts-and-spa-cutover.md#embedded-host-and-rust-contracts) for Usage and Experiment until their browser phases return. For other server integration cases use E’s migrated PostgreSQL lifecycle and `mise exec -- cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E 'test(=module::case)'` with the exact selector below. GW uses `--lib` in place of `--test integration`. Telemetry and Usage use the R and S journey selections above. Record added selectors when implemented.
+
+| Key | Existing selector or required proof owner |
+| --- | --- |
+| S | `pg_browser_sessions::browser_session_authority_is_tenant_bound_and_revocable` and `pg_browser_sessions::browser_session_cookie_selection_on_shared_catalog_and_two_workspaces` |
+| Origin | `pg_browser_sessions::browser_session_requests_enforce_origin_and_bearer_precedence` plus the actual mutation dispatch control |
+| A | `pg_browser_sessions::console_account_read_budget_and_zero_bifrost` |
+| K | `pg_browser_sessions::user_keys_preserve_owner_scope_and_credential_lifecycle` |
+| P | `pg_browser_sessions::local_signup_login_and_password_lifecycle` |
+| Inv | `pg_browser_sessions::scoped_invitations_enroll_exactly_their_assignments` and device approval in `identity_ui_e2e::onboarding_ui_journey` |
+| Mail | `platform_admin_e2e::signup::email_signup_proves_a_mailbox_in_the_browser_that_asked`, `platform_admin_e2e::signup::signup_cannot_claim_a_reserved_slug` and `identity_ui_e2e::onboarding_ui_journey` |
+| SSO | Transfer protocol assertions from `identity_ui_e2e::production_ui_bff_journey` to `identity_ui_e2e::production_ui_journey` through I, including provider changes via authenticated setup before Settings exists |
+| G | `pg_principal_roles::access_changes_reach_another_replica_within_the_bound` and `pg_principal_roles::principal_choices_page_and_resolve_referenced_ids` |
+| GW | `components::gateway::pg_administration_tests::gateway_views_and_section_writes_cost_fixed_statements` plus actual Gateway reads |
+| V | `pg_verification_routes::details_preserve_retained_execution_evidence` and retained seeded execution reads in `identity_ui_e2e::board_ui_journey` |
+| O / Query | Preserve seeded Logs, Metrics, spans, trace membership and parameterized query success/refusal through direct Bifrost reads in `identity_ui_e2e::board_ui_journey`. Measure new typed plans in 004. |
+| D | `pg_analytics::dashboard_panels_run_independently_as_the_viewer` and `pg_analytics::saved_assets_persist_as_pinned_immutable_revisions` |
+| H | `pg_analytics::home_points_each_user_at_an_ordinary_dashboard_of_their_own` |
+| PR | `pg_github_pull_requests::retained_reads_resolve_current_and_history_membership` |
+| Approval | `pg_approvals::a_pending_approval_is_decided_once_and_resumes_the_same_execution` |
+| Run | `pg_experiment_tracking::recorded_reads_survive_a_missing_coordination_row` and the SDK-seeded `pg_experiment_ui_e2e::experiment_ui_journey` |
+| File | `pg_experiment_tracking::previews_read_published_files_through_the_artifact_reader` and `pg_verification_routes::local_publication_downloads_redeem_under_verifier_read`. Exercise Card preview and download separately for the merged host. |
+| Plat | `platform_admin_e2e::console::platform_console_sessions_end_on_every_replica` |
+| Telemetry | `platform_telemetry::tenant_work_reads_back_as_a_safe_platform_trace` and platform status and metrics reads |
+| Usage | `usage::pending_usage_keeps_boundary_period_provisional_and_recovers_from_usage_outage` and direct report cases in `identity_ui_e2e::usage_ui_journey` |
+| Pure | Preserve the logical and physical bound detector and negative controls in the analytical plan test owner |
+| MCP | Run the independent headless SDK and MCP journeys and record both precise selectors before deleting executor tests |
+
+### `app/lib/board.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 216 · `17: with equal bounds and selections, a same-document workspace change shows only the destination, holding its support and dropping the older replies` | V+O | 004 | Equal bounds and facets across tenants on Verify and Logs. Show B rows before B support, clear A labels and counts immediately and discard late A facets. | Open |
+| 282 · `07: drag and reset show only the resulting window, whatever order support replies in` | O+V | 004 | Brush Logs then reset. Remove stale totals while pending and keep reset rows and facets through reversed replies. Repeat with an empty Verify interval. | Open |
+| 355 · `07 traces: Spans / min, totals, timeline and facets follow the brushed and reset window, whatever order support replies in` | O | 004 | Recalculate Spans/min, distinct trace totals, timeline, status and first 50 rows for brushed and reset windows. Hide stale overview and reject late support. | Open |
+| 419 · `08: facets follow the URL through paging, close, Back and Forward at two sizes, and Logs keeps an explicit empty choice` | O | 004 | At 70 and 3 records open one facet, page only the list, close without reads. Back and Forward restore URL, counts and selection. Preserve explicit empty Logs facets through reload. | Open |
+| 525 · `03: the execution resource refuses a cancel from another origin before reading the session, and a same-origin cancel reaches its execution once` | Origin+V | 004 | Foreign cancel returns 403 WYRD_AUTH_403_ORIGIN_REFUSED before session resolution with zero dispatch. Same-origin authorized control targets the selected execution exactly once. Observe durable outcome. | Open |
+| 576 · `05: Home and Account documents read the selected session and the profile once, Account enumerates sessions apart, and the shell names a human or its API key` | S+A | 003B | Cold Account resolves selected session, human profile and all sessions once each. Display username and refuse browser key authentication. | Open |
+| 576 · `05: Home and Account documents read the selected session and the profile once, Account enumerates sessions apart, and the shell names a human or its API key` | S+A | 004 | Home resolves selected session and profile once, never enumerates all sessions. Verify the same human label at both widths. | Open |
+| 609 · `05: the next request after an authority change reflects the current authority` | G | 008 | Deny people listing, grant access and show actual members on the same session’s next request. | Open |
+| 635 · `05: Gateway Overview pages its models through the models resource alone` | GW | 008 | First 50 models exclude m50. Next page shows m50 without m00 and reads only model continuation. | Open |
+| 663 · `10: an execution opens its exact Verifier version and its pull request at the generation that admitted it, from the page and from the Verify row` | V | 006 | Open the exact executed Verifier 1.0.0 despite a newer version from execution and Verify. | Open |
+| 663 · `10: an execution opens its exact Verifier version and its pull request at the generation that admitted it, from the page and from the Verify row` | PR | 007 | Compare grouped Verify row and execution links to repository 4242 and distinct admitting generations for cancelled and queued members. | Open |
+| 714 · `09: Older then Newer returns to the first page, and a population or sort change starts over` | O+V | 004 | Older then Newer restores the identical first 50 Logs IDs and Verify times. Population change drops cursor, reversed sort restarts in correct order. | Open |
+| 765 · `07 dashboard: a drag reruns every panel in one batch, reset reuses the loaded answer, and the final range wins` | D | 004 | Brush all panels in one batch, reset to loaded totals without a run, race two drags and keep final total and errors. | Open |
+| 819 · `13: narrow reading follows saved positions; Escape keeps the saved bounds unwritten; a kept keyboard edit saves and reloads exactly` | D | 004 | Wide saved bounds and narrow reading order survive reload. Escape a keyboard preview without a write. Keep a keyboard resize with one save and reload exact bounds. | Open |
+| 892 · `06: Live holds an investigated list across ticks, counts distinct arrivals, resumes, and stops on Pause or departure` | O | 004 | Logs detail and hover hold rows through ticks. Count two distinct arrivals once, resume to newest, coalesce held refresh, stop after Pause or departure. | Open |
+| 1070 · `metrics isolates workspace and late replies` | O | 004 | Switch Metrics with equal bounds. Clear names, selected gauge, chart, tiers and choices before B resolves. Preserve shared filters and reject stale A replies. | Open |
+| 1212 · `execution opens compact then loads selected parts` | V | 004 | On click and reload resolve status and exact Verifier once, with shell reads accounted separately. Load no invocation or publication before selection. Detect duplicate work. | Open |
+| 1277 · `review opens explicit report and reuses history` | PR | 007 | Latest loads history once. Queued member has no preview. Pin older members, explicitly preview and close report, return latest without fresh history duplication. | Open |
+| 1405 · `board support streams once and preserves facet errors` | V | 004 | Rows appear before held charts. Load list, two charts and two facets once under typed budgets. One failed facet remains distinct and siblings survive. | Open |
+| 1561 · `verify searches all panels and restores applied SQL` | V | 004 | Bind WHERE across list, charts and facets. Verify 69 of 70 IDs as 50+19, Back/reload, clear expression only, reject invalid edit or link without reads. Include unfinished null verdicts and restricted regrouping after late privileged replies. Compare the restricted three Prompt executions against the full five including two seeded pull members. Use existing server seeds without requiring review pages. | Open |
+| 1770 · `home streams independent results and links exact records` | H | 004 | Hold inventory while failures and Services render. Fail each independently, skip empty trends, batch two Service labels, link exact failed execution and carry executed SQL and ordered binds into Query. | Open |
+| 1770 · `home streams independent results and links exact records` | H | 006 | Verify kind link includes prerelease and Recently registered opens its precise Card version. Follow actual Service relationships. | Open |
+| 1947 · `home retries selection without duplicating creation` | H | 004 | Select dashboard, reload, preserve stale draft on conflict, save empty without running, reset selection without deletion and retry selection without recreating starters. | Open |
+| 2115 · `trace selection and correlated logs stay scoped` | O | 004 | Shared span ID in two traces never mixes trees or logs. Load waterfall and selected span together once, preserve return URL, select child and correlated log, discard obsolete detail. | Open |
+| 2300 · `explorers preserve table controls and executed queries` | O | 004 | Sort, refuse without stale rows, recover, group and ungroup. Preserve column order in URL and CSV. Wrap and keyboard resize locally. Transfer exact Logs and Metrics plans with binds to Query and back. Page points 50/10/50. | Open |
+| 2462 · `gateway streams siblings and pages a frozen window` | GW | 008 | Freeze one window before panel work. Show tiles, charts and models while costs wait or fail. Page models alone using identical bounds. | Open |
+| 2582 · `account pages keys without rediscovery or unrelated counts` | K+A | 003B | Create 51 active human keys. Check exact newest 50 then remaining ID/name via returned cursor, disjoint union, zero-read newest return, one initial session enumeration, none repeated and no access counts or profile reload on paging. | Open |
+| 2582 · `account pages keys without rediscovery or unrelated counts` | G+GW | 008 | Seed 101 viewers. Append exact principal choices cursor once without first page, counts or Gateway view refresh. Set then clear one 400-day horizon once each without counts. Create Service account and refresh identity and counts once, increment by one. | Open |
+| 2784 · `verify holds distinct live arrivals` | V | 004 | Hold Verify rows on hover, focus or investigation. Count one repeated then two distinct arrivals. Resume even while hovered, clear hold on scope change and stop obsolete polling. | Open |
+| 2971 · `only Account switches live workspaces` | S | 003B | Only Account enumerates and switches live workspaces. Preserve source tab, reject foreign mutation and send a revoked target to its login after one selection check without leaking tenant content. | Open |
+| 2971 · `only Account switches live workspaces` | S | 004 | Populated Home has no chooser at 390 or 1440. Verify correct destination data after switch. | Open |
+| 3125 · `either sign out clears all tab recents` | S | 003B | Menu and Account sign-out each revoke once, clear Recent and selected cookie, preserve the other live session and require login. | Open |
+| 3125 · `either sign out clears all tab recents` | S | 004 | Populate both tenants’ Recent with executions. Identity replacement and either logout clear entries, including after sign-in, Back and late responses. | Open |
+| 3189 · `service scope hides only the Verify service column` | V | 004 | Service scope binds exact name, shows one removable chip, hides only Service column even for empty results and restores it on removal. | Open |
+| 3189 · `service scope hides only the Verify service column` | V | 006 | Enter that scoped Verify result from the actual Service Overview link. | Open |
+| 3296 · `graph keeps directed parents orphans and cycles` | O | 004 | Preserve all ten spans, directed parents, orphans, cycles and repeated names as distinct nodes. No phantom parent 99. Select cycle, orphan and grouped spans by ID with only selected detail work. Sync inspector, list, graph and URL on Back. Switch views and clear locally without waterfall reload. | Open |
+| 3453 · `Rust deep link boots an interactive sign-in page without the Node host` | S | 003B | Direct protected Verify URL serves 200 and a working password form with retained target and no browser errors. | Open |
+| 3453 · `Rust deep link boots an interactive sign-in page without the Node host` | V | 004 | Submit the real password form from the protected deep link. Render alpha-prompt at the original Verify path with no page errors. | Open |
+| 3470 · `Verify loads the seeded first page through three tenant searches` | V | 004 | One selected-session read then three distinct concurrent tenant POSTs with matching predicate. Compare all 50 ordered seeded IDs and links, no raw SQL or duplicate traffic. | Open |
+| 3548 · `Verify opens the one execution selected by its exact WHERE value` | V | 004 | Exact bound WHERE selects one independently known ID. Open that execution and compare the URL and rendered identity. | Open |
+
+### `app/lib/account.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 115 · `Workspace shell keeps navigation, modal focus cycle, desktop-resize close, and content within the viewport` | UI | 003B | Check shell geometry, rail destinations, focus trap and restoration, resize dismissal, keyboard and no viewport overflow. | Open |
+| 219 · `Account cold load overlaps session and route module, proves real cursor continuation, warm reuse, zero-read shell, and live negative controls` | A+K | 003B | Overlap session and route import. Verify 55 seeded keys including revoked control as 50+5 with exact IDs and real cursor, zero warm shell reads and failing extra/serial request controls. | Open |
+| 424 · `Account personal API key lifecycle enforces bounds, scopes, authoritative metadata, secret cleanup, and durable revocation` | K | 003B | Validate bounds and scopes, one-time reveal, cleanup on exit, server metadata and persisted revocation after reload. | Open |
+| 670 · `Password change distinguishes wrong current password from expiry, then rotates password and revokes sibling sessions` | P | 003B | Distinguish wrong password from expiry, rotate, reject old password and revoke sibling sessions. | Open |
+| 712 · `Entry availability exhausts retries before manual Retry, preserves mounted draft on non-placeholder chunk failure, and allows explicit Reload` | UI | 003B | Exhaust transient retries then manual Retry. Preserve mounted draft on chunk failure until explicit Reload. | Open |
+| 824 · `Delayed identity transitions cancel real server reads, preserve source tabs, recover Back retry, and evict only refused resource` | S | 003B | Cancel delayed reads, isolate tabs, retry Back, reject stale writes and evict only refused resource. | Open |
+| 954 · `Visual & responsive check covers all six assigned studies at 1280, 1440, and 390 in both themes` | UI | 003B | Inspect all six assigned studies at 1280, 1440 and 390 in both themes. | Open |
+| 1021 · `Invitations and direct admin reset codes enforce acceptance, revocation, single use, and no auto-login` | P+Inv | 003B | Refuse revoked invite, enroll valid user, consume admin reset once, end sibling session and require explicit login. | Open |
+| 1138 · `Mail-backed verified signup, browser-bound discovery, recovery email, and mailed password reset work end-to-end` | Mail | 003B | Real mail signup, wrong-browser discovery refusal, verified recovery address and mailed reset through I. | Open |
+| 1268 · `Provider login verifies advertised order, mandatory SSO, real completion redirect, and sibling broadcast` | SSO | 003B | Compare provider order with advertised methods, require company login, finish real redirect and reconcile sibling tab through I. | Open |
+
+### `app/lib/experiment.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 441 · `Scenario 1: browse Runs, open one Run, compare selected Runs, every Run tab, and refresh live updates` | Run | 006 | Browse, compare pinned Runs and inspect seven tabs, read-only parameters, hardware present/absent and exact Model lineage. Refresh live metric to 0.945. | Open |
+| 587 · `Scenario 2: inspect actual files, HTML sandbox isolation, byte-exact downloads, and native Bifrost tables` | File | 006 | Plot to selected artifact, PDF, CSV, text, JSON, sandboxed HTML/source, unsupported binary and exact binary/text downloads. Distinguish empty and populated native tables. | Open |
+| 671 · `Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continuation, navigation, and stale response protection` | Run+File | 006 | Bound Run and file pages to 50, disjoint tied sort continuation, server status filter, local search and beyond-page file lookup. No eager tabs or per-row calls. Reuse metadata and curves, bound compare, hardware and lineage. Restore direct URL, reload and history, reject late selection. | Open |
+| 912 · `Scenario 4: unauthorized scoped principal and second tenant cannot read another tenant listings, bytes, or tables` | File | 006 | Deny ungranted same-tenant viewer and both cross-tenant directions on listings, bytes and tables. Leak no Run data. | Open |
+
+### `app/lib/server/auth/onboarding.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 185 · `a platform operator signs in to the console and navigates it by route data` | Plat | 008 | Sign in as operator, navigate platform pages and verify platform-only isolation. | Open |
+| 215 · `the root page offers creation and discovery only when they are usable` | Mail | 003B | Hide unusable creation and discovery, retain workspace input and disabled signup guidance, expose both links when enabled. | Open |
+| 239 · `an emailed proof creates a workspace whose administrator signs in with a passphrase` | Mail | 003B | Clear proof fragment, suggest slug, refuse reserved name, retry on same proof without another email and sign back in as administrator. | Open |
+| 295 · `at the owned-workspace limit the page replaces creation with the way back` | Mail | 003B | Cap refusal removes submit, links back and creates no second tenant. | Open |
+| 329 · `a verified address finds its workspaces by link or pasted code` | Mail | 003B | Link and pasted proof list verified workspaces with correct labels and login URLs, clear fragment and reject another browser. | Open |
+| 375 · `a password account resets its password with a mailed code` | P | 003B | Password-only workspace offers reset without SSO. Mail code changes password and enables new login. | Open |
+| 408 · `a signed-in administrator verifies a recovery email from the account page` | Mail | 003B | Verify signed-in recovery email from Account and remove proof from location. | Open |
+| 433 · `a signed-out browser opening a recovery email link is told to sign in` | Mail | 003B | Signed-out recovery link requests sign-in for the correct tenant without verifying. | Open |
+| 445 · `the administrator invites a teammate who enrolls and approves a CLI sign-in` | Inv | 003B | After authenticated invitation setup follow mailed enrollment, approve CLI device sign-in and confirm teammate identity through the issued credentials. | Open |
+| 445 · `the administrator invites a teammate who enrolls and approves a CLI sign-in` | Inv | 008 | Create and send invitation through admin controls and repeat enrollment through CLI approval. | Open |
+| 534 · `a Google proof creates a workspace its creator signs in to with Google` | Mail | 003B | Google proof creates workspace and creator signs in again through Google. | Open |
+| 566 · `a Google proof without a verified email confirms one by mail and creates the same attempt` | Mail | 003B | Unverified Google email requires mail confirmation on the same attempt and creates only one workspace. | Open |
+| 625 · `a configured challenge refuses a failed token, and the fresh token creates one workspace` | Mail | 003B | Failed challenge creates nothing. Reset and submit fresh token, observe fail then pass and one workspace. | Open |
+
+### `app/lib/server/auth/production-auth.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 460 · `production SSO crosses replicas` | SSO+Origin | 003B | Cross replicas for real SSO, reuse cookie after replica replacement and expose no secrets. Reject forged, mismatched, spent and replayed bindings, retired callback, wrong tenant, stale cookies and cross-site mutation. Logout kills only that login on both replicas. | Open |
+| 460 · `production SSO crosses replicas` | SSO | 008 | Deny reader administration. Cancel deactivation and removal without changes, confirm deactivation, revoke connection sessions on both replicas and retain headless key exchange. | Open |
+| 613 · `OIDC-off credential UI` | SSO+K | 003B | No active provider means no SSO or key recovery. Reject browser keys and foreign password POST. Preserve local login and independent headless exchange across logout. | Open |
+| 613 · `OIDC-off credential UI` | SSO | 008 | Refuse viewer and foreign admin, allow local admin staging without modifying another tenant. | Open |
+| 699 · `production multi-provider tenant switch` | SSO | 003B | Keycloak and Dex sessions coexist. Reject wrong provider and same-issuer wrong tenant. Enumerate live sessions only, clear forged and revoked hints, switch on both replicas and logout one without affecting peers. | Open |
+| 813 · `production provider replacement settings` | SSO | 008 | Stage, discard, restage and test second realm without issuing session. Reject invalid recovery and unauthorized changes. Activate exact tested replacement, invalidate old sessions, preserve headless key and hide secret. Remove retired connection once, cancel then confirm active removal. | Open |
+| 940 · `production SSO account settings` | K+SSO | 003B | SSO viewer has no current-password control, defaults to 30 days and no scopes. Issue cards:read only, verify exchange and hide secret and session after dismissal. | Open |
+| 972 · `production required company SSO settings` | SSO | 008 | Show lockout count. Reject missing confirmation, reader, key and password proof. Enable via company admin, increment revision once, suppress password, refuse stale update then disable. | Open |
+
+### `app/lib/server/production-host.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 114 · `merged React production host serves authenticated pages, Bifrost query, file preview/download, and tenant/resource refusals` | S+Origin | 003B | Serve embedded document and authenticate human. Reject ambiguous cookies on protected reads, logout and password mutation without changing either session or password. Single logout invalidates selected login. | Open |
+| 114 · `merged React production host serves authenticated pages, Bifrost query, file preview/download, and tenant/resource refusals` | Query | 004 | Render correct tenant Home and run real Bifrost query. Compare ordered alpha/42 and beta/99, deny unauthorized query with RBAC problem. | Open |
+| 114 · `merged React production host serves authenticated pages, Bifrost query, file preview/download, and tenant/resource refusals` | File | 006 | Open exact model name/version. Compare preview and attachment bytes, nosniff and disposition. Reject binary preview with 400, conceal foreign UID with 404, refuse wrong workspace session and deny ungranted artifact access with 403 without disclosure. | Open |
+
+### `app/lib/server/usage.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 75 · `available: a usage-only member reads, switches and exports exact usage for each month` | Usage | 009 | Usage-only viewer sees retained units and exact daily custom_data 6 CSV. Toggle legend without reads, switch two earlier months with one period read each, preserve selections and isolate other tenant. | Open |
+| 124 · `available: a viewer without usage:read sees a refusal, never zero` | Usage | 009 | Denied viewer sees permission problem without unavailable message, total or export. | Open |
+| 139 · `unavailable: unreadable accounting is a problem, never zero` | Usage | 009 | Unreadable accounting shows unavailable problem without denial, total or export. | Open |
+
+### `app/lib/platform-performance.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 197 · `configured telemetry: a replica change and Back reload metrics alone; a range change reloads the view` | Telemetry | 008 | Initial and changed range each read status, metrics and traces once. Replica and Back read only scoped metrics and preserve trace rows. | Open |
+| 251 · `unconfigured telemetry: the page says so and reads nothing more` | Telemetry | 008 | Show unconfigured state after status. No metrics, traces or polling across refresh interval, replica change or Back. | Open |
+
+### `app/lib/spike.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 414 · `running approval publication and cursor` | Approval+V | 004 | Refuse viewer without changing pending occurrence. Approve once with reason and resume same execution. Follow exact producer step/item/iteration/attempt/output, reload and verify bytes and digest. Follow invocation cursor and Back, no continuation on complete page. | Open |
+| 610 · `latest and pinned member cursors` | PR | 007 | Latest and explicitly pinned sets each return 50+1 unique members. Continue by last name/version/UID/execution tuple pinned to generation without history refetch. Keep latest URL unpinned and pinned URL fixed. Returning to page one reuses fresh data under RT-4, with any required reload scoped to that generation. | Open |
+| 750 · `the time-bound check needs both input bounds and each lower bound, in either operand order` | Pure | 003B | Accept reversed comparisons in logical and physical plans. Reject missing input lower/upper or event/result lower bounds and non-bound operators. | N/A, retain Pure proof |
+| 788 · `completed PR feedback and verify explain control` | V | 004 | Compare filtered and plain logical and physical plans for list, two charts, verdict facet and group. Bind ID below aggregation, join checkpoint by result_id, reject newer opposite verdict, no extra sort or unbounded scans. Remove input lower bound and checkpoint join as failing controls. | Open |
+| 788 · `completed PR feedback and verify explain control` | PR+V | 007 | Completed PR preview reads explicit report and selected feedback, close locally. Each finding change reads only its feedback. Save once and reload. Check grouped heading, tally, exact execution, verdict and timestamp against independent membership. | Open |
+
+### `packages/ui/src/lib/mcp.integration.test.ts`
+
+| Original line and case | Server | First task | Required observations | Completed browser proof |
+| --- | --- | --- | --- | --- |
+| 57 · `MCP App reads answer as the same caller SDK reads, authorized or refused` | MCP | 003B | Retire only interactive executor parity. Preserve headless SDK/MCP Card UID, table listing, three ordered parameterized rows and successful terminal count, cancellation and cards-only query denial. Recheck discovery and retained operations in 011. | N/A, retain MCP proof |
+
+### Experiment browser selection
+
+For 006 select `tests/experiment.integration.test.ts` through the shared launcher with the SPA built and Chromium installed as in B.
 
 ```sh
-mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && WYRD_UI_INTEGRATION=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_experiment_ui_e2e::experiment_ui_journey)"'
+mise exec -- scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && WYRD_REQUIRE_SPA=1 WYRD_UI_INTEGRATION=1 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all -E "test(=pg_experiment_ui_e2e::experiment_ui_journey)"'
 ```
 
 ## Proof applied to each task entry
 
 Use the [performance and interaction cases](spec.md#evidence) and [counting rules](design/backend-reads.md#counting-rules) with each corresponding operation. Copy measured results and revisions into the owning task entry alongside its baseline. Do not add another checklist.
 
+- From 003B onward register browser requests and responses for reads and mutations in Rust. Consume `spa/generated/contracts.ts`, shared HTTP, session, problems, Query policy, domain options, internal primitives and Chromium support. Reject duplicate owners and removed-host dependencies.
 - 003 owns Chromium timing and request events. Start before route preload. Capture first useful data and final settlement or cancellation, including retries and failures. Hold one real response to prove independent starts. Compare cold, pending rerender, fresh return, stale return and one changed input. Check control traffic appears and an extra request or serial dependency trips the limit.
 - Each server owner captures SQLx statements at 1 and 50 populated records using `wyrd_testing::StatementCapture`. 001 owns the shared Oracle submission observation. Reuse it from 002 onward. 004 owns stream-drop and analytical cancellation proof. Separately label authorization, metadata, catalog and analytical work. Require a known statement and submission on the same probes, then test omission and extra work. Compare exact IDs with independent source data. Test denied records before aggregation and pagination. Exercise a large seeded EXPLAIN with the intended access path declared before edits. Check tenant-leading lookup, cursor order without full scan or sort on indexed reads, analytical pruning, bounded top-k and actual files for trace joins. Cancel before dispatch and during collection and check resource release.
 - Recheck affected warm direct verification and Oracle with listeners connected and misses separately. Account for each moved or added wait against PERF-2. Delay recording and prove caller success. No benchmark requested. Apply STORE-1 only to named changes, with append-only migrations, PostgreSQL time and tenant-leading forced RLS. Preserve all supported language and headless journeys.

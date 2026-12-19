@@ -3,7 +3,7 @@ id: TASK-005
 kind: implementation
 status: proposed
 spec: SPEC-platform-console
-spec_revision: 4
+spec_revision: 5
 requirements: [REG-1, WF-1, WF-2, ADM-1, STORE-1, STORE-2, AC-3, AC-4, AC-5, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-004]
 ---
@@ -15,6 +15,8 @@ Use existing declarations, 002’s explicit authorization and 004’s retained r
 Follow the [task handoff](../acceptance.md#before-starting-a-task) and
 [approved requirements](../spec.md). Use the [study assignments](../design/delivery-sequence.md#study-coverage)
 and [command key](../acceptance.md#command-key). Record proof in each journey.
+
+Update declarations, bindings and delivery variants in the Rust owners and generator inventory together. Regenerate both selected TypeScript audiences, update existing SPA consumers through `spa/generated/contracts.ts` and prove removed variants cannot be authored while permitted historical evidence remains readable. Keep one Card inventory.
 
 ## Acceptance in delivery order
 

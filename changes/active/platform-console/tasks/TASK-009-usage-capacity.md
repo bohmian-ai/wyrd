@@ -3,7 +3,7 @@ id: TASK-009
 kind: implementation
 status: proposed
 spec: SPEC-platform-console
-spec_revision: 4
+spec_revision: 5
 requirements: [BILL-1, BILL-2, ADM-2, STORE-1, STORE-2, VIS-1, AC-5, AC-6, DATA-1, READ-1, READ-2, READ-3, PERF-1, PERF-2, AC-P, AC-I]
 depends_on: [TASK-008]
 ---
@@ -15,6 +15,8 @@ Use 008’s administrative and platform access. Begin at physical storage confir
 Follow the [task handoff](../acceptance.md#before-starting-a-task) and
 [approved requirements](../spec.md). Use the [study assignments](../design/delivery-sequence.md#study-coverage)
 and [command key](../acceptance.md#command-key). Record proof in each journey.
+
+Own `spa/features/{usage,capacity}/`. Restore all [three Usage cases](../acceptance.md#browser-assertion-transfer) in `tests/usage.integration.test.ts` through I and `identity_ui_e2e::usage_ui_journey` with 003B’s shared Vitest launcher and accounting fixtures. Use human sessions with explicit usage access and a denied control. Verify exact month changes, exports and unavailable accounting.
 
 ## Acceptance in delivery order
 
@@ -28,7 +30,7 @@ Exercise create, replace, shared bytes, unfinished upload, physical deletion, re
 
 Exercise `crates/vala/vala-bifrost-redux/src/{usage.rs,scribe/claim_publication.rs}` through `components/usage/{projector,service,routes}.rs` and `UsageReports::read`. Replay an accepted delivery through restart and submit identical content independently. Compare source and original acceptance time across plan boundaries. Compaction, internal traffic, queries and cleanup never add ingress.
 
-Run R at 682 and 691 separately. An ambiguous commit without restart must reach the fault even if WAL retirement fails. At 1705 retain the outage observation, recover both tenants, then verify the injection and independent delivery during the outage. In S at lines 419–506 count four report statements at 1 and 50, then check the two independently pruned analytical aggregates. Compare exact bytes and status across HTTP, retained SDK/MCP journeys, `tenant-settings-usage.tsx` and exported buckets. Local charts/CSV cost zero. Reconcile provisional, unknown, unpriced and measured zero independently.
+Run R at 682 and 691 separately. An ambiguous commit without restart must reach the fault even if WAL retirement fails. At 1705 retain the outage observation, recover both tenants, then verify the injection and independent delivery during the outage. In S at lines 419–506 count four report statements at 1 and 50, then check the two independently pruned analytical aggregates. Compare exact bytes and status across HTTP, retained SDK/MCP journeys, `spa/features/usage/` and exported buckets. Local charts/CSV cost zero. Reconcile provisional, unknown, unpriced and measured zero independently.
 
 ### 3. Free space or change a quota (BILL-2)
 

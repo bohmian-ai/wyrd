@@ -413,9 +413,9 @@ unused_self = "allow"
 # to 2^53; the truncating, sign-losing, and wrapping cast lints stay on.
 cast_precision_loss = "allow"
 # Fallible calls propagate errors outside tests; see clippy.toml.
-unwrap_used = "warn"
+unwrap_used = "deny"
 # Every lint suppression states why it is sound.
-allow_attributes_without_reason = "warn"
+allow_attributes_without_reason = "deny"
 # 1.99 asks for `assert_eq!(x, [] as [T; 0])`, which spells out the element
 # type at every site and reads worse than the `is_empty` assertion it replaces.
 assert_is_empty = "allow"

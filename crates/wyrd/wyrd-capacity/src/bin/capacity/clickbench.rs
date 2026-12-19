@@ -36,6 +36,8 @@ use wyrd_spec::vala::api::{
     SortKeyWire,
 };
 
+#[path = "hardware_perf.rs"]
+pub(crate) mod hardware_perf;
 #[path = "clickbench_modes.rs"]
 pub mod modes;
 #[path = "work_diagnostics.rs"]
@@ -43,11 +45,12 @@ pub(crate) mod work_diagnostics;
 #[path = "work_reports.rs"]
 pub(crate) mod work_reports;
 
+use hardware_perf::{HardwareCountersReport, HardwarePerfCollector};
 use modes::{
     ALLOCATIONS_SCHEMA_VERSION, ClickBenchAllocationsArtifact, ClickBenchArtifactProvenance,
     ClickBenchRunManifest, RUN_MANIFEST_SCHEMA_VERSION, RepetitionManifestEntry, TimedOutcome,
     create_immutable_run_dir, default_run_id, file_sha256_hex, immutable_run_dir,
-    parse_clickbench_profile_mode, run_with_ctrl_c_token, select_exclusive_mode,
+    parse_clickbench_profile_mode, parse_query_list, run_with_ctrl_c_token, select_exclusive_mode,
     time_request_before_processing, validate_run_id, workload_slug, write_allocations_artifact,
     write_run_manifest, write_work_diagnostics_artifact,
 };
@@ -108,10 +111,6 @@ const FILE_READ_CONCURRENCY: usize = 6;
 
 /// Bounded queue capacity between concurrent Parquet readers and RPC senders.
 const INGEST_QUEUE_CAPACITY: usize = 16;
-
-/// All 43 official DataFusion ClickBench queries, one per line.
-const QUERIES_SQL: &str =
-    include_str!("../../../../../../benchmarks/fixtures/bifrost/clickbench/queries.sql");
 
 /// Canonical ClickBench canary query families (`F1`–`F6`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,6 +221,8 @@ pub struct ClickBenchConfig {
     /// Optional matched diagnostic control `work_diagnostics.json` artifact for
     /// computing cold/warm work deltas.
     pub control_diagnostics: Option<PathBuf>,
+    /// Optional reference `hardware_counters.json` for hardware comparison ratios.
+    pub control_hardware: Option<PathBuf>,
 }
 
 impl ClickBenchConfig {
@@ -466,6 +467,7 @@ impl ClickBenchRunner {
         let mut run_id: Option<String> = None;
         let mut reuse_regime: Option<ReuseRegime> = None;
         let mut control_diagnostics: Option<PathBuf> = None;
+        let mut control_hardware: Option<PathBuf> = None;
 
         let mut i = 0;
         while i < arguments.len() {
@@ -489,7 +491,7 @@ impl ClickBenchRunner {
                     let value = arguments
                         .get(i + 1)
                         .ok_or_else(|| "--queries requires a comma-separated list".to_owned())?;
-                    queries = Some(parse_query_list(value)?);
+                    queries = Some(parse_query_list(value, TOTAL_QUERIES)?);
                     i += 2;
                 }
                 "--family" => {
@@ -600,9 +602,16 @@ impl ClickBenchRunner {
                     control_diagnostics = Some(PathBuf::from(value));
                     i += 2;
                 }
+                "--control-hardware" => {
+                    let value = arguments
+                        .get(i + 1)
+                        .ok_or_else(|| "--control-hardware requires a JSON file path".to_owned())?;
+                    control_hardware = Some(PathBuf::from(value));
+                    i += 2;
+                }
                 other => {
                     return Err(format!(
-                        "unknown clickbench flag '{other}'; expected --files, --queries, --family, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile <cpu|heap>, --diagnostics, --allocations, --hardware, --run-id, --reuse-regime, --control-diagnostics, or --allow-dirty"
+                        "unknown clickbench flag '{other}'; expected --files, --queries, --family, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile <cpu|heap>, --diagnostics, --allocations, --hardware, --run-id, --reuse-regime, --control-diagnostics, --control-hardware, or --allow-dirty"
                     ));
                 }
             }
@@ -625,7 +634,9 @@ impl ClickBenchRunner {
             return Err("--load-only requires --keep-state <dir>".to_owned());
         }
         if run_mode == ClickBenchRunMode::LoadOnly
-            && (!mode.official_latency_eligible() || control_diagnostics.is_some())
+            && (!mode.official_latency_eligible()
+                || control_diagnostics.is_some()
+                || control_hardware.is_some())
         {
             return Err(format!(
                 "query diagnostic flags (mode '{}') are not permitted with --load-only",
@@ -634,6 +645,9 @@ impl ClickBenchRunner {
         }
         if control_diagnostics.is_some() && !mode.work_diagnostics_enabled() {
             return Err("--control-diagnostics requires --diagnostics or --profile cpu".to_owned());
+        }
+        if control_hardware.is_some() && mode != ClickBenchMode::Hardware {
+            return Err("--control-hardware requires --hardware".to_owned());
         }
 
         Ok(Self {
@@ -652,6 +666,7 @@ impl ClickBenchRunner {
                 run_id,
                 reuse_regime,
                 control_diagnostics,
+                control_hardware,
             },
             root: root.to_path_buf(),
         })
@@ -863,9 +878,9 @@ impl ClickBenchRunner {
         let bifrost = Bifrost::query_only(&client);
 
         let profiles_dir = out_dir.join("profiles");
-        let (mut timings, profile_note, mut work_collector, runtime_memory) = self
-            .execute_queries(&server, &bifrost, &profiles_dir, &cancel)
-            .await?;
+        let (mut timings, profile_note, mut work_collector, runtime_memory, mut hardware_report) =
+            self.execute_queries(&server, &bifrost, &profiles_dir, &cancel)
+                .await?;
 
         let verified_rows = if let Some(collector) = work_collector.as_mut() {
             let probe_ctx = generate_trace_context();
@@ -1054,7 +1069,7 @@ impl ClickBenchRunner {
                 wm_path.display()
             );
         }
-        let summary_md = match work_memory_report.as_ref() {
+        let mut summary_md = match work_memory_report.as_ref() {
             Some(wm_report) => render_summary_markdown_with_reports(
                 &ctx,
                 work_diagnostics.as_ref(),
@@ -1065,6 +1080,14 @@ impl ClickBenchRunner {
                 None => render_summary_markdown(&ctx),
             },
         };
+        if let (Some(hw), Some(p)) = (hardware_report.as_mut(), &self.config.control_hardware) {
+            hw.apply_reference_file(p)?;
+        }
+        if let Some(hw_report) = hardware_report.as_ref() {
+            summary_md.push_str(&hardware_perf::render_hardware_markdown(hw_report));
+            let hw_path = hardware_perf::write_hardware_counters_json(&profiles_dir, hw_report)?;
+            eprintln!("hw:      {}", hw_path.display());
+        }
 
         let console = match work_diagnostics.as_ref() {
             Some(report) if self.config.mode == ClickBenchMode::Diagnostics => {
@@ -1509,6 +1532,7 @@ impl ClickBenchRunner {
             ProfileNote,
             Option<WorkDiagnosticsCollector>,
             RuntimeMemoryCapture,
+            Option<HardwareCountersReport>,
         ),
         String,
     > {
@@ -1564,6 +1588,18 @@ impl ClickBenchRunner {
             .config
             .work_diagnostics_enabled()
             .then(WorkDiagnosticsCollector::new);
+        let hw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(cancel.is_cancelled()));
+        let hw_cancel_task = (self.config.mode == ClickBenchMode::Hardware).then(|| {
+            let flag = Arc::clone(&hw_cancel);
+            let token = cancel.clone();
+            tokio::spawn(async move {
+                token.cancelled().await;
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            })
+        });
+        let hw_collector = (self.config.mode == ClickBenchMode::Hardware).then(|| {
+            HardwarePerfCollector::start_with_cancel(server.pid(), Arc::clone(&hw_cancel))
+        });
         let alloc_open = if self.config.mode.exact_allocations_enabled() {
             Some(open_allocation_window().await)
         } else {
@@ -1575,14 +1611,16 @@ impl ClickBenchRunner {
                 timings,
                 running_peak_rss_bytes,
                 work_collector,
+                hw_collector,
                 self,
                 server,
                 bifrost,
                 cancel,
             ),
         );
-        let loop_res = modes::run_queries_with_cancel(&selected, cancel, &mut loop_state, |(timings, running_peak_rss_bytes, work_collector, runner, server, bifrost, cancel), query_id| {
+        let loop_res = modes::run_queries_with_cancel(&selected, cancel, &mut loop_state, |(timings, running_peak_rss_bytes, work_collector, hw_collector, runner, server, bifrost, cancel), query_id| {
             let sql = rewrite_hits_sql(&all_queries[query_id]);
+            let hw_cancel = Arc::clone(&hw_cancel);
             Box::pin(async move {
             let (runs, verify) = (runner.config.runs, runner.config.verify);
             let mut run_secs = Vec::with_capacity(runs);
@@ -1602,6 +1640,12 @@ impl ClickBenchRunner {
                 };
                 let trace_ctx = work_collector.as_ref().map(|_| generate_trace_context());
                 let trace_id = trace_ctx.as_ref().map(|ctx| ctx.trace_id.clone());
+                let mut hw_win = hw_collector
+                    .as_mut()
+                    .map(|hc| hc.begin_window(query_id, run_idx, trace_id.clone()));
+                if let Some(win) = hw_win.as_mut() {
+                    win.mark_request_start();
+                }
                 let outcome = time_request_before_processing(
                     cancel,
                     || async {
@@ -1617,6 +1661,9 @@ impl ClickBenchRunner {
                         }
                     },
                     || {
+                        if let Some(win) = hw_win.as_mut() {
+                            win.mark_request_end();
+                        }
                         if let (Some(collector), Some(tid)) =
                             (work_collector.as_mut(), trace_id.as_ref())
                         {
@@ -1625,6 +1672,13 @@ impl ClickBenchRunner {
                     },
                 )
                 .await;
+                if let Some(win) = hw_win {
+                    if cancel.is_cancelled() {
+                        hw_cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    let ok = matches!(outcome, TimedOutcome::Completed { result: Ok(_), .. });
+                    win.finish(ok, None);
+                }
                 match outcome {
                     TimedOutcome::Completed {
                         elapsed_secs,
@@ -1768,8 +1822,12 @@ impl ClickBenchRunner {
             },
         )
         .await;
-        let (timings, _peak, work_collector, _, _, _, _) = loop_state;
+        let (timings, _peak, work_collector, hw_collector, _, _, _, _) = loop_state;
         let cancel_err = loop_res.err();
+        let hardware_report = hw_collector.map(HardwarePerfCollector::finalize);
+        if let Some(task) = hw_cancel_task {
+            task.abort();
+        }
         if heap_enabled {
             heap_profiler.capture("queries").await;
         }
@@ -1781,7 +1839,13 @@ impl ClickBenchRunner {
         if let Some(err) = cancel_err {
             return Err(err);
         }
-        Ok((timings, profile_note, work_collector, runtime_memory))
+        Ok((
+            timings,
+            profile_note,
+            work_collector,
+            runtime_memory,
+            hardware_report,
+        ))
     }
 
     /// Cross-checks executed query results against local DataFusion reading the
@@ -1928,58 +1992,8 @@ impl ClickBenchRunner {
     }
 }
 
-/// Parses a comma-separated `--queries` selector into validated `0..=42` indices.
-///
-/// # Errors
-///
-/// Returns an error if any token is not a valid query index in `0..=42`.
-fn parse_query_list(value: &str) -> Result<Vec<usize>, String> {
-    let mut selected = Vec::new();
-    for part in value.split(',') {
-        let trimmed = part.trim().trim_start_matches(['q', 'Q']);
-        let id: usize = trimmed
-            .parse()
-            .map_err(|_| format!("invalid query id '{part}' in --queries"))?;
-        if id >= TOTAL_QUERIES {
-            return Err(format!(
-                "query id {id} out of range 0..{}",
-                TOTAL_QUERIES - 1
-            ));
-        }
-        selected.push(id);
-    }
-    if selected.is_empty() {
-        return Err("--queries list cannot be empty".to_owned());
-    }
-    Ok(selected)
-}
-
-/// Returns the 43 bundled ClickBench queries (`Q0..=Q42`).
-///
-/// # Errors
-///
-/// Returns an error if the bundled fixture does not contain exactly 43 queries.
-pub fn bundled_queries() -> Result<Vec<String>, String> {
-    let queries: Vec<String> = QUERIES_SQL
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    if queries.len() != TOTAL_QUERIES {
-        return Err(format!(
-            "bundled ClickBench fixture has {} queries, expected {TOTAL_QUERIES}",
-            queries.len()
-        ));
-    }
-    Ok(queries)
-}
-
-/// Rewrites `FROM hits` in a ClickBench query to target `bifrost.datasets.hits`.
-#[must_use]
-pub fn rewrite_hits_sql(sql: &str) -> String {
-    sql.replace("FROM hits", &format!("FROM {HITS_TABLE}"))
-}
+/// Re-exported ClickBench query helpers from `clickbench_report`.
+pub use report::{bundled_queries, rewrite_hits_sql};
 
 /// Normalizes ClickBench's raw Parquet schema into an Apache Iceberg-compatible
 /// Arrow schema for `bifrost.datasets.hits`.

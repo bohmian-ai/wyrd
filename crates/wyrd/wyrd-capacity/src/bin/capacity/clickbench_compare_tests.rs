@@ -100,6 +100,7 @@ fn build_official_result_via_producer(
         run_id: None,
         reuse_regime: Some(ReuseRegime::Disabled),
         control_diagnostics: None,
+        control_hardware: None,
     };
     let host = Host {
         cpu_model: "Test CPU".to_owned(),

@@ -24,6 +24,37 @@ use super::{
     QueryRssMetrics, QueryTiming, TOTAL_PARTITIONS, TOTAL_QUERIES, WyrdMetadata,
 };
 
+/// All 43 official DataFusion ClickBench queries, one per line.
+const QUERIES_SQL: &str =
+    include_str!("../../../../../../benchmarks/fixtures/bifrost/clickbench/queries.sql");
+
+/// Returns the 43 bundled ClickBench queries (`Q0..=Q42`).
+///
+/// # Errors
+///
+/// Returns an error if the bundled fixture does not contain exactly 43 queries.
+pub fn bundled_queries() -> Result<Vec<String>, String> {
+    let queries: Vec<String> = QUERIES_SQL
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if queries.len() != TOTAL_QUERIES {
+        return Err(format!(
+            "bundled ClickBench fixture has {} queries, expected {TOTAL_QUERIES}",
+            queries.len()
+        ));
+    }
+    Ok(queries)
+}
+
+/// Rewrites `FROM hits` in a ClickBench query to target `bifrost.datasets.hits`.
+#[must_use]
+pub fn rewrite_hits_sql(sql: &str) -> String {
+    sql.replace("FROM hits", &format!("FROM {HITS_TABLE}"))
+}
+
 /// Bounded collection limits for ClickBench query results.
 pub(super) const fn query_limits() -> CollectedQueryLimits {
     CollectedQueryLimits {
@@ -1346,6 +1377,7 @@ mod tests {
             run_id: None,
             reuse_regime: None,
             control_diagnostics: None,
+            control_hardware: None,
         };
         let host = Host {
             cpu_model: "Test CPU".to_owned(),

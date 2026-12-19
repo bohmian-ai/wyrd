@@ -12,9 +12,7 @@ use super::{
     render_diagnostics_console_table, render_summary_markdown,
 };
 
-/// Environment variable that opts a launched `wyrd-server` into Oracle
-/// query-work diagnostic collection during CPU-profiled ClickBench runs.
-const ORACLE_WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
+use super::work_diagnostics::ORACLE_WORK_DIAGNOSTICS_ENV;
 
 fn sample_load_metrics() -> LoadMetrics {
     LoadMetrics {
@@ -56,6 +54,7 @@ fn sample_config(profile: Option<ProfileMode>) -> ClickBenchConfig {
         run_id: None,
         reuse_regime: None,
         control_diagnostics: None,
+        control_hardware: None,
     }
 }
 

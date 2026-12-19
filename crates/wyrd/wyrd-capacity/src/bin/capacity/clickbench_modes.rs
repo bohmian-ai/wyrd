@@ -717,3 +717,35 @@ pub fn write_work_diagnostics_artifact(
     fs::write(path, json).map_err(|error| format!("write {}: {error}", path.display()))?;
     Ok(path.to_path_buf())
 }
+
+/// Parses a comma-separated `--queries` selector into unique validated
+/// `0..total_queries` indices.
+///
+/// # Errors
+///
+/// Returns an error if any token is not a valid query index in
+/// `0..total_queries`, is duplicated, or the list is empty.
+pub(crate) fn parse_query_list(value: &str, total_queries: usize) -> Result<Vec<usize>, String> {
+    let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for part in value.split(',') {
+        let trimmed = part.trim().trim_start_matches(['q', 'Q']);
+        let id: usize = trimmed
+            .parse()
+            .map_err(|_| format!("invalid query id '{part}' in --queries"))?;
+        if id >= total_queries {
+            return Err(format!(
+                "query id {id} out of range 0..{}",
+                total_queries - 1
+            ));
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate query id {id} in --queries"));
+        }
+        selected.push(id);
+    }
+    if selected.is_empty() {
+        return Err("--queries list cannot be empty".to_owned());
+    }
+    Ok(selected)
+}

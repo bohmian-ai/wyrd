@@ -231,8 +231,10 @@ fn is_entry_judgeable(expr: &Arc<dyn PhysicalExpr>) -> bool {
 /// verdict is judged once per dictionary entry instead of once per scan split.
 /// Without one, it lifts the first conjunct reading only the sort column that
 /// [`is_entry_judgeable`] accepts when the rest of the predicate admits lazy
-/// front-coded reads ([`lazy_front_coded_col`]). Either is judged by the
-/// ordinary DataFusion evaluator ([`Phase1RowFilter::judge_dictionary`]).
+/// front-coded reads ([`lazy_front_coded_col`]). Either is judged per
+/// dictionary entry ([`Phase1RowFilter::judge_dictionary`]): a literal string
+/// test ([`LiteralMatch`]) on the native entry bytes, anything else by the
+/// ordinary DataFusion evaluator.
 ///
 /// Returns the Phase 1 source and config with every other conjunct still
 /// pushed down and the filtered column projected after the narrow sort

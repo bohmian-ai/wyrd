@@ -2418,9 +2418,9 @@ async fn q23_like_lifts_for_wide_and_key_only_projections() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Sweeps the pool limit under one lifted row filter whose registry already
-/// caches three dictionaries: below the evaluation peak the fourth lane is
-/// refused with nothing left reserved; once the cache cannot grow to admit
+/// Sweeps the pool limit under one lifted Arrow-evaluated (`ILIKE`) row
+/// filter whose registry already caches three dictionaries: below the
+/// evaluation peak the fourth lane is refused with nothing left reserved; once the cache cannot grow to admit
 /// it, the lane is judged uncached and stays charged until its rows are
 /// selected; above, the registry holds the charge. Every outcome selects the
 /// same rows and releases the pool.
@@ -2452,7 +2452,7 @@ async fn row_filter_lane_stays_charged_through_cache_refusal_and_releases() {
         let filter = Phase1RowFilter {
             expr: Arc::new(LikeExpr::new(
                 false,
-                false,
+                true,
                 Arc::new(Column::new("url", 0)),
                 lit("%google%"),
             )),

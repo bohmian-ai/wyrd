@@ -981,11 +981,18 @@ impl Phase1SegmentIngestor<'_> {
     /// Attempts [`PreparedPrimitive<T>`] tile ingestion for a primitive or
     /// `PackedPrimitive` integer/temporal primary sort column, returning
     /// `Ok(true)` when handled or `Ok(false)` to fall back to generic ingestion.
+    /// A tile holding no row the lifted row filter selected is never decoded,
+    /// so a sparse filter decodes only the tiles its matches fall in.
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if tile decoding, tie-break reading,
     /// cancellation, or memory reservation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rows.selected` is shorter than `col.3`. It never is: the
+    /// selection holds one verdict per segment row.
     fn try_ingest_prepared_primary<T: FastLanesChunkUnpack + PrimarySortInt>(
         &mut self,
         rows: SegmentRows<'_>,
@@ -1023,6 +1030,11 @@ impl Phase1SegmentIngestor<'_> {
         while tile_start < seg_len {
             check_cancelled(self.cancel)?;
             let tile_end = (tile_start + FL_CHUNK_SIZE).min(seg_len);
+            // A lifted row filter selected no row of this tile: skip its decode.
+            if rows.selected.is_some_and(|s| !s[tile_start..tile_end].contains(&true)) {
+                tile_start = tile_end;
+                continue;
+            }
             let worst_primary = (self.heap.len() >= heap_limit)
                 .then(|| self.heap.peek().map(|w| &w.keys[0]))
                 .flatten();

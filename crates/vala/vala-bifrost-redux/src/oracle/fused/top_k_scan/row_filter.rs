@@ -17,11 +17,252 @@ struct Phase1RowFilter {
 }
 
 /// Process-wide test counter of the input rows (dictionary entries or plain
-/// rows) every [`Phase1RowFilter`] has evaluated.
+/// rows) every [`Phase1RowFilter`] has evaluated, natively or through Arrow.
 /// Tests read exact deltas, which relies on nextest running each test in
 /// its own process (`.config/nextest.toml`).
 #[cfg(test)]
 static ROW_FILTER_EVALUATED_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of the input rows every [`Phase1RowFilter`]
+/// evaluated through the Arrow evaluator; a [`LiteralMatch`] predicate adds
+/// none. Same exact-delta contract as [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_ARROW_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of the input rows
+/// [`Phase1RowFilter::cast_admitted`] actually cast. Same exact-delta
+/// contract as [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_CAST_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide test counter of the dictionary entries
+/// [`LiteralMatch::judge_values`] decoded into a rebuilt `VarBinView` before
+/// judging; `VarBin` and `VarBinView` dictionaries add none. Same
+/// exact-delta contract as [`ROW_FILTER_EVALUATED_ROWS`].
+#[cfg(test)]
+static ROW_FILTER_VIEW_REBUILT_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+/// Where a [`LiteralMatch`] needle must sit in an entry.
+#[derive(Clone, Copy)]
+enum LiteralShape {
+    /// The whole entry (`= 'x'`, `LIKE 'x'`).
+    Exact,
+    /// The entry's start (`LIKE 'x%'`).
+    Prefix,
+    /// The entry's end (`LIKE '%x'`).
+    Suffix,
+    /// Anywhere in the entry (`LIKE '%x%'`).
+    Contains,
+}
+
+/// A lifted predicate that is a literal string test, judged directly on a
+/// dictionary entry's native bytes with no Arrow array: case-sensitive
+/// `col [NOT] LIKE` a pattern without `_`, `\` escapes, or any `%` beyond
+/// one leading and one trailing anchor, or
+/// `col = / <> 'x'` in either operand order. The needle borrows the
+/// predicate's literal. Like the predicate, it is never `TRUE` for a NULL
+/// entry, in either polarity.
+struct LiteralMatch<'a> {
+    /// Where `needle` must sit.
+    shape: LiteralShape,
+    /// The pattern with its `%` anchors stripped, or the compared literal.
+    needle: &'a str,
+    /// `true` for `NOT LIKE` and `<>`.
+    negated: bool,
+}
+
+impl<'a> LiteralMatch<'a> {
+    /// Classifies `expr`, rebound to column `0`, returning `None` for every
+    /// predicate that needs the Arrow evaluator: `ILIKE`, `_` or escaped
+    /// patterns, any `%` beyond one leading and one trailing anchor (so
+    /// `%%x%%` and `%x%y%`), NULL literals, other operators, and any other
+    /// expression shape.
+    fn classify(expr: &'a Arc<dyn PhysicalExpr>) -> Option<Self> {
+        use datafusion::physical_expr::expressions::LikeExpr;
+        let is_column = |e: &Arc<dyn PhysicalExpr>| (e.as_ref() as &dyn Any).is::<Column>();
+        let literal = |e: &'a Arc<dyn PhysicalExpr>| {
+            (e.as_ref() as &dyn Any)
+                .downcast_ref::<Literal>()?
+                .value()
+                .try_as_str()
+                .flatten()
+        };
+        let any = expr.as_ref() as &dyn Any;
+        if let Some(like) = any.downcast_ref::<LikeExpr>() {
+            if like.case_insensitive() || !is_column(like.expr()) {
+                return None;
+            }
+            let pattern = literal(like.pattern())?;
+            let (body, leading) = pattern.strip_prefix('%').map_or((pattern, false), |b| (b, true));
+            let (needle, trailing) = body.strip_suffix('%').map_or((body, false), |n| (n, true));
+            if needle.contains(['%', '_', '\\']) {
+                return None;
+            }
+            let shape = match (leading, trailing) {
+                (false, false) => LiteralShape::Exact,
+                (false, true) => LiteralShape::Prefix,
+                (true, false) => LiteralShape::Suffix,
+                (true, true) => LiteralShape::Contains,
+            };
+            return Some(Self { shape, needle, negated: like.negated() });
+        }
+        let bin = any.downcast_ref::<BinaryExpr>()?;
+        let negated = match bin.op() {
+            Operator::Eq => false,
+            Operator::NotEq => true,
+            _ => return None,
+        };
+        let (l, r) = (bin.left(), bin.right());
+        let needle = if is_column(l) { literal(r)? } else { literal(l).filter(|_| is_column(r))? };
+        Some(Self { shape: LiteralShape::Exact, needle, negated })
+    }
+
+    /// Returns `Some(selects_empty)` when the verdict needs only an entry's
+    /// byte length (`= ''` selects empty entries, `<> ''` non-empty ones).
+    fn emptiness(&self) -> Option<bool> {
+        (matches!(self.shape, LiteralShape::Exact) && self.needle.is_empty())
+            .then_some(!self.negated)
+    }
+
+    /// Returns the verdict for one entry (`None` is NULL and never matches).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if a non-NULL entry is not
+    /// UTF-8, as converting it to an Arrow string would.
+    fn matches(&self, entry: Option<&[u8]>) -> DataFusionResult<bool> {
+        #[cfg(test)]
+        ROW_FILTER_EVALUATED_ROWS.fetch_add(1, AtomicOrdering::Relaxed);
+        let Some(bytes) = entry else {
+            return Ok(false);
+        };
+        // ponytail: std's substring search; a reusable memchr Finder if a
+        // long-needle pattern ever profiles hot.
+        let s = std::str::from_utf8(bytes)
+            .map_err(|e| DataFusionError::Execution(format!("dictionary entry: {e}")))?;
+        let hit = match self.shape {
+            LiteralShape::Exact => s == self.needle,
+            LiteralShape::Prefix => s.starts_with(self.needle),
+            LiteralShape::Suffix => s.ends_with(self.needle),
+            LiteralShape::Contains => s.contains(self.needle),
+        };
+        Ok(hit != self.negated)
+    }
+
+    /// Returns the verdict lane of the `mask.len()` entries, charging
+    /// `reservation` for it before it allocates and reading a valid entry's
+    /// bytes through `entry` (a NULL entry never matches and is not read).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if the charge, `entry`, or
+    /// [`Self::matches`] fails.
+    fn verdict_lane<'b>(
+        &self,
+        mask: &Mask,
+        reservation: &MemoryReservation,
+        entry: impl Fn(usize) -> DataFusionResult<&'b [u8]>,
+    ) -> DataFusionResult<Vec<u8>> {
+        reservation.try_grow(mask.len())?;
+        let mut lane = Vec::with_capacity(mask.len());
+        let all_valid = mask.all_true();
+        for i in 0..mask.len() {
+            let bytes = if all_valid || mask.value(i) { Some(entry(i)?) } else { None };
+            lane.push(u8::from(self.matches(bytes)?));
+        }
+        Ok(lane)
+    }
+
+    /// Judges every entry of `values` from its native string bytes, never
+    /// converting to Arrow or casting. A `VarBin` dictionary (a warm retained
+    /// flat dictionary) is read in place through its offsets and contiguous
+    /// bytes, and a `VarBinView` one through its views; neither allocates
+    /// beyond the validity mask, the lane, and, for non-primitive `VarBin`
+    /// offsets, their decoded copy. Any other encoding (`OnPair`, FSST) is
+    /// first decoded to a canonical `VarBinView` ([`Self::rebuild_view`]).
+    /// Each buffer is charged to `reservation` before it allocates; on return
+    /// `reservation` holds exactly the lane's bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if a charge, decoding, reading the
+    /// validity or offsets, or an entry ([`Self::matches`]) fails.
+    fn judge_values(
+        &self,
+        values: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+        reservation: &mut MemoryReservation,
+    ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
+        use crate::oracle::vortex_engine::german_str::varbinview_bytes_at;
+        use num_traits::ToPrimitive;
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
+        use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
+        let external = |e| DataFusionError::External(Box::new(e));
+        let len = values.len();
+        let lane = if let Some(vb) = values.as_opt::<VarBin>() {
+            let decoded_offsets = (!vb.offsets().is::<Primitive>()).then(|| len.saturating_add(1).saturating_mul(8));
+            reservation.try_grow(len.div_ceil(8).saturating_add(decoded_offsets.unwrap_or(0)))?;
+            let offsets = vb.offsets().clone().execute::<PrimitiveArray>(ctx).map_err(external)?;
+            let mask = vb.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
+            let bytes = vb.bytes().as_slice();
+            vortex::array::match_each_integer_ptype!(offsets.ptype(), |P| {
+                let offsets = offsets.as_slice::<P>();
+                self.verdict_lane(&mask, reservation, |i| {
+                    let start = offsets.get(i).and_then(ToPrimitive::to_usize);
+                    let end = offsets.get(i + 1).and_then(ToPrimitive::to_usize);
+                    start.zip(end).and_then(|(s, e)| bytes.get(s..e)).ok_or_else(|| {
+                        DataFusionError::Execution(format!("dictionary entry {i}: offsets out of bounds"))
+                    })
+                })?
+            })
+        } else {
+            let view = match values.as_opt::<VarBinView>() {
+                Some(view) => {
+                    reservation.try_grow(len.div_ceil(8))?;
+                    view.into_owned()
+                }
+                None => Self::rebuild_view(values, ctx, reservation)?,
+            };
+            let mask = view.validity().map_err(external)?.execute_mask(len, ctx).map_err(external)?;
+            self.verdict_lane(&mask, reservation, |i| Ok(varbinview_bytes_at(&view, i)))?
+        };
+        reservation.try_resize(len)?;
+        Ok(PrimitiveArray::new(Buffer::from(lane), Validity::NonNullable))
+    }
+
+    /// Decodes `values` (neither `VarBin` nor `VarBinView`) to a canonical
+    /// `VarBinView`, charging `reservation` one view slot plus validity per
+    /// entry and then the decoded payload bound (staging any stored
+    /// uncompressed lengths) before it allocates. The caller releases the
+    /// charge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if a charge or decoding fails.
+    fn rebuild_view(
+        values: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+        reservation: &MemoryReservation,
+    ) -> DataFusionResult<VarBinViewArray> {
+        let len = values.len();
+        #[cfg(test)]
+        ROW_FILTER_VIEW_REBUILT_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
+        reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
+        let entry_bytes =
+            crate::oracle::vortex_engine::key_layout::vortex_array_decode_payload_bound(
+                values,
+                0..len,
+                reservation,
+                ctx,
+            )?
+            .unwrap_or_else(|| usize::try_from(values.nbytes()).unwrap_or(usize::MAX));
+        reservation.try_grow(entry_bytes)?;
+        values
+            .clone()
+            .execute::<VarBinViewArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))
+    }
+}
 
 /// Per-entry verdict lane (`1` = selected) of one dictionary, resolved before
 /// a segment's synchronous ingest, plus the charge keeping a lane the registry
@@ -193,15 +434,17 @@ impl Phase1RowFilter {
         }
     }
 
-    /// Evaluates the predicate over every entry of `values` with the ordinary
-    /// Arrow evaluator, charging each buffer to `reservation` before it is
-    /// allocated: one view slot plus validity per entry first, then the
-    /// stored uncompressed lengths when `OnPair`- or FSST-compressed (held
-    /// through decoding, which materializes them again), then the decoded
-    /// payload (bounded by those lengths, else by the encoded size), any cast
-    /// copy (both live together), and the boolean verdict and lane. Raw
-    /// front-coded values a lazy sort column left deferred are judged by
-    /// [`Self::judge_deferred`] without expanding the dictionary.
+    /// Evaluates the predicate over every entry of `values`. Raw front-coded
+    /// values a lazy sort column left deferred are judged by
+    /// [`Self::judge_deferred`] without expanding the dictionary; a
+    /// [`LiteralMatch`] predicate is judged on the native entry bytes
+    /// ([`LiteralMatch::judge_values`]). Any other predicate runs the
+    /// ordinary Arrow evaluator, charging each buffer to `reservation`
+    /// before it is allocated: one view slot plus validity per entry first,
+    /// then the stored uncompressed lengths when `OnPair`- or FSST-compressed
+    /// (held through decoding, which materializes them again), then the
+    /// decoded payload (bounded by those lengths, else by the encoded size),
+    /// any cast copy (both live together), and the boolean verdict and lane.
     /// On return `reservation` holds exactly the lane's bytes.
     ///
     /// # Errors
@@ -215,8 +458,12 @@ impl Phase1RowFilter {
         reservation: &mut MemoryReservation,
     ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
         use vortex::arrow::ExecuteArrowExt as _;
+        let literal = LiteralMatch::classify(&self.expr);
         if let Some(dict) = crate::oracle::vortex_scan::DeferredFrontCoded::detect(values, ctx) {
-            return self.judge_deferred(&dict, ctx, reservation);
+            return self.judge_deferred(&dict, literal.as_ref(), ctx, reservation);
+        }
+        if let Some(literal) = literal {
+            return literal.judge_values(values, ctx, reservation);
         }
         let len = values.len();
         reservation.try_grow(len.saturating_mul(16).saturating_add(len.div_ceil(8)))?;
@@ -251,12 +498,14 @@ impl Phase1RowFilter {
     }
 
     /// Judges deferred front-coded `dict` without expanding it whole. An
-    /// emptiness test ([`Self::emptiness`]) is judged from each entry's
-    /// header byte length
+    /// emptiness test ([`LiteralMatch::emptiness`]) is judged from each
+    /// entry's header byte length
     /// ([`visit_byte_lengths`](crate::oracle::vortex_scan::DeferredFrontCoded::visit_byte_lengths)),
-    /// reconstructing no entry and validating no UTF-8. Any other predicate
-    /// runs the same Arrow evaluator as [`Self::judge_dictionary`], over
-    /// chunks of at most [`Self::DEFERRED_CHUNK`] reconstructed entries.
+    /// reconstructing no entry and validating no UTF-8. Any other `literal`
+    /// is judged on each rolling reconstructed entry's bytes with no Arrow
+    /// array. Any other predicate runs the same Arrow evaluator as
+    /// [`Self::judge_dictionary`], over chunks of at most
+    /// [`Self::DEFERRED_CHUNK`] reconstructed entries.
     /// `reservation` holds the lane for the whole pass;
     /// restart-block decoding and rolling reconstruction are charged to its
     /// children before they allocate, and each chunk ([`DeferredChunk`])
@@ -272,16 +521,22 @@ impl Phase1RowFilter {
     fn judge_deferred(
         &self,
         dict: &crate::oracle::vortex_scan::DeferredFrontCoded,
+        literal: Option<&LiteralMatch<'_>>,
         ctx: &mut ExecutionCtx,
         reservation: &mut MemoryReservation,
     ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
         let len = dict.len();
         reservation.try_grow(len)?;
         let mut lane = Vec::with_capacity(len);
-        if let Some(selects_empty) = self.emptiness() {
+        if let Some(selects_empty) = literal.and_then(LiteralMatch::emptiness) {
             // A NULL entry fails both: `NULL = ''` and `NULL <> ''` are NULL.
             dict.visit_byte_lengths(ctx, reservation, |bytes| {
                 lane.push(u8::from(bytes.is_some_and(|n| (n == 0) == selects_empty)));
+            })?;
+        } else if let Some(literal) = literal {
+            dict.visit_entries(ctx, reservation, |_, entry| {
+                lane.push(u8::from(literal.matches(entry)?));
+                Ok(())
             })?;
         } else {
             let chunk_charge = reservation.new_empty();
@@ -301,27 +556,6 @@ impl Phase1RowFilter {
             vortex::buffer::Buffer::from(lane),
             vortex::array::validity::Validity::NonNullable,
         ))
-    }
-
-    /// Returns whether the lifted predicate is an emptiness test of its
-    /// column, `Some(true)` for `col = ''` and `Some(false)` for `col <> ''`
-    /// (either operand order), whose per-entry verdict needs only the entry's
-    /// byte length; `None` for any other predicate.
-    fn emptiness(&self) -> Option<bool> {
-        let bin = (self.expr.as_ref() as &dyn Any).downcast_ref::<BinaryExpr>()?;
-        let selects_empty = match bin.op() {
-            Operator::Eq => true,
-            Operator::NotEq => false,
-            _ => return None,
-        };
-        let is_column = |e: &Arc<dyn PhysicalExpr>| (e.as_ref() as &dyn Any).is::<Column>();
-        let is_empty = |e: &Arc<dyn PhysicalExpr>| {
-            (e.as_ref() as &dyn Any)
-                .downcast_ref::<Literal>()
-                .is_some_and(|lit| lit.value().try_as_str() == Some(Some("")))
-        };
-        let (l, r) = (bin.left(), bin.right());
-        ((is_column(l) && is_empty(r)) || (is_empty(l) && is_column(r))).then_some(selects_empty)
     }
 
     /// Evaluates the entries of `binary` (charged to `charge`), appends their
@@ -392,6 +626,8 @@ impl Phase1RowFilter {
             |v| v.iter().map(|&w| ByteView::from(w).length as usize).sum(),
         );
         let len = decoded.len();
+        #[cfg(test)]
+        ROW_FILTER_CAST_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
         let decoded_bytes = reservation.size();
         reservation.try_grow(
             payload
@@ -415,7 +651,10 @@ impl Phase1RowFilter {
     fn evaluate(&self, input: ArrayRef) -> DataFusionResult<arrow::array::BooleanArray> {
         let len = input.len();
         #[cfg(test)]
-        ROW_FILTER_EVALUATED_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
+        {
+            ROW_FILTER_EVALUATED_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
+            ROW_FILTER_ARROW_ROWS.fetch_add(len, AtomicOrdering::Relaxed);
+        }
         let batch = RecordBatch::try_new(Arc::clone(&self.schema), vec![input])
             .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
         let out = self.expr.evaluate(&batch)?.into_array(len)?;

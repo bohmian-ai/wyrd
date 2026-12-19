@@ -206,20 +206,19 @@ fn small_pool() -> Arc<dyn MemoryPool> {
     Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(8 << 20))
 }
 
-/// One-column (`s`) table persisted by the production two-layer writer,
-/// whose sorted string dictionaries are front-coded, and served through the
-/// production warehouse hot-file scan.
+/// Table persisted by the production two-layer writer, whose sorted string
+/// dictionaries are front-coded, and served through the production warehouse
+/// hot-file scan.
 #[derive(Debug)]
 struct LazySqlTable {
     /// Temp directory backing the local warehouse.
     _dir: tempfile::TempDir,
     /// Production warehouse owning the immutable file cache.
     warehouse: Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
-    /// Table schema: `s`, a string with a field id, nullable when a row is
-    /// NULL.
+    /// Table schema, each field carrying its 1-based position as field id.
     schema: SchemaRef,
-    /// Persisted `(object path, size)` of the table's one file.
-    file: (String, usize),
+    /// Persisted `(object path, size)` of each of the table's files.
+    files: Vec<(String, usize)>,
 }
 
 impl LazySqlTable {
@@ -245,28 +244,46 @@ impl LazySqlTable {
         file_type: DataType,
         table_type: DataType,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        use object_store::ObjectStoreExt as _;
-        let id = HashMap::from([(crate::tables::fields::PARQUET_FIELD_ID.to_owned(), "1".to_owned())]);
-        let field = Field::new("s", file_type.clone(), rows.iter().any(Option::is_none)).with_metadata(id);
-        let schema = Arc::new(Schema::new(vec![field.clone().with_data_type(table_type)]));
-        let file_schema = Arc::new(Schema::new(vec![field]));
+        let field = Field::new("s", file_type.clone(), rows.iter().any(Option::is_none));
+        let table = Schema::new(vec![field.clone().with_data_type(table_type)]);
         let column = arrow::compute::cast(&StringArray::from(rows), &file_type)?;
-        let batch = RecordBatch::try_new(Arc::clone(&file_schema), vec![column])?;
-        let path = "warehouse/reset_1e/part-0.vortex";
-        let options = crate::vortex::VortexWriterOptions {
-            two_layer_compact: true,
-            ..crate::vortex::VortexWriterOptions::default()
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])?;
+        Self::persist(&[batch], &table).await
+    }
+
+    /// Persists each of `batches` as one sealed file, served under `table`
+    /// (with field ids added by position).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing, sealing, or storing a file fails.
+    async fn persist(batches: &[RecordBatch], table: &Schema) -> Result<Self, Box<dyn std::error::Error>> {
+        use object_store::ObjectStoreExt as _;
+        let with_ids = |schema: &Schema| {
+            let id = |i: usize| HashMap::from([(crate::tables::fields::PARQUET_FIELD_ID.to_owned(), i.to_string())]);
+            let fields = schema.fields().iter().enumerate();
+            Arc::new(Schema::new(fields.map(|(i, f)| f.as_ref().clone().with_metadata(id(i + 1))).collect::<Vec<_>>()))
         };
-        let mut writer =
-            crate::vortex::BifrostVortexWriter::try_new_with_options(Vec::new(), &file_schema, path, options)?;
-        writer.write(&batch)?;
-        let bytes = bytes::Bytes::from(writer.finish(*crate::oracle::exec::tests::FIXTURE_TENANT, None)?.2);
         let dir = tempfile::tempdir()?;
         let log = Arc::new(crate::oracle::vortex_scan::tests::ReadLog::default());
         let warehouse = crate::oracle::vortex_scan::tests::logged_warehouse(dir.path(), &log);
-        let file = (path.to_owned(), bytes.len());
-        warehouse.storage().objects().put(&object_store::path::Path::from(path), bytes.into()).await?;
-        Ok(Self { _dir: dir, warehouse, schema, file })
+        let mut files = Vec::new();
+        for (f, batch) in batches.iter().enumerate() {
+            let file_schema = with_ids(&batch.schema());
+            let batch = batch.clone().with_schema(Arc::clone(&file_schema))?;
+            let path = format!("warehouse/reset_1e/part-{f}.vortex");
+            let options = crate::vortex::VortexWriterOptions {
+                two_layer_compact: true,
+                ..crate::vortex::VortexWriterOptions::default()
+            };
+            let mut writer =
+                crate::vortex::BifrostVortexWriter::try_new_with_options(Vec::new(), &file_schema, &path, options)?;
+            writer.write(&batch)?;
+            let bytes = bytes::Bytes::from(writer.finish(*crate::oracle::exec::tests::FIXTURE_TENANT, None)?.2);
+            files.push((path.clone(), bytes.len()));
+            warehouse.storage().objects().put(&object_store::path::Path::from(path), bytes.into()).await?;
+        }
+        Ok(Self { _dir: dir, warehouse, schema: with_ids(table), files })
     }
 }
 
@@ -298,20 +315,19 @@ impl datafusion::datasource::TableProvider for LazySqlTable {
         let objects = HotObjects::Warehouse(Arc::clone(&self.warehouse));
         let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
         let source = crate::oracle::vortex_scan::vortex_source_with_options(&objects, tenant, &self.schema, true, None);
-        let file = HotFileSource {
-            location: self.file.0.clone(),
-            size_bytes: self.file.1,
+        let files = self.files.iter().map(|(location, size_bytes)| HotFileSource {
+            location: location.clone(),
+            size_bytes: *size_bytes,
             row_count: None,
             event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
-        };
+        });
         let options = Arc::new(crate::resources::OracleSessionShape::for_test().config_options());
-        crate::oracle::exec::hot_file_scan(source, vec![file], &objects, &self.schema, None, &options, None)
+        crate::oracle::exec::hot_file_scan(source, files.collect(), &objects, &self.schema, None, &options, None)
     }
 }
 
-/// Plans `sql` over `table` with production SQL planning and
-/// `fuse_vortex_plans`, runs it on a fresh governed pool, and returns the
-/// plan and column `s`. Asserts the pool settles to zero.
+/// [`run_lazy_batches`], returning the plan and the result's column `0` as
+/// strings.
 ///
 /// # Errors
 ///
@@ -324,6 +340,30 @@ async fn run_lazy_sql(
     table: &Arc<LazySqlTable>,
     sql: &str,
 ) -> Result<(Arc<dyn ExecutionPlan>, Vec<Option<String>>), Box<dyn std::error::Error>> {
+    let (plan, batches) = run_lazy_batches(table, sql).await?;
+    let mut values = Vec::new();
+    for batch in batches {
+        let col = arrow::compute::cast(batch.column(0), &DataType::Utf8)?;
+        values.extend(arrow::array::AsArray::as_string::<i32>(&col).iter().map(|v| v.map(str::to_owned)));
+    }
+    Ok((plan, values))
+}
+
+/// Plans `sql` over `table` with production SQL planning and
+/// `fuse_vortex_plans`, runs it on a fresh governed pool, and returns the
+/// plan and its result batches. Asserts the pool settles to zero.
+///
+/// # Errors
+///
+/// Returns an error if planning or execution fails.
+///
+/// # Panics
+///
+/// Panics if the pool still holds a reservation after execution.
+async fn run_lazy_batches(
+    table: &Arc<LazySqlTable>,
+    sql: &str,
+) -> Result<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>), Box<dyn std::error::Error>> {
     let ctx = datafusion::prelude::SessionContext::new();
     ctx.register_table("t", Arc::clone(table) as Arc<dyn datafusion::datasource::TableProvider>)?;
     let plan = super::super::planner::fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
@@ -333,13 +373,9 @@ async fn run_lazy_sql(
     crate::oracle::vortex_scan::bind_plan_attempt_context(plan.as_ref(), cancel, Some(Arc::clone(&pool)));
     let config = datafusion::prelude::SessionConfig::new();
     let task_ctx = crate::oracle::bindings::bind_test_session(config, Arc::clone(&pool), grant);
-    let mut values = Vec::new();
-    for batch in collect(Arc::clone(&plan), task_ctx).await? {
-        let col = arrow::compute::cast(batch.column(0), &DataType::Utf8)?;
-        values.extend(arrow::array::AsArray::as_string::<i32>(&col).iter().map(|v| v.map(str::to_owned)));
-    }
+    let batches = collect(Arc::clone(&plan), task_ctx).await?;
     assert_eq!(pool.reserved(), 0, "{sql}");
-    Ok((plan, values))
+    Ok((plan, batches))
 }
 
 /// Unfiltered `ORDER BY s [DESC] LIMIT 4 OFFSET 1` over a persisted sorted
@@ -888,6 +924,87 @@ async fn reset_1e_pattern_semantics() -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+/// Literal string tests (`LIKE` / `NOT LIKE` contains, prefix, suffix,
+/// exact, `%`, and `=` / `<>` in either operand order) judge `VarBin`,
+/// `VarBinView`, `OnPair`, and deferred front-coded dictionaries from their
+/// native bytes with no Arrow evaluation or cast, rebuilding a `VarBinView`
+/// only for `OnPair`, and match DataFusion across empty, non-ASCII, and NULL
+/// entries and NULL codes; `ILIKE`, `_`, doubled-`%`, and inner-`%` patterns
+/// still take the Arrow evaluator.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, compression, or judgement fails.
+///
+/// # Panics
+///
+/// Panics if a verdict, an Arrow, cast, or rebuilt-view row count, or the
+/// pool balance differs.
+#[tokio::test]
+async fn literal_patterns_judge_native_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::dtype::{DType, Nullability};
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let entries = [
+        Some(""),
+        Some("https://google.com/a"),
+        None,
+        Some("http://x.org/google"),
+        Some("https://café.fr/"),
+        Some("x"),
+        Some("GOOGLE"),
+    ];
+    let dicts = [(&entries[..], "literal-native.vortex")];
+    let (session, raws) = crate::oracle::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let view = VarBinViewArray::from_iter_nullable_str(entries).into_array();
+    let onpair = vortex_onpair::onpair_compress(&view, vortex_onpair::Config::default(), &mut ctx)?;
+    let varbin = vortex::array::arrays::VarBinArray::from_iter(entries, DType::Utf8(Nullability::Nullable));
+    let varbin = varbin.into_array();
+    let codes: Vec<Option<u32>> = (0..7_u32).map(Some).chain([None]).collect();
+    let url = || Arc::new(Column::new("url", 0)) as Arc<dyn PhysicalExpr>;
+    let bin = |l, op, r| Arc::new(BinaryExpr::new(l, op, r)) as Arc<dyn PhysicalExpr>;
+    let native = [
+        url_like(false, false, "%google%"),
+        url_like(true, false, "%google%"),
+        url_like(false, false, "https://%"),
+        url_like(true, false, "https://%"),
+        url_like(false, false, "%/"),
+        url_like(false, false, "x"),
+        url_like(false, false, "%"),
+        bin(url(), Operator::Eq, lit("x")),
+        bin(lit("x"), Operator::NotEq, url()),
+    ];
+    let fallback = [
+        url_like(false, true, "%google%"),
+        url_like(false, false, "%goo_le%"),
+        url_like(false, false, "%%google%%"),
+        url_like(false, false, "%google%com%"),
+    ];
+    let counts = || {
+        let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+        [load(&ROW_FILTER_ARROW_ROWS), load(&ROW_FILTER_CAST_ROWS), load(&ROW_FILTER_VIEW_REBUILT_ROWS)]
+    };
+    let n = entries.len();
+    for (exprs, native) in [(&native[..], true), (&fallback[..], false)] {
+        for expr in exprs {
+            let want = reference_rows(expr, &entries, &codes)?;
+            let filter = url_filter(expr, &pool);
+            for (values, rebuilt) in [(&varbin, 0), (&view, 0), (&onpair, n), (&raws[0], 0)] {
+                let before = counts();
+                assert_eq!(lane_rows(&filter, values, &codes, &mut ctx).await?, want, "{expr}");
+                let delta: Vec<_> = counts().iter().zip(before).map(|(a, b)| a - b).collect();
+                // The Arrow fallback may cast; a native judgement never does.
+                let want_delta = if native { [0, 0, rebuilt] } else { [n, delta[1], 0] };
+                assert_eq!(delta, want_delta, "{expr}: Arrow, cast, and rebuilt-view rows");
+            }
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
 /// A lifted emptiness test (`= ''` / `<> ''`, either operand order) over a
 /// deferred front-coded dictionary, whole or sliced past a restart entry,
 /// gives DataFusion's verdicts for empty, duplicate, non-ASCII, and NULL
@@ -1170,14 +1287,15 @@ async fn q23_wide_and_narrow_patterns_match_datafusion() -> Result<(), Box<dyn s
     let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
     let pool = Arc::clone(&ctx.runtime_env().memory_pool);
     let evaluated = || ROW_FILTER_EVALUATED_ROWS.load(AtomicOrdering::Relaxed);
-    for pred in [
-        "url LIKE '%google%'",
-        "url NOT LIKE '%google%'",
-        "url LIKE '%google%' AND p > 9",
-        "url ILIKE '%google%'",
-        "url LIKE '%goo_le%'",
-        "url LIKE 'https://google%'",
-        "url LIKE '%google%com%'",
+    let arrow_rows = || ROW_FILTER_ARROW_ROWS.load(AtomicOrdering::Relaxed);
+    for (pred, native) in [
+        ("url LIKE '%google%'", true),
+        ("url NOT LIKE '%google%'", true),
+        ("url LIKE '%google%' AND p > 9", true),
+        ("url ILIKE '%google%'", false),
+        ("url LIKE '%goo_le%'", false),
+        ("url LIKE 'https://google%'", true),
+        ("url LIKE '%google%com%'", false),
     ] {
         for (cols, wide) in [("*", true), ("url", false)] {
             let sql = format!("SELECT {cols} FROM t WHERE {pred} ORDER BY url DESC LIMIT 6 OFFSET 2");
@@ -1187,16 +1305,81 @@ async fn q23_wide_and_narrow_patterns_match_datafusion() -> Result<(), Box<dyn s
             let lift = lift_phase1_row_filter(&exec.spec, &CancellationToken::new(), &pool);
             assert!(lift.is_some(), "{sql}");
             let schema = fused.schema();
-            let before = evaluated();
+            let (before, arrow_before) = (evaluated(), arrow_rows());
             let got = concat_batches(&schema, &collect(Arc::clone(&fused), ctx.task_ctx()).await?)?;
             let judged = evaluated() - before;
             assert_eq!(judged, 10, "{sql}: each file's 4 urls and NULL entry judged once");
+            let via_arrow = arrow_rows() - arrow_before;
+            assert_eq!(via_arrow, if native { 0 } else { 10 }, "{sql}: Arrow-cast entries");
             let topk = find_top_k(&fused).ok_or("fused exec")?;
             let gathered = metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC);
             assert_eq!(gathered, Some(if wide { got.num_rows() } else { 0 }), "{sql}");
             let want = concat_batches(&schema, &collect(reference, ctx.task_ctx()).await?)?;
             assert_eq!(got, want, "{sql}");
         }
+    }
+    Ok(())
+}
+
+/// Real Q23 (`SELECT * … WHERE url LIKE '%google%' ORDER BY event_time
+/// LIMIT 10`) over two production-written files with more than ten matches
+/// among NULL and empty `url`s, cold and warm: Phase 1 judges each file's
+/// `VarBin` dictionary once and natively (no Arrow evaluation, cast, or
+/// rebuilt view), decodes only the sort-key tiles holding a match, gathers
+/// payload for exactly the ten winners, and returns DataFusion's rows, NULL
+/// payloads included.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup or collection fails.
+///
+/// # Panics
+///
+/// Panics if a work counter, the gathered row count, or the result differs.
+#[tokio::test]
+async fn q23_exact_ten_winners_match_datafusion() -> Result<(), Box<dyn std::error::Error>> {
+    let _diagnostics = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    // Matches sit only in each file's first 1024 rows, so its second sort-key
+    // tile holds none.
+    let file = |f: i64| {
+        let url = |i: i64| match i {
+            _ if i < 1024 && i % 64 == 5 => Some(format!("https://google.com/{f}")),
+            _ if i % 9 == 8 => None,
+            _ if i % 9 == 7 => Some(String::new()),
+            _ => Some("http://a.org/".to_owned()),
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("p", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..2048).map(|i| i * 2 + f))),
+                Arc::new(Int64Array::from_iter((0..2048).map(|i| (i % 128 != 69).then_some(i)))),
+                Arc::new(StringArray::from_iter((0..2048).map(url))),
+            ],
+        )
+    };
+    let files = [file(0)?, file(1)?];
+    let table = Arc::new(LazySqlTable::persist(&files, &files[0].schema()).await?);
+    let sql = "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time LIMIT 10";
+    let reference = datafusion::prelude::SessionContext::new();
+    reference.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(files[0].schema(), vec![files.to_vec()])?))?;
+    let want = concat_batches(&files[0].schema(), &reference.sql(sql).await?.collect().await?)?;
+    let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+    let counters = [&ROW_FILTER_ARROW_ROWS, &ROW_FILTER_CAST_ROWS, &ROW_FILTER_VIEW_REBUILT_ROWS];
+    for run in ["cold", "warm"] {
+        let (before, judged) = (counters.map(load), load(&ROW_FILTER_EVALUATED_ROWS));
+        let (plan, got) = run_lazy_batches(&table, sql).await?;
+        assert_eq!(load(&ROW_FILTER_EVALUATED_ROWS) - judged, 8, "{run}: 2 files x 4 entries");
+        assert_eq!(counters.map(load), before, "{run}: Arrow, cast, and rebuilt-view rows");
+        let topk = find_top_k(&plan).ok_or("admits VortexTopKScanExec")?;
+        assert_eq!(metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC), Some(10), "{run}");
+        assert_eq!(metric_count(topk, "prepared_tiles_consumed"), Some(2), "{run}: one tile per file");
+        let got = concat_batches(&plan.schema(), &got)?;
+        assert_eq!((got.num_rows(), got.columns()), (10, want.columns()), "{run}");
     }
     Ok(())
 }

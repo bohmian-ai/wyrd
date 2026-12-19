@@ -100,6 +100,7 @@ async fn authenticate_tenant_http(
         .extensions()
         .get::<OriginalUri>()
         .map_or_else(|| request.uri().path(), |original| original.path());
+    let mut catalog_selector = None;
     let selector = if path == "/v1/access/permissions" {
         let query_tenants: Vec<String> = request
             .uri()
@@ -119,7 +120,11 @@ async fn authenticate_tenant_http(
             .into_response();
         }
         if let Some(key) = query_tenants.into_iter().next() {
-            Some(key)
+            let Ok(slug) = TenantSlug::new(key) else {
+                return authenticate_on(state, request, next, surface).await;
+            };
+            catalog_selector = Some(crate::auth::browser::CatalogTenantSelector(slug.clone()));
+            Some(slug)
         } else {
             if !session_cookies(request.headers()).is_empty() {
                 return WyrdErrorResponse(WyrdError::Validation {
@@ -131,13 +136,15 @@ async fn authenticate_tenant_http(
             }
             return authenticate_on(state, request, next, surface).await;
         }
-    } else {
-        tenant_route(path).map(|(key, _)| key.to_owned())
-    };
-    let cookie = if let Some(key) = selector {
+    } else if let Some((key, _)) = tenant_route(path) {
         let Ok(slug) = TenantSlug::new(key) else {
             return authenticate_on(state, request, next, surface).await;
         };
+        Some(slug)
+    } else {
+        None
+    };
+    let cookie = if let Some(slug) = selector {
         match select_session_cookie(request.headers(), &slug) {
             Ok(Some(cookie)) => cookie,
             Ok(None) => return authenticate_on(state, request, next, surface).await,
@@ -158,7 +165,7 @@ async fn authenticate_tenant_http(
         }
         cookie
     };
-    authenticate_browser_session(state, request, next, &cookie).await
+    authenticate_browser_session(state, request, next, &cookie, catalog_selector).await
 }
 
 /// Authenticate a tenant `/v1` request by the one browser session it presents.
@@ -173,6 +180,7 @@ async fn authenticate_browser_session(
     mut request: Request<Body>,
     next: Next,
     cookie: &str,
+    catalog_selector: Option<crate::auth::browser::CatalogTenantSelector>,
 ) -> Response {
     let safe = matches!(
         *request.method(),
@@ -191,6 +199,9 @@ async fn authenticate_browser_session(
                 request
                     .extensions_mut()
                     .insert(crate::auth::browser::RecentHumanLogin(session.anchor));
+            }
+            if let Some(selector) = catalog_selector {
+                request.extensions_mut().insert(selector);
             }
             request
                 .extensions_mut()
@@ -321,15 +332,10 @@ pub async fn require_tenant_route(
     match state
         .auth
         .authority
-        .route(state.postgres.wyrd(), tenant)
+        .require_route(state.postgres.wyrd(), tenant, key)
         .await
     {
-        Ok(route) if key == Some(route.as_str()) => next.run(request).await,
-        Ok(_) => WyrdErrorResponse(WyrdError::NotFound {
-            message: "Wyrd route not found".to_owned(),
-            details: serde_json::json!({ "reason": "tenant_mismatch" }),
-        })
-        .into_response(),
+        Ok(()) => next.run(request).await,
         Err(error) => WyrdErrorResponse(error).into_response(),
     }
 }

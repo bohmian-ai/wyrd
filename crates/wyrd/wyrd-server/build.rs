@@ -458,7 +458,46 @@ fn main() {
         ui_dir.join("tsconfig.spa.json"),
         ui_dir.join("package.json"),
         ui_dir.join("brand"),
+        ui_dir.join("app").join("lib").join("browser-contracts.ts"),
+        ui_dir.join("app").join("lib").join("problems.ts"),
+        ui_dir.join("app").join("lib").join("tenant-navigation.ts"),
         ui_dir.join("app").join("lib").join("onboarding.ts"),
+        ui_dir.join("app").join("lib").join("account.ts"),
+        ui_dir.join("app").join("lib").join("theme.ts"),
+        ui_dir
+            .join("app")
+            .join("components")
+            .join("ui")
+            .join("core.tsx"),
+        ui_dir
+            .join("app")
+            .join("components")
+            .join("settings")
+            .join("controls.tsx"),
+        ui_dir
+            .join("app")
+            .join("components")
+            .join("settings")
+            .join("RecoveryEmail.tsx"),
+        ui_dir.join("app").join("components").join("onboarding.tsx"),
+        ui_dir
+            .join("packages")
+            .join("ui")
+            .join("src")
+            .join("lib")
+            .join("tenant.ts"),
+        ui_dir
+            .join("packages")
+            .join("ui")
+            .join("src")
+            .join("lib")
+            .join("contract.ts"),
+        manifest_dir
+            .join("..")
+            .join("..")
+            .join("wyrd-spec")
+            .join("schemas")
+            .join("ui_problem_examples.json"),
     ];
     let config = SpaBuildConfig {
         dist_dir,

@@ -107,14 +107,7 @@ impl BrowserSession {
         }
         let parsed = reqwest::Url::parse(origin)
             .map_err(|_| invalid("origin", "must be an absolute http or https URL"))?;
-        let bare = matches!(parsed.scheme(), "http" | "https")
-            && parsed.host().is_some()
-            && parsed.username().is_empty()
-            && parsed.password().is_none()
-            && parsed.path() == "/"
-            && parsed.query().is_none()
-            && parsed.fragment().is_none();
-        if !bare {
+        if !wyrd_spec::auth::is_bare_http_origin(origin) {
             return Err(invalid(
                 "origin",
                 "must be scheme://host[:port] with no userinfo, path, query or fragment",

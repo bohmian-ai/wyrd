@@ -79,11 +79,7 @@ impl SpaAssets {
             .route("/t/{tenantKey}/pulls", get(serve_tenant_document))
             .route("/t/{tenantKey}/observe", get(serve_tenant_document))
             .route("/t/{tenantKey}/cards", get(serve_tenant_document))
-            .route("/t/{tenantKey}/repositories", get(serve_tenant_document))
             .route("/t/{tenantKey}/query", get(serve_tenant_document))
-            .route("/t/{tenantKey}/gateway", get(serve_tenant_document))
-            .route("/t/{tenantKey}/bifrost", get(serve_tenant_document))
-            .route("/t/{tenantKey}/rum", get(serve_tenant_document))
             .with_state(self)
     }
 

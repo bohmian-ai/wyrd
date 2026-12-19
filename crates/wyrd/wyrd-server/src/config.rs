@@ -2977,15 +2977,10 @@ impl HttpConfig {
                  https://wyrd.example.com, with no path, query or credentials; got {raw:?}"
             ),
         };
-        let url = Url::parse(raw).map_err(|_| invalid())?;
-        let origin_only = matches!(url.scheme(), "http" | "https")
-            && url.host_str().is_some_and(|host| !host.is_empty())
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none();
-        origin_only.then_some(url).ok_or_else(invalid)
+        if !wyrd_spec::auth::is_bare_http_origin(raw) {
+            return Err(invalid());
+        }
+        Url::parse(raw).map_err(|_| invalid())
     }
 
     /// Refuse a public listener that would carry bearer credentials in

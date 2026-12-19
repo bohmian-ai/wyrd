@@ -85,34 +85,26 @@ pub(crate) fn permissions_catalog_router() -> utoipa_axum::router::OpenApiRouter
     ),
     tag = "Access"
 )]
-#[tracing::instrument(level = "debug", skip(state, caller, browser, query))]
+#[tracing::instrument(level = "debug", skip(state, caller, browser, selector))]
 pub(crate) async fn list_access_permissions(
     State(state): State<AppState>,
     caller: Caller,
     browser: Option<axum::extract::Extension<crate::auth::browser::BrowserAuthenticated>>,
-    query: Result<Query<BrowserSessionQuery>, QueryRejection>,
+    selector: Option<axum::extract::Extension<crate::auth::browser::CatalogTenantSelector>>,
 ) -> Result<Json<PermissionCatalog>, WyrdErrorResponse> {
     if browser.is_some() {
-        let Query(query) = query.map_err(|rejection| {
-            invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
-        })?;
-        let Some(requested) = query.tenant else {
-            return Err(invalid(
-                "cookie requests to the permission catalog require ?tenant=<key>",
-                json!({ "reason": "tenant_required" }),
-            ));
-        };
-        let route = state
+        let requested = selector.map(
+            |axum::extract::Extension(crate::auth::browser::CatalogTenantSelector(slug))| slug,
+        );
+        state
             .auth
             .authority
-            .route(state.postgres.wyrd(), caller.data_tenant_id)
+            .require_route(
+                state.postgres.wyrd(),
+                caller.data_tenant_id,
+                requested.as_ref().map(wyrd_spec::TenantSlug::as_str),
+            )
             .await?;
-        if route != requested {
-            return Err(WyrdErrorResponse::from(WyrdError::NotFound {
-                message: "Wyrd route not found".to_owned(),
-                details: json!({ "reason": "tenant_mismatch" }),
-            }));
-        }
     }
     Ok(Json(permission_catalog()))
 }

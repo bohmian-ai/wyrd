@@ -1952,39 +1952,15 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
         .as_str()
         .expect("principal_id")
         .to_owned();
-    let login = server
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/auth/browser/password/login")
-                .header(axum::http::header::ORIGIN, origin)
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "tenant": tenant,
-                        "username": "catalog-admin",
-                        "password": password,
-                    })
-                    .to_string(),
-                ))
-                .expect("login builds"),
-        )
-        .await
-        .expect("login responds");
-    assert_eq!(login.status(), StatusCode::OK);
-    let cookie = login
-        .headers()
-        .get_all(axum::http::header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find_map(|value| {
-            value
-                .split(';')
-                .next()
-                .filter(|pair| pair.starts_with("wyrd_session_"))
-        })
-        .expect("session cookie")
-        .to_owned();
+    let cookie = wyrd_testing::human_login::oneshot_password_cookie(
+        &server,
+        origin,
+        &tenant,
+        "catalog-admin",
+        password,
+    )
+    .await
+    .expect("catalog-admin login");
     let (subject_uuid, jwt) = (
         Uuid::parse_str(&id).expect("uuid"),
         server
@@ -2249,36 +2225,15 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
         .restart_bound(WyrdTestServer::builder().with_public_url_for_test(origin))
         .await
         .expect("cold server restarts");
-    let cold_login = cold_server
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/auth/browser/password/login")
-                .header(axum::http::header::ORIGIN, origin)
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "tenant": tenant,
-                        "username": "catalog-admin",
-                        "password": password,
-                    })
-                    .to_string(),
-                ))
-                .expect("login builds"),
-        )
-        .await
-        .expect("login responds");
-    assert_eq!(cold_login.status(), StatusCode::OK);
-    let cold_cookie = cold_login
-        .headers()
-        .get(axum::http::header::SET_COOKIE)
-        .expect("session cookie")
-        .to_str()
-        .expect("ascii")
-        .split(';')
-        .next()
-        .expect("cookie pair")
-        .to_owned();
+    let cold_cookie = wyrd_testing::human_login::oneshot_password_cookie(
+        &cold_server,
+        origin,
+        &tenant,
+        "catalog-admin",
+        password,
+    )
+    .await
+    .expect("cold catalog-admin login");
     capture.take();
     let _ = capture.take_submissions();
     let cold_catalog = cold_server
@@ -2795,35 +2750,9 @@ async fn console_card_execution_split_and_revocation() {
         .await
         .expect("server reloads cleanly");
     let login_cookie = async |username: &str| {
-        let resp = reloaded
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/auth/browser/password/login")
-                    .header(axum::http::header::ORIGIN, origin)
-                    .header(axum::http::header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        json!({
-                            "tenant": tenant,
-                            "username": username,
-                            "password": pw,
-                        })
-                        .to_string(),
-                    ))
-                    .expect("login builds"),
-            )
+        wyrd_testing::human_login::oneshot_password_cookie(&reloaded, origin, &tenant, username, pw)
             .await
-            .expect("login responds");
-        assert_eq!(resp.status(), StatusCode::OK, "{username}");
-        resp.headers()
-            .get(axum::http::header::SET_COOKIE)
-            .expect("cookie")
-            .to_str()
-            .expect("ascii")
-            .split(';')
-            .next()
-            .expect("pair")
-            .to_owned()
+            .unwrap_or_else(|err| panic!("{username} login failed: {err}"))
     };
     let cookie_get = async |cookie: &str, uri: &str| {
         reloaded

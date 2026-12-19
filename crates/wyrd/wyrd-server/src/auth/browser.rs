@@ -51,6 +51,11 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BrowserAuthenticated;
 
+/// Validated `?tenant=<key>` selector extracted once by the authentication
+/// layer for cookie-authenticated `GET /v1/access/permissions` requests.
+#[derive(Debug, Clone)]
+pub(crate) struct CatalogTenantSelector(pub(crate) TenantSlug);
+
 /// Request extension marking recent human sign-in proof: the request was
 /// authenticated by a password or provider browser session created at most
 /// five minutes ago. Bearer, API-key and recovery-session requests never

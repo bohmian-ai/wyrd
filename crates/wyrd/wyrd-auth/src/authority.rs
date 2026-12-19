@@ -914,6 +914,36 @@ impl AuthorityCache {
         }
     }
 
+    /// Resolve `tenant`'s route key through [`Self::route`] and require it to
+    /// match `selected`.
+    ///
+    /// A warm cache hit reads nothing; a cold cache reads the tenant directory
+    /// once, shared with concurrent callers. The presented key selects nothing:
+    /// a missing or mismatched key fails closed with the canonical `404`
+    /// `tenant_mismatch` refusal so callers cannot probe other tenants.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::NotFound`] with `reason: "tenant_mismatch"` when
+    /// `selected` is `None` or differs from the verified tenant's route key, or
+    /// the errors of [`Self::route`] when the tenant is inactive or the
+    /// directory read fails.
+    pub async fn require_route(
+        &self,
+        postgres: &WyrdPostgres,
+        tenant: DataTenantId,
+        selected: Option<&str>,
+    ) -> Result<(), WyrdError> {
+        let route = self.route(postgres, tenant).await?;
+        if selected == Some(route.as_str()) {
+            Ok(())
+        } else {
+            Err(WyrdError::NotFound {
+                message: "Wyrd route not found".to_owned(),
+                details: serde_json::json!({ "reason": "tenant_mismatch" }),
+            })
+        }
+    }
+
     /// Reads `tenant`'s route key from the tenant directory through the
     /// operator pool, never a tenant connection, and binds it.
     ///

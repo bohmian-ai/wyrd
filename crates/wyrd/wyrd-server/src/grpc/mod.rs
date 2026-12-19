@@ -410,17 +410,16 @@ async fn require_selected_route(
     if selected.next().is_some() {
         return Err(mismatch());
     }
-    let route = state
+    state
         .auth
         .authority
-        .route(state.postgres.wyrd(), verified.principal.tenant_id)
+        .require_route(
+            state.postgres.wyrd(),
+            verified.principal.tenant_id,
+            Some(key),
+        )
         .await
-        .map_err(|error| wyrd_error_to_status(error, None))?;
-    if route.as_str() == key {
-        Ok(())
-    } else {
-        Err(mismatch())
-    }
+        .map_err(|error| wyrd_error_to_status(error, None))
 }
 
 /// Native ingest's server-owned authorization and workload-root selection,

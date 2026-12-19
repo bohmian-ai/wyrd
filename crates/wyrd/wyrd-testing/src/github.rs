@@ -1764,27 +1764,21 @@ impl GithubBrowser {
             wyrd,
             cookies: BTreeMap::new(),
         };
-        let response = browser
-            .http
-            .post(
-                browser
-                    .wyrd
-                    .join("/auth/browser/password/login")
-                    .map_err(io)?,
-            )
-            .header(header::ORIGIN, origin)
-            .json(&json!({ "tenant": tenant, "username": username, "password": password }))
-            .send()
-            .await
-            .map_err(io)?;
+        let response = crate::human_login::post_password_login(
+            &browser.http,
+            server_base,
+            origin,
+            tenant,
+            username,
+            password,
+        )
+        .await
+        .map_err(io)?;
         let status = response.status();
+        let has_tenant_cookie =
+            crate::human_login::tenant_session_cookie(response.headers(), tenant).is_some();
         browser.keep_cookies(response.headers());
-        if !status.is_success()
-            || !browser
-                .cookies
-                .keys()
-                .any(|name| name.starts_with("wyrd_session_"))
-        {
+        if !status.is_success() || !has_tenant_cookie {
             return Err(WyrdTestServerError::Auth(format!(
                 "browser sign-in answered {status}"
             )));

@@ -34,6 +34,92 @@ pub const HUMAN_PUBLIC_ORIGIN: &str = "http://test-tenant-1.wyrd.test";
 /// Route key of the harness's fixture tenant.
 pub const FIXTURE_TENANT_SLUG: &str = "test-tenant-1";
 
+/// Extract the exact `wyrd_session_<tenant>=<value>` cookie pair from `headers`.
+///
+/// Matches the requested tenant's cookie name strictly rather than accepting any
+/// `wyrd_session_*` cookie.
+#[must_use]
+pub fn tenant_session_cookie(headers: &axum::http::HeaderMap, tenant: &str) -> Option<String> {
+    let expected = format!("wyrd_session_{tenant}=");
+    headers
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|value| {
+            value
+                .split(';')
+                .next()
+                .map(str::trim)
+                .filter(|pair| pair.starts_with(&expected) && pair.len() > expected.len())
+        })
+        .map(str::to_owned)
+}
+
+/// Send `POST /auth/browser/password/login` with an explicit `Origin` header.
+///
+/// # Errors
+/// Returns [`reqwest::Error`] when the HTTP request fails to send.
+pub async fn post_password_login(
+    client: &reqwest::Client,
+    server_base: &str,
+    origin: &str,
+    tenant: &str,
+    username: &str,
+    password: &str,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let base = server_base.trim_end_matches('/');
+    client
+        .post(format!("{base}/auth/browser/password/login"))
+        .header(reqwest::header::ORIGIN, origin)
+        .json(&json!({
+            "tenant": tenant,
+            "username": username,
+            "password": password,
+        }))
+        .send()
+        .await
+}
+
+/// Sign in via `oneshot` `POST /auth/browser/password/login` and return the
+/// exact `wyrd_session_<tenant>=<value>` cookie pair.
+///
+/// # Errors
+/// Returns [`crate::WyrdTestServerError::Auth`] when login is refused or sets
+/// no session cookie for `tenant`.
+pub async fn oneshot_password_cookie(
+    server: &crate::WyrdTestServer,
+    origin: &str,
+    tenant: &str,
+    username: &str,
+    password: &str,
+) -> Result<String, crate::WyrdTestServerError> {
+    let body = json!({
+        "tenant": tenant,
+        "username": username,
+        "password": password,
+    })
+    .to_string();
+    let request = axum::http::Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/auth/browser/password/login")
+        .header(axum::http::header::ORIGIN, origin)
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(body))
+        .map_err(|error| crate::WyrdTestServerError::Auth(error.to_string()))?;
+    let response = server.oneshot(request).await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(crate::WyrdTestServerError::Auth(format!(
+            "password login for {username} answered {status}"
+        )));
+    }
+    tenant_session_cookie(response.headers(), tenant).ok_or_else(|| {
+        crate::WyrdTestServerError::Auth(format!(
+            "password login for {username} set no session cookie for {tenant}"
+        ))
+    })
+}
+
 /// The Keycloak issuer the identity lane serves, overridable through
 /// `WYRD_KEYCLOAK_ISSUER`.
 #[must_use]
@@ -276,35 +362,23 @@ impl HumanSso {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("client builds");
-        let login = browser
-            .post(format!("{}/auth/browser/password/login", self.server))
-            .header(reqwest::header::ORIGIN, HUMAN_PUBLIC_ORIGIN)
-            .json(&serde_json::json!({
-                "tenant": tenant.as_str(),
-                "username": username,
-                "password": password,
-            }))
-            .send()
-            .await
-            .expect("password login answers");
+        let login = post_password_login(
+            &browser,
+            &self.server,
+            HUMAN_PUBLIC_ORIGIN,
+            tenant.as_str(),
+            username,
+            password,
+        )
+        .await
+        .expect("password login answers");
         assert!(
             login.status().is_success(),
             "password login answered {}",
             login.status()
         );
-        let cookie = login
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find_map(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .filter(|pair| pair.starts_with("wyrd_session_"))
-            })
-            .expect("password login sets a session cookie")
-            .to_owned();
+        let cookie = tenant_session_cookie(login.headers(), tenant.as_str())
+            .expect("password login sets a session cookie");
         (browser, cookie)
     }
 

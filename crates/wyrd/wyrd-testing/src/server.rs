@@ -3625,29 +3625,14 @@ impl WyrdTestServer {
         let (user_id, username, password) = self
             .bootstrap_password_user_in_tenant(tenant_id, name, roles)
             .await?;
-        let (headers, _) = self
-            .browser_json(
-                "/auth/browser/password/login",
-                None,
-                &serde_json::json!({
-                    "tenant": slug,
-                    "username": username,
-                    "password": password.expose_secret()
-                }),
-            )
-            .await?;
-        let cookie = headers
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find_map(|value| {
-                value
-                    .split(';')
-                    .next()
-                    .filter(|pair| pair.starts_with("wyrd_session_"))
-            })
-            .ok_or_else(|| WyrdTestServerError::Auth("login set no session cookie".to_owned()))?
-            .to_owned();
+        let cookie = crate::human_login::oneshot_password_cookie(
+            self,
+            &self.public_origin(),
+            slug,
+            &username,
+            password.expose_secret(),
+        )
+        .await?;
         let (_, issued) = self
             .browser_json(
                 &format!("/v1/tenants/{slug}/principals/{user_id}/credentials"),

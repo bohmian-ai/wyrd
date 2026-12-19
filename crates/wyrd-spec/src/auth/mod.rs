@@ -43,7 +43,7 @@ pub use browser::{
     DiscoveryVerifyRequest, LocalCredentials, PasswordChangeRequest, PasswordLoginRequest,
     PasswordResetCodeRequest, PasswordResetRequest, PasswordSignupRequest, ProofStatus,
     ProofStatusResponse, SignupBeginRequest, SignupCompleteRequest, SignupCompleteResponse,
-    SignupProofMethod, SignupProofResponse, SignupVerifyRequest,
+    SignupProofMethod, SignupProofResponse, SignupVerifyRequest, is_bare_http_origin,
 };
 pub use device::{DeviceAuthorization, DeviceAuthorizationRequest, TokenRevocationRequest};
 pub use human_connection::{

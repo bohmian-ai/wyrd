@@ -22,6 +22,7 @@ import { afterAll, beforeAll, expect, vi } from 'vitest';
 import { Bifrost, Cards, TableConfig, WyrdClient } from 'wyrd-ai';
 import { z } from 'zod';
 import { declared, fixture, serverTest } from '../../../../../../../sdks/wyrd-sdk-ts/wyrd/tests/support/server.js';
+import { createHumanUser } from '../board-test-support';
 
 vi.setConfig({ testTimeout: 120_000 });
 
@@ -102,45 +103,7 @@ async function signIn(
   username: string,
   assignments: Array<{ role: string; scope: unknown }>,
 ): Promise<string> {
-  const exchanged = await fetch(`${serverUrl}/auth/token`, {
-    method: 'POST',
-    body: new URLSearchParams({
-      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
-      subject_token: adminKey,
-      subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
-    }),
-  });
-  expect(exchanged.status).toBe(200);
-  const { access_token } = (await exchanged.json()) as { access_token: string };
-  const created = await fetch(`${serverUrl}/v1/tenants/${tenantKey}/principals/users`, {
-    method: 'POST',
-    headers: {
-      'x-wyrd-access-token': `Bearer ${access_token}`,
-      'content-type': 'application/json',
-      'idempotency-key': crypto.randomUUID(),
-    },
-    body: JSON.stringify({
-      username,
-      password: HUMAN_PASSWORD,
-      assignments: assignments.length ? assignments : [{ role: 'viewer', scope: 'all' }],
-    }),
-  });
-  expect(created.status, await created.clone().text()).toBeLessThan(300);
-  if (!assignments.length) {
-    const { principal_id } = (await created.json()) as { principal_id: string };
-    const access = await fetch(`${serverUrl}/v1/tenants/${tenantKey}/principals/${principal_id}/access`, {
-      headers: { 'x-wyrd-access-token': `Bearer ${access_token}` },
-    });
-    expect(access.status).toBe(200);
-    const { grants } = (await access.json()) as { grants: Array<{ binding_id: string }> };
-    for (const grant of grants) {
-      const removed = await fetch(`${serverUrl}/v1/tenants/${tenantKey}/access/bindings/${grant.binding_id}`, {
-        method: 'DELETE',
-        headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, 'idempotency-key': crypto.randomUUID() },
-      });
-      expect(removed.status, await removed.clone().text()).toBe(200);
-    }
-  }
+  await createHumanUser(serverUrl, tenantKey, adminKey, username, HUMAN_PASSWORD, assignments);
   const response = await passwordSignIn(origin, tenantKey, username, HUMAN_PASSWORD);
   expect(response.status, await response.clone().text()).toBe(303);
   const cookie = cookieHeader(response);

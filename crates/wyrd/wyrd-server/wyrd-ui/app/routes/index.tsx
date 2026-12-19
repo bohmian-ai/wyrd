@@ -1,4 +1,5 @@
 import { Form, redirect, useActionData, useLoaderData, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
+import { tenantKeyOf } from 'wyrd-ai-ui/tenant';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
 import { localAuthEnabled } from '$lib/server/development';
@@ -11,18 +12,6 @@ import { publicAction } from '~/server/session';
 import { isHttpError } from '$lib/server/http';
 
 export const meta = () => [{ title: 'Sign in · Wyrd' }];
-
-/** A tenant key as Rust accepts it. */
-const TENANT_KEY = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-
-/**
- * The tenant key a person typed or pasted: the key itself, or the one a
- * workspace URL names in its `/t/{tenantKey}` path. Null when neither is a key.
- */
-function tenantKeyOf(entry: string): string | null {
-  const key = (/\/t\/([^/?#]+)/.exec(entry)?.[1] ?? entry).trim();
-  return TENANT_KEY.test(key) ? key : null;
-}
 
 /**
  * Sign-in is per tenant at `/t/{tenantKey}/login`; this page only routes

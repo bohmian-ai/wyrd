@@ -4,7 +4,8 @@
  * redirecting to Account or fabricating unmigrated Verify/Home data.
  */
 import { Link } from '@tanstack/react-router';
-import { PageHeader, Section, Row } from '../../components/primitives';
+import { Row } from '~/components/settings/controls';
+import { PageHeader, Section } from '~/components/ui/core';
 import { useTenantSession } from './TenantLayout';
 
 export default function TenantHomePage() {

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { applyTheme } from '$lib/theme';
 import { Form, Link, Outlet, useFetcher, useLoaderData, useLocation, useMatches, useNavigate, useNavigation } from 'react-router';
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -256,14 +257,7 @@ export default function TenantLayout() {
   const kind = search.get('kind');
 
   const toggleTheme = () => {
-    const next = themeMode === 'dark' ? 'light' : 'dark';
-    if (next === 'dark') document.documentElement.classList.add('dark');
-    else document.documentElement.classList.remove('dark');
-    try {
-      localStorage.setItem('wyrd-theme', next);
-    } catch {
-      // ignore storage failure
-    }
+    applyTheme(themeMode === 'dark' ? 'light' : 'dark');
   };
 
   useEffect(() => {

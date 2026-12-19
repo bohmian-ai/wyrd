@@ -1,14 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { useFetcher } from 'react-router';
 import { fmtInstant } from 'wyrd-ai-ui/format';
-import { CONTROL } from '~/components/repositories/parts';
-import { Button, Notice } from '~/components/ui/primitives';
-import { CopyButton } from '~/components/verify/parts';
+import { CONTROL, CopyButton, Button, Notice } from '~/components/ui/core';
 import type { AccessActed } from '~/server/access';
-import { Refused } from './parts';
+import { IssuedKey, Refused, SECRET } from './controls';
+
+export { IssuedKey };
 
 const DELIVERY = { not_emailed: 'Not emailed', accepted: 'Emailed', failed: 'Not delivered' } as const;
-const SECRET = 'block rounded-[2px] border border-[var(--border)] bg-[var(--code-bg)] px-2.5 py-1.5 font-mono text-[12px] text-[var(--code-text)] [overflow-wrap:anywhere] select-all';
 
 /**
  * The one fetcher an access page posts every access action through. Its
@@ -33,23 +32,6 @@ export function useAccepted(fetcher: AccessFetcher, then: () => void) {
   return () => {
     armed.current = true;
   };
-}
-
-/** A key's secret, shown once: copy it or dismiss it; a reload never brings it back. */
-export function IssuedKey({ credential, onDismiss }: { credential: string; onDismiss: () => void }) {
-  return (
-    <Notice tone="ok" title="Key created" detail="Copy it now; it is not shown again.">
-      <code className={SECRET} data-secret>
-        {credential}
-      </code>
-      <div className="flex gap-2 pt-1">
-        <CopyButton className={CONTROL} text={credential} />
-        <Button type="button" onClick={onDismiss}>
-          Dismiss
-        </Button>
-      </div>
-    </Notice>
-  );
 }
 
 /**

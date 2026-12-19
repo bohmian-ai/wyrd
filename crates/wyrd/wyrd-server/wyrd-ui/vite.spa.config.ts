@@ -2,6 +2,7 @@ import path from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
+import { THEME_INIT_SCRIPT } from './app/lib/theme';
 
 const root = path.resolve(__dirname);
 
@@ -9,7 +10,16 @@ export default defineConfig({
   root: path.resolve(root, 'spa'),
   base: '/',
   publicDir: false,
-  plugins: [tailwindcss(), react()],
+  plugins: [
+    tailwindcss(),
+    react(),
+    {
+      name: 'wyrd-theme-init',
+      transformIndexHtml(html) {
+        return html.replace('<!-- WYRD_THEME_INIT -->', `<script>${THEME_INIT_SCRIPT}</script>`);
+      },
+    },
+  ],
   resolve: {
     dedupe: ['react', 'react-dom'],
     alias: {

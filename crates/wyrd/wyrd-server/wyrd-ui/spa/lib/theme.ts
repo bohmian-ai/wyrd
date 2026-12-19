@@ -1,36 +1,22 @@
 /**
- * Local-only UI presentation preferences (theme mode and sidebar geometry).
+ * Local-only UI presentation preferences for the SPA. Theme persistence is
+ * owned by `$lib/theme`; sidebar geometry stays SPA-local.
  * Never stores credentials, tokens, or remote workspace data.
  */
+import { applyTheme, isDarkTheme, toggleTheme } from '$lib/theme';
 
-const THEME_KEY = 'wyrd-theme';
+export { isDarkTheme, toggleTheme };
+
+export function setDarkTheme(dark: boolean): void {
+  applyTheme(dark ? 'dark' : 'light');
+}
+
 const SIDEBAR_WIDTH_KEY = 'wyrd-sidebar-width';
 const SIDEBAR_COLLAPSED_KEY = 'wyrd-sidebar-collapsed';
 
 export const DEFAULT_SIDEBAR_WIDTH = 208;
 export const MIN_SIDEBAR_WIDTH = 160;
 export const MAX_SIDEBAR_WIDTH = 360;
-
-export function isDarkTheme(): boolean {
-  if (typeof document === 'undefined') return true;
-  return document.documentElement.classList.contains('dark');
-}
-
-export function setDarkTheme(dark: boolean): void {
-  if (typeof document === 'undefined') return;
-  document.documentElement.classList.toggle('dark', dark);
-  try {
-    localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light');
-  } catch {
-    // Preference persistence is optional.
-  }
-}
-
-export function toggleTheme(): boolean {
-  const next = !isDarkTheme();
-  setDarkTheme(next);
-  return next;
-}
 
 export function readSidebarWidth(): number {
   try {

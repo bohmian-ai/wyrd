@@ -21,6 +21,7 @@ import { createServer, request as forward, type IncomingMessage, type ServerResp
 import type { AddressInfo } from 'node:net';
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { createHumanUser, submitPasswordLogin } from './board-test-support';
 
 type CardFixture = { kind: string; name: string; version: string; uid: string };
 
@@ -214,48 +215,7 @@ function uiHuman(
   let existing = uiUsers.get(cacheKey);
   if (!existing) {
     const username = `${tenant.key}-${label}-${crypto.randomUUID().slice(0, 8)}`;
-    existing = (async () => {
-      const exchanged = await fetch(`${fixture.server}/auth/token`, {
-        method: 'POST',
-        body: new URLSearchParams({
-          grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
-          subject_token: tenant.adminKey,
-          subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
-        }),
-      });
-      expect(exchanged.status).toBe(200);
-      const { access_token } = (await exchanged.json()) as { access_token: string };
-      const created = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/principals/users`, {
-        method: 'POST',
-        headers: {
-          'x-wyrd-access-token': `Bearer ${access_token}`,
-          'content-type': 'application/json',
-          'idempotency-key': crypto.randomUUID(),
-        },
-        body: JSON.stringify({
-          username,
-          password: UI_PASSWORD,
-          assignments: assignments.length ? assignments : [{ role: 'viewer', scope: 'all' }],
-        }),
-      });
-      expect(created.status, await created.clone().text()).toBeLessThan(300);
-      if (!assignments.length) {
-        const { principal_id } = (await created.json()) as { principal_id: string };
-        const access = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/principals/${principal_id}/access`, {
-          headers: { 'x-wyrd-access-token': `Bearer ${access_token}` },
-        });
-        expect(access.status).toBe(200);
-        const { grants } = (await access.json()) as { grants: Array<{ binding_id: string }> };
-        for (const grant of grants) {
-          const removed = await fetch(`${fixture.server}/v1/tenants/${tenant.key}/access/bindings/${grant.binding_id}`, {
-            method: 'DELETE',
-            headers: { 'x-wyrd-access-token': `Bearer ${access_token}`, 'idempotency-key': crypto.randomUUID() },
-          });
-          expect(removed.status, await removed.clone().text()).toBe(200);
-        }
-      }
-      return username;
-    })();
+    existing = createHumanUser(fixture.server, tenant.key, tenant.adminKey, username, UI_PASSWORD, assignments);
     uiUsers.set(cacheKey, existing);
   }
   return existing;
@@ -275,9 +235,7 @@ async function signIn(
       cred.assignments ?? [{ role: 'admin', scope: 'all' }],
     );
     await page.goto(`${fixture.origin}/t/${cred.key}/login`, { waitUntil: 'networkidle' });
-    await page.getByLabel('Username').fill(username);
-    await page.getByLabel('Password').fill(UI_PASSWORD);
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await submitPasswordLogin(page, username, UI_PASSWORD);
     await page.waitForURL(`${fixture.origin}/t/${cred.key}`);
   }
   const bffCalls: BffExperimentCall[] = [];

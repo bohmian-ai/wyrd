@@ -1,6 +1,6 @@
 /** Honest destination view for console routes not yet ported to the SPA. Never fabricates data. */
 import { Link } from '@tanstack/react-router';
-import { EmptyState, PageHeader } from '../../components/primitives';
+import { EmptyState, PageHeader } from '~/components/ui/core';
 import { useTenantSession } from './TenantLayout';
 
 export default function PlaceholderPage({ title }: { title: string }) {
@@ -11,7 +11,7 @@ export default function PlaceholderPage({ title }: { title: string }) {
       <PageHeader title={title} description={`Workspace · ${session.tenant}`} />
       <div className="p-6">
         <div className="rounded-[2px] border border-[var(--border)] bg-[var(--surface)]">
-          <EmptyState title={`${title} is not yet migrated to this console shell`} detail="Manage your profile, keys, and workspace sessions from Account." />
+          <EmptyState title={`${title} is not yet migrated to this console shell`} description="Manage your profile, keys, and workspace sessions from Account." />
           <div className="flex justify-center pb-6">
             <Link
               to={`${base}/settings/account`}

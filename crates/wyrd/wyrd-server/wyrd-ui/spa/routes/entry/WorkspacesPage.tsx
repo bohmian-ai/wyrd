@@ -1,9 +1,9 @@
 /** Generic, non-enumerating workspace discovery request (`/workspaces`). */
 import { useRef, useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { PROBLEMS, auth, emailError, openProof, refusal } from '$lib/onboarding';
-import { CheckEmail, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '../../components/EntryLayout';
-import { Button, Field, Input } from '../../components/primitives';
+import { PROBLEMS, emailError, openProof, requestWorkspaceDiscovery } from '$lib/onboarding';
+import { CheckEmail, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '~/components/onboarding';
+import { Button, Field, Input } from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { methodsQueryOptions } from '../../lib/queries';
 
@@ -26,10 +26,10 @@ export default function WorkspacesPage() {
     setChecked(true);
     if (emailError(email)) return input.current?.focus();
     setBusy(true);
-    const answer = await auth('/auth/browser/workspaces/request', { email: email.trim() });
+    const failed = await requestWorkspaceDiscovery(email);
     setBusy(false);
-    setSent(answer.status === 202);
-    setIssue(answer.status === 202 ? null : refusal(answer, { WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.discoveryOff }));
+    setSent(!failed);
+    setIssue(failed);
   }
 
   return (

@@ -1,9 +1,10 @@
 /** Start workspace creation (`/signup`) using only methods advertised by Rust. */
 import { useRef, useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { PROBLEMS, PROVIDERS, auth, emailError, openProof, refusal } from '$lib/onboarding';
-import { CheckEmail, Entry, EntryLink, Links, NOTE, Or, WIDE } from '../../components/EntryLayout';
-import { Button, Field, Input, Mark } from '../../components/primitives';
+import { PROBLEMS, PROVIDERS, emailError, openProof, startEmailSignup, startSocialSignup } from '$lib/onboarding';
+import { CheckEmail, Entry, EntryLink, Links, NOTE, Or, WIDE } from '~/components/onboarding';
+import { Mark } from '~/components/settings/controls';
+import { Button, Field, Input } from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { methodsQueryOptions } from '../../lib/queries';
 import type { SocialProvider } from '../../lib/session';
@@ -31,22 +32,21 @@ export default function SignupPage() {
     setChecked(true);
     if (emailError(email)) return input.current?.focus();
     setBusy(true);
-    const answer = await auth('/auth/signup', { method: 'email', email: email.trim() });
+    const failed = await startEmailSignup(email);
     setBusy(false);
-    setIssue(answer.status === 202 ? null : refusal(answer));
-    setSent(answer.status === 202);
+    setIssue(failed);
+    setSent(!failed);
   }
 
   async function byProvider(provider: SocialProvider) {
     setBusy(true);
-    const answer = await auth('/auth/signup', { method: 'social', provider });
-    const target = answer.body?.authorization_url;
-    if (answer.status === 200 && typeof target === 'string') {
-      window.location.assign(target);
+    const result = await startSocialSignup(provider);
+    if ('url' in result) {
+      window.location.assign(result.url);
       return;
     }
     setBusy(false);
-    setIssue(refusal(answer));
+    setIssue(result.problem);
   }
 
   return (

@@ -38,7 +38,7 @@ import {
   writeSidebarCollapsed,
   writeSidebarWidth,
 } from '../lib/theme';
-import { WyrdLogo, cn } from './primitives';
+import { WyrdLogo, cn } from '~/components/ui/core';
 
 export type RailProduct = {
   readonly id: string;

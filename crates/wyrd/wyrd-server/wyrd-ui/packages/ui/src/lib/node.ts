@@ -4,6 +4,7 @@
  */
 import { Bifrost, Cards, GithubConnection, WyrdError, verify, type WyrdClient } from 'wyrd-ai';
 import { wyrdProblem, type CardRead, type Executor, type Problem, type WireRequest, type WireResult } from './contract.js';
+import { isValidTenantKey } from './tenant.js';
 
 /** A `/v1` response that refused the read, carrying its problem. */
 class Refused extends Error {
@@ -50,9 +51,6 @@ export type V1Call = (method: 'GET' | 'POST', path: string, body?: unknown) => P
  */
 export const mountedPath = (url: string): string | undefined => /^\/v1\/tenants\/[^/?#]+(\/.*)$/.exec(url)?.[1];
 
-/** A tenant route key, as the server mints it. */
-const TENANT_KEY = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-
 /**
  * `client`'s own tenant product calls under `/v1/tenants/{tenant}`. A host
  * that knows the tenant passes it and no discovery runs; otherwise the key is
@@ -62,7 +60,7 @@ const TENANT_KEY = /^[a-z0-9][a-z0-9_-]{0,62}$/;
  */
 export function clientCall(client: WyrdClient, tenant?: string): V1Call {
   const mounted = (key: unknown) => {
-    if (typeof key !== 'string' || !TENANT_KEY.test(key)) throw new Refused(wyrdProblem('upstream', 'The server named no valid tenant route key'));
+    if (typeof key !== 'string' || !isValidTenantKey(key)) throw new Refused(wyrdProblem('upstream', 'The server named no valid tenant route key'));
     return `${client.serverUrl}/v1/tenants/${key}`;
   };
   const discover = async () => {

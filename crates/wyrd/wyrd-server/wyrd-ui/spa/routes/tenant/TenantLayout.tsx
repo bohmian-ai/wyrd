@@ -8,8 +8,8 @@
 import { createContext, use, useEffect, useState, useSyncExternalStore } from 'react';
 import { Outlet, useLocation, useParams } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Entry } from '../../components/EntryLayout';
-import { Button, Notice, ProblemNotice } from '../../components/primitives';
+import { Entry } from '~/components/onboarding';
+import { Button, Notice, ProblemNotice } from '~/components/ui/core';
 import { WorkspaceShell } from '../../components/WorkspaceShell';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { profileQueryOptions, selectedSessionQueryOptions } from '../../lib/queries';

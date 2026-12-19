@@ -4,18 +4,19 @@ import { useQuery } from '@tanstack/react-query';
 import {
   PROBLEMS,
   PROVIDERS,
-  auth,
+  completeWorkspaceSignup,
   emailError,
   passwordError,
-  refusal,
+  readSignupProof,
   slugError,
   slugify,
+  startEmailSignup,
   turnstile,
   verifySignup,
-  type AuthAnswer,
 } from '$lib/onboarding';
-import { CheckEmail, Done, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '../../components/EntryLayout';
-import { Button, Field, Input, PasswordInput } from '../../components/primitives';
+import { CheckEmail, Done, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '~/components/onboarding';
+import { PasswordInput } from '~/components/settings/controls';
+import { Button, Field, Input } from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { methodsQueryOptions } from '../../lib/queries';
 
@@ -55,10 +56,10 @@ export default function SignupWorkspacePage() {
 
   useEffect(() => {
     let gone = false;
-    void auth('/auth/signup/proof').then((answer) => {
+    void readSignupProof().then((result) => {
       if (gone) return;
-      if (answer.status === 200 && typeof answer.body?.method === 'string') setMethod(answer.body.method);
-      else setIssue(answer.status === 401 ? PROBLEMS.expired : refusal(answer));
+      if ('method' in result) setMethod(result.method);
+      else setIssue(result.problem);
     });
     return () => {
       gone = true;
@@ -91,23 +92,6 @@ export default function SignupWorkspacePage() {
     };
   }, [challenge, formShown]);
 
-  function completionRefusal(answer: AuthAnswer): ShownProblem {
-    const details = (answer.body?.details ?? {}) as { reason?: string; field?: string; tenant?: string };
-    if (answer.status === 409) {
-      if (details.reason === 'contact_required') return mail ? PROBLEMS.contact : PROBLEMS.contactNoMail;
-      if (details.reason === 'workspace_created') return PROBLEMS.created;
-      if (details.field === 'slug' && details.tenant) setSlug(details.tenant);
-      return PROBLEMS.taken;
-    }
-    return refusal(answer, {
-      WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT: PROBLEMS.limit,
-      WYRD_AUTH_403_SIGNUP_CHALLENGE: PROBLEMS.challenge,
-      WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.disabled,
-      WYRD_AUTH_401_INVALID_TOKEN: PROBLEMS.disabled,
-      WYRD_AUTH_400_INVALID_STATE: PROBLEMS.expired,
-    });
-  }
-
   async function create(event: FormEvent) {
     event.preventDefault();
     setChecked(true);
@@ -123,32 +107,36 @@ export default function SignupWorkspacePage() {
     if (first) return document.getElementById(first)?.focus();
     setIssue(null);
     setPhase('creating');
-    const answer = await auth('/auth/signup/complete', {
-      slug,
-      display_name: name.trim(),
-      ...(local ? { local_credentials: { username: username.trim(), password } } : {}),
-      ...(challengeToken ? { challenge_token: challengeToken } : {}),
-    });
-    if (answer.status !== 200) {
+    const result = await completeWorkspaceSignup(
+      {
+        slug,
+        displayName: name,
+        localCredentials: local ? { username, password } : undefined,
+        challengeToken: challengeToken || undefined,
+      },
+      mail,
+    );
+    if ('problem' in result) {
       const rendered = widget.current;
       if (rendered !== undefined) {
         setChallengeToken('');
         (await turnstile()).reset(rendered);
       }
-      setIssue(completionRefusal(answer));
+      if (result.resumeSlug) setSlug(result.resumeSlug);
+      setIssue(result.problem);
       setPhase('idle');
       return;
     }
     setPhase('created');
-    window.location.assign(`/t/${encodeURIComponent(String(answer.body?.tenant ?? slug))}`);
+    window.location.assign(`/t/${encodeURIComponent(result.tenant)}`);
   }
 
   async function sendContact(event: FormEvent) {
     event.preventDefault();
     if (emailError(contactEmail)) return document.getElementById('contact-email')?.focus();
-    const answer = await auth('/auth/signup', { method: 'email', email: contactEmail.trim() });
-    if (answer.status === 202) setContactSent(true);
-    else setIssue(refusal(answer));
+    const failed = await startEmailSignup(contactEmail);
+    if (!failed) setContactSent(true);
+    else setIssue(failed);
   }
 
   async function contactVerified(proof: string) {

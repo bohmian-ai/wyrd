@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { redirect, useLoaderData, type LoaderFunctionArgs } from 'react-router';
-import { PROBLEMS, auth, emailError, openProof, refusal } from '$lib/onboarding';
+import { PROBLEMS, emailError, openProof, requestWorkspaceDiscovery } from '$lib/onboarding';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { localAuthEnabled } from '$lib/server/development';
 import { safeProblem } from '$lib/server/problem';
@@ -38,10 +38,10 @@ export default function Workspaces() {
     setChecked(true);
     if (emailError(email)) return input.current?.focus();
     setBusy(true);
-    const answer = await auth('/auth/browser/workspaces/request', { email: email.trim() });
+    const failed = await requestWorkspaceDiscovery(email);
     setBusy(false);
-    setSent(answer.status === 202);
-    setIssue(answer.status === 202 ? null : refusal(answer, { WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.discoveryOff }));
+    setSent(!failed);
+    setIssue(failed);
   }
 
   return (

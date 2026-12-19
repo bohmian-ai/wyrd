@@ -8,6 +8,7 @@ import '@fontsource/ibm-plex-mono/400.css';
 import '@fontsource/ibm-plex-mono/500.css';
 import '@fontsource/ibm-plex-mono/600.css';
 import './app.css';
+import { THEME_INIT_SCRIPT } from '$lib/theme';
 import { requestGate, withPrivateCache } from '~/server/session';
 
 /**
@@ -27,11 +28,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <title>Wyrd</title>
         <Meta />
         <Links />
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `(function(){try{var m=localStorage.getItem('wyrd-theme');if(m==='light')document.documentElement.classList.remove('dark');else document.documentElement.classList.add('dark');}catch(e){}})();`,
-          }}
-        />
+        <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body>
         {children}

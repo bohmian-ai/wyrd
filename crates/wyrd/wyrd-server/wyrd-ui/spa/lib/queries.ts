@@ -4,14 +4,16 @@
  * and re-renders never trigger duplicate requests.
  */
 import { queryOptions } from '@tanstack/react-query';
+import { credentialsPath } from '$lib/account';
+import type {
+  BrowserSessionView,
+  BrowserSessionsResponse,
+  CredentialListResponse,
+  CurrentUserProfile,
+  LoginMethods,
+} from '$lib/browser-contracts';
 import { CACHE_TIERS } from './query';
-import {
-  sameOriginJson,
-  type BrowserSessionView,
-  type CredentialListResponse,
-  type LoginMethods,
-  type ProfileView,
-} from './session';
+import { sameOriginJson } from './session';
 
 /** Normalized query keys: always scoped by tenant, viewer (when known), operation, and normalized inputs. */
 export const queryKeys = {
@@ -28,7 +30,7 @@ export function selectedSessionQueryOptions(tenantKey: string) {
   return queryOptions({
     queryKey: queryKeys.session(tenantKey),
     queryFn: async ({ signal }): Promise<BrowserSessionView | null> => {
-      const result = await sameOriginJson<{ sessions: BrowserSessionView[] }>(
+      const result = await sameOriginJson<BrowserSessionsResponse>(
         `/auth/browser/session?tenant=${encodeURIComponent(tenantKey)}`,
         { signal },
       );
@@ -56,19 +58,18 @@ export function profileQueryOptions(tenantKey: string, viewerId: string) {
   return queryOptions({
     queryKey: queryKeys.profile(tenantKey, viewerId),
     queryFn: ({ signal }) =>
-      sameOriginJson<ProfileView>(`/v1/tenants/${encodeURIComponent(tenantKey)}/principals/me`, { signal }),
+      sameOriginJson<CurrentUserProfile>(`/v1/tenants/${encodeURIComponent(tenantKey)}/principals/me`, { signal }),
     ...CACHE_TIERS.settings,
   });
 }
 
 /** One page of the viewer's own personal API keys (`GET /v1/tenants/{tenantKey}/principals/{viewerId}/credentials`). */
 export function credentialsQueryOptions(tenantKey: string, viewerId: string, after: string | null) {
-  const cursor = after ? `&cursor=${encodeURIComponent(after)}` : '';
   return queryOptions({
     queryKey: queryKeys.credentials(tenantKey, viewerId, after),
     queryFn: ({ signal }) =>
       sameOriginJson<CredentialListResponse>(
-        `/v1/tenants/${encodeURIComponent(tenantKey)}/principals/${encodeURIComponent(viewerId)}/credentials?limit=50${cursor}`,
+        `/v1/tenants/${encodeURIComponent(tenantKey)}${credentialsPath(viewerId, after)}`,
         { signal },
       ),
     ...CACHE_TIERS.settings,
@@ -80,7 +81,7 @@ export function sessionListQueryOptions(tenantKey: string, viewerId: string) {
   return queryOptions({
     queryKey: queryKeys.sessionList(tenantKey, viewerId),
     queryFn: async ({ signal }) => {
-      const result = await sameOriginJson<{ sessions: BrowserSessionView[] }>('/auth/browser/session', { signal });
+      const result = await sameOriginJson<BrowserSessionsResponse>('/auth/browser/session', { signal });
       return result.sessions;
     },
     ...CACHE_TIERS.settings,

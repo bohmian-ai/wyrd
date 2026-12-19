@@ -3,7 +3,8 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, test } from 'vitest';
 import { QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { Field, Input, PasswordInput } from './components/primitives';
+import { PasswordInput } from '~/components/settings/controls';
+import { Field, Input } from '~/components/ui/core';
 import { SessionController } from './lib/session';
 
 function render(node: React.ReactNode) {

@@ -1,8 +1,8 @@
 /** Initiating-browser recovery email proof verification (`/t/$tenantKey/contact/verify`). */
 import { useState } from 'react';
 import { useParams } from '@tanstack/react-router';
-import { PROBLEMS, PROOF_REFUSALS, auth, refusal } from '$lib/onboarding';
-import { Done, Proof, WIDE } from '../../components/EntryLayout';
+import { PROBLEMS, verifyContactProof } from '$lib/onboarding';
+import { Done, Proof, WIDE } from '~/components/onboarding';
 
 export default function ContactVerifyPage() {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
@@ -11,9 +11,7 @@ export default function ContactVerifyPage() {
   const [signedOut, setSignedOut] = useState(false);
 
   async function verify(proof: string) {
-    const answer = await auth('/auth/browser/email/verify', { tenant: tenantKey, proof });
-    if (answer.status === 204) return null;
-    const issue = refusal(answer, { ...PROOF_REFUSALS, WYRD_AUTH_401_INVALID_TOKEN: PROBLEMS.signedOut });
+    const issue = await verifyContactProof(tenantKey, proof);
     setSignedOut(issue === PROBLEMS.signedOut);
     return issue;
   }

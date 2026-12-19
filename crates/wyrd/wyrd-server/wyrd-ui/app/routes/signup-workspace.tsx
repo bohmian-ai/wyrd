@@ -1,6 +1,18 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { redirect, useLoaderData, type LoaderFunctionArgs } from 'react-router';
-import { PROBLEMS, PROVIDERS, auth, emailError, passwordError, refusal, slugError, slugify, turnstile, verifySignup, type AuthAnswer } from '$lib/onboarding';
+import {
+  PROBLEMS,
+  PROVIDERS,
+  completeWorkspaceSignup,
+  emailError,
+  passwordError,
+  readSignupProof,
+  slugError,
+  slugify,
+  startEmailSignup,
+  turnstile,
+  verifySignup,
+} from '$lib/onboarding';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { localAuthEnabled } from '$lib/server/development';
 import { safeProblem } from '$lib/server/problem';
@@ -68,10 +80,10 @@ export default function SignupWorkspace() {
 
   useEffect(() => {
     let gone = false;
-    void auth('/auth/signup/proof').then((answer) => {
+    void readSignupProof().then((result) => {
       if (gone) return;
-      if (answer.status === 200 && typeof answer.body?.method === 'string') setMethod(answer.body.method);
-      else setIssue(answer.status === 401 ? PROBLEMS.expired : refusal(answer));
+      if ('method' in result) setMethod(result.method);
+      else setIssue(result.problem);
     });
     return () => {
       gone = true;
@@ -100,25 +112,6 @@ export default function SignupWorkspace() {
     };
   }, [data.challenge, formShown]);
 
-  /** The problem a refused completion shows. */
-  function completionRefusal(answer: AuthAnswer): ShownProblem {
-    const details = (answer.body?.details ?? {}) as { reason?: string; field?: string; tenant?: string };
-    if (answer.status === 409) {
-      if (details.reason === 'contact_required') return data.mail ? PROBLEMS.contact : PROBLEMS.contactNoMail;
-      if (details.reason === 'workspace_created') return PROBLEMS.created;
-      // An interrupted earlier attempt already claimed its slug: finish that one.
-      if (details.field === 'slug' && details.tenant) setSlug(details.tenant);
-      return PROBLEMS.taken;
-    }
-    return refusal(answer, {
-      WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT: PROBLEMS.limit,
-      WYRD_AUTH_403_SIGNUP_CHALLENGE: PROBLEMS.challenge,
-      WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.disabled,
-      WYRD_AUTH_401_INVALID_TOKEN: PROBLEMS.disabled,
-      WYRD_AUTH_400_INVALID_STATE: PROBLEMS.expired,
-    });
-  }
-
   async function create(event: FormEvent) {
     event.preventDefault();
     setChecked(true);
@@ -126,35 +119,39 @@ export default function SignupWorkspace() {
     if (first) return document.getElementById(first)?.focus();
     setIssue(null);
     setPhase('creating');
-    const answer = await auth('/auth/signup/complete', {
-      slug,
-      display_name: name.trim(),
-      ...(local ? { local_credentials: { username: username.trim(), password } } : {}),
-      ...(challengeToken ? { challenge_token: challengeToken } : {}),
-    });
-    if (answer.status !== 200) {
+    const result = await completeWorkspaceSignup(
+      {
+        slug,
+        displayName: name,
+        localCredentials: local ? { username, password } : undefined,
+        challengeToken: challengeToken || undefined,
+      },
+      data.mail,
+    );
+    if ('problem' in result) {
       // Siteverify spent the token; the widget issues a fresh one. It resets before a refusal that ends the attempt removes it.
       const rendered = widget.current;
       if (rendered !== undefined) {
         setChallengeToken('');
         (await turnstile()).reset(rendered);
       }
-      setIssue(completionRefusal(answer));
+      if (result.resumeSlug) setSlug(result.resumeSlug);
+      setIssue(result.problem);
       setPhase('idle');
       return;
     }
     setPhase('created');
     // A repeated completion answers without a session; the workspace then asks its creator to sign in.
-    location.assign(`/t/${encodeURIComponent(String(answer.body?.tenant ?? slug))}`);
+    location.assign(`/t/${encodeURIComponent(result.tenant)}`);
   }
 
   // The provider attempt's completion cookie binds this mailbox to it.
   async function sendContact(event: FormEvent) {
     event.preventDefault();
     if (emailError(contactEmail)) return document.getElementById('contact-email')?.focus();
-    const answer = await auth('/auth/signup', { method: 'email', email: contactEmail.trim() });
-    if (answer.status === 202) setContactSent(true);
-    else setIssue(refusal(answer));
+    const failed = await startEmailSignup(contactEmail);
+    if (!failed) setContactSent(true);
+    else setIssue(failed);
   }
 
   async function contactVerified(proof: string) {

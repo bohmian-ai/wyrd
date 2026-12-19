@@ -4,15 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Wyrd</title>
-    <script>
-      (function () {
-        try {
-          var m = localStorage.getItem('wyrd-theme');
-          if (m === 'light') document.documentElement.classList.remove('dark');
-          else document.documentElement.classList.add('dark');
-        } catch (e) {}
-      })();
-    </script>
+    <!-- WYRD_THEME_INIT -->
   </head>
   <body>
     <div id="root"></div>

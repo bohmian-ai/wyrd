@@ -5,7 +5,7 @@
  * Never triggers an automatic reload loop.
  */
 import { useEffect, useState } from 'react';
-import { Button, Notice } from './primitives';
+import { Button, Notice } from '~/components/ui/core';
 
 export function PreloadErrorBanner() {
   const [stale, setStale] = useState(false);

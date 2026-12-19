@@ -3,10 +3,9 @@
  * answer to an email-proof request, and the page an email link opens.
  */
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { guidance, type ShownProblem } from '~/components/observe/Console';
-import { CONTROL, LINK } from '~/components/repositories/parts';
-import { PRIMARY } from '~/components/settings/parts';
-import { Button, Field, Input, Notice, WyrdLogo, cn } from '~/components/ui/primitives';
+import { problemGuidance, type ShownProblem } from '$lib/problems';
+import { PRIMARY } from '~/components/settings/controls';
+import { Button, CONTROL, Field, Input, LINK, Notice, WyrdLogo, cn } from '~/components/ui/core';
 
 /** A link drawn as a full-width `Button`. */
 export const WIDE = cn(CONTROL, 'h-9 w-full justify-center');
@@ -75,7 +74,7 @@ export function Entry({ heading, eyebrow, issue, children }: { heading: string; 
           <Notice
             tone={down ? 'danger' : 'warn'}
             title={down ? 'Sign-in unavailable' : issue.title}
-            detail={down ? 'Please try again later.' : guidance(issue)}
+            detail={down ? 'Please try again later.' : problemGuidance(issue)}
             code={issue.code || undefined}
           />
         )}

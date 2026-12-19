@@ -19,7 +19,7 @@ import { chromium, type Browser, type BrowserContext, type Page, type Request, t
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { pullHref } from '$lib/repositories-host';
 import { LIVE_MS } from './board';
-import { browserContext, kind, launch, userAgent, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
+import { browserContext, kind, launch, submitPasswordLogin, userAgent, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
 
 type Tenant = { key: string; service: string; verifier: string; records: number; adminKey: string; prompt: string; dashboard: string };
 type Fixture = { origin: string; server: string; seededAt: string; humanPassword: string; pullHeads: [string, string]; tenants: [Tenant, Tenant] };
@@ -86,9 +86,7 @@ async function signedIn(): Promise<Board> {
   for (const tenant of [B, A]) {
     const username = await adminHuman(tenant);
     await page.goto(`${fixture.origin}/t/${tenant.key}/login`, { waitUntil: 'networkidle' });
-    await page.getByLabel('Username').fill(username);
-    await page.getByLabel('Password').fill(fixture.humanPassword);
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await submitPasswordLogin(page, username, fixture.humanPassword);
     await page.waitForURL(`${fixture.origin}/t/${tenant.key}`);
   }
   const requests: string[] = [];
@@ -555,15 +553,11 @@ async function humanInA() {
   const page = await context.newPage();
   page.setDefaultTimeout(15_000);
   await page.goto(`${fixture.origin}/t/${A.key}/login`, { waitUntil: 'networkidle' });
-  await page.getByLabel('Username').fill(`${A.service}-human`);
-  await page.getByLabel('Password').fill(fixture.humanPassword);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await submitPasswordLogin(page, `${A.service}-human`, fixture.humanPassword);
   await page.waitForURL(`${fixture.origin}/t/${A.key}`);
   const adminB = await adminHuman(B);
   await page.goto(`${fixture.origin}/t/${B.key}/login`, { waitUntil: 'networkidle' });
-  await page.getByLabel('Username').fill(adminB);
-  await page.getByLabel('Password').fill(fixture.humanPassword);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await submitPasswordLogin(page, adminB, fixture.humanPassword);
   await page.waitForURL(`${fixture.origin}/t/${B.key}`);
   return { context, page };
 }
@@ -1559,9 +1553,7 @@ const s5Headlines = (page: Page) => page.getByRole('region', { name: 'Timelines'
 /** Sign `page` in to `tenant` by password as `username`, landing on `next`: a new browser session in the same tab. */
 async function s5SignIn(page: Page, tenant: Tenant, username: string, next: string) {
   await page.goto(`${fixture.origin}/t/${tenant.key}/login?next=${encodeURIComponent(next)}`, { waitUntil: 'networkidle' });
-  await page.getByLabel('Username').fill(username);
-  await page.getByLabel('Password').fill(fixture.humanPassword);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await submitPasswordLogin(page, username, fixture.humanPassword);
   const expected = new URL(next, fixture.origin);
   await page.waitForURL((url) => url.href === expected.href);
 }
@@ -3182,9 +3174,7 @@ test('either sign out clears all tab recents', async () => {
       expect(await t2CookieNames(context), trial.name).toEqual([t2Cookie(B)]);
 
       // The same A User signs in again in the same tab: no Recent in A, nor in the still-live B.
-      await page.getByLabel('Username').fill(`${A.service}-human`);
-      await page.getByLabel('Password').fill(fixture.humanPassword);
-      await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+      await submitPasswordLogin(page, `${A.service}-human`, fixture.humanPassword);
       await page.waitForURL(`${fixture.origin}/t/${A.key}`);
       await page.waitForLoadState('networkidle');
       await t2NoRecent(page);
@@ -3468,9 +3458,7 @@ test('Rust deep link boots an interactive sign-in page without the Node host', a
     page.on('pageerror', (error) => errors.push(error.message));
     const document = await page.goto(new URL(verify(A), fixture.server).href);
     expect(document?.status()).toBe(200);
-    await page.getByLabel('Username').fill(`${A.service}-human`);
-    await page.getByLabel('Password').fill(fixture.humanPassword);
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await submitPasswordLogin(page, `${A.service}-human`, fixture.humanPassword);
     await eventually(() => page.locator('main').innerText()).toContain('alpha-prompt');
     expect(new URL(page.url()).pathname).toBe(verify(A));
     expect(errors).toEqual([]);

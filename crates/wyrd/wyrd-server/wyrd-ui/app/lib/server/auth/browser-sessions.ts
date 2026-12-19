@@ -1,40 +1,14 @@
 import type { CookieJar } from '../http';
 import { WyrdClient } from 'wyrd-ai';
+import { isValidTenantKey } from 'wyrd-ai-ui/tenant';
+import type { BrowserSessionView, BrowserSessionsResponse, LoginMethods, SocialProvider } from '$lib/browser-contracts';
 import { serverUrl, stateSource } from '../upstream';
 import { upstreamProblem } from '../problem';
 import { reject, type SessionMetadata, type TenantContext } from './session';
 
-/** A shared social sign-in provider. */
-export type SocialProvider = 'google' | 'github';
-
-/** The sign-in methods `GET /auth/browser/methods` allows. */
-export type LoginMethods = {
-  password: boolean;
-  company_sso: boolean;
-  providers: SocialProvider[];
-  signup: boolean;
-  local_signup: boolean;
-  email_discovery: boolean;
-  password_reset: boolean;
-  email_verification_required: boolean;
-  signup_providers: SocialProvider[];
-  /** The configured signup challenge's public Turnstile site key; absent without one. */
-  signup_challenge_site_key?: string;
-};
+export type { LoginMethods, SocialProvider };
 
 const sessionPrefix = 'wyrd_session_';
-const tenantKeyPattern = /^[a-z0-9][a-z0-9_-]{0,62}$/;
-
-/** The server's safe metadata of one live tenant browser session (`BrowserSessionView`). */
-type View = {
-  tenant: string;
-  tenant_id: string;
-  tenant_name: string;
-  principal_id: string;
-  username: string | null;
-  permissions: string[];
-  expires_at: string;
-};
 
 type Call = { method: 'GET' | 'POST' | 'PUT' | 'DELETE'; cookie?: string; body?: unknown; signal?: AbortSignal };
 
@@ -127,7 +101,7 @@ export class BrowserSession {
   /** `cookie` is the tenant's `name=value` session cookie; `url` the browser's request URL. */
   constructor(
     readonly tenantKey: string,
-    view: View,
+    view: BrowserSessionView,
     cookie: string,
     url: URL
   ) {
@@ -137,7 +111,7 @@ export class BrowserSession {
     this.principalId = view.principal_id;
     this.name = view.username ?? view.principal_id;
     this.tenantId = view.tenant_id;
-    this.permissions = view.permissions;
+    this.permissions = [...view.permissions];
     this.expiresAt = Date.parse(view.expires_at);
   }
 
@@ -199,7 +173,7 @@ export class BrowserSession {
 export class BrowserSessions {
   /** Cookie name for one tenant's session; refuses keys that are not tenant slugs. */
   cookieName(tenantKey: string): string {
-    if (!tenantKeyPattern.test(tenantKey)) reject('notFound');
+    if (!isValidTenantKey(tenantKey)) reject('notFound');
     return sessionPrefix + tenantKey;
   }
 
@@ -334,7 +308,7 @@ export class BrowserSessions {
     }
     if (response.status >= 400 && response.status < 500) await refuse(response);
     if (!response.ok) reject('upstream');
-    const { sessions } = (await response.json()) as { sessions: View[] };
+    const { sessions } = (await response.json()) as BrowserSessionsResponse;
     const view = sessions.find((session) => session.tenant === tenantKey);
     if (!view) reject('upstream');
     return new BrowserSession(tenantKey, view, cookie, url);
@@ -383,7 +357,7 @@ export class BrowserSessions {
     });
     relayCookies(response, cookies);
     if (!response.ok) await refuse(response);
-    const { sessions } = (await response.json()) as { sessions: View[] };
+    const { sessions } = (await response.json()) as BrowserSessionsResponse;
     const current = sessions.find((view) => view.tenant === session.tenantKey);
     if (!current) reject('unauthenticated');
     return {

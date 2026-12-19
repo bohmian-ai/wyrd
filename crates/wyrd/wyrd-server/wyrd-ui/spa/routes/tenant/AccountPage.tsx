@@ -11,31 +11,36 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearch } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { RecoveryEmail } from '../../components/RecoveryEmail';
+import {
+  DEFAULT_KEY_LIFETIME_DAYS,
+  IDENTITY_SOURCE_LABEL,
+  KEY_PILL,
+  MAX_KEY_LIFETIME_DAYS,
+  PROVIDER_LABEL,
+  formatAccountTimestamp,
+  isValidKeyLifetimeDays,
+  keyLifetimeSeconds,
+  keyState,
+} from '$lib/account';
+import type { CredentialMetadata, IssuedCredential } from '$lib/browser-contracts';
+import { RecoveryEmail } from '~/components/settings/RecoveryEmail';
+import { HINT, IssuedKey, PasswordInput, Pill, ROWS, Row } from '~/components/settings/controls';
 import {
   Button,
   Checkbox,
   EmptyState,
   Field,
-  HINT,
   Input,
-  IssuedKey,
   LINK,
   MONO,
   Modal,
   Notice,
   PageHeader,
-  PasswordInput,
-  Pill,
   ProblemNotice,
-  ROWS,
-  Row,
   Section,
   TD,
   cn,
-  fmtTimestamp,
-  keyState,
-} from '../../components/primitives';
+} from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import {
   credentialsQueryOptions,
@@ -44,17 +49,9 @@ import {
   selectedSessionQueryOptions,
   sessionListQueryOptions,
 } from '../../lib/queries';
-import { sameOriginJson, type CredentialSummary, type SessionController } from '../../lib/session';
+import { sameOriginJson, type SessionController } from '../../lib/session';
 import { useTenantSession } from './TenantLayout';
 
-const MAX_DAYS = 365;
-const KEY_PILL = {
-  active: { tone: 'ok', label: 'Active' },
-  expired: { tone: 'off', label: 'Expired' },
-  revoked: { tone: 'off', label: 'Revoked' },
-} as const;
-const PROVIDER = { google: 'Google', github: 'GitHub', sso: 'Single sign-on', password: 'Password' } as const;
-const FROM = { google: 'Google', github: 'GitHub', sso: 'your company' } as const;
 const STAMP = cn(TD, 'whitespace-nowrap font-mono text-[12px] text-[var(--muted)]');
 
 export default function AccountPage({ controller }: { controller: SessionController }) {
@@ -73,15 +70,15 @@ export default function AccountPage({ controller }: { controller: SessionControl
   const sessionsQuery = useQuery(sessionListQueryOptions(tenantKey, principalId));
 
   // Dialog & transient one-time secret state (never stored in cache, URL, storage, or history).
-  const [issuedSecret, setIssuedSecret] = useState<{ id: string; credential: string } | null>(null);
+  const [issuedSecret, setIssuedSecret] = useState<IssuedCredential | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [keyName, setKeyName] = useState('');
-  const [keyDays, setKeyDays] = useState('30');
+  const [keyDays, setKeyDays] = useState(String(DEFAULT_KEY_LIFETIME_DAYS));
   const [selectedScopes, setSelectedScopes] = useState<string[]>([]);
   const [createBusy, setCreateBusy] = useState(false);
   const [createProblem, setCreateProblem] = useState<ShownProblem | null>(null);
 
-  const [revokeTarget, setRevokeTarget] = useState<CredentialSummary | null>(null);
+  const [revokeTarget, setRevokeTarget] = useState<CredentialMetadata | null>(null);
   const [revokeBusy, setRevokeBusy] = useState(false);
   const [revokeNotice, setRevokeNotice] = useState<string | null>(null);
 
@@ -152,12 +149,12 @@ export default function AccountPage({ controller }: { controller: SessionControl
   async function submitCreateKey(event: FormEvent) {
     event.preventDefault();
     const days = Number(keyDays);
-    if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) {
+    if (!isValidKeyLifetimeDays(days)) {
       setCreateProblem({
         status: 400,
         code: 'WYRD_SPEC_400_VALIDATION',
         title: 'Invalid lifetime',
-        remediation: `Enter a whole number of days from 1 to ${MAX_DAYS}.`,
+        remediation: `Enter a whole number of days from 1 to ${MAX_KEY_LIFETIME_DAYS}.`,
       });
       return;
     }
@@ -174,21 +171,21 @@ export default function AccountPage({ controller }: { controller: SessionControl
     setCreateProblem(null);
     setRevokeNotice(null);
     try {
-      const issued = await sameOriginJson<{ id: string; credential: string }>(
+      const issued = await sameOriginJson<IssuedCredential>(
         `/v1/tenants/${encodeURIComponent(tenantKey)}/principals/${encodeURIComponent(principalId)}/credentials`,
         {
           method: 'POST',
           body: {
             name: keyName.trim(),
             permission_ceiling: selectedScopes,
-            expires_in: days * 86_400,
+            expires_in: keyLifetimeSeconds(days),
           },
         },
       );
       setIssuedSecret({ id: issued.id, credential: issued.credential });
       setCreateOpen(false);
       setKeyName('');
-      setKeyDays('30');
+      setKeyDays(String(DEFAULT_KEY_LIFETIME_DAYS));
       setSelectedScopes([]);
       await queryClient.invalidateQueries({ queryKey: ['tenant', tenantKey, principalId, 'credentials'] });
     } catch (cause) {
@@ -327,7 +324,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
             <div className={ROWS}>
               <Row
                 title="Name"
-                detail={profile.authentication === 'password' ? 'Your username.' : `From ${FROM[profile.authentication]}; updates each time you sign in.`}
+                detail={profile.authentication === 'password' ? 'Your username.' : `From ${IDENTITY_SOURCE_LABEL[profile.authentication]}; updates each time you sign in.`}
               >
                 {profile.display_name ?? profile.username ?? profile.email ?? '—'}
               </Row>
@@ -336,7 +333,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
                 title="Signs in with"
                 detail={profile.authentication !== 'password' ? 'Wyrd never links accounts by matching email.' : undefined}
               >
-                <Pill tone="ok" label={PROVIDER[profile.authentication]} />
+                <Pill tone="ok" label={PROVIDER_LABEL[profile.authentication]} />
               </Row>
             </div>
           </Section>
@@ -364,7 +361,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
                 }
               }}
               title="Change password"
-              description="All active local sessions will be signed out after saving."
+              subtitle="All active local sessions will be signed out after saving."
             >
               <form onSubmit={submitPasswordChange} className="grid gap-3">
                 {passwordProblem && <ProblemNotice problem={passwordProblem} />}
@@ -400,7 +397,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
         )}
 
         {recoveryEnabled ? (
-          <RecoveryEmail tenant={tenantKey} onUnauthenticated={handleExpired} />
+          <RecoveryEmail tenant={tenantKey} modal onUnauthenticated={handleExpired} />
         ) : methodsProblem ? (
           <Section title="Recovery email" aria-label="Recovery email">
             <div className="grid gap-3">
@@ -468,9 +465,9 @@ export default function AccountPage({ controller }: { controller: SessionControl
                       <td className={cn(TD, 'font-medium')}>{key.name ?? '—'}</td>
                       <td className={cn(TD, MONO)}>{key.prefix}</td>
                       <td className={cn(TD, MONO, '[overflow-wrap:anywhere]')}>{key.permission_ceiling?.join(', ') ?? '—'}</td>
-                      <td className={STAMP}>{fmtTimestamp(key.created_at)}</td>
-                      <td className={STAMP}>{fmtTimestamp(key.expires_at)}</td>
-                      <td className={STAMP}>{fmtTimestamp(key.last_used_at)}</td>
+                      <td className={STAMP}>{formatAccountTimestamp(key.created_at)}</td>
+                      <td className={STAMP}>{formatAccountTimestamp(key.expires_at)}</td>
+                      <td className={STAMP}>{formatAccountTimestamp(key.last_used_at)}</td>
                       <td className={TD}>
                         <Pill {...KEY_PILL[keyState(key)]} />
                       </td>
@@ -491,7 +488,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
                 </tbody>
               </table>
             ) : (
-              <EmptyState title="No keys yet" detail="Create a personal API key to call Wyrd from scripts or the CLI." />
+              <EmptyState title="No keys yet" description="Create a personal API key to call Wyrd from scripts or the CLI." />
             )}
           </div>
 
@@ -523,7 +520,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
               }
             }}
             title="Create personal API key"
-            description={`Scoped to ${session.tenant_name}. Creating a key requires a human sign-in within the last five minutes.`}
+            subtitle={`Scoped to ${session.tenant_name}. Creating a key requires a human sign-in within the last five minutes.`}
           >
             <form onSubmit={submitCreateKey} className="grid gap-3">
               {createProblem && <ProblemNotice problem={createProblem} />}
@@ -537,14 +534,14 @@ export default function AccountPage({ controller }: { controller: SessionControl
                   onChange={(event) => setKeyName(event.currentTarget.value)}
                 />
               </Field>
-              <Field label="Expires after (days)" hint={`1 to ${MAX_DAYS} days (default 30).`}>
+              <Field label="Expires after (days)" hint={`1 to ${MAX_KEY_LIFETIME_DAYS} days (default ${DEFAULT_KEY_LIFETIME_DAYS}).`}>
                 <Input
                   className="w-28"
                   type="number"
                   name="days"
                   required
                   min={1}
-                  max={MAX_DAYS}
+                  max={MAX_KEY_LIFETIME_DAYS}
                   value={keyDays}
                   onChange={(event) => setKeyDays(event.currentTarget.value)}
                 />
@@ -582,7 +579,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
               if (!open) setRevokeTarget(null);
             }}
             title="Revoke API key?"
-            description={revokeTarget ? `Revoke ${revokeTarget.name ?? revokeTarget.prefix} (${revokeTarget.prefix}). Clients using it stop working immediately.` : undefined}
+            subtitle={revokeTarget ? `Revoke ${revokeTarget.name ?? revokeTarget.prefix} (${revokeTarget.prefix}). Clients using it stop working immediately.` : undefined}
           >
             <div className="flex justify-end gap-2">
               <Button type="button" onClick={() => setRevokeTarget(null)}>

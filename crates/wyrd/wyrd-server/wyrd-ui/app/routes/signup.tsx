@@ -1,6 +1,6 @@
 import { useRef, useState, type FormEvent } from 'react';
 import { redirect, useLoaderData, type LoaderFunctionArgs } from 'react-router';
-import { PROBLEMS, PROVIDERS, auth, emailError, openProof, refusal } from '$lib/onboarding';
+import { PROBLEMS, PROVIDERS, emailError, openProof, startEmailSignup, startSocialSignup } from '$lib/onboarding';
 import { browserSessions, type SocialProvider } from '$lib/server/auth/browser-sessions';
 import { localAuthEnabled } from '$lib/server/development';
 import { safeProblem } from '$lib/server/problem';
@@ -52,19 +52,18 @@ export default function Signup() {
     setChecked(true);
     if (emailError(email)) return input.current?.focus();
     setBusy(true);
-    const answer = await auth('/auth/signup', { method: 'email', email: email.trim() });
+    const failed = await startEmailSignup(email);
     setBusy(false);
-    setIssue(answer.status === 202 ? null : refusal(answer));
-    setSent(answer.status === 202);
+    setIssue(failed);
+    setSent(!failed);
   }
 
   async function byProvider(provider: SocialProvider) {
     setBusy(true);
-    const answer = await auth('/auth/signup', { method: 'social', provider });
-    const target = answer.body?.authorization_url;
-    if (answer.status === 200 && typeof target === 'string') return location.assign(target);
+    const result = await startSocialSignup(provider);
+    if ('url' in result) return location.assign(result.url);
     setBusy(false);
-    setIssue(refusal(answer));
+    setIssue(result.problem);
   }
 
   return (

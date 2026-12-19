@@ -1,7 +1,18 @@
 import { useEffect, useState } from 'react';
 import { Form, Link, Navigate, redirect, useActionData, useFetcher, useLoaderData, useLocation, useNavigation, useRevalidator, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
 import { isHttpError } from '$lib/server/http';
-import type { CredentialList } from 'wyrd-ai';
+import {
+  DEFAULT_KEY_LIFETIME_DAYS,
+  IDENTITY_SOURCE_LABEL,
+  KEY_PILL,
+  MAX_KEY_LIFETIME_DAYS,
+  PROVIDER_LABEL,
+  credentialsPath,
+  formatAccountTimestamp,
+  isValidKeyLifetimeDays,
+  keyLifetimeSeconds,
+} from '$lib/account';
+import type { CredentialListResponse, IssuedCredential } from '$lib/browser-contracts';
 import { call, id, read, settle } from '$lib/server/admin';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
@@ -16,12 +27,6 @@ import { HINT, PasswordInput, Pill, ROWS, Row, keyState } from '~/components/set
 import { Button, Checkbox, EmptyState, Field, Input, Notice, PageHeader, Section, cn } from '~/components/ui/primitives';
 import { exceptParams } from '~/lib/revalidate';
 import { requireTenantSession, tenantAction } from '~/server/session';
-
-/** The longest User key lifetime the server accepts, in days. */
-const MAX_DAYS = 365;
-
-/** One page of the session principal's own key metadata, from `after` or the newest. */
-const keysPath = (session: BrowserSession, after: string | null) => `/principals/${id(session.principalId)}/credentials?limit=50${after ? `&cursor=${id(after)}` : ''}`;
 
 /** The search param that asks the loader for one key page alone. */
 const KEYS_ONLY = 'only';
@@ -42,7 +47,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenant = { key: session.tenantKey, name: session.tenantName };
   const principal = session.principalId;
   const after = url.searchParams.get('after');
-  if (url.searchParams.get(KEYS_ONLY) === 'keys') return { page: { tenant: tenant.key, principal, after, keys: await settle(read<CredentialList>(session, keysPath(session, after))) } };
+  if (url.searchParams.get(KEYS_ONLY) === 'keys') return { page: { tenant: tenant.key, principal, after, keys: await settle(read<CredentialListResponse>(session, credentialsPath(session.principalId, after))) } };
   const tenants = browserSessions.metadata(session, url, jar.cookies).then(
     (metadata) => metadata.tenants,
     () => [tenant],
@@ -51,7 +56,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     // The session already names its principal, so the key page does not wait for the profile.
     const [profile, keys, methods] = await Promise.all([
       currentProfile(session).then((read) => (read.ok ? read.profile : reject(read.problem))),
-      read<CredentialList>(session, keysPath(session, after)),
+      read<CredentialListResponse>(session, credentialsPath(session.principalId, after)),
       browserSessions.methods(session.tenantKey, url),
     ]);
     return { tenant, viewer: principal, principal, after, tenants: await tenants, profile, keys, recovery: methods.email_discovery, problem: null };
@@ -69,7 +74,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 export const shouldRevalidate = exceptParams('after');
 
 /** What one account action answers; a key's secret exists only in this answer. */
-type Acted = { issued?: { id: string; credential: string }; revoked?: string; problem?: ShownProblem };
+type Acted = { issued?: IssuedCredential; revoked?: string; problem?: ShownProblem };
 
 /**
  * The account's own actions, by the `intent` its form posts. A changed
@@ -84,11 +89,11 @@ export function action({ params, request }: ActionFunctionArgs) {
     switch (form.get('intent')) {
       case 'create': {
         const days = Number(field(form, 'days', 4));
-        if (!Number.isSafeInteger(days) || days < 1 || days > MAX_DAYS) reject('validation');
+        if (!isValidKeyLifetimeDays(days)) reject('validation');
         const ceiling = form.getAll('permission').filter((value): value is string => typeof value === 'string');
         if (!ceiling.length) reject('validation');
-        const response = await call(session, 'POST', own, { name: field(form, 'name', 256).trim(), permission_ceiling: ceiling, expires_in: days * 86_400 });
-        const issued = (await response.json()) as { id: string; credential: string };
+        const response = await call(session, 'POST', own, { name: field(form, 'name', 256).trim(), permission_ceiling: ceiling, expires_in: keyLifetimeSeconds(days) });
+        const issued = (await response.json()) as IssuedCredential;
         return { issued: { id: issued.id, credential: issued.credential } };
       }
       case 'revoke': {
@@ -111,11 +116,6 @@ export function action({ params, request }: ActionFunctionArgs) {
   });
 }
 
-const when = (value: string | null | undefined) => (value ? new Date(value).toISOString().slice(0, 16).replace('T', ' ') : '—');
-const KEY_PILL = { active: { tone: 'ok', label: 'Active' }, expired: { tone: 'off', label: 'Expired' }, revoked: { tone: 'off', label: 'Revoked' } } as const;
-/** The word for how the account signs in, as the server names it. */
-const PROVIDER = { google: 'Google', github: 'GitHub', sso: 'Single sign-on', password: 'Password' } as const;
-const FROM = { google: 'Google', github: 'GitHub', sso: 'your company' } as const;
 const STAMP = cn(TD, 'whitespace-nowrap font-mono text-[12px] text-[var(--muted)]');
 
 /** Your account: how you sign in, your password, recovery email and own API keys, and this browser's session. */
@@ -176,12 +176,12 @@ function Account({ data }: { data: Exclude<ReturnType<typeof useLoaderData<typeo
           <>
             <Section title="Profile" padded={false} aria-label="Profile" data-testid="profile">
               <div className={ROWS}>
-                <Row title="Name" detail={profile.authentication === 'password' ? 'Your username.' : `From ${FROM[profile.authentication]}; updates each time you sign in.`}>
+                <Row title="Name" detail={profile.authentication === 'password' ? 'Your username.' : `From ${IDENTITY_SOURCE_LABEL[profile.authentication]}; updates each time you sign in.`}>
                   {profile.display_name ?? profile.username ?? profile.email ?? '—'}
                 </Row>
                 {profile.email && <Row title="Email">{profile.email}</Row>}
                 <Row title="Signs in with" detail={profile.authentication !== 'password' ? 'Wyrd never links accounts by matching email.' : undefined}>
-                  <Pill tone="ok" label={PROVIDER[profile.authentication]} />
+                  <Pill tone="ok" label={PROVIDER_LABEL[profile.authentication]} />
                 </Row>
               </div>
             </Section>
@@ -218,7 +218,7 @@ function Account({ data }: { data: Exclude<ReturnType<typeof useLoaderData<typeo
                   <Input name="name" required maxLength={64} autoComplete="off" />
                 </Field>
                 <Field label="Expires after (days)">
-                  <Input className="w-24" type="number" name="days" required min={1} max={MAX_DAYS} defaultValue={30} />
+                  <Input className="w-24" type="number" name="days" required min={1} max={MAX_KEY_LIFETIME_DAYS} defaultValue={DEFAULT_KEY_LIFETIME_DAYS} />
                 </Field>
                 <fieldset className="m-0 grid min-w-0 gap-1.5 border-0 p-0">
                   <legend className="mb-1.5 p-0 text-[12.5px] font-medium text-[var(--text)]">Permissions this key may use</legend>
@@ -249,9 +249,9 @@ function Account({ data }: { data: Exclude<ReturnType<typeof useLoaderData<typeo
                         <td className={cn(TD, 'font-medium')}>{key.name ?? '—'}</td>
                         <td className={cn(TD, MONO)}>{key.prefix}</td>
                         <td className={cn(TD, MONO, '[overflow-wrap:anywhere]')}>{key.permission_ceiling?.join(', ') ?? '—'}</td>
-                        <td className={STAMP}>{when(key.created_at)}</td>
-                        <td className={STAMP}>{when(key.expires_at)}</td>
-                        <td className={STAMP}>{when(key.last_used_at)}</td>
+                        <td className={STAMP}>{formatAccountTimestamp(key.created_at)}</td>
+                        <td className={STAMP}>{formatAccountTimestamp(key.expires_at)}</td>
+                        <td className={STAMP}>{formatAccountTimestamp(key.last_used_at)}</td>
                         <td className={TD}>
                           <Pill {...KEY_PILL[keyState(key)]} />
                         </td>

@@ -1,10 +1,8 @@
 import { useState } from 'react';
-import { PROBLEMS, PROOF_REFUSALS, auth, refusal } from '$lib/onboarding';
+import { loadMoreWorkspaces, verifyWorkspaceDiscovery, type DiscoveryPage, type DiscoveryWorkspace } from '$lib/onboarding';
 import { EntryLink, Links, NOTE, Proof } from '~/components/onboarding';
 import type { ShownProblem } from '~/components/observe/Console';
 import { Button } from '~/components/ui/primitives';
-
-type Workspace = { tenant: string; display_name: string; login_url: string };
 
 export const meta = () => [{ title: 'Your workspaces · Wyrd' }];
 
@@ -14,30 +12,30 @@ export const meta = () => [{ title: 'Your workspaces · Wyrd' }];
  * Later pages read with the five-minute read cookie the proof set.
  */
 export default function WorkspacesVerify() {
-  const [shown, setShown] = useState<Workspace[]>([]);
+  const [shown, setShown] = useState<DiscoveryWorkspace[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [issue, setIssue] = useState<ShownProblem | null>(null);
 
   /** Take one page of the server's answer. */
-  function take(body: Record<string, unknown> | null) {
-    setShown((before) => [...before, ...((body?.workspaces as Workspace[] | undefined) ?? [])]);
-    setCursor(typeof body?.next_cursor === 'string' ? body.next_cursor : null);
+  function take(page: DiscoveryPage) {
+    setShown((before) => [...before, ...page.workspaces]);
+    setCursor(page.nextCursor);
   }
 
   async function verify(proof: string) {
-    const answer = await auth('/auth/browser/workspaces/verify', { proof });
-    if (answer.status !== 200) return refusal(answer, PROOF_REFUSALS);
-    take(answer.body);
+    const result = await verifyWorkspaceDiscovery(proof);
+    if ('problem' in result) return result.problem;
+    take(result);
     return null;
   }
 
   async function more() {
     setLoading(true);
-    const answer = await auth(`/auth/browser/workspaces?cursor=${encodeURIComponent(cursor ?? '')}`);
+    const result = await loadMoreWorkspaces(cursor ?? '');
     setLoading(false);
-    if (answer.status === 200) take(answer.body);
-    else setIssue(refusal(answer, { WYRD_AUTH_400_INVALID_STATE: PROBLEMS.readExpired }));
+    if ('problem' in result) setIssue(result.problem);
+    else take(result);
   }
 
   return (

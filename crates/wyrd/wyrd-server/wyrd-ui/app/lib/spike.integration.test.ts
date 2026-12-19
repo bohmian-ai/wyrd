@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import type { Browser, BrowserContext, Page, Request } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { executionsById } from 'wyrd-ai-ui/schemas';
-import { browserContext, kind, launch, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
+import { browserContext, kind, launch, submitPasswordLogin, type Bff, type RecordingProxy, type Upstream } from './board-test-support';
 
 const live = process.env.WYRD_UI_INTEGRATION === '1';
 const SERVER = 'http://127.0.0.1:8080';
@@ -202,9 +202,7 @@ async function signedIn(username = 'development', password = 'development-local'
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   await page.goto(`${ORIGIN}/t/${TENANT}/login`, { waitUntil: 'networkidle' });
-  await page.getByLabel('Username').fill(username);
-  await page.getByLabel('Password').fill(password);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await submitPasswordLogin(page, username, password);
   await page.waitForURL((url) => url.pathname === `/t/${TENANT}`);
   const requests: string[] = [];
   const flying = new Set<Request>();

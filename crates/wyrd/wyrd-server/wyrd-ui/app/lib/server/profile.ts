@@ -3,7 +3,7 @@
  * tenant layout and Account Settings load in parallel and share one read and
  * one profile snapshot. Nothing outlives the request.
  */
-import type { CurrentUserProfile } from 'wyrd-ai';
+import type { CurrentUserProfile } from '$lib/browser-contracts';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { upstreamProblem, type WyrdProblem } from '$lib/server/problem';
 import { oncePerRequest } from '~/server/cookies';

@@ -1,7 +1,7 @@
 import { data, redirect, type MiddlewareFunction } from 'react-router';
 import { isHttpError } from '$lib/server/http';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
-import { problem, retryAfter, safeProblem, type WyrdProblem } from '$lib/server/problem';
+import { problem, retryAfter, safeProblem, type ShownProblem, type WyrdProblem } from '$lib/server/problem';
 import { createCookieJar, forgetRequestReads, oncePerRequest, withRequestScope } from './cookies';
 
 type CookieJar = ReturnType<typeof createCookieJar>;
@@ -58,15 +58,7 @@ export function withPrivateCache(response: Response): Response {
 }
 
 /** Safe problem shape rendered by UI banners and returned by form actions. */
-export interface ShownProblem {
-  readonly code?: string;
-  readonly title: string;
-  readonly detail?: string;
-  readonly remediation?: string;
-  readonly status?: number;
-  /** The server's machine-readable particulars, such as a throttle's `retry_after_seconds`. */
-  readonly details?: unknown;
-}
+export type { ShownProblem };
 
 /** Answer a refused resource read with its stable problem under the problem's status. */
 export function refuse(refusal: { readonly status?: number; readonly code?: string; readonly title?: string; readonly detail?: string; readonly remediation?: string }): Response {

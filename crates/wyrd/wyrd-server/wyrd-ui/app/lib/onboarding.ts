@@ -5,7 +5,8 @@
  * its `/auth/*` path and the BFF only forwards it; Rust judges every answer.
  * The wording here is the approved mock's; codes are the server's.
  */
-import type { WyrdProblem } from '$lib/server/problem';
+import type { SocialProvider } from './browser-contracts';
+import type { WyrdProblem } from './problems';
 
 /** The part of Cloudflare's explicit-render Turnstile API the signup page uses. */
 export type Turnstile = {
@@ -129,6 +130,118 @@ export const PROOF_REFUSALS = {
   WYRD_AUTH_401_ONE_TIME_CODE_INVALID: PROBLEMS.proofInvalid,
   WYRD_AUTH_400_INVALID_STATE: PROBLEMS.proofExpired
 };
+
+/** One workspace row returned by `/auth/browser/workspaces` discovery endpoints. */
+export type DiscoveryWorkspace = {
+  readonly tenant: string;
+  readonly display_name: string;
+  readonly login_url: string;
+};
+
+/** One parsed page of workspace discovery results. */
+export type DiscoveryPage = {
+  readonly workspaces: readonly DiscoveryWorkspace[];
+  readonly nextCursor: string | null;
+};
+
+/** Parse one page of discovery results from `/auth/browser/workspaces*`. */
+export function parseDiscoveryPage(body: Record<string, unknown> | null): DiscoveryPage {
+  const workspaces = Array.isArray(body?.workspaces) ? (body.workspaces as DiscoveryWorkspace[]) : [];
+  const nextCursor = typeof body?.next_cursor === 'string' ? body.next_cursor : null;
+  return { workspaces, nextCursor };
+}
+
+/** Start email-based workspace signup. Answers `null` on `202`, else the refusal problem. */
+export async function startEmailSignup(email: string): Promise<WyrdProblem | null> {
+  const answer = await auth('/auth/signup', { method: 'email', email: email.trim() });
+  return answer.status === 202 ? null : refusal(answer);
+}
+
+/** Start social-provider workspace signup. Answers the redirect URL or the refusal problem. */
+export async function startSocialSignup(provider: SocialProvider): Promise<{ url: string } | { problem: WyrdProblem }> {
+  const answer = await auth('/auth/signup', { method: 'social', provider });
+  const target = answer.body?.authorization_url;
+  if (answer.status === 200 && typeof target === 'string') return { url: target };
+  return { problem: refusal(answer) };
+}
+
+/** Inspect the initiating browser's live signup proof. */
+export async function readSignupProof(): Promise<{ method: string } | { problem: WyrdProblem }> {
+  const answer = await auth('/auth/signup/proof');
+  if (answer.status === 200 && typeof answer.body?.method === 'string') return { method: answer.body.method };
+  return { problem: answer.status === 401 ? PROBLEMS.expired : refusal(answer) };
+}
+
+/** Map a refused `/auth/signup/complete` answer to its problem and optional interrupted-attempt slug. */
+export function resolveCompletionRefusal(answer: AuthAnswer, mail: boolean): { problem: WyrdProblem; resumeSlug?: string } {
+  const details = (answer.body?.details ?? {}) as { reason?: string; field?: string; tenant?: string };
+  if (answer.status === 409) {
+    if (details.reason === 'contact_required') return { problem: mail ? PROBLEMS.contact : PROBLEMS.contactNoMail };
+    if (details.reason === 'workspace_created') return { problem: PROBLEMS.created };
+    return {
+      problem: PROBLEMS.taken,
+      resumeSlug: details.field === 'slug' && details.tenant ? details.tenant : undefined,
+    };
+  }
+  return {
+    problem: refusal(answer, {
+      WYRD_AUTH_403_SIGNUP_WORKSPACE_LIMIT: PROBLEMS.limit,
+      WYRD_AUTH_403_SIGNUP_CHALLENGE: PROBLEMS.challenge,
+      WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.disabled,
+      WYRD_AUTH_401_INVALID_TOKEN: PROBLEMS.disabled,
+      WYRD_AUTH_400_INVALID_STATE: PROBLEMS.expired,
+    }),
+  };
+}
+
+/** Complete workspace creation from the initiating browser's live proof. */
+export async function completeWorkspaceSignup(
+  input: {
+    slug: string;
+    displayName: string;
+    localCredentials?: { username: string; password: string };
+    challengeToken?: string;
+  },
+  mail: boolean,
+): Promise<{ tenant: string } | { problem: WyrdProblem; resumeSlug?: string }> {
+  const answer = await auth('/auth/signup/complete', {
+    slug: input.slug,
+    display_name: input.displayName.trim(),
+    ...(input.localCredentials ? { local_credentials: { username: input.localCredentials.username.trim(), password: input.localCredentials.password } } : {}),
+    ...(input.challengeToken ? { challenge_token: input.challengeToken } : {}),
+  });
+  if (answer.status === 200) {
+    return { tenant: String(answer.body?.tenant ?? input.slug) };
+  }
+  return resolveCompletionRefusal(answer, mail);
+}
+
+/** Request a generic non-enumerating workspace discovery email. Answers `null` on `202`. */
+export async function requestWorkspaceDiscovery(email: string): Promise<WyrdProblem | null> {
+  const answer = await auth('/auth/browser/workspaces/request', { email: email.trim() });
+  return answer.status === 202 ? null : refusal(answer, { WYRD_AUTH_403_METHOD_UNAVAILABLE: PROBLEMS.discoveryOff });
+}
+
+/** Verify a workspace discovery proof and return the first page of workspaces. */
+export async function verifyWorkspaceDiscovery(proof: string): Promise<DiscoveryPage | { problem: WyrdProblem }> {
+  const answer = await auth('/auth/browser/workspaces/verify', { proof });
+  if (answer.status !== 200) return { problem: refusal(answer, PROOF_REFUSALS) };
+  return parseDiscoveryPage(answer.body);
+}
+
+/** Fetch the next workspace discovery page using the read cookie's cursor. */
+export async function loadMoreWorkspaces(cursor: string): Promise<DiscoveryPage | { problem: WyrdProblem }> {
+  const answer = await auth(`/auth/browser/workspaces?cursor=${encodeURIComponent(cursor)}`);
+  if (answer.status !== 200) return { problem: refusal(answer, { WYRD_AUTH_400_INVALID_STATE: PROBLEMS.readExpired }) };
+  return parseDiscoveryPage(answer.body);
+}
+
+/** Verify a recovery-email contact proof for `tenant`. Answers `null` on `204`. */
+export async function verifyContactProof(tenant: string, proof: string): Promise<WyrdProblem | null> {
+  const answer = await auth('/auth/browser/email/verify', { tenant, proof });
+  if (answer.status === 204) return null;
+  return refusal(answer, { ...PROOF_REFUSALS, WYRD_AUTH_401_INVALID_TOKEN: PROBLEMS.signedOut });
+}
 
 /**
  * Open `page` with a pasted code as its proof fragment, exactly as the

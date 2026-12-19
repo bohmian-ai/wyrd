@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useParams } from 'react-router';
-import { PROBLEMS, PROOF_REFUSALS, auth, refusal } from '$lib/onboarding';
+import { PROBLEMS, verifyContactProof } from '$lib/onboarding';
 import { Done, Proof, WIDE } from '~/components/onboarding';
 
 export const meta = ({ params }: { params: { tenantKey?: string } }) => [{ title: `Verify your recovery email · ${params.tenantKey ?? ''} · Wyrd` }];
@@ -17,9 +17,7 @@ export default function TenantContactVerify() {
   const [signedOut, setSignedOut] = useState(false);
 
   async function verify(proof: string) {
-    const answer = await auth('/auth/browser/email/verify', { tenant, proof });
-    if (answer.status === 204) return null;
-    const issue = refusal(answer, { ...PROOF_REFUSALS, WYRD_AUTH_401_INVALID_TOKEN: PROBLEMS.signedOut });
+    const issue = await verifyContactProof(tenant, proof);
     setSignedOut(issue === PROBLEMS.signedOut);
     return issue;
   }

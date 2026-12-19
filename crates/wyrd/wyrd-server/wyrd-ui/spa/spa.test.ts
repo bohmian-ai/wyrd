@@ -123,10 +123,24 @@ function walkFiles(dir: string): string[] {
   return results;
 }
 
-test('SPA source tree never imports react-router, server modules, or the Node SDK', () => {
+test('SPA source tree and shared browser modules never import react-router, server modules, or the Node SDK', () => {
   const spaDir = resolve(import.meta.dirname);
-  const files = walkFiles(spaDir);
-  expect(files.length).toBeGreaterThan(10);
+  const uiRoot = resolve(spaDir, '..');
+  const sharedBrowserModules = [
+    'app/lib/browser-contracts.ts',
+    'app/lib/problems.ts',
+    'app/lib/tenant-navigation.ts',
+    'app/lib/onboarding.ts',
+    'app/lib/account.ts',
+    'app/lib/theme.ts',
+    'app/components/ui/core.tsx',
+    'app/components/settings/controls.tsx',
+    'app/components/settings/RecoveryEmail.tsx',
+    'app/components/onboarding.tsx',
+    'packages/ui/src/lib/tenant.ts',
+  ].map((rel) => join(uiRoot, rel));
+  const files = [...walkFiles(spaDir), ...sharedBrowserModules];
+  expect(files.length).toBeGreaterThan(20);
   const forbidden = [
     /from\s+['"]react-router['"]/,
     /from\s+['"]@react-router\//,

@@ -2,8 +2,8 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
-import { Entry, EntryLink, Links, NOTE } from '../../components/EntryLayout';
-import { Button, Field, Input } from '../../components/primitives';
+import { Entry, EntryLink, Links, NOTE } from '~/components/onboarding';
+import { Button, Field, Input } from '~/components/ui/core';
 import { methodsQueryOptions } from '../../lib/queries';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { tenantKeyOf } from '../../lib/session';

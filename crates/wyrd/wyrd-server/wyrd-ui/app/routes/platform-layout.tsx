@@ -1,6 +1,7 @@
 import { Link, NavLink, Outlet, useLoaderData, useLocation, type LoaderFunctionArgs } from 'react-router';
 import { Activity, KeyRound, LayoutDashboard, LogIn, LogOut, Mail, Moon, ShieldCheck, Sun, Building2, type LucideIcon } from 'lucide-react';
 import { problem } from '$lib/server/problem';
+import { applyTheme } from '$lib/theme';
 import { ConsoleReauth } from '~/components/platform/console';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
@@ -39,13 +40,7 @@ export default function PlatformLayout() {
   const { pathname } = useLocation();
   const themeMode = useThemeMode();
   const toggleTheme = () => {
-    const next = themeMode === 'dark' ? 'light' : 'dark';
-    document.documentElement.classList.toggle('dark', next === 'dark');
-    try {
-      localStorage.setItem('wyrd-theme', next);
-    } catch {
-      // The choice still applies to this page without storage.
-    }
+    applyTheme(themeMode === 'dark' ? 'light' : 'dark');
   };
   return (
     <div className="flex min-h-screen bg-[var(--bg)] text-[var(--text)]">

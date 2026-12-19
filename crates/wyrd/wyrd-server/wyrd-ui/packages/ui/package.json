@@ -90,6 +90,10 @@
     "./layout-edit": {
       "types": "./dist/layout-edit.d.ts",
       "default": "./dist/layout-edit.js"
+    },
+    "./tenant": {
+      "types": "./dist/tenant.d.ts",
+      "default": "./dist/tenant.js"
     }
   },
   "scripts": {

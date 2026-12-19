@@ -10,21 +10,10 @@ import { EntryLink, NOTE } from '~/components/onboarding';
 import { guidance, type ShownProblem } from '~/components/observe/Console';
 import { Mark, PasswordInput } from '~/components/settings/parts';
 import { Button, Field, Input, Notice, WyrdLogo } from '~/components/ui/primitives';
+import { safeNextPath } from '$lib/tenant-navigation';
 import { publicAction, tenantSession } from '~/server/session';
 
 export const meta = ({ params }: { params: { tenantKey?: string } }) => [{ title: `Sign in · ${params.tenantKey ?? ''} · Wyrd` }];
-
-/**
- * Where `?next=` asks to return after sign-in: a path inside this tenant on
- * this origin, or `null`. Anything else is ignored, so the login page never
- * redirects off-site or into another tenant.
- */
-function nextPath(url: URL, tenantKey: string) {
-  const next = url.searchParams.get('next');
-  if (!next || !URL.canParse(next, url)) return null;
-  const to = new URL(next, url);
-  return to.origin === url.origin && to.pathname.startsWith(`/t/${encodeURIComponent(tenantKey)}/`) ? to.pathname + to.search + to.hash : null;
-}
 
 type Methods = Pick<LoginMethods, 'password' | 'company_sso' | 'providers'>;
 
@@ -50,7 +39,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   });
   try {
     // A `next` path asks a signed-in session to sign in again; without one there is nothing to do here.
-    if ((await tenantSession(tenantKey, request)) && !nextPath(url, tenantKey)) return redirect(`/t/${encodeURIComponent(tenantKey)}`);
+    if ((await tenantSession(tenantKey, request)) && !safeNextPath(url.searchParams.get('next'), tenantKey, url)) return redirect(`/t/${encodeURIComponent(tenantKey)}`);
     return shown(await browserSessions.methods(tenantKey, url), login === 'failed' ? problem('unauthenticated') : null);
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
@@ -70,7 +59,7 @@ export async function action({ params, request }: ActionFunctionArgs) {
     switch (form.get('intent')) {
       case 'password': {
         const target = await browserSessions.password('login', tenantKey, { username: field(form, 'username', 256), password: field(form, 'password') }, url, jar.cookies);
-        return redirect(nextPath(url, tenantKey) ?? target, 303);
+        return redirect(safeNextPath(url.searchParams.get('next'), tenantKey, url) ?? target, 303);
       }
       case 'sso':
         return redirect(await browserSessions.begin(tenantKey, url, jar.cookies), 303);

@@ -5,11 +5,12 @@
  */
 import type { ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
+import { problemGuidance, type ShownProblem } from '$lib/problems';
 import { AccessRequest } from '~/components/AccessRequest';
 import { Drawer, Notice, cn } from '~/components/ui/primitives';
-import type { ShownProblem } from '~/server/session';
 
 export type { ShownProblem };
+export { problemGuidance as guidance };
 
 const SIGNALS = [
   ['overview', 'Overview'],
@@ -72,14 +73,6 @@ export function ObserveTop({
   );
 }
 
-/** What to do about a problem: when to retry a throttle, else the server's remediation. */
-export function guidance(issue: ShownProblem): string {
-  const wait = (issue.details as { retry_after_seconds?: number } | null | undefined)?.retry_after_seconds;
-  if (!wait) return issue.remediation ?? issue.detail ?? '';
-  const minutes = Math.ceil(wait / 60);
-  return `Try again in ${wait < 60 ? `${wait} seconds` : `${minutes} minute${minutes === 1 ? '' : 's'}`}.`;
-}
-
 /**
  * A refused read or action. The code is the server's verbatim; a refusal for
  * lack of permission also offers the access request to copy.
@@ -88,7 +81,7 @@ export function ProblemNotice({ problem, title, children, testid }: { problem: S
   const denied = problem.status === 403;
   return (
     <div data-testid={testid}>
-      <Notice tone={denied ? 'warn' : 'danger'} title={title ?? problem.title} detail={children ?? guidance(problem)} code={problem.code}>
+      <Notice tone={denied ? 'warn' : 'danger'} title={title ?? problem.title} detail={children ?? problemGuidance(problem)} code={problem.code}>
         {denied && <AccessRequest action={title ?? problem.title} />}
       </Notice>
     </div>

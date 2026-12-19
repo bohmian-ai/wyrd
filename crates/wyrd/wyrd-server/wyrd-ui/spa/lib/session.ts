@@ -3,63 +3,38 @@
  * tab-local Recent state, and credential-free cross-tab change notifications.
  */
 import type { QueryClient } from '@tanstack/react-query';
+import { TENANT_KEY_PATTERN, isValidTenantKey, tenantKeyOf } from 'wyrd-ai-ui/tenant';
+import { safeNextPath } from '$lib/tenant-navigation';
+import type {
+  BrowserSessionView,
+  BrowserSessionsResponse,
+  CredentialListResponse,
+  CredentialMetadata,
+  CurrentUserProfile,
+  IssuedCredential,
+  LoginMethods,
+  SocialProvider,
+} from '$lib/browser-contracts';
 import { classifyHttpError, fallbackProblem, isAbortError, parseProblem, SpaHttpError } from './problems';
 import { createSessionQueryClient } from './query';
 
-export const TENANT_KEY_PATTERN = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+export {
+  TENANT_KEY_PATTERN,
+  isValidTenantKey,
+  safeNextPath,
+  tenantKeyOf,
+  type BrowserSessionView,
+  type BrowserSessionsResponse,
+  type CredentialListResponse,
+  type CredentialMetadata,
+  type CurrentUserProfile,
+  type IssuedCredential,
+  type LoginMethods,
+  type SocialProvider,
+};
+
 const CHANNEL_NAME = 'wyrd-session-events';
 const STORAGE_EVENT_KEY = 'wyrd-session-event';
-
-export type SocialProvider = 'google' | 'github';
-
-export type LoginMethods = {
-  password: boolean;
-  company_sso: boolean;
-  providers: SocialProvider[];
-  signup: boolean;
-  local_signup: boolean;
-  email_discovery: boolean;
-  password_reset: boolean;
-  email_verification_required: boolean;
-  signup_providers: SocialProvider[];
-  signup_challenge_site_key?: string;
-};
-
-export type BrowserSessionView = {
-  tenant: string;
-  tenant_id: string;
-  tenant_name: string;
-  principal_id: string;
-  username: string | null;
-  permissions: string[];
-  expires_at: string;
-};
-
-export type ProfileView = {
-  tenant: string;
-  principal_id: string;
-  username: string | null;
-  display_name: string | null;
-  email: string | null;
-  authentication: 'password' | 'sso' | 'google' | 'github';
-  permissions: string[];
-};
-
-export type CredentialSummary = {
-  id: string;
-  prefix: string;
-  name: string | null;
-  permission_ceiling: string[] | null;
-  created_at: string;
-  expires_at: string | null;
-  last_used_at: string | null;
-  revoked_at: string | null;
-};
-
-export type CredentialListResponse = {
-  credentials: CredentialSummary[];
-  next_cursor: string | null;
-};
 
 export type RecentEntry = {
   readonly key: string;
@@ -72,35 +47,6 @@ export type SessionBroadcastEvent = {
   readonly event: 'login' | 'logout' | 'switch' | 'password-changed' | 'expired';
   readonly nonce: string;
 };
-
-export function isValidTenantKey(tenantKey: string): boolean {
-  return TENANT_KEY_PATTERN.test(tenantKey);
-}
-
-/** Extract a valid tenant key from a raw slug or a pasted same-origin/external workspace URL. */
-export function tenantKeyOf(input: string): string | null {
-  const raw = (/\/t\/([^/?#]+)/.exec(input)?.[1] ?? input).trim();
-  return isValidTenantKey(raw) ? raw : null;
-}
-
-/**
- * Validate a `?next=` return target: must remain on the current origin and
- * under `/t/{tenantKey}/`. Rejects off-site URLs, protocol-relative URLs, and
- * other tenants.
- */
-export function safeNextPath(raw: string | null | undefined, tenantKey: string, origin: string): string | null {
-  if (!raw) return null;
-  try {
-    const base = new URL(origin);
-    const target = new URL(raw, base);
-    const prefix = `/t/${encodeURIComponent(tenantKey)}`;
-    if (target.origin !== base.origin) return null;
-    if (target.pathname !== prefix && !target.pathname.startsWith(`${prefix}/`)) return null;
-    return target.pathname + target.search + target.hash;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Perform a same-origin JSON request, forwarding TanStack Query's `AbortSignal`

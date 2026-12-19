@@ -1,16 +1,14 @@
 /** Drive Account directly on the bound Rust origin without the board proxy or Node host. */
 import { chromium, type Page } from 'playwright';
 import { expect, test } from 'vitest';
-import { browserContext } from './board-test-support';
+import { browserContext, submitPasswordLogin } from './board-test-support';
 import { SpaRequestRecorder } from './spa-recorder';
 
 type Fixture = { server: string; humanPassword: string; tenants: [{ key: string; service: string }, ...unknown[]] };
 
-async function signInOnPage(page: Page, server: string, tenantKey: string, username: string, password: string, nextPath: string) {
+async function signInOnPage(page: Page, server: string, _tenantKey: string, username: string, password: string, nextPath: string) {
   await page.goto(new URL(nextPath, server).href);
-  await page.getByLabel('Username').fill(username);
-  await page.getByLabel('Password').fill(password);
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await submitPasswordLogin(page, username, password);
   await expect.poll(() => new URL(page.url()).pathname).toBe(nextPath);
 }
 

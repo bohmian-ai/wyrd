@@ -2,7 +2,7 @@
  * Browser-only UI primitives for the TanStack SPA, styled exclusively with the
  * generated tokens from `brand/theme.css`. Zero `react-router` or Node imports.
  */
-import { useId, useState, type ComponentProps, type ReactNode } from 'react';
+import { createContext, use, useId, useState, type ComponentProps, type ReactNode } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Check, CircleCheck, CircleX, Copy, Eye, EyeOff, Info, TriangleAlert, X } from 'lucide-react';
 import { clsx } from 'clsx';
@@ -58,10 +58,14 @@ export function Button({
   );
 }
 
-export function Input({ className, ...props }: ComponentProps<'input'>) {
+const FieldIdContext = createContext<string | undefined>(undefined);
+
+export function Input({ className, id, ...props }: ComponentProps<'input'>) {
+  const fieldId = use(FieldIdContext);
   return (
     <input
       {...props}
+      id={id ?? fieldId}
       className={cn(
         'h-8 w-full min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[13px] text-[var(--text)] placeholder:text-[var(--muted)]',
         FOCUS,
@@ -127,9 +131,11 @@ export function Field({
   const autoId = useId();
   const fieldId = id ?? autoId;
   return (
-    <label htmlFor={fieldId} className="grid gap-1 text-[12.5px] font-medium text-[var(--text)]">
-      <span>{label}</span>
-      <span id={fieldId ? undefined : undefined}>{children}</span>
+    <div className="grid gap-1 text-[12.5px] font-medium text-[var(--text)]">
+      <label htmlFor={fieldId} className="cursor-pointer">
+        {label}
+      </label>
+      <FieldIdContext value={fieldId}>{children}</FieldIdContext>
       {error ? (
         <span role="alert" className="text-[12px] font-normal text-[var(--danger-text)]">
           {error}
@@ -137,7 +143,7 @@ export function Field({
       ) : (
         hint && <span className="text-[12px] font-normal text-[var(--muted)]">{hint}</span>
       )}
-    </label>
+    </div>
   );
 }
 

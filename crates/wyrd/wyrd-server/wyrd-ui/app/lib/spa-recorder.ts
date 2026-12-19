@@ -127,7 +127,7 @@ export function computeWaves(requests: readonly RecordedRequest[], gapToleranceM
   for (const request of ordered) {
     const end = request.endMs ?? request.startMs;
     const current = waves[waves.length - 1];
-    if (!current || request.startMs > current.endMs + gapToleranceMs) {
+    if (!current || request.startMs >= current.endMs + gapToleranceMs) {
       waves.push({ startMs: request.startMs, endMs: end, requests: [request] });
     } else {
       current.endMs = Math.max(current.endMs, end);

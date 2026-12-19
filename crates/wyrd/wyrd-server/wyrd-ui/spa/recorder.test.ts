@@ -12,10 +12,10 @@ test('recorder wave computation detects an extra sequential request and a delaye
   expect(computeWaves(parallel)).toHaveLength(1);
   expect(computeWaves(parallel)[0].requests).toHaveLength(4);
 
-  // Adding a sequential extra request creates a second wave.
+  // Adding a sequential extra request — even touching endMs === startMs — creates a second wave.
   const withExtra: RecordedRequest[] = [
     ...parallel,
-    { id: 5, method: 'GET', path: '/v1/tenants/a/access/counts', startMs: 80, endMs: 110, status: 200, failed: false, cancelled: false },
+    { id: 5, method: 'GET', path: '/v1/tenants/a/access/counts', startMs: 55, endMs: 110, status: 200, failed: false, cancelled: false },
   ];
   const extraWaves = computeWaves(withExtra);
   expect(extraWaves).toHaveLength(2);

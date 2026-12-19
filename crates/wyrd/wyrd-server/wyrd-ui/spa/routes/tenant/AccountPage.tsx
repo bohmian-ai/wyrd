@@ -125,10 +125,23 @@ export default function AccountPage({ controller }: { controller: SessionControl
     }
   }, [after, base, controller, credentialsQuery.error, methodsQuery.error, principalId, profileQuery.error, sessionsQuery.error, tenantKey]);
 
+  function handleExpired() {
+    setIssuedSecret(null);
+    setCreateOpen(false);
+    setRevokeTarget(null);
+    setPasswordOpen(false);
+    setCurrentPassword('');
+    setNewPassword('');
+    controller.resetForIdentityChange({ tenant: tenantKey, event: 'expired', broadcast: true });
+    window.location.replace(`${base}/login?next=${encodeURIComponent(`${base}/settings/account`)}`);
+  }
+
   const profile = profileQuery.data;
   const profileProblem = profileQuery.error instanceof SpaHttpError ? profileQuery.error.problem : null;
   const keys = credentialsQuery.data;
   const keysProblem = credentialsQuery.error instanceof SpaHttpError ? credentialsQuery.error.problem : null;
+  const methodsProblem = methodsQuery.error instanceof SpaHttpError ? methodsQuery.error.problem : null;
+  const sessionsProblem = sessionsQuery.error instanceof SpaHttpError ? sessionsQuery.error.problem : null;
   const recoveryEnabled = methodsQuery.data?.email_discovery ?? false;
   const liveSessions = sessionsQuery.data ?? [session];
 
@@ -180,8 +193,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
       await queryClient.invalidateQueries({ queryKey: ['tenant', tenantKey, principalId, 'credentials'] });
     } catch (cause) {
       if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
-        controller.resetForIdentityChange({ tenant: tenantKey, event: 'expired', broadcast: true });
-        window.location.replace(`${base}/login?next=${encodeURIComponent(`${base}/settings/account`)}`);
+        handleExpired();
         return;
       }
       setCreateProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Unable to create key', remediation: 'Try again later.' });
@@ -203,6 +215,10 @@ export default function AccountPage({ controller }: { controller: SessionControl
       setRevokeTarget(null);
       await queryClient.invalidateQueries({ queryKey: ['tenant', tenantKey, principalId, 'credentials'] });
     } catch (cause) {
+      if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
+        handleExpired();
+        return;
+      }
       setActionProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Unable to revoke key', remediation: 'Try again later.' });
       setRevokeTarget(null);
     } finally {
@@ -225,6 +241,10 @@ export default function AccountPage({ controller }: { controller: SessionControl
       controller.resetForIdentityChange({ tenant: tenantKey, event: 'password-changed', broadcast: true });
       window.location.replace(`${base}/login`);
     } catch (cause) {
+      if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
+        handleExpired();
+        return;
+      }
       setPasswordBusy(false);
       setPasswordProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Unable to change password', remediation: 'Try again later.' });
     }
@@ -251,15 +271,23 @@ export default function AccountPage({ controller }: { controller: SessionControl
   }
 
   async function handleSignOut() {
-    setIssuedSecret(null);
+    setActionProblem(null);
     try {
       await sameOriginJson<void>('/auth/browser/logout', {
         method: 'POST',
         body: { tenant: tenantKey },
       });
-    } catch {
-      // Clear local session state and redirect regardless.
+    } catch (cause) {
+      if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
+        setActionProblem(
+          cause instanceof SpaHttpError
+            ? cause.problem
+            : { status: 503, title: 'Unable to sign out', remediation: 'Try again later.' },
+        );
+        return;
+      }
     }
+    setIssuedSecret(null);
     controller.resetForIdentityChange({ tenant: tenantKey, event: 'logout', broadcast: true });
     window.location.replace(`${base}/login`);
   }
@@ -278,274 +306,307 @@ export default function AccountPage({ controller }: { controller: SessionControl
             code={profileProblem.code}
           />
         ) : profileProblem ? (
-          <Notice
-            tone="danger"
-            title="Account settings are unavailable"
-            detail={profileProblem.remediation || 'Please try again later.'}
-            code={profileProblem.code}
-          />
-        ) : !profile ? (
-          <p role="status" aria-busy="true" className="m-0 text-[13px] text-[var(--muted)]">
-            Loading account…
-          </p>
-        ) : (
-          <>
-            <Section title="Profile" padded={false} aria-label="Profile" data-testid="profile">
-              <div className={ROWS}>
-                <Row
-                  title="Name"
-                  detail={profile.authentication === 'password' ? 'Your username.' : `From ${FROM[profile.authentication]}; updates each time you sign in.`}
-                >
-                  {profile.display_name ?? profile.username ?? profile.email ?? '—'}
-                </Row>
-                {profile.email && <Row title="Email">{profile.email}</Row>}
-                <Row
-                  title="Signs in with"
-                  detail={profile.authentication !== 'password' ? 'Wyrd never links accounts by matching email.' : undefined}
-                >
-                  <Pill tone="ok" label={PROVIDER[profile.authentication]} />
-                </Row>
-              </div>
-            </Section>
-
-            {profile.authentication === 'password' && (
-              <Section
-                title="Password"
-                description="Changing your password signs you out everywhere you use it."
-                actions={
-                  <Button type="button" onClick={() => setPasswordOpen(true)}>
-                    Change password
-                  </Button>
-                }
-              >
-                <p className={HINT}>Requires your current password. API keys keep working.</p>
-                <Modal
-                  open={passwordOpen}
-                  onOpenChange={(open) => {
-                    setPasswordOpen(open);
-                    if (!open) {
-                      setPasswordProblem(null);
-                      setCurrentPassword('');
-                      setNewPassword('');
-                    }
-                  }}
-                  title="Change password"
-                  description="All active local sessions will be signed out after saving."
-                >
-                  <form onSubmit={submitPasswordChange} className="grid gap-3">
-                    {passwordProblem && <ProblemNotice problem={passwordProblem} />}
-                    <Field label="Current password">
-                      <PasswordInput
-                        name="currentPassword"
-                        required
-                        autoComplete="current-password"
-                        value={currentPassword}
-                        onChange={(event) => setCurrentPassword(event.currentTarget.value)}
-                      />
-                    </Field>
-                    <Field label="New password" hint="15 to 128 characters.">
-                      <PasswordInput
-                        name="newPassword"
-                        required
-                        autoComplete="new-password"
-                        value={newPassword}
-                        onChange={(event) => setNewPassword(event.currentTarget.value)}
-                      />
-                    </Field>
-                    <div className="flex justify-end gap-2">
-                      <Button type="button" onClick={() => setPasswordOpen(false)}>
-                        Cancel
-                      </Button>
-                      <Button type="submit" variant="primary" disabled={passwordBusy}>
-                        {passwordBusy ? 'Saving…' : 'Change password'}
-                      </Button>
-                    </div>
-                  </form>
-                </Modal>
-              </Section>
-            )}
-
-            {recoveryEnabled && <RecoveryEmail tenant={profile.tenant} />}
-
-            <Section
-              title="API keys"
-              description={`Personal keys for ${session.tenant_name}, limited to the permissions you select.`}
-              padded={false}
-              actions={
-                <Button
-                  type="button"
-                  variant="primary"
-                  onClick={() => {
-                    setCreateProblem(null);
-                    setCreateOpen(true);
-                  }}
-                >
-                  Create key
+          <Section title="Profile" aria-label="Profile" data-testid="profile">
+            <div className="grid gap-3">
+              <ProblemNotice problem={profileProblem} />
+              <div>
+                <Button type="button" size="xs" onClick={() => void profileQuery.refetch()}>
+                  Retry
                 </Button>
-              }
-            >
-              {(issuedSecret || revokeNotice) && (
-                <div className="grid gap-3 border-b border-[var(--border-soft)] p-4">
-                  {issuedSecret && <IssuedKey credential={issuedSecret.credential} onDismiss={() => setIssuedSecret(null)} />}
-                  {revokeNotice && <Notice tone="ok" title="Key revoked" detail={`Revoked ${revokeNotice}.`} />}
-                </div>
-              )}
-
-              <div className="overflow-x-auto">
-                {keysProblem ? (
-                  <div className="p-4">
-                    <ProblemNotice problem={keysProblem} />
-                  </div>
-                ) : !keys ? (
-                  <EmptyState title="Reading keys…" />
-                ) : keys.credentials.length > 0 ? (
-                  <table aria-label="API keys" className="w-full min-w-[780px] border-collapse">
-                    <thead>
-                      <tr>
-                        {['Name', 'Prefix', 'Permissions', 'Created', 'Expires', 'Last used', 'Status', ''].map((col) => (
-                          <th key={col} className="px-3 font-medium">
-                            {col}
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {keys.credentials.map((key) => (
-                        <tr key={key.id}>
-                          <td className={cn(TD, 'font-medium')}>{key.name ?? '—'}</td>
-                          <td className={cn(TD, MONO)}>{key.prefix}</td>
-                          <td className={cn(TD, MONO, '[overflow-wrap:anywhere]')}>{key.permission_ceiling?.join(', ') ?? '—'}</td>
-                          <td className={STAMP}>{fmtTimestamp(key.created_at)}</td>
-                          <td className={STAMP}>{fmtTimestamp(key.expires_at)}</td>
-                          <td className={STAMP}>{fmtTimestamp(key.last_used_at)}</td>
-                          <td className={TD}>
-                            <Pill {...KEY_PILL[keyState(key)]} />
-                          </td>
-                          <td className={cn(TD, 'text-right')}>
-                            {!key.revoked_at && (
-                              <Button
-                                type="button"
-                                size="xs"
-                                aria-label={`Revoke ${key.name ?? key.prefix}`}
-                                onClick={() => setRevokeTarget(key)}
-                              >
-                                Revoke
-                              </Button>
-                            )}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                ) : (
-                  <EmptyState title="No keys yet" detail="Create a personal API key to call Wyrd from scripts or the CLI." />
-                )}
               </div>
-
-              {(after !== null || keys?.next_cursor) && (
-                <div className="flex gap-4 border-t border-[var(--border-soft)] px-4 py-3">
-                  {after !== null && (
-                    <Link to={`${base}/settings/account`} search={{}} className={LINK}>
-                      Newest keys
-                    </Link>
-                  )}
-                  {keys?.next_cursor && (
-                    <Link
-                      to={`${base}/settings/account`}
-                      search={{ after: keys.next_cursor }}
-                      className={LINK}
-                    >
-                      Older keys
-                    </Link>
-                  )}
-                </div>
-              )}
-
-              <Modal
-                open={createOpen}
-                onOpenChange={(open) => {
-                  setCreateOpen(open);
-                  if (!open) {
-                    setCreateProblem(null);
-                  }
-                }}
-                title="Create personal API key"
-                description={`Scoped to ${session.tenant_name}. Creating a key requires a human sign-in within the last five minutes.`}
+            </div>
+          </Section>
+        ) : !profile ? (
+          <Section title="Profile" aria-label="Profile" data-testid="profile">
+            <p role="status" aria-busy="true" className="m-0 text-[13px] text-[var(--muted)]">
+              Loading profile…
+            </p>
+          </Section>
+        ) : (
+          <Section title="Profile" padded={false} aria-label="Profile" data-testid="profile">
+            <div className={ROWS}>
+              <Row
+                title="Name"
+                detail={profile.authentication === 'password' ? 'Your username.' : `From ${FROM[profile.authentication]}; updates each time you sign in.`}
               >
-                <form onSubmit={submitCreateKey} className="grid gap-3">
-                  {createProblem && <ProblemNotice problem={createProblem} />}
-                  <Field label="Name">
-                    <Input
-                      name="name"
-                      required
-                      maxLength={64}
-                      autoComplete="off"
-                      value={keyName}
-                      onChange={(event) => setKeyName(event.currentTarget.value)}
-                    />
-                  </Field>
-                  <Field label="Expires after (days)" hint={`1 to ${MAX_DAYS} days (default 30).`}>
-                    <Input
-                      className="w-28"
-                      type="number"
-                      name="days"
-                      required
-                      min={1}
-                      max={MAX_DAYS}
-                      value={keyDays}
-                      onChange={(event) => setKeyDays(event.currentTarget.value)}
-                    />
-                  </Field>
-                  <fieldset className="m-0 grid min-w-0 gap-1.5 border-0 p-0">
-                    <legend className="mb-1 p-0 text-[12.5px] font-medium text-[var(--text)]">Permissions this key may use</legend>
-                    <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-x-4 gap-y-1.5">
-                      {profile.permissions.map((permission) => (
-                        <Checkbox
-                          key={permission}
-                          name="permission"
-                          value={permission}
-                          checked={selectedScopes.includes(permission)}
-                          onChange={() => toggleScope(permission)}
-                          label={<span className={MONO}>{permission}</span>}
-                        />
-                      ))}
-                    </div>
-                  </fieldset>
-                  <p className={HINT}>The secret is displayed once and never stored in browser caches, URLs, or storage.</p>
-                  <div className="flex justify-end gap-2">
-                    <Button type="button" onClick={() => setCreateOpen(false)}>
-                      Cancel
-                    </Button>
-                    <Button type="submit" variant="primary" disabled={createBusy}>
-                      {createBusy ? 'Creating…' : 'Create key'}
-                    </Button>
-                  </div>
-                </form>
-              </Modal>
-
-              <Modal
-                open={Boolean(revokeTarget)}
-                onOpenChange={(open) => {
-                  if (!open) setRevokeTarget(null);
-                }}
-                title="Revoke API key?"
-                description={revokeTarget ? `Revoke ${revokeTarget.name ?? revokeTarget.prefix} (${revokeTarget.prefix}). Clients using it stop working immediately.` : undefined}
+                {profile.display_name ?? profile.username ?? profile.email ?? '—'}
+              </Row>
+              {profile.email && <Row title="Email">{profile.email}</Row>}
+              <Row
+                title="Signs in with"
+                detail={profile.authentication !== 'password' ? 'Wyrd never links accounts by matching email.' : undefined}
               >
+                <Pill tone="ok" label={PROVIDER[profile.authentication]} />
+              </Row>
+            </div>
+          </Section>
+        )}
+
+        {profile?.authentication === 'password' && (
+          <Section
+            title="Password"
+            description="Changing your password signs you out everywhere you use it."
+            actions={
+              <Button type="button" onClick={() => setPasswordOpen(true)}>
+                Change password
+              </Button>
+            }
+          >
+            <p className={HINT}>Requires your current password. API keys keep working.</p>
+            <Modal
+              open={passwordOpen}
+              onOpenChange={(open) => {
+                setPasswordOpen(open);
+                if (!open) {
+                  setPasswordProblem(null);
+                  setCurrentPassword('');
+                  setNewPassword('');
+                }
+              }}
+              title="Change password"
+              description="All active local sessions will be signed out after saving."
+            >
+              <form onSubmit={submitPasswordChange} className="grid gap-3">
+                {passwordProblem && <ProblemNotice problem={passwordProblem} />}
+                <Field label="Current password">
+                  <PasswordInput
+                    name="currentPassword"
+                    required
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(event) => setCurrentPassword(event.currentTarget.value)}
+                  />
+                </Field>
+                <Field label="New password" hint="15 to 128 characters.">
+                  <PasswordInput
+                    name="newPassword"
+                    required
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(event) => setNewPassword(event.currentTarget.value)}
+                  />
+                </Field>
                 <div className="flex justify-end gap-2">
-                  <Button type="button" onClick={() => setRevokeTarget(null)}>
+                  <Button type="button" onClick={() => setPasswordOpen(false)}>
                     Cancel
                   </Button>
-                  <Button type="button" variant="danger" disabled={revokeBusy} onClick={() => void confirmRevoke()}>
-                    {revokeBusy ? 'Revoking…' : 'Confirm revoke'}
+                  <Button type="submit" variant="primary" disabled={passwordBusy}>
+                    {passwordBusy ? 'Saving…' : 'Change password'}
                   </Button>
                 </div>
-              </Modal>
-            </Section>
-          </>
+              </form>
+            </Modal>
+          </Section>
         )}
+
+        {recoveryEnabled ? (
+          <RecoveryEmail tenant={tenantKey} onUnauthenticated={handleExpired} />
+        ) : methodsProblem ? (
+          <Section title="Recovery email" aria-label="Recovery email">
+            <div className="grid gap-3">
+              <ProblemNotice problem={methodsProblem} />
+              <div>
+                <Button type="button" size="xs" onClick={() => void methodsQuery.refetch()}>
+                  Retry
+                </Button>
+              </div>
+            </div>
+          </Section>
+        ) : null}
+
+        <Section
+          title="API keys"
+          description={`Personal keys for ${session.tenant_name}, limited to the permissions you select.`}
+          padded={false}
+          actions={
+            <Button
+              type="button"
+              variant="primary"
+              disabled={!profile || profile.permissions.length === 0}
+              onClick={() => {
+                setCreateProblem(null);
+                setCreateOpen(true);
+              }}
+            >
+              Create key
+            </Button>
+          }
+        >
+          {(issuedSecret || revokeNotice) && (
+            <div className="grid gap-3 border-b border-[var(--border-soft)] p-4">
+              {issuedSecret && <IssuedKey credential={issuedSecret.credential} onDismiss={() => setIssuedSecret(null)} />}
+              {revokeNotice && <Notice tone="ok" title="Key revoked" detail={`Revoked ${revokeNotice}.`} />}
+            </div>
+          )}
+
+          <div className="overflow-x-auto">
+            {keysProblem ? (
+              <div className="grid gap-3 p-4">
+                <ProblemNotice problem={keysProblem} />
+                <div>
+                  <Button type="button" size="xs" onClick={() => void credentialsQuery.refetch()}>
+                    Retry
+                  </Button>
+                </div>
+              </div>
+            ) : !keys ? (
+              <EmptyState title="Reading keys…" />
+            ) : keys.credentials.length > 0 ? (
+              <table aria-label="API keys" className="w-full min-w-[780px] border-collapse">
+                <thead>
+                  <tr>
+                    {['Name', 'Prefix', 'Permissions', 'Created', 'Expires', 'Last used', 'Status', ''].map((col) => (
+                      <th key={col} className="px-3 font-medium">
+                        {col}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {keys.credentials.map((key) => (
+                    <tr key={key.id}>
+                      <td className={cn(TD, 'font-medium')}>{key.name ?? '—'}</td>
+                      <td className={cn(TD, MONO)}>{key.prefix}</td>
+                      <td className={cn(TD, MONO, '[overflow-wrap:anywhere]')}>{key.permission_ceiling?.join(', ') ?? '—'}</td>
+                      <td className={STAMP}>{fmtTimestamp(key.created_at)}</td>
+                      <td className={STAMP}>{fmtTimestamp(key.expires_at)}</td>
+                      <td className={STAMP}>{fmtTimestamp(key.last_used_at)}</td>
+                      <td className={TD}>
+                        <Pill {...KEY_PILL[keyState(key)]} />
+                      </td>
+                      <td className={cn(TD, 'text-right')}>
+                        {!key.revoked_at && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            aria-label={`Revoke ${key.name ?? key.prefix}`}
+                            onClick={() => setRevokeTarget(key)}
+                          >
+                            Revoke
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <EmptyState title="No keys yet" detail="Create a personal API key to call Wyrd from scripts or the CLI." />
+            )}
+          </div>
+
+          {(after !== null || keys?.next_cursor) && (
+            <div className="flex gap-4 border-t border-[var(--border-soft)] px-4 py-3">
+              {after !== null && (
+                <Link to={`${base}/settings/account`} search={{}} className={LINK}>
+                  Newest keys
+                </Link>
+              )}
+              {keys?.next_cursor && (
+                <Link
+                  to={`${base}/settings/account`}
+                  search={{ after: keys.next_cursor }}
+                  className={LINK}
+                >
+                  Older keys
+                </Link>
+              )}
+            </div>
+          )}
+
+          <Modal
+            open={createOpen}
+            onOpenChange={(open) => {
+              setCreateOpen(open);
+              if (!open) {
+                setCreateProblem(null);
+              }
+            }}
+            title="Create personal API key"
+            description={`Scoped to ${session.tenant_name}. Creating a key requires a human sign-in within the last five minutes.`}
+          >
+            <form onSubmit={submitCreateKey} className="grid gap-3">
+              {createProblem && <ProblemNotice problem={createProblem} />}
+              <Field label="Name">
+                <Input
+                  name="name"
+                  required
+                  maxLength={64}
+                  autoComplete="off"
+                  value={keyName}
+                  onChange={(event) => setKeyName(event.currentTarget.value)}
+                />
+              </Field>
+              <Field label="Expires after (days)" hint={`1 to ${MAX_DAYS} days (default 30).`}>
+                <Input
+                  className="w-28"
+                  type="number"
+                  name="days"
+                  required
+                  min={1}
+                  max={MAX_DAYS}
+                  value={keyDays}
+                  onChange={(event) => setKeyDays(event.currentTarget.value)}
+                />
+              </Field>
+              <fieldset className="m-0 grid min-w-0 gap-1.5 border-0 p-0">
+                <legend className="mb-1 p-0 text-[12.5px] font-medium text-[var(--text)]">Permissions this key may use</legend>
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-x-4 gap-y-1.5">
+                  {(profile?.permissions ?? []).map((permission) => (
+                    <Checkbox
+                      key={permission}
+                      name="permission"
+                      value={permission}
+                      checked={selectedScopes.includes(permission)}
+                      onChange={() => toggleScope(permission)}
+                      label={<span className={MONO}>{permission}</span>}
+                    />
+                  ))}
+                </div>
+              </fieldset>
+              <p className={HINT}>The secret is displayed once and never stored in browser caches, URLs, or storage.</p>
+              <div className="flex justify-end gap-2">
+                <Button type="button" onClick={() => setCreateOpen(false)}>
+                  Cancel
+                </Button>
+                <Button type="submit" variant="primary" disabled={createBusy}>
+                  {createBusy ? 'Creating…' : 'Create key'}
+                </Button>
+              </div>
+            </form>
+          </Modal>
+
+          <Modal
+            open={Boolean(revokeTarget)}
+            onOpenChange={(open) => {
+              if (!open) setRevokeTarget(null);
+            }}
+            title="Revoke API key?"
+            description={revokeTarget ? `Revoke ${revokeTarget.name ?? revokeTarget.prefix} (${revokeTarget.prefix}). Clients using it stop working immediately.` : undefined}
+          >
+            <div className="flex justify-end gap-2">
+              <Button type="button" onClick={() => setRevokeTarget(null)}>
+                Cancel
+              </Button>
+              <Button type="button" variant="danger" disabled={revokeBusy} onClick={() => void confirmRevoke()}>
+                {revokeBusy ? 'Revoking…' : 'Confirm revoke'}
+              </Button>
+            </div>
+          </Modal>
+        </Section>
 
         <Section title="Session" padded={false}>
           <div className={ROWS}>
+            {sessionsProblem && (
+              <div className="grid gap-3 px-4 py-3">
+                <ProblemNotice problem={sessionsProblem} />
+                <div>
+                  <Button type="button" size="xs" onClick={() => void sessionsQuery.refetch()}>
+                    Retry
+                  </Button>
+                </div>
+              </div>
+            )}
             {liveSessions.length > 1 && (
               <Row title="Switch workspace" detail={`You are signed in to ${liveSessions.length} workspaces.`}>
                 {liveSessions.map((entry) => {

@@ -20,7 +20,10 @@ export default function InvitationPage({ controller }: { controller: SessionCont
   const [issue, setIssue] = useState<ShownProblem | null>(null);
 
   const methodsQuery = useQuery({ ...methodsQueryOptions(tenantKey), enabled: validTenant });
-  const providers = methodsQuery.data?.providers ?? [];
+  const methods = methodsQuery.data;
+  const passwordAllowed = methods?.password === true;
+  const providers = methods?.providers ?? [];
+  const noneAllowed = Boolean(methods) && !passwordAllowed && providers.length === 0;
   const loadProblem = methodsQuery.error instanceof SpaHttpError ? methodsQuery.error.problem : null;
 
   useEffect(() => {
@@ -65,49 +68,81 @@ export default function InvitationPage({ controller }: { controller: SessionCont
 
   return (
     <Entry heading={`Join ${tenantKey}`} eyebrow={`tenant · ${tenantKey}`} issue={issue ?? loadProblem}>
-      <form onSubmit={acceptPassword} className="grid gap-3">
-        <Field label="Invitation code">
-          <Input
-            className="h-9 font-mono"
-            type="password"
-            name="invitationCode"
-            required
-            autoComplete="off"
-            value={code}
-            onChange={(event) => setCode(event.currentTarget.value)}
-          />
-        </Field>
-        <Field label="Username" hint="3–64 characters: letters, digits, dot, underscore or hyphen. Stored in lowercase.">
-          <Input
-            className="h-9"
-            name="username"
-            required
-            minLength={3}
-            maxLength={64}
-            autoComplete="username"
-            value={username}
-            onChange={(event) => setUsername(event.currentTarget.value)}
-          />
-        </Field>
-        <Field label="Password" hint="15–128 characters. A passphrase works well; common passwords are refused.">
-          <PasswordInput
-            name="password"
-            required
-            autoComplete="new-password"
-            value={password}
-            onChange={(event) => setPassword(event.currentTarget.value)}
-          />
-        </Field>
-        <Button type="submit" variant="primary" size="md" className="w-full" disabled={busy}>
-          {busy ? 'Creating account…' : 'Create account'}
-        </Button>
-      </form>
-      {providers.map((provider) => (
-        <Button key={provider} type="button" size="md" className="w-full" disabled={!code || busy} onClick={() => void acceptProvider(provider)}>
-          <Mark method={provider} size={16} />
-          Join with {PROVIDERS[provider]}
-        </Button>
-      ))}
+      {methodsQuery.isPending ? (
+        <p role="status" aria-busy="true" className="m-0 text-[12.5px] text-[var(--muted)]">
+          Checking available sign-up methods…
+        </p>
+      ) : noneAllowed ? (
+        <p role="status" className="m-0 text-[12.5px] text-[var(--muted)]">
+          Invitation sign-up is not available under this workspace’s sign-in policy. Ask an administrator for help.
+        </p>
+      ) : (
+        <>
+          {!passwordAllowed && providers.length > 0 && (
+            <p role="status" className="m-0 text-[12.5px] text-[var(--muted)]">
+              This workspace requires a sign-in provider. Enter your invitation code below to continue.
+            </p>
+          )}
+          {!passwordAllowed && providers.length > 0 && (
+            <Field label="Invitation code">
+              <Input
+                className="h-9 font-mono"
+                type="password"
+                name="invitationCode"
+                required
+                autoComplete="off"
+                value={code}
+                onChange={(event) => setCode(event.currentTarget.value)}
+              />
+            </Field>
+          )}
+          {passwordAllowed && (
+            <form onSubmit={acceptPassword} className="grid gap-3">
+              <Field label="Invitation code">
+                <Input
+                  className="h-9 font-mono"
+                  type="password"
+                  name="invitationCode"
+                  required
+                  autoComplete="off"
+                  value={code}
+                  onChange={(event) => setCode(event.currentTarget.value)}
+                />
+              </Field>
+              <Field label="Username" hint="3–64 characters: letters, digits, dot, underscore or hyphen. Stored in lowercase.">
+                <Input
+                  className="h-9"
+                  name="username"
+                  required
+                  minLength={3}
+                  maxLength={64}
+                  autoComplete="username"
+                  value={username}
+                  onChange={(event) => setUsername(event.currentTarget.value)}
+                />
+              </Field>
+              <Field label="Password" hint="15–128 characters. A passphrase works well; common passwords are refused.">
+                <PasswordInput
+                  name="password"
+                  required
+                  autoComplete="new-password"
+                  value={password}
+                  onChange={(event) => setPassword(event.currentTarget.value)}
+                />
+              </Field>
+              <Button type="submit" variant="primary" size="md" className="w-full" disabled={busy}>
+                {busy ? 'Creating account…' : 'Create account'}
+              </Button>
+            </form>
+          )}
+          {providers.map((provider) => (
+            <Button key={provider} type="button" size="md" className="w-full" disabled={!code || busy} onClick={() => void acceptProvider(provider)}>
+              <Mark method={provider} size={16} />
+              Join with {PROVIDERS[provider]}
+            </Button>
+          ))}
+        </>
+      )}
       <Links>
         <EntryLink href={`${base}/login`}>Back to sign-in</EntryLink>
       </Links>

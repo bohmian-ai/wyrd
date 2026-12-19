@@ -11,7 +11,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Entry } from '../../components/EntryLayout';
 import { Button, Notice, ProblemNotice } from '../../components/primitives';
 import { WorkspaceShell } from '../../components/WorkspaceShell';
-import { SpaHttpError } from '../../lib/problems';
+import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { profileQueryOptions, selectedSessionQueryOptions } from '../../lib/queries';
 import {
   isValidTenantKey,
@@ -49,10 +49,13 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     () => controller.recent,
   );
   const [reconciling, setReconciling] = useState(false);
+  const [logoutProblem, setLogoutProblem] = useState<ShownProblem | null>(null);
 
   const sessionQuery = useQuery({
     ...selectedSessionQueryOptions(tenantKey),
     enabled: validTenant,
+    // Join the route loader's prefetch instead of issuing a second session read on mount.
+    refetchOnMount: false,
     retry: (count, error) => {
       if (error instanceof SpaHttpError && error.kind !== 'unavailable') return false;
       return count < 2;
@@ -160,13 +163,21 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   }, [controller, pathname, profileQuery.error, searchStr, session, tenantKey]);
 
   async function handleSignOut() {
+    setLogoutProblem(null);
     try {
       await sameOriginJson<void>('/auth/browser/logout', {
         method: 'POST',
         body: { tenant: tenantKey },
       });
-    } catch {
-      // Proceed to login even if logout returns an error so local state is cleared.
+    } catch (cause) {
+      if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
+        setLogoutProblem(
+          cause instanceof SpaHttpError
+            ? cause.problem
+            : { status: 503, title: 'Unable to sign out', remediation: 'Try again later.' },
+        );
+        return;
+      }
     }
     controller.resetForIdentityChange({ tenant: tenantKey, event: 'logout', broadcast: true });
     window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login`);
@@ -240,6 +251,11 @@ export default function TenantLayout({ controller }: { controller: SessionContro
         recent={recent}
         onSignOut={() => void handleSignOut()}
       >
+        {logoutProblem && (
+          <div className="px-6 pt-4">
+            <ProblemNotice problem={logoutProblem} />
+          </div>
+        )}
         <Outlet />
       </WorkspaceShell>
     </TenantSessionContext>

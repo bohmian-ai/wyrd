@@ -29,7 +29,7 @@ function App() {
   const queryClient = useMemo(() => controller.queryClient, [version]);
 
   return (
-    <QueryClientProvider client={queryClient}>
+    <QueryClientProvider key={version} client={queryClient}>
       <RouterProvider router={router} />
       <PreloadErrorBanner />
     </QueryClientProvider>

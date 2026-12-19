@@ -1,5 +1,5 @@
 /** Drive Account directly on the bound Rust origin without the board proxy or Node host. */
-import { chromium, type Page, type Route } from 'playwright';
+import { chromium, type Page } from 'playwright';
 import { expect, test } from 'vitest';
 import { browserContext } from './board-test-support';
 import { SpaRequestRecorder } from './spa-recorder';
@@ -108,6 +108,39 @@ test('Account cold load issues one session read then four parallel requests with
     // Establish session cookie first so login traffic does not skew the cold-load measurement.
     const setupPage = await context.newPage();
     await signInOnPage(setupPage, fixture.server, tenant.key, username, fixture.humanPassword, accountPath);
+    // Verify shell geometry and controls (56px rail, 208px sidebar, 48px header, 24px status bar).
+    await setupPage.setViewportSize({ width: 1440, height: 900 });
+    const geometry = await setupPage.evaluate(() => {
+      const rail = document.querySelector('aside[aria-label="Product rail"]')?.getBoundingClientRect();
+      const sidebar = document.querySelector('aside[aria-label="Workspace sidebar"]')?.getBoundingClientRect();
+      const header = document.querySelector('header')?.getBoundingClientRect();
+      const status = document.querySelector('footer[aria-label="Status bar"]')?.getBoundingClientRect();
+      return {
+        railWidth: rail?.width ?? 0,
+        sidebarWidth: sidebar?.width ?? 0,
+        headerHeight: header?.height ?? 0,
+        statusHeight: status?.height ?? 0,
+      };
+    });
+    expect(geometry.railWidth).toBe(56);
+    expect(geometry.sidebarWidth).toBe(208);
+    expect(geometry.headerHeight).toBe(48);
+    expect(geometry.statusHeight).toBe(24);
+    expect(await setupPage.getByTestId('sidebar-recent').innerText()).toContain('No recent items');
+    // Keyboard resize sidebar and filter navigation without extra backend reads.
+    const separator = setupPage.getByRole('separator', { name: 'Resize sidebar' });
+    await separator.focus();
+    await setupPage.keyboard.press('ArrowRight');
+    await expect.poll(async () => (await setupPage.locator('aside[aria-label="Workspace sidebar"]').boundingBox())?.width ?? 0).toBe(224);
+    await setupPage.keyboard.press('ArrowLeft');
+    await setupPage.getByPlaceholder('Filter…').fill('Account');
+    expect(await setupPage.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Account', exact: true }).isVisible()).toBe(true);
+    expect(await setupPage.locator('aside[aria-label="Workspace sidebar"]').getByRole('link', { name: 'Home', exact: true }).count()).toBe(0);
+    await setupPage.getByPlaceholder('Filter…').fill('');
+    await setupPage.getByRole('button', { name: 'Collapse sidebar', exact: true }).click();
+    await expect.poll(() => setupPage.locator('aside[aria-label="Workspace sidebar"]').count()).toBe(0);
+    await setupPage.getByRole('button', { name: 'Expand sidebar', exact: true }).click();
+    await expect.poll(() => setupPage.locator('aside[aria-label="Workspace sidebar"]').count()).toBe(1);
     await setupPage.close();
 
     // Fresh tab with empty Query cache and active recorder before navigation.
@@ -116,7 +149,6 @@ test('Account cold load issues one session read then four parallel requests with
       path.startsWith('/auth/browser/') || path.startsWith(`/v1/tenants/${tenant.key}/`);
     const recorder = new SpaRequestRecorder(page, fixture.server, isApi);
 
-    const held: Route[] = [];
     const matchers = [
       (path: string) => path === `/v1/tenants/${tenant.key}/principals/me`,
       (path: string) => new RegExp(`^/v1/tenants/${tenant.key}/principals/[^/]+/credentials\\?limit=50$`).test(path),
@@ -136,12 +168,30 @@ test('Account cold load issues one session read then four parallel requests with
         return;
       }
       const path = `${url.pathname}${url.search}`;
+      if (new RegExp(`^/v1/tenants/${tenant.key}/principals/[^/]+/credentials\\?limit=50&cursor=page-2$`).test(path)) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ credentials: [], next_cursor: null }),
+        });
+        return;
+      }
       const slot = matchers.findIndex((match) => match(path));
       if (slot !== -1) {
-        held.push(route);
         arrived.add(slot);
         if (arrived.size === matchers.length) releaseAll();
         await allFourArrived;
+        if (slot === 1) {
+          // Supply a second-page cursor so pagination repeats only the credentials request.
+          const real = await route.fetch();
+          const json = (await real.json()) as { credentials: unknown[]; next_cursor: string | null };
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ...json, next_cursor: 'page-2' }),
+          });
+          return;
+        }
       }
       await route.continue();
     });
@@ -160,9 +210,20 @@ test('Account cold load issues one session read then four parallel requests with
     expect(entries.filter((entry) => new RegExp(`^/v1/tenants/${tenant.key}/principals/[^/]+/credentials\\?limit=50$`).test(entry.path))).toHaveLength(1);
     expect(entries.some((entry) => entry.path.includes('/query') || entry.path.includes('/access/counts'))).toBe(false);
 
-    // Exactly two waves: preceding session request, then all four parallel Account reads.
-    expect(recorder.waves(50)).toHaveLength(2);
-    expect(recorder.waves(50)[1].requests).toHaveLength(4);
+    // Strict non-overlapping waves: preceding session request, then all four parallel Account reads.
+    const waves = recorder.waves(0);
+    expect(waves).toHaveLength(2);
+    expect(waves[1].requests).toHaveLength(4);
+
+    // Credential cursor pagination repeats ONLY the credentials request.
+    recorder.reset();
+    await page.getByRole('link', { name: 'Older keys', exact: true }).click();
+    await expect.poll(() => new URL(page.url()).searchParams.get('after')).toBe('page-2');
+    await expect.poll(() => recorder.all().length).toBe(1);
+    expect(recorder.all()[0].path).toMatch(/\/credentials\?limit=50&cursor=page-2$/);
+    expect(recorder.count('GET', `/v1/tenants/${tenant.key}/principals/me`)).toBe(0);
+    expect(recorder.count('GET', `/auth/browser/methods?tenant=${tenant.key}`)).toBe(0);
+    expect(recorder.count('GET', '/auth/browser/session')).toBe(0);
 
     // Storage never holds credentials or remote workspace data.
     const stored = await page.evaluate(() => ({
@@ -231,7 +292,7 @@ test('Account personal API key creation enforces 30-day default, explicit scopes
   }
 }, 120_000);
 
-test('Entry routes stay on origin, reject browser API keys, and preserve dirty state on stale chunk errors', async () => {
+test('Entry routes stay on origin, reject browser API keys, and preserve dirty state on real missing chunk errors', async () => {
   const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
   const tenant = fixture.tenants[0];
   const chrome = await chromium.launch();
@@ -247,29 +308,38 @@ test('Entry routes stay on origin, reject browser API keys, and preserve dirty s
     await expect.poll(() => page.url()).toBe(new URL(`/t/${tenant.key}/login`, fixture.server).href);
     expect(await page.content()).not.toContain('login/api-key');
 
-    // Dirty form survives vite:preloadError without an automatic reload.
-    await page.getByLabel('Username').fill('dirty-user-draft');
-    await page.evaluate(() => {
-      window.dispatchEvent(new Event('vite:preloadError', { cancelable: true }));
-    });
+    // Concrete entry route checks.
+    const routeChecks: Array<[string, string]> = [
+      ['/signup', 'Create a workspace'],
+      ['/workspaces', 'Find your workspaces'],
+      [`/t/${tenant.key}/signup`, `Join ${tenant.key}`],
+      [`/t/${tenant.key}/reset`, `Reset your ${tenant.key} password`],
+      [`/t/${tenant.key}/contact/verify`, 'Verify your recovery email'],
+    ];
+    for (const [path, heading] of routeChecks) {
+      const response = await page.goto(new URL(path, fixture.server).href);
+      expect(response?.status(), path).toBe(200);
+      await expect.poll(() => page.locator('h1').innerText()).toContain(heading);
+    }
+
+    // Real missing lazy chunk triggers vite:preloadError while preserving dirty input without auto-reload.
+    await signInOnPage(page, fixture.server, tenant.key, `${tenant.service}-human`, fixture.humanPassword, `/t/${tenant.key}/settings/account`);
+    await page.getByPlaceholder('Filter…').fill('dirty-sidebar-draft');
+    await page.route('**/assets/PlaceholderPage-*.js', (route) => route.fulfill({ status: 404, body: 'missing chunk' }));
+    const initialHref = page.url();
+    await page.getByRole('link', { name: 'Registry', exact: true }).click();
     const banner = page.getByRole('region', { name: 'Application update available' });
     await banner.waitFor();
     expect(await banner.getByRole('button', { name: 'Reload', exact: true }).isVisible()).toBe(true);
-    expect(await page.getByLabel('Username').inputValue()).toBe('dirty-user-draft');
-
-    // Remaining entry routes render cleanly without page errors.
-    for (const path of ['/signup', '/workspaces', `/t/${tenant.key}/signup`, `/t/${tenant.key}/reset`, `/t/${tenant.key}/contact/verify`]) {
-      const response = await page.goto(new URL(path, fixture.server).href);
-      expect(response?.status(), path).toBe(200);
-      await expect.poll(() => page.locator('h1').innerText()).not.toBe('');
-    }
+    expect(await page.getByPlaceholder('Filter…').inputValue()).toBe('dirty-sidebar-draft');
+    expect(page.url()).toBe(initialHref);
     expect(errors).toEqual([]);
   } finally {
     await chrome.close();
   }
 }, 120_000);
 
-test('Cross-tab logout clears matching tenant only and leaves unrelated tenant sessions untouched', async () => {
+test('Real cross-tab logout reconciles sibling tab, resource refusal evicts only that section, and BFCache rechecks session', async () => {
   const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
   const tenant = fixture.tenants[0];
   const username = `${tenant.service}-human`;
@@ -277,31 +347,50 @@ test('Cross-tab logout clears matching tenant only and leaves unrelated tenant s
   const chrome = await chromium.launch();
   try {
     const context = await chrome.newContext(browserContext);
-    const page = await context.newPage();
-    await signInOnPage(page, fixture.server, tenant.key, username, fixture.humanPassword, accountPath);
-    await expect.poll(() => page.locator('main').innerText()).toContain(username);
+    const tab1 = await context.newPage();
+    await signInOnPage(tab1, fixture.server, tenant.key, username, fixture.humanPassword, accountPath);
+    await expect.poll(() => tab1.locator('main').innerText()).toContain(username);
+
+    // A 403 refusal on credentials evicts only the credentials section without signing out.
+    await tab1.route(`**/v1/tenants/${tenant.key}/principals/*/credentials*`, (route) =>
+      route.fulfill({
+        status: 403,
+        contentType: 'application/problem+json',
+        body: JSON.stringify({ code: 'WYRD_AUTH_403_DENIED', title: 'Access denied', status: 403, remediation: 'Ask an admin.' }),
+      }),
+    );
+    await tab1.reload();
+    await expect.poll(() => tab1.locator('[data-testid="profile"]').innerText()).toContain(username);
+    await expect.poll(() => tab1.locator('main').innerText()).toContain('Access denied');
+    expect(new URL(tab1.url()).pathname).toBe(accountPath);
+    await tab1.unroute(`**/v1/tenants/${tenant.key}/principals/*/credentials*`);
+
+    // BFCache/pageshow restoration triggers fresh session reconciliation.
+    const bfcacheCheck = tab1.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === '/auth/browser/session' && url.searchParams.get('tenant') === tenant.key;
+    });
+    await tab1.evaluate(() => {
+      window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    expect((await bfcacheCheck).status()).toBe(200);
+    await expect.poll(() => tab1.locator('main').innerText()).toContain(username);
 
     // Event for another tenant is ignored.
-    await page.evaluate(() => {
+    await tab1.evaluate(() => {
       const channel = new BroadcastChannel('wyrd-session-events');
       channel.postMessage({ tenant: 'other-workspace', event: 'logout', nonce: 'other-1' });
       channel.close();
     });
-    await page.waitForTimeout(150);
-    expect(await page.locator('main').innerText()).toContain(username);
+    expect(await tab1.locator('main').innerText()).toContain(username);
 
-    // Event for this tenant hides, clears, and reconciles against the server.
-    const sessionCheck = page.waitForResponse((response) => {
-      const url = new URL(response.url());
-      return url.pathname === '/auth/browser/session' && url.searchParams.get('tenant') === tenant.key;
-    });
-    await page.evaluate((key) => {
-      const channel = new BroadcastChannel('wyrd-session-events');
-      channel.postMessage({ tenant: key, event: 'logout', nonce: 'same-1' });
-      channel.close();
-    }, tenant.key);
-    expect((await sessionCheck).status()).toBe(200);
-    await expect.poll(() => page.locator('main').innerText()).toContain(username);
+    // Real server logout in tab 2 signs out both tabs and redirects tab 1 to login.
+    const tab2 = await context.newPage();
+    await tab2.goto(new URL(accountPath, fixture.server).href);
+    await expect.poll(() => tab2.locator('main').innerText()).toContain(username);
+    await tab2.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect.poll(() => new URL(tab2.url()).pathname).toBe(`/t/${tenant.key}/login`);
+    await expect.poll(() => new URL(tab1.url()).pathname).toBe(`/t/${tenant.key}/login`);
   } finally {
     await chrome.close();
   }

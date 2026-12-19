@@ -35,7 +35,9 @@ export function selectedSessionQueryOptions(tenantKey: string) {
       return result.sessions.find((session) => session.tenant === tenantKey) ?? null;
     },
     staleTime: 0,
-    gcTime: 0,
+    // Keep the loader's in-flight/just-settled promise alive until TenantLayout mounts,
+    // without retaining stale sessions across identity resets (which discard the QueryClient).
+    gcTime: 5_000,
   });
 }
 

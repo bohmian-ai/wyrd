@@ -8,7 +8,13 @@ import type { ShownProblem } from '../lib/problems';
 import { CheckEmail } from './EntryLayout';
 import { Button, Field, HINT, Input, Modal, Notice, ProblemNotice, Section } from './primitives';
 
-export function RecoveryEmail({ tenant }: { tenant: string }) {
+export function RecoveryEmail({
+  tenant,
+  onUnauthenticated,
+}: {
+  tenant: string;
+  onUnauthenticated?: () => void;
+}) {
   const input = useRef<HTMLInputElement>(null);
   const [open, setOpen] = useState(false);
   const [issue, setIssue] = useState<ShownProblem | null>(null);
@@ -26,6 +32,10 @@ export function RecoveryEmail({ tenant }: { tenant: string }) {
     setBusy(true);
     const answer = await auth('/auth/browser/email/request', { tenant, email: email.trim() });
     setBusy(false);
+    if (answer.status === 401 && onUnauthenticated) {
+      onUnauthenticated();
+      return;
+    }
     setSent(answer.status === 202);
     setIssue(
       answer.status === 202

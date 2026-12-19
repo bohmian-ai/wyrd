@@ -11,7 +11,8 @@ import {
   createRouter,
   lazyRouteComponent,
 } from '@tanstack/react-router';
-import type { SessionController } from './lib/session';
+import { selectedSessionQueryOptions } from './lib/queries';
+import { isValidTenantKey, type SessionController } from './lib/session';
 
 export type RouterContext = {
   controller: SessionController;
@@ -103,6 +104,14 @@ export function createSpaRouter(controller: SessionController) {
   const tenantLayoutRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/t/$tenantKey',
+    // Start selected-session lookup in the loader alongside lazy route chunk imports,
+    // without returning private response data into TanStack Router's loader cache.
+    loader: ({ params }) => {
+      if (isValidTenantKey(params.tenantKey)) {
+        void controller.queryClient.prefetchQuery(selectedSessionQueryOptions(params.tenantKey));
+      }
+      return null;
+    },
     component: TenantLayoutLazy,
   });
 

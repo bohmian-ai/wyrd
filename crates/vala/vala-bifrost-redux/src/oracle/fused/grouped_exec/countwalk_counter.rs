@@ -1254,7 +1254,7 @@ mod tests {
         let (vals_a, vals_b, codes) = (referer_dict(n, "a"), referer_dict(n, "b"), scattered_codes(n, 5_000));
         let probe = FrontCodedFingerprintsStore::new();
         let _probed = (front_coded_dict(&entry_bytes(&vals_a), &probe, &resources)?, front_coded_dict(&entry_bytes(&vals_b), &probe, &resources)?);
-        let store = FrontCodedFingerprintsStore::with_limit(probe.resident_bytes() + one_build_bytes(n, 64) + 4_096);
+        let store = FrontCodedFingerprintsStore::with_limit(probe.resident_bytes() + one_build_bytes(n, 64, 256) + 4_096);
         let (_fp_a, dict_a) = front_coded_dict(&entry_bytes(&vals_a), &store, &resources)?;
         let (fp_b, dict_b) = front_coded_dict(&entry_bytes(&vals_b), &store, &resources)?;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));

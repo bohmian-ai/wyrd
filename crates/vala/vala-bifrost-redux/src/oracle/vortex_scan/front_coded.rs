@@ -298,7 +298,6 @@ impl FrontCodedEncodedSource {
     ) -> DataFusionResult<Option<Self>> {
         use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
         use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};
-        use vortex::array::dtype::DType;
 
         if let Some(vbv) = values.as_opt::<VarBinView>() {
             return Ok(Some(Self::VarBinView {
@@ -313,11 +312,7 @@ impl FrontCodedEncodedSource {
         let offsets = if let Some(prim) = offsets_ref.as_opt::<Primitive>() {
             prim.into_owned()
         } else {
-            let width = match offsets_ref.dtype() {
-                DType::Primitive(ptype, _) => ptype.byte_width(),
-                _ => size_of::<u64>(),
-            };
-            let bytes = offsets_ref.len().saturating_mul(width);
+            let bytes = Self::decoded_offsets_bytes(offsets_ref);
             if let Some(charge) = charge {
                 charge.try_grow(bytes)?;
             }
@@ -335,6 +330,35 @@ impl FrontCodedEncodedSource {
             offsets,
             bytes,
         }))
+    }
+
+    /// Returns the bytes borrowing `values` decodes before any entry reads: a
+    /// `VarBin`'s encoded offsets at their primitive width, `0` for primitive
+    /// offsets or a `VarBinView`, or `None` when `values` cannot be borrowed.
+    fn borrow_offsets_bytes(values: &vortex::array::ArrayRef) -> Option<usize> {
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
+        use vortex::array::arrays::{VarBin, VarBinView};
+
+        if values.as_opt::<VarBinView>().is_some() {
+            return Some(0);
+        }
+        Some(Self::decoded_offsets_bytes(values.as_opt::<VarBin>()?.into_owned().offsets()))
+    }
+
+    /// Returns the bytes decoding `offsets` to a primitive array allocates, `0`
+    /// when they are already primitive.
+    fn decoded_offsets_bytes(offsets: &vortex::array::ArrayRef) -> usize {
+        use vortex::array::arrays::Primitive;
+        use vortex::array::dtype::DType;
+
+        if offsets.as_opt::<Primitive>().is_some() {
+            return 0;
+        }
+        let width = match offsets.dtype() {
+            DType::Primitive(ptype, _) => ptype.byte_width(),
+            _ => size_of::<u64>(),
+        };
+        offsets.len().saturating_mul(width)
     }
 
     /// Decodes an `OnPair`-compressed front-coded dictionary directly into

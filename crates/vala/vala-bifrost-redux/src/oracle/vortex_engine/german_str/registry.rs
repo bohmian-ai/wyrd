@@ -55,6 +55,8 @@ pub struct DictLifecycleSnapshot {
     pub derived_table_hits: u64,
     /// Governed derived dictionary tables built by an elected leader.
     pub derived_table_builds: u64,
+    /// Front-coded restart blocks resolved for single codes.
+    pub restart_block_resolutions: u64,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -97,6 +99,10 @@ static DICT_DERIVED_HITS: AtomicU64 = AtomicU64::new(0);
 /// leader, counted while a lifecycle observer is active.
 #[cfg(any(test, feature = "test-support"))]
 static DICT_DERIVED_BUILDS: AtomicU64 = AtomicU64::new(0);
+/// Front-coded restart blocks resolved for single codes, counted while a
+/// lifecycle observer is active.
+#[cfg(any(test, feature = "test-support"))]
+static DICT_RESTART_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
 /// Scoped observer recording execution-local dictionary acquisition, borrower
 /// release at part exit, aggregate rendering with part readers released, final
@@ -132,6 +138,7 @@ impl DictLifecycleScope {
         DICT_LAST_RESIDENT_ID.store(0, AtomicOrdering::SeqCst);
         DICT_DERIVED_HITS.store(0, AtomicOrdering::SeqCst);
         DICT_DERIVED_BUILDS.store(0, AtomicOrdering::SeqCst);
+        DICT_RESTART_BLOCKS.store(0, AtomicOrdering::SeqCst);
         DICT_LIFECYCLE_ACTIVE.store(true, AtomicOrdering::SeqCst);
         Self { _lock: lock }
     }
@@ -154,6 +161,7 @@ impl DictLifecycleScope {
         DICT_RESIDENT_INSERTS.store(0, AtomicOrdering::SeqCst);
         DICT_DERIVED_HITS.store(0, AtomicOrdering::SeqCst);
         DICT_DERIVED_BUILDS.store(0, AtomicOrdering::SeqCst);
+        DICT_RESTART_BLOCKS.store(0, AtomicOrdering::SeqCst);
     }
 
     /// Captures a consistent point-in-time [`DictLifecycleSnapshot`].
@@ -177,6 +185,7 @@ impl DictLifecycleScope {
             last_resident_table_id: DICT_LAST_RESIDENT_ID.load(AtomicOrdering::SeqCst),
             derived_table_hits: DICT_DERIVED_HITS.load(AtomicOrdering::SeqCst),
             derived_table_builds: DICT_DERIVED_BUILDS.load(AtomicOrdering::SeqCst),
+            restart_block_resolutions: DICT_RESTART_BLOCKS.load(AtomicOrdering::SeqCst),
         }
     }
 }
@@ -303,6 +312,15 @@ pub(crate) fn record_derived_table(hit: bool) {
         &DICT_DERIVED_BUILDS
     };
     counter.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+/// Records one front-coded restart block resolved for a single code.
+#[cfg(test)]
+#[inline]
+pub(crate) fn record_restart_block_resolution() {
+    if DICT_LIFECYCLE_ACTIVE.load(AtomicOrdering::Acquire) {
+        DICT_RESTART_BLOCKS.fetch_add(1, AtomicOrdering::Relaxed);
+    }
 }
 
 /// Compressed-dictionary consistency state tracked by [`SharedBorrowedDictRegistry`].

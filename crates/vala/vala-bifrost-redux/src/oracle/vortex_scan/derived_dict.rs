@@ -132,33 +132,161 @@ impl DerivedDictSpec {
 
     /// Prepares every code of `entry` in code order: state, derived fingerprint,
     /// length, and an exact class (byte-equal to a canonical code of its
-    /// fingerprint, or its own code on a collision). The variable-width key
-    /// buffers charge `budget` before they grow.
+    /// fingerprint, or its own code on a collision). Entries decode sequentially
+    /// from a source staged once ([`StagedEntries`]), so no restart block is
+    /// decompressed per code. The staged source, entry buffers, and
+    /// variable-width key buffers charge `budget` before they allocate.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] on cancellation and propagates
-    /// allocation or key-buffer charge refusals and front-coded decode errors.
+    /// allocation, staging, or key-buffer charge refusals and front-coded
+    /// decode errors.
     fn prepare(self, entry: &CachedFrontCodedFingerprintsEntry, budget: KeyBudget<'_>, cancel: Option<&CancellationToken>) -> DataFusionResult<Box<[DerivedCodeCacheEntry]>> {
         let n = u32::try_from(entry.table.len()).map_err(|_| DataFusionError::Execution("dictionary exceeds u32 codes".to_owned()))?;
+        let mut walk = StagedEntries::new(entry, budget, cancel)?;
         let mut out = Vec::new();
         out.try_reserve_exact(n as usize).map_err(derived_alloc_err)?;
-        let mut classes = DerivedClasses::new(entry, budget, n as usize)?;
-        // ponytail: per-code restart-block resolution; a sequential front-coded decoder if cold builds show up.
-        let mut scratch = entry.resolution_scratch();
+        let mut classes = DerivedClasses::new(budget, n as usize)?;
         for code in 0..n {
-            if code.trailing_zeros() >= 10 && cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            if code.trailing_zeros() >= 10 {
+                cancel.map_or(Ok(()), worker_cursor::check_cancel)?;
             }
-            let (state, len) = entry.with_resolved_entry_bytes(code, &mut scratch, |opt| self.evaluate(opt, &mut classes))??;
+            let (state, len) = self.evaluate(walk.next(code)?, &mut classes)?;
             let mut slot = DerivedCodeCacheEntry { orig_len_u32: len, predicate_pass: state, ..DerivedCodeCacheEntry::EMPTY };
             if state == DerivedCodeCacheEntry::STATE_VALID {
                 slot.fp = crate::oracle::engine::key::fp128_bytes(&classes.cur_bytes);
-                slot.rep_code = classes.class_of(self, entry, (code, slot.fp))?;
+                slot.rep_code = classes.class_of(self, &mut walk, (code, slot.fp))?;
             }
             out.push(slot);
         }
         Ok(out.into_boxed_slice())
+    }
+}
+
+/// One front-coded dictionary staged once for a derived-table build: a compressed
+/// source decompresses in a single pass, then entries decode sequentially by
+/// prefix and earlier codes re-decode within their restart block from the
+/// staged bytes, never from the compressed source.
+struct StagedEntries<'a> {
+    /// Dictionary whose validity governs which codes carry bytes.
+    entry: &'a CachedFrontCodedFingerprintsEntry,
+    /// Borrowed or once-decompressed front-coded source.
+    source: FrontCodedEncodedSource,
+    /// Rolling bytes of the code last visited by [`Self::next`].
+    cur: Vec<u8>,
+    /// Bytes of the code last re-decoded by [`Self::resolve`].
+    other: Vec<u8>,
+    /// Store charge for the staged source and both entry buffers.
+    _charge: CeilingCharge,
+}
+
+impl<'a> StagedEntries<'a> {
+    /// Charges `budget` for both entry buffers at the dictionary's longest entry
+    /// plus the source's staging: a borrowed source's decoded offsets
+    /// ([`FrontCodedEncodedSource::borrow_offsets_bytes`]), else a bound on a
+    /// compressed source's decoded views and bytes. Only then does it borrow or
+    /// decompress the source once. The charge drops with the walk or on any
+    /// error. `cancel` is checked before staging and every 1,024 codes of the
+    /// length scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] on cancellation,
+    /// [`DataFusionError::ResourcesExhausted`] when the store or the allocator
+    /// refuses, or [`DataFusionError::External`] when decoding fails.
+    fn new(entry: &'a CachedFrontCodedFingerprintsEntry, budget: KeyBudget<'_>, cancel: Option<&CancellationToken>) -> DataFusionResult<Self> {
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::VarBinViewArray;
+
+        let n = entry.table.len();
+        let (mut max_len, mut total_len) = (0, 0_usize);
+        for code in 0..n {
+            if code.trailing_zeros() >= 10 {
+                cancel.map_or(Ok(()), worker_cursor::check_cancel)?;
+            }
+            let len = entry.byte_len(code).unwrap_or(0);
+            (max_len, total_len) = (max_len.max(len), total_len.saturating_add(len));
+        }
+        cancel.map_or(Ok(()), worker_cursor::check_cancel)?;
+        let borrow_bytes = FrontCodedEncodedSource::borrow_offsets_bytes(&entry.raw_encoded);
+        // A decoded entry is one 16-byte view plus at most a 12-byte prefix header
+        // (a marker, up to ten length digits, a terminator) and its suffix.
+        let staged_bytes = borrow_bytes.unwrap_or_else(|| n.saturating_mul(16 + 12).saturating_add(total_len));
+        let bytes = staged_bytes.saturating_add(max_len.saturating_mul(2));
+        let (store, resources) = budget;
+        let charge = reserve_unpinned_with_eviction(store, resources, bytes, bytes)
+            .ok_or_else(|| DataFusionError::ResourcesExhausted(format!("derived dictionary staging: {bytes} bytes")))?;
+        let mut exec_ctx = ORACLE_VORTEX_SESSION.create_execution_ctx();
+        let decode_err = |e| DataFusionError::External(Box::new(e));
+        let source = match borrow_bytes {
+            Some(_) => FrontCodedEncodedSource::try_borrow(&entry.raw_encoded, &mut exec_ctx)
+                .ok_or_else(|| decode_err(vortex::error::vortex_err!("front-coded dictionary offsets failed to decode")))?,
+            None => FrontCodedEncodedSource::VarBinView { vbv: entry.raw_encoded.clone().execute::<VarBinViewArray>(&mut exec_ctx).map_err(decode_err)? },
+        };
+        let (mut cur, mut other) = (Vec::new(), Vec::new());
+        cur.try_reserve_exact(max_len).map_err(derived_alloc_err)?;
+        other.try_reserve_exact(max_len).map_err(derived_alloc_err)?;
+        Ok(Self { entry, source, cur, other, _charge: charge })
+    }
+
+    /// Decodes `code` into `buf`, whose bytes are the previous code's (empty after
+    /// a NULL), returning whether `code` is valid.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::External`] on a corrupt entry, including one
+    /// longer than its recorded byte length.
+    fn step(&self, buf: &mut Vec<u8>, code: u32) -> DataFusionResult<bool> {
+        use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+
+        let idx = code as usize;
+        let corrupt = || DataFusionError::External(Box::new(vortex::error::vortex_err!("corrupt front-coded dictionary entry at index {idx}")));
+        if !self.entry.table.is_valid(code) {
+            buf.clear();
+            return Ok(false);
+        }
+        let encoded = self.source.encoded_slice(idx).ok_or_else(corrupt)?;
+        let (shared, suffix) = if idx.is_multiple_of(FRONT_CODE_BLOCK_SIZE) {
+            (0, encoded)
+        } else {
+            parse_front_coded_prefix(encoded, idx, buf.len()).map_err(|e| DataFusionError::External(Box::new(e)))?
+        };
+        if shared.saturating_add(suffix.len()) > buf.capacity() {
+            return Err(corrupt());
+        }
+        buf.truncate(shared);
+        buf.extend_from_slice(suffix);
+        Ok(true)
+    }
+
+    /// Returns the bytes of `code` (`None` is NULL); codes must arrive in order.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::step`] errors.
+    fn next(&mut self, code: u32) -> DataFusionResult<Option<&[u8]>> {
+        let mut cur = std::mem::take(&mut self.cur);
+        let valid = self.step(&mut cur, code);
+        self.cur = cur;
+        Ok(valid?.then_some(self.cur.as_slice()))
+    }
+
+    /// Returns the bytes of any `code` (`None` is NULL) by decoding its restart
+    /// block from the staged source.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`Self::step`] errors.
+    fn resolve(&mut self, code: u32) -> DataFusionResult<Option<&[u8]>> {
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+        let mut other = std::mem::take(&mut self.other);
+        other.clear();
+        let start = code - code % u32::try_from(FRONT_CODE_BLOCK_SIZE).unwrap_or(u32::MAX);
+        let valid = (start..=code).try_fold(false, |_, c| self.step(&mut other, c));
+        self.other = other;
+        Ok(valid?.then_some(self.other.as_slice()))
     }
 }
 
@@ -188,21 +316,19 @@ struct DerivedClasses<'a> {
     key_charge: Option<CeilingCharge>,
     /// Where [`Self::key_charge`] is reserved.
     budget: KeyBudget<'a>,
-    /// Resolution scratch for canonical codes, apart from the walk's own.
-    scratch: FrontCodedResolveScratch,
 }
 
 impl<'a> DerivedClasses<'a> {
-    /// Starts classing a `codes`-code walk of `entry` whose key buffers charge `budget`.
+    /// Starts classing a `codes`-code walk whose key buffers charge `budget`.
     ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] when the allocator refuses
     /// the fingerprint-to-class map.
-    fn new(entry: &CachedFrontCodedFingerprintsEntry, budget: KeyBudget<'a>, codes: usize) -> DataFusionResult<Self> {
+    fn new(budget: KeyBudget<'a>, codes: usize) -> DataFusionResult<Self> {
         let mut canonical = HashMap::new();
         canonical.try_reserve(codes).map_err(derived_alloc_err)?;
-        Ok(Self { canonical, prev: None, cur_bytes: Vec::new(), prev_bytes: Vec::new(), key_charge: None, budget, scratch: entry.resolution_scratch() })
+        Ok(Self { canonical, prev: None, cur_bytes: Vec::new(), prev_bytes: Vec::new(), key_charge: None, budget })
     }
 
     /// Copies `key` into [`Self::cur_bytes`]. A key wider than the buffers first
@@ -236,8 +362,8 @@ impl<'a> DerivedClasses<'a> {
     ///
     /// # Errors
     ///
-    /// Propagates front-coded decode errors resolving a canonical code.
-    fn class_of(&mut self, spec: DerivedDictSpec, entry: &CachedFrontCodedFingerprintsEntry, (code, fp): (u32, [u64; 2])) -> DataFusionResult<u32> {
+    /// Propagates front-coded decode errors re-decoding a canonical code from `walk`.
+    fn class_of(&mut self, spec: DerivedDictSpec, walk: &mut StagedEntries<'_>, (code, fp): (u32, [u64; 2])) -> DataFusionResult<u32> {
         let class = match self.prev {
             Some((prev_fp, prev_class)) if prev_fp == fp && self.prev_bytes == self.cur_bytes => prev_class,
             _ => match self.canonical.entry(fp) {
@@ -245,7 +371,7 @@ impl<'a> DerivedClasses<'a> {
                 std::collections::hash_map::Entry::Occupied(slot) => {
                     let canon = *slot.get();
                     let cur = self.cur_bytes.as_slice();
-                    let equal = entry.with_resolved_entry_bytes(canon, &mut self.scratch, |opt| opt.is_some_and(|b| spec.derive(b) == cur))?;
+                    let equal = walk.resolve(canon)?.is_some_and(|b| spec.derive(b) == cur);
                     if equal { canon } else { code }
                 }
             },
@@ -452,26 +578,72 @@ pub(crate) mod derived_dict_tests {
         DataFusionError::Internal("governed derived table refused".to_owned())
     }
 
+    /// Front-codes `values` (`None` is NULL) in restart blocks: each entry after
+    /// a block head stores the one-byte length (at most 126) of the prefix it
+    /// shares with its predecessor (none after a NULL), then its suffix.
+    fn front_code(values: &[Option<&[u8]>]) -> Vec<Vec<u8>> {
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+        let mut prev: &[u8] = &[];
+        let mut out = Vec::with_capacity(values.len());
+        for (i, v) in values.iter().enumerate() {
+            let cur = v.unwrap_or_default();
+            if i % FRONT_CODE_BLOCK_SIZE == 0 {
+                out.push(cur.to_vec());
+            } else {
+                let shared = u8::try_from(prev.iter().zip(cur).take_while(|(a, b)| a == b).count().min(126)).unwrap_or(0);
+                out.push([&[shared][..], &cur[usize::from(shared)..]].concat());
+            }
+            prev = cur;
+        }
+        out
+    }
+
     /// Builds a resident front-coded entry over `values` (`None` is NULL) in
-    /// `store`; every entry after a block head is encoded with no shared prefix.
+    /// `store`, borrowing a [`front_code`]d `VarBinView` source.
     ///
     /// # Errors
     ///
     /// Returns [`refused`] when the store refuses the fingerprint table.
     pub(crate) fn resident(values: &[Option<&[u8]>], store: &FrontCodedFingerprintsStore, resources: &OracleMetadataResources) -> DataFusionResult<Arc<CachedFrontCodedFingerprintsEntry>> {
         use vortex::array::IntoArray as _;
-        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
 
-        let encoded: Vec<Vec<u8>> = values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| if i % FRONT_CODE_BLOCK_SIZE == 0 { v.unwrap_or_default().to_vec() } else { [&[0_u8][..], v.unwrap_or_default()].concat() })
-            .collect();
-        let raw = vortex::array::arrays::VarBinViewArray::from_iter_bin(encoded).into_array();
+        resident_over(values, vortex::array::arrays::VarBinViewArray::from_iter_bin(front_code(values)).into_array(), store, resources)
+    }
+
+    /// Builds a resident entry over `values` (`None` is NULL) in `store` whose
+    /// encoded source is `raw`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`refused`] when the store refuses the fingerprint table.
+    fn resident_over(values: &[Option<&[u8]>], raw: vortex::array::ArrayRef, store: &FrontCodedFingerprintsStore, resources: &OracleMetadataResources) -> DataFusionResult<Arc<CachedFrontCodedFingerprintsEntry>> {
         let validity = values.iter().any(Option::is_none).then(|| vortex::buffer::BitBuffer::from_iter(values.iter().map(Option::is_some)));
         let table = DictFingerprintTable { fingerprints: vec![[0, 0]; values.len()].into_boxed_slice(), validity };
         let key = FlatDictKey { tenant_id: DataTenantId::new_v7(), object: ObjectIdentity::from_path("tenant/derived.vortex", None), col_id: 0, dict_slice_id: 0 };
         CachedFrontCodedFingerprintsEntry::new_for_test(table, raw).resident_for_test(key, store, resources).ok_or_else(refused)
+    }
+
+    /// Returns [`front_code`]d `values` as a `VarBin` whose `u32` offsets are
+    /// dictionary-encoded, so borrowing it decodes them first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::External`] when Vortex rejects the arrays.
+    fn encoded_offsets(values: &[Option<&[u8]>]) -> DataFusionResult<vortex::array::ArrayRef> {
+        use vortex::array::arrays::{DictArray, PrimitiveArray, VarBinArray};
+        use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+
+        let encoded = front_code(values);
+        let mut offsets = vec![0_u32];
+        for e in &encoded {
+            offsets.push(offsets.last().copied().unwrap_or(0) + u32::try_from(e.len()).map_err(|e| DataFusionError::External(Box::new(e)))?);
+        }
+        let codes = PrimitiveArray::from_iter(0..u32::try_from(offsets.len()).map_err(|e| DataFusionError::External(Box::new(e)))?);
+        let offsets = DictArray::try_new(codes.into_array(), PrimitiveArray::from_iter(offsets).into_array()).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let dtype = vortex::array::dtype::DType::Binary(vortex::array::dtype::Nullability::Nullable);
+        let mut ctx = ORACLE_VORTEX_SESSION.create_execution_ctx();
+        Ok(VarBinArray::new(offsets.into_array(), encoded.concat().into(), dtype, vortex::array::validity::Validity::AllValid, &mut ctx).into_array())
     }
 
     /// Elects the caller leader of `entry`'s `spec` build without building,
@@ -501,11 +673,12 @@ pub(crate) mod derived_dict_tests {
         })
     }
 
-    /// Returns the store room one `dict_len`-code build needs beside the
-    /// dictionary's resident fingerprints when no derived key exceeds `max_key`
-    /// bytes: its table, transient class map, and transient key buffers.
-    pub(crate) const fn one_build_bytes(dict_len: usize, max_key: usize) -> usize {
-        DerivedDictTable::charged_bytes_for(dict_len) + DerivedDictSpec::build_scratch_bytes(dict_len) + 2 * max_key.next_power_of_two()
+    /// Returns the store room one `dict_len`-code build over an uncompressed
+    /// dictionary needs beside its resident fingerprints when no derived key
+    /// exceeds `max_key` bytes and no entry exceeds `max_entry` bytes: its table,
+    /// transient class map, transient key buffers, and transient entry buffers.
+    pub(crate) const fn one_build_bytes(dict_len: usize, max_key: usize, max_entry: usize) -> usize {
+        DerivedDictTable::charged_bytes_for(dict_len) + DerivedDictSpec::build_scratch_bytes(dict_len) + 2 * max_key.next_power_of_two() + 2 * max_entry
     }
 
     /// Returns the URL-host key spec with `predicate` and `length`.
@@ -514,12 +687,19 @@ pub(crate) mod derived_dict_tests {
     }
 
     /// A lookup while another flight builds returns at once without a table;
-    /// workers released together then build once, every table they get is the
-    /// one later queries reuse, and a worker panic fails the test.
+    /// workers released together then build once from one sequential walk (no
+    /// per-code restart-block resolution), every table they get is the one later
+    /// queries reuse, and a worker panic fails the test.
     ///
     /// # Errors
     ///
     /// Returns [`refused`] when admission or a build is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an active build is awaited, workers get different tables, a
+    /// class, length, or table key differs, a restart block resolves per code,
+    /// or a worker panics.
     #[test]
     fn derived_dict_builds_once_and_reuses_across_workers() -> DataFusionResult<()> {
         let resources = crate::resources::OracleResources::for_test().metadata();
@@ -539,6 +719,7 @@ pub(crate) mod derived_dict_tests {
         assert!(seen.iter().flatten().count() >= 1 && seen.iter().flatten().all(|t| Arc::ptr_eq(t, &warm)), "one build serves every worker");
         let e = warm.entries();
         assert_eq!((e[0].rep_code, e[2].rep_code, e[1].rep_code, e[3].rep_code), (0, 0, 1, 1), "non-adjacent equal hosts share a class");
+        assert_eq!(entry.resolve_block_calls(), 0, "the build decodes sequentially, never per code");
         assert_eq!(e[1].orig_len_u32, 19);
         let other = entry.governed_derived_table(host_spec(Some(InlineStrPredFast::NonEmpty), DerivedLengthMetric::ByteLength), None).ok_or_else(refused)?;
         assert!(!Arc::ptr_eq(&other, &warm), "expression semantics key the table");
@@ -552,6 +733,10 @@ pub(crate) mod derived_dict_tests {
     /// # Errors
     ///
     /// Returns [`refused`] when admission or a build is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a state, fingerprint, length, or class differs.
     #[test]
     fn derived_dict_states_newlines_faults_and_collisions() -> DataFusionResult<()> {
         let resources = crate::resources::OracleResources::for_test().metadata();
@@ -568,12 +753,13 @@ pub(crate) mod derived_dict_tests {
         keep_all.prefix_strip_www = None;
         let all = entry.governed_derived_table(keep_all, None).ok_or_else(refused)?;
         assert_eq!(all.entries()[1].predicate_pass, DerivedCodeCacheEntry::STATE_NULL);
-        let mut classes = DerivedClasses::new(&entry, (&store.state, &resources), 1)?;
+        let budget = (&*store.state, &resources);
+        let (mut classes, mut walk) = (DerivedClasses::new(budget, 1)?, StagedEntries::new(&entry, budget, None)?);
         classes.canonical.insert([7, 7], 0);
         classes.set_current(b"http://a.com/z")?;
-        assert_eq!(classes.class_of(keep_all, &entry, (4, [7, 7]))?, 4, "collision keeps its own class");
+        assert_eq!(classes.class_of(keep_all, &mut walk, (4, [7, 7]))?, 4, "collision keeps its own class");
         classes.set_current(b"http://a.com/z")?;
-        assert_eq!(classes.class_of(keep_all, &entry, (9, [7, 7]))?, 4, "adjacent equal bytes share");
+        assert_eq!(classes.class_of(keep_all, &mut walk, (9, [7, 7]))?, 4, "adjacent equal bytes share");
         Ok(())
     }
 
@@ -583,6 +769,11 @@ pub(crate) mod derived_dict_tests {
     /// # Errors
     ///
     /// Returns [`refused`] when admission or a build is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the oversized build is admitted, a refusal or eviction leaves
+    /// bytes behind, or retirement does not release to 0 B.
     #[test]
     fn derived_dict_refusal_eviction_and_retire_release() -> DataFusionResult<()> {
         let resources = crate::resources::OracleResources::for_test().metadata();
@@ -599,7 +790,7 @@ pub(crate) mod derived_dict_tests {
         assert_eq!(probe.resident_bytes(), 0);
         assert_eq!(resources.process_memory_used_bytes(), before, "retire releases to 0 B");
 
-        let one_build = fp_only + one_build_bytes(64, b"a.com".len());
+        let one_build = fp_only + one_build_bytes(64, b"a.com".len(), b"http://a.com/".len());
         let store = FrontCodedFingerprintsStore::with_limit(one_build - 1);
         let entry = resident(&values, &store, &resources)?;
         assert!(entry.governed_derived_table(spec, None).is_none(), "table, class map, and key buffers exceed the ceiling");
@@ -624,6 +815,11 @@ pub(crate) mod derived_dict_tests {
     /// # Errors
     ///
     /// Returns [`refused`] when admission is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the short ceiling builds, the exact ceiling refuses, a build
+    /// leaves key-buffer bytes behind, or a prepared entry differs.
     #[test]
     fn derived_dict_charges_wide_key_buffers_before_growth() -> DataFusionResult<()> {
         let resources = crate::resources::OracleResources::for_test().metadata();
@@ -632,7 +828,7 @@ pub(crate) mod derived_dict_tests {
         let probe = FrontCodedFingerprintsStore::new();
         let fp_only = resident(&values, &probe, &resources).map(|_| probe.resident_bytes())?;
         let spec = DerivedDictSpec { prefix_strip_www: None, check_tail_newline: false, predicate: None, length: DerivedLengthMetric::ByteLength };
-        let build = fp_only + one_build_bytes(3, wide.len());
+        let build = fp_only + one_build_bytes(3, wide.len(), wide.len());
         for (limit, builds) in [(build - 1, false), (build, true)] {
             let store = FrontCodedFingerprintsStore::with_limit(limit);
             let entry = resident(&values, &store, &resources)?;
@@ -641,6 +837,103 @@ pub(crate) mod derived_dict_tests {
             assert_eq!(store.resident_bytes(), fp_only + table.as_ref().map_or(0, |t| t.retained_bytes()), "ceiling {limit}");
             assert!(table.is_none_or(|t| t.entries().iter().all(|e| e.orig_len_u32 == 5_000 && e.rep_code == 0)));
         }
+        Ok(())
+    }
+
+    /// Encoded `VarBin` offsets are charged before they decode: a ceiling one
+    /// byte short of the build plus the decoded offsets refuses it without
+    /// residue, an exact ceiling builds, and both release to 0 B.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`refused`] when admission is refused, or a fixture error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the short ceiling builds, the exact ceiling refuses, or bytes
+    /// stay charged after the store retires.
+    #[test]
+    fn derived_dict_charges_encoded_offsets_before_decoding() -> DataFusionResult<()> {
+        let resources = crate::resources::OracleResources::for_test().metadata();
+        let before = resources.process_memory_used_bytes();
+        let values: Vec<Option<&[u8]>> = (0..40).map(|_| Some(&b"http://a.com/"[..])).collect();
+        let probe = FrontCodedFingerprintsStore::new();
+        let fp_only = resident_over(&values, encoded_offsets(&values)?, &probe, &resources).map(|_| probe.resident_bytes())?;
+        probe.retire();
+        let offsets = (values.len() + 1) * size_of::<u32>();
+        let build = fp_only + one_build_bytes(values.len(), b"a.com".len(), b"http://a.com/".len()) + offsets;
+        let spec = host_spec(None, DerivedLengthMetric::ByteLength);
+        for (limit, builds) in [(build - 1, false), (build, true)] {
+            let store = FrontCodedFingerprintsStore::with_limit(limit);
+            let entry = resident_over(&values, encoded_offsets(&values)?, &store, &resources)?;
+            let table = entry.governed_derived_table(spec, None);
+            assert_eq!(table.is_some(), builds, "ceiling {limit}");
+            assert_eq!(store.resident_bytes(), fp_only + table.as_ref().map_or(0, |t| t.retained_bytes()), "ceiling {limit}: staging released");
+            drop((table, entry));
+            store.retire();
+            assert_eq!(resources.process_memory_used_bytes(), before, "ceiling {limit}: 0 B after retire");
+        }
+        Ok(())
+    }
+
+    /// A cancelled build fails before it scans lengths or stages the source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`refused`] when admission is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cancelled build stages, returns a table, or leaves bytes.
+    #[test]
+    fn derived_dict_cancelled_before_staging() -> DataFusionResult<()> {
+        let resources = crate::resources::OracleResources::for_test().metadata();
+        let store = FrontCodedFingerprintsStore::new();
+        let values: Vec<Option<&[u8]>> = vec![Some(&b"http://a.com/"[..]); 3];
+        let entry = resident(&values, &store, &resources)?;
+        let fp_only = store.resident_bytes();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let budget = (&*store.state, &resources);
+        let staged = StagedEntries::new(&entry, budget, Some(&cancel));
+        assert!(matches!(staged, Err(DataFusionError::Execution(ref m)) if m == "query cancelled"), "cancellation precedes staging");
+        assert!(entry.governed_derived_table(host_spec(None, DerivedLengthMetric::None), Some(&cancel)).is_none());
+        assert_eq!(store.resident_bytes(), fp_only, "nothing stays charged");
+        Ok(())
+    }
+
+    /// A compressed dictionary spanning several restart blocks with real shared
+    /// prefixes prepares from one staged decompression: every host shares its
+    /// first code's class across blocks, every length is exact, and no code
+    /// resolves or decompresses a restart block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`refused`] when admission or a build is refused, or a
+    /// compression error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source is borrowable, a class or length differs, or a
+    /// restart block resolves per code.
+    #[test]
+    fn derived_dict_compressed_multi_block_prepares_sequentially() -> DataFusionResult<()> {
+        use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+
+        let resources = crate::resources::OracleResources::for_test().metadata();
+        let store = FrontCodedFingerprintsStore::new();
+        let urls: Vec<String> = (0..100).map(|i| format!("https://www.host{}.example/path/{i:03}", i % 7)).collect();
+        let values: Vec<Option<&[u8]>> = urls.iter().map(|u| Some(u.as_bytes())).collect();
+        let plain = vortex::array::arrays::VarBinViewArray::from_iter_bin(front_code(&values)).into_array();
+        let mut ctx = ORACLE_VORTEX_SESSION.create_execution_ctx();
+        let raw = vortex_onpair::onpair_compress(&plain, vortex_onpair::Config::default(), &mut ctx).map_err(|e| DataFusionError::External(Box::new(e)))?;
+        assert!(FrontCodedEncodedSource::borrow_offsets_bytes(&raw).is_none(), "the source is compressed");
+        let entry = resident_over(&values, raw, &store, &resources)?;
+        let table = entry.governed_derived_table(host_spec(None, DerivedLengthMetric::ByteLength), None).ok_or_else(refused)?;
+        let got: Vec<(u32, u32)> = table.entries().iter().map(|e| (e.rep_code, e.orig_len_u32)).collect();
+        let want: Vec<(u32, u32)> = (0_u32..100).zip(&urls).map(|(i, u)| (i % 7, u32::try_from(u.len()).unwrap_or(0))).collect();
+        assert_eq!(got, want, "classes span restart blocks and lengths are exact");
+        assert_eq!((entry.resolve_block_calls(), entry.decoded_compressed_views()), (0, 0), "no per-code restart-block resolution");
         Ok(())
     }
 }

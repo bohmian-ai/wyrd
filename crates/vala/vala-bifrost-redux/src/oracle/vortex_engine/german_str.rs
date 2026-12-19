@@ -1502,6 +1502,8 @@ mod registry;
 pub(crate) use registry::SharedBorrowedDictRegistry;
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use registry::SharedBorrowedDicts;
+#[cfg(test)]
+pub(crate) use registry::record_restart_block_resolution;
 #[cfg(any(test, feature = "test-support"))]
 pub use registry::{DictLifecycleScope, DictLifecycleSnapshot, SharedBorrowedDicts};
 #[cfg(any(test, feature = "test-support"))]

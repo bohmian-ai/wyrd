@@ -910,6 +910,7 @@ impl FrontCodedResolveScratch {
         entry
             .resolve_block_calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::oracle::vortex_engine::german_str::record_restart_block_resolution();
         let collector = self.metrics.as_deref().unwrap_or(&entry.resolve_metrics);
         collector.update(|m| {
             m.memo_hits = m.memo_hits.saturating_add(1);
@@ -1949,6 +1950,7 @@ impl CachedFrontCodedFingerprintsEntry {
         {
             self.resolve_block_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::oracle::vortex_engine::german_str::record_restart_block_resolution();
         }
         let block_idx_usize = target_idx / FRONT_CODE_BLOCK_SIZE;
         let block_start = block_idx_usize * FRONT_CODE_BLOCK_SIZE;

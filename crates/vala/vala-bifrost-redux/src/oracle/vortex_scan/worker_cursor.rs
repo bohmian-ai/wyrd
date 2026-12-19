@@ -717,7 +717,7 @@ async fn until_cancelled<T>(
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] when `cancel` is cancelled.
-fn check_cancel(cancel: &CancellationToken) -> DataFusionResult<()> {
+pub(super) fn check_cancel(cancel: &CancellationToken) -> DataFusionResult<()> {
     if cancel.is_cancelled() {
         return Err(cancelled());
     }

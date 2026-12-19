@@ -831,12 +831,18 @@ fn build_q28_front_coded_rows() -> Vec<Option<String>> {
     rows
 }
 
-/// Builds a [`FusedDictGroupSpec`] for Q28-shaped `REGEXP_REPLACE` + `AVG(octet_length)` + `MIN`
-/// with a pushed `url <> ''` filter over front-coded Vortex files.
+/// Builds a [`FusedDictGroupSpec`] for Q28-shaped `REGEXP_REPLACE` + `AVG(octet_length)`,
+/// plus `MIN(url)` when `with_min`, with a pushed `url <> ''` filter over front-coded
+/// Vortex files.
+///
+/// # Panics
+///
+/// Panics if the `url <> ''` filter does not push into the Vortex source.
 fn build_q28_front_coded_spec(
     warehouse: &Arc<BifrostIcebergStorage>,
     schema: &SchemaRef,
     file_groups: Vec<FileGroup>,
+    with_min: bool,
 ) -> FusedDictGroupSpec {
     use datafusion::common::ScalarValue;
     use datafusion::functions::regex::regexp_replace;
@@ -883,12 +889,22 @@ fn build_q28_front_coded_spec(
         Arc::new(Field::new("k", DataType::Utf8, true)),
         Arc::new(datafusion::config::ConfigOptions::default()),
     ));
-    let out_schema = Arc::new(Schema::new(vec![
+    let mut fields = vec![
         Field::new("k", DataType::Utf8, true),
         Field::new("c", DataType::Int64, false),
         Field::new("l", DataType::Float64, true),
-        Field::new("mn", DataType::Utf8, true),
-    ]));
+    ];
+    let mut aggs = vec![
+        super::DictGroupAggKind::CountStar,
+        super::DictGroupAggKind::AvgLengthSameCol {
+            metric: crate::oracle::fused::dictionary::countwalk::LengthMetric::ByteLength,
+        },
+    ];
+    if with_min {
+        fields.push(Field::new("mn", DataType::Utf8, true));
+        aggs.push(super::DictGroupAggKind::MinSameCol { data_type: DataType::Utf8 });
+    }
+    let out_schema = Arc::new(Schema::new(fields));
     FusedDictGroupSpec {
         file_scan_config: fsc,
         vortex_source: vortex_src,
@@ -896,111 +912,44 @@ fn build_q28_front_coded_spec(
         source_field: Arc::clone(&schema.fields()[0]),
         key_expr: Some(key_expr),
         key_output_type: DataType::Utf8,
-        aggs: vec![
-            super::DictGroupAggKind::CountStar,
-            super::DictGroupAggKind::AvgLengthSameCol {
-                metric: crate::oracle::fused::dictionary::countwalk::LengthMetric::ByteLength,
-            },
-            super::DictGroupAggKind::MinSameCol {
-                data_type: DataType::Utf8,
-            },
-        ],
+        aggs,
         output_mode: super::AggregateOutputMode::Single,
         output_schema: out_schema,
         has_filter: true,
     }
 }
 
-/// Verifies CountWalk Q28 (`REGEXP_REPLACE` + `AVG(octet_length)` + `COUNT(*)`
-/// + `MIN(url)` + `WHERE url <> ''`) over real front-coded Vortex files
-/// performs zero `FlatDict` builds (`flat_dict_builds == 0`), preserves exact
-/// unsorted `MIN` & UTF-8 lengths, and settles the memory pool to `0`.
-///
-/// # Panics
-///
-/// Panics if fixture setup or execution fails, a group's count, average
-/// length, or `MIN` differs, a dictionary expands, or memory stays reserved.
-#[tokio::test]
-async fn countwalk_q28_unsorted_front_coded_zero_flat_dict_builds() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let schema = survivor_input_schema();
-    let all_rows = build_q28_front_coded_rows();
-    let file_groups = write_survivor_vortex_files(dir.path(), &schema, all_rows).await;
-    let storage = BifrostStorage::for_test(dir.path(), true);
-    let warehouse = Arc::new(BifrostIcebergStorage::new(
-        Arc::clone(&storage),
-        &format!("file://{}", dir.path().display()),
-    ));
-    let spec = build_q28_front_coded_spec(&warehouse, &schema, file_groups);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let task_ctx = make_survivor_task_ctx(dir.path(), Arc::clone(&pool));
-    let exec: Arc<dyn ExecutionPlan> = Arc::new(FusedDictGroupExec::from_spec(spec));
-    let batches = collect(exec, task_ctx).await.expect("collect q28");
-    let mut got: BTreeMap<String, (i64, f64, String)> = BTreeMap::new();
-    for rb in &batches {
-        let ks = rb.column(0).as_any().downcast_ref::<StringArray>().expect("k");
-        let cs = rb.column(1).as_any().downcast_ref::<Int64Array>().expect("c");
-        let ls = rb
-            .column(2)
-            .as_any()
-            .downcast_ref::<arrow::array::Float64Array>()
-            .expect("l");
-        let mns = rb.column(3).as_any().downcast_ref::<StringArray>().expect("mn");
-        for i in 0..rb.num_rows() {
-            got.insert(
-                ks.value(i).to_owned(),
-                (cs.value(i), ls.value(i), mns.value(i).to_owned()),
-            );
-        }
-    }
-    assert_eq!(got.len(), 2);
-    let alpha = &got["alpha.example"];
-    assert_eq!(alpha.0, 24);
-    assert!((alpha.1 - (f64::from(29 + 24 + 27) / 3.0)).abs() < 1e-9);
-    assert_eq!(alpha.2, "http://alpha.example/aaa");
-    assert_eq!(got["no-scheme-url"], (8, 13.0, "no-scheme-url".to_owned()));
-    let stats = storage.immutable_file_cache().expect("fc").dict_hot_path_stats();
-    assert_eq!(stats.flat_dict_builds, 0);
-    drop(batches);
-    assert_eq!(pool.reserved(), 0);
-}
-
-/// Renders Q28 `(k, c, l, mn)` batches as a key-ordered map of display strings.
+/// Renders Q28 `(k, c, l[, mn])` batches as a key-ordered map of display strings.
 ///
 /// # Errors
 ///
 /// Returns [`ArrowError`](arrow::error::ArrowError) if a cell cannot be displayed.
-///
-/// # Panics
-///
-/// Panics if a batch has fewer than four columns: every batch must carry
-/// `(k, c, l, mn)` at column indices `0..4`.
 fn q28_display_rows(batches: &[RecordBatch]) -> Result<BTreeMap<String, Vec<String>>, arrow::error::ArrowError> {
     use arrow::util::display::array_value_to_string;
     let row = |rb: &RecordBatch, r: usize| -> Result<(String, Vec<String>), arrow::error::ArrowError> {
-        let cells = (1..4).map(|c| array_value_to_string(rb.column(c), r)).collect::<Result<_, _>>()?;
+        let cells = (1..rb.num_columns()).map(|c| array_value_to_string(rb.column(c), r)).collect::<Result<_, _>>()?;
         Ok((array_value_to_string(rb.column(0), r)?, cells))
     };
     batches.iter().flat_map(|rb| (0..rb.num_rows()).map(move |r| row(rb, r))).collect()
 }
 
-/// A repeat Q28 (`REGEXP_REPLACE` host key, `url <> ''`, byte-length `AVG`,
-/// `MIN(url)`) over front-coded files keeps every dictionary encoded and folds
-/// every live code from the governed derived table: the cold run builds it,
-/// the warm run hits it with zero derived-table or dictionary builds and zero
-/// unprepared folds, nothing expands, and both runs match DataFusion.
+/// One Q28 run: rendered rows, unprepared folds, lifecycle counters, and the
+/// file cache's dictionary counters after the run.
+type Q28Run = (
+    BTreeMap<String, Vec<String>>,
+    u64,
+    crate::oracle::fused::DictLifecycleSnapshot,
+    crate::storage::file_cache::DictHotPathStatsSnapshot,
+);
+
+/// Runs Q28 (with `MIN(url)` when `with_min`) cold then warm over the same
+/// front-coded files, returning both runs, DataFusion's rows, and the bytes the
+/// pool still holds once every batch drops.
 ///
 /// # Errors
 ///
 /// Propagates fixture, execution, or reference-query failures.
-///
-/// # Panics
-///
-/// Panics if a run differs from DataFusion, the warm run misses or builds a
-/// governed table or folds an unprepared code, a dictionary expands, or
-/// memory stays reserved.
-#[tokio::test]
-async fn countwalk_q28_repeat_folds_from_governed_derived_table() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_q28_cold_and_warm(with_min: bool) -> Result<([Q28Run; 2], BTreeMap<String, Vec<String>>, usize), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let schema = survivor_input_schema();
     let rows = build_q28_front_coded_rows();
@@ -1013,28 +962,83 @@ async fn countwalk_q28_repeat_folds_from_governed_derived_table() -> Result<(), 
     for _ in 0..2 {
         scope.reset_counters();
         let unprepared = super::FOLD_UNPREPARED_CALLS.load(Ordering::Relaxed);
-        let spec = build_q28_front_coded_spec(&warehouse, &schema, file_groups.clone());
+        let spec = build_q28_front_coded_spec(&warehouse, &schema, file_groups.clone(), with_min);
         let exec: Arc<dyn ExecutionPlan> = Arc::new(FusedDictGroupExec::from_spec(spec));
         let batches = collect(exec, make_survivor_task_ctx(dir.path(), Arc::clone(&pool))).await?;
         let unprepared = super::FOLD_UNPREPARED_CALLS.load(Ordering::Relaxed) - unprepared;
-        runs.push((q28_display_rows(&batches)?, unprepared, scope.snapshot()));
+        let stats = storage.immutable_file_cache().ok_or("immutable file cache")?.dict_hot_path_stats();
+        runs.push((q28_display_rows(&batches)?, unprepared, scope.snapshot(), stats));
     }
     drop(scope);
     let ctx = SessionContext::new();
     ctx.register_batch("t", RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(rows))])?)?;
-    let sql = r"SELECT regexp_replace(url, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, COUNT(*) AS c,
-               AVG(octet_length(url)) AS l, MIN(url) AS mn FROM t WHERE url <> '' GROUP BY 1";
-    let expected = q28_display_rows(&ctx.sql(sql).await?.collect().await?)?;
-    assert_eq!(runs[0].0, expected, "cold run matches DataFusion");
-    assert_eq!(runs[1].0, expected, "warm run matches DataFusion");
-    assert!(runs[0].2.derived_table_builds > 0, "the cold run builds the governed table");
-    let warm = runs[1].2;
-    assert!(warm.derived_table_hits > 0, "the warm run hits the governed table");
-    assert_eq!(warm.derived_table_builds, 0, "the warm run builds no governed table");
-    assert_eq!(runs[1].1, 0, "the warm run resolves no unprepared code");
-    let stats = storage.immutable_file_cache().ok_or("immutable file cache")?.dict_hot_path_stats();
-    assert_eq!(stats.flat_dict_builds, 0, "no dictionary expands");
-    assert_eq!(stats.warm_dictionary_builds, 0, "no resident dictionary rebuilds");
-    assert_eq!(pool.reserved(), 0);
+    let min = if with_min { ", MIN(url) AS mn" } else { "" };
+    let sql = format!(r"SELECT regexp_replace(url, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS k, COUNT(*) AS c,
+               AVG(octet_length(url)) AS l{min} FROM t WHERE url <> '' GROUP BY 1");
+    let expected = q28_display_rows(&ctx.sql(&sql).await?.collect().await?)?;
+    let runs: [Q28Run; 2] = runs.try_into().map_err(|_| "two runs")?;
+    Ok((runs, expected, pool.reserved()))
+}
+
+/// Q28 with `MIN(url)` over unsorted front-coded files matches DataFusion cold
+/// and warm. Encoded dictionaries never prove lexical order, so the exact
+/// original-string `MIN` expands each dictionary once instead of decoding
+/// compressed restart blocks per live code: nothing binds fingerprint-only, no
+/// governed derived table builds, and the warm run decodes no dictionary.
+///
+/// # Errors
+///
+/// Propagates fixture, execution, or reference-query failures.
+///
+/// # Panics
+///
+/// Panics if a run differs from DataFusion, a dictionary stays encoded or
+/// decodes again when warm, the warm run resolves a restart block, or memory
+/// stays reserved.
+#[tokio::test]
+async fn countwalk_q28_unsorted_min_expands_once_and_never_redecodes() -> Result<(), Box<dyn std::error::Error>> {
+    let ([cold, warm], expected, reserved) = run_q28_cold_and_warm(true).await?;
+    assert_eq!(cold.0, expected, "cold run matches DataFusion");
+    assert_eq!(warm.0, expected, "warm run matches DataFusion");
+    assert_eq!(expected["alpha.example"][2], "http://alpha.example/aaa", "exact original-string MIN");
+    assert!(cold.3.flat_dict_builds > 0, "the cold run expands its dictionaries");
+    assert_eq!(warm.3.flat_dict_builds, cold.3.flat_dict_builds, "the warm run decodes no dictionary");
+    assert_eq!(warm.3.warm_dictionary_builds, 0, "no resident dictionary rebuilds");
+    assert_eq!(warm.3.fingerprint_only_builds, 0, "no dictionary binds encoded");
+    assert_eq!((cold.2.derived_table_builds, warm.2.derived_table_builds), (0, 0), "no governed derived table");
+    assert_eq!(warm.2.restart_block_resolutions, 0, "the warm run resolves no restart block");
+    assert_eq!(reserved, 0);
+    Ok(())
+}
+
+/// Q28 without extrema over the same files keeps every dictionary encoded and
+/// folds every live code from the governed derived table: the cold run builds
+/// it from one sequential walk, the warm run hits it with zero derived-table or
+/// dictionary builds and zero unprepared folds, resolves a restart block only to
+/// render each output key, and both runs match DataFusion.
+///
+/// # Errors
+///
+/// Propagates fixture, execution, or reference-query failures.
+///
+/// # Panics
+///
+/// Panics if a run differs from DataFusion, the warm run misses or builds a
+/// governed table, folds an unprepared code, or resolves a restart block other
+/// than one per output key, a dictionary expands, or memory stays reserved.
+#[tokio::test]
+async fn countwalk_q28_without_extrema_folds_from_governed_derived_table() -> Result<(), Box<dyn std::error::Error>> {
+    let ([cold, warm], expected, reserved) = run_q28_cold_and_warm(false).await?;
+    assert_eq!(cold.0, expected, "cold run matches DataFusion");
+    assert_eq!(warm.0, expected, "warm run matches DataFusion");
+    assert!(cold.2.derived_table_builds > 0, "the cold run builds the governed table");
+    assert!(warm.2.derived_table_hits > 0, "the warm run hits the governed table");
+    assert_eq!(warm.2.derived_table_builds, 0, "the warm run builds no governed table");
+    assert_eq!(warm.1, 0, "the warm run resolves no unprepared code");
+    let keys = u64::try_from(expected.len())?;
+    assert_eq!(warm.2.restart_block_resolutions, keys, "the warm run resolves one restart block per output key, none per code");
+    assert_eq!(warm.3.flat_dict_builds, 0, "no dictionary expands");
+    assert_eq!(warm.3.warm_dictionary_builds, 0, "no resident dictionary rebuilds");
+    assert_eq!(reserved, 0);
     Ok(())
 }

@@ -1380,10 +1380,13 @@ async fn execute_countwalk_group(
         ctx.having_count_floor,
         scan_cancel.clone(),
     )?);
-    // A natively derived key (URL-host prefix) folds from fingerprints and
-    // restart-block reads, and keys the governed derived table, so its
-    // dictionary stays encoded; other derived expressions expand.
-    let compact = ctx.spec.key_expr.is_none() || layout.native_prefix_pattern.is_some();
+    // A natively derived key (URL-host prefix) folds from fingerprints and the
+    // governed derived table, so its dictionary stays encoded. Encoded
+    // dictionaries never prove lexical order, so derived MIN/MAX would read
+    // original bytes per code from compressed restart blocks; those queries,
+    // like other derived expressions, expand instead.
+    let compact = ctx.spec.key_expr.is_none()
+        || (layout.native_prefix_pattern.is_some() && !needs_orig_extrema((layout.as_ref(), false, true)));
     let (_fc_guard, _) = bind_compact_front_coded_guard(&ctx.spec, compact);
     let Some((shared_scan, seeds)) = prepare_countwalk_scan(
         ctx,

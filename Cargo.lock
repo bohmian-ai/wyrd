@@ -12705,6 +12705,7 @@ name = "wyrd-telemetry"
 version = "0.4.2"
 dependencies = [
  "http",
+ "log",
  "metrics",
  "opentelemetry",
  "opentelemetry-otlp",

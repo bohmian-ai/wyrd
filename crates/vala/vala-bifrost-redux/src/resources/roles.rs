@@ -262,7 +262,9 @@ impl OracleResources {
     /// the shared pool's largest consumers, and each footer `storage` still
     /// charges as `(bytes, strong_count)`, the charged list's own handle
     /// counting one (first [`RESIDUAL_FOOTER_SAMPLE`] footers, plus totals).
-    /// Logs nothing when the settlement after retirement retains no byte.
+    /// A settlement that retains no byte after retirement logs one `INFO`
+    /// line with `remaining_bytes = 0` and each settled component, so a clean
+    /// shutdown leaves positive evidence rather than an absent warning.
     /// Reads only; releases nothing.
     pub(crate) fn warn_settlement_residual(
         &self,
@@ -270,7 +272,19 @@ impl OracleResources {
         storage: &crate::storage::BifrostStorage,
     ) {
         let after = self.settlement();
-        if matches!(&after, Ok(sample) if sample.retained_bytes() == 0) {
+        if let Ok(sample) = &after
+            && sample.retained_bytes() == 0
+        {
+            tracing::info!(
+                remaining_bytes = sample.retained_bytes(),
+                query_bytes = sample.query_bytes,
+                parked_bytes = sample.parked_bytes,
+                cached_bytes = sample.cached_bytes,
+                pinned_bytes = sample.pinned_bytes,
+                allocator_committed_bytes = sample.allocator_committed_bytes,
+                root_reserved_bytes = sample.root_reserved_bytes,
+                "Oracle shutdown settlement released every byte"
+            );
             return;
         }
         let footers = storage.charged_footers();
@@ -2327,5 +2341,84 @@ struct DecodeBufferDepotInner {
 impl Drop for DecodeBufferDepotInner {
     fn drop(&mut self) {
         self.recycler.set_max_retained_bytes(0);
+    }
+}
+
+#[cfg(test)]
+mod roles_settlement_tests {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::OracleResources;
+
+    /// Captures each event's level, message, and fields, formatted as
+    /// `name=value`.
+    #[derive(Default)]
+    struct Events(Arc<Mutex<Vec<String>>>);
+
+    /// One event's fields, formatted as `name=value`.
+    struct Fields(Vec<String>);
+
+    impl tracing::field::Visit for Fields {
+        /// Records one field as `name=value`.
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for Events {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        /// Records the event as one line: level, then its fields.
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = Fields(vec![event.metadata().level().to_string()]);
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(fields.0.join(" "));
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A retired owner whose settlement holds no byte reports it with one
+    /// `INFO` line naming `remaining_bytes = 0` and every settled component
+    /// at zero, never a residual warning.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture owner retains bytes or the clean settlement
+    /// line is missing, duplicated, or not all zero.
+    #[test]
+    fn clean_shutdown_settlement_logs_zero_remaining_bytes() {
+        let root = tempfile::tempdir().unwrap_or_else(|error| panic!("temp root: {error}"));
+        let storage = crate::storage::BifrostStorage::for_test(root.path(), true);
+        let oracle = OracleResources::for_test();
+        let before = oracle.settlement();
+        oracle.retire(&storage);
+        let events = Events::default();
+        let lines = Arc::clone(&events.0);
+        tracing::subscriber::with_default(events, || {
+            oracle.warn_settlement_residual(&before, &storage);
+        });
+        let lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            *lines,
+            ["INFO message=Oracle shutdown settlement released every byte \
+              remaining_bytes=0 query_bytes=0 parked_bytes=0 cached_bytes=0 pinned_bytes=0 \
+              allocator_committed_bytes=0 root_reserved_bytes=0"]
+        );
     }
 }

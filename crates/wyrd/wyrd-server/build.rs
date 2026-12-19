@@ -458,6 +458,7 @@ fn main() {
         ui_dir.join("tsconfig.spa.json"),
         ui_dir.join("package.json"),
         ui_dir.join("brand"),
+        ui_dir.join("app").join("app.css"),
         ui_dir.join("app").join("lib").join("browser-contracts.ts"),
         ui_dir.join("app").join("lib").join("problems.ts"),
         ui_dir.join("app").join("lib").join("tenant-navigation.ts"),

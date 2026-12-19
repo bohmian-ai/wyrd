@@ -11,7 +11,7 @@ import '@fontsource/caprasimo/latin-400.css';
 import '@fontsource/ibm-plex-mono/400.css';
 import '@fontsource/ibm-plex-mono/500.css';
 import '@fontsource/ibm-plex-mono/600.css';
-import './app.css';
+import '~/app.css';
 import { PreloadErrorBanner } from './components/PreloadErrorBanner';
 import { SessionController } from './lib/session';
 import { createSpaRouter } from './router';

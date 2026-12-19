@@ -1,4 +1,8 @@
 @import "tailwindcss";
+@source "./components";
+@source "./lib";
+@source "../packages/ui/src";
+@source "../spa";
 /* Evidence Thread tokens, fonts, and both modes, generated from brand/palette.json. */
 @import "../brand/theme.css";
 

@@ -2087,7 +2087,7 @@ fn b2_joint_direct_reservation_and_adaptive_ratio_sizing() {
     use crate::oracle::engine::distinct::{joint_direct_pair_fit, select_direct_acc_cap};
     use crate::oracle::engine::owner::{OwnerFold, PartitionEntry};
     use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
-    use crate::oracle::memory::TrackedReservation;
+    use crate::resources::memory::TrackedReservation;
 
     assert_eq!(joint_direct_pair_fit(512, 4, 4, 0, 0), Some(64));
     assert_eq!(select_direct_acc_cap(64, 50, 64, 0, 0), 64);
@@ -2280,7 +2280,7 @@ fn b2_failed_joint_admission_retains_ordinary_pair_capacity() {
     use crate::oracle::engine::region::{
         GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm,
     };
-    use crate::oracle::memory::TrackedReservation;
+    use crate::resources::memory::TrackedReservation;
 
     let spec = FusedDistinctSpec {
         group_cols: vec![(0, DataType::Utf8)],

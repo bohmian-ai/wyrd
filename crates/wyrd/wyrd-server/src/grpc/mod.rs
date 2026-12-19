@@ -222,17 +222,14 @@ struct GrpcTransportAdmissionService<S> {
     /// Generated tonic service invoked only after transport admission.
     inner: S,
     /// Process-wide byte-weighted body owner shared with HTTP.
-    admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+    admission: vala_bifrost_redux::limits::BifrostTransportAdmission,
     /// Trust plane this wrapper serves.
     plane: TransportPlane,
 }
 
 impl<S> GrpcTransportAdmissionService<S> {
     /// Wraps one public-plane service with the process transport owner.
-    fn new(
-        inner: S,
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
-    ) -> Self {
+    fn new(inner: S, admission: vala_bifrost_redux::limits::BifrostTransportAdmission) -> Self {
         Self {
             inner,
             admission,
@@ -243,7 +240,7 @@ impl<S> GrpcTransportAdmissionService<S> {
     /// Wraps one private peer-plane service with the process transport owner.
     fn new_peer(
         inner: S,
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+        admission: vala_bifrost_redux::limits::BifrostTransportAdmission,
     ) -> Self {
         Self {
             inner,
@@ -614,7 +611,7 @@ mod tests {
     use tower::ServiceExt;
     use wyrd_tonic::tonic::codegen::Bytes;
 
-    use vala_bifrost_redux::gate::limits::{
+    use vala_bifrost_redux::limits::{
         BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission,
     };
 

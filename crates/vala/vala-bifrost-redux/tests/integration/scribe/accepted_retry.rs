@@ -8,8 +8,8 @@ mod pg_tests {
     use arrow::array::{RecordBatch, StringArray, TimestampMicrosecondArray};
     use arrow::datatypes::{DataType, Field, Schema};
     use vala_bifrost_redux::contracts::ScribeError;
+    use vala_bifrost_redux::resources::scribe_memory::MemoryCategory;
     use vala_bifrost_redux::scribe::ScribeImpl;
-    use vala_bifrost_redux::scribe::memory::MemoryCategory;
 
     use crate::forge::support::{
         PromotionIntegrationFixture, fixture_day, fixture_time_field, ingest_at, ingest_unclaimed,

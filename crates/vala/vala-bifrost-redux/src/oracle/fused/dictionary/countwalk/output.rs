@@ -4,10 +4,10 @@ use super::{
     DerivedFpRep, DictGroupAccumulator, DictGroupAggKind, DictHavingCountFloor, DictRegistry,
     DictTopKSpec, DictValuesSlice, DictWorkDiagnosticCounts, EmitBatchOpts, Float64Builder,
     FusedReservation, GroupKey, GroupKeyTable, Int32Builder, Int64Builder, LEN_MINMAX_EMPTY,
-    LargeBinaryBuilder, LengthSumCount, NullBufferBuilder, OffsetBuffer, Ordering,
-    PrefixDelimPattern, RecordBatch, SchemaRef, StringArena, StringViewBuilder, UInt32Builder,
-    UInt64Builder, extract_prefix_delim_bytes,
+    LargeBinaryBuilder, LengthSumCount, NullBufferBuilder, OffsetBuffer, Ordering, RecordBatch,
+    SchemaRef, StringArena, StringViewBuilder, UInt32Builder, UInt64Builder,
 };
+use crate::storage::dictionary::derive::{PrefixDelimPattern, extract_prefix_delim_bytes};
 
 use num_traits::ToPrimitive as _;
 
@@ -134,9 +134,12 @@ impl DictGroupAccumulator {
                         code: rep_code,
                     } => match part.registry.get(slot) {
                         DictValuesSlice::FrontCodedFingerprints(fp_entry) => {
-                            let scratch =
-                                fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-                            fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
+                            let scratch = fp_scratch.get_or_insert_with(|| {
+                                crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(
+                                    fp_entry,
+                                )
+                            });
+                            scratch.with_entry(fp_entry, rep_code, |opt| {
                                 opt.map_or(0, |b| {
                                     extract_prefix_delim_bytes(b, dfp.pattern, true).0.len()
                                 })
@@ -498,7 +501,7 @@ impl DictGroupAccumulator {
             return Ok(RecordBatch::new_empty(Arc::clone(opts.output_schema)));
         }
         #[cfg(any(test, feature = "test-support"))]
-        crate::oracle::vortex_engine::german_str::record_aggregate_render(
+        crate::storage::dictionary::diagnostics::record_aggregate_render(
             !self.registry.is_empty() || self.derived_fp_keys.is_some() || self.keys.len() > 0,
         );
 
@@ -624,7 +627,7 @@ impl DictGroupAccumulator {
         let winners =
             Self::select_top_k_from_partitions(parts, spec, opts.having_count_floor, pool)?;
         #[cfg(any(test, feature = "test-support"))]
-        crate::oracle::vortex_engine::german_str::record_aggregate_render(
+        crate::storage::dictionary::diagnostics::record_aggregate_render(
             parts
                 .iter()
                 .any(|p| !p.registry.is_empty() || p.derived_fp_keys.is_some() || p.keys.len() > 0),
@@ -708,8 +711,10 @@ impl DictGroupAccumulator {
         };
         let slice = part.registry.get(dict_slot);
         if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
-            let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-            fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
+            let scratch = fp_scratch.get_or_insert_with(|| {
+                crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(fp_entry)
+            });
+            scratch.with_entry(fp_entry, rep_code, |opt| {
                 opt.map(|bytes| {
                     let (derived, _) = extract_prefix_delim_bytes(bytes, dfp.pattern, true);
                     derived.to_vec()
@@ -1026,8 +1031,10 @@ impl TopKKeyRef<'_> {
         };
         let slice = registry.get(dict_slot);
         if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = slice {
-            let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-            fp_entry.with_resolved_entry_bytes(rep_code, scratch, |opt| {
+            let scratch = fp_scratch.get_or_insert_with(|| {
+                crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(fp_entry)
+            });
+            scratch.with_entry(fp_entry, rep_code, |opt| {
                 let derived = opt.map(|bytes| extract_prefix_delim_bytes(bytes, *pattern, true).0);
                 f(derived)
             })?

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use super::merge::MergeAdmission;
 use crate::oracle::hash_partition::PartitionPlan;
 pub(crate) use crate::oracle::hash_partition::SubSplitFilter;
-use crate::oracle::memory::RegionDepot;
+use crate::resources::memory::RegionDepot;
 
 pub use super::agg_state::ScatterSpec;
 use super::agg_state::{AccSlot, TypedScatterCol};
@@ -849,9 +849,10 @@ mod tests {
         plan: PartitionPlan,
     ) -> super::super::ingest::FinishedWorkerParts<u64> {
         use super::super::agg_state::{ResolvedScatterCol, ResolvedSegment, RowSelection};
-        use super::super::german_str::{SharedBorrowedDictRegistry, StrArena, mix_u64};
+        use super::super::german_str::{SharedBorrowedDictRegistry, StrArena};
         use super::super::ingest::{SegmentWorkBufs, WorkerKeyState};
         use super::super::vector::{DictValuesCache, WorkerScratch};
+        use crate::storage::dictionary::hash::mix_u64;
         use datafusion::common::hash_utils::LocalByteHasher;
         use vortex::array::VortexSessionExecute as _;
         use vortex::session::VortexSession;
@@ -1055,7 +1056,7 @@ mod tests {
     /// Verifies tight-pool pressure triggers depot reclamation and evictions
     /// while respecting the pool limit and settling to zero on drop.
     fn verify_scatter_depot_pressure_and_evictions() {
-        use crate::oracle::memory::TrackedReservation;
+        use crate::resources::memory::TrackedReservation;
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
         let limit = 256 << 10;

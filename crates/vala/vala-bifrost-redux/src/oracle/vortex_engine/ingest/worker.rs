@@ -12,14 +12,14 @@ use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use tokio_util::sync::CancellationToken;
 
 use crate::oracle::hash_partition::{PartitionPlan, SCATTER_BLOCK_BYTES, t1_open_bytes};
-use crate::oracle::memory::{
+use crate::resources::memory::{
     REGION_MIN, RegionDepot, estimate_flat_tag_table_bytes, vec_growth_bytes_for,
 };
 
 use super::super::agg_state::{
     AccSlot, AggKind, PreResolvedDictAgg, ResolvedSegment, RowSelection, ScatterSpec,
 };
-use super::super::german_str::{BorrowedDict, StrArena, StrStore, mix_u64, mix_u128, table_hash};
+use super::super::german_str::{BorrowedDict, StrArena, StrStore, mix_u128, table_hash};
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
 use super::super::partitions::{FlushedPart, PartitionScatter, SWWC_MAX_BUCKETS};
@@ -29,6 +29,7 @@ use super::swwc::{
     INGEST_SWWC_BURST, IngestRleSwwcStage, IngestSwwcRunStage, IngestSwwcStage, SwwcHeapScratch,
 };
 use super::{FinishedWorkerParts, SegmentWorkBufs, l2_max_entries_for_budget};
+use crate::storage::dictionary::hash::mix_u64;
 
 /// Outcome of probing a worker's L2 pre-aggregation table.
 enum L2Probe {

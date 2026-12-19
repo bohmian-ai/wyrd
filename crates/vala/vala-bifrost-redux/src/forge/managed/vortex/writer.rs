@@ -18,7 +18,7 @@ use vortex::io::VortexReadAt;
 use wyrd_spec::DataTenantId;
 
 use crate::forge::error::ForgeError;
-use crate::oracle::telemetry::laned_vortex_runtime;
+use crate::resources::vortex_runtime::laned_vortex_runtime;
 use crate::vortex::evidence::iceberg_data_file;
 use crate::vortex::{
     BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, SharedOnPairParsers, VortexWriterOptions,

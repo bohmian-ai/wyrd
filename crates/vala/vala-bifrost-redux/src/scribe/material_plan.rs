@@ -44,13 +44,13 @@ pub(crate) type MaterialPlan = IngestMaterialPlan;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScribeIngressPlanner {
     /// Immutable operator-selected limits validated by server boot.
-    limits: crate::gate::limits::IngestLimits,
+    limits: crate::limits::IngestLimits,
 }
 
 impl ScribeIngressPlanner {
     /// Constructs one planner from the same frozen limits snapshot used by Gate.
     #[must_use]
-    pub(crate) const fn new(limits: crate::gate::limits::IngestLimits) -> Self {
+    pub(crate) const fn new(limits: crate::limits::IngestLimits) -> Self {
         Self { limits }
     }
 }
@@ -58,7 +58,7 @@ impl ScribeIngressPlanner {
 impl Default for ScribeIngressPlanner {
     /// Uses immutable V1 maxima for embedded and unit-test construction.
     fn default() -> Self {
-        Self::new(crate::gate::limits::IngestLimits::default())
+        Self::new(crate::limits::IngestLimits::default())
     }
 }
 
@@ -379,10 +379,10 @@ mod tests {
     }
 
     /// Returns ingest limits with a 4 KiB wire ceiling and 16 KiB expanded ceiling.
-    fn small_limits() -> crate::gate::limits::IngestLimits {
-        crate::gate::limits::IngestLimits {
+    fn small_limits() -> crate::limits::IngestLimits {
+        crate::limits::IngestLimits {
             max_frame_bytes: 4096,
-            ..crate::gate::limits::IngestLimits::default()
+            ..crate::limits::IngestLimits::default()
         }
     }
 

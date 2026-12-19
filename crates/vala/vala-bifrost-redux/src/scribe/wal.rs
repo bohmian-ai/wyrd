@@ -37,8 +37,9 @@ use crate::catalog::TableRef;
 use crate::contracts::ScribeError;
 use crate::resources::{ScribeMemoryLease, ScribeResources};
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::stream_identity::StreamIdentity;
+use crate::stream_identity::StreamIdentity;
 use crate::tables::AuditLogTable;
+use crate::tables::identity::{ContentDigest, ContentHasher, DIGEST_BYTES};
 use wyrd_spec::vala::ids::TableVersion;
 
 /// Record one physical WAL append attempt while preserving its original result.
@@ -182,46 +183,6 @@ const RECORD_HEADER_SIZE: usize = 72;
 const RECORD_HEADER_SIZE_U16: u16 = 72;
 /// Exact v8 record magic.
 const RECORD_MAGIC: [u8; 8] = *b"WYRDWAL8";
-/// Byte width of every Scribe content digest.
-pub(crate) const DIGEST_BYTES: usize = 16;
-
-/// An XXH3-128 content digest: a logical batch or slice identity, or a WAL
-/// payload digest.
-///
-/// These digests detect accidental mismatch inside one tenant's own table,
-/// never adversarial collision; CRC32C still frames every WAL record.
-pub(crate) type ContentDigest = [u8; DIGEST_BYTES];
-
-/// Streaming XXH3-128 over the parts of one digested value, in order.
-///
-/// It is the one place Scribe fixes its digest algorithm and byte order, so
-/// the live path, the COMMIT binding, and replay cannot disagree.
-pub(crate) struct ContentHasher(twox_hash::XxHash3_128);
-
-impl ContentHasher {
-    /// Starts an empty digest.
-    #[must_use]
-    pub(crate) fn new() -> Self {
-        Self(twox_hash::XxHash3_128::new())
-    }
-
-    /// Folds `bytes` in after everything already written.
-    pub(crate) fn update(&mut self, bytes: impl AsRef<[u8]>) {
-        self.0.write(bytes.as_ref());
-    }
-
-    /// Returns the digest of everything written, little-endian.
-    #[must_use]
-    pub(crate) fn finish(&self) -> ContentDigest {
-        self.0.finish_128().to_le_bytes()
-    }
-
-    /// Digests one contiguous value.
-    #[must_use]
-    pub(crate) fn digest(bytes: impl AsRef<[u8]>) -> ContentDigest {
-        twox_hash::XxHash3_128::oneshot(bytes.as_ref()).to_le_bytes()
-    }
-}
 
 /// Exact magic prefixing every v8 COMMIT payload.
 const COMMIT_PAYLOAD_MAGIC: [u8; 4] = *b"S7CM";
@@ -3428,8 +3389,8 @@ impl WalWriter {
                 continue;
             };
             let stream = StreamIdentity::new(
-                crate::scribe::stream_identity::NodeId::new(Uuid::from_bytes(header.node_id)),
-                crate::scribe::stream_identity::WriterEpoch::new(header.writer_epoch),
+                crate::stream_identity::NodeId::new(Uuid::from_bytes(header.node_id)),
+                crate::stream_identity::WriterEpoch::new(header.writer_epoch),
             );
             let (latest, members) = by_directory
                 .entry(directory.to_path_buf())
@@ -3768,7 +3729,7 @@ impl ShardRecordCursor {
         let payload_memory = governor
             .map(|governor| {
                 governor.try_reserve_maintenance(
-                    crate::scribe::memory::MemoryCategory::Decode,
+                    crate::resources::scribe_memory::MemoryCategory::Decode,
                     header.payload_bytes(),
                 )
             })
@@ -3876,8 +3837,8 @@ impl ShardRecordCursor {
         let header = segment.header();
         let (seg_seq, shard_id) = (header.seg_seq, header.shard_id);
         let stream = StreamIdentity::new(
-            crate::scribe::stream_identity::NodeId::new(Uuid::from_bytes(header.node_id)),
-            crate::scribe::stream_identity::WriterEpoch::new(header.writer_epoch),
+            crate::stream_identity::NodeId::new(Uuid::from_bytes(header.node_id)),
+            crate::stream_identity::WriterEpoch::new(header.writer_epoch),
         );
         let acknowledged = fences(stream, shard_id)?.filter(|fence| {
             fence.segment_sequence >= seg_seq
@@ -4257,8 +4218,8 @@ impl WalReader {
         }
         for ((node_id, writer_epoch), shards) in streams {
             let stream = StreamIdentity::new(
-                crate::scribe::stream_identity::NodeId::new(uuid::Uuid::from_bytes(node_id)),
-                crate::scribe::stream_identity::WriterEpoch::new(writer_epoch),
+                crate::stream_identity::NodeId::new(uuid::Uuid::from_bytes(node_id)),
+                crate::stream_identity::WriterEpoch::new(writer_epoch),
             );
             let mut cursors = shards
                 .into_iter()
@@ -5805,7 +5766,7 @@ mod tests {
     #[test]
     fn replay_segment_pin_preserves_unread_group_across_restart() {
         let temp_dir = TempDir::new().expect("WAL root");
-        let node = crate::scribe::stream_identity::NodeId::generate();
+        let node = crate::stream_identity::NodeId::generate();
         let seal_key = test_seal_key(crate::test_support::tenant());
         let writer = WalWriter::new(
             temp_dir.path(),
@@ -5862,9 +5823,9 @@ mod tests {
             )
             .expect("restart writer"),
         );
-        let current = crate::scribe::stream_identity::StreamIdentity::new(
+        let current = crate::stream_identity::StreamIdentity::new(
             node,
-            crate::scribe::stream_identity::WriterEpoch::new(2),
+            crate::stream_identity::WriterEpoch::new(2),
         );
         let replay = WalReader::open_directory_for_recovery(temp_dir.path(), current)
             .expect("restart reader");
@@ -5903,7 +5864,7 @@ mod tests {
     #[test]
     fn replay_segment_pin_retires_fully_watermarked_segment() {
         let temp_dir = TempDir::new().expect("WAL root");
-        let node = crate::scribe::stream_identity::NodeId::generate();
+        let node = crate::stream_identity::NodeId::generate();
         let seal_key = test_seal_key(crate::test_support::tenant());
         let writer = WalWriter::new(
             temp_dir.path(),
@@ -5935,9 +5896,9 @@ mod tests {
             .map(|record| record.lsn)
             .max()
             .expect("terminal commit LSN");
-        let stream = crate::scribe::stream_identity::StreamIdentity::new(
+        let stream = crate::stream_identity::StreamIdentity::new(
             node,
-            crate::scribe::stream_identity::WriterEpoch::new(1),
+            crate::stream_identity::WriterEpoch::new(1),
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&seal_key, sealed_lsn);
@@ -5967,9 +5928,9 @@ mod tests {
             WalConfig::new(16 * 1024 * 1024).expect("restart config"),
         )
         .expect("restart writer");
-        let current = crate::scribe::stream_identity::StreamIdentity::new(
+        let current = crate::stream_identity::StreamIdentity::new(
             node,
-            crate::scribe::stream_identity::WriterEpoch::new(2),
+            crate::stream_identity::WriterEpoch::new(2),
         );
         crate::scribe::replay::replay_wal_directory_stream_accounted(
             temp_dir.path(),
@@ -6056,8 +6017,8 @@ mod tests {
         let expected_node = [6u8; 16];
         let foreign_node = [7u8; 16];
         let expected_stream = StreamIdentity::new(
-            crate::scribe::stream_identity::NodeId::new(uuid::Uuid::from_bytes(expected_node)),
-            crate::scribe::stream_identity::WriterEpoch::new(3),
+            crate::stream_identity::NodeId::new(uuid::Uuid::from_bytes(expected_node)),
+            crate::stream_identity::WriterEpoch::new(3),
         );
 
         let expected_writer =

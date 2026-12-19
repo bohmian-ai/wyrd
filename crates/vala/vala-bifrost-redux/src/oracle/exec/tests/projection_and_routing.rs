@@ -197,7 +197,7 @@ async fn assert_retained_root_binds_once() {
     let (provider, _live) = projection_closure_provider(tenant, None).await;
 
     let shape =
-        crate::resources::OracleSessionShape::new(crate::scan_sizing::ORACLE_MIN_TARGET_PARTITIONS);
+        crate::resources::OracleSessionShape::new(crate::resources::partitioning::ORACLE_MIN_TARGET_PARTITIONS);
     let lock = Arc::new(crate::oracle::bindings::OracleExecutionLock::new());
     let retained_config = shape.session_config().with_extension(Arc::clone(&lock));
     let planning_pool = crate::resources::bounded_memory_pool(1024 * 1024 * 1024);

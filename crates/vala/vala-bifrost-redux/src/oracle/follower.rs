@@ -28,8 +28,8 @@ use crate::catalog::layout::TimePartition;
 use crate::catalog::{BifrostCatalog, TableRef};
 use crate::contracts::ScribeError;
 use crate::scribe::memtable::ReadRequirements;
-use crate::scribe::stream_identity::StreamIdentity;
 use crate::scribe::tail_rpc::{FetchLiveTailRequest, FetchLiveTailService, LiveTailBatches};
+use crate::stream_identity::StreamIdentity;
 
 /// Hard private plan-size default enforced before protobuf decoding.
 pub const DEFAULT_MAX_PHYSICAL_PLAN_BYTES: usize = 8 * 1024 * 1024;
@@ -264,7 +264,8 @@ where
 fn request_session(
     execution: &crate::resources::OracleExecution,
 ) -> (SessionState, Arc<TaskContext>) {
-    execution.session(datafusion::prelude::SessionConfig::new())
+    crate::oracle::session::OracleSessionTemplate::shared()
+        .grant_session(execution, datafusion::prelude::SessionConfig::new())
 }
 
 /// Refuses a follower fragment that was assigned nothing to scan.
@@ -412,7 +413,7 @@ pub struct ScribeTailResolver<T = FetchLiveTailService> {
     schema_source: ScribeSchemaSource,
     /// The pod's Oracle partition sizing, the one the leader sized the query
     /// with; memtable batches are dealt by it.
-    partitioning: crate::scan_sizing::OraclePartitioning,
+    partitioning: crate::resources::partitioning::OraclePartitioning,
     /// Shared, pool-governed cross-query decode buffer depot plumbed into
     /// staged Vortex scans.
     decode_depot: Option<crate::resources::DecodeBufferDepot>,
@@ -454,7 +455,7 @@ impl ScribeTailResolver<FetchLiveTailService> {
     pub fn new(
         tail: Arc<FetchLiveTailService>,
         catalog: Arc<BifrostCatalog>,
-        partitioning: crate::scan_sizing::OraclePartitioning,
+        partitioning: crate::resources::partitioning::OraclePartitioning,
     ) -> Self {
         Self {
             tail,
@@ -483,9 +484,9 @@ impl<T> ScribeTailResolver<T> {
         Self {
             tail,
             schema_source: ScribeSchemaSource::Fixed(schema),
-            partitioning: crate::scan_sizing::OraclePartitioning::new(
+            partitioning: crate::resources::partitioning::OraclePartitioning::new(
                 4,
-                crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             ),
             decode_depot: None,
         }
@@ -501,7 +502,7 @@ impl<T> ScribeTailResolver<T> {
     /// else the signed closure), only when its partition's stream pulls it.
     /// They are dealt round-robin across the partitions their bytes earn, at
     /// most the session's target partitions (see
-    /// [`crate::scan_sizing::OraclePartitioning::scan_partitions`]), of one
+    /// [`crate::resources::partitioning::OraclePartitioning::scan_partitions`]), of one
     /// memtable source. Each batch carries the statistics the live read
     /// projected onto its outputs, inexact when its filter may drop a row, so
     /// the query's pushed predicate drops batches it cannot match, and the
@@ -628,7 +629,7 @@ pub(super) fn staged_scan(
     let runs = files.len();
     let single_large_run = runs == 1
         && u64::try_from(files[0].size_bytes).unwrap_or(0)
-            > crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES;
+            > crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES;
     let max_partitions = if single_large_run { None } else { Some(runs) };
     let effective_partitions = max_partitions
         .map_or(options.execution.target_partitions, |cap| {

@@ -391,7 +391,7 @@ impl ProbeValues {
     fn bytes_at(&self, index: usize) -> &[u8] {
         match self {
             Self::Native(array) => {
-                crate::oracle::vortex_engine::german_str::varbinview_bytes_at(array, index)
+                crate::storage::dictionary::onpair::varbinview_bytes_at(array, index)
             }
             Self::Shared(array) => array.bytes_at(index),
         }

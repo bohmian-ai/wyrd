@@ -179,8 +179,7 @@ impl std::fmt::Display for SealKey {
 /// once and two dimension values within one hour count twice. This is the
 /// single accounting path — Gate configuration, the material plan, and
 /// telemetry all report this same unit.
-pub(crate) const MAX_PHYSICAL_PARTITIONS: usize =
-    crate::gate::limits::OTLP_WIRE_LIMITS.time_partitions;
+pub(crate) const MAX_PHYSICAL_PARTITIONS: usize = crate::limits::OTLP_WIRE_LIMITS.time_partitions;
 
 /// Immutable bounded partition count plan for one current source.
 ///

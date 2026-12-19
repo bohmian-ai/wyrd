@@ -275,7 +275,7 @@ impl PromotedRewriteFixture {
             )
             .expect("the attempt context builds");
         let planned = match rewrite
-            .plan(vala_bifrost_redux::forge::ForgeCompactionType::Full)
+            .plan(vala_bifrost_redux::catalog::compaction::ForgeCompactionType::Full)
             .await
         {
             Ok(planned) => planned,

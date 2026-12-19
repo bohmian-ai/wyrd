@@ -1548,7 +1548,7 @@ fn saturated_fused_aggregate_owner_recovers_exact_groups() -> DataFusionResult<(
     use crate::oracle::engine::distinct::InMemoryPartitionInput;
     use crate::oracle::engine::owner::{OwnerFold, owned_result_records};
     use crate::oracle::engine::region::{GroupKeyKind, OwnerRegion, TABLE_HDR_BYTES};
-    use crate::oracle::memory::TrackedReservation;
+    use crate::resources::memory::TrackedReservation;
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
     let descs = [agg_desc(1, 1, false)?, agg_desc(1, 1, true)?];

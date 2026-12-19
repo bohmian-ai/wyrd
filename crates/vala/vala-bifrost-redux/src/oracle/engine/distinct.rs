@@ -3,11 +3,12 @@
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 
-use super::key::KeyHashStream;
 use super::{
-    DistinctDesc, FoldDesc, KeyHash, MINCODE_NONE, RecordDesc, SlotKind, fold_slot_between,
+    DistinctDesc, FoldDesc, MINCODE_NONE, RecordDesc, SlotKind, fold_slot_between,
     record_null_seen, record_valid, set_record_null_seen, set_record_valid,
 };
+use crate::storage::dictionary::key::KeyHash;
+use crate::storage::dictionary::key::KeyHashStream;
 
 /// One distinct-argument value passed to [`emit_distinct_pairs`].
 #[derive(Clone, Copy, Debug)]
@@ -1625,7 +1626,7 @@ mod tests {
 
         use crate::oracle::engine::owner::{OwnerFold, PartitionEntry, owned_result_records};
         use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
-        use crate::oracle::memory::TrackedReservation;
+        use crate::resources::memory::TrackedReservation;
 
         let pair = RecordDesc::try_new(3, 2, &[], None, false)?;
         let acc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::Count], Some(0), false)?;

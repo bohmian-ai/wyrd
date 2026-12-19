@@ -15,9 +15,10 @@ use crate::oracle::engine::topk::{
     CancelPoll, CountTopConfig, KeyComponent, KeyTieCmp, KeyWordOrder, offer_count_topk,
     unpack_u32_pair,
 };
-use crate::oracle::engine::{DistinctDesc, FoldDesc, KeyHash, RecordDesc, SlotKind};
+use crate::oracle::engine::{DistinctDesc, FoldDesc, RecordDesc, SlotKind};
 use crate::oracle::fused::test_support::count_thread_allocations;
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
+use crate::storage::dictionary::key::KeyHash;
 
 /// Heap allocations one [`OwnerRegion::try_open`] makes: its `result` and
 /// body storage.

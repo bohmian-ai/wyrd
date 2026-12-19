@@ -19,7 +19,7 @@ use uuid::Uuid;
 use vala_bifrost_redux::scribe::geometry::{ScribeGeometry, ScribeGeometryError};
 use wyrd_spec::DataTenantId;
 
-pub use vala_bifrost_redux::scribe::promotion::ScribePublishedHotFileV1;
+pub use vala_bifrost_redux::vortex::promotion::ScribePublishedHotFileV1;
 
 /// Version of the canonical production-workload contract.
 pub const SCRIBE_PRODUCTION_WORKLOAD_VERSION: u16 = 1;
@@ -1709,7 +1709,7 @@ mod tests {
     use vala_bifrost_redux::catalog::layout::{
         BIFROST_SORT_ORDER_ID, TimeGranularity, TimePartition,
     };
-    use vala_bifrost_redux::scribe::promotion::{PublishedHotFileIdentity, ScribeDataFileV1};
+    use vala_bifrost_redux::vortex::promotion::{PublishedHotFileIdentity, ScribeDataFileV1};
 
     use super::*;
 

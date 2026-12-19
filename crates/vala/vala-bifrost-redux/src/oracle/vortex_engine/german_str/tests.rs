@@ -1,10 +1,16 @@
-//! Unit tests for [`super::GermanStr`], [`super::CompressedOnPairDict`], and
+//! Unit tests for [`super::GermanStr`], [`crate::storage::dictionary::onpair::CompressedOnPairDict`], and
 //! cached `OnPair` dictionary registration.
 
-use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+use vortex::array::arrays::PrimitiveArray;
+use vortex::array::{
+    ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _, VortexSessionExecute as _,
+};
+use vortex::buffer::ByteBuffer;
 use vortex::session::VortexSession;
+use vortex_onpair::OnPair;
 
 use super::*;
+use crate::storage::dictionary::onpair::varbinview_bytes_at;
 
 /// Compresses `vals` into an `OnPair` array and unpacks it as a
 /// [`CompressedOnPairDict`] fixture for unit tests.
@@ -24,7 +30,7 @@ pub(in super::super) fn make_onpair_dict(vals: &[Option<&str>]) -> CompressedOnP
         .expect("array is OnPair")
 }
 
-/// Verifies [`CompressedOnPairDict::decode_row_into_arena`] matches
+/// Verifies [`StrArena::push_onpair_row`] matches
 /// [`CompressedOnPairDict::decode_row_into`] across empty, inline (`<= 12 B`),
 /// and out-of-line (`> 12 B`) strings without reallocating a pre-reserved arena.
 ///
@@ -71,7 +77,7 @@ fn decode_row_into_arena_matches_decode_row_into_without_realloc() {
 
     for (row, expected) in owned.iter().enumerate() {
         let before_len = arena.len();
-        let gs = dict.decode_row_into_arena(row, &mut arena);
+        let gs = arena.push_onpair_row(&dict, row);
         if expected.is_empty() {
             assert!(gs.is_empty_non_null());
             assert_eq!(arena.len(), before_len);
@@ -87,7 +93,7 @@ fn decode_row_into_arena_matches_decode_row_into_without_realloc() {
     assert_eq!(
         arena.allocated_bytes(),
         initial_cap,
-        "pre-reserved arena must not reallocate during decode_row_into_arena"
+        "pre-reserved arena must not reallocate during push_onpair_row"
     );
 
     let store = StrStore::single(&[], arena.as_slice());

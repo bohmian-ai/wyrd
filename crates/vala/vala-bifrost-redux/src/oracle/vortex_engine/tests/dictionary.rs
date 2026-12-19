@@ -706,7 +706,7 @@ fn assert_prefix_delim_onpair_case(
     assert_eq!(
         spec.native_kernel,
         Some(super::dict_eval::NativeKernel::PrefixDelimExtract(
-            super::dict_eval::PrefixDelimPattern {
+            crate::storage::dictionary::derive::PrefixDelimPattern {
                 strip_www: expected_strip_www,
             }
         )),
@@ -766,7 +766,7 @@ fn assert_prefix_delim_early_stop_with_newline_dict(
     let out_field = Field::new("host", DataType::Utf8, true);
     let (_, stats) = super::dict_eval::eval_native_prefix_delim_with_stats(
         &onpair_nl,
-        super::dict_eval::PrefixDelimPattern { strip_www: true },
+        crate::storage::dictionary::derive::PrefixDelimPattern { strip_www: true },
         &out_field,
         false,
         vx_ctx,
@@ -1404,7 +1404,7 @@ fn verify_fused_compaction_abort_parity(vx_ctx: &mut vortex::array::ExecutionCtx
     let out_field = Field::new("host", DataType::Utf8, true);
     let (res_abort, stats_abort) = super::dict_eval::eval_native_prefix_delim_with_stats(
         &onpair_abort,
-        super::dict_eval::PrefixDelimPattern { strip_www: true },
+        crate::storage::dictionary::derive::PrefixDelimPattern { strip_www: true },
         &out_field,
         true,
         vx_ctx,
@@ -1764,7 +1764,7 @@ async fn shared_onpair_view_single_flight_reuse_oom_and_release() {
                 .expect("is onpair")
         }));
     }
-    let views: Vec<Arc<super::german_str::CompressedOnPairDict>> = handles
+    let views: Vec<Arc<crate::storage::dictionary::onpair::CompressedOnPairDict>> = handles
         .into_iter()
         .map(|h| h.join().expect("join"))
         .collect();
@@ -1870,11 +1870,11 @@ fn register_mixed_hot_and_tail_dicts(
     Vec<String>,
     Vec<String>,
     u32,
-    Arc<super::german_str::CompressedOnPairDict>,
+    Arc<crate::storage::dictionary::onpair::CompressedOnPairDict>,
     u32,
     Arc<crate::storage::CachedDecodedVarBinView>,
 ) {
-    use super::german_str::CompressedOnPairDict;
+    use crate::storage::dictionary::onpair::CompressedOnPairDict;
 
     let hot_urls: Vec<String> = (0..32usize)
         .map(|i| format!("https://hot-portal-{i:02}.example.com/landing/index.html?src=top"))
@@ -2077,7 +2077,7 @@ pub(super) fn mixed_dictionary_counts(
     }
     for _round in 0..20usize {
         for (i, s) in hot_urls.iter().enumerate() {
-            let bytes = super::german_str::varbinview_bytes_at(&dec2, i);
+            let bytes = crate::storage::dictionary::onpair::varbinview_bytes_at(&dec2, i);
             let gs = GermanStr::from_dict_entry(bytes, slot2, u32::try_from(i).expect("u32"));
             let h = hash_opt_bytes(&hasher, Some(bytes));
             state.ingest_count_run(

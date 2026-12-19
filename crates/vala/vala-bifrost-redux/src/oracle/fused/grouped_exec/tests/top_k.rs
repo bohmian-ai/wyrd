@@ -571,11 +571,11 @@ fn build_fc_budget_tagged_varbin(
 /// Panics if any fingerprint, hash, or deferred byte-resolution assertion fails.
 fn assert_fc_budget_fp_entry_parity(
     dict_idx: usize,
-    fp: &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+    fp: &crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry,
     expected_strs: &[String],
     exec_ctx: &mut vortex::array::ExecutionCtx,
 ) {
-    use crate::oracle::vortex_scan::fp128_bytes;
+    use crate::storage::dictionary::key::fp128_bytes;
     use crate::storage::file_cache::DictFingerprintTable;
 
     assert_eq!(fp.table.len(), FC_BUDGET_ENTRIES_PER_DICT);
@@ -1273,7 +1273,7 @@ fn verify_fc_budget_forced_fp_collision(
         CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontDecision, FrontLight,
     };
     use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
-    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
     use crate::storage::file_cache::DictFingerprintTable;
 
     let forced_lo = 0xDEAD_BEEF_CAFE_BABE_u64;
@@ -1362,7 +1362,8 @@ fn verify_fc_budget_unified_mixed_route_top_k(
     use crate::oracle::engine::front_light::{
         CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontDecision, FrontLight,
     };
-    use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes, write_str_image};
+    use crate::storage::dictionary::key::fp128_bytes;
+    use crate::oracle::engine::key::{CodeRepresentative, write_str_image};
     use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
     use crate::oracle::engine::{open_record_keys, set_record_valid};
 
@@ -1686,7 +1687,7 @@ fn make_q28_cw_worker_parts(
     let spec = Arc::new(spec);
     let cancel = CancellationToken::new();
     let mut lay = super::EngineCountWalkLayout::try_new(&spec, having, cancel.clone()).expect("lay");
-    lay.native_prefix_pattern = Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern { strip_www: true });
+    lay.native_prefix_pattern = Some(crate::storage::dictionary::derive::PrefixDelimPattern { strip_www: true });
     let cw_words = crate::oracle::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
     let count = datafusion::physical_plan::metrics::Count::new;
     let shared = Arc::new(super::CountWalkScanShared {
@@ -1810,14 +1811,14 @@ fn q28_entry(dict_slice: DictValuesSlice, is_sorted: bool, has_newline: bool) ->
 }
 
 /// Builds a front-coded fingerprint dictionary over `raw` whose block resolutions are counted.
-fn q28_fc_entry(raw: &[&str]) -> Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry> {
-    use crate::oracle::engine::key::fp128_bytes;
+fn q28_fc_entry(raw: &[&str]) -> Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry> {
+    use crate::storage::dictionary::key::fp128_bytes;
     use vortex::array::{IntoArray as _, arrays::VarBinViewArray};
     let fps: Vec<[u64; 2]> = raw.iter().map(|s| fp128_bytes(s.as_bytes())).collect();
     let enc: Vec<Vec<u8>> = raw.iter().map(|s| [&[0_u8][..], s.as_bytes()].concat()).collect();
     let vals = VarBinViewArray::from_iter_bin(enc.iter().map(Vec::as_slice)).into_array();
     let table = crate::storage::file_cache::DictFingerprintTable { fingerprints: fps.into_boxed_slice(), validity: None };
-    Arc::new(crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry::new_for_test(table, vals))
+    Arc::new(crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry::new_for_test(table, vals))
 }
 
 /// A dictionary's first drain bypasses the sparse derived cache and its second populates it; the

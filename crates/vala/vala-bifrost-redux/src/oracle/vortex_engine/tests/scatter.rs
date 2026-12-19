@@ -1082,7 +1082,7 @@ fn zero_copy_compressed_onpair_dict_parity() {
     use vortex::session::VortexSession;
     use vortex_onpair::{Config as OnPairConfig, OnPair, OnPairCompressedView, onpair_compress};
 
-    use super::german_str::CompressedOnPairDict;
+    use crate::storage::dictionary::onpair::CompressedOnPairDict;
 
     let session = VortexSession::default();
     let mut ctx = session.create_execution_ctx();
@@ -1532,7 +1532,7 @@ async fn topk_primary_word_fast_reject_tie_breaking_parity() {
 /// Panics if either inline or out-of-line compressed handles are absent.
 fn build_inline_and_ool_compressed_handles(
     dict1_rows: &[Option<String>],
-    comp1: &super::german_str::CompressedOnPairDict,
+    comp1: &crate::storage::dictionary::onpair::CompressedOnPairDict,
     slot1: u32,
 ) -> Vec<GermanStr> {
     let mut handles = Vec::with_capacity(dict1_rows.len());
@@ -1629,7 +1629,7 @@ fn inline_compressed_onpair_single_and_mixed_parity() {
     use vortex::session::VortexSession;
     use vortex_onpair::{Config as OnPairConfig, onpair_compress};
 
-    use super::german_str::CompressedOnPairDict;
+    use crate::storage::dictionary::onpair::CompressedOnPairDict;
 
     let session = VortexSession::default();
     let mut ctx = session.create_execution_ctx();
@@ -1875,7 +1875,7 @@ fn verify_concurrent_compressed_dict_register(
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::german_str::CompressedOnPairDict;
+    use crate::storage::dictionary::onpair::CompressedOnPairDict;
 
     let barrier = Arc::new(Barrier::new(n_threads));
     let comp_builds = Arc::new(AtomicUsize::new(0));

@@ -513,8 +513,8 @@ fn nullable_dict_assert_entries_and_hashes(
     hashes: &[u64],
     expected_entries: &[Option<String>],
 ) {
-    use crate::oracle::fused::keys::strings::BYTE_HASHER_SEED;
-    use crate::oracle::vortex_engine::german_str::STR_NULL_HASH;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
+    use crate::storage::dictionary::hash::STR_NULL_HASH;
     use datafusion::common::hash_utils::LocalByteHasher;
 
     assert!(retained.has_nulls());

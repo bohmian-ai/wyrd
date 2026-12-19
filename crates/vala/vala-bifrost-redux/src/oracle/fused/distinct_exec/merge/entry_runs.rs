@@ -11,11 +11,11 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
-use crate::oracle::engine::key::{KeyHash, SUB_SPLIT_BITS};
 use crate::oracle::engine::owner::{PartitionInput, fill_threshold};
 use crate::oracle::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag};
 use crate::oracle::fused::memory::FusedReservation;
-use crate::oracle::vortex_scan::{FINGERPRINT_RUN_BUCKET_BITS, FingerprintRuns};
+use crate::storage::dictionary::cache::{FINGERPRINT_RUN_BUCKET_BITS, FingerprintRuns};
+use crate::storage::dictionary::key::{KeyHash, SUB_SPLIT_BITS};
 
 use super::super::plan::DistinctEngineLayout;
 use super::{PlainDistinctCtx, PlainSubState};
@@ -545,7 +545,7 @@ mod tests {
     /// Propagates a refused runs build or pin.
     #[test]
     fn duplicate_heavy_pins_stay_within_work_and_capacity_budget() -> DataFusionResult<()> {
-        use crate::oracle::vortex_scan::runs_harness::build_runs;
+        use crate::storage::dictionary::cache::runs_harness::build_runs;
 
         let resources = crate::resources::OracleResources::for_test().metadata();
         let live = tokio_util::sync::CancellationToken::new();

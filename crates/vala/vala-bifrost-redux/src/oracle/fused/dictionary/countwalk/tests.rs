@@ -1172,7 +1172,7 @@ fn dict_length_riders_partial_merge_and_fallback_parity() {
 fn build_nullable_front_coded_entry(
     raw_entries: &[Option<&str>],
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry> {
+) -> Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry> {
     use vortex::array::IntoArray as _;
 
     let dict_len = raw_entries.len();
@@ -1212,7 +1212,7 @@ fn build_nullable_front_coded_entry(
     )
     .into_array();
     Arc::new(
-        crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry::new_for_test(
+        crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry::new_for_test(
             crate::storage::file_cache::DictFingerprintTable {
                 fingerprints: vec![[0_u64, 0_u64]; dict_len].into_boxed_slice(),
                 validity: Some(val_bits.freeze()),
@@ -1227,7 +1227,7 @@ fn build_nullable_front_coded_entry(
 /// separate into distinct derived groups.
 fn assert_derived_forced_64bit_collision(vx_ctx: &mut vortex::array::ExecutionCtx) {
     use super::{DerivedFpGroupKeys, DerivedFpRep, DictRegistry};
-    use crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern;
+    use crate::storage::dictionary::derive::PrefixDelimPattern;
 
     let coll_slice = make_vbv_slice(
         [
@@ -1408,7 +1408,7 @@ fn assert_derived_top_k_and_radix_merge(
 /// Panics if any count assertion or tight-pool refusal check fails.
 fn assert_derived_one_pass_counts_and_stream_oom(
     actual: &std::collections::BTreeMap<Option<String>, i64>,
-    fp_entry: &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+    fp_entry: &crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry,
 ) {
     use datafusion::error::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -1438,13 +1438,14 @@ fn assert_derived_one_pass_counts_and_stream_oom(
 /// and adjacent-entry fingerprint reuse.
 fn assert_derived_fp_table_edges(
     raw_entries: &[Option<&str>],
-    pattern: crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern,
+    pattern: crate::storage::dictionary::derive::PrefixDelimPattern,
 ) {
     use crate::oracle::engine::countwalk::{
-        DerivedEval, DerivedFingerprintTable, DerivedLengthMetric, DictBindingId, ExprBindingKey,
+        DerivedEval, DerivedFingerprintTable, DictBindingId, ExprBindingKey,
     };
-    use crate::oracle::engine::key::FingerprintKeys;
-    use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
+    use crate::storage::dictionary::derive::DerivedLengthMetric;
+    use crate::storage::dictionary::derive::extract_prefix_delim_bytes;
+    use crate::storage::dictionary::key::FingerprintKeys;
 
     let built = DerivedFingerprintTable::build(
         DictBindingId {
@@ -1498,7 +1499,7 @@ fn derived_one_pass_sample_entries() -> Vec<Option<&'static str>> {
 fn derived_dictionary_keys_build_images_in_one_pass() {
     use crate::oracle::fused::dictionary::DictFlushCtx;
     use crate::oracle::fused::memory::FusedReservation;
-    use crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern;
+    use crate::storage::dictionary::derive::PrefixDelimPattern;
     use arrow::datatypes::FieldRef;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
@@ -1620,9 +1621,8 @@ fn assert_mixed_avg_len_batch(acc: DictGroupAccumulator) {
 #[test]
 fn derived_fp_keys_mixed_dict_and_fallback_arrow_preserves_counts_and_avg_length() {
     use super::LengthMetric;
-    use crate::oracle::vortex_engine::dict_eval::{
-        NativeKernel, PrefixDelimPattern, detect_native_kernel,
-    };
+    use crate::oracle::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
+    use crate::storage::dictionary::derive::PrefixDelimPattern;
     use arrow::array::ArrayRef;
 
     let pattern = PrefixDelimPattern { strip_www: true };
@@ -1711,7 +1711,7 @@ fn encode_front_coded_test_strings(entries: &[String]) -> vortex::array::ArrayRe
 }
 
 fn assert_uncached_miss_scratch_reuse(
-    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    fp_entry: &Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     flush_ctx: &crate::oracle::fused::dictionary::DictFlushCtx<'_>,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     n: usize,
@@ -1850,7 +1850,7 @@ fn assert_memo_hit_scratch_reuse(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) {
     use crate::oracle::fused::memory::FusedReservation;
-    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
 
     const MEMO_N: usize = 1_024;
     let compressed_arr = compress_front_coded_onpair_pco(&raw_entries[..MEMO_N]);
@@ -1865,10 +1865,11 @@ fn assert_memo_hit_scratch_reuse(
         .with_pool_for_test(Arc::clone(pool)),
     );
     {
-        let mut prime_scratch = compressed_entry.resolution_scratch();
+        let mut prime_scratch =
+            crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(&compressed_entry);
         for blk in 0..32_u32 {
-            compressed_entry
-                .with_resolved_entry_bytes(blk * 32, &mut prime_scratch, |opt| {
+            prime_scratch
+                .with_entry(&compressed_entry, blk * 32, |opt| {
                     assert!(opt.is_some());
                 })
                 .expect("prime restart block");
@@ -1904,12 +1905,12 @@ fn assert_memo_hit_scratch_reuse(
 fn assert_decode_and_tight_pool_refusal(
     raw_entries: &[String],
     fp_table: &[[u64; 2]],
-    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    fp_entry: &Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     fc_arr: vortex::array::ArrayRef,
 ) {
     use crate::oracle::vortex_engine::german_str::{BorrowedDict, GermanStr, StrStore};
     use crate::oracle::vortex_engine::key_layout::decode_german_str_array;
-    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
     use arrow::array::{Array as _, StringArray};
     use datafusion::error::DataFusionError;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -1949,9 +1950,10 @@ fn assert_decode_and_tight_pool_refusal(
         fc_arr,
     )
     .with_pool_for_test(Arc::clone(&tight_pool));
-    let mut tight_scratch = tight_entry.resolution_scratch();
-    let err = tight_entry
-        .with_resolved_entry_bytes(0, &mut tight_scratch, |_| ())
+    let mut tight_scratch =
+        crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(&tight_entry);
+    let err = tight_scratch
+        .with_entry(&tight_entry, 0, |_| ())
         .expect_err("8-byte pool must refuse first decoded entry");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     assert_eq!(tight_scratch.allocated_bytes(), 0);
@@ -1966,7 +1968,7 @@ fn assert_decode_and_tight_pool_refusal(
 fn grouping_reuses_resolution_scratch_on_hits_and_misses() {
     use crate::oracle::fused::dictionary::DictFlushCtx;
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
-    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
     use arrow::datatypes::FieldRef;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::functions::regex::regexp_replace;
@@ -1986,7 +1988,7 @@ fn grouping_reuses_resolution_scratch_on_hits_and_misses() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let fp_table: Vec<[u64; 2]> = raw_entries
         .iter()
-        .map(|s| crate::oracle::vortex_scan::fp128_bytes(s.as_bytes()))
+        .map(|s| crate::storage::dictionary::key::fp128_bytes(s.as_bytes()))
         .collect();
     let fp_entry = Arc::new(
         CachedFrontCodedFingerprintsEntry::new_for_test(
@@ -2033,7 +2035,7 @@ fn grouping_reuses_resolution_scratch_on_hits_and_misses() {
 fn g4_derived_live_code_fold() {
     use super::{DerivedFpGroupKeys, DerivedFpRep, DictRegistry};
     use crate::oracle::fused::dictionary::DictFlushCtx;
-    use crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern;
+    use crate::storage::dictionary::derive::PrefixDelimPattern;
 
     let vx_session = vortex::session::VortexSession::empty();
     let mut vx_ctx = vx_session.create_execution_ctx();

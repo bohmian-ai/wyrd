@@ -37,12 +37,13 @@ use vortex::arrow::ExecuteArrowExt as _;
 
 use super::german_str::{
     DictHandle, GermanStr, HashedGermanStr, StrArena, StrComparisonScratch, StrOutputDecoder,
-    StrStore, fp128_opt_lo, hash_opt_bytes, mix_u64, mix_u128,
+    StrStore, fp128_opt_lo, hash_opt_bytes, mix_u128,
 };
 use super::top_k::BorrowedSortVal;
 use super::vector::{
     DecodedSegment, DictValuesCache, PackColMode, VortexColumn, pack_fixed_col_into_u128,
 };
+use crate::storage::dictionary::hash::mix_u64;
 
 /// Orthogonal group-key trait shared by ingest, merge, and `COUNT(DISTINCT)`
 /// engines.

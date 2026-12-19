@@ -39,8 +39,7 @@ use super::dict_eval::{
     ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
 };
 use super::german_str::{
-    BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
-    table_hash,
+    GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128, table_hash,
 };
 use super::key_layout::{FixedKeySchema, GroupKey, KeyLayout};
 use super::memory::TrackedReservation;
@@ -48,8 +47,9 @@ use super::merge::MergeContext;
 use super::morsel::MorselScheduler;
 use super::output::{build_output_batches, emit_admitted};
 use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch, resolve_str_segment};
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
-use crate::oracle::memory::estimate_flat_tag_table_bytes;
+use crate::resources::memory::estimate_flat_tag_table_bytes;
 
 /// Computes the retained key and index footprint for the selected layout.
 /// Variable-length payloads are charged separately as strings are copied.

@@ -749,8 +749,8 @@ fn verify_fp_contract_case8_and_7_reservation(
     fc_arr: &vortex::array::ArrayRef,
     pool: &Arc<dyn MemoryPool>,
     exec_ctx: &mut vortex::array::ExecutionCtx,
-) -> Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry> {
-    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+) -> Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry> {
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
 
     let fp_entry = fc_cache
         .decode_front_coded_fingerprints_sync(fc_arr, exec_ctx)
@@ -846,7 +846,8 @@ fn push_fp_contract_case4_arrow_part(
     t1: &mut crate::oracle::engine::t1::T1<'_>,
     store: &mut crate::oracle::engine::block_store::BlockStore,
 ) -> arrow::array::ArrayRef {
-    use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes, write_str_image};
+    use crate::storage::dictionary::key::fp128_bytes;
+    use crate::oracle::engine::key::{CodeRepresentative, write_str_image};
     use crate::oracle::engine::{open_record_keys, set_record_valid};
 
     let arrow_col: arrow::array::ArrayRef = Arc::new(StringArray::from(vec![
@@ -881,7 +882,7 @@ fn push_fp_contract_case4_arrow_part(
 /// Consumes Case 4's three dictionary windows (`FrontCodedFingerprints`, `FlatDict`, `VarBinView`)
 /// into `fl` and returns `(flat_dict, vbv_slice)` for winner emission.
 fn consume_fp_contract_case4_dicts(
-    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    fp_entry: &Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     strings: &[String],
     fl: &mut crate::oracle::engine::front_light::FrontLight<'_>,
     t1: &mut crate::oracle::engine::t1::T1<'_>,
@@ -894,7 +895,7 @@ fn consume_fp_contract_case4_dicts(
     use crate::oracle::engine::front_light::{
         CodeFingerprints, CodeKeyWindow, CodeWindow, DictEntryValidity, FrontDecision,
     };
-    use crate::oracle::engine::key::fp128_bytes;
+    use crate::storage::dictionary::key::fp128_bytes;
 
     let fp_fps: Arc<[[u64; 2]]> = Arc::from(fp_entry.table.fingerprints.to_vec());
     let flat_dict = build_fp_contract_case4_flat_dict(strings);
@@ -972,7 +973,7 @@ fn consume_fp_contract_case4_dicts(
 /// Verifies Case 4: unified [`FrontLight`] + `T1` + [`OwnerFold`]
 /// pipeline combines equal strings across representations.
 fn verify_fp_contract_case4_mixed_dicts(
-    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    fp_entry: &Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     strings: &[String],
     pool: &Arc<dyn MemoryPool>,
     _exec_ctx: &mut vortex::array::ExecutionCtx,
@@ -1057,7 +1058,7 @@ fn assert_fp_contract_case4_counts(mixed_batch: &RecordBatch, strings: &[String]
 /// Verifies Case 4b: deferred restart-block decodes match only the winning
 /// Top-2 rows (`resolve_block_calls() == 2` after emission and `0` before).
 fn verify_fp_contract_case4b_deferred_block_decodes(
-    fp_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    fp_entry: &Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     pool: &Arc<dyn MemoryPool>,
     _exec_ctx: &mut vortex::array::ExecutionCtx,
 ) {
@@ -1161,7 +1162,7 @@ fn verify_fp_contract_case4b_deferred_block_decodes(
 /// Runs one lexical tie-breaking direction (`desc`) for Case 5 under forced
 /// 64-bit partition-hash collisions.
 fn verify_fp_contract_case5_tie_pass(
-    coll_entry: &Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    coll_entry: &Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     codes: &[u32],
     desc: bool,
     expected_keys: &[String],
@@ -1268,7 +1269,8 @@ fn verify_fp_contract_case5_collisions_and_ties(
     pool: &Arc<dyn MemoryPool>,
     _exec_ctx: &mut vortex::array::ExecutionCtx,
 ) {
-    use crate::oracle::vortex_scan::{CachedFrontCodedFingerprintsEntry, fp128_bytes};
+    use crate::storage::dictionary::key::fp128_bytes;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
     use crate::storage::file_cache::DictFingerprintTable;
 
     let forced_lo = 0xCAFE_BABE_1234_5678_u64;
@@ -1487,14 +1489,15 @@ fn verify_fp_contract_case9a_build_refusal(
 /// Panics if tile counting fails.
 fn build_fp_contract_case9b_long_entry(
     exec_ctx: &mut vortex::array::ExecutionCtx,
-) -> Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry> {
+) -> Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry> {
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::{PrimitiveArray, VarBinArray};
     use vortex::array::dtype::{DType, Nullability};
     use vortex::array::validity::Validity;
     use vortex::buffer::ByteBuffer;
 
-    use crate::oracle::vortex_scan::{CachedFrontCodedFingerprintsEntry, fp128_bytes};
+    use crate::storage::dictionary::key::fp128_bytes;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
     use crate::storage::file_cache::DictFingerprintTable;
 
     let long_str = "x".repeat(4_096);

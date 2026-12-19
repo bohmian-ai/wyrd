@@ -265,7 +265,7 @@ impl LazySqlTable {
             Arc::new(Schema::new(fields.map(|(i, f)| f.as_ref().clone().with_metadata(id(i + 1))).collect::<Vec<_>>()))
         };
         let dir = tempfile::tempdir()?;
-        let log = Arc::new(crate::oracle::vortex_scan::tests::ReadLog::default());
+        let log = Arc::new(crate::vortex::tests::ReadLog::default());
         let warehouse = crate::oracle::vortex_scan::tests::logged_warehouse(dir.path(), &log);
         let mut files = Vec::new();
         for (f, batch) in batches.iter().enumerate() {

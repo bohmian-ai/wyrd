@@ -46,7 +46,7 @@ use super::settings::ForgeTableSettings;
 use super::worker::ATTEMPT_BOUND;
 use super::{Forge, ForgeWorker};
 use crate::catalog::TenantTableBinding;
-use crate::scribe::promotion::ScribePublishedHotFileV1;
+use crate::vortex::promotion::ScribePublishedHotFileV1;
 
 /// Canonical `kind` discriminator carried by promotion task parameters.
 pub(super) const SCRIBE_PROMOTION_PARAMETER_KIND: &str = "scribe_promotion";
@@ -281,8 +281,8 @@ impl ScribePromotionPlan {
 /// which is the difference between "this object cannot be promoted" and a
 /// diagnosis.
 fn first_metric_disagreement(
-    physical: &crate::scribe::promotion::ScribeDataFileV1,
-    claimed: &crate::scribe::promotion::ScribeDataFileV1,
+    physical: &crate::vortex::promotion::ScribeDataFileV1,
+    claimed: &crate::vortex::promotion::ScribeDataFileV1,
 ) -> Option<&'static str> {
     if physical.record_count != claimed.record_count {
         return Some("record count");
@@ -1019,7 +1019,7 @@ impl Forge {
                 detail: format!("hot object {} size exceeds u64", record.object_key),
             })?;
             record
-                .validate_object(&crate::scribe::promotion::ObservedHotObject {
+                .validate_object(&crate::vortex::promotion::ObservedHotObject {
                     object_key: &record.object_key,
                     file_size,
                     file_checksum: &observed_checksum,

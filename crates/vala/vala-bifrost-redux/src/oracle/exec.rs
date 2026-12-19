@@ -786,7 +786,7 @@ use provider::{
     normalize_filter_key, projected_compressed_bytes, required_columns_closure, scan_output_names,
     should_admit_cache_writes_for_scan, should_admit_range_cache_writes,
 };
-pub(crate) use provider::{OracleTableInputs, OracleTableProvider, promote_utf8_to_view};
+pub(crate) use provider::{OracleTableInputs, OracleTableProvider};
 pub(super) use provider::{project_batch, select_schema_by_name, vortex_scan_concurrency};
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use crate::scan_sizing::ScanScope;
 use crate::scribe::hot_source::StagedSourceLease;
 use crate::scribe::memtable::Memtable;
 use crate::scribe::shards::ScribeShardRuntime;
-use crate::scribe::stream_identity::StreamIdentity;
+use crate::stream_identity::StreamIdentity;
 
 /// The only tail protocol revision understood by the Scribe v1 reader.
 pub const TAIL_PROTOCOL_VERSION: u16 = 1;
@@ -977,8 +977,8 @@ pub(crate) mod tests {
     use super::{FetchLiveTailService, ScanScope, TailReadError, tonic_error};
     use crate::scribe::hot_source::HotAuthority;
     use crate::scribe::memtable::Memtable;
-    use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
     use crate::scribe::wal::WalLsn;
+    use crate::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
     use arrow::array::Array as _;
     use arrow::array::{Int64Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};

@@ -16,8 +16,8 @@ use crate::catalog::layout::{TimeGranularity, TimePartition};
 use crate::namespaces::BifrostNamespace;
 use crate::scribe::replay::replay_wal_directory;
 use crate::scribe::seal_key::{MAX_PHYSICAL_PARTITIONS, PartitionScheme, SealKey, plan_partitions};
-use crate::scribe::stream_identity::NodeId;
 use crate::scribe::wal::{WalConfig, WalWriter};
+use crate::stream_identity::NodeId;
 
 /// Builds one Arrow source whose `event_time` values are the given
 /// epoch-microsecond instants.

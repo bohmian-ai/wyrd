@@ -64,8 +64,7 @@ pub use metrics::ForgeTelemetry;
 pub use planner::{ForgePlanCandidate, PlannedForgeTask};
 #[cfg(feature = "test-support")]
 pub use scheduler::ForgeSchedulerTrigger;
-pub(crate) use settings::COMPACTION_TYPE_PROPERTY;
-pub use settings::{ForgeCompactionType, ForgeTableSettings};
+pub use settings::ForgeTableSettings;
 #[cfg(feature = "test-support")]
 pub use worker::{ForgeLifecycleEvent, ForgeWorkerCompletionObserver};
 pub use worker::{ForgeWorker, ForgeWorkerConfig};

@@ -8,14 +8,16 @@ use std::sync::Arc;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use tokio_util::sync::CancellationToken;
 
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 
-#[cfg(test)]
-use super::key::FingerprintKeys;
-use super::key::{CodeRepresentative, KeyHash};
+use super::key::CodeRepresentative;
 use super::t1::{BlockSink, T1};
 use super::topk::check_cancel;
 use super::{FrontDecision, RecordDesc, SlotKind, fold_record, open_record_keys, set_record_valid};
+use crate::storage::dictionary::derive::DerivedLengthMetric;
+#[cfg(test)]
+use crate::storage::dictionary::key::FingerprintKeys;
+use crate::storage::dictionary::key::KeyHash;
 
 /// Specific reason a CountWalk span declined code-domain execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -161,17 +163,6 @@ pub(crate) const fn serial_declines(
     let lhs = code_w * (touched_codes as u128) + opened_w * (opened_records as u128);
     let rhs = 256_u128 * (rows as u128);
     lhs >= rhs
-}
-
-/// Length measurement semantics enforced for derived string expressions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DerivedLengthMetric {
-    /// Length lane not requested by the plan.
-    None,
-    /// UTF-8 byte length (`octet_length`).
-    ByteLength,
-    /// Unicode scalar value count (`char_length`).
-    CharLength,
 }
 
 /// Identity of an expression bound to a dictionary part within one execution.
@@ -774,7 +765,9 @@ struct CountWalkAux {
 impl CountWalkAux {
     /// Returns tracked byte capacity of auxiliary per-code buffers.
     fn bytes(&self) -> usize {
-        let cur = super::hashmap_backing_bytes::<u32, (u64, u64)>(self.extra_meta.capacity());
+        let cur = crate::resources::hashmap_bytes::hashmap_backing_bytes::<u32, (u64, u64)>(
+            self.extra_meta.capacity(),
+        );
         self.code_lengths.capacity() * size_of::<u32>()
             + self.extra_meta_peak_bytes.max(cur)
             + self.part_fps.capacity() * size_of::<[u64; 2]>()
@@ -1454,13 +1447,16 @@ impl<'a> CountWalk<'a> {
         if !self.aux.extra_meta.contains_key(&code)
             && self.aux.extra_meta.len() >= self.aux.extra_meta.capacity()
         {
-            let next_phys = super::hashmap_next_backing_bytes::<u32, (u64, u64)>(
-                self.aux.extra_meta.capacity(),
-            );
+            let next_phys = crate::resources::hashmap_bytes::hashmap_next_backing_bytes::<
+                u32,
+                (u64, u64),
+            >(self.aux.extra_meta.capacity());
             self.aux.admit(next_phys)?;
         }
         self.aux.extra_meta.insert(code, (len, weight));
-        let phys = super::hashmap_backing_bytes::<u32, (u64, u64)>(self.aux.extra_meta.capacity());
+        let phys = crate::resources::hashmap_bytes::hashmap_backing_bytes::<u32, (u64, u64)>(
+            self.aux.extra_meta.capacity(),
+        );
         self.aux.extra_meta_peak_bytes = self.aux.extra_meta_peak_bytes.max(phys);
         self.aux.sync()?;
         Ok(0)

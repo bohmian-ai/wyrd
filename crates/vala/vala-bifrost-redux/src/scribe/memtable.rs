@@ -23,8 +23,9 @@ use wyrd_spec::DataTenantId;
 
 use crate::contracts::ScribeError;
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::wal::{ContentDigest, ScribeAppendMeta};
+use crate::scribe::wal::ScribeAppendMeta;
 use crate::tables::fields::PARQUET_FIELD_ID;
+use crate::tables::identity::ContentDigest;
 
 /// Estimated Arrow bytes at which the active generation rotates.
 pub const MEMTABLE_ROTATION_BYTES: usize = 512 * 1024 * 1024;
@@ -551,7 +552,7 @@ impl Memtable {
             ) {
                 (ContentDigest::default(), 0)
             } else {
-                crate::scribe::preprocess::logical_data_identity(&batch)?
+                crate::tables::identity::logical_data_identity(&batch)?
             };
             statistics.push(batch_statistics(&batch));
             batches.push(batch);
@@ -3710,7 +3711,8 @@ pub(crate) mod tests {
         sampler
             .offer(&rows, &vec![0; rows.num_rows()], 0)
             .expect("sample offer");
-        resources.variant_layouts().install(
+        let variant_layouts = crate::scribe::layout_cache::VariantLayoutCache::default();
+        variant_layouts.install(
             &resources,
             (
                 learned_key.tenant,
@@ -3720,8 +3722,7 @@ pub(crate) mod tests {
             Arc::clone(&logical),
             sampler.layout(),
         );
-        let layout = resources
-            .variant_layouts()
+        let layout = variant_layouts
             .get(
                 learned_key.tenant,
                 &learned_key.table,

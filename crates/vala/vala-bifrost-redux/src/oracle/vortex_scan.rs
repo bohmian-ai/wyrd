@@ -31,7 +31,6 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::TableSchema;
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt as _};
-use object_store::ObjectMeta;
 use object_store::path::Path;
 use tokio_util::sync::CancellationToken;
 use vortex::array::buffer::BufferHandle;
@@ -42,8 +41,6 @@ use vortex::file::{OpenOptionsSessionExt, VortexFile};
 use vortex::io::object_store::ObjectStoreReadAt;
 use vortex::io::session::RuntimeSessionExt;
 use vortex::io::{CoalesceConfig, ReadAtRequest, ReadAtStream, VortexReadAt};
-#[cfg(test)]
-use vortex::layout::LayoutReaderRef;
 use vortex::layout::layouts::chunked::Chunked as ChunkedLayoutTag;
 use vortex::layout::layouts::dict::Dict as DictLayoutTag;
 use vortex::layout::layouts::struct_::Struct as StructLayoutTag;
@@ -58,9 +55,18 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::error::BifrostError;
 
 use super::exec::{HotObjects, mark_vortex_stale};
-use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
+use crate::resources::vortex_runtime::laned_vortex_runtime;
 use crate::resources::{DecodeBufferDepot, MetadataReservation, OracleMetadataResources};
+use crate::storage::dictionary::cache::{
+    CachedFrontCodedFingerprintsEntry, CachedOpenedVortexFile, ChargedByteLengths, FingerprintRuns,
+    FrontCodedEncodedSource, FrontCodedSliceCursor, ResidentFrontCodedFingerprints,
+    into_arc_u32_with_peak, opened_vortex_file_cache, segment_cache_key_for_meta,
+};
+#[cfg(test)]
+use crate::storage::dictionary::cache::{
+    FrontCodedFingerprintsStore, FrontCodedResolveMetricsCollector,
+};
 use crate::storage::file_cache::{
     CacheAdmissionError, CacheAdmissionOutcome, ChargedEntry, DictFingerprintTable,
     DictSliceCoordEntry, DictSliceCoords, DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats,
@@ -69,10 +75,9 @@ use crate::storage::file_cache::{
     UncachedNullableFlatDictReservation, UnwrappedSegment, UnwrappedSegmentKey, path_hash_of,
     varbin_array_from_retained_flat_dict,
 };
-use crate::storage::single_flight::SingleFlightCancelled;
 use crate::storage::{
-    DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, SingleFlightGate,
-    StorageOrigin, buffer_segment_identity, buffer_storage_origin,
+    DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin,
+    buffer_segment_identity, buffer_storage_origin,
 };
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
@@ -737,6 +742,7 @@ pub(super) fn bind_plan_attempt_context(
     }
 }
 
+pub(crate) mod derived_dict;
 pub(crate) mod prepared_lanes;
 pub(crate) mod worker_cursor;
 
@@ -745,8 +751,6 @@ pub(crate) use worker_cursor::WorkerScanCursor;
 include!("vortex_scan/segments.rs");
 include!("vortex_scan/front_coded.rs");
 include!("vortex_scan/fingerprints.rs");
-include!("vortex_scan/fingerprint_runs.rs");
-include!("vortex_scan/derived_dict.rs");
 include!("vortex_scan/lengths.rs");
 include!("vortex_scan/dictionary_cache.rs");
 include!("vortex_scan/opened_files.rs");
@@ -1283,7 +1287,7 @@ pub(super) async fn open_cached_vortex_file(
         owner: Arc::downgrade(cache),
         charged_bytes,
         prepared_index: prepared_slot,
-        _reservation: reservation,
+        reservation,
     });
     if should_cache {
         opened_vortex_file_cache().insert(&location, tenant, Arc::clone(&entry));
@@ -1366,7 +1370,6 @@ pub(super) async fn cache_footer(
 pub(crate) mod tests {
     use std::collections::HashMap;
     use std::ops::Range;
-    use std::sync::Mutex;
 
     use arrow::array::{Array, AsArray, Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
@@ -1374,19 +1377,14 @@ pub(crate) mod tests {
     use bytes::Bytes;
     use datafusion::common::tree_node::{Transformed, TreeNode as _};
     use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-    use futures_util::stream::BoxStream;
     use object_store::ObjectStoreExt as _;
     use object_store::path::Path;
-    use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-    };
+    use object_store::{ObjectMeta, PutPayload};
     use serde_json::{Value, json};
     use vortex::array::VortexSessionExecute as _;
     use vortex::arrow::{ArrowSessionExt as _, ExecuteArrowExt as _};
     use vortex::compressor::BtrBlocksCompressorBuilder;
     use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
-    use vortex::layout::LayoutRef;
     use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
     use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
@@ -1398,9 +1396,13 @@ pub(crate) mod tests {
     use super::*;
     use crate::catalog::iceberg_storage::BifrostIcebergStorage;
     use crate::storage::BifrostStorage;
+    use crate::storage::dictionary::key::fp128_bytes;
     use crate::storage::file_cache::CacheOutcome;
     use crate::tables::fields::PARQUET_FIELD_ID;
     use crate::vortex::KEY_TENANT;
+    use crate::vortex::tests::{
+        FOOTER_WINDOW, LoggedStore, ReadLog, overlaps, payload_ranges, segment_ranges,
+    };
     use crate::vortex::tests::{open, write_sealed, write_with_segments};
     use wyrd_types::variant::variant_field;
 

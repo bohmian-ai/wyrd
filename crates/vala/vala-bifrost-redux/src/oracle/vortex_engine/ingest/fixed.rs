@@ -1236,10 +1236,10 @@ trait FixedPlusStrDictReader {
 }
 
 /// Dictionary code reader over a governed `16 B/code` front-coded fingerprint
-/// table ([`crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry`]).
+/// table ([`crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry`]).
 struct FrontCodedFp128Reader<'a> {
     /// Cached front-coded fingerprint entry.
-    fp_entry: &'a crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+    fp_entry: &'a crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry,
     /// Registered slot in `SharedBorrowedDictRegistry` for lazy survivor decode.
     dict_slot: u32,
     /// `true` when the dictionary values array contains no SQL `NULL` entries.

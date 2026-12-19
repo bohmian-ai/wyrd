@@ -31,9 +31,10 @@ use uuid::Uuid;
 use wyrd_runtime::resources::Workload;
 
 use crate::catalog::TenantTableBinding;
+use crate::catalog::compaction::ForgeCompactionType;
 use crate::forge::error::ForgeError;
 use crate::forge::scribe_promotion::PROMOTION_BRANCH;
-use crate::forge::settings::{ForgeCompactionType, is_copy_on_write};
+use crate::forge::settings::is_copy_on_write;
 use crate::forge::{Forge, ForgeCore};
 
 use super::fingerprint::{
@@ -579,7 +580,7 @@ fn governed_context_for(
     spill_root: &Path,
 ) -> Result<Arc<ManagedExecutionContext>, ForgeError> {
     // The factory keeps its disk manager alive for the attempt.
-    let (factory, _) = crate::oracle::spill::charged_spill_factory(
+    let (factory, _) = crate::resources::spill::charged_spill_factory(
         spill_root,
         datafusion::execution::disk_manager::DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
         resources.scratch(),

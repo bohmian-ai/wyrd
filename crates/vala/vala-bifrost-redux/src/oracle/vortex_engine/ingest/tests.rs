@@ -353,7 +353,7 @@ async fn fused_count_and_dict_u64_avg_single_pass_run_coalescing_parity() {
 /// Verifies `RegionDepot::put_vecs` batching, non-exact-class filtering, LRU
 /// eviction cap enforcement, and byte-buffer batch reuse.
 fn assert_region_depot_batch_and_eviction() {
-    use crate::oracle::memory::{REGION_MIN, RegionDepot};
+    use crate::resources::memory::{REGION_MIN, RegionDepot};
 
     let block_elems = REGION_MIN / std::mem::size_of::<u64>();
     let cap_bytes = 16 * REGION_MIN;
@@ -425,7 +425,7 @@ fn assert_region_depot_batch_and_eviction() {
 
 /// Verifies 16-thread concurrent `RegionDepot` lease + batch-return reuse.
 fn assert_region_depot_concurrent_reuse() {
-    use crate::oracle::memory::{REGION_MIN, RegionDepot};
+    use crate::resources::memory::{REGION_MIN, RegionDepot};
 
     let block_elems = REGION_MIN / std::mem::size_of::<u64>();
     let concurrent_depot = Arc::new(RegionDepot::with_max_bytes(64 * REGION_MIN));
@@ -601,7 +601,7 @@ fn build_composite_flat_dict_batch(batch_idx: i64) -> RecordBatch {
 }
 
 /// Deterministic realistic-scale test verifying:
-/// 1. [`crate::oracle::memory::RegionDepot::put_vecs`] batched return,
+/// 1. [`crate::resources::memory::RegionDepot::put_vecs`] batched return,
 ///    non-exact-class filtering, LRU eviction cap enforcement (including
 ///    batches larger than `max_bytes`), and multi-threaded reuse hits
 ///    across 16 concurrent threads;
@@ -716,10 +716,11 @@ fn run_compact_fps_count_only_ingest(
     use datafusion::common::hash_utils::LocalByteHasher;
 
     use super::super::agg_state::{AggKind, ScatterSpec};
-    use super::super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena};
+    use super::super::german_str::{SharedBorrowedDictRegistry, StrArena};
     use super::super::vector::{DictValuesCache, WorkerScratch};
     use super::{FixedPlusStrLane, SegmentScratchBufs, WorkerState};
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     let aggs = [AggKind::CountStar];
     let scatter_spec = ScatterSpec::build(&aggs);
@@ -871,10 +872,11 @@ fn assert_compact_fps_count_only_ingest_and_merge(
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     use super::super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
-    use super::super::german_str::{BYTE_HASHER_SEED, StrStore};
+    use super::super::german_str::StrStore;
     use super::super::key_layout::{CompactFixed64StrKey, KeyLayout};
     use super::super::memory::{IngestReservationPool, TrackedReservation};
     use super::super::merge::{MergeContext, MergeTable};
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let (mut finished_main, frozen_dicts, arena) =
@@ -958,10 +960,11 @@ fn run_compact_fps_agg_ingest(
 ) {
     use datafusion::common::hash_utils::LocalByteHasher;
 
-    use super::super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena};
+    use super::super::german_str::{SharedBorrowedDictRegistry, StrArena};
     use super::super::vector::{DictValuesCache, WorkerScratch};
     use super::{FixedPlusStrLane, SegmentScratchBufs, WorkerState};
     use crate::oracle::fused::test_support::count_thread_allocation_stats;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     let mut ws = WorkerState::new_with_plan(
         layout,
@@ -1042,10 +1045,11 @@ fn assert_compact_fps_agg_ingest_and_merge(
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     use super::super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
-    use super::super::german_str::{BYTE_HASHER_SEED, StrStore};
+    use super::super::german_str::StrStore;
     use super::super::key_layout::CompactFixed64StrKey;
     use super::super::memory::{IngestReservationPool, TrackedReservation};
     use super::super::merge::{MergeContext, MergeTable};
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let aggs = [
@@ -1332,12 +1336,12 @@ fn make_charged_spill_disk_manager(
     scratch_ledger: &wyrd_runtime::resources::ByteLedger,
 ) -> (
     Arc<datafusion::execution::disk_manager::DiskManager>,
-    crate::oracle::spill::LazySpillDisk,
+    crate::resources::spill::LazySpillDisk,
 ) {
     use datafusion::execution::disk_manager::DiskManagerBuilder;
 
     let (factory, lazy_disk) =
-        crate::oracle::spill::charged_spill_factory(dir, 8 << 20, scratch_ledger)
+        crate::resources::spill::charged_spill_factory(dir, 8 << 20, scratch_ledger)
             .expect("charged spill factory");
     let disk_manager = Arc::new(
         DiskManagerBuilder::default()
@@ -1352,7 +1356,7 @@ fn make_charged_spill_disk_manager(
 /// counts via production `finish()` and streaming refill.
 fn assert_burst_non_rle_spill_recovery(
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    depot: &Arc<crate::oracle::memory::RegionDepot>,
+    depot: &Arc<crate::resources::memory::RegionDepot>,
     disk_manager: &Arc<datafusion::execution::disk_manager::DiskManager>,
     scratch_ledger: &wyrd_runtime::resources::ByteLedger,
     plan: crate::oracle::hash_partition::PartitionPlan,
@@ -1418,10 +1422,10 @@ fn burst_non_rle_scatter_spills_to_disk_and_recovers_all_keys() {
     use wyrd_runtime::resources::ByteLedger;
 
     use crate::oracle::hash_partition::PartitionPlan;
-    use crate::oracle::memory::RegionDepot;
     use crate::oracle::vortex_engine::agg_state::AggKind;
     use crate::oracle::vortex_engine::ingest::WorkerKeyState;
     use crate::oracle::vortex_engine::partitions::ScatterSpec;
+    use crate::resources::memory::RegionDepot;
 
     let aggs = [AggKind::CountStar];
     let scatter = ScatterSpec::build(&aggs);
@@ -1555,7 +1559,7 @@ fn ingest_inline_payload_spill_fixture(
     sum_shift: u8,
     (pool, depot, disk_manager): (
         &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-        &Arc<crate::oracle::memory::RegionDepot>,
+        &Arc<crate::resources::memory::RegionDepot>,
         Arc<datafusion::execution::disk_manager::DiskManager>,
     ),
     plan: crate::oracle::hash_partition::PartitionPlan,
@@ -1567,8 +1571,9 @@ fn ingest_inline_payload_spill_fixture(
 
     use datafusion::common::hash_utils::LocalByteHasher;
 
-    use crate::oracle::vortex_engine::german_str::{BYTE_HASHER_SEED, StrStore};
+    use crate::oracle::vortex_engine::german_str::StrStore;
     use crate::oracle::vortex_engine::ingest::WorkerKeyState;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     let mut state = WorkerKeyState::<u128>::new_with_plan_and_depot(
         aggs,
@@ -1695,12 +1700,13 @@ fn inline_payload_spill_recovers_exact_counts_and_sums_via_production_merge() {
     use wyrd_runtime::resources::ByteLedger;
 
     use crate::oracle::hash_partition::PartitionPlan;
-    use crate::oracle::memory::{RegionDepot, TrackedReservation};
     use crate::oracle::vortex_engine::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
-    use crate::oracle::vortex_engine::german_str::{BYTE_HASHER_SEED, StrStore};
+    use crate::oracle::vortex_engine::german_str::StrStore;
     use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
     use crate::oracle::vortex_engine::memory::IngestReservationPool;
     use crate::oracle::vortex_engine::merge::MergeContext;
+    use crate::resources::memory::{RegionDepot, TrackedReservation};
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     let aggs = [
         AggKind::CountStar,
@@ -1823,9 +1829,9 @@ fn typed_scatter_cols_refill_enforces_admission_and_rejects_malformed_bitmap() {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use wyrd_runtime::resources::ByteLedger;
 
-    use crate::oracle::memory::TrackedReservation;
     use crate::oracle::vortex_engine::agg_state::AggKind;
     use crate::oracle::vortex_engine::ingest::spill::{SPILL_IO_BUF_BYTES, SpillPartitionItem};
+    use crate::resources::memory::TrackedReservation;
 
     let scratch_dir = tempfile::tempdir().expect("scratch dir");
     let scratch_ledger = ByteLedger::new(16 << 20);
@@ -1903,13 +1909,14 @@ fn assert_u32_spill_merge_execution_err(
     use datafusion::common::hash_utils::LocalByteHasher;
 
     use crate::oracle::vortex_engine::agg_state::AggregateOutputMode;
-    use crate::oracle::vortex_engine::german_str::{BYTE_HASHER_SEED, StrStore};
+    use crate::oracle::vortex_engine::german_str::StrStore;
     use crate::oracle::vortex_engine::memory::IngestReservationPool;
     use crate::oracle::vortex_engine::merge::{
         MergeContext, execute_merge_partition_at_with_max_groups,
     };
     use crate::oracle::vortex_engine::partitions::PartitionInput;
     use crate::oracle::vortex_engine::top_k::BorrowedSortVal;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     let str_store = StrStore::single(&[], &[]);
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
@@ -1959,12 +1966,12 @@ fn malformed_scatter_cols_frame_returns_typed_execution_error_in_sum_merge() {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use wyrd_runtime::resources::ByteLedger;
 
-    use crate::oracle::memory::TrackedReservation;
     use crate::oracle::vortex_engine::agg_state::{
         AggKind, NullableVec, ScatterSpec, TypedScatterCol,
     };
     use crate::oracle::vortex_engine::ingest::spill::SpillStore;
     use crate::oracle::vortex_engine::partitions::PartitionScatter;
+    use crate::resources::memory::TrackedReservation;
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let scratch_ledger = ByteLedger::new(16 << 20);

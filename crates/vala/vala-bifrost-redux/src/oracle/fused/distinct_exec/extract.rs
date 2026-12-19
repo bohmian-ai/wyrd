@@ -19,7 +19,7 @@ use arrow::datatypes::{
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use vortex::encodings::fastlanes::TileValidity;
 
-use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys};
+use crate::oracle::engine::key::CodeRepresentative;
 use crate::oracle::engine::{MINCODE_NONE, RecordDesc, SlotKind, float4_pl, float8_pl};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::merge::RiderKind;
@@ -27,6 +27,7 @@ use crate::oracle::vortex_scan::prepared_lanes::dict::{
     PreparedDictCodeTile, PreparedDictLane, PreparedFingerprintTile,
 };
 use crate::oracle::vortex_scan::prepared_lanes::{PreparedPrimitiveTile, tile_row_valid};
+use crate::storage::dictionary::key::FingerprintKeys;
 
 use super::plan::{GroupColRep, RiderPlan, WorkerTextRegistry};
 use super::spec::DistinctValKind;
@@ -479,7 +480,7 @@ pub(super) fn force_route_collision(group: &mut [u64], key_word: usize, forced: 
     group[key_word] = solve_route_collision_fp0(&group[..key_word], fp1, group.len(), forced);
     debug_assert!(
         key_word + 2 != group.len()
-            || crate::oracle::engine::key::KeyHash::of(group).bits() == forced
+            || crate::storage::dictionary::key::KeyHash::of(group).bits() == forced
     );
 }
 

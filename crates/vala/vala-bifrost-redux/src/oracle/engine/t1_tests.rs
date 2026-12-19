@@ -10,7 +10,7 @@ use crate::oracle::engine::owner::{OwnerFold, PartitionInput};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
 use crate::oracle::engine::{FoldDesc, SlotKind};
 use crate::oracle::fused::test_support::count_thread_allocations;
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 
 struct VecSink {
     parts: BTreeMap<u32, Vec<Vec<u64>>>,
@@ -1922,7 +1922,7 @@ fn plan_phase_storage_is_row_derived_and_grant_capped() {
 /// Panics if planning or a lease fails, or an assertion does not hold.
 #[test]
 fn plan_phase_page_aligns_half_grant_for_warm_and_cold_leases() {
-    use crate::oracle::memory::{PooledInitializedU64, RegionDepot};
+    use crate::resources::memory::{PooledInitializedU64, RegionDepot};
     let region = Arc::new(RegionDepot::with_max_bytes(4 << 20));
     let (desc, facts) = (wide64_desc(), MachineFacts::reference());
     let (grant, workers) = (66 << 10, 8_usize);

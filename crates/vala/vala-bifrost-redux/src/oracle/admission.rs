@@ -713,7 +713,7 @@ impl OracleAdmission {
     /// Returns this pod's Oracle partition sizing, which caps a query by
     /// [`Self::session_partitions`] and narrows it to the bytes it scans.
     #[must_use]
-    pub(super) fn partitioning(&self) -> crate::scan_sizing::OraclePartitioning {
+    pub(super) fn partitioning(&self) -> crate::resources::partitioning::OraclePartitioning {
         self.shared.resources.oracle_partitioning()
     }
 
@@ -1581,7 +1581,7 @@ impl AdmittedQueryGuard {
         let execution = self
             .execution()
             .ok_or(BifrostError::QueryAdmissionRejected)?;
-        Ok(execution.task_context(config))
+        Ok(super::session::OracleSessionTemplate::shared().grant_task_context(execution, config))
     }
 
     /// Returns the query-keyed ownership probe after live-tail drain completes.

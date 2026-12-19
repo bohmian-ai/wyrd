@@ -2,33 +2,22 @@
 //! `oracle/fused/` execution.
 
 use std::cmp::Ordering;
+#[cfg(test)]
 use std::sync::Arc;
 
 use arrow::datatypes::DataType;
+#[cfg(test)]
 use datafusion::common::hash_utils::LocalByteHasher;
+#[cfg(test)]
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 
-pub(crate) use crate::oracle::memory::{REGION_MIN, RegionDepot};
-
-/// Fixed seed shared across hashers so identical keys always route to the same
-/// partition and sub-bucket.
-pub const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-/// Fixed 64-bit hash sentinel for SQL `NULL` keys.
-pub const NULL_KEY_HASH: u64 = 0x243f_6a88_85a3_08d3;
-
-/// SplitMix64 avalanche finalizer for fast, well-distributed integer hashing.
-#[inline]
-#[must_use]
-pub const fn mix_u64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
+#[cfg(test)]
+use crate::resources::memory::{REGION_MIN, RegionDepot};
 
 /// Compact copyable byte-slice reference stored inside a [`ByteArena`]
 /// with its owning worker `arena_id`, 64-bit byte offset, and precomputed
 /// 64-bit hash.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaStr {
     /// 64-bit byte offset into the owning worker buffer of [`ByteArena`],
@@ -43,6 +32,7 @@ pub struct ArenaStr {
 }
 
 /// Compares `a` and `b` handles by string bytes? Kept only as `ByteArena`.
+#[cfg(test)]
 pub struct ByteArena {
     /// Starting arena id owned by `buffers[0]`.
     base_id: u32,
@@ -53,12 +43,14 @@ pub struct ByteArena {
     depot: Option<Arc<RegionDepot>>,
 }
 
+#[cfg(test)]
 impl Default for ByteArena {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl ByteArena {
     /// Creates an empty single-worker [`ByteArena`] with `arena_id = 0`.
     #[must_use]
@@ -169,6 +161,7 @@ impl ByteArena {
     }
 }
 
+#[cfg(test)]
 impl Drop for ByteArena {
     fn drop(&mut self) {
         if let Some(depot) = self.depot.take() {

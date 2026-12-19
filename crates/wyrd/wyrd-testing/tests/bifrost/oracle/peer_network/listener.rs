@@ -553,7 +553,7 @@ async fn a_frame_above_the_tonic_default_is_acknowledged_and_retained(
         arrow_ipc: writer.into_inner()?.into(),
     };
     let encoded = wyrd_tonic::prost::Message::encoded_len(&request);
-    let ceiling = vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
+    let ceiling = vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
     if encoded <= TONIC_DEFAULT_DECODE_BYTES || encoded >= ceiling {
         return Err(format!(
             "a {encoded}-byte frame does not sit above tonic's default and below the \

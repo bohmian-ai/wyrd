@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::contracts::ScribeError;
 use crate::scribe::file_list_writer::FileListArtifactInsert;
-use crate::scribe::promotion::ScribePublishedHotFileV1;
-use crate::scribe::stream_identity::StreamIdentity;
+use crate::stream_identity::StreamIdentity;
+use crate::vortex::promotion::ScribePublishedHotFileV1;
 use wyrd_spec::DataTenantId;
 
 /// Version of the durable Scribe publication-manifest contract.
@@ -317,8 +317,8 @@ impl ScribeStaging {
                 });
             }
             let actor_stream = StreamIdentity::new(
-                crate::scribe::stream_identity::NodeId::new(manifest.actor_node_id),
-                crate::scribe::stream_identity::WriterEpoch::new(manifest.actor_writer_epoch),
+                crate::stream_identity::NodeId::new(manifest.actor_node_id),
+                crate::stream_identity::WriterEpoch::new(manifest.actor_writer_epoch),
             );
             let rows = manifest
                 .rows
@@ -539,7 +539,7 @@ pub(crate) mod tests {
         file_list_id: Uuid,
     ) -> ScribePublishedHotFileV1 {
         ScribePublishedHotFileV1::from_metrics(
-            &crate::scribe::promotion::PublishedHotFileIdentity {
+            &crate::vortex::promotion::PublishedHotFileIdentity {
                 data_tenant_id: tenant.as_uuid(),
                 namespace: "bifrost.traces",
                 table_name: "spans",
@@ -551,7 +551,7 @@ pub(crate) mod tests {
                 sort_order_id: crate::catalog::layout::BIFROST_SORT_ORDER_ID,
                 table_version: wyrd_spec::vala::ids::TableVersion::INITIAL,
             },
-            crate::scribe::promotion::ScribeDataFileV1 {
+            crate::vortex::promotion::ScribeDataFileV1 {
                 record_count: 1,
                 file_size_in_bytes: file_size,
                 column_sizes: std::collections::BTreeMap::new(),
@@ -584,8 +584,8 @@ pub(crate) mod tests {
         let digest: [u8; 32] = Sha256::digest(content).into();
         let node_id = Uuid::now_v7();
         let actor = StreamIdentity::new(
-            crate::scribe::stream_identity::NodeId::new(node_id),
-            crate::scribe::stream_identity::WriterEpoch::new(11),
+            crate::stream_identity::NodeId::new(node_id),
+            crate::stream_identity::WriterEpoch::new(11),
         );
         let tenant = DataTenantId::new_v7();
         let now = chrono::Utc::now();

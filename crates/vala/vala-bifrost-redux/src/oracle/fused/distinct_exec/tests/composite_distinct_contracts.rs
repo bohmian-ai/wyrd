@@ -421,7 +421,7 @@ async fn write_persisted_front_coded_hits_fixture() -> PersistedFrontCodedHitsFi
     let strategy = front_coded_hits_write_strategy(&build_session, ROWS_PER_SLICE);
 
     let dir = tempfile::tempdir().expect("tempdir");
-    let log = Arc::new(crate::oracle::vortex_scan::tests::ReadLog::default());
+    let log = Arc::new(crate::vortex::tests::ReadLog::default());
     let warehouse = crate::oracle::vortex_scan::tests::logged_warehouse(dir.path(), &log);
     let tenant = *crate::oracle::exec::tests::FIXTURE_TENANT;
     let mut files = Vec::new();

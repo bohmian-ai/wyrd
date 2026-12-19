@@ -1,7 +1,7 @@
 //! Point-in-time Scribe inspection snapshots read from their production owners.
 
+use crate::resources::scribe_memory::MEMORY_CATEGORY_COUNT;
 use crate::scribe::admission::AdmissionSnapshot;
-use crate::scribe::memory::MEMORY_CATEGORY_COUNT;
 use crate::scribe::seal_key::SealKey;
 
 /// Memory ownership for one bounded tenant/table/day bucket in inspection data.
@@ -30,7 +30,7 @@ pub struct ScribeInspectionSnapshot {
     pub writable_bucket_count: usize,
     /// Immutable bucket count.
     pub immutable_bucket_count: usize,
-    /// Category totals in [`MemoryCategory`](crate::scribe::memory::MemoryCategory) order.
+    /// Category totals in [`MemoryCategory`](crate::resources::scribe_memory::MemoryCategory) order.
     pub memory_by_category: [usize; MEMORY_CATEGORY_COUNT],
     /// Memory totals distributed across the shard owners, indexed by shard:
     /// each shard's bucket ownership plus its [`Self::transient_memory_by_shard`].

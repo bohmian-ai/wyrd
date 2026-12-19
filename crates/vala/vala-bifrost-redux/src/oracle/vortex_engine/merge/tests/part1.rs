@@ -7,7 +7,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool, UnboundedMemoryPool};
 
 use super::*;
-use crate::oracle::memory::OwnerRegionShare;
+use crate::resources::memory::OwnerRegionShare;
 use crate::oracle::vortex_engine::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
 use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
 use crate::oracle::vortex_engine::top_k::{TopKSortCol, TopKSpec};
@@ -151,7 +151,7 @@ fn packed_layout_admission() {
         assert_eq!(allocations, 0);
         let rows = 64;
         let layout = aggs.len() * (size_of::<usize>() + size_of::<Option<usize>>());
-        let table_bytes = crate::oracle::memory::estimate_flat_tag_table_bytes(rows)
+        let table_bytes = crate::resources::memory::estimate_flat_tag_table_bytes(rows)
             + rows * (size_of::<u64>() + 3 * size_of::<u64>())
             + layout;
         assert_eq!(
@@ -802,7 +802,7 @@ impl GroupKey for NonCheapKey {
     const ZERO: Self = Self(0);
 
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
-        crate::oracle::vortex_engine::german_str::mix_u64(self.0)
+        crate::storage::dictionary::hash::mix_u64(self.0)
     }
 
     fn try_eq_key(

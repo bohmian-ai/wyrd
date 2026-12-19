@@ -10,11 +10,12 @@ use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::Uuid;
+use vala_bifrost_redux::catalog::compaction::ForgeCompactionType;
 use vala_bifrost_redux::forge::{
     DEFAULT_REPORT_TIMEOUT, Forge, ForgeClock, ForgeCommitNotice, ForgeCompactionDispatch,
-    ForgeCompactionOutcome, ForgeCompactionType, ForgeObjectStore, ForgeRoleReadiness,
-    ForgeSchedulerTrigger, ForgeTableKey, ForgeTableSettings, ForgeTrackView, ForgeWorker,
-    ForgeWorkerCompletionObserver, ForgeWorkerConfig,
+    ForgeCompactionOutcome, ForgeObjectStore, ForgeRoleReadiness, ForgeSchedulerTrigger,
+    ForgeTableKey, ForgeTableSettings, ForgeTrackView, ForgeWorker, ForgeWorkerCompletionObserver,
+    ForgeWorkerConfig,
 };
 use vala_sql::queries::forge_tasks::ForgeTasks;
 use vala_sql::row_types::forge_tasks::{ForgeTaskStrategy, ForgeTaskTableIdentity, NewForgeTask};

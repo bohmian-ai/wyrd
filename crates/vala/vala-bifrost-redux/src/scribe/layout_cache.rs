@@ -265,8 +265,10 @@ impl VariantLayoutCache {
             .fields()
             .size()
             .saturating_add(physical.fields().size().saturating_mul(2));
-        let charge = resources
-            .try_reserve_maintenance(crate::scribe::memory::MemoryCategory::Metadata, bytes)?;
+        let charge = resources.try_reserve_maintenance(
+            crate::resources::scribe_memory::MemoryCategory::Metadata,
+            bytes,
+        )?;
         Ok(LearnedLayout {
             layout,
             logical_fingerprint: SchemaFingerprint::from_arrow_schema_exact(&logical),

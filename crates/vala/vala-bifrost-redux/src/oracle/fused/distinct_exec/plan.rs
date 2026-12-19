@@ -10,7 +10,7 @@ use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use vortex::array::arrays::VarBinViewArray;
 use vortex::array::{ArrayRef as VortexArrayRef, VortexSessionExecute as _};
 
-use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys, KeyHash, KeyHashStream};
+use crate::oracle::engine::key::CodeRepresentative;
 use crate::oracle::engine::owner::{dense_pays, fill_threshold};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, ResultForm};
 use crate::oracle::engine::t1::MachineFacts;
@@ -21,8 +21,9 @@ use crate::oracle::engine::{
 };
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec, RiderKind};
-use crate::oracle::vortex_engine::german_str::varbinview_bytes_at;
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictOptions;
+use crate::storage::dictionary::key::{FingerprintKeys, KeyHash, KeyHashStream};
+use crate::storage::dictionary::onpair::varbinview_bytes_at;
 use crate::storage::file_cache::RetainedFlatDict;
 
 use super::extract::{
@@ -804,7 +805,7 @@ pub(crate) enum TextPart {
     /// Direct zero-copy Vortex `VarBinView` dictionary values array.
     DirectVarBinView(VarBinViewArray),
     /// Backed by cached hash-only front-coded restart-block entry decoding.
-    FrontCoded(Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
+    FrontCoded(Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>),
     /// Unexpanded front-coded or general Vortex dictionary `values` array;
     /// decoded lazily ONLY for winning output codes.
     LazyVortexDict {
@@ -871,10 +872,11 @@ impl TextPart {
     ) -> DataFusionResult<R> {
         match self {
             Self::FrontCoded(entry) => {
-                let mut scratch = entry.resolution_scratch();
+                let mut scratch =
+                    crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(entry);
                 let mut f_opt = Some(f);
                 let mut out: Option<DataFusionResult<R>> = None;
-                entry.with_resolved_entry_bytes(code, &mut scratch, |opt| {
+                scratch.with_entry(entry, code, |opt| {
                     if let Some(bs) = opt
                         && let Some(cb) = f_opt.take()
                     {
@@ -1896,10 +1898,10 @@ fn fold_dense_lane<T: Copy>(
 }
 
 /// Owned `T1` backing storage that returns resident capacity to the query
-/// pool's governed [`RegionDepot`](crate::oracle::memory::RegionDepot).
+/// pool's governed [`RegionDepot`](crate::resources::memory::RegionDepot).
 pub(super) struct T1StorageBuf(
     pub(super) Vec<u64>,
-    pub(super) Arc<crate::oracle::memory::RegionDepot>,
+    pub(super) Arc<crate::resources::memory::RegionDepot>,
 );
 
 impl Drop for T1StorageBuf {

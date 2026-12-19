@@ -9,10 +9,10 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 
 use super::*;
-use crate::oracle::engine::key::KeyHash;
 use crate::oracle::fused::distinct_exec::spec::{DistinctColSpec, FusedDistinctSpec, RiderColSpec};
 use crate::oracle::fused::merge::RiderKind;
 use crate::oracle::fused::spec::AggregateOutputMode;
+use crate::storage::dictionary::key::KeyHash;
 
 /// Every stored record of one finished worker, sorted within its partition.
 type Stored = BTreeMap<u32, Vec<Vec<u64>>>;
@@ -347,7 +347,7 @@ fn tight_pool_worker_opens_only_admitted_phase_geometry() -> Result<(), Box<dyn 
         .ok_or("multi-record floor")?;
     assert!(floor >= phase.min_open_bytes.max(T1_PHASE_MIN_BYTES));
     assert!(phase.worker_storage_bytes > 2 * floor, "{phase:?}");
-    let region = crate::oracle::memory::RegionDepot::region_bytes;
+    let region = crate::resources::memory::RegionDepot::region_bytes;
     let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(region(floor) + (8 << 20)));
     let ballast =
         datafusion::execution::memory_pool::MemoryConsumer::new("ballast").register(&tight);

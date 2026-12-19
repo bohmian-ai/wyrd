@@ -73,8 +73,8 @@ use super::analytical_transport::{
     AnalyticalStageSigning, StageWireIdentity, read_context,
 };
 use super::dispatcher::{
-    BifrostPeerTls, DispatchCandidate, GraphLeaseRequest, OraclePeerTransportDirectory,
-    ParticipantGrant, PendingGraphActivation, ReservationRegistry,
+    DispatchCandidate, GraphLeaseRequest, OraclePeerTransportDirectory, ParticipantGrant,
+    PendingGraphActivation, ReservationRegistry,
 };
 use super::exec::TenantWarehouseReads;
 use super::participant_cut::OracleQueryAttemptCut;
@@ -84,6 +84,7 @@ use super::telemetry::{
     AnalyticalAttemptOutcome, AnalyticalStageOperation, record_stage_operation,
 };
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
+use crate::cluster::BifrostPeerTls;
 use crate::resources::OracleExecution;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{

@@ -1335,9 +1335,10 @@ fn front_coded_fingerprints_shares_lengths_and_emptiness() {
     use vortex::array::dtype::{DType, Nullability};
 
     use crate::oracle::vortex_scan::{
-        CachedFrontCodedFingerprintsEntry, VortexAttemptContext, oracle_vortex_session,
+        VortexAttemptContext, oracle_vortex_session,
         varbinview_from_front_coded_fingerprints_emptiness_for_test,
     };
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
     use crate::storage::file_cache::DictFingerprintTable;
 
     let mut ctx = oracle_vortex_session().create_execution_ctx();

@@ -20,7 +20,7 @@ use vortex::io::{CoalesceConfig, VortexReadAt};
 use vortex::layout::scan::scan_builder::ScanBuilder;
 use wyrd_spec::DataTenantId;
 
-use crate::oracle::telemetry::laned_vortex_runtime;
+use crate::resources::vortex_runtime::laned_vortex_runtime;
 use crate::vortex::{VortexSeal, bifrost_session, storage_schema};
 
 /// Ranged [`VortexReadAt`] adapter over an Iceberg [`FileRead`] handle.

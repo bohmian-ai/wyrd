@@ -1035,8 +1035,10 @@ fn fixture_attempt(public: u128, datafusion: u128) -> AnalyticalAttemptContext {
 /// lease test hands `lease_session` the same shape rather than letting the
 /// handle invent one.
 fn min_grant_lease_config() -> datafusion::prelude::SessionConfig {
-    crate::resources::OracleSessionShape::new(crate::scan_sizing::ORACLE_MIN_TARGET_PARTITIONS)
-        .session_config()
+    crate::resources::OracleSessionShape::new(
+        crate::resources::partitioning::ORACLE_MIN_TARGET_PARTITIONS,
+    )
+    .session_config()
 }
 
 /// Builds one authenticated Analytical context for a leasing fixture.

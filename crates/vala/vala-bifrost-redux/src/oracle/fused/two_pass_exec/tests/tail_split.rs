@@ -1096,7 +1096,7 @@ fn scatter_region_subdivision_and_tight_oom_cleanup() {
     assert_eq!(pool.reserved(), 0);
 
     let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let err = crate::oracle::memory::PooledInitializedU64::try_take(
+    let err = crate::resources::memory::PooledInitializedU64::try_take(
         RegionDepot::governing(&tight),
         4_096,
         "tight_t1",
@@ -1143,7 +1143,7 @@ fn recycled_t1_storage_stale_data_safety() {
     depot.put_initialized_u64_vec(stale_vec);
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
-    let mut storage = crate::oracle::memory::PooledInitializedU64::try_take(
+    let mut storage = crate::resources::memory::PooledInitializedU64::try_take(
         Arc::clone(&depot),
         t1_words,
         "stale_t1",

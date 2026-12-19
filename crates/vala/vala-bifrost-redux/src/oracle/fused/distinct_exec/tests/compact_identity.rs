@@ -1106,14 +1106,14 @@ async fn q11_pair_layouts_retire_reservations_on_merge_cancel() -> DataFusionRes
 /// fingerprint store it governs, and an attempt for building domain arrays.
 struct RunsFixture {
     resources: crate::resources::OracleMetadataResources,
-    store: crate::oracle::vortex_scan::FrontCodedFingerprintsStore,
+    store: crate::storage::dictionary::cache::FrontCodedFingerprintsStore,
     attempt: Arc<crate::oracle::vortex_scan::VortexAttemptContext>,
 }
 
 /// One complete dictionary domain: its fingerprint entry and the values
 /// array a scan hands the worker.
 struct RunDomain {
-    entry: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    entry: Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     values: vortex::array::ArrayRef,
 }
 
@@ -1150,7 +1150,7 @@ impl RunsFixture {
     fn new() -> Self {
         Self {
             resources: crate::resources::OracleResources::for_test().metadata(),
-            store: crate::oracle::vortex_scan::FrontCodedFingerprintsStore::new(),
+            store: crate::storage::dictionary::cache::FrontCodedFingerprintsStore::new(),
             attempt: crate::oracle::vortex_scan::VortexAttemptContext::new(),
         }
     }
@@ -1162,7 +1162,7 @@ impl RunsFixture {
     ///
     /// Panics if resident admission or the domain array is refused.
     fn domain_fps(&self, fps: Vec<[u64; 2]>, valid: &[bool], resident: bool) -> RunDomain {
-        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
         use crate::storage::file_cache::DictFingerprintTable;
         use vortex::array::IntoArray as _;
 
@@ -1209,7 +1209,7 @@ impl RunsFixture {
     ///
     /// Panics as [`Self::domain_fps`] does.
     fn domain(&self, strings: &[Option<&str>], resident: bool) -> RunDomain {
-        let keys = crate::oracle::engine::key::FingerprintKeys::process();
+        let keys = crate::storage::dictionary::key::FingerprintKeys::process();
         let fps = strings
             .iter()
             .map(|s| s.map_or([0, 0], |s| keys.fingerprint(s.as_bytes())))
@@ -1568,7 +1568,7 @@ async fn many_short_runs_count_once_across_spans_and_overflow() -> DataFusionRes
     use crate::oracle::fused::test_support::PeakTrackingPool;
 
     let fx = RunsFixture::new();
-    let keys = crate::oracle::engine::key::FingerprintKeys::process();
+    let keys = crate::storage::dictionary::key::FingerprintKeys::process();
     let domains: Vec<RunDomain> = (0..24_u64)
         .map(|d| {
             let ids = (d * 50..d * 50 + 120).map(|i| keys.fingerprint(format!("s-{i}").as_bytes()));
@@ -1795,7 +1795,7 @@ impl PersistedTextTable {
                 .2,
         );
         let dir = tempfile::tempdir()?;
-        let log = Arc::new(crate::oracle::vortex_scan::tests::ReadLog::default());
+        let log = Arc::new(crate::vortex::tests::ReadLog::default());
         let warehouse = crate::oracle::vortex_scan::tests::logged_warehouse(dir.path(), &log);
         let file = (path.to_owned(), bytes.len());
         warehouse

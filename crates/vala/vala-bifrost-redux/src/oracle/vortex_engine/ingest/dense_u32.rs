@@ -142,7 +142,7 @@ impl DenseU32Table {
         Self::try_init_with_grant(
             keys,
             aggs,
-            crate::oracle::memory::UNKNOWN_POOL_FALLBACK_GRANT_BYTES,
+            crate::resources::memory::UNKNOWN_POOL_FALLBACK_GRANT_BYTES,
         )
     }
 

@@ -23,10 +23,12 @@ use iceberg_compaction_core::file_selection::{FileSelector, PlanStrategy};
 use iceberg_compaction_core::managed::{SelectedFile, SelectionReport, SelectionStrategyKind};
 use wyrd_spec::DataTenantId;
 
+use crate::catalog::compaction::{
+    ForgeCompactionType, OVERSIZED_CEILING_PERCENT, ROW_GROUP_TARGET_DEFAULT,
+};
 use crate::catalog::layout::forge_data_location;
 use crate::forge::compact::ForgeConfig;
 use crate::forge::error::ForgeError;
-use crate::forge::settings::ForgeCompactionType;
 
 /// Per-partition file-count divisor for `iceberg-compaction-core` parallelism
 /// sizing under `BinPack` grouping.
@@ -62,38 +64,8 @@ const AUTO_MIN_DELETE_HEAVY_FILES: usize = 1;
 /// file to roll at every row group.
 const ROW_GROUP_TARGET_PROPERTY: &str = TableProperties::PROPERTY_PARQUET_ROW_GROUP_SIZE_BYTES;
 
-/// Default encoded row-group target when the table declares none.
-///
-/// The same soft 128 MiB target Scribe's staged writer uses, so a table's row
-/// groups keep one shape from staging through compaction.
-const ROW_GROUP_TARGET_DEFAULT: u64 =
-    crate::parquet::writer_properties::BIFROST_ROW_GROUP_TARGET_BYTES as u64;
-
 /// Iceberg property naming the target size of a newly written data file.
 const FILE_TARGET_PROPERTY: &str = TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES;
-
-/// Multiplier the managed core applies to derive its oversized ceiling.
-///
-/// Mirrored here only so this owner can refuse a target whose ceiling would
-/// overflow *before* the core is constructed, which is the difference between a
-/// refusal an operator can read and a failure deep inside planning.
-const OVERSIZED_CEILING_PERCENT: u64 = 180;
-
-/// Reports whether `bytes` is a file target a table may declare at registration.
-///
-/// Registration cannot see a worker's operator limits, so it checks only what
-/// holds under every deployment: the target is representable on this platform,
-/// its oversized ceiling does not overflow, and it is at least the default
-/// row-group target a newly registered table writes with. The small-file
-/// threshold is a share of the target, so it sits below any admitted target.
-/// [`ForgeTablePolicy::extract`] re-checks the full table and worker
-/// combination at planning.
-#[must_use]
-pub(crate) fn registrable_target_file_size_bytes(bytes: u64) -> bool {
-    bytes >= ROW_GROUP_TARGET_DEFAULT
-        && bytes.checked_mul(OVERSIZED_CEILING_PERCENT).is_some()
-        && usize::try_from(bytes).is_ok()
-}
 
 /// The complete, already-consistent terms one managed rewrite executes under.
 ///
@@ -620,6 +592,7 @@ mod tests {
     use SelectionStrategyKind::{UpstreamFilesWithDeletes, UpstreamSmallFiles};
 
     use super::*;
+    use crate::catalog::compaction::registrable_target_file_size_bytes;
 
     /// Builds table metadata carrying an explicit Forge geometry.
     ///

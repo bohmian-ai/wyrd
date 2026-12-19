@@ -50,9 +50,9 @@ use super::path::catalog_path_to_object_key;
 use super::scribe_promotion::{
     ForgePromotionCommit, ForgePromotionSettlement, PromotionPlanStatus, ScribePromotionPlan,
 };
-use super::settings::ForgeCompactionType;
 use super::{Forge, ForgeRoleReadiness};
 use crate::catalog::TenantTableBinding;
+use crate::catalog::compaction::ForgeCompactionType;
 use crate::catalog::layout::forge_data_root;
 
 /// Parameter discriminator every durable small-file rewrite task carries.

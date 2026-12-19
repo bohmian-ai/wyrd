@@ -45,9 +45,7 @@ use super::exec::{HotFileSource, HotObjects, hot_file_scan};
 use super::prepared_scalar_tests::PeakTrackingMemoryPool;
 use super::profile::QueryProfile;
 use super::vortex_engine::fuse_vortex_plans;
-use super::vortex_engine::german_str::{
-    BYTE_HASHER_SEED, GermanStr, HashedGermanStr, StrArena, StrStore,
-};
+use super::vortex_engine::german_str::{GermanStr, HashedGermanStr, StrArena, StrStore};
 use super::vortex_engine::key_layout::GroupKey;
 use super::vortex_scan::{
     bind_plan_attempt_context, oracle_vortex_session, vortex_source_with_options,
@@ -55,6 +53,7 @@ use super::vortex_scan::{
 use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{OracleResources, OracleSessionShape};
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
 

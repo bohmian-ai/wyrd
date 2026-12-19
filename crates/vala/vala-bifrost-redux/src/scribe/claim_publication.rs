@@ -25,7 +25,7 @@ use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::persistence::{
     ScribePublicationOutcome, ScribePublicationReconciler, ScribeStageMover,
 };
-use crate::scribe::stream_identity::StreamIdentity;
+use crate::stream_identity::StreamIdentity;
 
 /// Borrowed inputs for publishing one assembled claim.
 pub struct PublishClaimRequest<'a> {
@@ -684,7 +684,7 @@ fn validate_promotion_records(
                 detail: format!("publication row {} has no verified object", row.file_path),
             })?;
         row.promotion_record
-            .validate_object(&crate::scribe::promotion::ObservedHotObject {
+            .validate_object(&crate::vortex::promotion::ObservedHotObject {
                 object_key: object.identity.as_str(),
                 file_size: object.length,
                 file_checksum: &hex::encode(object.sha256),

@@ -21,7 +21,7 @@ use crate::oracle::engine::{
     record_null_seen, record_valid, set_record_null_seen, set_record_valid,
 };
 use crate::oracle::fused::memory::FusedReservation;
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 
 use super::super::output::{emit_acc_output_batch, visit_owned_output_records};
 use super::super::plan::{DistinctEngineLayout, GroupRiderTable, TextPart};
@@ -117,7 +117,8 @@ fn build_combined_group_entries<'a>(
     let max_entries = dist_count.saturating_add(gr_count);
     let mut tmp_res = FusedReservation::new("DistinctCombinedMergeTmp", pool);
     let dist_vec_bytes = dist_count.saturating_mul(std::mem::size_of::<&[u64]>());
-    let map_bytes = crate::oracle::engine::hashmap_backing_bytes::<(u64, u64), usize>(dist_count);
+    let map_bytes =
+        crate::resources::hashmap_bytes::hashmap_backing_bytes::<(u64, u64), usize>(dist_count);
     let entries_bytes = max_entries
         .saturating_mul(std::mem::size_of::<(Option<&[u64]>, Option<&[u64]>)>())
         .saturating_add(dist_count);

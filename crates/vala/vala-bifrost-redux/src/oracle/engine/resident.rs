@@ -23,7 +23,7 @@ use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::owner::PartitionInput;
 use crate::oracle::engine::t1::{OPENED_OVER, T1, T1State, T1View};
 use crate::oracle::engine::topk::{CANCEL_POLL_INTERVAL, CancelFlag, check_cancel};
-use crate::oracle::memory::{RegionDepot, TrackedReservation};
+use crate::resources::memory::{RegionDepot, TrackedReservation};
 
 /// Guarded `T1` backing storage that parks its buffer in the query pool's
 /// governed [`RegionDepot`] on drop.

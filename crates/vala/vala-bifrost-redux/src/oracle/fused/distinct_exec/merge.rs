@@ -24,7 +24,7 @@ use crate::oracle::engine::topk::{
     CANCEL_POLL_INTERVAL, CancelFlag, check_cancel, unpack_u32_pair,
 };
 use crate::oracle::fused::memory::{FusedReservation, abort_and_drain_join_set};
-use crate::oracle::memory::{RegionDepot, TrackedReservation};
+use crate::resources::memory::{RegionDepot, TrackedReservation};
 
 pub(super) mod entry_runs;
 mod final_emit;
@@ -37,11 +37,11 @@ use super::metrics::DistinctExecutionMetrics;
 use super::output::{emit_partial_output_batch, visit_owned_output_records};
 use super::plan::{DistinctEngineLayout, GroupRiderTable, TextPart};
 
-use crate::oracle::engine::key::{KeyHash, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
 use crate::oracle::engine::owner::{
     OwnerFold, PartitionEntry, PartitionInput, fill_threshold, fold_one_round_with_recovery,
     owner_share,
 };
+use crate::storage::dictionary::key::{KeyHash, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
 
 /// Maximum doubling retries when initial bounded region sizing underestimates
 /// distinct groups while memory-pool headroom remains available.
@@ -217,6 +217,23 @@ pub(crate) struct MergeProbeStats {
 #[cfg(not(any(test, feature = "test-support")))]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MergeProbeStats;
+
+impl MergeProbeStats {
+    /// Returns the telemetry of a merge that folded nothing.
+    const fn empty() -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        let stats = Self {
+            unique_pairs: 0,
+            groups_folded: 0,
+            winner_strings: 0,
+            max_worker_heap_len: 0,
+            max_final_heap_len: 0,
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let stats = Self;
+        stats
+    }
+}
 
 /// Extracts `(groups_folded, records_folded, emitted_len)` from an [`OwnedOutput`]
 /// header (`OwnerHeader`).
@@ -584,7 +601,8 @@ pub(crate) fn fold_two_round_with_retry(
                             .unwrap_or(u64::MAX),
                         #[cfg(test)]
                         round2_replayed_words: spill.replayed_words(),
-                        ..OwnerFoldStats::default()
+                        #[cfg(any(test, feature = "test-support"))]
+                        dense_r1_converted: false,
                     },
                 ));
             }
@@ -843,7 +861,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
             &cancel,
         )?;
         drop((text_parts, text_reservations));
-        return Ok((batch, out_res, MergeProbeStats::default()));
+        return Ok((batch, out_res, MergeProbeStats::empty()));
     }
 
     let shape = build_merge_shape(&layout, total_records, target_partitions, pbits);
@@ -876,7 +894,7 @@ pub(crate) async fn execute_engine_merge_with_stats(
             &cancel,
         )?;
         drop((text_parts, text_reservations));
-        return Ok((batch, out_res, MergeProbeStats::default()));
+        return Ok((batch, out_res, MergeProbeStats::empty()));
     }
 
     if layout.group_words == 0 && layout.spec.distincts.len() == 1 && layout.riders.is_empty() {
@@ -1918,7 +1936,7 @@ impl PartitionInput for ShardedBlockStores<'_> {
 /// [`Self::push`] before any flush reads it, and per-partition lengths start
 /// at zero for each batcher.
 ///
-/// [`RegionDepot`]: crate::oracle::memory::RegionDepot
+/// [`RegionDepot`]: crate::resources::memory::RegionDepot
 pub(super) struct ResplitPartBatcher {
     data: Vec<u64>,
     lens: Vec<u16>,

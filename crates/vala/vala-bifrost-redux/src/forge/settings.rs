@@ -16,9 +16,8 @@ use std::fmt::Display;
 use std::str::FromStr;
 use std::time::Duration;
 
-use wyrd_spec::vala::api::CompactionTypeWire;
-
 use super::error::ForgeError;
+use crate::catalog::compaction::{COMPACTION_TYPE_PROPERTY, ForgeCompactionType};
 
 /// Enables or disables leader-scheduled compaction for one table.
 ///
@@ -28,8 +27,6 @@ pub const ENABLE_COMPACTION_PROPERTY: &str = "wyrd.forge.enable-compaction";
 pub const COMPACTION_INTERVAL_PROPERTY: &str = "wyrd.forge.compaction-interval-sec";
 /// Pending Iceberg commit count that makes a table due before its interval.
 pub const TRIGGER_SNAPSHOT_COUNT_PROPERTY: &str = "wyrd.forge.compaction.trigger-snapshot-count";
-/// Physical compaction type a worker plans with.
-pub const COMPACTION_TYPE_PROPERTY: &str = "wyrd.forge.compaction.type";
 /// Enables leader-timer snapshot expiration for one table.
 pub const ENABLE_SNAPSHOT_EXPIRATION_PROPERTY: &str = "wyrd.forge.enable-snapshot-expiration";
 /// Enables leader-timer data-manifest rewriting for one table.
@@ -47,78 +44,6 @@ pub fn is_copy_on_write(properties: &HashMap<String, String>) -> bool {
     properties
         .get(DELETE_MODE_PROPERTY)
         .is_some_and(|mode| mode == "copy-on-write")
-}
-
-/// Physical selection a worker applies to one dispatched compaction task.
-///
-/// The four values are `RisingWave`'s `CompactionType`. `RisingWave` defaults
-/// to `Full`; Forge defaults to `SmallFiles`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ForgeCompactionType {
-    /// Choose a delete-heavy or small-file plan from table-wide thresholds.
-    Auto,
-    /// Rewrite every live data file.
-    Full,
-    /// Rewrite only data files below the small-file threshold, in groups of at
-    /// least two files per partition.
-    #[default]
-    SmallFiles,
-    /// Rewrite only data files with associated delete files.
-    FilesWithDelete,
-}
-
-impl ForgeCompactionType {
-    /// Returns the property and wire spelling of this type.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Full => "full",
-            Self::SmallFiles => "small-files",
-            Self::FilesWithDelete => "files-with-delete",
-        }
-    }
-
-    /// Parses the property and wire spelling of a type.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ForgeError::InvalidConfig`] for an unknown spelling.
-    pub fn parse(raw: &str) -> Result<Self, ForgeError> {
-        match raw {
-            "auto" => Ok(Self::Auto),
-            "full" => Ok(Self::Full),
-            "small-files" => Ok(Self::SmallFiles),
-            "files-with-delete" => Ok(Self::FilesWithDelete),
-            other => Err(ForgeError::InvalidConfig {
-                detail: format!("unknown Forge compaction type {other:?}"),
-            }),
-        }
-    }
-}
-
-impl From<CompactionTypeWire> for ForgeCompactionType {
-    /// Maps a registration's wire type onto the type a worker plans with.
-    fn from(wire: CompactionTypeWire) -> Self {
-        match wire {
-            CompactionTypeWire::Auto => Self::Auto,
-            CompactionTypeWire::Full => Self::Full,
-            CompactionTypeWire::SmallFiles => Self::SmallFiles,
-            CompactionTypeWire::FilesWithDelete => Self::FilesWithDelete,
-        }
-    }
-}
-
-impl From<ForgeCompactionType> for CompactionTypeWire {
-    /// Maps a stored type back onto the wire spelling a description reports.
-    fn from(kind: ForgeCompactionType) -> Self {
-        match kind {
-            ForgeCompactionType::Auto => Self::Auto,
-            ForgeCompactionType::Full => Self::Full,
-            ForgeCompactionType::SmallFiles => Self::SmallFiles,
-            ForgeCompactionType::FilesWithDelete => Self::FilesWithDelete,
-        }
-    }
 }
 
 /// The scheduling and maintenance settings one table declares.
@@ -189,11 +114,14 @@ impl ForgeTableSettings {
             compaction_type: if is_copy_on_write(properties) {
                 ForgeCompactionType::Full
             } else {
-                properties
-                    .get(COMPACTION_TYPE_PROPERTY)
-                    .map_or(Ok(defaults.compaction_type), |raw| {
-                        ForgeCompactionType::parse(raw)
-                    })?
+                properties.get(COMPACTION_TYPE_PROPERTY).map_or(
+                    Ok(defaults.compaction_type),
+                    |raw| {
+                        ForgeCompactionType::parse(raw).map_err(|error| ForgeError::InvalidConfig {
+                            detail: error.to_string(),
+                        })
+                    },
+                )?
             },
             snapshot_expiration_enabled: parse_or(
                 properties,

@@ -30,9 +30,7 @@ use super::{
     light_way_rows_per_code_on, snap_cost_ratio,
 };
 use crate::oracle::engine::block_store::BlockStore;
-use crate::oracle::engine::key::{
-    CodeRepresentative, FingerprintKeys, KeyHash, fp128_bytes, write_str_image,
-};
+use crate::oracle::engine::key::{CodeRepresentative, write_str_image};
 use crate::oracle::engine::owner::{OwnerFold, PartitionInput as _};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm};
 use crate::oracle::engine::t1::{MachineFacts, T1, T1BypassPolicy, T1Plan};
@@ -45,13 +43,14 @@ use crate::oracle::fused::grouped_exec::{
 use crate::oracle::fused::planner::fuse_vortex_plans;
 use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::oracle::fused::test_support::count_thread_allocations;
-use crate::oracle::memory::TrackedReservation;
 use crate::oracle::vortex_scan::prepared_lanes::dict::{PreparedDictBinding, PreparedDictOptions};
 use crate::oracle::vortex_scan::{
-    CachedFrontCodedFingerprintsEntry, FrontCodedDictCache, VortexAttemptContext,
-    extract_front_coded_fingerprints, oracle_vortex_session,
-    with_session_front_coded_cache_for_test,
+    FrontCodedDictCache, VortexAttemptContext, extract_front_coded_fingerprints,
+    oracle_vortex_session, with_session_front_coded_cache_for_test,
 };
+use crate::resources::memory::TrackedReservation;
+use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
+use crate::storage::dictionary::key::{FingerprintKeys, KeyHash, fp128_bytes};
 use vortex::array::VortexSessionExecute as _;
 
 /// Builds a single-key nullable `(Count, MinCode)` descriptor and plan.
@@ -653,10 +652,10 @@ fn run_measured_fl_conversion(
 #[test]
 fn conversion_does_no_decode_scratch_or_allocation() {
     let (binding, entry, _fc_pool, _fc_cache) = build_prod_fp_binding_and_entry();
-    let mut ctrl_scratch = entry.resolution_scratch();
+    let mut ctrl_scratch = crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(&entry);
     entry.reset_resolve_block_calls();
-    entry
-        .with_resolved_entry_bytes(0, &mut ctrl_scratch, |b| {
+    ctrl_scratch
+        .with_entry(&entry, 0, |b| {
             assert_eq!(b, Some(b"fl-val-000".as_slice()));
         })
         .expect("decode positive control");

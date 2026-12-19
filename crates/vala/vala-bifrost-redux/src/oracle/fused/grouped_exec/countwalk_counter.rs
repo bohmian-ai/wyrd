@@ -155,7 +155,7 @@ impl LocalCodeCounter {
     /// Returns [`DataFusionError::ResourcesExhausted`] when `derived_res` or the allocator refuses.
     fn reserve_sparse_codes(&mut self, target_codes: usize, live_bytes: usize, derived_res: &mut FusedReservation) -> DataFusionResult<()> {
         let peak = self.counter_backing_bytes().saturating_add(
-            crate::oracle::engine::hashmap_backing_bytes::<u32, u64>(target_codes.max(self.sparse_counts.capacity())),
+            crate::resources::hashmap_bytes::hashmap_backing_bytes::<u32, u64>(target_codes.max(self.sparse_counts.capacity())),
         );
         derived_res.try_grow_to(peak.saturating_add(live_bytes))?;
         self.sparse_counts
@@ -261,14 +261,13 @@ mod tests {
         run_countwalk_merge_worker,
     };
     use super::{COUNTWALK_DENSE_MAX_CODES, COUNTWALK_SPARSE_FLUSH_CODES, FusedReservation, LocalCodeCounter, PERCODE_CODE_DOMAIN};
-    use crate::oracle::engine::countwalk::DerivedLengthMetric;
+    use crate::storage::dictionary::derive::DerivedLengthMetric;
     use crate::oracle::fused::dictionary::countwalk::LengthMetric;
-    use crate::oracle::vortex_scan::derived_dict_tests::{hold_build, is_published, one_build_bytes, refused, resident};
+    use crate::oracle::vortex_scan::derived_dict::one_build_bytes;
+    use crate::storage::dictionary::cache::derived_dict_tests::{hold_build, is_published, refused, resident};
     use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
-    use crate::oracle::vortex_scan::{
-        CachedFrontCodedFingerprintsEntry, DerivedDictSpec, FrontCodedFingerprintsStore, VortexAttemptContext,
-        varbinview_from_front_coded_fingerprints_emptiness_for_test,
-    };
+    use crate::storage::dictionary::cache::{CachedFrontCodedFingerprintsEntry, DerivedDictSpec, FrontCodedFingerprintsStore};
+    use crate::oracle::vortex_scan::{VortexAttemptContext, varbinview_from_front_coded_fingerprints_emptiness_for_test};
     use crate::resources::{OracleMetadataResources, OracleResources};
 
     /// Reference group row: `(avg length, count, MIN(source))`.
@@ -317,7 +316,7 @@ mod tests {
         let having = floor.map(|min_count| DictHavingCountFloor { count_agg_idx: 1, min_count });
         let mut lay = EngineCountWalkLayout::try_new(&spec, having, CancellationToken::new()).expect("lay");
         if native_host {
-            lay.native_prefix_pattern = Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern { strip_www: true });
+            lay.native_prefix_pattern = Some(crate::storage::dictionary::derive::PrefixDelimPattern { strip_www: true });
         }
         let cw_words = crate::oracle::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
         let count = datafusion::physical_plan::metrics::Count::new;

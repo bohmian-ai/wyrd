@@ -124,7 +124,7 @@ pub(super) struct MemtableSource {
     /// bounds instead of re-walking the batches.
     merged: Merged,
     /// The sizing that deals batches over partitions by their recorded column bytes.
-    partitioning: crate::scan_sizing::OraclePartitioning,
+    partitioning: crate::resources::partitioning::OraclePartitioning,
     /// Accounting owners of the batches' Arrow buffers: the captured
     /// generations' charges and the query's reservation of what the read
     /// allocated for it.
@@ -155,7 +155,7 @@ impl MemtableSource {
     pub(super) fn try_new(
         batches: Vec<(MemtableRows, Arc<Statistics>)>,
         charges: Arc<crate::scribe::memtable::LiveReadOwners>,
-        partitioning: crate::scan_sizing::OraclePartitioning,
+        partitioning: crate::resources::partitioning::OraclePartitioning,
         cap: usize,
         schema: SchemaRef,
     ) -> DataFusionResult<Self> {
@@ -194,7 +194,7 @@ impl MemtableSource {
     ///
     /// Batches `predicate` excludes are dropped and the kept ones re-dealt
     /// round-robin over
-    /// [`crate::scan_sizing::OraclePartitioning::scan_partitions`] of their
+    /// [`crate::resources::partitioning::OraclePartitioning::scan_partitions`] of their
     /// recorded column bytes, never more than this source had, so a point
     /// lookup that keeps one batch runs as one partition rather than one per
     /// core. A predicate that does not plan as a pruning predicate, or a
@@ -659,7 +659,7 @@ mod tests {
     fn evaluated_source(
         batches: Vec<(RecordBatch, Arc<Statistics>)>,
         charges: Arc<crate::scribe::memtable::LiveReadOwners>,
-        partitioning: crate::scan_sizing::OraclePartitioning,
+        partitioning: crate::resources::partitioning::OraclePartitioning,
         cap: usize,
         schema: arrow::datatypes::SchemaRef,
     ) -> datafusion::error::Result<MemtableSource> {
@@ -729,9 +729,9 @@ mod tests {
                 bounded(&[20, 21, 22]),
             ],
             Arc::default(),
-            crate::scan_sizing::OraclePartitioning::new(
+            crate::resources::partitioning::OraclePartitioning::new(
                 2,
-                crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             ),
             2,
             Arc::clone(&schema),
@@ -795,9 +795,9 @@ mod tests {
                 (with_null, Arc::new(null_bounds)),
             ],
             Arc::default(),
-            crate::scan_sizing::OraclePartitioning::new(
+            crate::resources::partitioning::OraclePartitioning::new(
                 1,
-                crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             ),
             1,
             Arc::clone(&schema),
@@ -942,9 +942,9 @@ mod tests {
         let source = evaluated_source(
             batches,
             Arc::default(),
-            crate::scan_sizing::OraclePartitioning::new(
+            crate::resources::partitioning::OraclePartitioning::new(
                 1,
-                crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             ),
             1,
             Arc::clone(&schema),
@@ -1002,9 +1002,9 @@ mod tests {
     /// Panics when the source cannot be built or a merged statistic differs.
     #[test]
     fn statistics_merge_recorded_bounds() {
-        let partitioning = crate::scan_sizing::OraclePartitioning::new(
+        let partitioning = crate::resources::partitioning::OraclePartitioning::new(
             2,
-            crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+            crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
         );
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let (first_batch, mut recorded) = bounded(&[4, 9]);
@@ -1071,9 +1071,9 @@ mod tests {
             let mut source = evaluated_source(
                 vec![bounded(&[1, 2]), bounded(&[3]), bounded(&[4, 5])],
                 Arc::default(),
-                crate::scan_sizing::OraclePartitioning::new(
+                crate::resources::partitioning::OraclePartitioning::new(
                     1,
-                    crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                    crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
                 ),
                 1,
                 Arc::clone(&schema),
@@ -1142,9 +1142,9 @@ mod tests {
                 bounded(&[3, 4]),
             ],
             Arc::clone(&charges),
-            crate::scan_sizing::OraclePartitioning::new(
+            crate::resources::partitioning::OraclePartitioning::new(
                 1,
-                crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             ),
             1,
             Arc::clone(&schema),

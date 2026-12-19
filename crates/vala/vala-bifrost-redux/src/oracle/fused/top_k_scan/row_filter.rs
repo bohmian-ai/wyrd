@@ -193,7 +193,7 @@ impl<'a> LiteralMatch<'a> {
         ctx: &mut ExecutionCtx,
         reservation: &mut MemoryReservation,
     ) -> DataFusionResult<vortex::array::arrays::PrimitiveArray> {
-        use crate::oracle::vortex_engine::german_str::varbinview_bytes_at;
+        use crate::storage::dictionary::onpair::varbinview_bytes_at;
         use num_traits::ToPrimitive;
         use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
         use vortex::array::arrays::{Primitive, PrimitiveArray, VarBin, VarBinView};

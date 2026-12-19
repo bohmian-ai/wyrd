@@ -1518,7 +1518,7 @@ fn run_owner_merges(
 /// settlement diverge.
 #[tokio::test]
 async fn owner_top_k_renders_bounded_survivors_once_before_global_offset() {
-    use super::super::german_str::DictLifecycleScope;
+    use crate::storage::dictionary::diagnostics::DictLifecycleScope;
 
     let schema = owner_winner_schema();
     let sort = TopKSortCol {

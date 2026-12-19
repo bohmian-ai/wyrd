@@ -5,12 +5,12 @@ use uuid::Uuid;
 use vala_sql::OperatorPool;
 use vala_sql::SqlError;
 
-use crate::scribe::stream_identity::StreamIdentity;
+use crate::stream_identity::StreamIdentity;
 use wyrd_spec::DataTenantId;
 
 use crate::catalog::TenantTableBinding;
 use crate::contracts::ScribeError;
-use crate::scribe::promotion::{PublishedHotFileIdentity, ScribePublishedHotFileV1};
+use crate::vortex::promotion::{PublishedHotFileIdentity, ScribePublishedHotFileV1};
 
 /// The unique replay key on `vala.file_list`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

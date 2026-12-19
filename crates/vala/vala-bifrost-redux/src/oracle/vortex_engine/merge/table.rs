@@ -14,7 +14,7 @@ use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 #[cfg(test)]
 use num_traits::ToPrimitive as _;
 
-use crate::oracle::memory::{
+use crate::resources::memory::{
     estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, vec_growth_bytes_for,
 };
 
@@ -1215,7 +1215,7 @@ mod tests {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     use super::*;
-    use crate::oracle::vortex_engine::german_str::BYTE_HASHER_SEED;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
     /// Verifies [`MergeTable::try_with_capacity`] rejects oversized initial
     /// capacity under a tight [`GreedyMemoryPool`] BEFORE allocating, and
@@ -1342,7 +1342,7 @@ mod tests {
         const ZERO: Self = Self(0);
 
         fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
-            crate::oracle::vortex_engine::german_str::mix_u64(self.0)
+            crate::storage::dictionary::hash::mix_u64(self.0)
         }
 
         fn try_eq_key(

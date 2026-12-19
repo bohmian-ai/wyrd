@@ -1044,7 +1044,7 @@ mod tests {
         bytes.extend_from_slice(&[0xa0, 0x06, 0x01]);
         let expected = ExportLogsServiceRequest::decode(bytes.as_slice()).expect("prost fixture");
         let (plan, _) =
-            preflight_logs_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+            preflight_logs_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
                 .expect("logs preflight");
         let decoded = decode_logs_protobuf(&bytes).expect("fixed logs decode");
         assert_eq!(decoded, expected);
@@ -1109,7 +1109,7 @@ mod tests {
 
         let expected = ExportLogsServiceRequest::decode(request.as_slice()).expect("prost fixture");
         let (plan, _) =
-            preflight_logs_protobuf(&request, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+            preflight_logs_protobuf(&request, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
                 .expect("logs preflight");
         let decoded = decode_logs_protobuf(&request).expect("fixed logs decode");
         assert_eq!(decoded, expected);
@@ -1139,7 +1139,7 @@ mod tests {
             };
             let result = preflight_logs_protobuf(
                 &request.encode_to_vec(),
-                vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
+                vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,
             );
             assert_eq!(result.is_ok(), accepted, "depth {depth}");
         }
@@ -1156,8 +1156,7 @@ mod tests {
             push_varint(&mut bytes, u64::from(tag) << 3 | 4);
         }
         assert!(
-            preflight_logs_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,)
-                .is_err()
+            preflight_logs_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,).is_err()
         );
     }
 
@@ -1313,7 +1312,7 @@ mod tests {
             let generated = decode_logs_protobuf(&bytes).expect("fixture decodes");
             let generated_input = LogInput::from_generated(&generated.resource_logs);
             let (plan, counts) =
-                preflight_logs_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+                preflight_logs_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
                     .expect("fixture preflights");
             let borrowed = decode_log_input(&bytes, counts).expect("fixture borrows");
             assert!(

@@ -27,18 +27,18 @@ fn exact_stats_fixture(
 ) -> (
     tempfile::TempDir,
     Arc<BifrostIcebergStorage>,
-    Arc<super::super::vortex_scan::tests::ReadLog>,
+    Arc<crate::vortex::tests::ReadLog>,
     Arc<crate::catalog::CachedPinnedSnapshot>,
 ) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root_url = format!("file://{}", dir.path().display());
-    let log = Arc::new(super::super::vortex_scan::tests::ReadLog::default());
+    let log = Arc::new(crate::vortex::tests::ReadLog::default());
     let log_for_store = Arc::clone(&log);
     let storage = crate::storage::BifrostStorage::for_test(dir.path(), with_metadata_cache);
     let storage = Arc::into_inner(storage)
         .expect("unique test storage")
         .with_objects_for_test(|inner| {
-            Arc::new(super::super::vortex_scan::tests::LoggedStore {
+            Arc::new(crate::vortex::tests::LoggedStore {
                 inner,
                 log: log_for_store,
             })
@@ -1107,7 +1107,7 @@ async fn range_cache_admission_uses_per_scan_compressed_bytes_regardless_of_orde
 /// admission decision differs.
 fn assert_memo_miss_projected_admission_cases(
     kept: &[HotFileSource],
-    footers: &[Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>],
+    footers: &[Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>],
     write_schema: &SchemaRef,
 ) {
     let total_on_disk: u64 = kept

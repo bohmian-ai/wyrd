@@ -1,4 +1,4 @@
-use crate::oracle::vortex_scan::{DerivedCodeCacheEntry, InlineStrPredFast};
+use crate::storage::dictionary::cache::{DerivedCodeCacheEntry, InlineStrPredFast};
 
 /// Arena-backed folded bucket slot stored inline inside [`CountWalkChunkScratch`].
 #[derive(Clone, Copy)]
@@ -147,7 +147,7 @@ impl CountWalkBucketTable {
             0
         };
         let map = if map_cap > self.fp_map.capacity() {
-            crate::oracle::engine::hashmap_backing_bytes::<Fp128Key, u32>(map_cap)
+            crate::resources::hashmap_bytes::hashmap_backing_bytes::<Fp128Key, u32>(map_cap)
         } else {
             0
         };
@@ -370,7 +370,7 @@ impl CarriedDerivedAggregate {
 struct BorrowedDerivedCtx<'a> {
     dict_slice: &'a DictValuesSlice,
     fc_scratch: &'a mut Option<crate::oracle::vortex_scan::FrontCodedResolveScratch>,
-    pattern: Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern>,
+    pattern: Option<crate::storage::dictionary::derive::PrefixDelimPattern>,
     check_tail_newline: bool,
 }
 
@@ -385,12 +385,12 @@ fn needs_orig_extrema((lay, is_sorted, has_derived): (&EngineCountWalkLayout, bo
 #[inline]
 fn extract_borrowed_derived(
     orig: &[u8],
-    pattern: Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern>,
+    pattern: Option<crate::storage::dictionary::derive::PrefixDelimPattern>,
     check_tail_newline: bool,
 ) -> &[u8] {
     match pattern {
         Some(p) => {
-            crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes(
+            crate::storage::dictionary::derive::extract_prefix_delim_bytes(
                 orig,
                 p,
                 check_tail_newline,
@@ -1062,7 +1062,7 @@ fn fold_derived_bucket(
     orig: &[u8],
     derived_bytes: &[u8],
 ) -> DataFusionResult<()> {
-    use crate::oracle::engine::key::fp128_bytes;
+    use crate::storage::dictionary::key::fp128_bytes;
 
     fold_derived_aggregate_with_fp(
         table,
@@ -1622,7 +1622,7 @@ impl PreparedDictCodes {
 /// Returns the grown table bytes one more entry needs in a full `map`, `None` while it
 /// has spare capacity.
 fn map_slot_growth<K, V, S>(map: &HashMap<K, V, S>) -> Option<usize> {
-    (map.len() >= map.capacity()).then(|| crate::oracle::engine::hashmap_backing_bytes::<K, V>(map.capacity().saturating_add(1)))
+    (map.len() >= map.capacity()).then(|| crate::resources::hashmap_bytes::hashmap_backing_bytes::<K, V>(map.capacity().saturating_add(1)))
 }
 
 /// Admits one more entry into `map`, growing a full map only after `budget` admits the
@@ -1722,9 +1722,9 @@ fn evict_inactive_dicts(
 
 /// Returns the physical hashbrown backing bytes of `map` (entries, per-bucket control
 /// bytes, and the 16 trailing control bytes) via the shared
-/// [`crate::oracle::engine::hashmap_backing_bytes`].
+/// [`crate::resources::hashmap_bytes::hashmap_backing_bytes`].
 pub(super) fn hash_map_cap_bytes<K, V, S>(map: &HashMap<K, V, S>) -> usize {
-    crate::oracle::engine::hashmap_backing_bytes::<K, V>(map.capacity())
+    crate::resources::hashmap_bytes::hashmap_backing_bytes::<K, V>(map.capacity())
 }
 
 /// Active dictionary cache handle hoisted once per chunk to eliminate
@@ -1756,7 +1756,7 @@ struct DerivedDictCodeCache {
     /// Governed cross-query table of the drain in progress, held by the worker
     /// only while that drain runs; when present, borrowed walks fold from it
     /// instead of `active`.
-    governed: Option<Arc<crate::oracle::vortex_scan::DerivedDictTable>>,
+    governed: Option<Arc<crate::storage::dictionary::cache::DerivedDictTable>>,
 }
 
 impl DerivedDictCodeCache {
@@ -2013,16 +2013,16 @@ impl BorrowedCodeWalk<'_> {
     /// Returns [`DataFusionError::Execution`] on invalid UTF-8 for `char_length`, propagates
     /// dictionary decode errors, or [`DataFusionError::ResourcesExhausted`] on refused admission.
     fn fold_unprepared(&mut self, mut cache: Option<&mut ActiveDictCacheHandle<'_>>, code: u32, count: u64) -> DataFusionResult<()> {
-        use crate::oracle::engine::key::fp128_bytes;
+        use crate::storage::dictionary::key::fp128_bytes;
         use crate::oracle::vortex_engine::dict_eval::compact::matches_prev_prefix;
-        use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
+        use crate::storage::dictionary::derive::extract_prefix_delim_bytes;
 
         #[cfg(test)]
         FOLD_UNPREPARED_CALLS.fetch_add(1, Ordering::Relaxed);
         let opt_orig = resolve_dict_code_opt_bytes_opt(self.dict_slice, code, self.miss_buf, self.fc_scratch, Some(&mut *self.derived_res))?;
         let lay = self.shape.0;
         let pred_pass = match (self.fast_pred, self.pred) {
-            (Some(fast), _) => fast.eval(opt_orig),
+            (Some(fast), _) => crate::oracle::vortex_scan::derived_dict::inline_str_pred_admits(fast, opt_orig),
             (None, Some(p)) => eval_inline_str_pred_value(p, self.col_name, opt_orig).unwrap_or(false),
             (None, None) => true,
         };
@@ -2194,8 +2194,8 @@ fn with_dict_code_opt_bytes<R>(
     f: impl FnOnce(Option<&[u8]>) -> DataFusionResult<R>,
 ) -> DataFusionResult<R> {
     if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-        let sc = fc_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-        return fp_entry.with_resolved_entry_bytes(code, sc, f)?;
+        let sc = fc_scratch.get_or_insert_with(|| crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(fp_entry));
+        return sc.with_entry(fp_entry, code, f)?;
     }
     f(dict_slice.get_opt_bytes(code)?)
 }
@@ -2225,9 +2225,9 @@ fn resolve_dict_code_opt_bytes_opt<'a>(
     res: Option<&mut FusedReservation>,
 ) -> DataFusionResult<Option<&'a [u8]>> {
     if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-        let sc = fc_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
+        let sc = fc_scratch.get_or_insert_with(|| crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(fp_entry));
         let has_val =
-            fp_entry.with_resolved_entry_bytes(code, sc, |opt| -> DataFusionResult<bool> {
+            sc.with_entry(fp_entry, code, |opt| -> DataFusionResult<bool> {
                 let Some(bytes) = opt else {
                     return Ok(false);
                 };

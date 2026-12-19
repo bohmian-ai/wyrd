@@ -71,7 +71,7 @@ fn reset_fps(n: u64) -> Vec<[u64; 2]> {
 
 /// Returns the route bucket of `fp` at `bits` partition bits.
 fn reset_route(fp: [u64; 2], bits: u8) -> u32 {
-    crate::oracle::engine::key::KeyHash::of(&fp).partition(u32::from(bits))
+    crate::storage::dictionary::key::KeyHash::of(&fp).partition(u32::from(bits))
 }
 
 /// Maps a missing runs result to an internal error.
@@ -184,7 +184,7 @@ async fn reset_1d_filtered_mixed_int32() -> datafusion::error::Result<()> {
 /// the run length differs, or more than one build is elected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reset_1d_fingerprint_single_builder() -> datafusion::error::Result<()> {
-    use crate::oracle::vortex_scan::runs_harness::RunsHarness;
+    use crate::storage::dictionary::cache::runs_harness::RunsHarness;
 
     let harness = Arc::new(RunsHarness::new(&reset_fps(20_000))?);
     let start = Arc::new(tokio::sync::Barrier::new(8));
@@ -228,7 +228,7 @@ async fn reset_1d_fingerprint_single_builder() -> datafusion::error::Result<()> 
 /// or the retry's run or census differs.
 #[tokio::test]
 async fn reset_1d_fingerprint_cancel_retry() -> datafusion::error::Result<()> {
-    use crate::oracle::vortex_scan::runs_harness::RunsHarness;
+    use crate::storage::dictionary::cache::runs_harness::RunsHarness;
 
     let harness = RunsHarness::new(&reset_fps(9_000))?;
     let before = harness.used();
@@ -267,12 +267,12 @@ fn reset_counted_build(
     validity: Option<Vec<bool>>,
     resources: &crate::resources::OracleMetadataResources,
 ) -> datafusion::error::Result<(
-    Option<crate::oracle::vortex_scan::FingerprintRuns>,
+    Option<crate::storage::dictionary::cache::FingerprintRuns>,
     usize,
     usize,
 )> {
     let (mut charges, mut visits) = (0, 0);
-    let runs = crate::oracle::vortex_scan::runs_harness::build_runs_visiting(
+    let runs = crate::storage::dictionary::cache::runs_harness::build_runs_visiting(
         fps,
         validity,
         &tokio_util::sync::CancellationToken::new(),
@@ -362,7 +362,8 @@ fn reset_1d_two_traversals() -> datafusion::error::Result<()> {
 #[test]
 fn reset_1d_physical_logical_bytes() -> datafusion::error::Result<()> {
     use super::merge::entry_runs::EntryRunSet;
-    use crate::oracle::vortex_scan::{FingerprintRuns, runs_harness::build_runs};
+    use crate::storage::dictionary::cache::FingerprintRuns;
+    use crate::storage::dictionary::cache::runs_harness::build_runs;
 
     let resources = crate::resources::OracleResources::for_test().metadata();
     let (live, before) = (
@@ -422,7 +423,7 @@ fn reset_1d_physical_logical_bytes() -> datafusion::error::Result<()> {
 /// receive different runs, or more than one successor is elected.
 #[tokio::test]
 async fn reset_1d_leader_drop_retry() -> datafusion::error::Result<()> {
-    use crate::oracle::vortex_scan::runs_harness::RunsHarness;
+    use crate::storage::dictionary::cache::runs_harness::RunsHarness;
 
     let harness = RunsHarness::new(&reset_fps(5_000))?;
     let live = tokio_util::sync::CancellationToken::new();
@@ -454,7 +455,7 @@ async fn reset_1d_leader_drop_retry() -> datafusion::error::Result<()> {
 /// the leader and remaining waiter receive different runs.
 #[tokio::test]
 async fn reset_1d_waiter_cancel() -> datafusion::error::Result<()> {
-    use crate::oracle::vortex_scan::runs_harness::RunsHarness;
+    use crate::storage::dictionary::cache::runs_harness::RunsHarness;
 
     let harness = RunsHarness::new(&reset_fps(5_000))?;
     let (live, quit) = (
@@ -491,7 +492,7 @@ async fn reset_1d_waiter_cancel() -> datafusion::error::Result<()> {
 /// retry's run or census differs.
 #[tokio::test]
 async fn reset_1d_refusal_retry() -> datafusion::error::Result<()> {
-    use crate::oracle::vortex_scan::runs_harness::RunsHarness;
+    use crate::storage::dictionary::cache::runs_harness::RunsHarness;
 
     let harness = RunsHarness::new(&reset_fps(6_000))?;
     let live = tokio_util::sync::CancellationToken::new();
@@ -524,7 +525,7 @@ async fn reset_1d_refusal_retry() -> datafusion::error::Result<()> {
 /// leader's fencing differs.
 #[tokio::test]
 async fn reset_1d_generation_lru() -> datafusion::error::Result<()> {
-    use crate::oracle::vortex_scan::runs_harness::RunsHarness;
+    use crate::storage::dictionary::cache::runs_harness::RunsHarness;
 
     let live = tokio_util::sync::CancellationToken::new();
     let mut harness = RunsHarness::new(&reset_fps(4_000))?;
@@ -575,7 +576,7 @@ async fn reset_1d_generation_lru() -> datafusion::error::Result<()> {
 /// out-of-range partition is served.
 #[test]
 fn reset_1d_bucket_width_parity() -> datafusion::error::Result<()> {
-    use crate::oracle::vortex_scan::runs_harness::build_runs;
+    use crate::storage::dictionary::cache::runs_harness::build_runs;
 
     let resources = crate::resources::OracleResources::for_test().metadata();
     let live = tokio_util::sync::CancellationToken::new();

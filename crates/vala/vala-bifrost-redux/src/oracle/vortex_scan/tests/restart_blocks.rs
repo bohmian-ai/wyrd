@@ -556,7 +556,7 @@ fn fold_multi_dict_store(
     use crate::oracle::engine::region::{
         GroupKeyKind, OwnerPlan, OwnerRegion, RUN_OFF, ResultForm,
     };
-    use crate::oracle::memory::TrackedReservation;
+    use crate::resources::memory::TrackedReservation;
 
     let count_off = desc.slots[0].offset;
     let rep_off = desc.slots[1].offset;
@@ -625,7 +625,7 @@ fn verify_multi_dict_top_k_ties(
     };
     use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
     use crate::oracle::engine::{RecordDesc, SlotKind};
-    use crate::oracle::memory::TrackedReservation;
+    use crate::resources::memory::TrackedReservation;
 
     let (expected_counts, codes_a, codes_b) =
         build_multi_dict_tie_counts(dict_a_owned, dict_b_owned);
@@ -927,137 +927,6 @@ fn verify_restart_scratch_refusal_and_shrink(
     assert_eq!(ok_pool.reserved(), 0);
 }
 
-/// Builds a synthetic single-entry [`DecodedRestartBlock`] of `payload_len`
-/// bytes for focused [`RestartBlockMemo`] accounting tests.
-///
-/// # Panics
-///
-/// Panics if `payload_len` overflows `u32`.
-fn make_test_restart_block(payload_len: usize) -> Arc<DecodedRestartBlock> {
-    let bytes = vec![b'x'; payload_len].into_boxed_slice();
-    let offsets = vec![0_u32, u32::try_from(payload_len).expect("len fits u32")].into_boxed_slice();
-    let block_bytes = DecodedRestartBlock::block_bytes_for(payload_len, 1);
-    Arc::new(DecodedRestartBlock {
-        bytes,
-        offsets,
-        valid_mask: 1,
-        block_bytes,
-    })
-}
-
-/// Exercises FIFO eviction and concurrent duplicate-commit accounting on `memo`.
-///
-/// # Panics
-///
-/// Panics if FIFO eviction order, pending counts, or pool charges mismatch.
-fn verify_restart_block_memo_fifo_and_duplicates(
-    memo: &std::sync::Mutex<RestartBlockMemo>,
-    memo_pool: &RecordingMemoryPool,
-    total_inserts: u32,
-) {
-    use datafusion::execution::memory_pool::MemoryPool;
-
-    for idx in 0..total_inserts {
-        let blk = make_test_restart_block(64);
-        let guard = PendingRestartBlockGuard::try_reserve(memo, idx, blk.block_bytes)
-            .expect("reserve memo slot");
-        guard.commit(idx, blk);
-    }
-    {
-        let m = memo.lock().expect("memo lock");
-        assert_eq!(m.blocks.len(), MAX_MEMOIZED_RESTART_BLOCKS);
-        assert_eq!(m.pending_slots, 0);
-        assert_eq!(m.pending_bytes, 0);
-        assert!(m.get(0).is_none() && m.get(3).is_none());
-        assert!(m.get(4).is_some() && m.get(total_inserts - 1).is_some());
-        assert!(m.collection_bytes() > 0);
-        assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
-    }
-
-    let dup_idx = total_inserts + 10;
-    let blk_first = make_test_restart_block(128);
-    let blk_second = make_test_restart_block(128);
-    let g1 = PendingRestartBlockGuard::try_reserve(memo, dup_idx, blk_first.block_bytes)
-        .expect("reserve first concurrent miss");
-    let g2 = PendingRestartBlockGuard::try_reserve(memo, dup_idx, blk_second.block_bytes)
-        .expect("reserve second concurrent miss");
-    {
-        let m = memo.lock().expect("memo lock");
-        assert_eq!(m.pending_slots, 2);
-        assert_eq!(m.pending_bytes, blk_first.block_bytes * 2);
-        assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
-    }
-    g1.commit(dup_idx, blk_first);
-    let reserved_after_first = memo_pool.reserved();
-    g2.commit(dup_idx, Arc::clone(&blk_second));
-    assert_eq!(
-        memo_pool.reserved(),
-        reserved_after_first.saturating_sub(blk_second.block_bytes),
-        "duplicate concurrent commit must release duplicate block_bytes while keeping collection capacity charged"
-    );
-    {
-        let m = memo.lock().expect("memo lock");
-        assert_eq!(m.pending_slots, 0);
-        assert_eq!(m.pending_bytes, 0);
-        assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
-    }
-}
-
-/// Verifies [`RestartBlockMemo`] FIFO eviction, concurrent duplicate commits,
-/// post-reservation abort via [`PendingRestartBlockGuard`], and full drop
-/// settlement.
-///
-/// # Panics
-///
-/// Panics if any pending count, reservation size, or final settlement check
-/// fails.
-fn verify_restart_block_memo_accounting() {
-    use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool};
-
-    let memo_pool = RecordingMemoryPool::new(8 << 20);
-    let memo_pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&memo_pool) as Arc<dyn MemoryPool>;
-    let memo_res = MemoryConsumer::new("fc_restart_memo_accounting").register(&memo_pool_dyn);
-    let memo = std::sync::Mutex::new(RestartBlockMemo::with_reservation(Some(memo_res)));
-
-    let total_inserts = u32::try_from(MAX_MEMOIZED_RESTART_BLOCKS + 4).expect("fits u32");
-    verify_restart_block_memo_fifo_and_duplicates(&memo, &memo_pool, total_inserts);
-
-    let abort_idx = total_inserts + 20;
-    let abort_bytes = DecodedRestartBlock::block_bytes_for(256, 1);
-    let reserved_before_abort = memo_pool.reserved();
-    let abort_guard = PendingRestartBlockGuard::try_reserve(&memo, abort_idx, abort_bytes)
-        .expect("reserve abortable miss");
-    let reserved_with_active = memo_pool.reserved();
-    assert!(reserved_with_active >= reserved_before_abort.saturating_add(abort_bytes));
-    assert!(
-        PendingRestartBlockGuard::try_reserve(
-            &memo,
-            abort_idx + 1,
-            MAX_MEMOIZED_RESTART_BLOCK_BYTES + 1,
-        )
-        .is_none()
-    );
-    {
-        let m = memo.lock().expect("memo lock");
-        assert_eq!(m.pending_slots, 1);
-        assert_eq!(m.pending_bytes, abort_bytes);
-        assert_eq!(memo_pool.reserved(), reserved_with_active);
-    }
-    drop(abort_guard);
-    {
-        let m = memo.lock().expect("memo lock");
-        assert_eq!(m.pending_slots, 0);
-        assert_eq!(m.pending_bytes, 0);
-        assert_eq!(memo_pool.reserved(), m.total_charged_bytes());
-    }
-    drop(memo);
-    assert_eq!(
-        memo_pool.reserved(),
-        0,
-        "dropping RestartBlockMemo must release 100% of block + collection capacity reservations"
-    );
-}
-
 /// Builds the small (`1_024`) and large (`65_536`) persisted `OnPair`+`Pco`
 /// front-coded URL dictionaries sharing identical leading restart blocks.
 ///
@@ -1190,8 +1059,6 @@ async fn compressed_restart_resolution_physical_work_budget() {
         0,
         "dropping all fingerprint entries and memos must release 100% of pool reservations"
     );
-
-    verify_restart_block_memo_accounting();
 }
 
 /// Verifies `StrStore::output_len` reads cached front-coded lengths with zero
@@ -1291,9 +1158,8 @@ fn verify_winner_sizing_and_emission(
     pool_dyn: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
 ) {
     use crate::oracle::vortex_engine::agg_state::{AggregateOutputMode, ScatterSpec};
-    use crate::oracle::vortex_engine::german_str::{
-        BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore,
-    };
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
+    use crate::oracle::vortex_engine::german_str::{SharedBorrowedDictRegistry, StrArena, StrStore};
     use crate::oracle::vortex_engine::key_layout::decode_german_str_array;
     use crate::oracle::vortex_engine::memory::IngestReservationPool;
     use crate::oracle::vortex_engine::merge::MergeContext;
@@ -2131,19 +1997,17 @@ fn make_governed_onpair_pco_entry(
     use datafusion::execution::memory_pool::MemoryConsumer;
 
     let fps: Vec<[u64; 2]> = owned.iter().map(|s| fp128_bytes(s.as_bytes())).collect();
-    let entry = CachedFrontCodedFingerprintsEntry::new_for_test(
+    CachedFrontCodedFingerprintsEntry::new_for_test(
         crate::storage::file_cache::DictFingerprintTable {
             fingerprints: fps.into_boxed_slice(),
             validity: None,
         },
         persisted.clone(),
     )
-    .with_pool_for_test(Arc::clone(pool));
-    let memo_res =
-        MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo-test").register(pool);
-    *entry.block_memo.lock().expect("memo lock") =
-        RestartBlockMemo::with_reservation(Some(memo_res));
-    entry
+    .with_pool_for_test(Arc::clone(pool))
+    .with_memo_reservation_for_test(
+        MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo-test").register(pool),
+    )
 }
 
 /// Persists a 256-entry `OnPair`+`Pco` front-coded dictionary whose first 7
@@ -2198,8 +2062,7 @@ fn assert_resolve_eq(
     code: u32,
     scratch: &mut FrontCodedResolveScratch,
 ) {
-    entry
-        .with_resolved_entry_bytes(code, scratch, |opt| {
+    scratch.with_entry(entry, code, |opt| {
             assert_eq!(opt, Some(owned[code as usize].as_bytes()));
         })
         .unwrap_or_else(|e| panic!("resolve code {code} failed: {e}"));
@@ -2219,7 +2082,7 @@ fn verify_pco_scratch_pool_refusal(persisted: &vortex::array::ArrayRef, owned: &
     let tight_ok = RecordingMemoryPool::new(1_024);
     let tight_ok_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_ok) as Arc<dyn MemoryPool>;
     let tight_entry = make_governed_onpair_pco_entry(persisted, owned, &tight_ok_dyn);
-    let mut tight_scratch = tight_entry.resolution_scratch();
+    let mut tight_scratch = FrontCodedResolveScratch::for_entry(&tight_entry);
     for &code in &[10_u32, 42_u32] {
         assert_resolve_eq(&tight_entry, owned, code, &mut tight_scratch);
         assert_no_pco_pool(&tight_scratch);
@@ -2230,9 +2093,8 @@ fn verify_pco_scratch_pool_refusal(persisted: &vortex::array::ArrayRef, owned: &
     let tiny_pool = RecordingMemoryPool::new(256);
     let tiny_dyn: Arc<dyn MemoryPool> = Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>;
     let tiny_entry = make_governed_onpair_pco_entry(persisted, owned, &tiny_dyn);
-    let mut tiny_scratch = tiny_entry.resolution_scratch();
-    let err = tiny_entry
-        .with_resolved_entry_bytes(10, &mut tiny_scratch, |_| ())
+    let mut tiny_scratch = FrontCodedResolveScratch::for_entry(&tiny_entry);
+    let err = tiny_scratch.with_entry(&tiny_entry, 10, |_| ())
         .expect_err("256-byte pool must refuse 512-byte transient view decode");
     assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
     assert_no_pco_pool(&tiny_scratch);
@@ -2253,7 +2115,7 @@ fn verify_pco_scratch_pool_eviction(
     let evict_pool = RecordingMemoryPool::new(evict_cap);
     let evict_dyn: Arc<dyn MemoryPool> = Arc::clone(&evict_pool) as Arc<dyn MemoryPool>;
     let evict_entry = make_governed_onpair_pco_entry(persisted, owned, &evict_dyn);
-    let mut evict_scratch = evict_entry.resolution_scratch();
+    let mut evict_scratch = FrontCodedResolveScratch::for_entry(&evict_entry);
     for &code in &[10_u32, 42_u32] {
         assert_resolve_eq(&evict_entry, owned, code, &mut evict_scratch);
     }
@@ -2286,12 +2148,11 @@ async fn front_coded_pco_scratch_pool_charged_and_released_on_refusal_and_evicti
     let gen_pool = RecordingMemoryPool::new(64 << 20);
     let gen_dyn: Arc<dyn MemoryPool> = Arc::clone(&gen_pool) as Arc<dyn MemoryPool>;
     let entry = make_governed_onpair_pco_entry(&persisted, &owned, &gen_dyn);
-    let mut scratch = entry.resolution_scratch();
+    let mut scratch = FrontCodedResolveScratch::for_entry(&entry);
     assert_no_pco_pool(&scratch);
 
     let mut reserved_during_consumer = 0_usize;
-    entry
-        .with_resolved_entry_bytes(10, &mut scratch, |opt| {
+    scratch.with_entry(&entry, 10, |opt| {
             assert_eq!(opt, Some(owned[10].as_bytes()));
             reserved_during_consumer = gen_pool.reserved();
         })
@@ -2333,18 +2194,17 @@ fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
     let pool_dyn: Arc<dyn MemoryPool> = Arc::clone(&pool) as Arc<dyn MemoryPool>;
     let entry_a = make_governed_onpair_pco_entry(persisted_a, owned_a, &pool_dyn);
     let entry_b = make_governed_onpair_pco_entry(persisted_b, owned_b, &pool_dyn);
-    let mut scratch_a = entry_a.resolution_scratch();
-    let mut scratch_b = entry_a.resolution_scratch();
+    let mut scratch_a = FrontCodedResolveScratch::for_entry(&entry_a);
+    let mut scratch_b = FrontCodedResolveScratch::for_entry(&entry_a);
 
     // A. Warm `scratch_a` nested with cold `scratch_b` on same entry.
     assert_resolve_eq(&entry_a, owned_a, 10, &mut scratch_a);
     assert!(scratch_a.has_pco_scratch_pool());
     assert!(scratch_a.optional_reserved_bytes() >= optional_reserve);
     let pin = pin_pool_headroom(&pool, pool_cap, 128);
-    let nested_ok = entry_a
-        .with_resolved_entry_bytes(10, &mut scratch_a, |opt_a| {
+    let nested_ok = scratch_a.with_entry(&entry_a, 10, |opt_a| {
             assert_eq!(opt_a, Some(owned_a[10].as_bytes()));
-            entry_a.with_resolved_entry_bytes(74, &mut scratch_b, |opt_b| {
+            scratch_b.with_entry(&entry_a, 74, |opt_b| {
                 assert_eq!(opt_b, Some(owned_a[74].as_bytes()));
                 opt_a != opt_b
             })
@@ -2361,7 +2221,7 @@ fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
     assert_resolve_eq(&entry_a, owned_a, 100, &mut scratch_b);
     assert!(scratch_b.has_pco_scratch_pool());
     let pin_b = pin_pool_headroom(&pool, pool_cap, 128);
-    let mut scratch_c = entry_a.resolution_scratch();
+    let mut scratch_c = FrontCodedResolveScratch::for_entry(&entry_a);
     assert_resolve_eq(&entry_a, owned_a, 135, &mut scratch_c);
     assert_eq!(scratch_b.optional_reserved_bytes(), 0);
     assert_eq!(scratch_b.recycler_bytes().0, 0);
@@ -2372,11 +2232,10 @@ fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
     assert_resolve_eq(&entry_a, owned_a, 165, &mut scratch_a);
     assert!(scratch_a.has_pco_scratch_pool());
     let pin_c = pin_pool_headroom(&pool, pool_cap, 128);
-    let mut scratch_d = entry_b.resolution_scratch();
-    let cross_ok = entry_a
-        .with_resolved_entry_bytes(165, &mut scratch_a, |opt_a| {
+    let mut scratch_d = FrontCodedResolveScratch::for_entry(&entry_b);
+    let cross_ok = scratch_a.with_entry(&entry_a, 165, |opt_a| {
             assert_eq!(opt_a, Some(owned_a[165].as_bytes()));
-            entry_b.with_resolved_entry_bytes(74, &mut scratch_d, |opt_b| {
+            scratch_d.with_entry(&entry_b, 74, |opt_b| {
                 assert_eq!(opt_b, Some(owned_b[74].as_bytes()));
                 opt_a != opt_b
             })
@@ -2397,7 +2256,7 @@ fn verify_warm_optional_reclaim_across_nested_and_sibling_scratches(
     assert!(scratch_d.optional_reserved_bytes() >= optional_reserve);
     assert!(scratch_d.recycler_bytes().0 > 0);
     let pin_d = pin_pool_headroom(&pool, pool_cap, 128);
-    let mut scratch_e = entry_a_cold.resolution_scratch();
+    let mut scratch_e = FrontCodedResolveScratch::for_entry(&entry_a_cold);
     assert_resolve_eq(&entry_a_cold, owned_a, 195, &mut scratch_e);
     assert_eq!(scratch_d.optional_reserved_bytes(), 0);
     assert_eq!(scratch_d.recycler_bytes().0, 0);
@@ -2418,9 +2277,8 @@ fn verify_simultaneous_cold_resolve_under_tight_grant(
     let probe_pool = RecordingMemoryPool::new(64 << 20);
     let probe_dyn: Arc<dyn MemoryPool> = Arc::clone(&probe_pool) as Arc<dyn MemoryPool>;
     let probe_entry = make_governed_onpair_pco_entry(persisted, owned, &probe_dyn);
-    let mut probe_scratch = probe_entry.resolution_scratch();
-    probe_entry
-        .with_resolved_entry_bytes(10, &mut probe_scratch, |_| ())
+    let mut probe_scratch = FrontCodedResolveScratch::for_entry(&probe_entry);
+    probe_scratch.with_entry(&probe_entry, 10, |_| ())
         .expect("probe resolve");
     let optional_reserve = probe_scratch.optional_reserved_bytes();
     drop((probe_scratch, probe_entry));
@@ -2436,12 +2294,11 @@ fn verify_simultaneous_cold_resolve_under_tight_grant(
     let tight_pool = RecordingMemoryPool::new(tight_grant);
     let tight_dyn: Arc<dyn MemoryPool> = Arc::clone(&tight_pool) as Arc<dyn MemoryPool>;
     let entry = make_governed_onpair_pco_entry(persisted, owned, &tight_dyn);
-    let (mut scratch_a, mut scratch_b) = (entry.resolution_scratch(), entry.resolution_scratch());
-    let both_distinct = entry
-        .with_resolved_entry_bytes(10, &mut scratch_a, |opt_a| {
+    let (mut scratch_a, mut scratch_b) = (FrontCodedResolveScratch::for_entry(&entry), FrontCodedResolveScratch::for_entry(&entry));
+    let both_distinct = scratch_a.with_entry(&entry, 10, |opt_a| {
             let bytes_a = opt_a.expect("code 10 valid");
             assert_eq!(bytes_a, owned[10].as_bytes());
-            entry.with_resolved_entry_bytes(74, &mut scratch_b, |opt_b| {
+            scratch_b.with_entry(&entry, 74, |opt_b| {
                 let bytes_b = opt_b.expect("code 74 valid");
                 assert_eq!(bytes_b, owned[74].as_bytes());
                 bytes_a != bytes_b

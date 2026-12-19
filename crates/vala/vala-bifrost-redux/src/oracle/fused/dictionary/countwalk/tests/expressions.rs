@@ -1719,9 +1719,9 @@ async fn unsorted_dict_min_text_skips_excluded_fault_before_eval() {
 
 #[test]
 fn unsorted_group_initial_insert_refusal_settles_zero() {
-    use crate::oracle::engine::{hashmap_backing_bytes, hashmap_next_backing_bytes};
     use crate::oracle::fused::grouped_exec::fold_unsorted_group_entry;
     use crate::oracle::fused::memory::FusedReservation;
+    use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use std::collections::HashMap;
 

@@ -27,6 +27,7 @@ use crate::parquet::object_uploader::{
     BifrostParquetUploader, ParquetObjectIdentity, VerifiedParquetObject,
 };
 use crate::resources::ScribeResources;
+use crate::resources::scribe_memory::MemoryCategory;
 #[cfg(any(test, feature = "test-support"))]
 use crate::scribe::assembly::StagingBacklog;
 use crate::scribe::assembly::StagingClaim;
@@ -35,7 +36,7 @@ use crate::scribe::execution_lanes::{
     ScribePersistenceCpuOp, ScribePersistenceCpuPool, ScribePersistenceCpuResult,
 };
 use crate::scribe::file_list_writer;
-use crate::scribe::memory::{MemoryCategory, PARQUET_TRANSFER_BUFFER_BYTES};
+use crate::scribe::memory::PARQUET_TRANSFER_BUFFER_BYTES;
 use crate::scribe::memtable::{DurableEvidence, FrozenMemtable};
 use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::seal_key::SealKey;
@@ -43,8 +44,8 @@ use crate::scribe::staging::{RecoveredPublication, ScribeStaging};
 #[cfg(any(test, feature = "test-support"))]
 use crate::scribe::staging_runtime::PublishedClaimObservation;
 use crate::scribe::staging_runtime::{ClaimTakeError, DrivenClaim, ScribeStagingRuntime};
-use crate::scribe::stream_identity::StreamIdentity;
 use crate::scribe::wal::{ScribeAppendMeta, WalLsn, WalSegmentRef, WalWriter};
+use crate::stream_identity::StreamIdentity;
 
 /// Publishes the unlabeled persistence queue-depth gauge before workers accept jobs.
 fn register_idle_persistence_queue() {
@@ -813,6 +814,8 @@ pub(crate) struct PersistenceRuntimeContext {
     /// Catalog holding the retained revisions staged members are written
     /// under; absent only where every table stays at its initial revision.
     pub(crate) catalog: Option<Arc<crate::catalog::BifrostCatalog>>,
+    /// The Scribe's advisory Variant layouts its staging runtime refreshes.
+    pub(crate) variant_layouts: Arc<crate::scribe::layout_cache::VariantLayoutCache>,
     /// Deterministic fault points used only by test-tier persistence paths.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) faults: PersistenceFaults,
@@ -962,7 +965,8 @@ impl PersistenceRuntime {
         Some(Arc::new(
             ScribeStagingRuntime::new(stage, publisher, config)
                 .with_hot_sources(Arc::clone(&context.hot_sources))
-                .with_catalog(context.catalog.clone()),
+                .with_catalog(context.catalog.clone())
+                .with_variant_layouts(Arc::clone(&context.variant_layouts)),
         ))
     }
 
@@ -3170,9 +3174,8 @@ mod tests {
             for root in [&scribe_stage, &scribe_output] {
                 std::fs::create_dir(root).expect("test volume root");
             }
-            let node_id = crate::scribe::stream_identity::NodeId::generate();
-            let stream =
-                StreamIdentity::new(node_id, crate::scribe::stream_identity::WriterEpoch::new(1));
+            let node_id = crate::stream_identity::NodeId::generate();
+            let stream = StreamIdentity::new(node_id, crate::stream_identity::WriterEpoch::new(1));
             let superuser = database.superuser_pool().expect("superuser pool");
             sqlx::query(
                 "INSERT INTO vala.cluster_nodes (data_tenant_id,node_id,role,advertise_addr,fencing_token,started_at,heartbeat_at) VALUES ($1,$2,'scribe','127.0.0.1:1',$3,now(),now()) ON CONFLICT (data_tenant_id,node_id,role) DO UPDATE SET fencing_token=EXCLUDED.fencing_token,heartbeat_at=now()",
@@ -3222,6 +3225,7 @@ mod tests {
                     geometry: crate::scribe::geometry::ScribeGeometry::default(),
                     hot_sources: Arc::clone(&hot_sources),
                     catalog: None,
+                    variant_layouts: Arc::default(),
                     faults: PersistenceFaults::default(),
                 },
                 &Handle::current(),
@@ -3614,9 +3618,8 @@ mod tests {
             let database = wyrd_dev_fixtures::pg::PgFixture::start()
                 .await
                 .expect("Postgres fixture");
-            let node_id = crate::scribe::stream_identity::NodeId::generate();
-            let actor =
-                StreamIdentity::new(node_id, crate::scribe::stream_identity::WriterEpoch::new(1));
+            let node_id = crate::stream_identity::NodeId::generate();
+            let actor = StreamIdentity::new(node_id, crate::stream_identity::WriterEpoch::new(1));
             sqlx::query(
                 "INSERT INTO vala.cluster_nodes (data_tenant_id,node_id,role,advertise_addr,fencing_token,started_at,heartbeat_at) VALUES ($1,$2,'scribe','127.0.0.1:1',$3,now(),now())",
             )

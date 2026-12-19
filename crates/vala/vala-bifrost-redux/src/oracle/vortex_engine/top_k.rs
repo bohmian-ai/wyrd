@@ -929,7 +929,7 @@ mod tests {
         raw: vortex::array::ArrayRef,
         scratch: &Arc<dyn MemoryPool>,
     ) -> super::super::german_str::BorrowedDict {
-        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
         use crate::storage::file_cache::DictFingerprintTable;
 
         let table = DictFingerprintTable {

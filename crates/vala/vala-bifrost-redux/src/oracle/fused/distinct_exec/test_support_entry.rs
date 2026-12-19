@@ -37,7 +37,7 @@ use crate::oracle::fused::top_k_scan::{
     VortexTopKScanExec, merge_worker_iter_into_global_heap, try_drain_sorted_in_batches,
 };
 use crate::oracle::hash_partition::SubSplitFilter;
-use crate::oracle::memory::{REGION_MIN, RegionDepot, TrackedReservation};
+use crate::resources::memory::{REGION_MIN, RegionDepot, TrackedReservation};
 
 /// Number of `i64` values per 4 KiB page-aligned backing block (`512 × 8 = 4,096 B`).
 const I64S_PER_PAGE_BLOCK: usize = REGION_MIN / size_of::<i64>();

@@ -2068,7 +2068,7 @@ fn composite_scatter_buffers_recycle_through_region_depot() {
     use super::german_str::HashedGermanStr;
     use super::partitions::PartitionScatter;
     use crate::oracle::hash_partition::PartitionPlan;
-    use crate::oracle::memory::RegionDepot;
+    use crate::resources::memory::RegionDepot;
 
     let raw_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 << 20));
     let (depot, _pool) = RegionDepot::for_pool(raw_pool);

@@ -10,31 +10,22 @@
 #[cfg(feature = "bench-support")]
 pub mod bench_support;
 pub mod bulk;
-pub mod catalog;
 
 pub use bulk::{BulkIngest, BulkIngestConfig, BulkIngestError, BulkLoadRequest};
-pub mod cluster;
-pub mod contracts;
 pub mod forge;
 pub mod gate;
 pub mod maintenance;
-pub mod namespaces;
 #[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub mod oracle;
-mod otlp_contract;
-pub mod parquet;
 pub(crate) mod profile;
-#[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-pub mod resources;
 pub mod scan_sizing;
-pub mod schema;
 pub mod scribe;
-#[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-pub mod storage;
-pub mod tables;
-#[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
-pub mod vortex;
 pub use crate::oracle::vortex_engine::{dict_eval, german_str, morsel};
+use bifrost_storage::otlp_contract;
+pub use bifrost_storage::{
+    catalog, cluster, contracts, limits, namespaces, parquet, resources, schema, storage,
+    stream_identity, tables, vortex,
+};
 
 /// Exact-partition fixtures shared by unit, integration, and harness tests.
 ///

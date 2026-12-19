@@ -1,19 +1,5 @@
 use super::*;
 
-/// Returns the exact Unicode character count of a UTF-8 byte slice, using an
-/// `O(1)` byte-length fast path when the slice is pure ASCII.
-#[inline]
-pub(crate) fn utf8_char_len(bytes: &[u8]) -> usize {
-    if bytes.is_ascii() {
-        bytes.len()
-    } else {
-        std::str::from_utf8(bytes).map_or_else(
-            |_| bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count(),
-            |s| s.chars().count(),
-        )
-    }
-}
-
 /// Returns the element width in bytes for numeric output types supported by
 /// [`build_length_output_primitive`] and [`build_length_prim_from_iter`].
 #[inline]
@@ -1625,7 +1611,7 @@ pub fn gather_i64_with_validity(values: &[i64], codes: &[usize], valid_mask: u64
 
 /// Per-code derived hash table over a dictionary's entries, governed by a
 /// query [`MemoryReservation`] and using Bifrost's canonical
-/// [`super::super::german_str::BYTE_HASHER_SEED`].
+/// [`crate::storage::dictionary::hash::BYTE_HASHER_SEED`].
 pub struct DictHashTable {
     /// One 64-bit hash per dictionary code.
     hashes: Vec<u64>,
@@ -1671,7 +1657,7 @@ impl DictHashTable {
         };
 
         let hasher = datafusion::common::hash_utils::LocalByteHasher::with_seed(
-            super::super::german_str::BYTE_HASHER_SEED,
+            crate::storage::dictionary::hash::BYTE_HASHER_SEED,
         );
         let mut hashes = Vec::with_capacity(n);
         let mut scratch = Vec::with_capacity(64);

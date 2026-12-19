@@ -2906,7 +2906,7 @@ async fn start_scribe(
     wal_root: &std::path::Path,
     resources: vala_bifrost_redux::resources::ScribeResources,
 ) -> Arc<ScribeImpl> {
-    let node_id = vala_bifrost_redux::scribe::stream_identity::NodeId::generate();
+    let node_id = vala_bifrost_redux::stream_identity::NodeId::generate();
     register_scribe_fence(database, node_id).await;
     let wal = Arc::new(
         WalWriter::new(
@@ -2921,9 +2921,9 @@ async fn start_scribe(
         catalog: Some(catalog),
         operator: objects,
         wal,
-        stream: vala_bifrost_redux::scribe::stream_identity::StreamIdentity::new(
+        stream: vala_bifrost_redux::stream_identity::StreamIdentity::new(
             node_id,
-            vala_bifrost_redux::scribe::stream_identity::WriterEpoch::new(1),
+            vala_bifrost_redux::stream_identity::WriterEpoch::new(1),
         ),
         admission: AdmissionConfig::default(),
         coordination_runtime: tokio::runtime::Handle::current(),
@@ -2937,7 +2937,7 @@ async fn start_scribe(
                 .with_operator_pool(database.operator_pool().clone()),
         ),
         resources,
-        ingest_limits: vala_bifrost_redux::gate::limits::IngestLimits::default(),
+        ingest_limits: vala_bifrost_redux::limits::IngestLimits::default(),
         geometry: vala_bifrost_redux::scribe::geometry::ScribeGeometry::for_memtable_budget(
             WalConfig::default().segment_bytes,
             vala_bifrost_redux::scribe::geometry::DEFAULT_MEMTABLE_BUDGET_BYTES,
@@ -2959,7 +2959,7 @@ async fn start_scribe(
 /// Panics when the privileged registration cannot be issued.
 async fn register_scribe_fence(
     database: &wyrd_dev_fixtures::pg::PgFixture,
-    node_id: vala_bifrost_redux::scribe::stream_identity::NodeId,
+    node_id: vala_bifrost_redux::stream_identity::NodeId,
 ) {
     let superuser = database.superuser_pool().expect("superuser pool");
     sqlx::query(

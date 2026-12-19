@@ -163,12 +163,12 @@ pub struct BoundedParquetArtifact {
     /// Iceberg-ready metrics derived once from this artifact's closed footer.
     ///
     /// Publication turns this into the object's
-    /// [`ScribePublishedHotFileV1`](crate::scribe::promotion::ScribePublishedHotFileV1)
+    /// [`ScribePublishedHotFileV1`](crate::vortex::promotion::ScribePublishedHotFileV1)
     /// by adding the facts only the fenced transaction knows. Deriving it here,
     /// from the footer the writer just closed and re-read, is what makes the
     /// persisted record the writer's own evidence rather than a later
     /// reconstruction.
-    pub data_file_metrics: crate::scribe::promotion::ScribeDataFileV1,
+    pub data_file_metrics: crate::vortex::promotion::ScribeDataFileV1,
     /// Lowercase hex Wyrd schema fingerprint the footer was sealed with.
     pub schema_fingerprint: String,
 }
@@ -381,7 +381,7 @@ impl RemoteObjectSink {
         memory: &crate::resources::ScribeResources,
     ) -> Result<Self, ScribeError> {
         let buffers = memory.try_reserve_maintenance(
-            crate::scribe::memory::MemoryCategory::Persistence,
+            crate::resources::scribe_memory::MemoryCategory::Persistence,
             REMOTE_PART_BYTES.saturating_mul(REMOTE_PARTS_IN_FLIGHT + 1),
         )?;
         Self::open_with_lease(
@@ -864,7 +864,7 @@ impl ParquetBatchEncoder<'_> {
         let position_bytes =
             candidate.rows * (std::mem::size_of::<u32>() + std::mem::size_of::<(usize, usize)>());
         let working = self.memory.try_reserve_maintenance(
-            crate::scribe::memory::MemoryCategory::Persistence,
+            crate::resources::scribe_memory::MemoryCategory::Persistence,
             key_bytes
                 .saturating_add(position_bytes)
                 .saturating_add(output_bytes),
@@ -1114,17 +1114,18 @@ impl<'a> RollingArtifactWriter<'a> {
         batch: &RecordBatch,
     ) -> Result<(), ScribeError> {
         let bytes = crate::scribe::memory::retained_arrow_bytes(batch);
-        let _held = memory
-            .try_reserve_maintenance(crate::scribe::memory::MemoryCategory::Persistence, bytes)?;
+        let _held = memory.try_reserve_maintenance(
+            crate::resources::scribe_memory::MemoryCategory::Persistence,
+            bytes,
+        )?;
         let buffered = self.buffered_bytes();
-        let lease =
-            match self.buffered.as_mut() {
-                Some(lease) => lease,
-                None => self.buffered.insert(memory.try_reserve_maintenance(
-                    crate::scribe::memory::MemoryCategory::Persistence,
-                    0,
-                )?),
-            };
+        let lease = match self.buffered.as_mut() {
+            Some(lease) => lease,
+            None => self.buffered.insert(memory.try_reserve_maintenance(
+                crate::resources::scribe_memory::MemoryCategory::Persistence,
+                0,
+            )?),
+        };
         lease.resize_maintenance(buffered.saturating_add(bytes))?;
         self.append_ordered_batch(batch)?;
         let buffered = self.buffered_bytes();
@@ -1456,7 +1457,7 @@ struct SealedArtifactEvidence {
     /// The object's time-column statistics; a Vortex object is one group.
     row_group_stats: Vec<RowGroupStats>,
     /// Iceberg-ready metrics for the whole object.
-    data_file_metrics: crate::scribe::promotion::ScribeDataFileV1,
+    data_file_metrics: crate::vortex::promotion::ScribeDataFileV1,
     /// Lowercase hex Wyrd schema fingerprint the seal carries.
     schema_fingerprint: String,
     /// Share of the object's Variant bytes left in residual `value` leaves.
@@ -1503,7 +1504,7 @@ fn inspect_sealed_artifact(
             min_event_time: interval.map(|(min, _)| precision.floor_micros(min)),
             max_event_time: interval.map(|(_, max)| precision.ceil_micros(max)),
         }],
-        data_file_metrics: crate::scribe::promotion::ScribeDataFileV1::from_data_file(&data_file)?,
+        data_file_metrics: crate::vortex::promotion::ScribeDataFileV1::from_data_file(&data_file)?,
         schema_fingerprint: hex::encode(
             crate::schema::SchemaFingerprint::from_arrow_schema_exact(expected_schema).0,
         ),
@@ -2309,7 +2310,7 @@ mod tests {
         // handoff: the wire form must be lossless and, because every map is
         // ordered, byte-identical for the same footer on every replay.
         let wire = serde_json::to_vec(metrics).expect("the promotion record serializes");
-        let returned: crate::scribe::promotion::ScribeDataFileV1 =
+        let returned: crate::vortex::promotion::ScribeDataFileV1 =
             serde_json::from_slice(&wire).expect("the promotion record deserializes");
         assert_eq!(
             &returned, metrics,
@@ -3185,7 +3186,7 @@ mod tests {
             .sum::<usize>();
         let pressure = memory
             .try_reserve_maintenance(
-                crate::scribe::memory::MemoryCategory::Persistence,
+                crate::resources::scribe_memory::MemoryCategory::Persistence,
                 memory.limit_bytes() - baseline - output,
             )
             .expect("the pressure fits the root");
@@ -3975,7 +3976,7 @@ mod tests {
 
         let occupied = memory
             .try_reserve_maintenance(
-                crate::scribe::memory::MemoryCategory::Persistence,
+                crate::resources::scribe_memory::MemoryCategory::Persistence,
                 36 * 1024 * 1024,
             )
             .expect("another owner occupies the root");

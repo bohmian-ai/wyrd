@@ -9,11 +9,13 @@ use super::{
     Int32Array, Int64Array, LEN_MINMAX_EMPTY, LargeBinaryArray, LargeBinaryBuilder,
     LargeStringArray, LargeStringBuilder, LengthMetric, NATIVE_DERIVED_CHUNK_CODES,
     NATIVE_DERIVED_RUN_BATCH, NativeKernel, PREFETCH_AHEAD, PendingDerivedRun, PhysicalExpr,
-    PrefixDelimPattern, RADIX_CANCEL_POLL_MASK, RecordBatch, Schema, StringArray, StringBuilder,
-    StringViewArray, StringViewBuilder, TimeUnit, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array, detect_native_kernel, extract_prefix_delim_bytes,
-    new_null_array, prefetch_slice_element, utf8_char_len,
+    RADIX_CANCEL_POLL_MASK, RecordBatch, Schema, StringArray, StringBuilder, StringViewArray,
+    StringViewBuilder, TimeUnit, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array, detect_native_kernel, new_null_array, prefetch_slice_element,
+};
+use crate::storage::dictionary::derive::{
+    PrefixDelimPattern, extract_prefix_delim_bytes, utf8_char_len,
 };
 
 impl DictGroupAccumulator {
@@ -1038,14 +1040,16 @@ impl DictGroupAccumulator {
     ) -> DataFusionResult<Option<([u64; 2], u64, u64)>> {
         let needs_len = self.has_length_agg();
         if let DictValuesSlice::FrontCodedFingerprints(fp_entry) = dict_slice {
-            let scratch = fp_scratch.get_or_insert_with(|| fp_entry.resolution_scratch());
-            fp_entry.with_resolved_entry_bytes(code, scratch, |opt| {
+            let scratch = fp_scratch.get_or_insert_with(|| {
+                crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(fp_entry)
+            });
+            scratch.with_entry(fp_entry, code, |opt| {
                 let Some(bytes) = opt else {
                     return Ok(None);
                 };
                 let (out, _) = extract_prefix_delim_bytes(bytes, pattern, check_tail_newline);
                 replace_admitted_byte_buf(out_buf, out, sibling_cap, buf_res)?;
-                let fp = crate::oracle::vortex_scan::fp128_bytes(out);
+                let fp = crate::storage::dictionary::key::fp128_bytes(out);
                 let (bl, cl) = if needs_len {
                     self.orig_lens(bytes)
                 } else {
@@ -1059,7 +1063,7 @@ impl DictGroupAccumulator {
             };
             let (out, _) = extract_prefix_delim_bytes(orig, pattern, check_tail_newline);
             replace_admitted_byte_buf(out_buf, out, sibling_cap, buf_res)?;
-            let fp = crate::oracle::vortex_scan::fp128_bytes(out);
+            let fp = crate::storage::dictionary::key::fp128_bytes(out);
             let (bl, cl) = if needs_len {
                 self.orig_lens(orig)
             } else {

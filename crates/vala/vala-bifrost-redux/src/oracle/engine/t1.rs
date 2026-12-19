@@ -10,9 +10,9 @@ use super::distinct::{
     acc_key_eq, acc_key_hashes, fold_pair_into_distinct_accumulator,
     init_distinct_accumulator_in_place,
 };
-use super::key::route_and_full;
 use super::topk::{CANCEL_POLL_INTERVAL, CancelPoll, check_cancel};
-use super::{DistinctDesc, KeyHash, RecordDesc, fold_record};
+use super::{DistinctDesc, RecordDesc, fold_record};
+use crate::storage::dictionary::key::{KeyHash, PARTITION_MAX_BITS, route_and_full};
 
 /// Default phase-1 table size (`512 KiB`) on the reference machine or when L2
 /// size is undetected.
@@ -50,9 +50,6 @@ pub(crate) const PARTITION_DEFAULT_BITS: u8 = 4;
 
 /// Minimum partition exponent (`3` bits = `8` partitions).
 pub(crate) const PARTITION_MIN_BITS: u8 = 3;
-
-/// Maximum partition exponent (`11` bits = `2,048` partitions).
-pub(crate) const PARTITION_MAX_BITS: u8 = 11;
 
 /// Minimum partition exponent (`6` bits = `64` partitions) at wide worker counts.
 pub(crate) const PARTITION_WIDE_MIN_BITS: u8 = 6;
@@ -560,7 +557,7 @@ impl T1Plan {
     ) -> DataFusionResult<T1PhasePlan> {
         let rec = desc.bytes().max(1);
         let eff_width = width.max(1);
-        let budget = (per_worker_grant / 2) & !(crate::oracle::memory::REGION_MIN - 1);
+        let budget = (per_worker_grant / 2) & !(crate::resources::memory::REGION_MIN - 1);
         if budget < T1_PHASE_MIN_BYTES {
             return Err(DataFusionError::ResourcesExhausted(format!(
                 "insufficient per-worker grant ({per_worker_grant} B) for T1 storage"

@@ -10,23 +10,23 @@ use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::scribe::wal::ContentHasher;
+use crate::tables::identity::ContentHasher;
 #[cfg(test)]
 use bytes::Bytes;
 
 use crate::contracts::ScribeError;
+use crate::resources::scribe_memory::MemoryCategory;
 use crate::resources::{ScribeMemoryLease, ScribeResources};
 use crate::scribe::manifest::read_manifest;
-use crate::scribe::memory::MemoryCategory;
 use crate::scribe::preprocess::AppendSliceId;
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::stream_identity::StreamIdentity;
 #[cfg(test)]
 use crate::scribe::wal::WalConfig;
 use crate::scribe::wal::{
     DecodedSlicePayload, WalCommitIdentity, WalLsn, WalReader, WalRecord, WalSegmentRef,
     decode_slice_payload,
 };
+use crate::stream_identity::StreamIdentity;
 
 const REPLAY_RECORD_OVERHEAD_BYTES: usize = 1024;
 /// Replayed state for one seal-key.
@@ -69,7 +69,7 @@ pub struct ReplayedCommitIdentity {
     /// Stable client batch identity.
     pub batch_id: [u8; 16],
     /// Digest authenticating the ordered slice set.
-    pub slice_set_digest: crate::scribe::wal::ContentDigest,
+    pub slice_set_digest: crate::tables::identity::ContentDigest,
     /// Number of slices authenticated by the commit.
     pub slice_count: u32,
     /// Segment sequence containing the terminal commit.
@@ -132,7 +132,7 @@ pub struct ReplayedAppendMeta {
     /// Batch ID for dedup.
     pub batch_id: [u8; 16],
     /// XXH3-128 digest of the exact WAL-v8 slice payload.
-    pub payload_digest: crate::scribe::wal::ContentDigest,
+    pub payload_digest: crate::tables::identity::ContentDigest,
     /// Exact WAL-v8 slice payload length.
     pub payload_len: u32,
     /// Complete committed batch slice count.
@@ -971,7 +971,7 @@ struct CommittedBatchIdentity {
     /// managed correlation columns, so a second honest attempt at the same
     /// batch legitimately carries a different WAL digest. Only the logical
     /// identity can answer whether two terminal records closed the same rows.
-    logical_digest: crate::scribe::wal::ContentDigest,
+    logical_digest: crate::tables::identity::ContentDigest,
 }
 
 /// Fixed-layout lookup entry retained for exact retry validation during replay.
@@ -991,7 +991,10 @@ impl CommittedBatchIdentity {
     /// Never panics; `logical_digest` is supplied by the caller after decoding
     /// the terminal record's [`WalCommitIdentity`].
     #[must_use]
-    fn from_commit(record: &WalRecord, logical_digest: crate::scribe::wal::ContentDigest) -> Self {
+    fn from_commit(
+        record: &WalRecord,
+        logical_digest: crate::tables::identity::ContentDigest,
+    ) -> Self {
         Self {
             tenant_id: record.tenant_id,
             slice_count: record.slice_count,
@@ -1014,7 +1017,7 @@ impl CommittedBatchIdentity {
 
     /// Returns whether a duplicate COMMIT closed this batch's same logical rows.
     #[must_use]
-    fn matches_rows(&self, logical_digest: &crate::scribe::wal::ContentDigest) -> bool {
+    fn matches_rows(&self, logical_digest: &crate::tables::identity::ContentDigest) -> bool {
         self.logical_digest == *logical_digest
     }
 }
@@ -1079,7 +1082,7 @@ struct PendingSlice {
 #[must_use]
 fn slice_set_digest<'a>(
     slices: impl Iterator<Item = &'a PendingSlice>,
-) -> crate::scribe::wal::ContentDigest {
+) -> crate::tables::identity::ContentDigest {
     let mut digest = ContentHasher::new();
     for slice in slices {
         digest.update(slice.record.slice_index.to_le_bytes());
@@ -1102,7 +1105,7 @@ fn slice_set_digest<'a>(
 fn replayed_commit_identity(
     segment_path: &Path,
     pending: &PendingBatch,
-    slice_set_digest: crate::scribe::wal::ContentDigest,
+    slice_set_digest: crate::tables::identity::ContentDigest,
     commit: &WalRecord,
 ) -> Result<ReplayedCommitIdentity, ScribeError> {
     let first = pending
@@ -1258,8 +1261,8 @@ mod tests {
     use super::*;
     use crate::catalog::TableRef;
 
-    use crate::scribe::stream_identity::{NodeId, WriterEpoch};
     use crate::scribe::wal::{PreparedWalAppend, WalWriter};
+    use crate::stream_identity::{NodeId, WriterEpoch};
 
     use std::path::PathBuf;
     use tempfile::TempDir;
@@ -1432,9 +1435,9 @@ mod tests {
             .expect("first append");
         wal.append_and_commit_for_replay_test(&second_key, [2; 16], b"second")
             .expect("second append");
-        let stream = crate::scribe::stream_identity::StreamIdentity::new(
+        let stream = crate::stream_identity::StreamIdentity::new(
             node_id,
-            crate::scribe::stream_identity::WriterEpoch::new(1),
+            crate::stream_identity::WriterEpoch::new(1),
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&first_key, crate::scribe::wal::WalLsn::new(0));
@@ -1493,9 +1496,9 @@ mod tests {
         let staged_lsn = wal
             .append_and_commit_on_shard_for_replay_test(&key, staged_shard, [2; 16], b"staged")
             .expect("staged lane append");
-        let stream = crate::scribe::stream_identity::StreamIdentity::new(
+        let stream = crate::stream_identity::StreamIdentity::new(
             node_id,
-            crate::scribe::stream_identity::WriterEpoch::new(1),
+            crate::stream_identity::WriterEpoch::new(1),
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&key, staged_lsn);
@@ -1555,9 +1558,9 @@ mod tests {
         writer
             .append_and_commit_for_replay_test(&keys[2], batch_ids[2], b"active-c")
             .expect("active C");
-        let stream = crate::scribe::stream_identity::StreamIdentity::new(
+        let stream = crate::stream_identity::StreamIdentity::new(
             node_id,
-            crate::scribe::stream_identity::WriterEpoch::new(9),
+            crate::stream_identity::WriterEpoch::new(9),
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&keys[0], first_lsn);
@@ -1607,8 +1610,7 @@ mod tests {
                 .expect("append");
         }
 
-        let current =
-            StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(3));
+        let current = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(3));
         let mut recovered = Vec::new();
         replay_wal_directory_stream_accounted(
             temp_dir.path(),
@@ -1629,8 +1631,8 @@ mod tests {
         assert_eq!(
             recovered,
             vec![
-                StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1)),
-                StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(2)),
+                StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1)),
+                StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(2)),
             ]
         );
     }
@@ -1791,8 +1793,7 @@ mod tests {
                 .expect("append");
         }
 
-        let current =
-            StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(2));
+        let current = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(2));
         let mut restored = 0_usize;
         replay_wal_directory_stream_accounted(
             temp_dir.path(),
@@ -1839,8 +1840,7 @@ mod tests {
             )
             .expect("occupy replay envelope");
         crate::scribe::wal::reset_replay_payload_allocations_for_test();
-        let current =
-            StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(2));
+        let current = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(2));
         let error = replay_wal_directory_stream_accounted(
             temp_dir.path(),
             Some(current),
@@ -2212,9 +2212,9 @@ mod tests {
         let [(_, first), (last, second)] = segments.as_slice() else {
             panic!("the batch spans two segments: {segments:?}");
         };
-        let stream = crate::scribe::stream_identity::StreamIdentity::new(
+        let stream = crate::stream_identity::StreamIdentity::new(
             node_id,
-            crate::scribe::stream_identity::WriterEpoch::new(1),
+            crate::stream_identity::WriterEpoch::new(1),
         );
         crate::scribe::manifest::advance_safe_segment(
             &second.with_file_name("manifest"),
@@ -2240,7 +2240,7 @@ mod tests {
     /// digest and length of that slice's data.
     fn fixture_logical_digest(
         slices: &[(u32, [u8; 32], &[u8])],
-    ) -> crate::scribe::wal::ContentDigest {
+    ) -> crate::tables::identity::ContentDigest {
         let mut logical = crate::scribe::preprocess::LogicalBatchDigest::new();
         for (slice_index, schema_fingerprint, data) in slices {
             logical.push_slice(
@@ -2469,7 +2469,7 @@ mod tests {
         let rows = decode_replayed_slice(&state.data_records[0]);
         let mut logical = crate::scribe::preprocess::LogicalBatchDigest::new();
         let (data_digest, data_len) =
-            crate::scribe::preprocess::logical_data_identity(&rows).expect("logical identity");
+            crate::tables::identity::logical_data_identity(&rows).expect("logical identity");
         logical.push_slice(
             meta.append_slice_id.slice_index,
             &meta.schema_fingerprint,
@@ -2566,7 +2566,7 @@ mod tests {
         let mut logical = crate::scribe::preprocess::LogicalBatchDigest::new();
         for (slice_index, rows, schema_fingerprint) in &recovered_slices {
             let (data_digest, data_len) =
-                crate::scribe::preprocess::logical_data_identity(rows).expect("logical identity");
+                crate::tables::identity::logical_data_identity(rows).expect("logical identity");
             logical.push_slice(*slice_index, schema_fingerprint, &data_digest, data_len);
         }
         assert_eq!(

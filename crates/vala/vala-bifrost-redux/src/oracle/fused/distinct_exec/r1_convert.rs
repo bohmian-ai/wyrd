@@ -15,7 +15,6 @@ use crate::oracle::engine::distinct::{
     copy_accumulator_key_words, fold_pair_into_distinct_accumulator,
     init_distinct_accumulator_in_place,
 };
-use crate::oracle::engine::key::{KeyHash, KeyHashStream, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
 use crate::oracle::engine::owner::{DENSE_SPAN_MAX, PartitionInput, dense_pays, fill_threshold};
 use crate::oracle::engine::region::{GRANT_FLOOR_BYTES, GroupKeyKind, OWNER_TABLE_CAP_DEFAULT};
 use crate::oracle::engine::t1::{
@@ -28,7 +27,8 @@ use crate::oracle::engine::{
     fold_slot_between, record_null_seen, record_valid, set_record_null_seen, set_record_valid,
 };
 use crate::oracle::fused::memory::FusedReservation;
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
+use crate::storage::dictionary::key::{KeyHash, KeyHashStream, MAX_ROUTE_BITS, SUB_SPLIT_BITS};
 
 use super::merge::{OwnerFoldStats, ResplitPartBatcher};
 use super::plan::DistinctEngineLayout;

@@ -18,7 +18,7 @@ struct NullSourceKeyOutcome {
 /// non-null derived keys pair with non-`COUNT(*)` aggregates.
 fn eval_null_source_key(
     spec: &FusedDictGroupSpec,
-    native_prefix_pattern: Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern>,
+    native_prefix_pattern: Option<crate::storage::dictionary::derive::PrefixDelimPattern>,
 ) -> DataFusionResult<NullSourceKeyOutcome> {
     if native_prefix_pattern.is_some() || spec.key_expr.is_none() {
         return Ok(NullSourceKeyOutcome::default());
@@ -35,7 +35,7 @@ fn eval_null_source_key(
                 {
                     return Err(DataFusionError::External(Box::new(CountWalkFallback)));
                 }
-                let fp = crate::oracle::engine::key::fp128_bytes(bytes);
+                let fp = crate::storage::dictionary::key::fp128_bytes(bytes);
                 Ok(NullSourceKeyOutcome {
                     bytes: Some(bytes.to_vec()),
                     fp: Some(fp),
@@ -545,7 +545,7 @@ fn resolve_countwalk_row_key(
         null_source(res)?
     } else if let Some(orig) = cmp_scratch.resolve_a(rep, &shared.parts_by_id)? {
         if let Some(pattern) = shared.layout.native_prefix_pattern {
-            let prefix = crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes(orig, pattern, true).0;
+            let prefix = crate::storage::dictionary::derive::extract_prefix_delim_bytes(orig, pattern, true).0;
             Some(admitted_copy(prefix, res)?)
         } else if let Some(expr) = shared.spec.key_expr.as_ref() {
             let col = build_engine_key_col_from_fn(
@@ -1943,7 +1943,7 @@ mod fl_cw_tests {
     ) -> Arc<CountWalkScanShared> {
         let mut lay = EngineCountWalkLayout::try_new(spec, None, cancel.clone()).expect("cw lay");
         lay.native_prefix_pattern =
-            Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern { strip_www: false });
+            Some(crate::storage::dictionary::derive::PrefixDelimPattern { strip_www: false });
         let cw_words =
             crate::oracle::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cww");
         Arc::new(CountWalkScanShared {
@@ -2057,8 +2057,9 @@ mod fl_cw_tests {
     #[test]
     fn test_b4_batched_candidate_resolution_dedup_and_offset_top_k() {
         use arrow::array::Array as _;
-        use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes};
-        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::dictionary::key::fp128_bytes;
+        use crate::oracle::engine::key::CodeRepresentative;
+        use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
         use crate::storage::file_cache::DictFingerprintTable;
         use vortex::array::IntoArray as _;
         use vortex::array::arrays::VarBinViewArray;
@@ -2225,9 +2226,7 @@ mod fl_cw_tests {
 
     #[test]
     fn test_countwalk_borrowed_native_prefix_skips_arena_copy() {
-        use crate::oracle::vortex_engine::dict_eval::{
-            PrefixDelimPattern, extract_prefix_delim_bytes,
-        };
+        use crate::storage::dictionary::derive::{PrefixDelimPattern, extract_prefix_delim_bytes};
         use vortex::array::arrays::VarBinViewArray;
         use vortex::mask::Mask;
 
@@ -2278,7 +2277,7 @@ mod fl_cw_tests {
 
     #[test]
     fn test_countwalk_carried_derived_unsorted_min_and_exact_bytes() {
-        use crate::oracle::engine::key::fp128_bytes;
+        use crate::storage::dictionary::key::fp128_bytes;
         use crate::oracle::fused::dictionary::countwalk::LengthMetric;
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
@@ -2315,8 +2314,9 @@ mod fl_cw_tests {
 
     #[test]
     fn test_rep_compare_scratch_reuses_decode_buffers_and_reserves() {
-        use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes};
-        use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+        use crate::storage::dictionary::key::fp128_bytes;
+        use crate::oracle::engine::key::CodeRepresentative;
+        use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
         use crate::storage::file_cache::DictFingerprintTable;
         use vortex::array::IntoArray as _;
         use vortex::array::arrays::VarBinViewArray;

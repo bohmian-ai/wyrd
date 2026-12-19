@@ -15,8 +15,7 @@ use vortex_onpair::OnPair;
 use super::super::super::agg_state::{AccSlot, AggKind, PreResolvedDictAgg};
 use super::super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
 use super::super::super::german_str::{
-    BorrowedDict, CompressedOnPairDict, GermanStr, HashedGermanStr, INLINE_STR_MAX, StrStore,
-    hash_opt_bytes,
+    BorrowedDict, GermanStr, HashedGermanStr, INLINE_STR_MAX, StrStore, hash_opt_bytes,
 };
 use super::super::super::vector::WorkerScratch;
 use super::super::worker::WorkerKeyState;
@@ -24,6 +23,7 @@ use super::{
     PendingDictPreAgg, PendingDictTarget, geometric_growth_delta, pre_resolved_agg_entry_bytes,
     resolve_str_dict_for_flush,
 };
+use crate::storage::dictionary::onpair::CompressedOnPairDict;
 use crate::storage::file_cache::{FlatDict, RetainedFlatDict, extract_retained_flat_dict};
 
 impl PendingDictPreAgg {
@@ -834,13 +834,15 @@ impl PendingDictPreAgg {
         scratch.arena.reserve(reserve_bytes);
         for (slot, &winner) in self.best_codes.iter().enumerate() {
             if winner != u32::MAX {
-                let gs = view.decode_row_into_arena(winner as usize, scratch.arena);
+                let gs = scratch.arena.push_onpair_row(&view, winner as usize);
                 let (lo, hi) = gs.to_u64_pair();
                 self.compacted_accs[slot * num_aggs + ai] = AccSlot { lo, hi };
             }
         }
         if null_best_code != u32::MAX {
-            let gs = view.decode_row_into_arena(null_best_code as usize, scratch.arena);
+            let gs = scratch
+                .arena
+                .push_onpair_row(&view, null_best_code as usize);
             let (lo, hi) = gs.to_u64_pair();
             self.null_key_accs[ai] = AccSlot { lo, hi };
         }

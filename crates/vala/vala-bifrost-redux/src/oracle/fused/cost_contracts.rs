@@ -6,7 +6,7 @@
 //! observed values, and no assertion depends on elapsed time. Layout ceilings
 //! are compile-time assertions; the remaining contracts run through the
 //! counting allocator in [`super::test_support`] and the reservation/mutex
-//! counters in [`crate::oracle::memory`].
+//! counters in [`crate::resources::memory`].
 //!
 //! Run the lane with `mise run verify:bifrost:cost-contracts`.
 
@@ -57,12 +57,12 @@ use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::oracle::bindings::{OracleExecutionGrant, bind_test_session};
 use crate::oracle::exec::{HotFileSource, HotObjects, hot_file_scan};
-use crate::oracle::memory::{
+use crate::oracle::profile;
+use crate::oracle::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
+use crate::resources::memory::{
     IngestReservationPool, ReservationCounts, ReservationScope, TrackedReservation,
     count_reservation_work,
 };
-use crate::oracle::profile;
-use crate::oracle::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
 use crate::resources::{OracleResources, OracleSessionShape};
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};

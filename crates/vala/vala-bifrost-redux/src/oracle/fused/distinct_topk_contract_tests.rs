@@ -10,7 +10,6 @@ use tokio_util::sync::CancellationToken;
 use vortex::encodings::fastlanes::TileValidity;
 
 use super::aggregate::{ScalarAggAccumulator, ScalarAggState};
-use super::merge::mix_u64;
 use super::spec::ScalarAggKind;
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use crate::oracle::engine::FrontDecision;
@@ -26,11 +25,12 @@ use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, Result
 use crate::oracle::engine::t1::{T1, T1Plan};
 use crate::oracle::engine::{DistinctDesc, FoldDesc, RecordDesc, SlotKind};
 use crate::oracle::hash_partition::PartitionPlan;
-use crate::oracle::memory::TrackedReservation;
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
 use crate::oracle::vortex_engine::german_str::{StrArena, StrStore};
 use crate::oracle::vortex_engine::ingest::WorkerKeyState;
 use crate::oracle::vortex_engine::partitions::ScatterSpec;
+use crate::resources::memory::TrackedReservation;
+use crate::storage::dictionary::hash::mix_u64;
 
 /// Verifies the integrated cost contract covering:
 /// 1. Bounded [`T1`] pair ingestion, [`BlockStore`] partition handoff, and

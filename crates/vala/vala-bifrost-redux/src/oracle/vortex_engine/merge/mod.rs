@@ -31,7 +31,7 @@ use super::agg_state::{
     AccSlot, AccWordLayout, AggKind, AggregateOutputMode, InlineFastPlan, InlinePayloadSpec,
     ScatterSpec,
 };
-use super::german_str::{BYTE_HASHER_SEED, GermanStr, StrStore, table_hash};
+use super::german_str::{GermanStr, StrStore, table_hash};
 use super::having::{HavingPredicate, matches_all_having};
 use super::ingest::{SealedSpillRun, SpillPartitionItem};
 use super::key_layout::{FixedPlusStrOutputSlot, GroupKey};
@@ -44,7 +44,8 @@ use super::partitions::{
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSpec};
 use super::unordered_limit::emit_locked_results;
 use crate::oracle::hash_partition::PartitionPlan;
-use crate::oracle::memory::{MergePhaseGrant, RetainedBatches};
+use crate::resources::memory::{MergePhaseGrant, RetainedBatches};
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
 /// Cloneable failure state preserved across sibling merge workers when one
 /// worker aborts or the query is cancelled before all output partitions start.
@@ -188,8 +189,8 @@ impl MergeAdmission {
         };
         let packed = super::ingest::plan_merge_partition_batches(&part_bytes, 1, 0, avail_budget);
         let active_stripes = populated.iter().filter(|&&used| used).count().max(1);
-        let per_owner_req = if bytes >= crate::oracle::memory::REGION_MIN {
-            crate::oracle::memory::RegionDepot::region_bytes(bytes)
+        let per_owner_req = if bytes >= crate::resources::memory::REGION_MIN {
+            crate::resources::memory::RegionDepot::region_bytes(bytes)
         } else {
             bytes.saturating_add(7) & !7
         };

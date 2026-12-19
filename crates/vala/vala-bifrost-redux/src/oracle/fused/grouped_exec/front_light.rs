@@ -797,7 +797,7 @@ impl FrontLightWorkerState<'_> {
         values: &vortex::array::ArrayRef,
         need_fingerprints: bool,
     ) -> DataFusionResult<Option<DictIdentity>> {
-        use crate::oracle::engine::key::FingerprintKeys;
+        use crate::storage::dictionary::key::FingerprintKeys;
         use crate::oracle::fused::dictionary::resolve_dict_values_slice;
         use crate::oracle::vortex_scan::prepared_lanes::dict::{
             PreparedDictBinding, PreparedDictOptions,
@@ -988,7 +988,7 @@ impl FrontLightWorkerState<'_> {
         anc_mask: Option<&vortex::mask::Mask>,
     ) -> DataFusionResult<()> {
         use crate::oracle::engine::front_light::MAX_LIGHT_KEYS;
-        use crate::oracle::engine::key::fp128_bytes;
+        use crate::storage::dictionary::key::fp128_bytes;
 
         let len = cols.first().map_or(0, |c| c.len());
         if len == 0 {
@@ -1347,7 +1347,7 @@ async fn run_front_light_scan_worker(
         shared.slab_depot.checkin(buf, res);
     }
     let state = t1.suspend();
-    let region = crate::oracle::memory::RegionDepot::governing(&shared.pool);
+    let region = crate::resources::memory::RegionDepot::governing(&shared.pool);
     let storage = T1StorageGuard { buf: scratch.buf, res: scratch.reservation, region };
     let cancel = shared.cancel.clone().unwrap_or_default();
     Ok(FrontLightWorkerOutput {

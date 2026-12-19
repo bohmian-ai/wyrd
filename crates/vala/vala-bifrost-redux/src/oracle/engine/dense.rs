@@ -3,16 +3,17 @@
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 
 use super::distinct::{copy_accumulator_key_words, extract_pair_tag_and_flag};
-use super::key::MAX_ROUTE_BITS;
 use super::region::{DENSE_HDR_BYTES, OwnerPlan, dense_idx_bytes, dense_slot_byte_offset};
 use super::t1::T1;
 use super::{
     FoldDesc, MINCODE_NONE, SlotKind, fold_slot_between, record_null_seen, record_valid,
     set_record_null_seen, set_record_valid,
 };
+use crate::storage::dictionary::key::MAX_ROUTE_BITS;
 
 /// Maximum number of split depths tracked by dense replay suppression (`22`).
-pub(crate) const FILL_DEPTHS: usize = (MAX_ROUTE_BITS / super::key::SUB_SPLIT_BITS) as usize + 1;
+pub(crate) const FILL_DEPTHS: usize =
+    (MAX_ROUTE_BITS / crate::storage::dictionary::key::SUB_SPLIT_BITS) as usize + 1;
 
 /// Dense header word indices (`27` words = `216` bytes).
 const DENSE_W_GROUPS: usize = 0; // u32 low: groups, u32 high: appended

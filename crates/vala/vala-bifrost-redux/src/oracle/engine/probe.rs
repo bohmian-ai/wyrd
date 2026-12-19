@@ -10,7 +10,6 @@ use super::distinct::{
     acc_home_used_bits, acc_key_eq, acc_key_hashes, fold_pair_into_distinct_accumulator,
     init_distinct_accumulator_in_place,
 };
-use super::key::{KeyHash, KeyHashStream};
 use super::owner::OwnerFailureKind;
 use super::region::{MAX_RUNS, OwnerPlan, RUN_DIR_OFF, RUN_OFF, ResultForm};
 use super::topk::{
@@ -19,6 +18,7 @@ use super::topk::{
 #[cfg(test)]
 use super::topk::{KeyTopConfig, offer_key_topk};
 use super::{DistinctDesc, FoldDesc, MOVING_BIT, RecordDesc, SlotKind, copy_words, fold_record};
+use crate::storage::dictionary::key::{KeyHash, KeyHashStream};
 
 mod aggregate_fold;
 use aggregate_fold::hash_counted;

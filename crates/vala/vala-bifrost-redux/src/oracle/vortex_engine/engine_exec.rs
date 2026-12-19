@@ -27,7 +27,6 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
 
-use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::engine::owner::{fold_one_round_with_recovery, owner_share};
 use crate::oracle::engine::region::{
     GroupKeyKind, OWNER_HDR_BYTES, OwnedOutput, OwnerPlan, RUN_DIR_OFF, ResultForm,
@@ -41,8 +40,9 @@ use crate::oracle::fused::distinct_exec::plan::{TextPart, with_resolved_rep_byte
 use crate::oracle::fused::grouped_exec::{
     FrontLightPartTable, MultiKeyFrontLightSpec, run_multi_key_front_light_scan,
 };
-use crate::oracle::memory::{RetainedBatches, TrackedReservation};
 use crate::oracle::profile::work_diagnostics_enabled;
+use crate::resources::memory::{RetainedBatches, TrackedReservation};
+use crate::storage::dictionary::key::FingerprintKeys;
 
 use super::agg_state::{AccSlot, AggKind, emit_agg_arrays_cancellable};
 use super::german_str::StrStore;
@@ -1261,7 +1261,7 @@ fn build_engine_output_batches(
         return Ok(Vec::new());
     }
     #[cfg(any(test, feature = "test-support"))]
-    super::german_str::record_aggregate_render(false);
+    crate::storage::dictionary::diagnostics::record_aggregate_render(false);
     let store = StrStore::new(&[], &[]);
     let num_aggs = aggs.len();
     let mut all_cols = Vec::with_capacity(schema.fields().len());

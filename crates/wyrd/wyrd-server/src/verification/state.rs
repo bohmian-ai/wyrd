@@ -1188,7 +1188,7 @@ mod tests {
                 Arc::clone(&scribe) as _,
                 None,
             )),
-            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             ScribeSink::DEFAULT_LIMITS,
             None,
             Some(memory),

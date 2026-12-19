@@ -9,7 +9,8 @@ use vortex::mask::Mask;
 
 use crate::oracle::engine::block_store::{BlockStore, SlabDepot};
 use crate::oracle::engine::front_light::detect_host_machine_facts;
-use crate::oracle::engine::key::{CodeRepresentative, FingerprintKeys, fp128_bytes};
+use crate::storage::dictionary::key::{FingerprintKeys, fp128_bytes};
+use crate::oracle::engine::key::CodeRepresentative;
 use crate::oracle::engine::owner::PartitionInput as _;
 use crate::oracle::engine::owner::{fold_one_round_with_recovery_reusing, owned_result_records};
 use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
@@ -24,7 +25,7 @@ use crate::oracle::engine::{
 use crate::oracle::fused::distinct_exec::plan::{
     TextPart, WorkerTextRegistry, with_resolved_rep_bytes,
 };
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 use crate::oracle::vortex_scan::extract_front_coded_fingerprints;
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding;
 use crate::oracle::vortex_scan::prepared_lanes::dict::open_prepared_dict_lane_and_part;
@@ -493,7 +494,7 @@ fn reserve_dict_cache_slot(
     cache: &mut HashMap<WorkerDictKey, WorkerDictCacheEntry>,
     res: &mut FusedReservation,
 ) -> DataFusionResult<()> {
-    use crate::oracle::engine::{hashmap_backing_bytes, hashmap_next_backing_bytes};
+    use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
     let cap = cache.capacity();
     if cache.len() < cap {
         return Ok(());

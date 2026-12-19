@@ -36,7 +36,7 @@ pub struct WyrdBodyLimitLayer {
     /// Optional route-local maximum for enabled Scribe OTLP HTTP endpoints.
     scribe_max_bytes: Option<usize>,
     /// Process-root transport reservation owner used only by Scribe routes.
-    admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+    admission: Option<vala_bifrost_redux::limits::BifrostTransportAdmission>,
     /// Process memory ledger every other buffered body is charged to.
     memory: ByteLedger,
 }
@@ -47,7 +47,7 @@ impl WyrdBodyLimitLayer {
     pub fn new(
         max_bytes: usize,
         scribe_max_bytes: Option<usize>,
-        admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+        admission: Option<vala_bifrost_redux::limits::BifrostTransportAdmission>,
         memory: ByteLedger,
     ) -> Self {
         Self {
@@ -83,7 +83,7 @@ pub struct WyrdBodyLimitService<S> {
     /// Optional route-local maximum for enabled Scribe OTLP HTTP endpoints.
     scribe_max_bytes: Option<usize>,
     /// Process-root transport reservation owner used only by Scribe routes.
-    admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+    admission: Option<vala_bifrost_redux::limits::BifrostTransportAdmission>,
     /// Process memory ledger every other buffered body is charged to.
     memory: ByteLedger,
 }
@@ -291,9 +291,9 @@ enum BodyCharge {
     /// Exact transport leases for a Scribe body.
     Transport {
         /// The shared transport admission owner.
-        admission: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+        admission: vala_bifrost_redux::limits::BifrostTransportAdmission,
         /// One lease per charged span of the body.
-        leases: Vec<vala_bifrost_redux::gate::limits::BifrostTransportLease>,
+        leases: Vec<vala_bifrost_redux::limits::BifrostTransportLease>,
     },
     /// One growing process memory charge for any other body.
     Memory(ByteCharge),
@@ -347,7 +347,7 @@ fn occupied(reason: &str) -> Response {
 pub fn wyrd_body_limit(
     max_bytes: usize,
     scribe_max_bytes: Option<usize>,
-    admission: Option<vala_bifrost_redux::gate::limits::BifrostTransportAdmission>,
+    admission: Option<vala_bifrost_redux::limits::BifrostTransportAdmission>,
     memory: ByteLedger,
 ) -> WyrdBodyLimitLayer {
     WyrdBodyLimitLayer::new(max_bytes, scribe_max_bytes, admission, memory)
@@ -360,7 +360,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tower::{ServiceBuilder, ServiceExt, service_fn};
-    use vala_bifrost_redux::gate::limits::{
+    use vala_bifrost_redux::limits::{
         BIFROST_INGEST_REQUEST_LIMIT_BYTES, BifrostTransportAdmission,
     };
 

@@ -4,7 +4,7 @@ use super::{
     AccSlot, AggKind, FixedIntKey, IngestSwwcRunStage, IngestSwwcStage, ResolvedSegment,
     RowSelection, SegmentWorkBufs, WorkerKeyState, mix_u128, table_hash,
 };
-use crate::oracle::memory::{flat_tag_table_next_growth_peak, vec_growth_bytes_for};
+use crate::resources::memory::{flat_tag_table_next_growth_peak, vec_growth_bytes_for};
 
 impl<K: FixedIntKey> WorkerKeyState<K> {
     /// Estimates peak additional heap bytes required if inserting one new L2

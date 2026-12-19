@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 
-use crate::oracle::memory::{RegionDepot, TrackedReservation};
+use crate::resources::memory::{RegionDepot, TrackedReservation};
 
 use super::owner::PartitionInput;
 use super::t1::BlockSink;
@@ -24,7 +24,7 @@ const SLAB_DEPOT_MAX_SLAB_WORDS: usize = 4_194_304;
 const SLAB_DEPOT_MAX_BYTES: usize = 64 << 20;
 
 /// Minimum capacity (`4 KiB` in `u64` words) pooled in the governed region depot.
-const DEPOT_MIN_WORDS: usize = crate::oracle::memory::REGION_MIN / size_of::<u64>();
+const DEPOT_MIN_WORDS: usize = crate::resources::memory::REGION_MIN / size_of::<u64>();
 
 /// Entry held in [`SlabDepot`] pairing a recycled `Vec<u64>` with the live
 /// [`TrackedReservation`] covering its exact `capacity() * size_of::<u64>()` bytes.
@@ -511,12 +511,12 @@ impl BlockStore {
             let raw_bytes = candidate_words.checked_mul(8).ok_or_else(|| {
                 DataFusionError::ResourcesExhausted("block store chunk byte overflow".to_owned())
             })?;
-            let admit_bytes = if region.is_some() && raw_bytes >= crate::oracle::memory::REGION_MIN
-            {
-                crate::oracle::memory::RegionDepot::region_bytes(raw_bytes)
-            } else {
-                raw_bytes
-            };
+            let admit_bytes =
+                if region.is_some() && raw_bytes >= crate::resources::memory::REGION_MIN {
+                    crate::resources::memory::RegionDepot::region_bytes(raw_bytes)
+                } else {
+                    raw_bytes
+                };
             match chunk_res.try_grow(admit_bytes) {
                 Ok(()) => break,
                 Err(err) => {

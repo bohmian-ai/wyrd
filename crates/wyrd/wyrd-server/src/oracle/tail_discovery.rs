@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
+use vala_bifrost_redux::cluster::BifrostPeerTls;
 use vala_bifrost_redux::oracle::{
     DiscoveredTail, DiscoveredTailRoute, OracleQueryParticipant, TailStreamDiscovery,
 };
@@ -573,7 +573,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
+    use vala_bifrost_redux::cluster::BifrostPeerTls;
     use vala_bifrost_redux::oracle::{OracleQueryParticipant, TailStreamDiscovery as _};
     use vala_bifrost_redux::scribe::tail_rpc::{TailCapture, TailReadError};
     use wyrd_spec::DataTenantId;
@@ -747,7 +747,7 @@ mod tests {
 
     /// Builds an in-process Scribe at `epoch` on `node` with an empty memtable.
     fn local_scribe(node: uuid::Uuid, epoch: i64) -> Arc<FetchLiveTailService> {
-        use vala_bifrost_redux::scribe::stream_identity::{
+        use vala_bifrost_redux::stream_identity::{
             NodeId as StreamNodeId, StreamIdentity, WriterEpoch,
         };
         Arc::new(FetchLiveTailService::new(

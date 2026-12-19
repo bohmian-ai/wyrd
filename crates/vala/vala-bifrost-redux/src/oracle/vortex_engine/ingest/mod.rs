@@ -41,8 +41,8 @@ use super::agg_state::{
     AccSlot, AggKind, ResolvedScatterCol, ResolvedSegment, RowSelection, ScatterSpec,
 };
 use super::german_str::{
-    BorrowedDict, GermanStr, HashedGermanStr, STR_NULL_HASH, StrArena, StrOutputDecoder, StrStore,
-    fp128_opt_lo, hash_opt_bytes, mix_u64, mix_u128,
+    BorrowedDict, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, fp128_opt_lo,
+    hash_opt_bytes, mix_u128,
 };
 use super::key_layout::{
     CompactFixed64StrKey, FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout,
@@ -54,7 +54,8 @@ use super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
 };
 use crate::oracle::hash_partition::PartitionPlan;
-use crate::oracle::memory::estimate_flat_tag_table_bytes;
+use crate::resources::memory::estimate_flat_tag_table_bytes;
+use crate::storage::dictionary::hash::{STR_NULL_HASH, mix_u64};
 use crate::storage::file_cache::extract_retained_flat_dict_any;
 
 pub use self::dense_u32::DenseU32Table;
@@ -471,7 +472,7 @@ impl FixedPlusStrLane {
         aggs: &[AggKind],
         scatter_spec: &ScatterSpec,
         pool: Option<&Arc<dyn MemoryPool>>,
-        depot: Option<Arc<crate::oracle::memory::RegionDepot>>,
+        depot: Option<Arc<crate::resources::memory::RegionDepot>>,
         partition_plan: PartitionPlan,
     ) -> DataFusionResult<Self> {
         Ok(if schema.is_narrow_fixed() {
@@ -1022,7 +1023,7 @@ fn resolve_fps_dict_str_keys(
 /// or code unpacking fails.
 fn resolve_fps_front_coded_dict(
     dict: DictSlice<'_>,
-    fp_entry: Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    fp_entry: Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     scratch: &mut WorkerScratch<'_>,
     out_str_keys: &mut Vec<(GermanStr, u64)>,
 ) -> DataFusionResult<()> {
@@ -1422,7 +1423,7 @@ impl WorkerState {
 
     /// Creates a new worker state with an optional [`MemoryPool`] and explicit
     /// runtime [`PartitionPlan`], automatically constructing a pool-backed
-    /// [`crate::oracle::memory::RegionDepot`] when `pool` is `Some`.
+    /// [`crate::resources::memory::RegionDepot`] when `pool` is `Some`.
     ///
     /// # Errors
     /// Propagates refusal of the partition directory or locked aggregate buffers.
@@ -1437,7 +1438,7 @@ impl WorkerState {
     ) -> DataFusionResult<Self> {
         let (depot, reclaiming) = match pool {
             Some(p) => {
-                let (d, r) = crate::oracle::memory::RegionDepot::for_pool(Arc::clone(p));
+                let (d, r) = crate::resources::memory::RegionDepot::for_pool(Arc::clone(p));
                 (Some(d), Some(r))
             }
             None => (None, None),
@@ -1454,7 +1455,7 @@ impl WorkerState {
     }
 
     /// Creates a new worker state wired to a query-scoped pool-backed
-    /// [`crate::oracle::memory::RegionDepot`] and explicit runtime
+    /// [`crate::resources::memory::RegionDepot`] and explicit runtime
     /// [`PartitionPlan`].
     ///
     /// # Errors
@@ -1465,7 +1466,7 @@ impl WorkerState {
         scatter_spec: &ScatterSpec,
         locked_keys: Option<(Arc<LockedKeys>, &mut TrackedReservation)>,
         pool: Option<&Arc<dyn MemoryPool>>,
-        depot: Option<Arc<crate::oracle::memory::RegionDepot>>,
+        depot: Option<Arc<crate::resources::memory::RegionDepot>>,
         partition_plan: PartitionPlan,
     ) -> DataFusionResult<Self> {
         if let Some((locked, tracked)) = locked_keys {
@@ -2307,7 +2308,7 @@ pub(super) fn try_flush_and_compact_l2_count_only<K: GroupKey>(
     num_aggs: usize,
     budget_bytes: usize,
     partition_plan: &PartitionPlan,
-    depot: Option<&Arc<crate::oracle::memory::RegionDepot>>,
+    depot: Option<&Arc<crate::resources::memory::RegionDepot>>,
     cmp_ctx: (&StrStore<'_>, &mut super::german_str::StrComparisonScratch),
 ) -> DataFusionResult<bool> {
     let (flushed_parts, flushed_bytes) = flushed;
@@ -2377,7 +2378,8 @@ pub(super) fn compact_flushed_parts_count_only<K: GroupKey>(
     store: &StrStore<'_>,
     cmp_scratch: &mut super::german_str::StrComparisonScratch,
 ) -> DataFusionResult<usize> {
-    use super::german_str::{BYTE_HASHER_SEED, table_hash};
+    use super::german_str::table_hash;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);

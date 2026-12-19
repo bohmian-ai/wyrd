@@ -8,35 +8,22 @@
 //! memory, and identical dictionary or arena references match in O(1).
 
 use std::cmp::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
-use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
-use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
-use vortex::buffer::{Buffer, ByteBuffer};
-use vortex::dtype::PType;
-use vortex::encodings::fastlanes::{BitPacked, BitPackedArrayExt as _, BitWidthsView};
+#[cfg(test)]
+use vortex::array::arrays::VarBinViewArray;
+#[cfg(test)]
 use vortex::mask::Mask;
-use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use super::memory::{IngestReservationPool, TrackedReservation};
-use crate::resources::MetadataReservation;
 use crate::storage::CachedDecodedVarBinView;
 #[cfg(test)]
 use crate::storage::DecodedOnPairCache;
-
-/// Fixed seed shared across all workers' [`LocalByteHasher`] instances so
-/// identical keys always route to the same partition and sub-bucket.
-pub const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-/// Fixed 64-bit hash sentinel for SQL `NULL` string keys (also used as the low
-/// 64 bits of the keyed `Fp128` SQL `NULL` sentinel).
-pub(crate) const STR_NULL_HASH: u64 = 0x243f_6a88_85a3_08d3;
-
-/// Fixed high 64 bits of the keyed `Fp128` SQL `NULL` sentinel.
-pub(crate) const STR_NULL_FP_HI: u64 = 0x1319_8a2e_0370_7344;
+use crate::storage::dictionary::hash::{BYTE_HASHER_SEED, STR_NULL_FP_HI, STR_NULL_HASH, mix_u64};
+use crate::storage::dictionary::onpair::CompressedOnPairDict;
 
 /// Maximum byte length stored inline inside [`GermanStr`].
 pub(crate) const INLINE_STR_MAX: usize = 12;
@@ -152,73 +139,6 @@ const MAX_ARENA_ID: usize = (1usize << 15) - 1;
 
 /// Maximum dictionary slot index encodable in the 31-bit dict-slot field.
 const MAX_DICT_SLOT: usize = (1usize << 31) - 1;
-
-/// Compact 2-byte per-token delimiter classification for [`CompressedOnPairDict`].
-///
-/// Bit 15 records whether the token contains `b'\n'`; bits `0..15` store either
-/// the exact byte offset of the first `b'/'` (`0..0x7FFE`), a fallback sentinel
-/// (`0x7FFE`) for tokens whose first `b'/'` lies at offset `>= 0x7FFE`, or
-/// `0x7FFF` when the token contains no `b'/'`.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TokenDelimMeta(u16);
-
-impl TokenDelimMeta {
-    /// High bit indicating that this token contains `b'\n'`.
-    const HAS_NEWLINE_BIT: u16 = 1u16 << 15;
-    /// Low 15 bits storing the first `b'/'` offset or a sentinel.
-    const SLASH_OFFSET_MASK: u16 = 0x7FFF;
-    /// Sentinel indicating that this token contains no `b'/'`.
-    const NO_SLASH: u16 = 0x7FFF;
-    /// Sentinel indicating that this token contains `b'/'` at offset `>= 0x7FFE`.
-    const LONG_SLASH_FALLBACK: u16 = 0x7FFE;
-
-    /// Classifies a single dictionary token's byte slice once.
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_token_bytes(bytes: &[u8]) -> Self {
-        let mut bits = match bytes.iter().position(|&b| b == b'/') {
-            None => Self::NO_SLASH,
-            Some(pos) if pos < usize::from(Self::LONG_SLASH_FALLBACK) => {
-                u16::try_from(pos).expect("bounded slash offset fits in u16")
-            }
-            Some(_) => Self::LONG_SLASH_FALLBACK,
-        };
-        if bytes.contains(&b'\n') {
-            bits |= Self::HAS_NEWLINE_BIT;
-        }
-        Self(bits)
-    }
-
-    /// Returns `true` when this token contains at least one `b'\n'` byte.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_newline(self) -> bool {
-        (self.0 & Self::HAS_NEWLINE_BIT) != 0
-    }
-
-    /// Returns `true` when this token contains at least one `b'/'` byte.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn has_slash(self) -> bool {
-        (self.0 & Self::SLASH_OFFSET_MASK) != Self::NO_SLASH
-    }
-
-    /// Returns the byte offset of the first `b'/'` within `token_bytes`, or
-    /// `None` when this token contains no `b'/'`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn first_slash_offset(self, token_bytes: &[u8]) -> Option<usize> {
-        let raw = self.0 & Self::SLASH_OFFSET_MASK;
-        if raw == Self::NO_SLASH {
-            None
-        } else if raw == Self::LONG_SLASH_FALLBACK {
-            token_bytes.iter().position(|&b| b == b'/')
-        } else {
-            Some(usize::from(raw))
-        }
-    }
-}
 
 /// Compact 16-byte German-style string handle with inline storage up to 12 bytes
 /// and zero-copy borrowed dictionary or arena references for longer strings.
@@ -743,6 +663,39 @@ pub struct StrArena {
 }
 
 impl StrArena {
+    /// Decodes `dict` row `row` directly into this arena as a [`GermanStr`]
+    /// without an intermediate scratch copy.
+    ///
+    /// Strings of length `<= 12` are encoded inline and leave the arena's live
+    /// length unchanged; longer strings are written directly into the arena in a
+    /// single pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= dict.len()`, the decoded byte length exceeds
+    /// `u32::MAX - 1`, or the resulting arena offset exceeds 48 bits.
+    #[inline]
+    pub(crate) fn push_onpair_row(&mut self, dict: &CompressedOnPairDict, row: usize) -> GermanStr {
+        let codes = dict.row_codes(row);
+        if codes.is_empty() {
+            return GermanStr::EMPTY;
+        }
+        let start = self.buf.len();
+        for &code in codes {
+            self.buf.extend_from_slice(dict.dict_token(code));
+        }
+        let len = self.buf.len() - start;
+        if len <= INLINE_STR_MAX {
+            let gs = GermanStr::from_inline(&self.buf[start..]);
+            self.buf.truncate(start);
+            gs
+        } else {
+            #[cfg(test)]
+            super::partitions::record_string_arena_bytes_copied(len);
+            GermanStr::from_arena_offset(len, &self.buf[start..], 0, start as u64)
+        }
+    }
+
     /// Creates an empty [`StrArena`].
     pub(crate) fn new() -> Self {
         Self::default()
@@ -835,19 +788,6 @@ impl StrArena {
     }
 }
 
-/// Returns the zero-copy byte slice at `index` inside a [`VarBinViewArray`]
-/// without cloning any `ByteBuffer` handle.
-#[inline]
-pub(crate) fn varbinview_bytes_at(array: &VarBinViewArray, index: usize) -> &[u8] {
-    let view = &array.views()[index];
-    if view.is_inlined() {
-        view.as_inlined().value()
-    } else {
-        let view_ref = view.as_view();
-        &array.buffer(view_ref.buffer_index as usize).as_slice()[view_ref.as_range()]
-    }
-}
-
 /// Estimates heap bytes retained by a decoded [`VarBinViewArray`] and its validity mask.
 #[cfg(test)]
 pub(crate) fn varbinview_allocated_bytes(values: &VarBinViewArray, validity: &Mask) -> usize {
@@ -866,586 +806,6 @@ pub(crate) fn varbinview_allocated_bytes(values: &VarBinViewArray, validity: &Ma
         .saturating_add(mask_bytes)
 }
 
-/// Owned, immutable, zero-copy unpacked view over one `OnPair`-encoded string
-/// dictionary.
-///
-/// Stores zero-copy `Buffer<u16>` token codes (aliased as little-endian
-/// `token_bytes` on little-endian platforms), flat `Buffer<u32>` row and token
-/// offsets, `ByteBuffer` dictionary bytes, and the row validity [`Mask`].
-/// Shared across Phase 1/2 compressed string grouping, prefix-only URL host
-/// extraction (`PrefixDelimExtract`), lazy prefix-first `MIN`/`MAX`
-/// comparisons (`cmp_rows_lazy`), and lazy output decoding (`StrOutputDecoder`),
-/// and cached across hot queries in [`crate::storage::DecodedOnPairCache`].
-pub struct CompressedOnPairDict {
-    /// Dictionary bytes blob from `OnPairData::dict_bytes()`.
-    dict_bytes: ByteBuffer,
-    /// Zero-copy `u32` dictionary token byte boundaries (`num_tokens + 1` entries).
-    dict_offsets: Buffer<u32>,
-    /// Lazily computed 64-bit fingerprint over `(dict_bytes, dict_offsets)` so
-    /// consumers that never compare dictionaries (e.g. expression evaluation)
-    /// pay zero hashing overhead on unpack.
-    dict_fingerprint: OnceLock<u64>,
-    /// Lazily computed per-token delimiter metadata (`b'/'` offset and `b'\n'`
-    /// presence), computed once on first prefix-delimiter extraction and reused
-    /// across workers and hot queries.
-    token_delim_meta: OnceLock<Box<[TokenDelimMeta]>>,
-    /// Zero-copy unpacked `u16` token codes covering all rows.
-    codes: Buffer<u16>,
-    /// Zero-copy little-endian byte view of [`Self::codes`] for byte-level
-    /// hashing and equality (`GermanStr` compressed token references).
-    token_bytes: ByteBuffer,
-    /// Flat `u32` per-row token code offsets (`len + 1` entries into `codes`),
-    /// zero-copy when the source `OnPair` stores `PType::U32` offsets.
-    codes_offsets: Buffer<u32>,
-    /// Row validity mask aligned with `0..len`.
-    validity: Mask,
-    /// Optional Oracle memory-ledger reservation owned by [`crate::storage::DecodedOnPairCache`],
-    /// kept alive until the final `Arc<CompressedOnPairDict>` drops even if
-    /// evicted from the cache while a query still references it.
-    cache_reservation: Option<MetadataReservation>,
-}
-
-impl CompressedOnPairDict {
-    /// Normalizes decoded `OnPair` token codes into `u16` values plus a
-    /// little-endian byte buffer for direct token hashing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if any code exceeds `u16::MAX` or
-    /// cannot be converted from its primitive type.
-    fn decode_token_codes(
-        codes_prim: PrimitiveArray,
-        is_little_endian: bool,
-    ) -> DataFusionResult<(Buffer<u16>, ByteBuffer)> {
-        if codes_prim.ptype() == PType::U16 {
-            let codes_buf = codes_prim.into_buffer::<u16>();
-            let tok_bytes = if is_little_endian {
-                codes_buf.clone().into_byte_buffer()
-            } else {
-                let mut bytes = Vec::with_capacity(codes_buf.len().saturating_mul(2));
-                for &c in codes_buf.as_slice() {
-                    bytes.extend_from_slice(&c.to_le_bytes());
-                }
-                ByteBuffer::from(bytes)
-            };
-            return Ok((codes_buf, tok_bytes));
-        }
-        let mut codes_vec = Vec::with_capacity(codes_prim.len());
-        let mut bytes = if is_little_endian {
-            Vec::new()
-        } else {
-            Vec::with_capacity(codes_prim.len().saturating_mul(2))
-        };
-        for i in 0..codes_prim.len() {
-            let c = u16::try_from(prim_usize_at_checked(&codes_prim, i)?).map_err(|_| {
-                DataFusionError::Execution("OnPair token code exceeds u16::MAX".to_owned())
-            })?;
-            codes_vec.push(c);
-            if !is_little_endian {
-                bytes.extend_from_slice(&c.to_le_bytes());
-            }
-        }
-        let codes_buf = Buffer::from(codes_vec);
-        let tok_bytes = if is_little_endian {
-            codes_buf.clone().into_byte_buffer()
-        } else {
-            ByteBuffer::from(bytes)
-        };
-        Ok((codes_buf, tok_bytes))
-    }
-
-    /// Attempts to build a zero-copy [`CompressedOnPairDict`] from `source` when
-    /// `source` is an [`OnPair`] array, without decompressing any strings or
-    /// copying token/offset buffers on the little-endian `U16`/`U32` fast path.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if reading `OnPair` codes, offsets, or
-    /// validity fails, or if any token code or offset is out of bounds.
-    pub(crate) fn try_new(
-        source: &VortexArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> DataFusionResult<Option<Self>> {
-        let Some(onpair_view) = source.as_opt::<OnPair>() else {
-            return Ok(None);
-        };
-        let is_little_endian = u16::from_ne_bytes([1, 0]) == 1;
-        let dict_bytes = onpair_view.dict_bytes().clone();
-        let dict_offsets_prim = onpair_view
-            .dict_offsets()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let dict_offsets = validate_and_flatten_offsets(dict_offsets_prim, dict_bytes.len())?;
-
-        let codes_prim = onpair_view
-            .codes()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let (codes, token_bytes) = Self::decode_token_codes(codes_prim, is_little_endian)?;
-        let codes_offsets_prim = onpair_view
-            .codes_offsets()
-            .clone()
-            .execute::<PrimitiveArray>(ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if codes_offsets_prim.len() != onpair_view.len().saturating_add(1) {
-            return Err(DataFusionError::Execution(format!(
-                "OnPair codes_offsets length {} != rows + 1 ({})",
-                codes_offsets_prim.len(),
-                onpair_view.len().saturating_add(1),
-            )));
-        }
-        let num_codes = codes.len();
-        let codes_offsets = validate_and_flatten_offsets(codes_offsets_prim, num_codes)?;
-        let num_tokens = dict_offsets.len().saturating_sub(1);
-        let codes_in_bounds_by_construction = num_tokens > usize::from(u16::MAX)
-            || onpair_view.codes().as_opt::<BitPacked>().is_some_and(|bp| {
-                bp.patches().is_none()
-                    && bp.dtype().as_ptype().is_unsigned_int()
-                    && matches!(
-                        bp.bit_widths(),
-                        BitWidthsView::Global(bw) if bw <= 16 && (1usize << bw) <= num_tokens
-                    )
-            });
-        if !codes_in_bounds_by_construction
-            && let Some(&bad_code) = codes
-                .as_slice()
-                .iter()
-                .find(|&&c| usize::from(c) >= num_tokens)
-        {
-            return Err(DataFusionError::Execution(format!(
-                "OnPair token code {bad_code} >= dict entries {num_tokens}"
-            )));
-        }
-        let validity = onpair_view
-            .array()
-            .validity()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .execute_mask(onpair_view.len(), ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-
-        Ok(Some(Self {
-            dict_bytes,
-            dict_offsets,
-            dict_fingerprint: OnceLock::new(),
-            token_delim_meta: OnceLock::new(),
-            codes,
-            token_bytes,
-            codes_offsets,
-            validity,
-            cache_reservation: None,
-        }))
-    }
-
-    /// Attaches a shared Oracle memory-ledger [`MetadataReservation`] owned by
-    /// [`crate::storage::DecodedOnPairCache`] so the reservation persists until the final
-    /// `Arc<CompressedOnPairDict>` drops.
-    pub(crate) fn attach_cache_reservation(&mut self, reservation: MetadataReservation) {
-        self.cache_reservation = Some(reservation);
-    }
-
-    /// Returns `true` when this dictionary already carries a shared
-    /// [`crate::storage::DecodedOnPairCache`] [`MetadataReservation`], so query-scoped
-    /// registries do not double-charge the same shared allocation.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn is_cache_charged(&self) -> bool {
-        self.cache_reservation.is_some()
-    }
-
-    /// Returns the compressed little-endian token byte slice for dictionary entry `idx`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `idx >= self.len()`.
-    #[inline]
-    pub(crate) fn token_bytes_at(&self, idx: usize) -> &[u8] {
-        let offs = self.codes_offsets.as_slice();
-        let start = (offs[idx] as usize) * 2;
-        let end = (offs[idx + 1] as usize) * 2;
-        &self.token_bytes.as_slice()[start..end]
-    }
-
-    /// Returns the unpacked `u16` token code slice for `row`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `row >= self.len()`.
-    #[inline]
-    pub(crate) fn row_codes(&self, row: usize) -> &[u16] {
-        let offs = self.codes_offsets.as_slice();
-        let start = offs[row] as usize;
-        let end = offs[row + 1] as usize;
-        &self.codes.as_slice()[start..end]
-    }
-
-    /// Returns the number of tokens in this dictionary.
-    #[inline]
-    pub(crate) fn num_tokens(&self) -> usize {
-        self.dict_offsets.len().saturating_sub(1)
-    }
-
-    /// Returns the decoded byte slice for token `code`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `usize::from(code) >= self.num_tokens()`.
-    #[inline]
-    pub(crate) fn dict_token(&self, code: u16) -> &[u8] {
-        let idx = usize::from(code);
-        let offs = self.dict_offsets.as_slice();
-        let start = offs[idx] as usize;
-        let end = offs[idx + 1] as usize;
-        &self.dict_bytes.as_slice()[start..end]
-    }
-
-    /// Returns the number of rows in this dictionary.
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.validity.len()
-    }
-
-    /// Returns the validity mask of this dictionary.
-    #[inline]
-    pub(crate) fn validity(&self) -> &Mask {
-        &self.validity
-    }
-
-    /// Returns `true` when every row is valid (non-null).
-    #[inline]
-    pub(crate) fn all_valid(&self) -> bool {
-        self.validity.all_true()
-    }
-
-    /// Returns `true` when `row` is valid (non-null).
-    #[inline]
-    pub(crate) fn is_valid(&self, row: usize) -> bool {
-        self.validity.value(row)
-    }
-
-    /// Returns `true` when entry `idx` is a valid empty string `""` (0 tokens).
-    #[inline]
-    pub(crate) fn is_empty_str(&self, idx: usize) -> bool {
-        let offs = self.codes_offsets.as_slice();
-        self.validity.value(idx) && offs[idx] == offs[idx + 1]
-    }
-
-    /// Computes and caches the 64-bit fingerprint over `(dict_bytes, dict_offsets)`
-    /// on first dictionary-sharing check.
-    #[inline]
-    fn dict_fingerprint(&self) -> u64 {
-        *self.dict_fingerprint.get_or_init(|| {
-            let is_little_endian = u16::from_ne_bytes([1, 0]) == 1;
-            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-            let bytes_hash = hasher.hash_bytes(self.dict_bytes.as_slice());
-            let offsets_hash = if is_little_endian {
-                let off_buf = self.dict_offsets.clone().into_byte_buffer();
-                hasher.hash_bytes(off_buf.as_slice())
-            } else {
-                let mut off_bytes = Vec::with_capacity(self.dict_offsets.len().saturating_mul(4));
-                for &o in self.dict_offsets.as_slice() {
-                    off_bytes.extend_from_slice(&o.to_le_bytes());
-                }
-                hasher.hash_bytes(&off_bytes)
-            };
-            mix_u64(bytes_hash ^ offsets_hash.rotate_left(23))
-        })
-    }
-
-    /// Returns `true` when `self` and `other` share the exact same `OnPair`
-    /// dictionary `(dict_bytes, dict_offsets)`.
-    #[inline]
-    pub(crate) fn shares_dictionary_with(&self, other: &Self) -> bool {
-        self.dict_fingerprint() == other.dict_fingerprint()
-            && self.dict_bytes.as_slice() == other.dict_bytes.as_slice()
-            && self.dict_offsets.as_slice() == other.dict_offsets.as_slice()
-    }
-
-    /// Returns the lazily computed per-token delimiter metadata slice indexed
-    /// by `u16` token code (`0..self.num_tokens()`).
-    ///
-    /// Computed once per immutable [`CompressedOnPairDict`] and reused across
-    /// workers and hot queries. Its byte budget is pre-charged in
-    /// [`Self::allocated_bytes`].
-    #[inline]
-    pub(crate) fn token_delim_meta(&self) -> &[TokenDelimMeta] {
-        self.token_delim_meta.get_or_init(|| {
-            let num_tokens = self.num_tokens();
-            let mut meta = Vec::with_capacity(num_tokens);
-            for id in 0..num_tokens {
-                let code = u16::try_from(id).expect("OnPair token ID fits in u16");
-                meta.push(TokenDelimMeta::from_token_bytes(self.dict_token(code)));
-            }
-            meta.into_boxed_slice()
-        })
-    }
-
-    /// Returns the decoded byte length of `row` without copying token bytes.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `row >= self.len()`.
-    #[inline]
-    pub(crate) fn decoded_row_len(&self, row: usize) -> usize {
-        let offs = self.dict_offsets.as_slice();
-        let mut total = 0usize;
-        for &code in self.row_codes(row) {
-            let idx = usize::from(code);
-            total = total.saturating_add((offs[idx + 1] - offs[idx]) as usize);
-        }
-        total
-    }
-
-    /// Appends the full decoded bytes of `row` to `out`.
-    #[inline]
-    pub(crate) fn decode_row_into(&self, row: usize, out: &mut Vec<u8>) {
-        for &code in self.row_codes(row) {
-            out.extend_from_slice(self.dict_token(code));
-        }
-    }
-
-    /// Decodes `row` directly into `arena` as a [`GermanStr`] without an
-    /// intermediate scratch copy.
-    ///
-    /// Strings of length `<= 12` are encoded inline and leave `arena`'s live
-    /// length unchanged; longer strings are written directly into `arena` in a
-    /// single pass.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `row >= self.len()`, the decoded byte length exceeds
-    /// `u32::MAX - 1`, or the resulting arena offset exceeds 48 bits.
-    #[inline]
-    pub(crate) fn decode_row_into_arena(&self, row: usize, arena: &mut StrArena) -> GermanStr {
-        let codes = self.row_codes(row);
-        if codes.is_empty() {
-            return GermanStr::EMPTY;
-        }
-        let start = arena.buf.len();
-        for &code in codes {
-            arena.buf.extend_from_slice(self.dict_token(code));
-        }
-        let len = arena.buf.len() - start;
-        if len <= INLINE_STR_MAX {
-            let gs = GermanStr::from_inline(&arena.buf[start..]);
-            arena.buf.truncate(start);
-            gs
-        } else {
-            #[cfg(test)]
-            super::partitions::record_string_arena_bytes_copied(len);
-            GermanStr::from_arena_offset(len, &arena.buf[start..], 0, start as u64)
-        }
-    }
-
-    /// Compares two compressed rows lexicographically by their decoded bytes
-    /// without allocating or materializing either full string, skipping any
-    /// shared token-code prefix and returning on the first differing byte.
-    #[inline]
-    pub(crate) fn cmp_rows_lazy(&self, row_a: usize, row_b: usize) -> Ordering {
-        let codes_a = self.row_codes(row_a);
-        let codes_b = self.row_codes(row_b);
-        let common = codes_a
-            .iter()
-            .zip(codes_b.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let rem_a = &codes_a[common..];
-        let rem_b = &codes_b[common..];
-        let mut idx_a = 0usize;
-        let mut idx_b = 0usize;
-        let mut cur_a: &[u8] = &[];
-        let mut cur_b: &[u8] = &[];
-
-        loop {
-            while cur_a.is_empty() && idx_a < rem_a.len() {
-                cur_a = self.dict_token(rem_a[idx_a]);
-                idx_a += 1;
-            }
-            while cur_b.is_empty() && idx_b < rem_b.len() {
-                cur_b = self.dict_token(rem_b[idx_b]);
-                idx_b += 1;
-            }
-            match (cur_a.is_empty(), cur_b.is_empty()) {
-                (true, true) => return Ordering::Equal,
-                (true, false) => return Ordering::Less,
-                (false, true) => return Ordering::Greater,
-                (false, false) => {
-                    let common_len = cur_a.len().min(cur_b.len());
-                    match cur_a[..common_len].cmp(&cur_b[..common_len]) {
-                        Ordering::Equal => {
-                            cur_a = &cur_a[common_len..];
-                            cur_b = &cur_b[common_len..];
-                        }
-                        ordering => return ordering,
-                    }
-                }
-            }
-        }
-    }
-
-    /// Decodes an inline compressed little-endian `u16` token byte slice directly
-    /// from `(dict_bytes, dict_offsets)` into `out`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if `token_bytes` has odd length or
-    /// any token code is out of bounds.
-    pub(crate) fn decode_token_bytes_into(
-        &self,
-        token_bytes: &[u8],
-        out: &mut Vec<u8>,
-    ) -> DataFusionResult<()> {
-        self.visit_tokens(token_bytes, |token| out.extend_from_slice(token))
-    }
-
-    /// Traverses validated inline tokens for both sizing and decoding.
-    ///
-    /// # Errors
-    /// Rejects incomplete codes or codes outside this dictionary.
-    fn visit_tokens(
-        &self,
-        token_bytes: &[u8],
-        mut visit: impl FnMut(&[u8]),
-    ) -> DataFusionResult<()> {
-        if !token_bytes.len().is_multiple_of(2) {
-            return Err(DataFusionError::Execution(
-                "inline compressed OnPair token bytes must have even length".to_owned(),
-            ));
-        }
-        let num_entries = self.num_tokens();
-        for &pair in token_bytes.as_chunks::<2>().0 {
-            let code = u16::from_le_bytes(pair);
-            if usize::from(code) >= num_entries {
-                return Err(DataFusionError::Execution(format!(
-                    "inline compressed OnPair token code {code} >= dict entries {num_entries}"
-                )));
-            }
-            visit(self.dict_token(code));
-        }
-        Ok(())
-    }
-
-    /// Estimates heap bytes retained by this unpacked dictionary view, including
-    /// any materialized validity bit-buffer and the bounded budget for lazily
-    /// initialized per-token delimiter metadata.
-    #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
-        let mask_bytes = match &self.validity {
-            Mask::AllTrue(_) | Mask::AllFalse(_) => 0,
-            Mask::Values(v) => v.bit_buffer().len().div_ceil(8),
-        };
-        // On little-endian `U16`, `codes` and `token_bytes` alias the same
-        // backing `ByteBuffer` (identical base pointer); count once when aliased,
-        // or sum both buffers when separate (e.g. big-endian).
-        let raw_codes_bytes = self.codes.len().saturating_mul(size_of::<u16>());
-        let codes_bytes = if self.token_bytes.as_ptr() == self.codes.as_ptr().cast::<u8>() {
-            self.token_bytes.len().max(raw_codes_bytes)
-        } else {
-            self.token_bytes.len().saturating_add(raw_codes_bytes)
-        };
-        let token_delim_bytes = self
-            .num_tokens()
-            .saturating_mul(size_of::<TokenDelimMeta>());
-        codes_bytes
-            .saturating_add(self.codes_offsets.len().saturating_mul(size_of::<u32>()))
-            .saturating_add(self.dict_offsets.len().saturating_mul(size_of::<u32>()))
-            .saturating_add(self.dict_bytes.len())
-            .saturating_add(mask_bytes)
-            .saturating_add(token_delim_bytes)
-    }
-}
-
-/// Validates that `offsets` contains monotonically non-decreasing integer
-/// token offsets bounded by `max_tokens` and returns a flat [`Buffer<u32>`]
-/// (zero-copy when `offsets.ptype() == PType::U32`).
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] if any offset is negative, non-monotonic,
-/// unsupported, exceeds `u32::MAX`, or exceeds `max_tokens`.
-fn validate_and_flatten_offsets(
-    offsets: PrimitiveArray,
-    max_tokens: usize,
-) -> DataFusionResult<Buffer<u32>> {
-    if offsets.is_empty() {
-        return Ok(Buffer::empty());
-    }
-    if offsets.ptype() == PType::U32 {
-        let slice = offsets.as_slice::<u32>();
-        let mut prev = 0u32;
-        for &cur in slice {
-            if cur < prev {
-                return Err(DataFusionError::Execution(format!(
-                    "OnPair codes_offsets not monotonic: {cur} < {prev}"
-                )));
-            }
-            prev = cur;
-        }
-        let last = usize::try_from(prev).map_err(|_| {
-            DataFusionError::Execution("OnPair codes_offsets last value overflows usize".to_owned())
-        })?;
-        if last > max_tokens {
-            return Err(DataFusionError::Execution(format!(
-                "OnPair end token offset {last} exceeds token count {max_tokens}"
-            )));
-        }
-        return Ok(offsets.into_buffer::<u32>());
-    }
-    let mut flat = Vec::with_capacity(offsets.len());
-    let mut prev = 0usize;
-    for i in 0..offsets.len() {
-        let cur = prim_usize_at_checked(&offsets, i)?;
-        if cur < prev {
-            return Err(DataFusionError::Execution(format!(
-                "OnPair codes_offsets not monotonic: {cur} < {prev}"
-            )));
-        }
-        let cur32 = u32::try_from(cur).map_err(|_| {
-            DataFusionError::Execution("OnPair codes_offsets element exceeds u32::MAX".to_owned())
-        })?;
-        flat.push(cur32);
-        prev = cur;
-    }
-    if prev > max_tokens {
-        return Err(DataFusionError::Execution(format!(
-            "OnPair end token offset {prev} exceeds token count {max_tokens}"
-        )));
-    }
-    Ok(Buffer::from(flat))
-}
-
-/// Reads an integer element at `idx` from a canonical [`PrimitiveArray`] as
-/// `usize` with exhaustive checked conversion across all integer `PType`s.
-///
-/// # Errors
-///
-/// Returns [`DataFusionError::Execution`] on negative values, overflow, or
-/// non-integer [`PType`].
-///
-/// # Panics
-/// Panics if `idx` is outside the metadata child.
-#[inline]
-pub(super) fn prim_usize_at_checked(arr: &PrimitiveArray, idx: usize) -> DataFusionResult<usize> {
-    let err = || {
-        DataFusionError::Execution(format!(
-            "Dictionary integer element out of usize range for ptype {:?}",
-            arr.ptype()
-        ))
-    };
-    match arr.ptype() {
-        PType::U8 => Ok(usize::from(arr.as_slice::<u8>()[idx])),
-        PType::U16 => Ok(usize::from(arr.as_slice::<u16>()[idx])),
-        PType::U32 => usize::try_from(arr.as_slice::<u32>()[idx]).map_err(|_| err()),
-        PType::U64 => usize::try_from(arr.as_slice::<u64>()[idx]).map_err(|_| err()),
-        PType::I8 => usize::try_from(arr.as_slice::<i8>()[idx]).map_err(|_| err()),
-        PType::I16 => usize::try_from(arr.as_slice::<i16>()[idx]).map_err(|_| err()),
-        PType::I32 => usize::try_from(arr.as_slice::<i32>()[idx]).map_err(|_| err()),
-        PType::I64 => usize::try_from(arr.as_slice::<i64>()[idx]).map_err(|_| err()),
-        _ => Err(err()),
-    }
-}
-
 /// One shared zero-copy borrowed string dictionary registered in
 /// [`SharedBorrowedDictRegistry`].
 #[derive(Clone)]
@@ -1459,7 +819,9 @@ pub enum BorrowedDict {
     /// Governed `16 B/code` front-coded fingerprint dictionary resolving
     /// surviving winner strings lazily per enclosing `<= 32`-entry restart
     /// block without expanding full `FlatDict` string payloads.
-    FrontCodedFingerprints(Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
+    FrontCodedFingerprints(
+        Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
+    ),
 }
 
 impl BorrowedDict {
@@ -1502,16 +864,8 @@ mod registry;
 pub(crate) use registry::SharedBorrowedDictRegistry;
 #[cfg(not(any(test, feature = "test-support")))]
 pub(crate) use registry::SharedBorrowedDicts;
-#[cfg(test)]
-pub(crate) use registry::record_restart_block_resolution;
 #[cfg(any(test, feature = "test-support"))]
-pub use registry::{DictLifecycleScope, DictLifecycleSnapshot, SharedBorrowedDicts};
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use registry::{
-    record_aggregate_render, record_derived_table, record_execution_dict_acquired,
-    record_execution_dict_destroyed, record_part_borrower_acquired, record_part_borrower_released,
-    record_resident_table_insert, record_warm_resident_reuse,
-};
+pub use registry::SharedBorrowedDicts;
 
 /// Lazy single-row decoder for materializing compressed `OnPair` [`GermanStr`]
 /// keys at output time (or during mixed-dictionary reconciliation).
@@ -1582,10 +936,10 @@ impl StrOutputDecoder {
                 let code_u32 = u32::try_from(code).map_err(|_| {
                     DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
                 })?;
-                let scratch = self
-                    .front_coded
-                    .get_or_insert_with(|| entry.resolution_scratch());
-                return entry.with_resolved_entry_bytes(code_u32, scratch, f);
+                let scratch = self.front_coded.get_or_insert_with(|| {
+                    crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(entry)
+                });
+                return scratch.with_entry(entry, code_u32, f);
             }
         }
         if !s.is_compressed_ref() {
@@ -1717,7 +1071,7 @@ impl<'a> StrStore<'a> {
     ) -> crate::oracle::vortex_scan::FrontCodedResolveScratch {
         for dict in self.dicts {
             if let BorrowedDict::FrontCodedFingerprints(entry) = dict {
-                return entry.resolution_scratch();
+                return crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(entry);
             }
         }
         crate::oracle::vortex_scan::FrontCodedResolveScratch::new(None)
@@ -1965,7 +1319,7 @@ impl<'a> StrStore<'a> {
                 let code_u32 = u32::try_from(code).map_err(|_| {
                     DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
                 })?;
-                entry.with_resolved_entry_bytes(code_u32, scratch, f)
+                scratch.with_entry(entry, code_u32, f)
             } else {
                 Ok(f(Some(self.dicts[slot].bytes_at(code))))
             }
@@ -1996,8 +1350,10 @@ impl<'a> StrStore<'a> {
                 let code_u32 = u32::try_from(code).map_err(|_| {
                     DataFusionError::Execution("fp128 dict code exceeds u32".to_owned())
                 })?;
-                let sc = scratch.get_or_insert_with(|| entry.resolution_scratch());
-                return entry.with_resolved_entry_bytes(code_u32, sc, f);
+                let sc = scratch.get_or_insert_with(|| {
+                    crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(entry)
+                });
+                return sc.with_entry(entry, code_u32, f);
             }
         }
         Ok(self.resolve_resident_bytes(s, f))
@@ -2155,20 +1511,9 @@ pub fn hash_opt_bytes(hasher: &LocalByteHasher, bytes: Option<&[u8]>) -> u64 {
 #[must_use]
 pub(crate) fn fp128_opt_lo(bytes: Option<&[u8]>) -> u64 {
     match bytes {
-        Some(b) => crate::oracle::vortex_scan::fp128_bytes(b)[0],
+        Some(b) => crate::storage::dictionary::key::fp128_bytes(b)[0],
         None => STR_NULL_HASH,
     }
-}
-
-/// Mixes a 64-bit integer key hash into a well-distributed 64-bit hash.
-#[inline]
-pub(crate) const fn mix_u64(mut x: u64) -> u64 {
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    x ^= x >> 33;
-    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    x ^= x >> 33;
-    x
 }
 
 /// Mixes a 128-bit integer key into a well-distributed 64-bit hash.

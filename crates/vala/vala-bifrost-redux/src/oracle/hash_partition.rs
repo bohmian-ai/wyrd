@@ -663,6 +663,7 @@ impl SubSplitFilter {
 
     /// Advance depth-first using the prefix itself as the stack of child indices.
     /// Completed rightmost children unwind at most one step per route level.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn next_after_subtree(mut self) -> Option<Self> {
         while self.bits >= SUB_SPLIT_STEP_BITS {
             self.bits -= SUB_SPLIT_STEP_BITS;
@@ -911,7 +912,7 @@ mod tests {
         use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 
         use crate::oracle::fused::admission::estimate_flat_tag_table_bytes as admission_est;
-        use crate::oracle::memory::{
+        use crate::resources::memory::{
             TrackedReservation, estimate_flat_tag_table_bytes, try_estimate_flat_tag_table_bytes,
         };
 

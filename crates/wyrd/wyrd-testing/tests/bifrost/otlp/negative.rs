@@ -1779,7 +1779,7 @@ mod pg_tests {
         }
         .encode_to_vec();
         assert!(
-            expands.len() < vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            expands.len() < vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             "the expanding export is within the wire ceiling: {}",
             expands.len()
         );

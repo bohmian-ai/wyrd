@@ -12,10 +12,9 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool};
 use tokio_util::sync::CancellationToken;
 
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 
 use super::dense::{DENSE_W_POS, DenseAreaMeta, DenseOutcome};
-use super::key::{MAX_ROUTE_BITS, route_and_full};
 use super::probe::{
     CountCandidates, LeafCandidates, ResultSink, TableProbe, fold_pairs_direct_to_acc,
     reduce_count_candidates, reduce_src_into_result,
@@ -35,6 +34,7 @@ use super::topk::{
 #[cfg(test)]
 use super::topk::{KeyTopConfig, sort_key_topk};
 use super::{RecordDesc, set_record_valid};
+use crate::storage::dictionary::key::{MAX_ROUTE_BITS, route_and_full};
 
 /// Maximum dense span encodable in the 23-bit span field (`2^23`).
 pub(crate) const DENSE_SPAN_MAX: u64 = 1 << 23;
@@ -1807,7 +1807,7 @@ impl DenseIdentProbe<'_> {
     fn probe_record(
         &mut self,
         rec: &[u64],
-        full_hash: super::KeyHash,
+        full_hash: crate::storage::dictionary::key::KeyHash,
         unsuppressed: bool,
     ) -> DataFusionResult<DenseProbeStep> {
         let Some(ri) = self.dense_meta.resolve_slot_index(rec) else {
@@ -1914,12 +1914,12 @@ impl SubState {
 
     /// Returns total consumed route bits (`pbits + 3 * depth`).
     const fn used_bits(self, pbits: u8) -> u32 {
-        (pbits as u32) + (self.depth as u32) * super::key::SUB_SPLIT_BITS
+        (pbits as u32) + (self.depth as u32) * crate::storage::dictionary::key::SUB_SPLIT_BITS
     }
 
     /// Returns total route bits that a child subdivision would consume.
     const fn next_used_bits(self, pbits: u8) -> u32 {
-        (pbits as u32) + ((self.depth as u32) + 1) * super::key::SUB_SPLIT_BITS
+        (pbits as u32) + ((self.depth as u32) + 1) * crate::storage::dictionary::key::SUB_SPLIT_BITS
     }
 
     /// Returns `true` when a filled table was sized below the estimate
@@ -2033,7 +2033,7 @@ fn open_recovery_region(
     floor_bytes: usize,
     pool: &Arc<dyn MemoryPool>,
 ) -> DataFusionResult<OwnerRegion> {
-    use crate::oracle::memory::{RegionDepot, TrackedReservation};
+    use crate::resources::memory::{RegionDepot, TrackedReservation};
 
     let depot = RegionDepot::governing(pool);
     let mut attempts = 0_usize;

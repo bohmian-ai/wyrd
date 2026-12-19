@@ -721,7 +721,7 @@ fn build_warm_front_coded_worker_fixture(
 ) -> (
     VortexArrayRef,
     VortexSession,
-    Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>,
+    Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
     Arc<FrontCodedDictCache>,
 ) {
     use std::collections::HashMap;
@@ -821,7 +821,7 @@ fn build_warm_front_coded_worker_fixture(
 async fn assert_warm_worker_repeat_probes(
     struct_arr: &VortexArrayRef,
     warm_session: &VortexSession,
-    fp_entry: &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+    fp_entry: &crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry,
     pool: &Arc<dyn MemoryPool>,
 ) {
     let mut ctx = warm_session.create_execution_ctx();
@@ -899,10 +899,10 @@ pub(super) async fn run_warm_probes_do_no_decode_scratch_or_allocation() {
     let (struct_arr, warm_session, fp_entry, fc_cache) =
         build_warm_front_coded_worker_fixture(1_024, &pool);
 
-    let mut scratch = fp_entry.resolution_scratch();
+    let mut scratch = crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(&fp_entry);
     fp_entry.reset_resolve_block_calls();
-    fp_entry
-        .with_resolved_entry_bytes(0, &mut scratch, |b| {
+    scratch
+        .with_entry(&fp_entry, 0, |b| {
             assert_eq!(b, Some(b"alpha-key".as_slice()));
         })
         .expect("pos ctrl");

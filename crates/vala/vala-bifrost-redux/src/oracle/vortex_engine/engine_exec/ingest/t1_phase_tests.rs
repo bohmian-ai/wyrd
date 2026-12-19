@@ -940,8 +940,8 @@ fn open_t1_runtime_right_sizes_initial_storage_within_phase_plan() {
 #[test]
 fn open_t1_runtime_refuses_below_fitted_floor_and_retries_with_phase_routing() {
     use crate::oracle::engine::t1::T1_MIN_BLOCK_RECS;
-    use crate::oracle::memory::RegionDepot;
     use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
+    use crate::resources::memory::RegionDepot;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let fixed = FixedKeySchema::try_new(&[(0, DataType::Int32, false)], 64, false).expect("f");
@@ -1063,7 +1063,7 @@ fn open_t1_runtime_keeps_multi_record_blocks_across_table_doubling() {
 #[test]
 fn open_t1_runtime_raises_wide_record_floor_or_refuses_cleanly() {
     use crate::oracle::engine::t1::{PARTITION_MIN_BITS, T1_MIN_BLOCK_RECS};
-    use crate::oracle::memory::RegionDepot;
+    use crate::resources::memory::RegionDepot;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
     let names: Vec<String> = (0..32).map(|i| format!("c{i}")).collect();
@@ -1358,8 +1358,8 @@ fn launch_ctx(
 /// Panics if fixture setup fails or an opening's charge exceeds the half grant.
 #[test]
 fn open_t1_runtime_charges_within_unaligned_half_grant() {
-    use crate::oracle::memory::REGION_MIN;
     use crate::oracle::vortex_engine::key_layout::{FixedKeySchema, KeyLayout};
+    use crate::resources::memory::REGION_MIN;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     assert_eq!(super::region_floor_bytes(REGION_MIN - 1), REGION_MIN);
     assert_eq!(

@@ -639,7 +639,7 @@ mod tests {
         }"#;
         let expected: ExportLogsServiceRequest =
             decode_json_exact(input).expect("serde-compatible logs fixture");
-        let plan = preflight_logs_json(input, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+        let plan = preflight_logs_json(input, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
             .expect("logs JSON preflight");
         let decoded = decode_logs_json(input, plan.decode_bytes).expect("direct logs JSON fixture");
         assert_eq!(decoded, expected);
@@ -663,11 +663,8 @@ mod tests {
             "body":{"stringValue":"discarded","intValue":"7"}
           }]}]}]
         }"#;
-        let plan = preflight_logs_json(
-            last_wins,
-            vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
-        )
-        .expect("last-known value preflights");
+        let plan = preflight_logs_json(last_wins, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+            .expect("last-known value preflights");
         let decoded =
             decode_logs_json(last_wins, plan.decode_bytes).expect("last-known value decodes");
         let body = decoded.resource_logs[0].scope_logs[0].log_records[0]
@@ -684,7 +681,7 @@ mod tests {
             let input = nested_body_request(depth);
             let plan = preflight_logs_json(
                 input.as_bytes(),
-                vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
+                vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,
             );
             let decoded = match plan {
                 Ok(plan) => decode_logs_json(input.as_bytes(), plan.decode_bytes),
@@ -698,7 +695,7 @@ mod tests {
     #[test]
     fn direct_logs_json_rejects_decode_owner_divergence() {
         let input = br#"{"resourceLogs":[]}"#;
-        let plan = preflight_logs_json(input, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+        let plan = preflight_logs_json(input, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
             .expect("empty logs request preflights");
         assert!(decode_logs_json(input, plan.decode_bytes + 1).is_err());
     }

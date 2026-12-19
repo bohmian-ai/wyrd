@@ -3159,7 +3159,7 @@ mod tests {
     fn small_limits() -> OtlpWireLimits {
         OtlpWireLimits {
             request_bytes: 4096,
-            ..vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS
+            ..vala_bifrost_redux::limits::OTLP_WIRE_LIMITS
         }
     }
 

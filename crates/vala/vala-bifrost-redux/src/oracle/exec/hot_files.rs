@@ -179,7 +179,7 @@ fn build_partitioned_file(
     time_column: Option<&str>,
     cached_snapshot: Option<&crate::catalog::CachedPinnedSnapshot>,
     tenant: Option<DataTenantId>,
-    footer: Option<&super::super::vortex_scan::CachedOpenedVortexFile>,
+    footer: Option<&crate::storage::dictionary::cache::CachedOpenedVortexFile>,
 ) -> DataFusionResult<PartitionedFile> {
     let statistics = with_zero_null_proofs(
         file.statistics(schema, time_column),
@@ -252,7 +252,8 @@ pub(super) fn with_zero_null_proofs(
 
 /// Each scanned file's tenant-proved cached Vortex footer in scan file order,
 /// `None` for a file whose footer was not opened and validated.
-pub(super) type FileFooters = [Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>];
+pub(super) type FileFooters =
+    [Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>];
 
 /// Like [`hot_file_scan`], optionally supplying verified `exact_statistics`
 /// derived from already tenant-proved cached Vortex footers for an unfiltered,

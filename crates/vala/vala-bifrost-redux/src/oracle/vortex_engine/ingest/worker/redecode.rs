@@ -3,7 +3,7 @@
 
 use datafusion::error::Result as DataFusionResult;
 
-use crate::oracle::memory::vec_growth_bytes_for;
+use crate::resources::memory::vec_growth_bytes_for;
 
 use super::super::super::key_layout::GroupKey;
 use super::super::super::memory::TrackedReservation;

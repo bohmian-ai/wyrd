@@ -16,6 +16,7 @@ use crate::components::platform::stored_secrets::StoredSecretMaintenance;
 use secrecy::{ExposeSecret, SecretString};
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::BifrostCatalog;
+use vala_bifrost_redux::cluster::BifrostPeerTls;
 use vala_bifrost_redux::cluster::{ClusterRegistry, RegisteredRole};
 use vala_bifrost_redux::forge::{
     Forge as ForgeCoordinator, ForgeBuildConfig, ForgeClock, ForgeConfig, ForgeError,
@@ -24,8 +25,7 @@ use vala_bifrost_redux::forge::{
 };
 use vala_bifrost_redux::maintenance::staging_file_channel;
 use vala_bifrost_redux::oracle::dispatcher::{
-    BifrostPeerTls, OraclePeerTransportDirectory, OraclePeerWorker, ReservationRegistry,
-    TonicOraclePeerTransport,
+    OraclePeerTransportDirectory, OraclePeerWorker, ReservationRegistry, TonicOraclePeerTransport,
 };
 use vala_bifrost_redux::oracle::{
     Oracle as OracleEngine, OracleBuildConfig, OracleConfig, OracleMemoryResources,
@@ -34,12 +34,12 @@ use vala_bifrost_redux::resources::{
     BifrostRole, BifrostRoleResources, BifrostRuntimeResources, OracleClassSplit,
 };
 use vala_bifrost_redux::scribe::admission::AdmissionConfig;
-use vala_bifrost_redux::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 use vala_bifrost_redux::scribe::wal::{WalConfig, WalWriter};
 use vala_bifrost_redux::scribe::{
     ScribeBuildConfig, ScribeExecutionPools, ScribeImpl, ScribeIngressCpuPool,
     ScribePersistenceConfig, ScribePersistenceCpuPool, ScribeWalIoPool,
 };
+use vala_bifrost_redux::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 use wyrd_auth::connections::HumanConnections;
 use wyrd_auth::issuance::TokenExchangeSettings;
 use wyrd_auth::mail::ApplicationMail;
@@ -1045,7 +1045,7 @@ pub async fn compose_bifrost(
         None => vala_bifrost_redux::gate::Gate::without_scribe(interceptor, ingest_limits),
     }
     .with_query_dispatch(
-        Arc::clone(&query_forwarder) as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>
+        Arc::clone(&query_forwarder) as Arc<dyn vala_bifrost_redux::oracle::OracleQueryDispatch>
     )
     .with_audit(Arc::clone(&scribe_outbox))
     .with_card_registry(cards);
@@ -2388,7 +2388,7 @@ mod tests {
             effective_cpu: 6,
             oracle_query_slot_limit: None,
             oracle_partition_scan_bytes:
-                vala_bifrost_redux::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                vala_bifrost_redux::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             server_memory_min_bytes: 1024 * 1024 * 1024,
             managed_memory_bytes: 3 * 1024 * 1024 * 1024,
             scribe_enabled: false,

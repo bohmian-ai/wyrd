@@ -13,7 +13,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use vala_bifrost_redux::catalog::MAX_PHYSICAL_LEAF_COLUMNS;
 use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
-use vala_bifrost_redux::gate::limits::IngestLimits;
+use vala_bifrost_redux::limits::IngestLimits;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_client::bifrost::{BifrostClientError, TableConfig};
 use wyrd_spec::DataTenantId;

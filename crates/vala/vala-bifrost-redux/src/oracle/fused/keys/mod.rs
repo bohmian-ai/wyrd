@@ -26,10 +26,10 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 
 use self::strings::{
-    BYTE_HASHER_SEED, CompactStringKey, DictStringKey, HashedStringKey, INLINE_STR_MAX,
-    NULL_KEY_HASH, StringArena,
+    CompactStringKey, DictStringKey, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, StringArena,
 };
 use crate::oracle::fused::dictionary::countwalk::DictRegistry;
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
 /// Returns `true` when `dt` is supported as a single-column group key output
 /// type in [`GroupKeyTable`].

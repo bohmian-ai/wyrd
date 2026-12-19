@@ -441,7 +441,7 @@ async fn run_constrained_unequal_mixed_sql(
     group_col: &str,
     old_inflated: usize,
 ) {
-    use crate::oracle::memory::TrackedReservation;
+    use crate::resources::memory::TrackedReservation;
 
     let sibling_hold = 64 << 10;
     let pool_cap = sibling_hold + old_inflated - 1;

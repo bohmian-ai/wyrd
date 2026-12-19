@@ -20,12 +20,12 @@ use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 use super::{
     COMPACT_NULL_ID, DictCodes, GermanStr, WorkerScratch, hash_opt_bytes, visit_dict_codes,
 };
-use crate::oracle::memory::{
+use crate::oracle::vortex_engine::german_str::INLINE_STR_MAX;
+use crate::resources::memory::{
     estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak, vec_growth_bytes_for,
 };
-use crate::oracle::vortex_engine::german_str::{
-    INLINE_STR_MAX, mix_u64, prim_usize_at_checked, varbinview_bytes_at,
-};
+use crate::storage::dictionary::hash::mix_u64;
+use crate::storage::dictionary::onpair::{prim_usize_at_checked, varbinview_bytes_at};
 
 /// Maps logical dictionary codes to a physical source and its valid row range.
 /// Sparse gathers require addressable u32 codes and a codec whose decoded

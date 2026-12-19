@@ -14,10 +14,11 @@ use async_trait::async_trait;
 use datafusion::catalog::{CatalogProvider, CatalogProviderList, SchemaProvider, TableProvider};
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::context::SessionConfig;
-use datafusion::execution::object_store::ObjectStoreRegistry;
 use datafusion::execution::{SessionState, SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion_proto::bytes::Serializeable as _;
+
+use crate::resources::OracleExecution;
 
 /// Process-wide empty immutable catalog list used when a session needs no
 /// registered tables (avoiding per-query `DashMap` allocations).
@@ -194,13 +195,6 @@ impl OracleSessionTemplate {
         self.template.session_id()
     }
 
-    /// Returns the shared read-only `ObjectStoreRegistry` so per-query
-    /// `RuntimeEnv`s reuse it instead of allocating a fresh `DashMap`.
-    #[must_use]
-    pub(crate) fn object_store_registry(&self) -> Arc<dyn ObjectStoreRegistry> {
-        Arc::clone(&self.template.runtime_env().object_store_registry)
-    }
-
     /// Decodes one `datafusion-proto` logical expression, resolving its
     /// functions against Oracle's default registry.
     ///
@@ -231,6 +225,57 @@ impl OracleSessionTemplate {
         *state.config_mut() = config;
         state.register_catalog_list(catalogs);
         state
+    }
+
+    /// Builds one session under `execution`'s grant: the Oracle session state
+    /// for `config` (see [`Self::session`]), which plans and decodes, and the
+    /// task context that executes its plans on the grant's runtime.
+    ///
+    /// The state keeps the template's process runtime; only the task context
+    /// carries the grant's runtime, memory pool, and spill limit, and the task
+    /// context is all execution reads. Rebuilding the state around the
+    /// grant's runtime instead would re-register every built-in function on
+    /// every query. Sessions that need upstream's distributed builder hooks
+    /// compose [`OracleExecution::configure`] and [`OracleExecution::runtime`]
+    /// themselves; every other session under a grant is built here.
+    #[must_use]
+    pub(crate) fn grant_session(
+        &self,
+        execution: &OracleExecution,
+        config: SessionConfig,
+    ) -> (SessionState, Arc<TaskContext>) {
+        let state = self.session(execution.configure(config));
+        let task =
+            Arc::new(TaskContext::from(&state).with_runtime(Arc::clone(execution.runtime())));
+        (state, task)
+    }
+
+    /// Builds one execution [`TaskContext`] under `execution`'s grant
+    /// directly, without cloning the template's `SessionState` or its
+    /// built-in function registries.
+    ///
+    /// Already-built physical plans carry bound `Arc<ScalarUDF>`,
+    /// `Arc<AggregateUDF>`, and `Arc<WindowUDF>` handles, so execution only
+    /// needs the configured [`SessionConfig`] (preserving attached extensions
+    /// such as `OracleExecutionLock`) and the grant's governed runtime.
+    /// Callers that plan SQL or decode `datafusion-proto` plans still use
+    /// [`Self::grant_session`].
+    #[must_use]
+    pub(crate) fn grant_task_context(
+        &self,
+        execution: &OracleExecution,
+        config: SessionConfig,
+    ) -> Arc<TaskContext> {
+        Arc::new(TaskContext::new(
+            None,
+            self.session_id().to_owned(),
+            execution.configure(config),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            Arc::clone(execution.runtime()),
+        ))
     }
 }
 
@@ -361,5 +406,82 @@ mod tests {
             .await
             .expect("collect q34");
         assert_eq!(q34_batches[0].num_rows(), 2);
+    }
+
+    /// A Scribe follower execution granted through the shared template runs on
+    /// the execution's own runtime with the fixed Oracle batch size.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the composed runtime has no Scribe capability or the
+    /// follower execution cannot be derived.
+    #[test]
+    fn scribe_follower_session_uses_its_execution_runtime() {
+        use crate::resources::{
+            BifrostRole, BifrostRuntimeResources, ORACLE_BATCH_SIZE, ORACLE_PARTITION_MEMORY_BYTES,
+        };
+
+        let roles =
+            BifrostRuntimeResources::composed_for_test(768 << 20, 512 << 20, [BifrostRole::Scribe]);
+        let scribe = roles.scribe().expect("Scribe capability");
+        let execution = scribe
+            .follower_execution(ORACLE_PARTITION_MEMORY_BYTES)
+            .expect("Scribe follower execution");
+        let (state, task) =
+            OracleSessionTemplate::shared().grant_session(&execution, SessionConfig::new());
+        assert!(Arc::ptr_eq(&task.runtime_env(), execution.runtime()));
+        assert_eq!(
+            state.config().batch_size(),
+            ORACLE_BATCH_SIZE,
+            "batch size is the fixed Oracle default, not a grant-derived value"
+        );
+    }
+
+    /// Steady-state grow/shrink cycles on an Oracle query pool allocate
+    /// nothing while a metrics recorder is installed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the counting allocator is inactive, growth is refused, or
+    /// any cycle allocates.
+    #[test]
+    fn oracle_memory_transitions_allocate_nothing() {
+        use datafusion::execution::memory_pool::MemoryConsumer;
+        use wyrd_spec::vala::api::QueryClass;
+
+        use crate::oracle::fused::test_support::count_thread_allocation_stats;
+        use crate::resources::{BifrostRole, BifrostRuntimeResources, OracleResourceRequest};
+
+        let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
+        assert!(control.total_calls() >= 1);
+        assert!(control.allocated_bytes >= 4096);
+
+        let recorder = wyrd_bench::BenchmarkRecorder::default();
+        metrics::with_local_recorder(&recorder, || {
+            let roles = BifrostRuntimeResources::composed_for_test(
+                768 << 20,
+                512 << 20,
+                [BifrostRole::Oracle],
+            );
+            let oracle = roles.oracle().expect("Oracle capability");
+            let query = oracle
+                .try_acquire_query(OracleResourceRequest::for_class(QueryClass::Interactive, 8))
+                .expect("query owner");
+            let pool = Arc::clone(query.execution().memory_pool());
+            let bytes = MemoryConsumer::new("steady-transitions").register(&pool);
+            bytes.try_grow(1).expect("floor");
+            bytes.try_grow(64).expect("warm grow");
+            bytes.shrink(64);
+
+            let ((), stats) = count_thread_allocation_stats(|| {
+                for _ in 0..65_536 {
+                    bytes.try_grow(64).expect("funded growth");
+                    bytes.shrink(64);
+                }
+            });
+            assert_eq!(stats.total_calls(), 0);
+            assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
+            assert_eq!(pool.reserved(), 1);
+        });
     }
 }

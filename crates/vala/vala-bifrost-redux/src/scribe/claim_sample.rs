@@ -32,10 +32,11 @@ use wyrd_spec::vala::SUB_PRINCIPAL_ID;
 
 use crate::contracts::ScribeError;
 use crate::resources::ScribeResources;
+use crate::resources::scribe_memory::MemoryCategory;
 use crate::scribe::assembly::StagingClaimId;
 use crate::scribe::claim_assembly::MERGE_BATCH_ROWS;
 use crate::scribe::claim_merge::shaped_batch_rows;
-use crate::scribe::memory::{MemoryCategory, retained_arrow_bytes};
+use crate::scribe::memory::retained_arrow_bytes;
 use crate::vortex::{SealedBatches, SealedRun};
 
 /// One claim's rows and the seed that makes its Variant sample reproducible.

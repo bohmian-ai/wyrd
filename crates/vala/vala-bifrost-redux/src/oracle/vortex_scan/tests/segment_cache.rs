@@ -2010,3 +2010,93 @@ async fn retained_claims_overlap_cancel_parked_and_release()
     );
     Ok(())
 }
+
+/// Builds a sealed Vortex payload whose data segments are >= 256 bytes for
+/// zero-copy local cold-read tests.
+fn sealed_vortex_fixture_bytes() -> Vec<u8> {
+    use arrow::array::Int64Array;
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
+
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+    let values: Vec<i64> = (0..4_096_i64)
+        .map(|i| i.wrapping_mul(2_654_435_761) ^ (i << 13))
+        .collect();
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(values))])
+        .expect("fixture batch");
+    crate::vortex::tests::write_sealed(&batch, &[], wyrd_spec::DataTenantId::new_v7())
+}
+
+/// Verifies (a) a real cold Vortex scan over `LocalFileSystem` (`LimitStore`)
+/// via `StaleMarkingReads` + `ObjectStoreReadAt` + `CachedSegments` disables
+/// coalescing and admits segments zero-copy (`aligned_copy_count() == 0`) with
+/// exact ledger return on clear, and (b) a uniquely owned large-prefix `Bytes`
+/// suffix slice cannot adopt with an uncharged prefix.
+#[tokio::test]
+async fn local_cold_vortex_read_admits_zero_copy_and_large_prefix_bytes_never_pins_prefix() {
+    use futures_util::TryStreamExt as _;
+    use object_store::ObjectStoreExt as _;
+    use object_store::{limit::LimitStore, local::LocalFileSystem};
+    use vortex::file::OpenOptionsSessionExt as _;
+    use vortex::io::VortexReadAt as _;
+    use vortex::io::session::RuntimeSessionExt as _;
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let used = || oracle.snapshot().expect("snap").oracle_memory_used_bytes;
+    let idle = used();
+    let cache = Arc::new(crate::storage::RangeCache::new(4 << 20, oracle.metadata()));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(LimitStore::new(
+        LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+        32,
+    ));
+    let path = object_store::path::Path::from("tenant/local_cold_zero_copy.vortex");
+    let raw = sealed_vortex_fixture_bytes();
+    let size = u64::try_from(raw.len()).expect("len fits u64");
+    store
+        .put(&path, bytes::Bytes::from(raw).into())
+        .await
+        .expect("put");
+
+    let session = crate::vortex::bifrost_process_session();
+    let file = PartitionedFile::new(path.to_string(), size);
+    let opened = open_session_vortex_file_with_metadata(&session, &store, &file)
+        .await
+        .expect("open footer");
+    let reads = Arc::new(StaleMarkingReads::for_store(
+        Arc::clone(&store),
+        &path,
+        session.handle(),
+        Some(Arc::clone(&cache)),
+        true,
+        None,
+    ));
+    assert!(reads.coalesce_config().is_none());
+    let mut opts = session
+        .open_options()
+        .with_file_size(size)
+        .with_footer(opened.footer().clone())
+        .with_segment_cache(cached_segments_for_test(
+            Arc::clone(&cache),
+            &path,
+        ));
+    if let Some(meta) = opened.loaded_metadata() {
+        opts = opts.with_metadata(meta.clone());
+    }
+    let batches: Vec<_> = opts
+        .open_read(reads)
+        .await
+        .expect("open")
+        .scan()
+        .expect("scan")
+        .into_array_stream()
+        .expect("stream")
+        .try_collect()
+        .await
+        .expect("collect");
+    drop(batches);
+    assert!(cache.total_bytes() > 0);
+    assert_eq!(cache.aligned_copy_count(), 0);
+    cache.clear();
+    assert_eq!(used(), idle);
+}

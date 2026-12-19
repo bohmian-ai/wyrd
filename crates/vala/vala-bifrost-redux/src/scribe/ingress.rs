@@ -4,8 +4,8 @@ use super::ScribeImpl;
 use crate::contracts::{
     FrameAdmission, IngressPayload, ScribeError, ScribeIngressFrame, StampedAttribution,
 };
+use crate::resources::scribe_memory::MemoryCategory;
 use crate::scribe::material_plan::{MaterialPlan, ScribeIngressPlanner};
-use crate::scribe::memory::MemoryCategory;
 use crate::scribe::preprocess::{
     AdmittedAppend, AdmittedRows, NativeAdmittedRows, PreparedAppend, prepare_append,
 };
@@ -1341,7 +1341,7 @@ mod tests {
         projected_source_schema_fingerprint,
     };
     use crate::namespaces::BifrostNamespace;
-    use crate::scribe::memory::MemoryCategory;
+    use crate::resources::scribe_memory::MemoryCategory;
     use crate::scribe::profile::WRITE_TIMING;
     use arrow::array::{StringArray, TimestampMicrosecondArray};
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -1394,29 +1394,16 @@ mod tests {
 
     /// The Scribe ingress boundary carries no OTLP signal payload (S4).
     ///
-    /// `IngressPayload` is closed over exactly the native transport frame and
-    /// Gate-validated canonical batches. Neither variant can name a typed OTLP
-    /// request, so Scribe cannot reacquire signal mapping authority without a
-    /// contract change that fails this test.
+    /// Neither the native transport frame nor a Gate-validated canonical batch
+    /// hands Scribe a transport decode owner, so Scribe cannot reacquire
+    /// signal mapping authority. That `IngressPayload` names no OTLP variant
+    /// is proven at its owner in `bifrost_storage::contracts`.
     #[test]
     fn scribe_boundary_contains_no_otlp_signal_payload() {
         let mut native = IngressPayload::ArrowIpc(bytes::Bytes::new());
         assert!(take_transport_decode_owner(&mut native).is_none());
         let mut canonical = IngressPayload::Canonical(CanonicalIngress::unreserved(Vec::new()));
         assert!(take_transport_decode_owner(&mut canonical).is_none());
-        let boundary =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/contracts.rs"))
-                .expect("read the Scribe ingress contract");
-        let payload = boundary
-            .split("pub enum IngressPayload {")
-            .nth(1)
-            .and_then(|rest| rest.split_once('}'))
-            .expect("locate the IngressPayload variants")
-            .0;
-        assert!(
-            !payload.contains("Otlp"),
-            "IngressPayload regained an OTLP signal variant: {payload}"
-        );
     }
 
     /// The admission memory path rejects with `IngestBusy` **only** when the

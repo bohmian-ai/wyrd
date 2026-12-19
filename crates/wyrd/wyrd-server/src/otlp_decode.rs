@@ -2864,7 +2864,7 @@ mod tests {
         };
         let bytes = request.encode_to_vec();
         let (plan, _) =
-            preflight_trace_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+            preflight_trace_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
                 .expect("valid trace wire preflight");
         assert_eq!(plan.wire_bytes, bytes.len());
         assert!(plan.decode_bytes >= size_of::<ExportTraceServiceRequest>());
@@ -2876,7 +2876,7 @@ mod tests {
     fn trace_preflight_rejects_truncated_nested_message() {
         let error = preflight_trace_protobuf(
             &[0x0a, 0x04, 0x12],
-            vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
+            vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,
         )
         .expect_err("truncated resource must fail");
         assert!(matches!(error, IngestError::Decode(_)));
@@ -2985,7 +2985,7 @@ mod tests {
         bytes.extend_from_slice(&[0xa0, 0x06, 0x01]);
         bytes.extend_from_slice(&[0xab, 0x06, 0x08, 0x01, 0xac, 0x06]);
         let (plan, _) =
-            preflight_trace_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
+            preflight_trace_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
                 .expect("rich trace preflight must succeed");
         let decoded = decode_trace_protobuf(&bytes).expect("rich trace must decode");
         assert_eq!(decoded, request);
@@ -3194,11 +3194,9 @@ mod tests {
         push_raw_message_field(&mut request_wire, 1, &resource_wire);
         let expected_request = ExportTraceServiceRequest::decode(request_wire.as_slice())
             .expect("prost must decode the complete split fixture");
-        let (plan, _) = preflight_trace_protobuf(
-            &request_wire,
-            vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
-        )
-        .expect("split fixture preflight must succeed");
+        let (plan, _) =
+            preflight_trace_protobuf(&request_wire, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+                .expect("split fixture preflight must succeed");
         let decoded_request =
             decode_trace_protobuf(&request_wire).expect("fixed decoder must decode split fixture");
         assert_eq!(decoded_request, expected_request);
@@ -3265,9 +3263,8 @@ mod tests {
         for tag in (100_u32..109).rev() {
             push_varint(&mut bytes, u64::from(tag) << 3 | 4);
         }
-        let error =
-            preflight_trace_protobuf(&bytes, vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS)
-                .expect_err("excess group depth must fail");
+        let error = preflight_trace_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+            .expect_err("excess group depth must fail");
         assert!(matches!(error, IngestError::Decode(_)));
     }
 
@@ -3289,7 +3286,7 @@ mod tests {
             };
             let result = preflight_trace_protobuf(
                 &request.encode_to_vec(),
-                vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
+                vala_bifrost_redux::limits::OTLP_WIRE_LIMITS,
             );
             assert_eq!(result.is_ok(), accepted, "depth {depth}");
         }
@@ -3302,7 +3299,7 @@ mod tests {
     fn small_limits() -> OtlpWireLimits {
         OtlpWireLimits {
             request_bytes: 4096,
-            ..vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS
+            ..vala_bifrost_redux::limits::OTLP_WIRE_LIMITS
         }
     }
 
@@ -3650,11 +3647,9 @@ mod tests {
         ] {
             let generated = decode_trace_protobuf(&bytes).expect("fixture decodes");
             let generated_input = TraceInput::from_generated(&generated.resource_spans);
-            let (plan, counts) = preflight_trace_protobuf(
-                &bytes,
-                vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS,
-            )
-            .expect("fixture preflights");
+            let (plan, counts) =
+                preflight_trace_protobuf(&bytes, vala_bifrost_redux::limits::OTLP_WIRE_LIMITS)
+                    .expect("fixture preflights");
             let borrowed = decode_trace_input(&bytes, counts).expect("fixture borrows");
             assert!(
                 borrowed_trace_capacity(&borrowed) <= plan.reservation_bytes(),

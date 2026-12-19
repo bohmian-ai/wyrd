@@ -93,10 +93,6 @@ pub use exec::iceberg_projection_probe;
 pub use exec::{remote_partition_attempts_for_test, reset_remote_partition_attempts_for_test};
 pub mod follower;
 mod live;
-#[cfg(feature = "test-support")]
-pub mod memory;
-#[cfg(not(feature = "test-support"))]
-pub(crate) mod memory;
 mod memtable_source;
 #[cfg(test)]
 mod nested_pushdown;
@@ -315,7 +311,6 @@ pub async fn inspect_persisted_vortex_dict_values(
 }
 mod query_stream;
 mod running;
-pub(crate) mod spill;
 
 /// One stable aggregate-visible degraded partition entry.
 #[derive(Debug, Clone)]
@@ -1174,7 +1169,7 @@ pub struct OracleBuildConfig {
     /// Absent unless the node runs in explicit peer mode. The Analytical owners
     /// are composed only when it is present, because a coordinator that cannot
     /// present the peer client certificate cannot reach a follower at all.
-    pub peer_tls: Option<dispatcher::BifrostPeerTls>,
+    pub peer_tls: Option<crate::cluster::BifrostPeerTls>,
     /// Query-scoped live Scribe discovery owner.
     pub tail_discovery: Option<Arc<dyn TailStreamDiscovery>>,
     /// Optional node-aware local/tonic directory used for immutable sealed leaves.
@@ -1622,7 +1617,7 @@ struct AnalyticalCompositionInputs {
     /// Directory this leader reserves each graph participant's envelope through.
     peer_transports: Option<Arc<dispatcher::OraclePeerTransportDirectory>>,
     /// Immutable peer identity every east-west channel is dialed through.
-    peer_tls: dispatcher::BifrostPeerTls,
+    peer_tls: crate::cluster::BifrostPeerTls,
     /// The node's warehouse store every stage scan on this node reads through.
     objects: Arc<BifrostIcebergStorage>,
     /// Parquet bytes each distributed scan task reads; `None` keeps upstream's.
@@ -1698,3 +1693,34 @@ include!("plan_and_helpers.rs");
 
 #[cfg(test)]
 mod tests;
+
+/// The one seam through which Gate reaches an Oracle it does not own.
+///
+/// Gate owns authentication, admission closure, and the closed request-metric
+/// taxonomy for a public SQL query; it does not own role selection. A
+/// server-tier implementation may execute locally, forward to a fenced peer, or
+/// refuse. Gate treats every outcome identically: it hands the authorized
+/// request across and accounts for whatever comes back.
+///
+/// Typed logical plans are deliberately absent. They are local-only, never
+/// forwarded, and carry no Gate request metrics, so routing them through this
+/// seam would invent behavior.
+#[async_trait::async_trait]
+pub trait OracleQueryDispatch: Send + Sync + 'static {
+    /// Executes one already-authenticated public SQL request.
+    ///
+    /// The implementation owns role selection and every retry or fencing
+    /// decision it needs; Gate observes only the returned stream or error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stable Bifrost validation, catalog, role, transport,
+    /// security, admission, timeout, or execution failure.
+    /// [`BifrostError::OracleRoleUnavailable`] means no Oracle was reachable,
+    /// whether local or remote.
+    async fn dispatch_sql(
+        &self,
+        context: AuthorizedQueryContext,
+        request: wyrd_spec::vala::api::BifrostQueryRequest,
+    ) -> Result<OracleQueryStream, BifrostError>;
+}

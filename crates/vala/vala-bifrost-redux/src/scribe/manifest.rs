@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::contracts::ScribeError;
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::stream_identity::StreamIdentity;
 use crate::scribe::wal::WalLsn;
+use crate::stream_identity::StreamIdentity;
 
 /// WAL manifest — per-seal-key sealed watermark and stream identity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,7 +279,7 @@ mod tests {
     use crate::catalog::TableRef;
 
     use crate::namespaces::BifrostNamespace;
-    use crate::scribe::stream_identity::{NodeId, WriterEpoch};
+    use crate::stream_identity::{NodeId, WriterEpoch};
 
     use tempfile::TempDir;
 

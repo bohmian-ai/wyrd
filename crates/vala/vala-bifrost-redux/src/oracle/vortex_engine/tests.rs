@@ -37,13 +37,12 @@ use vortex::layout::arrays::shared::Shared;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::agg_state::{AccSlot, AggKind, ScatterColKind, ScatterSpec, TypedScatterCol};
-use super::german_str::{
-    BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore,
-};
+use super::german_str::{GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore};
 use super::ingest::{SegmentScratchBufs, WorkerState};
 use super::key_layout::KeyLayout;
 use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 use super::{VortexAggregateExec, fuse_vortex_plans};
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
 /// Writes `batches` into an in-memory Vortex store and returns a [`SessionContext`]
 /// with table `"t"` registered over real [`VortexSource`].

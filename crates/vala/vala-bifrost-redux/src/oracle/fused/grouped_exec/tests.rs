@@ -2006,8 +2006,8 @@ fn merge_fl_worker_store_to_map(
 
     let storage = crate::oracle::engine::resident::T1StorageGuard {
         buf,
-        res: crate::oracle::memory::TrackedReservation::new("fl_t1", pool),
-        region: crate::oracle::memory::RegionDepot::governing(pool),
+        res: crate::resources::memory::TrackedReservation::new("fl_t1", pool),
+        region: crate::resources::memory::RegionDepot::governing(pool),
     };
     let parts = WorkerPartitions::retain(st, storage, state, &lay.desc, &CancellationToken::new())
         .expect("retain");
@@ -2212,9 +2212,8 @@ pub(super) fn fl_claims_fold(
     mut plan: crate::oracle::engine::t1::T1Plan,
     after: impl FnOnce(&mut super::FrontLightWorkerState<'_>),
 ) -> (usize, usize) {
-    use crate::oracle::engine::key::{CodeRepresentative, KeyHash, fp128_bytes};
-    use crate::oracle::engine::owner::PartitionInput as _;
-    use crate::oracle::engine::t1::T1;
+    use crate::oracle::engine::{key::CodeRepresentative, owner::PartitionInput as _, t1::T1};
+    use crate::storage::dictionary::key::{KeyHash, fp128_bytes};
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
     use vortex::array::validity::Validity;

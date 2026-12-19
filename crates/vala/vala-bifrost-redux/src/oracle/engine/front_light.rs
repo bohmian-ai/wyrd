@@ -22,7 +22,7 @@ use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 use tokio_util::sync::CancellationToken;
 use vortex::encodings::fastlanes::TileValidity;
 
-use super::key::{CodeRepresentative, KeyHash, write_str_image};
+use super::key::{CodeRepresentative, write_str_image};
 use super::t1::{BlockSink, MachineFacts, T1, T1Writer};
 pub(crate) use super::t1_batch::CompactCountWriter;
 use super::topk::{CANCEL_POLL_INTERVAL, check_cancel};
@@ -30,6 +30,7 @@ use super::{
     MINCODE_NONE, RecordDesc, SlotKind, open_record_keys, set_record_null_seen, set_record_valid,
 };
 use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding;
+use crate::storage::dictionary::key::KeyHash;
 
 /// Minimum dictionary code workspace capacity (`1,024` codes = `8 KiB`).
 pub(crate) const LIGHT_MIN_CODES: usize = 1_024;
@@ -919,7 +920,7 @@ impl BoundPart {
 
 /// Admitted [`FrontLight`] storage grown past the caller's slab: a
 /// depot-checked-out buffer and the reservation charged to its capacity.
-pub(crate) type GrownFrontStorage = (Vec<u64>, crate::oracle::memory::TrackedReservation);
+pub(crate) type GrownFrontStorage = (Vec<u64>, crate::resources::memory::TrackedReservation);
 
 /// Checks out `words` of scratch from `depot`, trimming an oversized warm slab
 /// (the depot may return up to twice the request) to exactly `words` and

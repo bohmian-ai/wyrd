@@ -10,9 +10,6 @@
 
 use datafusion::common::hash_utils::LocalByteHasher;
 
-/// Fixed 64-bit seed shared across all `oracle/fused/` string hashers.
-pub(crate) const BYTE_HASHER_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
 /// Fixed 64-bit hash sentinel reserved for SQL `NULL` group keys.
 pub(crate) const NULL_KEY_HASH: u64 = 0x243f_6a88_85a3_08d3;
 

@@ -5,7 +5,8 @@ use datafusion::execution::memory_pool::GreedyMemoryPool;
 use super::*;
 use crate::oracle::engine::block_store::BlockStore;
 use crate::oracle::engine::region::{DensePlan, GroupKeyKind, ROUND2_MIN_BYTES, RUN_DIR_OFF};
-use crate::oracle::engine::{DistinctDesc, FoldDesc, KeyHash, SlotKind};
+use crate::oracle::engine::{DistinctDesc, FoldDesc, SlotKind};
+use crate::storage::dictionary::key::KeyHash;
 
 fn decode_runs_u64(words: &[u64], rw: usize) -> Vec<Vec<u64>> {
     let (_, nruns) = unpack_u32_pair(words[1]);

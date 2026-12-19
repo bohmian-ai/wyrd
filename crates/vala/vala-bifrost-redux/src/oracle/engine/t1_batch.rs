@@ -4,8 +4,8 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::fold_record;
-use super::key::{KeyHash, route_and_full};
 use super::t1::{BlockSink, T1, T1_HDR_BYTES, T1PoolRef, T1Writer, check_opt_cancel};
+use crate::storage::dictionary::key::{KeyHash, route_and_full};
 use tokio_util::sync::CancellationToken;
 
 /// Copies `src.len()` 64-bit words into `dst` via direct register moves for

@@ -47,10 +47,8 @@ use crate::oracle::fused::keys::{GroupKey, GroupKeyTable};
 use crate::oracle::fused::memory::{FusedReservation, estimate_flat_tag_table_bytes};
 use crate::oracle::fused::spec::AggregateOutputMode;
 use crate::oracle::hash_partition::table_hash;
-use crate::oracle::vortex_engine::dict_eval::{
-    NativeKernel, PrefixDelimPattern, detect_native_kernel, extract_prefix_delim_bytes,
-    utf8_char_len,
-};
+use crate::oracle::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
+use crate::storage::dictionary::derive::PrefixDelimPattern;
 use crate::storage::file_cache::RetainedFlatDict;
 
 /// Length metric computed over the grouped string/binary column.
@@ -204,7 +202,7 @@ impl DictGroupAggKind {
 /// Pinned dictionary value storage for one Vortex `Dict` slice, supporting
 /// zero-copy [`RetainedFlatDict`] (all-valid), nullable [`VarBinViewArray`]
 /// dictionaries, and 16-byte-per-code front-coded fingerprint tables
-/// ([`crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry`]).
+/// ([`crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry`]).
 #[derive(Clone)]
 pub(crate) enum DictValuesSlice {
     /// Zero-copy all-valid [`RetainedFlatDict`] (supports O(1) sorted code
@@ -222,7 +220,9 @@ pub(crate) enum DictValuesSlice {
     /// raw encoded source handle and its [`MemoryReservation`] for deferred
     /// single-block exact-byte resolution without expanding full string
     /// payloads or allocating dummy `VarBinView` views.
-    FrontCodedFingerprints(Arc<crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry>),
+    FrontCodedFingerprints(
+        Arc<crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry>,
+    ),
 }
 
 impl DictValuesSlice {
@@ -420,7 +420,7 @@ impl DictValuesSlice {
                     return Ok(None);
                 }
                 Ok(Some(
-                    crate::oracle::vortex_engine::german_str::varbinview_bytes_at(values, idx),
+                    crate::storage::dictionary::onpair::varbinview_bytes_at(values, idx),
                 ))
             }
             Self::FrontCodedFingerprints(_) => Err(DataFusionError::Internal(
@@ -492,7 +492,7 @@ impl DictValuesSlice {
         let Some(bytes) = self.get_opt_bytes(code)? else {
             return Ok(None);
         };
-        let char_count = crate::oracle::vortex_engine::dict_eval::utf8_char_len(bytes);
+        let char_count = crate::storage::dictionary::derive::utf8_char_len(bytes);
         Ok(Some(u64::try_from(char_count).unwrap_or(u64::MAX)))
     }
 }
@@ -712,7 +712,7 @@ pub(crate) struct DictRegistry {
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for DictRegistry {
     fn drop(&mut self) {
-        crate::oracle::vortex_engine::german_str::record_execution_dict_destroyed(
+        crate::storage::dictionary::diagnostics::record_execution_dict_destroyed(
             self.observed_dicts,
         );
     }
@@ -785,7 +785,7 @@ impl DictRegistry {
         #[cfg(any(test, feature = "test-support"))]
         {
             self.observed_dicts = self.observed_dicts.saturating_add(
-                crate::oracle::vortex_engine::german_str::record_execution_dict_acquired(),
+                crate::storage::dictionary::diagnostics::record_execution_dict_acquired(),
             );
         }
         self.index.insert(id, slot);
@@ -827,7 +827,7 @@ impl DictRegistry {
         #[cfg(any(test, feature = "test-support"))]
         {
             let count = std::mem::take(&mut self.observed_dicts);
-            crate::oracle::vortex_engine::german_str::record_execution_dict_destroyed(count);
+            crate::storage::dictionary::diagnostics::record_execution_dict_destroyed(count);
         }
         self.index.clear();
         self.varbinview_bytes = 0;

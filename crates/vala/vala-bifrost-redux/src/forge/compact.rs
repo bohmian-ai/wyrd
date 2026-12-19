@@ -21,6 +21,7 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt as _};
 use wyrd_spec::DataTenantId;
 use wyrd_storage::BackendConfig;
 
+use crate::catalog::compaction::DEFAULT_TARGET_FILE_SIZE_BYTES;
 use crate::storage::BifrostStorage;
 
 use super::Forge;
@@ -41,12 +42,6 @@ const DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE: usize = 256;
 /// At the 2 GiB default target this is 1.5 GiB: a 512 MiB staged file is
 /// selected, while a merged output that reached the target is not.
 const DEFAULT_SMALL_FILE_THRESHOLD_PERCENT: u8 = 75;
-/// Deployment-wide rewrite file target for tables that declare none: 2 GiB.
-///
-/// Replaces Iceberg's 512 MiB writer default so every Bifrost table, built-in
-/// or registered, compacts toward the same soft target unless its own
-/// `write.target-file-size-bytes` property says otherwise.
-pub const DEFAULT_TARGET_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Default cap on metadata records one maintenance pass visits. Retained from
 /// the per-tick bound that previously governed every Forge pass, so a single
 /// manifest rewrite or cleanup traversal stays bounded on a fragmented table.

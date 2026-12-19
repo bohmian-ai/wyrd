@@ -49,7 +49,7 @@ use crate::catalog::TableRef;
 use crate::schema::fingerprint::SchemaFingerprint;
 use crate::scribe::assembly::{ReadyMember, ScribeAssemblyKey, StagedMemberId, StagingClaimId};
 use crate::scribe::hot_source::{RunFooter, RunFooters};
-use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
+use crate::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 use crate::tables::AuditLogTable;
 use wyrd_spec::vala::ids::TableVersion;
 

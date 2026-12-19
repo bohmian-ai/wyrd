@@ -21,6 +21,8 @@ pub(crate) mod memory;
 pub mod merge;
 pub(crate) mod planner;
 pub(crate) mod scan;
+#[cfg(test)]
+mod settlement_tests;
 pub mod spec;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -173,7 +175,7 @@ pub use self::distinct_exec::{
 pub(crate) use self::grouped_exec::FusedDictGroupExec;
 pub(crate) use self::planner::{fuse_vortex_plans, fuse_worker_vortex_plans};
 #[cfg(feature = "test-support")]
-pub use super::vortex_engine::german_str::{DictLifecycleScope, DictLifecycleSnapshot};
+pub use crate::storage::dictionary::diagnostics::{DictLifecycleScope, DictLifecycleSnapshot};
 
 /// Estimates the backing byte footprint of a flat-tag table for `cap` buckets
 /// under `test-support`.
@@ -285,7 +287,7 @@ pub fn bind_plan_attempt_context_for_test(
 #[cfg(feature = "test-support")]
 #[must_use]
 pub fn fp128_bytes_for_test(bytes: &[u8]) -> [u64; 2] {
-    super::vortex_scan::fp128_bytes(bytes)
+    crate::storage::dictionary::key::fp128_bytes(bytes)
 }
 
 /// Attaches `depot` to `session` via the production decode-buffer depot binder

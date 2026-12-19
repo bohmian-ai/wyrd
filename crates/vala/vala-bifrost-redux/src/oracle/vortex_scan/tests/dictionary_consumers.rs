@@ -1529,27 +1529,11 @@ fn fc_consumers_build_evicted_entry(
         DType::Utf8(Nullability::NonNullable),
     )
     .into_array();
-    CachedFrontCodedFingerprintsEntry {
-        table: Arc::clone(&pinned_borrower.table),
-        byte_lengths: Arc::clone(&pinned_borrower.byte_lengths),
-        raw_encoded: evict_fc_arr,
-        empty_code: pinned_borrower.empty_code,
-        extra_empty_codes: pinned_borrower.extra_empty_codes.clone(),
-        block_memo: std::sync::Mutex::new(RestartBlockMemo::default()),
-        pool: Some(Arc::clone(sql_pool) as Arc<dyn MemoryPool>),
-        _reservation: None,
-        resident: Some(pinned_borrower),
-        #[cfg(test)]
-        resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
-        #[cfg(test)]
-        decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
-        #[cfg(test)]
-        max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
-        #[cfg(test)]
-        resolve_metrics: Arc::new(
-            crate::oracle::vortex_scan::FrontCodedResolveMetricsCollector::default(),
-        ),
-    }
+    CachedFrontCodedFingerprintsEntry::pinned_for_test(
+        pinned_borrower,
+        evict_fc_arr,
+        Arc::clone(sql_pool) as Arc<dyn MemoryPool>,
+    )
 }
 
 /// Verifies representative borrower lifetime across
@@ -1575,23 +1559,12 @@ fn fc_consumers_verify_representative_eviction_lifetime(
         .front_coded_fingerprints()
         .resident_bytes();
     assert!(resident_bytes > 0);
-    let pinned_borrower: Arc<ResidentFrontCodedFingerprints> = {
-        let guard = harness
-            .file_cache
-            .front_coded_fingerprints()
-            .state
-            .lock()
-            .expect("lock");
-        let Some(entry) = guard
-            .entries
-            .values()
-            .find_map(ResidentFingerprintSlot::fp128)
-        else {
-            panic!("resident fingerprint table");
-        };
-        Arc::clone(entry)
-    };
-    let pinned_entry_bytes = pinned_borrower.charged_bytes;
+    let pinned_borrower = harness
+        .file_cache
+        .front_coded_fingerprints()
+        .any_resident_table()
+        .expect("resident fingerprint table");
+    let pinned_entry_bytes = pinned_borrower.charged_bytes();
     let ledger_before_clear = sql_metadata.process_memory_used_bytes();
     harness.file_cache.front_coded_fingerprints().clear();
     let ledger_after_clear = sql_metadata.process_memory_used_bytes();
@@ -1600,11 +1573,10 @@ fn fc_consumers_verify_representative_eviction_lifetime(
             > ledger_before_clear.saturating_sub(u64::try_from(resident_bytes).expect("u64")),
         "pinned borrower must keep its MetadataReservation alive across cache eviction"
     );
-    assert!(!pinned_borrower.table.is_empty());
+    assert!(!pinned_borrower.table().is_empty());
     let evicted_cached_entry = fc_consumers_build_evicted_entry(pinned_borrower, sql_pool);
-    let mut scratch = evicted_cached_entry.resolution_scratch();
-    let decoded_after_evict = evicted_cached_entry
-        .with_resolved_entry_bytes(1, &mut scratch, |opt| opt.map(<[u8]>::to_vec))
+    let mut scratch = FrontCodedResolveScratch::for_entry(&evicted_cached_entry);
+    let decoded_after_evict = scratch.with_entry(&evicted_cached_entry, 1, |opt| opt.map(<[u8]>::to_vec))
         .expect("pinned borrower must decode exact entry bytes after cache eviction");
     drop(scratch);
     assert_eq!(
@@ -1821,10 +1793,9 @@ fn fc_consumers_verify_tight_pool_refusal(build_session: &VortexSession) {
         )
         .with_pool_for_test(Arc::clone(&zero_pool)),
     );
-    let mut tight_scratch = tight_entry.resolution_scratch();
+    let mut tight_scratch = FrontCodedResolveScratch::for_entry(&tight_entry);
     assert!(
-        tight_entry
-            .with_resolved_entry_bytes(0, &mut tight_scratch, |_| ())
+        tight_scratch.with_entry(&tight_entry, 0, |_| ())
             .is_err(),
         "8-byte pool must refuse lazy front-coded resolve before growing scratch"
     );

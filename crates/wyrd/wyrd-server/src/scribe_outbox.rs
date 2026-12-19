@@ -77,13 +77,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use uuid::Uuid;
 use vala_bifrost_redux::catalog::TableRef;
+use vala_bifrost_redux::cluster::BifrostPeerTls;
 use vala_bifrost_redux::cluster::ClusterRegistry;
 use vala_bifrost_redux::contracts::{
     CanonicalIngress, IngressPayload, Scribe, ScribeError, ScribeIngressFrame, StampedAttribution,
 };
 use vala_bifrost_redux::gate::attribution::{CardRegistry, batch_card_uids, native_card_uids};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
-use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
 use vala_bifrost_redux::tables::audit::projection::stage_audit_event;
 use vala_bifrost_redux::tables::gateway::CallsTable;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
@@ -1385,7 +1385,7 @@ impl ScribeSink {
                 scribe,
                 groups.clone().map(CardRegistry::new),
             )),
-            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+            vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
             Self::DEFAULT_LIMITS,
             groups,
             None,
@@ -2328,10 +2328,10 @@ mod tests {
     use arrow::ipc::reader::StreamReader;
     use chrono::Utc;
     use vala_bifrost_redux::catalog::{TableRef, TableUid};
+    use vala_bifrost_redux::cluster::BifrostPeerTls;
     use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterSnapshot};
     use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
-    use vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
-    use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
+    use vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
     use wyrd_runtime::audit::AuditStage;
     use wyrd_runtime::outbox::OutboxSink as _;
     use wyrd_spec::DataTenantId;

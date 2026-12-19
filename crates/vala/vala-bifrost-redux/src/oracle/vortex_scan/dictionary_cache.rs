@@ -441,29 +441,10 @@ impl FrontCodedDictCache {
         &self,
         resident: Arc<ResidentFrontCodedFingerprints>,
     ) -> Arc<CachedFrontCodedFingerprintsEntry> {
-        let attempt_pool = self.attempt.memory_pool();
-        let memo_res = attempt_pool.as_ref().map(|pool| {
-            MemoryConsumer::new("bifrost-vortex-front-coded-restart-memo").register(pool)
-        });
-        Arc::new(CachedFrontCodedFingerprintsEntry {
-            table: Arc::clone(&resident.table),
-            byte_lengths: Arc::clone(&resident.byte_lengths),
-            raw_encoded: resident.raw_encoded.clone(),
-            empty_code: resident.empty_code,
-            extra_empty_codes: resident.extra_empty_codes.clone(),
-            block_memo: std::sync::Mutex::new(RestartBlockMemo::with_reservation(memo_res)),
-            pool: attempt_pool,
-            _reservation: None,
-            resident: Some(resident),
-            #[cfg(test)]
-            resolve_block_calls: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            decoded_compressed_views: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            max_decoded_compressed_views_per_call: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            resolve_metrics: Arc::new(FrontCodedResolveMetricsCollector::default()),
-        })
+        Arc::new(CachedFrontCodedFingerprintsEntry::from_resident(
+            resident,
+            self.attempt.memory_pool(),
+        ))
     }
 
     /// Inserts `entry` into the session-scoped weak fingerprint cache for `key`,

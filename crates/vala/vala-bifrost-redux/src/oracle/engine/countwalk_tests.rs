@@ -9,7 +9,7 @@ use datafusion::prelude::SessionContext;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use vortex_datafusion::VortexSource;
 
-use super::{CountWalkSlotOp as Op, DerivedLengthMetric as Dlm, FrontDecision as Fd, *};
+use super::{CountWalkSlotOp as Op, FrontDecision as Fd, *};
 use crate::oracle::engine::t1::{MachineFacts, T1Plan, T1State, T1View};
 use crate::oracle::engine::topk::CancelPoll;
 use crate::oracle::fused as ofu;
@@ -19,6 +19,7 @@ use crate::oracle::fused::dictionary::countwalk::{
 };
 use crate::oracle::fused::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
 use crate::oracle::fused::spec::AggregateOutputMode;
+use crate::storage::dictionary::derive::DerivedLengthMetric as Dlm;
 
 struct NoopSink;
 impl BlockSink for NoopSink {
@@ -376,8 +377,8 @@ fn run_aux_window(
 fn extra_meta_overflow_admits_before_growth_and_releases_zero() {
     let vals = &[b"a".as_slice(), b"b", b"c", b"d"];
     let (lens, verdicts, codes) = ([(1_u32 << 31) | 1; 4], [2_u32; 4], [0_u32, 1, 2, 3]);
-    let init = super::super::hashmap_next_backing_bytes::<u32, (u64, u64)>(0);
-    let grow = super::super::hashmap_next_backing_bytes::<u32, (u64, u64)>(3);
+    let init = crate::resources::hashmap_bytes::hashmap_next_backing_bytes::<u32, (u64, u64)>(0);
+    let grow = crate::resources::hashmap_bytes::hashmap_next_backing_bytes::<u32, (u64, u64)>(3);
     let ov = init + grow;
     for (lim, sl, ec) in [(init - 1, &codes[..1], 0_usize), (ov - 1, &codes[..], 3)] {
         let (r, [cap, _, res]) = run_aux_window((vals, &[sl]), (&lens, &verdicts), false, lim);
@@ -401,14 +402,14 @@ fn extra_meta_overflow_admits_before_growth_and_releases_zero() {
     let big_refs: Vec<&[u8]> = big_vals.iter().map(Vec::as_slice).collect();
     let (blens, bverds) = (vec![(1_u32 << 31) | 1; 32], vec![2_u32; 32]);
     let bcodes: Vec<u32> = (0_u32..14).chain(18_u32..32).collect();
-    let phys32 = super::super::hashmap_phys_bytes::<u32, (u64, u64)>(32);
+    let phys32 = crate::resources::hashmap_bytes::hashmap_phys_bytes::<u32, (u64, u64)>(32);
     let (r, [cap, live, res]) = run_aux_window(
         (&big_refs, &[&bcodes[..], &bcodes[..1]]),
         (&blens, &bverds),
         false,
         4096,
     );
-    let reported = super::super::hashmap_backing_bytes::<u32, (u64, u64)>(cap);
+    let reported = crate::resources::hashmap_bytes::hashmap_backing_bytes::<u32, (u64, u64)>(cap);
     assert!(
         r.is_ok() && reported < phys32 && live >= phys32 && res == 0,
         "r={r:?} cap={cap} reported={reported} phys32={phys32} live={live} res={res}"

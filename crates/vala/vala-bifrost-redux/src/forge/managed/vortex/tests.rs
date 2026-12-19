@@ -50,7 +50,7 @@ use crate::forge::error::ForgeError;
 use crate::forge::managed::identity::ForgeOutputIdentity;
 use crate::forge::managed::observer::ForgeRewriteObserver;
 use crate::forge::managed::policy::ForgeTablePolicy;
-use crate::oracle::telemetry::laned_vortex_runtime;
+use crate::resources::vortex_runtime::laned_vortex_runtime;
 use crate::resources::{BifrostRole, BifrostRuntimeResources};
 use crate::tables::fields::PARQUET_FIELD_ID;
 use crate::vortex::{BifrostVortexWriter, VortexSeal, bifrost_session, storage_schema};
@@ -133,7 +133,7 @@ fn test_managed_context(
         [BifrostRole::Forge],
     );
     let forge = roles.forge().expect("Forge capability");
-    let (factory, _) = crate::oracle::spill::charged_spill_factory(
+    let (factory, _) = crate::resources::spill::charged_spill_factory(
         spill_root,
         datafusion::execution::disk_manager::DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
         forge.scratch(),

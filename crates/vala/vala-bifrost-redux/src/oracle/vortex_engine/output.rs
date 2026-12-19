@@ -37,7 +37,7 @@ pub(crate) fn build_output_batches(
         return Ok(Vec::new());
     }
     #[cfg(any(test, feature = "test-support"))]
-    super::german_str::record_aggregate_render(store.has_dicts());
+    crate::storage::dictionary::diagnostics::record_aggregate_render(store.has_dicts());
     let num_aggs = aggs.len();
     let mut all_cols = Vec::with_capacity(schema.fields().len());
     all_cols.extend(key_arrays);
@@ -837,8 +837,9 @@ pub(crate) fn emit_admitted(
 #[test]
 fn composite_views_refuse_before_build() {
     use super::agg_state::ScatterSpec;
-    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena};
+    use super::german_str::{SharedBorrowedDictRegistry, StrArena};
     use super::memory::IngestReservationPool;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
     use arrow::datatypes::{Field, Schema};
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::{
@@ -888,12 +889,11 @@ fn composite_views_refuse_before_build() {
 #[cfg(test)]
 mod tests {
     use super::super::agg_state::ScatterSpec;
-    use super::super::german_str::{
-        BYTE_HASHER_SEED, BorrowedDict, StrArena, tests::make_onpair_dict,
-    };
+    use super::super::german_str::{BorrowedDict, StrArena, tests::make_onpair_dict};
     use super::super::key_layout::decode_german_str_array;
     use super::super::memory::IngestReservationPool;
     use super::*;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
     use arrow::datatypes::{Field, Schema};
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};

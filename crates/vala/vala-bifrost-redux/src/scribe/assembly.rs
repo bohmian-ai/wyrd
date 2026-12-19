@@ -50,7 +50,7 @@ use wyrd_spec::vala::ids::TableVersion;
 use crate::catalog::PhysicalPartition;
 use crate::catalog::TableRef;
 use crate::schema::fingerprint::SchemaFingerprint;
-use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
+use crate::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 
 /// Exact compatibility scope shared by every member of one assembly claim.
 ///

@@ -180,7 +180,7 @@ pub(super) const fn should_admit_range_cache_writes(
 #[must_use]
 pub(super) fn projected_compressed_bytes(
     files: &[HotFileSource],
-    footers: &[Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>],
+    footers: &[Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>],
     required_schema: &Schema,
 ) -> u64 {
     use crate::tables::fields::PARQUET_FIELD_ID;
@@ -318,7 +318,7 @@ pub(super) fn filter_referenced_schema(
 pub(super) fn filter_column_compressed_bytes(
     files: &[HotFileSource],
     planned_kept: &[HotFileSource],
-    planned_footers: &[Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>],
+    planned_footers: &[Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>],
     filters: &[Expr],
     required_schema: &Schema,
     physical_schema: &Schema,
@@ -469,7 +469,7 @@ pub(super) struct PlannedFiles {
     pre_dropped_bounds: usize,
     /// Each kept file opened and validated via the cross-query cache in `kept`
     /// order, `None` for one that could not be opened or validated.
-    pub(super) footers: Vec<Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>>,
+    pub(super) footers: Vec<Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>>,
 }
 
 impl fmt::Debug for OracleTableProvider {
@@ -548,7 +548,7 @@ impl OracleTableProvider {
         let iceberg = IcebergStaticTableProvider::try_new_from_table(table)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let physical_schema = promote_utf8_to_view(&iceberg.schema());
+        let physical_schema = crate::schema::promote_utf8_to_view(&iceberg.schema());
         Ok(Self {
             iceberg,
             cached_snapshot,
@@ -583,7 +583,7 @@ impl OracleTableProvider {
         &self,
         files: &[HotFileSource],
         options: &ConfigOptions,
-    ) -> Vec<Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>> {
+    ) -> Vec<Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>> {
         let Some(cache) = self.objects.storage().metadata_cache() else {
             return vec![None; files.len()];
         };
@@ -828,7 +828,7 @@ impl OracleTableProvider {
         sizer: &crate::scan_sizing::ScanSizer<'_>,
         candidates: &[(
             &'a HotFileSource,
-            &Option<Arc<super::super::vortex_scan::CachedOpenedVortexFile>>,
+            &Option<Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>>,
         )],
     ) -> Vec<(&'a HotFileSource, crate::scan_sizing::VortexFileSizing)> {
         let vortex_filter = if !candidates.is_empty() && sizer.has_pruning() {
@@ -848,7 +848,7 @@ impl OracleTableProvider {
         let mut async_candidates: Vec<(
             usize,
             &'a HotFileSource,
-            &Arc<super::super::vortex_scan::CachedOpenedVortexFile>,
+            &Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>,
         )> = Vec::new();
         for (file, footer) in candidates {
             let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
@@ -900,7 +900,7 @@ impl OracleTableProvider {
         async_candidates: Vec<(
             usize,
             &'a HotFileSource,
-            &Arc<super::super::vortex_scan::CachedOpenedVortexFile>,
+            &Arc<crate::storage::dictionary::cache::CachedOpenedVortexFile>,
         )>,
         results: &mut [(&'a HotFileSource, crate::scan_sizing::VortexFileSizing)],
     ) {
@@ -1530,52 +1530,6 @@ pub(in crate::oracle) fn project_plan_by_name(
         })
         .collect::<DataFusionResult<Vec<_>>>()?;
     Ok(Arc::new(ProjectionExec::try_new(expressions, plan)?))
-}
-
-/// Projects one physical batch to the pinned schema by field name.
-///
-/// Each field is first matched at its own position and found by name only
-/// when that position holds a different field, so a batch already in the
-/// pinned order costs no per-field schema scan.
-///
-/// The row count is carried explicitly rather than inferred from the columns,
-/// because a projected schema is legitimately allowed to be empty: an output
-/// projection for `count(*)` has zero columns and a real row count. Arrow
-/// cannot recover that count from the columns, so dropping it would turn a
-/// valid narrow scan into an execution failure.
-///
-/// # Errors
-///
-/// Returns a `DataFusion` error when a required field is missing, a cast fails,
-/// or Arrow rejects the projected batch.
-/// Promotes top-level `DataType::Utf8` columns to `DataType::Utf8View` so
-/// scans, `FilterExec`, `AggregateExec`, and `SortExec` operate on
-/// inline-prefix string views without copying `StringArray` buffers.
-///
-/// [`super::super::query_stream::QueryIpcEncoder`] demotes `Utf8View` back to `Utf8`
-/// at the wire boundary so external callers continue to observe `Utf8`.
-pub(crate) fn promote_utf8_to_view(schema: &SchemaRef) -> SchemaRef {
-    use arrow::datatypes::{DataType, Field};
-    if !schema
-        .fields()
-        .iter()
-        .any(|field| matches!(field.data_type(), DataType::Utf8))
-    {
-        return Arc::clone(schema);
-    }
-    let fields: Vec<Field> = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            if matches!(field.data_type(), DataType::Utf8) {
-                Field::new(field.name(), DataType::Utf8View, field.is_nullable())
-                    .with_metadata(field.metadata().clone())
-            } else {
-                field.as_ref().clone()
-            }
-        })
-        .collect();
-    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Projects and casts a hot/memtable batch into the target closure schema.

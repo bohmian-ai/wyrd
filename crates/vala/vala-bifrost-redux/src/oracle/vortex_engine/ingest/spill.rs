@@ -27,7 +27,7 @@ use datafusion::execution::{SpillFile, SpillWriter};
 use tokio_util::sync::CancellationToken;
 use wyrd_runtime::resources::CpuLanes;
 
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 
 use super::super::agg_state::{AccSlot, AggKind, TypedScatterCol};
 use super::super::key_layout::GroupKey;

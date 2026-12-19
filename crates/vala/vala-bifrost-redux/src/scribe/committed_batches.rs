@@ -33,7 +33,7 @@ pub(crate) struct CommittedBatch {
     /// any other version is not this batch.
     pub(crate) table_version: wyrd_spec::vala::ids::TableVersion,
     /// Ordered logical slice-set digest the fence stores.
-    pub(crate) logical_digest: crate::scribe::wal::ContentDigest,
+    pub(crate) logical_digest: crate::tables::identity::ContentDigest,
     /// Closed slice-set cardinality the fence stores.
     pub(crate) slice_count: u32,
 }

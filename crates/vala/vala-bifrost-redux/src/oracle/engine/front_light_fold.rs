@@ -19,7 +19,7 @@ use super::{
     FrontLight, MAX_LIGHT_KEYS, RetainedKeyDict, SingleCodeIdentity, SingleCountTarget,
     SingleCounts, T1, check_cancel_opt, flush_single_key, poll_cancel_at, walk_single_counts,
 };
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 
 /// Visits every row of `window`'s single key with its selection and row
 /// validity dispatched once per window, not per row: each row-valid row
@@ -465,7 +465,7 @@ mod tests {
     use crate::oracle::engine::owner::PartitionInput as _;
     use crate::oracle::engine::t1::{MachineFacts, T1, T1Plan};
     use crate::oracle::engine::{RecordDesc, SlotKind};
-    use crate::oracle::memory::TrackedReservation;
+    use crate::resources::memory::TrackedReservation;
 
     /// A compact counted flush of `n` occupied codes stays within one writer
     /// operation per 16 codes, not one per code, both when `T1` stays held

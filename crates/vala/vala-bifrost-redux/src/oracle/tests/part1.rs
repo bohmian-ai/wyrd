@@ -697,7 +697,7 @@ impl R3AnalyticalHarness {
             fence: 1,
             reservations,
             peer_transports: None,
-            peer_tls: dispatcher::BifrostPeerTls::unreachable_for_test(),
+            peer_tls: crate::cluster::BifrostPeerTls::unreachable_for_test(),
             objects: exec::tests::warehouse_objects(dir.path()),
             file_scan_bytes_per_task: None,
             workloads: resources.workloads().clone(),

@@ -60,7 +60,7 @@ impl DictGroupAccumulator {
         if let Some(ref mut dfp) = self.derived_fp_keys {
             return match read_arrow_opt_bytes(key_array, row)? {
                 Some(bytes) => {
-                    let fp = crate::oracle::vortex_scan::fp128_bytes(bytes);
+                    let fp = crate::storage::dictionary::key::fp128_bytes(bytes);
                     dfp.intern_owned_fp(fp, bytes, &self.registry)
                 }
                 None => Ok(dfp.intern_null()),
@@ -86,7 +86,7 @@ impl DictGroupAccumulator {
                 .has_byte_len_agg
                 .then(|| u64::try_from(b.len()).unwrap_or(u64::MAX));
             let clen = self.has_char_len_agg.then(|| {
-                let c = crate::oracle::vortex_engine::dict_eval::utf8_char_len(b);
+                let c = crate::storage::dictionary::derive::utf8_char_len(b);
                 u64::try_from(c).unwrap_or(u64::MAX)
             });
             (blen, clen)

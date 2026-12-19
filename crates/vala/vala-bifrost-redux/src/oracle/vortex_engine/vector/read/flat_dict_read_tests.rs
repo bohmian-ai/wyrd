@@ -13,11 +13,12 @@ use wyrd_spec::DataTenantId;
 
 use super::{resolve_str_segment, sparse_str_dict_take_calls};
 use crate::oracle::vortex_engine::german_str::{
-    BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore, hash_opt_bytes,
+    SharedBorrowedDictRegistry, StrArena, StrStore, hash_opt_bytes,
 };
 use crate::oracle::vortex_engine::vector::{
     DictCodes, DictValuesCache, VortexColumn, WorkerScratch,
 };
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 use crate::storage::file_cache::{
     CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity, RetainedFlatDict,
     varbin_array_from_retained_flat_dict,

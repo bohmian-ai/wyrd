@@ -51,7 +51,7 @@ fn is_countwalk_engine_eligible(
     let Some(metric) = countwalk_length_metric(&spec.aggs) else {
         return false;
     };
-    metric != crate::oracle::engine::countwalk::DerivedLengthMetric::None
+    metric != crate::storage::dictionary::derive::DerivedLengthMetric::None
         || having_count_floor.is_some()
 }
 
@@ -59,8 +59,8 @@ fn is_countwalk_engine_eligible(
 /// if two length aggregates mix `ByteLength` and `CharLength`.
 fn countwalk_length_metric(
     aggs: &[DictGroupAggKind],
-) -> Option<crate::oracle::engine::countwalk::DerivedLengthMetric> {
-    use crate::oracle::engine::countwalk::DerivedLengthMetric;
+) -> Option<crate::storage::dictionary::derive::DerivedLengthMetric> {
+    use crate::storage::dictionary::derive::DerivedLengthMetric;
     use crate::oracle::fused::dictionary::countwalk::LengthMetric;
 
     let mut chosen = DerivedLengthMetric::None;
@@ -116,10 +116,10 @@ struct EngineCountWalkLayout {
     max_len_slot: Option<usize>,
     min_code_slot: usize,
     max_code_slot: Option<usize>,
-    length_metric: crate::oracle::engine::countwalk::DerivedLengthMetric,
+    length_metric: crate::storage::dictionary::derive::DerivedLengthMetric,
     requires_length: bool,
     has_min_same_col: bool,
-    native_prefix_pattern: Option<crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern>,
+    native_prefix_pattern: Option<crate::storage::dictionary::derive::PrefixDelimPattern>,
     having_min_count: Option<u64>,
     null_source_bytes: Option<Vec<u8>>,
     null_source_fp: Option<[u64; 2]>,
@@ -138,9 +138,8 @@ impl EngineCountWalkLayout {
         having: Option<DictHavingCountFloor>,
         cancel: CancellationToken,
     ) -> DataFusionResult<Self> {
-        use crate::oracle::engine::countwalk::{
-            CountWalkPlan, DerivedLengthMetric, REFERENCE_DECLINE_WEIGHTS,
-        };
+        use crate::storage::dictionary::derive::DerivedLengthMetric;
+        use crate::oracle::engine::countwalk::{CountWalkPlan, REFERENCE_DECLINE_WEIGHTS};
         use crate::oracle::vortex_engine::dict_eval::{NativeKernel, detect_native_kernel};
 
         let length_metric = countwalk_length_metric(&spec.aggs).ok_or_else(|| {
@@ -745,7 +744,7 @@ impl CountWalkWorkerState<'_> {
         codes_span: vortex::array::ArrayRef,
         ancestors: &[vortex::array::validity::Validity],
     ) -> DataFusionResult<bool> {
-        use crate::oracle::engine::countwalk::DerivedLengthMetric;
+        use crate::storage::dictionary::derive::DerivedLengthMetric;
 
         if self.shared.spec.key_expr.is_none()
             && self.shared.layout.length_metric == DerivedLengthMetric::ByteLength
@@ -769,7 +768,7 @@ impl CountWalkWorkerState<'_> {
         ancestors: &[vortex::array::validity::Validity],
     ) -> DataFusionResult<Option<bool>> {
         use crate::oracle::engine::countwalk::{CountWalkDeclineReason, PERCODE_CODE_DOMAIN};
-        use crate::oracle::engine::key::FingerprintKeys;
+        use crate::storage::dictionary::key::FingerprintKeys;
         use crate::oracle::vortex_scan::prepared_lanes::TILE_ROWS;
         use crate::oracle::vortex_scan::prepared_lanes::dict::{
             PreparedDictLane, PreparedDictOptions,
@@ -1021,7 +1020,7 @@ impl CountWalkWorkerState<'_> {
         entry: &mut RetainedCountWalkDict,
         live: &mut Vec<(u32, u64)>,
     ) -> DataFusionResult<()> {
-        use crate::oracle::engine::countwalk::DerivedLengthMetric;
+        use crate::storage::dictionary::derive::DerivedLengthMetric;
 
         ensure_live_scratch_reserved(live, &self.code_counter, self.miss_buf.capacity(), &mut self.derived_res)?;
         let (spec, lay) = (&self.shared.spec, &self.shared.layout);
@@ -1079,9 +1078,9 @@ impl CountWalkWorkerState<'_> {
     /// length metric, or `None` for other dictionaries, predicates without a
     /// compiled form, or while another worker builds it (this drain falls back).
     ///
-    /// [`DerivedDictTable`]: crate::oracle::vortex_scan::DerivedDictTable
-    fn governed_derived_table(&self, entry: &RetainedCountWalkDict, pred: Option<&Arc<dyn PhysicalExpr>>) -> Option<Arc<crate::oracle::vortex_scan::DerivedDictTable>> {
-        use crate::oracle::engine::countwalk::DerivedLengthMetric;
+    /// [`DerivedDictTable`]: crate::storage::dictionary::cache::DerivedDictTable
+    fn governed_derived_table(&self, entry: &RetainedCountWalkDict, pred: Option<&Arc<dyn PhysicalExpr>>) -> Option<Arc<crate::storage::dictionary::cache::DerivedDictTable>> {
+        use crate::storage::dictionary::derive::DerivedLengthMetric;
 
         let DictValuesSlice::FrontCodedFingerprints(fp_entry) = &entry.dict_slice else {
             return None;
@@ -1091,13 +1090,13 @@ impl CountWalkWorkerState<'_> {
             Some(p) => Some(classify_inline_str_pred(p, spec.source_field.name())?),
             None => None,
         };
-        let derived = crate::oracle::vortex_scan::DerivedDictSpec {
+        let derived = crate::storage::dictionary::cache::DerivedDictSpec {
             prefix_strip_www: lay.native_prefix_pattern.map(|p| p.strip_www),
             check_tail_newline: entry.has_newline,
             predicate,
             length: if lay.requires_length { lay.length_metric } else { DerivedLengthMetric::None },
         };
-        fp_entry.governed_derived_table(derived, self.shared.cancel.as_ref())
+        crate::oracle::vortex_scan::derived_dict::DerivedTablePreparer::new(derived).governed_table(fp_entry, self.shared.cancel.as_ref())
     }
 
     /// Emits non-derived byte-length rows directly from cached front-coded
@@ -1108,7 +1107,7 @@ impl CountWalkWorkerState<'_> {
     /// Propagates cancellation, null routing, or `T1` spill errors.
     fn flush_front_coded_non_derived_chunk(
         &mut self,
-        fp_entry: &crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry,
+        fp_entry: &crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry,
         part_id: u32,
         live_chunk: &[(u32, u64)],
     ) -> DataFusionResult<()> {
@@ -1157,7 +1156,7 @@ impl CountWalkWorkerState<'_> {
         has_derived: bool,
     ) -> DataFusionResult<()> {
         use crate::oracle::engine::key::CodeRepresentative;
-        use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
+        use crate::storage::dictionary::derive::extract_prefix_delim_bytes;
 
         let (spec, lay) = (&self.shared.spec, &self.shared.layout);
         self.chunk_scratch.prepare_for_chunk(live_chunk.len())?;
@@ -1347,7 +1346,8 @@ impl CountWalkWorkerState<'_> {
         col: &arrow::array::ArrayRef,
         anc_mask: Option<&vortex::mask::Mask>,
     ) -> DataFusionResult<()> {
-        use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes};
+        use crate::storage::dictionary::key::fp128_bytes;
+        use crate::oracle::engine::key::CodeRepresentative;
 
         let len = col.len();
         if len == 0 {
@@ -1726,7 +1726,7 @@ pub(crate) fn fold_unsorted_group_entry(
     orig_bytes: &[u8],
 ) -> DataFusionResult<()> {
     type EntryVal = (u64, u64, u32, Vec<u8>);
-    use crate::oracle::engine::{hashmap_backing_bytes, hashmap_next_backing_bytes};
+    use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
     if let Some(entry) = groups.get_mut(&fp) {
         if orig_bytes < entry.3.as_slice() {
             admit_copy_bytes(&mut entry.3, orig_bytes, Some(group_res))?;
@@ -1776,8 +1776,8 @@ fn measure_fallback_row_len(
     orig_bytes: &[u8],
     layout: &EngineCountWalkLayout,
 ) -> DataFusionResult<u64> {
-    use crate::oracle::engine::countwalk::DerivedLengthMetric;
-    use crate::oracle::vortex_engine::dict_eval::utf8_char_len;
+    use crate::storage::dictionary::derive::DerivedLengthMetric;
+    use crate::storage::dictionary::derive::utf8_char_len;
 
     if !layout.requires_length {
         return Ok(0);
@@ -1826,7 +1826,7 @@ fn resolve_arrow_fallback_row<'col, 'chunk>(
 where
     'col: 'chunk,
 {
-    use crate::oracle::vortex_engine::dict_eval::extract_prefix_delim_bytes;
+    use crate::storage::dictionary::derive::extract_prefix_delim_bytes;
 
     let anc_valid = anc_mask.is_none_or(|m| m.value(row));
     let Some(orig_bytes) = (if anc_valid {
@@ -2038,7 +2038,8 @@ fn push_declined_q27_rows(
         &mut impl crate::oracle::engine::t1::BlockSink,
     ),
 ) -> DataFusionResult<()> {
-    use crate::oracle::engine::key::{CodeRepresentative, fp128_bytes};
+    use crate::storage::dictionary::key::fp128_bytes;
+    use crate::oracle::engine::key::CodeRepresentative;
 
     let (mut rec, rw, mut fc_scratch, mut tmp) = ([0_u64; 16], layout.desc.words, None, Vec::new());
     for (&code, &len) in codes.iter().zip(lens.iter()) {
@@ -2084,7 +2085,8 @@ fn dispatch_q27_tile(
     (codes, lengths): (&[u32], &[u32]),
 ) -> DataFusionResult<()> {
     use crate::oracle::engine::FrontDecision;
-    use crate::oracle::engine::countwalk::{DerivedLengthMetric, DerivedWindow, LengthLane};
+    use crate::storage::dictionary::derive::DerivedLengthMetric;
+    use crate::oracle::engine::countwalk::{DerivedWindow, LengthLane};
     #[cfg(test)]
     use crate::oracle::engine::countwalk::PerCodeVerdict;
     let win = DerivedWindow {

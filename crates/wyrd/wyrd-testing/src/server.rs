@@ -33,7 +33,7 @@ use vala_bifrost_redux::forge::{
     ForgeClock, ForgeClockControl, ForgeConfig, ForgeSchedulerTrigger, ForgeWorker,
     ForgeWorkerCompletionObserver, ForgeWorkerConfig,
 };
-use vala_bifrost_redux::gate::limits::IngestLimits;
+use vala_bifrost_redux::limits::IngestLimits;
 use vala_bifrost_redux::maintenance::{StagingFilePublisher, staging_file_channel};
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::resources::{
@@ -419,7 +419,7 @@ pub struct PublishedHotFileInspection {
     /// Lowercase SHA-256 of the published object.
     pub file_checksum: String,
     /// Typed promotion evidence committed in the same transaction.
-    pub promotion_record: vala_bifrost_redux::scribe::promotion::ScribePublishedHotFileV1,
+    pub promotion_record: vala_bifrost_redux::vortex::promotion::ScribePublishedHotFileV1,
     /// Inclusive lower WAL bound the publication set recorded.
     ///
     /// The bound spans every member the publishing claim merged, so it is an
@@ -646,7 +646,7 @@ impl TestBifrostPeerTls {
     /// or the key is not PEM text.
     pub fn bifrost_peer_tls(
         &self,
-    ) -> Result<vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls, WyrdTestServerError> {
+    ) -> Result<vala_bifrost_redux::cluster::BifrostPeerTls, WyrdTestServerError> {
         let bundle = wyrd_server::config::BifrostPeerConfig {
             tls_dir: Some(self.dir.clone()),
             ..wyrd_server::config::BifrostPeerConfig::default()
@@ -656,7 +656,7 @@ impl TestBifrostPeerTls {
         .ok_or_else(|| {
             WyrdTestServerError::Start("peer TLS directory enables no peer bundle".to_owned())
         })?;
-        Ok(vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls::new(
+        Ok(vala_bifrost_redux::cluster::BifrostPeerTls::new(
             bundle.ca_certificate,
             self.server_name.clone(),
             bundle.certificate_chain,
@@ -1972,7 +1972,7 @@ impl WyrdTestServer {
                     file_ordinal: row.file_ordinal,
                     file_checksum: row.file_checksum.unwrap_or_default(),
                     promotion_record:
-                        vala_bifrost_redux::scribe::promotion::ScribePublishedHotFileV1::from_json(
+                        vala_bifrost_redux::vortex::promotion::ScribePublishedHotFileV1::from_json(
                             &row.promotion_record,
                         )
                         .map_err(|error| WyrdTestServerError::Start(error.to_string()))?,

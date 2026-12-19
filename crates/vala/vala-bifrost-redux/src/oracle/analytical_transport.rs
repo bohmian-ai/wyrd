@@ -77,12 +77,12 @@ use super::analytical::{
     AnalyticalConnectionLease, AnalyticalGraphKey, AnalyticalStageIngress,
     DATAFUSION_QUERY_ID_HEADER, PUBLIC_QUERY_ID_HEADER,
 };
-use super::dispatcher::BifrostPeerTls;
 use super::peer::{
     MAX_STAGE_BODY_BYTES, MAX_STAGE_PARTICIPANTS, PeerSecurityError, StageBinding,
     StageOperationV1, StageParticipantV1, StageTicketClaims, stage_body_digest,
 };
 use super::telemetry::record_exchange_transfer;
+use crate::cluster::BifrostPeerTls;
 
 /// gRPC path of the bidirectional coordinator channel this layer governs.
 ///

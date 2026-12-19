@@ -21,12 +21,10 @@ use crate::oracle::engine::distinct::{
     DistinctArg, RiderInput, SINGLE_ARG_PAIR_MAX_WORDS, emit_distinct_pairs,
     emit_distinct_pairs_prechecked, validate_distinct_emit_layout,
 };
-use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::engine::resident::{T1StorageGuard, WorkerPartitions};
 use crate::oracle::engine::t1::{T1, T1_PHASE_MIN_BYTES, T1PhasePlan, T1Plan, T1State, T1Writer};
 use crate::oracle::engine::t1_batch::UNLIFTED;
 use crate::oracle::fused::memory::FusedReservation;
-use crate::oracle::memory::{RegionDepot, TrackedReservation};
 use crate::oracle::vortex_engine::vector::peel_chunked_and_slice;
 use crate::oracle::vortex_scan::prepared_lanes::dict::{
     PreparedDictLane, open_prepared_dict_lane_and_part,
@@ -34,6 +32,8 @@ use crate::oracle::vortex_scan::prepared_lanes::dict::{
 use crate::oracle::vortex_scan::prepared_lanes::{
     PreparedLaneStorage, PreparedPrimitiveAny, TILE_ROWS, df_vortex_err,
 };
+use crate::resources::memory::{RegionDepot, TrackedReservation};
+use crate::storage::dictionary::key::FingerprintKeys;
 
 use super::extract::{
     ExtractCtx, ResolvedNumSlice, ResolvedTileCol, ResolvedTileCols, ResolvedValidity, TileColView,
@@ -614,7 +614,7 @@ impl EngineIngestWorker {
     ///
     /// On an identity layout ([`entry_runs::admits`]) a resident front-coded
     /// dictionary instead pins its
-    /// [`FingerprintRuns`](crate::oracle::vortex_scan::FingerprintRuns) for
+    /// [`FingerprintRuns`](crate::storage::dictionary::cache::FingerprintRuns) for
     /// the owner phase, building them on the dictionary's first such use, so
     /// a warm domain touches neither `T1` nor its entries; a run this worker
     /// already pinned is not pinned again. Raw values read straight from the
@@ -710,7 +710,7 @@ impl EngineIngestWorker {
     /// Returns [`DataFusionError`] if pinning the runs is refused.
     fn pin_domain_runs(
         &mut self,
-        runs: Arc<crate::oracle::vortex_scan::FingerprintRuns>,
+        runs: Arc<crate::storage::dictionary::cache::FingerprintRuns>,
         row_count: usize,
     ) -> DataFusionResult<()> {
         self.input_rows += row_count;

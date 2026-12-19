@@ -62,27 +62,31 @@ use vortex::mask::Mask;
 use vortex::session::VortexSession;
 use vortex_onpair::OnPair;
 
-use super::german_str::{
-    BYTE_HASHER_SEED, CompressedOnPairDict, SharedBorrowedDictRegistry, TokenDelimMeta, table_hash,
-    varbinview_bytes_at,
-};
+use super::german_str::{SharedBorrowedDictRegistry, table_hash};
 use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
 use super::vector::{DecodedSegment, DictCodes, VortexColumn};
 use crate::oracle::fused::distinct_exec::extract::prim_tile_u64;
-use crate::oracle::memory::{
-    TrackedReservation, estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak,
-    vec_growth_bytes_for,
-};
 use crate::oracle::vortex_scan::prepared_lanes::{
     PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, df_vortex_err,
 };
+use crate::resources::memory::{
+    TrackedReservation, estimate_flat_tag_table_bytes, flat_tag_table_next_growth_peak,
+    vec_growth_bytes_for,
+};
 use crate::storage::DecodedOnPairCache;
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
+use crate::storage::dictionary::onpair::{
+    CompressedOnPairDict, TokenDelimMeta, varbinview_bytes_at,
+};
 
 pub mod cache;
 pub mod compact;
 mod emptiness;
 pub(crate) use emptiness::expr_uses_col_only_for_emptiness_or_nullability;
 mod eval;
+use crate::storage::dictionary::derive::{
+    PrefixDelimPattern, extract_prefix_delim_bytes, utf8_char_len,
+};
 pub use cache::{CacheMap, CachedEvalResult, ChargedDictResult};
 use cache::{
     estimate_arrow_output_bytes, estimate_scalar_array_bytes, eval_var_width_expr_chunked,
@@ -96,12 +100,10 @@ pub mod length;
 
 #[cfg(test)]
 pub(crate) use compact::eval_native_prefix_delim_with_stats;
-pub(crate) use compact::extract_prefix_delim_bytes;
 use compact::{
     eval_native_prefix_delim_flat, eval_native_prefix_delim_inner,
     eval_native_prefix_delim_varbinview, try_compact_str_values,
 };
-pub(crate) use length::utf8_char_len;
 use length::{
     build_scaled_length_from_cached, compute_native_dict_byte_lengths,
     compute_native_dict_char_lengths, try_eval_native_byte_length, try_eval_native_char_length,
@@ -167,16 +169,6 @@ impl CompactedDict {
             .saturating_mul(size_of::<u32>())
             .saturating_add(array_nbytes(&self.unique_values))
     }
-}
-
-/// Anchored URL-host `regexp_replace` pattern evaluated directly over
-/// compressed `OnPair` dictionaries via prefix-only token expansion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PrefixDelimPattern {
-    /// When `true`, strips an optional leading `"www."` prefix from the host
-    /// (`^https?://(?:www\.)?([^/]+)/.*$`), backtracking to keep `"www."` when
-    /// it is the entire host (`http://www./...`).
-    pub strip_www: bool,
 }
 
 /// UTC time-of-day component extracted natively from Unix epoch seconds via

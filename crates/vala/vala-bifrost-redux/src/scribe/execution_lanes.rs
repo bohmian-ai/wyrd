@@ -20,10 +20,10 @@ use crate::resources::ScribeResources;
 use crate::schema::fingerprint::SchemaFingerprint;
 use crate::scribe::memtable::FrozenMemtable;
 use crate::scribe::replay::ReplayedSealKey;
-use crate::scribe::stream_identity::StreamIdentity;
 use crate::scribe::wal::{
     PreparedWalAppend, WalAppendResult, WalHandle, WalSegment, WalSegmentRef,
 };
+use crate::stream_identity::StreamIdentity;
 use std::str::FromStr;
 use wyrd_spec::auth::{Attribution, PrincipalId};
 use wyrd_spec::ids::{CardUid, DataTenantId};
@@ -3010,7 +3010,7 @@ mod tests {
     use crate::schema::SchemaFingerprint;
     use crate::scribe::replay::ReplayedSealKey;
     use crate::scribe::seal_key::SealKey;
-    use crate::scribe::stream_identity::StreamIdentity;
+    use crate::stream_identity::StreamIdentity;
     use crate::tables::managed_columns::ensure_managed_columns;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
@@ -4513,8 +4513,8 @@ mod tests {
             .expect("ingress job");
         let replayed = ReplayedSealKey {
             stream: StreamIdentity::new(
-                crate::scribe::stream_identity::NodeId::generate(),
-                crate::scribe::stream_identity::WriterEpoch::new(1),
+                crate::stream_identity::NodeId::generate(),
+                crate::stream_identity::WriterEpoch::new(1),
             ),
             seal_key: idle_seal_key(),
             shard_id: 0,
@@ -4532,7 +4532,7 @@ mod tests {
         let root = tempfile::tempdir().expect("WAL root");
         let writer = crate::scribe::wal::WalWriter::new(
             root.path(),
-            *crate::scribe::stream_identity::NodeId::generate().as_bytes(),
+            *crate::stream_identity::NodeId::generate().as_bytes(),
             1,
             crate::scribe::wal::WalConfig::default(),
         )
@@ -4562,8 +4562,8 @@ mod tests {
     #[test]
     fn replay_retirement_settlement_has_one_pending_group() {
         let root = tempfile::tempdir().expect("WAL root");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let writer = crate::scribe::wal::WalWriter::new(
             root.path(),
             *node.as_bytes(),

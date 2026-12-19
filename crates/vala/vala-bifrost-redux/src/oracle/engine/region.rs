@@ -23,8 +23,8 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 
 #[cfg(test)]
-use crate::oracle::memory::RetainedBatches;
-use crate::oracle::memory::{RegionDepot, TrackedReservation};
+use crate::resources::memory::RetainedBatches;
+use crate::resources::memory::{RegionDepot, TrackedReservation};
 
 use super::owner::{DENSE_SPAN_MAX, dense_pays, owner_share};
 use super::topk::{KeyTieCmp, KeyWordOrder};
@@ -2413,7 +2413,7 @@ mod execution_sizing_tests {
     /// capacity with one pool call.
     #[test]
     fn reopen_replaces_only_the_allocation_that_must_grow() {
-        use crate::oracle::memory::reservation_counters::count_reservation_work;
+        use crate::resources::memory::reservation_counters::count_reservation_work;
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
         let plan = test_topk_plan(64);

@@ -5,13 +5,12 @@
 pub mod attribution;
 pub mod auth;
 pub mod error;
-pub mod limits;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::scribe::wal::ContentHasher;
+use crate::tables::identity::ContentHasher;
 use arrow::record_batch::RecordBatch;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -30,17 +29,18 @@ use wyrd_tonic::wyrd::v1::{InsertBatchRequest, InsertBatchResponse, ProducerTrac
 
 use crate::catalog::TableRef;
 use crate::contracts::{
-    CanonicalIngress, DecodedOtlp, IngressPayload, OracleQueryDispatch, OtlpDecodeOwner, Scribe,
-    ScribeIngressFrame,
+    CanonicalIngress, DecodedOtlp, IngressPayload, OtlpDecodeOwner, Scribe, ScribeIngressFrame,
 };
 pub use crate::gate::auth::{AuthContext, IngestAuthInterceptor, WYRD_REQUEST_ID_METADATA};
 pub use crate::gate::error::IngestError;
-pub use crate::gate::limits::{IngestLimits, OtlpWireLimits};
+pub use crate::limits::{IngestLimits, OtlpWireLimits};
 
 use crate::namespaces::BifrostNamespace;
-use crate::oracle::{AuthorizedQueryContext, OracleQueryStream, QueryStreamLifecycle};
+use crate::oracle::{
+    AuthorizedQueryContext, OracleQueryDispatch, OracleQueryStream, QueryStreamLifecycle,
+};
 pub use crate::otlp_contract::{IngestOutcome, LogsOutcome, MetricsOutcome};
-use crate::scribe::preprocess::logical_data_identity;
+use crate::tables::identity::logical_data_identity;
 use crate::tables::logs::LogInput;
 use crate::tables::traces::TraceInput;
 use crate::tables::{
@@ -165,7 +165,7 @@ fn otlp_batch_id(
     publisher: Attribution,
     context: [Option<&str>; 2],
     table: &TableRef,
-    logical_digest: &crate::scribe::wal::ContentDigest,
+    logical_digest: &crate::tables::identity::ContentDigest,
 ) -> Uuid {
     let mut digest = ContentHasher::new();
     digest.update(b"wyrd.otlp.batch-id.v1");
@@ -1486,10 +1486,10 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::limits::IngestLimits;
     use super::{AuditOutcome, AuthContext, Gate, GateAudit, IngestError};
     use crate::catalog::{TableRef, TableUid};
     use crate::contracts::{DecodedOtlp, FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
+    use crate::limits::IngestLimits;
     use crate::namespaces::BifrostNamespace;
     use arrow::array::Array as _;
     use arrow::record_batch::RecordBatch;
@@ -2504,7 +2504,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl crate::contracts::OracleQueryDispatch for TestQueryDispatch {
+    impl crate::oracle::OracleQueryDispatch for TestQueryDispatch {
         /// Records one dispatch and returns the configured stream or refusal.
         ///
         /// # Errors

@@ -5,7 +5,7 @@
 //! each scan's provider estimates its bytes from Iceberg's file listing, the
 //! cached footers' row-group statistics, and the live bytes Scribe reported
 //! for the same scope; the sum picks the session's target partitions (see
-//! [`crate::scan_sizing::OraclePartitioning::scan_partitions`]). A scan earns parallelism by
+//! [`crate::resources::partitioning::OraclePartitioning::scan_partitions`]). A scan earns parallelism by
 //! the data it reads, so a point lookup runs as one stream and a full scan
 //! keeps every core.
 

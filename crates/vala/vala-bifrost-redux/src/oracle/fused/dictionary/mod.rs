@@ -480,7 +480,7 @@ struct BoundDict {
     /// Decoded zero-copy dictionary slice (also pins the underlying `FlatDict`
     /// or `VarBinViewArray` so pointer identity cannot suffer ABA reuse).
     dict_slice: DictValuesSlice,
-    /// Whether acquisition was counted by [`crate::oracle::vortex_engine::german_str::DictLifecycleScope`].
+    /// Whether acquisition was counted by [`crate::storage::dictionary::diagnostics::DictLifecycleScope`].
     #[cfg(any(test, feature = "test-support"))]
     observed: bool,
 }
@@ -491,7 +491,7 @@ impl BoundDict {
     #[inline]
     fn new(values_ref: VortexArrayRef, dict_slice: DictValuesSlice) -> Self {
         #[cfg(any(test, feature = "test-support"))]
-        let observed = crate::oracle::vortex_engine::german_str::record_part_borrower_acquired();
+        let observed = crate::storage::dictionary::diagnostics::record_part_borrower_acquired();
         Self {
             values_ref,
             dict_slice,
@@ -505,7 +505,7 @@ impl BoundDict {
 impl Drop for BoundDict {
     fn drop(&mut self) {
         if self.observed {
-            crate::oracle::vortex_engine::german_str::record_part_borrower_released();
+            crate::storage::dictionary::diagnostics::record_part_borrower_released();
         }
     }
 }

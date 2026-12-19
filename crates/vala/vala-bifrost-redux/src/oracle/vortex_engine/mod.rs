@@ -36,6 +36,8 @@ pub mod key_layout;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod key_layout;
 pub(crate) mod memory;
+#[cfg(test)]
+mod memory_contract_tests;
 pub(crate) mod merge;
 pub mod morsel;
 pub(crate) mod output;
@@ -81,9 +83,7 @@ use self::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
 use self::dict_eval::{
     ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
 };
-use self::german_str::{
-    BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore,
-};
+use self::german_str::{SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore};
 use self::having::HavingPredicate;
 pub(in crate::oracle) use self::ingest::create_worker_execution_session;
 use self::ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerKeyState, WorkerState};
@@ -106,6 +106,7 @@ use crate::oracle::profile::{
     INGEST_NS_METRIC, MERGE_NS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
     work_diagnostics_enabled,
 };
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
 #[cfg(test)]
 pub(crate) use super::fused::fuse_vortex_plans;
@@ -415,7 +416,7 @@ impl VortexAggregateExec {
         }
 
         let (query_depot, query_pool) =
-            crate::oracle::memory::RegionDepot::for_pool(Arc::clone(context.memory_pool()));
+            crate::resources::memory::RegionDepot::for_pool(Arc::clone(context.memory_pool()));
         let worker_reservations =
             IngestReservationPool::with_capacity(&query_pool, setup.worker_count)
                 .map_err(IngestError::from_df)?;
@@ -629,7 +630,7 @@ impl IngestSetup {
         let record_width = estimate_record_width_bytes(&spec.layout, &spec.aggs);
         let share_bytes = match pool.memory_limit() {
             datafusion::execution::memory_pool::MemoryLimit::Finite(_) => {
-                let share = crate::oracle::memory::OwnerRegionShare::from_pool_headroom(
+                let share = crate::resources::memory::OwnerRegionShare::from_pool_headroom(
                     pool,
                     worker_count,
                     0,
@@ -837,7 +838,7 @@ struct IngestWorkerShared {
     /// Query-scoped depot-backed memory pool.
     query_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     /// Shared region depot for worker reservations.
-    query_depot: Arc<crate::oracle::memory::RegionDepot>,
+    query_depot: Arc<crate::resources::memory::RegionDepot>,
     /// Disk manager for optional ingest spilling.
     disk_manager: Arc<datafusion::execution::disk_manager::DiskManager>,
     /// Optional attempt cancellation token.

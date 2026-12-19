@@ -47,7 +47,7 @@ use crate::scribe::hot_stage::{
 use crate::scribe::member_stager::{ScribeMemberStager, StageMemberRequest, StagedRuns};
 use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::seal_key::ScribeClaimIdentity;
-use crate::scribe::stream_identity::StreamIdentity;
+use crate::stream_identity::StreamIdentity;
 
 /// Everything a claim needs that its key records only as a fingerprint.
 ///
@@ -271,6 +271,8 @@ pub struct ScribeStagingRuntime {
     /// Catalog holding the retained revisions recovered keys are rebuilt
     /// under; absent only where every table stays at its initial revision.
     catalog: Option<Arc<crate::catalog::BifrostCatalog>>,
+    /// The Scribe's advisory Variant layouts each successful assembly refreshes.
+    variant_layouts: Arc<crate::scribe::layout_cache::VariantLayoutCache>,
     /// Read-only record of which shards contributed to each published claim.
     ///
     /// Neither the `file_list` row nor its promotion record names the shard
@@ -316,6 +318,7 @@ impl ScribeStagingRuntime {
             staging_holds: AtomicUsize::new(0),
             hot_sources: None,
             catalog: None,
+            variant_layouts: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             published_claims: Mutex::new(Vec::new()),
         }
@@ -338,6 +341,17 @@ impl ScribeStagingRuntime {
     #[must_use]
     pub fn with_catalog(mut self, catalog: Option<Arc<crate::catalog::BifrostCatalog>>) -> Self {
         self.catalog = catalog;
+        self
+    }
+
+    /// Shares the Scribe's advisory Variant layout cache with this runtime, so
+    /// the layouts its claims learn reach the generations its shards open.
+    #[must_use]
+    pub(crate) fn with_variant_layouts(
+        mut self,
+        variant_layouts: Arc<crate::scribe::layout_cache::VariantLayoutCache>,
+    ) -> Self {
+        self.variant_layouts = variant_layouts;
         self
     }
 
@@ -926,7 +940,7 @@ impl ScribeStagingRuntime {
             partition: claim.key().partition(),
         })?;
         let key = claim.key();
-        resources.variant_layouts().install(
+        self.variant_layouts.install(
             &resources,
             (key.tenant(), key.table().clone(), key.table_version()),
             Arc::clone(&context.schema),
@@ -1109,7 +1123,7 @@ impl ScribeStagingRuntime {
             variant_layout.clone(),
         )?;
         let key = direct.claim.key();
-        memory.variant_layouts().install(
+        self.variant_layouts.install(
             &memory,
             (key.tenant(), key.table().clone(), key.table_version()),
             Arc::clone(&direct.context.schema),
@@ -1353,7 +1367,7 @@ mod tests {
         PersistenceFaults, ScribePublicationReconciler, ScribeStageMover,
     };
     use crate::scribe::seal_key::SealKey;
-    use crate::scribe::stream_identity::{NodeId, WriterEpoch};
+    use crate::stream_identity::{NodeId, WriterEpoch};
 
     /// Physical schema the fixture member is staged and merged under.
     pub(super) fn runtime_schema() -> SchemaRef {
@@ -2450,6 +2464,7 @@ mod tests {
     fn encode_direct_at_raw_size(
         frozen: &FrozenMemtable,
         memory: &crate::resources::ScribeResources,
+        variant_layouts: &Arc<crate::scribe::layout_cache::VariantLayoutCache>,
     ) -> (tempfile::TempDir, BoundedParquetArtifactSet) {
         let root = tempfile::tempdir().expect("runtime root");
         let stage_root = root.path().join("stage");
@@ -2466,7 +2481,8 @@ mod tests {
             publisher(stage, &wal_root, node_id),
             StagingAssemblerConfig::new(target, std::time::Duration::from_mins(5), 4)
                 .expect("assembler controls"),
-        );
+        )
+        .with_variant_layouts(Arc::clone(variant_layouts));
         {
             let _held = runtime.hold_staging();
             assert!(
@@ -2547,8 +2563,11 @@ mod tests {
         };
         let frozen = frozen_generation(DataTenantId::new_v7(), vec![batch(1), batch(0)]);
 
-        let (_root, artifacts) =
-            encode_direct_at_raw_size(&frozen, &crate::resources::ScribeResources::for_test());
+        let (_root, artifacts) = encode_direct_at_raw_size(
+            &frozen,
+            &crate::resources::ScribeResources::for_test(),
+            &Arc::default(),
+        );
 
         assert_eq!(
             artifacts.len(),
@@ -2604,7 +2623,8 @@ mod tests {
         let frozen = frozen_generation(tenant, vec![batch]);
         let memory = crate::resources::ScribeResources::for_test();
 
-        let (_root, artifacts) = encode_direct_at_raw_size(&frozen, &memory);
+        let variant_layouts = Arc::default();
+        let (_root, artifacts) = encode_direct_at_raw_size(&frozen, &memory, &variant_layouts);
 
         assert_eq!(artifacts.len(), 1);
         let object = crate::vortex::SealedRun::open_recovered(
@@ -2627,8 +2647,7 @@ mod tests {
             "the final object is shredded with the claim's sampled layout"
         );
         assert!(
-            memory
-                .variant_layouts()
+            variant_layouts
                 .physical_for_test(tenant, &frozen.seal_key.table)
                 .is_some(),
             "the learned layout is installed for later generations"
@@ -2643,7 +2662,7 @@ mod pg_tests {
 
     use super::tests::{commit_claim, publisher, runtime_schema, stage_durable_members};
     use super::*;
-    use crate::scribe::stream_identity::NodeId;
+    use crate::stream_identity::NodeId;
     use num_traits::ToPrimitive as _;
 
     /// Registers the control row recovery re-resolves the fixture recipe from.
@@ -2812,7 +2831,7 @@ mod pg_tests {
             crate::scribe::persistence::ScribeStageMover::new(wal_root, operator),
             crate::scribe::persistence::ScribePublicationReconciler::new(
                 pool,
-                StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1)),
+                StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1)),
                 crate::scribe::persistence::PersistenceFaults::default(),
             ),
         )
@@ -2852,7 +2871,7 @@ mod pg_tests {
                 claim,
                 &runs,
                 &assembled,
-                StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1)),
+                StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1)),
             )
             .await
     }

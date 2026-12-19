@@ -36,8 +36,8 @@ use super::leader::{
 use super::metrics::{
     ForgeLeaderDecision, ForgeLeaderRenewal, ForgeLeaderRevocation, ForgeTelemetry,
 };
-use super::settings::ForgeCompactionType;
-use crate::oracle::dispatcher::BifrostPeerTls;
+use crate::catalog::compaction::ForgeCompactionType;
+use crate::cluster::BifrostPeerTls;
 
 /// Lifetime of one leader term without renewal, matching `RisingWave`'s
 /// default meta leader lease.
@@ -603,7 +603,7 @@ pub fn dispatch_from_wire(task: ForgeCompactionTask) -> Result<ForgeCompactionDi
         key: table_key_from_wire(&task.tenant_id, task.namespace, task.table)?,
         branch: task.branch,
         compaction_type: ForgeCompactionType::parse(&task.compaction_type)
-            .map_err(|error| error.to_string())?,
+            .map_err(|error| format!("invalid Forge configuration: {error}"))?,
     })
 }
 

@@ -5,9 +5,9 @@
 //! Scribe listing that reports live bytes, and the Scribe follower that
 //! executes the live leaf cannot disagree:
 //!
-//! - [`OraclePartitioning`] turns the pod's CPU and scanned bytes into a
-//!   partition count; the Oracle and Scribe handles reach it through their
-//!   resources.
+//! - [`OraclePartitioning`](crate::resources::partitioning::OraclePartitioning)
+//!   turns the pod's CPU and scanned bytes into a partition count; the Oracle
+//!   and Scribe handles reach it through their resources.
 //! - [`ScanScope`] names the columns and filters one scan reads, and
 //!   `ScanScope::covers` is the one rule for which columns count.
 //! - `BatchPruning` rules out whole batches and files by their
@@ -17,121 +17,7 @@
 
 use std::sync::Arc;
 
-use num_traits::ToPrimitive;
-
-use crate::resources::BifrostResourceError;
-
-/// Fewest execution partitions any admitted Oracle query receives.
-///
-/// A single partition removes intra-query parallelism entirely, so even a one-core pod
-/// plans two.
-pub const ORACLE_MIN_TARGET_PARTITIONS: usize = 2;
-
-/// Computes the `DataFusion` target partitions for one Oracle session.
-///
-/// A fully local scan runs one
-/// partition per core because it has no IO latency to hide, and each remote
-/// byte raises that linearly toward four partitions per core so remote reads
-/// overlap. The pinned file count plays no part here; a Parquet leaf splits
-/// its files by byte range into these partitions, capped at the row groups
-/// left after file pruning when their footers are known. Memory plays no
-/// part: the query's limit bounds only what the partitions may hold.
-///
-/// # Errors
-///
-/// Returns [`BifrostResourceError::InvalidPlan`] for zero CPU or non-finite or
-/// out-of-range locality, and an overflow error for checked `cpu * 4` overflow.
-pub fn oracle_target_partitions(
-    effective_cpu: usize,
-    local_ratio: f64,
-) -> Result<usize, BifrostResourceError> {
-    if effective_cpu == 0 || !local_ratio.is_finite() || !(0.0..=1.0).contains(&local_ratio) {
-        return Err(BifrostResourceError::InvalidPlan {
-            detail: "Oracle partition inputs must have positive CPU and locality in [0, 1]"
-                .to_owned(),
-        });
-    }
-    let query_threads = effective_cpu
-        .checked_mul(4)
-        .ok_or_else(crate::resources::accounting_overflow)?;
-    let remote_span = query_threads - effective_cpu;
-    let remote_partitions = remote_span
-        .to_f64()
-        .map(|span| (span * (1.0 - local_ratio)).trunc())
-        .and_then(|partitions| partitions.to_usize())
-        .ok_or_else(crate::resources::accounting_overflow)?;
-    let partitions = effective_cpu
-        .checked_add(remote_partitions)
-        .ok_or_else(crate::resources::accounting_overflow)?;
-    Ok(partitions.max(ORACLE_MIN_TARGET_PARTITIONS))
-}
-
-/// Default scanned bytes that earn one Oracle execution partition.
-///
-/// The same order as `ClickHouse`'s 24 MiB minimum for a concurrent read, and
-/// between `DataFusion`'s 10 MiB file-split minimum and Trino's 32–64 MiB
-/// splits: below it, a partition's fixed per-query cost (task, repartition
-/// buffers, metrics) outweighs the decode work it takes over. Deployments
-/// override it through
-/// [`BifrostResourcePolicy::oracle_partition_scan_bytes`](crate::resources::BifrostResourcePolicy::oracle_partition_scan_bytes).
-pub const ORACLE_PARTITION_SCAN_BYTES: u64 = 24 * 1024 * 1024;
-
-/// The one owner of how many partitions an Oracle query, or the live
-/// fragment it dispatches, executes with.
-///
-/// Resolved once from the pod's [`ResourcePlan`](crate::resources::ResourcePlan) and shared by the Oracle
-/// leader and the Scribe follower, so both size by the same CPU cap and the
-/// same bytes per partition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OraclePartitioning {
-    /// The pod's effective CPU, which caps a query's partitions.
-    effective_cpu: usize,
-    /// Scanned bytes that earn one partition; always positive.
-    scan_bytes_per_partition: u64,
-}
-
-impl OraclePartitioning {
-    /// Builds the sizing for a pod of `effective_cpu` cores where every
-    /// `scan_bytes_per_partition` scanned bytes earn one partition.
-    ///
-    /// [`ResourcePlan::oracle_partitioning`](crate::resources::ResourcePlan::oracle_partitioning) is the production constructor;
-    /// focused tests that compose no resource plan call this directly.
-    #[must_use]
-    pub(crate) const fn new(effective_cpu: usize, scan_bytes_per_partition: u64) -> Self {
-        Self {
-            effective_cpu,
-            scan_bytes_per_partition,
-        }
-    }
-
-    /// Returns the most partitions a query plans with for input of
-    /// `local_ratio` locality; see [`oracle_target_partitions`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BifrostResourceError::InvalidPlan`] for zero CPU or locality
-    /// outside `[0, 1]`, and an overflow error for an unrepresentable CPU
-    /// count.
-    pub fn target_partitions(&self, local_ratio: f64) -> Result<usize, BifrostResourceError> {
-        oracle_target_partitions(self.effective_cpu, local_ratio)
-    }
-
-    /// Returns the partitions a scan of `scan_bytes` earns, at least one and
-    /// at most `cap`.
-    ///
-    /// One partition per `scan_bytes_per_partition` started: a point lookup
-    /// or small aggregate runs as one stream with no fan-out, and a scan large
-    /// enough to keep every core busy keeps `cap`. One partition also leaves
-    /// the distributed planner no exchange to cut, so a small scan stays
-    /// local.
-    #[must_use]
-    pub fn scan_partitions(&self, scan_bytes: u64, cap: usize) -> usize {
-        let chunks = scan_bytes.div_ceil(self.scan_bytes_per_partition);
-        usize::try_from(chunks)
-            .unwrap_or(usize::MAX)
-            .clamp(1, cap.max(1))
-    }
-}
+use crate::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES;
 
 /// What one scan reads from a table: the columns it projects and the filter
 /// conjuncts that reach it.
@@ -880,26 +766,6 @@ mod tests {
     use arrow::datatypes::{Field, Schema};
     use datafusion::common::pruning::{PrunableStatistics, PruningStatistics as _};
 
-    /// Partitions follow the CPU/locality tuples and ignore memory.
-    #[test]
-    fn oracle_partition_count_follows_cpu_and_locality() {
-        assert_eq!(oracle_target_partitions(8, 0.0).expect("remote"), 32);
-        assert_eq!(oracle_target_partitions(8, 0.5).expect("mixed"), 20);
-        assert_eq!(oracle_target_partitions(8, 1.0).expect("local"), 8);
-        assert!(oracle_target_partitions(usize::MAX, 0.0).is_err());
-        assert!(oracle_target_partitions(0, 0.0).is_err());
-        assert!(oracle_target_partitions(8, f64::NAN).is_err());
-    }
-
-    /// Every query keeps the minimum partition floor.
-    #[test]
-    fn partition_count_never_falls_below_the_floor() {
-        assert_eq!(
-            oracle_target_partitions(1, 1.0).expect("single-core local scan"),
-            ORACLE_MIN_TARGET_PARTITIONS
-        );
-    }
-
     /// Memtable batches are sized by the column byte sizes Scribe records on
     /// append, summed over the covered columns of the batches the filters
     /// keep by their recorded bounds.
@@ -1486,5 +1352,190 @@ mod tests {
             "decoded-row estimate ({}) must remain scaled separately from full uncompressed bytes ({full_projected_uncompressed})",
             sized.size.bytes
         );
+    }
+
+    /// Split-pruning parity on `Chunked` layouts of single-zone children.
+    mod chunked_split_pruning {
+        use std::sync::Arc;
+
+        use arrow::array::{ArrayRef, RecordBatch, StringArray};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use wyrd_spec::DataTenantId;
+
+        use crate::vortex::tests::{open, write_sealed};
+
+        /// Schema of the `id` / `payload` sizing fixtures.
+        fn id_payload_schema() -> Arc<Schema> {
+            let field_with_id = |name: &str, data_type: DataType, id: i32| {
+                Field::new(name, data_type, false).with_metadata(std::collections::HashMap::from([
+                    (
+                        crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                        id.to_string(),
+                    ),
+                ]))
+            };
+            Arc::new(Schema::new(vec![
+                field_with_id("id", DataType::Int64, 1),
+                field_with_id("payload", DataType::Utf8, 2),
+            ]))
+        }
+
+        /// Ten rows of `id = start..start + 10` with a constant 32-byte payload.
+        ///
+        /// # Panics
+        /// Panics when the batch does not match `schema`.
+        fn id_payload_batch(schema: &Arc<Schema>, start: i64) -> RecordBatch {
+            use arrow::array::Int64Array;
+
+            RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(start..(start + 10))) as ArrayRef,
+                    Arc::new(StringArray::from_iter_values(
+                        (0..10).map(|_| "p".repeat(32)),
+                    )) as ArrayRef,
+                ],
+            )
+            .expect("batch")
+        }
+
+        /// Writes two 10-row chunks (`id` in `[0, 10)` and `[100, 110)`) as a
+        /// `Chunked` layout whose children are each a single-zone `Zoned` layout.
+        ///
+        /// # Panics
+        /// Panics when the chunks cannot be imported or the file cannot be written.
+        async fn write_chunked_single_zone_file(schema: &Arc<Schema>) -> Vec<u8> {
+            use vortex::VortexSessionDefault as _;
+            use vortex::array::IntoArray as _;
+            use vortex::array::arrays::ChunkedArray;
+            use vortex::arrow::ArrowSessionExt as _;
+            use vortex::file::WriteOptionsSessionExt as _;
+            use vortex::layout::LayoutStrategy;
+            use vortex::layout::layouts::chunked::writer::ChunkedLayoutStrategy;
+            use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+            use vortex::layout::layouts::table::TableStrategy;
+            use vortex::layout::layouts::zoned::writer::{ZonedLayoutOptions, ZonedStrategy};
+            use vortex::session::VortexSession;
+
+            let make_batch = |start: i64| id_payload_batch(schema, start);
+            let session = VortexSession::default();
+            let chunk0 = session
+                .arrow()
+                .from_arrow_record_batch(make_batch(0), schema)
+                .expect("chunk0");
+            let chunk1 = session
+                .arrow()
+                .from_arrow_record_batch(make_batch(100), schema)
+                .expect("chunk1");
+            let dtype = chunk0.dtype().clone();
+            let chunked = ChunkedArray::try_new(vec![chunk0, chunk1], dtype)
+                .expect("chunked")
+                .into_array();
+
+            // Each chunk has 10 rows and Zoned block_size=1024, so every Zoned
+            // node has exactly 1 zone, yet the enclosing Chunked layout has 2
+            // independently prunable children with disjoint bounds ([0..10], [100..110]).
+            let zoned_one = ZonedStrategy::new(
+                FlatLayoutStrategy::default(),
+                FlatLayoutStrategy::default(),
+                ZonedLayoutOptions {
+                    block_size: std::num::NonZeroUsize::new(1024).expect("nonzero"),
+                    ..ZonedLayoutOptions::default()
+                },
+            );
+            let col_strategy: Arc<dyn LayoutStrategy> =
+                Arc::new(ChunkedLayoutStrategy::new(zoned_one));
+            let strategy = TableStrategy::new(Arc::clone(&col_strategy), col_strategy);
+            let mut bytes = Vec::new();
+            session
+                .write_options()
+                .with_strategy(Arc::new(strategy))
+                .write(&mut bytes, chunked.to_array_stream())
+                .await
+                .expect("write chunked single-zone file");
+            bytes
+        }
+
+        /// A `Chunked` column whose children are each a single-zone `Zoned` layout
+        /// with disjoint bounds has multiple independently prunable child ranges:
+        /// `VortexFileSizingSummary::needs_split_pruning` must return `true` and
+        /// production sizing must match `split_pruning_evaluation` (counting only
+        /// the surviving child), whereas a genuine single-zone file skips split
+        /// pruning on non-Bloom, non-Variant columns.
+        ///
+        /// # Panics
+        ///
+        /// Panics if writing/opening the Vortex fixture fails or if sizing diverges
+        /// from split pruning.
+        #[tokio::test]
+        async fn chunked_single_zone_children_require_split_pruning_and_match_split_evaluation() {
+            use datafusion::logical_expr::{col, lit};
+
+            let schema = id_payload_schema();
+            let make_batch = |start: i64| id_payload_batch(&schema, start);
+            let bytes = write_chunked_single_zone_file(&schema).await;
+            let on_disk = u64::try_from(bytes.len()).expect("len");
+            let file = open(bytes);
+
+            let summary =
+                crate::vortex::evidence::VortexFileSizingSummary::from_footer(file.footer());
+            assert!(
+                summary.needs_split_pruning(&["id".to_owned()]),
+                "Chunked column with 2 one-zone children must require split pruning"
+            );
+
+            let scope = super::super::ScanScope {
+                columns: vec!["id".to_owned()],
+                filters: vec![col("id").gt_eq(lit(100_i64))],
+            };
+            let sizer = super::super::ScanSizer::new(&scope, &schema);
+            let filter = sizer
+                .vortex_filter(file.session())
+                .expect("convertible vortex filter");
+            let split_sized = sizer
+                .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+                .await;
+            let production_sized = if summary.needs_split_pruning(&sizer.filter_columns()) {
+                sizer
+                    .size_vortex_file_with_summary(&file, &summary, &filter, on_disk)
+                    .await
+            } else {
+                sizer.size_vortex_file_with_summary_sync(
+                    Some(&file),
+                    Some(&summary),
+                    Some(&filter),
+                    on_disk,
+                )
+            };
+            assert_eq!(
+                production_sized.size, split_sized.size,
+                "production sizing must match split pruning on multi-child Chunked columns"
+            );
+            let full_id_bytes = crate::vortex::evidence::column_bytes(file.footer(), |c| c == "id");
+            assert_eq!(
+                production_sized.size.bytes,
+                full_id_bytes / 2,
+                "only the second chunk (10 of 20 rows) should survive id >= 100"
+            );
+
+            // Contrast with a genuine single-zone file: non-Bloom/non-Variant skips
+            // split pruning, while Bloom still requires it.
+            let single_batch = make_batch(0);
+            let single_file = open(write_sealed(
+                &single_batch,
+                &["payload"],
+                DataTenantId::new_v7(),
+            ));
+            let single_summary =
+                crate::vortex::evidence::VortexFileSizingSummary::from_footer(single_file.footer());
+            assert!(
+                !single_summary.needs_split_pruning(&["id".to_owned()]),
+                "genuine single-zone plain column should use synchronous can_prune"
+            );
+            assert!(
+                single_summary.needs_split_pruning(&["payload".to_owned()]),
+                "Bloom column must still require split pruning"
+            );
+        }
     }
 }

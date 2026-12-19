@@ -11,12 +11,12 @@ use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::bulk::BulkIngest;
 use vala_bifrost_redux::catalog::BifrostCatalog;
+use vala_bifrost_redux::cluster::BifrostPeerTls;
 use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterTask, RegisteredRole};
 use vala_bifrost_redux::forge::Forge as ForgeCoordinator;
 use vala_bifrost_redux::forge::ForgeWorker;
 use vala_bifrost_redux::gate::Gate;
 use vala_bifrost_redux::oracle::Oracle as OracleEngine;
-use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
 use vala_bifrost_redux::oracle::follower::{PhysicalPlanFollower, ScribeTailResolver};
 use vala_bifrost_redux::oracle::peer::{PeerSecurityAudit, PeerTicketVerifier};
 use vala_bifrost_redux::oracle::{AuthorizedQueryContext, OracleQueryStream};
@@ -1271,7 +1271,7 @@ pub struct Bifrost {
     /// therefore performs no object I/O at all.
     storage: Option<Arc<vala_bifrost_redux::storage::BifrostStorage>>,
     /// Process-wide encoded-body admission shared by every transport edge.
-    transport: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+    transport: vala_bifrost_redux::limits::BifrostTransportAdmission,
     /// Verifier shared by public Gate work and the private peer service.
     token_verifier: Arc<TokenVerifier>,
     /// Retained forwarder, reachable by the private peer inbound handler.
@@ -1316,7 +1316,7 @@ pub struct Bifrost {
 fn shell_outbox() -> Arc<ScribeOutbox> {
     crate::scribe_outbox::ScribeSink::outbox(
         None,
-        vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
+        vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES,
     )
 }
 
@@ -1340,7 +1340,7 @@ pub(crate) struct BifrostComposition {
     /// This node's one Bifrost storage owner, shared by every co-located role.
     pub(crate) bifrost_storage: Arc<vala_bifrost_redux::storage::BifrostStorage>,
     /// Process-wide encoded-body admission shared by every transport edge.
-    pub(crate) transport: vala_bifrost_redux::gate::limits::BifrostTransportAdmission,
+    pub(crate) transport: vala_bifrost_redux::limits::BifrostTransportAdmission,
     /// Verifier shared by public Gate work and the private peer service.
     pub(crate) token_verifier: Arc<TokenVerifier>,
     /// Canonical ready-Oracle selector and authenticated private forwarder.
@@ -1415,13 +1415,13 @@ impl Bifrost {
                 vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(
                     &token_verifier,
                 )),
-                vala_bifrost_redux::gate::limits::IngestLimits::default(),
+                vala_bifrost_redux::limits::IngestLimits::default(),
             ),
             scribe: None,
             forge: None,
             oracle: None,
             bulk_ingest: None,
-            transport: vala_bifrost_redux::gate::limits::BifrostTransportAdmission::for_tests(),
+            transport: vala_bifrost_redux::limits::BifrostTransportAdmission::for_tests(),
             token_verifier,
             query_forwarder: None,
             query_controls: None,
@@ -1459,13 +1459,13 @@ impl Bifrost {
                 vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(
                     &token_verifier,
                 )),
-                vala_bifrost_redux::gate::limits::IngestLimits::default(),
+                vala_bifrost_redux::limits::IngestLimits::default(),
             ),
             scribe: None,
             forge: None,
             oracle: None,
             bulk_ingest,
-            transport: vala_bifrost_redux::gate::limits::BifrostTransportAdmission::for_tests(),
+            transport: vala_bifrost_redux::limits::BifrostTransportAdmission::for_tests(),
             token_verifier,
             query_forwarder: None,
             query_controls: None,
@@ -1730,9 +1730,7 @@ impl Bifrost {
 
     /// Returns the shared transport admission owner retained by Gate.
     #[must_use]
-    pub fn transport_admission(
-        &self,
-    ) -> vala_bifrost_redux::gate::limits::BifrostTransportAdmission {
+    pub fn transport_admission(&self) -> vala_bifrost_redux::limits::BifrostTransportAdmission {
         self.transport.clone()
     }
 

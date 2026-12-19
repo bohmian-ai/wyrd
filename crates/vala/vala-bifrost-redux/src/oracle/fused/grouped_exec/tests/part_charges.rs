@@ -156,7 +156,7 @@ fn front_worker_repeated_nullable_dictionaries_share_validity_and_charge_directo
         let mut w = make_fl_test_worker(&shared, &spec, &lay, &pool, t1, &mut fl_buf);
         let admitted = dicts.iter().take_while(|v| w.ensure_cached_dict_binding(v, true).is_ok()).count();
         assert!(w.dict_cache.values().all(|c| matches!(c.dict_validity, DictEntryValidity::Bits(_))));
-        let directory = crate::oracle::engine::hashmap_backing_bytes::<super::DictIdentity, super::CachedWorkerDict>(w.dict_cache.capacity());
+        let directory = crate::resources::hashmap_bytes::hashmap_backing_bytes::<super::DictIdentity, super::CachedWorkerDict>(w.dict_cache.capacity());
         assert!(w.part_charge.res.reserved() >= directory, "the directory is charged");
         let peak = pool.reserved();
         drop(w);

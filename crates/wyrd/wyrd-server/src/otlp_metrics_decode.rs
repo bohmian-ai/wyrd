@@ -1770,7 +1770,7 @@ fn decode_zigzag_i32(value: u64) -> i32 {
 mod tests {
     use super::*;
     use crate::otlp_decode::MAX_WIRE_GROUP_DEPTH;
-    use vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS;
+    use vala_bifrost_redux::limits::OTLP_WIRE_LIMITS;
     use wyrd_tonic::prost::Message;
 
     /// Creates one recursive attribute used across all metric shapes.

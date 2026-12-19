@@ -1265,7 +1265,7 @@ fn build_abort_test_ingest_output(
     use super::merge::MergeAdmission;
     use super::partitions::{FlushedPart, IngestOutput};
     use crate::oracle::hash_partition::PartitionPlan;
-    use crate::oracle::memory::{IngestReservationPool, TrackedReservation};
+    use crate::resources::memory::{IngestReservationPool, TrackedReservation};
 
     let aggs = vec![AggKind::CountStar];
     let scatter_spec = ScatterSpec::build(&aggs);

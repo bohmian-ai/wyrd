@@ -106,7 +106,7 @@ mod tests {
     use super::*;
     use crate::components::gateway::recording::RecordingScribe;
     use crate::scribe_outbox::ScribeSink;
-    use vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
+    use vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES;
     use wyrd_spec::auth::PLATFORM_AUDIT_PRINCIPAL;
 
     /// Production peer audit stages exact system and verified-tenant identities.

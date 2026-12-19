@@ -1,7 +1,7 @@
 //! Scribe cluster-node heartbeat + live-scribe discovery.
 //!
 //! The `vala.cluster_nodes` row for this pod is created by
-//! [`stream_identity::acquire_on_boot`](super::stream_identity::acquire_on_boot);
+//! [`acquire_on_boot`];
 //! this module owns the recurring `UPDATE heartbeat_at = now()` lifecycle plus
 //! the `live_scribes()` reader Oracle discovery consumes.
 //!
@@ -17,7 +17,9 @@ use vala_sql::ValaPostgres;
 use wyrd_spec::DataTenantId;
 
 use crate::contracts::ScribeError;
-use crate::scribe::stream_identity::{NodeId, WriterEpoch};
+#[cfg(feature = "test-support")]
+use crate::stream_identity::StreamIdentity;
+use crate::stream_identity::{NodeId, WriterEpoch};
 
 /// Live scribe row projected from `vala.cluster_nodes`.
 ///
@@ -46,7 +48,7 @@ impl ScribeHeartbeat {
     ///
     /// Ticks every `interval` (5 s in production; tests override to speed up
     /// the wall clock). The row this heartbeat updates must already exist —
-    /// [`super::stream_identity::acquire_on_boot`] creates it during pod boot.
+    /// [`acquire_on_boot`] creates it during pod boot.
     ///
     /// Transient PG errors are logged at `warn` and the loop continues; a
     /// stale `heartbeat_at` is caught by the 15 s staleness filter in
@@ -89,7 +91,7 @@ impl Drop for ScribeHeartbeat {
 /// Run one heartbeat update against this pod's `vala.cluster_nodes` row.
 ///
 /// Only touches `heartbeat_at`; `fencing_token` and `started_at` remain
-/// pinned to the values [`super::stream_identity::acquire_on_boot`] set on
+/// pinned to the values [`acquire_on_boot`] set on
 /// boot.
 ///
 /// # Errors
@@ -165,4 +167,50 @@ pub async fn live_scribes(postgres: &ValaPostgres) -> Result<Vec<LiveScribe>, Sc
             advertise_addr: addr,
         })
         .collect())
+}
+
+/// Acquire stream identity on boot by bumping `vala.cluster_nodes.fencing_token`.
+///
+/// This compatibility constructor delegates the durable role lifecycle to
+/// [`ClusterRegistry`]. Server boot owns the registry directly; this remains
+/// only for focused legacy tests until their callers move to that owner.
+///
+/// # Errors
+/// Returns [`ScribeError::Internal`] when the compatibility role is not
+/// Scribe, membership registration fails, or its fence cannot fit the WAL
+/// epoch representation.
+#[cfg(feature = "test-support")]
+pub async fn acquire_on_boot(
+    postgres: &ValaPostgres,
+    node_id: NodeId,
+    role: &str,
+    advertise_addr: &str,
+) -> Result<StreamIdentity, ScribeError> {
+    if role != "scribe" {
+        return Err(ScribeError::Internal {
+            detail: "stream identity exists only for the Scribe role".to_owned(),
+        });
+    }
+    let registry = crate::cluster::ClusterRegistry::new(
+        postgres.clone(),
+        wyrd_spec::vala::api::NodeId::new(node_id.as_uuid()),
+    );
+    let registered = registry
+        .register_scribe(
+            advertise_addr,
+            wyrd_spec::vala::api::ScribeCapabilitiesV1 {
+                tail_protocol_version: crate::scribe::tail_rpc::TAIL_PROTOCOL_VERSION,
+            },
+        )
+        .await
+        .map_err(|error| ScribeError::Internal {
+            detail: error.to_string(),
+        })?;
+    let writer_epoch = WriterEpoch::new(i64::try_from(registered.fencing_token).map_err(|_| {
+        ScribeError::Internal {
+            detail: "Scribe role fence exceeds the WAL epoch range".to_owned(),
+        }
+    })?);
+
+    Ok(StreamIdentity::new(node_id, writer_epoch))
 }

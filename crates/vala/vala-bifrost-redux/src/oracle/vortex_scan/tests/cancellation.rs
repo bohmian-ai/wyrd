@@ -374,7 +374,7 @@ impl R3CancelTestHarness {
             node_id,
             1,
             chrono::Duration::seconds(30),
-            super::super::dispatcher::BifrostPeerTls::unreachable_for_test(),
+            crate::cluster::BifrostPeerTls::unreachable_for_test(),
         ));
         let follower_ingress = super::super::analytical::AnalyticalStageIngress::new(
             super::super::analytical::AnalyticalStageIngressConfig {

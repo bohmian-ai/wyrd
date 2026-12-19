@@ -1552,7 +1552,7 @@ fn default_scribe_wal_io_threads() -> usize {
 
 /// Returns the default for [`ScribeRuntimeConfig::ingest_request_bytes`].
 fn default_ingest_request_bytes() -> usize {
-    vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
+    vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
 }
 
 /// Returns the default for [`ScribeRuntimeConfig::outbox_capacity`].
@@ -1580,12 +1580,12 @@ fn default_scribe_max_file_retention_time() -> u64 {
 
 /// Returns the immutable V1 event-day hard maximum.
 fn default_ingest_time_partitions() -> usize {
-    vala_bifrost_redux::gate::limits::OTLP_WIRE_LIMITS.time_partitions
+    vala_bifrost_redux::limits::OTLP_WIRE_LIMITS.time_partitions
 }
 
 /// Returns the immutable V1 WAL-workspace hard maximum.
 fn default_ingest_wal_workspace_bytes() -> usize {
-    vala_bifrost_redux::gate::limits::BIFROST_WAL_WORKSPACE_LIMIT_BYTES
+    vala_bifrost_redux::limits::BIFROST_WAL_WORKSPACE_LIMIT_BYTES
 }
 
 impl Default for ScribeRuntimeConfig {
@@ -1701,7 +1701,7 @@ impl ScribeRuntimeConfig {
         }
         if self
             .ingest_request_bytes
-            .checked_mul(vala_bifrost_redux::gate::limits::BIFROST_INGEST_EXPANSION_FACTOR)
+            .checked_mul(vala_bifrost_redux::limits::BIFROST_INGEST_EXPANSION_FACTOR)
             .is_none()
         {
             return Err(
@@ -1794,12 +1794,12 @@ impl ScribeRuntimeConfig {
     /// expanded-data ceiling is derived from it, and the OTLP value depth is a
     /// fixed structural rule rather than an operator setting.
     #[must_use]
-    pub fn ingest_limits(&self) -> vala_bifrost_redux::gate::limits::IngestLimits {
-        vala_bifrost_redux::gate::limits::IngestLimits {
+    pub fn ingest_limits(&self) -> vala_bifrost_redux::limits::IngestLimits {
+        vala_bifrost_redux::limits::IngestLimits {
             max_frame_bytes: self.ingest_request_bytes,
-            otlp: vala_bifrost_redux::gate::limits::OtlpWireLimits {
+            otlp: vala_bifrost_redux::limits::OtlpWireLimits {
                 request_bytes: self.ingest_request_bytes,
-                value_depth: vala_bifrost_redux::gate::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT,
+                value_depth: vala_bifrost_redux::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT,
                 time_partitions: self.ingest_time_partitions,
             },
             wal_workspace_bytes: self.ingest_wal_workspace_bytes,
@@ -5491,7 +5491,7 @@ minimum_slots = 2
         );
         assert_eq!(
             cfg.ingest_request_bytes,
-            vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
+            vala_bifrost_redux::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
         );
         assert_eq!(cfg.shard_count, 1);
         assert_eq!(cfg.max_file_size_on_disk, None);
@@ -5501,7 +5501,7 @@ minimum_slots = 2
         assert_eq!(cfg.seal_key_max_age_secs, None);
         assert_eq!(
             cfg.ingest_limits(),
-            vala_bifrost_redux::gate::limits::IngestLimits::default()
+            vala_bifrost_redux::limits::IngestLimits::default()
         );
         cfg.validate().expect("resolved defaults must validate");
     }
@@ -5773,7 +5773,7 @@ minimum_slots = 2
         assert_eq!(frozen.expanded_bytes(), 4096);
         assert_eq!(
             frozen.otlp.value_depth,
-            vala_bifrost_redux::gate::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT
+            vala_bifrost_redux::limits::BIFROST_OTLP_VALUE_DEPTH_LIMIT
         );
         assert_eq!(frozen.otlp.time_partitions, 2);
         assert_eq!(frozen.wal_workspace_bytes, 256);
@@ -6620,7 +6620,7 @@ minimum_slots = 2
             effective_cpu,
             oracle_query_slot_limit: limit,
             oracle_partition_scan_bytes:
-                vala_bifrost_redux::scan_sizing::ORACLE_PARTITION_SCAN_BYTES,
+                vala_bifrost_redux::resources::partitioning::ORACLE_PARTITION_SCAN_BYTES,
             server_memory_min_bytes: oracle_bytes,
             managed_memory_bytes: oracle_bytes,
             scribe_enabled: false,

@@ -1597,7 +1597,7 @@ fn resolve_dict_values_backing_preserves_nulls_for_nullable_flat_dict() {
     use vortex::buffer::{BitBuffer, Buffer};
     use vortex::dtype::Nullability;
 
-    use crate::oracle::engine::key::FingerprintKeys;
+    use crate::storage::dictionary::key::FingerprintKeys;
     use crate::oracle::fused::distinct_exec::plan::distinct_dict_options;
     use crate::oracle::vortex_scan::prepared_lanes::dict::PreparedDictBinding;
     use crate::oracle::vortex_scan::{oracle_vortex_session, with_session_decoded_onpair_cache};

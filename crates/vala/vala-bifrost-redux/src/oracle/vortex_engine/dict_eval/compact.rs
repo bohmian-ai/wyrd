@@ -987,56 +987,6 @@ pub(super) fn eval_native_prefix_delim_inner(
     ))
 }
 
-/// Extracts an anchored URL host matching `^https?://(?:www\.)?([^/]+)/.*$`
-/// (or without `(?:www\.)?` when `!pattern.strip_www`) from a raw UTF-8 byte
-/// slice.
-///
-/// Returns `(output_slice, matched_span)`:
-/// - On match: `output_slice` is the captured host and `matched_span` is
-///   `Some((cap_start, slash_pos))`, where `&bytes[..=slash_pos]` is the full
-///   matched `scheme://[www.]host/` prefix.
-/// - On mismatch: `output_slice` is `bytes` unchanged and `matched_span` is
-///   `None`.
-///
-/// When `check_tail_newline` is `false`, the caller guarantees `bytes`
-/// contains no `b'\n'`, skipping any scan of the trailing path bytes.
-#[inline]
-pub fn extract_prefix_delim_bytes(
-    bytes: &[u8],
-    pattern: PrefixDelimPattern,
-    check_tail_newline: bool,
-) -> (&[u8], Option<(usize, usize)>) {
-    if bytes.len() < 9 || &bytes[..4] != b"http" {
-        return (bytes, None);
-    }
-    let host_start = if bytes[4..7] == *b"://" {
-        7
-    } else if bytes[4..8] == *b"s://" {
-        8
-    } else {
-        return (bytes, None);
-    };
-    let Some(rel) = bytes[host_start..].iter().position(|&b| b == b'/') else {
-        return (bytes, None);
-    };
-    let slash_pos = host_start + rel;
-    if slash_pos == host_start {
-        return (bytes, None);
-    }
-    if check_tail_newline && bytes[slash_pos + 1..].contains(&b'\n') {
-        return (bytes, None);
-    }
-    let cap_start = if pattern.strip_www
-        && slash_pos - host_start > 4
-        && bytes[host_start..host_start + 4] == *b"www."
-    {
-        host_start + 4
-    } else {
-        host_start
-    };
-    (&bytes[cap_start..slash_pos], Some((cap_start, slash_pos)))
-}
-
 /// Configuration for [`eval_native_prefix_delim_from_bytes`].
 struct PrefixDelimEvalOpts<'a> {
     /// Compiled URL host extraction pattern.

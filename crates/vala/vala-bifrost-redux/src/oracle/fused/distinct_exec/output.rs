@@ -22,12 +22,10 @@ use tokio_util::sync::CancellationToken;
 use crate::oracle::engine::distinct::extract_pair_tag_and_flag;
 use crate::oracle::engine::region::{OWNER_HDR_BYTES, OwnedOutput, RUN_DIR_OFF, ResultForm};
 use crate::oracle::engine::topk::{CANCEL_POLL_INTERVAL, check_cancel, unpack_u32_pair};
-use crate::oracle::engine::{
-    MINCODE_NONE, RecordDesc, fold_slot_between, hashmap_backing_bytes, hashmap_next_backing_bytes,
-    record_valid,
-};
+use crate::oracle::engine::{MINCODE_NONE, RecordDesc, fold_slot_between, record_valid};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::merge::{DistinctTopKOrderBy, DistinctTopKSpec, RiderKind};
+use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
 
 use super::plan::{
     DistinctEngineLayout, GroupColRep, RiderPlan, TextPart, with_resolved_rep_bytes,

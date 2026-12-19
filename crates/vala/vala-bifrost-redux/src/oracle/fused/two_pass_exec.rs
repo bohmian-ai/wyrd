@@ -98,8 +98,7 @@ use super::aggregate::update::{SignedTileInt, UnsignedTileInt};
 use super::dictionary::countwalk::{DictRegistry, DictValuesSlice};
 use super::distinct_exec::spec::RiderColSpec;
 use super::keys::strings::{
-    BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, STRING_ARENA_SLAB_BYTES,
-    StringArena,
+    HashedStringKey, INLINE_STR_MAX, NULL_KEY_HASH, STRING_ARENA_SLAB_BYTES, StringArena,
 };
 use super::memory::{
     CancelOnDropGuard, FusedReservation, RetainedBatchStream, abort_and_drain_join_set,
@@ -107,19 +106,21 @@ use super::memory::{
 use super::merge::{RiderKind, RiderState};
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSortCol, TopKSpec};
 use super::work_diagnostics_enabled;
-use crate::oracle::memory::RegionDepot;
 use crate::oracle::profile::{
     BYTES_READ_METRIC, FILES_OPENED_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
     GENERIC_DECODE_SPANS_METRIC, SCANS_BUILT_METRIC, SEGMENTS_SCANNED_METRIC,
 };
 use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
-use crate::oracle::vortex_engine::german_str::{StrStore, varbinview_bytes_at};
+use crate::oracle::vortex_engine::german_str::StrStore;
 use crate::oracle::vortex_engine::morsel::{Morsel, MorselScheduler, file_scanned_bytes};
 use crate::oracle::vortex_engine::vector::{
     peel_chunked_and_slice, resolve_arrow_dict_entry, slice_validity, unwrap_prim_extension,
     unwrap_shared,
 };
 use crate::oracle::vortex_scan::prepared_lanes::df_vortex_err;
+use crate::resources::memory::RegionDepot;
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
+use crate::storage::dictionary::onpair::varbinview_bytes_at;
 use crate::storage::file_cache::extract_retained_flat_dict;
 
 /// Metric name recording Pass-1 projected column count (always `1` because

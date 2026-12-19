@@ -530,7 +530,7 @@ pub(super) mod tests {
         /// and the one logged warehouse, with its node caches, every scan
         /// reads through.
         vortex: Option<(
-            Arc<super::super::vortex_scan::tests::ReadLog>,
+            Arc<crate::vortex::tests::ReadLog>,
             Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
         )>,
         /// The fixture object's exact size.
@@ -589,7 +589,7 @@ pub(super) mod tests {
         ///
         /// # Panics
         /// Panics when the table is a Parquet table.
-        pub(in crate::oracle) fn reads(&self) -> &super::super::vortex_scan::tests::ReadLog {
+        pub(in crate::oracle) fn reads(&self) -> &crate::vortex::tests::ReadLog {
             &self
                 .vortex
                 .as_ref()

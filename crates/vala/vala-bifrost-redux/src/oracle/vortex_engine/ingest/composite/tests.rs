@@ -17,8 +17,7 @@ use super::super::super::agg_state::{
 };
 use super::super::super::fuse_vortex_plans;
 use super::super::super::german_str::{
-    BYTE_HASHER_SEED, DictHandle, GermanStr, HashedGermanStr, SharedBorrowedDictRegistry, StrArena,
-    StrStore,
+    DictHandle, GermanStr, HashedGermanStr, SharedBorrowedDictRegistry, StrArena, StrStore,
 };
 use super::super::super::memory::{IngestReservationPool, TrackedReservation};
 use super::super::super::merge::{MergeContext, MergeTable};
@@ -31,6 +30,7 @@ use super::{
     ResolvedHandleRow,
 };
 use crate::storage::CachedDecodedVarBinView;
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
 /// Rows streamed through the single-probe composite ingest loop.
 const STREAM_ROWS: u64 = 100_000_000;

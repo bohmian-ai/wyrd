@@ -34,7 +34,7 @@ use crate::scribe::geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES;
 use crate::scribe::hot_source::{RunFooter, RunFooters};
 use crate::scribe::hot_stage::{ScribeHotStage, StagedLsnRange, StagedMemberFacts};
 use crate::scribe::memtable::FrozenMemtable;
-use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
+use crate::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 
 /// Rows decoded by the bounded preflight that proves a run is readable.
 const PREFLIGHT_BATCH_ROWS: usize = 1_024;

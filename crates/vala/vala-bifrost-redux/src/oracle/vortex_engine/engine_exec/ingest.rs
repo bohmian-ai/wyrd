@@ -35,7 +35,6 @@ use crate::oracle::engine::t1::{PARTITION_MIN_BITS, T1, T1PhasePlan, T1Plan, T1S
 use crate::oracle::fused::distinct_exec::ingest::peel_single_field_span;
 use crate::oracle::fused::distinct_exec::plan::{TextPart, WorkerTextRegistry};
 use crate::oracle::fused::memory::{FusedReservation, abort_and_drain_join_set};
-use crate::oracle::memory::{RegionDepot, TrackedReservation};
 use crate::oracle::profile::work_diagnostics_enabled;
 use crate::oracle::vortex_engine::dict_eval::{
     DictEvalCache, DictEvalCtx, DictValueLane, SharedDictEvalRegistry, admit_lane_validity,
@@ -64,6 +63,7 @@ use crate::oracle::vortex_scan::prepared_lanes::{
     PreparedLaneStorage, PreparedPrimitiveAny, PreparedPrimitiveTile, TILE_ROWS, df_vortex_err,
 };
 use crate::oracle::vortex_scan::{PreparedDecodeLane, WorkerScanCursor, partitionable_file_rows};
+use crate::resources::memory::{RegionDepot, TrackedReservation};
 
 use super::tile_ingest::{
     CarryKey, DenseTileBuf, TileCol, TileIngestBuffers, TileSink, decode_run_end_tile,
@@ -443,16 +443,16 @@ pub(crate) async fn run_engine_ingest(
 }
 
 /// Rounds `bytes` down to a whole number of depot regions
-/// ([`crate::oracle::memory::REGION_MIN`]), never below one region.
+/// ([`crate::resources::memory::REGION_MIN`]), never below one region.
 ///
 /// Worker `T1` openings are charged at
-/// [`crate::oracle::memory::RegionDepot::region_bytes`], which rounds up to
+/// [`crate::resources::memory::RegionDepot::region_bytes`], which rounds up to
 /// whole regions. Capping phase storage at a region multiple keeps every
 /// opening's charge inside the worker's half-grant, so all workers opening at
 /// once never exceed the phase allowance.
 #[cfg(test)]
 const fn region_floor_bytes(bytes: usize) -> usize {
-    use crate::oracle::memory::REGION_MIN;
+    use crate::resources::memory::REGION_MIN;
     if bytes < REGION_MIN {
         REGION_MIN
     } else {

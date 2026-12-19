@@ -34,10 +34,10 @@ use wyrd_spec::DataTenantId;
 
 use crate::catalog::layout::PhysicalLayout;
 use crate::contracts::ScribeError;
+use crate::resources::scribe_memory::MemoryCategory;
 use crate::resources::{ScribeMemoryLease, ScribeResources};
 use crate::schema::SchemaFingerprint;
 use crate::scribe::claim_assembly::MERGE_BATCH_BYTES;
-use crate::scribe::memory::MemoryCategory;
 use crate::vortex::{SealedBatches, SealedRun};
 
 /// One staged run positioned on the row it currently offers to the merge.

@@ -18,12 +18,12 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use vortex::array::arrays::VarBinViewArray;
 use vortex::dtype::PType;
 
-use crate::oracle::memory::vec_growth_bytes_for;
+use crate::resources::memory::vec_growth_bytes_for;
 
 use super::super::agg_state::{AccSlot, AggKind, ResolvedSegment};
 use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
 use super::super::german_str::{
-    DictHandle, GermanStr, HashedGermanStr, STR_NULL_HASH, StrArena, StrStore, mix_u64, mix_u128,
+    DictHandle, GermanStr, HashedGermanStr, StrArena, StrStore, mix_u128,
 };
 use super::super::key_layout::{CaseIntPred, CompositeDictKeySchema, CompositeStrCol, IntCmpOp};
 use super::super::memory::TrackedReservation;
@@ -32,6 +32,7 @@ use super::super::vector::{
     resolve_u64_segment, visit_dict_codes,
 };
 use crate::storage::CachedDecodedVarBinView;
+use crate::storage::dictionary::hash::{STR_NULL_HASH, mix_u64};
 
 /// Maximum composite arena record byte size (`16 B fixed + 8 B mask + 64 * 8 B handles`).
 const MAX_COMPOSITE_RECORD_BYTES: usize = 16 + 8 + 64 * 8;

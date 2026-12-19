@@ -14,8 +14,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use iceberg::Catalog;
+use vala_bifrost_redux::catalog::compaction::ForgeCompactionType;
 use vala_bifrost_redux::forge::{
-    ForgeClock, ForgeCompactionOutcome, ForgeCompactionType, ForgeObjectStore, ForgeTableKey,
+    ForgeClock, ForgeCompactionOutcome, ForgeObjectStore, ForgeTableKey,
 };
 use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 

@@ -20,7 +20,7 @@ use vala_sql::queries::scribe_batch_commits::{
 
 use crate::contracts::ScribeError;
 use crate::scribe::committed_batches::CommittedBatches;
-use crate::scribe::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
+use crate::stream_identity::{NodeId, StreamIdentity, WriterEpoch};
 
 /// Interval between scheduled sweeps when nothing wakes the cleaner sooner.
 const CADENCE: Duration = Duration::from_secs(30);

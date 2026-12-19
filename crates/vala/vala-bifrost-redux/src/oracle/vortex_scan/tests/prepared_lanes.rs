@@ -55,9 +55,9 @@ use super::{
     FRONT_CODED_LENGTHS_DECODE_CALLS, build_front_coded_onpair_pco_array,
     persist_front_coded_onpair_pco,
 };
-use crate::oracle::engine::key::{FingerprintKeys, fp128_bytes};
 use crate::oracle::fused::memory::FusedReservation;
 use crate::oracle::fused::test_support::count_thread_allocations;
+use crate::storage::dictionary::key::{FingerprintKeys, fp128_bytes};
 use crate::storage::file_cache::{
     CacheOutcome, FlatDict, FlatDictKey, ImmutableFileCache, NullableFlatDict, ObjectIdentity,
     RetainedFlatDict,
@@ -1447,7 +1447,9 @@ async fn q23_constant_url_file_gathers_mixed_ancestor_validity() {
 /// concurrent threads (> 64) with zero cross-thread interference or overwrites.
 #[test]
 fn front_coded_fixture_metrics_isolate_concurrent_threads() {
-    use super::{CachedFrontCodedFingerprintsEntry, DictFingerprintTable};
+    use super::{
+        CachedFrontCodedFingerprintsEntry, DictFingerprintTable, FrontCodedResolveScratch,
+    };
 
     const THREADS: usize = 72;
     const ENTRIES: usize = 160;
@@ -1473,22 +1475,20 @@ fn front_coded_fixture_metrics_isolate_concurrent_threads() {
                     arr,
                 );
                 b.wait();
-                let mut scratch = entry.resolution_scratch();
+                let mut scratch = FrontCodedResolveScratch::for_entry(&entry);
                 let misses = (tid % 5) + 1;
                 let hits = tid % 3;
                 for blk in 0..misses {
                     let code = blk * 32;
-                    entry
-                        .with_resolved_entry_bytes(
-                            u32::try_from(code).unwrap(),
-                            &mut scratch,
-                            |opt| assert_eq!(opt, Some(exp_raw[code].as_slice())),
-                        )
+                    scratch
+                        .with_entry(&entry, u32::try_from(code).unwrap(), |opt| {
+                            assert_eq!(opt, Some(exp_raw[code].as_slice()));
+                        })
                         .expect("resolve miss");
                 }
                 for _ in 0..hits {
-                    entry
-                        .with_resolved_entry_bytes(0, &mut scratch, |opt| {
+                    scratch
+                        .with_entry(&entry, 0, |opt| {
                             assert_eq!(opt, Some(exp_raw[0].as_slice()));
                         })
                         .expect("resolve hit");

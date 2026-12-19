@@ -8,11 +8,11 @@ use crate::contracts::{
     projected_source_schema_fingerprint,
 };
 use crate::namespaces::BifrostNamespace;
-use crate::scribe::memory::{MEMORY_CATEGORY_COUNT, MemoryCategory};
+use crate::resources::scribe_memory::{MEMORY_CATEGORY_COUNT, MemoryCategory};
 use crate::scribe::replay::replay_wal_directory;
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::stream_identity::NodeId;
 use crate::scribe::wal::{SegmentHeader, WalConfig, WalWriter};
+use crate::stream_identity::NodeId;
 use arrow::array::{Int64Array, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -445,7 +445,7 @@ async fn scribe_invalid_rejection_emits_exact_owner_reason() {
         DataTenantId::new_v7(),
         "invalid",
         Uuid::now_v7(),
-        crate::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES + 1,
+        crate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES + 1,
     )
     .await
     .expect_err("oversized request rejects append");

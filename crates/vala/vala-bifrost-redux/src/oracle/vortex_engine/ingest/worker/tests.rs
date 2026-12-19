@@ -435,9 +435,8 @@ fn compressed_replay_key(
     HashedGermanStr,
     usize,
 ) {
-    use super::super::super::german_str::{
-        CompressedOnPairDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes,
-    };
+    use super::super::super::german_str::{GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes};
+    use crate::storage::dictionary::onpair::CompressedOnPairDict;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use std::sync::Arc;
     use vortex::array::{IntoArray as _, VortexSessionExecute as _, arrays::VarBinViewArray};
@@ -473,7 +472,8 @@ fn compressed_replay_key(
 #[tokio::test]
 async fn redecode_refuses_unfunded_validity() {
     use super::super::super::agg_state::{ScatterColKind, TypedScatterCol};
-    use super::super::super::german_str::{BYTE_HASHER_SEED, StrOutputDecoder};
+    use super::super::super::german_str::StrOutputDecoder;
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use std::sync::Arc;
@@ -535,7 +535,7 @@ async fn redecode_refuses_unfunded_validity() {
 /// A fully moved active run leaves only the destination, arena and directories.
 #[tokio::test]
 async fn compressed_active_run_settles_before_merge() {
-    use super::super::super::german_str::{BYTE_HASHER_SEED, StrOutputDecoder};
+    use super::super::super::german_str::StrOutputDecoder;
     use super::super::super::{
         assemble_ingest_partitions,
         ingest::WorkerState,
@@ -544,6 +544,7 @@ async fn compressed_active_run_settles_before_merge() {
         merge::MergeAdmission,
         partitions::IngestPartitions,
     };
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use std::sync::Arc;
@@ -779,10 +780,11 @@ fn run_wide_empty_string_scatter_ingest(
     plan: PartitionPlan,
 ) {
     use super::super::super::{
-        german_str::{BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry},
+        german_str::{GermanStr, SharedBorrowedDictRegistry},
         ingest::{FixedPlusStrLane, SegmentScratchBufs, WorkerState},
         vector::{DecodedSegment, DictValuesCache, VortexColumn},
     };
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
     use datafusion::common::hash_utils::LocalByteHasher;
     use vortex::{
         array::{arrays::PrimitiveArray, validity::Validity},
@@ -1133,10 +1135,10 @@ fn ingest_test_fps_dict_segment(
 #[test]
 fn fixed_plus_str_count_only_keeps_empty_lane_lazy_and_collapses_code_runs() {
     use super::super::super::{
-        german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry},
-        key_layout::CompactFixed64StrKey,
+        german_str::SharedBorrowedDictRegistry, key_layout::CompactFixed64StrKey,
         vector::DictValuesCache,
     };
+    use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
     use std::sync::Arc;

@@ -304,9 +304,9 @@ fn resolve_dict_slice_bytes_into<'a>(
             .max_compressed_restart_entries
             .fetch_max(block_entries, Ordering::Relaxed);
     }
-    let sc = fc_scratch.get_or_insert_with(|| entry.resolution_scratch());
+    let sc = fc_scratch.get_or_insert_with(|| crate::oracle::vortex_scan::FrontCodedResolveScratch::for_entry(entry));
     let mut admit_err: Option<DataFusionError> = None;
-    let resolved = entry.with_resolved_entry_bytes(code, sc, |opt| {
+    let resolved = sc.with_entry(entry, code, |opt| {
         let Some(bytes) = opt else {
             return false;
         };
@@ -772,7 +772,7 @@ impl RetainedPartCharge {
     /// Returns [`DataFusionError::ResourcesExhausted`] when the pool or the
     /// allocator refuses; `map` and the charge are then unchanged.
     fn admit_map_slot<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(&mut self, map: &mut HashMap<K, V, S>, key_heap: usize) -> DataFusionResult<()> {
-        use crate::oracle::engine::{hashmap_backing_bytes, hashmap_next_backing_bytes};
+        use crate::resources::hashmap_bytes::{hashmap_backing_bytes, hashmap_next_backing_bytes};
 
         if map.len() < map.capacity() {
             return self.admit_worker_bytes(key_heap);
@@ -1926,7 +1926,7 @@ mod scan_track2_tests {
     use crate::oracle::fused::grouped_exec::{
         CompactFrontCodedBinding, bind_compact_front_coded_guard, prove_compact_front_coded_binding,
     };
-    use crate::oracle::vortex_scan::CachedFrontCodedFingerprintsEntry;
+    use crate::storage::dictionary::cache::CachedFrontCodedFingerprintsEntry;
     use crate::storage::BifrostStorage;
     use crate::storage::file_cache::DictFingerprintTable;
     use arrow::array::{Array as _, Int64Array, StringArray};
@@ -2148,7 +2148,7 @@ mod scan_track2_tests {
         });
         let cancel = CancellationToken::new();
         let mut lay = EngineCountWalkLayout::try_new(&spec, None, cancel.clone()).expect("lay");
-        lay.native_prefix_pattern = Some(crate::oracle::vortex_engine::dict_eval::PrefixDelimPattern { strip_www: true });
+        lay.native_prefix_pattern = Some(crate::storage::dictionary::derive::PrefixDelimPattern { strip_www: true });
         let cw_words = crate::oracle::engine::countwalk::countwalk_storage_words(lay.desc.words).expect("cw");
         Arc::new(CountWalkScanShared {
             scheduler: Arc::new(crate::oracle::vortex_engine::morsel::MorselScheduler::new(&spec.file_scan_config, 1)),
@@ -2186,7 +2186,7 @@ mod scan_track2_tests {
     fn countwalk_large_sparse_dict_caches_across_flushes_and_releases_depot() {
         use crate::oracle::engine::block_store::BlockStore;
         use crate::oracle::engine::countwalk::CountWalk;
-        use crate::oracle::engine::key::fp128_bytes;
+        use crate::storage::dictionary::key::fp128_bytes;
         use crate::oracle::engine::t1::{T1, T1Plan};
         use vortex::array::IntoArray as _;
         use vortex::array::arrays::VarBinViewArray;

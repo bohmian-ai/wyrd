@@ -13,7 +13,7 @@ fn bounded_execution(
     target_partitions: usize,
 ) -> crate::resources::OracleExecution {
     crate::resources::OracleExecution::new(
-        super::super::spill::build_query_runtime(
+        crate::resources::spill::build_query_runtime(
             None,
             Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(
                 granted_memory_bytes,
@@ -29,8 +29,8 @@ fn bounded_execution(
 
 use crate::scribe::memtable::Memtable;
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::stream_identity::WriterEpoch;
 use crate::scribe::wal::ScribeAppendMeta;
+use crate::stream_identity::WriterEpoch;
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -294,7 +294,7 @@ async fn scribe_provider_executes_only_its_identity_bound_scan() {
     let tenant_id = DataTenantId::new_v7();
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let stream = StreamIdentity::new(
-        crate::scribe::stream_identity::NodeId::new(uuid::Uuid::from_u128(11)),
+        crate::stream_identity::NodeId::new(uuid::Uuid::from_u128(11)),
         WriterEpoch::new(2),
     );
     let tail = Arc::new(RecordingTail {
@@ -380,7 +380,7 @@ async fn scribe_provider_executes_only_its_identity_bound_scan() {
 async fn scribe_resolution_failures_keep_their_class() {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let stream = StreamIdentity::new(
-        crate::scribe::stream_identity::NodeId::new(uuid::Uuid::from_u128(11)),
+        crate::stream_identity::NodeId::new(uuid::Uuid::from_u128(11)),
         WriterEpoch::new(2),
     );
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -731,7 +731,7 @@ async fn scribe_provider_is_active_plus_all_unretired_immutable() {
     let day = crate::test_support::day_partition(2026, 8, 19);
     let (_key, memtable) = scribe_cohort_memtable(tenant_id, day, &schema);
     let stream = StreamIdentity::new(
-        crate::scribe::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
+        crate::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
         WriterEpoch::new(2),
     );
     let service = Arc::new(FetchLiveTailService::new(stream, memtable));
@@ -920,7 +920,7 @@ fn closure_fixture_resolver() -> (
     let day = crate::test_support::day_partition(2026, 8, 19);
     let (_key, memtable) = closure_fixture_memtable(tenant_id, day, &schema);
     let stream = StreamIdentity::new(
-        crate::scribe::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
+        crate::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
         WriterEpoch::new(2),
     );
     let service = Arc::new(FetchLiveTailService::new(stream, memtable));
@@ -1377,7 +1377,7 @@ fn variant_requirements_fixture() -> VariantRequirementsFixture {
         wyrd_types::variant::variant_field("attrs", true),
     ]));
     let stream = StreamIdentity::new(
-        crate::scribe::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
+        crate::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
         WriterEpoch::new(2),
     );
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1963,7 +1963,7 @@ async fn opening_a_memtable_capture_evaluates_no_row_until_pulled() {
         insert_single_row_memtable_batch(&memtable, &key, lsn, batch);
     }
     let stream = StreamIdentity::new(
-        crate::scribe::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
+        crate::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
         WriterEpoch::new(2),
     );
     let resolver = ScribeTailResolver::with_schema(
@@ -2037,7 +2037,7 @@ async fn a_memtable_leaf_keeps_its_capture_through_later_writes() {
     let day = crate::test_support::day_partition(2026, 8, 19);
     let (key, memtable) = closure_fixture_memtable(tenant_id, day, &schema);
     let stream = StreamIdentity::new(
-        crate::scribe::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
+        crate::stream_identity::NodeId::new(uuid::Uuid::now_v7()),
         WriterEpoch::new(2),
     );
     let resolver = ScribeTailResolver::with_schema(

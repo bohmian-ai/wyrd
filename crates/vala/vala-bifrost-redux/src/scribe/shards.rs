@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::scribe::wal::ContentHasher;
+use crate::tables::identity::ContentHasher;
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Utc};
 
@@ -18,11 +18,12 @@ use wyrd_spec::ids::DataTenantId;
 
 use crate::catalog::TableRef;
 use crate::contracts::ScribeError;
+use crate::resources::scribe_memory::MemoryCategory;
 use crate::scribe::execution_lanes::{
     ScribeIngressCpuPool, ScribePersistenceCpuPool, ScribeWalCleanup, ScribeWalIoOp,
     ScribeWalIoPool, ScribeWalIoResult,
 };
-use crate::scribe::memory::{MemoryCategory, ScribeOwnership};
+use crate::scribe::memory::ScribeOwnership;
 use crate::scribe::memtable::{
     BucketMemorySnapshot, Memtable, MemtableStats, PressureCandidate, SealTriggerReason,
 };
@@ -36,8 +37,8 @@ use crate::scribe::profile::{
     record_group_stage,
 };
 use crate::scribe::routing::shard_for;
-use crate::scribe::stream_identity::StreamIdentity;
 use crate::scribe::wal::{WalHandle, WalWriter};
+use crate::stream_identity::StreamIdentity;
 
 mod volume;
 
@@ -3442,13 +3443,13 @@ struct DurableSlice {
     /// Stable Arrow schema identity for logical retry comparison.
     schema_fingerprint: [u8; 32],
     /// Stable Arrow data digest for logical retry comparison.
-    data_digest: crate::scribe::wal::ContentDigest,
+    data_digest: crate::tables::identity::ContentDigest,
     /// Stable Arrow data length for logical retry comparison.
     data_len: u32,
     /// WAL sequence number assigned to the durable append.
     lsn: crate::scribe::wal::WalLsn,
     /// XXH3-128 digest of this exact WAL slice payload.
-    payload_digest: crate::scribe::wal::ContentDigest,
+    payload_digest: crate::tables::identity::ContentDigest,
     /// Exact WAL slice payload length.
     payload_len: u32,
     /// Zero-based ordinal in the closed batch slice set.
@@ -3467,7 +3468,7 @@ struct WalSliceState {
     /// WAL sequence number that can be reused without another append.
     lsn: crate::scribe::wal::WalLsn,
     /// XXH3-128 digest of the exact durable slice payload.
-    payload_digest: crate::scribe::wal::ContentDigest,
+    payload_digest: crate::tables::identity::ContentDigest,
     /// Exact durable slice payload length.
     payload_len: u32,
     /// Stable ordinal in the committed batch slice set.
@@ -3491,13 +3492,13 @@ struct BatchCommitIdentity {
     /// This is a WAL integrity fact: it authorizes exactly the slices that were
     /// fsynced, so a substituted or reordered slice cannot be closed by a valid
     /// terminal record.
-    wal_digest: crate::scribe::wal::ContentDigest,
+    wal_digest: crate::tables::identity::ContentDigest,
     /// Digest over stable logical row identity, stored in the durable SQL fence.
     ///
     /// This is a client-visible idempotency fact: it must be reproducible by an
     /// honest retry of the same batch, so it binds only the rows and their
     /// schema and never the per-attempt managed columns or WAL coordinates.
-    logical_digest: crate::scribe::wal::ContentDigest,
+    logical_digest: crate::tables::identity::ContentDigest,
 }
 
 /// Most Variant conversions of one group that run on the ingress lane at once.
@@ -3826,7 +3827,7 @@ struct GroupWalState {
     /// moves the slices that carry it.
     fenced: Vec<(
         usize,
-        crate::scribe::wal::ContentDigest,
+        crate::tables::identity::ContentDigest,
         u32,
         wyrd_spec::vala::ids::TableVersion,
     )>,
@@ -5690,7 +5691,7 @@ impl ShardOwner {
                 data_digest: wal_append.logical_data_digest,
                 data_len: wal_append.logical_data_len,
                 lsn: crate::scribe::wal::WalLsn::ZERO,
-                payload_digest: [0; crate::scribe::wal::DIGEST_BYTES],
+                payload_digest: [0; crate::tables::identity::DIGEST_BYTES],
                 payload_len: 0,
                 slice_index: wal_append.slice_index,
                 slice_count: wal_append.slice_count,
@@ -6191,8 +6192,8 @@ mod tests {
         }
         let active_bytes = memtable.stats().expect("active stats").writable_bytes;
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -6391,8 +6392,8 @@ mod tests {
         );
 
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -6544,8 +6545,8 @@ mod tests {
             identity_memory: Some(identity),
         };
         let stream = StreamIdentity::new(
-            crate::scribe::stream_identity::NodeId::generate(),
-            crate::scribe::stream_identity::WriterEpoch::new(1),
+            crate::stream_identity::NodeId::generate(),
+            crate::stream_identity::WriterEpoch::new(1),
         );
         for table in ["state-b", "state-a"] {
             let seal_key = SealKey::new(
@@ -6600,8 +6601,8 @@ mod tests {
             .expect("owner insert");
         let frozen = memtable.freeze(&key).expect("owner freeze");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -6664,8 +6665,8 @@ mod tests {
         let (seal_id, arrow_bytes) = (frozen.seal_id, frozen.arrow_bytes);
         drop(frozen);
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -6757,8 +6758,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -6888,8 +6889,8 @@ mod tests {
             .expect("owner insert");
         let frozen = memtable.freeze(&key).expect("owner freeze");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -7285,8 +7286,8 @@ mod tests {
             .expect("next replay insert");
         let next_frozen = memtable.freeze(&next_key).expect("next replay freeze");
         let wal_root = tempfile::tempdir().expect("advance-failure WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -7395,8 +7396,8 @@ mod tests {
     /// created.
     fn retirement_wal_fixture() -> (tempfile::TempDir, StreamIdentity, Arc<WalWriter>, WalHandle) {
         let wal_root = tempfile::tempdir().expect("retirement WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -7704,8 +7705,8 @@ mod tests {
         };
         let mut replayed = crate::scribe::replay::ReplayedSealKey {
             stream: StreamIdentity::new(
-                crate::scribe::stream_identity::NodeId::generate(),
-                crate::scribe::stream_identity::WriterEpoch::new(2),
+                crate::stream_identity::NodeId::generate(),
+                crate::stream_identity::WriterEpoch::new(2),
             ),
             seal_key: key.clone(),
             shard_id: 0,
@@ -7815,8 +7816,8 @@ mod tests {
             .expect("one dimension")
         };
         let (a, b) = (customer("a"), customer("b"));
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         for (partition, lsn_min, lsn_max) in [(&a, 4_i64, 8_i64), (&b, 6, 6)] {
             sqlx::query(
                 "INSERT INTO vala.file_list (id, data_tenant_id, namespace, table_name, file_path, \
@@ -8032,7 +8033,7 @@ mod tests {
             memtable: Arc::new(memtable),
             persistence_cpu: ScribePersistenceCpuPool::new(1),
             ingress_cpu: ScribeIngressCpuPool::new(1),
-            variant_layouts: Arc::clone(budget.variant_layouts()),
+            variant_layouts: Arc::default(),
             wal_io: wal_io.clone(),
             persistence: None,
             control_postgres: None,
@@ -8069,8 +8070,8 @@ mod tests {
             .insert(&key, owner_meta(&key), owner_batch())
             .expect("owner insert");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -8149,8 +8150,8 @@ mod tests {
     #[test]
     fn record_committed_skips_spent_retries_and_keeps_cached_acceptances() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -8237,8 +8238,8 @@ mod tests {
             .insert(&key, owner_meta(&key), first)
             .expect("seed full bucket");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -8322,8 +8323,8 @@ mod tests {
             .insert(key, owner_meta(key), owner_batch())
             .expect("seed writable bucket");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -8368,8 +8369,8 @@ mod tests {
             .complete_staged(frozen.seal_id, owner_staged_member(frozen.seal_id))
             .expect("owner completion");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -8801,8 +8802,8 @@ mod tests {
             .expect("owner insert");
         let frozen = memtable.freeze(&key).expect("owner freeze");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -9284,8 +9285,8 @@ mod tests {
     #[tokio::test]
     async fn generation_layout_binding_keeps_canonical_wal_and_bounded_memory() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -9346,7 +9347,7 @@ mod tests {
         sampler.offer(&rows, &[0, 0], 0).expect("sample offer");
         let learned = sampler.layout();
         assert!(!learned.is_unshredded(), "the sample shreds `attrs`");
-        budget.variant_layouts().install(
+        owner.variant_layouts.install(
             &budget,
             (cold.tenant, cold.table.clone(), cold.table_version),
             Arc::clone(&logical),
@@ -9399,8 +9400,8 @@ mod tests {
             .generation_layout(&fresh, || None)
             .expect("bucket lookup")
             .expect("the open new generation pins the learned layout");
-        let cached = budget
-            .variant_layouts()
+        let cached = owner
+            .variant_layouts
             .get(fresh.tenant, &fresh.table, fresh.table_version)
             .expect("cached layout");
         assert!(Arc::ptr_eq(&pinned, &cached));
@@ -9468,8 +9469,8 @@ mod tests {
     #[tokio::test]
     async fn post_commit_insertion_failure_retries_without_black_hole_or_early_ack() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -9542,8 +9543,8 @@ mod tests {
     #[tokio::test]
     async fn group_commit_writes_and_syncs_once() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -9579,8 +9580,8 @@ mod tests {
     #[tokio::test]
     async fn contradictory_retained_batch_refuses_only_itself() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -9656,8 +9657,8 @@ mod tests {
     #[tokio::test]
     async fn same_batch_resent_before_commit_lands_in_a_later_group_and_commits_once() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -9745,12 +9746,9 @@ mod tests {
         );
         let batch_ids: [uuid::Uuid; 3] = std::array::from_fn(|_| uuid::Uuid::now_v7());
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
+        let node = crate::stream_identity::NodeId::generate();
         let open_owner = |epoch: i64| {
-            let stream = StreamIdentity::new(
-                node,
-                crate::scribe::stream_identity::WriterEpoch::new(epoch),
-            );
+            let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(epoch));
             let wal = Arc::new(
                 WalWriter::new(
                     wal_root.path(),
@@ -9883,9 +9881,8 @@ mod tests {
         };
         for proved in [false, true] {
             let wal_root = tempfile::tempdir().expect("WAL directory");
-            let node = crate::scribe::stream_identity::NodeId::generate();
-            let stream =
-                StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+            let node = crate::stream_identity::NodeId::generate();
+            let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
             let wal = Arc::new(
                 WalWriter::new(
                     wal_root.path(),
@@ -9988,8 +9985,8 @@ mod tests {
     #[tokio::test]
     async fn accepted_mailbox_material_remains_owned_until_visible_ack() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -10054,8 +10051,8 @@ mod tests {
     #[tokio::test]
     async fn persistence_command_preserves_publication_failure_for_both_waiters() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -10348,8 +10345,8 @@ mod tests {
         watch::Sender<Option<PressureSignal>>,
     ) {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -10913,8 +10910,8 @@ mod tests {
     fn snapshot_fan_out_merges_results_from_multiple_shards() {
         let key = owner_key();
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -11061,8 +11058,8 @@ mod tests {
             .complete_staged(frozen.seal_id, owner_staged_member(frozen.seal_id))
             .expect("owner completion");
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -11165,8 +11162,8 @@ mod tests {
         let (seal_id, arrow_bytes) = (frozen.seal_id, frozen.arrow_bytes);
         drop(frozen);
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -11299,8 +11296,8 @@ mod tests {
         let frozen = memtable.freeze(&key).expect("owner freeze");
         let (seal_id, arrow_bytes) = (frozen.seal_id, frozen.arrow_bytes);
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -11448,8 +11445,8 @@ mod tests {
     #[tokio::test]
     async fn the_wal_cap_selects_only_keys_pinning_the_oldest_segment() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -11508,8 +11505,8 @@ mod tests {
     #[tokio::test]
     async fn every_partition_of_a_batch_keeps_all_its_segments() {
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -11683,8 +11680,8 @@ mod tests {
     async fn post_sync_retry_does_not_enter_precommit_cleanup() {
         let memtable = Memtable::new();
         let wal_root = tempfile::tempdir().expect("WAL directory");
-        let node = crate::scribe::stream_identity::NodeId::generate();
-        let stream = StreamIdentity::new(node, crate::scribe::stream_identity::WriterEpoch::new(1));
+        let node = crate::stream_identity::NodeId::generate();
+        let stream = StreamIdentity::new(node, crate::stream_identity::WriterEpoch::new(1));
         let wal = Arc::new(
             WalWriter::new(
                 wal_root.path(),
@@ -11734,7 +11731,7 @@ mod tests {
             /// The fenced seal key every group writes.
             key: SealKey,
             /// WAL node the fixture owner writes as.
-            node: crate::scribe::stream_identity::NodeId,
+            node: crate::stream_identity::NodeId,
             /// The WAL directory every opened owner writes.
             wal_root: tempfile::TempDir,
             /// Keeps each opened owner's pressure channel open, as the shard
@@ -11762,7 +11759,7 @@ mod tests {
                     crate::test_support::day_partition(2026, 7, 24),
                 );
                 let wal_root = tempfile::tempdir().expect("WAL directory");
-                let node = crate::scribe::stream_identity::NodeId::generate();
+                let node = crate::stream_identity::NodeId::generate();
                 let mut fixture = Self {
                     database,
                     superuser,
@@ -11788,10 +11785,8 @@ mod tests {
                 Arc<WalWriter>,
                 StreamIdentity,
             ) {
-                let stream = StreamIdentity::new(
-                    self.node,
-                    crate::scribe::stream_identity::WriterEpoch::new(epoch),
-                );
+                let stream =
+                    StreamIdentity::new(self.node, crate::stream_identity::WriterEpoch::new(epoch));
                 let wal = Arc::new(
                     WalWriter::new(
                         self.wal_root.path(),
@@ -11928,10 +11923,10 @@ mod tests {
         fn transient_bytes(budget: &crate::resources::ScribeResources) -> usize {
             let categories = budget.accounting_snapshot_for_test().category_bytes;
             [
-                crate::scribe::memory::MemoryCategory::Raw,
-                crate::scribe::memory::MemoryCategory::Decode,
-                crate::scribe::memory::MemoryCategory::Prepared,
-                crate::scribe::memory::MemoryCategory::Queued,
+                crate::resources::scribe_memory::MemoryCategory::Raw,
+                crate::resources::scribe_memory::MemoryCategory::Decode,
+                crate::resources::scribe_memory::MemoryCategory::Prepared,
+                crate::resources::scribe_memory::MemoryCategory::Queued,
             ]
             .into_iter()
             .map(|category| categories[category as usize])
@@ -12086,10 +12081,8 @@ mod tests {
             let wal_io = first.wal_io.clone();
             let (volume, writer) = VolumeWriter::new();
             let writer = tokio::spawn(writer.run());
-            let stream = StreamIdentity::new(
-                fixture.node,
-                crate::scribe::stream_identity::WriterEpoch::new(1),
-            );
+            let stream =
+                StreamIdentity::new(fixture.node, crate::stream_identity::WriterEpoch::new(1));
             let mut owners = vec![first];
             let mut budgets = vec![budget];
             for shard in 1..3 {

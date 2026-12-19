@@ -291,7 +291,7 @@ mod tests {
     };
     use crate::scribe::memtable::FrozenMemtable;
     use crate::scribe::seal_key::SealKey;
-    use crate::scribe::stream_identity::{NodeId, WriterEpoch};
+    use crate::stream_identity::{NodeId, WriterEpoch};
 
     /// Physical schema the fixtures stage, merge, and assemble under.
     fn assembly_schema() -> Arc<Schema> {

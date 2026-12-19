@@ -34,9 +34,9 @@ use super::super::{
 use super::{
     PreparedLaneStorage, TILE_ROWS, df_vortex_err, lazy_buffer, lazy_code_buffers, zeroed_u32_tile,
 };
-use crate::oracle::engine::key::FingerprintKeys;
 use crate::oracle::fused::distinct_exec::plan::TextPart;
 use crate::oracle::fused::memory::FusedReservation;
+use crate::storage::dictionary::key::FingerprintKeys;
 use crate::storage::file_cache::{
     CacheAdmissionError, CacheAdmissionOutcome, FlatDict, FlatDictFp128Table, NullableFlatDict,
     RetainedFlatDict, extract_retained_flat_dict_any, varbin_array_from_retained_flat_dict,

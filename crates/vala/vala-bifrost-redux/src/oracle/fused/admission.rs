@@ -82,11 +82,10 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use tokio_util::sync::CancellationToken;
 
-use super::keys::strings::{
-    BYTE_HASHER_SEED, HashedStringKey, INLINE_STR_MAX, STRING_ARENA_SLAB_BYTES, StringArena,
-};
+use super::keys::strings::{HashedStringKey, INLINE_STR_MAX, STRING_ARENA_SLAB_BYTES, StringArena};
 use super::memory::FusedReservation;
 use super::spec::AggregateOutputMode;
+use crate::storage::dictionary::hash::BYTE_HASHER_SEED;
 
 /// Pinned DataFusion `MetricValue::Count` name for scalar keys admitted into
 /// pass 2 by restricted two-pass candidate admission (REQ-011).

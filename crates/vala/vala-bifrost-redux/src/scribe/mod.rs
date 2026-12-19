@@ -24,7 +24,6 @@ pub mod parquet_writer;
 pub mod persistence;
 pub mod preprocess;
 pub(crate) mod profile;
-pub mod promotion;
 pub(crate) mod receipt_cleaner;
 pub mod registry;
 pub mod replay;
@@ -34,7 +33,6 @@ mod series_index;
 pub mod shards;
 pub(crate) mod staging;
 pub mod staging_runtime;
-pub mod stream_identity;
 pub mod tail_rpc;
 pub mod telemetry;
 pub mod wal;
@@ -70,6 +68,7 @@ pub use crate::scribe::persistence::ScribePersistenceConfig;
 use crate::scribe::seal_key::SealKey;
 use crate::scribe::tail_rpc::FetchLiveTailService;
 pub use crate::scribe::tail_rpc::TonicTailReadTransport;
+use crate::stream_identity;
 
 use crate::scribe::telemetry::{
     ScribeBucketMemorySnapshot, ScribeInspectionSnapshot, ScribeRuntimeSnapshot,
@@ -242,6 +241,8 @@ struct PersistenceDependencies {
     hot_sources: Arc<hot_source::ScribeHotSourceRegistry>,
     /// Catalog holding the retained revisions staged members are written under.
     catalog: Option<Arc<BifrostCatalog>>,
+    /// This Scribe's advisory Variant layouts, shared with its shards.
+    variant_layouts: Arc<layout_cache::VariantLayoutCache>,
 }
 
 /// The Scribe engine: the one owner of this node's durable ingest path.
@@ -271,7 +272,7 @@ pub struct ScribeImpl {
     /// Scribe-only child capability over the pod-global Bifrost governor.
     memory: crate::resources::ScribeResources,
     /// Immutable boot-selected ingest ceilings shared with Gate.
-    ingest_limits: crate::gate::limits::IngestLimits,
+    ingest_limits: crate::limits::IngestLimits,
     /// Pod-wide record of where every live generation's rows are readable.
     ///
     /// One registry is shared by the shard memtables that register generations,
@@ -311,6 +312,9 @@ pub struct ScribeImpl {
     /// Wakes test-tier observers after the owner enters draining.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_draining_notify: tokio::sync::Notify,
+    /// This Scribe's advisory Variant layouts, read by test-tier observers.
+    #[cfg(any(test, feature = "test-support"))]
+    variant_layouts: Arc<layout_cache::VariantLayoutCache>,
     /// Whether [`Self::request_pressure_seal`] holds its relief, so a journey
     /// can observe the pod at the full memtable budget.
     #[cfg(any(test, feature = "test-support"))]
@@ -558,7 +562,7 @@ pub struct ScribeBuildConfig {
     /// Scribe child budget provisioned by server boot.
     pub resources: crate::resources::ScribeResources,
     /// Immutable boot-selected ingest ceilings shared with Gate.
-    pub ingest_limits: crate::gate::limits::IngestLimits,
+    pub ingest_limits: crate::limits::IngestLimits,
     /// Validated independent geometry every rotation limit derives from.
     ///
     /// Scribe takes the whole checked value object rather than three loose
@@ -677,7 +681,7 @@ fn embedded_scribe_resources(config: AdmissionConfig) -> crate::resources::Scrib
                 scratch_root: None,
                 volume_roots: None,
             },
-            crate::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES.min(cap),
+            crate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES.min(cap),
         )
         .expect("embedded Scribe resource policy must form a shared cap");
     runtime
@@ -698,7 +702,10 @@ fn embedded_scribe_resources(config: AdmissionConfig) -> crate::resources::Scrib
 pub(crate) fn otlp_decode_owner_for_test(bytes: usize) -> crate::contracts::OtlpDecodeOwner {
     let resources = embedded_scribe_resources(AdmissionConfig::default());
     let memory = resources
-        .try_reserve_ingress(memory::MemoryCategory::Decode, bytes)
+        .try_reserve_ingress(
+            crate::resources::scribe_memory::MemoryCategory::Decode,
+            bytes,
+        )
         .expect("test OTLP decode owner must fit the embedded Scribe root");
     crate::contracts::OtlpDecodeOwner { memory }
 }
@@ -928,7 +935,7 @@ impl ScribeImpl {
             execution_pools,
             persistence: config.persistence,
             resources: config.resources,
-            ingest_limits: crate::gate::limits::IngestLimits::default(),
+            ingest_limits: crate::limits::IngestLimits::default(),
             geometry,
             staging_file_publisher: None,
         }))
@@ -1063,7 +1070,7 @@ impl ScribeImpl {
             ),
             persistence: config.persistence,
             resources: config.resources,
-            ingest_limits: crate::gate::limits::IngestLimits::default(),
+            ingest_limits: crate::limits::IngestLimits::default(),
             geometry,
             staging_file_publisher: config.staging_file_publisher,
         })
@@ -1092,7 +1099,7 @@ impl ScribeImpl {
     #[must_use]
     pub fn with_ingest_limits_for_test(
         mut self,
-        ingest_limits: crate::gate::limits::IngestLimits,
+        ingest_limits: crate::limits::IngestLimits,
     ) -> Self {
         self.ingest_limits = ingest_limits;
         self
@@ -1121,6 +1128,7 @@ impl ScribeImpl {
             geometry,
             hot_sources,
             catalog,
+            variant_layouts,
         } = dependencies;
         persistence::PersistenceRuntime::start(
             config,
@@ -1134,6 +1142,7 @@ impl ScribeImpl {
                 geometry,
                 hot_sources,
                 catalog,
+                variant_layouts,
                 #[cfg(any(test, feature = "test-support"))]
                 faults,
             },
@@ -1193,6 +1202,7 @@ impl ScribeImpl {
             .as_ref()
             .and_then(|config| config.operator_pool.clone());
         let hot_sources = Arc::new(hot_source::ScribeHotSourceRegistry::new());
+        let variant_layouts = Arc::<layout_cache::VariantLayoutCache>::default();
         let persistence = persistence_config.map(|config| {
             Self::start_persistence(
                 config,
@@ -1206,6 +1216,7 @@ impl ScribeImpl {
                     geometry,
                     hot_sources: Arc::clone(&hot_sources),
                     catalog: catalog.clone(),
+                    variant_layouts: Arc::clone(&variant_layouts),
                 },
                 &coordination_runtime,
             )
@@ -1217,7 +1228,7 @@ impl ScribeImpl {
                 wal: Arc::clone(&wal),
                 persistence_cpu: persistence_cpu.clone(),
                 ingress_cpu: ingress_cpu.clone(),
-                variant_layouts: Arc::clone(memory.variant_layouts()),
+                variant_layouts: Arc::clone(&variant_layouts),
                 wal_io: wal_io.clone(),
                 persistence: persistence.clone(),
                 control_postgres: control_postgres.clone(),
@@ -1267,6 +1278,8 @@ impl ScribeImpl {
             shutdown_notify: tokio::sync::Notify::new(),
             #[cfg(any(test, feature = "test-support"))]
             shutdown_draining_notify: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            variant_layouts,
             #[cfg(any(test, feature = "test-support"))]
             pressure_seals_paused: AtomicBool::new(false),
             recovery_ready: AtomicBool::new(true),
@@ -1375,7 +1388,7 @@ impl ScribeImpl {
             ),
             persistence: None,
             resources,
-            ingest_limits: crate::gate::limits::IngestLimits::default(),
+            ingest_limits: crate::limits::IngestLimits::default(),
             geometry,
             staging_file_publisher: None,
         })
@@ -1689,9 +1702,7 @@ impl ScribeImpl {
         tenant: wyrd_spec::DataTenantId,
         table: &crate::catalog::TableRef,
     ) -> Option<arrow::datatypes::SchemaRef> {
-        self.memory
-            .variant_layouts()
-            .physical_for_test(tenant, table)
+        self.variant_layouts.physical_for_test(tenant, table)
     }
 
     /// Reports, per writable generation of `tenant`'s `table`, whether it pinned a learned layout.
@@ -1793,7 +1804,7 @@ impl ScribeImpl {
     /// [`ScribeImpl::pressure_config`] so every watermark decision — admission
     /// and the periodic age scanner alike — reads one consistent snapshot.
     #[must_use]
-    fn pressure_snapshot(&self) -> memory::MemorySnapshot {
+    fn pressure_snapshot(&self) -> crate::resources::scribe_memory::MemorySnapshot {
         self.memory.memory_snapshot().with_ingress_watermarks(
             self.pressure_config.ingress_high_water_percent,
             self.pressure_config.ingress_low_water_percent,
@@ -1825,11 +1836,14 @@ impl ScribeImpl {
         let snapshot = self.pressure_snapshot();
         let ingress =
             snapshot.pressure_release_bytes(self.pressure_config.ingress_high_water_percent);
-        let frozen = snapshot.categories[memory::MemoryCategory::Immutable as usize];
+        let frozen = snapshot.categories
+            [crate::resources::scribe_memory::MemoryCategory::Immutable as usize];
         let budget = self
             .geometry
             .memtable_pressure_release_bytes(
-                snapshot.categories[memory::MemoryCategory::Active as usize].saturating_add(frozen),
+                snapshot.categories
+                    [crate::resources::scribe_memory::MemoryCategory::Active as usize]
+                    .saturating_add(frozen),
             )
             .and_then(|over| over.checked_sub(frozen))
             .filter(|bytes| *bytes > 0);
@@ -1901,14 +1915,22 @@ impl ScribeImpl {
                     .scribe_total_bytes
                     .saturating_add(snapshot.oracle_total_bytes)
             ),
-            raw = snapshot.categories[memory::MemoryCategory::Raw as usize],
-            decode = snapshot.categories[memory::MemoryCategory::Decode as usize],
-            prepared = snapshot.categories[memory::MemoryCategory::Prepared as usize],
-            queued = snapshot.categories[memory::MemoryCategory::Queued as usize],
-            active = snapshot.categories[memory::MemoryCategory::Active as usize],
-            immutable = snapshot.categories[memory::MemoryCategory::Immutable as usize],
-            persistence = snapshot.categories[memory::MemoryCategory::Persistence as usize],
-            metadata = snapshot.categories[memory::MemoryCategory::Metadata as usize],
+            raw =
+                snapshot.categories[crate::resources::scribe_memory::MemoryCategory::Raw as usize],
+            decode = snapshot.categories
+                [crate::resources::scribe_memory::MemoryCategory::Decode as usize],
+            prepared = snapshot.categories
+                [crate::resources::scribe_memory::MemoryCategory::Prepared as usize],
+            queued = snapshot.categories
+                [crate::resources::scribe_memory::MemoryCategory::Queued as usize],
+            active = snapshot.categories
+                [crate::resources::scribe_memory::MemoryCategory::Active as usize],
+            immutable = snapshot.categories
+                [crate::resources::scribe_memory::MemoryCategory::Immutable as usize],
+            persistence = snapshot.categories
+                [crate::resources::scribe_memory::MemoryCategory::Persistence as usize],
+            metadata = snapshot.categories
+                [crate::resources::scribe_memory::MemoryCategory::Metadata as usize],
             "governor tick snapshot"
         );
         if let Ok(stats) = self.aggregate_memtable_stats() {
@@ -1979,9 +2001,10 @@ impl Scribe for ScribeImpl {
         &self,
         bytes: usize,
     ) -> Result<crate::contracts::OtlpDecodeOwner, ScribeError> {
-        let memory = self
-            .memory
-            .try_reserve_ingress(memory::MemoryCategory::Decode, bytes)?;
+        let memory = self.memory.try_reserve_ingress(
+            crate::resources::scribe_memory::MemoryCategory::Decode,
+            bytes,
+        )?;
         Ok(crate::contracts::OtlpDecodeOwner { memory })
     }
 
@@ -2181,10 +2204,10 @@ mod constructor_rotation_tests {
         let operator = Arc::new(object_store::memory::InMemory::new());
         let admission = AdmissionConfig::default();
         let configured_request_bytes = 201 * 1024 * 1024;
-        let defaults = crate::gate::limits::IngestLimits::default();
-        let ingest_limits = crate::gate::limits::IngestLimits {
+        let defaults = crate::limits::IngestLimits::default();
+        let ingest_limits = crate::limits::IngestLimits {
             max_frame_bytes: configured_request_bytes,
-            otlp: crate::gate::limits::OtlpWireLimits {
+            otlp: crate::limits::OtlpWireLimits {
                 request_bytes: configured_request_bytes,
                 ..defaults.otlp
             },
@@ -2489,7 +2512,7 @@ impl ScribeImpl {
 
     /// Return pod-global Bifrost memory accounting.
     #[must_use]
-    pub fn memory_snapshot(&self) -> memory::MemorySnapshot {
+    pub fn memory_snapshot(&self) -> crate::resources::scribe_memory::MemorySnapshot {
         self.memory.memory_snapshot()
     }
 

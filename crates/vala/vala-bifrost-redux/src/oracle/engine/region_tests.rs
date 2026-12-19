@@ -4,7 +4,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use tokio_util::sync::CancellationToken;
 
-use crate::oracle::memory::reservation_counters::count_reservation_work;
+use crate::resources::memory::reservation_counters::count_reservation_work;
 
 use std::collections::BTreeMap;
 use std::ops::ControlFlow;

@@ -9,8 +9,8 @@ use std::time::Instant;
 use futures_util::StreamExt;
 #[cfg(feature = "test-support")]
 use tokio::sync::watch::{Sender, error::RecvError};
+use vala_bifrost_redux::cluster::BifrostPeerTls;
 use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterSnapshot};
-use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
 use vala_bifrost_redux::oracle::{
     AuthorizedQueryContext, Oracle, OracleConfig, OraclePlanner, OracleQueryStream, ParsedQuery,
     QueryIpcDecoder,
@@ -141,7 +141,7 @@ impl SilentForwardPeer {
 /// selection, envelope construction, fencing, and peer transport stay here, on the
 /// server tier that owns Wyrd auth, tenancy, and audit.
 #[async_trait::async_trait]
-impl vala_bifrost_redux::contracts::OracleQueryDispatch for ReadyOracleForwarder {
+impl vala_bifrost_redux::oracle::OracleQueryDispatch for ReadyOracleForwarder {
     /// Forwards one authorized SQL request to the selected ready Oracle.
     ///
     /// # Errors

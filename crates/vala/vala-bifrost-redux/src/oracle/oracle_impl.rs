@@ -1315,7 +1315,7 @@ impl Oracle {
     /// the plan reads from its table. The bytes the plan's scans read —
     /// published row groups its filters keep, hot files, and the listed live
     /// bytes — then narrow the pod's CPU- and locality-derived partitions
-    /// (see [`crate::scan_sizing::OraclePartitioning::scan_partitions`]), so a small scan
+    /// (see [`crate::resources::partitioning::OraclePartitioning::scan_partitions`]), so a small scan
     /// runs as one stream and a large one keeps every core. The physical root
     /// is shaped once with that count, and the grant carries the same count,
     /// so a later grant sizes only its memory ceiling. When this node composed

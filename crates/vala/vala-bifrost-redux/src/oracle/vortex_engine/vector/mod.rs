@@ -35,7 +35,7 @@ use vortex_datafusion::VortexScanBatch;
 
 use super::dict_eval::{ChargedDictResult, CompactedDict, SharedDictEvalRegistry};
 use super::german_str::{BorrowedDict, SharedBorrowedDictRegistry, StrArena};
-use crate::oracle::memory::TrackedReservation;
+use crate::resources::memory::TrackedReservation;
 
 mod dictionary;
 mod packing;
@@ -294,7 +294,7 @@ pub(crate) struct WorkerScratch<'a> {
     /// Shared zero-copy borrowed dictionary registry.
     pub(crate) shared_dicts: &'a SharedBorrowedDictRegistry,
     /// Optional query-scoped dictionary evaluation registry for reusing
-    /// unpacked [`super::german_str::CompressedOnPairDict`]s across workers.
+    /// unpacked [`crate::storage::dictionary::onpair::CompressedOnPairDict`]s across workers.
     pub(crate) shared_eval: Option<&'a SharedDictEvalRegistry>,
     /// Worker-local cached snapshot of shared borrowed dictionaries (refreshed
     /// ONLY on `DictValuesCache` miss, never per segment or per row).
@@ -1007,7 +1007,7 @@ mod tests {
         use vortex_datafusion::VortexScanBatch;
 
         use super::{DecodedSegment, VortexColumn, peel_scan_batch_admitted};
-        use crate::oracle::memory::TrackedReservation;
+        use crate::resources::memory::TrackedReservation;
 
         let chunk = |base: i64| {
             let col = PrimitiveArray::from_iter((base..base + 4).collect::<Vec<_>>()).into_array();

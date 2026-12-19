@@ -62,14 +62,13 @@ export function shouldRevalidate({ currentParams, nextParams, formMethod, defaul
 
 /**
  * The name block's person: display name, else username, else email, with the
- * email as the second line. Read from the caller's own `/principals/me`, which
- * refuses a principal that is not a User: one signed in with its API key shows
- * as that, never as its id. The read is shared with a page reading the same
- * profile in this request.
+ * email as the second line. Read from the caller's own `/principals/me`; a
+ * refusal or error falls back to the workspace label in `loader`. The read is
+ * shared with a page reading the same profile in this request.
  */
 async function identity(session: BrowserSession): Promise<{ name: string; detail: string | null } | null> {
   const read = await currentProfile(session);
-  if (!read.ok) return read.problem.status === 403 ? { name: 'API key', detail: null } : null;
+  if (!read.ok) return null;
   const { display_name, username, email } = read.profile;
   const name = display_name ?? username ?? email;
   return name ? { name, detail: email } : null;

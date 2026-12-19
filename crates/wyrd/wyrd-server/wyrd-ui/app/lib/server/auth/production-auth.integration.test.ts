@@ -314,8 +314,10 @@ async function expectMixedCallbackRefused(browser: Browser, returned: string, st
   await expectLoginFailed(browser, `/auth/callback?${query}`, tenant);
 }
 
-/** Call a tenant `/v1` API on the server as the holder of `apiKey` (RFC 8693 exchange). */
-async function asKey(apiKey: string, method: string, path: string): Promise<Response> {
+const LOCAL_PASSWORD = 'production-auth-local-password-1';
+
+/** Exchange `apiKey` via RFC 8693 on the server and return its bearer token and resolved tenant slug. */
+async function exchangeKey(apiKey: string): Promise<{ access_token: string; tenant: string }> {
   const token = await fetch(`${journey.servers[1]}/auth/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -326,8 +328,59 @@ async function asKey(apiKey: string, method: string, path: string): Promise<Resp
     }),
   });
   expect(token.status).toBe(200);
-  const { access_token } = (await token.json()) as { access_token: string };
-  return fetch(`${journey.servers[1]}/v1${path}`, { method, headers: { 'x-wyrd-access-token': `Bearer ${access_token}` } });
+  return (await token.json()) as { access_token: string; tenant: string };
+}
+
+/** Call a tenant `/v1/tenants/{tenantKey}` API on the server as the holder of `apiKey` (RFC 8693 exchange). */
+async function asKey(apiKey: string, method: string, path: string): Promise<Response> {
+  const { access_token, tenant } = await exchangeKey(apiKey);
+  return fetch(`${journey.servers[1]}/v1/tenants/${encodeURIComponent(tenant)}${path}`, {
+    method,
+    headers: { 'x-wyrd-access-token': `Bearer ${access_token}` },
+  });
+}
+
+/** Create a local password User in `tenant` using `adminKey` and return its username. */
+async function localHuman(tenant: string, adminKey: string, label: string, assignments: Array<{ role: string; scope: string }>): Promise<string> {
+  const { access_token } = await exchangeKey(adminKey);
+  const username = `${tenant}-${label}-${crypto.randomUUID().slice(0, 8)}`;
+  const created = await fetch(`${journey.servers[1]}/v1/tenants/${encodeURIComponent(tenant)}/principals/users`, {
+    method: 'POST',
+    headers: {
+      'x-wyrd-access-token': `Bearer ${access_token}`,
+      'content-type': 'application/json',
+      'idempotency-key': crypto.randomUUID(),
+    },
+    body: JSON.stringify({ username, password: LOCAL_PASSWORD, assignments }),
+  });
+  expect(created.status, await created.clone().text()).toBeLessThan(300);
+  return username;
+}
+
+/** Sign `browser` in to `tenant` by local password on `replica`. */
+function passwordLogin(browser: Browser, tenant: string, username: string, replica: 0 | 1 = 0): Promise<Response> {
+  return browser.go(replica, `/t/${tenant}/login`, { form: { intent: 'password', username, password: LOCAL_PASSWORD } });
+}
+
+/** Assert both the removed BFF `/login/api-key` route and Rust `/auth/browser/api-key` refuse `apiKey` without setting a session cookie. */
+async function expectBrowserKeyLoginRefused(tenant: string, apiKey: string): Promise<void> {
+  const browser = new Browser();
+  const page = await browser.go(1, `/t/${tenant}/login/api-key`);
+  expect(page.status).toBe(404);
+  expect(browser.cookies.has(sessionCookie(tenant))).toBe(false);
+
+  const posted = await browser.go(0, `/t/${tenant}/login/api-key`, { form: { apiKey } });
+  expect([404, 405]).toContain(posted.status);
+  expect(posted.headers.getSetCookie().some((header) => header.includes('wyrd_session_'))).toBe(false);
+  expect(browser.cookies.has(sessionCookie(tenant))).toBe(false);
+
+  const direct = await fetch(`${journey.servers[0]}/auth/browser/api-key`, {
+    method: 'POST',
+    headers: { origin: journey.origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ tenant, api_key: apiKey }),
+  });
+  expect([404, 405]).toContain(direct.status);
+  expect(direct.headers.getSetCookie().some((header) => header.includes('wyrd_session_'))).toBe(false);
 }
 
 /** The tenant keys Account's workspace switch offers. */
@@ -487,14 +540,8 @@ test('production SSO crosses replicas', async () => {
   expect((await bob.go(1, settings)).status).toBe(200);
   expect((await bob.go(0, settings, { form: { intent: 'deactivate' } })).status).toBe(403);
 
-  // With SSO active, the recovery page still signs in with an operator key.
-  const operator = new Browser();
-  const recovered = await operator.go(0, `/t/${sso}/login/api-key`, { form: { apiKey: journey.ssoAdminKey } });
-  expect(recovered.status).toBe(303);
-  expect(recovered.headers.get('location')).toBe(`/t/${sso}`);
-  expectSafeCookie(operator.setCookie(sessionCookie(sso)));
-  expectOpaque(operator.cookies.get(sessionCookie(sso))!);
-  expect((await operator.go(1, settings)).status).toBe(200);
+  // With SSO active, browser API-key sign-in is retired and refused on both BFF and Rust.
+  await expectBrowserKeyLoginRefused(sso, journey.ssoAdminKey);
 
   // Switch: a tenant without a session in this browser goes to its login; one with a session opens.
   const toLogin = await alice.go(0, account(sso), { form: { intent: 'switch', tenantKey: journey.apiKeyTenant } });
@@ -557,13 +604,10 @@ test('production SSO crosses replicas', async () => {
   expect(alice.cookies.has(sessionCookie(sso))).toBe(false);
   await expectSessionEnded(bob, 1, sso);
   await expectSessionEnded(second, 0, sso);
-  // The operator's recovery session rests on its key, not the connection, and stays live,
-  // and its reload shows no Active connection left to deactivate.
-  const after = await operator.go(0, settings);
+  // The operator's headless API key keeps working after SSO deactivation and observes no active connection.
+  const after = await asKey(journey.ssoAdminKey, 'GET', '/identity/oidc/connections');
   expect(after.status).toBe(200);
-  const reloaded = await after.text();
-  expect(reloaded).not.toContain('Danger zone');
-  expect(reloaded).toContain('Not set up');
+  expect(((await after.json()) as { active: unknown }).active).toBeNull();
 }, journeyTimeout + 30_000);
 
 test('OIDC-off credential UI', async () => {
@@ -573,53 +617,53 @@ test('OIDC-off credential UI', async () => {
   const browser = new Browser();
 
   const recovery = `${login}/api-key`;
-  // Without an Active connection the page offers no SSO; the operator key form is a separate
-  // recovery page the login page links to.
+  // Without an Active connection the login page offers neither SSO nor browser API-key login.
   const page = await (await browser.go(0, login)).text();
   expect(page).not.toContain('Sign in with SSO');
   expect(page).not.toContain('name="apiKey"');
-  expect(page).toContain(`href="${recovery}"`);
-  expect(await (await browser.go(1, recovery)).text()).toContain('name="apiKey"');
-  // Without an Active connection, Wyrd begins no login: the sign-in page renders the
-  // problem, links to recovery, and no login binding is set.
+  expect(page).not.toContain(`href="${recovery}"`);
+  // Without an Active connection, Wyrd begins no SSO login: the sign-in page renders the
+  // problem without any browser key recovery link, and no login binding is set.
   const denied = await browser.go(0, login, { form: { intent: 'sso' } });
   expect(denied.status).toBe(401);
   const deniedPage = await denied.text();
   expect(deniedPage).toContain('role="alert"');
-  expect(deniedPage).toContain(`href="${recovery}"`);
+  expect(deniedPage).not.toContain(`href="${recovery}"`);
   expect(browser.cookies.has('wyrd_login')).toBe(false);
 
-  // An unusable key is refused and sets no session.
-  const refused = await browser.go(1, recovery, { form: { apiKey: 'wyrd_not_a_key' } });
-  expect(refused.status).toBe(401);
-  expect(browser.cookies.has(sessionCookie(tenant))).toBe(false);
-  // A cross-site sign-in post is refused; React Router's own action check answers it first.
-  const crossSite = await browser.go(0, recovery, { form: { apiKey: journey.offReaderKey }, origin: 'http://evil.test' });
+  // Browser API-key login is refused for unusable, reader, and cross-tenant keys alike.
+  await expectBrowserKeyLoginRefused(tenant, 'wyrd_not_a_key');
+  await expectBrowserKeyLoginRefused(tenant, journey.offReaderKey);
+  await expectBrowserKeyLoginRefused(tenant, journey.ssoAdminKey);
+
+  // A cross-site password sign-in post is refused; React Router's own action check answers it first.
+  const crossSite = await browser.go(0, login, { form: { intent: 'password', username: 'reader', password: LOCAL_PASSWORD }, origin: 'http://evil.test' });
   expect(crossSite.status).toBe(400);
   expect(crossSite.headers.getSetCookie()).toEqual([]);
   expect(browser.cookies.has(sessionCookie(tenant))).toBe(false);
 
-  // A reader signs in with its key and is denied connection administration.
-  const reader = await browser.go(1, recovery, { form: { apiKey: journey.offReaderKey } });
+  // A local viewer signs in by password and is denied connection administration.
+  const readerUsername = await localHuman(tenant, journey.offAdminKey, 'off-reader', [{ role: 'viewer', scope: 'all' }]);
+  const reader = await passwordLogin(browser, tenant, readerUsername, 1);
   expect(reader.status).toBe(303);
   expect(reader.headers.get('location')).toBe(`/t/${tenant}`);
   expectSafeCookie(browser.setCookie(sessionCookie(tenant)));
   const readerSession = browser.cookies.get(sessionCookie(tenant))!;
   expectOpaque(readerSession);
   await expectNoSecrets(browser, tenant, readerSession);
-  // No cookie, redirect, or page carries the key.
-  for (const seen of browser.seen) expect(seen).not.toContain(journey.offReaderKey);
+  for (const seen of browser.seen) expect(seen).not.toContain(LOCAL_PASSWORD);
   expect((await browser.go(1, settings, { form: { intent: 'deactivate' } })).status).toBe(403);
   const out = await browser.go(0, account(tenant), { form: { intent: 'logout' } });
   expect(out.headers.get('location')).toBe(login);
   expect(browser.cookies.has(sessionCookie(tenant))).toBe(false);
   browser.cookies.set(sessionCookie(tenant), readerSession);
   await expectSessionEnded(browser, 1, tenant);
-  // Signing out of the UI never revokes the operator's API key: it still exchanges.
+  // Headless API keys continue to exchange independently of browser sign-in/out.
   await asKey(journey.offReaderKey, 'GET', '/identity/oidc/connections');
 
-  // An admin key opens the session; staging an SSO candidate is allowed.
-  const admin = await browser.go(0, recovery, { form: { apiKey: journey.offAdminKey } });
+  // A local admin signs in by password; staging an SSO candidate is allowed.
+  const adminUsername = await localHuman(tenant, journey.offAdminKey, 'off-admin', [{ role: 'admin', scope: 'all' }]);
+  const admin = await passwordLogin(browser, tenant, adminUsername, 0);
   expect(admin.headers.get('location')).toBe(`/t/${tenant}`);
   expect((await browser.go(1, settings)).status).toBe(200);
   const staged = await browser.go(0, settings, {
@@ -642,10 +686,10 @@ test('OIDC-off credential UI', async () => {
   const [stagedId] = [...stagedPage.matchAll(/name="id" value="([0-9a-f-]{36})"/g)].map(([, id]) => id);
   expect(stagedId).toBeDefined();
 
-  // Another tenant's key at this tenant's recovery page signs nobody in: the key's own
-  // tenant is not this one, and this tenant's candidate is untouched.
+  // Another tenant's admin user cannot access this tenant, and its candidate is untouched.
+  const otherAdmin = await localHuman(journey.ssoTenant, journey.ssoAdminKey, 'cross-tenant', [{ role: 'admin', scope: 'all' }]);
   const crossed = new Browser();
-  const other = await crossed.go(1, recovery, { form: { apiKey: journey.ssoAdminKey } });
+  const other = await passwordLogin(crossed, tenant, otherAdmin, 1);
   expect(other.status).toBe(401);
   expect(crossed.cookies.has(sessionCookie(tenant))).toBe(false);
   expect(crossed.cookies.has(sessionCookie(journey.ssoTenant))).toBe(false);
@@ -864,10 +908,12 @@ test('production provider replacement settings', async () => {
   expect((await replaced.go(0, settings)).status).toBe(200);
   expect((await replaced.go(1, settings)).status).toBe(200);
 
-  // The owner, signed in with its recovery key, removes the Active connection through its
+  // Browser API-key login is refused; a local human admin removes the Active connection through its
   // confirmation: cancelling keeps it, confirming deletes it and ends its sessions.
+  await expectBrowserKeyLoginRefused(tenant, journey.replacementOwnerKey);
+  const ownerUsername = await localHuman(tenant, journey.replacementOwnerKey, 'replace-owner', [{ role: 'admin', scope: 'all' }]);
   const owner = new Browser();
-  const ownerLogin = await owner.go(0, `/t/${tenant}/login/api-key`, { form: { apiKey: journey.replacementOwnerKey } });
+  const ownerLogin = await passwordLogin(owner, tenant, ownerUsername, 0);
   expect(ownerLogin.headers.get('location')).toBe(`/t/${tenant}`);
   const { page: confirm, close } = await owner.render(1, `${settings}?confirm=remove`);
   let active: string;
@@ -959,14 +1005,17 @@ test('production required company SSO settings', async () => {
   expect(unconfirmed.status).toBe(400);
   expect((await policyOf(alice, 1)).required).toBe(false);
 
-  // A reader is refused, and so is an operator's recovery session: neither proves a company sign-in.
+  // A reader is refused, browser API-key login is refused, and a password session is refused: none proves a company sign-in.
   const bob = new Browser();
   await ssoLogin(bob, journey.users.reader, 1, 0, tenant);
   const confirmed = { ...before.fields, confirm: 'on' };
   expect((await bob.go(0, settings, { form: confirmed })).status).toBe(403);
-  const operator = new Browser();
-  await operator.go(0, `/t/${tenant}/login/api-key`, { form: { apiKey: journey.peerOwnerKey } });
-  const recovery = await operator.go(1, settings, { form: confirmed });
+  await expectBrowserKeyLoginRefused(tenant, journey.peerOwnerKey);
+  const localAdminUsername = await localHuman(tenant, journey.peerOwnerKey, 'peer-local-admin', [{ role: 'admin', scope: 'all' }]);
+  const localAdmin = new Browser();
+  const localLogin = await passwordLogin(localAdmin, tenant, localAdminUsername, 0);
+  expect(localLogin.headers.get('location')).toBe(`/t/${tenant}`);
+  const recovery = await localAdmin.go(1, settings, { form: confirmed });
   expect(recovery.status).toBe(403);
   const refusal = await recovery.text();
   expect(refusal).toContain('WYRD_AUTH_403_RECENT_LOGIN_REQUIRED');

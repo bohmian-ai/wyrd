@@ -6,20 +6,26 @@
  * usage, and runs this file with the `WYRD_UI_USAGE` fixture: the
  * `available` phase first, then, after it makes the deployment's accounting
  * unreadable, the `unavailable` phase. Nothing here mocks the BFF or the
- * server; each test signs in with an API key on the real recovery page.
+ * server; each test signs in with a local human user's password on the tenant sign-in page.
  */
 import { join } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { expect, test } from 'vitest';
 
+type HumanUser = { username: string; password: string };
+
 type Fixture = {
   origin: string;
+  server: string;
   bff: string;
   tenant: string;
   otherTenant: string;
   adminKey: string;
   viewerKey: string;
   readerKey: string;
+  adminUser: HumanUser;
+  viewerUser: HumanUser;
+  readerUser: HumanUser;
 };
 
 const fixture = JSON.parse(process.env.WYRD_UI_USAGE ?? 'null') as Fixture;
@@ -27,10 +33,10 @@ const timeout = 90_000;
 
 /**
  * A Chromium context whose public-origin requests reach the BFF, as behind a
- * load balancer, signed in with `key` on the tenant's API key page, and the
+ * load balancer, signed in with `user`'s password on the tenant sign-in page, and the
  * list of every route-data load (`.data`) it requests from then on.
  */
-async function signedIn(key: string): Promise<{ context: BrowserContext; page: Page; loads: string[]; close: () => Promise<void> }> {
+async function signedIn(user: HumanUser): Promise<{ context: BrowserContext; page: Page; loads: string[]; close: () => Promise<void> }> {
   const chrome = await chromium.launch({ args: [`--host-rules=MAP ${new URL(fixture.origin).host} ${new URL(fixture.bff).host}`] });
   const context = await chrome.newContext();
   const loads: string[] = [];
@@ -40,9 +46,10 @@ async function signedIn(key: string): Promise<{ context: BrowserContext; page: P
   });
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
-  await page.goto(`${fixture.origin}/t/${fixture.tenant}/login/api-key`, { waitUntil: 'networkidle' });
-  await page.getByLabel('API key').fill(key);
-  await page.getByRole('button', { name: 'Sign in with API key' }).click();
+  await page.goto(`${fixture.origin}/t/${fixture.tenant}/login`, { waitUntil: 'networkidle' });
+  await page.getByLabel('Username').fill(user.username);
+  await page.getByLabel('Password').fill(user.password);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await page.waitForURL(`${fixture.origin}/t/${fixture.tenant}`);
   loads.length = 0;
   return { context, page, loads, close: () => chrome.close() };
@@ -66,7 +73,7 @@ async function capture(page: Page, name: string) {
 const sourceRow = (page: Page, label: string) => page.getByRole('region', { name: 'Accepted ingress by source' }).locator('tbody tr', { hasText: label });
 
 test('available: a usage-only member reads, switches and exports exact usage for each month', async () => {
-  const { page, loads, close } = await signedIn(fixture.readerKey);
+  const { page, loads, close } = await signedIn(fixture.readerUser);
   try {
     const usage = `${fixture.origin}/t/${fixture.tenant}/settings/usage`;
     await page.goto(usage, { waitUntil: 'networkidle' });
@@ -115,7 +122,7 @@ test('available: a usage-only member reads, switches and exports exact usage for
 }, timeout);
 
 test('available: a viewer without usage:read sees a refusal, never zero', async () => {
-  const { page, close } = await signedIn(fixture.viewerKey);
+  const { page, close } = await signedIn(fixture.viewerUser);
   try {
     await page.goto(`${fixture.origin}/t/${fixture.tenant}/settings/usage`, { waitUntil: 'networkidle' });
     const problem = page.getByTestId('usage-problem');
@@ -130,7 +137,7 @@ test('available: a viewer without usage:read sees a refusal, never zero', async 
 }, timeout);
 
 test('unavailable: unreadable accounting is a problem, never zero', async () => {
-  const { page, close } = await signedIn(fixture.adminKey);
+  const { page, close } = await signedIn(fixture.adminUser);
   try {
     await page.goto(`${fixture.origin}/t/${fixture.tenant}/settings/usage`, { waitUntil: 'networkidle' });
     const problem = page.getByTestId('usage-problem');

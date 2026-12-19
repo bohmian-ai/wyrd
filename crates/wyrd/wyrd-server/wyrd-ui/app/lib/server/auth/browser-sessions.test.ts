@@ -280,14 +280,14 @@ test('one Account document reads the selected session once and the profile once,
   expect(paths(requests).filter((path) => path === '/auth/browser/session?tenant=acme')).toHaveLength(2);
 });
 
-test('an API key session shows as an API key in the shell', async () => {
+test('a refused profile read falls back to the workspace label in the shell', async () => {
   server((request) =>
     new URL(request.url).pathname === '/v1/tenants/acme/principals/me'
       ? Response.json({ status: 403, code: 'WYRD_AUTH_403_DENIED', title: 'Denied' }, { status: 403 })
       : Response.json({ sessions: [view] })
   );
   const response = await through(new Request(url, { headers: { cookie: 'wyrd_session_acme=a.1' } }), tenantLayout);
-  expect(((await response.json()) as [{ me: unknown }])[0].me).toEqual({ name: 'API key', detail: null });
+  expect(((await response.json()) as [{ me: unknown }])[0].me).toEqual({ name: 'Acme', detail: 'acme' });
 });
 
 test('a dead session is cleared on the sign-in redirect and the resource refusal, and a live sibling cookie is kept', async () => {

@@ -3108,3 +3108,353 @@ async fn cli_login_propagates_unavailable_browser_session_store() {
         json!("WYRD_AUTH_503_VERIFY_UNAVAILABLE")
     );
 }
+
+/// Measure all five Account HTTP operations (`session`, `profile`, `credentials`
+/// page 1 + cursor page 2, `methods`, `sessions`) with request-scoped
+/// `StatementCapture` and Oracle submission probes at 1 and 55 credentials.
+///
+/// Proves positive SQL and Oracle probe controls fire, exact independently
+/// seeded credential IDs and descending order across real pagination, zero
+/// per-row SQL growth between 1 and 55 credentials, zero Bifrost/Oracle
+/// submissions on every Account read, and an index-backed EXPLAIN plan without
+/// sort or sequential scan on `wyrd.auth_api_keys`.
+///
+/// # Panics
+/// Panics if probes fail to fire, credential order/pagination disagrees with
+/// seeded rows, statement count grows with row count, any Bifrost submission
+/// occurs, or the `auth_api_keys` page query lacks its index scan.
+#[tokio::test]
+async fn console_account_read_budget_and_zero_bifrost() {
+    use tracing::Instrument as _;
+
+    let capture = wyrd_testing::StatementCapture::installed(&[
+        "account.request",
+        "list_credentials",
+        "current_user_profile",
+    ]);
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
+        .await
+        .expect("server starts");
+    let tenant = server.pg_fixture().tenant_slug().to_owned();
+    let tenant_id = server.data_tenant_id();
+    let admin = admin_bearer(&server, tenant_id).await;
+    let password = strong(1);
+    let enrolled = enroll(&server, &admin, "viewer", "acct-budget", &password).await;
+    let principal_id = uuid::Uuid::parse_str(
+        enrolled.body["principal_id"]
+            .as_str()
+            .expect("principal_id"),
+    )
+    .expect("principal uuid");
+    let cookie = wyrd_testing::human_login::oneshot_password_cookie(
+        &server,
+        ORIGIN,
+        &tenant,
+        "acct-budget",
+        &password,
+    )
+    .await
+    .expect("password login cookie");
+
+    let measure = async |uri: &str| {
+        capture.take();
+        let _ = capture.take_submissions();
+        let response = server
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .instrument(tracing::info_span!("account.request"))
+            .await
+            .expect("router responds");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body reads");
+        let body: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|err| panic!("{uri} ({status}) non-json body: {err}"));
+        let stmts = capture.take();
+        let subs = capture.take_submissions();
+        (status, body, stmts, subs)
+    };
+
+    // Positive probe controls: verify both SQL and Oracle submission probes fire.
+    let (probe_status, _, probe_sql, _) =
+        measure(&format!("/v1/tenants/{tenant}/principals/me")).await;
+    assert_eq!(probe_status, StatusCode::OK);
+    assert!(
+        !probe_sql.is_empty(),
+        "positive SQL probe must observe real Postgres work"
+    );
+    capture.take();
+    let _ = capture.take_submissions();
+    let oracle_resp = server
+        .oneshot_authenticated(
+            &admin,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/tenants/{tenant}/query"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "sql": "SELECT count(*) AS n FROM bifrost.verification.results" })
+                        .to_string(),
+                ))
+                .expect("oracle probe builds"),
+        )
+        .instrument(tracing::info_span!("account.request"))
+        .await
+        .expect("oracle probe responds");
+    assert_eq!(oracle_resp.status(), StatusCode::OK);
+    let _ = to_bytes(oracle_resp.into_body(), 1 << 20)
+        .await
+        .expect("oracle probe body");
+    assert_eq!(
+        capture.take_submissions(),
+        1,
+        "positive Oracle probe must observe 1 Gate submission"
+    );
+    capture.take();
+
+    // Seed 1 credential first, measure all 5 Account operations, then seed 54
+    // more (total 55) and confirm constant SQL counts + real cursor paging.
+    let mut seed_conn = server
+        .tenant_conn_for(tenant_id)
+        .await
+        .expect("tenant conn");
+    let insert_key = async |conn: &mut wyrd_sql::TenantConn<'_>, ordinal: i64| -> uuid::Uuid {
+        sqlx::query_scalar(
+            r#"
+            INSERT INTO wyrd.auth_api_keys (
+                id, data_tenant_id, principal_id, user_id, prefix, key_hash,
+                sub_principal_id, act_principal_id, name, permission_ceiling,
+                created_at, expires_at
+            )
+            VALUES (
+                gen_random_uuid(), $1, $2, $2,
+                'wyrd_sk_acct_' || gen_random_uuid(), md5(gen_random_uuid()::text),
+                $2, $2, $3, '["cards:read"]',
+                statement_timestamp() - make_interval(secs => $4::double precision),
+                statement_timestamp() + interval '30 days'
+            )
+            RETURNING id
+            "#,
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(principal_id)
+        .bind(format!("acct-key-{ordinal:02}"))
+        .bind((100 - ordinal) as f64)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("insert key")
+    };
+    let mut expected_ids = vec![insert_key(&mut seed_conn, 1).await.to_string()];
+    seed_conn.commit().await.expect("commit 1 key");
+
+    // Warm session/authority caches once before capturing steady-state counts.
+    for uri in [
+        format!("/auth/browser/session?tenant={tenant}"),
+        format!("/v1/tenants/{tenant}/principals/me"),
+        format!("/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50"),
+        format!("/auth/browser/methods?tenant={tenant}"),
+        "/auth/browser/session".to_owned(),
+    ] {
+        let (status, _, _, _) = measure(&uri).await;
+        assert_eq!(status, StatusCode::OK, "warm {uri}");
+    }
+
+    let classify_account_sql =
+        |stmts: &[(String, String)]| -> std::collections::BTreeMap<&'static str, usize> {
+            let mut buckets = std::collections::BTreeMap::new();
+            for (_, stmt) in stmts {
+                let lower = stmt.to_ascii_lowercase();
+                let bucket = if lower.contains("auth_browser_sessions") {
+                    "session_auth"
+                } else if lower.contains("auth_api_keys") {
+                    "credentials"
+                } else if lower.contains("auth_users") || lower.contains("principals") {
+                    "principals"
+                } else if lower.contains("set local")
+                    || lower.contains("role_bindings")
+                    || lower.contains("tenants")
+                    || lower.contains("auth_roles")
+                {
+                    "tenant_coord"
+                } else {
+                    "other"
+                };
+                *buckets.entry(bucket).or_insert(0) += 1;
+            }
+            buckets
+        };
+
+    let mut counts_at_1 = Vec::new();
+    for uri in [
+        format!("/auth/browser/session?tenant={tenant}"),
+        format!("/v1/tenants/{tenant}/principals/me"),
+        format!("/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50"),
+        format!("/auth/browser/methods?tenant={tenant}"),
+        "/auth/browser/session".to_owned(),
+    ] {
+        let (status, body, stmts, subs) = measure(&uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(subs, 0, "{uri} must issue zero Bifrost submissions");
+        if uri.contains("/credentials?") {
+            let ids: Vec<String> = body["credentials"]
+                .as_array()
+                .expect("credentials array")
+                .iter()
+                .map(|row| row["id"].as_str().expect("id").to_owned())
+                .collect();
+            assert_eq!(ids, expected_ids);
+            assert!(body["next_cursor"].is_null());
+        }
+        counts_at_1.push((uri, stmts.len(), classify_account_sql(&stmts)));
+    }
+
+    // Add 54 more keys (total 55) with strictly increasing created_at timestamps.
+    let mut seed_conn = server
+        .tenant_conn_for(tenant_id)
+        .await
+        .expect("tenant conn");
+    for ordinal in 2..=55 {
+        expected_ids.push(insert_key(&mut seed_conn, ordinal).await.to_string());
+    }
+    seed_conn.commit().await.expect("commit 55 keys");
+    expected_ids.reverse(); // API returns newest-first (created_at DESC, id DESC)
+
+    let mut page1_cursor = String::new();
+    for (uri, count_1, buckets_1) in &counts_at_1 {
+        let (status, body, stmts, subs) = measure(uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(subs, 0, "{uri} at 55 must issue zero Bifrost submissions");
+        assert_eq!(
+            stmts.len(),
+            *count_1,
+            "{uri} SQL statement count grew between 1 and 55 credentials: {count_1} vs {}",
+            stmts.len()
+        );
+        let buckets_55 = classify_account_sql(&stmts);
+        assert_eq!(
+            &buckets_55, buckets_1,
+            "{uri} SQL statement buckets shifted between 1 and 55 credentials"
+        );
+        if uri.contains("/credentials?") {
+            let ids: Vec<String> = body["credentials"]
+                .as_array()
+                .expect("credentials array")
+                .iter()
+                .map(|row| row["id"].as_str().expect("id").to_owned())
+                .collect();
+            assert_eq!(ids, expected_ids[..50]);
+            page1_cursor = body["next_cursor"]
+                .as_str()
+                .expect("next_cursor past 50 keys")
+                .to_owned();
+        }
+    }
+
+    // Real page-2 cursor continuation must return the exact remaining 5 keys
+    // with the same constant SQL count and buckets, and zero Bifrost submissions.
+    let page2_uri = format!(
+        "/v1/tenants/{tenant}/principals/{principal_id}/credentials?limit=50&cursor={}",
+        url::form_urlencoded::byte_serialize(page1_cursor.as_bytes()).collect::<String>()
+    );
+    let (status, page2, stmts_page2, subs_page2) = measure(&page2_uri).await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    assert_eq!(subs_page2, 0);
+    assert_eq!(stmts_page2.len(), counts_at_1[2].1);
+    assert_eq!(classify_account_sql(&stmts_page2), counts_at_1[2].2);
+    let page2_ids: Vec<String> = page2["credentials"]
+        .as_array()
+        .expect("page2 credentials")
+        .iter()
+        .map(|row| row["id"].as_str().expect("id").to_owned())
+        .collect();
+    assert_eq!(page2_ids, expected_ids[50..]);
+    assert!(page2["next_cursor"].is_null());
+
+    // EXPLAIN check under normal planner settings (never disabling seqscan):
+    // seed 5,000 rows, ANALYZE, and run the exact cursor-paginated query from
+    // `wyrd-sql/src/queries/auth/api_keys.rs::page_api_key_metadata`.
+    let noise_enrolled = enroll(&server, &admin, "viewer", "acct-noise", &password).await;
+    let noise_principal = uuid::Uuid::parse_str(
+        noise_enrolled.body["principal_id"]
+            .as_str()
+            .expect("noise principal_id"),
+    )
+    .expect("noise principal uuid");
+    let mut bulk_conn = server
+        .tenant_conn_for(tenant_id)
+        .await
+        .expect("bulk seed conn");
+    sqlx::query(
+        r#"
+        INSERT INTO wyrd.auth_api_keys (
+            id, data_tenant_id, principal_id, user_id, prefix, key_hash,
+            sub_principal_id, act_principal_id, name, permission_ceiling,
+            created_at, expires_at
+        )
+        SELECT gen_random_uuid(), $1, $2, $2,
+               'wyrd_sk_bulk_' || gen_random_uuid(), md5(gen_random_uuid()::text),
+               $2, $2, 'bulk-' || n, '["cards:read"]',
+               statement_timestamp() - make_interval(secs => n::double precision),
+               statement_timestamp() + interval '30 days'
+          FROM generate_series(1, 5000) AS n
+        "#,
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(noise_principal)
+    .execute(&mut **bulk_conn.transaction())
+    .await
+    .expect("bulk insert 5000 api keys");
+    bulk_conn.commit().await.expect("bulk commit");
+
+    let mut explain_conn = server
+        .tenant_conn_for(tenant_id)
+        .await
+        .expect("explain conn");
+    sqlx::query("ANALYZE wyrd.auth_api_keys")
+        .execute(&mut **explain_conn.transaction())
+        .await
+        .expect("analyze auth_api_keys");
+    let (plan,): (Value,) = sqlx::query_as(
+        "EXPLAIN (FORMAT JSON) \
+         SELECT id, prefix, created_at, expires_at, revoked_at, last_used_at, name, permission_ceiling \
+           FROM wyrd.auth_api_keys \
+          WHERE data_tenant_id = $1 \
+            AND principal_id = $2 \
+            AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4)) \
+          ORDER BY created_at DESC, id DESC \
+          LIMIT $5",
+    )
+    .bind(tenant_id.as_uuid())
+    .bind(principal_id)
+    .bind(Option::<chrono::DateTime<chrono::Utc>>::None)
+    .bind(Option::<uuid::Uuid>::None)
+    .bind(51_i64)
+    .fetch_one(&mut **explain_conn.transaction())
+    .await
+    .expect("EXPLAIN succeeds");
+    let plan_text = plan.to_string();
+    assert!(
+        plan_text.contains("auth_api_keys_page") && plan_text.contains("Index Scan"),
+        "expected auth_api_keys_page Index Scan: {plan_text}"
+    );
+    assert!(
+        !plan_text.contains("Seq Scan"),
+        "unexpected Seq Scan in auth_api_keys page plan: {plan_text}"
+    );
+    assert!(
+        !plan_text.contains("\"Node Type\":\"Sort\""),
+        "unexpected Sort node in auth_api_keys page plan: {plan_text}"
+    );
+    explain_conn.commit().await.expect("explain commit");
+
+    server.shutdown().await.expect("server shuts down");
+}

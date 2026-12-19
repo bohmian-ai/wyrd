@@ -8,7 +8,7 @@ import { Mark, PasswordInput } from '~/components/settings/controls';
 import { Button, Field, Input } from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { methodsQueryOptions } from '../../lib/queries';
-import { isValidTenantKey, sameOriginJson, type SessionController, type SocialProvider } from '../../lib/session';
+import { clearPendingProviderLogin, isValidTenantKey, markPendingProviderLogin, sameOriginJson, type SessionController, type SocialProvider } from '../../lib/session';
 
 export default function InvitationPage({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
@@ -27,12 +27,23 @@ export default function InvitationPage({ controller }: { controller: SessionCont
   const noneAllowed = Boolean(methods) && !passwordAllowed && providers.length === 0;
   const loadProblem = methodsQuery.error instanceof SpaHttpError ? methodsQuery.error.problem : null;
 
+  // Clear any abandoned or failed provider-login marker on returning to invitation signup.
   useEffect(() => {
-    const fragment = new URLSearchParams(window.location.hash.slice(1)).get('invitation');
-    if (fragment) {
-      setCode(fragment);
-      window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+    clearPendingProviderLogin(tenantKey);
+  }, [tenantKey]);
+
+  useEffect(() => {
+    function readHash() {
+      const fragment = new URLSearchParams(window.location.hash.slice(1)).get('invitation');
+      if (fragment) {
+        setCode(fragment);
+        setIssue(null);
+        window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+      }
     }
+    readHash();
+    window.addEventListener('hashchange', readHash);
+    return () => window.removeEventListener('hashchange', readHash);
   }, []);
 
   async function acceptPassword(event: FormEvent) {
@@ -60,6 +71,7 @@ export default function InvitationPage({ controller }: { controller: SessionCont
         method: 'POST',
         body: { tenant: tenantKey, provider, invitation_code: code.trim() },
       });
+      markPendingProviderLogin(tenantKey);
       window.location.assign(begun.authorization_url);
     } catch (cause) {
       setBusy(false);
@@ -68,12 +80,23 @@ export default function InvitationPage({ controller }: { controller: SessionCont
   }
 
   return (
-    <Entry heading={`Join ${tenantKey}`} eyebrow={`tenant · ${tenantKey}`} issue={issue ?? loadProblem}>
+    <Entry
+      heading={`Join ${tenantKey}`}
+      eyebrow={`tenant · ${tenantKey}`}
+      issue={issue ?? loadProblem}
+      recovery={
+        methodsQuery.isError ? (
+          <Button type="button" size="md" className="w-full" onClick={() => void methodsQuery.refetch()}>
+            Retry
+          </Button>
+        ) : undefined
+      }
+    >
       {methodsQuery.isPending ? (
         <p role="status" aria-busy="true" className="m-0 text-[12.5px] text-[var(--muted)]">
           Checking available sign-up methods…
         </p>
-      ) : noneAllowed ? (
+      ) : methodsQuery.isError ? null : noneAllowed ? (
         <p role="status" className="m-0 text-[12.5px] text-[var(--muted)]">
           Invitation sign-up is not available under this workspace’s sign-in policy. Ask an administrator for help.
         </p>

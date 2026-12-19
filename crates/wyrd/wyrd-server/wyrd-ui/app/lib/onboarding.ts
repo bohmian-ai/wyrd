@@ -45,17 +45,22 @@ export type AuthAnswer = { status: number; body: Record<string, unknown> | null 
 
 /**
  * GET `path`, or POST `body` to it as JSON, on this origin. A network
- * failure answers 503 so the page shows the unavailable state.
+ * failure answers 503 so the page shows the unavailable state; an aborted
+ * request answers status 0 with `AbortError` semantics so callers can ignore it.
  */
-export async function auth(path: string, body?: unknown): Promise<AuthAnswer> {
+export async function auth(path: string, body?: unknown, signal?: AbortSignal): Promise<AuthAnswer> {
   try {
     const response = await fetch(path, {
       method: body === undefined ? 'GET' : 'POST',
       headers: body === undefined ? {} : { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body)
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
     });
     return { status: response.status, body: await response.json().catch(() => null) };
-  } catch {
+  } catch (cause) {
+    if (typeof cause === 'object' && cause !== null && 'name' in cause && (cause as { name?: unknown }).name === 'AbortError') {
+      return { status: 0, body: { code: 'ABORTED', title: 'Request cancelled' } };
+    }
     return { status: 503, body: null };
   }
 }
@@ -166,8 +171,9 @@ export async function startSocialSignup(provider: SocialProvider): Promise<{ url
 }
 
 /** Inspect the initiating browser's live signup proof. */
-export async function readSignupProof(): Promise<{ method: string } | { problem: WyrdProblem }> {
-  const answer = await auth('/auth/signup/proof');
+export async function readSignupProof(signal?: AbortSignal): Promise<{ method: string } | { problem: WyrdProblem }> {
+  const answer = await auth('/auth/signup/proof', undefined, signal);
+  if (answer.status === 0) return { problem: worded(0, '', 'Request cancelled', '') };
   if (answer.status === 200 && typeof answer.body?.method === 'string') return { method: answer.body.method };
   return { problem: answer.status === 401 ? PROBLEMS.expired : refusal(answer) };
 }
@@ -230,8 +236,9 @@ export async function verifyWorkspaceDiscovery(proof: string): Promise<Discovery
 }
 
 /** Fetch the next workspace discovery page using the read cookie's cursor. */
-export async function loadMoreWorkspaces(cursor: string): Promise<DiscoveryPage | { problem: WyrdProblem }> {
-  const answer = await auth(`/auth/browser/workspaces?cursor=${encodeURIComponent(cursor)}`);
+export async function loadMoreWorkspaces(cursor: string, signal?: AbortSignal): Promise<DiscoveryPage | { problem: WyrdProblem }> {
+  const answer = await auth(`/auth/browser/workspaces?cursor=${encodeURIComponent(cursor)}`, undefined, signal);
+  if (answer.status === 0) return { problem: worded(0, '', 'Request cancelled', '') };
   if (answer.status !== 200) return { problem: refusal(answer, { WYRD_AUTH_400_INVALID_STATE: PROBLEMS.readExpired }) };
   return parseDiscoveryPage(answer.body);
 }

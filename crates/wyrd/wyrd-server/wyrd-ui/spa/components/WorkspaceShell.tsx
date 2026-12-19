@@ -8,6 +8,7 @@
  */
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { Link, useLocation } from '@tanstack/react-router';
+import * as Dialog from '@radix-ui/react-dialog';
 import {
   Activity,
   Boxes,
@@ -107,18 +108,31 @@ export function WorkspaceShell({
   const [menuOpen, setMenuOpen] = useState(false);
   const [filter, setFilter] = useState('');
   const menuRef = useRef<HTMLDivElement>(null);
+  const navTriggerRef = useRef<HTMLButtonElement>(null);
   const dragStart = useRef<{ x: number; width: number } | null>(null);
+
+  // Close the narrow drawer automatically when crossing to desktop width so an
+  // invisible active Radix modal can never trap keyboard focus on desktop.
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const query = window.matchMedia('(min-width: 1280px)');
+    const onChange = (event: MediaQueryListEvent) => {
+      if (event.matches) setDrawerOpen(false);
+    };
+    if (query.matches && drawerOpen) setDrawerOpen(false);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, [drawerOpen]);
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === 'Escape') {
-        if (menuOpen) setMenuOpen(false);
-        if (drawerOpen) setDrawerOpen(false);
+      if (event.key === 'Escape' && menuOpen) {
+        setMenuOpen(false);
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [menuOpen, drawerOpen]);
+  }, [menuOpen]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -340,11 +354,21 @@ export function WorkspaceShell({
         </aside>
       )}
 
-      {/* Narrow (<1280px) slide-over drawer */}
-      {drawerOpen && (
-        <div className="fixed inset-0 z-40 flex xl:hidden">
-          <div aria-hidden="true" className="fixed inset-0 bg-black/45" onClick={() => setDrawerOpen(false)} />
-          <div role="dialog" aria-modal="true" aria-label="Navigation" className="relative z-50 flex h-full w-[264px] max-w-[90vw] border-r border-[var(--border)] bg-[var(--nav-surface)]">
+      {/* Narrow (<1280px) accessible Radix modal drawer: traps Tab, closes on Escape, restores focus to trigger */}
+      <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45 xl:hidden" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              requestAnimationFrame(() => {
+                navTriggerRef.current?.focus();
+              });
+            }}
+            className="fixed inset-y-0 left-0 z-50 flex h-full w-[264px] max-w-[90vw] border-r border-[var(--border)] bg-[var(--nav-surface)] focus:outline-none xl:hidden"
+          >
+            <Dialog.Title className="sr-only">Navigation</Dialog.Title>
             <div className="flex h-full w-[56px] shrink-0 flex-col items-center border-r border-[var(--border-soft)] bg-[var(--nav-surface)]">
               <div className="flex h-12 w-full shrink-0 items-center justify-center border-b border-[var(--border-soft)]">
                 <WyrdLogo size={22} />
@@ -352,15 +376,16 @@ export function WorkspaceShell({
               {railNav(() => setDrawerOpen(false))}
             </div>
             <div className="min-w-0 flex-1">{sidebarContent(() => setDrawerOpen(false))}</div>
-          </div>
-        </div>
-      )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
 
       {/* Main column: 48px header, scrollable work area, 24px status bar */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-soft)] bg-[var(--bg)] px-3">
           <div className="flex min-w-0 items-center gap-2">
             <button
+              ref={navTriggerRef}
               type="button"
               aria-label="Navigation"
               aria-expanded={drawerOpen}

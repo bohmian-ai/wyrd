@@ -189,6 +189,15 @@ impl WyrdServer {
         self
     }
 
+    /// Wrap the composed HTTP router with a test-only transformation (such as
+    /// an inbound request delay and cancellation observer).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn wrap_http_for_test(mut self, wrap: impl FnOnce(Router) -> Router) -> Self {
+        self.http_router = wrap(self.http_router);
+        self
+    }
+
     /// Merge extension routes wrapped in the **core protective edge stack**
     /// (request-id propagation, panic→`WyrdError` 500, error mapping, load-shed,
     /// concurrency, timeout, body limit) plus core `require_authenticated`.

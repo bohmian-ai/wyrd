@@ -1,19 +1,24 @@
 /**
  * Typed TanStack Router tree for the embedded Wyrd SPA.
- * Every page route is code-split via `lazyRouteComponent`. Router caching is
- * disabled (`defaultStaleTime: 0`, `defaultGcTime: 0`) so TanStack Query owns
- * all remote data lifetime inside the active session's `QueryClient`.
+ * Every page route is code-split and guarded by `ensureChunkLoaded` so a stale
+ * deployment's missing chunk notifies `PreloadErrorBanner` and keeps the active
+ * URL and unsaved form draft intact until explicit manual reload.
+ * Router caching is disabled (`defaultStaleTime: 0`, `defaultGcTime: 0`) so
+ * TanStack Query owns all remote data lifetime inside the active session's `QueryClient`.
  */
+import type { ComponentType } from 'react';
 import {
   Outlet,
   createRootRouteWithContext,
   createRoute,
   createRouter,
-  lazyRouteComponent,
   redirect,
 } from '@tanstack/react-router';
 import { selectedSessionQueryOptions } from './lib/queries';
 import { isValidTenantKey, type SessionController } from './lib/session';
+
+type ResolvedLocationLike = { pathname: string; search: Record<string, unknown>; hash: string };
+type RouteLoaderRef = { state: { resolvedLocation?: ResolvedLocationLike } };
 
 /**
  * Guard a lazy route chunk import in `beforeLoad`: when a stale deployment
@@ -23,7 +28,7 @@ import { isValidTenantKey, type SessionController } from './lib/session';
  */
 async function ensureChunkLoaded(
   load: () => Promise<unknown>,
-  getResolved: () => { pathname: string; search: Record<string, unknown>; hash: string } | undefined,
+  getResolved: () => ResolvedLocationLike | undefined,
 ): Promise<void> {
   try {
     await load();
@@ -44,53 +49,104 @@ async function ensureChunkLoaded(
   }
 }
 
+/**
+ * Cache a dynamic route import alongside a render wrapper so `beforeLoad` can
+ * cancel failed chunk loads for EVERY split route (not only placeholders)
+ * without losing unsaved drafts or triggering reload loops.
+ */
+function createGuardedLoader<P extends object>(
+  importer: () => Promise<{ default: ComponentType<P> }>,
+  getRouter: () => RouteLoaderRef | undefined,
+) {
+  let loaded: ComponentType<P> | null = null;
+  let pending: Promise<ComponentType<P>> | null = null;
+
+  const load = async (): Promise<ComponentType<P>> => {
+    if (loaded) return loaded;
+    pending ??= importer()
+      .then((mod) => {
+        loaded = mod.default;
+        return loaded;
+      })
+      .catch((error: unknown) => {
+        pending = null;
+        throw error;
+      });
+    return pending;
+  };
+
+  return {
+    guard: () => ensureChunkLoaded(load, () => getRouter()?.state.resolvedLocation),
+    render: (props: P) => {
+      const Component = loaded;
+      return Component ? <Component {...props} /> : null;
+    },
+  };
+}
+
 export type RouterContext = {
   controller: SessionController;
 };
 
 export function createSpaRouter(controller: SessionController) {
+  let routerRef: RouteLoaderRef | undefined;
+  const getRouter = () => routerRef;
+
   const rootRoute = createRootRouteWithContext<RouterContext>()({
     component: () => <Outlet />,
   });
 
   // Signed-out root entry routes.
+  const homeEntry = createGuardedLoader(() => import('./routes/entry/HomeEntry'), getRouter);
   const indexRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/',
-    component: lazyRouteComponent(() => import('./routes/entry/HomeEntry')),
+    beforeLoad: homeEntry.guard,
+    component: () => homeEntry.render({}),
   });
+
+  const signupEntry = createGuardedLoader(() => import('./routes/entry/SignupPage'), getRouter);
   const signupRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/signup',
-    component: lazyRouteComponent(() => import('./routes/entry/SignupPage')),
+    beforeLoad: signupEntry.guard,
+    component: () => signupEntry.render({}),
   });
+
+  const signupVerifyEntry = createGuardedLoader(() => import('./routes/entry/SignupVerifyPage'), getRouter);
   const signupVerifyRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/signup/verify',
-    component: lazyRouteComponent(() => import('./routes/entry/SignupVerifyPage')),
+    beforeLoad: signupVerifyEntry.guard,
+    component: () => signupVerifyEntry.render({}),
   });
+
+  const signupWorkspaceEntry = createGuardedLoader(() => import('./routes/entry/SignupWorkspacePage'), getRouter);
   const signupWorkspaceRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/signup/workspace',
-    component: lazyRouteComponent(() => import('./routes/entry/SignupWorkspacePage')),
+    beforeLoad: signupWorkspaceEntry.guard,
+    component: () => signupWorkspaceEntry.render({}),
   });
+
+  const workspacesEntry = createGuardedLoader(() => import('./routes/entry/WorkspacesPage'), getRouter);
   const workspacesRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/workspaces',
-    component: lazyRouteComponent(() => import('./routes/entry/WorkspacesPage')),
+    beforeLoad: workspacesEntry.guard,
+    component: () => workspacesEntry.render({}),
   });
+
+  const workspacesVerifyEntry = createGuardedLoader(() => import('./routes/entry/WorkspacesVerifyPage'), getRouter);
   const workspacesVerifyRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/workspaces/verify',
-    component: lazyRouteComponent(() => import('./routes/entry/WorkspacesVerifyPage')),
+    beforeLoad: workspacesVerifyEntry.guard,
+    component: () => workspacesVerifyEntry.render({}),
   });
 
   // Signed-out tenant entry routes.
-  const TenantLoginLazy = lazyRouteComponent(() =>
-    import('./routes/tenant/LoginPage').then((mod) => ({
-      default: () => <mod.default controller={controller} />,
-    })),
-  );
+  const loginEntry = createGuardedLoader(() => import('./routes/tenant/LoginPage'), getRouter);
   const tenantLoginRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/t/$tenantKey/login',
@@ -99,70 +155,68 @@ export function createSpaRouter(controller: SessionController) {
       login: typeof search.login === 'string' ? search.login : undefined,
       reset: typeof search.reset === 'string' ? search.reset : undefined,
     }),
-    component: TenantLoginLazy,
+    beforeLoad: loginEntry.guard,
+    component: () => loginEntry.render({ controller }),
   });
 
-  const TenantInvitationLazy = lazyRouteComponent(() =>
-    import('./routes/tenant/InvitationPage').then((mod) => ({
-      default: () => <mod.default controller={controller} />,
-    })),
-  );
+  const invitationEntry = createGuardedLoader(() => import('./routes/tenant/InvitationPage'), getRouter);
   const tenantSignupRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/t/$tenantKey/signup',
-    component: TenantInvitationLazy,
+    beforeLoad: invitationEntry.guard,
+    component: () => invitationEntry.render({ controller }),
   });
 
+  const resetEntry = createGuardedLoader(() => import('./routes/tenant/ResetPage'), getRouter);
   const tenantResetRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/t/$tenantKey/reset',
-    component: lazyRouteComponent(() => import('./routes/tenant/ResetPage')),
+    beforeLoad: resetEntry.guard,
+    component: () => resetEntry.render({ controller }),
   });
 
+  const contactVerifyEntry = createGuardedLoader(() => import('./routes/tenant/ContactVerifyPage'), getRouter);
   const tenantContactVerifyRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/t/$tenantKey/contact/verify',
-    component: lazyRouteComponent(() => import('./routes/tenant/ContactVerifyPage')),
+    beforeLoad: contactVerifyEntry.guard,
+    component: () => contactVerifyEntry.render({}),
   });
 
   // Authenticated tenant shell layout route.
-  const TenantLayoutLazy = lazyRouteComponent(() =>
-    import('./routes/tenant/TenantLayout').then((mod) => ({
-      default: () => <mod.default controller={controller} />,
-    })),
-  );
+  const tenantLayoutEntry = createGuardedLoader(() => import('./routes/tenant/TenantLayout'), getRouter);
   const tenantLayoutRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/t/$tenantKey',
-    // Start selected-session lookup in the loader alongside lazy route chunk imports,
-    // without returning private response data into TanStack Router's loader cache.
-    loader: ({ params }) => {
+    // Start selected-session lookup BEFORE awaiting the lazy chunk so session
+    // verification and route-module download always overlap in parallel.
+    beforeLoad: ({ params }) => {
       if (isValidTenantKey(params.tenantKey)) {
         void controller.queryClient.prefetchQuery(selectedSessionQueryOptions(params.tenantKey));
       }
-      return null;
+      return tenantLayoutEntry.guard();
     },
-    component: TenantLayoutLazy,
+    loader: () => null,
+    component: () => tenantLayoutEntry.render({ controller }),
   });
 
+  const tenantHomeEntry = createGuardedLoader(() => import('./routes/tenant/TenantHomePage'), getRouter);
   const tenantHomeRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/',
-    component: lazyRouteComponent(() => import('./routes/tenant/TenantHomePage')),
+    beforeLoad: tenantHomeEntry.guard,
+    component: () => tenantHomeEntry.render({}),
   });
 
-  const AccountLazy = lazyRouteComponent(() =>
-    import('./routes/tenant/AccountPage').then((mod) => ({
-      default: () => <mod.default controller={controller} />,
-    })),
-  );
+  const accountEntry = createGuardedLoader(() => import('./routes/tenant/AccountPage'), getRouter);
   const tenantSettingsIndexRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
     path: '/settings',
     validateSearch: (search: Record<string, unknown>) => ({
       after: typeof search.after === 'string' ? search.after : undefined,
     }),
-    component: AccountLazy,
+    beforeLoad: accountEntry.guard,
+    component: () => accountEntry.render({ controller }),
   });
   const tenantAccountRoute = createRoute({
     getParentRoute: () => tenantLayoutRoute,
@@ -170,27 +224,18 @@ export function createSpaRouter(controller: SessionController) {
     validateSearch: (search: Record<string, unknown>) => ({
       after: typeof search.after === 'string' ? search.after : undefined,
     }),
-    component: AccountLazy,
+    beforeLoad: accountEntry.guard,
+    component: () => accountEntry.render({ controller }),
   });
 
   // Honest destination routes for the remaining 6 rail links (no fabricated data).
-  let routerRef: { state: { resolvedLocation?: { pathname: string; search: Record<string, unknown>; hash: string } } } | undefined;
-  let loadedPlaceholder: React.ComponentType<{ title: string }> | null = null;
-  const loadPlaceholder = async () => {
-    if (loadedPlaceholder) return loadedPlaceholder;
-    const mod = await import('./routes/tenant/PlaceholderPage');
-    loadedPlaceholder = mod.default;
-    return loadedPlaceholder;
-  };
+  const placeholderEntry = createGuardedLoader(() => import('./routes/tenant/PlaceholderPage'), getRouter);
   const placeholder = (path: string, title: string) =>
     createRoute({
       getParentRoute: () => tenantLayoutRoute,
       path,
-      beforeLoad: () => ensureChunkLoaded(loadPlaceholder, () => routerRef?.state.resolvedLocation),
-      component: () => {
-        const Component = loadedPlaceholder;
-        return Component ? <Component title={title} /> : null;
-      },
+      beforeLoad: placeholderEntry.guard,
+      component: () => placeholderEntry.render({ title }),
     });
 
   const routeTree = rootRoute.addChildren([

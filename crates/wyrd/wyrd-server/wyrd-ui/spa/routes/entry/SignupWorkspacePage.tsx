@@ -7,7 +7,6 @@ import {
   completeWorkspaceSignup,
   emailError,
   passwordError,
-  readSignupProof,
   slugError,
   slugify,
   startEmailSignup,
@@ -18,15 +17,21 @@ import { CheckEmail, Done, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '~
 import { PasswordInput } from '~/components/settings/controls';
 import { Button, Field, Input } from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
-import { methodsQueryOptions } from '../../lib/queries';
+import { methodsQueryOptions, signupProofQueryOptions } from '../../lib/queries';
 
 export default function SignupWorkspacePage() {
   const methodsQuery = useQuery(methodsQueryOptions(null));
+  const proofQuery = useQuery(signupProofQueryOptions());
   const mail = methodsQuery.data?.local_signup ?? false;
   const challenge = methodsQuery.data?.signup_challenge_site_key ?? null;
-  const loadProblem = methodsQuery.error instanceof SpaHttpError ? methodsQuery.error.problem : null;
+  const loadProblem =
+    methodsQuery.error instanceof SpaHttpError
+      ? methodsQuery.error.problem
+      : proofQuery.error instanceof SpaHttpError
+        ? proofQuery.error.problem
+        : null;
 
-  const [method, setMethod] = useState<string | null>(null);
+  const method = proofQuery.data?.method ?? null;
   const [issue, setIssue] = useState<ShownProblem | null>(null);
   const [name, setName] = useState('');
   const [slug, setSlug] = useState('');
@@ -44,7 +49,6 @@ export default function SignupWorkspacePage() {
 
   const local = method === 'email';
   const takenSlug = issue === PROBLEMS.taken;
-  const ended = issue === PROBLEMS.disabled || issue === PROBLEMS.limit || issue === PROBLEMS.expired || issue === PROBLEMS.contactNoMail;
   const signIn = issue === PROBLEMS.disabled || issue === PROBLEMS.limit;
   const nameError = checked && !name.trim() ? 'Enter a workspace name.' : '';
   const slugProblem = checked ? slugError(slug) : '';
@@ -52,19 +56,14 @@ export default function SignupWorkspacePage() {
   const pwError = local && checked ? passwordError(password) : '';
   const contactError = contactSent || !contactEmail ? '' : emailError(contactEmail);
   const busy = phase !== 'idle';
+  const effectiveIssue = issue ?? loadProblem;
+  const ended =
+    effectiveIssue === PROBLEMS.disabled ||
+    effectiveIssue === PROBLEMS.limit ||
+    effectiveIssue === PROBLEMS.expired ||
+    effectiveIssue === PROBLEMS.contactNoMail ||
+    (proofQuery.error instanceof SpaHttpError && proofQuery.error.status === 401);
   const formShown = !ended && method !== null;
-
-  useEffect(() => {
-    let gone = false;
-    void readSignupProof().then((result) => {
-      if (gone) return;
-      if ('method' in result) setMethod(result.method);
-      else setIssue(result.problem);
-    });
-    return () => {
-      gone = true;
-    };
-  }, []);
 
   useEffect(() => {
     const element = challengeBox.current;
@@ -146,12 +145,30 @@ export default function SignupWorkspacePage() {
   }
 
   return (
-    <Entry heading="Name your workspace" issue={issue ?? loadProblem}>
+    <Entry
+      heading="Name your workspace"
+      issue={effectiveIssue}
+      recovery={
+        !ended && (methodsQuery.isError || proofQuery.isError) ? (
+          <Button
+            type="button"
+            size="md"
+            className="w-full"
+            onClick={() => {
+              if (methodsQuery.isError) void methodsQuery.refetch();
+              if (proofQuery.isError) void proofQuery.refetch();
+            }}
+          >
+            Retry
+          </Button>
+        ) : undefined
+      }
+    >
       {ended ? (
         <a className={WIDE_PRIMARY} href={signIn ? '/' : '/signup'}>
           {signIn ? 'Sign in to an existing workspace' : 'Start again'}
         </a>
-      ) : !method ? (
+      ) : methodsQuery.isError || proofQuery.isError ? null : !method ? (
         <p role="status" aria-busy="true" className={NOTE}>
           Checking this browser’s sign-in…
         </p>

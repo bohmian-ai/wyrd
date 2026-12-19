@@ -1,14 +1,21 @@
 /**
  * Reusable Chromium timing and request recorder for SPA budget verification.
- * Captures every request's start/end timing, status, cancellation, retries,
- * and computed sequential browser waves before preload or navigation begins.
+ * Starts before preload, navigation, or input; tracks route-module imports and
+ * selected-session lookups separately from product HTTP requests; records every
+ * attempt, redirect, failure, cancellation, first-useful-render, last-request
+ * completion, and quiet settlement. Redacts sensitive query parameter values.
  */
-import type { Page, Request } from 'playwright';
+import type { Page, Request, Response } from 'playwright';
+
+export type RequestCategory = 'module' | 'session' | 'product' | 'other';
 
 export type RecordedRequest = {
   readonly id: number;
   readonly method: string;
   readonly path: string;
+  readonly category: RequestCategory;
+  readonly resourceType: string;
+  readonly redirectedFrom: boolean;
   readonly startMs: number;
   endMs: number | null;
   status: number | null;
@@ -22,14 +29,79 @@ export type RecordedWave = {
   readonly requests: readonly RecordedRequest[];
 };
 
+export type BudgetExpectation = {
+  readonly maxWaves?: number;
+  readonly maxRequests?: number;
+  readonly requiredPaths?: readonly string[];
+  readonly forbiddenSubstrings?: readonly string[];
+  /** Assert every listed path started before the earliest listed path finished (true parallel start). */
+  readonly parallelPaths?: readonly string[];
+};
+
+export type RecorderSummary = {
+  readonly firstUsefulRenderMs: number | null;
+  readonly lastCompletedMs: number | null;
+  readonly settledMs: number | null;
+  readonly moduleCount: number;
+  readonly sessionCount: number;
+  readonly productCount: number;
+  readonly redirectedCount: number;
+  readonly httpErrorCount: number;
+  readonly failedCount: number;
+  readonly cancelledCount: number;
+  readonly productWaves: readonly RecordedWave[];
+};
+
+const SENSITIVE_QUERY_PARAMS = new Set([
+  'code',
+  'proof',
+  'token',
+  'access_token',
+  'id_token',
+  'secret',
+  'credential',
+  'invitation',
+  'reset_code',
+  'state',
+  'nonce',
+  'password',
+]);
+
+/** Redact sensitive query parameter values while preserving safe routing/pagination keys. */
+export function sanitizePath(rawPath: string): string {
+  const queryIndex = rawPath.indexOf('?');
+  if (queryIndex === -1) return rawPath;
+  const pathname = rawPath.slice(0, queryIndex);
+  const params = new URLSearchParams(rawPath.slice(queryIndex + 1));
+  const safe = new URLSearchParams();
+  for (const [key, value] of params.entries()) {
+    safe.append(key, SENSITIVE_QUERY_PARAMS.has(key.toLowerCase()) ? '<redacted>' : value);
+  }
+  const encoded = safe.toString();
+  return encoded ? `${pathname}?${encoded}` : pathname;
+}
+
+/** Classify an origin-relative request path into module, selected-session, product, or other. */
+export function categorizeRequest(method: string, path: string, resourceType = ''): RequestCategory {
+  if (resourceType === 'script' || path.startsWith('/assets/')) return 'module';
+  if (method === 'GET' && /^\/auth\/browser\/session\?tenant=/.test(path)) return 'session';
+  if (path.startsWith('/auth/browser/') || path.startsWith('/v1/tenants/')) return 'product';
+  return 'other';
+}
+
 /** Records HTTP requests against a Playwright `Page` for budget and wave assertions. */
 export class SpaRequestRecorder {
   readonly #origin: string;
-  readonly #startedAt: number;
+  #startedAt: number;
+  #firstUsefulRenderMs: number | null = null;
+  #lastCompletedMs: number | null = null;
+  #settledMs: number | null = null;
+  #lastActivityAt: number;
   readonly #requests: RecordedRequest[] = [];
+  readonly #inFlight = new Set<Request>();
   readonly #byRequest = new Map<Request, RecordedRequest>();
   readonly #onRequest: (request: Request) => void;
-  readonly #onResponse: (response: { request(): Request; status(): number }) => void;
+  readonly #onResponse: (response: Response) => void;
   readonly #onFinished: (request: Request) => void;
   readonly #onFailed: (request: Request) => void;
   #nextId = 1;
@@ -37,21 +109,29 @@ export class SpaRequestRecorder {
   constructor(
     private readonly page: Page,
     origin: string,
-    private readonly filter: (method: string, path: string) => boolean = () => true,
+    private readonly filter: (method: string, path: string, category: RequestCategory) => boolean = () => true,
   ) {
     this.#origin = new URL(origin).origin;
     this.#startedAt = Date.now();
+    this.#lastActivityAt = this.#startedAt;
 
     this.#onRequest = (request) => {
       const url = new URL(request.url());
       if (url.origin !== this.#origin) return;
-      const path = `${url.pathname}${url.search}`;
-      if (!this.filter(request.method(), path)) return;
+      const sanitized = sanitizePath(`${url.pathname}${url.search}`);
+      const resourceType = request.resourceType();
+      const category = categorizeRequest(request.method(), sanitized, resourceType);
+      if (!this.filter(request.method(), sanitized, category)) return;
+      const now = Date.now();
+      this.#lastActivityAt = now;
       const entry: RecordedRequest = {
         id: this.#nextId++,
         method: request.method(),
-        path,
-        startMs: Date.now() - this.#startedAt,
+        path: sanitized,
+        category,
+        resourceType,
+        redirectedFrom: request.redirectedFrom() !== null,
+        startMs: now - this.#startedAt,
         endMs: null,
         status: null,
         failed: false,
@@ -59,25 +139,38 @@ export class SpaRequestRecorder {
       };
       this.#requests.push(entry);
       this.#byRequest.set(request, entry);
+      this.#inFlight.add(request);
     };
 
     this.#onResponse = (response) => {
       const entry = this.#byRequest.get(response.request());
       if (entry) entry.status = response.status();
+      this.#lastActivityAt = Date.now();
     };
 
     this.#onFinished = (request) => {
+      const now = Date.now();
       const entry = this.#byRequest.get(request);
-      if (entry) entry.endMs = Date.now() - this.#startedAt;
+      if (entry) {
+        entry.endMs = now - this.#startedAt;
+        this.#lastCompletedMs = Math.max(this.#lastCompletedMs ?? 0, entry.endMs);
+      }
+      this.#lastActivityAt = now;
+      this.#inFlight.delete(request);
     };
 
     this.#onFailed = (request) => {
+      const now = Date.now();
       const entry = this.#byRequest.get(request);
-      if (!entry) return;
-      entry.endMs = Date.now() - this.#startedAt;
-      entry.failed = true;
-      const text = request.failure()?.errorText ?? '';
-      if (/ABORTED/i.test(text)) entry.cancelled = true;
+      if (entry) {
+        entry.endMs = now - this.#startedAt;
+        entry.failed = true;
+        this.#lastCompletedMs = Math.max(this.#lastCompletedMs ?? 0, entry.endMs);
+        const text = request.failure()?.errorText ?? '';
+        if (/ABORTED/i.test(text)) entry.cancelled = true;
+      }
+      this.#lastActivityAt = now;
+      this.#inFlight.delete(request);
     };
 
     page.on('request', this.#onRequest);
@@ -86,10 +179,42 @@ export class SpaRequestRecorder {
     page.on('requestfailed', this.#onFailed);
   }
 
-  /** Clear recorded entries to begin a fresh measurement interval. */
+  /** Clear recorded entries and restart elapsed timing for a fresh interaction. */
   reset(): void {
+    const now = Date.now();
+    this.#startedAt = now;
+    this.#lastActivityAt = now;
+    this.#firstUsefulRenderMs = null;
+    this.#lastCompletedMs = null;
+    this.#settledMs = null;
     this.#requests.length = 0;
+    this.#inFlight.clear();
     this.#byRequest.clear();
+  }
+
+  /** Record the moment useful rendered content first appears. */
+  markFirstUsefulRender(): number {
+    if (this.#firstUsefulRenderMs === null) {
+      this.#firstUsefulRenderMs = Date.now() - this.#startedAt;
+    }
+    return this.#firstUsefulRenderMs;
+  }
+
+  /**
+   * Wait until all tracked requests are finished and no request event arrived
+   * for `quietMs` (default 300ms, exceeding the first 250ms retry backoff).
+   * Records `lastCompletedMs` separately from `settledMs`.
+   */
+  async waitForSettled(quietMs = 300, timeoutMs = 10_000): Promise<number> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (this.#inFlight.size === 0 && Date.now() - this.#lastActivityAt >= quietMs) {
+        this.#settledMs = Date.now() - this.#startedAt;
+        return this.#settledMs;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    throw new Error(`SpaRequestRecorder did not settle within ${timeoutMs}ms (${this.#inFlight.size} in flight)`);
   }
 
   /** Snapshot all recorded requests in start order. */
@@ -97,18 +222,42 @@ export class SpaRequestRecorder {
     return [...this.#requests];
   }
 
-  /** Count recorded requests matching `method` and `pathPrefix`. */
+  /** Return requests belonging to a specific category. */
+  byCategory(category: RequestCategory): readonly RecordedRequest[] {
+    return this.#requests.filter((entry) => entry.category === category);
+  }
+
+  /** Count recorded requests matching exact `method` and sanitized `path`. */
   count(method: string, path: string): number {
     return this.#requests.filter((entry) => entry.method === method && entry.path === path).length;
   }
 
-  /**
-   * Group recorded requests into sequential waves: requests whose start times
-   * overlap an active interval belong to the same wave; a request starting
-   * after every prior request has completed begins a new wave.
-   */
-  waves(gapToleranceMs = 0): RecordedWave[] {
-    return computeWaves(this.#requests, gapToleranceMs);
+  /** Group recorded requests (or a filtered category) into sequential waves. */
+  waves(gapToleranceMs = 0, category?: RequestCategory): RecordedWave[] {
+    const items = category ? this.byCategory(category) : this.#requests;
+    return computeWaves(items, gapToleranceMs);
+  }
+
+  /** Diagnostic timing and count summary (redacted; never carries credentials or bodies). */
+  summary(): RecorderSummary {
+    return {
+      firstUsefulRenderMs: this.#firstUsefulRenderMs,
+      lastCompletedMs: this.#lastCompletedMs,
+      settledMs: this.#settledMs,
+      moduleCount: this.byCategory('module').length,
+      sessionCount: this.byCategory('session').length,
+      productCount: this.byCategory('product').length,
+      redirectedCount: this.#requests.filter((entry) => entry.redirectedFrom).length,
+      httpErrorCount: this.#requests.filter((entry) => entry.status !== null && entry.status >= 400).length,
+      failedCount: this.#requests.filter((entry) => entry.failed).length,
+      cancelledCount: this.#requests.filter((entry) => entry.cancelled).length,
+      productWaves: this.waves(0, 'product'),
+    };
+  }
+
+  /** Assert product request count, wave count, required paths, parallel starts, and forbidden substrings. */
+  assertProductBudget(expectation: BudgetExpectation): void {
+    assertRequestBudget(this.byCategory('product'), expectation);
   }
 
   /** Stop listening to the page. */
@@ -135,4 +284,48 @@ export function computeWaves(requests: readonly RecordedRequest[], gapToleranceM
     }
   }
   return waves;
+}
+
+/**
+ * Validate a recorded request slice against an explicit request/wave budget
+ * and optional parallel-start overlap check (catching sequential pairs even
+ * when a long-running sibling bridges their wave interval).
+ */
+export function assertRequestBudget(requests: readonly RecordedRequest[], expectation: BudgetExpectation): void {
+  if (expectation.maxRequests !== undefined && requests.length > expectation.maxRequests) {
+    throw new Error(
+      `Expected at most ${expectation.maxRequests} requests, saw ${requests.length}: ${requests.map((r) => `${r.method} ${sanitizePath(r.path)}`).join(', ')}`,
+    );
+  }
+  const waves = computeWaves(requests, 0);
+  if (expectation.maxWaves !== undefined && waves.length > expectation.maxWaves) {
+    throw new Error(
+      `Expected at most ${expectation.maxWaves} sequential waves, saw ${waves.length}: ${waves.map((w, i) => `wave${i + 1}=[${w.requests.map((r) => sanitizePath(r.path)).join(', ')}]`).join(' -> ')}`,
+    );
+  }
+  for (const required of expectation.requiredPaths ?? []) {
+    if (!requests.some((r) => r.path === required)) {
+      throw new Error(`Missing required request path ${sanitizePath(required)}`);
+    }
+  }
+  for (const forbidden of expectation.forbiddenSubstrings ?? []) {
+    const hit = requests.find((r) => r.path.includes(forbidden));
+    if (hit) {
+      throw new Error(`Unexpected forbidden request matching "${forbidden}": ${hit.method} ${sanitizePath(hit.path)}`);
+    }
+  }
+  if (expectation.parallelPaths && expectation.parallelPaths.length > 1) {
+    const matched = expectation.parallelPaths.map((target) => {
+      const hit = requests.find((r) => r.path === target);
+      if (!hit) throw new Error(`Missing parallel request path ${sanitizePath(target)}`);
+      return hit;
+    });
+    const earliestEnd = Math.min(...matched.map((r) => r.endMs ?? Number.POSITIVE_INFINITY));
+    const latestStart = Math.max(...matched.map((r) => r.startMs));
+    if (latestStart >= earliestEnd) {
+      throw new Error(
+        `Expected parallel overlap, but request started at ${latestStart}ms after earliest sibling ended at ${earliestEnd}ms`,
+      );
+    }
+  }
 }

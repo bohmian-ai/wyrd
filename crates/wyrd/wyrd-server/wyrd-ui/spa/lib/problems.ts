@@ -57,7 +57,11 @@ export function parseProblem(status: number, raw: unknown): WyrdProblem {
 
 /** Classify an HTTP status and parsed problem body for RT-4 lifecycle handling. */
 export function classifyHttpError(status: number, problem: WyrdProblem): ErrorKind {
-  if (status === 401) return 'unauthenticated';
+  if (status === 401) {
+    // An incorrect current password is a correctable form refusal on a live session, not expiry.
+    if (problem.code === 'WYRD_AUTH_401_PASSWORD_INVALID') return 'client';
+    return 'unauthenticated';
+  }
   if (status === 400) {
     const reason =
       typeof problem.details === 'object' && problem.details !== null && 'reason' in problem.details

@@ -2,10 +2,12 @@
  * Authenticated workspace parent layout (`/t/$tenantKey`).
  * Validates the tenant slug, reconciles the selected browser session, handles
  * 401 expiry teardown, 400 ambiguous cookie refusal, 503 unavailable state,
- * cross-tab session notifications, and BFCache `pageshow` reconciliation.
+ * cross-tab session notifications (including confirmed provider logins and
+ * loss of a previously active session), BFCache `pageshow` reconciliation, and
+ * owns the single shared logout action used by both shell and Account.
  * Shares the profile query with Account so cold Account executes exactly 1 profile read.
  */
-import { createContext, use, useEffect, useState, useSyncExternalStore } from 'react';
+import { createContext, use, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Outlet, useLocation, useParams } from '@tanstack/react-router';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Entry } from '~/components/onboarding';
@@ -14,18 +16,28 @@ import { WorkspaceShell } from '../../components/WorkspaceShell';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { profileQueryOptions, selectedSessionQueryOptions } from '../../lib/queries';
 import {
+  consumePendingProviderLogin,
   isValidTenantKey,
-  sameOriginJson,
   type BrowserSessionView,
   type SessionController,
 } from '../../lib/session';
 
+type LogoutHandler = () => Promise<{ ok: true } | { ok: false; problem: ShownProblem }>;
+
 const TenantSessionContext = createContext<BrowserSessionView | null>(null);
+const TenantLogoutContext = createContext<LogoutHandler | null>(null);
 
 export function useTenantSession(): BrowserSessionView {
   const session = use(TenantSessionContext);
   if (!session) throw new Error('useTenantSession must be used inside TenantLayout');
   return session;
+}
+
+/** Shared authoritative logout handler owned by `TenantLayout` and `SessionController`. */
+export function useTenantLogout(): LogoutHandler {
+  const logout = use(TenantLogoutContext);
+  if (!logout) throw new Error('useTenantLogout must be used inside TenantLayout');
+  return logout;
 }
 
 export default function TenantLayout({ controller }: { controller: SessionController }) {
@@ -49,7 +61,17 @@ export default function TenantLayout({ controller }: { controller: SessionContro
     () => controller.recent,
   );
   const [reconciling, setReconciling] = useState(false);
+  const [reconcileProblem, setReconcileProblem] = useState<ShownProblem | null>(null);
   const [logoutProblem, setLogoutProblem] = useState<ShownProblem | null>(null);
+  const hadActiveSessionRef = useRef(false);
+  const activeRef = useRef(true);
+
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+    };
+  }, []);
 
   const sessionQuery = useQuery({
     ...selectedSessionQueryOptions(tenantKey),
@@ -64,13 +86,76 @@ export default function TenantLayout({ controller }: { controller: SessionContro
 
   const session = sessionQuery.data ?? null;
 
-  // Bind active identity once session resolves; resets cache & Recent if viewer or tenant changed.
+  const redirectToLogin = useCallback(
+    (broadcastExpired: boolean) => {
+      // Guard against duplicate expiry redirects/broadcasts when multiple queries fail together.
+      if (!activeRef.current) return;
+      activeRef.current = false;
+      const next = `${pathname}${searchStr}`;
+      controller.resetForIdentityChange({
+        tenant: tenantKey,
+        event: 'expired',
+        broadcast: broadcastExpired,
+      });
+      window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login?next=${encodeURIComponent(next)}`);
+    },
+    [controller, pathname, searchStr, tenantKey],
+  );
+
+  // Unified reconciliation path for cross-tab reset, persisted pageshow restore,
+  // and manual Retry after transient unavailability (works at version === 0 and for same viewer).
+  const reconcileSession = useCallback(
+    async (options: { broadcastOnExpiry: boolean }) => {
+      if (!validTenant) return;
+      setReconciling(true);
+      setReconcileProblem(null);
+      try {
+        const queryDefaults = controller.queryClient.getDefaultOptions().queries;
+        const nextSession = await controller.queryClient.fetchQuery({
+          ...selectedSessionQueryOptions(tenantKey),
+          staleTime: 0,
+          retry: queryDefaults?.retry,
+          retryDelay: queryDefaults?.retryDelay,
+        });
+        if (!activeRef.current) return;
+        if (!nextSession) {
+          redirectToLogin(options.broadcastOnExpiry && hadActiveSessionRef.current);
+          return;
+        }
+        hadActiveSessionRef.current = true;
+        controller.bindIdentity(nextSession.tenant, nextSession.principal_id);
+        controller.revealAfterReconcile();
+      } catch (cause) {
+        if (!activeRef.current) return;
+        if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
+          redirectToLogin(options.broadcastOnExpiry && hadActiveSessionRef.current);
+          return;
+        }
+        // Keep private content hidden while offering manual retry.
+        controller.hideUntilReconciled();
+        setReconcileProblem(cause instanceof SpaHttpError ? cause.problem : { status: 503, title: 'Workspace unavailable', remediation: 'Please try again later.' });
+      } finally {
+        if (activeRef.current) setReconciling(false);
+      }
+    },
+    [controller, redirectToLogin, tenantKey, validTenant],
+  );
+
+  // Bind active identity once session resolves; consume any pending provider-login
+  // marker ONLY on the confirmed fixed-return tenant Home route (`/t/{tenant}`).
   useEffect(() => {
     if (!session) return;
+    hadActiveSessionRef.current = true;
     controller.bindIdentity(session.tenant, session.principal_id);
-  }, [controller, session?.tenant, session?.principal_id]);
+    const tenantRoot = `/t/${encodeURIComponent(session.tenant)}`;
+    const isFixedReturn = pathname === tenantRoot || pathname === `${tenantRoot}/`;
+    if (consumePendingProviderLogin(session.tenant, { isFixedReturn })) {
+      controller.broadcast(session.tenant, 'login');
+    }
+  }, [controller, pathname, session?.tenant, session?.principal_id]);
 
-  // Confirmed 401 expiry: hide, cancel, clear/discard QueryClient + Recent, redirect to login with return URL.
+  // Confirmed 401 expiry: hide, cancel, clear/discard QueryClient + Recent, redirect to login.
+  // Broadcasts only when a previously active session is lost (never on anonymous entry).
   const isUnauthenticated =
     validTenant &&
     ((sessionQuery.error instanceof SpaHttpError && sessionQuery.error.kind === 'unauthenticated') ||
@@ -78,71 +163,26 @@ export default function TenantLayout({ controller }: { controller: SessionContro
 
   useEffect(() => {
     if (!isUnauthenticated) return;
-    const next = `${pathname}${searchStr}`;
-    controller.resetForIdentityChange({ tenant: tenantKey, event: 'expired', broadcast: false });
-    const loginUrl = `/t/${encodeURIComponent(tenantKey)}/login?next=${encodeURIComponent(next)}`;
-    window.location.replace(loginUrl);
-  }, [controller, isUnauthenticated, pathname, searchStr, tenantKey]);
+    redirectToLogin(hadActiveSessionRef.current);
+  }, [isUnauthenticated, redirectToLogin]);
 
   // Re-reconcile session after cross-tab reset notification.
   useEffect(() => {
     if (!validTenant || version === 0 || !hidden) return;
-    let active = true;
-    setReconciling(true);
-    void queryClient
-      .fetchQuery(selectedSessionQueryOptions(tenantKey))
-      .then((nextSession) => {
-        if (!active) return;
-        if (!nextSession) {
-          const next = `${pathname}${searchStr}`;
-          window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login?next=${encodeURIComponent(next)}`);
-          return;
-        }
-        controller.bindIdentity(nextSession.tenant, nextSession.principal_id);
-        controller.revealAfterReconcile();
-      })
-      .catch((cause) => {
-        if (!active) return;
-        if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
-          const next = `${pathname}${searchStr}`;
-          window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login?next=${encodeURIComponent(next)}`);
-        }
-      })
-      .finally(() => {
-        if (active) setReconciling(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [controller, hidden, pathname, queryClient, searchStr, tenantKey, version]);
+    void reconcileSession({ broadcastOnExpiry: false });
+  }, [hidden, reconcileSession, tenantKey, validTenant, version]);
 
-  // BFCache / history restoration: hide protected content until the selected session reconciles.
+  // BFCache / history restoration: hide protected content until selected session reconciles.
   useEffect(() => {
     if (!validTenant) return;
     function onPageShow(event: PageTransitionEvent) {
       if (!event.persisted) return;
       controller.hideUntilReconciled();
-      setReconciling(true);
-      void controller.queryClient
-        .fetchQuery(selectedSessionQueryOptions(tenantKey))
-        .then((nextSession) => {
-          if (!nextSession) {
-            const next = `${pathname}${searchStr}`;
-            controller.resetForIdentityChange({ tenant: tenantKey, event: 'expired', broadcast: false });
-            window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login?next=${encodeURIComponent(next)}`);
-            return;
-          }
-          controller.bindIdentity(nextSession.tenant, nextSession.principal_id);
-          controller.revealAfterReconcile();
-        })
-        .catch(() => {
-          // Stay hidden if reconciliation fails.
-        })
-        .finally(() => setReconciling(false));
+      void reconcileSession({ broadcastOnExpiry: hadActiveSessionRef.current });
     }
     window.addEventListener('pageshow', onPageShow);
     return () => window.removeEventListener('pageshow', onPageShow);
-  }, [controller, pathname, searchStr, tenantKey, validTenant]);
+  }, [controller, reconcileSession, validTenant]);
 
   // Shared profile query: identical queryOptions key as AccountPage so cold Account makes exactly 1 request.
   const profileQuery = useQuery({
@@ -154,34 +194,29 @@ export default function TenantLayout({ controller }: { controller: SessionContro
   useEffect(() => {
     if (!session || !(profileQuery.error instanceof SpaHttpError)) return;
     if (profileQuery.error.kind === 'unauthenticated') {
-      const next = `${pathname}${searchStr}`;
-      controller.resetForIdentityChange({ tenant: tenantKey, event: 'expired', broadcast: true });
-      window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login?next=${encodeURIComponent(next)}`);
+      redirectToLogin(true);
     } else if (profileQuery.error.kind === 'refused') {
       controller.evictQuery(profileQueryOptions(tenantKey, session.principal_id).queryKey);
     }
-  }, [controller, pathname, profileQuery.error, searchStr, session, tenantKey]);
+  }, [controller, profileQuery.error, queryClient, redirectToLogin, session, tenantKey]);
 
-  async function handleSignOut() {
+  const handleLogout: LogoutHandler = useCallback(async () => {
     setLogoutProblem(null);
-    try {
-      await sameOriginJson<void>('/auth/browser/logout', {
-        method: 'POST',
-        body: { tenant: tenantKey },
-      });
-    } catch (cause) {
-      if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
-        setLogoutProblem(
-          cause instanceof SpaHttpError
-            ? cause.problem
-            : { status: 503, title: 'Unable to sign out', remediation: 'Try again later.' },
-        );
-        return;
-      }
+    const result = await controller.logout(tenantKey);
+    if (!result.ok) {
+      return result;
     }
-    controller.resetForIdentityChange({ tenant: tenantKey, event: 'logout', broadcast: true });
     window.location.replace(`/t/${encodeURIComponent(tenantKey)}/login`);
-  }
+    return result;
+  }, [controller, tenantKey]);
+
+  const handleShellSignOut = useCallback(() => {
+    void handleLogout().then((result) => {
+      if (!result.ok && activeRef.current) {
+        setLogoutProblem(result.problem);
+      }
+    });
+  }, [handleLogout]);
 
   if (!validTenant) {
     return (
@@ -190,6 +225,9 @@ export default function TenantLayout({ controller }: { controller: SessionContro
       </Entry>
     );
   }
+
+  const activeUnavailableProblem =
+    reconcileProblem ?? (sessionQuery.error instanceof SpaHttpError && sessionQuery.error.kind === 'unavailable' ? sessionQuery.error.problem : null);
 
   if (sessionQuery.error instanceof SpaHttpError) {
     if (sessionQuery.error.kind === 'unauthenticated') {
@@ -211,16 +249,17 @@ export default function TenantLayout({ controller }: { controller: SessionContro
         </Entry>
       );
     }
-    if (sessionQuery.error.kind === 'unavailable') {
-      return (
-        <Entry heading="Workspace unavailable" eyebrow={`tenant · ${tenantKey}`}>
-          <ProblemNotice problem={sessionQuery.error.problem} />
-          <Button type="button" variant="primary" size="md" className="w-full" onClick={() => void sessionQuery.refetch()}>
-            Retry
-          </Button>
-        </Entry>
-      );
-    }
+  }
+
+  if (activeUnavailableProblem && !reconciling) {
+    return (
+      <Entry heading="Workspace unavailable" eyebrow={`tenant · ${tenantKey}`}>
+        <ProblemNotice problem={activeUnavailableProblem} />
+        <Button type="button" variant="primary" size="md" className="w-full" onClick={() => void reconcileSession({ broadcastOnExpiry: hadActiveSessionRef.current })}>
+          Retry
+        </Button>
+      </Entry>
+    );
   }
 
   if (isUnauthenticated) {
@@ -243,21 +282,23 @@ export default function TenantLayout({ controller }: { controller: SessionContro
 
   return (
     <TenantSessionContext value={session}>
-      <WorkspaceShell
-        tenantKey={session.tenant}
-        tenantName={session.tenant_name}
-        viewerName={viewerName}
-        viewerDetail={viewerDetail}
-        recent={recent}
-        onSignOut={() => void handleSignOut()}
-      >
-        {logoutProblem && (
-          <div className="px-6 pt-4">
-            <ProblemNotice problem={logoutProblem} />
-          </div>
-        )}
-        <Outlet />
-      </WorkspaceShell>
+      <TenantLogoutContext value={handleLogout}>
+        <WorkspaceShell
+          tenantKey={session.tenant}
+          tenantName={session.tenant_name}
+          viewerName={viewerName}
+          viewerDetail={viewerDetail}
+          recent={recent}
+          onSignOut={handleShellSignOut}
+        >
+          {logoutProblem && (
+            <div className="px-6 pt-4">
+              <ProblemNotice problem={logoutProblem} />
+            </div>
+          )}
+          <Outlet />
+        </WorkspaceShell>
+      </TenantLogoutContext>
     </TenantSessionContext>
   );
 }

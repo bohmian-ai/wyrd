@@ -1,20 +1,39 @@
 /** Verify a workspace discovery proof (`/workspaces/verify`). */
-import { useState } from 'react';
-import { loadMoreWorkspaces, verifyWorkspaceDiscovery, type DiscoveryPage, type DiscoveryWorkspace } from '$lib/onboarding';
+import { useEffect, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { verifyWorkspaceDiscovery, type DiscoveryPage, type DiscoveryWorkspace } from '$lib/onboarding';
 import { EntryLink, Links, NOTE, Proof } from '~/components/onboarding';
 import { Button } from '~/components/ui/core';
-import type { ShownProblem } from '../../lib/problems';
+import { SpaHttpError, type ShownProblem } from '../../lib/problems';
+import { discoveryPageQueryOptions } from '../../lib/queries';
 
 export default function WorkspacesVerifyPage() {
   const [shown, setShown] = useState<DiscoveryWorkspace[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [issue, setIssue] = useState<ShownProblem | null>(null);
+  const [requestedCursor, setRequestedCursor] = useState<string | null>(null);
+  const [takenCursors, setTakenCursors] = useState<Set<string>>(() => new Set());
 
-  function take(page: DiscoveryPage) {
-    setShown((before) => [...before, ...page.workspaces]);
+  const moreQuery = useQuery({
+    ...discoveryPageQueryOptions(requestedCursor ?? ''),
+    enabled: requestedCursor !== null,
+  });
+
+  function take(page: DiscoveryPage, completedCursor?: string) {
+    setShown((before) => {
+      const seen = new Set(before.map((item) => item.tenant));
+      return [...before, ...page.workspaces.filter((item) => !seen.has(item.tenant))];
+    });
     setCursor(page.nextCursor);
+    if (completedCursor) {
+      setTakenCursors((prev) => new Set(prev).add(completedCursor));
+    }
   }
+
+  useEffect(() => {
+    if (!requestedCursor || !moreQuery.isSuccess || takenCursors.has(requestedCursor)) return;
+    take(moreQuery.data, requestedCursor);
+    setRequestedCursor(null);
+  }, [moreQuery.data, moreQuery.isSuccess, requestedCursor, takenCursors]);
 
   async function verify(proof: string) {
     const result = await verifyWorkspaceDiscovery(proof);
@@ -23,13 +42,9 @@ export default function WorkspacesVerifyPage() {
     return null;
   }
 
-  async function more() {
-    setLoading(true);
-    const result = await loadMoreWorkspaces(cursor ?? '');
-    setLoading(false);
-    if ('problem' in result) setIssue(result.problem);
-    else take(result);
-  }
+  const issue: ShownProblem | null = moreQuery.error instanceof SpaHttpError ? moreQuery.error.problem : null;
+  const transientIssue = Boolean(issue && (issue.status ?? 0) >= 500);
+  const loading = moreQuery.isFetching;
 
   return (
     <Proof heading="Find your workspaces" doneHeading="Your workspaces" verify={verify} restart={['/workspaces', 'Request a new link']} problem={issue}>
@@ -50,8 +65,20 @@ export default function WorkspacesVerifyPage() {
             ))}
           </ul>
           {cursor && !issue && (
-            <Button type="button" size="md" className="w-full" onClick={more} disabled={loading} aria-busy={loading || undefined}>
+            <Button
+              type="button"
+              size="md"
+              className="w-full"
+              onClick={() => setRequestedCursor(cursor)}
+              disabled={loading}
+              aria-busy={loading || undefined}
+            >
               {loading ? 'Loading…' : 'More workspaces'}
+            </Button>
+          )}
+          {transientIssue && requestedCursor && (
+            <Button type="button" size="md" className="w-full" onClick={() => void moreQuery.refetch()} disabled={loading}>
+              Retry
             </Button>
           )}
         </>

@@ -27,9 +27,13 @@ use std::time::SystemTime;
 pub struct SpaBuildConfig {
     /// Directory containing the built Vite SPA (`index.html`, `assets/*`).
     pub dist_dir: PathBuf,
-    /// Source files or directories whose modification times must not exceed
-    /// `dist_dir/index.html`.
+    /// Source files or directories that must exist and whose modification times
+    /// must not exceed `dist_dir/index.html`.
     pub source_paths: Vec<PathBuf>,
+    /// Optional generated `problems.json` path paired with its canonical
+    /// `wyrd-spec/schemas/ui_problem_examples.json` source so identical
+    /// rewrites from legacy package builds do not falsely trigger staleness.
+    pub generated_problems: Option<(PathBuf, PathBuf)>,
     /// Output Rust source file path (normally `$OUT_DIR/spa_assets.rs`).
     pub out_file: PathBuf,
     /// Fail when `dist_dir/index.html` is absent (`WYRD_REQUIRE_SPA=1`).
@@ -97,7 +101,11 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
     watch_paths.extend(dist_files.iter().cloned());
 
     if !config.skip_freshness_check {
-        verify_freshness(&index_path, &config.source_paths)?;
+        verify_freshness(
+            &index_path,
+            &config.source_paths,
+            config.generated_problems.as_ref(),
+        )?;
     }
 
     let index_bytes = fs::read(&index_path)
@@ -169,20 +177,76 @@ pub fn generate_spa_assets(config: &SpaBuildConfig) -> Result<SpaBuildSummary, S
     })
 }
 
-/// Fail if any file or directory inside `source_paths` is strictly newer than
-/// `index_path`.
+/// Fail if any required source input is missing, if any tracked file or
+/// directory is strictly newer than `index_path`, or if the generated
+/// `problems.json` diverges from its canonical `wyrd-spec` source.
 ///
 /// Checking directory timestamps alongside file timestamps ensures deleting a
 /// source file inside a watched directory also invalidates the cached bundle.
+/// Legacy `pnpm package` rewrites `packages/ui/src/lib/catalog.json` (unused
+/// by the SPA) and `packages/ui/src/lib/problems.json` verbatim; matching bytes
+/// against `ui_problem_examples.json` prevents false staleness after an
+/// unchanged rewrite while still rejecting any real edit or drift.
 ///
 /// # Errors
-/// Returns a diagnostic naming the stale source path and rebuild command, or
-/// when filesystem metadata cannot be read.
-fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), String> {
+/// Returns a diagnostic naming the missing or stale source path and rebuild
+/// command, or when filesystem metadata/contents cannot be read.
+fn verify_freshness(
+    index_path: &Path,
+    source_paths: &[PathBuf],
+    generated_problems: Option<&(PathBuf, PathBuf)>,
+) -> Result<(), String> {
     let index_mtime = file_mtime(index_path)?;
+    let dist_label = index_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .display();
+
+    let problems_pair = generated_problems.map(|(generated, canonical)| {
+        (
+            canonical_or_pathbuf(generated),
+            canonical_or_pathbuf(canonical),
+        )
+    });
+    if let Some((generated, canonical)) = &problems_pair {
+        if !generated.is_file() {
+            return Err(format!(
+                "missing required SPA source input {}; run `{REBUILD_COMMAND}`",
+                generated.display()
+            ));
+        }
+        if !canonical.is_file() {
+            return Err(format!(
+                "missing required canonical problem catalog {}; run `{REBUILD_COMMAND}`",
+                canonical.display()
+            ));
+        }
+        let gen_bytes = fs::read(generated)
+            .map_err(|err| format!("failed to read {}: {err}", generated.display()))?;
+        let canon_bytes = fs::read(canonical)
+            .map_err(|err| format!("failed to read {}: {err}", canonical.display()))?;
+        if gen_bytes != canon_bytes {
+            return Err(format!(
+                "stale local SPA build in {dist_label} ({} differs from {}); run `{REBUILD_COMMAND}`",
+                generated.display(),
+                canonical.display()
+            ));
+        }
+        if file_mtime(canonical)? > index_mtime {
+            return Err(format!(
+                "stale local SPA build in {dist_label} ({} is newer than {}); run `{REBUILD_COMMAND}`",
+                canonical.display(),
+                index_path.display()
+            ));
+        }
+    }
+
     for source in source_paths {
         if !source.exists() {
-            continue;
+            return Err(format!(
+                "missing required SPA source input {}; run `{REBUILD_COMMAND}`",
+                source.display()
+            ));
         }
         let mut entries = vec![source.clone()];
         if source.is_dir() {
@@ -193,14 +257,13 @@ fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), S
             entries.extend(files);
         }
         for path in entries {
+            if is_ignored_freshness_file(&path, problems_pair.as_ref().map(|(g, _)| g.as_path())) {
+                continue;
+            }
             let source_mtime = file_mtime(&path)?;
             if source_mtime > index_mtime {
                 return Err(format!(
-                    "stale local SPA build in {} ({} is newer than {}); run `{REBUILD_COMMAND}`",
-                    index_path
-                        .parent()
-                        .unwrap_or_else(|| Path::new("."))
-                        .display(),
+                    "stale local SPA build in {dist_label} ({} is newer than {}); run `{REBUILD_COMMAND}`",
                     path.display(),
                     index_path.display()
                 ));
@@ -208,6 +271,31 @@ fn verify_freshness(index_path: &Path, source_paths: &[PathBuf]) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// Return whether a file under a watched source directory should be skipped
+/// during mtime freshness checks.
+///
+/// Skips legacy-only `packages/ui/src/lib/catalog.json` (unused by the SPA) and
+/// the byte-verified `problems.json` file checked against its canonical
+/// `wyrd-spec` source. All other files scanned by Tailwind `@source` are
+/// checked, including test files.
+fn is_ignored_freshness_file(path: &Path, verified_problems: Option<&Path>) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(problems_path) = verified_problems
+        && canonical_or_pathbuf(path) == problems_path
+    {
+        return true;
+    }
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    normalized.ends_with("/packages/ui/src/lib/catalog.json")
+}
+
+/// Canonicalize `path` when possible, falling back to `path` itself.
+fn canonical_or_pathbuf(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Verify that `index_html` references at least one `/assets/*.js` script and
@@ -452,57 +540,36 @@ fn main() {
     let dist_dir = std::env::var_os("WYRD_SPA_DIST_DIR")
         .filter(|value| !value.is_empty())
         .map_or_else(|| ui_dir.join("dist-spa"), PathBuf::from);
+    let generated_problems = ui_dir
+        .join("packages")
+        .join("ui")
+        .join("src")
+        .join("lib")
+        .join("problems.json");
+    let canonical_problems = manifest_dir
+        .join("..")
+        .join("..")
+        .join("wyrd-spec")
+        .join("schemas")
+        .join("ui_problem_examples.json");
     let source_paths = vec![
         ui_dir.join("spa"),
         ui_dir.join("vite.spa.config.ts"),
         ui_dir.join("tsconfig.spa.json"),
         ui_dir.join("package.json"),
+        ui_dir.join("pnpm-lock.yaml"),
         ui_dir.join("brand"),
         ui_dir.join("app").join("app.css"),
-        ui_dir.join("app").join("lib").join("browser-contracts.ts"),
-        ui_dir.join("app").join("lib").join("problems.ts"),
-        ui_dir.join("app").join("lib").join("tenant-navigation.ts"),
-        ui_dir.join("app").join("lib").join("onboarding.ts"),
-        ui_dir.join("app").join("lib").join("account.ts"),
-        ui_dir.join("app").join("lib").join("theme.ts"),
-        ui_dir
-            .join("app")
-            .join("components")
-            .join("ui")
-            .join("core.tsx"),
-        ui_dir
-            .join("app")
-            .join("components")
-            .join("settings")
-            .join("controls.tsx"),
-        ui_dir
-            .join("app")
-            .join("components")
-            .join("settings")
-            .join("RecoveryEmail.tsx"),
-        ui_dir.join("app").join("components").join("onboarding.tsx"),
-        ui_dir
-            .join("packages")
-            .join("ui")
-            .join("src")
-            .join("lib")
-            .join("tenant.ts"),
-        ui_dir
-            .join("packages")
-            .join("ui")
-            .join("src")
-            .join("lib")
-            .join("contract.ts"),
-        manifest_dir
-            .join("..")
-            .join("..")
-            .join("wyrd-spec")
-            .join("schemas")
-            .join("ui_problem_examples.json"),
+        ui_dir.join("app").join("components"),
+        ui_dir.join("app").join("lib"),
+        ui_dir.join("packages").join("ui").join("src"),
+        generated_problems.clone(),
+        canonical_problems.clone(),
     ];
     let config = SpaBuildConfig {
         dist_dir,
         source_paths,
+        generated_problems: Some((generated_problems, canonical_problems)),
         out_file: out_dir.join("spa_assets.rs"),
         require_spa: env_flag("WYRD_REQUIRE_SPA"),
         skip_freshness_check: env_flag("WYRD_SKIP_SPA_FRESHNESS_CHECK"),

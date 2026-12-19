@@ -33,10 +33,24 @@ export default function WorkspacesPage() {
   }
 
   return (
-    <Entry heading={sent ? 'Check your email' : 'Find your workspaces'} issue={shownIssue}>
-      {sent ? (
+    <Entry
+      heading={sent ? 'Check your email' : 'Find your workspaces'}
+      issue={shownIssue}
+      recovery={
+        methodsQuery.isError ? (
+          <Button type="button" size="md" className="w-full" onClick={() => void methodsQuery.refetch()}>
+            Retry
+          </Button>
+        ) : undefined
+      }
+    >
+      {methodsQuery.isPending ? (
+        <p role="status" aria-busy="true" className={NOTE}>
+          Checking whether email discovery is available…
+        </p>
+      ) : methodsQuery.isError ? null : sent ? (
         <CheckEmail address={email.trim()} onVerify={(code) => openProof('/workspaces/verify', code)} again="/workspaces" />
-      ) : shownIssue === PROBLEMS.discoveryOff ? (
+      ) : shownIssue === PROBLEMS.discoveryOff || !methodsQuery.data.email_discovery ? (
         <a className={WIDE_PRIMARY} href="/">
           Enter a workspace URL
         </a>

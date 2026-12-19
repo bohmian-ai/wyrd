@@ -524,6 +524,7 @@ mod tests {
         let allowed = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
+            generated_problems: None,
             out_file: out.clone(),
             require_spa: false,
             skip_freshness_check: false,
@@ -540,6 +541,7 @@ mod tests {
         let required_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
+            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -559,6 +561,7 @@ mod tests {
         let stale_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
+            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -585,6 +588,7 @@ mod tests {
         let first = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
+            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -607,6 +611,7 @@ mod tests {
         let second = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
+            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -617,11 +622,95 @@ mod tests {
         assert!(second_rs.contains("/assets/app-333.js"));
         assert_ne!(first_rs, second_rs);
 
+        // Identical rewrite of generated problems.json (legacy pnpm package) passes,
+        // while content drift or lockfile edits fail freshness.
+        let canonical_problems = temp.path().join("ui_problem_examples.json");
+        let generated_problems = temp.path().join("problems.json");
+        let lockfile = temp.path().join("pnpm-lock.yaml");
+        write_with_mtime(&canonical_problems, b"{\"ok\":true}", 60);
+        write_with_mtime(&generated_problems, b"{\"ok\":true}", 0);
+        write_with_mtime(&lockfile, b"lockfileVersion: '9.0'\n", 60);
+        write_with_mtime(
+            &dist.join("index.html"),
+            b"<script src=\"/assets/app-333.js\"></script>",
+            5,
+        );
+        let same_problems = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
+            dist_dir: dist.clone(),
+            source_paths: vec![
+                src.clone(),
+                generated_problems.clone(),
+                canonical_problems.clone(),
+                lockfile.clone(),
+            ],
+            generated_problems: Some((generated_problems.clone(), canonical_problems.clone())),
+            out_file: out.clone(),
+            require_spa: true,
+            skip_freshness_check: false,
+        })
+        .expect("identical problems.json rewrite must not trigger false staleness");
+        assert!(same_problems.embedded);
+
+        write_with_mtime(&generated_problems, b"{\"ok\":false}", 60);
+        let drifted_problems = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
+            dist_dir: dist.clone(),
+            source_paths: vec![
+                src.clone(),
+                generated_problems.clone(),
+                canonical_problems.clone(),
+                lockfile.clone(),
+            ],
+            generated_problems: Some((generated_problems.clone(), canonical_problems.clone())),
+            out_file: out.clone(),
+            require_spa: true,
+            skip_freshness_check: false,
+        })
+        .expect_err("drifted problems.json must fail freshness");
+        assert!(
+            drifted_problems.contains("differs from"),
+            "{drifted_problems}"
+        );
+
+        write_with_mtime(&generated_problems, b"{\"ok\":true}", 60);
+        write_with_mtime(&lockfile, b"lockfileVersion: '9.1'\n", 0);
+        let stale_lock = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
+            dist_dir: dist.clone(),
+            source_paths: vec![
+                src.clone(),
+                generated_problems.clone(),
+                canonical_problems.clone(),
+                lockfile.clone(),
+            ],
+            generated_problems: Some((generated_problems.clone(), canonical_problems.clone())),
+            out_file: out.clone(),
+            require_spa: true,
+            skip_freshness_check: false,
+        })
+        .expect_err("newer lockfile must fail freshness");
+        assert!(stale_lock.contains("pnpm-lock.yaml"), "{stale_lock}");
+
+        // Deleting an individually tracked required source path must fail loudly.
+        fs::remove_file(&lockfile).expect("delete lockfile");
+        let missing_input = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
+            dist_dir: dist.clone(),
+            source_paths: vec![src.clone(), lockfile],
+            generated_problems: None,
+            out_file: out.clone(),
+            require_spa: true,
+            skip_freshness_check: false,
+        })
+        .expect_err("deleted required input must fail");
+        assert!(
+            missing_input.contains("missing required SPA source input"),
+            "{missing_input}"
+        );
+
         // Missing chunk referenced by index.html must fail even when index.html is fresh.
         fs::remove_file(dist.join("assets/app-333.js")).expect("remove referenced asset");
         let missing_chunk_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
+            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -641,6 +730,7 @@ mod tests {
         let missing_script_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist.clone(),
             source_paths: vec![src.clone()],
+            generated_problems: None,
             out_file: out.clone(),
             require_spa: true,
             skip_freshness_check: false,
@@ -672,6 +762,7 @@ mod tests {
         let dir_stale_err = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
             dist_dir: dist,
             source_paths: vec![src],
+            generated_problems: None,
             out_file: out,
             require_spa: true,
             skip_freshness_check: false,
@@ -683,87 +774,133 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "runs real Vite bundler against wyrd-ui/spa; execute with --run-ignored=all"]
-    fn real_vite_rebuild_produces_new_hash_bytes_and_etag() {
-        let ui_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("wyrd-ui");
-        let temp = tempfile::tempdir().expect("tempdir");
-        let config_path = temp.path().join("vite.rebuild.config.mts");
-        let base_config = ui_dir.join("vite.spa.config.ts");
-        let config_src = format!(
-            concat!(
-                "import base from {:?};\n",
-                "const tag = process.env.WYRD_TEST_REBUILD_TAG ?? 'v1';\n",
-                "const outDir = process.env.WYRD_TEST_REBUILD_OUT;\n",
-                "export default {{\n",
-                "  ...base,\n",
-                "  plugins: [\n",
-                "    ...(base.plugins ?? []),\n",
-                "    {{\n",
-                "      name: 'wyrd-test-rebuild-tag',\n",
-                "      transform(code, id) {{\n",
-                "        if (id.endsWith('/spa/main.tsx')) {{\n",
-                "          return {{ code: `${{code}}\\nglobalThis.__WYRD_REBUILD_TAG__ = ${{JSON.stringify(tag)}};`, map: null }};\n",
-                "        }}\n",
-                "        return null;\n",
-                "      }},\n",
-                "    }},\n",
-                "  ],\n",
-                "  build: {{ ...(base.build ?? {{}}), outDir, emptyOutDir: true }},\n",
-                "}};\n",
-            ),
-            base_config.to_string_lossy(),
-        );
-        fs::write(&config_path, config_src).expect("write temp vite config");
-
-        let run_build = |tag: &str| {
-            let out_dir = temp.path().join(tag);
-            let rs_out = temp.path().join(format!("{tag}.rs"));
-            let status = std::process::Command::new("pnpm")
-                .current_dir(&ui_dir)
-                .args(["exec", "vite", "build", "--config"])
-                .arg(&config_path)
-                .env("WYRD_TEST_REBUILD_TAG", tag)
-                .env("WYRD_TEST_REBUILD_OUT", &out_dir)
-                .status()
-                .expect("run vite build");
-            assert!(status.success(), "vite build failed for {tag}: {status}");
-            let summary = spa_build::generate_spa_assets(&spa_build::SpaBuildConfig {
-                dist_dir: out_dir.clone(),
-                source_paths: Vec::new(),
-                out_file: rs_out.clone(),
-                require_spa: true,
-                skip_freshness_check: true,
-            })
-            .expect("generate spa assets");
-            let index_html = fs::read_to_string(out_dir.join("index.html")).expect("read index");
-            let entry_js = summary
-                .asset_paths
-                .iter()
-                .find(|path| {
-                    path.starts_with("/assets/index-")
-                        && std::path::Path::new(path)
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
-                })
-                .cloned()
-                .expect("entry js chunk");
-            let js_bytes = fs::read(out_dir.join(entry_js.trim_start_matches('/')))
-                .expect("read entry js bytes");
-            let generated = fs::read_to_string(rs_out).expect("read generated rs");
-            assert!(index_html.contains(&entry_js), "{index_html}");
-            (entry_js, js_bytes, generated)
+    #[tokio::test]
+    async fn embedded_spa_serves_expected_dist_bytes_and_etag() {
+        let Some(expected_dir) = std::env::var_os("WYRD_EXPECT_SPA_DIST_DIR")
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+        else {
+            let response = SpaAssets::embedded()
+                .router()
+                .oneshot(Request::get("/").body(Body::empty()).expect("request"))
+                .await
+                .expect("response");
+            let expected = if SPA_EMBEDDED {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            assert_eq!(response.status(), expected);
+            return;
         };
 
-        let (entry_v1, bytes_v1, rs_v1) = run_build("rebuild-v1");
-        let (entry_v2, bytes_v2, rs_v2) = run_build("rebuild-v2");
-        assert_ne!(entry_v1, entry_v2, "rebuild must produce a new hashed URL");
-        assert_ne!(bytes_v1, bytes_v2, "rebuild must produce different bytes");
-        assert_ne!(
-            rs_v1, rs_v2,
-            "rebuild must emit a new generated module/ETag"
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, SpaAssets::embedded().router()).await;
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        let index_resp = client.get(format!("{base}/")).send().await.expect("GET /");
+        assert_eq!(index_resp.status(), StatusCode::OK);
+        assert_eq!(index_resp.headers()["cache-control"], "no-cache");
+        assert_eq!(
+            index_resp.headers()["content-type"],
+            "text/html; charset=utf-8"
         );
-        assert!(String::from_utf8_lossy(&bytes_v1).contains("rebuild-v1"));
-        assert!(String::from_utf8_lossy(&bytes_v2).contains("rebuild-v2"));
+        let index_etag = index_resp.headers()["etag"]
+            .to_str()
+            .expect("index etag")
+            .to_owned();
+        let index_bytes = index_resp.bytes().await.expect("index bytes");
+        assert_eq!(
+            index_bytes.as_ref(),
+            fs::read(expected_dir.join("index.html"))
+                .expect("disk index.html")
+                .as_slice()
+        );
+
+        let index_html = std::str::from_utf8(&index_bytes).expect("utf-8 html");
+        let entry_js = index_html
+            .split("<script ")
+            .skip(1)
+            .filter_map(|tag| {
+                tag.split_once('>')?
+                    .0
+                    .split_once("src=\"")?
+                    .1
+                    .split_once('"')
+                    .map(|(url, _)| url)
+            })
+            .find(|url| url.starts_with("/assets/index-"))
+            .expect("entry js script")
+            .to_owned();
+
+        let asset_resp = client
+            .get(format!("{base}{entry_js}"))
+            .send()
+            .await
+            .expect("GET entry js");
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
+        );
+        let asset_etag = asset_resp.headers()["etag"]
+            .to_str()
+            .expect("asset etag")
+            .to_owned();
+        let asset_bytes = asset_resp.bytes().await.expect("asset bytes");
+        assert_eq!(
+            asset_bytes.as_ref(),
+            fs::read(expected_dir.join(entry_js.trim_start_matches('/')))
+                .expect("disk entry js")
+                .as_slice()
+        );
+
+        let revalidated = client
+            .get(format!("{base}{entry_js}"))
+            .header(reqwest::header::IF_NONE_MATCH, &asset_etag)
+            .send()
+            .await
+            .expect("conditional GET");
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+
+        if let Some(prev_etag) = std::env::var("WYRD_EXPECT_PREV_ASSET_ETAG")
+            .ok()
+            .filter(|value| !value.is_empty())
+        {
+            assert_ne!(prev_etag, asset_etag, "rebuilt asset ETag must change");
+            let stale_cond = client
+                .get(format!("{base}{entry_js}"))
+                .header(reqwest::header::IF_NONE_MATCH, &prev_etag)
+                .send()
+                .await
+                .expect("stale conditional GET");
+            assert_eq!(
+                stale_cond.status(),
+                StatusCode::OK,
+                "previous validator must not return 304 for changed bytes"
+            );
+            assert_eq!(
+                stale_cond.bytes().await.expect("bytes").as_ref(),
+                asset_bytes.as_ref()
+            );
+        }
+
+        if let Some(probe_path) =
+            std::env::var_os("WYRD_WRITE_SPA_PROBE").filter(|value| !value.is_empty())
+        {
+            let probe = serde_json::json!({
+                "index_etag": index_etag,
+                "entry_js": entry_js,
+                "asset_etag": asset_etag,
+            });
+            fs::write(probe_path, probe.to_string()).expect("write probe json");
+        }
+        server.abort();
     }
 }

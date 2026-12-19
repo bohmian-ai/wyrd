@@ -50,12 +50,22 @@ export default function SignupPage() {
   }
 
   return (
-    <Entry heading={sent ? 'Check your email' : 'Create a workspace'} issue={issue ?? loadProblem}>
+    <Entry
+      heading={sent ? 'Check your email' : 'Create a workspace'}
+      issue={issue ?? loadProblem}
+      recovery={
+        methodsQuery.isError ? (
+          <Button type="button" size="md" className="w-full" onClick={() => void methodsQuery.refetch()}>
+            Retry
+          </Button>
+        ) : undefined
+      }
+    >
       {methodsQuery.isPending ? (
         <p role="status" aria-busy="true" className={NOTE}>
           Checking available sign-up methods…
         </p>
-      ) : !signup ? (
+      ) : methodsQuery.isError ? null : !signup ? (
         <>
           <p role="status" className={NOTE}>
             Creating a workspace is turned off on this deployment. To join an existing workspace, open your invitation link or ask its administrator to invite you.

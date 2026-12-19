@@ -12,6 +12,7 @@ pub mod listener_stall;
 pub mod logs;
 pub mod oidc_fixture;
 pub mod principal;
+pub mod request_gate;
 pub mod server;
 pub mod statements;
 pub mod time;

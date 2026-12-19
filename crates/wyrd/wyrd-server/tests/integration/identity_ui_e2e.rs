@@ -1197,15 +1197,19 @@ async fn seed_pull_request(
     }
 }
 
-/// Seed a lightweight workspace and human user directly on `srv` for the Account SPA journey.
+/// Seed a lightweight workspace, human user, and known personal credentials
+/// directly on `srv` for the Account SPA journey.
 ///
 /// # Panics
-/// Panics if tenant creation, admin bootstrap, or human user creation fails.
+/// Panics if tenant creation, admin bootstrap, user creation, or credential
+/// seeding fails.
 async fn seed_account_tenant(
     srv: &WyrdTestServer,
     server: &str,
     slug: &str,
     service: &str,
+    credential_count: i64,
+    revoke_oldest: bool,
 ) -> Value {
     let tenant = srv.seed_tenant(slug).await.expect("account tenant seeds");
     let admin_key = srv
@@ -1217,21 +1221,77 @@ async fn seed_account_tenant(
         .expose_secret()
         .to_owned();
     let token = access_token(server, &admin_key).await;
-    post(
+    let username = format!("{service}-human");
+    let created = post(
         server,
         &token,
         &format!("/v1/tenants/{slug}/principals/users"),
         json!({
-            "username": format!("{service}-human"),
+            "username": username,
             "password": BOARD_HUMAN_PASSWORD,
             "assignments": [{ "role": "viewer", "scope": "all" }],
         }),
     )
     .await;
+    let principal_id = created["principal_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no principal_id in {created}"))
+        .to_owned();
+    let principal_uuid = uuid::Uuid::parse_str(&principal_id).expect("principal uuid");
+    let mut conn = srv.tenant_conn_for(tenant).await.expect("tenant conn");
+    let mut seeded_ids = Vec::new();
+    let mut seeded_names = Vec::new();
+    let mut revoked_id = Value::Null;
+    for ordinal in 1..=credential_count {
+        let name = format!("{service}-key-{ordinal:02}");
+        let is_revoked = revoke_oldest && ordinal == 1;
+        let id: uuid::Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO wyrd.auth_api_keys (
+                id, data_tenant_id, principal_id, user_id, prefix, key_hash,
+                sub_principal_id, act_principal_id, name, permission_ceiling,
+                created_at, expires_at, revoked_at
+            )
+            VALUES (
+                gen_random_uuid(), $1, $2, $2,
+                'wyrd_sk_ui_' || gen_random_uuid(), md5(gen_random_uuid()::text),
+                $2, $2, $3, '["cards:read"]',
+                statement_timestamp() - make_interval(secs => $4::double precision),
+                statement_timestamp() + interval '30 days',
+                CASE WHEN $5 THEN statement_timestamp() ELSE NULL END
+            )
+            RETURNING id
+            "#,
+        )
+        .bind(tenant.as_uuid())
+        .bind(principal_uuid)
+        .bind(&name)
+        .bind((credential_count + 10 - ordinal) as f64)
+        .bind(is_revoked)
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("seed credential");
+        let id_str = id.to_string();
+        if is_revoked {
+            revoked_id = json!(id_str);
+        }
+        seeded_ids.push(id_str);
+        seeded_names.push(name);
+    }
+    conn.commit().await.expect("commit seeded credentials");
+    // Reverse to match the API's newest-first order (created_at DESC, id DESC).
+    seeded_ids.reverse();
+    seeded_names.reverse();
     json!({
         "key": slug,
         "service": service,
+        "username": username,
+        "principalId": principal_id,
         "adminKey": admin_key,
+        "seededCredentialCount": credential_count,
+        "seededCredentialIds": seeded_ids,
+        "seededCredentialNames": seeded_names,
+        "revokedCredentialId": revoked_id,
     })
 }
 
@@ -1373,21 +1433,30 @@ async fn board_ui_journey() {
         let http_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         let grpc_addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
         let account_origin = format!("http://{http_addr}");
+        let gate = wyrd_testing::request_gate::RequestGate::new();
+        let (delay_control_url, gate_task) = std::sync::Arc::clone(&gate)
+            .spawn_control_server()
+            .await
+            .expect("delay control server starts");
         let srv = WyrdTestServerBuilder::default()
             .with_bind_addrs_for_test(http_addr, grpc_addr)
             .with_public_url_for_test(&account_origin)
+            .with_request_gate_for_test(gate)
             .start_bound()
             .await
             .expect("account server starts");
         let server = srv.base_url().expect("bound server has a URL").to_owned();
+        let platform_token = operator_token(&srv, &server).await;
         let tenants = vec![
-            seed_account_tenant(&srv, &server, "board-a", "alpha").await,
-            seed_account_tenant(&srv, &server, "board-b", "beta").await,
+            seed_account_tenant(&srv, &server, "board-a", "alpha", 55, true).await,
+            seed_account_tenant(&srv, &server, "board-b", "beta", 1, false).await,
         ];
         let mut fixture = json!({
             "origin": account_origin,
             "server": server,
             "humanPassword": BOARD_HUMAN_PASSWORD,
+            "platformToken": platform_token,
+            "delayControlUrl": delay_control_url,
             "tenants": tenants,
         });
         if let (Ok(smtp), Ok(api)) = (
@@ -1395,10 +1464,49 @@ async fn board_ui_journey() {
             std::env::var("WYRD_TEST_MAILPIT_API"),
         ) && let Some((host, port)) = smtp.rsplit_once(':')
         {
+            let port: u16 = port.parse().expect("mailpit SMTP port is u16");
             fixture["mail"] = json!({
                 "host": host,
                 "port": port,
                 "api": api,
+            });
+        }
+        if let (Ok(kc), Ok(dex)) = (
+            std::env::var("WYRD_KEYCLOAK_ISSUER"),
+            std::env::var("WYRD_DEX_ISSUER"),
+        ) {
+            let account_host = http_addr.to_string();
+            let sso_owner_key = sso_tenant(
+                &srv,
+                &server,
+                &account_host,
+                "board-sso",
+                keycloak_connection(),
+                KEYCLOAK_ALICE,
+            )
+            .await;
+            fixture["ssoTenant"] = json!({
+                "key": "board-sso",
+                "adminKey": sso_owner_key,
+                "provider": "keycloak",
+                "username": KEYCLOAK_ALICE.0,
+                "password": KEYCLOAK_ALICE.1,
+            });
+            fixture["providers"] = json!({
+                "keycloakIssuer": kc,
+                "dexIssuer": dex,
+                "keycloak": {
+                    "issuer": kc,
+                    "clientId": "wyrd-human",
+                    "username": KEYCLOAK_ALICE.0,
+                    "password": KEYCLOAK_ALICE.1,
+                },
+                "dex": {
+                    "issuer": dex,
+                    "clientId": "wyrd-human",
+                    "username": DEX_ALICE.0,
+                    "password": DEX_ALICE.1,
+                },
             });
         }
         run_board_vitest(
@@ -1407,6 +1515,7 @@ async fn board_ui_journey() {
             filter.as_deref(),
         )
         .await;
+        gate_task.abort();
         srv.shutdown().await.expect("account server shuts down");
     }
 }

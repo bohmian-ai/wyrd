@@ -55,10 +55,23 @@ export function Or({ children = 'or' }: { children?: ReactNode }) {
 
 /**
  * The signed-out entry card: the mark, the page heading, the safe problem
- * when there is one, and the page's forms. A server-side refusal (5xx) hides
- * the forms, since nothing the person submits can succeed.
+ * when there is one, an optional recovery control shown even during 5xx
+ * outages, and the page's forms. A server-side refusal (5xx) hides the forms,
+ * since nothing the person submits can succeed.
  */
-export function Entry({ heading, eyebrow, issue, children }: { heading: string; eyebrow?: string; issue?: ShownProblem | null; children: ReactNode }) {
+export function Entry({
+  heading,
+  eyebrow,
+  issue,
+  recovery,
+  children,
+}: {
+  heading: string;
+  eyebrow?: string;
+  issue?: ShownProblem | null;
+  recovery?: ReactNode;
+  children: ReactNode;
+}) {
   const down = (issue?.status ?? 0) >= 500;
   return (
     <main className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4 py-10">
@@ -78,6 +91,7 @@ export function Entry({ heading, eyebrow, issue, children }: { heading: string; 
             code={issue.code || undefined}
           />
         )}
+        {recovery}
         {!down && children}
       </div>
     </main>

@@ -15,7 +15,7 @@ import type {
   LoginMethods,
   SocialProvider,
 } from '$lib/browser-contracts';
-import { classifyHttpError, fallbackProblem, isAbortError, parseProblem, SpaHttpError } from './problems';
+import { classifyHttpError, fallbackProblem, isAbortError, parseProblem, SpaHttpError, type WyrdProblem } from './problems';
 import { createSessionQueryClient } from './query';
 
 export {
@@ -35,6 +35,81 @@ export {
 
 const CHANNEL_NAME = 'wyrd-session-events';
 const STORAGE_EVENT_KEY = 'wyrd-session-event';
+const PENDING_PROVIDER_LOGIN_KEY = 'wyrd-pending-provider-login';
+
+const PENDING_PROVIDER_LOGIN_MAX_AGE_MS = 10 * 60 * 1000;
+
+type PendingProviderLogin = {
+  readonly tenant: string;
+  readonly startedAt: number;
+};
+
+/**
+ * Record a tiny non-secret marker before leaving for a provider redirect so
+ * `TenantLayout` notifies sibling tabs once the confirmed fixed-return flow
+ * completes. Abandoned/failed attempts clear the marker on login/invitation mount.
+ */
+export function markPendingProviderLogin(tenant: string, now = Date.now()): void {
+  if (!isValidTenantKey(tenant) || typeof sessionStorage === 'undefined') return;
+  try {
+    const payload: PendingProviderLogin = { tenant, startedAt: now };
+    sessionStorage.setItem(PENDING_PROVIDER_LOGIN_KEY, JSON.stringify(payload));
+  } catch {
+    // Storage may be unavailable; login flow still succeeds.
+  }
+}
+
+/** Clear any pending provider-login marker (called on login/invitation mount after failure or abandonment). */
+export function clearPendingProviderLogin(tenant?: string): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    if (!tenant) {
+      sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
+      return;
+    }
+    const raw = sessionStorage.getItem(PENDING_PROVIDER_LOGIN_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Partial<PendingProviderLogin>;
+    if (!parsed.tenant || parsed.tenant === tenant) {
+      sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
+    }
+  } catch {
+    try {
+      sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
+    } catch {
+      // Ignore cleanup failure.
+    }
+  }
+}
+
+/**
+ * Consume the non-secret provider-login marker ONLY when landing on the
+ * confirmed fixed-return tenant Home route (`/t/{tenant}`) within the valid
+ * window. Prevents ordinary Home visits or failed/abandoned attempts from
+ * broadcasting false login events.
+ */
+export function consumePendingProviderLogin(
+  tenant: string,
+  options: { isFixedReturn: boolean; now?: number },
+): boolean {
+  if (!options.isFixedReturn || typeof sessionStorage === 'undefined') return false;
+  try {
+    const raw = sessionStorage.getItem(PENDING_PROVIDER_LOGIN_KEY);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Partial<PendingProviderLogin>;
+    if (parsed.tenant !== tenant) return false;
+    sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
+    const now = options.now ?? Date.now();
+    return typeof parsed.startedAt === 'number' && now - parsed.startedAt >= 0 && now - parsed.startedAt <= PENDING_PROVIDER_LOGIN_MAX_AGE_MS;
+  } catch {
+    try {
+      sessionStorage.removeItem(PENDING_PROVIDER_LOGIN_KEY);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    return false;
+  }
+}
 
 export type RecentEntry = {
   readonly key: string;
@@ -261,6 +336,29 @@ export class SessionController {
         // Storage may be unavailable; BroadcastChannel already delivered.
       }
     }
+  }
+
+  /**
+   * Single authoritative logout action shared by both `WorkspaceShell` and
+   * `AccountPage`. Treats `2xx` and already-expired `401` as signed out;
+   * preserves valid sessions and returns the real problem on other failures.
+   */
+  async logout(tenantKey: string): Promise<{ ok: true } | { ok: false; problem: WyrdProblem }> {
+    try {
+      await sameOriginJson<void>('/auth/browser/logout', {
+        method: 'POST',
+        body: { tenant: tenantKey },
+      });
+    } catch (cause) {
+      if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
+        return {
+          ok: false,
+          problem: cause instanceof SpaHttpError ? cause.problem : fallbackProblem(503),
+        };
+      }
+    }
+    this.resetForIdentityChange({ tenant: tenantKey, event: 'logout', broadcast: true });
+    return { ok: true };
   }
 
   /** Push a tab-local recent record (capped at 5 distinct entries, never persisted). */

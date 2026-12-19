@@ -35,7 +35,17 @@ export default function HomeEntry() {
   }
 
   return (
-    <Entry heading="Welcome to Wyrd" issue={issue ?? loadProblem}>
+    <Entry
+      heading="Welcome to Wyrd"
+      issue={issue ?? loadProblem}
+      recovery={
+        methodsQuery.isError ? (
+          <Button type="button" size="sm" className="w-full" onClick={() => void methodsQuery.refetch()}>
+            Retry loading options
+          </Button>
+        ) : undefined
+      }
+    >
       <p className={NOTE}>Enter your workspace to continue to its sign-in.</p>
       <form onSubmit={onSubmit} className="grid gap-3">
         <Field label="Workspace" hint="Its key, such as acme, or its URL.">

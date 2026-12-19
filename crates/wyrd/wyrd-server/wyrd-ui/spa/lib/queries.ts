@@ -12,7 +12,9 @@ import type {
   CurrentUserProfile,
   LoginMethods,
 } from '$lib/browser-contracts';
+import { loadMoreWorkspaces, readSignupProof, type DiscoveryPage } from '$lib/onboarding';
 import { CACHE_TIERS } from './query';
+import { classifyHttpError, fallbackProblem, SpaHttpError, type WyrdProblem } from './problems';
 import { sameOriginJson } from './session';
 
 /** Normalized query keys: always scoped by tenant, viewer (when known), operation, and normalized inputs. */
@@ -20,10 +22,19 @@ export const queryKeys = {
   session: (tenantKey: string) => ['session', tenantKey] as const,
   sessionList: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'session-list'] as const,
   methods: (tenantKey: string | null) => ['methods', tenantKey ?? '__root__'] as const,
+  signupProof: () => ['signup', 'proof'] as const,
+  discoveryPage: (cursor: string) => ['workspaces', 'discovery', cursor] as const,
   profile: (tenantKey: string, viewerId: string) => ['tenant', tenantKey, viewerId, 'profile'] as const,
   credentials: (tenantKey: string, viewerId: string, after: string | null) =>
     ['tenant', tenantKey, viewerId, 'credentials', after ?? ''] as const,
 };
+
+function onboardingReadError(problem: WyrdProblem, signal: AbortSignal): SpaHttpError {
+  if (problem.status === 0 && signal.aborted) {
+    return new SpaHttpError(0, fallbackProblem(0), 'aborted');
+  }
+  return new SpaHttpError(problem.status, problem, classifyHttpError(problem.status, problem));
+}
 
 /** Selected workspace session (`GET /auth/browser/session?tenant=<key>`). */
 export function selectedSessionQueryOptions(tenantKey: string) {
@@ -50,6 +61,34 @@ export function methodsQueryOptions(tenantKey: string | null) {
     queryKey: queryKeys.methods(tenantKey),
     queryFn: ({ signal }) => sameOriginJson<LoginMethods>(`/auth/browser/methods${query}`, { signal }),
     ...CACHE_TIERS.settings,
+  });
+}
+
+/** Live signup proof metadata (`GET /auth/signup/proof`) with cancellation and transient retry. */
+export function signupProofQueryOptions() {
+  return queryOptions({
+    queryKey: queryKeys.signupProof(),
+    queryFn: async ({ signal }): Promise<{ method: string }> => {
+      const result = await readSignupProof(signal);
+      if ('method' in result) return result;
+      throw onboardingReadError(result.problem, signal);
+    },
+    staleTime: 0,
+    gcTime: 0,
+  });
+}
+
+/** Next page of workspace discovery (`GET /auth/browser/workspaces?cursor=...`) with cancellation and bounded retries. */
+export function discoveryPageQueryOptions(cursor: string) {
+  return queryOptions({
+    queryKey: queryKeys.discoveryPage(cursor),
+    queryFn: async ({ signal }): Promise<DiscoveryPage> => {
+      const result = await loadMoreWorkspaces(cursor, signal);
+      if ('workspaces' in result) return result;
+      throw onboardingReadError(result.problem, signal);
+    },
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: 300_000,
   });
 }
 

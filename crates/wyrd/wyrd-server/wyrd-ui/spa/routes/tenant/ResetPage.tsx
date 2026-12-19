@@ -12,9 +12,9 @@ import { PasswordInput } from '~/components/settings/controls';
 import { Button, Field, Input } from '~/components/ui/core';
 import { SpaHttpError, type ShownProblem } from '../../lib/problems';
 import { methodsQueryOptions } from '../../lib/queries';
-import { isValidTenantKey, sameOriginJson } from '../../lib/session';
+import { isValidTenantKey, sameOriginJson, type SessionController } from '../../lib/session';
 
-export default function ResetPage() {
+export default function ResetPage({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
   const validTenant = isValidTenantKey(tenantKey);
   const base = `/t/${encodeURIComponent(tenantKey)}`;
@@ -79,6 +79,7 @@ export default function ResetPage() {
         method: 'POST',
         body: { tenant: tenantKey, reset_code: resetCode.trim(), new_password: password },
       });
+      controller.broadcast(tenantKey, 'password-changed');
       window.location.assign(`${base}/login?reset=done`);
     } catch (cause) {
       setSetting(false);
@@ -96,8 +97,23 @@ export default function ResetPage() {
   }
 
   return (
-    <Entry heading={`Reset your ${tenantKey} password`} eyebrow={`tenant · ${tenantKey}`} issue={issue ?? loadProblem}>
-      {methods?.password && (
+    <Entry
+      heading={`Reset your ${tenantKey} password`}
+      eyebrow={`tenant · ${tenantKey}`}
+      issue={issue ?? loadProblem}
+      recovery={
+        methodsQuery.isError ? (
+          <Button type="button" size="md" className="w-full" onClick={() => void methodsQuery.refetch()}>
+            Retry
+          </Button>
+        ) : undefined
+      }
+    >
+      {methodsQuery.isPending ? (
+        <p role="status" aria-busy="true" className="m-0 text-[12.5px] text-[var(--muted)]">
+          Checking available reset methods…
+        </p>
+      ) : methodsQuery.isError ? null : methods?.password && (
         <>
           {methods.password_reset && (
             <>

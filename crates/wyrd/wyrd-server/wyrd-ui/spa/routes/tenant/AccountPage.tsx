@@ -50,12 +50,13 @@ import {
   sessionListQueryOptions,
 } from '../../lib/queries';
 import { sameOriginJson, type SessionController } from '../../lib/session';
-import { useTenantSession } from './TenantLayout';
+import { useTenantLogout, useTenantSession } from './TenantLayout';
 
 const STAMP = cn(TD, 'whitespace-nowrap font-mono text-[12px] text-[var(--muted)]');
 
 export default function AccountPage({ controller }: { controller: SessionController }) {
   const session = useTenantSession();
+  const logout = useTenantLogout();
   const queryClient = useQueryClient();
   const search = useSearch({ strict: false }) as { after?: string };
   const after = typeof search.after === 'string' && search.after ? search.after : null;
@@ -101,10 +102,10 @@ export default function AccountPage({ controller }: { controller: SessionControl
     setNewPassword('');
   }, [tenantKey, principalId]);
 
-  // Confirmed 401 on any read triggers session expiry; 403/404 evicts ONLY that resource.
+  // Confirmed 401 on Account-owned reads triggers session expiry; 403/404 evicts ONLY that resource.
+  // Shared `profileQuery` expiry/refusal is owned exclusively by `TenantLayout`.
   useEffect(() => {
     const errors = [
-      { error: profileQuery.error, key: profileQueryOptions(tenantKey, principalId).queryKey },
       { error: credentialsQuery.error, key: credentialsQueryOptions(tenantKey, principalId, after).queryKey },
       { error: methodsQuery.error, key: methodsQueryOptions(tenantKey).queryKey },
       { error: sessionsQuery.error, key: sessionListQueryOptions(tenantKey, principalId).queryKey },
@@ -112,15 +113,17 @@ export default function AccountPage({ controller }: { controller: SessionControl
     for (const item of errors) {
       if (!(item.error instanceof SpaHttpError)) continue;
       if (item.error.kind === 'unauthenticated') {
-        controller.resetForIdentityChange({ tenant: tenantKey, event: 'expired', broadcast: true });
-        window.location.replace(`${base}/login?next=${encodeURIComponent(`${base}/settings/account`)}`);
+        if (!controller.hidden) {
+          controller.resetForIdentityChange({ tenant: tenantKey, event: 'expired', broadcast: true });
+          window.location.replace(`${base}/login?next=${encodeURIComponent(`${base}/settings/account`)}`);
+        }
         return;
       }
       if (item.error.kind === 'refused') {
         controller.evictQuery(item.key);
       }
     }
-  }, [after, base, controller, credentialsQuery.error, methodsQuery.error, principalId, profileQuery.error, sessionsQuery.error, tenantKey]);
+  }, [after, base, controller, credentialsQuery.error, methodsQuery.error, principalId, sessionsQuery.error, tenantKey]);
 
   function handleExpired() {
     setIssuedSecret(null);
@@ -253,13 +256,16 @@ export default function AccountPage({ controller }: { controller: SessionControl
     setActionProblem(null);
     try {
       const targetSession = await controller.queryClient.fetchQuery(selectedSessionQueryOptions(targetTenant));
-      controller.resetForIdentityChange({ tenant: tenantKey, event: 'switch', broadcast: true });
+      // Workspace navigation stays local to this tab so independent tabs in the source workspace keep their work.
+      setIssuedSecret(null);
+      controller.resetForIdentityChange({ tenant: tenantKey, event: 'switch', broadcast: false });
       const dest = targetSession ? `/t/${encodeURIComponent(targetTenant)}` : `/t/${encodeURIComponent(targetTenant)}/login`;
       window.location.assign(dest);
     } catch (cause) {
       setSwitchBusy(null);
       if (cause instanceof SpaHttpError && cause.kind === 'unauthenticated') {
-        controller.resetForIdentityChange({ tenant: tenantKey, event: 'switch', broadcast: true });
+        setIssuedSecret(null);
+        controller.resetForIdentityChange({ tenant: tenantKey, event: 'switch', broadcast: false });
         window.location.assign(`/t/${encodeURIComponent(targetTenant)}/login`);
         return;
       }
@@ -269,24 +275,12 @@ export default function AccountPage({ controller }: { controller: SessionControl
 
   async function handleSignOut() {
     setActionProblem(null);
-    try {
-      await sameOriginJson<void>('/auth/browser/logout', {
-        method: 'POST',
-        body: { tenant: tenantKey },
-      });
-    } catch (cause) {
-      if (!(cause instanceof SpaHttpError && cause.kind === 'unauthenticated')) {
-        setActionProblem(
-          cause instanceof SpaHttpError
-            ? cause.problem
-            : { status: 503, title: 'Unable to sign out', remediation: 'Try again later.' },
-        );
-        return;
-      }
+    const result = await logout();
+    if (!result.ok) {
+      setActionProblem(result.problem);
+      return;
     }
     setIssuedSecret(null);
-    controller.resetForIdentityChange({ tenant: tenantKey, event: 'logout', broadcast: true });
-    window.location.replace(`${base}/login`);
   }
 
   return (
@@ -592,7 +586,7 @@ export default function AccountPage({ controller }: { controller: SessionControl
           </Modal>
         </Section>
 
-        <Section title="Session" padded={false}>
+        <Section title="Session" aria-label="Session" padded={false}>
           <div className={ROWS}>
             {sessionsProblem && (
               <div className="grid gap-3 px-4 py-3">

@@ -3,7 +3,7 @@
  * Renders only methods advertised by Rust in server order. No browser API-key
  * login is offered. Same-origin `?next=` validation prevents open redirects.
  */
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { useParams, useSearch } from '@tanstack/react-router';
 import { useQuery } from '@tanstack/react-query';
 import { PROVIDERS } from '$lib/onboarding';
@@ -12,7 +12,7 @@ import { Mark, PasswordInput } from '~/components/settings/controls';
 import { Button, Field, Input, Notice, WyrdLogo } from '~/components/ui/core';
 import { SpaHttpError, problemGuidance, type ShownProblem } from '../../lib/problems';
 import { methodsQueryOptions, selectedSessionQueryOptions } from '../../lib/queries';
-import { isValidTenantKey, safeNextPath, sameOriginJson, type SessionController, type SocialProvider } from '../../lib/session';
+import { clearPendingProviderLogin, isValidTenantKey, markPendingProviderLogin, safeNextPath, sameOriginJson, type SessionController, type SocialProvider } from '../../lib/session';
 
 export default function LoginPage({ controller }: { controller: SessionController }) {
   const { tenantKey } = useParams({ strict: false }) as { tenantKey: string };
@@ -27,6 +27,11 @@ export default function LoginPage({ controller }: { controller: SessionControlle
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [actionProblem, setActionProblem] = useState<ShownProblem | null>(null);
+
+  // Any return to sign-in clears an abandoned or failed provider-login marker.
+  useEffect(() => {
+    clearPendingProviderLogin(tenantKey);
+  }, [tenantKey]);
 
   const methodsQuery = useQuery({
     ...methodsQueryOptions(tenantKey),
@@ -84,6 +89,7 @@ export default function LoginPage({ controller }: { controller: SessionControlle
         method: 'POST',
         body: provider ? { tenant: tenantKey, provider } : { tenant: tenantKey },
       });
+      markPendingProviderLogin(tenantKey);
       window.location.assign(begun.authorization_url);
     } catch (cause) {
       setBusy(false);
@@ -112,6 +118,12 @@ export default function LoginPage({ controller }: { controller: SessionControlle
             detail={down ? 'Please try again later.' : problemGuidance(issue)}
             code={issue.code || undefined}
           />
+        )}
+
+        {methodsQuery.isError && !actionProblem && validTenant && (
+          <Button type="button" size="md" className="w-full" onClick={() => void methodsQuery.refetch()}>
+            Retry
+          </Button>
         )}
 
         {!down && validTenant && (

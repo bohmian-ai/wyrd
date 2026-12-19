@@ -2704,6 +2704,75 @@ async fn console_non_html_surfaces_and_private_no_store() {
             );
         }
     }
+
+    // Explicit `/auth/callback` outcomes must never return HTML fallback and
+    // must keep `Cache-Control: no-store`: missing `state` returns Axum's
+    // `400 text/plain` extractor refusal, while a parsed callback with an
+    // unknown `state` reaches the handler and returns `application/problem+json`.
+    let bare_callback = server
+        .oneshot(
+            Request::builder()
+                .uri("/auth/callback")
+                .header("accept", "text/html")
+                .body(axum::body::Body::empty())
+                .expect("callback request"),
+        )
+        .await
+        .expect("callback responds");
+    assert_eq!(bare_callback.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        bare_callback.headers().get("cache-control"),
+        Some(&axum::http::HeaderValue::from_static("no-store"))
+    );
+    let bare_media = bare_callback
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        bare_media.starts_with("text/plain"),
+        "bare /auth/callback content-type: {bare_media}"
+    );
+    let bare_body = to_bytes(bare_callback.into_body(), 4096)
+        .await
+        .expect("bare callback body");
+    assert!(
+        !bare_body.is_empty() && !bare_body.starts_with(b"<!doctype"),
+        "bare /auth/callback body: {bare_body:?}"
+    );
+
+    let parsed_callback = server
+        .oneshot(
+            Request::builder()
+                .uri("/auth/callback?error=access_denied&state=bogus")
+                .header("accept", "text/html")
+                .body(axum::body::Body::empty())
+                .expect("callback request"),
+        )
+        .await
+        .expect("callback responds");
+    assert_eq!(parsed_callback.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        parsed_callback.headers().get("cache-control"),
+        Some(&axum::http::HeaderValue::from_static("no-store"))
+    );
+    let parsed_media = parsed_callback
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        parsed_media.starts_with("application/problem+json"),
+        "parsed /auth/callback content-type: {parsed_media}"
+    );
+    let body = problem_json(parsed_callback).await;
+    assert_eq!(
+        body["code"],
+        serde_json::json!("WYRD_AUTH_400_INVALID_STATE"),
+        "parsed /auth/callback unexpected code: {body}"
+    );
     server.shutdown().await.expect("server shuts down");
 }
 

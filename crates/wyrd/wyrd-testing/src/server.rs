@@ -308,6 +308,9 @@ struct WyrdTestServerInner {
     /// released in the same struct drop order: an admitted plan runner must not
     /// be abandoned between writing its outputs and Preparing its operation.
     _compaction_runtime: wyrd_server::state::ForgeCompactionRuntime,
+    /// Optional test-only request delay and cancellation observer shared
+    /// across both in-process and bound HTTP routers.
+    request_gate: Option<Arc<crate::request_gate::RequestGate>>,
     /// Postgres fixture whose ephemeral database this server uses.
     ///
     /// Declared after every runtime owner so struct drop order releases the
@@ -544,6 +547,8 @@ pub struct WyrdTestServerBuilder {
     github: Option<crate::github::GithubAppMock>,
     social: Option<wyrd_server::config::SocialConfig>,
     trusted_ingress: Option<(Vec<String>, String)>,
+    /// Optional test-only request delay and cancellation observer.
+    request_gate: Option<Arc<crate::request_gate::RequestGate>>,
     /// The deployment's public origin; `None` reads `WYRD_PUBLIC_URL` from
     /// the test process, as the server does, and falls back to its default.
     public_url: Option<String>,
@@ -728,6 +733,7 @@ impl Default for WyrdTestServerBuilder {
             github: None,
             social: None,
             trusted_ingress: None,
+            request_gate: None,
             public_url: None,
             server_tls: None,
             self_collect_server_traces: false,
@@ -4936,6 +4942,16 @@ impl WyrdTestServer {
                 .map_err(|e| WyrdTestServerError::Start(e.to_string()))?,
             |server, (name, worker)| server.spawn_worker(name, worker),
         );
+        let server = if let Some(gate) = self.inner.request_gate.clone() {
+            server.wrap_http_for_test(|router| {
+                router.layer(axum::middleware::from_fn(move |request, next| {
+                    let gate = Arc::clone(&gate);
+                    gate.middleware(request, next)
+                }))
+            })
+        } else {
+            server
+        };
         let bound = server
             .bind(ServeMode::Both)
             .await
@@ -5254,6 +5270,18 @@ impl WyrdTestServerBuilder {
     #[must_use]
     pub fn with_server_tls_for_test(mut self, tls: &TestBifrostPeerTls) -> Self {
         self.server_tls = Some(tls.clone());
+        self
+    }
+
+    /// Install a test-only [`crate::request_gate::RequestGate`] in front of
+    /// the composed router so browser journeys can hold real authenticated
+    /// requests and observe release, completion, or client cancellation.
+    #[must_use]
+    pub fn with_request_gate_for_test(
+        mut self,
+        gate: Arc<crate::request_gate::RequestGate>,
+    ) -> Self {
+        self.request_gate = Some(gate);
         self
     }
 
@@ -6249,10 +6277,18 @@ impl WyrdTestServerBuilder {
             .ok_or_else(|| start("startup composed no issuing key".to_owned()))?;
         let (forge_publisher, _forge_inbox) = staging_file_channel(16)
             .map_err(|error| WyrdTestServerError::Start(error.to_string()))?;
-        let router = build_router(state.clone());
+        let mut router = build_router(state.clone());
+        let request_gate = self.request_gate.clone();
+        if let Some(gate) = self.request_gate {
+            router = router.layer(axum::middleware::from_fn(move |request, next| {
+                let gate = Arc::clone(&gate);
+                gate.middleware(request, next)
+            }));
+        }
 
         Ok(WyrdTestServer {
             inner: WyrdTestServerInner {
+                request_gate,
                 fixture,
                 kms: config.kms.clone(),
                 kms_dir,

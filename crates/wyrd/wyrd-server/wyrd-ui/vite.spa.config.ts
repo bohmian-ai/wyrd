@@ -24,6 +24,7 @@ export default defineConfig({
     dedupe: ['react', 'react-dom'],
     alias: {
       '@spa': path.resolve(root, 'spa'),
+      'wyrd-ai-ui/tenant': path.resolve(root, 'packages/ui/src/lib/tenant.ts'),
       '~': path.resolve(root, 'app'),
       '$lib': path.resolve(root, 'app/lib'),
     },

@@ -2129,3 +2129,248 @@ async fn q11_oracle_provider_proves_filtered_zero_nulls_from_footers() -> DataFu
     }
     Ok(())
 }
+
+/// Returns `n` `gw`-word group keys whose route hash lands in partition `1`
+/// and sub-path `sub` at `depth` below `pbits`: the keys one routed leaf
+/// holds, all sharing their `pbits + 3 * depth` leading route-hash bits.
+fn routed_leaf_groups(gw: usize, n: usize, (pbits, depth, sub): (u32, u32, u64)) -> Vec<Vec<u64>> {
+    let mut x = 0_u64;
+    let mut next = move || {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z ^ (z >> 31)
+    };
+    let mut out = Vec::with_capacity(n);
+    while out.len() < n {
+        let g: Vec<u64> = (0..gw).map(|_| next()).collect();
+        let h = KeyHash::of(&g);
+        if h.partition(pbits) == 1 && h.sub(pbits, depth) == sub {
+            out.push(g);
+        }
+    }
+    out
+}
+
+/// Folds `pairs` through [`fold_pairs_direct_to_acc`] into a fresh
+/// `acc_cap`-slot accumulator table for a leaf whose routing consumed
+/// `used_bits`, returning each live `key -> tag-0 distinct count` and the
+/// longest circular run of occupied slots (the worst linear-probe chain,
+/// joining the trailing run to the leading one so wrapped clusters count).
+///
+/// # Errors
+///
+/// Returns a plan error when `fold` is not a distinct fold, or a fold error.
+///
+/// # Panics
+///
+/// Panics if the fold reports the table full.
+fn direct_fold_counts(
+    fold: &FoldDesc,
+    pairs: &[u64],
+    acc_cap: usize,
+    used_bits: u32,
+) -> DataFusionResult<(BTreeMap<Vec<u64>, u64>, usize)> {
+    let distinct = fold
+        .distinct
+        .as_ref()
+        .ok_or_else(|| DataFusionError::Plan("no distinct".to_owned()))?;
+    let acc = &fold.accumulator;
+    let mut table = vec![0; acc_cap * acc.words()];
+    let cap = pairs.len() / fold.record.words();
+    let cancel = CancelFlag::new(CancellationToken::new());
+    assert!(fold_pairs_direct_to_acc(
+        fold, distinct, pairs, cap, &mut table, used_bits, &cancel
+    )?);
+    let live = |i: usize| table[i * acc.words() + acc.sentinel()] != 0;
+    let start = (0..acc_cap).find(|&i| !live(i)).unwrap_or(0);
+    let (mut run, mut longest) = (0, 0);
+    for i in 0..acc_cap {
+        run = if live((start + i) % acc_cap) {
+            run + 1
+        } else {
+            0
+        };
+        longest = longest.max(run);
+    }
+    let counts = table
+        .chunks_exact(acc.words())
+        .filter(|slot| slot[acc.sentinel()] != 0)
+        .map(|slot| (slot[..acc.key_words].to_vec(), slot[acc.key_words + 1]))
+        .collect();
+    Ok((counts, longest))
+}
+
+/// Builds the two-round distinct fold of `gw` group words and one argument
+/// word, with a pair flags word (NULL argument bit `1`) when `nullable`,
+/// keying the accumulator on its first `acc_kw` projected words.
+///
+/// # Errors
+///
+/// Returns a descriptor error for an invalid layout.
+fn direct_fold_desc(gw: usize, nullable: bool, acc_kw: usize) -> DataFusionResult<FoldDesc> {
+    let flags = usize::from(nullable);
+    let pair = RecordDesc::try_new(gw + 1 + flags, gw, &[], None, false)?;
+    let slots = [SlotKind::Count, SlotKind::Count];
+    let acc = RecordDesc::try_new(acc_kw, acc_kw, &slots, Some(0), false)?;
+    let distinct = DistinctDesc {
+        group_words: gw,
+        argument_words: 1,
+        tags: 1,
+        flags_word: nullable.then_some(gw + 1),
+        null_argument_bit: nullable.then_some(1),
+        count_slots: std::sync::Arc::from([1]),
+    };
+    FoldDesc::try_distinct(pair, acc, distinct)
+}
+
+/// Pair records for `groups`, each carrying two distinct arguments and one
+/// NULL argument (flags NULL bit `1`), in the nullable [`direct_fold_desc`]
+/// layout.
+fn null_flag_pairs(groups: &[Vec<u64>]) -> Vec<u64> {
+    groups
+        .iter()
+        .flat_map(|g| {
+            [(5, 0), (6, 0), (0, 0b10)]
+                .into_iter()
+                .flat_map(move |(a, f)| g.iter().copied().chain([a, f, 1]))
+        })
+        .collect()
+}
+
+/// Identity layouts (proven non-null integer or Q13 string-fingerprint
+/// groups) hash the accumulator key to the very route hash that partitioning
+/// and nested subdivision consumed, so direct reduction homes below those
+/// bits: a leaf whose keys share them still spreads across the table instead
+/// of piling into one linear-probe cluster, and counts stay exact at every
+/// depth. At the exhausted 63- and 64-bit route boundaries homing remixes
+/// the whole hash, so probe runs stay bounded there too.
+///
+/// # Errors
+///
+/// Returns a descriptor or fold error.
+///
+/// # Panics
+///
+/// Panics if homing ignores the consumed bits, a probe run exceeds the
+/// bound, or a count differs from the reference.
+#[test]
+fn direct_acc_identity_homes_skip_consumed_route_bits() -> DataFusionResult<()> {
+    for gw in [1_usize, 2] {
+        let fold = direct_fold_desc(gw, false, gw)?;
+        let distinct = fold
+            .distinct
+            .as_ref()
+            .ok_or_else(|| DataFusionError::Plan("d".to_owned()))?;
+        for route @ (pbits, depth, _) in [(6, 0, 0), (3, 2, 0b101_011)] {
+            let used = pbits + 3 * depth;
+            assert_eq!(
+                acc_home_used_bits(&fold.record, &fold.accumulator, distinct, used),
+                used
+            );
+            let groups = routed_leaf_groups(gw, 400, route);
+            let pairs: Vec<u64> = groups
+                .iter()
+                .flat_map(|g| (0..2).flat_map(move |a| g.iter().copied().chain([a, 1])))
+                .collect();
+            let want: BTreeMap<Vec<u64>, u64> = groups.into_iter().map(|g| (g, 2)).collect();
+            let (counts, longest) = direct_fold_counts(&fold, &pairs, 1024, used)?;
+            assert!(
+                longest < 48,
+                "gw={gw} used={used} longest probe run {longest}"
+            );
+            assert_eq!(counts, want, "gw={gw} used={used}");
+            for exhausted in [63, 64] {
+                let (counts, longest) = direct_fold_counts(&fold, &pairs, 1024, exhausted)?;
+                assert!(
+                    longest < 48,
+                    "gw={gw} used={exhausted} longest run {longest}"
+                );
+                assert_eq!(counts, want, "gw={gw} used={exhausted}");
+            }
+        }
+    }
+    let partial = RecordDesc::try_new(3, 1, &[], None, false)?;
+    let fold = direct_fold_desc(2, false, 2)?;
+    let distinct = fold
+        .distinct
+        .as_ref()
+        .ok_or_else(|| DataFusionError::Plan("d".to_owned()))?;
+    assert_eq!(
+        acc_home_used_bits(&partial, &fold.accumulator, distinct, 9),
+        0
+    );
+    Ok(())
+}
+
+/// Nullable layouts key the accumulator on the group words plus the carried
+/// flags word, an image independent of the group-word route hash, so direct
+/// reduction skips no bits and a routed leaf still spreads; NULL arguments
+/// open their group without counting.
+///
+/// # Errors
+///
+/// Returns a descriptor or fold error.
+///
+/// # Panics
+///
+/// Panics if homing skips bits, a probe run exceeds the bound, or a count
+/// differs from the reference.
+#[test]
+fn direct_acc_nullable_homes_on_independent_hash() -> DataFusionResult<()> {
+    for gw in [1_usize, 2] {
+        let fold = direct_fold_desc(gw, true, gw + 1)?;
+        let distinct = fold
+            .distinct
+            .as_ref()
+            .ok_or_else(|| DataFusionError::Plan("d".to_owned()))?;
+        assert_eq!(
+            acc_home_used_bits(&fold.record, &fold.accumulator, distinct, 9),
+            0
+        );
+        let groups = routed_leaf_groups(gw, 400, (3, 2, 0b101_011));
+        let pairs = null_flag_pairs(&groups);
+        let want: BTreeMap<Vec<u64>, u64> = groups
+            .into_iter()
+            .map(|g| ([g, vec![0]].concat(), 2))
+            .collect();
+        let (counts, longest) = direct_fold_counts(&fold, &pairs, 1024, 9)?;
+        assert!(longest < 48, "gw={gw} longest probe run {longest}");
+        assert_eq!(counts, want, "gw={gw}");
+    }
+    Ok(())
+}
+
+/// Argument-null flags with a group-only accumulator key: the accumulator
+/// hashes exactly the pair route prefix, so direct reduction skips the
+/// consumed route bits and a routed leaf still spreads; NULL arguments open
+/// their group without counting.
+///
+/// # Errors
+///
+/// Returns a descriptor or fold error.
+///
+/// # Panics
+///
+/// Panics if homing ignores the consumed bits, a probe run exceeds the
+/// bound, or a count differs from the reference.
+#[test]
+fn direct_acc_null_flag_group_only_key_skips_route_bits() -> DataFusionResult<()> {
+    for gw in [1_usize, 2] {
+        let fold = direct_fold_desc(gw, true, gw)?;
+        let distinct = fold
+            .distinct
+            .as_ref()
+            .ok_or_else(|| DataFusionError::Plan("d".to_owned()))?;
+        assert_eq!(
+            acc_home_used_bits(&fold.record, &fold.accumulator, distinct, 9),
+            9
+        );
+        let groups = routed_leaf_groups(gw, 400, (3, 2, 0b101_011));
+        let pairs = null_flag_pairs(&groups);
+        let want: BTreeMap<Vec<u64>, u64> = groups.into_iter().map(|g| (g, 2)).collect();
+        let (counts, longest) = direct_fold_counts(&fold, &pairs, 1024, 9)?;
+        assert!(longest < 48, "gw={gw} longest probe run {longest}");
+        assert_eq!(counts, want, "gw={gw}");
+    }
+    Ok(())
+}

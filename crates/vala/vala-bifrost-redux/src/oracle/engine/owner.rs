@@ -912,7 +912,7 @@ impl OwnerExec<'_> {
                 if self.colocation.is_colocated()
                     && self.dense.is_none()
                     && self.round2_t1.is_none()
-                    && self.try_reduce_round1_direct(plan, cap, table_len, desc)?
+                    && self.try_reduce_round1_direct(plan, cap, table_len, state, desc)?
                 {
                     return Ok(DenseOutcome::Ok);
                 }
@@ -1277,8 +1277,8 @@ impl OwnerExec<'_> {
         Ok(state)
     }
 
-    /// Attempts direct Round-1-to-result reduction for a group-colocated leaf
-    /// table (`slices.table[..cap * pair_rw]`) without opening or touching `round2`.
+    /// Attempts direct Round-1-to-result reduction for group-colocated leaf
+    /// `state` (`slices.table[..cap * pair_rw]`) without touching `round2`.
     ///
     /// Returns `Ok(true)` if every pair folded cleanly into scratch accumulator
     /// slots and was emitted to `slices.result`, or `Ok(false)` to fall back to
@@ -1293,6 +1293,7 @@ impl OwnerExec<'_> {
         plan: &OwnerPlan,
         cap: usize,
         occupied_pairs: usize,
+        state: SubState,
         pair_desc: &RecordDesc,
     ) -> DataFusionResult<bool> {
         let distinct = plan
@@ -1316,9 +1317,8 @@ impl OwnerExec<'_> {
             return Ok(false);
         }
         let groups_before = self.header.groups;
-        let emit_words = occupied_pairs * acc_rw;
         self.region
-            .ensure_result_room(self.header.total_bytes, emit_words);
+            .ensure_result_room(self.header.total_bytes, occupied_pairs * acc_rw);
         loop {
             let acc_words_need = acc_cap * acc_rw;
             let total_need = pair_words_used + acc_words_need;
@@ -1336,7 +1336,7 @@ impl OwnerExec<'_> {
                 src_table,
                 cap,
                 acc_table,
-                acc_cap,
+                state.used_bits(plan.pbits),
                 &self.cancel,
             )? {
                 self.header.records += u64::try_from(cap).unwrap_or(0);

@@ -629,6 +629,30 @@ fn is_mincode_only_distinct(
             .all(|s| s.kind == SlotKind::MinCode)
 }
 
+/// Returns how many leading accumulator-hash bits direct Round-1 reduction
+/// skips when homing `pair_desc` pairs of a leaf whose route hash already
+/// consumed `used_bits` bits (`pbits + 3 * depth`).
+///
+/// An accumulator key of only group words (no carried flags word, whatever
+/// flags the pair holds) that is exactly the pair route prefix hashes to the
+/// routing [`KeyHash`] itself, so every key in the leaf shares those
+/// `used_bits` leading bits and homing on them would pile the leaf into a few
+/// clustered slots. Any other accumulator key hashes an independent image
+/// whose leading bits stay uniform, so it skips nothing.
+#[inline]
+#[must_use]
+pub(crate) fn acc_home_used_bits(
+    pair_desc: &RecordDesc,
+    acc_desc: &RecordDesc,
+    distinct: &DistinctDesc,
+    used_bits: u32,
+) -> u32 {
+    let kw = acc_desc.key_words;
+    let routed_hash =
+        kw <= distinct.group_words && kw == pair_desc.route_words.min(pair_desc.key_words);
+    if routed_hash { used_bits } else { 0 }
+}
+
 /// Computes `(route_hash, full_hash)` of `pair`'s projected Round-2
 /// accumulator key without copying or allocating an intermediate key buffer.
 ///
@@ -1572,5 +1596,90 @@ mod tests {
             })
             .collect();
         assert_eq!(emitted, expected);
+    }
+
+    /// Q13-shaped owner fold: proven non-null string-fingerprint groups
+    /// (identity layout, pairs routed by both group words) with 1-20 distinct
+    /// arguments each, repeated pairs, and fingerprints sharing their low
+    /// word, folded by a group-colocated owner whose region cannot hold one
+    /// partition's pairs, so it subdivides and reduces each leaf directly.
+    /// Every group's emitted `COUNT(DISTINCT)` equals the reference set size
+    /// and the pool drains to zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptor, region, or fold error.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a group's count differs from the reference, the fold flushes
+    /// Round 2 or never subdivides, or the pool does not drain.
+    #[test]
+    fn q13_identity_colocated_subdivided_direct_reduce_matches_reference() -> DataFusionResult<()> {
+        use std::cell::Cell;
+        use std::collections::BTreeMap;
+        use std::rc::Rc;
+
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use tokio_util::sync::CancellationToken;
+
+        use crate::oracle::engine::owner::{OwnerFold, PartitionEntry, owned_result_records};
+        use crate::oracle::engine::region::{GroupKeyKind, OwnerPlan, OwnerRegion, ResultForm};
+        use crate::oracle::memory::TrackedReservation;
+
+        let pair = RecordDesc::try_new(3, 2, &[], None, false)?;
+        let acc = RecordDesc::try_new(2, 2, &[SlotKind::Count, SlotKind::Count], Some(0), false)?;
+        let dist = DistinctDesc {
+            group_words: 2,
+            argument_words: 1,
+            tags: 1,
+            flags_word: None,
+            null_argument_bit: None,
+            count_slots: Arc::from([1]),
+        };
+        let plan = OwnerPlan {
+            fold: FoldDesc::try_distinct(pair, acc, dist)?,
+            group_key: GroupKeyKind::Bytes,
+            groups: 12_000,
+            rows: Some(252_000),
+            pbits: 2,
+            result: ResultForm::Runs,
+            dense: None,
+            owners: 1,
+            table_cap_override: None,
+            key_cmp: None,
+        };
+        let (mut input, mut want) = (InMemoryPartitionInput::new(4), BTreeMap::new());
+        for i in 0..12_000_u64 {
+            let g = [i / 3, i.wrapping_mul(0x9E37_79B9_7F4A_7C15)];
+            let n = i % 20 + 1;
+            want.insert(g.to_vec(), n);
+            let block = (0..2 * n).flat_map(|a| [g[0], g[1], a % n, 1]).collect();
+            input.push_block(KeyHash::of(&g).partition(2), block);
+        }
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 << 20));
+        let region = OwnerRegion::try_open(TrackedReservation::new("q13", &pool), 2 << 20, &plan)?;
+        let sched: Vec<PartitionEntry<'_>> = (0..4)
+            .map(|partition| PartitionEntry {
+                partition,
+                input: &input,
+            })
+            .collect();
+        let token = CancellationToken::new();
+        let mut fold = OwnerFold::try_open_group_colocated(plan, region, &sched, None, token)?;
+        let depth = Rc::new(Cell::new(0_u8));
+        let observed = Rc::clone(&depth);
+        fold.set_sub_observer(move |_, _, d, _| observed.set(observed.get().max(d)));
+        fold.fold_scheduled()?;
+        assert!(!fold.round2_flushed());
+        let out = fold.finish()?;
+        let (recs, _) = owned_result_records(out.words(), ResultForm::Runs, 4);
+        let (rows, rest) = recs.as_chunks::<4>();
+        let got: BTreeMap<Vec<u64>, u64> = rows.iter().map(|r| (r[..2].to_vec(), r[3])).collect();
+        assert_eq!((rows.len(), rest.len(), got), (want.len(), 0, want));
+        assert!(depth.get() >= 1, "region must force nested subdivision");
+        drop(out);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 }

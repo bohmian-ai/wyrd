@@ -7,7 +7,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr_common::binary_view_map::prefetch_slice_element;
 
 use super::distinct::{
-    acc_key_eq, acc_key_hashes, fold_pair_into_distinct_accumulator,
+    acc_home_used_bits, acc_key_eq, acc_key_hashes, fold_pair_into_distinct_accumulator,
     init_distinct_accumulator_in_place,
 };
 use super::key::{KeyHash, KeyHashStream};
@@ -982,8 +982,16 @@ impl TableProbe<'_> {
 }
 
 /// Folds deduplicated Round-1 distinct pair records in `src_table[..cap * pair_rw]`
-/// directly into an open-addressed accumulator table `acc_table[..acc_cap * acc_rw]`
-/// when group keys are already colocated on the current owner.
+/// directly into the open-addressed accumulator table `acc_table`, whose
+/// `acc_table.len() / acc_rw` slots must be a power of two, when group keys
+/// are already colocated on the current owner.
+///
+/// `used_bits` are the route-hash bits that partitioning and subdivision
+/// consumed to reach this leaf; homing skips them whenever the accumulator
+/// hash is that route hash (see [`acc_home_used_bits`]). When fewer than
+/// `log2(acc_cap)` unconsumed bits would remain, it instead homes on the
+/// [`KeyHash::word`] remix of the whole hash so every home bit carries
+/// entropy and the leaf never piles into a few low slots.
 ///
 /// Returns `Ok(true)` if every pair folded into `acc_table`, or `Ok(false)` if
 /// `acc_table` hit its fill threshold and the caller should spill via Round-2 `T1`.
@@ -998,7 +1006,7 @@ pub(super) fn fold_pairs_direct_to_acc(
     src_table: &[u64],
     cap: usize,
     acc_table: &mut [u64],
-    acc_cap: usize,
+    used_bits: u32,
     cancel: &CancelFlag,
 ) -> DataFusionResult<bool> {
     let pair_desc = &fold.record;
@@ -1007,11 +1015,14 @@ pub(super) fn fold_pairs_direct_to_acc(
     let pair_sentinel = pair_desc.sentinel();
     let acc_rw = acc_desc.words();
     let acc_sentinel = acc_desc.sentinel();
-    if acc_cap == 0 || !acc_cap.is_power_of_two() || acc_table.len() < acc_cap * acc_rw {
+    let acc_cap = acc_table.len() / acc_rw.max(1);
+    if acc_cap == 0 || !acc_cap.is_power_of_two() {
         return Ok(false);
     }
     let full_at = fill_threshold(acc_cap);
     let cap_bits = acc_cap.trailing_zeros();
+    let skip_bits = acc_home_used_bits(pair_desc, acc_desc, distinct, used_bits);
+    let remix = skip_bits.saturating_add(cap_bits) > 64;
     let mask = acc_cap - 1;
     let mut acc_len = 0_usize;
 
@@ -1023,7 +1034,11 @@ pub(super) fn fold_pairs_direct_to_acc(
             continue;
         }
         let (_, full_h) = acc_key_hashes(pair, acc_desc, distinct);
-        let mut slot = full_h.home(cap_bits, 0);
+        let mut slot = if remix {
+            KeyHash::word(full_h.bits()).home(cap_bits, 0)
+        } else {
+            full_h.home(cap_bits, skip_bits)
+        };
         let mut inserted = false;
         for step in 0..acc_cap {
             if step > 0 && step.is_multiple_of(CANCEL_POLL_INTERVAL) {

@@ -95,6 +95,69 @@ const INGEST_QUEUE_CAPACITY: usize = 16;
 const QUERIES_SQL: &str =
     include_str!("../../../../../../benchmarks/fixtures/bifrost/clickbench/queries.sql");
 
+/// Canonical ClickBench canary query families (`F1`–`F6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanaryFamily {
+    /// Scalar aggregation and metadata (`2,3,29,0`).
+    F1,
+    /// DISTINCT aggregations (`4,5,8,2`).
+    F2,
+    /// Grouping and riders (`10,13,18,33,7`).
+    F3,
+    /// Predicates and dictionary evaluation (`20,19,21,1`).
+    F4,
+    /// Ordered Top-K and late gathering (`23,24,26,20`).
+    F5,
+    /// Expressions and filtered grouping (`28,27,37,39,33`).
+    F6,
+}
+
+impl CanaryFamily {
+    /// Parses a canary family name (`F1`–`F6`, case-insensitive).
+    ///
+    /// # Errors
+    ///
+    /// Returns a fail-closed error listing the valid families when `name` is unknown.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "F1" => Ok(Self::F1),
+            "F2" => Ok(Self::F2),
+            "F3" => Ok(Self::F3),
+            "F4" => Ok(Self::F4),
+            "F5" => Ok(Self::F5),
+            "F6" => Ok(Self::F6),
+            other => Err(format!(
+                "unknown canary family '{other}'; expected one of F1, F2, F3, F4, F5, F6"
+            )),
+        }
+    }
+
+    /// Returns the exact ordered ClickBench query indices for this canary family.
+    #[must_use]
+    pub const fn queries(self) -> &'static [usize] {
+        match self {
+            Self::F1 => &[2, 3, 29, 0],
+            Self::F2 => &[4, 5, 8, 2],
+            Self::F3 => &[10, 13, 18, 33, 7],
+            Self::F4 => &[20, 19, 21, 1],
+            Self::F5 => &[23, 24, 26, 20],
+            Self::F6 => &[28, 27, 37, 39, 33],
+        }
+    }
+}
+
+/// Table schema, layout, and tenant context captured during dataset load for
+/// persisting the versioned `--keep-state` manifest.
+#[derive(Debug, Clone)]
+pub(super) struct LoadedTableContext {
+    /// Normalized Arrow schema registered on `bifrost.datasets.hits`.
+    pub(super) target_schema: SchemaRef,
+    /// Declared physical layout applied when registering `bifrost.datasets.hits`.
+    pub(super) physical_layout: PhysicalLayoutWire,
+    /// Server-provisioned tenant id owning the loaded table.
+    pub(super) tenant_id: String,
+}
+
 /// Execution scope for one ClickBench invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickBenchRunMode {
@@ -212,14 +275,6 @@ pub struct LoadMetrics {
 /// Default storage format when loading older saved state JSON without the field.
 fn default_storage_format() -> String {
     "parquet".to_owned()
-}
-
-/// Persisted state descriptor written by `--keep-state` and read by `--reuse-state`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SavedClickBenchState {
-    files: usize,
-    load: LoadMetrics,
-    api_key: String,
 }
 
 /// Portable server process resident-memory snapshot (in bytes) recorded for a
@@ -372,6 +427,7 @@ pub struct ClickBenchResultJson {
 }
 
 /// End-to-end ClickBench benchmark runner.
+#[derive(Debug)]
 pub struct ClickBenchRunner {
     config: ClickBenchConfig,
     root: PathBuf,
@@ -386,6 +442,7 @@ impl ClickBenchRunner {
     pub fn parse_args(arguments: &[String], root: &Path) -> Result<Self, String> {
         let mut files = TOTAL_PARTITIONS;
         let mut queries: Option<Vec<usize>> = None;
+        let mut family: Option<CanaryFamily> = None;
         let mut runs = DEFAULT_RUNS;
         let mut data_dir = default_data_dir();
         let mut keep_state: Option<PathBuf> = None;
@@ -419,24 +476,14 @@ impl ClickBenchRunner {
                     let value = arguments
                         .get(i + 1)
                         .ok_or_else(|| "--queries requires a comma-separated list".to_owned())?;
-                    let mut selected = Vec::new();
-                    for part in value.split(',') {
-                        let trimmed = part.trim().trim_start_matches(['q', 'Q']);
-                        let id: usize = trimmed
-                            .parse()
-                            .map_err(|_| format!("invalid query id '{part}' in --queries"))?;
-                        if id >= TOTAL_QUERIES {
-                            return Err(format!(
-                                "query id {id} out of range 0..{}",
-                                TOTAL_QUERIES - 1
-                            ));
-                        }
-                        selected.push(id);
-                    }
-                    if selected.is_empty() {
-                        return Err("--queries list cannot be empty".to_owned());
-                    }
-                    queries = Some(selected);
+                    queries = Some(parse_query_list(value)?);
+                    i += 2;
+                }
+                "--family" => {
+                    let value = arguments.get(i + 1).ok_or_else(|| {
+                        "--family requires one of F1, F2, F3, F4, F5, F6".to_owned()
+                    })?;
+                    family = Some(CanaryFamily::parse(value)?);
                     i += 2;
                 }
                 "--runs" => {
@@ -514,12 +561,18 @@ impl ClickBenchRunner {
                 }
                 other => {
                     return Err(format!(
-                        "unknown clickbench flag '{other}'; expected --files, --queries, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile [cpu|heap|both], --diagnostics, or --allow-dirty"
+                        "unknown clickbench flag '{other}'; expected --files, --queries, --family, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile [cpu|heap|both], --diagnostics, or --allow-dirty"
                     ));
                 }
             }
         }
 
+        if family.is_some() && queries.is_some() {
+            return Err("--family and --queries cannot be used together".to_owned());
+        }
+        if let Some(selected_family) = family {
+            queries = Some(selected_family.queries().to_vec());
+        }
         if keep_state.is_some() && reuse_state.is_some() {
             return Err("--keep-state and --reuse-state cannot be used together".to_owned());
         }
@@ -602,24 +655,14 @@ impl ClickBenchRunner {
         let load_server_env = clickbench_server_env(self.config.tuned, None, false);
 
         let (parquet_files, server, load) = if let Some(state_dir) = &self.config.reuse_state {
-            let mut state = read_saved_state(state_dir)?;
+            let (parquet_files, state) = self.prepare_reused_state(state_dir, &server_env).await?;
             let storage_dir = state_dir.join("storage");
-            if state.load.total_disk_bytes == 0 && storage_dir.exists() {
-                let measured = measure_published_storage(&storage_dir)?;
-                state.load.data_size_bytes = measured.live_data_bytes();
-                state.load.published_objects = measured.live_data_objects();
-                state.load.live_vortex_bytes = measured.live_vortex_bytes;
-                state.load.live_vortex_objects = measured.live_vortex_objects;
-                state.load.live_parquet_bytes = measured.live_parquet_bytes;
-                state.load.live_parquet_objects = measured.live_parquet_objects;
-                state.load.total_disk_bytes = measured.total_disk_bytes;
-                state.load.total_vortex_bytes = measured.total_vortex_bytes;
-                state.load.total_vortex_objects = measured.total_vortex_objects;
-                state.load.storage_format = measured.format;
-            }
             eprintln!(
-                "[clickbench] reusing pre-loaded state in {} ({} rows, {} live objects / {:.2} GiB live, {:.2} GiB total disk / {} total vortex objects)...",
+                "[clickbench] reusing verified state in {} (manifest v{}, snapshot={:?}, edition={}, {} rows, {} live objects / {:.2} GiB live, {:.2} GiB total disk / {} total vortex objects)...",
                 state_dir.display(),
+                state.manifest.version,
+                state.manifest.publication_cut.snapshot_id,
+                state.manifest.storage_edition.edition,
                 state.load.rows_loaded,
                 state.load.published_objects,
                 to_gib(state.load.data_size_bytes),
@@ -635,11 +678,6 @@ impl ClickBenchRunner {
             )
             .await
             .map_err(|error| format!("start wyrd-server reusing storage: {error}"))?;
-            let parquet_files = if self.config.verify {
-                self.download_dataset().await?
-            } else {
-                Vec::new()
-            };
             (parquet_files, server, state.load)
         } else {
             let parquet_files = self.download_dataset().await?;
@@ -651,6 +689,15 @@ impl ClickBenchRunner {
                         format!(
                             "clear previous state storage {}: {error}",
                             storage_dir.display()
+                        )
+                    })?;
+                }
+                let stale_manifest = state_dir.join(state::STATE_FILE_NAME);
+                if stale_manifest.exists() {
+                    fs::remove_file(&stale_manifest).map_err(|error| {
+                        format!(
+                            "remove stale state manifest {}: {error}",
+                            stale_manifest.display()
                         )
                     })?;
                 }
@@ -669,8 +716,8 @@ impl ClickBenchRunner {
             };
 
             let load_result = self.load_dataset(&server, &parquet_files).await;
-            let load = match load_result {
-                Ok(load) => load,
+            let (load, table_ctx) = match load_result {
+                Ok(loaded) => loaded,
                 Err(error) => {
                     let _ = server.stop(&out_dir.join("server-load-failed.log")).await;
                     return Err(error);
@@ -678,9 +725,18 @@ impl ClickBenchRunner {
             };
 
             if let Some(state_dir) = &self.config.keep_state {
-                save_clickbench_state(state_dir, self.config.files, &load, server.api_key())?;
+                save_clickbench_state(&storage::StateSaveRequest {
+                    state_dir,
+                    parquet_files: &parquet_files,
+                    table: &table_ctx,
+                    load: &load,
+                    server_env: &load_server_env,
+                    tuned: self.config.tuned,
+                    api_key: server.api_key(),
+                })?;
                 eprintln!(
-                    "[clickbench] saved reusable state in {} (pass --reuse-state {} to skip load)",
+                    "[clickbench] saved reusable state and manifest v{} in {} (pass --reuse-state {} to skip load)",
+                    state::STATE_MANIFEST_VERSION,
                     state_dir.display(),
                     state_dir.display()
                 );
@@ -825,6 +881,72 @@ impl ClickBenchRunner {
         )
     }
 
+    /// Validates the persisted manifest and on-disk Iceberg metadata before
+    /// restoring PostgreSQL or starting `wyrd-server` for `--reuse-state`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the saved manifest is missing, corrupt, or fails any
+    /// of the seven state-reuse invariants against caller inputs or on-disk
+    /// Iceberg metadata.
+    async fn prepare_reused_state(
+        &self,
+        state_dir: &Path,
+        server_env: &[(&'static str, &'static str)],
+    ) -> Result<(Vec<PathBuf>, state::SavedClickBenchState), String> {
+        let state = state::read_saved_state(state_dir)?;
+        if self.config.files != state.manifest.dataset_checksum.file_count {
+            return Err(format!(
+                "state reuse validation failed (1 mismatch(es)); create a fresh state directory with --keep-state:\n  - dataset_checksum.file_count [requested]: expected={}, found={}",
+                state.manifest.dataset_checksum.file_count, self.config.files
+            ));
+        }
+        let parquet_files = if self.config.verify {
+            self.download_dataset().await?
+        } else {
+            (0..self.config.files)
+                .map(|idx| self.config.data_dir.join(format!("hits_{idx}.parquet")))
+                .collect()
+        };
+        let dataset_checksum = state::compute_dataset_checksum(&parquet_files)?;
+        let first = parquet_files
+            .first()
+            .ok_or_else(|| "dataset_checksum: no input Parquet files selected".to_owned())?;
+        let arrow_schema_sha256 = state::compute_arrow_schema_fingerprint(&normalize_hits_schema(
+            read_parquet_schema(first)?.as_ref(),
+        ));
+        let on_disk = state::inspect_storage_state(&state_dir.join("storage"))?;
+        let layout = if self.config.tuned {
+            tuned_hits_layout()
+        } else {
+            default_hits_layout()
+        };
+        let (layout_sha256, sort_keys, bloom_columns) =
+            state::canonicalize_declared_layout(&layout);
+        let storage_config = state::storage_config_from_process_env(
+            self.config.tuned,
+            server_env,
+            std::collections::BTreeMap::new(),
+        );
+        let expected = state::ExpectedReuseState {
+            dataset_checksum,
+            arrow_schema_sha256,
+            fqn: HITS_TABLE.to_owned(),
+            namespace: "datasets".to_owned(),
+            table: "hits".to_owned(),
+            layout_sha256,
+            sort_keys,
+            bloom_columns,
+            tuned: storage_config.tuned,
+            parquet_compression: storage_config.parquet_compression,
+            vortex_compression: storage_config.vortex_compression,
+            server_env: storage_config.server_env,
+        };
+        state::validate_state_reuse(&state.manifest, &expected, &on_disk)
+            .map_err(|error| error.to_string())?;
+        Ok((parquet_files, state))
+    }
+
     /// Downloads missing `hits_{0..N-1}.parquet` partitions into `data_dir`.
     async fn download_dataset(&self) -> Result<Vec<PathBuf>, String> {
         fs::create_dir_all(&self.config.data_dir).map_err(|error| {
@@ -935,7 +1057,7 @@ impl ClickBenchRunner {
         &self,
         server: &LocalServer,
         files: &[PathBuf],
-    ) -> Result<LoadMetrics, String> {
+    ) -> Result<(LoadMetrics, LoadedTableContext), String> {
         let first = files
             .first()
             .ok_or_else(|| "no ClickBench Parquet files selected".to_owned())?;
@@ -953,13 +1075,14 @@ impl ClickBenchRunner {
         } else {
             Arc::new(Bifrost::query_only(&client))
         };
-        let mut table_config = TableConfig::from_arrow(HITS_TABLE, Arc::clone(&target_schema))
-            .map_err(|error| format!("build TableConfig for {HITS_TABLE}: {error}"))?;
-        if self.config.tuned {
-            table_config = table_config.with_layout(tuned_hits_layout());
+        let physical_layout = if self.config.tuned {
+            tuned_hits_layout()
         } else {
-            table_config = table_config.with_layout(default_hits_layout());
-        }
+            default_hits_layout()
+        };
+        let table_config = TableConfig::from_arrow(HITS_TABLE, Arc::clone(&target_schema))
+            .map_err(|error| format!("build TableConfig for {HITS_TABLE}: {error}"))?
+            .with_layout(physical_layout.clone());
         writer.use_table(table_config);
         writer
             .register()
@@ -1110,21 +1233,33 @@ impl ClickBenchRunner {
             0.0
         };
 
-        Ok(LoadMetrics {
-            load_time_secs,
-            rows_loaded: total_rows,
-            rows_per_sec,
-            data_size_bytes: storage.live_data_bytes(),
-            published_objects: storage.live_data_objects(),
-            live_vortex_bytes: storage.live_vortex_bytes,
-            live_vortex_objects: storage.live_vortex_objects,
-            live_parquet_bytes: storage.live_parquet_bytes,
-            live_parquet_objects: storage.live_parquet_objects,
-            total_disk_bytes: storage.total_disk_bytes,
-            total_vortex_bytes: storage.total_vortex_bytes,
-            total_vortex_objects: storage.total_vortex_objects,
-            storage_format: storage.format,
-        })
+        let tenant_id = server
+            .tenants()
+            .first()
+            .map(|t| t.tenant_id.clone())
+            .unwrap_or_default();
+        Ok((
+            LoadMetrics {
+                load_time_secs,
+                rows_loaded: total_rows,
+                rows_per_sec,
+                data_size_bytes: storage.live_data_bytes(),
+                published_objects: storage.live_data_objects(),
+                live_vortex_bytes: storage.live_vortex_bytes,
+                live_vortex_objects: storage.live_vortex_objects,
+                live_parquet_bytes: storage.live_parquet_bytes,
+                live_parquet_objects: storage.live_parquet_objects,
+                total_disk_bytes: storage.total_disk_bytes,
+                total_vortex_bytes: storage.total_vortex_bytes,
+                total_vortex_objects: storage.total_vortex_objects,
+                storage_format: storage.format,
+            },
+            LoadedTableContext {
+                target_schema,
+                physical_layout,
+                tenant_id,
+            },
+        ))
     }
 
     /// Runs the selected ClickBench queries `runs` times each with optional profiling.
@@ -1474,6 +1609,32 @@ impl ClickBenchRunner {
     }
 }
 
+/// Parses a comma-separated `--queries` selector into validated `0..=42` indices.
+///
+/// # Errors
+///
+/// Returns an error if any token is not a valid query index in `0..=42`.
+fn parse_query_list(value: &str) -> Result<Vec<usize>, String> {
+    let mut selected = Vec::new();
+    for part in value.split(',') {
+        let trimmed = part.trim().trim_start_matches(['q', 'Q']);
+        let id: usize = trimmed
+            .parse()
+            .map_err(|_| format!("invalid query id '{part}' in --queries"))?;
+        if id >= TOTAL_QUERIES {
+            return Err(format!(
+                "query id {id} out of range 0..{}",
+                TOTAL_QUERIES - 1
+            ));
+        }
+        selected.push(id);
+    }
+    if selected.is_empty() {
+        return Err("--queries list cannot be empty".to_owned());
+    }
+    Ok(selected)
+}
+
 /// Returns the 43 bundled ClickBench queries (`Q0..=Q42`).
 ///
 /// # Errors
@@ -1586,7 +1747,7 @@ pub fn normalize_hits_batch(
 /// `(CounterID, EventDate)` sort order (matching `hits_{0..99}.parquet`'s
 /// ClickHouse `MergeTree` leading sort prefix) and selective Bloom filters on
 /// high-cardinality point-lookup columns (`UserID`, `URLHash`, `RefererHash`).
-fn default_hits_layout() -> PhysicalLayoutWire {
+pub(super) fn default_hits_layout() -> PhysicalLayoutWire {
     let sort_key = |column: &str| SortKeyWire {
         column: column.to_owned(),
         direction: SortDirectionWire::Asc,
@@ -1614,7 +1775,7 @@ fn default_hits_layout() -> PhysicalLayoutWire {
 /// `(CounterID, EventDate, UserID, EventTime)` ascending (mirroring ClickHouse's
 /// `MergeTree ORDER BY`) and enables Parquet Bloom filters on the high-cardinality
 /// equality-filter columns (`UserID`, `CounterID`, `RefererHash`, `URLHash`).
-fn tuned_hits_layout() -> PhysicalLayoutWire {
+pub(super) fn tuned_hits_layout() -> PhysicalLayoutWire {
     let sort_key = |column: &str| SortKeyWire {
         column: column.to_owned(),
         direction: SortDirectionWire::Asc,
@@ -1998,6 +2159,8 @@ fn git_revision(root: &Path) -> Result<(String, bool), String> {
 
 #[path = "clickbench_report.rs"]
 mod report;
+#[path = "clickbench_state.rs"]
+mod state;
 #[path = "clickbench_storage.rs"]
 mod storage;
 
@@ -2011,8 +2174,8 @@ use report::{
 };
 use storage::{
     bench_client, clickbench_server_env, default_data_dir, measure_published_storage,
-    parquet_footer_valid, read_parquet_schema, read_saved_state, restore_postgres_dump,
-    save_clickbench_state, trigger_global_forge_compaction,
+    parquet_footer_valid, read_parquet_schema, restore_postgres_dump, save_clickbench_state,
+    trigger_global_forge_compaction,
 };
 
 #[cfg(test)]
@@ -2209,5 +2372,46 @@ mod tests {
         assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 3), 3);
         assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 0), 1);
         assert_eq!(MAX_BULK_BATCH_BYTES, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn canary_families_expand_to_exact_v2_queries_and_reject_unknown_or_conflict() {
+        let cases = [
+            ("F1", vec![2, 3, 29, 0]),
+            ("f2", vec![4, 5, 8, 2]),
+            ("F3", vec![10, 13, 18, 33, 7]),
+            ("F4", vec![20, 19, 21, 1]),
+            ("f5", vec![23, 24, 26, 20]),
+            ("F6", vec![28, 27, 37, 39, 33]),
+        ];
+        for (family, expected_queries) in cases {
+            let args = vec!["--family".to_owned(), family.to_owned()];
+            let runner =
+                ClickBenchRunner::parse_args(&args, Path::new(".")).expect("family parses");
+            assert_eq!(
+                runner.config.queries,
+                Some(expected_queries),
+                "unexpected expansion for family {family}"
+            );
+        }
+
+        let bad_family = vec!["--family".to_owned(), "F7".to_owned()];
+        assert!(
+            ClickBenchRunner::parse_args(&bad_family, Path::new("."))
+                .expect_err("unknown family must fail")
+                .contains("unknown canary family")
+        );
+
+        let conflict: Vec<String> = ["--family", "F1", "--queries", "0,1"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            ClickBenchRunner::parse_args(&conflict, Path::new(".")).err(),
+            Some("--family and --queries cannot be used together".to_owned())
+        );
+
+        let missing_val = vec!["--family".to_owned()];
+        assert!(ClickBenchRunner::parse_args(&missing_val, Path::new(".")).is_err());
     }
 }

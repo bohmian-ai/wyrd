@@ -59,6 +59,14 @@ run = [
   "cargo clippy --locked -p wyrd-server --bin wyrd-server -- -D warnings",
 ]
 
+[tasks."lints:bifrost"]
+description = "Scoped Clippy over all five Bifrost crates (all targets, support features) with -D warnings; keeps full `lints` for final acceptance."
+run = "cargo clippy --locked -p bifrost-storage -p bifrost-ingest -p bifrost-forge -p bifrost-execution -p bifrost-oracle --all-targets --features bifrost-storage/test-support,bifrost-ingest/test-support,bifrost-ingest/bench-support,bifrost-forge/test-support,bifrost-execution/test-support,bifrost-oracle/test-support,bifrost-oracle/bench-support -- -D warnings"
+
+[tasks."lints:bifrost:exec"]
+description = "Scoped Clippy for bifrost-execution (all targets, test-support) with -D warnings."
+run = "cargo clippy --locked -p bifrost-execution --all-targets --features test-support -- -D warnings"
+
 [tasks."lint:wyrd-sdk-python"]
 hide = true
 description = "Run the wyrd-sdk-python library clippy check without and with its python boundary feature"
@@ -335,6 +343,29 @@ run = "cargo nextest run --locked -p wyrd-ai --lib"
 [tasks."test:bifrost"]
 description = "Run every Bifrost unit, integration, and Rust/Python/TypeScript journey test under one Postgres lifecycle."
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:inner'"
+
+[tasks."test:bifrost:rust"]
+description = "Run Rust-only Bifrost unit, integration, and journey lanes under one Postgres lifecycle, skipping Python and TypeScript setup, builds, and journeys."
+run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:rust:inner'"
+
+[tasks."test:bifrost:rust:inner"]
+hide = true
+description = "Run the Rust-only Bifrost test scope against an already-provisioned Postgres lifecycle."
+run = "bash scripts/run-bifrost-tests.sh --rust-only"
+
+[tasks."test:bifrost:kernel"]
+description = "Run one exact unit test in its owning Bifrost library (`mise run test:bifrost:kernel -- <package> <exact_test> [--features <csv>] [--cargo-profile <profile>]`), failing closed on empty selection and reporting compile vs execution time separately."
+run = "bash scripts/run-bifrost-kernel-test.sh"
+
+[tasks."test:bifrost:kernel:runner"]
+hide = true
+description = "Regression test for scripts/run-bifrost-kernel-test.sh against a controlled `cargo` on PATH: missing args, empty selection, build failure, and separate compile vs execution timing."
+run = "bash scripts/test-bifrost-kernel-runner.sh"
+
+[tasks."test:bifrost:cost-contracts:runner"]
+hide = true
+description = "Regression test for scripts/run-bifrost-cost-contracts.sh against a controlled `cargo` on PATH: separate package builds, all 23 mandatory fail-on-empty selectors, failed discovery, failing tests, and profile forwarding."
+run = "bash scripts/test-bifrost-cost-contracts-runner.sh"
 
 [tasks."test:bifrost:gate"]
 hide = true
@@ -925,34 +956,18 @@ printf 'lint:bifrost:file-lines: OK (bifrost=%d files in %d roots, %d frozen; vo
 description = "Complete Bifrost change gate: fmt, Clippy, file-line ceiling, dependency and tenant-isolation checks, plus every Bifrost test tier and language surface."
 depends = ["check", "check:deps", "check:tenant-isolation", "lint:bifrost:file-lines", "test:bifrost"]
 
+[tasks."verify:bifrost:rust"]
+description = "Rust-only Bifrost development gate: fmt check, scoped Bifrost Clippy, file-line ceiling, dependency and tenant-isolation checks, plus Rust-only Bifrost test lanes (skips Python/TypeScript setup, builds, and journeys). Keeps `verify:bifrost` unconditional for final acceptance."
+depends = ["fmt:check", "lints:bifrost", "check:deps", "check:tenant-isolation", "lint:bifrost:file-lines", "test:bifrost:rust"]
+
 [tasks."verify:bifrost:cost-contracts"]
 description = "Deterministic Bifrost executable cost contracts in release profile, run in their owning packages (bifrost-execution, bifrost-storage): layout ceilings, allocator/byte/reservation budgets, decode/scan reuse, composite carried-hash, bounded dict tables, and grouped distinct. Separate fail-on-empty gates per mandatory family."
 depends = ["lint:bifrost:file-lines"]
-run = [
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(byte_governed_morsel_limit_and_dict_eval_contract)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(byte_governed_memory_depot_and_engine_ingest_contract)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(distinct_countwalk_topk_and_scalar_agg_contract)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/fused::cost_contracts::|fused::contract_tests::/)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/test_front_coded_direct_decode_and_scan_reuse_budget|test_native_fingerprint_collector_and_predicate_pushdown_contract/)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/test_wave_r2_compact_fixed64_carried_hash_zero_rehash_budget|test_wave_s4_fixed_plus_str_fp128_zero_byte_eq_and_zero_arena_copy|fixed_plus_str_compact_scatter/)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(/derived_countwalk_96m_rows|dictionary_topk_100m_rows/)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(topk_immutable_sortedness_cache)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(cross_query_fp128_cache_and_budget_derived_recycler)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::compressed_restart_resolution_physical_work_budget)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::prepared_index_budget::prepared_index_shared_owner_budget)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-storage --lib --no-tests=fail -E 'test(=storage::range_cache::tests::segment_cache_adoption_copy_budget)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::front_coded_predicate_and_grouping_decode_each_dictionary_once)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::grouped_exec::tests::count_topk_renders_only_global_survivors)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-storage --lib --no-tests=fail -E 'test(=resources::memory::tests::region_depot_reuses_compatible_storage_across_key_types)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_engine::merge::tests::partition_merge_folds_source_runs_without_destination_slabs)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_scan::tests::front_coded_consumers_materialize_only_required_dictionary_state)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::dictionary::countwalk::tests::derived_dictionary_keys_build_images_in_one_pass)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=vortex_engine::ingest::worker::tests::scatter_cancellation_polls_only_at_block_boundaries)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::dictionary::countwalk::tests::grouping_reuses_resolution_scratch_on_hits_and_misses)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::distinct_exec::tests::composite_grouped_distinct_materializes_only_winners)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-execution --lib --no-tests=fail -E 'test(=fused::distinct_exec::tests::plan_admission_and_live_parallel_morsel_scan_width_invariance)'",
-  "cargo nextest run --locked --cargo-profile release -p bifrost-storage --lib --no-tests=fail -E 'test(=resources::tests::transition_metrics::memory_transitions_reuse_handles_and_preserve_accounting)'",
-]
+run = "bash scripts/run-bifrost-cost-contracts.sh --profile release"
+
+[tasks."verify:bifrost:cost-contracts:fast"]
+description = "Development-loop Bifrost executable cost contracts using [profile.release-fast] (incremental, codegen-units=64, lto=off). Runs the exact same 23 mandatory fail-on-empty selectors in their owning packages; keeps `verify:bifrost:cost-contracts` on release for final acceptance."
+run = "bash scripts/run-bifrost-cost-contracts.sh --profile release-fast"
 
 [tasks."verify:python-sdk"]
 description = """Complete Python SDK gate: fmt, Clippy, codegen, Python format/lint/types, the wheel boundary, and

@@ -21,10 +21,15 @@ use wyrd_client::{GlobalConfig, WyrdClient};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::BifrostQueryRequest;
 
+use super::state::{
+    SavedClickBenchState, StateManifestInput, build_state_manifest,
+    compute_arrow_schema_fingerprint, compute_dataset_checksum, inspect_storage_state,
+    storage_config_from_process_env, write_saved_state,
+};
 use super::work_diagnostics::ORACLE_WORK_DIAGNOSTICS_ENV;
 use super::{
-    HITS_TABLE, LoadMetrics, QUERY_DEADLINE_MS, SavedClickBenchState, count_hits_rows,
-    query_limits, to_gib,
+    HITS_TABLE, LoadMetrics, LoadedTableContext, QUERY_DEADLINE_MS, count_hits_rows, query_limits,
+    to_gib,
 };
 
 /// Returns the default persistent ClickBench download cache directory.
@@ -172,18 +177,16 @@ pub(super) fn resolve_iceberg_local_path(
     Ok(metadata_dir.join(path))
 }
 
-/// Parses the latest Iceberg table metadata JSON and its current snapshot's Avro
-/// manifest list and data manifests, summing only live (`status != Deleted`)
-/// `.vortex` and `.parquet` data files.
+/// Selects and parses the latest Iceberg `*.metadata.json` file for `hits`
+/// (falling back to all `metadata_files` when no `datasets/hits/metadata` path
+/// matches).
 ///
 /// # Errors
 ///
-/// Returns an error if any metadata JSON, manifest list, or data manifest cannot
-/// be read or parsed.
-pub(super) fn measure_live_snapshot_from_metadata(
+/// Returns an error if any candidate metadata JSON file cannot be read or parsed.
+pub(super) fn load_latest_table_metadata(
     metadata_files: &[PathBuf],
-    storage_dir: &Path,
-) -> Result<LiveSnapshotTotals, String> {
+) -> Result<Option<(PathBuf, TableMetadata)>, String> {
     let hits_files: Vec<&PathBuf> = metadata_files
         .iter()
         .filter(|path| is_hits_metadata_path(path))
@@ -216,7 +219,50 @@ pub(super) fn measure_live_snapshot_from_metadata(
         }
     }
 
-    let Some((_, _, _, metadata_path, metadata)) = latest else {
+    Ok(latest.map(|(_, _, _, path, metadata)| (path, metadata)))
+}
+
+/// Walks `storage_dir` recursively and returns all `*.metadata.json` paths.
+///
+/// # Errors
+///
+/// Returns an error if any directory under `storage_dir` cannot be read.
+pub(super) fn collect_metadata_files(storage_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut metadata_files = Vec::new();
+    let mut stack = vec![storage_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|error| format!("read storage dir {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read dir entry: {error}"))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".metadata.json"))
+            {
+                metadata_files.push(path);
+            }
+        }
+    }
+    Ok(metadata_files)
+}
+
+/// Parses the latest Iceberg table metadata JSON and its current snapshot's Avro
+/// manifest list and data manifests, summing only live (`status != Deleted`)
+/// `.vortex` and `.parquet` data files.
+///
+/// # Errors
+///
+/// Returns an error if any metadata JSON, manifest list, or data manifest cannot
+/// be read or parsed.
+pub(super) fn measure_live_snapshot_from_metadata(
+    metadata_files: &[PathBuf],
+    storage_dir: &Path,
+) -> Result<LiveSnapshotTotals, String> {
+    let Some((metadata_path, metadata)) = load_latest_table_metadata(metadata_files)? else {
         return Ok(LiveSnapshotTotals::default());
     };
     let Some(snapshot) = metadata.current_snapshot() else {
@@ -711,15 +757,34 @@ pub(super) fn postgres_container_id() -> Result<String, String> {
     Ok(cid)
 }
 
-/// Dumps the current Postgres database and saves `state.json` into `state_dir`.
-pub(super) fn save_clickbench_state(
-    state_dir: &Path,
-    files: usize,
-    load: &LoadMetrics,
-    api_key: &SecretString,
-) -> Result<(), String> {
+/// Inputs for saving a versioned ClickBench state directory via `--keep-state`.
+pub(super) struct StateSaveRequest<'a> {
+    /// Target state directory containing `storage/`.
+    pub(super) state_dir: &'a Path,
+    /// Exact input Parquet files loaded into the state.
+    pub(super) parquet_files: &'a [PathBuf],
+    /// Schema, physical layout, and tenant context captured during load.
+    pub(super) table: &'a LoadedTableContext,
+    /// Load metrics recorded after commit/compaction.
+    pub(super) load: &'a LoadMetrics,
+    /// Server environment passed to the load server.
+    pub(super) server_env: &'a [(&'static str, &'static str)],
+    /// Whether `--tuned` was enabled during load.
+    pub(super) tuned: bool,
+    /// Bench tenant API key to persist for subsequent `--reuse-state` restarts.
+    pub(super) api_key: &'a SecretString,
+}
+
+/// Dumps the current Postgres database and atomically writes the versioned
+/// `state.json` manifest into `request.state_dir`.
+///
+/// # Errors
+///
+/// Returns an error if PostgreSQL dump fails, input files cannot be hashed,
+/// Iceberg metadata on disk cannot be inspected, or `state.json` cannot be written.
+pub(super) fn save_clickbench_state(request: &StateSaveRequest<'_>) -> Result<(), String> {
     let cid = postgres_container_id()?;
-    let dump_path = state_dir.join("postgres.dump");
+    let dump_path = request.state_dir.join("postgres.dump");
     let output = std::process::Command::new("docker")
         .args([
             "exec",
@@ -740,19 +805,33 @@ pub(super) fn save_clickbench_state(
     fs::write(&dump_path, &output.stdout)
         .map_err(|error| format!("write {}: {error}", dump_path.display()))?;
 
+    let dataset_checksum = compute_dataset_checksum(request.parquet_files)?;
+    let arrow_schema_sha256 = compute_arrow_schema_fingerprint(&request.table.target_schema);
+    let on_disk = inspect_storage_state(&request.state_dir.join("storage"))?;
+    let storage_config = storage_config_from_process_env(
+        request.tuned,
+        request.server_env,
+        on_disk.table_properties.clone(),
+    );
+    let manifest = build_state_manifest(
+        StateManifestInput {
+            dataset_checksum,
+            arrow_schema_sha256,
+            fqn: HITS_TABLE,
+            tenant_id: &request.table.tenant_id,
+            layout: &request.table.physical_layout,
+            storage_config,
+            rows_loaded: request.load.rows_loaded,
+        },
+        &on_disk,
+    );
     let state = SavedClickBenchState {
-        files,
-        load: load.clone(),
-        api_key: api_key.expose_secret().to_owned(),
+        manifest,
+        files: request.parquet_files.len(),
+        load: request.load.clone(),
+        api_key: request.api_key.expose_secret().to_owned(),
     };
-    let state_path = state_dir.join("state.json");
-    fs::write(
-        &state_path,
-        serde_json::to_string_pretty(&state)
-            .map_err(|error| format!("serialize state.json: {error}"))?,
-    )
-    .map_err(|error| format!("write {}: {error}", state_path.display()))?;
-    Ok(())
+    write_saved_state(request.state_dir, &state)
 }
 
 /// Restores `dump_path` into the fresh Postgres database via `docker exec pg_restore`.
@@ -791,14 +870,6 @@ pub(super) fn restore_postgres_dump(dump_path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Reads `state.json` from a `--keep-state` directory.
-pub(super) fn read_saved_state(state_dir: &Path) -> Result<SavedClickBenchState, String> {
-    let state_path = state_dir.join("state.json");
-    let raw = fs::read_to_string(&state_path)
-        .map_err(|error| format!("read {}: {error}", state_path.display()))?;
-    serde_json::from_str(&raw).map_err(|error| format!("parse {}: {error}", state_path.display()))
 }
 
 #[cfg(test)]

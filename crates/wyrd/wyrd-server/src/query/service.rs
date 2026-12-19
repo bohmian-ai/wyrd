@@ -204,12 +204,38 @@ fn oracle_context_with_trace(
     .map_err(Into::into)
 }
 
+/// One-shot test fault claimed immediately after authority verification succeeds
+/// so [`revalidated_http`] never drains a stream whose real owner must stay
+/// live for a stall, truncation, or passive probe capture.
+#[cfg(feature = "test-support")]
+pub(crate) struct ClaimedQueryFault {
+    /// Claimed one-shot fault or passive probe capture.
+    pub(crate) fault: crate::state::QueryStreamFault,
+    /// Lifecycle state paired with [`crate::state::QueryStreamFault::StallAfterSchema`].
+    pub(crate) stall: Option<std::sync::Arc<crate::state::QueryStreamStall>>,
+    /// Observer paired with [`crate::state::QueryStreamFault::CaptureProbe`].
+    pub(crate) capture: Option<std::sync::Arc<crate::state::QueryStreamProbeCapture>>,
+}
+
+/// Atomically claims any armed test-tier query stream fault and its paired state.
+#[cfg(feature = "test-support")]
+fn claim_query_fault(state: &AppState) -> Option<ClaimedQueryFault> {
+    let controller = state.test_hooks.query_stream_fault.as_ref()?;
+    let armed = controller.claim_with_state()?;
+    Some(ClaimedQueryFault {
+        fault: armed.fault,
+        stall: armed.stall,
+        capture: armed.capture,
+    })
+}
+
 /// Query output shaped for the HTTP response builder.
 ///
 /// When every frame of a short query has already settled by the time
-/// [`revalidated_http`] finishes, carrying the frames directly lets the HTTP
-/// route encode them into one `Content-Length` body without boxing an
-/// intermediate stream or allocating an `async_stream` state machine.
+/// [`revalidated_http`] finishes and no test-tier fault or probe capture is
+/// armed, carrying the frames directly lets the HTTP route encode them into one
+/// `Content-Length` body without boxing an intermediate stream or allocating an
+/// `async_stream` state machine.
 pub(crate) enum HttpQueryStream {
     /// Every frame of the stream settled with `Ok` after authority was
     /// verified; the underlying Oracle stream has been drained.
@@ -220,13 +246,16 @@ pub(crate) enum HttpQueryStream {
         deadline_ms: i64,
         /// Settled frames in wire order.
         frames: Vec<wyrd_spec::vala::api::QueryStreamFrame>,
-        /// Resource probe preserved for test-tier passive capture and stall hooks.
-        #[cfg(feature = "test-support")]
-        resource_probe: std::sync::Arc<bifrost_oracle::oracle::QueryResourceProbe>,
     },
-    /// Stream still has pending frames, carries a late error, or bypassed
-    /// eager settling.
-    Streaming(OracleQueryStream),
+    /// Stream still has pending frames, carries a late error, carries a claimed
+    /// test-tier fault/capture, or bypassed eager settling.
+    Streaming {
+        /// Real admitted or forwarded Oracle stream owner.
+        stream: OracleQueryStream,
+        /// Atomically claimed one-shot fault paired with `stream`.
+        #[cfg(feature = "test-support")]
+        fault: Option<ClaimedQueryFault>,
+    },
 }
 
 /// Authorizes and dispatches a public SQL request through the stable local Gate.
@@ -375,7 +404,11 @@ async fn revalidated_http(
     mut stream: OracleQueryStream,
 ) -> Result<HttpQueryStream, WyrdError> {
     if caller.executed_by.is_some() {
-        return Ok(HttpQueryStream::Streaming(stream));
+        return Ok(HttpQueryStream::Streaming {
+            stream,
+            #[cfg(feature = "test-support")]
+            fault: claim_query_fault(state),
+        });
     }
     let (admitted, admitted_epoch, confirmed_at) = state
         .auth
@@ -383,9 +416,16 @@ async fn revalidated_http(
         .verify_current(state.postgres.wyrd(), &caller.principal)
         .await?;
     #[cfg(feature = "test-support")]
-    let resource_probe = stream.resource_probe_for_test();
-    let mut frames = stream.frames;
-    let (settled, settled_complete) = drain_settled_frames(&mut frames).await;
+    let fault = claim_query_fault(state);
+    #[cfg(feature = "test-support")]
+    let skip_settle = fault.is_some();
+    #[cfg(not(feature = "test-support"))]
+    let skip_settle = false;
+    let (settled, settled_complete) = if skip_settle {
+        (Vec::new(), false)
+    } else {
+        drain_settled_frames(&mut stream.frames).await
+    };
     if settled_complete {
         if settled.iter().all(Result::is_ok) {
             let frames = settled.into_iter().filter_map(Result::ok).collect();
@@ -393,12 +433,14 @@ async fn revalidated_http(
                 schema_fingerprint: stream.schema_fingerprint,
                 deadline_ms: stream.deadline_ms,
                 frames,
-                #[cfg(feature = "test-support")]
-                resource_probe,
             });
         }
         stream.frames = Box::pin(futures_util::stream::iter(settled));
-        return Ok(HttpQueryStream::Streaming(stream));
+        return Ok(HttpQueryStream::Streaming {
+            stream,
+            #[cfg(feature = "test-support")]
+            fault,
+        });
     }
     let authority = wyrd_auth::authority::StreamAuthority::from_admitted(
         std::sync::Arc::clone(&state.auth.authority),
@@ -409,8 +451,13 @@ async fn revalidated_http(
         admitted_epoch,
         confirmed_at,
     );
+    let frames = stream.frames;
     stream.frames = wrap_revalidated_stream(authority, settled, frames);
-    Ok(HttpQueryStream::Streaming(stream))
+    Ok(HttpQueryStream::Streaming {
+        stream,
+        #[cfg(feature = "test-support")]
+        fault,
+    })
 }
 
 /// Polls up to four immediately ready frames from `frames` without blocking.
@@ -989,6 +1036,140 @@ mod tests {
                 matches!(after_revoke, Some(Err(BifrostError::QueryForbidden))),
                 "pending stream must stop with QueryForbidden after revocation: {after_revoke:?}"
             );
+        });
+    }
+
+    /// Builds a three-frame ready stream payload for HTTP revalidation tests.
+    fn ready_http_frames()
+    -> Vec<Result<wyrd_spec::vala::api::QueryStreamFrame, wyrd_spec::vala::error::BifrostError>>
+    {
+        use wyrd_spec::vala::api::{
+            QueryBatchFrame, QueryClass, QuerySchemaFrame, QueryStreamFrame, QueryTerminalFrame,
+            QueryTerminalOutcome,
+        };
+        vec![
+            Ok(QueryStreamFrame::Schema(QuerySchemaFrame {
+                schema_fingerprint: "fp-http".to_owned(),
+                arrow_ipc_schema: vec![1, 2, 3],
+            })),
+            Ok(QueryStreamFrame::Batch(QueryBatchFrame {
+                arrow_ipc_batch: vec![4],
+            })),
+            Ok(QueryStreamFrame::Terminal(QueryTerminalFrame {
+                outcome: QueryTerminalOutcome::Success,
+                row_count: 1,
+                warnings: Vec::new(),
+                source_completion: Vec::new(),
+                error: None,
+                arrow_ipc_eos: Vec::new(),
+                query_class: QueryClass::Interactive,
+            })),
+        ]
+    }
+
+    /// Proves [`revalidated_http`] never reads a resource probe when no fault is
+    /// armed (matching forwarded streams) and skips eager settling when a
+    /// test-tier fault is armed so the real stream owner stays live.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `revalidated_http` panics on a probe-less stream, drains a
+    /// stalled stream early, or fails to claim the paired fault state.
+    #[test]
+    fn revalidated_http_handles_probeless_streams_and_defers_faulted_settling() {
+        wyrd_runtime::runtime().block_on(async {
+            let state = state_without_oracle().await;
+            let tenant = wyrd_spec::DataTenantId::new(uuid::Uuid::now_v7()).expect("v7 tenant id");
+            let caller = Caller {
+                data_tenant_id: tenant,
+                principal: Principal::new(
+                    PrincipalId::new(uuid::Uuid::now_v7()),
+                    PrincipalKind::User,
+                    tenant,
+                    PermissionSet::from_iter([
+                        Permission::personal_credentials_read(),
+                        Permission::personal_credentials_write(),
+                    ]),
+                ),
+                request_id: RequestId::now_v7(),
+                delegation_chain: Vec::new(),
+                executed_by: None,
+            };
+            crate::test_support::admit_accounts(&state, tenant, &[caller.principal.id], &[]);
+
+            let probeless = OracleQueryStream::test_new(
+                "fp-http".to_owned(),
+                Box::pin(futures_util::stream::iter(ready_http_frames())),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let settled = revalidated_http(&state, caller.clone(), probeless)
+                .await
+                .expect("probe-less stream must not fail or panic without an armed fault");
+            assert!(
+                matches!(settled, HttpQueryStream::Settled { frames, .. } if frames.len() == 3),
+                "unfaulted ready stream should coalesce into Settled"
+            );
+
+            #[cfg(feature = "test-support")]
+            {
+                use std::sync::Arc;
+                use std::sync::atomic::{AtomicBool, Ordering};
+
+                let mut owners = crate::test_support::test_owners(
+                    crate::test_support::test_server_postgres(),
+                    crate::test_support::test_storage(),
+                    crate::test_support::test_catalog().await,
+                );
+                let controller = crate::state::QueryStreamFaultController::default();
+                let _armed_stall = controller.stall_next_after_schema();
+                owners.test_hooks.query_stream_fault = Some(controller.clone());
+                let fault_state = AppState::from_owners_for_test(owners);
+                crate::test_support::admit_accounts(
+                    &fault_state,
+                    tenant,
+                    &[caller.principal.id],
+                    &[],
+                );
+
+                let polled = Arc::new(AtomicBool::new(false));
+                let polled_flag = Arc::clone(&polled);
+                let frames = ready_http_frames();
+                let guarded = OracleQueryStream::test_new(
+                    "fp-http".to_owned(),
+                    Box::pin(async_stream::stream! {
+                        polled_flag.store(true, Ordering::SeqCst);
+                        for frame in frames {
+                            yield frame;
+                        }
+                    }),
+                    tokio_util::sync::CancellationToken::new(),
+                );
+                let out = revalidated_http(&fault_state, caller, guarded)
+                    .await
+                    .expect("faulted stream must open without draining");
+                assert!(
+                    matches!(
+                        out,
+                        HttpQueryStream::Streaming {
+                            fault: Some(ClaimedQueryFault {
+                                fault: crate::state::QueryStreamFault::StallAfterSchema,
+                                stall: Some(_),
+                                capture: None,
+                            }),
+                            ..
+                        }
+                    ),
+                    "armed stall must be claimed and returned with Streaming"
+                );
+                assert!(
+                    controller.claim().is_none(),
+                    "one-shot fault must already be consumed"
+                );
+                assert!(
+                    !polled.load(Ordering::SeqCst),
+                    "faulted stream must not be drained before the stall runs"
+                );
+            }
         });
     }
 }

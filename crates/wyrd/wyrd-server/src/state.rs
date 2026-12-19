@@ -1047,73 +1047,103 @@ impl QueryStreamStall {
 
 /// Atomic next-query fault controller owned by a test server instance.
 #[cfg(feature = "test-support")]
+/// One-shot fault paired with its optional observer/stall handle.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone)]
+pub struct ArmedQueryStreamFault {
+    /// The armed fault kind.
+    pub fault: QueryStreamFault,
+    /// Lifecycle handle paired with [`QueryStreamFault::StallAfterSchema`].
+    pub stall: Option<Arc<QueryStreamStall>>,
+    /// Observer paired with [`QueryStreamFault::CaptureProbe`].
+    pub capture: Option<Arc<QueryStreamProbeCapture>>,
+}
+
+/// Process-local controller for test-tier query stream faults.
+#[cfg(feature = "test-support")]
 #[derive(Debug, Default, Clone)]
 pub struct QueryStreamFaultController {
-    next: Arc<AtomicU8>,
-    /// Lifecycle state retained for the one scheduled stall probe.
-    stall: Arc<std::sync::Mutex<Option<Arc<QueryStreamStall>>>>,
-    /// Observer retained for the one armed passive probe capture.
-    capture: Arc<std::sync::Mutex<Option<Arc<QueryStreamProbeCapture>>>>,
+    /// Armed fault and its paired observer/lifecycle handle under one lock so
+    /// concurrent re-arming can never split a fault from its observer.
+    armed: Arc<std::sync::Mutex<Option<ArmedQueryStreamFault>>>,
 }
 
 #[cfg(feature = "test-support")]
 impl QueryStreamFaultController {
     /// Schedule one truncation and replace any previously scheduled fault.
     pub fn set_next(&self, fault: QueryStreamFault) {
-        self.next.store(fault as u8, Ordering::Release);
+        if let Ok(mut current) = self.armed.lock() {
+            *current = Some(ArmedQueryStreamFault {
+                fault,
+                stall: None,
+                capture: None,
+            });
+        }
     }
 
     /// Schedules one schema stall and returns its notification-backed lifecycle.
     #[must_use]
     pub fn stall_next_after_schema(&self) -> Arc<QueryStreamStall> {
         let stall = Arc::new(QueryStreamStall::default());
-        if let Ok(mut current) = self.stall.lock() {
-            *current = Some(Arc::clone(&stall));
+        if let Ok(mut current) = self.armed.lock() {
+            *current = Some(ArmedQueryStreamFault {
+                fault: QueryStreamFault::StallAfterSchema,
+                stall: Some(Arc::clone(&stall)),
+                capture: None,
+            });
         }
-        self.set_next(QueryStreamFault::StallAfterSchema);
         stall
     }
 
     /// Arms one passive capture of the next query's resource probe.
     ///
-    /// Stored beside the existing atomic next-query fault, so arming a capture
-    /// and scheduling a truncation remain the same one-shot slot: a journey
-    /// cannot accidentally observe a query it also truncated.
+    /// Stored beside the existing next-query fault under one lock, so arming a
+    /// capture and scheduling a truncation remain the same one-shot slot: a
+    /// journey cannot accidentally observe a query it also truncated.
     #[must_use]
     pub fn capture_next_probe(&self) -> Arc<QueryStreamProbeCapture> {
         let capture = Arc::new(QueryStreamProbeCapture::default());
-        if let Ok(mut current) = self.capture.lock() {
-            *current = Some(Arc::clone(&capture));
+        if let Ok(mut current) = self.armed.lock() {
+            *current = Some(ArmedQueryStreamFault {
+                fault: QueryStreamFault::CaptureProbe,
+                stall: None,
+                capture: Some(Arc::clone(&capture)),
+            });
         }
-        self.set_next(QueryStreamFault::CaptureProbe);
         capture
+    }
+
+    /// Claim and clear the one-shot fault and its paired observer atomically.
+    #[must_use]
+    pub fn claim_with_state(&self) -> Option<ArmedQueryStreamFault> {
+        self.armed
+            .lock()
+            .ok()
+            .and_then(|mut current| current.take())
     }
 
     /// Claim and clear the one-shot fault atomically.
     #[must_use]
     pub fn claim(&self) -> Option<QueryStreamFault> {
-        match self.next.swap(0, Ordering::AcqRel) {
-            1 => Some(QueryStreamFault::EofAfterSchema),
-            2 => Some(QueryStreamFault::EofAfterBatch),
-            3 => Some(QueryStreamFault::StallAfterSchema),
-            4 => Some(QueryStreamFault::CaptureProbe),
-            _ => None,
-        }
+        self.claim_with_state().map(|armed| armed.fault)
     }
 
     /// Takes the observer paired with a claimed probe capture.
     #[must_use]
     pub fn claim_capture(&self) -> Option<Arc<QueryStreamProbeCapture>> {
-        self.capture
+        self.armed
             .lock()
             .ok()
-            .and_then(|mut capture| capture.take())
+            .and_then(|mut current| current.as_mut().and_then(|a| a.capture.take()))
     }
 
     /// Takes the lifecycle state paired with a claimed schema stall.
     #[must_use]
     pub fn claim_stall(&self) -> Option<Arc<QueryStreamStall>> {
-        self.stall.lock().ok().and_then(|mut stall| stall.take())
+        self.armed
+            .lock()
+            .ok()
+            .and_then(|mut current| current.as_mut().and_then(|a| a.stall.take()))
     }
 
     /// Apply the armed one-shot fault to an in-process consumer's `stream`.
@@ -1124,11 +1154,12 @@ impl QueryStreamFaultController {
     /// probe and returned for a consumer that waits on it. A probe capture
     /// is consumed and changes nothing.
     pub fn apply(&self, stream: &mut OracleQueryStream) -> Option<Arc<QueryStreamStall>> {
-        let kept = match self.claim()? {
+        let armed = self.claim_with_state()?;
+        let kept = match armed.fault {
             QueryStreamFault::EofAfterSchema => 1,
             QueryStreamFault::EofAfterBatch => 2,
             QueryStreamFault::StallAfterSchema => {
-                let stall = self.claim_stall()?;
+                let stall = armed.stall?;
                 stall.bind_resource_probe(stream.resource_probe_for_test());
                 return Some(stall);
             }

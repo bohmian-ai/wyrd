@@ -43,9 +43,10 @@ Standalone / official mode (zero env vars):
     - Runs all 43 queries x TRIES=3 and writes results/<machine>.json
 
 Local development mode (via mise):
-  mise run benchmark:bifrost:clickbench -- [--debug] [--files N] [--queries 0,20,42] \
-    [--runs N] [--data-dir PATH] [--keep-state DIR | --reuse-state DIR] \
-    [--verify] [--profile cpu|heap|both] [--allow-dirty]
+  mise run benchmark:bifrost:clickbench -- [--debug | --release] [--files N] \
+    [--queries 0,20,42 | --family F1..F6] [--runs N] [--data-dir PATH] \
+    [--keep-state DIR | --reuse-state DIR] [--verify] [--diagnostics] \
+    [--profile cpu|heap|both] [--allow-dirty]
 
 Options:
   -h, --help                Show this help text and exit.
@@ -69,6 +70,7 @@ Environment variables:
   CLICKBENCH_REUSE_STATE    Equivalent to --reuse-state <dir>
   CLICKBENCH_FILES          Equivalent to --files <1..=100>
   CLICKBENCH_QUERIES        Equivalent to --queries <list>
+  CLICKBENCH_FAMILY         Equivalent to --family <F1..F6> (scalar/distinct/group/pred/topk/expr)
   CLICKBENCH_VERIFY         Set 1/true to pass --verify
   CLICKBENCH_PROFILE        Equivalent to --profile <cpu|heap|both>
   CLICKBENCH_ALLOW_DIRTY    Set 1/true to pass --allow-dirty
@@ -112,6 +114,22 @@ extract_flag_value() {
     fi
   done
   return 1
+}
+
+validate_canary_family() {
+  local raw="$1"
+  local upper
+  upper="$(printf '%s' "$raw" | tr '[:lower:]' '[:upper:]')"
+  case "$upper" in
+    F1 | F2 | F3 | F4 | F5 | F6)
+      printf '%s\n' "$upper"
+      return 0
+      ;;
+    *)
+      echo "[clickbench] unknown canary family '${raw}'; expected one of F1, F2, F3, F4, F5, F6" >&2
+      return 1
+      ;;
+  esac
 }
 
 should_drop_caches() {
@@ -331,6 +349,15 @@ main() {
     esac
   done
 
+  if has_flag --family "${cli_args[@]}"; then
+    local cli_family
+    if ! cli_family="$(extract_flag_value --family "${cli_args[@]}")"; then
+      echo "[clickbench] --family requires one of F1, F2, F3, F4, F5, F6" >&2
+      exit 1
+    fi
+    validate_canary_family "$cli_family" >/dev/null || exit 1
+  fi
+
   local local_bin_dir="${REPO_ROOT}/target/profiling/dist"
   local build_task="bench:build"
   if [[ "$debug_mode" -eq 1 ]]; then
@@ -368,8 +395,17 @@ main() {
   if [[ -n "${CLICKBENCH_FILES:-}" ]] && ! has_flag --files "${cli_args[@]}"; then
     env_args+=(--files "$CLICKBENCH_FILES")
   fi
-  if [[ -n "${CLICKBENCH_QUERIES:-}" ]] && ! has_flag --queries "${cli_args[@]}"; then
-    env_args+=(--queries "$CLICKBENCH_QUERIES")
+  if ! has_flag --queries "${cli_args[@]}" && ! has_flag --family "${cli_args[@]}"; then
+    if [[ -n "${CLICKBENCH_FAMILY:-}" && -n "${CLICKBENCH_QUERIES:-}" ]]; then
+      echo "[clickbench] CLICKBENCH_FAMILY and CLICKBENCH_QUERIES cannot be used together" >&2
+      exit 1
+    elif [[ -n "${CLICKBENCH_FAMILY:-}" ]]; then
+      local env_family
+      env_family="$(validate_canary_family "$CLICKBENCH_FAMILY")" || exit 1
+      env_args+=(--family "$env_family")
+    elif [[ -n "${CLICKBENCH_QUERIES:-}" ]]; then
+      env_args+=(--queries "$CLICKBENCH_QUERIES")
+    fi
   fi
   local desired_runs="${CLICKBENCH_RUNS:-${TRIES:-$DEFAULT_TRIES}}"
   if [[ -n "$desired_runs" ]] && ! has_flag --runs "${cli_args[@]}"; then
@@ -426,7 +462,7 @@ main() {
     local i=0
     while [[ $i -lt ${#all_args[@]} ]]; do
       case "${all_args[$i]}" in
-        --queries | --runs)
+        --queries | --family | --runs)
           query_args+=("${all_args[$i]}" "${all_args[$((i + 1))]}")
           i=$((i + 2))
           ;;

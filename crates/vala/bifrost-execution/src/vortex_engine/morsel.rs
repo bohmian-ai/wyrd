@@ -281,6 +281,17 @@ impl ClaimSegment {
         (rows, count)
     }
 
+    /// Returns `true` when `file` schedules as one indivisible
+    /// [`SegmentKind::WholeFile`] unit: once `segment_count` physical
+    /// segments fill the round of `workers`, subdividing an unplanned file
+    /// that fits one granule only repeats its open and preparation on
+    /// several workers without adding parallelism.
+    fn stays_whole(file: &PartitionedFile, segment_count: usize, workers: usize) -> bool {
+        segment_count >= workers
+            && file.extensions.get::<VortexAccessPlan>().is_none()
+            && file_scanned_bytes(file) as u64 <= Self::granule_bytes(file)
+    }
+
     /// Without a row count, keep the reader's coalesced object-storage window together.
     fn granule_bytes(file: &PartitionedFile) -> u64 {
         let (rows, count) = Self::granule_geometry(file);
@@ -998,7 +1009,9 @@ impl MorselScheduler {
     }
 
     /// Builds [`ClaimSegment`]s preferring [`SegmentKind::RowRange`] whenever
-    /// `resolve_rows` yields a known row count for an unsplit whole file.
+    /// `resolve_rows` yields a known row count for an unsplit whole file,
+    /// except that a file [`ClaimSegment::stays_whole`] keeps is one
+    /// [`SegmentKind::WholeFile`] unit, opened by exactly one worker.
     fn build_row_partitioned_with_capacity(
         file_scan_config: &FileScanConfig,
         workers: usize,
@@ -1011,7 +1024,15 @@ impl MorselScheduler {
 
         for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
             for file in fg.files() {
-                if file.range.is_none()
+                if ClaimSegment::stays_whole(file, segment_count, workers) {
+                    push_whole_file_segment(
+                        group_idx,
+                        file.clone(),
+                        SegmentKind::WholeFile,
+                        &mut segments,
+                        &mut total_units,
+                    );
+                } else if file.range.is_none()
                     && file.extensions.get::<VortexAccessPlan>().is_none()
                     && let Some(row_count) = resolve_rows(file)
                     && row_count > 0
@@ -1185,12 +1206,7 @@ impl MorselScheduler {
 
         for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
             for file in fg.files() {
-                // Once physical files fill the worker round, subdividing a
-                // single-granule file only repeats opens and preparation.
-                if segment_count >= workers
-                    && file.extensions.get::<VortexAccessPlan>().is_none()
-                    && file_scanned_bytes(file) as u64 <= ClaimSegment::granule_bytes(file)
-                {
+                if ClaimSegment::stays_whole(file, segment_count, workers) {
                     push_whole_file_segment(
                         group_idx,
                         file.clone(),

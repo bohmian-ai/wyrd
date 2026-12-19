@@ -1610,20 +1610,25 @@ fn dict_values_identity_key(values: &vortex::array::ArrayRef) -> (vortex::array:
 
 /// Normalized leaf produced by [`unwrap_dict_leaves`] preserving dictionary
 /// identity across `Shared`, `Slice`, `Chunked`, `Masked`, and `Filter` layers.
-enum UnwrappedDictLeaf {
+pub(crate) enum UnwrappedDictLeaf {
     /// Span whose ancestor or `Masked` validity is statically all-null.
     AllNull(usize),
     /// Dictionary leaf with unwrapped `values`, filtered/sliced `codes_span`,
     /// and conjoined ancestor validity layers.
     Dict {
+        /// Unwrapped dictionary values array.
         values: vortex::array::ArrayRef,
+        /// Filtered and sliced dictionary code array.
         codes_span: vortex::array::ArrayRef,
+        /// Conjoined ancestor validity layers to apply to `codes_span`.
         ancestors: Vec<vortex::array::validity::Validity>,
     },
     /// Non-dictionary leaf sliced to the requested range with conjoined
     /// ancestor validity layers.
     NonDict {
+        /// Non-dictionary leaf array sliced to the requested range.
         leaf: vortex::array::ArrayRef,
+        /// Conjoined ancestor validity layers to apply to `leaf`.
         ancestors: Vec<vortex::array::validity::Validity>,
     },
 }
@@ -1641,8 +1646,13 @@ fn slice_ancestors(
         .collect()
 }
 
-/// Conjoins `ancestors` into one [`Validity`] (or [`Mask`]) over `len` rows.
-fn conjoin_ancestors_mask(
+/// Conjoins `ancestors` into one [`Mask`] over `len` rows.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if executing an ancestor validity
+/// mask fails.
+pub(crate) fn conjoin_ancestors_mask(
     ancestors: &[vortex::array::validity::Validity],
     len: usize,
     ctx: &mut vortex::array::ExecutionCtx,
@@ -1669,7 +1679,12 @@ fn conjoin_ancestors_mask(
 
 /// Unwraps `Shared`, `Slice`, `Masked`, `Filter`, and `Chunked` layers around a
 /// column leaf without losing `Dict` identity.
-fn unwrap_dict_leaves(
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if slicing, filtering, or executing
+/// an intermediate validity mask fails.
+pub(crate) fn unwrap_dict_leaves(
     arr: vortex::array::ArrayRef,
     range: std::ops::Range<usize>,
     ancestors: Vec<vortex::array::validity::Validity>,

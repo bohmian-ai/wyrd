@@ -105,6 +105,16 @@ const DEFAULT_ROW_BLOCK_SIZE: usize = 8_192;
 /// outputs while keeping fine-grained zone pruning.
 pub const BULK_ROW_BLOCK_SIZE: usize = 65_536;
 
+/// Fewest statistics granules a two-layer compact segment spans (`2`).
+///
+/// A segment is the unit a scan splits on and prunes whole by its bounds; a
+/// granule is the zone its zone map prunes inside a segment the scan keeps.
+/// A one-granule segment leaves nothing to skip inside a kept segment, so a
+/// selective read could never prune rows below segment granularity. Small
+/// row-block overrides, such as Forge's small-target rewrite blocks, would
+/// otherwise produce exactly that layout.
+const MIN_GRANULES_PER_SEGMENT: usize = 2;
+
 /// Target uncompressed byte size for coalesced data blocks (`1 MiB`), matching
 /// `WriteStrategyBuilder`'s default.
 const DATA_BLOCK_TARGET_BYTES: u64 = 1 << 20;
@@ -214,7 +224,9 @@ pub struct VortexWriterOptions<'a> {
     /// from selective Zstd.
     pub bloom_columns: &'a [String],
     /// Optional row block size override; `None` uses `DEFAULT_ROW_BLOCK_SIZE`
-    /// (`8_192` rows).
+    /// (`8_192` rows). Under `two_layer_compact` it sizes segments: granules
+    /// are the override capped at `8_192` rows, and a segment always spans at
+    /// least two of them so zone maps can prune inside every kept segment.
     pub row_block_size: Option<usize>,
     /// Optional compression preset override; `None` reads
     /// [`VORTEX_COMPRESSION_ENV`].
@@ -254,12 +266,14 @@ impl VortexWriterOptions<'_> {
 
     /// Rows per coalesced segment: for two-layer compact files the override
     /// (or [`BULK_ROW_BLOCK_SIZE`]), never below
+    /// [`MIN_GRANULES_PER_SEGMENT`] granules of
     /// [`Self::effective_row_block_size`]; otherwise that block size.
     fn segment_rows(&self) -> usize {
         if self.two_layer_compact {
-            self.row_block_size
-                .unwrap_or(BULK_ROW_BLOCK_SIZE)
-                .max(self.effective_row_block_size())
+            self.row_block_size.unwrap_or(BULK_ROW_BLOCK_SIZE).max(
+                self.effective_row_block_size()
+                    .saturating_mul(MIN_GRANULES_PER_SEGMENT),
+            )
         } else {
             self.effective_row_block_size()
         }

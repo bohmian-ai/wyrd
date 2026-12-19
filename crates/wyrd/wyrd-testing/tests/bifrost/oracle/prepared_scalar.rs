@@ -247,7 +247,7 @@ async fn prove_cold_warm_rebound() -> Result<(), JourneyError> {
 
     let sql = format!(
         "SELECT COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn}"
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn} WHERE id >= 0"
     );
     let telemetry = cluster.telemetry();
 
@@ -422,7 +422,7 @@ async fn prove_peer_cluster_remote_fold_once() -> Result<(), JourneyError> {
     let client = public_client(cluster.server(COORDINATOR)?, &api_key)?;
     let sql = format!(
         "SELECT COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn}"
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn} WHERE id >= 0"
     );
     let (class, batches) = run_scalar_query(&client, &sql).await?;
     assert_eq!(
@@ -611,7 +611,9 @@ async fn prove_in_flight_cancellation() -> Result<(), JourneyError> {
         .clear_data_cache_for_test();
     let _ = run_scalar_query(
         rw.client(),
-        &format!("SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM {fqn1}"),
+        &format!(
+            "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM {fqn1} WHERE id >= 0"
+        ),
     )
     .await?;
 
@@ -621,10 +623,10 @@ async fn prove_in_flight_cancellation() -> Result<(), JourneyError> {
 
     let sql = format!(
         "SELECT 1 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} WHERE id >= 0 \
          UNION ALL \
          SELECT 2 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2}"
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2} WHERE id >= 0"
     );
     let mut stream = wyrd_client::Bifrost::query_only(rw.client())
         .query(&BifrostQueryRequest {
@@ -847,7 +849,9 @@ async fn prove_post_output_streaming_failure() -> Result<(), JourneyError> {
         .clear_data_cache_for_test();
     let _ = run_scalar_query(
         rw.client(),
-        &format!("SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM {fqn1}"),
+        &format!(
+            "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM {fqn1} WHERE id >= 0"
+        ),
     )
     .await?;
 
@@ -872,10 +876,10 @@ async fn prove_post_output_streaming_failure() -> Result<(), JourneyError> {
 
     let sql = format!(
         "SELECT 1 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} WHERE id >= 0 \
          UNION ALL \
          SELECT 2 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2}"
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2} WHERE id >= 0"
     );
     let mut stream = wyrd_client::Bifrost::query_only(rw.client())
         .query(&BifrostQueryRequest {
@@ -1081,7 +1085,7 @@ async fn prove_deadline_expiry() -> Result<(), JourneyError> {
         .clear_data_cache_for_test();
     let normal_sql = format!(
         "SELECT COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1}"
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} WHERE id >= 0"
     );
     let _ = run_scalar_query(rw.client(), &normal_sql).await?;
 
@@ -1091,10 +1095,10 @@ async fn prove_deadline_expiry() -> Result<(), JourneyError> {
 
     let sql = format!(
         "SELECT 1 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} WHERE id >= 0 \
          UNION ALL \
          SELECT 2 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2}"
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2} WHERE id >= 0"
     );
     let mut stream = wyrd_client::Bifrost::query_only(rw.client())
         .query(&BifrostQueryRequest {
@@ -1298,7 +1302,7 @@ async fn prove_memory_pressure_refusal() -> Result<(), JourneyError> {
         .health();
     let sql = format!(
         "SELECT COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn}"
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn} WHERE id >= 0"
     );
     let telemetry = cluster.telemetry();
     let cp = telemetry.checkpoint()?;

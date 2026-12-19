@@ -1197,10 +1197,10 @@ fn admit_output_columns(
     let bytes = schema.fields().iter().fold(0_usize, |acc, field| {
         let body = match field.data_type() {
             DataType::List(item) | DataType::LargeList(item) => {
-                let width = item
-                    .data_type()
-                    .primitive_width()
-                    .unwrap_or(size_of::<i64>());
+                let width = match item.data_type() {
+                    DataType::Utf8View | DataType::BinaryView => size_of::<u128>(),
+                    dt => dt.primitive_width().unwrap_or(size_of::<i64>()),
+                };
                 offsets.saturating_add(list_items.saturating_mul(width))
             }
             DataType::Utf8View | DataType::BinaryView => rows.saturating_mul(size_of::<u128>()),
@@ -1672,10 +1672,7 @@ fn build_partial_list_col(
             build_prim_list_col(group_lists, d_idx, UInt64Builder::new(), cancel, |w| w)
         }
         DistinctValKind::Bytes => build_partial_bytes_list_col(
-            matches!(
-                item_dt,
-                DataType::Binary | DataType::LargeBinary | DataType::BinaryView
-            ),
+            item_dt,
             (group_lists, d_idx),
             worker_parts,
             partial_arg_reps,
@@ -1696,10 +1693,13 @@ fn partial_rep(partial_arg_reps: &HashMap<[u64; 2], u64>, w: &[u64; 2]) -> DataF
     })
 }
 
-/// Builds a `List` array of binary or UTF-8 representatives for `Partial`
-/// distinct bytes argument `d_idx`. A first pass sums the exact item count
-/// and payload bytes, the payload is admitted on `res`, and only then are
-/// the builders allocated at exactly that capacity.
+/// Builds a `List<item_dt>` array of binary or UTF-8 representatives for
+/// `Partial` distinct bytes argument `d_idx`, its items exactly `item_dt`
+/// (`Binary`, `LargeBinary`, `BinaryView`, `LargeUtf8`, `Utf8View`, else
+/// `Utf8`) so the column matches the `Partial` aggregate's declared state
+/// type. A first pass sums the exact item count and payload bytes, the
+/// payload is admitted on `res`, and only then are the builders allocated at
+/// exactly that capacity.
 ///
 /// # Errors
 ///
@@ -1707,59 +1707,149 @@ fn partial_rep(partial_arg_reps: &HashMap<[u64; 2], u64>, w: &[u64; 2]) -> DataF
 /// is missing or fails to resolve, UTF-8 decoding fails, or execution is
 /// cancelled.
 fn build_partial_bytes_list_col(
-    is_binary: bool,
+    item_dt: &DataType,
     (group_lists, d_idx): (&[Vec<Vec<[u64; 2]>>], usize),
     worker_parts: &[Vec<TextPart>],
     partial_arg_reps: &HashMap<[u64; 2], u64>,
     cancel: &CancellationToken,
     res: &mut FusedReservation,
 ) -> DataFusionResult<ArrayRef> {
-    let (mut items, mut payload) = (0_usize, 0_usize);
-    for (gi, g) in group_lists.iter().enumerate() {
-        if gi.is_multiple_of(CANCEL_POLL_INTERVAL) {
-            check_cancel(cancel)?;
-        }
-        for w in &g[d_idx] {
-            let rep = partial_rep(partial_arg_reps, w)?;
-            let len = with_resolved_rep_bytes(worker_parts, rep, |bs| Ok(bs.len()))?;
-            (items, payload) = (items + 1, payload.saturating_add(len));
-        }
-    }
+    let lists = PartialBytesLists {
+        group_lists,
+        d_idx,
+        worker_parts,
+        partial_arg_reps,
+        cancel,
+    };
+    let (items, payload) = lists.measure()?;
     res.try_grow(payload)?;
-    let groups = group_lists.len();
-    if is_binary {
-        let values = BinaryBuilder::with_capacity(items, payload);
-        let mut lb = ListBuilder::with_capacity(values, groups);
-        for (gi, g) in group_lists.iter().enumerate() {
-            if gi.is_multiple_of(CANCEL_POLL_INTERVAL) {
-                check_cancel(cancel)?;
-            }
-            for w in &g[d_idx] {
-                with_resolved_rep_bytes(worker_parts, partial_rep(partial_arg_reps, w)?, |bs| {
-                    lb.values().append_value(bs);
-                    Ok(())
-                })?;
-            }
-            lb.append(true);
-        }
-        return Ok(Arc::new(lb.finish()));
-    }
-    let mut lb = ListBuilder::with_capacity(StringBuilder::with_capacity(items, payload), groups);
-    for (gi, g) in group_lists.iter().enumerate() {
-        if gi.is_multiple_of(CANCEL_POLL_INTERVAL) {
-            check_cancel(cancel)?;
-        }
-        for w in &g[d_idx] {
-            with_resolved_rep_bytes(worker_parts, partial_rep(partial_arg_reps, w)?, |bs| {
-                let s =
-                    std::str::from_utf8(bs).map_err(|e| DataFusionError::External(Box::new(e)))?;
-                lb.values().append_value(s);
+    let blocks = view_block_size(payload);
+    match item_dt {
+        DataType::Binary => lists.fill(BinaryBuilder::with_capacity(items, payload), |b, bs| {
+            b.append_value(bs);
+            Ok(())
+        }),
+        DataType::LargeBinary => lists.fill(
+            LargeBinaryBuilder::with_capacity(items, payload),
+            |b, bs| {
+                b.append_value(bs);
                 Ok(())
-            })?;
-        }
-        lb.append(true);
+            },
+        ),
+        DataType::BinaryView => lists.fill(
+            BinaryViewBuilder::with_capacity(items).with_fixed_block_size(blocks),
+            |b, bs| {
+                b.append_value(bs);
+                Ok(())
+            },
+        ),
+        DataType::LargeUtf8 => lists.fill(
+            LargeStringBuilder::with_capacity(items, payload),
+            |b, bs| {
+                b.append_value(utf8(bs)?);
+                Ok(())
+            },
+        ),
+        DataType::Utf8View => lists.fill(
+            StringViewBuilder::with_capacity(items).with_fixed_block_size(blocks),
+            |b, bs| {
+                b.append_value(utf8(bs)?);
+                Ok(())
+            },
+        ),
+        _ => lists.fill(StringBuilder::with_capacity(items, payload), |b, bs| {
+            b.append_value(utf8(bs)?);
+            Ok(())
+        }),
     }
-    Ok(Arc::new(lb.finish()))
+}
+
+/// Decodes one resolved representative as UTF-8.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if `bs` is not valid UTF-8.
+fn utf8(bs: &[u8]) -> DataFusionResult<&str> {
+    std::str::from_utf8(bs).map_err(|e| DataFusionError::External(Box::new(e)))
+}
+
+/// One `Partial` distinct bytes argument's per-group value lists and the
+/// worker parts resolving their representatives.
+struct PartialBytesLists<'a> {
+    /// Per-group, per-distinct-argument value words.
+    group_lists: &'a [Vec<Vec<[u64; 2]>>],
+    /// Distinct argument emitted from each group's lists.
+    d_idx: usize,
+    /// Worker text parts the representatives resolve against.
+    worker_parts: &'a [Vec<TextPart>],
+    /// Representative of each value word.
+    partial_arg_reps: &'a HashMap<[u64; 2], u64>,
+    /// Execution-local cancellation token polled per group interval.
+    cancel: &'a CancellationToken,
+}
+
+impl PartialBytesLists<'_> {
+    /// Visits every group's resolved representative bytes in order, calling
+    /// `end_group` after each group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError`] if a representative is missing or fails to
+    /// resolve, a visitor fails, or execution is cancelled.
+    fn visit(
+        &self,
+        mut value: impl FnMut(&[u8]) -> DataFusionResult<()>,
+        mut end_group: impl FnMut(),
+    ) -> DataFusionResult<()> {
+        for (gi, g) in self.group_lists.iter().enumerate() {
+            if gi.is_multiple_of(CANCEL_POLL_INTERVAL) {
+                check_cancel(self.cancel)?;
+            }
+            for w in &g[self.d_idx] {
+                let rep = partial_rep(self.partial_arg_reps, w)?;
+                with_resolved_rep_bytes(self.worker_parts, rep, &mut value)?;
+            }
+            end_group();
+        }
+        Ok(())
+    }
+
+    /// Returns the exact `(items, payload bytes)` the lists hold.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::visit`].
+    fn measure(&self) -> DataFusionResult<(usize, usize)> {
+        let (mut items, mut payload) = (0_usize, 0_usize);
+        self.visit(
+            |bs| {
+                (items, payload) = (items + 1, payload.saturating_add(bs.len()));
+                Ok(())
+            },
+            || {},
+        )?;
+        Ok((items, payload))
+    }
+
+    /// Builds the `List` column over item builder `values`, appending each
+    /// representative through `append`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::visit`], and any `append` failure.
+    fn fill<B: arrow::array::ArrayBuilder>(
+        &self,
+        values: B,
+        mut append: impl FnMut(&mut B, &[u8]) -> DataFusionResult<()>,
+    ) -> DataFusionResult<ArrayRef> {
+        let lb =
+            std::cell::RefCell::new(ListBuilder::with_capacity(values, self.group_lists.len()));
+        self.visit(
+            |bs| append(lb.borrow_mut().values(), bs),
+            || lb.borrow_mut().append(true),
+        )?;
+        Ok(Arc::new(lb.into_inner().finish()))
+    }
 }
 
 #[cfg(test)]
@@ -1946,8 +2036,14 @@ mod tests {
         for limit in [299, 300] {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
             let mut res = FusedReservation::new("distinct_output", &pool);
-            let built =
-                build_partial_bytes_list_col(false, (&lists, 0), &parts, &reps, &cancel, &mut res);
+            let built = build_partial_bytes_list_col(
+                &DataType::Utf8,
+                (&lists, 0),
+                &parts,
+                &reps,
+                &cancel,
+                &mut res,
+            );
             if limit < 300 {
                 let err = built.expect_err("one byte short refuses");
                 assert!(
@@ -1965,6 +2061,85 @@ mod tests {
             }
             drop(res);
             assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// A `Partial` bytes list carries exactly the distinct argument's item
+    /// type, so a `Utf8View` or `BinaryView` column's state matches the
+    /// `List<Utf8View>` / `List<BinaryView>` the `Partial` aggregate declares.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any built list's item type differs from the requested one or
+    /// its values differ from the representatives.
+    #[test]
+    fn partial_bytes_list_items_match_the_declared_item_type() {
+        let (parts, reps) = long_text_part(3);
+        let words: Vec<[u64; 2]> = (0..3).map(|i| [i, 0]).collect();
+        let reps: HashMap<[u64; 2], u64> = words.iter().copied().zip(reps).collect();
+        let lists = vec![vec![words]];
+        let cancel = CancellationToken::new();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        for item_dt in [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::LargeBinary,
+            DataType::BinaryView,
+        ] {
+            let mut res = FusedReservation::new("distinct_output", &pool);
+            let list = build_partial_bytes_list_col(
+                &item_dt,
+                (&lists, 0),
+                &parts,
+                &reps,
+                &cancel,
+                &mut res,
+            )
+            .expect("list builds");
+            let values = list.as_list::<i32>().values();
+            assert_eq!(values.data_type(), &item_dt, "item type for {item_dt}");
+            let texts = arrow::compute::cast(values, &DataType::Utf8).expect("cast to Utf8");
+            let first = "a".repeat(100);
+            assert_eq!(texts.as_string::<i32>().value(0), first.as_str());
+            assert_eq!(texts.len(), 3);
+        }
+    }
+
+    /// Proves `admit_output_columns` charges 16 bytes (`size_of::<u128>()`)
+    /// per nested `Utf8View` / `BinaryView` list item (not 8 bytes) and
+    /// refuses when the memory pool is 1 byte short of that exact budget.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `admit_output_columns` under-charges nested view items or
+    /// refuses at the exact required byte budget.
+    #[test]
+    fn admit_output_columns_charges_16_bytes_per_nested_byte_view_item() {
+        let rows = 4_usize;
+        let list_items = 64_usize;
+        let expected_bytes =
+            (rows + 1) * size_of::<i64>() + list_items * size_of::<u128>() + rows.div_ceil(8);
+        for item_dt in [DataType::Utf8View, DataType::BinaryView] {
+            let schema = Schema::new(vec![Field::new(
+                "distinct_vals",
+                DataType::List(Arc::new(Field::new("item", item_dt.clone(), true))),
+                true,
+            )]);
+            let tight_pool: Arc<dyn MemoryPool> =
+                Arc::new(GreedyMemoryPool::new(expected_bytes - 1));
+            let mut tight_res = FusedReservation::new("distinct_output", &tight_pool);
+            assert!(
+                admit_output_columns(&mut tight_res, &schema, rows, list_items).is_err(),
+                "nested {item_dt} must refuse when 1 byte below 16B/view budget"
+            );
+
+            let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(expected_bytes));
+            let mut exact_res = FusedReservation::new("distinct_output", &exact_pool);
+            admit_output_columns(&mut exact_res, &schema, rows, list_items)
+                .expect("nested view admission succeeds at exact 16B/view budget");
+            assert_eq!(exact_res.reserved(), expected_bytes);
         }
     }
 }

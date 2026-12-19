@@ -1662,7 +1662,7 @@ impl DictGroupAccumulator {
     /// # Errors
     ///
     /// Propagates admission and expression evaluation errors.
-    fn consume_null_rows(
+    pub(in crate::fused::dictionary) fn consume_null_rows(
         &mut self,
         null_count: u64,
         source_field: &FieldRef,

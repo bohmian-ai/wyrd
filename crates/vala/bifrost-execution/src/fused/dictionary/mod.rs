@@ -18,7 +18,6 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::metrics::Count;
 use tokio_util::sync::CancellationToken;
-use vortex::array::arrays::dict::DictArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::{Dict, StructArray, VarBinView, VarBinViewArray};
 use vortex::array::validity::Validity;
@@ -33,7 +32,7 @@ use vortex_datafusion::VortexScanBatch;
 
 use self::countwalk::{CodeCountsView, DictGroupAccumulator, DictValuesSlice};
 use crate::storage::file_cache::extract_retained_flat_dict;
-use crate::vortex_engine::vector::{peel_chunked_and_slice, slice_validity, unwrap_shared};
+use crate::vortex_engine::vector::{peel_chunked_and_slice, slice_validity};
 use crate::vortex_scan::prepared_lanes::{TILE_ROWS, df_vortex_err};
 
 /// Default non-width floor reported by [`CodeTileScratch::default`] (`4 KiB`).
@@ -816,6 +815,12 @@ impl InnerScanBatchCtx<'_> {
         let allow_fp = self.allow_fingerprint_only();
         let Some(dict_slice) = resolve_dict_values_slice(&values, self.ctx, self.cancel, allow_fp)?
         else {
+            tracing::debug!(
+                values_encoding = %values.encoding_id(),
+                values_dtype = %values.dtype(),
+                allow_fp,
+                "dictionary values could not be resolved for code-domain counting"
+            );
             return Ok(false);
         };
 
@@ -904,7 +909,7 @@ impl InnerScanBatchCtx<'_> {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
         };
         let rows_before = self.dict_state.counter.selected_rows();
-        let used_prepared = count_prepared_dict_codes(
+        let mut used_prepared = count_prepared_dict_codes(
             &codes_span,
             span_ancestor,
             &mut self.dict_state.counter,
@@ -912,6 +917,15 @@ impl InnerScanBatchCtx<'_> {
             self.ctx,
             self.cancel,
         )?;
+        if !used_prepared
+            && !self
+                .dict_state
+                .bound
+                .as_ref()
+                .is_some_and(|b| matches!(b.dict_slice, DictValuesSlice::FrontCodedFingerprints(_)))
+        {
+            used_prepared = self.try_count_materialized_codes(&codes_span, span_ancestor)?;
+        }
         if used_prepared {
             if let Some(diag) = self.work_diag {
                 let rows = usize::try_from(
@@ -936,7 +950,66 @@ impl InnerScanBatchCtx<'_> {
                     .to_owned(),
             ));
         }
+        tracing::debug!(
+            codes_encoding = %codes_span.encoding_id(),
+            codes_dtype = %codes_span.dtype(),
+            "dictionary codes remained unprepared for code-domain counting"
+        );
         Ok(false)
+    }
+
+    /// Materializes unsigned integer `codes_span` into a host-resident
+    /// [`vortex::array::arrays::PrimitiveArray`] under `self.reservation` when
+    /// the wrapped encoding (for example `Filter` or `Masked` codes) is not
+    /// directly prepared, then counts it in the code domain.
+    ///
+    /// # Errors
+    ///
+    /// Propagates reservation refusals, cancellation, Vortex execution errors,
+    /// or `u64` code overflow errors.
+    fn try_count_materialized_codes(
+        &mut self,
+        codes_span: &VortexArrayRef,
+        span_ancestor: &Validity,
+    ) -> DataFusionResult<bool> {
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::PrimitiveArray;
+
+        let DType::Primitive(ptype, _) = codes_span.dtype() else {
+            return Ok(false);
+        };
+        if !ptype.is_unsigned_int() {
+            return Ok(false);
+        }
+        let mat_bytes = codes_span
+            .len()
+            .saturating_mul(ptype.byte_width())
+            .saturating_add(codes_span.len().div_ceil(8));
+        // Preserve previously admitted counter and tile-scratch headroom while
+        // adding the transient materialized-codes allocation on top.
+        let prior_reserved = self.reservation.reserved();
+        self.reservation
+            .sync(prior_reserved.saturating_add(mat_bytes))?;
+        let res = (|| {
+            let mat = codes_span
+                .clone()
+                .execute::<PrimitiveArray>(self.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .into_array();
+            count_prepared_dict_codes(
+                &mat,
+                span_ancestor,
+                &mut self.dict_state.counter,
+                self.scratch,
+                self.ctx,
+                self.cancel,
+            )
+        })();
+        let sync_res = self.sync_reservation(0);
+        match (res, sync_res) {
+            (Err(err), _) | (_, Err(err)) => Err(err),
+            (Ok(used), Ok(())) => Ok(used),
+        }
     }
 
     /// Decodes a non-dictionary or ineligible Vortex column span to Arrow and
@@ -1078,29 +1151,108 @@ impl InnerScanBatchCtx<'_> {
                 } else {
                     slice_validity(&base_ancestor, local_start, span_len)?
                 };
-                let unwrapped_leaf = unwrap_shared(col_leaf.clone());
-                if let Some(dict) = unwrapped_leaf.as_opt::<Dict>() {
-                    let values = unwrap_shared(dict.values().clone());
-                    let codes_raw = unwrap_shared(dict.codes().clone());
-                    if self.try_consume_dict_span(
-                        values,
-                        codes_raw,
-                        span_off,
-                        span_len,
-                        &span_ancestor,
-                    )? {
-                        continue;
-                    }
-                }
-                self.consume_fallback_vortex_span(
-                    unwrapped_leaf,
-                    span_off,
-                    span_len,
-                    &span_ancestor,
+                self.consume_col_leaf(
+                    col_leaf.clone(),
+                    span_off..(span_off + span_len),
+                    span_ancestor,
                 )?;
             }
         }
         Ok(())
+    }
+
+    /// Consumes one peeled column leaf span while preserving `Dict` identity
+    /// across `Shared`, `Slice`, `Masked`, `Filter`, and `Chunked` wrappers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cancellation, reservation, Vortex decoding, or sink errors.
+    fn consume_col_leaf(
+        &mut self,
+        col_leaf: VortexArrayRef,
+        range: std::ops::Range<usize>,
+        span_ancestor: Validity,
+    ) -> DataFusionResult<()> {
+        use crate::fused::grouped_exec::{UnwrappedDictLeaf, unwrap_dict_leaves};
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::DictArray;
+
+        let mut leaves = Vec::new();
+        unwrap_dict_leaves(col_leaf, range, vec![span_ancestor], &mut leaves)?;
+        for item in leaves {
+            check_cancelled(self.cancel)?;
+            match item {
+                UnwrappedDictLeaf::AllNull(null_rows) => {
+                    let external_bytes = self
+                        .scratch
+                        .reserved_bytes()
+                        .saturating_add(self.dict_state.allocated_bytes());
+                    self.acc.consume_null_rows(
+                        null_rows as u64,
+                        self.source_field,
+                        self.key_expr,
+                        Some((self.reservation, external_bytes)),
+                    )?;
+                }
+                UnwrappedDictLeaf::Dict {
+                    values,
+                    codes_span,
+                    ancestors,
+                } => {
+                    let len = codes_span.len();
+                    let anc = conjoin_ancestors_validity(&ancestors, len, self.ctx)?;
+                    if !self.try_consume_dict_span(
+                        values.clone(),
+                        codes_span.clone(),
+                        0,
+                        len,
+                        &anc,
+                    )? {
+                        let real_values = crate::vortex_scan::expand_front_coded_values_for_arrow(
+                            values, self.ctx,
+                        )?;
+                        let fallback_arr = DictArray::try_new(codes_span, real_values)
+                            .map_err(|e| DataFusionError::External(Box::new(e)))?
+                            .into_array();
+                        self.consume_fallback_vortex_span(fallback_arr, 0, len, &anc)?;
+                    }
+                }
+                UnwrappedDictLeaf::NonDict { leaf, ancestors } => {
+                    let len = leaf.len();
+                    let anc = conjoin_ancestors_validity(&ancestors, len, self.ctx)?;
+                    self.consume_fallback_vortex_span(leaf, 0, len, &anc)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Conjoins `ancestors` into one [`Validity`] over `len` rows, avoiding mask
+/// allocation for zero or one ancestor layer.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if executing an ancestor validity
+/// mask fails.
+fn conjoin_ancestors_validity(
+    ancestors: &[Validity],
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Validity> {
+    match ancestors {
+        [] => Ok(Validity::AllValid),
+        [single] => Ok(single.clone()),
+        many => Ok(
+            crate::fused::grouped_exec::conjoin_ancestors_mask(many, len, ctx)?.map_or(
+                Validity::AllValid,
+                |mask| match mask {
+                    Mask::AllTrue(_) => Validity::AllValid,
+                    Mask::AllFalse(_) => Validity::AllInvalid,
+                    Mask::Values(values) => Validity::from(values.bit_buffer().clone()),
+                },
+            ),
+        ),
     }
 }
 
@@ -2099,5 +2251,86 @@ mod tests {
         let first_budget = u32_prospective + owned_bytes + counter_bytes;
         let u16_delta = assert_lazy_first_use_preadmission(&vals, first_budget, &mut ctx);
         assert_lazy_mixed_width_preadmission(&vals, first_budget + u16_delta, &mut ctx);
+    }
+
+    /// Proves that `Filter(Dict(values, codes), mask)` (whose filtered codes
+    /// arrive unprepared as a `FilterArray` / `PrimitiveArray`) stays in the
+    /// dictionary code domain (`code_domain_rows > 0`,
+    /// `full_string_fallback_rows == 0`) with exact group counts including
+    /// SQL `NULL`.
+    ///
+    /// Reverting `unwrap_dict_leaves` or `try_count_materialized_codes` causes
+    /// every selected row to fall back to `full_string_fallback_rows`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the synthetic dictionary/filter fixture fails to construct or
+    /// if the filtered dictionary falls back out of the code domain.
+    #[test]
+    fn filtered_dict_with_unprepared_codes_stays_in_code_domain() {
+        use datafusion::physical_plan::metrics::Count;
+        use vortex::array::arrays::FilterArray;
+        use vortex::mask::Mask;
+
+        let vx_session = vortex::session::VortexSession::empty();
+        let mut ctx = vx_session.create_execution_ctx();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let mut h = DictScanHarness::new("filtered-dict-regression", &pool);
+
+        let vals = VarBinViewArray::from_iter_str(["A", "a"]).into_array();
+        let codes = PrimitiveArray::new(
+            Buffer::from(vec![0_u32, 1, 0, 0, 0, 1, 1]),
+            Validity::from_iter([true, true, false, true, true, true, true]),
+        )
+        .into_array();
+        let dict = DictArray::try_new(codes, vals).expect("dict").into_array();
+        let mask = Mask::from_iter([true, true, true, false, false, false, false]);
+        let filtered = FilterArray::try_new(dict, mask)
+            .expect("filter dict")
+            .into_array();
+        let batch = StructArray::try_new(
+            FieldNames::from(["url"]),
+            vec![filtered],
+            3,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+
+        let diag = super::DictWorkDiagnosticCounts {
+            code_domain_rows: Count::new(),
+            deferred_materializations: Count::new(),
+            full_string_fallback_rows: Count::new(),
+        };
+        let mut scan_ctx = DictScanBatchCtx {
+            source_scan_col: 0,
+            source_field: &h.source_field,
+            key_expr: None,
+            acc: &mut h.acc,
+            scratch: &mut h.scratch,
+            dict_state: &mut h.dict_state,
+            ctx: &mut ctx,
+            cancel: None,
+            work_diag: Some(&diag),
+            reservation: &mut h.reservation,
+        };
+        consume_dict_scan_batch(VortexScanBatch::Vortex(batch), &mut scan_ctx)
+            .expect("consume filtered dict batch");
+        h.flush(None).expect("flush dict state");
+
+        assert_eq!(
+            diag.code_domain_rows.value(),
+            3,
+            "filtered dict rows must stay in code domain"
+        );
+        assert_eq!(
+            diag.full_string_fallback_rows.value(),
+            0,
+            "filtered dict rows must not fall back to full-string decoding"
+        );
+        let counts = collect_utf8_counts(&h.acc);
+        assert_eq!(counts.get(&Some("A".to_owned())), Some(&1));
+        assert_eq!(counts.get(&Some("a".to_owned())), Some(&1));
+        assert_eq!(counts.get(&None), Some(&1));
     }
 }

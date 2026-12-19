@@ -1241,79 +1241,66 @@ fn expected_dtype_leaf_count(dtype: &vortex::dtype::DType) -> usize {
 }
 
 /// Extracts a proven decoded-byte upper bound for `varlen_col_names` from a
-/// Vortex [`Footer`]'s exact `UncompressedSizeInBytes` leaf statistics (plus
-/// `wyrd.variant.v1` layout totals when a column carries no leaf stats).
+/// Vortex [`Footer`]: each top-level Variant column's exact
+/// `wyrd.variant.v1` layout total, which file statistics never hold, and
+/// every other column's exact `UncompressedSizeInBytes` leaf statistics.
 ///
-/// Requires **every** projected column in `varlen_col_names` AND every leaf
-/// beneath it to carry an exact (`Precision::Exact`) `UncompressedSizeInBytes`
-/// statistic. Returns `Some(0)` when `varlen_col_names` is empty, `Some(bytes)`
-/// only when all projected columns and leaves are covered by exact bounds, or
-/// `None` if any projected column or leaf is missing or inexact so callers fail
-/// closed before Phase-2 materialization.
+/// Returns `Some(0)` when `varlen_col_names` is empty, `Some(bytes)` only
+/// when every projected column is covered by an exact bound, or `None` if any
+/// projected column or leaf is missing or inexact so callers fail closed
+/// before Phase-2 materialization.
 fn footer_varlen_uncompressed_bytes(
     footer: &vortex::file::Footer,
     varlen_col_names: &[String],
 ) -> Option<usize> {
-    if varlen_col_names.is_empty() {
-        return Some(0);
+    let mut total = 0_u64;
+    for col_name in varlen_col_names {
+        total = total.saturating_add(footer_column_uncompressed_bytes(footer, col_name)?);
+    }
+    Some(usize::try_from(total).unwrap_or(usize::MAX))
+}
+
+/// Exact uncompressed bytes of top-level column `col_name`: a Variant's
+/// layout total, or else the sum of its leaves' exact
+/// `UncompressedSizeInBytes` statistics, required for **every** leaf beneath
+/// it (Struct descendants included).
+///
+/// Returns `None` when the column has no such bound: a leaf without
+/// statistics or with an inexact one, or fewer exact leaves than its dtype
+/// holds.
+fn footer_column_uncompressed_bytes(footer: &vortex::file::Footer, col_name: &str) -> Option<u64> {
+    if let Some(bytes) = crate::vortex::evidence::variant_column_bytes(footer, col_name) {
+        return Some(bytes);
     }
     let statistics = footer.statistics()?;
     let requested = vortex::array::stats::Stat::UncompressedSizeInBytes.aggregate_fn()?;
     let paths = statistics.paths();
-    let struct_fields = footer.dtype().as_struct_fields_opt();
+    let expected_leaves = footer
+        .dtype()
+        .as_struct_fields_opt()
+        .and_then(|sf| sf.field(col_name))
+        .map_or(1, |dtype| expected_dtype_leaf_count(&dtype));
 
     let mut total = 0_u64;
-    let mut all_covered = true;
-    for col_name in varlen_col_names {
-        let expected_leaves = struct_fields
-            .as_ref()
-            .and_then(|sf| sf.field(col_name.as_str()))
-            .map_or(1, |dtype| expected_dtype_leaf_count(&dtype));
-
-        let mut col_leaves_seen = 0_usize;
-        let mut col_exact_leaves = 0_usize;
-        for (idx, path) in paths.iter().enumerate() {
-            let is_leaf = !paths.iter().any(|other| {
-                other.parts().len() > path.parts().len() && other.parts().starts_with(path.parts())
-            });
-            if !is_leaf {
-                continue;
-            }
-            let Some(top_name) = path.parts().first().and_then(|p| p.as_name()) else {
-                continue;
-            };
-            if top_name != col_name.as_str() {
-                continue;
-            }
-            col_leaves_seen = col_leaves_seen.saturating_add(1);
-            let (aggregates, _) = statistics.get(idx);
-            let exact_bytes = match aggregates.get(&requested) {
-                vortex::array::stats::Precision::Exact(s) => {
-                    s.as_primitive_opt().and_then(|p| p.typed_value::<u64>())
-                }
-                vortex::array::stats::Precision::Inexact(_)
-                | vortex::array::stats::Precision::Absent => None,
-            };
-            if let Some(bytes) = exact_bytes {
-                col_exact_leaves = col_exact_leaves.saturating_add(1);
-                total = total.saturating_add(bytes);
-            } else {
-                all_covered = false;
-                break;
-            }
+    let mut exact_leaves = 0_usize;
+    for (idx, path) in paths.iter().enumerate() {
+        let is_leaf = !paths.iter().any(|other| {
+            other.parts().len() > path.parts().len() && other.parts().starts_with(path.parts())
+        });
+        if !is_leaf || path.parts().first().and_then(|p| p.as_name()) != Some(col_name) {
+            continue;
         }
-        if !all_covered {
-            break;
-        }
-        if col_leaves_seen == 0 || col_exact_leaves < expected_leaves {
-            // Fail closed whenever any projected variable-length or nested
-            // column (including Struct/List descendants) lacks complete
-            // `Precision::Exact(UncompressedSizeInBytes)` across every leaf.
-            all_covered = false;
-            break;
-        }
+        let (aggregates, _) = statistics.get(idx);
+        let vortex::array::stats::Precision::Exact(size) = aggregates.get(&requested) else {
+            return None;
+        };
+        total = total.saturating_add(size.as_primitive_opt()?.typed_value::<u64>()?);
+        exact_leaves = exact_leaves.saturating_add(1);
     }
-    all_covered.then(|| usize::try_from(total).unwrap_or(usize::MAX))
+    // Fail closed whenever any projected variable-length or nested column
+    // (including Struct descendants) lacks complete
+    // `Precision::Exact(UncompressedSizeInBytes)` across every leaf.
+    (exact_leaves > 0 && exact_leaves >= expected_leaves).then_some(total)
 }
 
 /// Expands split morsels from `scheduler` while pre-admitting both `Vec`

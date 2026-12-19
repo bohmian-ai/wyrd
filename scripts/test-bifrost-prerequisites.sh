@@ -36,17 +36,33 @@ all=("${prereqs[@]}" "${lanes[@]}")
 
 failures=0
 
-# run_case NAME FAIL_TASK FAIL_CODE EXPECTED_STATUS EXPECTED_TASK...
-run_case() {
+# run_case NAME FAIL_TASK FAIL_CODE EXPECTED_STATUS [-- ARGS...] EXPECTED_TASK...
+run_case_with_args() {
   local name="$1" fail_task="$2" fail_code="$3" want_status="$4"
   shift 4
+  local -a runner_args=()
+  while [[ $# -gt 0 && "$1" != "--" ]]; do
+    runner_args+=("$1")
+    shift
+  done
+  if [[ $# -gt 0 && "$1" == "--" ]]; then
+    shift
+  fi
   local log="$work/$name.log" status=0
   : >"$log"
-  FAKE_MISE_LOG="$log" FAKE_MISE_FAIL_TASK="$fail_task" FAKE_MISE_FAIL_CODE="$fail_code" \
-    PATH="$work/bin:$PATH" bash "$runner" >"$work/$name.out" 2>&1 || status=$?
+  if [[ ${#runner_args[@]} -gt 0 ]]; then
+    FAKE_MISE_LOG="$log" FAKE_MISE_FAIL_TASK="$fail_task" FAKE_MISE_FAIL_CODE="$fail_code" \
+      PATH="$work/bin:$PATH" bash "$runner" "${runner_args[@]}" >"$work/$name.out" 2>&1 || status=$?
+  else
+    FAKE_MISE_LOG="$log" FAKE_MISE_FAIL_TASK="$fail_task" FAKE_MISE_FAIL_CODE="$fail_code" \
+      PATH="$work/bin:$PATH" bash "$runner" >"$work/$name.out" 2>&1 || status=$?
+  fi
   local want got
   want="$(printf '%s\n' "$@")"
   got="$(cat "$log")"
+  if [[ "$#" -eq 0 ]]; then
+    want=""
+  fi
   if [[ "$status" -ne "$want_status" || "$got" != "$want" ]]; then
     printf 'FAIL %s: exit %d (want %d)\n  launched: %s\n  expected: %s\n' \
       "$name" "$status" "$want_status" "$(echo $got)" "$(echo $want)" >&2
@@ -56,6 +72,12 @@ run_case() {
   fi
 }
 
+run_case() {
+  local name="$1" fail_task="$2" fail_code="$3" want_status="$4"
+  shift 4
+  run_case_with_args "$name" "$fail_task" "$fail_code" "$want_status" -- "$@"
+}
+
 codes=(17 23 29 31 37)
 for i in "${!prereqs[@]}"; do
   run_case "prereq-${prereqs[$i]//:/-}" "${prereqs[$i]}" "${codes[$i]}" "${codes[$i]}" \
@@ -63,6 +85,19 @@ for i in "${!prereqs[@]}"; do
 done
 run_case all-succeed "" 0 0 "${all[@]}"
 run_case lane-fails test:bifrost:journey:inner 5 1 "${all[@]}"
+
+rust_only_all=(
+  build:server
+  test:bifrost:unit:rust:inner
+  test:bifrost:integration:oracle:inner
+  test:bifrost:integration:sql:inner
+  test:bifrost:integration:server:inner
+  test:bifrost:journey:inner
+)
+run_case_with_args rust-only-succeed "" 0 0 --rust-only -- "${rust_only_all[@]}"
+run_case_with_args rust-only-prereq-fails build:server 19 19 --rust-only -- build:server
+run_case_with_args rust-only-lane-fails test:bifrost:integration:oracle:inner 7 1 --rust-only -- "${rust_only_all[@]}"
+run_case_with_args unknown-flag "" 0 2 --bogus --
 
 if [[ "$failures" -gt 0 ]]; then
   printf '%d bifrost prerequisite case(s) failed\n' "$failures" >&2

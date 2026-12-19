@@ -295,9 +295,9 @@ datafusion-distributed = { git = "file:///home/thorrester/Documents/GitHub/dataf
 # strategy hooks and per-function expression conversion. Bifrost's own layouts
 # live in `bifrost-storage`. The crates.io patches below put it on the same
 # DataFusion 56 / Arrow 60.2 graph.
-vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dffc685ce5ecfc4f80dab6f47514faaba9cffcf7", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
-vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dffc685ce5ecfc4f80dab6f47514faaba9cffcf7" }
-vortex-onpair = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "dffc685ce5ecfc4f80dab6f47514faaba9cffcf7", default-features = false }
+vortex = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "c2954287b004f2fa79ab897312d33c1f7673732f", default-features = false, features = ["files", "parquet-variant", "zstd", "tokio", "object_store"] }
+vortex-datafusion = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "c2954287b004f2fa79ab897312d33c1f7673732f" }
+vortex-onpair = { git = "file:///home/thorrester/Documents/GitHub/vortex", rev = "c2954287b004f2fa79ab897312d33c1f7673732f", default-features = false }
 
 # The Wyrd DataFusion fork (56.0.0 plus nested-field access, UDF input
 # requirements, nested statistics pruning, the Variant functions, the per-file
@@ -432,6 +432,15 @@ debug = "line-tables-only"
 # most cross-unit inlining without the single-unit build time `dist` pays.
 [profile.release]
 codegen-units = 4
+
+# Optimized development profile for fast local release-profile tests such as
+# `verify:bifrost:cost-contracts:fast`. Keeps `[profile.release]` and
+# `[profile.dist]` untouched for final acceptance and published artifacts.
+[profile.release-fast]
+inherits = "release"
+incremental = true
+codegen-units = 64
+lto = "off"
 
 # Published release artifacts (`--profile dist`: the server binary, Python
 # wheels, and the TypeScript native addon): thin LTO and one codegen unit on

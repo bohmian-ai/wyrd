@@ -503,73 +503,33 @@ pub(crate) async fn sync_query(
             return query_error_response(error);
         }
     };
-    #[cfg(feature = "test-support")]
-    let fault = state
-        .test_hooks
-        .query_stream_fault
-        .as_ref()
-        .and_then(super::super::state::QueryStreamFaultController::claim);
-    #[cfg(feature = "test-support")]
-    let stall = match fault {
-        Some(crate::state::QueryStreamFault::StallAfterSchema) => state
-            .test_hooks
-            .query_stream_fault
-            .as_ref()
-            .and_then(super::super::state::QueryStreamFaultController::claim_stall),
-        _ => None,
-    };
-    #[cfg(feature = "test-support")]
-    let capture = if matches!(fault, Some(crate::state::QueryStreamFault::CaptureProbe)) {
-        state
-            .test_hooks
-            .query_stream_fault
-            .as_ref()
-            .and_then(super::super::state::QueryStreamFaultController::claim_capture)
-    } else {
-        None
-    };
     match result {
         service::HttpQueryStream::Settled {
             schema_fingerprint,
             deadline_ms,
             frames,
+        } => settled_query_response(schema_fingerprint, deadline_ms, frames, timing),
+        service::HttpQueryStream::Streaming {
+            stream,
             #[cfg(feature = "test-support")]
-            resource_probe,
+            fault,
         } => {
             #[cfg(feature = "test-support")]
-            {
-                if let Some(capture) = capture {
-                    capture.bind(std::sync::Arc::clone(&resource_probe));
-                }
-                if fault.is_some()
-                    && !matches!(fault, Some(crate::state::QueryStreamFault::CaptureProbe))
-                {
-                    if let Some(stall) = &stall {
-                        stall.bind_resource_probe(resource_probe);
-                    }
-                    let mut stream = OracleQueryStream::test_new(
-                        schema_fingerprint,
-                        Box::pin(futures_util::stream::iter(frames.into_iter().map(Ok))),
-                        tokio_util::sync::CancellationToken::new(),
-                    );
-                    stream.deadline_ms = deadline_ms;
-                    return query_stream_response_with_fault(stream, fault, stall, timing);
-                }
-            }
-            settled_query_response(schema_fingerprint, deadline_ms, frames, timing)
-        }
-        service::HttpQueryStream::Streaming(result) => {
+            let (fault, stall, capture) = match fault {
+                Some(claimed) => (Some(claimed.fault), claimed.stall, claimed.capture),
+                None => (None, None, None),
+            };
             // Passive: the capture reads this query's probe and returns the stream
             // untouched to its real caller, so the body below sees no fault at all.
             #[cfg(feature = "test-support")]
             if let Some(capture) = capture {
-                capture.bind(result.resource_probe_for_test());
+                capture.bind(stream.resource_probe_for_test());
             }
             #[cfg(not(feature = "test-support"))]
             let fault = None;
             #[cfg(not(feature = "test-support"))]
             let stall = None;
-            query_stream_response_with_fault(result, fault, stall, timing)
+            query_stream_response_with_fault(stream, fault, stall, timing)
         }
     }
 }

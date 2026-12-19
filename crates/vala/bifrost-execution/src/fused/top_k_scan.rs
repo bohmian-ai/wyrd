@@ -553,7 +553,6 @@ impl VortexTopKScanExec {
                 vortex_source,
                 &file_scan_config,
                 &scan_schema,
-                &output_schema,
                 &output_col_indices,
                 has_folded_projection && direct_emit_map.is_none(),
             )?;
@@ -890,17 +889,57 @@ fn build_phase2_projection_source(
     vortex_source: VortexSource,
     file_scan_config: &FileScanConfig,
     scan_schema: &SchemaRef,
-    output_schema: &SchemaRef,
     output_col_indices: &[usize],
     fold_projection: bool,
 ) -> Option<Phase2ProjectionSpec> {
     let base_phase2_source = vortex_source.without_predicates();
-    if !fold_projection {
-        let varlen_names: Vec<String> = output_schema
+    // Phase-2 footer pre-admission looks up variable-length/nested column names
+    // in the physical Vortex file footer. Decline fusion when `DataSourceExec`
+    // carries pushed computed expressions or renamed scan outputs (including a
+    // pushed expression aliased to an existing physical column name, e.g.
+    // `to_char(window_start, '%H:%M') AS verdict`) rather than direct physical
+    // column projections matching `file_schema`.
+    let file_schema = file_scan_config.file_schema();
+    if let Some(pushed_proj) =
+        datafusion::datasource::physical_plan::FileSource::projection(&base_phase2_source)
+    {
+        let proj_exprs: Vec<_> = pushed_proj.iter().collect();
+        let all_direct_physical = output_col_indices.iter().all(|&scan_idx| {
+            let Some(pexpr) = proj_exprs.get(scan_idx) else {
+                return false;
+            };
+            let Some(col) = (pexpr.expr.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<datafusion::physical_expr::expressions::Column>()
+            else {
+                return false;
+            };
+            file_schema.fields().get(col.index()).is_some_and(|phys| {
+                phys.name() == col.name()
+                    && phys.name() == &pexpr.alias
+                    && scan_schema
+                        .fields()
+                        .get(scan_idx)
+                        .is_some_and(|scan_field| scan_field.name() == phys.name())
+            })
+        });
+        if !all_direct_physical {
+            return None;
+        }
+    } else if !output_col_indices.iter().all(|&scan_idx| {
+        scan_schema
             .fields()
+            .get(scan_idx)
+            .is_some_and(|field| file_schema.index_of(field.name()).is_ok())
+    }) {
+        return None;
+    }
+    if !fold_projection {
+        let varlen_names: Vec<String> = output_col_indices
             .iter()
-            .filter(|field| is_phase2_varlen_or_nested(field.data_type()))
-            .map(|field| field.name().clone())
+            .filter_map(|&scan_idx| {
+                let field = scan_schema.field(scan_idx);
+                is_phase2_varlen_or_nested(field.data_type()).then(|| field.name().clone())
+            })
             .collect();
         let mut p2_config = file_scan_config.clone();
         p2_config.file_source = Arc::new(base_phase2_source.clone());

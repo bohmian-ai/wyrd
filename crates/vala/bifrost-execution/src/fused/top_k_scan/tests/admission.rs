@@ -1099,6 +1099,63 @@ async fn topk_phase2_missing_footer_stats_refuses_before_materialization() {
     );
 }
 
+/// A Bifrost-written top-level Variant column, which file statistics never
+/// size, is bounded by the exact total its `wyrd.variant.v1` layout records,
+/// alone and beside a `Utf8` column sized by its leaf statistic, so Phase-2
+/// admits a Top-K over a Variant payload instead of refusing it.
+///
+/// # Panics
+///
+/// Panics when the Variant column is left unbounded or bounded by anything
+/// other than its recorded layout total.
+#[test]
+fn topk_phase2_variant_column_is_bounded_by_its_layout_total() {
+    use wyrd_types::variant::variant_field;
+
+    let documents = (0..64)
+        .map(|row| format!(r#"{{"revision":{row},"state":"{}"}}"#, "s".repeat(256)))
+        .collect::<Vec<_>>();
+    let documents = documents
+        .iter()
+        .map(|doc| Some(doc.as_str()))
+        .collect::<Vec<_>>();
+    let value = crate::test_fixtures::variant_of(&documents, None);
+    let reason = Arc::new(StringArray::from(vec!["accepted"; documents.len()])) as ArrayRef;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("reason", DataType::Utf8, false),
+        Field::new("value", value.data_type().clone(), true)
+            .with_metadata(variant_field("value", true).metadata().clone()),
+    ]));
+    let batch = RecordBatch::try_new(schema, vec![reason, value]).expect("batch");
+    let file = crate::vortex::tests::open(crate::vortex::tests::write_sealed(
+        &batch,
+        &[],
+        *crate::test_fixtures::FIXTURE_TENANT,
+    ));
+    let footer = file.footer();
+
+    let variant_total =
+        crate::vortex::evidence::variant_column_bytes(footer, "value").expect("Variant total");
+    assert!(variant_total > 0, "the Variant layout records its bytes");
+    assert_eq!(
+        crate::vortex::evidence::variant_column_bytes(footer, "reason"),
+        None,
+        "a Utf8 column is not a Variant"
+    );
+    let reason_bytes =
+        footer_varlen_uncompressed_bytes(footer, &["reason".to_owned()]).expect("Utf8 bound");
+    assert_eq!(
+        footer_varlen_uncompressed_bytes(footer, &["value".to_owned()]),
+        Some(usize::try_from(variant_total).expect("fits")),
+        "a Variant column is bounded by its exact layout total"
+    );
+    assert_eq!(
+        footer_varlen_uncompressed_bytes(footer, &["reason".to_owned(), "value".to_owned()]),
+        Some(reason_bytes + usize::try_from(variant_total).expect("fits")),
+        "Utf8 and Variant bounds add"
+    );
+}
+
 /// Verifies that `footer_varlen_uncompressed_bytes` fails closed (`None`)
 /// for nested `List<Struct<...>>` / `Struct { nested_variant, wide_utf8 }`
 /// payloads when leaf `UncompressedSizeInBytes` statistics are absent or
@@ -1426,4 +1483,93 @@ async fn topk_phase2_positional_gather_multi_chunk_per_range_admission_and_settl
         observed_peak.saturating_sub(1),
     )
     .await;
+}
+
+/// Verifies that `build_phase2_projection_source` declines Top-K fusion when
+/// `DataSourceExec` exposes a non-physical pushed expression column (such as
+/// `to_char(window_start, '%H:%M') AS opened`) that does not exist in
+/// `file_schema`, preventing Phase-2 footer bound lookup from refusing the
+/// query with `ResourcesExhausted`.
+///
+/// # Panics
+///
+/// Panics if `build_phase2_projection_source` accepts a non-physical column
+/// name or rejects a valid physical column projection.
+#[test]
+fn topk_declines_non_physical_pushed_scan_output_columns() {
+    use datafusion::datasource::physical_plan::{FileScanConfigBuilder, FileSource as _};
+    use datafusion::datasource::table_schema::TableSchema;
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
+    use datafusion::scalar::ScalarValue;
+    use vortex::VortexSessionDefault as _;
+
+    let file_schema = Arc::new(Schema::new(vec![
+        Field::new("window_start", DataType::Int64, false),
+        Field::new("verdict", DataType::Utf8, false),
+    ]));
+    let pushed_scan_schema = Arc::new(Schema::new(vec![
+        Field::new("opened", DataType::Utf8, false),
+        Field::new("verdict", DataType::Utf8, false),
+        Field::new("window_start", DataType::Int64, false),
+    ]));
+    let session = VortexSession::default();
+    let table_schema = TableSchema::from(file_schema.clone());
+    let vortex_source = VortexSource::new(table_schema, session);
+    let file_scan_config = FileScanConfigBuilder::new(
+        ObjectStoreUrl::parse("memory://test").expect("url"),
+        Arc::new(vortex_source.clone()),
+    )
+    .build();
+
+    assert!(
+        super::build_phase2_projection_source(
+            vortex_source.clone(),
+            &file_scan_config,
+            &pushed_scan_schema,
+            &[0, 1],
+            false,
+        )
+        .is_none(),
+        "pushed non-physical expression column `opened` must decline Top-K fusion"
+    );
+    let (_, _, _, varlen_names) = super::build_phase2_projection_source(
+        vortex_source.clone(),
+        &file_scan_config,
+        &file_schema,
+        &[0, 1],
+        false,
+    )
+    .expect("physical columns must still be accepted");
+    assert_eq!(varlen_names.as_ref(), &["verdict".to_owned()]);
+
+    // Even when a pushed non-column expression is aliased to an existing
+    // physical column name (`verdict`), Top-K fusion must still decline.
+    let aliased_expr_proj = ProjectionExprs::from(vec![
+        ProjectionExpr::new(Arc::new(Column::new("window_start", 0)), "window_start"),
+        ProjectionExpr::new(
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("computed".to_owned())))),
+            "verdict",
+        ),
+    ]);
+    let aliased_source = vortex_source
+        .try_pushdown_projection(&aliased_expr_proj)
+        .expect("pushdown")
+        .expect("vortex source accepts projection");
+    let aliased_vortex_source = aliased_source
+        .downcast_ref::<VortexSource>()
+        .expect("VortexSource")
+        .clone();
+    assert!(
+        super::build_phase2_projection_source(
+            aliased_vortex_source,
+            &file_scan_config,
+            &file_schema,
+            &[0, 1],
+            false,
+        )
+        .is_none(),
+        "pushed non-column expression aliased to physical column `verdict` must decline Top-K fusion"
+    );
 }

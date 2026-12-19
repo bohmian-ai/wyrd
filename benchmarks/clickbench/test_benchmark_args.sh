@@ -338,4 +338,94 @@ assert_pair --files 1
 assert_flag --verify
 assert_absent --debug
 
+echo "[6/6] Testing canary family (--family / CLICKBENCH_FAMILY) validation and precedence..."
+for fam in F1 F2 F3 F4 F5 F6; do
+  : >"$CAPTURE_FILE"
+  env -i \
+    PATH="${FAKE_BIN_DIR}:${PATH}" \
+    HOME="${TMP_ROOT}/home" \
+    TMPDIR="${TMP_ROOT}" \
+    DATABASE_URL="postgres://unused:unused@127.0.0.1:5432/unused" \
+    CLICKBENCH_DROP_CACHES="0" \
+    TEST_CAPTURE_FILE="$CAPTURE_FILE" \
+    TEST_ENV_FILE="$ENV_FILE" \
+    TEST_MISE_FILE="$MISE_FILE" \
+    TEST_BIN_USED_FILE="$BIN_USED_FILE" \
+    WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
+    WYRD_SERVER_BIN="${FAKE_BIN_DIR}/wyrd-server" \
+    WYRD_CLICKBENCH_AUTO_BUILD="0" \
+    CLICKBENCH_QUERIES="0,1" \
+    bash "$BENCHMARK_SH" --family "$fam"
+  read_captured_args
+  assert_count --family 1
+  assert_pair --family "$fam"
+  assert_absent --queries
+done
+
+: >"$CAPTURE_FILE"
+run_clean_wrapper "$BENCHMARK_SH" \
+  WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
+  WYRD_SERVER_BIN="${FAKE_BIN_DIR}/wyrd-server" \
+  WYRD_CLICKBENCH_AUTO_BUILD="0" \
+  CLICKBENCH_FAMILY="f4"
+read_captured_args
+assert_count --family 1
+assert_pair --family "F4"
+assert_absent --queries
+
+: >"$CAPTURE_FILE"
+env -i \
+  PATH="${FAKE_BIN_DIR}:${PATH}" \
+  HOME="${TMP_ROOT}/home" \
+  TMPDIR="${TMP_ROOT}" \
+  DATABASE_URL="postgres://unused:unused@127.0.0.1:5432/unused" \
+  CLICKBENCH_DROP_CACHES="0" \
+  TEST_CAPTURE_FILE="$CAPTURE_FILE" \
+  TEST_ENV_FILE="$ENV_FILE" \
+  TEST_MISE_FILE="$MISE_FILE" \
+  TEST_BIN_USED_FILE="$BIN_USED_FILE" \
+  WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
+  WYRD_SERVER_BIN="${FAKE_BIN_DIR}/wyrd-server" \
+  WYRD_CLICKBENCH_AUTO_BUILD="0" \
+  CLICKBENCH_FAMILY="F1" \
+  bash "$BENCHMARK_SH" --queries 2,3
+read_captured_args
+assert_count --queries 1
+assert_pair --queries "2,3"
+assert_absent --family
+
+if env -i \
+  PATH="${FAKE_BIN_DIR}:${PATH}" \
+  HOME="${TMP_ROOT}/home" \
+  TMPDIR="${TMP_ROOT}" \
+  DATABASE_URL="postgres://unused:unused@127.0.0.1:5432/unused" \
+  CLICKBENCH_DROP_CACHES="0" \
+  TEST_CAPTURE_FILE="$CAPTURE_FILE" \
+  TEST_ENV_FILE="$ENV_FILE" \
+  TEST_MISE_FILE="$MISE_FILE" \
+  TEST_BIN_USED_FILE="$BIN_USED_FILE" \
+  WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
+  WYRD_SERVER_BIN="${FAKE_BIN_DIR}/wyrd-server" \
+  WYRD_CLICKBENCH_AUTO_BUILD="0" \
+  bash "$BENCHMARK_SH" --family F9 >/dev/null 2>&1; then
+  fail "expected --family F9 to fail closed"
+fi
+
+if run_clean_wrapper "$BENCHMARK_SH" \
+  WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
+  WYRD_SERVER_BIN="${FAKE_BIN_DIR}/wyrd-server" \
+  WYRD_CLICKBENCH_AUTO_BUILD="0" \
+  CLICKBENCH_FAMILY="INVALID" >/dev/null 2>&1; then
+  fail "expected CLICKBENCH_FAMILY=INVALID to fail closed"
+fi
+
+if run_clean_wrapper "$BENCHMARK_SH" \
+  WYRD_CAPACITY_BIN="${FAKE_BIN_DIR}/capacity" \
+  WYRD_SERVER_BIN="${FAKE_BIN_DIR}/wyrd-server" \
+  WYRD_CLICKBENCH_AUTO_BUILD="0" \
+  CLICKBENCH_FAMILY="F1" \
+  CLICKBENCH_QUERIES="0,1" >/dev/null 2>&1; then
+  fail "expected CLICKBENCH_FAMILY + CLICKBENCH_QUERIES conflict to fail closed"
+fi
+
 echo "PASS: all ClickBench wrapper argument and binary-selection checks succeeded"

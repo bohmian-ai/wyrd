@@ -1101,6 +1101,74 @@ async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() 
     Ok(())
 }
 
+/// A two-layer compact file written with Forge's small-target `1_024`-row
+/// block still closes every full segment over two `1_024`-row granules, so a
+/// point read that keeps one segment can skip the other granule by its zone
+/// map instead of reading the whole segment.
+///
+/// # Errors
+///
+/// Returns an error when the batch cannot be built or the file's layout
+/// children cannot be read.
+///
+/// # Panics
+///
+/// Panics when the key column's segments are not two granules long or its
+/// granule is not `1_024` rows.
+#[tokio::test]
+async fn test_two_layer_compact_small_row_block_spans_two_granules_per_segment() -> VortexResult<()>
+{
+    use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use vortex::layout::layouts::zoned::Zoned;
+
+    use crate::vortex::VortexWriterOptions;
+
+    let total_rows = 5_000_i64;
+    let schema = Arc::new(Schema::new(vec![
+        ingested_at_field(),
+        Field::new("key_id", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from_iter_values(
+                    (0..total_rows).map(|i| 1_700_000_000_000_000 + i * 1_000),
+                )
+                .with_timezone("UTC"),
+            ),
+            Arc::new(Int64Array::from_iter_values(0..total_rows)),
+        ],
+    )?;
+
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = write_and_open(
+        &reader,
+        &batch,
+        "test-small-row-block-granules",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            row_block_size: Some(1_024),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )?;
+
+    let key = &file.footer().layout().children()?[1];
+    assert_eq!(
+        leaf_segment_row_counts(key)?,
+        vec![2_048, 2_048, 904],
+        "key_id segments span two granules each"
+    );
+    let zoned = key
+        .as_opt::<Zoned>()
+        .expect("key_id column should have ZonedLayout");
+    assert_eq!(zoned.zone_len(), 1_024, "key_id granule rows");
+    Ok(())
+}
+
 /// Differential parity test case pairing a label, optional filter, and source predicate.
 struct ParityCase {
     /// Case label for failure messages.

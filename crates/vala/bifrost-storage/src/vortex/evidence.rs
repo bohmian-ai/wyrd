@@ -349,6 +349,37 @@ fn variant_bytes(footer: &Footer) -> Vec<(&str, VariantBytes)> {
         .collect()
 }
 
+/// Exact uncompressed bytes of the top-level Variant column `column`: the
+/// [`VariantBytes::total`] its `wyrd.variant.v1` layouts record, which file
+/// statistics never hold for a Variant.
+///
+/// Fails closed (`None`) when `column` is not a top-level Variant, when any
+/// layout child cannot be traversed cleanly, or when no Variant bytes are
+/// recorded.
+#[must_use]
+pub fn variant_column_bytes(footer: &Footer, column: &str) -> Option<u64> {
+    fn collect_strict(layout: &LayoutRef, bytes: &mut VariantBytes) -> Option<()> {
+        if let Some(variant) = layout.as_opt::<WyrdVariant>() {
+            bytes.add(variant.data().bytes());
+            return Some(());
+        }
+        for child in layout.children().ok()? {
+            collect_strict(&child, bytes)?;
+        }
+        Some(())
+    }
+    let fields = footer.dtype().as_struct_fields_opt()?;
+    if !matches!(fields.field(column)?, vortex::dtype::DType::Variant(_)) {
+        return None;
+    }
+    let col_idx = fields.find(column)?;
+    let root_children = footer.layout().children().ok()?;
+    let col_layout = root_children.get(col_idx)?;
+    let mut bytes = VariantBytes::default();
+    collect_strict(col_layout, &mut bytes)?;
+    (bytes != VariantBytes::default()).then_some(bytes.total)
+}
+
 /// The top-level columns whose layout carries a `wyrd.bloom.v2` or `wyrd.bloom.v1` layout, the
 /// physical trace of the Bloom policy the object was written under.
 #[must_use]

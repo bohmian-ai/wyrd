@@ -447,6 +447,62 @@ async fn vortex_execution_reuses_opened_file_cache_across_two_physical_scans() {
     );
 }
 
+/// The fused operators' opener refuses a file whose seal names another tenant
+/// before any footer row count or statistic can answer a query, and opens the
+/// scan tenant's own file.
+///
+/// # Panics
+///
+/// Panics if the foreign-tenant open succeeds or fails with anything other
+/// than `QueryTenantInvariant`, or the owning tenant's open fails.
+#[tokio::test]
+async fn fused_opener_proves_the_scan_tenant_before_returning_a_footer() {
+    let batch = large_batch(2_000);
+    let schema = batch.schema();
+    let bytes = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+    let size = bytes.len() as u64;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let warehouse = logged_warehouse(dir.path(), &Arc::new(ReadLog::default()));
+    let path = Path::from("tenant/fused_open.vortex");
+    warehouse
+        .storage()
+        .objects()
+        .put(&path, bytes.into())
+        .await
+        .expect("put vortex file");
+    let file = PartitionedFile::new(path.to_string(), size);
+    let open_as = |tenant| {
+        let source = vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(&warehouse)),
+            tenant,
+            &schema,
+            false,
+            Some(1),
+        );
+        let file = file.clone();
+        let store = Arc::clone(warehouse.storage().objects());
+        async move {
+            let vortex = (source.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<VortexSource>()
+                .expect("Vortex source");
+            open_session_vortex_file(vortex.vortex_session(), &store, &file).await
+        }
+    };
+
+    let err = open_as(DataTenantId::new_v7())
+        .await
+        .map(|opened| opened.row_count())
+        .expect_err("a foreign tenant's file must not open for a fused operator");
+    assert!(
+        is_tenant_invariant_error(&err),
+        "expected QueryTenantInvariant, got: {err}"
+    );
+    let opened = open_as(*FIXTURE_TENANT)
+        .await
+        .expect("the owning tenant's file opens");
+    assert_eq!(opened.row_count(), 2_000);
+}
+
 /// Builds the production `StaleMarkingReads` + `SegmentCacheSourceAdapter` +
 /// `CachedSegments` stack over `store` and `cache` for a single aligned read
 /// of `length` bytes at `path`.
@@ -1887,4 +1943,63 @@ async fn stale_marking_reads_coalesce_and_adopt_remote_streams() {
     assert!(cache.total_bytes() <= 512 + 512 + 4_096 + 1_024);
     drop((r2, seg_src));
     cache.clear();
+}
+
+/// Regression test: a `FileMetadataCache` hit inside `cache_footer` after
+/// `OpenedVortexFileCache` invalidation must still load metadata segments so
+/// [`VortexSeal::read_schema`] validates `KEY_TENANT` instead of failing with
+/// `the tenant segment is missing`.
+///
+/// # Panics
+///
+/// Panics if writing, initial open, cache invalidation, or reopened cached
+/// validation fails.
+#[tokio::test]
+async fn cache_footer_hit_preserves_metadata_for_tenant_seal() {
+    let bytes = build_wide_accounting_vortex_bytes();
+    let size = bytes.len() as u64;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let oracle = crate::resources::OracleResources::for_test();
+    let storage = build_oracle_local_storage(dir.path(), &oracle);
+    let path = Path::from(format!(
+        "tenants/{}/bifrost/cache_footer_meta/data.vortex",
+        *FIXTURE_TENANT
+    ));
+    storage
+        .objects()
+        .put(&path, bytes.into())
+        .await
+        .expect("put sealed vortex");
+    let meta_cache = storage.metadata_cache().expect("meta cache");
+
+    let first = open_cached_vortex_file(
+        storage.objects(),
+        meta_cache,
+        storage.data_cache(),
+        storage.metadata_resources(),
+        *FIXTURE_TENANT,
+        path.to_string(),
+        size,
+    )
+    .await
+    .expect("cold open_cached_vortex_file must succeed");
+    assert_eq!(first.file().row_count(), 16_384);
+    drop(first);
+
+    // Clear data cache and OpenedVortexFileCache while keeping FileMetadataCache
+    // warm, forcing the next open through `cache_footer`'s cached-footer branch.
+    storage.clear_data_cache_for_test();
+
+    let second = open_cached_vortex_file(
+        storage.objects(),
+        meta_cache,
+        storage.data_cache(),
+        storage.metadata_resources(),
+        *FIXTURE_TENANT,
+        path.to_string(),
+        size,
+    )
+    .await
+    .expect("warm FileMetadataCache hit must preserve metadata segments for tenant seal");
+    assert_eq!(second.file().row_count(), 16_384);
 }

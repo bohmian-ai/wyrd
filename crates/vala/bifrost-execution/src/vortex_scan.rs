@@ -571,13 +571,22 @@ pub(crate) fn partitionable_file_rows(
 /// This is the single canonical lightweight opener for fused footer/zoned-stats
 /// callers in `oracle/`, ensuring tenant-scoped warehouse paths always resolve
 /// against the same prefixed store as [`TenantVortexReaderFactory`] rather than
-/// DataFusion's unprefixed `LocalFileSystem`, without eagerly loading user
-/// metadata segments outside the tail read.
+/// DataFusion's unprefixed `LocalFileSystem`.
+///
+/// Fused operators answer from what this returns (footer row counts and
+/// statistics, zone maps, payload rows) without passing the scan opener's
+/// seal check, so the tenant proof lives here: when `session` belongs to a
+/// tenant's scan source, a file that source's tenant has not already proved
+/// in [`OpenedVortexFileCache`] is opened with its metadata segments and its
+/// seal must name that tenant. A proved file keeps the lightweight open
+/// without user metadata segments outside the tail read.
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::External`] if opening or decoding the Vortex
-/// file fails.
+/// file fails, [`BifrostError::QueryTenantInvariant`] in its catalog envelope
+/// when the file's seal does not prove the session's tenant, or the
+/// [`SealRefusal`] when that seal is malformed.
 pub(crate) async fn open_session_vortex_file(
     session: &VortexSession,
     fallback_store: &Arc<dyn ObjectStore>,
@@ -587,12 +596,22 @@ pub(crate) async fn open_session_vortex_file(
     let store = session
         .get_opt::<VortexStoreSession>()
         .map_or_else(|| Arc::clone(fallback_store), |var| Arc::clone(&var.0));
-    session
-        .open_options()
-        .with_file_size(file.object_meta.size)
+    let unproven_tenant = session
+        .get_opt::<VortexScanLifecycleSession>()
+        .map(|lifecycle| lifecycle.tenant)
+        .filter(|_| lookup_cached_opened_vortex_file(session, fallback_store, file).is_none());
+    let mut options = session.open_options().with_file_size(file.object_meta.size);
+    if unproven_tenant.is_some() {
+        options = options.include_metadata();
+    }
+    let opened = options
         .open_object_store(&store, file.object_meta.location.clone())
         .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    if let Some(tenant) = unproven_tenant {
+        read_cached_vortex_schema(&opened, tenant, &file.object_meta.location)?;
+    }
+    Ok(opened)
 }
 
 /// Opens a [`vortex::file::VortexFile`] with user-defined metadata segments
@@ -1173,7 +1192,8 @@ pub fn try_get_cached_vortex_file(
 /// Opens and validates one warehouse Vortex object for `tenant`, reusing the
 /// process-level bounded [`OpenedVortexFileCache`] across queries.
 ///
-/// Reads and validates `vortex_file`'s tenant seal for `tenant` at `location`.
+/// Reads and validates `vortex_file`'s tenant seal for `tenant` at `location`,
+/// for a file opened with its metadata segments.
 ///
 /// # Errors
 ///
@@ -1190,7 +1210,7 @@ fn read_cached_vortex_schema(
             tracing::error!(
                 detail = %detail,
                 path = %location,
-                "cached Vortex object does not prove the authenticated tenant"
+                "opened Vortex object does not prove the authenticated tenant"
             );
             crate::errors::QueryCatalogError::external(BifrostError::QueryTenantInvariant)
         }
@@ -1358,7 +1378,13 @@ pub(super) async fn cache_footer(
             .map_err(|error| DataFusionError::External(Box::new(error)))
     };
     if let Some((footer, Some(metadata))) = cached {
-        return open(options.with_footer(footer).with_metadata(metadata)).await;
+        return open(
+            options
+                .include_metadata()
+                .with_footer(footer)
+                .with_metadata(metadata),
+        )
+        .await;
     }
     let file = open(options.include_metadata()).await?;
     let location = meta.location.clone();

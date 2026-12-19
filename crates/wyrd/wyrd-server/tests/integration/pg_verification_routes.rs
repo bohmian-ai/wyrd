@@ -1973,13 +1973,17 @@ async fn direct_execution_judges_inline_without_enqueueing() {
 /// positive control stages a recording and observes it still pending after
 /// half the hold. A direct verification then returns its `passed` verdict
 /// with its own `verifier:run` decision pending, and a scoped Oracle count of
-/// verification results answers `0`, the result it staged not yet delivered,
-/// all before the hold ends. Once delivery is released the outbox settles,
-/// the decision is retained and the result is counted.
+/// verification results answers before the result it staged is delivered,
+/// all before the hold ends. Before release the outbox holds exactly the
+/// verification's recording plus the query's own read decision. Once
+/// delivery is released the outbox settles, both decisions are retained,
+/// the query's read decision under its own request id, and the result is
+/// counted.
 ///
 /// # Panics
 /// Panics when the hold control does not hold, either caller waits for
-/// delivery or answers wrongly, or the released recording is not retained.
+/// delivery or answers wrongly, the query stages no read decision, or the
+/// released recording is not retained.
 #[tokio::test(flavor = "multi_thread")]
 async fn scoped_callers_finish_while_recording_is_held() {
     use wyrd_client::{Bifrost, WyrdClient, environment::Environment};
@@ -2029,8 +2033,9 @@ async fn scoped_callers_finish_while_recording_is_held() {
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["outcome"]["verdict"], "passed", "{response}");
+    let verification = outbox.pending();
     assert!(
-        outbox.pending() > 0,
+        verification > 0,
         "the verdict returned before its recording"
     );
 
@@ -2063,12 +2068,13 @@ async fn scoped_callers_finish_while_recording_is_held() {
             .expect("integer")
             .value(0);
         assert!(stream.next_batch().await.expect("terminal").is_none());
-        counted
+        (counted, stream.request_id().to_string())
     };
-    let before = count().await;
-    assert!(
-        outbox.pending() > 0,
-        "the query answered before its recording"
+    let (before, query) = count().await;
+    assert_eq!(
+        outbox.pending(),
+        verification + 1,
+        "the query answered with its read decision staged and nothing delivered"
     );
     assert!(
         started.elapsed() < HOLD,
@@ -2078,7 +2084,15 @@ async fn scoped_callers_finish_while_recording_is_held() {
 
     assert_eq!(settled(Duration::from_secs(60)).await, 0, "release settles");
     server.flush_bifrost().await.expect("flush");
-    assert_eq!(count().await, before + 1, "the held result is retained");
+    assert_eq!(count().await.0, before + 1, "the held result is retained");
+    assert_eq!(
+        server
+            .bifrost_read_decision_for_request(server.data_tenant_id(), &query)
+            .await
+            .expect("read decision reads"),
+        1,
+        "the held query's read decision is retained"
+    );
     assert_eq!(
         decisions(&server, "verification.execute", caller).await,
         vec![run_decision("allowed"); 2],

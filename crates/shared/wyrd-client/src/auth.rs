@@ -2309,6 +2309,73 @@ mod tests {
         );
     }
 
+    /// Replacing `[default].api_key` in place, on the same origin, never
+    /// inherits the token or route cached for the previous key: the new key
+    /// exchanges before its first product request, and its own grant
+    /// replaces the entry.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the replaced key's client sends a product request before
+    /// exchanging, or the entry is not rebound to the new key.
+    #[tokio::test]
+    async fn replaced_key_never_inherits_the_cached_grant() {
+        use sha2::Digest as _;
+
+        let dir = credentials_dir();
+        let path = dir.path().join("credentials.toml");
+        let (base_url, seen) = spawn_routes(Exchange::Grants, Discovery::RefusesRestored).await;
+        let config = config_for(base_url.clone(), TokenCacheMode::Disk);
+        let file = || Some(CredentialsFile::at(dir.path().to_path_buf()));
+        AuthMiddleware::new_with_credentials(&config, api_key_credential(), file())
+            .expect("middleware builds")
+            .bearer()
+            .await
+            .expect("exchange ok");
+        let digest = |key: &str| hex::encode(sha2::Sha256::digest(key.as_bytes()));
+        let cached = std::fs::read_to_string(&path).expect("read credentials");
+        assert!(
+            cached.contains(&format!(
+                "access_key_sha256 = \"{}\"",
+                digest("api-key-value")
+            )),
+            "{cached}"
+        );
+        assert!(cached.contains("access_tenant = \"acme\""), "{cached}");
+
+        std::fs::write(
+            &path,
+            cached.replace("api_key = \"api-key-value\"", "api_key = \"rotated-key\""),
+        )
+        .expect("replace the key in place");
+        seen.lock().expect("log").clear();
+        let rotated = AuthMiddleware::new_with_credentials(
+            &config,
+            ResolvedCredential::ApiKey("rotated-key".to_owned().into()),
+            file(),
+        )
+        .expect("middleware builds");
+        product_read(&base_url, &rotated)
+            .await
+            .expect("the replaced key exchanges");
+        assert_eq!(
+            recorded(&seen),
+            [
+                "POST /auth/token",
+                "GET /v1/tenants/acme/cards/inventory replacement-access"
+            ],
+            "the replaced key exchanges before any product request"
+        );
+        let rebound = std::fs::read_to_string(&path).expect("read credentials");
+        assert!(
+            rebound.contains(&format!(
+                "access_key_sha256 = \"{}\"",
+                digest("rotated-key")
+            )),
+            "{rebound}"
+        );
+    }
+
     /// A restored incomplete cache entry whose locally fresh token the
     /// server refuses recovers through one re-exchange of the still-valid
     /// key, shared by concurrent callers, and every caller then receives the

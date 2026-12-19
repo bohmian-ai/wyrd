@@ -2815,16 +2815,17 @@ async fn console_transport_controls() {
 /// the route.
 ///
 /// On a fresh server a signed-in User's first gateway call, which names no
-/// route, loads the tenant's authority and reads no directory row. Three
-/// simultaneous first scoped reads then bind the route through one shared
-/// directory read, and a warm scoped read repeats only the measured
-/// authentication cost and the inventory handler's work, with no routing
-/// statement and no Bifrost submission.
+/// route, loads the tenant's authority and reads no directory row. A first
+/// MCP Card listing, which mints no URL, also reads no directory row and
+/// leaves the route unbound. Three simultaneous first scoped reads then bind
+/// the route through one shared directory read, and a warm scoped read
+/// repeats only the measured authentication cost and the inventory handler's
+/// work, with no routing statement and no Bifrost submission.
 ///
 /// # Panics
-/// Panics when the gateway call reads the directory or binds the route, the
-/// first scoped reads issue other than one directory read, or the warm read
-/// issues routing work.
+/// Panics when the gateway call or the MCP listing reads the directory or
+/// binds the route, the first scoped reads issue other than one directory
+/// read, or the warm read issues routing work.
 #[tokio::test]
 async fn console_cold_authority_routes_only_its_consumers() {
     let capture = wyrd_testing::StatementCapture::installed(&[
@@ -2869,6 +2870,54 @@ async fn console_cold_authority_routes_only_its_consumers() {
     assert!(
         authority.bound_route(tenant).is_none(),
         "no route was bound"
+    );
+
+    let version = "2026-07-28";
+    let listing = client
+        .post(format!("{}/mcp", listener.origin))
+        .header("x-wyrd-access-token", format!("Bearer {jwt}"))
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("mcp-protocol-version", version)
+        .header("mcp-method", "tools/call")
+        .header("mcp-name", "cards.list")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "cards.list",
+                "arguments": { "kind": "Verifier" },
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientInfo": {"name": "cold-route", "version": "1"},
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+            },
+        }))
+        .send()
+        .await
+        .expect("MCP listing");
+    assert_eq!(listing.status(), StatusCode::OK);
+    let text = listing.text().await.expect("MCP answer reads");
+    let answer: Value = serde_json::from_str(
+        text.lines()
+            .find_map(|line| line.strip_prefix("data:"))
+            .unwrap_or(&text)
+            .trim(),
+    )
+    .expect("JSON-RPC answer");
+    assert!(
+        answer["error"].is_null() && answer["result"]["isError"] != true,
+        "the MCP listing succeeds: {answer}"
+    );
+    let mcp = capture.take();
+    assert!(
+        !mcp.iter().any(|(_, sql)| sql.contains("platform.tenants")),
+        "an MCP call that mints no URL reads no directory row: {mcp:?}"
+    );
+    assert!(
+        authority.bound_route(tenant).is_none(),
+        "the MCP listing bound no route"
     );
 
     let scoped = format!("{}/v1/tenants/{slug}/cards/inventory", listener.origin);

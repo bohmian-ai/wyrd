@@ -272,35 +272,6 @@ pub async fn require_tenant_route(
     }
 }
 
-/// Bind the verified MCP caller's tenant route key before its tool runs.
-///
-/// Layered inside `/mcp`'s authentication. MCP names no workspace in its
-/// path, but its download and upload plans mint local URLs under the
-/// caller's own `/v1/tenants/{route}` mount, so the key must be in memory
-/// when the tool asks for it. A warm tenant reads nothing; a cold one reads
-/// the directory once through [`wyrd_auth::authority::AuthorityCache::route`], shared
-/// with concurrent callers. A failed read is logged and leaves the key
-/// unbound: only a tool that mints a local URL needs it, and that tool then
-/// refuses rather than minting a URL that cannot route.
-pub async fn bind_tenant_route(
-    State(state): State<AppState>,
-    request: Request<Body>,
-    next: Next,
-) -> Response {
-    if let Some(principal) = request.extensions().get::<AuthenticatedPrincipal>() {
-        let tenant = principal.principal().tenant_id;
-        if let Err(error) = state
-            .auth
-            .authority
-            .route(state.postgres.wyrd(), tenant)
-            .await
-        {
-            tracing::warn!(%tenant, %error, "tenant route key unresolved");
-        }
-    }
-    next.run(request).await
-}
-
 /// Mark every response behind the protected edge `Cache-Control: no-store`
 /// unless its handler chose a policy: answers and refusals alike are private
 /// to their caller.

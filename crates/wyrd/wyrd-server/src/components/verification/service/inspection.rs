@@ -55,7 +55,7 @@ use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::github::delivery::GithubDeliveries;
 use crate::components::storage::inventory::ObjectInventory;
-use crate::components::storage::routes::storage_caller;
+use crate::components::storage::routes::minting_storage_caller;
 use crate::scribe_outbox::ScribeWrite;
 use crate::state::registry_db_error;
 use crate::verification::approvals::ApprovalDecisions;
@@ -975,7 +975,7 @@ impl<'a> VerificationControl<'a> {
                 DOWNLOAD_PUBLICATION,
             )
             .await?;
-        let storage_caller = storage_caller(self.state, caller);
+        let storage_caller = minting_storage_caller(self.state, caller).await?;
         let mut plan = wyrd_storage::service::download_plan(
             &self.state.storage,
             &storage_caller,
@@ -1077,7 +1077,7 @@ impl<'a> VerificationControl<'a> {
         } else {
             let plan = wyrd_storage::service::download_plan(
                 &self.state.storage,
-                &storage_caller(self.state, caller),
+                &minting_storage_caller(self.state, caller).await?,
                 &object,
                 self.state.storage.presign_ttl_secs(),
                 size_bytes,

@@ -53,7 +53,7 @@ use crate::components::gateway::GatewayCallContext;
 use crate::components::github::delivery::GithubDeliveries;
 use crate::components::github::presentation::{inspect, retained_extraction};
 use crate::components::storage::inventory::ObjectInventory;
-use crate::components::storage::routes::storage_caller;
+use crate::components::storage::routes::minting_storage_caller;
 use crate::http::error::permission_deny_reason_to_wyrd;
 use crate::http::middleware::edge_timeout::EdgeTimer;
 use crate::http::middleware::metrics::RequestArrival;
@@ -554,7 +554,7 @@ impl<'a> VerificationControl<'a> {
             let init = wyrd_storage::service::file_upload_init(
                 &self.state.storage,
                 self.state.postgres.wyrd(),
-                &storage_caller(self.state, caller),
+                &minting_storage_caller(self.state, caller).await?,
                 &file.sha256,
                 file.size_bytes,
             )

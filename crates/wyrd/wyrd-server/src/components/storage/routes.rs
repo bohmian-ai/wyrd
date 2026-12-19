@@ -24,7 +24,7 @@ use wyrd_spec::ids::{CardUid, IdempotencyKey};
 use wyrd_spec::registry::{CardFilePreview, CardFilePreviewRequest};
 use wyrd_spec::storage::{
     AbortResponse, DownloadInitRequest, IDEMPOTENCY_KEY_HEADER, LocalBlobUploadResponse,
-    PartUrlResponse, UploadCompleteRequest, UploadId, UploadInitRequest,
+    PartUrlResponse, StorageBackendKind, UploadCompleteRequest, UploadId, UploadInitRequest,
 };
 use wyrd_storage::BackendConfig;
 use wyrd_storage::service::{self, StorageCaller, UploadOwner};
@@ -114,7 +114,7 @@ async fn init(
         )
         .await?;
     let idempotency_key = extract_idempotency_key(&headers)?;
-    let storage_caller = storage_caller(&state, &caller);
+    let storage_caller = minting_storage_caller(&state, &caller).await?;
     service::upload_init(
         &state.storage,
         state.postgres.wyrd(),
@@ -607,7 +607,7 @@ async fn download_init(
     .await?;
     service::download_init(
         &state.storage,
-        &storage_caller(&state, &caller),
+        &minting_storage_caller(&state, &caller).await?,
         body,
         stored,
     )
@@ -876,15 +876,52 @@ async fn authorize_upload(
 /// Convert the authenticated caller into the storage service's tenant context.
 ///
 /// Storage orchestration only needs the tenant its rows are isolated by and
-/// that tenant's route key for the local backend's minted URLs, read from the
-/// authority cache in memory: the tenant route check bound it before the
-/// handler ran. The route has already evaluated and audited the principal's
-/// permission, so no principal identity crosses into the storage crate.
+/// whatever route key the authority cache already holds in memory; this
+/// reads nothing. Operations that mint a local URL use
+/// [`minting_storage_caller`] instead. The route has already evaluated and
+/// audited the principal's permission, so no principal identity crosses into
+/// the storage crate.
 pub(crate) fn storage_caller(state: &AppState, caller: &Caller) -> StorageCaller {
     StorageCaller {
         data_tenant_id: caller.data_tenant_id,
         route: state.auth.authority.bound_route(caller.data_tenant_id),
     }
+}
+
+/// Convert the caller into a storage context that can mint a local URL.
+///
+/// Used by every operation that may issue an upload, download, or evidence
+/// URL. On the local backend that URL lives under the caller's own
+/// `/v1/tenants/{route}` mount, so the route key is resolved here: memory
+/// once bound, otherwise one directory read shared with concurrent callers.
+/// A scoped HTTP route has already bound it, so only a cold caller without a
+/// tenant path, such as MCP, pays the read, and only when it mints. Cloud
+/// backends mint provider URLs and read nothing.
+///
+/// # Errors
+///
+/// Returns the directory read's error when the local backend needs a route
+/// key that is not yet in memory and the tenant directory cannot supply it.
+pub(crate) async fn minting_storage_caller(
+    state: &AppState,
+    caller: &Caller,
+) -> Result<StorageCaller, WyrdError> {
+    let tenant = caller.data_tenant_id;
+    let route = if state.storage.backend() == StorageBackendKind::Local {
+        Some(
+            state
+                .auth
+                .authority
+                .route(state.postgres.wyrd(), tenant)
+                .await?,
+        )
+    } else {
+        state.auth.authority.bound_route(tenant)
+    };
+    Ok(StorageCaller {
+        data_tenant_id: tenant,
+        route,
+    })
 }
 
 #[cfg(test)]

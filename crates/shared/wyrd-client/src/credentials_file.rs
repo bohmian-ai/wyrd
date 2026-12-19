@@ -52,6 +52,10 @@ struct DefaultProfile {
     access_origin: Option<String>,
     /// The verified tenant route key the grant named beside `access_token`.
     access_tenant: Option<TenantSlug>,
+    /// Hex SHA-256 of the API key that was exchanged for `access_token`.
+    /// Absent in an entry written before the issuing key was kept, which
+    /// then binds no route.
+    access_key_sha256: Option<String>,
 }
 
 /// An access token cached beside an API key, as one entry: the token, its
@@ -66,6 +70,13 @@ pub(crate) struct CachedApiKeyToken {
     /// The route key its grant named; `None` for an entry written without
     /// one, which the caller then discovers or re-exchanges for.
     pub(crate) tenant: Option<TenantSlug>,
+}
+
+/// Hex SHA-256 of `api_key`, naming the key a cached token was exchanged
+/// for without writing the key a second time.
+fn key_digest(api_key: &SecretString) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(api_key.expose_secret().as_bytes()))
 }
 
 /// The Wyrd credential file in one configuration directory.
@@ -128,13 +139,16 @@ impl CredentialsFile {
     }
 
     /// The access token cached beside `[default].api_key`, with its expiry
-    /// and route key, when that key is `api_key` and `origin` issued it.
+    /// and route key, when that key is `api_key`, `api_key` was exchanged for
+    /// the token, and `origin` issued it.
     ///
-    /// Any other key or issuing origin, an unsafe or unreadable file, or no
-    /// cached token yields `None`, so a token and its route are only ever
-    /// reused by the key and origin they were issued for. An entry that
-    /// names no issuing origin, written before routes were kept, yields its
-    /// token with no route. Freshness is the caller's decision.
+    /// Any other key, a token another key was exchanged for (the key was
+    /// replaced in place), another issuing origin, an unsafe or unreadable
+    /// file, or no cached token yields `None`, so a token and its route are
+    /// only ever reused by the key and origin they were issued for. An entry
+    /// that names no issuing key digest or origin, written before both were
+    /// kept, yields its token with no route: a refusal of it re-exchanges.
+    /// Freshness is the caller's decision.
     pub(crate) fn cached_api_key_token(
         &self,
         api_key: &SecretString,
@@ -145,10 +159,14 @@ impl CredentialsFile {
         if profile.api_key.as_deref() != Some(api_key.expose_secret()) {
             return None;
         }
-        let tenant = match profile.access_origin.as_deref() {
-            Some(issuer) if issuer == origin => profile.access_tenant,
-            Some(_) => return None,
-            None => None,
+        let tenant = match (
+            profile.access_key_sha256.as_deref(),
+            profile.access_origin.as_deref(),
+        ) {
+            (Some(digest), _) if digest != key_digest(api_key) => return None,
+            (_, Some(issuer)) if issuer != origin => return None,
+            (Some(_), Some(_)) => profile.access_tenant,
+            _ => None,
         };
         Some(CachedApiKeyToken {
             access_token: SecretBearer::new(profile.access_token?),
@@ -162,8 +180,9 @@ impl CredentialsFile {
     ///
     /// Under the file lock the file is reread; when its key is another or
     /// absent nothing is written. Otherwise `access_token`,
-    /// `access_expires_at`, the issuing `origin` and the grant's verified
-    /// route key `tenant` are set in `[default]` together, a missing route
+    /// `access_expires_at`, the SHA-256 of `api_key`, the issuing `origin` and
+    /// the grant's verified route key `tenant` are set in `[default]`
+    /// together, a missing route
     /// removing any earlier one, and the file is replaced atomically with the
     /// user's other content unchanged.
     ///
@@ -196,6 +215,7 @@ impl CredentialsFile {
             "access_expires_at",
             toml_edit::value(expires_at.to_rfc3339()),
         );
+        profile.insert("access_key_sha256", toml_edit::value(key_digest(api_key)));
         profile.insert("access_origin", toml_edit::value(origin));
         match tenant {
             Some(tenant) => {

@@ -96,7 +96,7 @@ use crate::components::cards::resolve::{
 };
 use crate::components::cards::routes::authorize_card_at;
 use crate::components::github::service::GithubConnections;
-use crate::components::storage::routes::storage_caller;
+use crate::components::storage::routes::{minting_storage_caller, storage_caller};
 use crate::state::{AppState, registry_db_error};
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
@@ -1490,12 +1490,13 @@ async fn initialize_manifest_row(
         row.relative_path
     ))
     .map_err(|error| WyrdError::internal(format!("upload idempotency key invalid: {error}")))?;
+    let storage_caller = minting_storage_caller(state, caller).await?;
     let initialized = tokio::time::timeout(
         StdDuration::from_secs(5),
         upload_init(
             &state.storage,
             state.postgres.wyrd(),
-            &storage_caller(state, caller),
+            &storage_caller,
             Some(key),
             UploadInitRequest {
                 card_uid: card_uid.clone(),

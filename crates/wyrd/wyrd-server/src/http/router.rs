@@ -44,7 +44,7 @@ use crate::components::usage::usage_router;
 use crate::components::verification::verification_router;
 use crate::http::error::WyrdErrorResponse;
 use crate::http::middleware::authenticate::{
-    bind_tenant_route, private_responses, require_authenticated, require_bifrost_authenticated,
+    private_responses, require_authenticated, require_bifrost_authenticated,
     require_otlp_authenticated, require_tenant_authenticated, require_tenant_route,
 };
 use crate::http::openapi::{
@@ -162,10 +162,6 @@ pub fn build_router(state: AppState) -> Router {
     // ordinary miss rather than an authentication challenge.
     let mcp_route = Router::new()
         .route_service("/mcp", crate::mcp::mcp_service(&state))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            bind_tenant_route,
-        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_authenticated,

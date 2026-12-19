@@ -1586,64 +1586,7 @@ fn map_datafusion_error(error: &datafusion::error::DataFusionError) -> BifrostEr
     QueryCatalogError::find(error).unwrap_or(BifrostError::QueryExecutionFailed)
 }
 
-/// A catalogued [`BifrostError`] raised inside query execution.
-///
-/// Distributed execution forwards an external error between peers as its
-/// `Display` text only, so this envelope renders the error's tagged serde
-/// form. Every execution site that fails with a catalogued error raises it
-/// through [`Self::external`], and [`Self::find`] reads it back on the
-/// coordinator, so a worker failure keeps the same code and details as a
-/// local one. Locally the typed error also stays reachable as `source`.
-#[derive(Debug)]
-pub(crate) struct QueryCatalogError(BifrostError);
-
-impl QueryCatalogError {
-    /// Wraps `error` as the external `DataFusion` error execution raises.
-    pub(crate) fn external(error: BifrostError) -> DataFusionError {
-        DataFusionError::External(Box::new(Self(error)))
-    }
-
-    /// Returns the catalogued error `error` carries, if any.
-    ///
-    /// Walks the source chain: a local chain holds the typed error, while a
-    /// worker's failure arrives with its innermost error reduced to text,
-    /// which is this envelope's tagged serde form whether the worker raised
-    /// it as a `DataFusion` or a Parquet external error. Any other leaf text,
-    /// malformed or not, carries no catalog identity.
-    pub(crate) fn find(error: &(dyn Error + 'static)) -> Option<BifrostError> {
-        let mut source = Some(error);
-        while let Some(current) = source {
-            if let Some(found) = current.downcast_ref::<BifrostError>() {
-                return Some(found.clone());
-            }
-            source = current.source();
-            if source.is_none() {
-                return serde_json::from_str::<BifrostError>(&current.to_string()).ok();
-            }
-        }
-        None
-    }
-}
-
-impl Display for QueryCatalogError {
-    /// Writes the error's tagged serde form, the text peers forward.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`fmt::Error`] when the formatter fails or the error does not
-    /// serialize, which its plain string and integer fields never cause.
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let tagged = serde_json::to_string(&self.0).map_err(|_| fmt::Error)?;
-        formatter.write_str(&tagged)
-    }
-}
-
-impl Error for QueryCatalogError {
-    /// Exposes the typed error so a local caller can downcast it directly.
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(&self.0)
-    }
-}
+pub(crate) use bifrost_execution::errors::QueryCatalogError;
 
 /// Reports whether any typed `DataFusion` source in an execution error chain is
 /// a resource-capacity refusal, including contextual wrappers added by plans.
@@ -1761,7 +1704,8 @@ fn instant_deadline(deadline: DateTime<Utc>) -> Result<Instant, BifrostError> {
 }
 /// Stages the read decision, binds the attempt cancellation token and execution
 /// memory pool onto every embedded Vortex scan leaf, and publishes the query's
-/// [`bindings::OracleExecutionBindings`] into `retained.config`.
+/// [`bifrost_execution::attempt::ExecutionAttempt`], carrying its
+/// [`bindings::OracleExecutionBindings`], into `retained.config`'s one lock.
 ///
 /// Shared by [`Oracle::audit_and_bind`] and DB-free unit tests so both exercise
 /// the exact production leader audit-and-bind sequence without requiring a live
@@ -1771,7 +1715,7 @@ fn instant_deadline(deadline: DateTime<Utc>) -> Result<Instant, BifrostError> {
 ///
 /// Returns [`BifrostError::QueryTimeout`] when the deadline has expired, or
 /// [`BifrostError::QueryExecutionFailed`] when the audit decision is invalid or
-/// the execution lock is missing or already published.
+/// the execution attempt lock is missing or already published.
 fn audit_and_bind_with(
     audit_sink: &dyn OracleAudit,
     audit: CutAuditInput<'_>,
@@ -1779,7 +1723,7 @@ fn audit_and_bind_with(
     cut_deadline: DateTime<Utc>,
     live: Option<live::LiveDispatch>,
     profile: &profile::QueryProfile,
-) -> Result<Arc<OracleExecutionLock>, BifrostError> {
+) -> Result<Arc<bindings::OracleExecutionBindings>, BifrostError> {
     let _audit_bind = profile.audit_bind.timer();
     let decision = read_decision(
         audit.context,
@@ -1800,9 +1744,9 @@ fn audit_and_bind_with(
             .execution()
             .map(|exec| Arc::clone(exec.memory_pool())),
     );
-    let lock = retained
+    let attempt_lock = retained
         .config
-        .get_extension::<OracleExecutionLock>()
+        .get_extension::<bifrost_execution::attempt::ExecutionAttemptLock>()
         .ok_or(BifrostError::QueryExecutionFailed)?;
     let value = bindings::OracleExecutionBindings::new(bindings::OracleExecutionBindingInputs {
         grant: bindings::OracleExecutionGrant {
@@ -1816,9 +1760,11 @@ fn audit_and_bind_with(
     if retained.live_listing_lost {
         live::record_live_tail_unavailable(value.degraded());
     }
-    lock.set(value)
+    let (attempt, bound) = value.into_attempt();
+    attempt_lock
+        .set(attempt)
         .map_err(|_| BifrostError::QueryExecutionFailed)?;
-    Ok(lock)
+    Ok(bound)
 }
 
 /// Executes one retained root, graphless or on the Analytical graph, against

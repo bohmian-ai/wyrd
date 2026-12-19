@@ -995,6 +995,54 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef0a3155e943e341e557863e69a708999c94ede624e37865c8e2a91b94efa78f"
 
 [[package]]
+name = "bifrost-execution"
+version = "0.4.2"
+dependencies = [
+ "arrow",
+ "arrow-buffer",
+ "arrow-schema",
+ "async-stream",
+ "async-trait",
+ "bifrost-storage",
+ "blake3",
+ "bohmian-parquet-variant-compute",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "datafusion-datasource",
+ "datafusion-distributed",
+ "datafusion-proto",
+ "futures-util",
+ "hex",
+ "iceberg",
+ "metrics",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "rayon",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+ "vortex",
+ "vortex-datafusion",
+ "vortex-onpair",
+ "workspace-hack",
+ "wyrd-bench",
+ "wyrd-queue",
+ "wyrd-runtime",
+ "wyrd-spec",
+ "wyrd-storage",
+ "wyrd-telemetry",
+ "wyrd-types",
+]
+
+[[package]]
 name = "bifrost-forge"
 version = "0.4.2"
 dependencies = [
@@ -10169,6 +10217,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
+ "bifrost-execution",
  "bifrost-forge",
  "bifrost-ingest",
  "bifrost-storage",

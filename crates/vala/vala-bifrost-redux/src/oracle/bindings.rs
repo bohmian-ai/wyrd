@@ -2,9 +2,10 @@
 //!
 //! A physical root is built before the query is admitted, so nothing a leaf
 //! captures at planning time may name a runtime, a memory pool, or a
-//! dispatcher. The single `OnceLock<OracleExecutionBindings>` installed in the
-//! session configuration before planning receives every concrete value exactly
-//! once after admission and the audited read decision.
+//! dispatcher. The session's single execution attempt lock, installed before
+//! planning, receives every concrete value exactly once after admission and
+//! the audited read decision: the attempt's cancellation for execution, and
+//! these bindings as the attempt's opaque context for Oracle's own leaves.
 //!
 //! The lock travels with the retained plan and with every `TaskContext` derived
 //! from the same configuration, which is what lets planning observe an unbound
@@ -77,8 +78,8 @@ impl OracleExecutionGrant {
 
 /// Every concrete value the retained plan's leaves need, bound exactly once.
 ///
-/// Built after admission and the audited read decision, then published through
-/// the session's `OnceLock`.
+/// Built after admission and the audited read decision, then published as the
+/// opaque context of the session's one execution attempt.
 pub(super) struct OracleExecutionBindings {
     /// Admitted governance shared by every governed leaf.
     grant: OracleExecutionGrant,
@@ -124,6 +125,20 @@ impl OracleExecutionBindings {
         }
     }
 
+    /// Wraps these bindings into the execution attempt published for one
+    /// admitted query, returning the attempt and the shared bindings.
+    ///
+    /// The attempt carries the bindings as its opaque context, so the session
+    /// holds exactly one attempt lock and only Oracle downcasts the context.
+    pub(super) fn into_attempt(self) -> (bifrost_execution::attempt::ExecutionAttempt, Arc<Self>) {
+        let bindings = Arc::new(self);
+        let context: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(&bindings) as _;
+        let attempt =
+            bifrost_execution::attempt::ExecutionAttempt::new(bindings.grant.cancellation.clone())
+                .with_context(context);
+        (attempt, bindings)
+    }
+
     /// Returns the admitted governance shared by every governed leaf.
     pub(super) const fn grant(&self) -> &OracleExecutionGrant {
         &self.grant
@@ -147,8 +162,18 @@ impl OracleExecutionBindings {
     }
 }
 
-/// The session-configuration extension type every leaf resolves through.
-pub(super) type OracleExecutionLock = std::sync::OnceLock<OracleExecutionBindings>;
+/// Returns `config` with the one empty attempt lock an admitted attempt binds.
+///
+/// Every planning or restored session installs it through here, so the
+/// audited bind always finds the lock it publishes the attempt, and with it
+/// these bindings, to. The lock owns no runtime or memory.
+pub(super) fn with_empty_attempt_lock(
+    config: datafusion::prelude::SessionConfig,
+) -> datafusion::prelude::SessionConfig {
+    config.with_extension(Arc::new(
+        bifrost_execution::attempt::ExecutionAttemptLock::new(),
+    ))
+}
 
 /// Resolves the once-bound execution bindings from an executing task.
 ///
@@ -157,27 +182,37 @@ pub(super) type OracleExecutionLock = std::sync::OnceLock<OracleExecutionBinding
 ///
 /// # Errors
 ///
-/// Returns a `DataFusion` execution error when the extension is absent, which
-/// means the leaf is executing outside the session it was planned in, or when
-/// the lock has not been bound, which means execution started before admission
-/// published its sources.
+/// Returns a `DataFusion` execution error when the attempt lock is absent,
+/// which means the leaf is executing outside the session it was planned in,
+/// when the lock has not been bound, which means execution started before
+/// admission published its sources, or when the bound attempt carries no
+/// Oracle bindings, which means something other than Oracle bound it.
 pub(super) fn bindings_for_task(
     task: &datafusion::execution::TaskContext,
-) -> datafusion::error::Result<Arc<OracleExecutionLock>> {
+) -> datafusion::error::Result<Arc<OracleExecutionBindings>> {
     let lock = task
         .session_config()
-        .get_extension::<OracleExecutionLock>()
+        .get_extension::<bifrost_execution::attempt::ExecutionAttemptLock>()
         .ok_or_else(|| {
-            datafusion::error::DataFusionError::Execution(
+            DataFusionError::Execution(
                 "Oracle execution bindings are absent from the task session".to_owned(),
             )
         })?;
-    if lock.get().is_none() {
-        return Err(datafusion::error::DataFusionError::Execution(
-            "Oracle execution bindings are not bound".to_owned(),
-        ));
-    }
-    Ok(lock)
+    let attempt = lock.get().ok_or_else(|| {
+        DataFusionError::Execution("Oracle execution bindings are not bound".to_owned())
+    })?;
+    attempt
+        .context()
+        .and_then(|context| {
+            Arc::clone(context)
+                .downcast::<OracleExecutionBindings>()
+                .ok()
+        })
+        .ok_or_else(|| {
+            DataFusionError::Execution(
+                "the bound execution attempt carries no Oracle bindings".to_owned(),
+            )
+        })
 }
 
 /// Builds one bound task context for tests that execute a governed leaf.
@@ -203,27 +238,20 @@ pub(super) fn bind_test_session(
 }
 
 /// Returns `config` bound with `grant` as an admitted query whose plan
-/// delegated no source, the way admission binds a leader-local plan.
-///
-/// # Panics
-///
-/// Panics when the fresh lock refuses its first binding, which cannot happen.
+/// delegated no source, the way admission binds a leader-local plan: the
+/// execution attempt carries the grant's cancellation and the bindings.
 #[cfg(test)]
 fn with_test_grant(
     config: datafusion::prelude::SessionConfig,
     grant: OracleExecutionGrant,
 ) -> datafusion::prelude::SessionConfig {
-    let lock = Arc::new(OracleExecutionLock::new());
-    assert!(
-        lock.set(OracleExecutionBindings {
-            grant,
-            live: None,
-            degraded: DegradedSourceAccumulator::default(),
-        })
-        .is_ok(),
-        "a fresh execution lock binds exactly once"
-    );
-    config.with_extension(lock)
+    let (attempt, _bindings) = OracleExecutionBindings {
+        grant,
+        live: None,
+        degraded: DegradedSourceAccumulator::default(),
+    }
+    .into_attempt();
+    bifrost_execution::attempt::with_test_attempt(config, attempt)
 }
 
 #[cfg(test)]

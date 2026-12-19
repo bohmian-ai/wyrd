@@ -1,0 +1,1593 @@
+/// Builds a rebound `[NOT] [I]LIKE pattern` over column `url` at ordinal `0`.
+fn url_like(negated: bool, case_insensitive: bool, pattern: &str) -> Arc<dyn PhysicalExpr> {
+    use datafusion::physical_expr::expressions::{LikeExpr, lit};
+    Arc::new(LikeExpr::new(
+        negated,
+        case_insensitive,
+        Arc::new(Column::new("url", 0)),
+        lit(pattern.to_owned()),
+    ))
+}
+
+/// Returns a lifted Phase 1 row filter judging `expr` over a nullable `url`
+/// column, with its verdict registry on `pool`.
+fn url_filter(expr: &Arc<dyn PhysicalExpr>, pool: &Arc<dyn MemoryPool>) -> Phase1RowFilter {
+    Phase1RowFilter {
+        expr: Arc::clone(expr),
+        schema: Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)])),
+        seg_col: 0,
+        verdicts: crate::vortex_engine::dict_eval::SharedDictEvalRegistry::new(pool),
+    }
+}
+
+/// Returns the rows `filter` selects in a one-column segment over dictionary
+/// `values` whose rows hold `codes` (`None` is a NULL code).
+///
+/// # Errors
+///
+/// Returns an error if lane resolution or row selection fails.
+async fn lane_rows(
+    filter: &Phase1RowFilter,
+    values: &VortexArrayRef,
+    codes: &[Option<u32>],
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Vec<bool>> {
+    let seg = make_code_segment(values, codes);
+    let lane = filter.resolve_lane(&seg, ctx, &CancellationToken::new()).await?;
+    let mut selected = Vec::new();
+    filter.select_rows(&seg, lane.as_ref(), &mut selected, ctx)?;
+    Ok(selected)
+}
+
+/// Returns DataFusion's own verdict for each row: `expr` evaluated over the
+/// row values `entries[code]`, with `NULL` rejecting.
+///
+/// # Errors
+///
+/// Returns an error if batch assembly or evaluation fails.
+fn reference_rows(
+    expr: &Arc<dyn PhysicalExpr>,
+    entries: &[Option<&str>],
+    codes: &[Option<u32>],
+) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let rows = StringArray::from_iter(codes.iter().map(|c| c.and_then(|c| entries[c as usize])));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(rows)])?;
+    let out = expr.evaluate(&batch)?.into_array(codes.len())?;
+    let verdict = arrow::array::AsArray::as_boolean(out.as_ref());
+    Ok((0..codes.len()).map(|i| verdict.is_valid(i) && verdict.value(i)).collect())
+}
+
+/// Returns the row values `entries[code]` of `codes`.
+fn row_values(entries: &[Option<&str>], codes: &[Option<u32>]) -> Vec<Option<String>> {
+    let value = |c: &Option<u32>| c.and_then(|c| entries[c as usize]).map(str::to_owned);
+    codes.iter().map(value).collect()
+}
+
+/// Returns the `OFFSET skip LIMIT fetch` window of `rows` sorted by `opts`.
+fn reference_window(
+    mut rows: Vec<Option<String>>,
+    skip: usize,
+    fetch: usize,
+    opts: SortOptions,
+) -> Vec<Option<String>> {
+    rows.sort_by(|a, b| match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) if opts.nulls_first => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) if opts.nulls_first => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) if opts.descending => y.cmp(x),
+        (Some(x), Some(y)) => x.cmp(y),
+    });
+    rows.into_iter().skip(skip).take(fetch).collect()
+}
+
+/// Returns a key-only `SELECT search_phrase ... ORDER BY search_phrase`
+/// Top-K exec with `opts`, `OFFSET skip`, and `LIMIT fetch`.
+///
+/// # Errors
+///
+/// Returns an error if the seed batch, ordering, or exec cannot be built.
+async fn lazy_exec(
+    skip: usize,
+    fetch: usize,
+    opts: SortOptions,
+) -> Result<VortexTopKScanExec, Box<dyn std::error::Error>> {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "search_phrase",
+        DataType::Utf8,
+        true,
+    )]));
+    let seed = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(StringArray::from(vec![Some("a")]))],
+    )?;
+    let (_ctx, fsc, vs, _) = setup_vortex_scan_fixture(&[seed], None).await;
+    let sort = LexOrdering::new(vec![PhysicalSortExpr::new(
+        Arc::new(Column::new("search_phrase", 0)),
+        opts,
+    )])
+    .ok_or("empty ordering")?;
+    let exec = VortexTopKScanExec::try_new(sort, skip, fetch, fsc, vs, schema, None);
+    Ok(exec.ok_or("top-k exec")?)
+}
+
+/// Returns a fresh worker resolver charged against `pool`.
+fn lazy_resolver(pool: &Arc<dyn MemoryPool>) -> SpanProbeDictResolver {
+    let shared = Arc::new(SharedProbeDictCache::new(pool, None, None));
+    SpanProbeDictResolver::new(shared, pool, "lazy_topk")
+}
+
+/// Ingests `segs` in order through one worker using `resolver` and a Vortex
+/// context of `session` (so deferred front-coded values stay detectable),
+/// drains suspended dictionary heads, and returns the post-`OFFSET` window.
+///
+/// # Errors
+///
+/// Returns the first ingestion or drain error.
+fn ingest_lazy(
+    exec: &VortexTopKScanExec,
+    session: &VortexSession,
+    segs: &[DecodedSegment],
+    pool: &Arc<dyn MemoryPool>,
+    resolver: &mut SpanProbeDictResolver,
+) -> DataFusionResult<Vec<Option<String>>> {
+    ingest_lazy_lanes(exec, session, segs, &vec![None; segs.len()], pool, resolver)
+}
+
+/// [`ingest_lazy`], except a segment with a verdict lane in `lanes` is
+/// ingested by the fused lane walk of
+/// [`Phase1SegmentIngestor::ingest_deferred_front_coded`].
+///
+/// # Errors
+///
+/// Returns the first ingestion or drain error, or an internal error when the
+/// fused walk declines a laned segment.
+///
+/// # Panics
+///
+/// Panics if a segment has no column; every segment these tests build holds
+/// its one sort column at ordinal `0`.
+fn ingest_lazy_lanes(
+    exec: &VortexTopKScanExec,
+    session: &VortexSession,
+    segs: &[DecodedSegment],
+    lanes: &[Option<&[u8]>],
+    pool: &Arc<dyn MemoryPool>,
+    resolver: &mut SpanProbeDictResolver,
+) -> DataFusionResult<Vec<Option<String>>> {
+    use vortex::array::VortexSessionExecute as _;
+    let mut tracked = FusedReservation::new("lazy_topk_worker", pool);
+    let (mut heap, mut heap_bytes) = (BinaryHeap::new(), 0_usize);
+    let mut deferred = DeferredDictHeads::default();
+    let mut scratch = TopKPrimaryScratch::for_data_type(&DataType::Utf8);
+    let mut vctx = session.create_execution_ctx();
+    for seg in segs.iter().zip(lanes).map(Some).chain([None]) {
+        let mut ingestor = Phase1SegmentIngestor {
+            spec: &exec.spec,
+            heap: &mut heap,
+            heap_bytes: &mut heap_bytes,
+            tracked: &mut tracked,
+            resolver: &mut *resolver,
+            deferred: &mut deferred,
+            ctx: &mut vctx,
+            cancel: None,
+        };
+        let Some((seg, lane)) = seg else {
+            ingestor.drain_deferred_dict_heads(0)?;
+            break;
+        };
+        if let (Some(lane), VortexColumn::Dict { codes, codes_validity, values, offset, .. }) =
+            (*lane, &seg.columns[0])
+        {
+            let rows = SegmentRows { seg, row_indices: None, file_idx: 0, selected: None, extra_scratch_bytes: 0 };
+            let fused = ingestor.ingest_deferred_front_coded(rows, (codes, codes_validity, *offset), values, Some(lane));
+            if !fused? {
+                return Err(DataFusionError::Internal("fused lane walk declined".to_owned()));
+            }
+            ingestor.resolver.retire_span();
+            continue;
+        }
+        let row_ids: Vec<u64> = (0..seg.len as u64).collect();
+        ingestor.ingest_selected_segment(seg, (Some(&row_ids), None), 0, 0, &mut scratch, None)?;
+    }
+    resolver.retire_span();
+    Ok(extract_q25_string_window(heap, exec.spec.skip, exec.spec.fetch))
+}
+
+/// Returns `n` strictly ascending keys `{prefix}-000`, `{prefix}-001`, ...
+fn sorted_entry_keys(prefix: &str, n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("{prefix}-{i:03}")).collect()
+}
+
+/// Returns an 8 MiB greedy pool.
+fn small_pool() -> Arc<dyn MemoryPool> {
+    Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(8 << 20))
+}
+
+/// Table persisted by the production two-layer writer, whose sorted string
+/// dictionaries are front-coded, and served through the production warehouse
+/// hot-file scan.
+#[derive(Debug)]
+struct LazySqlTable {
+    /// Temp directory backing the local warehouse.
+    _dir: tempfile::TempDir,
+    /// Production warehouse owning the immutable file cache.
+    warehouse: Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
+    /// Table schema, each field carrying its 1-based position as field id.
+    schema: SchemaRef,
+    /// Persisted `(object path, size)` of each of the table's files.
+    files: Vec<(String, usize)>,
+}
+
+impl LazySqlTable {
+    /// Persists `rows` (`None` for NULL) as the table's one sealed `Utf8`
+    /// file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing, sealing, or storing the file fails.
+    async fn new(rows: Vec<Option<String>>) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_types(rows, DataType::Utf8, DataType::Utf8).await
+    }
+
+    /// Persists `rows` as the table's one sealed file with column `s` stored
+    /// as `file_type`, served under a table schema typing it `table_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cast, writing, sealing, or storing the file
+    /// fails.
+    async fn with_types(
+        rows: Vec<Option<String>>,
+        file_type: DataType,
+        table_type: DataType,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let field = Field::new("s", file_type.clone(), rows.iter().any(Option::is_none));
+        let table = Schema::new(vec![field.clone().with_data_type(table_type)]);
+        let column = arrow::compute::cast(&StringArray::from(rows), &file_type)?;
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![column])?;
+        Self::persist(&[batch], &table).await
+    }
+
+    /// Persists each of `batches` as one sealed file, served under `table`
+    /// (with field ids added by position).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing, sealing, or storing a file fails.
+    async fn persist(batches: &[RecordBatch], table: &Schema) -> Result<Self, Box<dyn std::error::Error>> {
+        use object_store::ObjectStoreExt as _;
+        let with_ids = |schema: &Schema| {
+            let id = |i: usize| HashMap::from([(crate::tables::fields::PARQUET_FIELD_ID.to_owned(), i.to_string())]);
+            let fields = schema.fields().iter().enumerate();
+            Arc::new(Schema::new(fields.map(|(i, f)| f.as_ref().clone().with_metadata(id(i + 1))).collect::<Vec<_>>()))
+        };
+        let dir = tempfile::tempdir()?;
+        let log = Arc::new(crate::vortex::tests::ReadLog::default());
+        let warehouse = crate::test_fixtures::logged_warehouse(dir.path(), &log);
+        let mut files = Vec::new();
+        for (f, batch) in batches.iter().enumerate() {
+            let file_schema = with_ids(&batch.schema());
+            let batch = batch.clone().with_schema(Arc::clone(&file_schema))?;
+            let path = format!("warehouse/reset_1e/part-{f}.vortex");
+            let options = crate::vortex::VortexWriterOptions {
+                two_layer_compact: true,
+                ..crate::vortex::VortexWriterOptions::default()
+            };
+            let mut writer =
+                crate::vortex::BifrostVortexWriter::try_new_with_options(Vec::new(), &file_schema, &path, options)?;
+            writer.write(&batch)?;
+            let bytes = bytes::Bytes::from(writer.finish(*crate::test_fixtures::FIXTURE_TENANT, None)?.2);
+            files.push((path.clone(), bytes.len()));
+            warehouse.storage().objects().put(&object_store::path::Path::from(path), bytes.into()).await?;
+        }
+        Ok(Self { _dir: dir, warehouse, schema: with_ids(table), files })
+    }
+}
+
+#[async_trait::async_trait]
+impl datafusion::datasource::TableProvider for LazySqlTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> datafusion::datasource::TableType {
+        datafusion::datasource::TableType::Base
+    }
+
+    /// Plans the production hot-file scan of the table's only column.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if planning the hot
+    /// file scan fails.
+    async fn scan(
+        &self,
+        _state: &dyn datafusion::catalog::Session,
+        _projection: Option<&[usize]>,
+        _filters: &[datafusion::prelude::Expr],
+        _limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
+        use crate::hot_files::{HotFileSource, HotObjects};
+        let objects = HotObjects::Warehouse(Arc::clone(&self.warehouse));
+        let tenant = *crate::test_fixtures::FIXTURE_TENANT;
+        let source = crate::vortex_scan::vortex_source_with_options(&objects, tenant, &self.schema, true, None);
+        let files = self.files.iter().map(|(location, size_bytes)| HotFileSource {
+            location: location.clone(),
+            size_bytes: *size_bytes,
+            row_count: None,
+            event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
+        });
+        let options = Arc::new(crate::resources::OracleSessionShape::for_test().config_options());
+        crate::hot_files::hot_file_scan(source, files.collect(), &objects, &self.schema, None, &options, None)
+    }
+}
+
+/// [`run_lazy_batches`], returning the plan and the result's column `0` as
+/// strings.
+///
+/// # Errors
+///
+/// Returns an error if planning, execution, or the cast to strings fails.
+///
+/// # Panics
+///
+/// Panics if the pool still holds a reservation after execution.
+async fn run_lazy_sql(
+    table: &Arc<LazySqlTable>,
+    sql: &str,
+) -> Result<(Arc<dyn ExecutionPlan>, Vec<Option<String>>), Box<dyn std::error::Error>> {
+    let (plan, batches) = run_lazy_batches(table, sql).await?;
+    let mut values = Vec::new();
+    for batch in batches {
+        let col = arrow::compute::cast(batch.column(0), &DataType::Utf8)?;
+        values.extend(arrow::array::AsArray::as_string::<i32>(&col).iter().map(|v| v.map(str::to_owned)));
+    }
+    Ok((plan, values))
+}
+
+/// Plans `sql` over `table` with production SQL planning and
+/// `fuse_vortex_plans`, runs it on a fresh governed pool, and returns the
+/// plan and its result batches. Asserts the pool settles to zero.
+///
+/// # Errors
+///
+/// Returns an error if planning or execution fails.
+///
+/// # Panics
+///
+/// Panics if the pool still holds a reservation after execution.
+async fn run_lazy_batches(
+    table: &Arc<LazySqlTable>,
+    sql: &str,
+) -> Result<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>), Box<dyn std::error::Error>> {
+    let ctx = datafusion::prelude::SessionContext::new();
+    ctx.register_table("t", Arc::clone(table) as Arc<dyn datafusion::datasource::TableProvider>)?;
+    let plan = super::super::planner::fuse_vortex_plans(ctx.sql(sql).await?.create_physical_plan().await?);
+    let pool: Arc<dyn MemoryPool> = Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(64 << 20));
+    let grant = crate::attempt::ExecutionAttempt::new(tokio_util::sync::CancellationToken::new());
+    let cancel = Some(grant.cancellation().clone());
+    crate::vortex_scan::bind_plan_attempt_context(plan.as_ref(), cancel, Some(Arc::clone(&pool)));
+    let config = datafusion::prelude::SessionConfig::new();
+    let task_ctx = crate::attempt::bind_test_attempt(config, Arc::clone(&pool), grant);
+    let batches = collect(Arc::clone(&plan), task_ctx).await?;
+    assert_eq!(pool.reserved(), 0, "{sql}");
+    Ok((plan, batches))
+}
+
+/// Unfiltered `ORDER BY s [DESC] LIMIT 4 OFFSET 1` over a persisted sorted
+/// front-coded dictionary plans through production SQL. The cold run, whose
+/// file nobody has opened, cannot prove raw delivery and expands the
+/// dictionary once; every later run takes the lazy path: the dictionary is
+/// never expanded again, the first renders exactly the one sortedness proof's
+/// full pass plus its winner, later repeats render exactly their winners'
+/// restart-block prefixes, and results match a full sort.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a window, a render count, the proof count, or the pool balance
+/// differs.
+#[tokio::test]
+async fn reset_1e_lazy_sorted_dictionary() -> Result<(), Box<dyn std::error::Error>> {
+    let keys = sorted_entry_keys("lazy-key", 300);
+    let rows: Vec<String> = (0..4096).map(|r| keys[r * 7 % 300].clone()).collect();
+    let table = Arc::new(LazySqlTable::new(rows.iter().cloned().map(Some).collect()).await?);
+    let file_cache = table.warehouse.storage().immutable_file_cache().ok_or("file cache")?;
+    let proofs = global_sortedness_proof_runs();
+    for (descending, expansions, renders) in [(false, 1, 0), (false, 0, 301), (false, 0, 1), (true, 0, 12)] {
+        let dir = if descending { "DESC" } else { "ASC" };
+        let sql = format!("SELECT s FROM t ORDER BY s {dir} LIMIT 4 OFFSET 1");
+        let builds = file_cache.dict_hot_path_stats().flat_dict_builds;
+        let before = crate::vortex_scan::rendered_front_coded_entries();
+        let (plan, got) = run_lazy_sql(&table, &sql).await?;
+        let rendered = crate::vortex_scan::rendered_front_coded_entries() - before;
+        let exec = find_top_k(&plan).ok_or("admits VortexTopKScanExec")?;
+        assert!(exec.spec.direct_emit_map.is_some(), "{sql}");
+        let opts = SortOptions { descending, nulls_first: false };
+        let want = reference_window(rows.iter().cloned().map(Some).collect(), 1, 4, opts);
+        assert_eq!(got, want, "{sql}");
+        assert_eq!(file_cache.dict_hot_path_stats().flat_dict_builds - builds, expansions, "{sql}");
+        assert_eq!(rendered, renders, "{sql}: rendered entries");
+    }
+    let proofs = global_sortedness_proof_runs() - proofs;
+    assert_eq!(proofs, 2, "one proof each for the expanded and the lazy dictionary");
+    Ok(())
+}
+
+/// A persisted `LargeUtf8` column served under a `Utf8` table schema reaches
+/// the scan as adapted Arrow batches, so Top-K keeps the expanded path on
+/// every run, cold or warm, instead of binding the lazy front-coded read
+/// (which would refuse those batches), and every window matches a full sort.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a window, a render count, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_adapted_file_keeps_expanded_path() -> Result<(), Box<dyn std::error::Error>> {
+    let keys = sorted_entry_keys("wide-key", 300);
+    let rows: Vec<Option<String>> = (0..4096).map(|r| Some(keys[r * 7 % 300].clone())).collect();
+    let table = Arc::new(LazySqlTable::with_types(rows.clone(), DataType::LargeUtf8, DataType::Utf8).await?);
+    for descending in [false, false, true] {
+        let dir = if descending { "DESC" } else { "ASC" };
+        let sql = format!("SELECT s FROM t ORDER BY s {dir} LIMIT 4 OFFSET 1");
+        let before = crate::vortex_scan::rendered_front_coded_entries();
+        let (plan, got) = run_lazy_sql(&table, &sql).await?;
+        let rendered = crate::vortex_scan::rendered_front_coded_entries() - before;
+        assert!(find_top_k(&plan).is_some(), "{sql}");
+        let opts = SortOptions { descending, nulls_first: false };
+        assert_eq!(got, reference_window(rows.clone(), 1, 4, opts), "{sql}");
+        assert_eq!(rendered, 0, "{sql}: no lazy read");
+    }
+    Ok(())
+}
+
+/// A sort-column predicate that keeps NULL rows (`IS NULL`, or an `OR` with
+/// one) is never lifted into the entry-judging Top-K row filter, which
+/// rejects every invalid (NULL) code, while a NULL-rejecting comparison
+/// still is: each window over a persisted nullable sorted dictionary matches
+/// a full sort of the filtered rows.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a window or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_null_keeping_sort_predicates() -> Result<(), Box<dyn std::error::Error>> {
+    let keys = sorted_entry_keys("null-key", 40);
+    let rows: Vec<Option<String>> = (0..1024).map(|r| (r % 5 != 0).then(|| keys[r * 7 % 40].clone())).collect();
+    let table = Arc::new(LazySqlTable::new(rows.clone()).await?);
+    let high = |v: &Option<String>| v.as_deref().is_some_and(|s| s > "null-key-037");
+    let opts = |descending, nulls_first| SortOptions { descending, nulls_first };
+    // (predicate, keeps NULL rows, keeps rows past `null-key-037`, LIMIT, order)
+    let cases = [
+        ("s IS NULL", true, false, 1, opts(false, false)),
+        ("s IS NOT DISTINCT FROM NULL", true, false, 1, opts(false, false)),
+        ("s IS NULL OR s > 'null-key-037'", true, true, 4, opts(false, true)),
+        ("s IS NULL OR s > 'null-key-037'", true, true, 300, opts(true, false)),
+        ("s > 'null-key-037'", false, true, 4, opts(true, true)),
+        ("CAST(s AS VARCHAR) > 'null-key-037'", false, true, 4, opts(false, false)),
+    ];
+    for (predicate, nulls_kept, high_kept, limit, opts) in cases {
+        let dir = if opts.descending { "DESC" } else { "ASC" };
+        let nulls = if opts.nulls_first { "FIRST" } else { "LAST" };
+        let sql = format!("SELECT s FROM t WHERE {predicate} ORDER BY s {dir} NULLS {nulls} LIMIT {limit}");
+        let (_, got) = run_lazy_sql(&table, &sql).await?;
+        let keep = |v: &&Option<String>| (nulls_kept && v.is_none()) || (high_kept && high(v));
+        let want = reference_window(rows.iter().filter(keep).cloned().collect(), 0, limit, opts);
+        assert_eq!(got, want, "{sql}");
+    }
+    let bad_cast = "SELECT s FROM t WHERE CAST(s AS BIGINT) > 0 ORDER BY s LIMIT 1";
+    assert!(run_lazy_sql(&table, bad_cast).await.is_err(), "fallible CAST must surface error");
+    Ok(())
+}
+
+/// Unsorted deferred codes (left to the expanding path) and a sorted
+/// dictionary with repeated codes and NULL rows return exactly the full
+/// sort's window under every direction and NULL placement.
+///
+/// # Errors
+///
+/// Returns an error if the fixture or ingestion fails.
+///
+/// # Panics
+///
+/// Panics if a window or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_unsorted_codes_ties() -> Result<(), Box<dyn std::error::Error>> {
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let unsorted = [Some("m"), Some("c"), Some("x"), Some("a"), Some("q"), Some("")];
+    let sorted = [Some(""), Some("a"), Some("c"), Some("m"), Some("q"), Some("x")];
+    let dicts = [
+        (&unsorted[..], "reset-1e-unsorted.vortex"),
+        (&sorted[..], "reset-1e-ties.vortex"),
+    ];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let codes: Vec<Option<u32>> = (0..64_u32).map(|r| (r % 9 != 4).then_some(r % 6)).collect();
+    for (raw, entries) in raws.iter().zip([&unsorted[..], &sorted[..]]) {
+        let seg = [make_code_segment(raw, &codes)];
+        for (descending, nulls_first) in [(false, false), (false, true), (true, true), (true, false)]
+        {
+            let opts = SortOptions {
+                descending,
+                nulls_first,
+            };
+            let exec = lazy_exec(2, 9, opts).await?;
+            let mut resolver = lazy_resolver(&pool);
+            let got = ingest_lazy(&exec, &session, &seg, &pool, &mut resolver)?;
+            let want = reference_window(row_values(entries, &codes), 2, 9, opts);
+            assert_eq!(got, want, "{entries:?} {opts:?}");
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Builds payload file `f`: unique `event_time` keys interleaved across
+/// files, and per-row `payload_a` / `payload_b` values.
+///
+/// # Errors
+///
+/// Returns an error if the batch cannot be assembled.
+fn winner_payload_file(f: i64) -> Result<RecordBatch, arrow::error::ArrowError> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("payload_a", DataType::Utf8, false),
+        Field::new("payload_b", DataType::Int64, false),
+    ]));
+    let rows = 0..512_i64;
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.clone().map(|i| (i * 37 % 512) * 2 + f))),
+            Arc::new(StringArray::from_iter_values(rows.clone().map(|i| format!("a-{f}-{i}")))),
+            Arc::new(Int64Array::from_iter_values(rows.map(|i| i + f * 1000))),
+        ],
+    )
+}
+
+/// The late-gathered `SELECT event_time, payload_a, payload_b ... LIMIT 8
+/// OFFSET 3` gathers payload rows only for the 8 final winners and returns
+/// exactly DataFusion's rows.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup or collection fails.
+///
+/// # Panics
+///
+/// Panics if the gathered count, a result, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_winner_only_payload() -> Result<(), Box<dyn std::error::Error>> {
+    let files = [winner_payload_file(0)?, winner_payload_file(1)?];
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
+    let sql = "SELECT event_time, payload_a, payload_b FROM t \
+               ORDER BY event_time ASC LIMIT 8 OFFSET 3";
+    let (reference, fused) = reference_and_fused_plans(&ctx, sql).await;
+    let exec = find_top_k(&fused).ok_or("admits VortexTopKScanExec")?;
+    assert!(exec.spec.direct_emit_map.is_none(), "payload is late-gathered");
+    let _diag_guard = crate::diagnostics::enable_work_diagnostics_for_test().await;
+    let schema = fused.schema();
+    let got = concat_batches(&schema, &collect(Arc::clone(&fused), ctx.task_ctx()).await?)?;
+    let want = concat_batches(&schema, &collect(reference, ctx.task_ctx()).await?)?;
+    assert_eq!(got, want);
+    assert_eq!(got.num_rows(), 8);
+    let exec = find_top_k(&fused).ok_or("admits VortexTopKScanExec")?;
+    let gathered = metric_count(exec, TOPK_PAYLOAD_ROWS_GATHERED_METRIC);
+    assert_eq!(gathered, Some(8), "payload rows bounded by final winners");
+    assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    Ok(())
+}
+
+/// Parts `p` and `p + SLOTS` share one cut slot: each claim reclaims the
+/// entry under its own owner tag, a stale cut never rejects the other part's
+/// rows, and alternating dictionaries through one worker keep one stable part
+/// id each and exact winners, rendering only each dictionary's one cold
+/// sortedness proof plus each segment's survivors.
+///
+/// # Errors
+///
+/// Returns an error if a table, fixture, or ingestion fails.
+///
+/// # Panics
+///
+/// Panics if an owner, cut, verdict, winner, render count, or pool balance
+/// differs.
+#[tokio::test]
+async fn reset_1e_cut_slot_collision() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = small_pool();
+    let charge = MemoryConsumer::new("cut_collision").register(&pool);
+    let mut table = PartCutTable::try_new(2, 0, charge).ok_or("table opens")?;
+    let (p, q) = (5_u32, 5 + u32::try_from(PartCutTable::SLOTS)?);
+    let tag = |part: u32| (u64::from(part) << 32) | 1;
+    assert!(table.admit(p, 10, CUT_NO_SEED) && table.admit(p, 20, CUT_NO_SEED));
+    assert_eq!(table.entry(p)[..2], [20, tag(p)]);
+    assert!(!table.admit(p, 30, CUT_NO_SEED), "past p's cut");
+    assert!(table.admit(q, 30, CUT_NO_SEED), "q reclaims the shared slot");
+    assert_eq!(table.entry(p)[..4], [u64::MAX, tag(q), 1, 30]);
+    assert!(table.admit(p, 30, CUT_NO_SEED), "a lost entry costs work, never rows");
+    assert_eq!(table.entry(q)[1], tag(p));
+    drop(table);
+    assert_eq!(pool.reserved(), 0);
+
+    let fixture_pool = small_pool();
+    let (a, b) = (sorted_entry_keys("m", 40), sorted_entry_keys("a", 40));
+    let a: Vec<Option<&str>> = a.iter().map(|k| Some(k.as_str())).collect();
+    let b: Vec<Option<&str>> = b.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&a[..], "reset-1e-collide-a.vortex"), (&b[..], "reset-1e-collide-b.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let codes: Vec<Option<u32>> = (0..40_u32).rev().map(Some).collect();
+    let segs: Vec<_> = [0, 1, 0, 1].map(|d| make_code_segment(&raws[d], &codes)).into();
+    let opts = SortOptions::default();
+    let exec = lazy_exec(0, 3, opts).await?;
+    let mut resolver = lazy_resolver(&pool);
+    let before = crate::vortex_scan::rendered_front_coded_entries();
+    let got = ingest_lazy(&exec, &session, &segs, &pool, &mut resolver)?;
+    let rendered = crate::vortex_scan::rendered_front_coded_entries() - before;
+    let rows = [&a, &b, &a, &b].iter().flat_map(|d| row_values(d, &codes)).collect();
+    assert_eq!(got, reference_window(rows, 0, 3, opts));
+    assert!(rendered <= 2 * 40 + 4 * 3, "rendered {rendered}");
+    let PartCuts::Open(table) = &resolver.part_cuts else {
+        return Err("the cut table opens".into());
+    };
+    let claimed = table.keys.iter().flatten().count();
+    assert_eq!(claimed, 2, "a revisited dictionary keeps its part id");
+    drop(resolver);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Seeded claims take the third-best rank of either direction as the cut at
+/// once and hold no codes; equal ranks pass; an expired seeded rest renews
+/// only on an improving call; `n = 1` cuts at its first code. Ingestion
+/// seeds a dictionary slice the scan proved full-domain and keeps exact
+/// winners, while one whose delivered rows skip its best codes stays
+/// unseeded and keeps exact winners too.
+///
+/// # Errors
+///
+/// Returns an error if a table, fixture, or ingestion fails.
+///
+/// # Panics
+///
+/// Panics if an entry word, verdict, winner, or pool balance differs.
+#[tokio::test]
+async fn reset_1e_seeded_cut() -> Result<(), Box<dyn std::error::Error>> {
+    let pool = small_pool();
+    let open = |n| PartCutTable::try_new(n, 0, MemoryConsumer::new("seeded").register(&pool));
+    let rest_max = CUT_LEN_SEEDED | CUT_REST_MAX << CUT_REST_SHIFT;
+    let desc = |code: u32| u64::from(u32::MAX - code);
+    for (seed, worse) in [(2_u64, 3_u64), (desc(7), desc(6))] {
+        let mut table = open(3).ok_or("table opens")?;
+        assert!(table.admit(0, seed, seed));
+        assert_eq!(table.entry(0), [seed, 1, rest_max, 0, 0, 0, 0]);
+        assert!(!table.admit(0, worse, CUT_NO_SEED));
+        assert!(table.admit(0, seed, CUT_NO_SEED), "equal ranks pass");
+        assert_eq!(table.entry(0)[2], rest_max - (1 << CUT_REST_SHIFT));
+    }
+    let mut table = open(3).ok_or("table opens")?;
+    assert!(table.admit(0, 2, 2));
+    table.words[2] = CUT_LEN_SEEDED | 1 << CUT_REST_SHIFT;
+    assert!(table.admit(0, 2, CUT_NO_SEED) && table.admit(0, 2, CUT_NO_SEED));
+    assert_eq!(table.words[2], CUT_LEN_SEEDED, "expired, not yet renewed");
+    assert!(table.admit(0, 1, CUT_NO_SEED));
+    assert_eq!(table.entry(0)[..3], [2, 1, rest_max], "renewed, cut kept");
+    let mut one = open(1).ok_or("table opens")?;
+    assert!(one.admit(0, 7, CUT_NO_SEED));
+    assert_eq!(one.entry(0), [7, 1, 1, 7, 7]);
+    assert!(!one.admit(0, 8, CUT_NO_SEED) && one.admit(0, 7, CUT_NO_SEED));
+    let mut unproven_seed = open(2).ok_or("table opens")?;
+    assert!(unproven_seed.admit(0, 1, 1) && !unproven_seed.admit(0, 3, CUT_NO_SEED));
+    drop((table, one, unproven_seed));
+
+    let fixture_pool = small_pool();
+    let keys = sorted_entry_keys("s", 10);
+    let entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&entries[..], "reset-1e-partial.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let partial: Vec<Option<u32>> = (3..10_u32).chain(3..10).map(Some).collect();
+    let full: Vec<Option<u32>> = (0..10_u32).rev().chain(0..10).map(Some).collect();
+    let ctx = vortex::array::VortexSessionExecute::create_execution_ctx(&session);
+    let key = crate::vortex_scan::DeferredFrontCoded::detect(&raws[0], &ctx).ok_or("deferred")?.key();
+    for (codes, proven) in [(&partial, false), (&full, true)] {
+        let mut resolver = lazy_resolver(&pool);
+        if proven {
+            resolver.full_domain.push((key, None));
+        }
+        let exec = lazy_exec(0, 2, SortOptions::default()).await?;
+        let seeded = seeded_cut_segments();
+        let segs = [make_code_segment(&raws[0], codes)];
+        let got = ingest_lazy(&exec, &session, &segs, &pool, &mut resolver)?;
+        let want = reference_window(row_values(&entries, codes), 0, 2, SortOptions::default());
+        assert_eq!(got, want, "proven={proven}");
+        assert_eq!(seeded_cut_segments() > seeded, proven);
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Independent model of one cut entry: the `n` best ranks as a multiset,
+/// the least rank since the claim, and the rest run and calls.
+struct CutModel {
+    /// Codes kept per part.
+    n: usize,
+    /// Ranks held, `None` before the claim.
+    held: Option<Vec<u64>>,
+    /// Cut (`u64::MAX` while filling).
+    cut: u64,
+    /// Least rank held since the claim.
+    least: u64,
+    /// Consecutive new-least replacements, saturating at 65535.
+    round: u64,
+    /// Calls left in the current rest.
+    rest: u64,
+}
+
+impl CutModel {
+    /// Rest length of the `round`-th new-least replacement at `n` codes.
+    fn rest_calls(n: usize, round: u64) -> u64 {
+        let q = [12672, 12921, 13194, 16055, 24798, 38605, 46416, 58474][(n.ilog2() as usize).min(7)];
+        ((q * (round + 1) + 131_071) >> 17).clamp(1, u64::from(u32::MAX))
+    }
+
+    /// Applies one row of rank `rank`; returns whether it passes the cut.
+    fn admit(&mut self, rank: u64) -> bool {
+        let n = self.n;
+        let Some(held) = self.held.as_mut() else {
+            (self.held, self.least) = (Some(vec![rank]), rank);
+            self.cut = if n == 1 { rank } else { u64::MAX };
+            return true;
+        };
+        if rank > self.cut {
+            return false;
+        }
+        if held.len() < n {
+            held.push(rank);
+            self.least = self.least.min(rank);
+            if held.len() == n {
+                self.cut = held.iter().copied().max().unwrap_or(u64::MAX);
+            }
+        } else if self.rest > 0 {
+            self.rest -= 1;
+        } else if rank < self.cut {
+            let top = held.iter().position(|&r| r == self.cut).unwrap_or(0);
+            held[top] = rank;
+            self.cut = held.iter().copied().max().unwrap_or(u64::MAX);
+            (self.round, self.rest) = if rank < self.least {
+                self.least = rank;
+                ((self.round + 1).min(65535), Self::rest_calls(n, self.round))
+            } else {
+                (0, 0)
+            };
+        }
+        true
+    }
+}
+
+/// Saturates the round field, clamps rest lengths at both ends, and gives
+/// each dictionary slice one stable, charged part id.
+///
+/// # Errors
+///
+/// Returns an error if the table cannot open.
+///
+/// # Panics
+///
+/// Panics if a field differs.
+fn assert_cut_saturation_and_reset(pool: &Arc<dyn MemoryPool>) -> Result<(), &'static str> {
+    let charge = MemoryConsumer::new("cut_saturation").register(pool);
+    let mut table = PartCutTable::try_new(2, 0, charge).ok_or("table opens")?;
+    assert!(table.admit(0, 10, CUT_NO_SEED) && table.admit(0, 5, CUT_NO_SEED));
+    for (least, round) in [(1, 65534), (0, 65535)] {
+        table.words[2] = 2 | round << CUT_ROUND_SHIFT;
+        assert!(table.admit(0, least, CUT_NO_SEED));
+        let word = table.words[2];
+        assert_eq!((word >> CUT_ROUND_SHIFT) & CUT_ROUND_MASK, 65535);
+        assert_eq!(word >> CUT_REST_SHIFT, CutModel::rest_calls(2, round));
+    }
+    assert_eq!(cut_rest_calls(1, 0), 1);
+    assert_eq!(cut_rest_calls(1 << 20, u64::MAX), CUT_REST_MAX);
+    let key = |dict_slice_id| crate::storage::file_cache::FlatDictKey {
+        tenant_id: *crate::test_fixtures::FIXTURE_TENANT,
+        object: crate::storage::file_cache::ObjectIdentity::from_path("reset-1e-ids", None),
+        col_id: 7,
+        dict_slice_id,
+    };
+    let held = pool.reserved();
+    let ids: Vec<_> = [0, 1, 0, 2, 1].map(|slice| table.part_for(key(slice))).into();
+    assert_eq!((ids[2], ids[4]), (ids[0], ids[1]), "a revisited slice keeps its id");
+    assert_eq!(pool.reserved(), held, "identity tracking never grows");
+    let part = table.part_for(key(0));
+    assert!(table.admit(part, 3, CUT_NO_SEED) && table.admit(part, 4, CUT_NO_SEED));
+    assert!(!table.admit(part, 9, CUT_NO_SEED), "the slice's own cut applies");
+    let rival = (1..u32::MAX).find(|&slice| table.part_for(key(slice)) == part);
+    assert!(rival.is_some(), "some slice shares the slot");
+    assert!(table.admit(part, 9, CUT_NO_SEED), "an evicted slice's cut never applies");
+    assert_eq!(pool.reserved(), held, "eviction allocates nothing");
+    Ok(())
+}
+
+/// Every call's cut, owner, packed length (codes, round, rest), least, and
+/// heap multiset match the independent model across every fitted depth and
+/// one past it, then round saturation, rest clamps, and stable ids hold.
+///
+/// # Errors
+///
+/// Returns an error if a table cannot open.
+///
+/// # Panics
+///
+/// Panics if any compared field differs.
+#[test]
+fn reset_1e_cut_rests() -> Result<(), &'static str> {
+    let pool = small_pool();
+    for n in [1_usize, 2, 3, 4, 8, 16, 32, 64, 128, 300] {
+        let charge = MemoryConsumer::new("cut_rests").register(&pool);
+        let mut table = PartCutTable::try_new(n, 0, charge).ok_or("table opens")?;
+        let mut model = CutModel {
+            n,
+            held: None,
+            cut: 0,
+            least: 0,
+            round: 0,
+            rest: 0,
+        };
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        for call in 0..4000_u64 {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let rank = (state >> 33) % (5000 - call);
+            assert_eq!(table.admit(3, rank, CUT_NO_SEED), model.admit(rank), "n={n} call={call}");
+            let entry = table.entry(3);
+            let held = model.held.as_deref().unwrap_or_default();
+            let len = held.len() as u64;
+            let word = len | model.round << CUT_ROUND_SHIFT | model.rest << CUT_REST_SHIFT;
+            assert_eq!(entry[..4], [model.cut, (3 << 32) | 1, word, model.least], "n={n} {call}");
+            let mut heap = entry[4..4 + held.len()].to_vec();
+            let mut want = held.to_vec();
+            heap.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(heap, want, "n={n} call={call}");
+        }
+    }
+    assert_cut_saturation_and_reset(&pool)?;
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Escapes, Unicode, case folding, negation, the empty pattern, and
+/// `<> ''` give DataFusion's verdicts for plain, `OnPair`, and deferred
+/// front-coded dictionaries, NULL entries and NULL codes rejecting.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, compression, or judgement fails.
+///
+/// # Panics
+///
+/// Panics if a verdict or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_pattern_semantics() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::VortexSessionExecute as _;
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let entries = [
+        Some(""),
+        Some("50%_off"),
+        Some("a_b"),
+        Some("axb"),
+        Some("Café"),
+        Some("CAFÉ"),
+        None,
+        Some("naïve\\dir"),
+        Some("zz"),
+    ];
+    let dicts = [(&entries[..], "reset-1e-patterns.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let view = VarBinViewArray::from_iter_nullable_str(entries).into_array();
+    let onpair = vortex_onpair::onpair_compress(&view, vortex_onpair::Config::default(), &mut ctx)?;
+    let codes: Vec<Option<u32>> = (0..9_u32).map(Some).chain([None]).collect();
+    let url: Arc<dyn PhysicalExpr> = Arc::new(Column::new("url", 0));
+    let non_empty: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(url, Operator::NotEq, lit("")));
+    let exprs = [
+        url_like(false, false, "%\\%%"),
+        url_like(false, false, "a\\_b"),
+        url_like(false, false, "a_b"),
+        url_like(false, true, "café"),
+        url_like(false, false, "%é"),
+        url_like(false, false, "%\\\\dir"),
+        url_like(false, false, ""),
+        url_like(true, false, "%z%"),
+        non_empty,
+    ];
+    for expr in &exprs {
+        let want = reference_rows(expr, &entries, &codes)?;
+        let filter = url_filter(expr, &pool);
+        for values in [&view, &onpair, &raws[0]] {
+            assert_eq!(lane_rows(&filter, values, &codes, &mut ctx).await?, want, "{expr}");
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Literal string tests (`LIKE` / `NOT LIKE` contains, prefix, suffix,
+/// exact, `%`, and `=` / `<>` in either operand order) judge `VarBin`,
+/// `VarBinView`, `OnPair`, and deferred front-coded dictionaries from their
+/// native bytes with no Arrow evaluation or cast, rebuilding a `VarBinView`
+/// only for `OnPair`, and match DataFusion across empty, non-ASCII, and NULL
+/// entries and NULL codes; `ILIKE`, `_`, doubled-`%`, and inner-`%` patterns
+/// still take the Arrow evaluator.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, compression, or judgement fails.
+///
+/// # Panics
+///
+/// Panics if a verdict, an Arrow, cast, or rebuilt-view row count, or the
+/// pool balance differs.
+#[tokio::test]
+async fn literal_patterns_judge_native_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::dtype::{DType, Nullability};
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let entries = [
+        Some(""),
+        Some("https://google.com/a"),
+        None,
+        Some("http://x.org/google"),
+        Some("https://café.fr/"),
+        Some("x"),
+        Some("GOOGLE"),
+    ];
+    let dicts = [(&entries[..], "literal-native.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let view = VarBinViewArray::from_iter_nullable_str(entries).into_array();
+    let onpair = vortex_onpair::onpair_compress(&view, vortex_onpair::Config::default(), &mut ctx)?;
+    let varbin = vortex::array::arrays::VarBinArray::from_iter(entries, DType::Utf8(Nullability::Nullable));
+    let varbin = varbin.into_array();
+    let codes: Vec<Option<u32>> = (0..7_u32).map(Some).chain([None]).collect();
+    let url = || Arc::new(Column::new("url", 0)) as Arc<dyn PhysicalExpr>;
+    let bin = |l, op, r| Arc::new(BinaryExpr::new(l, op, r)) as Arc<dyn PhysicalExpr>;
+    let native = [
+        url_like(false, false, "%google%"),
+        url_like(true, false, "%google%"),
+        url_like(false, false, "https://%"),
+        url_like(true, false, "https://%"),
+        url_like(false, false, "%/"),
+        url_like(false, false, "x"),
+        url_like(false, false, "%"),
+        bin(url(), Operator::Eq, lit("x")),
+        bin(lit("x"), Operator::NotEq, url()),
+    ];
+    let fallback = [
+        url_like(false, true, "%google%"),
+        url_like(false, false, "%goo_le%"),
+        url_like(false, false, "%%google%%"),
+        url_like(false, false, "%google%com%"),
+    ];
+    let counts = || {
+        let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+        [load(&ROW_FILTER_ARROW_ROWS), load(&ROW_FILTER_CAST_ROWS), load(&ROW_FILTER_VIEW_REBUILT_ROWS)]
+    };
+    let n = entries.len();
+    for (exprs, native) in [(&native[..], true), (&fallback[..], false)] {
+        for expr in exprs {
+            let want = reference_rows(expr, &entries, &codes)?;
+            let filter = url_filter(expr, &pool);
+            for (values, rebuilt) in [(&varbin, 0), (&view, 0), (&onpair, n), (&raws[0], 0)] {
+                let before = counts();
+                assert_eq!(lane_rows(&filter, values, &codes, &mut ctx).await?, want, "{expr}");
+                let delta: Vec<_> = counts().iter().zip(before).map(|(a, b)| a - b).collect();
+                // The Arrow fallback may cast; a native judgement never does.
+                let want_delta = if native { [0, 0, rebuilt] } else { [n, delta[1], 0] };
+                assert_eq!(delta, want_delta, "{expr}: Arrow, cast, and rebuilt-view rows");
+            }
+        }
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A lifted emptiness test (`= ''` / `<> ''`, either operand order) over a
+/// deferred front-coded dictionary, whole or sliced past a restart entry,
+/// gives DataFusion's verdicts for empty, duplicate, non-ASCII, and NULL
+/// entries and NULL codes while reconstructing no entry; an equivalent
+/// non-emptiness comparison (`> ''`) still reconstructs, so the counter
+/// observes the Arrow path.
+///
+/// # Errors
+///
+/// Returns an error if a fixture or judgement fails.
+///
+/// # Panics
+///
+/// Panics if a verdict, the reconstruction count, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_emptiness_reconstructs_no_entry() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::vortex_scan::rendered_front_coded_entries;
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let keys: Vec<String> = (0..40).map(|i| format!("k{i:02}")).collect();
+    let mut entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+    let specials = [
+        (0, Some("")),
+        (1, Some("Café")),
+        (2, Some("Café")),
+        (3, None),
+        (4, Some("")),
+        (5, Some("naïve")),
+        (6, Some("")),
+        (32, Some("")),
+        (33, Some("ü")),
+        (34, None),
+        (35, Some("")),
+        (37, Some("")),
+    ];
+    for (idx, entry) in specials {
+        entries[idx] = entry;
+    }
+    let dicts = [(&entries[..], "reset-1e-emptiness.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let sliced = vortex::array::arrays::SliceArray::new(raws[0].clone(), 33..40).into_array();
+    let codes = |n: u32| -> Vec<Option<u32>> { (0..n).map(Some).chain([None, Some(0), Some(2)]).collect() };
+    let url = || Arc::new(Column::new("url", 0)) as Arc<dyn PhysicalExpr>;
+    let bin = |l, op, r| Arc::new(BinaryExpr::new(l, op, r)) as Arc<dyn PhysicalExpr>;
+    let emptiness = [
+        bin(url(), Operator::Eq, lit("")),
+        bin(url(), Operator::NotEq, lit("")),
+        bin(lit(""), Operator::Eq, url()),
+        bin(lit(""), Operator::NotEq, url()),
+    ];
+    let cases = [(&raws[0], &entries[..], codes(40)), (&sliced, &entries[33..], codes(7))];
+    let before = rendered_front_coded_entries();
+    for expr in &emptiness {
+        let filter = url_filter(expr, &pool);
+        for (values, domain, rows) in &cases {
+            let want = reference_rows(expr, domain, rows)?;
+            assert_eq!(lane_rows(&filter, values, rows, &mut ctx).await?, want, "{expr}");
+        }
+    }
+    assert_eq!(rendered_front_coded_entries(), before, "emptiness reconstructs no entry");
+    let gt_empty = bin(url(), Operator::Gt, lit(""));
+    let (values, domain, rows) = &cases[0];
+    let want = reference_rows(&emptiness[1], domain, rows)?;
+    let got = lane_rows(&url_filter(&gt_empty, &pool), values, rows, &mut ctx).await?;
+    assert_eq!(got, want);
+    assert!(rendered_front_coded_entries() >= before + 40, "the Arrow path reconstructs");
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// The lift guard accepts only terms the entry-judging filter evaluates
+/// soundly: each accepted term matches DataFusion on rows with invalid
+/// (NULL) codes and NULL entries, while each NULL-keeping or fallible term
+/// (`IS NULL`, `IS NOT DISTINCT FROM`, an `OR` with one, a cast) is refused,
+/// since the filter rejects every invalid code unjudged.
+///
+/// # Errors
+///
+/// Returns an error if building an expression, lane resolution, or row
+/// selection fails.
+///
+/// # Panics
+///
+/// Panics if a guard decision, a verdict, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_lift_guard_refuses_null_keeping_terms() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr, InListExpr, IsNullExpr, lit};
+    use vortex::array::VortexSessionExecute as _;
+    let pool = small_pool();
+    let entries = [Some("a"), Some("m"), None, Some("z")];
+    let view = VarBinViewArray::from_iter_nullable_str(entries).into_array();
+    let codes = [Some(0), Some(1), Some(2), Some(3), None];
+    let url = || Arc::new(Column::new("url", 0)) as Arc<dyn PhysicalExpr>;
+    let bin = |l, op, r| Arc::new(BinaryExpr::new(l, op, r)) as Arc<dyn PhysicalExpr>;
+    let schema = Schema::new(vec![Field::new("url", DataType::Utf8, true)]);
+    let gt_m = bin(url(), Operator::Gt, lit("m"));
+    let in_list = Arc::new(InListExpr::try_new(url(), vec![lit("a"), lit("z")], false, &schema)?);
+    let is_null = Arc::new(IsNullExpr::new(url())) as Arc<dyn PhysicalExpr>;
+    let accepted = [
+        Arc::clone(&gt_m),
+        bin(lit("m"), Operator::GtEq, url()),
+        in_list as Arc<dyn PhysicalExpr>,
+        bin(Arc::clone(&gt_m), Operator::Or, bin(url(), Operator::Eq, lit("a"))),
+        url_like(true, false, "%m%"),
+    ];
+    let cast = Arc::new(CastExpr::new(url(), DataType::Int32, None));
+    let refused = [
+        Arc::clone(&is_null),
+        bin(url(), Operator::IsNotDistinctFrom, lit("m")),
+        bin(is_null, Operator::Or, Arc::clone(&gt_m)),
+        bin(cast, Operator::Gt, lit(1_i32)),
+    ];
+    let (session, _) = crate::vortex_scan::deferred_front_coded_fixture(&[], &pool)?;
+    let mut ctx = session.create_execution_ctx();
+    for expr in &accepted {
+        assert!(is_entry_judgeable(expr), "{expr}");
+        let want = reference_rows(expr, &entries, &codes)?;
+        let got = lane_rows(&url_filter(expr, &pool), &view, &codes, &mut ctx).await?;
+        assert_eq!(got, want, "{expr}");
+    }
+    for expr in &refused {
+        assert!(!is_entry_judgeable(expr), "{expr}");
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Two parts reuse the same codes for different values: one filter's verdict
+/// lanes stay per dictionary, and one worker's cut on the first part never
+/// rejects the second part's winners, whose codes lie past it.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, judgement, or ingestion fails.
+///
+/// # Panics
+///
+/// Panics if a verdict, winner, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_cross_part_dictionary() -> Result<(), Box<dyn std::error::Error>> {
+    use vortex::array::VortexSessionExecute as _;
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let a = [Some("https://google.com/x"), Some("https://bing.com/y")];
+    let b = [Some("https://bing.com/x"), Some("https://google.com/y")];
+    let (m, s) = (sorted_entry_keys("m", 10), sorted_entry_keys("a", 10));
+    let m: Vec<Option<&str>> = m.iter().map(|k| Some(k.as_str())).collect();
+    let s: Vec<Option<&str>> = s.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [
+        (&a[..], "reset-1e-cross-a.vortex"),
+        (&b[..], "reset-1e-cross-b.vortex"),
+        (&m[..], "reset-1e-cross-m.vortex"),
+        (&s[..], "reset-1e-cross-s.vortex"),
+    ];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let codes = [Some(0), Some(1), Some(0), None, Some(1)];
+    let like = url_like(false, false, "%google%");
+    let filter = url_filter(&like, &pool);
+    for (raw, entries) in raws.iter().zip([&a, &b]) {
+        let want = reference_rows(&like, entries, &codes)?;
+        assert_eq!(lane_rows(&filter, raw, &codes, &mut ctx).await?, want);
+    }
+    drop(filter);
+    let all: Vec<Option<u32>> = (0..10_u32).map(Some).collect();
+    let late: Vec<Option<u32>> = (5..10_u32).map(Some).collect();
+    let segs = [make_code_segment(&raws[2], &all), make_code_segment(&raws[3], &late)];
+    let exec = lazy_exec(0, 3, SortOptions::default()).await?;
+    let got = ingest_lazy(&exec, &session, &segs, &pool, &mut lazy_resolver(&pool))?;
+    let mut rows = row_values(&m, &all);
+    rows.extend(row_values(&s, &late));
+    assert_eq!(got, reference_window(rows, 0, 3, SortOptions::default()));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// A cut table the pool refuses, or whose width is unsupported, never opens
+/// and charges nothing; the worker then stays on the governed exact path for
+/// good, and an opened table's charge is released when the worker drops.
+///
+/// # Errors
+///
+/// Returns an error if a fixture or ingestion fails.
+///
+/// # Panics
+///
+/// Panics if a table opens unexpectedly, a winner differs, or a charge is
+/// retained.
+#[tokio::test]
+async fn reset_1e_rejected_cache_admission() -> Result<(), Box<dyn std::error::Error>> {
+    let tiny: Arc<dyn MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(64));
+    let refused = MemoryConsumer::new("cut_refused").register(&tiny);
+    assert!(PartCutTable::try_new(4, 0, refused).is_none());
+    assert_eq!(tiny.reserved(), 0);
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    for (limit, offset) in [(0, 0), (1 << 15, 0), (usize::MAX, 1)] {
+        let charge = MemoryConsumer::new("cut_width").register(&pool);
+        assert!(PartCutTable::try_new(limit, offset, charge).is_none());
+    }
+    let keys = sorted_entry_keys("r", 300);
+    let entries: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&entries[..], "reset-1e-refused.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let codes: Vec<Option<u32>> = (0..600_u32).map(|r| Some(r * 11 % 300)).collect();
+    let segs = [make_code_segment(&raws[0], &codes)];
+    // LIMIT 3000 needs a ~24 MiB table; the 8 MiB pool refuses it.
+    for (fetch, opened) in [(3000, false), (4, true)] {
+        let exec = lazy_exec(0, fetch, SortOptions::default()).await?;
+        let mut resolver = lazy_resolver(&pool);
+        let got = ingest_lazy(&exec, &session, &segs, &pool, &mut resolver)?;
+        let want = reference_window(row_values(&entries, &codes), 0, fetch, SortOptions::default());
+        assert_eq!(got, want, "fetch={fetch}");
+        assert_eq!(matches!(resolver.part_cuts, PartCuts::Open(_)), opened);
+        assert_eq!(matches!(resolver.part_cuts, PartCuts::Bypassed), !opened);
+        assert_eq!(pool.reserved() > 0, opened, "only an open table stays charged");
+        drop(resolver);
+        assert_eq!(pool.reserved(), 0, "fetch={fetch}");
+    }
+    Ok(())
+}
+
+/// Builds wide Q23 file `f` in raw-scan column order: `event_time` repeats
+/// every 4 rows and across files, `p` is a unique payload that is NULL every
+/// 7th row, and `url` is a low-cardinality nullable dictionary whose entries
+/// differ per file.
+///
+/// # Errors
+///
+/// Returns an error if the batch cannot be assembled.
+fn wide_q23_native_file(f: usize) -> Result<RecordBatch, arrow::error::ArrowError> {
+    let urls = [
+        "https://google.com/x",
+        "https://GOOGLE.com/y",
+        "https://bing.com/?q=google",
+        "http://a.org/",
+    ];
+    let url = |i: usize| (i % 9 != 8).then(|| format!("{}{f}", urls[i % 4]));
+    let rows = 0..2048_i64;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("event_time", DataType::Int64, false),
+        Field::new("p", DataType::Int64, true),
+        Field::new("url", DataType::Utf8, true),
+    ]));
+    let file = i64::try_from(f).unwrap_or(i64::MAX);
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.clone().map(|i| i / 4))),
+            Arc::new(Int64Array::from_iter(rows.map(|i| (i % 7 != 3).then_some(i + file * 4096)))),
+            Arc::new(StringArray::from_iter((0..2048_usize).map(url))),
+        ],
+    )
+}
+
+/// Wide (`SELECT *`) and narrow key-only plans both lift the pattern into
+/// the Phase 1 row filter: each query judges every dictionary entry of the
+/// two files exactly once, a wide plan gathers payload only for its
+/// post-`OFFSET` winners, and both return exactly DataFusion's rows across
+/// per-file dictionaries, NULL `url`s and payloads, `NOT LIKE`, `ILIKE`,
+/// `_`, anchored and inner-`%` patterns, duplicate `event_time` keys,
+/// residual conjuncts, and `OFFSET`.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup, lifting, or collection fails.
+///
+/// # Panics
+///
+/// Panics if a lift decision, evaluation count, gathered payload count, or
+/// result differs.
+#[tokio::test]
+async fn q23_wide_and_narrow_patterns_match_datafusion() -> Result<(), Box<dyn std::error::Error>>
+{
+    let _diagnostics = crate::diagnostics::enable_work_diagnostics_for_test().await;
+    let files = (0..2)
+        .map(wide_q23_native_file)
+        .collect::<Result<Vec<_>, _>>()?;
+    let (ctx, _, _, _) = setup_vortex_scan_fixture(&files, None).await;
+    let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+    let evaluated = || ROW_FILTER_EVALUATED_ROWS.load(AtomicOrdering::Relaxed);
+    let arrow_rows = || ROW_FILTER_ARROW_ROWS.load(AtomicOrdering::Relaxed);
+    for (pred, native) in [
+        ("url LIKE '%google%'", true),
+        ("url NOT LIKE '%google%'", true),
+        ("url LIKE '%google%' AND p > 9", true),
+        ("url ILIKE '%google%'", false),
+        ("url LIKE '%goo_le%'", false),
+        ("url LIKE 'https://google%'", true),
+        ("url LIKE '%google%com%'", false),
+    ] {
+        for (cols, wide) in [("*", true), ("url", false)] {
+            let sql = format!("SELECT {cols} FROM t WHERE {pred} ORDER BY url DESC LIMIT 6 OFFSET 2");
+            let sql = if wide { sql.replace("url DESC", "event_time, p") } else { sql };
+            let (reference, fused) = reference_and_fused_plans(&ctx, &sql).await;
+            let exec = find_top_k(&fused).ok_or("admits VortexTopKScanExec")?;
+            let lift = lift_phase1_row_filter(&exec.spec, &CancellationToken::new(), &pool);
+            assert!(lift.is_some(), "{sql}");
+            let schema = fused.schema();
+            let (before, arrow_before) = (evaluated(), arrow_rows());
+            let got = concat_batches(&schema, &collect(Arc::clone(&fused), ctx.task_ctx()).await?)?;
+            let judged = evaluated() - before;
+            assert_eq!(judged, 10, "{sql}: each file's 4 urls and NULL entry judged once");
+            let via_arrow = arrow_rows() - arrow_before;
+            assert_eq!(via_arrow, if native { 0 } else { 10 }, "{sql}: Arrow-cast entries");
+            let topk = find_top_k(&fused).ok_or("fused exec")?;
+            let gathered = metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC);
+            assert_eq!(gathered, Some(if wide { got.num_rows() } else { 0 }), "{sql}");
+            let want = concat_batches(&schema, &collect(reference, ctx.task_ctx()).await?)?;
+            assert_eq!(got, want, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+/// Real Q23 (`SELECT * … WHERE url LIKE '%google%' ORDER BY event_time
+/// LIMIT 10`) over two production-written files with more than ten matches
+/// among NULL and empty `url`s, cold and warm: Phase 1 judges each file's
+/// `VarBin` dictionary once and natively (no Arrow evaluation, cast, or
+/// rebuilt view), decodes only the sort-key tiles holding a match, gathers
+/// payload for exactly the ten winners, and returns DataFusion's rows, NULL
+/// payloads included.
+///
+/// # Errors
+///
+/// Returns an error if fixture setup or collection fails.
+///
+/// # Panics
+///
+/// Panics if a work counter, the gathered row count, or the result differs.
+#[tokio::test]
+async fn q23_exact_ten_winners_match_datafusion() -> Result<(), Box<dyn std::error::Error>> {
+    let _diagnostics = crate::diagnostics::enable_work_diagnostics_for_test().await;
+    // Matches sit only in each file's first 1024 rows, so its second sort-key
+    // tile holds none.
+    let file = |f: i64| {
+        let url = |i: i64| match i {
+            _ if i < 1024 && i % 64 == 5 => Some(format!("https://google.com/{f}")),
+            _ if i % 9 == 8 => None,
+            _ if i % 9 == 7 => Some(String::new()),
+            _ => Some("http://a.org/".to_owned()),
+        };
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("event_time", DataType::Int64, false),
+            Field::new("p", DataType::Int64, true),
+            Field::new("url", DataType::Utf8, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..2048).map(|i| i * 2 + f))),
+                Arc::new(Int64Array::from_iter((0..2048).map(|i| (i % 128 != 69).then_some(i)))),
+                Arc::new(StringArray::from_iter((0..2048).map(url))),
+            ],
+        )
+    };
+    let files = [file(0)?, file(1)?];
+    let table = Arc::new(LazySqlTable::persist(&files, &files[0].schema()).await?);
+    let sql = "SELECT * FROM t WHERE url LIKE '%google%' ORDER BY event_time LIMIT 10";
+    let reference = datafusion::prelude::SessionContext::new();
+    reference.register_table("t", Arc::new(datafusion::datasource::MemTable::try_new(files[0].schema(), vec![files.to_vec()])?))?;
+    let want = concat_batches(&files[0].schema(), &reference.sql(sql).await?.collect().await?)?;
+    let load = |c: &AtomicUsize| c.load(AtomicOrdering::Relaxed);
+    let counters = [&ROW_FILTER_ARROW_ROWS, &ROW_FILTER_CAST_ROWS, &ROW_FILTER_VIEW_REBUILT_ROWS];
+    for run in ["cold", "warm"] {
+        let (before, judged) = (counters.map(load), load(&ROW_FILTER_EVALUATED_ROWS));
+        let (plan, got) = run_lazy_batches(&table, sql).await?;
+        assert_eq!(load(&ROW_FILTER_EVALUATED_ROWS) - judged, 8, "{run}: 2 files x 4 entries");
+        assert_eq!(counters.map(load), before, "{run}: Arrow, cast, and rebuilt-view rows");
+        let topk = find_top_k(&plan).ok_or("admits VortexTopKScanExec")?;
+        assert_eq!(metric_count(topk, TOPK_PAYLOAD_ROWS_GATHERED_METRIC), Some(10), "{run}");
+        assert_eq!(metric_count(topk, "prepared_tiles_consumed"), Some(2), "{run}: one tile per file");
+        let got = concat_batches(&plan.schema(), &got)?;
+        assert_eq!((got.num_rows(), got.columns()), (10, want.columns()), "{run}");
+    }
+    Ok(())
+}
+
+/// Returns column `s` of `sql` run by plain DataFusion over `rows` as the
+/// one-column table `t`.
+///
+/// # Errors
+///
+/// Returns an error if the batch, planning, or execution fails.
+///
+/// # Panics
+///
+/// Panics if a result batch has no column `0` or it is not `Utf8`. Neither
+/// happens: every caller selects only `s`, the table's one `Utf8` column.
+async fn datafusion_strings(
+    rows: &[Option<String>],
+    sql: &str,
+) -> Result<Vec<Option<String>>, Box<dyn std::error::Error>> {
+    let ctx = datafusion::prelude::SessionContext::new();
+    let column = Arc::new(StringArray::from(rows.to_vec())) as ArrayRef;
+    ctx.register_batch("t", RecordBatch::try_from_iter([("s", column)])?)?;
+    let mut values = Vec::new();
+    for batch in ctx.sql(sql).await?.collect().await? {
+        let col = arrow::array::AsArray::as_string::<i32>(batch.column(0));
+        values.extend(col.iter().map(|v| v.map(str::to_owned)));
+    }
+    Ok(values)
+}
+
+/// Returns the `ORDER BY s` clause spelling `opts`.
+fn order_by(opts: SortOptions) -> String {
+    let dir = if opts.descending { "DESC" } else { "ASC" };
+    let nulls = if opts.nulls_first { "FIRST" } else { "LAST" };
+    format!("ORDER BY s {dir} NULLS {nulls}")
+}
+
+/// A lifted `<> ''` filter on the lazily read sort column fuses with head
+/// selection: one walk over each segment's codes reads its verdict lane and
+/// matches plain DataFusion across NULL rows, empty entries, a sliced view,
+/// and two dictionaries whose keys interleave, under every direction and
+/// NULL placement; a fully referenced slice seeds its cut from eligible
+/// codes.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, lane resolution, ingestion, or the
+/// DataFusion reference fails.
+///
+/// # Panics
+///
+/// Panics if a window, the seed count, or the pool balance differs.
+#[tokio::test]
+async fn reset_1e_fused_lane_heads() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let keys = |odd: usize| -> Vec<String> {
+        std::iter::once(String::new()).chain((0..12).map(|i| format!("k{:03}", 2 * i + odd))).collect()
+    };
+    let (a, b) = (keys(0), keys(1));
+    let ea: Vec<Option<&str>> = a.iter().map(|k| Some(k.as_str())).collect();
+    let eb: Vec<Option<&str>> = b.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&ea[..], "reset-1e-fused-a.vortex"), (&eb[..], "reset-1e-fused-b.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let sliced = vortex::array::arrays::SliceArray::new(raws[1].clone(), 0..7).into_array();
+    let codes = |n: u32| -> Vec<Option<u32>> {
+        (0..n).rev().map(Some).chain([None, Some(0), Some(0), None]).chain((1..n).map(Some)).collect()
+    };
+    let cases = [(&raws[0], &ea[..], codes(13)), (&sliced, &eb[..7], codes(7)), (&raws[1], &eb[..], codes(13))];
+    let not_empty = BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::NotEq, lit(""));
+    let filter = url_filter(&(Arc::new(not_empty) as Arc<dyn PhysicalExpr>), &pool);
+    let (mut segs, mut lanes, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    for (values, domain, codes) in &cases {
+        let seg = make_code_segment(values, codes);
+        lanes.push(filter.resolve_lane(&seg, &mut ctx, &CancellationToken::new()).await?.ok_or("lane")?);
+        segs.push(seg);
+        rows.extend(row_values(domain, codes));
+    }
+    let lanes: Vec<Option<&[u8]>> = lanes.iter().map(|l| Some(l.lane.as_slice::<u8>())).collect();
+    for (descending, nulls_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let opts = SortOptions { descending, nulls_first };
+        let exec = lazy_exec(1, 4, opts).await?;
+        let got = ingest_lazy_lanes(&exec, &session, &segs, &lanes, &pool, &mut lazy_resolver(&pool))?;
+        let sql = format!("SELECT s FROM t WHERE s <> '' {} LIMIT 4 OFFSET 1", order_by(opts));
+        assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+    }
+    let key = crate::vortex_scan::DeferredFrontCoded::detect(&raws[0], &ctx).ok_or("deferred")?.key();
+    let first = row_values(&ea, &cases[0].2);
+    for (fetch, seeds) in [(3, true), (12, true), (13, false)] {
+        let mut resolver = lazy_resolver(&pool);
+        resolver.full_domain.push((key, None));
+        let (exec, seeded) = (lazy_exec(0, fetch, SortOptions::default()).await?, seeded_cut_segments());
+        let got = ingest_lazy_lanes(&exec, &session, &segs[..1], &lanes[..1], &pool, &mut resolver)?;
+        let sql = format!("SELECT s FROM t WHERE s <> '' {} LIMIT {fetch}", order_by(SortOptions::default()));
+        assert_eq!(got, datafusion_strings(&first, &sql).await?, "{sql}");
+        assert_eq!(seeded_cut_segments() > seeded, seeds, "fetch={fetch}: 12 eligible codes");
+    }
+    drop((lanes, filter));
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+/// Many interleaved segments of two fully referenced front-coded slices
+/// read through the fused lane walk each seed their part cut, yet each
+/// slice's eligibility lane is walked once: per-segment seeding work does
+/// not grow with the dictionary, the segment count, or interleaving.
+///
+/// # Errors
+///
+/// Returns an error if a fixture, lane resolution, ingestion, or the
+/// DataFusion reference fails.
+///
+/// # Panics
+///
+/// Panics if the window, the seed count, or the lane walk count differs.
+#[tokio::test]
+async fn reset_1e_eligible_seed_walks_lane_once() -> Result<(), Box<dyn std::error::Error>> {
+    use datafusion::physical_expr::expressions::{BinaryExpr, lit};
+    use vortex::array::VortexSessionExecute as _;
+    const SEGMENTS: usize = 64;
+    let (fixture_pool, pool) = (small_pool(), small_pool());
+    let keys = |odd: usize| -> Vec<String> {
+        std::iter::once(String::new()).chain((0..255).map(|i| format!("k{:03}", 2 * i + odd))).collect()
+    };
+    let (a, b) = (keys(0), keys(1));
+    let ea: Vec<Option<&str>> = a.iter().map(|k| Some(k.as_str())).collect();
+    let eb: Vec<Option<&str>> = b.iter().map(|k| Some(k.as_str())).collect();
+    let dicts = [(&ea[..], "reset-1e-seed-budget-a.vortex"), (&eb[..], "reset-1e-seed-budget-b.vortex")];
+    let (session, raws) = crate::vortex_scan::deferred_front_coded_fixture(&dicts, &fixture_pool)?;
+    let mut ctx = session.create_execution_ctx();
+    let codes: Vec<Option<u32>> = (0..256).rev().map(Some).collect();
+    let segs: Vec<DecodedSegment> = (0..SEGMENTS).map(|i| make_code_segment(&raws[i % 2], &codes)).collect();
+    let not_empty = BinaryExpr::new(Arc::new(Column::new("url", 0)), Operator::NotEq, lit(""));
+    let filter = url_filter(&(Arc::new(not_empty) as Arc<dyn PhysicalExpr>), &pool);
+    let mut resolver = lazy_resolver(&pool);
+    let mut resolved = Vec::new();
+    for (seg, raw) in segs.iter().zip(&raws) {
+        resolved.push(filter.resolve_lane(seg, &mut ctx, &CancellationToken::new()).await?.ok_or("lane")?);
+        let key = crate::vortex_scan::DeferredFrontCoded::detect(raw, &ctx).ok_or("deferred")?.key();
+        resolver.full_domain.push((key, None));
+    }
+    let lanes: Vec<Option<&[u8]>> = (0..SEGMENTS).map(|i| Some(resolved[i % 2].lane.as_slice::<u8>())).collect();
+    let exec = lazy_exec(0, 3, SortOptions::default()).await?;
+    let (seeded, walks) = (seeded_cut_segments(), ELIGIBLE_SEED_WALKS.load(AtomicOrdering::Relaxed));
+    let got = ingest_lazy_lanes(&exec, &session, &segs, &lanes, &pool, &mut resolver)?;
+    assert_eq!(seeded_cut_segments() - seeded, SEGMENTS, "every segment seeds its cut");
+    assert_eq!(ELIGIBLE_SEED_WALKS.load(AtomicOrdering::Relaxed) - walks, 2, "each lane is walked once");
+    let rows: Vec<Option<String>> =
+        (0..SEGMENTS).flat_map(|i| row_values(if i % 2 == 0 { &ea } else { &eb }, &codes)).collect();
+    let sql = format!("SELECT s FROM t WHERE s <> '' {} LIMIT 3", order_by(SortOptions::default()));
+    assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+    Ok(())
+}
+
+/// Runs `SELECT s ... WHERE s <> '' ORDER BY s ... LIMIT 3 OFFSET 1` under
+/// every direction and NULL placement through production SQL over a
+/// persisted sorted front-coded dictionary with an empty entry (and NULL
+/// rows when `nullable`), asserting each plans the fused Top-K, returns
+/// exactly plain DataFusion's rows, and, when `require_fused`, takes the
+/// fused lane walk once the file is warm.
+///
+/// # Errors
+///
+/// Returns an error if the fixture, planning, execution, or the DataFusion
+/// reference fails.
+///
+/// # Panics
+///
+/// Panics if a plan is not fused, a required warm fused walk is not taken,
+/// or a window differs.
+async fn assert_fused_lane_dispatch(nullable: bool, require_fused: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let keys: Vec<String> = std::iter::once(String::new()).chain((0..12).map(|i| format!("k{i:03}"))).collect();
+    let rows: Vec<Option<String>> =
+        (0..1024).map(|r| (!nullable || r % 11 != 5).then(|| keys[r * 7 % 13].clone())).collect();
+    let table = Arc::new(LazySqlTable::new(rows.clone()).await?);
+    for (run, order) in ["ASC", "ASC NULLS FIRST", "DESC", "DESC NULLS LAST"].into_iter().enumerate() {
+        let sql = format!("SELECT s FROM t WHERE s <> '' ORDER BY s {order} LIMIT 3 OFFSET 1");
+        let before = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed);
+        let (plan, got) = run_lazy_sql(&table, &sql).await?;
+        assert!(find_top_k(&plan).is_some(), "{sql}: plans the fused Top-K");
+        assert_eq!(got, datafusion_strings(&rows, &sql).await?, "{sql}");
+        let dispatched = FUSED_LANE_SEGMENTS.load(AtomicOrdering::Relaxed) > before;
+        assert!(run == 0 || dispatched || !require_fused, "{sql}: takes the fused lane walk");
+    }
+    Ok(())
+}
+
+/// A warm production scan of a NULL-free sorted dictionary judges the lifted
+/// `<> ''` filter inside the fused lane walk and matches plain DataFusion.
+///
+/// # Errors
+///
+/// Returns an error if [`assert_fused_lane_dispatch`] fails.
+#[tokio::test]
+async fn reset_1e_fused_lane_heads_dispatch() -> Result<(), Box<dyn std::error::Error>> {
+    assert_fused_lane_dispatch(false, true).await
+}
+
+/// With NULL rows (which the production writer stores as a NULL dictionary
+/// entry) the fused Top-K still matches plain DataFusion under every
+/// direction and NULL placement, whichever walk it takes.
+///
+/// # Errors
+///
+/// Returns an error if [`assert_fused_lane_dispatch`] fails.
+#[tokio::test]
+async fn reset_1e_fused_lane_heads_nullable_matches_datafusion() -> Result<(), Box<dyn std::error::Error>> {
+    assert_fused_lane_dispatch(true, false).await
+}

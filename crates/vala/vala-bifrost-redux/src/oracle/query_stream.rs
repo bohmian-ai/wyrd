@@ -1735,7 +1735,7 @@ mod tests {
                     datafusion::parquet::errors::ParquetError::External(inner),
                 ))
             };
-            let local_footer = parquet(Box::new(QueryCatalogError(error.clone())));
+            let local_footer = parquet(Box::new(QueryCatalogError::new(error.clone())));
             let forwarded_footer =
                 DataFusionError::Context("remote stage".to_owned(), Box::new(parquet(text.into())));
             for late in [local, forwarded, local_footer, forwarded_footer] {

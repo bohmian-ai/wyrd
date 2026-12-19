@@ -163,10 +163,7 @@ impl FileReadPlan {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use arrow::array::{
-        Array, ArrayRef, AsArray, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    };
-    use arrow::buffer::OffsetBuffer;
+    use arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
     use arrow::datatypes::{DataType, Field, Int64Type, Schema};
     use bytes::Bytes;
     use datafusion::common::DFSchema;
@@ -178,212 +175,46 @@ pub(super) mod tests {
     use parquet::arrow::arrow_reader::ArrowReaderOptions;
     use parquet_variant_compute::{ShreddedSchemaBuilder, json_to_variant, shred_variant};
     use serde_json::{Value, json};
-    use wyrd_queue::variant::variant_cell_to_json;
     use wyrd_types::variant::variant_field;
 
     use super::super::exec::tests::{FIXTURE_TENANT, warehouse_objects};
     use super::super::exec::{HotFileSource, HotObjects, hot_parquet_scan};
     use super::*;
+    use bifrost_execution::test_fixtures::{
+        HotTable, fixture_batch, int64s, json_rows, logical_schema, texts, write_file,
+    };
 
-    /// The JSON documents the fixture's Variant column holds, one per row.
+    /// Serves Parquet `file` as table `t` through Oracle's tenant-verified
+    /// Parquet hot leaf, registered with `schema`.
     ///
-    /// Row 1 adds a residual-only key, row 2 stores `a` with a type its
-    /// shredded `Int64` cannot hold, and row 3 is SQL null.
-    const DOCUMENTS: [Option<&str>; 4] = [
-        Some(r#"{"a":1,"b":"x"}"#),
-        Some(r#"{"a":2,"c":true}"#),
-        Some(r#"{"a":"str"}"#),
-        None,
-    ];
+    /// # Panics
+    /// Panics when the fixture cannot be stored or registered.
+    pub(in crate::oracle) fn parquet_table(file: &Bytes, schema: SchemaRef) -> HotTable {
+        HotTable::new_parquet(file, schema, parquet_leaf)
+    }
 
-    /// The `attributes` of every fixture event, in row order: row 0 holds
-    /// two events, row 1 an event with a residual-only key and one with null
-    /// attributes; row 2's list is null and row 3's empty.
-    const EVENT_ATTRIBUTES: [Option<&str>; 4] = [
-        Some(r#"{"k":"v1","x":1}"#),
-        Some(r#"{"k":"v2"}"#),
-        Some(r#"{"x":2,"r":"only residual"}"#),
-        None,
-    ];
-
-    /// The table schema every fixture file is read against: an id, a
-    /// nullable Struct `s{a, b}`, a canonical unshredded Variant `v`, and
-    /// span-shaped `events` whose elements hold a Variant `attributes`.
-    pub(in crate::oracle) fn logical_schema() -> SchemaRef {
-        Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new(
-                "s",
-                DataType::Struct(
-                    vec![
-                        Field::new("a", DataType::Int64, false),
-                        Field::new("b", DataType::Utf8, true),
-                    ]
-                    .into(),
+    /// Plans [`hot_parquet_scan`] over `table`'s one Parquet object.
+    ///
+    /// # Panics
+    /// Panics when the scan does not plan.
+    fn parquet_leaf(table: &HotTable, options: &ConfigOptions) -> Arc<dyn ExecutionPlan> {
+        hot_parquet_scan(
+            vec![HotFileSource {
+                location: HotTable::OBJECT.to_owned(),
+                size_bytes: table.size(),
+                row_count: None,
+                event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                    crate::catalog::event_time::EventTimeBoundsDefect::Missing,
                 ),
-                true,
-            ),
-            variant_field("v", true),
-            Field::new(
-                "events",
-                events_type(variant_field("attributes", true)),
-                true,
-            ),
-        ]))
-    }
-
-    /// The span-event shape: `List<Struct{name, attributes}>` whose element
-    /// is named `element`, as Iceberg names it, with `attributes` stored as
-    /// the given field.
-    fn events_type(attributes: Field) -> DataType {
-        DataType::List(Arc::new(Field::new(
-            "element",
-            DataType::Struct(vec![Field::new("name", DataType::Utf8, true), attributes].into()),
-            true,
-        )))
-    }
-
-    /// The Variant of the JSON documents `json`, shredded on the object
-    /// keys and types of `shredding` when given, else unshredded.
-    ///
-    /// # Panics
-    ///
-    /// Panics when a document is not JSON or Arrow refuses the layout.
-    pub(in crate::oracle) fn variant_of(
-        json: &[Option<&str>],
-        shredding: Option<[(&str, DataType); 2]>,
-    ) -> ArrayRef {
-        let text: ArrayRef = Arc::new(StringArray::from(json.to_vec()));
-        let variant = json_to_variant(&text).expect("JSON documents encode");
-        let Some(shredding) = shredding else {
-            return variant.into();
-        };
-        let layout = shredding
-            .iter()
-            .try_fold(ShreddedSchemaBuilder::new(), |layout, (key, data_type)| {
-                layout.with_path(*key, data_type)
-            })
-            .expect("layout")
-            .build();
-        shred_variant(&variant, &layout).expect("shred").into()
-    }
-
-    /// Writes one file holding [`DOCUMENTS`] with `v` shredded on `a: Int64`
-    /// and `b: Utf8`, and [`EVENT_ATTRIBUTES`] with `attributes` shredded on
-    /// `k: Utf8` and `x: Int64`, when `shredded`, else stored unshredded. Row 2's struct
-    /// is null over a placeholder child. The footer proves the fixture tenant,
-    /// so a hot leaf can read the file too, and fields carry the Iceberg field
-    /// ids `id` 1, `s` 2, `s.a` 3, `s.b` 4, `v` 5, `events` 6, its element
-    /// 7, `name` 8, and `attributes` 9, and the Variants the Variant
-    /// extension, as published files do.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the fixture cannot be shredded or encoded.
-    pub(in crate::oracle) fn write_file(shredded: bool) -> Bytes {
-        let batch = fixture_batch(shredded);
-        let mut sink = Vec::new();
-        let mut writer = ArrowWriter::try_new(
-            &mut sink,
-            batch.schema(),
-            Some(super::super::exec::tests::fixture_writer_properties(&[])),
-        )
-        .expect("writer");
-        writer.write(&batch).expect("write");
-        writer.close().expect("close");
-        Bytes::from(sink)
-    }
-
-    /// The rows [`write_file`] writes, with their field IDs and Variant
-    /// extensions, shredded when `shredded`.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the fixture cannot be shredded or assembled.
-    pub(in crate::oracle) fn fixture_batch(shredded: bool) -> RecordBatch {
-        let variant = variant_of(
-            &DOCUMENTS,
-            shredded.then_some([("a", DataType::Int64), ("b", DataType::Utf8)]),
-        );
-        let attributes = variant_of(
-            &EVENT_ATTRIBUTES,
-            shredded.then_some([("k", DataType::Utf8), ("x", DataType::Int64)]),
-        );
-        let id = |field: Field, id: i32| {
-            let mut metadata = field.metadata().clone();
-            metadata.insert(
-                parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_owned(),
-                id.to_string(),
-            );
-            field.with_metadata(metadata)
-        };
-        let structs = StructArray::new(
-            vec![
-                id(Field::new("a", DataType::Int64, false), 3),
-                id(Field::new("b", DataType::Utf8, true), 4),
-            ]
-            .into(),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 0, 4])) as ArrayRef,
-                Arc::new(StringArray::from(vec![
-                    Some("x"),
-                    Some("y"),
-                    None,
-                    Some("z"),
-                ])),
-            ],
-            Some(vec![true, true, false, true].into()),
-        );
-        let element = StructArray::new(
-            vec![
-                id(Field::new("name", DataType::Utf8, true), 8),
-                id(
-                    Field::new("attributes", attributes.data_type().clone(), true)
-                        .with_metadata(variant_field("attributes", true).metadata().clone()),
-                    9,
-                ),
-            ]
-            .into(),
-            vec![
-                Arc::new(StringArray::from(vec![
-                    Some("a"),
-                    Some("b"),
-                    Some("c"),
-                    None,
-                ])) as ArrayRef,
-                attributes,
-            ],
+            }],
+            HotObjects::Warehouse(warehouse_objects(table.root())),
+            *FIXTURE_TENANT,
+            table.schema(),
             None,
-        );
-        let events = ListArray::new(
-            Arc::new(id(
-                Field::new("element", element.data_type().clone(), true),
-                7,
-            )),
-            OffsetBuffer::from_lengths([2, 2, 0, 0]),
-            Arc::new(element),
-            Some(vec![true, true, false, true].into()),
-        );
-        let schema = Arc::new(Schema::new(vec![
-            id(Field::new("id", DataType::Int64, false), 1),
-            id(Field::new("s", structs.data_type().clone(), true), 2),
-            id(
-                Field::new("v", variant.data_type().clone(), true)
-                    .with_metadata(variant_field("v", true).metadata().clone()),
-                5,
-            ),
-            id(Field::new("events", events.data_type().clone(), true), 6),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
-                Arc::new(structs),
-                variant,
-                Arc::new(events),
-            ],
+            &Arc::new(options.clone()),
+            None,
         )
-        .expect("fixture batch")
+        .expect("hot scan plans")
     }
 
     /// Plans the logical `expr` over [`logical_schema`].
@@ -434,13 +265,6 @@ pub(super) mod tests {
         (0..descriptor.num_columns())
             .filter(|&leaf| plan.plan.projection_mask.leaf_included(leaf))
             .map(|leaf| descriptor.column(leaf).path().string())
-            .collect()
-    }
-
-    /// Renders every row of the Variant `column` as JSON.
-    pub(in crate::oracle) fn json_rows(column: &dyn Array) -> Vec<Value> {
-        (0..column.len())
-            .map(|row| variant_cell_to_json(column, row).expect("renders"))
             .collect()
     }
 
@@ -518,323 +342,6 @@ pub(super) mod tests {
         ]))
     }
 
-    /// One fixture file served as table `t` through the production hot scan.
-    ///
-    /// Queries plan with stock `DataFusion` over an empty `t`; the scan is then
-    /// swapped for [`hot_parquet_scan`] over the fixture object, as the Oracle
-    /// provider's hot leaf is planned.
-    pub(in crate::oracle) struct HotTable {
-        /// Warehouse root holding the fixture object for the table's lifetime.
-        root: tempfile::TempDir,
-        /// The fixture object's format, and for Vortex the log of its reads
-        /// and the one logged warehouse, with its node caches, every scan
-        /// reads through.
-        vortex: Option<(
-            Arc<crate::vortex::tests::ReadLog>,
-            Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage>,
-        )>,
-        /// The fixture object's exact size.
-        size: usize,
-        /// The table schema the file is read against.
-        schema: SchemaRef,
-        /// Default-featured session with `t` registered.
-        context: datafusion::prelude::SessionContext,
-    }
-
-    impl HotTable {
-        /// The warehouse key the fixture Parquet object is stored at.
-        const OBJECT: &str = "t.parquet";
-        /// The warehouse key the fixture Vortex object is stored at.
-        const VORTEX_OBJECT: &str = "t.vortex";
-
-        /// Stores Parquet `file` under a fresh warehouse root and registers
-        /// `t` with `schema`.
-        ///
-        /// # Panics
-        /// Panics when the fixture cannot be stored or registered.
-        pub(in crate::oracle) fn new(file: &Bytes, schema: SchemaRef) -> Self {
-            Self::stored(file, schema, false)
-        }
-
-        /// Stores Vortex `file` under a fresh warehouse root, read through a
-        /// store that logs every ranged read, and registers `t` with
-        /// `schema`.
-        ///
-        /// # Panics
-        /// Panics when the fixture cannot be stored or registered.
-        pub(in crate::oracle) fn new_vortex(file: &Bytes, schema: SchemaRef) -> Self {
-            Self::stored(file, schema, true)
-        }
-
-        /// The session `t` is registered in.
-        pub(in crate::oracle) fn context(&self) -> &datafusion::prelude::SessionContext {
-            &self.context
-        }
-
-        /// The logged warehouse every Vortex scan of this table reads through.
-        ///
-        /// # Panics
-        /// Panics when the table is a Parquet table.
-        pub(in crate::oracle) fn warehouse(
-            &self,
-        ) -> &Arc<crate::catalog::iceberg_storage::BifrostIcebergStorage> {
-            &self
-                .vortex
-                .as_ref()
-                .expect("a Vortex table reads a warehouse")
-                .1
-        }
-
-        /// The ranged reads of every Vortex scan of this table so far.
-        ///
-        /// # Panics
-        /// Panics when the table is a Parquet table.
-        pub(in crate::oracle) fn reads(&self) -> &crate::vortex::tests::ReadLog {
-            &self
-                .vortex
-                .as_ref()
-                .expect("a Vortex table logs its reads")
-                .0
-        }
-
-        /// Deletes the table's Vortex object from the warehouse, as an
-        /// expiry would after a query's cut was chosen.
-        ///
-        /// # Panics
-        /// Panics when the table is a Parquet table or the object cannot be
-        /// removed.
-        pub(in crate::oracle) fn remove_vortex_object(&self) {
-            assert!(self.vortex.is_some(), "a Vortex table");
-            std::fs::remove_file(self.root.path().join(Self::VORTEX_OBJECT))
-                .expect("remove the hot table object");
-        }
-
-        /// Stores `file` as the table's one object and registers `t`.
-        ///
-        /// # Panics
-        /// Panics when the fixture cannot be stored or registered.
-        fn stored(file: &Bytes, schema: SchemaRef, vortex: bool) -> Self {
-            let root = tempfile::tempdir().expect("hot table root");
-            let vortex = vortex.then(|| {
-                let reads = Arc::default();
-                let objects =
-                    super::super::vortex_scan::tests::logged_warehouse(root.path(), &reads);
-                (reads, objects)
-            });
-            let object = if vortex.is_some() {
-                Self::VORTEX_OBJECT
-            } else {
-                Self::OBJECT
-            };
-            std::fs::write(root.path().join(object), file).expect("hot table object");
-            let context = datafusion::prelude::SessionContext::new();
-            context
-                .register_table(
-                    "t",
-                    Arc::new(
-                        datafusion::datasource::MemTable::try_new(
-                            Arc::clone(&schema),
-                            vec![Vec::new()],
-                        )
-                        .expect("table"),
-                    ),
-                )
-                .expect("register");
-            Self {
-                root,
-                vortex,
-                size: file.len(),
-                schema,
-                context,
-            }
-        }
-
-        /// Builds the production hot scan over the whole table.
-        ///
-        /// # Panics
-        /// Panics when the scan does not plan.
-        pub(in crate::oracle) fn scan(&self, options: &ConfigOptions) -> Arc<dyn ExecutionPlan> {
-            let file = |location: &str| HotFileSource {
-                location: location.to_owned(),
-                size_bytes: self.size,
-                row_count: None,
-                event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
-                    crate::catalog::event_time::EventTimeBoundsDefect::Missing,
-                ),
-            };
-            let Some((_, objects)) = &self.vortex else {
-                return hot_parquet_scan(
-                    vec![file(Self::OBJECT)],
-                    HotObjects::Warehouse(warehouse_objects(self.root.path())),
-                    *FIXTURE_TENANT,
-                    &self.schema,
-                    None,
-                    &Arc::new(options.clone()),
-                    None,
-                )
-                .expect("hot scan plans");
-            };
-            let objects = HotObjects::Warehouse(Arc::clone(objects));
-            super::super::exec::hot_file_scan(
-                super::super::vortex_scan::vortex_source(&objects, *FIXTURE_TENANT, &self.schema),
-                vec![file(Self::VORTEX_OBJECT)],
-                &objects,
-                &self.schema,
-                None,
-                &Arc::new(options.clone()),
-                None,
-            )
-            .expect("hot scan plans")
-        }
-
-        /// Plans `sql` over `t` with its scan swapped for the hot scan, its
-        /// filters pushed into that scan by `DataFusion`'s `FilterPushdown`
-        /// and the projections above merged into it by `ProjectionPushdown`,
-        /// the order an Oracle session runs them in.
-        ///
-        /// Each call plans afresh: executing a plan leaves state behind (a
-        /// `TopK`'s dynamic filter), so a reused plan would not start from what
-        /// the rules see at planning.
-        ///
-        /// # Panics
-        /// Panics when the query does not plan.
-        pub(in crate::oracle) async fn plan(&self, sql: &str) -> Arc<dyn ExecutionPlan> {
-            self.plan_with(
-                sql,
-                &crate::resources::OracleSessionShape::for_test().config_options(),
-            )
-            .await
-        }
-
-        /// Plans `sql` as [`Self::plan`] does, under `options`.
-        ///
-        /// # Panics
-        /// Panics when the query does not plan.
-        async fn plan_with(&self, sql: &str, options: &ConfigOptions) -> Arc<dyn ExecutionPlan> {
-            use datafusion::common::tree_node::{Transformed, TreeNode as _};
-            use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-
-            let swapped = self
-                .context
-                .sql(sql)
-                .await
-                .expect(sql)
-                .create_physical_plan()
-                .await
-                .expect(sql)
-                .transform_up(|node| {
-                    if !node.children().is_empty() {
-                        return Ok(Transformed::no(node));
-                    }
-                    let columns = node
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| {
-                            let index = self.schema.index_of(field.name()).expect("scan column");
-                            ProjectionExpr::new(
-                                Arc::new(datafusion::physical_expr::expressions::Column::new(
-                                    field.name(),
-                                    index,
-                                )),
-                                field.name(),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    Ok(Transformed::yes(Arc::new(
-                        datafusion::physical_plan::projection::ProjectionExec::try_new(
-                            columns,
-                            self.scan(options),
-                        )?,
-                    )))
-                })
-                .expect("swap scan")
-                .data;
-            let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
-                .optimize(swapped, options)
-                .expect("filter pushdown");
-            datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
-                .optimize(filtered, options)
-                .expect("projection pushdown")
-        }
-
-        /// Runs `plan` to completion on this table's session.
-        ///
-        /// # Panics
-        /// Panics when execution fails.
-        pub(in crate::oracle) async fn run(
-            &self,
-            plan: Arc<dyn ExecutionPlan>,
-        ) -> Vec<RecordBatch> {
-            datafusion::physical_plan::collect(plan, self.context.task_ctx())
-                .await
-                .expect("hot rows")
-        }
-
-        /// Plans and runs `sql`, returning its rows as one batch.
-        ///
-        /// # Panics
-        /// Panics when the query does not plan or execute.
-        pub(in crate::oracle) async fn sql(&self, sql: &str) -> RecordBatch {
-            let plan = self.plan(sql).await;
-            let schema = plan.schema();
-            arrow::compute::concat_batches(&schema, &self.run(plan).await).expect("concat")
-        }
-
-        /// Runs `SELECT id FROM t WHERE {filter}` with the filter pushed into
-        /// the hot scan and Parquet statistics pruning set to `pruning`,
-        /// returning the `id` column in order.
-        ///
-        /// # Panics
-        /// Panics when the query fails.
-        pub(in crate::oracle) async fn ids(&self, filter: &str, pruning: bool) -> Vec<i64> {
-            let mut options = crate::resources::OracleSessionShape::for_test().config_options();
-            options.execution.parquet.pruning = pruning;
-            let plan = self
-                .plan_with(
-                    &format!("SELECT id FROM t WHERE {filter} ORDER BY id"),
-                    &options,
-                )
-                .await;
-            self.run(plan)
-                .await
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column_by_name("id")
-                        .expect("id")
-                        .as_primitive::<Int64Type>()
-                        .values()
-                        .to_vec()
-                })
-                .collect()
-        }
-    }
-
-    /// Returns `batch`'s first column as `Int64` values.
-    pub(in crate::oracle) fn int64s(batch: &RecordBatch) -> Vec<i64> {
-        batch
-            .column(0)
-            .as_primitive::<Int64Type>()
-            .values()
-            .to_vec()
-    }
-
-    /// Returns `batch`'s columns as optional text, one vector per column.
-    pub(in crate::oracle) fn texts(batch: &RecordBatch) -> Vec<Vec<Option<String>>> {
-        batch
-            .columns()
-            .iter()
-            .map(|column| {
-                column
-                    .as_string::<i32>()
-                    .iter()
-                    .map(|cell| cell.map(ToOwned::to_owned))
-                    .collect()
-            })
-            .collect()
-    }
-
     /// Struct `get_field` and Variant `variant_get` stay distinct logical
     /// expressions yet plan through the one shared per-file plan: on a
     /// shredded file each decodes only its own leaves (`s.a`; `v.metadata` and
@@ -875,7 +382,7 @@ pub(super) mod tests {
             "the Variant leaf filters while decoding"
         );
 
-        let table = HotTable::new(&shredded, logical_schema());
+        let table = parquet_table(&shredded, logical_schema());
         let batch = table
             .sql("SELECT s['a'] AS s_a, v ->> 'a' AS v_a FROM t ORDER BY id")
             .await;
@@ -896,7 +403,7 @@ pub(super) mod tests {
             Value::Null,
         ];
         for published in [&shredded, &write_file(false)] {
-            let whole = HotTable::new(published, logical_schema())
+            let whole = parquet_table(published, logical_schema())
                 .sql("SELECT v FROM t ORDER BY id")
                 .await;
             assert_eq!(json_rows(whole.column(0).as_ref()), expected);
@@ -930,7 +437,7 @@ pub(super) mod tests {
             .map(|key| format!("v ->> '{key}'"))
             .collect::<Vec<_>>()
             .join(", ");
-        let batch = HotTable::new(published, logical_schema())
+        let batch = parquet_table(published, logical_schema())
             .sql(&format!("SELECT {select} FROM t ORDER BY id"))
             .await;
         (
@@ -988,7 +495,7 @@ pub(super) mod tests {
     /// Panics when the query does not plan to exactly one Parquet scan or the
     /// pushed expressions do not plan over the file.
     async fn scan_leaves(published: &Bytes, sql: &str) -> Vec<String> {
-        let plan = HotTable::new(published, logical_schema()).plan(sql).await;
+        let plan = parquet_table(published, logical_schema()).plan(sql).await;
         plan_leaves(published, &plan, sql)
     }
 
@@ -1115,7 +622,7 @@ pub(super) mod tests {
                 "{sql}"
             );
             let read = |published| async move {
-                HotTable::new(published, logical_schema()).sql(sql).await
+                parquet_table(published, logical_schema()).sql(sql).await
             };
             let shredded_rows = read(&shredded).await;
             assert_eq!(
@@ -1138,7 +645,7 @@ pub(super) mod tests {
     /// Panics when the read fails or the absent key reads non-null.
     #[tokio::test]
     async fn absent_variant_key_reads_null_when_every_residual_is_null() {
-        let table = HotTable::new(
+        let table = parquet_table(
             &write_groups(&[&[r#"{"a":1}"#, r#"{"a":2}"#]]),
             groups_schema(),
         );
@@ -1160,7 +667,7 @@ pub(super) mod tests {
     /// exact rows.
     #[tokio::test]
     async fn nested_variant_keys_filter_through_shredded_and_residual_leaves() {
-        let mixed = HotTable::new(
+        let mixed = parquet_table(
             &write_groups(&[&[
                 r#"{"o":{"x":1,"y":"p"}}"#,
                 r#"{"o":{"x":2}}"#,
@@ -1168,7 +675,7 @@ pub(super) mod tests {
             ]]),
             groups_schema(),
         );
-        let typed_only = HotTable::new(
+        let typed_only = parquet_table(
             &write_groups(&[&[r#"{"o":{"x":1}}"#, r#"{"o":{"x":2}}"#]]),
             groups_schema(),
         );
@@ -1199,8 +706,8 @@ pub(super) mod tests {
             r#"{"a":"2","o":{"x":"2","y":"q"}}"#,
             r#"{"b":true}"#,
         ];
-        let shredded = HotTable::new(&write_groups(&[documents]), groups_schema());
-        let residual = HotTable::new(&write_groups_with_a(&[documents], None), groups_schema());
+        let shredded = parquet_table(&write_groups(&[documents]), groups_schema());
+        let residual = parquet_table(&write_groups_with_a(&[documents], None), groups_schema());
         let projection = "SELECT v ->> 'a', v -> 'o' ->> 'x', v -> 'o' ->> 'y', \
                           v ->> 'zz', v -> 'o' ->> 'z' FROM t ORDER BY id";
         let projected = residual.sql(projection).await;
@@ -1264,7 +771,7 @@ pub(super) mod tests {
             ],
             Some(a_type),
         );
-        let table = HotTable::new(&published, groups_schema());
+        let table = parquet_table(&published, groups_schema());
         let text = || text_at("a");
         let number = || {
             Expr::Cast(datafusion::logical_expr::expr::Cast::new(
@@ -1416,5 +923,115 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// The fixture rows as a sealed Vortex object for the fixture tenant.
+    fn vortex_fixture(shredded: bool) -> Bytes {
+        Bytes::from(crate::vortex::tests::write_sealed(
+            &fixture_batch(shredded),
+            &[],
+            *FIXTURE_TENANT,
+        ))
+    }
+
+    /// A Vortex hot leaf returns exactly what the Parquet hot leaf returns for
+    /// the same rows, shredded or not: struct fields and a null struct,
+    /// Variant keys across shredded, residual, mistyped and absent values,
+    /// whole Variants, span-shaped lists of Variants, and a pushed Variant
+    /// predicate.
+    #[tokio::test]
+    async fn vortex_hot_scan_reads_exactly_what_parquet_reads() {
+        for shredded in [true, false] {
+            let parquet = parquet_table(&write_file(shredded), logical_schema());
+            let vortex = HotTable::new_vortex(&vortex_fixture(shredded), logical_schema());
+            for sql in [
+                "SELECT s['a'] AS s_a, s['b'] AS s_b, v ->> 'a' AS v_a, v ->> 'b' AS v_b, \
+                 v ->> 'c' AS v_c FROM t ORDER BY id",
+                "SELECT id, s FROM t ORDER BY id",
+                "SELECT id FROM t WHERE v ->> 'a' = '2' ORDER BY id",
+            ] {
+                let expected = parquet.sql(sql).await;
+                let read = vortex.sql(sql).await;
+                assert_eq!(
+                    read.columns(),
+                    expected.columns(),
+                    "{sql}, shredded {shredded}"
+                );
+            }
+            assert_eq!(
+                json_rows(
+                    vortex
+                        .sql("SELECT v FROM t ORDER BY id")
+                        .await
+                        .column(0)
+                        .as_ref()
+                ),
+                [
+                    json!({"a": 1, "b": "x"}),
+                    json!({"a": 2, "c": true}),
+                    json!({"a": "str"}),
+                    Value::Null,
+                ],
+                "shredded {shredded}"
+            );
+            let events = "SELECT id, events FROM t ORDER BY id";
+            let (read, expected) = (vortex.sql(events).await, parquet.sql(events).await);
+            assert_eq!(read.num_rows(), expected.num_rows());
+            let attributes = |batch: &RecordBatch| {
+                let lists = batch.column(1).as_list::<i32>();
+                (0..lists.len())
+                    .map(|row| {
+                        (!lists.is_null(row)).then(|| {
+                            let element = lists.value(row);
+                            let element = element.as_struct();
+                            (
+                                texts(
+                                    &RecordBatch::from(element.clone())
+                                        .project(&[0])
+                                        .expect("name"),
+                                ),
+                                json_rows(element.column(1).as_ref()),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                attributes(&read),
+                attributes(&expected),
+                "shredded {shredded}"
+            );
+        }
+    }
+
+    /// A table that renamed a column and added a nullable one reads a Vortex
+    /// object by field ID exactly as it reads the Parquet object: the renamed
+    /// column keeps its values and the added one reads null.
+    #[tokio::test]
+    async fn vortex_hot_scan_resolves_renames_and_additions_by_field_id() {
+        let with_id = |field: &Field, name: &str, id: &str| {
+            Field::new(name, field.data_type().clone(), field.is_nullable()).with_metadata(
+                std::collections::HashMap::from([(
+                    crate::tables::fields::PARQUET_FIELD_ID.to_owned(),
+                    id.to_owned(),
+                )]),
+            )
+        };
+        let logical = logical_schema();
+        let evolved = Arc::new(Schema::new(vec![
+            with_id(logical.field(0), "ident", "1"),
+            with_id(&Field::new("added", DataType::Utf8, true), "added", "99"),
+        ]));
+        let sql = "SELECT ident, added FROM t ORDER BY ident";
+        let read = HotTable::new_vortex(&vortex_fixture(true), Arc::clone(&evolved))
+            .sql(sql)
+            .await;
+        let expected = parquet_table(&write_file(true), evolved).sql(sql).await;
+        assert_eq!(read.columns(), expected.columns());
+        assert_eq!(
+            read.column(0).as_primitive::<Int64Type>().values().to_vec(),
+            [1, 2, 3, 4]
+        );
+        assert_eq!(read.column(1).null_count(), 4);
     }
 }

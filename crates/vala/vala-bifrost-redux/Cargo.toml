@@ -23,6 +23,7 @@ required-features = ["test-support"]
 default = []
 bench-support = ["bifrost-ingest/bench-support"]
 test-support = [
+    "bifrost-execution/test-support",
     "bifrost-storage/test-support",
     "bifrost-forge/test-support",
     "bifrost-ingest/test-support",
@@ -31,6 +32,7 @@ test-support = [
 cloud = ["wyrd-storage/cloud", "bifrost-storage/cloud"]
 
 [dependencies]
+bifrost-execution = { workspace = true }
 bifrost-forge = { workspace = true }
 bifrost-ingest = { workspace = true }
 bifrost-storage = { workspace = true }
@@ -102,6 +104,7 @@ tempfile = { workspace = true }
 
 [dev-dependencies]
 workspace-hack.workspace = true
+bifrost-execution = { workspace = true, features = ["test-support"] }
 bifrost-storage = { workspace = true, features = ["test-support"] }
 bifrost-ingest = { workspace = true, features = ["test-support"] }
 wyrd-spec = { workspace = true, features = ["server", "test-utils"] }

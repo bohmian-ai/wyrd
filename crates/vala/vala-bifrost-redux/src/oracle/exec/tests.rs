@@ -14,7 +14,6 @@ use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::union::UnionExec;
 use futures_util::StreamExt;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
-use parquet::file::properties::WriterProperties;
 use std::collections::HashMap;
 use wyrd_runtime::Principal;
 use wyrd_runtime::permission::PermissionSet;
@@ -24,11 +23,7 @@ use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::AuthMethod;
 
 use crate::oracle::live::LiveTableRoutes;
-use crate::storage::file_cache::{
-    GranuleStats, ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey,
-    StatScalar,
-};
-use datafusion::datasource::physical_plan::ParquetSource;
+use datafusion::common::stats::Precision;
 
 /// Event-time statistics for a fixture whose pruning decision is not the
 /// behavior under test.
@@ -42,39 +37,10 @@ fn unusable_event_time() -> crate::catalog::event_time::EventTimeStatistics {
     )
 }
 
-/// Builds a warehouse store over a fresh temporary root, composed the way
-/// an Oracle-serving node composes it.
-///
-/// # Panics
-/// Panics when the temporary root cannot be created.
-pub(in crate::oracle) fn fixture_objects() -> Arc<BifrostIcebergStorage> {
-    warehouse_objects(&tempfile::tempdir().expect("fixture storage root").keep())
-}
-
-/// Builds the warehouse store rooted at `root`, with the node footer cache.
-pub(in crate::oracle) fn warehouse_objects(root: &std::path::Path) -> Arc<BifrostIcebergStorage> {
-    Arc::new(BifrostIcebergStorage::new(
-        crate::storage::BifrostStorage::for_test(root, true),
-        &format!("file://{}", root.display()),
-    ))
-}
-
-/// The one tenant every fixture object is written for and read as.
-pub(in crate::oracle) static FIXTURE_TENANT: std::sync::LazyLock<DataTenantId> =
-    std::sync::LazyLock::new(DataTenantId::new_v7);
-
-/// The time column every Oracle fixture table declares.
-pub(in crate::oracle) const FIXTURE_TIME_COLUMN: &str = "event_time";
-
-/// Builds the production writer recipe with a footer proving
-/// [`FIXTURE_TENANT`], the way every Bifrost producer writes.
-pub(in crate::oracle) fn fixture_writer_properties(bloom_columns: &[String]) -> WriterProperties {
-    crate::parquet::writer_properties::bifrost_writer_properties_with_metadata(
-        vec![crate::parquet::footer::tenant_key_value(*FIXTURE_TENANT)],
-        FIXTURE_TIME_COLUMN,
-        bloom_columns,
-    )
-}
+pub(in crate::oracle) use bifrost_execution::test_fixtures::{
+    FIXTURE_TENANT, FIXTURE_TIME_COLUMN, fixture_objects, fixture_writer_properties,
+    warehouse_objects,
+};
 
 /// In-memory sources remain unavailable while scan accumulators aggregate
 /// actual bytes.
@@ -867,8 +833,8 @@ async fn decoded_vortex_stage_scans_read_only_as_the_bound_tenant() {
         physical_plan_from_bytes_with_extension_codec, physical_plan_to_bytes_with_extension_codec,
     };
 
-    let batch = super::super::vortex_scan::tests::large_batch(20_000);
-    let table = super::super::nested_pushdown::tests::HotTable::new_vortex(
+    let batch = bifrost_execution::test_fixtures::large_batch(20_000);
+    let table = bifrost_execution::test_fixtures::HotTable::new_vortex(
         &bytes::Bytes::from(crate::vortex::tests::write_sealed(
             &batch,
             &[],

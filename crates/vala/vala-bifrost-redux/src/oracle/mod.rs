@@ -10,10 +10,7 @@
     clippy::too_many_arguments
 )]
 
-use bindings::OracleExecutionLock;
 use datafusion::prelude::SessionConfig;
-use std::error::Error;
-use std::fmt::{self, Display, Formatter};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,16 +67,11 @@ pub mod codec;
 pub mod dispatcher;
 #[cfg(test)]
 mod distinct_riders_tests;
-pub(crate) mod engine;
 pub(crate) mod exec;
 #[cfg(feature = "test-support")]
-pub mod fused;
+pub use bifrost_execution::fused;
 #[cfg(not(feature = "test-support"))]
-pub(crate) mod fused;
-#[cfg(feature = "test-support")]
-pub mod hash_partition;
-#[cfg(not(feature = "test-support"))]
-pub(crate) mod hash_partition;
+pub(crate) use bifrost_execution::fused;
 
 /// Test-only observation of the column closure each Iceberg physical scan is
 /// built with.
@@ -101,13 +93,11 @@ mod ordered_limit_tests;
 mod sizing;
 #[cfg(feature = "test-support")]
 pub use live::live_source_batches_for_test;
-#[cfg(test)]
-mod dictionary_group_tests;
 mod participant_cut;
 pub mod peer;
 pub mod planner;
 #[cfg(test)]
-mod prepared_scalar_tests;
+mod preparation_cancel_tests;
 mod profile;
 pub use profile::register_process_rss_sampler;
 #[cfg(any(test, feature = "test-support"))]
@@ -338,13 +328,13 @@ pub mod telemetry;
 #[cfg(test)]
 mod two_pass_topk_tests;
 #[cfg(feature = "test-support")]
-pub mod vortex_engine;
+pub use bifrost_execution::vortex_engine;
 #[cfg(not(feature = "test-support"))]
-pub(crate) mod vortex_engine;
+pub(crate) use bifrost_execution::vortex_engine;
 #[cfg(feature = "test-support")]
-pub mod vortex_scan;
+pub use bifrost_execution::vortex_scan;
 #[cfg(not(feature = "test-support"))]
-pub(crate) mod vortex_scan;
+pub(crate) use bifrost_execution::vortex_scan;
 pub use vortex_scan::{
     ADAPTIVE_FRAME_ROWS, ADAPTIVE_GRANULE_ROWS, AdaptiveGranuleMode, AdaptiveGranuleSnapshot,
     AdaptiveLaneReport, CrossPartGatherResult, CrossPartGatherStats, CrossPartPositionalGatherer,

@@ -707,7 +707,7 @@ fn zero_null_proofs_read_only_null_counts() {
 
     let before = BOUND_CONVERSIONS.load(Ordering::Relaxed);
     let footer = Some((file.footer(), storage.as_ref()));
-    let Some(proved) = super::hot_files::with_zero_null_proofs(Some(base), &schema, footer) else {
+    let Some(proved) = bifrost_execution::hot_files::with_zero_null_proofs(Some(base), &schema, footer) else {
         panic!("a proved column keeps statistics");
     };
     assert_eq!(BOUND_CONVERSIONS.load(Ordering::Relaxed), before);
@@ -719,7 +719,7 @@ fn zero_null_proofs_read_only_null_counts() {
 
     let empty = sealed(batch(Vec::new(), Vec::new()));
     let footer = Some((empty.footer(), storage.as_ref()));
-    let Some(proved) = super::hot_files::with_zero_null_proofs(None, &schema, footer) else {
+    let Some(proved) = bifrost_execution::hot_files::with_zero_null_proofs(None, &schema, footer) else {
         panic!("an empty file proves every column");
     };
     assert!(proved.column_statistics.iter().all(|c| c.null_count == Precision::Exact(0)));
@@ -1327,477 +1327,339 @@ async fn range_cache_admission_on_memo_miss_resolves_renamed_column_by_field_id(
     );
 }
 
-/// Extracts the single [`crate::oracle::fused::top_k_scan::PartSortEvidence`]
-/// attached to the first `PartitionedFile` inside a `DataSourceExec`.
+/// Registers `t` as the production [`OracleTableProvider`]
+/// over one sealed, tenant-proved Vortex object per `(nulls, rows)` part of
+/// Q11's ClickBench schema (optional `MobilePhone`, `MobilePhoneModel`, and
+/// `UserID`, plus the required `EventTime` hour-partition axis the provider
+/// needs), listed by a cached Iceberg snapshot whose manifest records no
+/// null counts, and read through a footer-caching warehouse.
+///
+/// Returns the warehouse directory, which must outlive the context.
+///
+/// # Errors
+///
+/// Returns an Iceberg, Arrow, IO, or provider construction error.
 ///
 /// # Panics
 ///
-/// Panics if `plan` is not a `DataSourceExec` backed by a `FileScanConfig`
-/// carrying a `PartitionedFile` with `PartSortEvidence`.
-fn extract_single_sort_evidence(
-    plan: &Arc<dyn ExecutionPlan>,
-) -> crate::oracle::fused::top_k_scan::PartSortEvidence {
-    let exec = (plan.as_ref() as &dyn std::any::Any)
-        .downcast_ref::<DataSourceExec>()
-        .expect("plan must be DataSourceExec");
-    let cfg = (exec.data_source().as_ref() as &dyn std::any::Any)
-        .downcast_ref::<FileScanConfig>()
-        .expect("data source must be FileScanConfig");
-    let file = cfg
-        .file_groups
-        .iter()
-        .flat_map(FileGroup::iter)
-        .next()
-        .expect("plan must contain one PartitionedFile");
-    file.extensions
-        .get::<crate::oracle::fused::top_k_scan::PartSortEvidence>()
-        .expect("PartitionedFile must carry PartSortEvidence")
-        .clone()
-}
+/// Panics if [`crate::vortex::tests::write_sealed`] cannot create the
+/// writer for, write, or seal a part.
+async fn q11_oracle_table(
+    parts: &[(bool, std::ops::Range<i64>)],
+) -> DataFusionResult<(tempfile::TempDir, datafusion::prelude::SessionContext)> {
+    use std::sync::Arc;
 
-/// Builds a wide multi-granule [`PreparedFileIndex`] fixture (`> 1 MiB`) for
-/// pointer-sharing and budget tests.
-///
-/// # Panics
-///
-/// Panics if integer range conversions overflow.
-fn build_wide_prepared_index(num_columns: u32, granules_per_col: usize) -> PreparedFileIndex {
-    let wide_columns: Vec<PreparedColumnStats> = (1..=num_columns)
-        .map(|col_id| {
-            let granules: Vec<GranuleStats> = (0..granules_per_col)
-                .map(|g| {
-                    let start = u64::try_from(g * 8_192).expect("start fits u64");
-                    let end = start + 8_192;
-                    let lo = i64::try_from(g * 100).expect("lo fits i64");
-                    let hi = lo + 99;
-                    GranuleStats {
-                        row_range: (start, end),
-                        min: Some(StatScalar::I64(lo)),
-                        max: Some(StatScalar::I64(hi)),
-                        non_null: Some(8_192),
-                        null_count: Some(0),
-                        nan_count: None,
-                        sum_i128: Some(i128::from(lo) * 8_192),
-                        sum_overflow: false,
-                        dict_code_range: None,
-                        exact: true,
-                    }
-                })
-                .collect();
-            PreparedColumnStats {
-                col_id,
-                file_stats: GranuleStats {
-                    row_range: (0, u64::try_from(granules_per_col * 8_192).expect("rows")),
-                    min: Some(StatScalar::I64(0)),
-                    max: Some(StatScalar::I64(
-                        i64::try_from(granules_per_col * 100).expect("hi"),
-                    )),
-                    non_null: Some(u32::try_from(granules_per_col * 8_192).expect("nn")),
-                    null_count: Some(0),
-                    nan_count: None,
-                    sum_i128: None,
-                    sum_overflow: false,
-                    dict_code_range: None,
-                    exact: true,
-                },
-                granules,
-            }
-        })
-        .collect();
-    PreparedFileIndex {
-        row_count: u64::try_from(granules_per_col * 8_192).expect("row_count"),
-        granule_rows: 8_192,
-        columns: wide_columns,
+    use iceberg::spec::{NestedField, PrimitiveType, Type, UnboundPartitionSpec};
+
+    let ice = |e: iceberg::Error| DataFusionError::External(Box::new(e));
+    let field = |id, name: &str, kind, required| {
+        Arc::new(NestedField::new(id, name, Type::Primitive(kind), required))
+    };
+    let schema = iceberg::spec::Schema::builder()
+        .with_fields(vec![
+            field(1, "MobilePhone", PrimitiveType::Int, false),
+            field(2, "MobilePhoneModel", PrimitiveType::String, false),
+            field(3, "UserID", PrimitiveType::Long, false),
+            field(4, "EventTime", PrimitiveType::Timestamptz, true),
+        ])
+        .build()
+        .map_err(ice)?;
+    let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).map_err(ice)?);
+    let spec = UnboundPartitionSpec::builder()
+        .add_partition_field(4, "EventTime_hour", iceberg::spec::Transform::Hour)
+        .map_err(ice)?
+        .build();
+    let metadata = iceberg::spec::TableMetadataBuilder::new(
+        schema,
+        spec,
+        iceberg::spec::SortOrder::unsorted_order(),
+        "memory:///q11".to_owned(),
+        iceberg::spec::FormatVersion::V2,
+        std::collections::HashMap::new(),
+    )
+    .map_err(ice)?
+    .build()
+    .map_err(ice)?
+    .metadata;
+    let table = iceberg::table::Table::builder()
+        .file_io(iceberg::io::FileIO::new_with_memory())
+        .metadata(metadata)
+        .identifier(iceberg::TableIdent::from_strs(["hits", "hits"]).map_err(ice)?)
+        .runtime(iceberg::Runtime::current())
+        .build()
+        .map_err(ice)?;
+    let context = crate::oracle::tests::payload_context(&[]);
+    let dir = tempfile::tempdir()?;
+    let root = format!("file://{}", dir.path().display());
+    std::fs::create_dir_all(dir.path().join("hits"))?;
+    let mut snapshot = crate::catalog::CachedPinnedSnapshot::empty_for_test();
+    for (idx, (nulls, rows)) in parts.iter().enumerate() {
+        let mut columns = bifrost_execution::test_fixtures::q11_columns(*nulls, rows.clone());
+        let times = arrow::array::TimestampMicrosecondArray::from(vec![0; columns[0].len()]);
+        columns.push(Arc::new(times.with_timezone("+00:00")));
+        let batch = arrow::record_batch::RecordBatch::try_new(Arc::clone(&arrow_schema), columns)?;
+        let bytes = crate::vortex::tests::write_sealed(&batch, &[], context.data_tenant_id);
+        let rel = format!("hits/part-{idx}.vortex");
+        std::fs::write(dir.path().join(&rel), &bytes)?;
+        snapshot
+            .data_files
+            .push(crate::catalog::CachedSnapshotDataFile {
+                data_file_path: format!("{root}/{rel}"),
+                file_size_in_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                record_count: u64::try_from(batch.num_rows()).unwrap_or(u64::MAX),
+                lower_bounds: std::collections::HashMap::new(),
+                upper_bounds: std::collections::HashMap::new(),
+                null_value_counts: std::collections::HashMap::new(),
+                nan_value_counts: std::collections::HashMap::new(),
+            });
     }
-}
-
-/// Attaches a single ascending `SortOrder` (id 1) to `base_snapshot` for
-/// `location`.
-///
-/// # Panics
-///
-/// Panics if `base_snapshot` is not uniquely owned or the sort order fails
-/// validation.
-fn attach_fixture_sort_order(
-    base_snapshot: Arc<crate::catalog::CachedPinnedSnapshot>,
-    location: &str,
-) -> Arc<crate::catalog::CachedPinnedSnapshot> {
-    let sort_order = iceberg::spec::SortOrder::builder()
-        .with_order_id(1)
-        .with_sort_field(
-            iceberg::spec::SortField::builder()
-                .source_id(1)
-                .transform(iceberg::spec::Transform::Identity)
-                .direction(iceberg::spec::SortDirection::Ascending)
-                .null_order(iceberg::spec::NullOrder::Last)
-                .build(),
-        )
-        .build_unbound()
-        .expect("valid sort order");
-    let mut snapshot = Arc::into_inner(base_snapshot).expect("unique test snapshot");
-    snapshot.sort_orders.insert(1, sort_order);
-    snapshot.file_sort_order_ids.insert(location.to_owned(), 1);
-    Arc::new(snapshot)
-}
-
-/// Verifies every plan in `plans` shares pointer-identical `PreparedFileIndex`,
-/// `columns`, and `granules` backing with `expected`.
-///
-/// # Panics
-///
-/// Panics if any plan lacks `PreparedFileIndex` or copied any backing vector.
-fn assert_shared_prepared_index_plans(
-    plans: &[Arc<dyn ExecutionPlan>],
-    expected: &PreparedFileIndex,
-    branch: &str,
-) {
-    for plan in plans {
-        let evidence = extract_single_sort_evidence(plan);
-        let idx = evidence
-            .prepared_index
-            .as_ref()
-            .unwrap_or_else(|| panic!("{branch} must attach PreparedFileIndex"));
-        assert!(
-            std::ptr::eq(idx.as_index(), expected),
-            "{branch} must share pointer-identical PreparedFileIndex"
-        );
-        assert!(
-            std::ptr::eq(idx.columns.as_ptr(), expected.columns.as_ptr()),
-            "{branch} must not copy PreparedColumnStats vec"
-        );
-        assert!(
-            std::ptr::eq(
-                idx.columns[0].granules.as_ptr(),
-                expected.columns[0].granules.as_ptr(),
-            ),
-            "{branch} must not copy GranuleStats vec"
-        );
-    }
-}
-
-/// Fixture owning the storage, caches, snapshot, and tenant identities for
-/// [`prepared_index_shared_owner_budget`].
-struct PreparedIndexBudgetHarness {
-    /// Temporary warehouse directory kept alive for `objects`.
-    _dir: tempfile::TempDir,
-    /// Projection fixture Iceberg table.
-    table: iceberg::table::Table,
-    /// Arrow write schema for `table`.
-    schema: SchemaRef,
-    /// Warehouse Iceberg storage with metadata and immutable file caches.
-    objects: Arc<BifrostIcebergStorage>,
-    /// Snapshot carrying sort order metadata for `hot_file`.
-    snapshot: Arc<crate::catalog::CachedPinnedSnapshot>,
-    /// Single sealed file under test.
-    hot_file: HotFileSource,
-    /// Warehouse-relative path for `hot_file`.
-    rel_path: String,
-    /// Owner tenant for the admitted index.
-    tenant_a: DataTenantId,
-    /// Foreign tenant verifying strict tenant isolation.
-    tenant_b: DataTenantId,
-    /// Cache key for `tenant_a`'s prepared index.
-    key_a: PreparedIndexKey,
-    /// Retained byte size of the wide prepared index fixture.
-    index_retained_bytes: usize,
-}
-
-impl PreparedIndexBudgetHarness {
-    /// Column count for the realistic-scale wide index fixture.
-    const NUM_COLUMNS: u32 = 64;
-    /// Granule count per column for the wide index fixture.
-    const GRANULES_PER_COL: usize = 256;
-    /// Number of repeated scans measured per lookup branch.
-    const REPEATED_SCANS: usize = 8;
-
-    /// Constructs the shared prepared-index budget fixture.
-    ///
-    /// # Panics
-    ///
-    /// Panics if fixture construction fails or the wide index is `<= 1 MiB`.
-    async fn new() -> Self {
-        let tenant_a = DataTenantId::new_v7();
-        let tenant_b = DataTenantId::new_v7();
-        let (table, schema) = projection_table_and_schema().await;
-        let batch = exact_stats_batch(&schema, &[Some(10), Some(20)], &[1_000, 2_000]);
-        let (dir, objects, _, base_snapshot) = exact_stats_fixture(true, &[(tenant_a, batch)]);
-        let data_file = &base_snapshot.data_files[0];
-        let location = data_file.data_file_path.clone();
-        let size_bytes = usize::try_from(data_file.file_size_in_bytes).expect("size fits usize");
-        let record_count = data_file.record_count;
-        let rel_path = objects.relativize(&location).expect("relativize location");
-        let snapshot = attach_fixture_sort_order(base_snapshot, &location);
-        let hot_file = HotFileSource {
-            location,
-            size_bytes,
-            row_count: Some(record_count),
-            event_time: unusable_event_time(),
-        };
-        let index_retained_bytes =
-            build_wide_prepared_index(Self::NUM_COLUMNS, Self::GRANULES_PER_COL).retained_bytes();
-        assert!(
-            index_retained_bytes > 1024 * 1024,
-            "fixture PreparedFileIndex must be realistic multi-granule scale (>1 MiB), got {index_retained_bytes}"
-        );
-        let key_a = PreparedIndexKey {
-            tenant_id: tenant_a,
-            object: ObjectIdentity::from_path(&rel_path, None),
-        };
-        Self {
-            _dir: dir,
+    let storage = crate::storage::BifrostStorage::for_test(dir.path(), true);
+    let provider =
+        OracleTableProvider::try_new(OracleTableInputs {
             table,
-            schema,
-            objects,
-            snapshot,
-            hot_file,
-            rel_path,
-            tenant_a,
-            tenant_b,
-            key_a,
-            index_retained_bytes,
-        }
-    }
-
-    /// Builds a single scan plan bound to `tenant` over `self.hot_file`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `hot_file_scan_with_statistics` fails.
-    fn build_scan(&self, tenant: DataTenantId) -> Arc<dyn ExecutionPlan> {
-        let hot_objects = HotObjects::Warehouse(Arc::clone(&self.objects));
-        let options = Arc::new(ConfigOptions::default());
-        let source: Arc<dyn FileSource> = Arc::new(ParquetSource::new(Arc::clone(&self.schema)));
-        hot_file_scan_with_statistics(
-            source,
-            vec![self.hot_file.clone()],
-            &hot_objects,
-            &self.schema,
-            None,
-            &options,
-            (Some(1), None, Some(self.snapshot.as_ref()), Some(tenant), &[]),
-        )
-        .expect("hot_file_scan_with_statistics")
-    }
-
-    /// Admits a fresh wide `PreparedFileIndex` for `tenant_a` into
-    /// `immutable_file_cache` and returns its charged entry.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the index is not admitted as `CacheOutcome::Cached`.
-    fn admit_wide_index(&self) -> Arc<crate::storage::file_cache::ChargedEntry<PreparedFileIndex>> {
-        let file_cache = self
-            .objects
-            .storage()
-            .immutable_file_cache()
-            .expect("test storage must enable immutable_file_cache");
-        let outcome = file_cache
-            .get_or_insert_prepared_index::<std::convert::Infallible>(
-                self.key_a,
-                self.index_retained_bytes,
-                || {
-                    Ok(build_wide_prepared_index(
-                        Self::NUM_COLUMNS,
-                        Self::GRANULES_PER_COL,
-                    ))
-                },
-            )
-            .expect("admit wide PreparedFileIndex");
-        match outcome {
-            crate::storage::file_cache::CacheOutcome::Cached(entry) => entry,
-            crate::storage::file_cache::CacheOutcome::Uncached(_) => {
-                panic!("wide PreparedFileIndex must be admitted into ImmutableFileCache");
-            }
-        }
-    }
-
-    /// Verifies Branch 2 (`immutable_file_cache` fallback): pointer-identical
-    /// sharing, zero deep copies, tenant isolation, and metadata-resource
-    /// charge retention across eviction until the final borrower drops.
-    ///
-    /// # Panics
-    ///
-    /// Panics if any sharing, allocation, tenant-isolation, or memory-charge
-    /// invariant fails.
-    fn assert_file_cache_branch_and_eviction(&self) {
-        let storage = self.objects.storage();
-        let metadata_cache = storage.metadata_cache().expect("metadata_cache");
-        let file_cache = storage
-            .immutable_file_cache()
-            .expect("immutable_file_cache");
-        let metadata_resources = storage.metadata_resources().expect("metadata_resources");
-
-        let charged_entry = self.admit_wide_index();
-        let expected_index_charge =
-            u64::try_from(charged_entry.retained_bytes()).expect("charge fits u64");
-        assert!(
-            charged_entry.is_reserved(),
-            "admitted PreparedFileIndex must hold an active OracleMetadataResources reservation"
-        );
-        assert_eq!(
-            metadata_resources.process_memory_used_bytes(),
-            expected_index_charge,
-            "OracleMetadataResources must reflect the admitted PreparedFileIndex charge"
-        );
-        assert!(
-            super::super::vortex_scan::try_get_cached_vortex_file(
-                metadata_cache,
-                &self.rel_path,
-                self.tenant_a,
-                u64::try_from(self.hot_file.size_bytes).expect("size u64"),
-            )
-            .is_none(),
-            "metadata_cache must be empty before testing immutable_file_cache branch"
-        );
-
-        let (mut branch2_plans, branch2_allocs) =
-            super::super::fused::test_support::count_thread_allocation_stats(|| {
-                (0..Self::REPEATED_SCANS)
-                    .map(|_| self.build_scan(self.tenant_a))
-                    .collect::<Vec<_>>()
-            });
-        assert_shared_prepared_index_plans(
-            &branch2_plans,
-            charged_entry.value(),
-            "immutable_file_cache branch",
-        );
-        assert!(
-            branch2_allocs.allocated_bytes < self.index_retained_bytes / 4,
-            "immutable_file_cache branch must perform 0 PreparedFileIndex deep copies across {} scans: allocated={} vs single_index={}",
-            Self::REPEATED_SCANS,
-            branch2_allocs.allocated_bytes,
-            self.index_retained_bytes
-        );
-
-        let tenant_b_plan = self.build_scan(self.tenant_b);
-        assert!(
-            extract_single_sort_evidence(&tenant_b_plan)
-                .prepared_index
-                .is_none(),
-            "tenant_b must not resolve tenant_a's PreparedFileIndex via immutable_file_cache"
-        );
-        drop(tenant_b_plan);
-
-        let final_borrower = branch2_plans.pop().expect("at least one plan");
-        drop(branch2_plans);
-        drop(charged_entry);
-        file_cache.clear();
-        assert!(
-            file_cache.get_prepared_index(&self.key_a).is_none(),
-            "PreparedFileIndex must be evicted from ImmutableFileCache"
-        );
-        assert_eq!(
-            metadata_resources.process_memory_used_bytes(),
-            expected_index_charge,
-            "OracleMetadataResources charge must survive cache eviction while a scan plan retains PartSortEvidence"
-        );
-        drop(final_borrower);
-        assert_eq!(
-            metadata_resources.process_memory_used_bytes(),
-            0,
-            "OracleMetadataResources charge must return to 0 once the final scan borrower drops"
-        );
-    }
-
-    /// Verifies Branch 1 (`metadata_cache` hit) in isolation after clearing
-    /// `immutable_file_cache`: pointer-identical sharing, zero deep copies,
-    /// and strict tenant isolation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if warming `metadata_cache`, pointer sharing, allocation bounds,
-    /// or tenant isolation fails.
-    async fn assert_metadata_cache_branch(&self) {
-        let storage = self.objects.storage();
-        let metadata_cache = storage.metadata_cache().expect("metadata_cache");
-        let file_cache = storage
-            .immutable_file_cache()
-            .expect("immutable_file_cache");
-
-        let charged_entry_b1 = self.admit_wide_index();
-        let ctx = fixture_session();
-        let provider = spans_provider(
-            self.table.clone(),
-            Arc::clone(&self.snapshot),
-            Arc::clone(&self.objects),
-            self.tenant_a,
-        )
-        .await;
-        let planned = provider
-            .planned_files(&ctx.state(), &[])
-            .await
-            .expect("planned_files");
-        assert_eq!(planned.kept.len(), 1);
-        drop(planned);
-
-        let cached_opened = super::super::vortex_scan::try_get_cached_vortex_file(
-            metadata_cache,
-            &self.rel_path,
-            self.tenant_a,
-            u64::try_from(self.hot_file.size_bytes).expect("size u64"),
-        )
-        .expect("metadata_cache must hold opened Vortex file for tenant_a");
-        cached_opened.attach_prepared_index(Arc::clone(&charged_entry_b1));
-        assert!(
-            std::ptr::eq(
-                cached_opened
-                    .prepared_index()
-                    .expect("attached prepared index")
-                    .value(),
-                charged_entry_b1.value(),
-            ),
-            "metadata_cache entry must point to the exact charged PreparedFileIndex"
-        );
-        drop(cached_opened);
-
-        file_cache.clear();
-        assert!(
-            file_cache.get_prepared_index(&self.key_a).is_none(),
-            "immutable_file_cache must be empty before testing metadata_cache branch"
-        );
-        let (branch1_plans, branch1_allocs) =
-            super::super::fused::test_support::count_thread_allocation_stats(|| {
-                (0..Self::REPEATED_SCANS)
-                    .map(|_| self.build_scan(self.tenant_a))
-                    .collect::<Vec<_>>()
-            });
-        assert_shared_prepared_index_plans(
-            &branch1_plans,
-            charged_entry_b1.value(),
-            "metadata_cache branch",
-        );
-        assert!(
-            branch1_allocs.allocated_bytes < self.index_retained_bytes / 4,
-            "metadata_cache branch must perform 0 PreparedFileIndex deep copies across {} scans: allocated={} vs single_index={}",
-            Self::REPEATED_SCANS,
-            branch1_allocs.allocated_bytes,
-            self.index_retained_bytes
-        );
-
-        let tenant_b_plan = self.build_scan(self.tenant_b);
-        assert!(
-            extract_single_sort_evidence(&tenant_b_plan)
-                .prepared_index
-                .is_none(),
-            "tenant_b must not resolve tenant_a's PreparedFileIndex via metadata_cache"
-        );
-    }
+            cached_snapshot: Some(Arc::new(snapshot)),
+            objects: Arc::new(BifrostIcebergStorage::new(storage, &root)),
+            hot_files: Vec::new(),
+            context,
+            table_name: "bifrost.hits.hits".to_owned(),
+            live: None,
+        })
+        .await?;
+    let ctx = datafusion::prelude::SessionContext::new_with_config(
+        crate::resources::OracleSessionShape::for_test().session_config(),
+    );
+    ctx.register_table("t", Arc::new(provider))?;
+    Ok((dir, ctx))
 }
 
-/// Repeated scan plan construction across BOTH `metadata_cache` and
-/// `immutable_file_cache` lookup branches shares the exact pool-charged
-/// [`crate::storage::file_cache::PreparedFileIndex`] backing with zero
-/// granule-vector copies, preserves its `OracleMetadataResources` charge
-/// across cache eviction until the final scan borrower drops, and isolates
-/// prepared indexes strictly by tenant.
+/// ClickBench Q11 through the production Oracle provider, filtered by
+/// `MobilePhoneModel <> ''` so no scan-level exact statistics exist, attaches
+/// per-file `Exact(0)` null counts for every key column exactly to the files
+/// whose tenant-proved footer proves zero NULLs, and never to a file whose
+/// footer records NULLs. The fused plan then selects `PairRep` (`4x6`) only
+/// when every file's footer proves zero NULLs and `PairRepVal` (`5x8`) when
+/// any file, including one of a mixed pair, holds NULLs, and returns
+/// DataFusion's rows.
+///
+/// # Errors
+///
+/// Returns a fixture, planning, or execution error.
 ///
 /// # Panics
 ///
-/// Panics if fixture setup fails or any pointer-identity, allocation,
-/// memory-charge, or tenant-isolation invariant is violated.
+/// Panics if a file's null proof disagrees with its footer, rows differ, or
+/// the query does not run its exact pair kernel.
 #[tokio::test]
-async fn prepared_index_shared_owner_budget() {
-    let harness = PreparedIndexBudgetHarness::new().await;
-    harness.assert_file_cache_branch_and_eviction();
-    harness.assert_metadata_cache_branch().await;
+async fn q11_oracle_provider_proves_filtered_zero_nulls_from_footers() -> DataFusionResult<()> {
+    let sql = Q11_FILTERED_SQL;
+    let lines = |batches: &[RecordBatch]| -> DataFusionResult<Vec<String>> {
+        let text = arrow::util::pretty::pretty_format_batches(batches)?.to_string();
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        lines.sort();
+        Ok(lines)
+    };
+    for (head_nulls, tail_nulls) in [(false, false), (false, true), (true, true)] {
+        let parts = [(head_nulls, 0..9_000), (tail_nulls, 9_000..9_400)];
+        let (_dir, ctx) = q11_oracle_table(&parts).await?;
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let mut files = Vec::new();
+        plan.apply(|node| {
+            use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
+            if let Some(config) = node
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+            {
+                files.extend(config.file_groups.iter().flat_map(FileGroup::files).cloned());
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(files.len(), parts.len(), "{parts:?}");
+        for file in &files {
+            let nulls = if file.path().as_ref().ends_with("part-0.vortex") {
+                head_nulls
+            } else {
+                tail_nulls
+            };
+            let proven = file.statistics.as_ref().is_some_and(|stats| {
+                stats
+                    .column_statistics
+                    .iter()
+                    .take(3)
+                    .all(|column| column.null_count == Precision::Exact(0))
+            });
+            assert_eq!(proven, !nulls, "{parts:?}: {}", file.path());
+        }
+        let nullable = head_nulls || tail_nulls;
+        let before = bifrost_execution::test_fixtures::q11_pair_kernel_blocks(nullable);
+        let fused = datafusion::physical_plan::collect(
+            bifrost_execution::fused::fuse_vortex_plans(plan),
+            ctx.task_ctx(),
+        )
+        .await?;
+        assert!(
+            bifrost_execution::test_fixtures::q11_pair_kernel_blocks(nullable) > before,
+            "{parts:?}: the {} pair kernel never folded",
+            if nullable { "nullable 5x8" } else { "identity 4x6" }
+        );
+        let reference = datafusion::physical_plan::collect(
+            ctx.sql(sql).await?.create_physical_plan().await?,
+            ctx.task_ctx(),
+        )
+        .await?;
+        assert_eq!(lines(&fused)?, lines(&reference)?, "{parts:?}");
+        assert_eq!(fused.iter().map(RecordBatch::num_rows).sum::<usize>(), 10);
+    }
+    Ok(())
+}
+
+/// Q11's filtered `COUNT(DISTINCT)` pair query over [`q11_oracle_table`].
+const Q11_FILTERED_SQL: &str = r#"SELECT "MobilePhone", "MobilePhoneModel", COUNT(DISTINCT "UserID") AS u
+    FROM t WHERE "MobilePhoneModel" <> ''
+    GROUP BY "MobilePhone", "MobilePhoneModel"
+    ORDER BY u DESC, "MobilePhone", "MobilePhoneModel" LIMIT 10"#;
+
+/// The eleven opt-in work-diagnostic counter names execution publishes.
+const WORK_DIAGNOSTIC_METRICS: [&str; 11] = [
+    bifrost_execution::diagnostics::PREPARED_TILES_CONSUMED_METRIC,
+    bifrost_execution::diagnostics::GENERIC_DECODE_SPANS_METRIC,
+    bifrost_execution::diagnostics::CODE_DOMAIN_ROWS_METRIC,
+    bifrost_execution::diagnostics::DEFERRED_MATERIALIZATIONS_METRIC,
+    bifrost_execution::diagnostics::FULL_STRING_FALLBACK_ROWS_METRIC,
+    bifrost_execution::diagnostics::FUSED_DISTINCT_RIDER_ROWS_METRIC,
+    bifrost_execution::diagnostics::TWO_PASS_ADMITTED_KEYS_METRIC,
+    bifrost_execution::diagnostics::TWO_PASS_ELIMINATED_ROWS_METRIC,
+    bifrost_execution::diagnostics::TWO_PASS_DECLINED_METRIC,
+    bifrost_execution::diagnostics::TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
+    bifrost_execution::diagnostics::UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
+];
+
+/// Plans Q11 through the production provider over one proven and one
+/// NULL-holding file, fuses it, and executes it to completion, returning the
+/// executed fused root whose metrics a query profile folds.
+///
+/// # Errors
+///
+/// Returns a fixture, planning, or execution error.
+async fn executed_q11_fused_root() -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let (_dir, ctx) = q11_oracle_table(&[(false, 0..9_000), (true, 9_000..9_400)]).await?;
+    let plan = ctx.sql(Q11_FILTERED_SQL).await?.create_physical_plan().await?;
+    let fused = bifrost_execution::fused::fuse_vortex_plans(plan);
+    let rows: usize = datafusion::physical_plan::collect(Arc::clone(&fused), ctx.task_ctx())
+        .await?
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 10);
+    Ok(fused)
+}
+
+/// Sums every `Count` metric named `name` across `plan`'s tree: the
+/// published counters execution's work budgets are stated against.
+fn published_count(plan: &dyn ExecutionPlan, name: &str) -> u64 {
+    let own: u64 = plan.metrics().map_or(0, |metrics| {
+        metrics
+            .iter()
+            .filter_map(|metric| match metric.value() {
+                datafusion::physical_plan::metrics::MetricValue::Count { name: n, count }
+                    if n.as_ref() == name =>
+                {
+                    Some(u64::try_from(count.value()).unwrap_or(u64::MAX))
+                }
+                _ => None,
+            })
+            .sum()
+    });
+    plan.children()
+        .iter()
+        .fold(own, |total, child| total + published_count(child.as_ref(), name))
+}
+
+/// With work diagnostics opted in, the production `QueryProfile::fold_root`
+/// settles exactly the substrate and work-diagnostic counters a real fused
+/// query published, so execution's work budgets, stated on those published
+/// counters, are the budgets Oracle's profile reports.
+///
+/// # Errors
+///
+/// Returns a fixture, planning, or execution error.
+///
+/// # Panics
+///
+/// Panics if any folded counter differs from the published one, or the query
+/// opened no file.
+#[tokio::test]
+async fn query_profile_folds_a_real_fused_query_exactly() -> DataFusionResult<()> {
+    use bifrost_execution::diagnostics as d;
+
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+    let fused = executed_q11_fused_root().await?;
+    let profile = crate::oracle::profile::QueryProfile::with_options(true, true);
+    profile.fold_root(fused.as_ref());
+    let snap = profile.substrate_snapshot();
+    let published = |name| published_count(fused.as_ref(), name);
+    assert!(snap.files_opened > 0, "the fused query opened its files");
+    assert_eq!(snap.scans_built, published(d::SCANS_BUILT_METRIC));
+    assert_eq!(snap.files_opened, published(d::FILES_OPENED_METRIC));
+    assert_eq!(snap.segments_scanned, published(d::SEGMENTS_SCANNED_METRIC));
+    assert_eq!(snap.bytes_read, published(d::BYTES_READ_METRIC));
+    assert_eq!(snap.hashes_computed, published(d::HASHES_COMPUTED_METRIC));
+    assert_eq!(
+        snap.dict_slices_materialized,
+        published(d::DICT_SLICES_MATERIALIZED_METRIC)
+    );
+    assert_eq!(
+        profile.work_diagnostic_counts(),
+        (
+            published(d::GENERIC_DECODE_SPANS_METRIC),
+            published(d::FULL_STRING_FALLBACK_ROWS_METRIC),
+            published(d::TOPK_PAYLOAD_ROWS_GATHERED_METRIC),
+            published(d::CODE_DOMAIN_ROWS_METRIC),
+        )
+    );
+    Ok(())
+}
+
+/// An ordinary `metrics` recorder alone enables and emits the query profile
+/// for a real fused query, but neither the executed plan nor the emitted
+/// profile carries a work-diagnostic counter without explicit opt-in.
+///
+/// # Panics
+///
+/// Panics if the query fails, the profile is not emitted exactly once, or
+/// any work-diagnostic counter is published or emitted.
+#[test]
+fn ordinary_metrics_recorder_emits_no_work_diagnostics_for_a_real_query() {
+    let _off_guard = crate::oracle::profile::lock_work_diagnostics_off_for_test();
+    let recorder = wyrd_bench::BenchmarkRecorder::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread test runtime");
+    let fused = metrics::with_local_recorder(&recorder, || {
+        rt.block_on(async {
+            let fused = executed_q11_fused_root().await.expect("Q11 executes");
+            let profile = crate::oracle::profile::QueryProfile::new_if_enabled()
+                .expect("an ordinary metrics recorder enables the query profile");
+            profile.fold_root(fused.as_ref());
+            drop(profile);
+            fused
+        })
+    });
+    let counters = recorder.snapshot().counters;
+    assert_eq!(
+        counters.get("oracle_query_profiles_total").copied(),
+        Some(1),
+        "the ordinary recorder still receives one profile: {counters:?}"
+    );
+    for name in WORK_DIAGNOSTIC_METRICS {
+        assert_eq!(
+            published_count(fused.as_ref(), name),
+            0,
+            "{name} published without opt-in"
+        );
+        assert!(
+            !counters.keys().any(|key| key.contains(name)),
+            "{name} emitted without opt-in: {counters:?}"
+        );
+    }
 }

@@ -748,11 +748,11 @@ impl ExecutionPlan for LiveScribeExec {
                 "live Scribe source has no partition {partition}"
             )));
         }
-        let lock = super::bindings::bindings_for_task(context.as_ref())?;
+        let bindings = super::bindings::bindings_for_task(context.as_ref())?;
         let read = LiveFragmentRead {
             leaf: self.clone(),
             partition,
-            lock,
+            bindings,
             open_time: MetricBuilder::new(&self.metrics)
                 .subset_time("fragment_open_time", partition),
             wait_time: MetricBuilder::new(&self.metrics)
@@ -914,7 +914,7 @@ struct LiveFragmentRead {
     /// The output partition whose share of the routes this read covers.
     partition: usize,
     /// Execution bindings bound after admission.
-    lock: Arc<super::bindings::OracleExecutionLock>,
+    bindings: Arc<super::bindings::OracleExecutionBindings>,
     /// Time spent opening fragments until each peer accepted its stream,
     /// channel connects included.
     open_time: Time,
@@ -935,9 +935,7 @@ impl LiveFragmentRead {
     /// it — owes no footer; the drop alone cancels the Scribe fragment.
     fn into_stream(self) -> impl futures_util::Stream<Item = DataFusionResult<RecordBatch>> {
         async_stream::try_stream! {
-            let bindings = self.lock.get().ok_or_else(|| {
-                DataFusionError::Execution("Oracle execution bindings are not bound".to_owned())
-            })?;
+            let bindings = &self.bindings;
             let grant = bindings.grant();
             grant.ensure_live()?;
             let live = bindings.live()?;

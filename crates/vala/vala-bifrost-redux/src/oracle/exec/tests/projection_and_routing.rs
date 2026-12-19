@@ -198,7 +198,7 @@ async fn assert_retained_root_binds_once() {
 
     let shape =
         crate::resources::OracleSessionShape::new(crate::resources::partitioning::ORACLE_MIN_TARGET_PARTITIONS);
-    let lock = Arc::new(crate::oracle::bindings::OracleExecutionLock::new());
+    let lock = Arc::new(bifrost_execution::attempt::ExecutionAttemptLock::new());
     let retained_config = shape.session_config().with_extension(Arc::clone(&lock));
     let planning_pool = crate::resources::bounded_memory_pool(1024 * 1024 * 1024);
     let planning = session_with_bounded_pool(retained_config.clone(), Arc::clone(&planning_pool));
@@ -218,7 +218,10 @@ async fn assert_retained_root_binds_once() {
         live: None,
         degraded: Arc::default(),
     });
-    assert!(lock.set(bindings).is_ok(), "a fresh lock binds once");
+    assert!(
+        lock.set(bindings.into_attempt().0).is_ok(),
+        "a fresh lock binds once"
+    );
 
     let admitted_pool = crate::resources::bounded_memory_pool(1024 * 1024 * 1024);
     let admitted = session_with_bounded_pool(retained_config.clone(), Arc::clone(&admitted_pool));

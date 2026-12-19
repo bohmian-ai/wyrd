@@ -1229,11 +1229,12 @@ fn attach_persisted_top_q16(
         .filter_map(|entry| entry.as_ref().map(|cached| cached.file()))
         .collect();
     if let Some(merged) = crate::vortex::evidence::merged_column_distribution_stats(&vfiles) {
-        let top_q16_map = merged
-            .into_iter()
-            .map(|(name, stats)| (name, stats.summary.top_q16))
-            .collect();
-        super::super::vortex_scan::set_source_column_top_q16(source, top_q16_map);
+        super::super::vortex_scan::set_source_column_top_q16(
+            source,
+            merged
+                .into_iter()
+                .map(|(name, stats)| (name, stats.summary.top_q16)),
+        );
     }
 }
 

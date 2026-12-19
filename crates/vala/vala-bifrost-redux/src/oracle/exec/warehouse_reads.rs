@@ -2,16 +2,12 @@
 //! worker plan binding for Parquet and Vortex scans.
 
 use super::*;
+#[cfg(test)]
+use datafusion::datasource::listing::PartitionedFile;
 
-/// Domain marker for one authenticated warehouse object lost after cut
-/// selection, raised by Iceberg file planning or by the Parquet read.
-#[derive(Debug, thiserror::Error)]
-#[error("authenticated Iceberg object disappeared after cut selection")]
-pub(super) struct OracleIcebergStaleObject {
-    /// Exact typed storage cause retained for diagnostics and downcast proof.
-    #[source]
-    pub(super) source: Box<dyn std::error::Error + Send + Sync>,
-}
+pub(crate) use bifrost_execution::errors::{
+    OracleIcebergStaleObject, is_stale_iceberg_object_error, is_tenant_invariant_error,
+};
 
 /// Maps an Iceberg scan failure into the `DataFusion` error the scan raises.
 ///
@@ -59,40 +55,6 @@ pub(super) fn verify_scanned_footer_tenant(
             BifrostError::QueryTenantInvariant
         },
     )
-}
-
-/// Detects the footer tenant refusal anywhere in an execution error chain.
-///
-/// [`verify_scanned_footer_tenant`] fails a scan with
-/// [`BifrostError::QueryTenantInvariant`] the moment an opened object's footer
-/// is missing or names a foreign tenant. That refusal is a security outcome, not a
-/// transport failure, so every layer that classifies a stream error must
-/// recognize it here rather than collapsing it into a retryable class and
-/// losing the reason the query was refused.
-pub(crate) fn is_tenant_invariant_error(error: &DataFusionError) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(source) = current {
-        if matches!(
-            source.downcast_ref::<BifrostError>(),
-            Some(BifrostError::QueryTenantInvariant)
-        ) {
-            return true;
-        }
-        current = source.source();
-    }
-    false
-}
-
-/// Detects only the marker emitted by authenticated Iceberg object access.
-pub(crate) fn is_stale_iceberg_object_error(error: &DataFusionError) -> bool {
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
-    while let Some(source) = current {
-        if source.downcast_ref::<OracleIcebergStaleObject>().is_some() {
-            return true;
-        }
-        current = source.source();
-    }
-    false
 }
 
 #[cfg(test)]
@@ -223,20 +185,6 @@ pub(super) fn mark_stale(error: ParquetError) -> ParquetError {
     }
 }
 
-/// Marks a Vortex read failure caused by a vanished object as stale, as
-/// [`mark_stale`] does for a Parquet read.
-pub(in crate::oracle) fn mark_vortex_stale(
-    error: vortex::error::VortexError,
-) -> vortex::error::VortexError {
-    if error_chain_contains_not_found(&error) {
-        vortex::error::VortexError::external(OracleIcebergStaleObject {
-            source: Box::new(error),
-        })
-    } else {
-        error
-    }
-}
-
 #[cfg(test)]
 impl AsyncFileReader for TenantParquetReader {
     /// Reads one byte range from the range cache, else through the inner
@@ -333,7 +281,7 @@ impl AsyncFileReader for TenantParquetReader {
         async move {
             let metadata = self.inner.get_metadata(options).await.map_err(mark_stale)?;
             verify_scanned_footer_tenant(&metadata, self.tenant).map_err(|error| {
-                ParquetError::External(Box::new(super::super::QueryCatalogError(error)))
+                ParquetError::External(Box::new(super::super::QueryCatalogError::new(error)))
             })?;
             Ok(metadata)
         }

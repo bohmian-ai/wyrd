@@ -642,7 +642,7 @@ pub(super) fn staged_scan(
         options.optimizer.repartition_file_min_size,
     ));
     let objects = super::exec::HotObjects::Staged {
-        lease,
+        lease: lease.map(|lease| lease as Arc<dyn std::any::Any + Send + Sync>),
         decode_depot,
     };
     let mut staged = super::exec::hot_file_scan(

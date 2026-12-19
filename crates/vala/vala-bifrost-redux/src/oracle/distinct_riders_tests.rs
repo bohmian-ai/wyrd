@@ -27,13 +27,13 @@ use wyrd_spec::vala::api::QueryClass;
 use super::bindings::{OracleExecutionGrant, bind_test_session};
 use super::exec::{HotFileSource, HotObjects, hot_file_scan};
 use super::profile::QueryProfile;
-use super::vortex_engine::fuse_vortex_plans;
 use super::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
 use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{OracleResources, OracleSessionShape};
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+use bifrost_execution::fused::fuse_vortex_plans;
 
 /// Pinned REQ-011 work-diagnostic counter name for selected rows consumed by
 /// fused `COUNT(DISTINCT)` + ordinary aggregate rider execution.

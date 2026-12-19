@@ -760,7 +760,7 @@ impl Oracle {
         retained: &RetainedPhysicalPlan,
         cut_deadline: DateTime<Utc>,
         profile: &profile::QueryProfile,
-    ) -> Result<Arc<OracleExecutionLock>, BifrostError> {
+    ) -> Result<Arc<bindings::OracleExecutionBindings>, BifrostError> {
         let live = self.live_dispatch(
             audit.context,
             audit.query_class,
@@ -874,9 +874,7 @@ impl Oracle {
             }
         };
         // The terminal reads the one accumulator listing and live leaves record on.
-        if let Some(bindings) = bound.get() {
-            execution.degraded_sources = Arc::clone(bindings.degraded());
-        }
+        execution.degraded_sources = Arc::clone(bound.degraded());
         let settlement = AttemptSettlement::new(deadline, &participant_cut);
         let output = AttemptOutput::new(execution, admitted, running_query);
         let profile = planned
@@ -1340,15 +1338,15 @@ impl Oracle {
     /// for its node: the stale cuts are evicted from the node's cut cache, the
     /// captures are released, and the caller repins from Postgres.
     /// Builds a `SessionConfig` for one query planning or cached restore with
-    /// an empty [`OracleExecutionLock`] and shared storage caches attached.
+    /// the one empty [`bifrost_execution::attempt::ExecutionAttemptLock`] and
+    /// shared storage caches attached.
     fn build_session_config(&self, cap: usize) -> SessionConfig {
         let shape = crate::resources::OracleSessionShape::new(cap);
-        // Installed empty before any planning happens. The lock owns no runtime
-        // and no memory; it is the one place a planned leaf's concrete source,
-        // grant, and drained batches arrive once, after admission.
-        let mut config = shape
-            .session_config()
-            .with_extension(Arc::new(OracleExecutionLock::new()));
+        // Installed empty before any planning happens. The lock owns no
+        // runtime or memory; it is where every physical operator's attempt
+        // cancellation, and a planned leaf's grant, live dispatch, and
+        // degraded-source accounting, arrive once, after admission.
+        let mut config = bindings::with_empty_attempt_lock(shape.session_config());
         if let Some(cache) = self.catalog.objects().storage().decoded_onpair_cache() {
             config = config.with_extension(Arc::clone(cache));
         }

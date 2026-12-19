@@ -786,9 +786,9 @@ impl R3AnalyticalHarness {
             snapshot_digest: "r3-snapshot".to_owned(),
             permission_digest: "r3-perms".to_owned(),
         };
-        let config = crate::resources::OracleSessionShape::for_test()
-            .session_config()
-            .with_extension(Arc::new(OracleExecutionLock::new()));
+        let config = super::bindings::with_empty_attempt_lock(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
         let profile = profile::QueryProfile::disabled_shared();
         let execution = execute_retained_root_with(
             &self.resources,

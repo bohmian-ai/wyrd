@@ -238,7 +238,7 @@ impl OracleSessionTemplate {
     /// Already-built physical plans carry bound `Arc<ScalarUDF>`,
     /// `Arc<AggregateUDF>`, and `Arc<WindowUDF>` handles, so execution only
     /// needs the configured [`SessionConfig`] (preserving attached extensions
-    /// such as `OracleExecutionLock`) and the grant's governed runtime.
+    /// such as the execution attempt lock) and the grant's governed runtime.
     /// Callers that plan SQL or decode `datafusion-proto` plans still use
     /// [`Self::grant_session`].
     #[must_use]
@@ -416,53 +416,5 @@ mod tests {
             ORACLE_BATCH_SIZE,
             "batch size is the fixed Oracle default, not a grant-derived value"
         );
-    }
-
-    /// Steady-state grow/shrink cycles on an Oracle query pool allocate
-    /// nothing while a metrics recorder is installed.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the counting allocator is inactive, growth is refused, or
-    /// any cycle allocates.
-    #[test]
-    fn oracle_memory_transitions_allocate_nothing() {
-        use datafusion::execution::memory_pool::MemoryConsumer;
-        use wyrd_spec::vala::api::QueryClass;
-
-        use crate::oracle::fused::test_support::count_thread_allocation_stats;
-        use crate::resources::{BifrostRole, BifrostRuntimeResources, OracleResourceRequest};
-
-        let (_, control) = count_thread_allocation_stats(|| std::hint::black_box(vec![0_u8; 4096]));
-        assert!(control.total_calls() >= 1);
-        assert!(control.allocated_bytes >= 4096);
-
-        let recorder = wyrd_bench::BenchmarkRecorder::default();
-        metrics::with_local_recorder(&recorder, || {
-            let roles = BifrostRuntimeResources::composed_for_test(
-                768 << 20,
-                512 << 20,
-                [BifrostRole::Oracle],
-            );
-            let oracle = roles.oracle().expect("Oracle capability");
-            let query = oracle
-                .try_acquire_query(OracleResourceRequest::for_class(QueryClass::Interactive, 8))
-                .expect("query owner");
-            let pool = Arc::clone(query.execution().memory_pool());
-            let bytes = MemoryConsumer::new("steady-transitions").register(&pool);
-            bytes.try_grow(1).expect("floor");
-            bytes.try_grow(64).expect("warm grow");
-            bytes.shrink(64);
-
-            let ((), stats) = count_thread_allocation_stats(|| {
-                for _ in 0..65_536 {
-                    bytes.try_grow(64).expect("funded growth");
-                    bytes.shrink(64);
-                }
-            });
-            assert_eq!(stats.total_calls(), 0);
-            assert_eq!(stats.allocated_bytes + stats.reallocated_bytes, 0);
-            assert_eq!(pool.reserved(), 1);
-        });
     }
 }

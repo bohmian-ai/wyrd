@@ -44,6 +44,7 @@ skald-agent = { package = "wyrd-skald-agent", path = "crates/skald/skald-agent",
 bifrost-storage = { path = "crates/vala/bifrost-storage" }
 bifrost-forge = { path = "crates/vala/bifrost-forge" }
 bifrost-ingest = { path = "crates/vala/bifrost-ingest" }
+bifrost-execution = { path = "crates/vala/bifrost-execution" }
 vala-bifrost-redux = { path = "crates/vala/vala-bifrost-redux" }
 vala-sql = { path = "crates/vala/vala-sql", version = "0.4.2" }
 vala-ingest = { path = "crates/vala/vala-ingest", version = "0.4.2" }

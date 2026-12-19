@@ -25,21 +25,17 @@ use async_trait::async_trait;
 #[cfg(test)]
 use bytes::Bytes;
 use datafusion::catalog::Session;
-use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNode as _};
 use datafusion::common::{Statistics, plan_err};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::listing::PartitionedFile;
 #[cfg(test)]
 use datafusion::datasource::physical_plan::ParquetSource;
 #[cfg(test)]
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
 };
-use datafusion::datasource::physical_plan::{
-    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource,
-};
-use datafusion::datasource::source::{DataSource, DataSourceExec};
+use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig, FileSource};
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
@@ -57,7 +53,6 @@ use datafusion::physical_plan::metrics::{
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
-use datafusion_datasource::compute_all_files_statistics;
 use datafusion_distributed::{
     DistributedLeafExec, WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse,
     WorkerPlanRewriteHandler,
@@ -85,9 +80,8 @@ use vortex_datafusion::VortexSource;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::BifrostError;
 
+use crate::catalog::TimeAxis;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
-use crate::catalog::{TimeAxis, TimePrecision};
-use crate::scribe::hot_source::StagedSourceLease;
 #[cfg(test)]
 use crate::storage::RangeCache;
 use crate::storage::error_chain_contains_not_found;
@@ -717,68 +711,20 @@ fn sum_named_count(metrics: &MetricsSet, name: &str) -> Option<u64> {
     }
 }
 
-/// Records the exact column closure each Iceberg physical scan is built with.
-///
-/// The compacted read path is only observable from a journey through its
-/// physical byte counter, and that counter cannot separate a broad read from a
-/// narrow one on a small data file: the dependency prefetches file tail for
-/// Parquet metadata and coalesces nearby byte ranges, so a file below those
-/// thresholds is fetched whole whatever columns were asked for. That is a real
-/// property of the current reader policy, not of Wyrd's projection, and tuning
-/// it is a separate production decision with its own evidence requirements.
-///
-/// This owner therefore exposes the fact the journey actually needs — which
-/// columns the signed closure handed to each file scan, published or hot,
-/// as [`hot_file_scan`] builds it — without changing
-/// what any metric means and without adding production logging. It exists only
-/// under `test-support`; the production build has no recorder and no call site.
 #[cfg(feature = "test-support")]
-pub mod iceberg_projection_probe {
-    use std::sync::Mutex;
-
-    /// Closures observed since the last [`reset`], in scan-construction order.
-    ///
-    /// `None` is retained rather than skipped: a scan built with no projection
-    /// at all is exactly the regression a projection proof must catch, so it
-    /// has to be visible to the assertion rather than absent from it.
-    static OBSERVED: Mutex<Vec<Option<Vec<String>>>> = Mutex::new(Vec::new());
-
-    /// Discards every previously observed closure.
-    ///
-    /// A journey calls this immediately before the query it intends to
-    /// observe, so the closures it reads back belong to that query alone.
-    pub fn reset() {
-        if let Ok(mut observed) = OBSERVED.lock() {
-            observed.clear();
-        }
-    }
-
-    /// Returns the closures observed since the last [`reset`].
-    #[must_use]
-    pub fn observed() -> Vec<Option<Vec<String>>> {
-        OBSERVED
-            .lock()
-            .map(|observed| observed.clone())
-            .unwrap_or_default()
-    }
-
-    /// Records one file scan's closure as the scan is built.
-    pub(super) fn record(projection: Option<&[String]>) {
-        if let Ok(mut observed) = OBSERVED.lock() {
-            observed.push(projection.map(<[String]>::to_vec));
-        }
-    }
-}
+pub use bifrost_execution::hot_files::iceberg_projection_probe;
 
 mod hot_files;
 mod provider;
 mod warehouse_reads;
 
+pub(super) use bifrost_execution::hot_files::hot_file_scan;
+use bifrost_execution::hot_files::{FileFooters, hot_file_scan_with_statistics};
+pub(crate) use bifrost_execution::hot_files::{HotFileSource, HotObjects, set_time_bounds};
+use hot_files::cached_published_files;
 #[cfg(test)]
 pub(super) use hot_files::hot_parquet_scan;
-use hot_files::{FileFooters, cached_published_files, hot_file_scan_with_statistics};
-pub(crate) use hot_files::{HotFileSource, HotObjects, set_time_bounds};
-pub(super) use hot_files::{hot_file_scan, published_files};
+pub(super) use hot_files::published_files;
 
 #[cfg(test)]
 use provider::{
@@ -789,6 +735,7 @@ use provider::{
 pub(crate) use provider::{OracleTableInputs, OracleTableProvider};
 pub(super) use provider::{project_batch, select_schema_by_name, vortex_scan_concurrency};
 
+pub(super) use warehouse_reads::iceberg_datafusion_error;
 #[cfg(test)]
 use warehouse_reads::{
     CachedRanges, OracleIcebergStaleObject, TenantParquetReader, TenantParquetReaderFactory,
@@ -796,7 +743,6 @@ use warehouse_reads::{
 pub(crate) use warehouse_reads::{
     TenantWarehouseReads, is_stale_iceberg_object_error, is_tenant_invariant_error,
 };
-pub(super) use warehouse_reads::{iceberg_datafusion_error, mark_vortex_stale};
 
 #[cfg(test)]
 pub(super) mod tests;

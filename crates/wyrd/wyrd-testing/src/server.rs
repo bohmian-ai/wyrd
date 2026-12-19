@@ -3559,6 +3559,30 @@ impl WyrdTestServer {
         roles: &[&str],
         ceiling: &[&str],
     ) -> Result<(PrincipalId, SecretString), WyrdTestServerError> {
+        let (id, _, key) = self
+            .bootstrap_password_user_key_in_tenant(
+                self.data_tenant_id(),
+                self.pg_fixture().tenant_slug(),
+                name,
+                roles,
+                ceiling,
+            )
+            .await?;
+        Ok((id, key))
+    }
+
+    /// Create a local password User `name` in `tenant_id` (route slug `slug`)
+    /// holding `roles` with a generated password, returning
+    /// `(id, username, password)`.
+    ///
+    /// # Errors
+    /// Returns an error when hashing the password or inserting the User fails.
+    pub async fn bootstrap_password_user_in_tenant(
+        &self,
+        tenant_id: DataTenantId,
+        name: &str,
+        roles: &[&str],
+    ) -> Result<(PrincipalId, String, SecretString), WyrdTestServerError> {
         let password = format!("fixture user {}", Uuid::now_v7());
         let verifier = wyrd_auth::passwords::hash_password(SecretString::from(password.clone()))
             .await
@@ -3570,17 +3594,46 @@ impl WyrdTestServer {
                 scope: wyrd_spec::auth::PermissionScope::All,
             })
             .collect::<Vec<_>>();
-        let mut conn = self.tenant_conn().await?;
+        let mut conn = self.tenant_conn_for(tenant_id).await?;
         let user_id = wyrd_auth::passwords::create_local_user(&mut conn, name, &verifier, &roles)
             .await
             .map_err(|error| WyrdTestServerError::Auth(error.to_string()))?;
         conn.commit().await.map_err(sql)?;
-        let slug = self.pg_fixture().tenant_slug();
+        Ok((
+            PrincipalId::new(user_id),
+            name.to_owned(),
+            SecretString::from(password),
+        ))
+    }
+
+    /// Create a local password User `name` in `tenant_id` (route slug `slug`)
+    /// holding `roles`, sign them in through the production password login,
+    /// and create a personal API key limited to `ceiling`; returns
+    /// `(id, password, api_key)`.
+    ///
+    /// # Errors
+    /// Returns an error when the User cannot be created, signed in, or issued
+    /// a personal key.
+    pub async fn bootstrap_password_user_key_in_tenant(
+        &self,
+        tenant_id: DataTenantId,
+        slug: &str,
+        name: &str,
+        roles: &[&str],
+        ceiling: &[&str],
+    ) -> Result<(PrincipalId, SecretString, SecretString), WyrdTestServerError> {
+        let (user_id, username, password) = self
+            .bootstrap_password_user_in_tenant(tenant_id, name, roles)
+            .await?;
         let (headers, _) = self
             .browser_json(
                 "/auth/browser/password/login",
                 None,
-                &serde_json::json!({ "tenant": slug, "username": name, "password": password }),
+                &serde_json::json!({
+                    "tenant": slug,
+                    "username": username,
+                    "password": password.expose_secret()
+                }),
             )
             .await?;
         let cookie = headers
@@ -3605,10 +3658,7 @@ impl WyrdTestServer {
         let key = issued["credential"]
             .as_str()
             .ok_or_else(|| WyrdTestServerError::Auth("issuance returned no key".to_owned()))?;
-        Ok((
-            PrincipalId::new(user_id),
-            SecretString::from(key.to_owned()),
-        ))
+        Ok((user_id, password, SecretString::from(key.to_owned())))
     }
 
     /// Store `count` more keys owned by User `user`, all created at one

@@ -54,44 +54,54 @@ pub(crate) fn permissions_catalog_router() -> utoipa_axum::router::OpenApiRouter
 /// operation definitions.
 ///
 /// Conveys no grants and issues zero product SQL statements and zero Bifrost
-/// submissions. Cookie callers may pass `?tenant=<key>` as on session metadata
-/// to select a single workspace cookie; when supplied, the resolved tenant must
-/// match. Bearer callers authenticate by their verified principal.
+/// submissions. Cookie callers must pass `?tenant=<key>` as on session metadata
+/// to select a single workspace cookie, and the resolved tenant must match.
+/// Bearer callers authenticate strictly by their verified principal, ignoring
+/// any `?tenant=` query parameter.
 ///
 /// # Errors
-/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query,
+/// Returns `WYRD_SPEC_400_VALIDATION` for a malformed query, missing `?tenant=`
+/// on a cookie call, or ambiguous workspace session cookie;
 /// `WYRD_AUTH_401_UNAUTHENTICATED` / `WYRD_AUTH_401_INVALID_TOKEN` /
-/// `WYRD_AUTH_401_TOKEN_EXPIRED` when unauthenticated, and
-/// `WYRD_SPEC_404_NOT_FOUND` when `?tenant` names another workspace.
+/// `WYRD_AUTH_401_TOKEN_EXPIRED` when unauthenticated; and
+/// `WYRD_SPEC_404_NOT_FOUND` when a cookie call's `?tenant` names another
+/// workspace.
 #[utoipa::path(
     get,
     path = "/access/permissions",
     params(BrowserSessionQuery),
     responses(
         (status = 200, description = "Shared permission catalog", body = PermissionCatalog),
-        (status = 400, description = "Malformed query or ambiguous workspace session cookie \
-          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 400, description = "Malformed query, missing ?tenant= on a cookie call, or \
+          ambiguous workspace session cookie (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token or matching \
           workspace browser session (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
-        (status = 404, description = "The requested tenant does not match the verified caller \
-          (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
+        (status = 404, description = "The requested tenant does not match the verified browser \
+          session (WYRD_SPEC_404_NOT_FOUND)", body = WyrdProblem),
         (status = 503, description = "Authorization or verifier unavailable \
           (WYRD_AUTH_503_VERIFY_UNAVAILABLE, WYRD_AUTH_503_AUTHORIZATION_UNAVAILABLE)",
           body = WyrdProblem)
     ),
     tag = "Access"
 )]
-#[tracing::instrument(level = "debug", skip(state, caller, query))]
+#[tracing::instrument(level = "debug", skip(state, caller, browser, query))]
 pub(crate) async fn list_access_permissions(
     State(state): State<AppState>,
     caller: Caller,
+    browser: Option<axum::extract::Extension<crate::auth::browser::BrowserAuthenticated>>,
     query: Result<Query<BrowserSessionQuery>, QueryRejection>,
 ) -> Result<Json<PermissionCatalog>, WyrdErrorResponse> {
     let Query(query) = query.map_err(|rejection| {
         invalid(&rejection.body_text(), json!({ "reason": "query_invalid" }))
     })?;
-    if let Some(requested) = query.tenant {
+    if browser.is_some() {
+        let Some(requested) = query.tenant else {
+            return Err(invalid(
+                "cookie requests to the permission catalog require ?tenant=<key>",
+                json!({ "reason": "tenant_required" }),
+            ));
+        };
         let route = state
             .auth
             .authority
@@ -403,6 +413,20 @@ pub(crate) async fn put_access_role(
     }
     if request.operations.is_empty() {
         return Err(refused("a role needs at least one operation"));
+    }
+    if let Some(op) = request
+        .operations
+        .iter()
+        .find(|op| !wyrd_spec::auth::is_custom_role_operation(op))
+    {
+        return Err(invalid(
+            "operation is not eligible for a custom role",
+            json!({
+                "role": role,
+                "resource": op.resource,
+                "action": op.action,
+            }),
+        ));
     }
     let description = request
         .description

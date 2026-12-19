@@ -1374,7 +1374,7 @@ impl DevServer {
         .is_err()
         {
             self.diagnostics.notice(&format!(
-                "Tenant administrator `{LOCAL_ADMIN_USERNAME}` was created, but no invoking terminal received its initial password; with the saved administrator credential, run `wyrd principal list --kind user` to find `{LOCAL_ADMIN_USERNAME}`'s id, then `wyrd principal user password-reset <principal-id>` and enter the one-time code at {login}."
+                "Tenant administrator `{LOCAL_ADMIN_USERNAME}` was created, but no invoking terminal received its initial password; with the saved administrator credential and `--server` / `WYRD_SERVER_URL`, run `wyrd principal list --kind user` to find `{LOCAL_ADMIN_USERNAME}`'s id, then `wyrd principal user password-reset <principal-id>` and enter the one-time code at the returned reset URL."
             ));
         }
     }

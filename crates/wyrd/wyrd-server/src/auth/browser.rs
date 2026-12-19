@@ -46,6 +46,11 @@ use crate::components::platform::social::{admit_sign_in, social};
 use crate::http::error::{WyrdErrorResponse, body_rejection};
 use crate::state::AppState;
 
+/// Marker extension indicating the request was authenticated through a
+/// browser session cookie rather than an explicit bearer token.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BrowserAuthenticated;
+
 /// Request extension marking recent human sign-in proof: the request was
 /// authenticated by a password or provider browser session created at most
 /// five minutes ago. Bearer, API-key and recovery-session requests never
@@ -567,10 +572,8 @@ pub async fn logout(
     let Json(request) = request.map_err(|rejection| body_rejection(&rejection))?;
     require_same_origin(&headers, &origin)?;
     let sessions = browser_sessions(&state)?;
-    for (label, value) in session_cookies(&headers) {
-        if label.as_ref() == Some(&request.tenant) {
-            sessions.logout(&request.tenant, &value).await?;
-        }
+    if let Some(value) = select_session_cookie(&headers, &request.tenant)? {
+        sessions.logout(&request.tenant, &value).await?;
     }
     Ok(with_cookies(
         StatusCode::NO_CONTENT,

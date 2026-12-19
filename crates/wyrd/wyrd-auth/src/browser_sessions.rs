@@ -320,10 +320,8 @@ impl BrowserSessions {
                 }
                 (TenantGrant::OidcLogin, BrowserCredential::Sso)
             }
-            BrowserSessionAuthority::ApiKey(credential_id) => (
-                TenantGrant::BrowserRecovery { credential_id },
-                BrowserCredential::ApiKey,
-            ),
+            // API-key browser sessions are retired; existing rows fail closed.
+            BrowserSessionAuthority::ApiKey(_) => return Err(session_invalid()),
             // The lookup already required this revision to be the User's
             // current one.
             BrowserSessionAuthority::Password(_) => {
@@ -336,9 +334,8 @@ impl BrowserSessions {
         let (password, social) = match live.authority {
             BrowserSessionAuthority::Password(_) => (true, None),
             BrowserSessionAuthority::Social(anchor) => (false, Some(anchor)),
-            BrowserSessionAuthority::Connection(_) | BrowserSessionAuthority::ApiKey(_) => {
-                (false, None)
-            }
+            BrowserSessionAuthority::Connection(_) => (false, None),
+            BrowserSessionAuthority::ApiKey(_) => return Err(session_invalid()),
         };
         if !self.issuer.method_still_offered(password, social).await? {
             return Err(IssuanceError::ConnectionInactive.into());

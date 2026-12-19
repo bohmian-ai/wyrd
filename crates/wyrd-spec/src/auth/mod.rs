@@ -27,7 +27,8 @@ pub use access::{
     Operation, PermissionCatalog, PermissionCatalogEntry, PermissionScopeKind, PrincipalAccessArgs,
     PutRoleArgs, PutRoleRequest, ROLE_PAGE_SIZE, RoleBindingList, RoleBindingQuery,
     RoleBindingView, RoleList, RoleQuery, RoleView, ScopedRoleAssignment, UnbindArgs,
-    compatible_scopes, compile_binding, permission_catalog,
+    compatible_scopes, compile_binding, is_custom_role_operation, permission_catalog,
+    validate_operation_scope,
 };
 pub use admin::{
     ClaimMappingPayload, ClientAuthKind, CreateTrustedIssuerRequest, CreateWorkloadBindingRequest,

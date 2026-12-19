@@ -1235,24 +1235,26 @@ pub struct GithubBrowser {
 
 #[pymethods]
 impl GithubBrowser {
-    /// Sign a browser in at `server_base` to tenant `tenant` with `api_key`
-    /// through the production browser API-key sign-in.
+    /// Sign a browser in at `server_base` to tenant `tenant` as a local human
+    /// password User through `POST /auth/browser/password/login`.
     ///
     /// # Errors
     /// Raises the harness error when sign-in refuses or cannot be sent.
     #[staticmethod]
-    fn sign_in(
+    fn sign_in_password(
         py: Python<'_>,
         server_base: &str,
         tenant: &str,
-        api_key: &str,
+        username: &str,
+        password: &str,
     ) -> WyrdPyResult<Self> {
         let inner = py
             .detach(|| {
-                wyrd_runtime::runtime().block_on(NativeGithubBrowser::sign_in(
+                wyrd_runtime::runtime().block_on(NativeGithubBrowser::sign_in_password(
                     server_base,
                     tenant,
-                    api_key,
+                    username,
+                    password,
                 ))
             })
             .map_err(py_error)?;

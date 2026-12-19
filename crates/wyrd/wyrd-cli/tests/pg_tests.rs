@@ -30,7 +30,7 @@ use wyrd_testing::reserve_loopback_addr;
 use crate::mcp_journey::{Proxy, list_tables_through_proxy, wyrd};
 
 /// A fresh external database, installed artifacts, and one owned CLI process.
-struct LocalDev {
+pub(crate) struct LocalDev {
     /// Foreground CLI until it has been interrupted and reaped.
     child: Option<Child>,
     /// Captured stdout drained continuously, so logs cannot block the child.
@@ -38,19 +38,19 @@ struct LocalDev {
     /// Redacted stderr drained continuously, independently of stdout.
     stderr: Option<JoinHandle<String>>,
     /// Temporary deployment and user files; survives safe reruns.
-    home: tempfile::TempDir,
+    pub(crate) home: tempfile::TempDir,
     /// Owns the initially empty database until every child has stopped.
     _database: UnmigratedDatabase,
     /// Ordinary database-owner URL passed only through child environments.
     dsn: SecretString,
     /// HTTP socket reserved independently for each fixture.
-    bind: String,
+    pub(crate) bind: String,
     /// Isolated gRPC listener used by the normal server.
     grpc: String,
     /// Isolated Bifrost peer listener used by the normal server.
     peer: String,
     /// Isolated listener and public origin of the production UI's Node BFF.
-    ui: String,
+    pub(crate) ui: String,
     /// The JSON readiness result of the current start, when JSON was used.
     ready: Option<serde_json::Value>,
 }
@@ -65,7 +65,7 @@ impl LocalDev {
     /// Panics when the managed database, compiled binary, UI build, or fixture
     /// files cannot be prepared. Build wyrd-server and the UI through mise
     /// before this target.
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let database = UnmigratedDatabase::create()
             .await
             .expect("empty managed database");
@@ -106,7 +106,7 @@ impl LocalDev {
     }
 
     /// A fresh process resolving only the fixture's saved local files.
-    fn command(&self) -> Command {
+    pub(crate) fn command(&self) -> Command {
         let mut command = wyrd(self.home.path());
         command
             .current_dir(self.home.path())
@@ -446,7 +446,7 @@ impl LocalDev {
     /// # Panics
     /// Panics if the temporary home path is not UTF-8, which the fixture's
     /// `tempfile` location never produces on supported hosts.
-    fn environment(&self) -> Environment {
+    pub(crate) fn environment(&self) -> Environment {
         Environment::from([(
             "WYRD_CONFIG_HOME",
             self.home.path().join("wyrd").to_str().expect("UTF-8 home"),
@@ -1466,7 +1466,7 @@ fn fake_agents(root: &Path, programs: &[&str]) -> PathBuf {
 
 /// `wyrd init guided` attached to a pseudo-terminal, as a person runs it:
 /// stdin, stdout, and stderr all share the terminal.
-struct Guided {
+pub(crate) struct Guided {
     /// The CLI process.
     child: Child,
     /// The controlling side, where answers are typed.
@@ -1476,7 +1476,7 @@ struct Guided {
     /// Terminal output read off the controlling side.
     output: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     /// Everything printed so far, with `\r\n` folded to `\n`.
-    printed: String,
+    pub(crate) printed: String,
 }
 
 impl Guided {
@@ -1484,7 +1484,7 @@ impl Guided {
     ///
     /// # Panics
     /// Panics when the pseudo-terminal cannot be opened or the CLI cannot start.
-    fn spawn(mut command: Command) -> Self {
+    pub(crate) fn spawn(mut command: Command) -> Self {
         use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
         use std::io::Read as _;
         use std::os::unix::ffi::OsStrExt as _;
@@ -1530,7 +1530,7 @@ impl Guided {
     ///
     /// # Panics
     /// Panics when `text` does not appear within the readiness budget.
-    async fn expect(&mut self, text: &str) {
+    pub(crate) async fn expect(&mut self, text: &str) {
         let shown = tokio::time::timeout(Duration::from_secs(150), async {
             while !self.printed.contains(text) {
                 let Some(bytes) = self.output.recv().await else {
@@ -1587,7 +1587,7 @@ impl Guided {
     ///
     /// # Panics
     /// Panics when the CLI cannot be signalled or awaited.
-    async fn interrupt(&mut self) -> Option<i32> {
+    pub(crate) async fn interrupt(&mut self) -> Option<i32> {
         let pid = self.child.id().expect("live CLI");
         assert!(
             Command::new("kill")

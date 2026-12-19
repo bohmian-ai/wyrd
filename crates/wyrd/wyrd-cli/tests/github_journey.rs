@@ -190,7 +190,17 @@ mod pg_tests {
             .await
             .expect("test server starts");
         let base = server.base_url().expect("bound").to_owned();
-        let admin = key(&server, "github_cli_admin", &["admin"]).await;
+        let (_, password, admin_key) = server
+            .bootstrap_password_user_key_in_tenant(
+                server.data_tenant_id(),
+                server.pg_fixture().tenant_slug(),
+                "github_cli_admin",
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
+            .await
+            .expect("administrator bootstraps");
+        let admin = admin_key.expose_secret().to_owned();
         let viewer = key(&server, "github_cli_viewer", &["viewer"]).await;
 
         let before = json("status", &github("status", &base, &admin).await);
@@ -211,9 +221,14 @@ mod pg_tests {
             .as_str()
             .expect("connect prints the install URL");
         assert!(receipt["expires_at"].is_string(), "{receipt}");
-        let mut browser = GithubBrowser::sign_in(&base, server.pg_fixture().tenant_slug(), &admin)
-            .await
-            .expect("browser signs in");
+        let mut browser = GithubBrowser::sign_in_password(
+            &base,
+            server.pg_fixture().tenant_slug(),
+            "github_cli_admin",
+            password.expose_secret(),
+        )
+        .await
+        .expect("browser signs in");
         let answer = browser.open(url).await.expect("browser navigates");
         assert_eq!(answer.status, 200, "{:?}", answer.body);
 
@@ -400,12 +415,26 @@ mod pg_tests {
                 .await
                 .expect("test server starts");
             let base = server.base_url().expect("bound").to_owned();
-            let admin = key(&server, "evidence_cli_admin", &["admin"]).await;
+            let (_, password, admin_key) = server
+                .bootstrap_password_user_key_in_tenant(
+                    server.data_tenant_id(),
+                    server.pg_fixture().tenant_slug(),
+                    "evidence_cli_admin",
+                    &["admin"],
+                    &["wildcard:wildcard"],
+                )
+                .await
+                .expect("administrator bootstraps");
+            let admin = admin_key.expose_secret().to_owned();
             let receipt = json("connect", &github("connect", &base, &admin).await);
-            let mut browser =
-                GithubBrowser::sign_in(&base, server.pg_fixture().tenant_slug(), &admin)
-                    .await
-                    .expect("browser signs in");
+            let mut browser = GithubBrowser::sign_in_password(
+                &base,
+                server.pg_fixture().tenant_slug(),
+                "evidence_cli_admin",
+                password.expose_secret(),
+            )
+            .await
+            .expect("browser signs in");
             let url = receipt["authorization_url"]
                 .as_str()
                 .expect("connect prints the install URL");

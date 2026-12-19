@@ -430,6 +430,8 @@ struct OperationDef {
     label: &'static str,
     /// Concise description of what the operation allows.
     description: &'static str,
+    /// Object scope kinds accepted by this operation.
+    compatible_scopes: &'static [PermissionScopeKind],
     /// Whether custom roles may include this operation.
     custom_role_eligible: bool,
 }
@@ -452,43 +454,127 @@ const ALL_OR_GITHUB_CONNECTION: &[PermissionScopeKind] = &[
     PermissionScopeKind::GithubConnection,
 ];
 
-/// Returns the object scope kinds accepted by `(resource, action)`.
+/// Returns the object scope kinds accepted by `(resource, action)` from
+/// [`TENANT_OPERATION_CATALOG`].
 ///
-/// This is the single scope-compatibility table shared by
-/// [`Permission::validate`], [`compile_binding`], and [`permission_catalog`].
+/// Operations outside the tenant catalog (wildcards, composites, platform-plane
+/// resources, and peer-only operations) are tenant/plane-wide only
+/// ([`PermissionScopeKind::All`]).
 #[must_use]
-pub const fn compatible_scopes(
+pub fn compatible_scopes(resource: &Resource, action: &Action) -> &'static [PermissionScopeKind] {
+    TENANT_OPERATION_CATALOG
+        .iter()
+        .find(|def| def.resource == *resource && def.action == *action)
+        .map_or(ALL_ONLY, |def| def.compatible_scopes)
+}
+
+/// Whether `operation` is in [`TENANT_OPERATION_CATALOG`] and eligible for a
+/// tenant custom role.
+#[must_use]
+pub fn is_custom_role_operation(operation: &Operation) -> bool {
+    TENANT_OPERATION_CATALOG.iter().any(|def| {
+        def.resource == operation.resource
+            && def.action == operation.action
+            && def.custom_role_eligible
+    })
+}
+
+/// Validates that `scope` is compatible with `(resource, action)` using
+/// [`TENANT_OPERATION_CATALOG`] as the single source of truth.
+///
+/// # Errors
+/// Returns the scope's own identity error, or
+/// [`crate::auth::PermissionScopeError::InvalidIdentifier`] with field:
+/// - `"scope"` when a `Card` scope names a kind other than `Verifier` (for
+///   [`Resource::Verifier`]) or `Service` (for [`Resource::Services`]);
+/// - `"action"` when `resource` accepts that scope variant for another action;
+/// - `"resource"` when `resource` accepts no non-`All` scope of that variant.
+pub fn validate_operation_scope(
     resource: &Resource,
     action: &Action,
-) -> &'static [PermissionScopeKind] {
-    match (resource, action) {
-        (Resource::BifrostQuery, Action::Read) | (Resource::BifrostRecord, Action::Write) => {
-            ALL_OR_BIFROST
+    scope: &PermissionScope,
+) -> Result<(), crate::auth::PermissionScopeError> {
+    scope.validate()?;
+    if *scope == PermissionScope::All {
+        return Ok(());
+    }
+    let refuse = |field: &'static str, value: &str| {
+        Err(crate::auth::PermissionScopeError::InvalidIdentifier {
+            field,
+            value: value.to_owned(),
+        })
+    };
+    let matches_variant = |kind: PermissionScopeKind| {
+        matches!(
+            (scope, kind),
+            (PermissionScope::Bifrost(_), PermissionScopeKind::Bifrost)
+                | (PermissionScope::Gateway(_), PermissionScopeKind::Gateway)
+                | (PermissionScope::Tool(_), PermissionScopeKind::Tool)
+                | (
+                    PermissionScope::GithubConnection(_),
+                    PermissionScopeKind::GithubConnection
+                )
+                | (
+                    PermissionScope::Analytics(_),
+                    PermissionScopeKind::Analytics
+                )
+                | (
+                    PermissionScope::Card(_),
+                    PermissionScopeKind::Card
+                        | PermissionScopeKind::VerifierCard
+                        | PermissionScopeKind::ServiceCard,
+                )
+        )
+    };
+    let mut owns_variant = false;
+    for def in TENANT_OPERATION_CATALOG
+        .iter()
+        .filter(|def| def.resource == *resource)
+    {
+        for &kind in def.compatible_scopes {
+            if !matches_variant(kind) {
+                continue;
+            }
+            owns_variant = true;
+            if let PermissionScope::Card(card) = scope {
+                let wrong_kind = match kind {
+                    PermissionScopeKind::VerifierCard => {
+                        *card.kind() != crate::envelope::CardKind::Verifier
+                    }
+                    PermissionScopeKind::ServiceCard => {
+                        *card.kind() != crate::envelope::CardKind::Service
+                    }
+                    _ => false,
+                };
+                if wrong_kind {
+                    return refuse("scope", card.kind().wire_name());
+                }
+            }
+            if def.action == *action {
+                return Ok(());
+            }
         }
-        (Resource::Gateway, Action::Invoke) => ALL_OR_GATEWAY,
-        (Resource::Tool, Action::Invoke) => ALL_OR_TOOL,
-        (Resource::Cards, Action::Read | Action::Write | Action::Delete)
-        | (Resource::Artifacts | Resource::Executions, Action::Read | Action::Write) => ALL_OR_CARD,
-        (Resource::GithubConnections, Action::Read | Action::Write) => ALL_OR_GITHUB_CONNECTION,
-        (Resource::Analytics, Action::Read | Action::Write | Action::ManageAccess) => {
-            ALL_OR_ANALYTICS
-        }
-        (Resource::Verifier, Action::Run | Action::Approve) => ALL_OR_VERIFIER_CARD,
-        (Resource::Services, Action::Install) => ALL_OR_SERVICE_CARD,
-        _ => ALL_ONLY,
+    }
+    if owns_variant {
+        refuse("action", action.as_str().unwrap_or("any_of"))
+    } else {
+        refuse("resource", resource.as_str().unwrap_or("any_of"))
     }
 }
 
 /// Closed list of tenant-plane catalog operations.
 ///
-/// Excludes wildcards, composites, platform-plane resources, and peer-only
-/// engine operations.
+/// Single source of truth for [`permission_catalog`], [`compatible_scopes`],
+/// [`is_custom_role_operation`], and [`validate_operation_scope`]. Excludes
+/// wildcards, composites, platform-plane resources, and peer-only engine
+/// operations.
 const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
     OperationDef {
         resource: Resource::Cards,
         action: Action::Read,
         label: "Read Cards",
         description: "Read Card definitions, metadata, and bindings without execution history.",
+        compatible_scopes: ALL_OR_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -496,6 +582,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write Cards",
         description: "Register and update Card versions and their bindings.",
+        compatible_scopes: ALL_OR_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -503,6 +590,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Delete,
         label: "Delete Cards",
         description: "Delete Card versions within the granted scope.",
+        compatible_scopes: ALL_OR_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -510,6 +598,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read executions",
         description: "Read verification executions, reviews, findings, evidence, and publications under the recorded parent.",
+        compatible_scopes: ALL_OR_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -517,6 +606,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write execution feedback",
         description: "Record your own feedback on executions under the granted parent.",
+        compatible_scopes: ALL_OR_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -524,6 +614,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read artifacts",
         description: "Read artifact metadata and authorized bytes.",
+        compatible_scopes: ALL_OR_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -531,6 +622,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write artifacts",
         description: "Upload and attach artifacts.",
+        compatible_scopes: ALL_OR_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -538,6 +630,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Run,
         label: "Run Verifiers",
         description: "Execute Verifier Cards and submit manual runs.",
+        compatible_scopes: ALL_OR_VERIFIER_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -545,6 +638,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Approve,
         label: "Approve Verifiers",
         description: "Decide pending approvals on executions of the granted Verifiers.",
+        compatible_scopes: ALL_OR_VERIFIER_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -552,6 +646,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Install,
         label: "Install Services",
         description: "Install or deploy Service Cards.",
+        compatible_scopes: ALL_OR_SERVICE_CARD,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -559,6 +654,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read Operators",
         description: "Read redacted Operator connection metadata.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -566,6 +662,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write Operators",
         description: "Create, update, rotate, and disable Operator connections.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -573,6 +670,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Invoke,
         label: "Invoke Operators",
         description: "Invoke configured Operator connections.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -580,6 +678,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write Triggers",
         description: "Create and manage Trigger activations.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -587,6 +686,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read policy",
         description: "Read tenant resource policy and its effective revision.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -594,6 +694,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write policy",
         description: "Replace tenant resource policy rules.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -601,6 +702,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Lock,
         label: "Lock policy",
         description: "Lock Policy declarations.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -608,6 +710,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read audit log",
         description: "Read retained permission audit decisions for the workspace.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -615,6 +718,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read Bifrost tables",
         description: "List and describe Bifrost table schemas.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -622,6 +726,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write Bifrost tables",
         description: "Create and alter Bifrost table definitions.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -629,6 +734,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read table expiration",
         description: "Read per-table data expiration policies.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -636,6 +742,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write table expiration",
         description: "Set or clear per-table data expiration policies.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -643,6 +750,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write Bifrost records",
         description: "Append records to Bifrost tables within the granted scope.",
+        compatible_scopes: ALL_OR_BIFROST,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -650,6 +758,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Query Bifrost",
         description: "Execute read queries over Bifrost tables within the granted scope.",
+        compatible_scopes: ALL_OR_BIFROST,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -657,6 +766,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read Gateway",
         description: "Read Gateway deployments, redacted credentials, and policies.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -664,6 +774,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write Gateway",
         description: "Configure Gateway deployments, credentials, budgets, and policies.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -671,6 +782,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Delete,
         label: "Delete Gateway",
         description: "Delete Gateway deployments, credentials, and policies.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -678,6 +790,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Invoke,
         label: "Invoke Gateway",
         description: "Invoke Gateway deployments and models within the granted scope.",
+        compatible_scopes: ALL_OR_GATEWAY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -685,6 +798,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read Gateway payloads",
         description: "Read captured Gateway request and response payload fields.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -692,6 +806,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read RUM sources",
         description: "Read resolved browser RUM stack frames from uploaded source maps.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -699,6 +814,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write RUM sources",
         description: "Upload and delete browser RUM source maps.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -706,6 +822,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Invoke,
         label: "Invoke Agent tools",
         description: "Invoke built-in or external Agent tools within the granted scope.",
+        compatible_scopes: ALL_OR_TOOL,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -713,6 +830,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read analytics",
         description: "Read saved queries, charts, and dashboards.",
+        compatible_scopes: ALL_OR_ANALYTICS,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -720,6 +838,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write analytics",
         description: "Save revisions and archive analytics assets.",
+        compatible_scopes: ALL_OR_ANALYTICS,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -727,6 +846,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::ManageAccess,
         label: "Manage analytics access",
         description: "Grant, revoke, and reassign access to saved analytics assets.",
+        compatible_scopes: ALL_OR_ANALYTICS,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -734,6 +854,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Administer Service accounts",
         description: "Create and administer Service accounts, credentials, and principal listings.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -741,6 +862,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Administer Users",
         description: "Create, invite, suspend, and reset passwords for local Users.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -748,6 +870,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Administer SSO connections",
         description: "Stage, test, activate, and deactivate the workspace OIDC connection.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -755,6 +878,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read GitHub connections",
         description: "Read GitHub connection settings and installation inventory.",
+        compatible_scopes: ALL_OR_GITHUB_CONNECTION,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -762,6 +886,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Write,
         label: "Write GitHub connections",
         description: "Configure the workspace GitHub connection and repository selection.",
+        compatible_scopes: ALL_OR_GITHUB_CONNECTION,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -769,6 +894,7 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Read,
         label: "Read usage",
         description: "Read workspace accepted-ingress usage totals and current capacity.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
     OperationDef {
@@ -776,12 +902,12 @@ const TENANT_OPERATION_CATALOG: &[OperationDef] = &[
         action: Action::Delete,
         label: "Delete standalone files",
         description: "Delete eligible unbound completed Files; requires an explicit grant.",
+        compatible_scopes: ALL_ONLY,
         custom_role_eligible: true,
     },
 ];
 
-/// Builds the typed shared permission catalog from the static operation
-/// definitions and [`compatible_scopes`].
+/// Builds the typed shared permission catalog from [`TENANT_OPERATION_CATALOG`].
 ///
 /// The catalog is static metadata only and conveys no grants.
 #[must_use]
@@ -794,7 +920,7 @@ pub fn permission_catalog() -> PermissionCatalog {
                 action: def.action.clone(),
                 label: def.label.to_owned(),
                 description: def.description.to_owned(),
-                compatible_scopes: compatible_scopes(&def.resource, &def.action).to_vec(),
+                compatible_scopes: def.compatible_scopes.to_vec(),
                 custom_role_eligible: def.custom_role_eligible,
             })
             .collect(),
@@ -901,6 +1027,104 @@ mod tests {
     ///
     /// # Panics
     /// Panics when compilation yields the wrong scoped permissions.
+    /// Proves every catalog operation matches `compile_binding` across all
+    /// scope kinds and rejects uncatalogued or non-custom-role-eligible ops.
+    ///
+    /// # Panics
+    /// Panics on any mismatch between catalog metadata and compiler behavior.
+    #[test]
+    fn catalog_matches_compile_binding_and_custom_role_eligibility() {
+        use super::{PermissionScopeKind, is_custom_role_operation, permission_catalog};
+        use crate::auth::{BifrostPermissionScope, BifrostSchemaScope, PermissionScopeError};
+        use crate::ids::{AnalyticsAssetId, GithubConnectionId};
+
+        let sample = |kind: PermissionScopeKind| match kind {
+            PermissionScopeKind::All => PermissionScope::All,
+            PermissionScopeKind::Card => payments(),
+            PermissionScopeKind::VerifierCard => {
+                PermissionScope::Card(CardPermissionScope::family(
+                    CardKind::Verifier,
+                    CardName::new("lint").expect("name"),
+                ))
+            }
+            PermissionScopeKind::ServiceCard => PermissionScope::Card(CardPermissionScope::family(
+                CardKind::Service,
+                CardName::new("api").expect("name"),
+            )),
+            PermissionScopeKind::Bifrost => {
+                PermissionScope::Bifrost(BifrostPermissionScope::Schema(BifrostSchemaScope {
+                    catalog: "bifrost".to_owned(),
+                    schema: "traces".to_owned(),
+                }))
+            }
+            PermissionScopeKind::Gateway => PermissionScope::Gateway(GatewayAccess::Deployment {
+                deployment: "chat".parse().expect("deployment"),
+            }),
+            PermissionScopeKind::Tool => PermissionScope::Tool(
+                crate::card::agent::ToolId::Builtin(crate::card::agent::BuiltinTool::CodeRun),
+            ),
+            PermissionScopeKind::Analytics => {
+                PermissionScope::Analytics(AnalyticsAssetId::new_v7())
+            }
+            PermissionScopeKind::GithubConnection => {
+                PermissionScope::GithubConnection(GithubConnectionId::new_v7())
+            }
+        };
+        let all_kinds = [
+            PermissionScopeKind::All,
+            PermissionScopeKind::Card,
+            PermissionScopeKind::VerifierCard,
+            PermissionScopeKind::ServiceCard,
+            PermissionScopeKind::Bifrost,
+            PermissionScopeKind::Gateway,
+            PermissionScopeKind::Tool,
+            PermissionScopeKind::Analytics,
+            PermissionScopeKind::GithubConnection,
+        ];
+        for entry in permission_catalog().permissions {
+            let operation = op(entry.resource.clone(), entry.action.clone());
+            assert!(is_custom_role_operation(&operation), "{entry:?}");
+            for kind in all_kinds {
+                let compiled = compile_binding(std::slice::from_ref(&operation), &sample(kind));
+                let card_compat = (entry.compatible_scopes.contains(&PermissionScopeKind::Card)
+                    && matches!(
+                        kind,
+                        PermissionScopeKind::VerifierCard | PermissionScopeKind::ServiceCard
+                    ))
+                    || entry.compatible_scopes.contains(&kind);
+                assert_eq!(compiled.is_ok(), card_compat, "{entry:?} at {kind:?}");
+            }
+        }
+        assert!(matches!(
+            Permission {
+                resource: Resource::Verifier,
+                action: Action::Run,
+                scope: payments(),
+            }
+            .validate(),
+            Err(PermissionScopeError::InvalidIdentifier { field: "scope", .. })
+        ));
+        assert!(matches!(
+            Permission {
+                resource: Resource::Services,
+                action: Action::Install,
+                scope: payments(),
+            }
+            .validate(),
+            Err(PermissionScopeError::InvalidIdentifier { field: "scope", .. })
+        ));
+        for forbidden in [
+            op(Resource::Wildcard, Action::Wildcard),
+            op(Resource::PlatformTelemetry, Action::Read),
+            op(Resource::Tenants, Action::Write),
+            op(Resource::BifrostPeer, Action::Invoke),
+            op(Resource::PersonalCredentials, Action::Write),
+            op(Resource::Audit, Action::Delete),
+        ] {
+            assert!(!is_custom_role_operation(&forbidden), "{forbidden:?}");
+        }
+    }
+
     #[test]
     fn compile_applies_operations_at_the_binding_scope() {
         let viewer = [

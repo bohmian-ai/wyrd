@@ -2751,6 +2751,100 @@ async fn browser_session_cookie_selection_on_shared_catalog_and_two_workspaces()
         mislabeled.body
     );
 
+    // Cookie requests to the shared catalog without `?tenant=` are refused.
+    let missing_tenant = api(
+        &server,
+        Method::GET,
+        "/v1/access/permissions",
+        None,
+        both.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        missing_tenant.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        missing_tenant.body
+    );
+    assert_eq!(
+        missing_tenant.body["details"]["reason"],
+        json!("tenant_required")
+    );
+
+    // Duplicate `?tenant=` parameters are refused on cookie requests.
+    let dup_tenant = api(
+        &server,
+        Method::GET,
+        &format!("/v1/access/permissions?tenant={acme}&tenant=beta"),
+        None,
+        both.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        dup_tenant.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        dup_tenant.body
+    );
+    assert_eq!(
+        dup_tenant.body["details"]["reason"],
+        json!("tenant_ambiguous")
+    );
+
+    // Bearer requests derive tenant/principal strictly from the verified bearer
+    // and ignore `?tenant=`, including precedence over valid cookies on refusal.
+    let bearer_no_query = api(
+        &server,
+        Method::GET,
+        "/v1/access/permissions",
+        None,
+        Vec::new(),
+        Some(&acme_admin),
+    )
+    .await;
+    assert_eq!(
+        bearer_no_query.status,
+        StatusCode::OK,
+        "{}",
+        bearer_no_query.body
+    );
+    let bearer_other_query = api(
+        &server,
+        Method::GET,
+        "/v1/access/permissions?tenant=does-not-exist",
+        None,
+        both.clone(),
+        Some(&acme_admin),
+    )
+    .await;
+    assert_eq!(
+        bearer_other_query.status,
+        StatusCode::OK,
+        "{}",
+        bearer_other_query.body
+    );
+    let invalid_bearer = api(
+        &server,
+        Method::GET,
+        &format!("/v1/access/permissions?tenant={acme}"),
+        None,
+        both.clone(),
+        Some("not-a-valid-jwt"),
+    )
+    .await;
+    assert_eq!(
+        invalid_bearer.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        invalid_bearer.body
+    );
+    assert_eq!(
+        invalid_bearer.body["code"],
+        json!("WYRD_AUTH_400_BAD_TOKEN_FORMAT")
+    );
+
     // Duplicate cookies for the requested workspace are refused everywhere.
     let dup = vec![acme_cookie.clone(), acme_cookie.clone()];
     for (method, uri, origin, body) in [
@@ -2782,6 +2876,12 @@ async fn browser_session_cookie_selection_on_shared_catalog_and_two_workspaces()
             Some(ORIGIN),
             Some(json!({ "tenant": acme, "email": "ada@example.test" })),
         ),
+        (
+            Method::POST,
+            "/auth/browser/logout".to_owned(),
+            Some(ORIGIN),
+            Some(json!({ "tenant": acme })),
+        ),
     ] {
         let refused = send(
             &server,
@@ -2807,6 +2907,46 @@ async fn browser_session_cookie_selection_on_shared_catalog_and_two_workspaces()
         );
     }
 
+    // Duplicate-cookie POST /auth/device is also refused before approval.
+    let device_dup = server
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/device")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(
+                    header::COOKIE,
+                    format!(
+                        "{}={}; {}={}",
+                        acme_cookie.0, acme_cookie.1, acme_cookie.0, acme_cookie.1
+                    ),
+                )
+                .body(Body::from(format!(
+                    "tenant={acme}&user_code=AAAA-BBBB&decision=approve"
+                )))
+                .expect("device form builds"),
+        )
+        .await
+        .expect("device form responds");
+    assert_eq!(device_dup.status(), StatusCode::BAD_REQUEST);
+    let device_dup_bytes = to_bytes(device_dup.into_body(), 1 << 20)
+        .await
+        .expect("body reads");
+    let device_dup_body: Value = serde_json::from_slice(&device_dup_bytes).expect("problem json");
+    assert_eq!(
+        device_dup_body["details"]["reason"],
+        json!("browser_session_ambiguous")
+    );
+
+    // Refused duplicate-cookie logout revoked neither workspace session.
+    let still_live = read(&server, &format!("?tenant={acme}"), vec![acme_cookie]).await;
+    assert_eq!(still_live.status, StatusCode::OK, "{}", still_live.body);
+    assert_eq!(
+        still_live.body["sessions"].as_array().map(Vec::len),
+        Some(1)
+    );
+
     // Logging out of `acme` ends only `acme` and leaves `beta` live.
     let logout = send(
         &server,
@@ -2827,4 +2967,127 @@ async fn browser_session_cookie_selection_on_shared_catalog_and_two_workspaces()
     assert_eq!(remaining[0]["tenant"], json!("beta"));
 
     server.shutdown().await.expect("server shuts down");
+}
+
+/// An already-persisted `ApiKey`-anchored browser session row is refused on
+/// every browser session resolution path, while headless `/auth/token` exchange
+/// for that API key continues to work.
+///
+/// # Panics
+/// Panics if the legacy `ApiKey` browser session authorizes or headless token
+/// exchange stops working.
+#[tokio::test(flavor = "current_thread")]
+async fn persisted_api_key_browser_session_is_rejected() {
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
+        .await
+        .expect("test server starts");
+    let tenant = server.pg_fixture().tenant_slug().to_owned();
+    let (principal_id, key) = service(&server, server.data_tenant_id(), "legacy-browser-key").await;
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let api_key_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM wyrd.auth_api_keys WHERE data_tenant_id = $1 AND principal_id = $2",
+    )
+    .bind(server.data_tenant_id().as_uuid())
+    .bind(principal_id)
+    .fetch_one(&pool)
+    .await
+    .expect("api key row exists");
+    let raw_cookie = "legacy-persisted-api-key-session-cookie";
+    let digest = Sha256::digest(raw_cookie.as_bytes()).to_vec();
+    sqlx::query(
+        "INSERT INTO wyrd.auth_browser_sessions \
+            (session_hash, data_tenant_id, principal_id, api_key_id, expires_at) \
+         VALUES ($1, $2, $3, $4, statement_timestamp() + interval '12 hours')",
+    )
+    .bind(&digest)
+    .bind(server.data_tenant_id().as_uuid())
+    .bind(principal_id)
+    .bind(api_key_id)
+    .execute(&pool)
+    .await
+    .expect("legacy session row inserted");
+
+    let jar = vec![(cookie_name(&tenant), raw_cookie.to_owned())];
+    let metadata = read(&server, &format!("?tenant={tenant}"), jar.clone()).await;
+    assert_eq!(
+        metadata.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        metadata.body
+    );
+    let catalog = api(
+        &server,
+        Method::GET,
+        &format!("/v1/access/permissions?tenant={tenant}"),
+        None,
+        jar,
+        None,
+    )
+    .await;
+    assert_eq!(catalog.status, StatusCode::UNAUTHORIZED, "{}", catalog.body);
+
+    // Headless exchange for the same key continues to work.
+    server
+        .exchange_api_key(&key)
+        .await
+        .expect("headless exchange succeeds");
+    server.shutdown().await.expect("server shuts down");
+}
+
+/// When the browser-session store is unavailable, CLI device approval fails
+/// with `503 WYRD_AUTH_503_VERIFY_UNAVAILABLE` rather than treating the caller
+/// as signed out.
+///
+/// # Panics
+/// Panics if the outage is swallowed or cleared as an unauthenticated session.
+#[tokio::test(flavor = "current_thread")]
+async fn cli_login_propagates_unavailable_browser_session_store() {
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(ORIGIN)
+        .start_in_process()
+        .await
+        .expect("test server starts");
+    let tenant = server.pg_fixture().tenant_slug().to_owned();
+    let admin = admin_bearer(&server, server.data_tenant_id()).await;
+    let enrolled = enroll(&server, &admin, "admin", "device-outage", &strong(1)).await;
+    let cookie = [(
+        cookie_name(&tenant),
+        enrolled.cookie_value(&cookie_name(&tenant)),
+    )];
+
+    server.state().postgres.wyrd().app_pool().close().await;
+    let outage = server
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/device")
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, format!("{}={}", cookie[0].0, cookie[0].1))
+                .body(Body::from(format!(
+                    "tenant={tenant}&user_code=AAAA-BBBB&decision=approve"
+                )))
+                .expect("device form builds"),
+        )
+        .await
+        .expect("device form responds");
+    let outage_status = outage.status();
+    let outage_bytes = to_bytes(outage.into_body(), 1 << 20)
+        .await
+        .expect("body reads");
+    let outage_body: Value = serde_json::from_slice(&outage_bytes).expect("problem json");
+    assert_eq!(
+        outage_status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{outage_body}"
+    );
+    assert_eq!(
+        outage_body["code"],
+        json!("WYRD_AUTH_503_VERIFY_UNAVAILABLE")
+    );
 }

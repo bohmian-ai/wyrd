@@ -100,18 +100,40 @@ async fn authenticate_tenant_http(
         .extensions()
         .get::<OriginalUri>()
         .map_or_else(|| request.uri().path(), |original| original.path());
-    let selector = tenant_route(path)
-        .map(|(key, _)| key.to_owned())
-        .or_else(|| {
-            (path == "/v1/access/permissions")
-                .then(|| request.uri().query())
-                .flatten()
-                .and_then(|query| {
-                    url::form_urlencoded::parse(query.as_bytes())
-                        .find(|(key, _)| key == "tenant")
-                        .map(|(_, value)| value.into_owned())
+    let selector = if path == "/v1/access/permissions" {
+        let query_tenants: Vec<String> = request
+            .uri()
+            .query()
+            .map(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .filter(|(key, _)| key == "tenant")
+                    .map(|(_, value)| value.into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if query_tenants.len() > 1 {
+            return WyrdErrorResponse(WyrdError::Validation {
+                message: "send at most one ?tenant= query parameter".to_owned(),
+                details: serde_json::json!({ "reason": "tenant_ambiguous" }),
+            })
+            .into_response();
+        }
+        if let Some(key) = query_tenants.into_iter().next() {
+            Some(key)
+        } else {
+            if !session_cookies(request.headers()).is_empty() {
+                return WyrdErrorResponse(WyrdError::Validation {
+                    message: "cookie requests to the permission catalog require ?tenant=<key>"
+                        .to_owned(),
+                    details: serde_json::json!({ "reason": "tenant_required" }),
                 })
-        });
+                .into_response();
+            }
+            return authenticate_on(state, request, next, surface).await;
+        }
+    } else {
+        tenant_route(path).map(|(key, _)| key.to_owned())
+    };
     let cookie = if let Some(key) = selector {
         let Ok(slug) = TenantSlug::new(key) else {
             return authenticate_on(state, request, next, surface).await;
@@ -170,6 +192,9 @@ async fn authenticate_browser_session(
                     .extensions_mut()
                     .insert(crate::auth::browser::RecentHumanLogin(session.anchor));
             }
+            request
+                .extensions_mut()
+                .insert(crate::auth::browser::BrowserAuthenticated);
             request
                 .extensions_mut()
                 .insert(AuthenticatedPrincipal::from_verified(Arc::new(

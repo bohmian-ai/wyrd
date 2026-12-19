@@ -26,7 +26,7 @@ use wyrd_spec::ids::TenantSlug;
 use wyrd_spec::request_id::RequestId;
 use wyrd_sql::row_types::auth::HumanLoginAnchor;
 
-use crate::auth::browser::{browser_sessions, session_cookies};
+use crate::auth::browser::{browser_sessions, select_session_cookie};
 use crate::auth::oauth::{ClientForm, OAuthError, OAuthForm, no_store};
 use crate::auth::source::RequestSource;
 use crate::auth::{PublicOrigin, auth_not_configured};
@@ -313,24 +313,27 @@ pub async fn device_decision(
 /// falls back to the provider sign-in.
 ///
 /// # Errors
-/// Returns `WYRD_SPEC_500_INTERNAL` when no browser-session owner is
-/// configured.
+/// Returns `WYRD_SPEC_400_VALIDATION` (`browser_session_ambiguous`) when more
+/// than one cookie carries `tenant_route_key`'s name,
+/// `WYRD_AUTH_503_VERIFY_UNAVAILABLE` when the session store fails, and
+/// `WYRD_SPEC_500_INTERNAL` when no browser-session owner is configured.
 async fn signed_in(
     state: &AppState,
     headers: &HeaderMap,
     tenant_route_key: &TenantSlug,
 ) -> Result<Option<(BrowserSession, HumanLoginAnchor)>, WyrdErrorResponse> {
-    let Some(cookie) = session_cookies(headers)
-        .into_iter()
-        .find_map(|(label, value)| (label.as_ref() == Some(tenant_route_key)).then_some(value))
-    else {
+    let Some(cookie) = select_session_cookie(headers, tenant_route_key)? else {
         return Ok(None);
     };
     let sessions = browser_sessions(state)?;
-    Ok(sessions
-        .resolve(&cookie)
-        .await
-        .ok()
+    let session = match sessions.resolve(&cookie).await {
+        Ok(session) => session,
+        Err(error @ WyrdError::AuthVerifyUnavailable { .. }) => {
+            return Err(WyrdErrorResponse::from(error));
+        }
+        Err(_) => return Ok(None),
+    };
+    Ok(Some(session)
         .filter(|session| session.recent)
         .and_then(|session| session.anchor.map(|anchor| (session, anchor))))
 }

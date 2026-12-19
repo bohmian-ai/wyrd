@@ -1909,47 +1909,153 @@ async fn principal_choices_page_and_resolve_referenced_ids() {
 }
 
 /// Read the authenticated vocabulary without changing the caller's effective grants,
-/// proving with `StatementCapture` at 1 and 50 bindings that the catalog GET
-/// issues 1 request, 0 product SQL statements, and 0 Bifrost submissions.
+/// proving with full-request `StatementCapture` (including authentication) at 1 and
+/// 50 bindings ON THE MEASURED SUBJECT that both bearer and selected-cookie catalog
+/// GETs issue 1 request, 0 product SQL statements beyond auth/route resolution, and
+/// 0 Bifrost submissions, including on cold route resolution.
 ///
 /// # Panics
 /// Panics if the catalog is public, incomplete, duplicated, changes authority,
 /// or performs product SQL or Bifrost submissions.
 async fn permission_catalog() -> std::collections::BTreeSet<String> {
-    let capture = wyrd_testing::StatementCapture::installed(&["list_access_permissions"]);
-    let server = WyrdTestServer::start_in_process()
+    use secrecy::ExposeSecret as _;
+    use tracing::Instrument as _;
+
+    let capture =
+        wyrd_testing::StatementCapture::installed(&["catalog.request", "list_access_permissions"]);
+    let origin = "http://localhost:8080";
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(origin)
+        .start_in_process()
         .await
         .expect("server starts");
-    let (id, jwt) = user(&server, "catalog-admin", &["admin"]).await;
-    let tenant = server.pg_fixture().tenant_slug();
+    let (_, admin_jwt) = user(&server, "catalog-seeder", &["admin"]).await;
+    let tenant = server.pg_fixture().tenant_slug().to_owned();
+
+    // Enroll the measured subject as a local password User so we measure both
+    // bearer AND selected-cookie (`?tenant=<key>`) requests against the same subject.
+    let password = "catalog budget password 2026";
+    let (status, enrolled) = send(
+        &server,
+        &admin_jwt,
+        Method::POST,
+        &format!("/v1/tenants/{tenant}/principals/users"),
+        Some(json!({
+            "username": "catalog-admin",
+            "password": password,
+            "assignments": [{ "role": "admin", "scope": "all" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{enrolled}");
+    let id = enrolled["principal_id"]
+        .as_str()
+        .expect("principal_id")
+        .to_owned();
+    let login = server
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/browser/password/login")
+                .header(axum::http::header::ORIGIN, origin)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "tenant": tenant,
+                        "username": "catalog-admin",
+                        "password": password,
+                    })
+                    .to_string(),
+                ))
+                .expect("login builds"),
+        )
+        .await
+        .expect("login responds");
+    assert_eq!(login.status(), StatusCode::OK);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|value| {
+            value
+                .split(';')
+                .next()
+                .filter(|pair| pair.starts_with("wyrd_session_"))
+        })
+        .expect("session cookie")
+        .to_owned();
+    let (subject_uuid, jwt) = (
+        Uuid::parse_str(&id).expect("uuid"),
+        server
+            .state()
+            .auth
+            .tenant_issuer(server.state().bifrost.scribe_outbox())
+            .expect("issuer")
+            .issue(
+                &mut server
+                    .state()
+                    .postgres
+                    .wyrd()
+                    .tenant_conn(server.data_tenant_id())
+                    .await
+                    .expect("tenant conn"),
+                Uuid::parse_str(&id).expect("uuid"),
+                wyrd_auth::issuance::TenantGrant::OidcLogin,
+                "catalog-budget",
+            )
+            .await
+            .expect("jwt issues")
+            .access_token
+            .expose_secret()
+            .to_owned(),
+    );
+
     let path = format!("/v1/tenants/{tenant}/principals/{id}/access");
-    let miss = format!("/v1/tenants/{tenant}/access/does-not-exist");
+    let miss =
+        format!("/v1/tenants/{tenant}/principals/00000000-0000-0000-0000-000000000000/access");
     let mut created_bindings = 1usize; // catalog-admin's initial admin binding
     let mut last_body = Value::Null;
     for target_bindings in [1usize, 50usize] {
         while created_bindings < target_bindings {
-            let member = format!("catalog-member-{created_bindings}");
-            let _ = user(&server, &member, &["viewer"]).await;
+            let role_name = format!("catalog_role_{created_bindings:02}");
+            let (status, created_role) = send(
+                &server,
+                &admin_jwt,
+                Method::PUT,
+                &format!("/v1/tenants/{tenant}/access/roles/{role_name}"),
+                Some(json!({ "operations": [{ "resource": "cards", "action": "read" }] })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{role_name}: {created_role}");
+            let (status, bound) = send(
+                &server,
+                &admin_jwt,
+                Method::POST,
+                &format!("/v1/tenants/{tenant}/access/bindings"),
+                Some(json!({
+                    "subject": { "principal": { "id": subject_uuid, "kind": "user" } },
+                    "role": role_name,
+                    "scope": "all"
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{role_name}: {bound}");
             created_bindings += 1;
         }
         // Drain setup and the before-grants read before capturing the catalog GET.
         let (status, before) = call(&server, &jwt, Method::GET, &path).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            before["grants"]
-                .as_array()
-                .is_some_and(|rows| !rows.is_empty())
+        assert_eq!(
+            before["grants"].as_array().map(Vec::len),
+            Some(target_bindings),
+            "expected {target_bindings} bindings on measured subject: {before}"
         );
+        // Warm miss check once so both auth and route caches reflect steady state.
         let (miss_status, _) = call(&server, &jwt, Method::GET, &miss).await;
         assert_eq!(miss_status, StatusCode::NOT_FOUND);
         capture.take();
         let _ = capture.take_submissions();
-
-        // Measure the same authenticated miss baseline.
-        let (miss_status, _) = call(&server, &jwt, Method::GET, &miss).await;
-        assert_eq!(miss_status, StatusCode::NOT_FOUND);
-        let miss_statements = capture.take();
-        let miss_submissions = capture.take_submissions();
 
         // Unauthenticated request is refused.
         let response = server
@@ -1965,7 +2071,14 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
         capture.take();
         let _ = capture.take_submissions();
 
-        // Measure the shared catalog GET alone.
+        // 1) Bearer authenticated-miss baseline vs bearer catalog GET (full request capture).
+        let (miss_status, _) = call(&server, &jwt, Method::GET, &miss)
+            .instrument(tracing::info_span!("catalog.request"))
+            .await;
+        assert_eq!(miss_status, StatusCode::NOT_FOUND);
+        let bearer_miss_stmts = capture.take();
+        let bearer_miss_subs = capture.take_submissions();
+
         let catalog_response = server
             .oneshot(
                 Request::builder()
@@ -1974,6 +2087,7 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
                     .body(Body::empty())
                     .expect("request"),
             )
+            .instrument(tracing::info_span!("catalog.request"))
             .await
             .expect("response");
         let status = catalog_response.status();
@@ -1985,29 +2099,212 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
             .await
             .expect("body reads");
         let body: Value = serde_json::from_slice(&bytes).expect("json body");
-        let catalog_statements = capture.take();
-        let catalog_submissions = capture.take_submissions();
+        let bearer_catalog_stmts = capture.take();
+        let bearer_catalog_subs = capture.take_submissions();
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             cache.as_ref().map(axum::http::HeaderValue::as_bytes),
             Some(&b"no-store"[..])
         );
-        assert_eq!(
-            catalog_statements.len(),
-            0,
-            "catalog GET at {target_bindings} bindings issued SQL: {catalog_statements:?} (miss={miss_statements:?})"
+        let handler_sql: Vec<_> = bearer_catalog_stmts
+            .iter()
+            .filter(|(span, _)| span == "list_access_permissions")
+            .collect();
+        assert!(
+            handler_sql.is_empty(),
+            "bearer catalog handler at {target_bindings} bindings issued SQL: {handler_sql:?}"
+        );
+        assert!(
+            bearer_catalog_stmts.len() <= bearer_miss_stmts.len(),
+            "bearer catalog GET at {target_bindings} bindings exceeded miss baseline: catalog={bearer_catalog_stmts:?}, miss={bearer_miss_stmts:?}"
         );
         assert_eq!(
-            catalog_submissions, 0,
-            "catalog GET at {target_bindings} bindings submitted Bifrost work (miss={miss_submissions})"
+            bearer_catalog_subs, 0,
+            "bearer catalog GET submitted Bifrost work"
         );
-        assert_eq!(miss_submissions, 0);
+        assert_eq!(bearer_miss_subs, 0);
+
+        // 2) Selected-cookie (`?tenant=<key>`) authenticated-miss baseline vs catalog GET.
+        let cookie_miss = server
+            .oneshot(
+                Request::builder()
+                    .uri(&miss)
+                    .header(axum::http::header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .instrument(tracing::info_span!("catalog.request"))
+            .await
+            .expect("response");
+        let cookie_miss_status = cookie_miss.status();
+        let cookie_miss_bytes = axum::body::to_bytes(cookie_miss.into_body(), 1 << 20)
+            .await
+            .expect("body reads");
+        assert_eq!(
+            cookie_miss_status,
+            StatusCode::NOT_FOUND,
+            "cookie_miss cookie={cookie}: {}",
+            String::from_utf8_lossy(&cookie_miss_bytes)
+        );
+        let cookie_miss_stmts = capture.take();
+        let cookie_miss_subs = capture.take_submissions();
+
+        let cookie_catalog = server
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/access/permissions?tenant={tenant}"))
+                    .header(axum::http::header::COOKIE, &cookie)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .instrument(tracing::info_span!("catalog.request"))
+            .await
+            .expect("response");
+        let cookie_status = cookie_catalog.status();
+        let cookie_cache = cookie_catalog
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .cloned();
+        let cookie_bytes = axum::body::to_bytes(cookie_catalog.into_body(), 1 << 20)
+            .await
+            .expect("body reads");
+        let cookie_body: Value = serde_json::from_slice(&cookie_bytes).expect("json body");
+        let cookie_catalog_stmts = capture.take();
+        let cookie_catalog_subs = capture.take_submissions();
+        assert_eq!(cookie_status, StatusCode::OK, "{cookie_body}");
+        assert_eq!(
+            cookie_cache.as_ref().map(axum::http::HeaderValue::as_bytes),
+            Some(&b"no-store"[..])
+        );
+        let cookie_handler_sql: Vec<_> = cookie_catalog_stmts
+            .iter()
+            .filter(|(span, _)| span == "list_access_permissions")
+            .collect();
+        assert!(
+            cookie_handler_sql.is_empty(),
+            "cookie catalog handler at {target_bindings} bindings issued SQL: {cookie_handler_sql:?}"
+        );
+        assert!(
+            cookie_catalog_stmts.len() <= cookie_miss_stmts.len(),
+            "cookie catalog GET at {target_bindings} bindings exceeded miss baseline: catalog={cookie_catalog_stmts:?}, miss={cookie_miss_stmts:?}"
+        );
+        assert_eq!(
+            cookie_catalog_subs, 0,
+            "cookie catalog GET submitted Bifrost work"
+        );
+        assert_eq!(cookie_miss_subs, 0);
 
         let (status, after) = call(&server, &jwt, Method::GET, &path).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(before["grants"], after["grants"]);
         last_body = body;
     }
+
+    // Cold route resolution: restart the server and hit `?tenant=<key>` as the
+    // very first request on the fresh instance.
+    let cold_server = server
+        .restart_bound(WyrdTestServer::builder().with_public_url_for_test(origin))
+        .await
+        .expect("cold server restarts");
+    let cold_login = cold_server
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/auth/browser/password/login")
+                .header(axum::http::header::ORIGIN, origin)
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "tenant": tenant,
+                        "username": "catalog-admin",
+                        "password": password,
+                    })
+                    .to_string(),
+                ))
+                .expect("login builds"),
+        )
+        .await
+        .expect("login responds");
+    assert_eq!(cold_login.status(), StatusCode::OK);
+    let cold_cookie = cold_login
+        .headers()
+        .get(axum::http::header::SET_COOKIE)
+        .expect("session cookie")
+        .to_str()
+        .expect("ascii")
+        .split(';')
+        .next()
+        .expect("cookie pair")
+        .to_owned();
+    capture.take();
+    let _ = capture.take_submissions();
+    let cold_catalog = cold_server
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/access/permissions?tenant={tenant}"))
+                .header(axum::http::header::COOKIE, &cold_cookie)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .instrument(tracing::info_span!("catalog.request"))
+        .await
+        .expect("response");
+    assert_eq!(cold_catalog.status(), StatusCode::OK);
+    let cold_stmts = capture.take();
+    let cold_subs = capture.take_submissions();
+    assert_eq!(cold_subs, 0, "cold catalog GET submitted Bifrost work");
+    let cold_handler_sql: Vec<_> = cold_stmts
+        .iter()
+        .filter(|(span, _)| span == "list_access_permissions")
+        .collect();
+    // Cold route resolution performs at most the one `platform.tenants` lookup;
+    // zero product SQL and zero Bifrost submissions ever run.
+    assert!(
+        cold_handler_sql.len() <= 1
+            && cold_handler_sql
+                .iter()
+                .all(|(_, sql)| sql.contains("FROM platform.tenants")),
+        "cold catalog handler issued unexpected SQL: {cold_handler_sql:?}"
+    );
+    let cold_product_sql: Vec<_> = cold_stmts
+        .iter()
+        .filter(|(_, sql)| {
+            let lower = sql.to_ascii_lowercase();
+            lower.contains("cards")
+                || lower.contains("verification")
+                || lower.contains("executions")
+                || lower.contains("bifrost")
+        })
+        .collect();
+    assert!(
+        cold_product_sql.is_empty(),
+        "cold catalog GET issued product SQL: {cold_product_sql:?}"
+    );
+    // Warm cookie catalog GET immediately after cold route resolution issues 0 handler SQL.
+    capture.take();
+    let _ = capture.take_submissions();
+    let warm_catalog = cold_server
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/access/permissions?tenant={tenant}"))
+                .header(axum::http::header::COOKIE, &cold_cookie)
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .instrument(tracing::info_span!("catalog.request"))
+        .await
+        .expect("response");
+    assert_eq!(warm_catalog.status(), StatusCode::OK);
+    let warm_stmts = capture.take();
+    assert_eq!(capture.take_submissions(), 0);
+    let warm_handler_sql: Vec<_> = warm_stmts
+        .iter()
+        .filter(|(span, _)| span == "list_access_permissions")
+        .collect();
+    assert!(
+        warm_handler_sql.is_empty(),
+        "warm catalog handler issued SQL: {warm_handler_sql:?}"
+    );
     let entries = last_body["permissions"]
         .as_array()
         .expect("catalog permissions array");
@@ -2040,7 +2337,7 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
             "{entry}"
         );
     }
-    server.shutdown().await.expect("server shuts down");
+    cold_server.shutdown().await.expect("server shuts down");
     seen
 }
 
@@ -2050,7 +2347,7 @@ async fn permission_catalog() -> std::collections::BTreeSet<String> {
 /// Panics if a named read or an operation used by a built-in role is missing.
 #[tokio::test]
 async fn console_permission_catalog() {
-    let seen = permission_catalog().await;
+    let seen = Box::pin(permission_catalog()).await;
     for key in ["cards:read", "executions:read", "audit:read"] {
         assert!(seen.contains(key), "missing {key}");
     }
@@ -2071,21 +2368,30 @@ async fn console_permission_catalog() {
 }
 
 /// Card-only, execution-only, both, and neither grants stay strictly independent
-/// across compiled bindings, direct HTTP reads, Bifrost SQL counts, and active
-/// revocation without widening on reload.
+/// across compiled bindings, direct HTTP reads, publication lists, downloads,
+/// decoded Bifrost SQL identities and row counts, active revocation, and cold
+/// server reload without widening on upgrade.
 ///
 /// # Panics
 /// Panics if `cards:read` reveals executions, `executions:read` reveals Card
-/// definitions, or revocation fails to stop subsequent reads.
-#[tokio::test]
+/// definitions, revocation fails to stop subsequent reads, or reload widens.
+#[tokio::test(flavor = "multi_thread")]
 async fn console_card_execution_split_and_revocation() {
-    let server = WyrdTestServer::start_in_process()
+    use secrecy::ExposeSecret as _;
+    use wyrd_client::Bifrost;
+    use wyrd_testing::verification::{Published, VerificationFixture};
+
+    let origin = "http://localhost:8080";
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(origin)
+        .start_bound()
         .await
         .expect("server starts");
+    let base_url = server.base_url().expect("bound").to_owned();
     let (_, admin_jwt) = user(&server, "split-admin", &["admin"]).await;
-    let tenant = server.pg_fixture().tenant_slug();
+    let tenant = server.pg_fixture().tenant_slug().to_owned();
 
-    // Create custom roles for cards-only and executions-only.
+    // Create custom roles for cards-only, executions-only, and an unrelated read.
     for (name, ops) in [
         (
             "split_cards_only",
@@ -2094,6 +2400,10 @@ async fn console_card_execution_split_and_revocation() {
         (
             "split_executions_only",
             json!([{ "resource": "executions", "action": "read" }]),
+        ),
+        (
+            "split_unrelated",
+            json!([{ "resource": "policy", "action": "read" }]),
         ),
     ] {
         let (status, body) = send(
@@ -2107,30 +2417,71 @@ async fn console_card_execution_split_and_revocation() {
         assert_eq!(status, StatusCode::OK, "{name}: {body}");
     }
 
-    // Bind four users covering all four combinations at workspace scope.
-    let (cards_id, cards_jwt) = user(&server, "split-cards", &[]).await;
+    // Bind four local password users covering all four combinations so we can
+    // also re-authenticate them cleanly after a cold server restart.
+    let pw = "split matrix password 2026";
+    let enroll_split = async |name: &str, roles: &[&str]| {
+        let assignments: Vec<_> = roles
+            .iter()
+            .map(|r| json!({ "role": r, "scope": "all" }))
+            .collect();
+        let (status, created) = send(
+            &server,
+            &admin_jwt,
+            Method::POST,
+            &format!("/v1/tenants/{tenant}/principals/users"),
+            Some(json!({
+                "username": name,
+                "password": pw,
+                "assignments": assignments,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{name}: {created}");
+        let pid = Uuid::parse_str(created["principal_id"].as_str().expect("pid")).expect("uuid");
+        let jwt = server
+            .state()
+            .auth
+            .tenant_issuer(server.state().bifrost.scribe_outbox())
+            .expect("issuer")
+            .issue(
+                &mut server
+                    .state()
+                    .postgres
+                    .wyrd()
+                    .tenant_conn(server.data_tenant_id())
+                    .await
+                    .expect("tenant conn"),
+                pid,
+                wyrd_auth::issuance::TenantGrant::OidcLogin,
+                "split-matrix",
+            )
+            .await
+            .expect("jwt")
+            .access_token
+            .expose_secret()
+            .to_owned();
+        (pid, jwt)
+    };
+    let (cards_id, cards_jwt) = enroll_split("split-cards", &["split_cards_only"]).await;
+    let (exec_id, exec_jwt) = enroll_split("split-exec", &["split_executions_only"]).await;
+    let (both_id, both_jwt) = enroll_split("split-both", &["split_cards_only"]).await;
+    let (_none_id, none_jwt) = enroll_split("split-none", &["split_unrelated"]).await;
+    // Bind `split_executions_only` directly to `split-both` so we can revoke it cleanly.
     let (status, bound) = send(
         &server,
         &admin_jwt,
         Method::POST,
         &format!("/v1/tenants/{tenant}/access/bindings"),
         Some(json!({
-            "subject": { "principal": { "id": cards_id, "kind": "user" } },
-            "role": "split_cards_only",
+            "subject": { "principal": { "id": both_id, "kind": "user" } },
+            "role": "split_executions_only",
             "scope": "all"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{bound}");
-    let cards_binding_id = bound["id"].as_str().expect("binding id").to_owned();
-    let (exec_id, exec_jwt) = user(&server, "split-exec", &["split_executions_only"]).await;
-    let (both_id, both_jwt) = user(
-        &server,
-        "split-both",
-        &["split_cards_only", "split_executions_only"],
-    )
-    .await;
-    let (_none_id, none_jwt) = user(&server, "split-none", &[]).await;
+    let both_exec_binding_id = bound["id"].as_str().expect("binding id").to_owned();
 
     // Compiled access summary agrees with the four combinations.
     for (pid, expect_cards, expect_execs) in [
@@ -2156,65 +2507,30 @@ async fn console_card_execution_split_and_revocation() {
         assert_eq!(has("executions", "read"), expect_execs, "{summary}");
     }
 
-    // Seed a Service Card to read (with required Idempotency-Key).
-    let response = server
-        .oneshot_authenticated(
-            &admin_jwt,
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/v1/tenants/{tenant}/cards"))
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .header("idempotency-key", "split-svc-declare-1")
-                .body(Body::from(
-                    json!({
-                        "submissions": [{
-                            "apiVersion": "wyrd/v1",
-                            "kind": "Service",
-                            "metadata": { "name": "split-svc", "version": "1.0.0" },
-                            "spec": { "description": "split test service" },
-                            "artifacts": []
-                        }]
-                    })
-                    .to_string(),
-                ))
-                .expect("request builds"),
+    // Seed a real Service Card, a recorded verification execution, and a publication.
+    let fixture = VerificationFixture::provision(server.state(), server.data_tenant_id())
+        .await
+        .expect("tenant provisions");
+    let (subject, _) = fixture.service("split-svc").await.expect("service");
+    let verifier = fixture.drift_verifier("split-ver").await.expect("verifier");
+    fixture
+        .submit(&verifier, &subject, std::collections::BTreeMap::new())
+        .await
+        .expect("execution admitted");
+    let report_bytes = b"# Split Matrix Report\n".to_vec();
+    let exec_id_str = fixture
+        .publish(
+            server.state(),
+            &[("draft", "report", Published::File(report_bytes.clone()))],
         )
         .await
-        .expect("card declares");
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
-        .await
-        .expect("body reads");
-    let created: Value = serde_json::from_slice(&bytes).expect("json body");
-    assert_eq!(status, StatusCode::CREATED, "{created}");
+        .expect("execution publishes")
+        .to_string();
+    server.flush_bifrost().await.expect("bifrost flushes");
 
-    // Direct HTTP Card inventory agrees with `cards:read` only.
-    for (label, jwt, expected) in [
-        ("cards_only", &cards_jwt, StatusCode::OK),
-        ("exec_only", &exec_jwt, StatusCode::FORBIDDEN),
-        ("both", &both_jwt, StatusCode::OK),
-        ("neither", &none_jwt, StatusCode::FORBIDDEN),
-    ] {
-        let (status, body) = call(
-            &server,
-            jwt,
-            Method::GET,
-            &format!("/v1/tenants/{tenant}/cards/inventory"),
-        )
-        .await;
-        assert_eq!(status, expected, "{label}: {body}");
-    }
-
-    // Bifrost SQL execution count agrees with `executions:read` only (no implicit
-    // execution read from `cards:read`).
-    let sql = "SELECT count(*) AS n FROM bifrost.verification.execution_inputs";
-    for (label, jwt, allowed) in [
-        ("cards_only", &cards_jwt, false),
-        ("exec_only", &exec_jwt, true),
-        ("both", &both_jwt, true),
-        ("neither", &none_jwt, false),
-    ] {
-        let response = server
+    // Helper: decode Arrow IPC stream from POST /v1/tenants/{tenant}/query.
+    let query_arrow = async |srv: &WyrdTestServer, jwt: &str, sql: &str| {
+        let response = srv
             .oneshot_authenticated(
                 jwt,
                 Request::builder()
@@ -2222,7 +2538,7 @@ async fn console_card_execution_split_and_revocation() {
                     .uri(format!("/v1/tenants/{tenant}/query"))
                     .header(axum::http::header::CONTENT_TYPE, "application/json")
                     .body(Body::from(json!({ "sql": sql }).to_string()))
-                    .expect("query request builds"),
+                    .expect("query builds"),
             )
             .await
             .expect("query responds");
@@ -2230,48 +2546,282 @@ async fn console_card_execution_split_and_revocation() {
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .expect("body reads");
-        if allowed {
-            assert_eq!(
-                status,
-                StatusCode::OK,
-                "{label}: {}",
-                String::from_utf8_lossy(&bytes)
-            );
+        (status, bytes)
+    };
+
+    let pub_path =
+        format!("/v1/tenants/{tenant}/verification/executions/{exec_id_str}/publications");
+    let dl_path = format!("{pub_path}/draft/report/download?attempt=1");
+    let exec_path = format!("/v1/tenants/{tenant}/verification/executions/{exec_id_str}");
+    let sql_ids = "SELECT execution_id FROM bifrost.verification.execution_inputs";
+    let sql_count = "SELECT count(*) AS n FROM bifrost.verification.execution_inputs";
+
+    for (label, jwt, allow_cards, allow_execs) in [
+        ("cards_only", cards_jwt.as_str(), true, false),
+        ("exec_only", exec_jwt.as_str(), false, true),
+        ("both", both_jwt.as_str(), true, true),
+        ("neither", none_jwt.as_str(), false, false),
+    ] {
+        // Direct HTTP Card inventory agrees with `cards:read`.
+        let (status, body) = call(
+            &server,
+            jwt,
+            Method::GET,
+            &format!("/v1/tenants/{tenant}/cards/inventory"),
+        )
+        .await;
+        assert_eq!(
+            status,
+            if allow_cards {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{label} cards: {body}"
+        );
+
+        // Direct HTTP execution read agrees with `executions:read`.
+        let (status, body) = call(&server, jwt, Method::GET, &exec_path).await;
+        if allow_execs {
+            assert_eq!(status, StatusCode::OK, "{label} exec: {body}");
+            assert_eq!(body["execution_id"], json!(exec_id_str), "{label}: {body}");
         } else {
-            assert_eq!(
-                status,
-                StatusCode::FORBIDDEN,
-                "{label}: {}",
-                String::from_utf8_lossy(&bytes)
-            );
-            let problem: Value = serde_json::from_slice(&bytes).expect("problem json");
-            assert_eq!(problem["code"], json!("WYRD_PERMISSION_403_DENIED_RBAC"));
+            assert_eq!(status, StatusCode::FORBIDDEN, "{label} exec: {body}");
+            assert_eq!(body["code"], json!("WYRD_PERMISSION_403_DENIED_RBAC"));
+        }
+
+        // Publication list / links agree with `executions:read`.
+        let (status, pubs) = call(&server, jwt, Method::GET, &pub_path).await;
+        if allow_execs {
+            assert_eq!(status, StatusCode::OK, "{label} pubs: {pubs}");
+            let items = pubs["items"].as_array().expect("publication items");
+            assert_eq!(items.len(), 1, "{label}: {pubs}");
+            assert_eq!(items[0]["name"], json!("report"));
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{label} pubs: {pubs}");
+        }
+
+        // Publication download plan & bytes agree with `executions:read`.
+        let (status, plan) = send(&server, jwt, Method::POST, &dl_path, None).await;
+        if allow_execs {
+            assert_eq!(status, StatusCode::OK, "{label} plan: {plan}");
+            let url = plan["plan"]["get_url"].as_str().expect("get_url");
+            let content = server
+                .oneshot_authenticated(
+                    jwt,
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(url)
+                        .body(Body::empty())
+                        .expect("content request"),
+                )
+                .await
+                .expect("content responds");
+            assert_eq!(content.status(), StatusCode::OK);
+            let fetched = axum::body::to_bytes(content.into_body(), 1 << 20)
+                .await
+                .expect("content bytes");
+            assert_eq!(fetched.as_ref(), report_bytes.as_slice());
+        } else {
+            assert_eq!(status, StatusCode::FORBIDDEN, "{label} plan: {plan}");
+        }
+
+        // Bifrost SQL identities and count decoded through the real SDK agree with `executions:read`.
+        let bifrost = Bifrost::query_only(&crate::pg_hosted_artifacts::client(&base_url, jwt));
+        let ids_result = bifrost.sql_as::<Value>(sql_ids, &[]).await;
+        let count_result = bifrost.sql_as::<Value>(sql_count, &[]).await;
+        if allow_execs {
+            let rows = ids_result.expect("allowed execution_inputs ids query");
+            let ids: Vec<&str> = rows
+                .iter()
+                .map(|row| row["execution_id"].as_str().expect("execution_id"))
+                .collect();
+            assert_eq!(ids, vec![exec_id_str.as_str()], "{label} ids");
+            let counted = count_result.expect("allowed execution_inputs count query");
+            assert_eq!(counted.len(), 1, "{label} count rows: {counted:?}");
+            assert_eq!(counted[0]["n"], json!(1), "{label} count: {counted:?}");
+        } else {
+            for err in [
+                ids_result.expect_err("denied ids"),
+                count_result.expect_err("denied count"),
+            ] {
+                let code = match err {
+                    wyrd_client::bifrost::BifrostClientError::Transport(e) => e.code().to_owned(),
+                    other => panic!("{label} unexpected error: {other}"),
+                };
+                assert_eq!(code, "WYRD_PERMISSION_403_DENIED_RBAC", "{label}");
+            }
         }
     }
 
-    // Revoking `split_cards_only` from `cards-only` immediately stops Card reads
-    // without restarting or reissuing the token.
+    // Revoking `split_executions_only` from `split-both` immediately stops
+    // execution reads, publications, downloads, and Bifrost SQL while keeping
+    // `cards:read` alive.
     let (status, deleted) = call(
         &server,
         &admin_jwt,
         Method::DELETE,
-        &format!("/v1/tenants/{tenant}/access/bindings/{cards_binding_id}"),
+        &format!("/v1/tenants/{tenant}/access/bindings/{both_exec_binding_id}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    let (status, _) = call(
-        &server,
-        &cards_jwt,
-        Method::GET,
-        &format!("/v1/tenants/{tenant}/cards/inventory"),
-    )
-    .await;
     assert_eq!(
-        status,
-        StatusCode::FORBIDDEN,
-        "revocation must apply immediately"
+        call(
+            &server,
+            &both_jwt,
+            Method::GET,
+            &format!("/v1/tenants/{tenant}/cards/inventory")
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&server, &both_jwt, Method::GET, &exec_path).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&server, &both_jwt, Method::GET, &pub_path).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&server, &both_jwt, Method::POST, &dl_path, None)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        query_arrow(&server, &both_jwt, sql_count).await.0,
+        StatusCode::FORBIDDEN
     );
 
+    // Cold server reload over the same Postgres & Bifrost proves persisted
+    // authority never widens on upgrade/restart.
+    let reloaded = server
+        .restart_bound(WyrdTestServer::builder().with_public_url_for_test(origin))
+        .await
+        .expect("server reloads cleanly");
+    let login_cookie = async |username: &str| {
+        let resp = reloaded
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/auth/browser/password/login")
+                    .header(axum::http::header::ORIGIN, origin)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tenant": tenant,
+                            "username": username,
+                            "password": pw,
+                        })
+                        .to_string(),
+                    ))
+                    .expect("login builds"),
+            )
+            .await
+            .expect("login responds");
+        assert_eq!(resp.status(), StatusCode::OK, "{username}");
+        resp.headers()
+            .get(axum::http::header::SET_COOKIE)
+            .expect("cookie")
+            .to_str()
+            .expect("ascii")
+            .split(';')
+            .next()
+            .expect("pair")
+            .to_owned()
+    };
+    let cookie_get = async |cookie: &str, uri: &str| {
+        reloaded
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(axum::http::header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("responds")
+            .status()
+    };
+    let cards_cookie = login_cookie("split-cards").await;
+    let exec_cookie = login_cookie("split-exec").await;
+    let both_cookie = login_cookie("split-both").await;
+    assert_eq!(
+        cookie_get(
+            &cards_cookie,
+            &format!("/v1/tenants/{tenant}/cards/inventory")
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        cookie_get(&cards_cookie, &exec_path).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        cookie_get(
+            &exec_cookie,
+            &format!("/v1/tenants/{tenant}/cards/inventory")
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(cookie_get(&exec_cookie, &exec_path).await, StatusCode::OK);
+    assert_eq!(
+        cookie_get(
+            &both_cookie,
+            &format!("/v1/tenants/{tenant}/cards/inventory")
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        cookie_get(&both_cookie, &exec_path).await,
+        StatusCode::FORBIDDEN
+    );
+    reloaded
+        .shutdown()
+        .await
+        .expect("reloaded server shuts down");
+}
+
+/// Custom roles accept only catalogued, custom-role-eligible operations and
+/// reject wildcard, personal/platform-only, and unknown resource/action pairs.
+///
+/// # Panics
+/// Panics if an uncatalogued or ineligible operation is accepted.
+#[tokio::test]
+async fn custom_role_rejects_uncatalogued_and_ineligible_operations() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("server starts");
+    let (_, admin_jwt) = user(&server, "role-guard-admin", &["admin"]).await;
+    let tenant = server.pg_fixture().tenant_slug();
+    for (resource, action) in [
+        ("*", "*"),
+        ("personal_credentials", "write"),
+        ("platform_telemetry", "read"),
+        ("audit", "delete"),
+        ("cards", "teleport"),
+    ] {
+        let (status, body) = send(
+            &server,
+            &admin_jwt,
+            Method::PUT,
+            &format!("/v1/tenants/{tenant}/access/roles/ineligible_role"),
+            Some(json!({ "operations": [{ "resource": resource, "action": action }] })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{resource}:{action} must be refused: {body}"
+        );
+        assert_eq!(body["code"], json!("WYRD_SPEC_400_VALIDATION"));
+    }
     server.shutdown().await.expect("server shuts down");
 }
 
@@ -2281,7 +2831,7 @@ async fn console_card_execution_split_and_revocation() {
 /// Panics when a retired operation remains or a delivery grant is missing.
 #[tokio::test]
 async fn console_delivery_permissions() {
-    let seen = permission_catalog().await;
+    let seen = Box::pin(permission_catalog()).await;
     for key in &seen {
         assert!(
             !key.starts_with("operators:") && !key.starts_with("triggers:"),

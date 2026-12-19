@@ -482,76 +482,7 @@ impl Permission {
     /// that action, and with field `scope` when a Verifier or Service
     /// operation names a Card of another kind.
     pub fn validate(&self) -> Result<(), PermissionScopeError> {
-        self.scope.validate()?;
-        let refuse = |field: &'static str, value: Option<&'static str>| {
-            Err(PermissionScopeError::InvalidIdentifier {
-                field,
-                value: value.unwrap_or("any_of").to_owned(),
-            })
-        };
-        let allowed = crate::auth::compatible_scopes(&self.resource, &self.action);
-        let scope_kind = match &self.scope {
-            PermissionScope::All => return Ok(()),
-            PermissionScope::Bifrost(_) => crate::auth::PermissionScopeKind::Bifrost,
-            PermissionScope::Gateway(_) => crate::auth::PermissionScopeKind::Gateway,
-            PermissionScope::Tool(_) => crate::auth::PermissionScopeKind::Tool,
-            PermissionScope::GithubConnection(_) => {
-                crate::auth::PermissionScopeKind::GithubConnection
-            }
-            PermissionScope::Analytics(_) => crate::auth::PermissionScopeKind::Analytics,
-            PermissionScope::Card(card) => {
-                if allowed.contains(&crate::auth::PermissionScopeKind::VerifierCard) {
-                    if *card.kind() != crate::envelope::CardKind::Verifier {
-                        return refuse("scope", Some(card.kind().wire_name()));
-                    }
-                    crate::auth::PermissionScopeKind::VerifierCard
-                } else if allowed.contains(&crate::auth::PermissionScopeKind::ServiceCard) {
-                    if *card.kind() != crate::envelope::CardKind::Service {
-                        return refuse("scope", Some(card.kind().wire_name()));
-                    }
-                    crate::auth::PermissionScopeKind::ServiceCard
-                } else if matches!(
-                    (&self.resource, card.kind()),
-                    (Resource::Verifier, _) if *card.kind() != crate::envelope::CardKind::Verifier
-                ) || matches!(
-                    (&self.resource, card.kind()),
-                    (Resource::Services, _) if *card.kind() != crate::envelope::CardKind::Service
-                ) {
-                    return refuse("scope", Some(card.kind().wire_name()));
-                } else {
-                    crate::auth::PermissionScopeKind::Card
-                }
-            }
-        };
-        if allowed.contains(&scope_kind) {
-            return Ok(());
-        }
-        let owns_scope = matches!(
-            (&self.scope, &self.resource),
-            (
-                PermissionScope::Bifrost(_),
-                Resource::BifrostQuery | Resource::BifrostRecord
-            ) | (PermissionScope::Gateway(_), Resource::Gateway)
-                | (PermissionScope::Tool(_), Resource::Tool)
-                | (
-                    PermissionScope::GithubConnection(_),
-                    Resource::GithubConnections
-                )
-                | (PermissionScope::Analytics(_), Resource::Analytics)
-                | (
-                    PermissionScope::Card(_),
-                    Resource::Cards
-                        | Resource::Artifacts
-                        | Resource::Executions
-                        | Resource::Verifier
-                        | Resource::Services
-                )
-        );
-        if owns_scope {
-            refuse("action", self.action.as_str())
-        } else {
-            refuse("resource", self.resource.as_str())
-        }
+        crate::auth::validate_operation_scope(&self.resource, &self.action, &self.scope)
     }
 
     /// This permission's operation at `scope`.

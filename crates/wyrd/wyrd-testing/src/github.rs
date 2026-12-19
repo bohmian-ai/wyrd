@@ -1771,52 +1771,6 @@ impl GithubBrowser {
         Ok(browser)
     }
 
-    /// A browser at `server_base` signed in with `api_key` through the
-    /// production browser API-key sign-in for tenant `tenant`.
-    ///
-    /// # Errors
-    /// Returns [`WyrdTestServerError::Auth`] when sign-in refuses or sets no
-    /// session cookie, or [`WyrdTestServerError::Io`] when it cannot be sent.
-    pub async fn sign_in(
-        server_base: &str,
-        tenant: &str,
-        api_key: &str,
-    ) -> Result<Self, WyrdTestServerError> {
-        let wyrd = Url::parse(server_base.trim_end_matches('/'))
-            .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| WyrdTestServerError::Io(error.to_string()))?;
-        let mut browser = Self {
-            http,
-            wyrd,
-            cookies: BTreeMap::new(),
-        };
-        let origin = browser.wyrd.origin().ascii_serialization();
-        let response = browser
-            .http
-            .post(browser.wyrd.join("/auth/browser/api-key").map_err(io)?)
-            .header(header::ORIGIN, origin)
-            .json(&json!({ "tenant": tenant, "api_key": api_key }))
-            .send()
-            .await
-            .map_err(io)?;
-        let status = response.status();
-        browser.keep_cookies(response.headers());
-        if !status.is_success()
-            || !browser
-                .cookies
-                .keys()
-                .any(|name| name.starts_with("wyrd_session_"))
-        {
-            return Err(WyrdTestServerError::Auth(format!(
-                "browser sign-in answered {status}"
-            )));
-        }
-        Ok(browser)
-    }
-
     /// Keep every `Set-Cookie` of a Wyrd response; `Max-Age=0` deletes.
     fn keep_cookies(&mut self, headers: &reqwest::header::HeaderMap) {
         for value in headers

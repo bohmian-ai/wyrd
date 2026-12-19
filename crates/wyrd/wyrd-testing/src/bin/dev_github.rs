@@ -307,8 +307,9 @@ async fn run(arguments: &[String]) -> Result<(), Failure> {
         "github       local App at {} serving {FULL_NAME} pull request #{PULL_REQUEST} ({base:.7}...{head:.7}); scripted, not github.com",
         mock.origin()
     );
-    let key = ready_key(Path::new(credentials), started).await?;
-    let mut browser = GithubBrowser::sign_in(WYRD, TENANT, &key).await?;
+    let _key = ready_key(Path::new(credentials), started).await?;
+    let mut browser =
+        GithubBrowser::sign_in_password(WYRD, TENANT, "development", "development-local").await?;
     let answer = browser
         .open(&format!(
             "{}apps/{}/installations/new",

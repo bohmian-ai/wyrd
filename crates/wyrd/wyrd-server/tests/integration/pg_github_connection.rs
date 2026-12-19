@@ -102,15 +102,21 @@ async fn installation_tokens_follow_repository_access() {
         .await
         .expect("test server starts");
     let base = server.base_url().expect("bound").to_owned();
-    let admin = server
-        .bootstrap_service_in_tenant(server.data_tenant_id(), "github_admin", &["admin"])
+    let (admin_id, password, api_key) = server
+        .bootstrap_password_user_key_in_tenant(
+            server.data_tenant_id(),
+            server.pg_fixture().tenant_slug(),
+            "github_admin",
+            &["admin"],
+            &["wildcard:wildcard"],
+        )
         .await
         .expect("administrator bootstraps");
-    let api_key = admin.api_key().expect("a machine principal").clone();
-    let mut browser = GithubBrowser::sign_in(
+    let mut browser = GithubBrowser::sign_in_password(
         &base,
         server.pg_fixture().tenant_slug(),
-        api_key.expose_secret(),
+        "github_admin",
+        password.expose_secret(),
     )
     .await
     .expect("browser signs in");
@@ -271,7 +277,7 @@ async fn installation_tokens_follow_repository_access() {
         ("github_connection.read", "github_connections:read"),
     ] {
         assert_eq!(
-            decisions(&server, admin.id(), operation).await,
+            decisions(&server, admin_id, operation).await,
             vec![(permission.to_owned(), "allowed".to_owned())],
             "{operation}"
         );
@@ -339,10 +345,19 @@ impl Connected {
             .exchange_api_key(&api_key)
             .await
             .expect("api key exchanges");
-        let mut browser = GithubBrowser::sign_in(
+        let (_, username, password) = server
+            .bootstrap_password_user_in_tenant(
+                server.data_tenant_id(),
+                "github_admin_browser",
+                &["admin"],
+            )
+            .await
+            .expect("browser administrator bootstraps");
+        let mut browser = GithubBrowser::sign_in_password(
             &base,
             server.pg_fixture().tenant_slug(),
-            api_key.expose_secret(),
+            &username,
+            password.expose_secret(),
         )
         .await
         .expect("browser signs in");

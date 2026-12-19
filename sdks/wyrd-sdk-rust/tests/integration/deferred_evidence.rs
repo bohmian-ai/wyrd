@@ -85,9 +85,11 @@ mod pg_tests {
                     .with_verification_runtime_for_test(),
             )
             .await;
-            let key = deployment.key("evidence_admin", &["admin"]).await;
+            let (username, password, key) = deployment
+                .password_user_key("evidence_admin", &["admin"])
+                .await;
             let client = deployment.client(&key);
-            deployment.connect_github(&key).await;
+            deployment.connect_github(&username, &password, &key).await;
 
             let cards = deployment.cards().await;
             let root = cards

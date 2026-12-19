@@ -179,22 +179,80 @@ impl Deployment {
             .expect("handle connects")
     }
 
-    /// Connect the fixture tenant to the GitHub App as principal `key`: begin
-    /// the connection through the SDK and approve it in a signed-in browser.
-    /// The deployment must be configured with a GitHub App.
+    /// Create a local password User `name` holding `roles` with a personal API
+    /// key capped at `*:*`, returning `(username, password, key)`.
+    ///
+    /// # Panics
+    /// Panics when the User or key cannot be created.
+    pub async fn password_user_key(&self, name: &str, roles: &[&str]) -> (String, String, String) {
+        let (_, password, key) = self
+            .server
+            .bootstrap_password_user_key_in_tenant(
+                self.server.data_tenant_id(),
+                self.server.pg_fixture().tenant_slug(),
+                name,
+                roles,
+                &["wildcard:wildcard"],
+            )
+            .await
+            .expect("password user bootstraps");
+        (
+            name.to_owned(),
+            password.expose_secret().to_owned(),
+            key.expose_secret().to_owned(),
+        )
+    }
+
+    /// Seed another tenant `slug` and create a local password administrator
+    /// holding a personal API key capped at `*:*`, returning
+    /// `(username, password, key)`.
+    ///
+    /// # Panics
+    /// Panics when the tenant, User, or key cannot be created.
+    pub async fn other_tenant_password_admin(&self, slug: &str) -> (String, String, String) {
+        let tenant = self.server.seed_tenant(slug).await.expect("tenant seeds");
+        let name = format!("{slug}-admin");
+        let (_, password, key) = self
+            .server
+            .bootstrap_password_user_key_in_tenant(
+                tenant,
+                slug,
+                &name,
+                &["admin"],
+                &["wildcard:wildcard"],
+            )
+            .await
+            .expect("other tenant's password administrator bootstraps");
+        (
+            name,
+            password.expose_secret().to_owned(),
+            key.expose_secret().to_owned(),
+        )
+    }
+
+    /// Connect the fixture tenant to the GitHub App as human administrator
+    /// `(username, password, key)`: begin the connection through the SDK and
+    /// approve it in a signed-in browser. The deployment must be configured
+    /// with a GitHub App.
     ///
     /// # Panics
     /// Panics when the handle cannot connect or the callback does not
     /// associate the installation.
-    pub async fn connect_github(&self, key: &str) -> GithubConnection {
+    pub async fn connect_github(
+        &self,
+        username: &str,
+        password: &str,
+        key: &str,
+    ) -> GithubConnection {
         let connection = GithubConnection::connect_with(&self.client(key))
             .await
             .expect("handle connects");
         let receipt = connection.begin().await.expect("connection begins");
-        let answer = GithubBrowser::sign_in(
+        let answer = GithubBrowser::sign_in_password(
             self.server.base_url().expect("bound"),
             self.server.pg_fixture().tenant_slug(),
-            key,
+            username,
+            password,
         )
         .await
         .expect("browser signs in")

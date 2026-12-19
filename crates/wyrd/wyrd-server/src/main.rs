@@ -158,16 +158,16 @@ fn run_realloc(
         (ops.refused)(new_size);
         #[cfg(feature = "bench")]
         (ops.exact_realloc_failed)();
-    } else {
-        if new_size < old_size {
-            (ops.refund)(old_size - new_size);
-        }
-        #[cfg(feature = "bench")]
-        {
-            (ops.exact_realloc)(old_size, new_size);
-            (ops.heap_free)(ptr);
-            (ops.heap_alloc)(new_ptr, new_size);
-        }
+        return new_ptr;
+    }
+    if new_size < old_size {
+        (ops.refund)(old_size - new_size);
+    }
+    #[cfg(feature = "bench")]
+    {
+        (ops.exact_realloc)(old_size, new_size);
+        (ops.heap_free)(ptr);
+        (ops.heap_alloc)(new_ptr, new_size);
     }
     new_ptr
 }

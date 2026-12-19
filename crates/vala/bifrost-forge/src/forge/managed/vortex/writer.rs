@@ -18,9 +18,9 @@ use vortex::io::VortexReadAt;
 use wyrd_spec::DataTenantId;
 
 use crate::forge::error::ForgeError;
-use crate::resources::vortex_runtime::laned_vortex_runtime;
-use crate::vortex::evidence::iceberg_data_file;
-use crate::vortex::{
+use bifrost_storage::resources::vortex_runtime::laned_vortex_runtime;
+use bifrost_storage::vortex::evidence::iceberg_data_file;
+use bifrost_storage::vortex::{
     BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, SharedOnPairParsers, VortexWriterOptions,
     bifrost_session,
 };
@@ -135,7 +135,7 @@ pub(super) async fn combine_source_variant_layout(
             physical_schema,
             &opened,
             &session,
-            &crate::parquet::BIFROST_VARIANT_SHREDDING,
+            &bifrost_storage::parquet::BIFROST_VARIANT_SHREDDING,
         ) => res.map_err(|error| {
             ForgeError::Catalog(iceberg::Error::new(
                 iceberg::ErrorKind::Unexpected,
@@ -304,8 +304,8 @@ impl SealedFormatMetadata for SealedVortexMetadata {
             .map_err(|error| {
             CompactionError::Execution(format!("build Vortex Iceberg DataFile: {error}"))
         })?;
-        crate::parquet::variant_residual::VariantWriter::Forge.record(
-            crate::vortex::evidence::variant_residual_share(&self.footer),
+        bifrost_storage::parquet::variant_residual::VariantWriter::Forge.record(
+            bifrost_storage::vortex::evidence::variant_residual_share(&self.footer),
         );
         Ok(base_df)
     }

@@ -17,7 +17,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use super::error::ForgeError;
-use crate::catalog::compaction::{COMPACTION_TYPE_PROPERTY, ForgeCompactionType};
+use bifrost_storage::catalog::compaction::{COMPACTION_TYPE_PROPERTY, ForgeCompactionType};
 
 /// Enables or disables leader-scheduled compaction for one table.
 ///

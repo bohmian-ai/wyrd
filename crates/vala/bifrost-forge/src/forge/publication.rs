@@ -30,7 +30,7 @@ use super::error::ForgeError;
 use super::lease::ForgeLease;
 use super::managed::RewriteHandoff;
 use super::managed::fingerprint::ForgeRewriteEvidence;
-use crate::catalog::layout::TimePartition;
+use bifrost_storage::catalog::layout::TimePartition;
 
 /// Value of `forge.workflow` every rewrite snapshot carries.
 ///

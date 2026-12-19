@@ -45,8 +45,9 @@ use super::planner::{ForgePlanCandidate, ForgeTableSnapshot, plan_table};
 use super::settings::ForgeTableSettings;
 use super::worker::ATTEMPT_BOUND;
 use super::{Forge, ForgeWorker};
-use crate::catalog::TenantTableBinding;
-use crate::vortex::promotion::ScribePublishedHotFileV1;
+use bifrost_storage::catalog::event_time::EventTimeStatistics;
+use bifrost_storage::catalog::{TableDefinition, TenantTableBinding, TimeAxis};
+use bifrost_storage::vortex::promotion::ScribePublishedHotFileV1;
 
 /// Canonical `kind` discriminator carried by promotion task parameters.
 pub(super) const SCRIBE_PROMOTION_PARAMETER_KIND: &str = "scribe_promotion";
@@ -281,8 +282,8 @@ impl ScribePromotionPlan {
 /// which is the difference between "this object cannot be promoted" and a
 /// diagnosis.
 fn first_metric_disagreement(
-    physical: &crate::vortex::promotion::ScribeDataFileV1,
-    claimed: &crate::vortex::promotion::ScribeDataFileV1,
+    physical: &bifrost_storage::vortex::promotion::ScribeDataFileV1,
+    claimed: &bifrost_storage::vortex::promotion::ScribeDataFileV1,
 ) -> Option<&'static str> {
     if physical.record_count != claimed.record_count {
         return Some("record count");
@@ -337,7 +338,7 @@ fn validate_promoted_object(
     bytes: &Bytes,
     file_size: u64,
     table: &Table,
-    definition: &crate::catalog::TableDefinition,
+    definition: &TableDefinition,
 ) -> Result<(), ForgeError> {
     let spec_id = record.partition.spec_id;
     if spec_id != definition.spec_id {
@@ -365,7 +366,7 @@ fn validate_promoted_object(
         });
     }
 
-    let footer = crate::vortex::promoted_object::PromotedObjectFooter::decode(
+    let footer = bifrost_storage::vortex::promoted_object::PromotedObjectFooter::decode(
         bytes,
         &record.object_key,
         std::slice::from_ref(&definition.schema),
@@ -411,19 +412,15 @@ fn validate_promoted_object(
             detail: error.to_string(),
         })?
         .time();
-    let field_id =
-        crate::catalog::TimeAxis::iceberg_field_id(spec).ok_or_else(|| ForgeError::Invariant {
-            detail: "table partition spec has no time partition field".to_owned(),
-        })?;
+    let field_id = TimeAxis::iceberg_field_id(spec).ok_or_else(|| ForgeError::Invariant {
+        detail: "table partition spec has no time partition field".to_owned(),
+    })?;
     // Promotion is fail-closed: bounds that would merely retain a file at
     // query time are an invariant violation for the evidence promoting it.
-    let crate::catalog::event_time::EventTimeStatistics::Bounded {
+    let EventTimeStatistics::Bounded {
         min_micros: lowest,
         max_micros: highest,
-    } = crate::catalog::event_time::EventTimeStatistics::from_manifest_bounds(
-        footer.data_file(),
-        field_id,
-    )
+    } = EventTimeStatistics::from_manifest_bounds(footer.data_file(), field_id)
     else {
         return Err(ForgeError::Invariant {
             detail: format!(
@@ -461,14 +458,17 @@ fn validate_durable_partition(
     row: &PromotableHotFileRow,
     record: &ScribePublishedHotFileV1,
 ) -> Result<(), ForgeError> {
-    let durable = crate::catalog::TimePartition::from_durable_columns(
+    let durable = bifrost_storage::catalog::TimePartition::from_durable_columns(
         &row.partition_granularity,
         row.partition_start,
     )
     .map_err(|error| error.to_string())
     .and_then(|time| {
-        crate::catalog::PhysicalPartition::from_dimension_bytes(time, &row.partition_dimensions)
-            .map_err(|error| error.to_string())
+        bifrost_storage::catalog::PhysicalPartition::from_dimension_bytes(
+            time,
+            &row.partition_dimensions,
+        )
+        .map_err(|error| error.to_string())
     })
     .map_err(|error| ForgeError::Invariant {
         detail: format!(
@@ -1019,7 +1019,7 @@ impl Forge {
                 detail: format!("hot object {} size exceeds u64", record.object_key),
             })?;
             record
-                .validate_object(&crate::vortex::promotion::ObservedHotObject {
+                .validate_object(&bifrost_storage::vortex::promotion::ObservedHotObject {
                     object_key: &record.object_key,
                     file_size,
                     file_checksum: &observed_checksum,

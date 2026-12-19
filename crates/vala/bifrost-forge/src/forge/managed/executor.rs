@@ -14,7 +14,7 @@
 //! resource error, and the attempt's durable task stays unsettled so a retry
 //! replans without publishing anything partial.
 
-use crate::parquet::variant_residual::{VariantWriter, variant_residual_share};
+use bifrost_storage::parquet::variant_residual::{VariantWriter, variant_residual_share};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,12 +30,14 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use wyrd_runtime::resources::Workload;
 
-use crate::catalog::TenantTableBinding;
-use crate::catalog::compaction::ForgeCompactionType;
 use crate::forge::error::ForgeError;
 use crate::forge::scribe_promotion::PROMOTION_BRANCH;
 use crate::forge::settings::is_copy_on_write;
 use crate::forge::{Forge, ForgeCore};
+use bifrost_storage::catalog::TenantTableBinding;
+use bifrost_storage::catalog::TimeAxis;
+use bifrost_storage::catalog::compaction::ForgeCompactionType;
+use bifrost_storage::catalog::layout::{BLOOM_COLUMNS_PROPERTY, PhysicalLayout, forge_data_root};
 
 use super::fingerprint::{
     ForgeRewriteEvidence, ForgeUnsettledOutput, debt_fingerprint, policy_fingerprint,
@@ -293,18 +295,13 @@ impl ForgeManagedRewrite {
         policy: &ForgeTablePolicy,
     ) -> Result<RewriteHandoff, ForgeError> {
         let table_ident = self.binding.table_ident();
-        let bloom_columns = crate::catalog::layout::PhysicalLayout::bloom_columns_from_property(
-            table
-                .metadata()
-                .properties()
-                .get(crate::catalog::layout::BLOOM_COLUMNS_PROPERTY),
+        let bloom_columns = PhysicalLayout::bloom_columns_from_property(
+            table.metadata().properties().get(BLOOM_COLUMNS_PROPERTY),
         )
         .map_err(|detail| ForgeError::InvalidConfig { detail })?;
         let time_axis =
-            crate::catalog::TimeAxis::of_iceberg(table.metadata()).ok_or_else(|| {
-                ForgeError::InvalidConfig {
-                    detail: "table partition spec has no time partition field".to_owned(),
-                }
+            TimeAxis::of_iceberg(table.metadata()).ok_or_else(|| ForgeError::InvalidConfig {
+                detail: "table partition spec has no time partition field".to_owned(),
             })?;
         let config = policy.to_core_config(
             CompactionPlanningConfig::default(),
@@ -320,17 +317,7 @@ impl ForgeManagedRewrite {
             config,
             Arc::clone(&self.context),
         );
-        let base_snapshot_id = table
-            .metadata()
-            .snapshot_for_ref(PROMOTION_BRANCH)
-            .map(|snapshot| snapshot.snapshot_id())
-            .ok_or_else(|| ForgeError::Invariant {
-                detail: format!(
-                    "table {} has no {} snapshot to rewrite",
-                    self.binding.table_ident(),
-                    PROMOTION_BRANCH
-                ),
-            })?;
+        let base_snapshot_id = self.promotion_base_snapshot_id(table)?;
         let mut rewritten_data_files = Vec::new();
         let mut position_deletes = std::collections::BTreeSet::new();
         let mut equality_deletes = std::collections::BTreeSet::new();
@@ -385,10 +372,73 @@ impl ForgeManagedRewrite {
         };
         let mut output_data_files = Vec::new();
         let mut writer_keys = std::collections::HashSet::new();
-        for file in output_data_files_raw {
+        self.attribute_outputs(
+            table,
+            policy,
+            output_data_files_raw,
+            &mut output_data_files,
+            &mut writer_keys,
+        )?;
+        record_variant_residual_shares(table, &output_data_files).await;
+        RewriteHandoff::try_new(
+            base_snapshot_id,
+            rewritten_data_files,
+            position_deletes.into_iter().collect(),
+            equality_deletes.into_iter().collect(),
+            output_data_files,
+        )
+        .map_err(|error| self.attach_possible_outputs(error))
+    }
+
+    /// Returns the base snapshot id on [`PROMOTION_BRANCH`] for `table`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Invariant`] when the table has no promotion
+    /// snapshot to rewrite.
+    fn promotion_base_snapshot_id(&self, table: &Table) -> Result<i64, ForgeError> {
+        table
+            .metadata()
+            .snapshot_for_ref(PROMOTION_BRANCH)
+            .map(|snapshot| snapshot.snapshot_id())
+            .ok_or_else(|| ForgeError::Invariant {
+                detail: format!(
+                    "table {} has no {} snapshot to rewrite",
+                    self.binding.table_ident(),
+                    PROMOTION_BRANCH
+                ),
+            })
+    }
+
+    /// Admits only rewrite outputs this attempt can attribute to itself.
+    ///
+    /// Every object must parse as a Forge output of this attempt and table
+    /// version under the table's Forge data root, and no two may share a
+    /// writer identity, so publication never adopts a foreign or duplicated
+    /// object. Admitted outputs move, in order, into caller-owned
+    /// `output_data_files`; the data root is derived per object, so an empty
+    /// rewrite leaves `output_data_files` empty without deriving it. Both
+    /// `output_data_files` and `writer_keys` stay caller-owned in their
+    /// original declaration order so lifetimes and drop order match on both
+    /// success and error paths.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Invariant`] for an unattributable or duplicated
+    /// output, wrapped in [`ForgeError::RewriteUnsettled`] with the
+    /// attempt-global possible-output set. An empty `outputs` never fails.
+    fn attribute_outputs(
+        &self,
+        table: &Table,
+        policy: &ForgeTablePolicy,
+        outputs: Vec<iceberg::spec::DataFile>,
+        output_data_files: &mut Vec<iceberg::spec::DataFile>,
+        writer_keys: &mut std::collections::HashSet<(Uuid, u64)>,
+    ) -> Result<(), ForgeError> {
+        for file in outputs {
             let identity = ForgeOutputIdentity::validate(
                 file.file_path(),
-                &crate::catalog::layout::forge_data_root(table.metadata().location()),
+                &forge_data_root(table.metadata().location()),
                 self.attempt_id,
                 policy.table_version,
             )
@@ -403,15 +453,7 @@ impl ForgeManagedRewrite {
             }
             output_data_files.push(file);
         }
-        record_variant_residual_shares(table, &output_data_files).await;
-        RewriteHandoff::try_new(
-            base_snapshot_id,
-            rewritten_data_files,
-            position_deletes.into_iter().collect(),
-            equality_deletes.into_iter().collect(),
-            output_data_files,
-        )
-        .map_err(|error| self.attach_possible_outputs(error))
+        Ok(())
     }
 
     /// Classifies one core failure for a single plan runner.
@@ -484,7 +526,7 @@ fn forge_output_view(table: &Table, data_location: &str) -> Result<Table, ForgeE
     let metadata =
         iceberg::spec::TableMetadataBuilder::new_from_metadata(table.metadata().clone(), None)
             .set_properties(std::collections::HashMap::from([(
-                crate::catalog::layout::WRITE_DATA_PATH_PROPERTY.to_owned(),
+                bifrost_storage::catalog::layout::WRITE_DATA_PATH_PROPERTY.to_owned(),
                 data_location.to_owned(),
             )]))
             .and_then(iceberg::spec::TableMetadataBuilder::build)
@@ -576,11 +618,11 @@ fn governed_context_for(
     attempt_id: Uuid,
     cancel: &CancellationToken,
     observer: &Arc<ForgeRewriteObserver>,
-    resources: &crate::resources::ForgeResources,
+    resources: &bifrost_storage::resources::ForgeResources,
     spill_root: &Path,
 ) -> Result<Arc<ManagedExecutionContext>, ForgeError> {
     // The factory keeps its disk manager alive for the attempt.
-    let (factory, _) = crate::resources::spill::charged_spill_factory(
+    let (factory, _) = bifrost_storage::resources::spill::charged_spill_factory(
         spill_root,
         datafusion::execution::disk_manager::DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
         resources.scratch(),
@@ -658,7 +700,7 @@ fn total_equality_deletes(plans: &[CompactionPlan]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::governed_context_for;
-    use crate::resources::{
+    use bifrost_storage::resources::{
         BifrostRole, BifrostRuntimeResources, ScribeMemoryCategory, ScribeMemoryRequest,
     };
     use datafusion::execution::memory_pool::MemoryConsumer;

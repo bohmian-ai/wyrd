@@ -23,12 +23,12 @@ use iceberg_compaction_core::file_selection::{FileSelector, PlanStrategy};
 use iceberg_compaction_core::managed::{SelectedFile, SelectionReport, SelectionStrategyKind};
 use wyrd_spec::DataTenantId;
 
-use crate::catalog::compaction::{
-    ForgeCompactionType, OVERSIZED_CEILING_PERCENT, ROW_GROUP_TARGET_DEFAULT,
-};
-use crate::catalog::layout::forge_data_location;
 use crate::forge::compact::ForgeConfig;
 use crate::forge::error::ForgeError;
+use bifrost_storage::catalog::compaction::{
+    ForgeCompactionType, OVERSIZED_CEILING_PERCENT, ROW_GROUP_TARGET_DEFAULT,
+};
+use bifrost_storage::catalog::layout::forge_data_location;
 
 /// Per-partition file-count divisor for `iceberg-compaction-core` parallelism
 /// sizing under `BinPack` grouping.
@@ -141,10 +141,11 @@ impl ForgeTablePolicy {
             ROW_GROUP_TARGET_PROPERTY,
             Some(ROW_GROUP_TARGET_DEFAULT),
         )?;
-        let table_version = crate::catalog::layout::table_version(metadata.location(), metadata)
-            .map_err(|error| ForgeError::InvalidConfig {
-                detail: error.to_string(),
-            })?;
+        let table_version =
+            bifrost_storage::catalog::layout::table_version(metadata.location(), metadata)
+                .map_err(|error| ForgeError::InvalidConfig {
+                    detail: error.to_string(),
+                })?;
         let policy = Self {
             target_file_size_bytes,
             row_group_target_bytes,
@@ -377,13 +378,13 @@ impl ForgeTablePolicy {
             .target_file_size_bytes(self.target_file_size_bytes)
             .data_file_prefix(data_file_prefix)
             .max_concurrent_closes(max_concurrent_closes)
-            .write_parquet_properties(crate::parquet::bifrost_rewrite_writer_properties(
+            .write_parquet_properties(bifrost_storage::parquet::bifrost_rewrite_writer_properties(
                 self.row_group_target_bytes,
                 time_column,
                 bloom_columns,
                 tenant,
             ))
-            .variant_shredding(crate::parquet::BIFROST_VARIANT_SHREDDING)
+            .variant_shredding(bifrost_storage::parquet::BIFROST_VARIANT_SHREDDING)
             // One runner executes exactly one plan, so the core's own
             // multi-plan concurrency is never used. Memory and spill are left
             // unset here because they come from the attempt's governed
@@ -592,7 +593,7 @@ mod tests {
     use SelectionStrategyKind::{UpstreamFilesWithDeletes, UpstreamSmallFiles};
 
     use super::*;
-    use crate::catalog::compaction::registrable_target_file_size_bytes;
+    use bifrost_storage::catalog::compaction::registrable_target_file_size_bytes;
 
     /// Builds table metadata carrying an explicit Forge geometry.
     ///
@@ -642,7 +643,7 @@ mod tests {
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect();
         declared
-            .entry(crate::catalog::TABLE_VERSION_PROPERTY.to_owned())
+            .entry(bifrost_storage::catalog::TABLE_VERSION_PROPERTY.to_owned())
             .or_insert_with(|| "1".to_owned());
         iceberg::spec::TableMetadataBuilder::new(
             schema,
@@ -917,7 +918,10 @@ mod tests {
         assert!(
             matches!(
                 ForgeTablePolicy::extract(
-                    &metadata_with(vec![(crate::catalog::TABLE_VERSION_PROPERTY, "v1")]),
+                    &metadata_with(vec![(
+                        bifrost_storage::catalog::TABLE_VERSION_PROPERTY,
+                        "v1"
+                    )]),
                     &limits(),
                 ),
                 Err(ForgeError::InvalidConfig { .. })
@@ -936,7 +940,7 @@ mod tests {
     fn forge_table_policy_selects_the_declared_version_path() {
         let policy = ForgeTablePolicy::extract(
             &metadata_with(vec![(
-                crate::catalog::TABLE_VERSION_PROPERTY,
+                bifrost_storage::catalog::TABLE_VERSION_PROPERTY,
                 "9007199254740993",
             )]),
             &limits(),
@@ -1097,27 +1101,17 @@ mod tests {
             .collect()
     }
 
-    /// Two-level dynamic sizing scales `BinPack` groups with pod vCPUs
-    /// (`(effective_cpu / 2).clamp(1, 8)`: 8 on 16-vCPU, 2 on 4-vCPU, 1 on
-    /// 1-vCPU) and preserves the worker queue admission invariant when a
-    /// worker has a narrower budget.
+    /// Partition volume the dynamic-sizing proofs plan over.
+    const SIXTEEN_GIB: u64 = 16 * 1024 * 1024 * 1024;
+
+    /// Zero per-plan parallelism is refused at policy extraction.
     ///
     /// # Panics
     ///
-    /// Panics when `iceberg-compaction-core` produces a different parallelism
-    /// than expected for any pod size or when a bounded plan is refused by the
-    /// worker admission queue.
+    /// Panics when a zero `max_plan_parallelism` is admitted.
     #[test]
-    fn dynamic_parallelism_scales_binpack_groups_and_respects_worker_admission() {
-        use crate::forge::managed::queue::{
-            ForgeCompactionQueue, ForgePlanAdmission, ForgePushResult,
-        };
-
-        const SIXTEEN_GIB: u64 = 16 * 1024 * 1024 * 1024;
+    fn zero_plan_parallelism_is_refused_at_policy_extraction() {
         let metadata = metadata_with(Vec::new());
-        let tasks = synthetic_scan_tasks(&metadata, 100, SIXTEEN_GIB);
-
-        // Zero per-plan parallelism is refused at policy extraction.
         assert!(matches!(
             ForgeTablePolicy::extract(
                 &metadata,
@@ -1128,7 +1122,25 @@ mod tests {
             ),
             Err(ForgeError::InvalidConfig { .. })
         ));
+    }
 
+    /// Two-level dynamic sizing scales `BinPack` groups with pod vCPUs
+    /// (`(effective_cpu / 2).clamp(1, 8)`: 8 on 16-vCPU, 2 on 4-vCPU, 1 on
+    /// 1-vCPU), and every planned group fits the worker admission queue.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `iceberg-compaction-core` produces a different parallelism
+    /// than expected for any pod size or when a planned group is refused by
+    /// the worker admission queue.
+    #[test]
+    fn dynamic_parallelism_scales_binpack_groups_with_pod_size() {
+        use crate::forge::managed::queue::{
+            ForgeCompactionQueue, ForgePlanAdmission, ForgePushResult,
+        };
+
+        let metadata = metadata_with(Vec::new());
+        let tasks = synthetic_scan_tasks(&metadata, 100, SIXTEEN_GIB);
         for (effective_cpu, expected_parallelism) in [(16_usize, 16_usize), (4, 4), (1, 1)] {
             let max_plan_parallelism = ForgeConfig::default_max_plan_parallelism(effective_cpu);
             let worker_max_parallelism = u32::try_from(effective_cpu)
@@ -1196,10 +1208,24 @@ mod tests {
                 }
             }
         }
+    }
 
-        // Admission invariant: even when ForgeConfig allows 8, a worker with a
-        // narrower max_task_parallelism (1, 3, or 4) caps planning so the queue
-        // never rejects the plan as RejectedTooLarge.
+    /// Admission invariant: even when `ForgeConfig` allows 8, a worker with a
+    /// narrower `max_task_parallelism` (1, 3, or 4) caps planning so the queue
+    /// never rejects the plan as `RejectedTooLarge`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a worker cap does not bound planned parallelism or the
+    /// bounded plan is refused by the worker admission queue.
+    #[test]
+    fn narrow_worker_budget_caps_planned_parallelism_for_admission() {
+        use crate::forge::managed::queue::{
+            ForgeCompactionQueue, ForgePlanAdmission, ForgePushResult,
+        };
+
+        let metadata = metadata_with(Vec::new());
+        let tasks = synthetic_scan_tasks(&metadata, 100, SIXTEEN_GIB);
         let wide_config = ForgeConfig {
             max_plan_parallelism: 8,
             ..ForgeConfig::default()
@@ -1359,19 +1385,13 @@ mod tests {
         assert_eq!(queue.waiting_plan_count(), plans.len() - 1);
     }
 
-    /// Copy-on-write `Full` planning across multiple physical partitions and
-    /// partition specs selects every eligible file exactly once while keeping
-    /// each emitted `BinPack` group strictly within a single physical
-    /// `(spec_id, partition)` identity.
+    /// Six small Vortex scan tasks across two partition specs and four
+    /// distinct physical partitions, each well below the 2 GiB target so a
+    /// Table-scoped `BinPack` would merge them.
     ///
     /// # Panics
-    ///
-    /// Panics when any eligible file is omitted or duplicated, or when a
-    /// planned group mixes files from different partitions or partition specs.
-    #[test]
-    fn cow_full_planning_selects_all_files_once_and_preserves_partition_and_spec_boundaries() {
-        use std::collections::HashSet;
-
+    /// Panics when the fixture schema or partition specs fail to build.
+    fn cow_multi_partition_tasks() -> Vec<iceberg::scan::FileScanTask> {
         use iceberg::spec::{
             Literal, NestedField, PartitionSpec, PrimitiveType, Schema, Struct, Transform, Type,
             UnboundPartitionSpec,
@@ -1461,14 +1481,30 @@ mod tests {
         let p_a_us = Struct::from_iter([Some(Literal::string("a")), Some(Literal::string("us"))]);
         let p_a_eu = Struct::from_iter([Some(Literal::string("a")), Some(Literal::string("eu"))]);
 
-        let tasks = vec![
+        vec![
             make_task(0, file_size, &spec_0, p_a.clone()),
             make_task(1, file_size, &spec_0, p_a.clone()),
             make_task(2, file_size, &spec_0, p_b.clone()),
             make_task(3, file_size, &spec_1, p_a_us.clone()),
             make_task(4, file_size, &spec_1, p_a_us.clone()),
             make_task(5, file_size, &spec_1, p_a_eu.clone()),
-        ];
+        ]
+    }
+
+    /// Copy-on-write `Full` planning across multiple physical partitions and
+    /// partition specs selects every eligible file exactly once while keeping
+    /// each emitted `BinPack` group strictly within a single physical
+    /// `(spec_id, partition)` identity.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any eligible file is omitted or duplicated, or when a
+    /// planned group mixes files from different partitions or partition specs.
+    #[test]
+    fn cow_full_planning_selects_all_files_once_and_preserves_partition_and_spec_boundaries() {
+        use std::collections::HashSet;
+
+        let tasks = cow_multi_partition_tasks();
         let expected_paths: HashSet<String> =
             tasks.iter().map(|t| t.data_file_path.clone()).collect();
 

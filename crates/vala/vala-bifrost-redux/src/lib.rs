@@ -1,8 +1,9 @@
 //! Bifrost Redux — isolated rebuild of the Bifrost ingest and query engine.
 //!
 //! This crate implements the multi-pod Scribe (WAL + memtable + Parquet seal),
-//! Forge (single-writer Iceberg committer + compaction), Oracle (fused scan + read
-//! audit), and Gate (auth + dispatch) roles without depending on `vala-bifrost`.
+//! Oracle (fused scan + read audit), and Gate (auth + dispatch) roles without
+//! depending on `vala-bifrost`. Forge (single-writer Iceberg committer +
+//! compaction) lives in `bifrost-forge` and is re-exported here.
 //!
 //! Per CONTRACTS §13, this crate MUST NOT depend on `vala-bifrost` in any form.
 //! Shared logic is copied, not imported.
@@ -11,10 +12,9 @@
 pub mod bench_support;
 pub mod bulk;
 
+pub use bifrost_forge::forge;
 pub use bulk::{BulkIngest, BulkIngestConfig, BulkIngestError, BulkLoadRequest};
-pub mod forge;
 pub mod gate;
-pub mod maintenance;
 #[warn(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub mod oracle;
 pub(crate) mod profile;
@@ -23,8 +23,8 @@ pub mod scribe;
 pub use crate::oracle::vortex_engine::{dict_eval, german_str, morsel};
 use bifrost_storage::otlp_contract;
 pub use bifrost_storage::{
-    catalog, cluster, contracts, limits, namespaces, parquet, resources, schema, storage,
-    stream_identity, tables, vortex,
+    catalog, cluster, contracts, limits, maintenance, namespaces, parquet, resources, schema,
+    storage, stream_identity, tables, vortex,
 };
 
 /// Exact-partition fixtures shared by unit, integration, and harness tests.

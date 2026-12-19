@@ -222,7 +222,7 @@ mod tests {
 
     /// The Forge root of the fixture table.
     fn root() -> String {
-        crate::catalog::layout::forge_data_root("file:///warehouse/tenant/table")
+        bifrost_storage::catalog::layout::forge_data_root("file:///warehouse/tenant/table")
     }
 
     /// The version the fixture outputs are selected under.

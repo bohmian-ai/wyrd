@@ -13,7 +13,7 @@ use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
 use wyrd_spec::DataTenantId;
 
 use super::error::ForgeError;
-use crate::catalog::{BIFROST_CATALOG_NAME, TableRef};
+use bifrost_storage::catalog::{BIFROST_CATALOG_NAME, TableRef};
 
 /// One tenant transaction's view of a table's maintenance authority.
 ///

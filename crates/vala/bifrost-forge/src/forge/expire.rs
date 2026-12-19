@@ -27,9 +27,9 @@ use vala_sql::row_types::forge_tasks::{
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{AuditDetail, ForgeSnapshotExpirePhase, StoragePath};
 
-use crate::catalog::{BIFROST_CATALOG_NAME, TenantTableBinding};
+use bifrost_storage::catalog::{BIFROST_CATALOG_NAME, TenantTableBinding};
 #[cfg(test)]
-use crate::namespaces::BifrostNamespace;
+use bifrost_storage::namespaces::BifrostNamespace;
 
 use super::Forge;
 use super::compact::ForgeTableKey;
@@ -434,7 +434,7 @@ impl Forge {
         destructive_maintenance: DestructiveMaintenance,
     ) -> Result<SnapshotProtectionRoots, ForgeError> {
         let identity = ForgeTaskTableIdentity::new(
-            crate::catalog::BIFROST_CATALOG_NAME,
+            bifrost_storage::catalog::BIFROST_CATALOG_NAME,
             key.table_ref.namespace.as_str(),
             key.table_ref.name.as_str(),
         )
@@ -1642,7 +1642,7 @@ fn expiry_operation_id(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::TableRef;
+    use bifrost_storage::catalog::TableRef;
     use wyrd_spec::DataTenantId;
 
     /// Selection skips the current snapshot and every retained reference head.
@@ -1921,7 +1921,10 @@ mod tests {
     fn retained_definitions_are_never_expiry_candidates() {
         let binding = TenantTableBinding::resolve((
             DataTenantId::new_v7(),
-            TableRef::new(crate::namespaces::BifrostNamespace::Traces, "spans"),
+            TableRef::new(
+                bifrost_storage::namespaces::BifrostNamespace::Traces,
+                "spans",
+            ),
         ))
         .expect("test binding resolves");
         let location = format!("s3://tables/{}", binding.object_prefix);

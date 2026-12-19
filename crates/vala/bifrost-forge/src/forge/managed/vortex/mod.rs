@@ -9,7 +9,7 @@
 //! This module supplies only the Bifrost/Vortex-specific components:
 //! - [`reader::VortexFormatReader`] with tenant-seal verification and
 //!   `storage_schema` mapping
-//! - [`writer::VortexFormatWriterFactory`] wrapping [`crate::vortex::BifrostVortexWriter`]
+//! - [`writer::VortexFormatWriterFactory`] wrapping [`bifrost_storage::vortex::BifrostVortexWriter`]
 //!   and [`super::variant_combine::CombinedVariantLayout`] shredding
 //! - [`path::ForgeVortexPathGenerator`] enforcing [`super::identity::ForgeOutputIdentity`]
 
@@ -30,7 +30,7 @@ use uuid::Uuid;
 use wyrd_spec::DataTenantId;
 
 use crate::forge::error::ForgeError;
-use crate::vortex::storage_schema;
+use bifrost_storage::vortex::storage_schema;
 
 use super::policy::ForgeTablePolicy;
 
@@ -76,7 +76,7 @@ pub(super) struct VortexRewriteParams<'a> {
 
 /// Executes one Vortex compaction plan through [`ManagedRewritePipeline`] using
 /// tenant-verified Vortex reads, `CombinedVariantLayout` shredding,
-/// [`crate::vortex::BifrostVortexWriter`] encoding, and
+/// [`bifrost_storage::vortex::BifrostVortexWriter`] encoding, and
 /// [`super::identity::ForgeOutputIdentity`] path validation.
 ///
 /// # Errors
@@ -146,7 +146,8 @@ async fn rewrite_vortex_plan_inner(
         params.policy.row_group_target_bytes,
         params.policy.target_file_size_bytes,
     );
-    let forge_root = crate::catalog::layout::forge_data_root(params.table.metadata().location());
+    let forge_root =
+        bifrost_storage::catalog::layout::forge_data_root(params.table.metadata().location());
 
     let reader = Arc::new(reader::VortexFormatReader::new(
         params.table.file_io().clone(),

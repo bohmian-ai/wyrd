@@ -50,10 +50,10 @@ use crate::forge::error::ForgeError;
 use crate::forge::managed::identity::ForgeOutputIdentity;
 use crate::forge::managed::observer::ForgeRewriteObserver;
 use crate::forge::managed::policy::ForgeTablePolicy;
-use crate::resources::vortex_runtime::laned_vortex_runtime;
-use crate::resources::{BifrostRole, BifrostRuntimeResources};
-use crate::tables::fields::PARQUET_FIELD_ID;
-use crate::vortex::{BifrostVortexWriter, VortexSeal, bifrost_session, storage_schema};
+use bifrost_storage::resources::vortex_runtime::laned_vortex_runtime;
+use bifrost_storage::resources::{BifrostRole, BifrostRuntimeResources};
+use bifrost_storage::tables::fields::PARQUET_FIELD_ID;
+use bifrost_storage::vortex::{BifrostVortexWriter, VortexSeal, bifrost_session, storage_schema};
 
 /// Builds a local filesystem [`iceberg::io::FileIO`] rooted at the host filesystem.
 fn local_file_io() -> iceberg::io::FileIO {
@@ -125,7 +125,7 @@ fn test_managed_context(
     scratch_budget_bytes: u64,
 ) -> (
     Arc<ManagedExecutionContext>,
-    crate::resources::ForgeResources,
+    bifrost_storage::resources::ForgeResources,
 ) {
     let roles = BifrostRuntimeResources::composed_for_test(
         64 * 1024 * 1024,
@@ -133,7 +133,7 @@ fn test_managed_context(
         [BifrostRole::Forge],
     );
     let forge = roles.forge().expect("Forge capability");
-    let (factory, _) = crate::resources::spill::charged_spill_factory(
+    let (factory, _) = bifrost_storage::resources::spill::charged_spill_factory(
         spill_root,
         datafusion::execution::disk_manager::DEFAULT_MAX_TEMP_DIRECTORY_SIZE,
         forge.scratch(),
@@ -165,7 +165,7 @@ fn test_policy(table: &Table, target_file_size_bytes: u64) -> ForgeTablePolicy {
         partition_spec_id: metadata.default_partition_spec_id(),
         sort_order_id: i32::try_from(metadata.default_sort_order_id()).expect("sort_order_id"),
         table_version: TableVersion::INITIAL,
-        data_location: crate::catalog::layout::forge_data_location(
+        data_location: bifrost_storage::catalog::layout::forge_data_location(
             metadata.location(),
             TableVersion::INITIAL,
         ),
@@ -206,6 +206,412 @@ fn vortex_scan_task(
     }
 }
 
+/// Builds the required `ts` timestamp field every fixture schema leads with.
+fn ts_field() -> Arc<NestedField> {
+    Arc::new(NestedField::required(
+        1,
+        "ts",
+        Type::Primitive(PrimitiveType::Timestamp),
+    ))
+}
+
+/// Builds a schema holding only the required `ts` timestamp column.
+fn ts_schema() -> IcebergSchema {
+    IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![ts_field()])
+        .build()
+        .expect("schema")
+}
+
+/// Builds a schema with `ts` and one required string column `column` (field id 2).
+fn ts_string_schema(column: &str) -> IcebergSchema {
+    IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            ts_field(),
+            Arc::new(NestedField::required(
+                2,
+                column,
+                Type::Primitive(PrimitiveType::String),
+            )),
+        ])
+        .build()
+        .expect("schema")
+}
+
+/// Builds a schema with `ts` and required `f0`..`f3` columns of `primitive`.
+fn ts_float_schema(schema_id: i32, primitive: &PrimitiveType) -> IcebergSchema {
+    let mut fields = vec![ts_field()];
+    for (id, name) in (2..).zip(["f0", "f1", "f2", "f3"]) {
+        fields.push(Arc::new(NestedField::required(
+            id,
+            name,
+            Type::Primitive(primitive.clone()),
+        )));
+    }
+    IcebergSchema::builder()
+        .with_schema_id(schema_id)
+        .with_fields(fields)
+        .build()
+        .expect("float schema")
+}
+
+/// Builds an ascending, nulls-first identity sort order on field `source_id`.
+fn ascending_sort(schema: &IcebergSchema, source_id: i32) -> SortOrder {
+    SortOrder::builder()
+        .with_order_id(1)
+        .with_sort_field(SortField {
+            source_id,
+            transform: Transform::Identity,
+            direction: SortDirection::Ascending,
+            null_order: NullOrder::First,
+        })
+        .build(schema)
+        .expect("sort order")
+}
+
+/// Builds a read-only local Iceberg table `ns.<name>` located at `root`.
+fn local_table(
+    schema: IcebergSchema,
+    spec: UnboundPartitionSpec,
+    sort_order: SortOrder,
+    root: &Path,
+    version: FormatVersion,
+    name: &str,
+) -> Table {
+    let metadata = TableMetadataBuilder::new(
+        schema,
+        spec,
+        sort_order,
+        root.to_string_lossy().into_owned(),
+        version,
+        HashMap::new(),
+    )
+    .expect("builder")
+    .build()
+    .expect("metadata")
+    .metadata;
+    Table::builder()
+        .file_io(local_file_io())
+        .metadata(metadata)
+        .identifier(TableIdent::from_strs(["ns", name]).expect("ident"))
+        .readonly(true)
+        .runtime(iceberg::Runtime::current())
+        .disable_cache()
+        .build()
+        .expect("table")
+}
+
+/// Builds a one-file, unpartitioned compaction plan over a local Vortex fixture.
+fn single_file_plan(uri: String, len: u64, schema: IcebergSchema) -> CompactionPlan {
+    CompactionPlan::new(
+        FileGroup::new(vec![vortex_scan_task(
+            uri,
+            len,
+            Arc::new(schema),
+            None,
+            None,
+            None,
+            None,
+        )]),
+        "main",
+        1,
+    )
+}
+
+/// Builds rewrite parameters on the `ts` time axis with no Bloom columns.
+fn rewrite_params<'a>(
+    plan: &'a CompactionPlan,
+    table: &'a Table,
+    policy: &'a ForgeTablePolicy,
+    tenant: DataTenantId,
+    attempt_id: Uuid,
+    context: &'a ManagedExecutionContext,
+) -> VortexRewriteParams<'a> {
+    VortexRewriteParams {
+        plan,
+        table,
+        policy,
+        tenant,
+        attempt_id,
+        context,
+        time_column: "ts",
+        bloom_columns: &[],
+    }
+}
+
+/// Builds a managed context that reports to a fresh [`ForgeRewriteObserver`].
+fn observed_context(
+    attempt_id: Uuid,
+    spill_root: &Path,
+    scratch_budget_bytes: u64,
+) -> (
+    Arc<ForgeRewriteObserver>,
+    Arc<ManagedExecutionContext>,
+    bifrost_storage::resources::ForgeResources,
+) {
+    let observer = Arc::new(ForgeRewriteObserver::new());
+    let (context, forge) = test_managed_context(
+        attempt_id,
+        &CancellationToken::new(),
+        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+        spill_root,
+        scratch_budget_bytes,
+    );
+    (observer, context, forge)
+}
+
+/// Advances the xorshift `state` and renders `words` 16-hex-digit words as one payload.
+fn xorshift_payload(state: &mut u64, words: usize) -> String {
+    let mut payload = String::with_capacity(words * 16);
+    for _ in 0..words {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        let _ = std::fmt::Write::write_fmt(&mut payload, format_args!("{:016x}", *state));
+    }
+    payload
+}
+
+/// Writes `file_count` `ts`/`payload` fixtures whose `ts` descends within each
+/// file and interleaves across files, returning their scan tasks and per-file
+/// `ts` values. `lineage` supplies each file's `(first_row_id, data_sequence_number)`.
+fn write_descending_payload_fixtures(
+    dir: &Path,
+    tenant: DataTenantId,
+    schema: &IcebergSchema,
+    (file_count, rows_per_file): (usize, usize),
+    mut state: u64,
+    lineage: impl Fn(usize) -> (Option<i64>, Option<i64>),
+) -> (Vec<FileScanTask>, Vec<Vec<i64>>) {
+    let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(schema).expect("arrow"));
+    let mut tasks = Vec::with_capacity(file_count);
+    let mut file_ts = Vec::with_capacity(file_count);
+    for file_idx in 0..file_count {
+        let ts_vals: Vec<i64> = (0..rows_per_file)
+            .map(|row_idx| {
+                1_700_000_000_000_000
+                    + i64::try_from((rows_per_file - row_idx) * file_count + file_idx)
+                        .expect("fits i64")
+            })
+            .collect();
+        let payloads: Vec<String> = (0..rows_per_file)
+            .map(|_| xorshift_payload(&mut state, 8))
+            .collect();
+        let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts_vals.clone())),
+                Arc::new(StringArray::from(payload_refs)),
+            ],
+        )
+        .expect("batch");
+        let path = dir.join(format!("in_{file_idx:02}.vortex"));
+        let uri = path.to_string_lossy().into_owned();
+        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+        let (first_row_id, data_seq) = lineage(file_idx);
+        tasks.push(vortex_scan_task(
+            uri,
+            len,
+            Arc::new(schema.clone()),
+            None,
+            None,
+            first_row_id,
+            data_seq,
+        ));
+        file_ts.push(ts_vals);
+    }
+    (tasks, file_ts)
+}
+
+/// Writes `file_count` `Float`-column fixtures over `schema` whose `f0` is noise
+/// and whose `f1`..`f3` are long runs, so a `Double` target expands on rewrite.
+fn write_expanding_float_fixtures(
+    dir: &Path,
+    tenant: DataTenantId,
+    schema: &IcebergSchema,
+    file_count: usize,
+    rows_per_file: usize,
+) -> Vec<FileScanTask> {
+    let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(schema).expect("arrow"));
+    let mut rng_f = 0xDEAD_BEEF_1357_2468_u64;
+    let mut next_f32 = || -> f32 {
+        rng_f ^= rng_f << 13;
+        rng_f ^= rng_f >> 7;
+        rng_f ^= rng_f << 17;
+        let bits = u32::try_from(rng_f & 0xFFFF_FFFF).expect("masked u32");
+        f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000)
+    };
+    let mut tasks = Vec::with_capacity(file_count);
+    for file_idx in 0..file_count {
+        let mut ts_vals = Vec::with_capacity(rows_per_file);
+        let (mut f0, mut f1, mut f2, mut f3) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for row_idx in 0..rows_per_file {
+            let seq = i64::try_from(file_idx * rows_per_file + row_idx).expect("fits i64");
+            ts_vals.push(1_700_000_000_000_000 + seq);
+            f0.push(next_f32());
+            let run_val =
+                f32::from(u16::try_from(file_idx * 512 + row_idx / 64).expect("run_val fits u16"));
+            f1.push(run_val);
+            f2.push(run_val * 1.5 + 0.125);
+            f3.push(run_val * 2.25 + 0.375);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts_vals)),
+                Arc::new(arrow::array::Float32Array::from(f0)),
+                Arc::new(arrow::array::Float32Array::from(f1)),
+                Arc::new(arrow::array::Float32Array::from(f2)),
+                Arc::new(arrow::array::Float32Array::from(f3)),
+            ],
+        )
+        .expect("expand batch");
+        let path = dir.join(format!("soft_expand_{file_idx:02}.vortex"));
+        let uri = path.to_string_lossy().into_owned();
+        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+        tasks.push(vortex_scan_task(
+            uri,
+            len,
+            Arc::new(schema.clone()),
+            None,
+            None,
+            None,
+            Some(1),
+        ));
+    }
+    tasks
+}
+
+/// Reads every `(ts, _row_id, _last_updated_sequence_number)` tuple from one
+/// output, asserting the file is sorted by `ts`.
+///
+/// # Panics
+/// Panics when a lineage column is missing or mistyped, or when `ts` is not
+/// non-decreasing across the file.
+async fn read_sorted_lineage(path: &str, tenant: DataTenantId) -> Vec<(i64, i64, i64)> {
+    let mut observed = Vec::new();
+    let mut prev_ts = i64::MIN;
+    for b in read_vortex_batches(path, tenant).await {
+        let ts_col = b
+            .column_by_name("ts")
+            .expect("ts")
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("ts array");
+        let row_id_col = b
+            .column_by_name(RESERVED_COL_NAME_ROW_ID)
+            .expect("_row_id")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("_row_id array");
+        let seq_col = b
+            .column_by_name(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER)
+            .expect("_last_updated_sequence_number")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("seq array");
+        for row in 0..b.num_rows() {
+            let ts = ts_col.value(row);
+            assert!(ts >= prev_ts, "each output file must be sorted by ts");
+            prev_ts = ts;
+            observed.push((ts, row_id_col.value(row), seq_col.value(row)));
+        }
+    }
+    observed
+}
+
+/// Writes four unsorted `Long`-`ts` fixtures whose payloads are null every fifth
+/// row, returning their `file://` scan tasks and every expected `(ts, payload)`.
+fn write_unsorted_nullable_fixtures(
+    dir: &Path,
+    tenant: DataTenantId,
+    schema: &Arc<IcebergSchema>,
+) -> (Vec<FileScanTask>, Vec<(i64, Option<String>)>) {
+    let arrow_schema =
+        Arc::new(iceberg::arrow::schema_to_arrow_schema(schema).expect("arrow schema"));
+    let mut expected_rows = Vec::new();
+    let mut tasks = Vec::new();
+    for file_idx in 0..4_i64 {
+        let mut ts_vals = Vec::with_capacity(64);
+        let mut payloads = Vec::with_capacity(64);
+        for row in 0..64_i64 {
+            let ts = (3 - file_idx) * 100 + (63 - row);
+            let payload = (row % 5 != 0).then(|| format!("file-{file_idx}-row-{row}"));
+            expected_rows.push((ts, payload.clone()));
+            ts_vals.push(ts);
+            payloads.push(payload);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(Int64Array::from(ts_vals)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )
+        .expect("input batch");
+        let path = dir.join(format!("unsorted_{file_idx}.vortex"));
+        let uri = format!("file://{}", path.display());
+        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+        tasks.push(vortex_scan_task(
+            uri,
+            len,
+            Arc::clone(schema),
+            None,
+            None,
+            None,
+            Some(file_idx + 1),
+        ));
+    }
+    (tasks, expected_rows)
+}
+
+/// Reads every `(ts, payload)` row from `file://` outputs through [`bifrost_storage::vortex::SealedRun`].
+fn read_sealed_rows(outputs: &[DataFile], tenant: DataTenantId) -> Vec<(i64, Option<String>)> {
+    let mut rows = Vec::new();
+    for output in outputs {
+        let local_path = output
+            .file_path()
+            .strip_prefix("file://")
+            .expect("file:// output path");
+        let run = bifrost_storage::vortex::SealedRun::open(Path::new(local_path), tenant)
+            .expect("open compacted output");
+        for batch in run.into_batches(None, 128).expect("plan read") {
+            let batch = batch.expect("decode batch");
+            let ts_col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("ts col");
+            let payload_col = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("payload col");
+            for row in 0..batch.num_rows() {
+                let payload =
+                    (!payload_col.is_null(row)).then(|| payload_col.value(row).to_owned());
+                rows.push((ts_col.value(row), payload));
+            }
+        }
+    }
+    rows
+}
+
+/// Asserts `spill_root` holds no leftover temp files after `failure`.
+///
+/// # Panics
+/// Panics when `spill_root` cannot be read or still holds any entry.
+fn assert_spill_empty(spill_root: &Path, failure: &str) {
+    assert_eq!(
+        std::fs::read_dir(spill_root).expect("read spill").count(),
+        0,
+        "no leftover temp files after {failure}"
+    );
+}
+
 /// Repeated file rolling from wide batches and mid-rewrite cancellation under
 /// output backpressure must never deadlock while returning Forge scratch to zero.
 #[tokio::test]
@@ -224,39 +630,14 @@ async fn vortex_rewrite_wide_batch_rolling_and_cancellation_do_not_deadlock() {
     let dir = tempfile::tempdir().expect("tempdir");
     let spill = tempfile::tempdir().expect("spill");
     let tenant = test_tenant();
-
-    let schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "payload",
-                Type::Primitive(PrimitiveType::String),
-            )),
-        ])
-        .build()
-        .expect("schema");
+    let schema = ts_string_schema("payload");
     let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
 
     let rows = 10_240_usize;
     let rows_i64 = i64::try_from(rows).expect("rows fits i64");
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
     let payloads: Vec<String> = (0..rows)
-        .map(|_| {
-            let mut s = String::with_capacity(256);
-            for _ in 0..16 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state:016x}"));
-            }
-            s
-        })
+        .map(|_| xorshift_payload(&mut state, 16))
         .collect();
     let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
     let batch = RecordBatch::try_new(
@@ -275,66 +656,24 @@ async fn vortex_rewrite_wide_batch_rolling_and_cancellation_do_not_deadlock() {
     let u = p.to_string_lossy().into_owned();
     let len = write_vortex_fixture(&p, &batch, tenant, &u);
 
-    let metadata = TableMetadataBuilder::new(
+    let table = local_table(
         schema.clone(),
         UnboundPartitionSpec::builder().build(),
         SortOrder::unsorted_order(),
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V2,
-        HashMap::new(),
-    )
-    .expect("builder")
-    .build()
-    .expect("metadata")
-    .metadata;
-
-    let table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(metadata)
-        .identifier(TableIdent::from_strs(["ns", "wide"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("table");
-
-    let plan = CompactionPlan::new(
-        FileGroup::new(vec![vortex_scan_task(
-            u,
-            len,
-            Arc::new(schema),
-            None,
-            None,
-            None,
-            None,
-        )]),
-        "main",
-        1,
+        "wide",
     );
+    let plan = single_file_plan(u, len, schema);
     let policy = test_policy(&table, 16 * 1024);
 
     let attempt1 = Uuid::now_v7();
-    let observer1 = Arc::new(ForgeRewriteObserver::new());
-    let cancel1 = CancellationToken::new();
-    let (ctx1, forge1) = test_managed_context(
-        attempt1,
-        &cancel1,
-        Arc::clone(&observer1) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        128 * 1024 * 1024,
-    );
+    let (_observer1, ctx1, forge1) = observed_context(attempt1, spill.path(), 128 * 1024 * 1024);
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        rewrite_vortex_plan(VortexRewriteParams {
-            plan: &plan,
-            table: &table,
-            policy: &policy,
-            tenant,
-            attempt_id: attempt1,
-            context: &ctx1,
-            time_column: "ts",
-            bloom_columns: &[],
-        }),
+        rewrite_vortex_plan(rewrite_params(
+            &plan, &table, &policy, tenant, attempt1, &ctx1,
+        )),
     )
     .await
     .expect("wide batch rolling must not deadlock")
@@ -359,16 +698,9 @@ async fn vortex_rewrite_wide_batch_rolling_and_cancellation_do_not_deadlock() {
     );
     let cancelled = tokio::time::timeout(
         Duration::from_secs(10),
-        rewrite_vortex_plan(VortexRewriteParams {
-            plan: &plan,
-            table: &table,
-            policy: &policy,
-            tenant,
-            attempt_id: attempt2,
-            context: &ctx2,
-            time_column: "ts",
-            bloom_columns: &[],
-        }),
+        rewrite_vortex_plan(rewrite_params(
+            &plan, &table, &policy, tenant, attempt2, &ctx2,
+        )),
     )
     .await
     .expect("cancellation under output backpressure must not deadlock");
@@ -384,16 +716,7 @@ async fn vortex_rewrite_sibling_plans_keep_distinct_attempt_wide_ordinals() {
     let spill = tempfile::tempdir().expect("spill");
     let tenant = test_tenant();
     let attempt_id = Uuid::now_v7();
-
-    let schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![Arc::new(NestedField::required(
-            1,
-            "ts",
-            Type::Primitive(PrimitiveType::Timestamp),
-        ))])
-        .build()
-        .expect("schema");
+    let schema = ts_schema();
     let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
 
     let b1 = RecordBatch::try_new(
@@ -413,89 +736,27 @@ async fn vortex_rewrite_sibling_plans_keep_distinct_attempt_wide_ordinals() {
     let l1 = write_vortex_fixture(&p1, &b1, tenant, &u1);
     let l2 = write_vortex_fixture(&p2, &b2, tenant, &u2);
 
-    let metadata = TableMetadataBuilder::new(
+    let table = local_table(
         schema.clone(),
         UnboundPartitionSpec::builder().build(),
         SortOrder::unsorted_order(),
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V2,
-        HashMap::new(),
-    )
-    .expect("builder")
-    .build()
-    .expect("metadata")
-    .metadata;
-
-    let table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(metadata)
-        .identifier(TableIdent::from_strs(["ns", "siblings"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("table");
-
+        "siblings",
+    );
     let policy = test_policy(&table, 64 * 1024 * 1024);
-    let observer = Arc::new(ForgeRewriteObserver::new());
-    let cancel = CancellationToken::new();
-    let (context, _forge) = test_managed_context(
-        attempt_id,
-        &cancel,
-        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        64 * 1024 * 1024,
-    );
+    let (observer, context, _forge) = observed_context(attempt_id, spill.path(), 64 * 1024 * 1024);
+    let plan_a = single_file_plan(u1, l1, schema.clone());
+    let plan_b = single_file_plan(u2, l2, schema);
 
-    let plan_a = CompactionPlan::new(
-        FileGroup::new(vec![vortex_scan_task(
-            u1,
-            l1,
-            Arc::new(schema.clone()),
-            None,
-            None,
-            None,
-            None,
-        )]),
-        "main",
-        1,
-    );
-    let plan_b = CompactionPlan::new(
-        FileGroup::new(vec![vortex_scan_task(
-            u2,
-            l2,
-            Arc::new(schema),
-            None,
-            None,
-            None,
-            None,
-        )]),
-        "main",
-        1,
-    );
-
-    let out_a = rewrite_vortex_plan(VortexRewriteParams {
-        plan: &plan_a,
-        table: &table,
-        policy: &policy,
-        tenant,
-        attempt_id,
-        context: &context,
-        time_column: "ts",
-        bloom_columns: &[],
-    })
+    let out_a = rewrite_vortex_plan(rewrite_params(
+        &plan_a, &table, &policy, tenant, attempt_id, &context,
+    ))
     .await
     .expect("plan A");
-    let out_b = rewrite_vortex_plan(VortexRewriteParams {
-        plan: &plan_b,
-        table: &table,
-        policy: &policy,
-        tenant,
-        attempt_id,
-        context: &context,
-        time_column: "ts",
-        bloom_columns: &[],
-    })
+    let out_b = rewrite_vortex_plan(rewrite_params(
+        &plan_b, &table, &policy, tenant, attempt_id, &context,
+    ))
     .await
     .expect("plan B");
 
@@ -519,23 +780,7 @@ async fn vortex_rewrite_sibling_plans_keep_distinct_attempt_wide_ordinals() {
 async fn vortex_rewrite_charges_scratch_and_cleans_up_on_write_and_upload_failures() {
     let dir = tempfile::tempdir().expect("tempdir");
     let tenant = test_tenant();
-
-    let schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "payload",
-                Type::Primitive(PrimitiveType::String),
-            )),
-        ])
-        .build()
-        .expect("schema");
+    let schema = ts_string_schema("payload");
     let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
 
     let payload = "y".repeat(512);
@@ -551,65 +796,23 @@ async fn vortex_rewrite_charges_scratch_and_cleans_up_on_write_and_upload_failur
     let u = p.to_string_lossy().into_owned();
     let len = write_vortex_fixture(&p, &batch, tenant, &u);
 
-    let metadata = TableMetadataBuilder::new(
+    let table = local_table(
         schema.clone(),
         UnboundPartitionSpec::builder().build(),
         SortOrder::unsorted_order(),
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V2,
-        HashMap::new(),
-    )
-    .expect("builder")
-    .build()
-    .expect("metadata")
-    .metadata;
-
-    let table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(metadata)
-        .identifier(TableIdent::from_strs(["ns", "scratch"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("table");
-
-    let plan = CompactionPlan::new(
-        FileGroup::new(vec![vortex_scan_task(
-            u,
-            len,
-            Arc::new(schema),
-            None,
-            None,
-            None,
-            None,
-        )]),
-        "main",
-        1,
+        "scratch",
     );
+    let plan = single_file_plan(u, len, schema);
     let policy = test_policy(&table, 64 * 1024 * 1024);
 
     let spill1 = tempfile::tempdir().expect("spill1");
     let attempt1 = Uuid::now_v7();
-    let observer1 = Arc::new(ForgeRewriteObserver::new());
-    let cancel1 = CancellationToken::new();
-    let (ctx1, forge1) = test_managed_context(
-        attempt1,
-        &cancel1,
-        Arc::clone(&observer1) as Arc<dyn RewriteObserver>,
-        spill1.path(),
-        128,
-    );
-    let write_err = rewrite_vortex_plan(VortexRewriteParams {
-        plan: &plan,
-        table: &table,
-        policy: &policy,
-        tenant,
-        attempt_id: attempt1,
-        context: &ctx1,
-        time_column: "ts",
-        bloom_columns: &[],
-    })
+    let (_observer1, ctx1, forge1) = observed_context(attempt1, spill1.path(), 128);
+    let write_err = rewrite_vortex_plan(rewrite_params(
+        &plan, &table, &policy, tenant, attempt1, &ctx1,
+    ))
     .await;
     assert!(
         write_err.is_err(),
@@ -621,38 +824,17 @@ async fn vortex_rewrite_charges_scratch_and_cleans_up_on_write_and_upload_failur
         0,
         "scratch ledger must return to 0 after write failure"
     );
-    assert_eq!(
-        std::fs::read_dir(spill1.path())
-            .expect("read spill1")
-            .count(),
-        0,
-        "no leftover temp files after write failure"
-    );
+    assert_spill_empty(spill1.path(), "write failure");
 
     let spill2 = tempfile::tempdir().expect("spill2");
     let attempt2 = Uuid::now_v7();
-    let observer2 = Arc::new(ForgeRewriteObserver::new());
-    let cancel2 = CancellationToken::new();
-    let (ctx2, forge2) = test_managed_context(
-        attempt2,
-        &cancel2,
-        Arc::clone(&observer2) as Arc<dyn RewriteObserver>,
-        spill2.path(),
-        64 * 1024 * 1024,
-    );
+    let (_observer2, ctx2, forge2) = observed_context(attempt2, spill2.path(), 64 * 1024 * 1024);
     let blocking_file = dir.path().join("data").join("forge");
     std::fs::create_dir_all(blocking_file.parent().expect("parent")).expect("mkdir");
     std::fs::write(&blocking_file, b"not-a-directory").expect("block dir");
-    let upload_err = rewrite_vortex_plan(VortexRewriteParams {
-        plan: &plan,
-        table: &table,
-        policy: &policy,
-        tenant,
-        attempt_id: attempt2,
-        context: &ctx2,
-        time_column: "ts",
-        bloom_columns: &[],
-    })
+    let upload_err = rewrite_vortex_plan(rewrite_params(
+        &plan, &table, &policy, tenant, attempt2, &ctx2,
+    ))
     .await;
     assert!(
         upload_err.is_err(),
@@ -664,13 +846,7 @@ async fn vortex_rewrite_charges_scratch_and_cleans_up_on_write_and_upload_failur
         0,
         "scratch ledger must return to 0 after upload failure"
     );
-    assert_eq!(
-        std::fs::read_dir(spill2.path())
-            .expect("read spill2")
-            .count(),
-        0,
-        "no leftover temp files after upload failure"
-    );
+    assert_spill_empty(spill2.path(), "upload failure");
 }
 
 /// String partition values containing reserved characters (`?`, `#`, `//`, `..`)
@@ -682,23 +858,7 @@ async fn vortex_rewrite_escapes_reserved_partition_characters_and_validates_iden
     let spill = tempfile::tempdir().expect("spill");
     let tenant = test_tenant();
     let attempt_id = Uuid::now_v7();
-
-    let schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "region",
-                Type::Primitive(PrimitiveType::String),
-            )),
-        ])
-        .build()
-        .expect("schema");
+    let schema = ts_string_schema("region");
     let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
 
     let reserved_values = vec!["us?east#1", "a//b", "a/../b"];
@@ -719,29 +879,14 @@ async fn vortex_rewrite_escapes_reserved_partition_characters_and_validates_iden
         .add_partition_field(2, "region", Transform::Identity)
         .expect("region field")
         .build();
-
-    let metadata = TableMetadataBuilder::new(
+    let table = local_table(
         schema.clone(),
         spec,
         SortOrder::unsorted_order(),
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V2,
-        HashMap::new(),
-    )
-    .expect("builder")
-    .build()
-    .expect("metadata")
-    .metadata;
-
-    let table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(metadata)
-        .identifier(TableIdent::from_strs(["ns", "reserved"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("table");
+        "reserved",
+    );
 
     let plan = CompactionPlan::new(
         FileGroup::new(vec![vortex_scan_task(
@@ -759,26 +904,11 @@ async fn vortex_rewrite_escapes_reserved_partition_characters_and_validates_iden
         1,
     );
     let policy = test_policy(&table, 64 * 1024 * 1024);
-    let observer = Arc::new(ForgeRewriteObserver::new());
-    let cancel = CancellationToken::new();
-    let (context, _forge) = test_managed_context(
-        attempt_id,
-        &cancel,
-        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        64 * 1024 * 1024,
-    );
+    let (_observer, context, _forge) = observed_context(attempt_id, spill.path(), 64 * 1024 * 1024);
 
-    let outputs = rewrite_vortex_plan(VortexRewriteParams {
-        plan: &plan,
-        table: &table,
-        policy: &policy,
-        tenant,
-        attempt_id,
-        context: &context,
-        time_column: "ts",
-        bloom_columns: &[],
-    })
+    let outputs = rewrite_vortex_plan(rewrite_params(
+        &plan, &table, &policy, tenant, attempt_id, &context,
+    ))
     .await
     .expect("reserved partition strings must compact cleanly");
 
@@ -787,7 +917,7 @@ async fn vortex_rewrite_escapes_reserved_partition_characters_and_validates_iden
         3,
         "each distinct reserved partition value gets an output"
     );
-    let forge_root = crate::catalog::layout::forge_data_root(table.metadata().location());
+    let forge_root = bifrost_storage::catalog::layout::forge_data_root(table.metadata().location());
     let mut seen_values = Vec::new();
     for df in &outputs {
         ForgeOutputIdentity::validate(
@@ -822,135 +952,43 @@ async fn vortex_rewrite_parallel_scan_sort_and_writers_preserve_rows_and_sort_or
     let spill = tempfile::tempdir().expect("spill");
     let tenant = test_tenant();
     let attempt_id = Uuid::now_v7();
+    let schema = ts_string_schema("payload");
 
-    let schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "payload",
-                Type::Primitive(PrimitiveType::String),
-            )),
-        ])
-        .build()
-        .expect("schema");
-    let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
-
-    let file_count = 8_usize;
     let rows_per_file = 512_usize;
-    let mut state = 0xD1B5_4A32_D192_ED03_u64;
-    let mut tasks = Vec::with_capacity(file_count);
-    let mut expected: Vec<(i64, i64, i64)> = Vec::with_capacity(file_count * rows_per_file);
-
-    for file_idx in 0..file_count {
-        let first_row_id = i64::try_from(file_idx * rows_per_file).expect("fits i64");
-        let data_seq = i64::try_from(file_idx + 1).expect("fits i64");
-        let mut ts_vals = Vec::with_capacity(rows_per_file);
-        let mut payloads = Vec::with_capacity(rows_per_file);
-        for row_idx in 0..rows_per_file {
-            let ts = 1_700_000_000_000_000
-                + i64::try_from((rows_per_file - row_idx) * file_count + file_idx)
-                    .expect("fits i64");
-            ts_vals.push(ts);
-            let mut s = String::with_capacity(128);
-            for _ in 0..8 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state:016x}"));
-            }
-            payloads.push(s);
-            expected.push((
-                ts,
-                first_row_id + i64::try_from(row_idx).expect("fits i64"),
-                data_seq,
-            ));
+    let first_row_id = |file_idx: usize| i64::try_from(file_idx * rows_per_file).expect("fits i64");
+    let data_seq = |file_idx: usize| i64::try_from(file_idx + 1).expect("fits i64");
+    let (tasks, file_ts) = write_descending_payload_fixtures(
+        dir.path(),
+        tenant,
+        &schema,
+        (8, rows_per_file),
+        0xD1B5_4A32_D192_ED03,
+        |file_idx| (Some(first_row_id(file_idx)), Some(data_seq(file_idx))),
+    );
+    let mut expected: Vec<(i64, i64, i64)> = Vec::new();
+    for (file_idx, ts_vals) in file_ts.iter().enumerate() {
+        for (row_id, ts) in (first_row_id(file_idx)..).zip(ts_vals) {
+            expected.push((*ts, row_id, data_seq(file_idx)));
         }
-        let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
-        let batch = RecordBatch::try_new(
-            Arc::clone(&arrow_schema),
-            vec![
-                Arc::new(TimestampMicrosecondArray::from(ts_vals)),
-                Arc::new(StringArray::from(payload_refs)),
-            ],
-        )
-        .expect("batch");
-        let path = dir.path().join(format!("in_{file_idx:02}.vortex"));
-        let uri = path.to_string_lossy().into_owned();
-        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
-        tasks.push(vortex_scan_task(
-            uri,
-            len,
-            Arc::new(schema.clone()),
-            None,
-            None,
-            Some(first_row_id),
-            Some(data_seq),
-        ));
     }
 
-    let sort_order = SortOrder::builder()
-        .with_order_id(1)
-        .with_sort_field(SortField {
-            source_id: 1,
-            transform: Transform::Identity,
-            direction: SortDirection::Ascending,
-            null_order: NullOrder::First,
-        })
-        .build(&schema)
-        .expect("sort order");
-    let metadata = TableMetadataBuilder::new(
+    let sort_order = ascending_sort(&schema, 1);
+    let table = local_table(
         schema,
         UnboundPartitionSpec::builder().build(),
         sort_order,
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V3,
-        HashMap::new(),
-    )
-    .expect("builder")
-    .build()
-    .expect("metadata")
-    .metadata;
-    let table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(metadata)
-        .identifier(TableIdent::from_strs(["ns", "parallel_vortex"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("table");
-
+        "parallel_vortex",
+    );
     let mut plan = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
     plan.file_group.executor_parallelism = 4;
     let policy = test_policy(&table, 64 * 1024);
-    let observer = Arc::new(ForgeRewriteObserver::new());
-    let cancel = CancellationToken::new();
-    let (context, forge) = test_managed_context(
-        attempt_id,
-        &cancel,
-        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        128 * 1024 * 1024,
-    );
+    let (_observer, context, forge) = observed_context(attempt_id, spill.path(), 128 * 1024 * 1024);
 
     let metrics = Arc::new(RewriteExecutionMetrics::default());
     let outputs = rewrite_vortex_plan_inner(
-        VortexRewriteParams {
-            plan: &plan,
-            table: &table,
-            policy: &policy,
-            tenant,
-            attempt_id,
-            context: &context,
-            time_column: "ts",
-            bloom_columns: &[],
-        },
+        rewrite_params(&plan, &table, &policy, tenant, attempt_id, &context),
         Some(Arc::clone(&metrics)),
     )
     .await
@@ -971,7 +1009,7 @@ async fn vortex_rewrite_parallel_scan_sort_and_writers_preserve_rows_and_sort_or
     assert_eq!(metrics.active_open_writers.load(Ordering::SeqCst), 0);
     assert_eq!(forge.scratch().used(), 0);
 
-    let forge_root = crate::catalog::layout::forge_data_root(table.metadata().location());
+    let forge_root = bifrost_storage::catalog::layout::forge_data_root(table.metadata().location());
     let mut writer_keys = std::collections::HashSet::new();
     let mut observed: Vec<(i64, i64, i64)> = Vec::new();
     for df in &outputs {
@@ -983,35 +1021,7 @@ async fn vortex_rewrite_parallel_scan_sort_and_writers_preserve_rows_and_sort_or
         )
         .expect("valid identity");
         assert!(writer_keys.insert(id.writer_key()), "unique writer key");
-
-        let batches = read_vortex_batches(df.file_path(), tenant).await;
-        let mut prev_ts = i64::MIN;
-        for b in batches {
-            let ts_col = b
-                .column_by_name("ts")
-                .expect("ts")
-                .as_any()
-                .downcast_ref::<TimestampMicrosecondArray>()
-                .expect("ts array");
-            let row_id_col = b
-                .column_by_name(RESERVED_COL_NAME_ROW_ID)
-                .expect("_row_id")
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("_row_id array");
-            let seq_col = b
-                .column_by_name(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER)
-                .expect("_last_updated_sequence_number")
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("seq array");
-            for row in 0..b.num_rows() {
-                let ts = ts_col.value(row);
-                assert!(ts >= prev_ts, "each output file must be sorted by ts");
-                prev_ts = ts;
-                observed.push((ts, row_id_col.value(row), seq_col.value(row)));
-            }
-        }
+        observed.extend(read_sorted_lineage(df.file_path(), tenant).await);
     }
     observed.sort_unstable();
     expected.sort_unstable();
@@ -1026,130 +1036,46 @@ async fn vortex_rewrite_single_group_soft_ceiling_avoids_stubs_and_rolls_above_c
     let dir = tempfile::tempdir().expect("tempdir");
     let spill = tempfile::tempdir().expect("spill");
     let tenant = test_tenant();
-
-    let schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "payload",
-                Type::Primitive(PrimitiveType::String),
-            )),
-        ])
-        .build()
-        .expect("schema");
-    let arrow_schema = Arc::new(iceberg::arrow::schema_to_arrow_schema(&schema).expect("arrow"));
+    let schema = ts_string_schema("payload");
 
     let file_count = 4_usize;
-    let rows_per_file = 512_usize;
-    let mut state = 0xCAFE_BABE_1234_5678_u64;
-    let mut tasks = Vec::with_capacity(file_count);
-    let mut total_input_bytes = 0_u64;
-    for file_idx in 0..file_count {
-        let mut ts_vals = Vec::with_capacity(rows_per_file);
-        let mut payloads = Vec::with_capacity(rows_per_file);
-        for row_idx in 0..rows_per_file {
-            ts_vals.push(
-                1_700_000_000_000_000
-                    + i64::try_from((rows_per_file - row_idx) * file_count + file_idx)
-                        .expect("fits i64"),
-            );
-            let mut s = String::with_capacity(128);
-            for _ in 0..8 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{state:016x}"));
-            }
-            payloads.push(s);
-        }
-        let payload_refs: Vec<&str> = payloads.iter().map(String::as_str).collect();
-        let batch = RecordBatch::try_new(
-            Arc::clone(&arrow_schema),
-            vec![
-                Arc::new(TimestampMicrosecondArray::from(ts_vals)),
-                Arc::new(StringArray::from(payload_refs)),
-            ],
-        )
-        .expect("batch");
-        let path = dir.path().join(format!("soft_ceil_{file_idx:02}.vortex"));
-        let uri = path.to_string_lossy().into_owned();
-        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
-        total_input_bytes += len;
-        tasks.push(vortex_scan_task(
-            uri,
-            len,
-            Arc::new(schema.clone()),
-            None,
-            None,
-            None,
-            Some(1),
-        ));
-    }
+    let (tasks, _) = write_descending_payload_fixtures(
+        dir.path(),
+        tenant,
+        &schema,
+        (file_count, 512),
+        0xCAFE_BABE_1234_5678,
+        |_| (None, Some(1)),
+    );
+    let total_input_bytes: u64 = tasks.iter().map(|task| task.length).sum();
 
-    let sort_order = SortOrder::builder()
-        .with_order_id(1)
-        .with_sort_field(SortField {
-            source_id: 1,
-            transform: Transform::Identity,
-            direction: SortDirection::Ascending,
-            null_order: NullOrder::First,
-        })
-        .build(&schema)
-        .expect("sort order");
-    let metadata = TableMetadataBuilder::new(
+    let sort_order = ascending_sort(&schema, 1);
+    let table = local_table(
         schema,
         UnboundPartitionSpec::builder().build(),
         sort_order,
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V2,
-        HashMap::new(),
-    )
-    .expect("builder")
-    .build()
-    .expect("metadata")
-    .metadata;
-    let table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(metadata)
-        .identifier(TableIdent::from_strs(["ns", "soft_ceiling"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("table");
+        "soft_ceiling",
+    );
 
     let target_120 = total_input_bytes * 100 / 120;
     let policy_single = test_policy(&table, target_120);
     let mut plan_single = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
     plan_single.file_group.executor_parallelism = 4;
     let attempt_single = Uuid::now_v7();
-    let observer_single = Arc::new(ForgeRewriteObserver::new());
-    let cancel_single = CancellationToken::new();
-    let (ctx_single, forge_single) = test_managed_context(
-        attempt_single,
-        &cancel_single,
-        Arc::clone(&observer_single) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        128 * 1024 * 1024,
-    );
+    let (_observer_single, ctx_single, forge_single) =
+        observed_context(attempt_single, spill.path(), 128 * 1024 * 1024);
     let metrics_single = Arc::new(RewriteExecutionMetrics::default());
     let outputs_single = rewrite_vortex_plan_inner(
-        VortexRewriteParams {
-            plan: &plan_single,
-            table: &table,
-            policy: &policy_single,
+        rewrite_params(
+            &plan_single,
+            &table,
+            &policy_single,
             tenant,
-            attempt_id: attempt_single,
-            context: &ctx_single,
-            time_column: "ts",
-            bloom_columns: &[],
-        },
+            attempt_single,
+            &ctx_single,
+        ),
         Some(Arc::clone(&metrics_single)),
     )
     .await
@@ -1161,182 +1087,45 @@ async fn vortex_rewrite_single_group_soft_ceiling_avoids_stubs_and_rolls_above_c
     assert!(outputs_single[0].file_size_in_bytes() <= target_120 * 3 / 2);
     assert_eq!(forge_single.scratch().used(), 0);
 
-    let src_expand_schema = IcebergSchema::builder()
-        .with_schema_id(0)
-        .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "f0",
-                Type::Primitive(PrimitiveType::Float),
-            )),
-            Arc::new(NestedField::required(
-                3,
-                "f1",
-                Type::Primitive(PrimitiveType::Float),
-            )),
-            Arc::new(NestedField::required(
-                4,
-                "f2",
-                Type::Primitive(PrimitiveType::Float),
-            )),
-            Arc::new(NestedField::required(
-                5,
-                "f3",
-                Type::Primitive(PrimitiveType::Float),
-            )),
-        ])
-        .build()
-        .expect("source expand schema");
-    let dst_expand_schema = IcebergSchema::builder()
-        .with_schema_id(1)
-        .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
-            Arc::new(NestedField::required(
-                2,
-                "f0",
-                Type::Primitive(PrimitiveType::Double),
-            )),
-            Arc::new(NestedField::required(
-                3,
-                "f1",
-                Type::Primitive(PrimitiveType::Double),
-            )),
-            Arc::new(NestedField::required(
-                4,
-                "f2",
-                Type::Primitive(PrimitiveType::Double),
-            )),
-            Arc::new(NestedField::required(
-                5,
-                "f3",
-                Type::Primitive(PrimitiveType::Double),
-            )),
-        ])
-        .build()
-        .expect("target expand schema");
-    let src_expand_arrow =
-        Arc::new(iceberg::arrow::schema_to_arrow_schema(&src_expand_schema).expect("arrow"));
-
+    let src_expand_schema = ts_float_schema(0, &PrimitiveType::Float);
+    let dst_expand_schema = ts_float_schema(1, &PrimitiveType::Double);
     let expand_rows_per_file = 32_768_usize;
-    let mut expand_tasks = Vec::with_capacity(file_count);
-    let mut total_expand_input_bytes = 0_u64;
-    let mut rng_f = 0xDEAD_BEEF_1357_2468_u64;
-    let mut next_f32 = || -> f32 {
-        rng_f ^= rng_f << 13;
-        rng_f ^= rng_f >> 7;
-        rng_f ^= rng_f << 17;
-        let bits = u32::try_from(rng_f & 0xFFFF_FFFF).expect("masked u32");
-        f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000)
-    };
-    for file_idx in 0..file_count {
-        let mut ts_vals = Vec::with_capacity(expand_rows_per_file);
-        let mut f0 = Vec::with_capacity(expand_rows_per_file);
-        let mut f1 = Vec::with_capacity(expand_rows_per_file);
-        let mut f2 = Vec::with_capacity(expand_rows_per_file);
-        let mut f3 = Vec::with_capacity(expand_rows_per_file);
-        for row_idx in 0..expand_rows_per_file {
-            let seq = i64::try_from(file_idx * expand_rows_per_file + row_idx).expect("fits i64");
-            ts_vals.push(1_700_000_000_000_000 + seq);
-            f0.push(next_f32());
-            let run_val =
-                f32::from(u16::try_from(file_idx * 512 + row_idx / 64).expect("run_val fits u16"));
-            f1.push(run_val);
-            f2.push(run_val * 1.5 + 0.125);
-            f3.push(run_val * 2.25 + 0.375);
-        }
-        let batch = RecordBatch::try_new(
-            Arc::clone(&src_expand_arrow),
-            vec![
-                Arc::new(TimestampMicrosecondArray::from(ts_vals)),
-                Arc::new(arrow::array::Float32Array::from(f0)),
-                Arc::new(arrow::array::Float32Array::from(f1)),
-                Arc::new(arrow::array::Float32Array::from(f2)),
-                Arc::new(arrow::array::Float32Array::from(f3)),
-            ],
-        )
-        .expect("expand batch");
-        let path = dir.path().join(format!("soft_expand_{file_idx:02}.vortex"));
-        let uri = path.to_string_lossy().into_owned();
-        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
-        total_expand_input_bytes += len;
-        expand_tasks.push(vortex_scan_task(
-            uri,
-            len,
-            Arc::new(src_expand_schema.clone()),
-            None,
-            None,
-            None,
-            Some(1),
-        ));
-    }
+    let expand_tasks = write_expanding_float_fixtures(
+        dir.path(),
+        tenant,
+        &src_expand_schema,
+        file_count,
+        expand_rows_per_file,
+    );
+    let total_expand_input_bytes: u64 = expand_tasks.iter().map(|task| task.length).sum();
 
-    let expand_sort = SortOrder::builder()
-        .with_order_id(1)
-        .with_sort_field(SortField {
-            source_id: 2,
-            transform: Transform::Identity,
-            direction: SortDirection::Ascending,
-            null_order: NullOrder::First,
-        })
-        .build(&dst_expand_schema)
-        .expect("expand sort order");
-    let expand_metadata = TableMetadataBuilder::new(
+    let expand_sort = ascending_sort(&dst_expand_schema, 2);
+    let expand_table = local_table(
         dst_expand_schema,
         UnboundPartitionSpec::builder().build(),
         expand_sort,
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V2,
-        HashMap::new(),
-    )
-    .expect("expand builder")
-    .build()
-    .expect("expand metadata")
-    .metadata;
-    let expand_table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(expand_metadata)
-        .identifier(TableIdent::from_strs(["ns", "soft_ceiling_expand"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("expand table");
+        "soft_ceiling_expand",
+    );
 
     let target_expand = total_expand_input_bytes * 2 / 3 + 1;
     let policy_expand = test_policy(&expand_table, target_expand);
     let mut plan_expand = CompactionPlan::new(FileGroup::new(expand_tasks), "main", 1);
     plan_expand.file_group.executor_parallelism = 4;
     let attempt_expand = Uuid::now_v7();
-    let observer_expand = Arc::new(ForgeRewriteObserver::new());
-    let cancel_expand = CancellationToken::new();
-    let (ctx_expand, forge_expand) = test_managed_context(
-        attempt_expand,
-        &cancel_expand,
-        Arc::clone(&observer_expand) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        128 * 1024 * 1024,
-    );
+    let (_observer_expand, ctx_expand, forge_expand) =
+        observed_context(attempt_expand, spill.path(), 128 * 1024 * 1024);
     let metrics_expand = Arc::new(RewriteExecutionMetrics::default());
     let outputs_expand = rewrite_vortex_plan_inner(
-        VortexRewriteParams {
-            plan: &plan_expand,
-            table: &expand_table,
-            policy: &policy_expand,
+        rewrite_params(
+            &plan_expand,
+            &expand_table,
+            &policy_expand,
             tenant,
-            attempt_id: attempt_expand,
-            context: &ctx_expand,
-            time_column: "ts",
-            bloom_columns: &[],
-        },
+            attempt_expand,
+            &ctx_expand,
+        ),
         Some(Arc::clone(&metrics_expand)),
     )
     .await
@@ -1354,7 +1143,7 @@ async fn vortex_rewrite_single_group_soft_ceiling_avoids_stubs_and_rolls_above_c
 
 /// Unsorted Vortex compaction (`sort_exprs.is_empty()`) takes the sort-free
 /// stream-merge fast path without invoking `SortExec` while producing valid
-/// [`crate::vortex::SealedRun`] files preserving every row and null bit.
+/// [`bifrost_storage::vortex::SealedRun`] files preserving every row and null bit.
 #[tokio::test]
 async fn vortex_rewrite_sort_free_fast_path_preserves_exact_rows_without_sort_exec() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1379,46 +1168,8 @@ async fn vortex_rewrite_sort_free_fast_path_preserves_exact_rows_without_sort_ex
             .build()
             .expect("iceberg schema"),
     );
-    let arrow_schema =
-        Arc::new(iceberg::arrow::schema_to_arrow_schema(&iceberg_schema).expect("arrow schema"));
-
-    let mut expected_rows: Vec<(i64, Option<String>)> = Vec::new();
-    let mut tasks = Vec::new();
-    for file_idx in 0..4_i64 {
-        let mut ts_vals = Vec::with_capacity(64);
-        let mut payloads = Vec::with_capacity(64);
-        for row in 0..64_i64 {
-            let ts = (3 - file_idx) * 100 + (63 - row);
-            let payload = if row % 5 == 0 {
-                None
-            } else {
-                Some(format!("file-{file_idx}-row-{row}"))
-            };
-            expected_rows.push((ts, payload.clone()));
-            ts_vals.push(ts);
-            payloads.push(payload);
-        }
-        let batch = RecordBatch::try_new(
-            Arc::clone(&arrow_schema),
-            vec![
-                Arc::new(Int64Array::from(ts_vals)),
-                Arc::new(StringArray::from(payloads)),
-            ],
-        )
-        .expect("input batch");
-        let path = dir.path().join(format!("unsorted_{file_idx}.vortex"));
-        let uri = format!("file://{}", path.display());
-        let len = write_vortex_fixture(&path, &batch, tenant, &uri);
-        tasks.push(vortex_scan_task(
-            uri,
-            len,
-            Arc::clone(&iceberg_schema),
-            None,
-            None,
-            None,
-            Some(file_idx + 1),
-        ));
-    }
+    let (tasks, mut expected_rows) =
+        write_unsorted_nullable_fixtures(dir.path(), tenant, &iceberg_schema);
 
     let table_root = format!("file://{}", dir.path().display());
     let metadata = Arc::new(
@@ -1450,27 +1201,10 @@ async fn vortex_rewrite_sort_free_fast_path_preserves_exact_rows_without_sort_ex
     let mut plan = CompactionPlan::new(FileGroup::new(tasks), "main", 1);
     plan.file_group.executor_parallelism = 4;
     let attempt = Uuid::now_v7();
-    let observer = Arc::new(ForgeRewriteObserver::new());
-    let cancel = CancellationToken::new();
-    let (ctx, forge) = test_managed_context(
-        attempt,
-        &cancel,
-        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        128 * 1024 * 1024,
-    );
+    let (_observer, ctx, forge) = observed_context(attempt, spill.path(), 128 * 1024 * 1024);
     let metrics = Arc::new(RewriteExecutionMetrics::default());
     let outputs = rewrite_vortex_plan_inner(
-        VortexRewriteParams {
-            plan: &plan,
-            table: &table,
-            policy: &policy,
-            tenant,
-            attempt_id: attempt,
-            context: &ctx,
-            time_column: "ts",
-            bloom_columns: &[],
-        },
+        rewrite_params(&plan, &table, &policy, tenant, attempt, &ctx),
         Some(Arc::clone(&metrics)),
     )
     .await
@@ -1483,36 +1217,7 @@ async fn vortex_rewrite_sort_free_fast_path_preserves_exact_rows_without_sort_ex
     assert_eq!(outputs.len(), 1);
     assert_eq!(forge.scratch().used(), 0);
 
-    let mut actual_rows: Vec<(i64, Option<String>)> = Vec::new();
-    for output in &outputs {
-        let local_path = output
-            .file_path()
-            .strip_prefix("file://")
-            .expect("file:// output path");
-        let run = crate::vortex::SealedRun::open(std::path::Path::new(local_path), tenant)
-            .expect("open compacted output");
-        for batch in run.into_batches(None, 128).expect("plan read") {
-            let batch = batch.expect("decode batch");
-            let ts_col = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("ts col");
-            let payload_col = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("payload col");
-            for row in 0..batch.num_rows() {
-                let payload = if payload_col.is_null(row) {
-                    None
-                } else {
-                    Some(payload_col.value(row).to_owned())
-                };
-                actual_rows.push((ts_col.value(row), payload));
-            }
-        }
-    }
+    let mut actual_rows = read_sealed_rows(&outputs, tenant);
     expected_rows.sort();
     actual_rows.sort();
     assert_eq!(actual_rows, expected_rows);
@@ -1613,6 +1318,36 @@ async fn vortex_rewrite_refuses_foreign_tenant_seal() {
     assert_eq!(forge.scratch().used(), 0);
 }
 
+/// Reads every Variant `v` value as JSON and every `uid` payload from one output.
+async fn read_variant_jsons_and_uids(
+    path: &str,
+    tenant: DataTenantId,
+) -> (Vec<String>, Vec<Vec<u8>>) {
+    let mut jsons = Vec::new();
+    let mut uids = Vec::new();
+    for b in read_vortex_batches(path, tenant).await {
+        let variant = VariantArray::try_new(b.column_by_name("v").expect("v").as_ref())
+            .expect("variant storage");
+        let logical: ArrayRef = unshred_variant(&variant).expect("unshred").into();
+        jsons.extend(
+            variant_to_json(&logical)
+                .expect("json")
+                .iter()
+                .map(|v| v.expect("non-null").to_owned()),
+        );
+        let uid_col = b
+            .column_by_name("uid")
+            .expect("uid")
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .expect("storage_schema maps FixedSizeBinary to Binary");
+        for row in 0..b.num_rows() {
+            uids.push(uid_col.value(row).to_vec());
+        }
+    }
+    (jsons, uids)
+}
+
 /// Compacting multiple Vortex files with Variant columns and `FixedSizeBinary`
 /// columns must combine shredded Variant layouts across source footers, map
 /// `FixedSizeBinary` through `storage_schema` to `Binary`, and preserve all
@@ -1627,11 +1362,7 @@ async fn vortex_rewrite_shreds_combined_variant_and_preserves_fixed_size_binary(
     let schema = IcebergSchema::builder()
         .with_schema_id(0)
         .with_fields(vec![
-            Arc::new(NestedField::required(
-                1,
-                "ts",
-                Type::Primitive(PrimitiveType::Timestamp),
-            )),
+            ts_field(),
             Arc::new(NestedField::optional(2, "v", Type::Variant(VariantType))),
             Arc::new(NestedField::required(
                 3,
@@ -1675,28 +1406,14 @@ async fn vortex_rewrite_shreds_combined_variant_and_preserves_fixed_size_binary(
     let l1 = write_vortex_fixture(&p1, &b1, tenant, &u1);
     let l2 = write_vortex_fixture(&p2, &b2, tenant, &u2);
 
-    let metadata = TableMetadataBuilder::new(
+    let table = local_table(
         schema.clone(),
         UnboundPartitionSpec::builder().build(),
         SortOrder::unsorted_order(),
-        dir.path().to_string_lossy().into_owned(),
+        dir.path(),
         FormatVersion::V3,
-        HashMap::new(),
-    )
-    .expect("builder")
-    .build()
-    .expect("metadata")
-    .metadata;
-    let table = Table::builder()
-        .file_io(local_file_io())
-        .metadata(metadata)
-        .identifier(TableIdent::from_strs(["ns", "variant_fsb"]).expect("ident"))
-        .readonly(true)
-        .runtime(iceberg::Runtime::current())
-        .disable_cache()
-        .build()
-        .expect("table");
-
+        "variant_fsb",
+    );
     let plan = CompactionPlan::new(
         FileGroup::new(vec![
             vortex_scan_task(u1, l1, Arc::new(schema.clone()), None, None, None, None),
@@ -1706,54 +1423,17 @@ async fn vortex_rewrite_shreds_combined_variant_and_preserves_fixed_size_binary(
         1,
     );
     let policy = test_policy(&table, 64 * 1024 * 1024);
-    let observer = Arc::new(ForgeRewriteObserver::new());
-    let cancel = CancellationToken::new();
-    let (ctx, forge) = test_managed_context(
-        attempt_id,
-        &cancel,
-        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
-        spill.path(),
-        64 * 1024 * 1024,
-    );
+    let (_observer, ctx, forge) = observed_context(attempt_id, spill.path(), 64 * 1024 * 1024);
 
-    let outputs = rewrite_vortex_plan(VortexRewriteParams {
-        plan: &plan,
-        table: &table,
-        policy: &policy,
-        tenant,
-        attempt_id,
-        context: &ctx,
-        time_column: "ts",
-        bloom_columns: &[],
-    })
+    let outputs = rewrite_vortex_plan(rewrite_params(
+        &plan, &table, &policy, tenant, attempt_id, &ctx,
+    ))
     .await
     .expect("variant + fixed-size-binary rewrite succeeds");
     assert_eq!(outputs.len(), 1);
     assert_eq!(forge.scratch().used(), 0);
 
-    let batches = read_vortex_batches(outputs[0].file_path(), tenant).await;
-    let mut jsons = Vec::new();
-    let mut uids = Vec::new();
-    for b in batches {
-        let variant = VariantArray::try_new(b.column_by_name("v").expect("v").as_ref())
-            .expect("variant storage");
-        let logical: ArrayRef = unshred_variant(&variant).expect("unshred").into();
-        jsons.extend(
-            variant_to_json(&logical)
-                .expect("json")
-                .iter()
-                .map(|v| v.expect("non-null").to_owned()),
-        );
-        let uid_col = b
-            .column_by_name("uid")
-            .expect("uid")
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .expect("storage_schema maps FixedSizeBinary to Binary");
-        for row in 0..b.num_rows() {
-            uids.push(uid_col.value(row).to_vec());
-        }
-    }
+    let (mut jsons, mut uids) = read_variant_jsons_and_uids(outputs[0].file_path(), tenant).await;
     jsons.sort();
     assert_eq!(
         jsons,

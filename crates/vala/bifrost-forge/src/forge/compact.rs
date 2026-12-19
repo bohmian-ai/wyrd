@@ -21,8 +21,8 @@ use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt as _};
 use wyrd_spec::DataTenantId;
 use wyrd_storage::BackendConfig;
 
-use crate::catalog::compaction::DEFAULT_TARGET_FILE_SIZE_BYTES;
-use crate::storage::BifrostStorage;
+use bifrost_storage::catalog::compaction::DEFAULT_TARGET_FILE_SIZE_BYTES;
+use bifrost_storage::storage::BifrostStorage;
 
 use super::Forge;
 use super::error::ForgeError;
@@ -439,9 +439,9 @@ pub(crate) struct ForgeGroupKey {
     /// Tenant that owns the staged files.
     pub(crate) tenant: DataTenantId,
     /// Registered Bifrost table being maintained.
-    pub(crate) table_ref: crate::catalog::table_ref::TableRef,
+    pub(crate) table_ref: bifrost_storage::catalog::table_ref::TableRef,
     /// Exact time partition shared by every file in the group.
-    pub(crate) partition: crate::catalog::layout::TimePartition,
+    pub(crate) partition: bifrost_storage::catalog::layout::TimePartition,
 }
 
 impl ForgeGroupKey {
@@ -453,7 +453,7 @@ impl ForgeGroupKey {
     #[must_use]
     pub(crate) fn table_audit_resource(
         tenant: DataTenantId,
-        table_ref: &crate::catalog::table_ref::TableRef,
+        table_ref: &bifrost_storage::catalog::table_ref::TableRef,
     ) -> String {
         format!(
             "bifrost://{}/{}/{}",
@@ -473,7 +473,7 @@ pub(crate) struct ForgeTableKey {
     /// Tenant whose physical table is being maintained.
     pub(crate) tenant: DataTenantId,
     /// Logical table identity resolved at the storage boundary.
-    pub(crate) table_ref: crate::catalog::TableRef,
+    pub(crate) table_ref: bifrost_storage::catalog::TableRef,
 }
 
 impl Forge {
@@ -545,9 +545,9 @@ impl Forge {
         fqn: &str,
         table: &iceberg::table::Table,
         table_version: wyrd_spec::vala::ids::TableVersion,
-    ) -> Result<crate::catalog::TableDefinition, ForgeError> {
+    ) -> Result<bifrost_storage::catalog::TableDefinition, ForgeError> {
         let rebuild = |metadata: &iceberg::spec::TableMetadata| {
-            crate::catalog::TableDefinition::of_metadata(fqn, metadata).map_err(|error| {
+            bifrost_storage::catalog::TableDefinition::of_metadata(fqn, metadata).map_err(|error| {
                 ForgeError::Invariant {
                     detail: error.to_string(),
                 }
@@ -658,8 +658,10 @@ mod tests {
     /// parquet-rs row cap and the soft 128 MiB encoded row-group target.
     #[test]
     fn compacted_output_uses_shared_writer_properties() {
-        let properties =
-            crate::parquet::writer_properties::bifrost_writer_properties("event_time", &[]);
+        let properties = bifrost_storage::parquet::writer_properties::bifrost_writer_properties(
+            "event_time",
+            &[],
+        );
         assert_eq!(
             properties.max_row_group_row_count(),
             Some(parquet::file::properties::DEFAULT_MAX_ROW_GROUP_ROW_COUNT)

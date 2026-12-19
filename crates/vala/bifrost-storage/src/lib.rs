@@ -21,6 +21,7 @@ pub mod catalog;
 pub mod cluster;
 pub mod contracts;
 pub mod limits;
+pub mod maintenance;
 pub mod namespaces;
 pub mod otlp_contract;
 pub mod parquet;

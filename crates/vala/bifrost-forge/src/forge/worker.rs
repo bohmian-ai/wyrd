@@ -51,9 +51,9 @@ use super::scribe_promotion::{
     ForgePromotionCommit, ForgePromotionSettlement, PromotionPlanStatus, ScribePromotionPlan,
 };
 use super::{Forge, ForgeRoleReadiness};
-use crate::catalog::TenantTableBinding;
-use crate::catalog::compaction::ForgeCompactionType;
-use crate::catalog::layout::forge_data_root;
+use bifrost_storage::catalog::TenantTableBinding;
+use bifrost_storage::catalog::compaction::ForgeCompactionType;
+use bifrost_storage::catalog::layout::forge_data_root;
 
 /// Parameter discriminator every durable small-file rewrite task carries.
 ///
@@ -990,7 +990,7 @@ pub enum ForgeLifecycleEvent {
 }
 
 /// Test-only barriers that pin the observer's race-sensitive wait boundary.
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 #[derive(Clone)]
 struct CompletionObserverRegistrationGate {
     /// Signals that a waiter has registered its notification future.
@@ -2414,27 +2414,10 @@ impl ForgeWorker {
                 self.settle_or_release_attempt(state, &shutdown).await?;
             }
             if shutdown.is_cancelled() {
-                // A stopped worker still owns the plans it started: their
-                // publications are durable and their attempts hold leases and
-                // operations only this owner can settle.
-                if pool.is_idle() {
+                if self.drain_stopping_pool(pool, &shutdown).await? {
                     return Ok(());
                 }
-                if pool.has_plans_in_flight() {
-                    // A stopping worker waits only for the plans it started.
-                    // It runs no reconciliation pass: nothing it could learn
-                    // now may be written durably, and the successor owns that
-                    // proof.
-                    if let Some(completion) = pool.completion_rx.recv().await
-                        && let Some(state) = Self::record_plan_completion(pool, completion)?
-                    {
-                        self.settle_or_release_attempt(state, &shutdown).await?;
-                    }
-                    continue;
-                }
-                // An attempt leaves the map as soon as it drains, so a pool
-                // with nothing in flight and nothing idle cannot exist.
-                return Ok(());
+                continue;
             }
             let reclaimed = self
                 .reclaim_expired_attempts(claim_limits.max_active_per_tenant)
@@ -2463,35 +2446,16 @@ impl ForgeWorker {
             // Completions that are already waiting are taken before any new
             // authority is acquired, so the budget a finished plan freed is the
             // budget the pull calculation below sees.
-            while let Ok(completion) = pool.completion_rx.try_recv() {
-                if let Some(state) = Self::record_plan_completion(pool, completion)? {
-                    self.settle_or_release_attempt(state, &shutdown).await?;
-                }
-            }
+            self.settle_ready_completions(pool, &shutdown).await?;
             // Readiness is asserted after every drained attempt above finished
             // its durable settlement or release, and only while this worker is
             // not stopping.
             if shutdown.is_cancelled() {
                 continue;
             }
-            let unattended = self.holds_unattended_authority(pool).await;
-            let Some(unattended) = self.answered(unattended, pool, &shutdown).await? else {
-                continue;
-            };
-            if unattended {
-                // This owner released an attempt it could not account for: the
-                // task is still Running under its name, its operation is still
-                // Prepared, and its claim is owned until the lease lapses.
-                // Advertising ready here would offer an operator and a gateway
-                // a worker whose own publication is unreconciled, so the bit is
-                // retracted and no new task, maintenance, or plan authority is
-                // taken. Attempts already admitted keep draining: they are
-                // attended work with owners that can still settle them.
-                self.publish_readiness(false);
-                self.wait_for_progress(pool, &shutdown).await?;
+            if !self.advertise_readiness(pool, &shutdown).await? {
                 continue;
             }
-            self.publish_readiness(true);
             if self.free_pull_room(pool) == 0 {
                 // No running parallelism remains, so this turn acquires no
                 // authority at all. Waiting plans keep their pending
@@ -2515,9 +2479,8 @@ impl ForgeWorker {
                 continue;
             }
             if pool.is_idle() {
-                tokio::select! {
-                    () = shutdown.cancelled() => return Ok(()),
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                if idle_poll_interrupted(&shutdown).await {
+                    return Ok(());
                 }
                 continue;
             }
@@ -2527,6 +2490,95 @@ impl ForgeWorker {
             // timer is the leader pull, which this worker has room for.
             Box::pin(self.await_loop_event(pool, Some(next_pull), &shutdown)).await?;
         }
+    }
+
+    /// Publishes readiness only while this owner tends every claim it holds.
+    ///
+    /// Returns `true` when the loop may take new authority this turn, and
+    /// `false` when the unattended-authority question went unanswered or this
+    /// owner holds a claim no attempt is tending.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failures of [`Self::answered`] and of the progress wait.
+    async fn advertise_readiness(
+        &self,
+        pool: &mut ForgeAttemptPool,
+        shutdown: &CancellationToken,
+    ) -> Result<bool, ForgeError> {
+        let unattended = self.holds_unattended_authority(pool).await;
+        let Some(unattended) = self.answered(unattended, pool, shutdown).await? else {
+            return Ok(false);
+        };
+        if unattended {
+            // This owner released an attempt it could not account for: the
+            // task is still Running under its name, its operation is still
+            // Prepared, and its claim is owned until the lease lapses.
+            // Advertising ready here would offer an operator and a gateway
+            // a worker whose own publication is unreconciled, so the bit is
+            // retracted and no new task, maintenance, or plan authority is
+            // taken. Attempts already admitted keep draining: they are
+            // attended work with owners that can still settle them.
+            self.publish_readiness(false);
+            self.wait_for_progress(pool, shutdown).await?;
+            return Ok(false);
+        }
+        self.publish_readiness(true);
+        Ok(true)
+    }
+
+    /// Advances a stopping worker's pool by at most one plan completion.
+    ///
+    /// A stopped worker still owns the plans it started: their publications
+    /// are durable and their attempts hold leases and operations only this
+    /// owner can settle. It waits only for those plans and runs no
+    /// reconciliation pass: nothing it could learn now may be written
+    /// durably, and the successor owns that proof.
+    ///
+    /// Returns `true` once the pool holds nothing this owner must still settle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the completion-recording and settlement failures of the drained
+    /// attempt.
+    async fn drain_stopping_pool(
+        &self,
+        pool: &mut ForgeAttemptPool,
+        shutdown: &CancellationToken,
+    ) -> Result<bool, ForgeError> {
+        if pool.is_idle() {
+            return Ok(true);
+        }
+        if !pool.has_plans_in_flight() {
+            // An attempt leaves the map as soon as it drains, so a pool with
+            // nothing in flight and nothing idle cannot exist.
+            return Ok(true);
+        }
+        if let Some(completion) = pool.completion_rx.recv().await
+            && let Some(state) = Self::record_plan_completion(pool, completion)?
+        {
+            self.settle_or_release_attempt(state, shutdown).await?;
+        }
+        Ok(false)
+    }
+
+    /// Records and settles every plan completion already waiting on the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns the completion-recording and settlement failures of a drained
+    /// attempt.
+    async fn settle_ready_completions(
+        &self,
+        pool: &mut ForgeAttemptPool,
+        shutdown: &CancellationToken,
+    ) -> Result<(), ForgeError> {
+        while let Ok(completion) = pool.completion_rx.try_recv() {
+            if let Some(state) = Self::record_plan_completion(pool, completion)? {
+                self.settle_or_release_attempt(state, shutdown).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Claims and admits tasks for one pull turn, up to this worker's free room.
@@ -2927,17 +2979,7 @@ impl ForgeWorker {
             ..
         } = fenced;
         operation_stop.cancel();
-        match heartbeat.await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::debug!(
-                worker = %self.owner, task_id = %task_id, error = %error,
-                "Forge claim heartbeat ended before its unresolved attempt was released"
-            ),
-            Err(error) => tracing::warn!(
-                worker = %self.owner, task_id = %task_id, error = %error,
-                "Forge claim heartbeat did not join at shutdown"
-            ),
-        }
+        self.join_released_heartbeat(task_id, heartbeat).await;
         let dispatch = self
             .dispatched
             .lock()
@@ -2966,6 +3008,28 @@ impl ForgeWorker {
         #[cfg(feature = "test-support")]
         if let Some(observer) = &self.completion_observer {
             observer.record_released_attempt_for_test(task_id);
+        }
+    }
+
+    /// Joins a released attempt's claim heartbeat, logging how it ended.
+    ///
+    /// Nothing durable depends on the join, and an unrenewed claim lapses on
+    /// its own TTL, so neither failure is returned.
+    async fn join_released_heartbeat(
+        &self,
+        task_id: Uuid,
+        heartbeat: tokio::task::JoinHandle<Result<(), ForgeError>>,
+    ) {
+        match heartbeat.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::debug!(
+                worker = %self.owner, task_id = %task_id, error = %error,
+                "Forge claim heartbeat ended before its unresolved attempt was released"
+            ),
+            Err(error) => tracing::warn!(
+                worker = %self.owner, task_id = %task_id, error = %error,
+                "Forge claim heartbeat did not join at shutdown"
+            ),
         }
     }
 
@@ -4165,22 +4229,7 @@ impl ForgeWorker {
         // propagated after the remaining bookkeeping rather than logged away.
         let settled = match result {
             Ok(settled) => Ok(settled),
-            Err(error) => match self.settle_execution_failure(task, attempt, &error).await {
-                // The failure committed to durable state, so the caller reports
-                // it as an observed attempt failure rather than as a reason to
-                // stop claiming, under the result its settlement committed.
-                Ok(result) => Ok(ForgeSettledAttempt {
-                    effect: false,
-                    result,
-                    #[cfg(feature = "test-support")]
-                    failure: Some(error),
-                }),
-                Err(settlement) => {
-                    tracing::error!(task_id=%task.task_id, error=%settlement, "Forge failure settlement failed; claim retained for expiry recovery");
-                    self.close_after_fatal();
-                    Err(settlement)
-                }
-            },
+            Err(error) => self.settle_failed_execution(task, attempt, error).await,
         };
         tracing::debug!(
             task_id = %task.task_id,
@@ -4189,6 +4238,38 @@ impl ForgeWorker {
             "Forge task execution stage returned"
         );
         settled
+    }
+
+    /// Durably settles one execution failure as an observed attempt outcome.
+    ///
+    /// Once the failure commits to durable state the caller reports it as an
+    /// observed attempt failure rather than as a reason to stop claiming,
+    /// under the result its settlement committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the settlement failure, after closing this owner's slot, when
+    /// the durable row could not be made to describe the failed attempt; the
+    /// claim is retained for expiry recovery.
+    async fn settle_failed_execution(
+        &self,
+        task: &ForgeTaskClaim,
+        attempt: Uuid,
+        error: ForgeError,
+    ) -> Result<ForgeSettledAttempt, ForgeError> {
+        match self.settle_execution_failure(task, attempt, &error).await {
+            Ok(result) => Ok(ForgeSettledAttempt {
+                effect: false,
+                result,
+                #[cfg(feature = "test-support")]
+                failure: Some(error),
+            }),
+            Err(settlement) => {
+                tracing::error!(task_id=%task.task_id, error=%settlement, "Forge failure settlement failed; claim retained for expiry recovery");
+                self.close_after_fatal();
+                Err(settlement)
+            }
+        }
     }
 
     /// Records one completed ownership episode's durable result.
@@ -7689,7 +7770,7 @@ impl ForgeWorker {
             table.metadata().location(),
             binding,
             &self.forge.core.warehouse,
-            &crate::catalog::layout::bulk_data_root(table.metadata().location()),
+            &bifrost_storage::catalog::layout::bulk_data_root(table.metadata().location()),
         )?;
         let allowed = prefix == expected_forge || prefix == expected_bulk;
         if !allowed {
@@ -8957,6 +9038,17 @@ impl Drop for ForgeWorkerReadinessGuard {
 fn publish_worker_readiness(readiness: &ForgeRoleReadiness, ready: bool) {
     readiness.publish(ready);
     ForgeTelemetry::record_worker_ready(readiness.is_ready());
+}
+
+/// Sleeps one idle poll interval of an empty worker loop.
+///
+/// Returns `true` when `shutdown` interrupted the wait, so the loop stops
+/// without taking new work.
+async fn idle_poll_interrupted(shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        () = shutdown.cancelled() => true,
+        () = tokio::time::sleep(Duration::from_millis(250)) => false,
+    }
 }
 
 #[cfg(test)]

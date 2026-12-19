@@ -25,7 +25,7 @@ use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 use wyrd_spec::DataTenantId;
 
 use super::settings::ForgeTableSettings;
-use crate::catalog::compaction::ForgeCompactionType;
+use bifrost_storage::catalog::compaction::ForgeCompactionType;
 
 /// Default time a dispatched task may run before it becomes eligible again.
 pub const DEFAULT_REPORT_TIMEOUT: Duration = Duration::from_mins(30);

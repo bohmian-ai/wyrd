@@ -37,13 +37,14 @@ use super::compact::ForgeGroupKey;
 use super::error::ForgeError;
 use super::identity::task_table_binding;
 use super::leader::{ForgeSchedule, ForgeTableKey};
+use super::leadership::ForgeHeldTerm;
 use super::path::catalog_path_to_object_key;
 use super::planner::{ForgePlanCandidate, ForgeTableSnapshot, plan_hash, plan_table};
 use super::scribe_promotion::PROMOTION_BRANCH;
 use super::settings::ForgeTableSettings;
 use super::{Forge, ForgeWorker};
-use crate::catalog::layout::forge_data_root;
-use crate::catalog::{TableRef, TenantTableBinding};
+use bifrost_storage::catalog::layout::forge_data_root;
+use bifrost_storage::catalog::{TableRef, TenantTableBinding};
 
 /// Cluster key every rewritten manifest shares, as in `RisingWave`.
 ///
@@ -177,19 +178,15 @@ impl Forge {
             if stop.is_cancelled() {
                 return;
             }
-            if let Err(error) = self.rewrite_manifests(schedule, executor, key, stop).await {
-                let error = term.attribute(error, shutdown);
-                tracing::error!(error = %error, table = %key.table.table, "Forge manifest rewrite failed");
-            }
+            let outcome = self.rewrite_manifests(schedule, executor, key, stop).await;
+            report_member_failure(&term, shutdown, key, "manifest rewrite", outcome);
         }
         for key in &expire {
             if stop.is_cancelled() {
                 return;
             }
-            if let Err(error) = self.expire_snapshots(schedule, executor, key, stop).await {
-                let error = term.attribute(error, shutdown);
-                tracing::error!(error = %error, table = %key.table.table, "Forge snapshot expiration failed");
-            }
+            let outcome = self.expire_snapshots(schedule, executor, key, stop).await;
+            report_member_failure(&term, shutdown, key, "snapshot expiration", outcome);
         }
         let members = rewrite.into_iter().chain(expire).collect::<BTreeSet<_>>();
         for key in members {
@@ -199,10 +196,8 @@ impl Forge {
             if schedule.owes_compaction(&key) {
                 continue;
             }
-            if let Err(error) = self.clean_orphans(executor, &key, stop).await {
-                let error = term.attribute(error, shutdown);
-                tracing::error!(error = %error, table = %key.table.table, "Forge orphan cleanup failed");
-            }
+            let outcome = self.clean_orphans(executor, &key, stop).await;
+            report_member_failure(&term, shutdown, &key, "orphan cleanup", outcome);
         }
         tracing::info!("Forge leader maintenance pass completed");
     }
@@ -598,7 +593,7 @@ impl Forge {
             &location,
             &binding,
             &self.core.warehouse,
-            &crate::catalog::layout::bulk_data_root(&location),
+            &bifrost_storage::catalog::layout::bulk_data_root(&location),
         )?;
         let bulk_ttl = self
             .core
@@ -771,6 +766,23 @@ pub fn cleanup_projection(
         },
         ready_at: None,
     })
+}
+
+/// Logs one maintenance member's failure, attributed to the held term.
+///
+/// A stop the term's revocation caused is reported as the lost leader fence,
+/// not as shutdown; the pass continues with the next member either way.
+fn report_member_failure(
+    term: &ForgeHeldTerm,
+    shutdown: &CancellationToken,
+    key: &ForgeTableKey,
+    operation: &'static str,
+    outcome: Result<(), ForgeError>,
+) {
+    if let Err(error) = outcome {
+        let error = term.attribute(error, shutdown);
+        tracing::error!(error = %error, table = %key.table.table, "Forge {operation} failed");
+    }
 }
 
 #[cfg(test)]

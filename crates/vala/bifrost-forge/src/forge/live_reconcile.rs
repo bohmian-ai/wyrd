@@ -18,8 +18,8 @@ use super::error::ForgeError;
 use super::lease::ForgeLease;
 use super::metrics::ForgeTelemetry;
 use super::path::catalog_path_to_object_key;
-use crate::catalog::TenantTableBinding;
-use crate::catalog::layout::TimePartition;
+use bifrost_storage::catalog::TenantTableBinding;
+use bifrost_storage::catalog::layout::TimePartition;
 
 /// Whether later table stages may perform destructive maintenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -976,7 +976,7 @@ mod tests {
             committed_snapshot_id: None,
             partition_spec_id: 1,
             time_partition: TimePartition::new(
-                crate::catalog::TimeGranularity::Hour,
+                bifrost_storage::catalog::TimeGranularity::Hour,
                 DateTime::from_timestamp(1_767_312_000, 0).expect("fixture hour is representable"),
             )
             .expect("fixture hour is an exact hour boundary")

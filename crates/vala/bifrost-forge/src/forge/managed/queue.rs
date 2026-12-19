@@ -320,19 +320,14 @@ mod tests {
         }
     }
 
-    /// The queue's admission state machine is pinned through each transition.
-    ///
-    /// Every transition is asserted here against the expected values. The test
-    /// is synchronous and has no sleeps: admission is pure accounting, so any
-    /// need to wait would itself be a defect.
+    /// Push, pop, and finish credit each key exactly once; a repeated or unknown finish is refused.
     ///
     /// # Panics
     ///
-    /// Panics when any admission, refusal, pop, finish, or cancellation
-    /// deviates from the expected state machine.
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
     #[test]
-    fn queue_admission_state_machine() {
-        // Basic push, pop, finish.
+    fn queue_push_pop_finish_credits_each_key_once() {
         let mut queue = ForgeCompactionQueue::new(8, 32);
         assert_eq!(queue.push(admission(1, 0, 4), None), ForgePushResult::Added);
         assert_eq!(queue.waiting_parallelism_sum(), 4);
@@ -347,8 +342,16 @@ mod tests {
         assert_eq!(queue.running_parallelism_sum(), 0);
         // An unknown key is refused the same way.
         assert!(!queue.finish_running((task(99), 0)));
+    }
 
-        // Strict FIFO across tasks.
+    /// Waiting plans of different tasks pop in strict admission order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_pops_in_strict_fifo_order_across_tasks() {
         let mut queue = ForgeCompactionQueue::new(8, 32);
         for ordinal in 1..=3 {
             assert_eq!(
@@ -362,8 +365,16 @@ mod tests {
                 task(ordinal)
             );
         }
+    }
 
-        // Pending-parallelism capacity refuses without disturbing accounting.
+    /// Pending-parallelism capacity refuses a push without disturbing accounting.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_capacity_refusal_leaves_accounting_unchanged() {
         let mut queue = ForgeCompactionQueue::new(4, 6);
         assert_eq!(queue.push(admission(1, 0, 3), None), ForgePushResult::Added);
         assert_eq!(queue.push(admission(2, 0, 3), None), ForgePushResult::Added);
@@ -372,8 +383,16 @@ mod tests {
             ForgePushResult::RejectedCapacity
         );
         assert_eq!(queue.waiting_parallelism_sum(), 6);
+    }
 
-        // Zero parallelism and over-large parallelism.
+    /// Zero and over-large parallelism are refused before admission.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_refuses_zero_and_oversized_parallelism() {
         let mut queue = ForgeCompactionQueue::new(4, 10);
         assert_eq!(
             queue.push(admission(1, 0, 0), None),
@@ -384,8 +403,16 @@ mod tests {
             ForgePushResult::RejectedTooLarge
         );
         assert_eq!(queue.waiting_parallelism_sum(), 0);
+    }
 
-        // Duplicate keys refuse; a different plan index of the same task does not.
+    /// Duplicate keys refuse; a different plan index of the same task does not.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_refuses_duplicate_keys_only() {
         let mut queue = ForgeCompactionQueue::new(8, 32);
         assert_eq!(queue.push(admission(1, 0, 3), None), ForgePushResult::Added);
         assert_eq!(
@@ -404,19 +431,14 @@ mod tests {
         assert_eq!(queue.push(admission(1, 0, 4), None), ForgePushResult::Added);
     }
 
-    /// Budget pressure blocks the head rather than letting a smaller plan pass.
-    ///
-    /// Running parallelism, a whole-worker plan, out-of-order finishes across
-    /// one task's plans, and cancellation of only the waiting siblings are all
-    /// admission-order properties: none of them may reorder the queue.
+    /// Running parallelism blocks the head rather than letting a smaller plan pass.
     ///
     /// # Panics
     ///
-    /// Panics when any pop, finish, or cancellation deviates from the ported
+    /// Panics when the queue's admission accounting deviates from the expected
     /// state machine.
     #[test]
-    fn queue_capacity_pressure_never_reorders_admission() {
-        // Head-of-line blocking on running parallelism.
+    fn queue_running_budget_blocks_head_of_line() {
         let mut queue = ForgeCompactionQueue::new(8, 32);
         assert_eq!(queue.push(admission(1, 0, 6), None), ForgePushResult::Added);
         assert_eq!(queue.push(admission(2, 0, 4), None), ForgePushResult::Added);
@@ -427,8 +449,16 @@ mod tests {
             queue.pop().expect("head now fits").admission.task_id,
             task(2)
         );
+    }
 
-        // A plan sized to the whole worker is admitted, and blocks the rest.
+    /// A plan sized to the whole worker is admitted and blocks the rest.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_whole_worker_plan_blocks_the_rest() {
         let mut queue = ForgeCompactionQueue::new(4, 4);
         assert_eq!(queue.push(admission(1, 0, 4), None), ForgePushResult::Added);
         assert_eq!(
@@ -445,8 +475,16 @@ mod tests {
         );
         assert_eq!(queue.push(admission(3, 0, 1), None), ForgePushResult::Added);
         assert!(queue.pop().is_none(), "no running parallelism remains");
+    }
 
-        // Several plans of one task are independent and finish out of order.
+    /// Several plans of one task are independent and finish out of order.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_plans_of_one_task_finish_out_of_order() {
         let mut queue = ForgeCompactionQueue::new(10, 30);
         assert_eq!(queue.push(admission(1, 0, 3), None), ForgePushResult::Added);
         assert_eq!(queue.push(admission(1, 1, 4), None), ForgePushResult::Added);
@@ -463,8 +501,16 @@ mod tests {
         assert!(queue.finish_running((task(1), 0)));
         assert!(queue.finish_running((task(1), 2)));
         assert_eq!(queue.running_parallelism_sum(), 0);
+    }
 
-        // Cancellation removes only waiting siblings.
+    /// Cancellation removes only a task's waiting siblings, never running plans.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_cancellation_removes_only_waiting_siblings() {
         let mut queue = ForgeCompactionQueue::new(10, 30);
         assert_eq!(queue.push(admission(1, 0, 3), None), ForgePushResult::Added);
         assert_eq!(queue.push(admission(1, 1, 4), None), ForgePushResult::Added);
@@ -479,8 +525,16 @@ mod tests {
         assert_eq!(queue.waiting_parallelism_sum(), 2);
         assert!(queue.finish_running((task(1), 0)));
         assert_eq!(queue.pop().expect("head fits").admission.task_id, task(2));
+    }
 
-        // An empty queue is inert.
+    /// An empty queue pops, finishes, and cancels nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the queue's admission accounting deviates from the expected
+    /// state machine.
+    #[test]
+    fn queue_empty_is_inert() {
         let mut queue = ForgeCompactionQueue::new(8, 32);
         assert!(queue.pop().is_none());
         assert!(!queue.finish_running((task(1), 0)));

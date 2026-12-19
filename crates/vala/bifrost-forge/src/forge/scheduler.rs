@@ -14,8 +14,8 @@ use uuid::Uuid;
 use super::error::ForgeError;
 use super::leadership::{ForgeHeldTerm, LEADER_HEARTBEAT};
 use super::{Forge, ForgeRoleReadiness, ForgeWorker, ForgeWorkerConfig};
-use crate::catalog::TenantTableBinding;
-use crate::maintenance::StagingFileCommitted;
+use bifrost_storage::catalog::TenantTableBinding;
+use bifrost_storage::maintenance::StagingFileCommitted;
 
 /// Test-tier control and observation for a supervised production scheduler loop.
 ///
@@ -361,7 +361,7 @@ impl Forge {
         stop: &CancellationToken,
     ) {
         let promoted = match vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity::new(
-            crate::catalog::BIFROST_CATALOG_NAME,
+            bifrost_storage::catalog::BIFROST_CATALOG_NAME,
             binding.logical_namespace.clone(),
             binding.table_ref.name.clone(),
         ) {

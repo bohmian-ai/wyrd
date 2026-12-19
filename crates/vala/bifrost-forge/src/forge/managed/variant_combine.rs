@@ -30,7 +30,7 @@ use vortex::layout::segments::SegmentSource;
 use vortex::layout::{LayoutChildType, LayoutReaderContext, LayoutRef};
 use vortex::session::VortexSession;
 
-use crate::vortex::variant::WyrdVariant;
+use bifrost_storage::vortex::variant::WyrdVariant;
 
 /// Per-leaf `(scalar_family, non_null_rows)` observations across source files.
 type LeafCounts = BTreeMap<Vec<String>, Vec<(ScalarFamily, usize)>>;
@@ -641,6 +641,14 @@ impl ObjectNode {
     }
 }
 
+/// Returns `field` carrying `data_type`, keeping its name, nullability, and metadata.
+fn retyped(field: &FieldRef, data_type: DataType) -> FieldRef {
+    Arc::new(
+        Field::new(field.name(), data_type, field.is_nullable())
+            .with_metadata(field.metadata().clone()),
+    )
+}
+
 /// Recursively shreds the Variant column at `remaining_path` beneath `(field, column)`.
 fn shred_field_at_path(
     field: &FieldRef,
@@ -654,14 +662,7 @@ fn shred_field_at_path(
         let shredded: ArrayRef = shred_variant(&variant, shredding_type)
             .map_err(|e| format!("shred Variant column {}: {e}", field.name()))?
             .into();
-        let new_field = Arc::new(
-            Field::new(
-                field.name(),
-                shredded.data_type().clone(),
-                field.is_nullable(),
-            )
-            .with_metadata(field.metadata().clone()),
-        );
+        let new_field = retyped(field, shredded.data_type().clone());
         return Ok((new_field, shredded));
     }
 
@@ -693,14 +694,7 @@ fn shred_field_at_path(
                 struct_arr.nulls().cloned(),
             )
             .map_err(|e| format!("rebuild StructArray {}: {e}", field.name()))?;
-            let new_field = Arc::new(
-                Field::new(
-                    field.name(),
-                    DataType::Struct(new_struct_fields),
-                    field.is_nullable(),
-                )
-                .with_metadata(field.metadata().clone()),
-            );
+            let new_field = retyped(field, DataType::Struct(new_struct_fields));
             Ok((new_field, Arc::new(new_arr)))
         }
         DataType::List(item_field) => {
@@ -721,14 +715,7 @@ fn shred_field_at_path(
                 list_arr.nulls().cloned(),
             )
             .map_err(|e| format!("rebuild ListArray {}: {e}", field.name()))?;
-            let new_field = Arc::new(
-                Field::new(
-                    field.name(),
-                    DataType::List(new_item_field),
-                    field.is_nullable(),
-                )
-                .with_metadata(field.metadata().clone()),
-            );
+            let new_field = retyped(field, DataType::List(new_item_field));
             Ok((new_field, Arc::new(new_list)))
         }
         DataType::LargeList(item_field) => {
@@ -749,14 +736,7 @@ fn shred_field_at_path(
                 list_arr.nulls().cloned(),
             )
             .map_err(|e| format!("rebuild LargeListArray {}: {e}", field.name()))?;
-            let new_field = Arc::new(
-                Field::new(
-                    field.name(),
-                    DataType::LargeList(new_item_field),
-                    field.is_nullable(),
-                )
-                .with_metadata(field.metadata().clone()),
-            );
+            let new_field = retyped(field, DataType::LargeList(new_item_field));
             Ok((new_field, Arc::new(new_list)))
         }
         other => Err(format!(

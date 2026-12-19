@@ -4,7 +4,7 @@ use vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity;
 use wyrd_spec::DataTenantId;
 
 use super::error::ForgeError;
-use crate::catalog::{BIFROST_CATALOG_NAME, TableRef, TenantTableBinding};
+use bifrost_storage::catalog::{BIFROST_CATALOG_NAME, TableRef, TenantTableBinding};
 
 /// Converts a durable identity before any catalog load and validates tenant binding.
 ///

@@ -1,6 +1,6 @@
 //! Strict conversion between Iceberg catalog URIs and Forge object keys.
 
-use crate::catalog::TenantTableBinding;
+use bifrost_storage::catalog::TenantTableBinding;
 
 use super::error::ForgeError;
 
@@ -64,8 +64,8 @@ pub(super) fn catalog_path_to_object_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::table_ref::TableRef;
-    use crate::namespaces::BifrostNamespace;
+    use bifrost_storage::catalog::table_ref::TableRef;
+    use bifrost_storage::namespaces::BifrostNamespace;
     use wyrd_spec::DataTenantId;
 
     /// Build one valid binding whose prefix is distinct from sibling tables.

@@ -1,0 +1,63 @@
+[package]
+name = "bifrost-forge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Bifrost Forge: single-writer Iceberg maintenance — leadership, publication, compaction, reconciliation, expiry, and cleanup."
+
+[features]
+default = []
+# Deterministic clock, scheduler, and lifecycle controls for maintenance proofs.
+test-support = ["bifrost-storage/test-support"]
+
+[dependencies]
+bifrost-storage = { workspace = true }
+metrics.workspace = true
+num-traits = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-types = { workspace = true }
+wyrd-runtime = { workspace = true }
+wyrd-sql = { workspace = true }
+wyrd-storage = { workspace = true }
+# `client`: the Forge leader peer stub followers dial for compaction dispatch.
+wyrd-tonic = { workspace = true, features = ["client"] }
+vala-sql = { workspace = true }
+
+arrow = { workspace = true, features = ["pool"] }
+async-trait = { workspace = true }
+blake3 = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+datafusion = { workspace = true, features = ["variant"] }
+futures-util = { workspace = true }
+hex = { workspace = true }
+iceberg = { workspace = true }
+iceberg-compaction-core = { workspace = true }
+object_store = { workspace = true }
+parquet = { workspace = true, features = ["async"] }
+parquet-variant-compute = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+vortex = { workspace = true }
+
+[dev-dependencies]
+workspace-hack.workspace = true
+bifrost-storage = { workspace = true, features = ["test-support"] }
+wyrd-bench = { workspace = true }
+tokio = { workspace = true, features = ["time", "test-util", "net"] }
+rand = "0.8"
+typetag = { workspace = true }
+
+[lints]
+workspace = true

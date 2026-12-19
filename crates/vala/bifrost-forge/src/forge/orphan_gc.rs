@@ -29,7 +29,7 @@ use wyrd_spec::vala::audit_detail::ForgeOrphanGcClass;
 
 use vala_sql::row_types::forge_tasks::{ForgeCleanupCandidate, ForgeTaskStrategy};
 
-use crate::catalog::{BIFROST_CATALOG_NAME, TenantTableBinding};
+use bifrost_storage::catalog::{BIFROST_CATALOG_NAME, TenantTableBinding};
 
 use super::Forge;
 use super::compact::ForgeTableKey;
@@ -347,7 +347,7 @@ impl BulkOutputIdentity {
     /// Enforces the exact grammar emitted by `bulk::writer::bulk_object_uri`:
     /// positive canonical `table_version`, canonical lowercase hyphenated UUIDs
     /// for `bulk_op_id` and `file_uuid`, valid calendar `YYYY-MM-DDTHHZ` hour/day
-    /// partition validated via [`crate::catalog::layout::TimePartition::new`],
+    /// partition validated via [`bifrost_storage::catalog::layout::TimePartition::new`],
     /// optional 16-hex `dims=...`, and canonical zero-padded `{ordinal:05}`
     /// non-overpadded ordinal.
     ///
@@ -385,7 +385,8 @@ impl BulkOutputIdentity {
         }
         let gran_token = gran_str.strip_prefix("partition_granularity=").ok_or(())?;
         let granularity =
-            crate::catalog::layout::TimeGranularity::from_str_token(gran_token).ok_or(())?;
+            bifrost_storage::catalog::layout::TimeGranularity::from_str_token(gran_token)
+                .ok_or(())?;
         let start_val = start_str.strip_prefix("partition_start=").ok_or(())?;
         // Strict 14-char `YYYY-MM-DDTHHZ` check + valid calendar date + boundary check.
         let start_bytes = start_val.as_bytes();
@@ -408,7 +409,8 @@ impl BulkOutputIdentity {
         let date = chrono::NaiveDate::from_ymd_opt(year, month, day).ok_or(())?;
         let start_utc = date.and_hms_opt(hour, 0, 0).ok_or(())?.and_utc();
         let partition =
-            crate::catalog::layout::TimePartition::new(granularity, start_utc).map_err(|_| ())?;
+            bifrost_storage::catalog::layout::TimePartition::new(granularity, start_utc)
+                .map_err(|_| ())?;
         if partition.as_path_components() != format!("{gran_str}/{start_str}") {
             return Err(());
         }
@@ -448,7 +450,7 @@ impl BulkOutputIdentity {
 /// Returns this binding's BulkIngest data root, above every version, as a
 /// normalized object key (`{table_prefix}/data/bulk`).
 pub(super) fn bulk_data_prefix(binding: &TenantTableBinding) -> String {
-    crate::catalog::layout::bulk_data_root(&binding.object_prefix)
+    bifrost_storage::catalog::layout::bulk_data_root(&binding.object_prefix)
 }
 
 /// Which object paths one destructive maintenance protocol may address.
@@ -469,7 +471,7 @@ enum MaintenanceScope {
 /// binding's `object_prefix` is that same table's object-key form, so this
 /// yields the identical root without needing a loaded table.
 pub(super) fn forge_data_prefix(binding: &TenantTableBinding) -> String {
-    crate::catalog::layout::forge_data_root(&binding.object_prefix)
+    bifrost_storage::catalog::layout::forge_data_root(&binding.object_prefix)
 }
 
 /// Validated identity of the one prepared GC batch allowed to finish itself.
@@ -1063,23 +1065,13 @@ impl Forge {
                 &CancellationToken::new(),
             )
             .await?;
-        if outcome.partial {
-            tasks
-                .retry(task_id, attempt, worker_id, None)
-                .await
-                .map_err(ForgeError::Sql)?;
-        } else {
-            let authority = vala_sql::row_types::forge_operations::ForgeExpirationAuthority {
-                task_id,
-                attempt_id: attempt,
-                worker_id,
-            };
-            let claim_table = self.expiry_claim_table(&key, &table).await?;
-            tasks
-                .complete_orphan_cleanup(binding.tenant, &authority, &claim_table)
-                .await
-                .map_err(ForgeError::Sql)?;
-        }
+        let authority = vala_sql::row_types::forge_operations::ForgeExpirationAuthority {
+            task_id,
+            attempt_id: attempt,
+            worker_id,
+        };
+        self.settle_orphan_gc_test_claim(&tasks, &authority, &key, &table, outcome.partial)
+            .await?;
         Ok(OrphanGcReport {
             candidates: outcome.candidates,
             deleted: outcome.deleted,
@@ -1087,6 +1079,44 @@ impl Forge {
             pending: outcome.pending,
             partial: outcome.partial,
         })
+    }
+
+    /// Settles a test-admitted orphan-cleanup claim as production dispatch does.
+    ///
+    /// A Partial run returns the task to the pool for retry; an exhausted run
+    /// completes it, so the table is free for whatever the test runs next.
+    ///
+    /// # Errors
+    ///
+    /// Returns catalog errors resolving the claim table and SQL errors from
+    /// the retry or completion transition.
+    #[cfg(feature = "test-support")]
+    async fn settle_orphan_gc_test_claim(
+        &self,
+        tasks: &ForgeTasks,
+        authority: &vala_sql::row_types::forge_operations::ForgeExpirationAuthority,
+        key: &ForgeTableKey,
+        table: &iceberg::table::Table,
+        partial: bool,
+    ) -> Result<(), ForgeError> {
+        if partial {
+            tasks
+                .retry(
+                    authority.task_id,
+                    authority.attempt_id,
+                    authority.worker_id,
+                    None,
+                )
+                .await
+                .map_err(ForgeError::Sql)?;
+        } else {
+            let claim_table = self.expiry_claim_table(key, table).await?;
+            tasks
+                .complete_orphan_cleanup(key.tenant, authority, &claim_table)
+                .await
+                .map_err(ForgeError::Sql)?;
+        }
+        Ok(())
     }
 }
 
@@ -2338,8 +2368,8 @@ impl Forge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::layout::FORGE_DATA_MARKER;
     use crate::forge::protection_roots::OrphanProtectionRoots;
+    use bifrost_storage::catalog::layout::FORGE_DATA_MARKER;
 
     /// Builds the listing metadata of one object last modified at `modified`.
     fn object_meta(modified: DateTime<Utc>) -> ObjectMeta {
@@ -2359,8 +2389,8 @@ mod tests {
     fn task_scoped_gc_operation_identity_is_stable_across_takeover() {
         let key = ForgeTableKey {
             tenant: DataTenantId::new_v7(),
-            table_ref: crate::catalog::TableRef::new(
-                crate::namespaces::BifrostNamespace::Traces,
+            table_ref: bifrost_storage::catalog::TableRef::new(
+                bifrost_storage::namespaces::BifrostNamespace::Traces,
                 "spans",
             ),
         };
@@ -2451,8 +2481,8 @@ mod tests {
 
     #[test]
     fn gc_eligibility_uses_one_initial_and_final_truth_table() {
-        use crate::catalog::TableRef;
-        use crate::namespaces::BifrostNamespace;
+        use bifrost_storage::catalog::TableRef;
+        use bifrost_storage::namespaces::BifrostNamespace;
 
         let old = DateTime::<Utc>::from_timestamp_millis(0).expect("timestamp");
         let young =
@@ -2559,8 +2589,8 @@ mod tests {
     /// or a fully proven candidate is not.
     #[test]
     fn forge_expired_cleanup_eligibility_matrix() {
-        use crate::catalog::TableRef;
-        use crate::namespaces::BifrostNamespace;
+        use bifrost_storage::catalog::TableRef;
+        use bifrost_storage::namespaces::BifrostNamespace;
 
         let old = DateTime::<Utc>::from_timestamp_millis(0).expect("timestamp");
         let young =
@@ -2675,8 +2705,8 @@ mod tests {
     impl OrphanMatrixPaths {
         /// Builds one binding and the four canonical objects the matrix uses.
         fn new() -> Self {
-            use crate::catalog::TableRef;
-            use crate::namespaces::BifrostNamespace;
+            use bifrost_storage::catalog::TableRef;
+            use bifrost_storage::namespaces::BifrostNamespace;
 
             let binding = TenantTableBinding::resolve((
                 DataTenantId::new_v7(),
@@ -2875,8 +2905,8 @@ mod tests {
     /// Requires the tenant binding, age floor, and object evidence to refuse
     /// independently of every protection root.
     fn assert_orphan_binding_age_and_evidence_refuse(paths: &OrphanMatrixPaths) {
-        use crate::catalog::TableRef;
-        use crate::namespaces::BifrostNamespace;
+        use bifrost_storage::catalog::TableRef;
+        use bifrost_storage::namespaces::BifrostNamespace;
 
         let protection = orphan_matrix_protection(paths.roots());
         let aged = orphan_matrix_aged();
@@ -3002,16 +3032,29 @@ mod tests {
         assert_only_canonical_recipe_paths_are_addressable(&paths);
     }
 
-    /// Proves canonical `BulkOutputIdentity` parsing, the 24-hour bulk grace
-    /// floor (`max(orphan_gc_ttl, 24h)`), unknown-timestamp protection,
-    /// live-set protection, ordinary-Forge scope separation, and unrecoverable
-    /// bulk eligibility fail-closed protection (OC-1, OC-4, FIND-R2-02).
-    #[test]
-    fn s9_bulk_output_identity_and_grace_floor_contract() {
+    /// One bulk table and its canonical hourly bulk object for the S9 proofs.
+    struct BulkGcFixture {
+        /// Bulk table the objects belong to.
+        binding: TenantTableBinding,
+        /// The table's bulk data prefix.
+        bulk_root: String,
+        /// Bulk operation the canonical object was written by.
+        op_id: Uuid,
+        /// File identity of the canonical object.
+        file_id: Uuid,
+        /// Canonical hourly bulk object path.
+        canonical: String,
+    }
+
+    /// Builds a fresh bulk table and its canonical hourly bulk object path.
+    ///
+    /// # Panics
+    /// Panics when the fresh tenant id or table binding fails to resolve.
+    fn bulk_gc_fixture() -> BulkGcFixture {
         let binding = TenantTableBinding::resolve((
             DataTenantId::new(Uuid::now_v7()).expect("tenant"),
-            crate::catalog::TableRef::new(
-                crate::namespaces::BifrostNamespace::Traces,
+            bifrost_storage::catalog::TableRef::new(
+                bifrost_storage::namespaces::BifrostNamespace::Traces,
                 "bulk_gc_events",
             ),
         ))
@@ -3022,6 +3065,26 @@ mod tests {
         let canonical = format!(
             "{bulk_root}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.vortex"
         );
+        BulkGcFixture {
+            binding,
+            bulk_root,
+            op_id,
+            file_id,
+            canonical,
+        }
+    }
+
+    /// Proves canonical `BulkOutputIdentity` parsing and rejection of every
+    /// non-canonical, malformed, or cross-class bulk path (OC-1).
+    #[test]
+    fn s9_bulk_output_identity_parses_only_canonical_paths() {
+        let BulkGcFixture {
+            binding,
+            bulk_root,
+            op_id,
+            file_id,
+            canonical,
+        } = bulk_gc_fixture();
         let canonical_dims = format!(
             "{bulk_root}/2/{op_id}/partition_granularity=day/partition_start=2026-01-02T00Z/dims=0123456789abcdef/00012-{file_id}.vortex"
         );
@@ -3087,7 +3150,15 @@ mod tests {
                 "malformed bulk path must be rejected: {bad}"
             );
         }
+    }
 
+    /// Proves the 24-hour bulk grace floor (`max(orphan_gc_ttl, 24h)`) and
+    /// unknown-timestamp protection (OC-1, OC-4, FIND-R2-02).
+    #[test]
+    fn s9_bulk_grace_floor_contract() {
+        let BulkGcFixture {
+            binding, canonical, ..
+        } = bulk_gc_fixture();
         // OC-1 + R2-02: Even if `orphan_gc_ttl` is lowered to 1 second (`cutoff = bulk_now - 1s`)
         // and the Forge host clock steps forward by 48h, bulk objects use `bulk_now` and wait the
         // full 24-hour grace floor.
@@ -3166,6 +3237,19 @@ mod tests {
             GcEligibility::TooYoung,
             "raising orphan_gc_ttl to 48h must delay bulk cleanup"
         );
+    }
+
+    /// Proves live-set protection, ordinary-Forge scope separation, and
+    /// unrecoverable bulk eligibility fail-closed protection for aged bulk
+    /// objects (OC-1, FIND-R2-02).
+    #[test]
+    fn s9_bulk_protection_scope_and_fail_closed_contract() {
+        let BulkGcFixture {
+            binding, canonical, ..
+        } = bulk_gc_fixture();
+        let bulk_now = DateTime::<Utc>::from_timestamp(72 * 3600, 0).expect("bulk_now");
+        let short_ttl_bulk_cutoff = bulk_now - chrono::Duration::seconds(1);
+        let aged_25h = object_meta(bulk_now - chrono::Duration::hours(25));
 
         // Retained/live-set protection preserves aged bulk files.
         let mut live = ProtectedLiveSet::default();

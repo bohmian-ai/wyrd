@@ -22,7 +22,12 @@ impl StagingFileCommitted {
     }
 
     /// Consume the signal into the exact identity Forge uses for discovery.
-    pub(crate) fn into_parts(self) -> (TenantTableBinding, TimePartition) {
+    ///
+    /// Forge's hinted-promotion loop calls this on each received wake-up to
+    /// recover the committed table binding and partition; the signal carries
+    /// no file metadata, so discovery still reads the durable file list.
+    #[must_use]
+    pub fn into_parts(self) -> (TenantTableBinding, TimePartition) {
         (self.binding, self.partition)
     }
 }
@@ -85,7 +90,11 @@ impl StagingFilePublisher {
 
 impl StagingFileInbox {
     /// Wait for the next wake-up, returning `None` after the producer closes.
-    pub(crate) async fn recv(&mut self) -> Option<StagingFileCommitted> {
+    ///
+    /// Forge's production drain loop owns the inbox and awaits this between
+    /// hinted promotions. Signals are advisory: a `None` only means no further
+    /// wake-ups will arrive, never that staged files are absent.
+    pub async fn recv(&mut self) -> Option<StagingFileCommitted> {
         self.receiver.recv().await
     }
 

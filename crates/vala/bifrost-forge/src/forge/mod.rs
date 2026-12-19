@@ -159,7 +159,7 @@ pub struct ForgeBuildConfig {
     /// Every rewrite attempt draws a fresh `DataFusion` pool view from it, so
     /// rewrite memory is charged to the same shared Bifrost cap as every other
     /// role rather than to a Forge-local budget.
-    pub resources: crate::resources::ForgeResources,
+    pub resources: bifrost_storage::resources::ForgeResources,
     /// Existing directory rewrite operators spill into, the data root's
     /// `forge-spill` child in production.
     pub spill_root: std::path::PathBuf,
@@ -175,7 +175,7 @@ pub struct ForgeBuildConfig {
     /// Object-store capability used by rewrites and garbage collection.
     pub object_store: Arc<dyn ForgeObjectStore>,
     /// Bounded advisory Scribe wake-up inbox.
-    pub hints: crate::maintenance::StagingFileInbox,
+    pub hints: bifrost_storage::maintenance::StagingFileInbox,
     /// Validated maintenance and rewrite limits.
     pub config: ForgeConfig,
     /// Delay between complete periodic maintenance ticks.
@@ -205,7 +205,7 @@ pub struct Forge {
     /// Immutable dependencies shared by narrow internal maintenance futures.
     core: Arc<ForgeCore>,
     /// Bounded inbox held only while receiving or draining advisory hints.
-    hints: tokio::sync::Mutex<crate::maintenance::StagingFileInbox>,
+    hints: tokio::sync::Mutex<bifrost_storage::maintenance::StagingFileInbox>,
     /// Rejects a second directly supervised scheduler loop.
     running: AtomicBool,
     /// This coordinator's leader term, its volatile schedule, and notice routing.
@@ -215,7 +215,7 @@ pub struct Forge {
 /// Immutable dependency graph shared by one Forge owner.
 pub(crate) struct ForgeCore {
     /// Forge capability each rewrite attempt draws its governed pool from.
-    resources: crate::resources::ForgeResources,
+    resources: bifrost_storage::resources::ForgeResources,
     /// Existing directory rewrite operators spill into.
     spill_root: std::path::PathBuf,
     /// Vala SQL handle used by tenant-scoped transitions.

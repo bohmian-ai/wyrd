@@ -36,8 +36,8 @@ use super::leader::{
 use super::metrics::{
     ForgeLeaderDecision, ForgeLeaderRenewal, ForgeLeaderRevocation, ForgeTelemetry,
 };
-use crate::catalog::compaction::ForgeCompactionType;
-use crate::cluster::BifrostPeerTls;
+use bifrost_storage::catalog::compaction::ForgeCompactionType;
+use bifrost_storage::cluster::BifrostPeerTls;
 
 /// Lifetime of one leader term without renewal, matching `RisingWave`'s
 /// default meta leader lease.
@@ -622,7 +622,7 @@ pub fn table_key_from_wire(
             .parse()
             .map_err(|_| "tenant_id is not a tenant id".to_owned())?,
         table: vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity::new(
-            crate::catalog::BIFROST_CATALOG_NAME,
+            bifrost_storage::catalog::BIFROST_CATALOG_NAME,
             namespace,
             table,
         )

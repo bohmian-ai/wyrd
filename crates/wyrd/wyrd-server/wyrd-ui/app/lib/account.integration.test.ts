@@ -110,6 +110,7 @@ test('Account cold load issues one session read then four parallel requests with
     await signInOnPage(setupPage, fixture.server, tenant.key, username, fixture.humanPassword, accountPath);
     // Verify shell geometry and controls (56px rail, 208px sidebar, 48px header, 24px status bar).
     await setupPage.setViewportSize({ width: 1440, height: 900 });
+    await setupPage.locator('aside[aria-label="Product rail"]').waitFor();
     const geometry = await setupPage.evaluate(() => {
       const rail = document.querySelector('aside[aria-label="Product rail"]')?.getBoundingClientRect();
       const sidebar = document.querySelector('aside[aria-label="Workspace sidebar"]')?.getBoundingClientRect();

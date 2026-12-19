@@ -83,7 +83,7 @@ export function PasswordInput({ className, ...props }: Omit<ComponentProps<'inpu
       <Input {...props} type={shown ? 'text' : 'password'} className={cn('pr-8', className)} />
       <button
         type="button"
-        aria-label={shown ? 'Hide password' : 'Show password'}
+        aria-pressed={shown}
         onClick={() => setShown((prev) => !prev)}
         className={cn(
           'absolute right-1 inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-[2px] border-0 bg-transparent text-[var(--muted)] hover:text-[var(--text)]',
@@ -91,6 +91,7 @@ export function PasswordInput({ className, ...props }: Omit<ComponentProps<'inpu
         )}
       >
         {shown ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+        <span className="sr-only">{shown ? 'Hide password' : 'Show password'}</span>
       </button>
     </div>
   );

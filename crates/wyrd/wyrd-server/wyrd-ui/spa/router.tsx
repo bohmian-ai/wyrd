@@ -10,9 +10,39 @@ import {
   createRoute,
   createRouter,
   lazyRouteComponent,
+  redirect,
 } from '@tanstack/react-router';
 import { selectedSessionQueryOptions } from './lib/queries';
 import { isValidTenantKey, type SessionController } from './lib/session';
+
+/**
+ * Guard a lazy route chunk import in `beforeLoad`: when a stale deployment
+ * returns 404 for a chunk, notify `PreloadErrorBanner` and cancel navigation
+ * back to the currently resolved SPA location (without reloading or unmounting)
+ * so mounted dirty inputs stay intact at the current URL.
+ */
+async function ensureChunkLoaded(
+  load: () => Promise<unknown>,
+  getResolved: () => { pathname: string; search: Record<string, unknown>; hash: string } | undefined,
+): Promise<void> {
+  try {
+    await load();
+  } catch (error) {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('vite:preloadError', { cancelable: true, detail: error }));
+      const resolved = getResolved();
+      if (resolved) {
+        throw redirect({
+          to: resolved.pathname as never,
+          search: resolved.search as never,
+          hash: resolved.hash || undefined,
+          replace: true,
+        });
+      }
+    }
+    throw error;
+  }
+}
 
 export type RouterContext = {
   controller: SessionController;
@@ -144,15 +174,23 @@ export function createSpaRouter(controller: SessionController) {
   });
 
   // Honest destination routes for the remaining 6 rail links (no fabricated data).
+  let routerRef: { state: { resolvedLocation?: { pathname: string; search: Record<string, unknown>; hash: string } } } | undefined;
+  let loadedPlaceholder: React.ComponentType<{ title: string }> | null = null;
+  const loadPlaceholder = async () => {
+    if (loadedPlaceholder) return loadedPlaceholder;
+    const mod = await import('./routes/tenant/PlaceholderPage');
+    loadedPlaceholder = mod.default;
+    return loadedPlaceholder;
+  };
   const placeholder = (path: string, title: string) =>
     createRoute({
       getParentRoute: () => tenantLayoutRoute,
       path,
-      component: lazyRouteComponent(() =>
-        import('./routes/tenant/PlaceholderPage').then((mod) => ({
-          default: () => <mod.default title={title} />,
-        })),
-      ),
+      beforeLoad: () => ensureChunkLoaded(loadPlaceholder, () => routerRef?.state.resolvedLocation),
+      component: () => {
+        const Component = loadedPlaceholder;
+        return Component ? <Component title={title} /> : null;
+      },
     });
 
   const routeTree = rootRoute.addChildren([
@@ -179,11 +217,13 @@ export function createSpaRouter(controller: SessionController) {
     ]),
   ]);
 
-  return createRouter({
+  const router = createRouter({
     routeTree,
     context: { controller },
     defaultStaleTime: 0,
     defaultGcTime: 0,
     defaultPreloadStaleTime: 0,
   });
+  routerRef = router;
+  return router;
 }

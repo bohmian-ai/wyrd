@@ -26,6 +26,7 @@ export default defineConfig({
     rollupOptions: {
       input: path.resolve(root, 'spa/index.html'),
       output: {
+        hashCharacters: 'hex',
         entryFileNames: 'assets/[name]-[hash].js',
         chunkFileNames: 'assets/[name]-[hash].js',
         assetFileNames: 'assets/[name]-[hash][extname]',

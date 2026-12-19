@@ -171,7 +171,9 @@ pub struct HttpConfig {
     /// of userinfo. It is normalized to its origin, `scheme://host[:port]`;
     /// any path, query, or fragment is discarded before client endpoints are
     /// built, and routes (`/auth/token`, `/api/v1/observations`, etc.) are
-    /// appended to that origin at call time.
+    /// appended to that origin at call time. HTTPS verifies the server
+    /// against the platform trust store plus every PEM root in
+    /// `SSL_CERT_FILE`; an unreadable or certificate-free file fails closed.
     ///
     /// Example: `"https://wyrd-ingest.example.com"`.
     /// Default: [`HTTP_DEFAULT_BASE_URL`] (`"http://localhost:8080"`).

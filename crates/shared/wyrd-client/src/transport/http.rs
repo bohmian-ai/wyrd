@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1282,7 +1283,7 @@ fn tenant_scoped(path: &str) -> Option<&str> {
 }
 
 /// Builds the shared connection-bounded Reqwest client after installing Wyrd's
-/// process TLS provider.
+/// process TLS provider, trusting platform roots plus `SSL_CERT_FILE`.
 ///
 /// The client carries no total deadline; `send_with_retry` applies one per
 /// attempt so streaming helpers keep unbounded body lifetimes.
@@ -1290,7 +1291,8 @@ fn tenant_scoped(path: &str) -> Option<&str> {
 /// # Errors
 ///
 /// Returns [`WyrdClientError::TransportDown`] when another Rustls provider
-/// already owns the process or Reqwest rejects the client configuration.
+/// already owns the process, `SSL_CERT_FILE` names an unreadable or
+/// certificate-free file, or Reqwest rejects the client configuration.
 fn build_http_client(config: &HttpConfig) -> Result<reqwest::Client, WyrdClientError> {
     wyrd_tls::install_crypto_provider().map_err(|error| WyrdClientError::TransportDown {
         transport: "http".to_owned(),
@@ -1301,12 +1303,53 @@ fn build_http_client(config: &HttpConfig) -> Result<reqwest::Client, WyrdClientE
     if config.compression {
         builder = builder.gzip(true);
     }
-    builder
+    apply_env_root_certificates(builder)?
         .build()
         .map_err(|err| WyrdClientError::TransportDown {
             transport: "http".to_owned(),
             message: format!("failed to build HTTP client: {err}"),
         })
+}
+
+/// Merges the roots in the process `SSL_CERT_FILE` into `builder`'s platform
+/// verifier, so every Wyrd HTTP client trusts a private CA named there the
+/// same way on macOS and Linux, as the gRPC transport does.
+///
+/// An unset or empty `SSL_CERT_FILE` leaves `builder` unchanged; platform
+/// roots stay trusted either way.
+///
+/// # Errors
+///
+/// Returns [`WyrdClientError::TransportDown`] when `SSL_CERT_FILE` names a
+/// file that cannot be read or holds no valid PEM certificate.
+pub(crate) fn apply_env_root_certificates(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::ClientBuilder, WyrdClientError> {
+    match std::env::var_os("SSL_CERT_FILE").filter(|path| !path.is_empty()) {
+        Some(path) => Ok(builder.tls_certs_merge(pem_roots(Path::new(&path))?)),
+        None => Ok(builder),
+    }
+}
+
+/// Every PEM certificate in the roots file at `path`, refusing a file that
+/// names none so a mistyped trust root fails closed.
+///
+/// # Errors
+///
+/// Returns [`WyrdClientError::TransportDown`] when the file cannot be read,
+/// is not a PEM bundle, or holds no certificate.
+fn pem_roots(path: &Path) -> Result<Vec<reqwest::Certificate>, WyrdClientError> {
+    let refused = |reason: String| WyrdClientError::TransportDown {
+        transport: "http".to_owned(),
+        message: format!("SSL_CERT_FILE {} {reason}", path.display()),
+    };
+    let pem = std::fs::read(path).map_err(|error| refused(format!("cannot be read: {error}")))?;
+    let roots = reqwest::Certificate::from_pem_bundle(&pem)
+        .map_err(|error| refused(format!("is not a PEM bundle: {error}")))?;
+    if roots.is_empty() {
+        return Err(refused("holds no PEM certificate".to_owned()));
+    }
+    Ok(roots)
 }
 
 /// Serialize an optional body to JSON bytes, owned once and shared by every
@@ -1386,11 +1429,34 @@ mod tests {
     use reqwest::Method;
     use wyrd_spec::auth::SecretBearer;
 
-    use super::{Buffered, HttpTransport, RequestCredential, tenant_scoped};
+    use super::{Buffered, HttpTransport, RequestCredential, pem_roots, tenant_scoped};
     use crate::auth::AuthMiddleware;
     use crate::config::ClientConfig;
     use crate::transport::config::HttpConfig;
     use crate::transport::credential::ResolvedCredential;
+
+    /// A roots file yields its PEM certificates; a missing, empty or non-PEM
+    /// file fails closed instead of silently trusting only platform roots.
+    #[test]
+    fn ssl_cert_file_roots_load_or_fail_closed() {
+        let ca =
+            wyrd_testing::bifrost::peer_ca::BifrostPeerCa::generate("localhost").expect("test CA");
+        let dir = tempfile::tempdir().expect("roots dir");
+        let roots = dir.path().join("ca.pem");
+        std::fs::write(&roots, ca.ca_certificate_pem()).expect("write roots");
+        assert_eq!(pem_roots(&roots).expect("PEM roots load").len(), 1);
+
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "not a certificate\n").expect("write non-PEM");
+        for refused in [empty, dir.path().join("missing.pem")] {
+            let error = pem_roots(&refused).expect_err("unusable roots fail closed");
+            assert!(
+                matches!(&error, crate::error::WyrdClientError::TransportDown { message, .. }
+                    if message.starts_with("SSL_CERT_FILE")),
+                "{error:?}"
+            );
+        }
+    }
 
     /// Tenant product paths move under the tenant mount; protocol surfaces,
     /// already-scoped paths and non-`v1` paths keep their own.

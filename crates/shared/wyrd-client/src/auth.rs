@@ -281,8 +281,9 @@ impl TokenExchange {
     /// # Errors
     /// Returns [`WyrdClientError::Config`] for an empty, unparsable, remote
     /// cleartext, or userinfo-carrying `base_url` or a zero timeout, and [`WyrdClientError::TransportDown`]
-    /// when another Rustls provider already owns the process or the HTTP
-    /// client cannot be built.
+    /// when another Rustls provider already owns the process, `SSL_CERT_FILE`
+    /// names an unreadable or certificate-free file, or the HTTP client cannot
+    /// be built.
     pub fn new(base_url: &str, timeout_ms: u64) -> Result<Self, WyrdClientError> {
         let origin = HttpConfig {
             base_url: base_url.to_owned(),
@@ -294,9 +295,10 @@ impl TokenExchange {
             transport: "http".to_owned(),
             message: error.to_string(),
         })?;
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .timeout(Duration::from_millis(timeout_ms))
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        let http = crate::transport::http::apply_env_root_certificates(builder)?
             .build()
             .map_err(|err| WyrdClientError::TransportDown {
                 transport: "http".to_owned(),

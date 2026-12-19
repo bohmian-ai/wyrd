@@ -2818,9 +2818,13 @@ async fn console_transport_controls() {
 /// rotate it.
 #[tokio::test(flavor = "multi_thread")]
 async fn console_refresh_resolves_its_route_before_rotating() {
-    use wyrd_testing::human_login::{FIXTURE_TENANT_SLUG, HumanSso};
+    use wyrd_testing::human_login::{FIXTURE_TENANT_SLUG, HUMAN_PUBLIC_ORIGIN, HumanSso};
 
-    let server = WyrdTestServer::start_bound().await.expect("server");
+    let server = WyrdTestServer::builder()
+        .with_public_url_for_test(HUMAN_PUBLIC_ORIGIN)
+        .start_bound()
+        .await
+        .expect("server");
     let admin = server
         .bootstrap_service("refresh-admin", &["admin"])
         .await

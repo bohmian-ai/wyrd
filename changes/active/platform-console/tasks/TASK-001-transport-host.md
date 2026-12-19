@@ -256,6 +256,7 @@ Uncommitted working tree on `spike/platform-console`. Scope: `wyrd-spec`, `wyrd-
   3. the token exchange's `tenant`;
   4. one `/auth/tenant` discovery. Concurrent callers share it, including its failure, and a failure is then discarded so the next call retries.
 - `HttpTransport` scopes only tenant product paths and never rewrites signed or absolute URLs. The fixed GitHub App setup, OAuth callback and webhook stay unscoped, with or without a query string.
+- Every HTTP client (`build_http_client`, `TokenExchange::new`) merges the PEM roots in `SSL_CERT_FILE` into the platform verifier through `apply_env_root_certificates`, as gRPC's native roots do. A private CA is trusted identically on macOS and Linux. An unreadable or certificate-free file fails closed with `WYRD_CLIENT_503_TRANSPORT_DOWN`. The CLI's local readiness probe polls loopback `http://` only and is unchanged.
 
 **PERF-2.** Waits added or moved:
 - the route check is a memory read once the authority is warm;
@@ -302,7 +303,6 @@ No hot-path write was added.
   - `console_overview_owner_costs` (its own unscoped `/v1/{path}` probes);
   - `console_deep_link`, `console_retired_declarations`, `console_service_key_is_headless_only`, `user_keys_preserve_owner_scope…`, `console_capture_pressure_…`;
   - `wyrd-spec` `console_*`.
-- Worker 2 (public listener): `console_public_origin`, `console_configured_origin`.
 - Verifier spec drift:
   - `citation_precision`, `abstention`, `policy_source` decode errors in the server and `wyrd-spec` tests and fixtures.
 - MCP catalog drift:
@@ -316,7 +316,6 @@ No hot-path write was added.
   - the Vortex panic in `explicit_storage_delete_removes_only_standalone_files`;
   - `an_mcp_tool_source_rebinds_on_a_later_attempt` (hosted attempt 2 stalls after connecting to the external MCP).
 - Environment:
-  - Keycloak and Dex `identity_e2e`, `cli_device_login_journey`, `concurrent_saved_renewal`;
   - UI container and BFF journeys;
   - `WYRD_LIVE_*` smokes;
   - `startup_image_journey` (lane state dir).
@@ -350,20 +349,49 @@ Committed callers at `28bbf0b25` and `469572541`, serving at `65d3d7d45`, and th
 | `wyrd-server --test integration`: `console_public_origin`, `console_resource_miss`, `console_private_responses`, `admission_keys_the_trusted_source`, `the_served_document_describes_the_composed_surface`, `public_stream_disconnect_releases_its_query` (at `65d3d7d45`) | 6/6 |
 | `WYRD_PUBLIC_URL=https://console.example.test:8443 … -E "test(=pg_router_smoke::console_configured_origin)"` (at `65d3d7d45`) | 1/1 |
 | `WYRD_PUBLIC_URL=http://test-tenant-1.wyrd.test`, Keycloak and Dex: `-E "test(/^identity_e2e::/)" --test-threads=1`, `cli_device_login_journey`, `concurrent_saved_renewal` (at `65d3d7d45`) | 35/35, 1/1, 1/1 |
-| `sdks/wyrd-sdk-python/.venv/bin/python scripts/server/test-sdk-transport.py` (rebuilt `py:setup`, `ts:build`) | exit 0, 9/9. Python, TypeScript and Rust each wrote and read back over HTTP on derived 50051 and on the distinct override, and failed against the refused override with no other dial. |
 | `wyrd-ai --test integration -E "test(=query_bifrost::subject_actor_rows_and_reserved_columns)"` (scoped `/v1/tenants/{slug}/bifrost/tables`) | 1/1 |
 | Worker 3 surfaces on this tree: `mise run codegen:check`, `docs:check` (52 pages a11y), `check:examples`; UI `browser-sessions.test.ts`; Python `tests/unit/client/test_client.py`; TS `tests/unit/wyrd-client.test.ts` | pass; 11/11; 7/7; 5/5 |
 | `mise run fmt:check`; `cargo clippy --locked -p wyrd-server -p wyrd-testing -p wyrd-tonic -p wyrd-ai --all-targets -- -D warnings`; `git diff --check` | clean |
 
-**Native HTTPS SDK rotation: not demonstrated.** The driver ran an isolated `wyrd-server` with `WYRD_SERVER_BIND=127.0.0.1:18443`, `WYRD_PUBLIC_URL=https://localhost:18443` and a CA-signed `localhost` leaf. It set `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` to the CA and no `WYRD_GRPC_URL`.
-- The listener served `/readyz` to curl trusting only that CA, refused plaintext HTTP and left 50051 closed.
-- `wyrd-server setup --server https://localhost:18443` then failed at `/auth/platform/token` with `WYRD_CLIENT_503_TRANSPORT_DOWN`.
-- Cause: on macOS, `wyrd-client`'s reqwest uses `rustls-platform-verifier`, which verifies through the Security framework and never reads `SSL_CERT_FILE`. gRPC uses tonic native roots, which honor it. `GrpcConfig::endpoint` documents `SSL_CERT_FILE` for both transports.
-- Until the client HTTP trust source matches on every platform, `test-sdk-transport.py before|after` cannot pass on macOS without changing the system trust store. In-process certificate replacement and restart are proven by `native_tls::public_tls_material_loads_once_at_startup`.
-
-**Gateway.** `test-sdk-transport.py gateway` was not run: `caddy` is not installed in this environment.
+Final SDK transport, native HTTPS and gateway results are under Final verification below.
 
 **Still red in the full runs, not caused by part 4.**
 - `wyrd-server --lib`: 852/859. The 7 failures are the verifier spec drift above (`citation_precision` in five `verification::hosted` tests, `abstention` in `abstention_preserves_the_single_drift_report`) and `console_capture_pressure_preserves_dispatch_and_spend` (`GatewayCaptureStagingFull`).
 - `tenant_policy::startup_refresh_measures_budget_tenants_and_the_cache_follows_changes`: `8fde8f73e` removed the startup measurement. The hourly `StorageReconciler` first runs an hour after start, while the test expects a measurement within 30 s.
 - `retained_reads_resolve_current_and_history_membership`, `console_deep_link`, `console_service_key_is_headless_only` and `user_keys_preserve_owner_scope_and_credential_lifecycle`, as listed above.
+
+## Final verification
+
+Working tree on `spike/platform-console` at `458a53d3d` plus the `SSL_CERT_FILE` fix. SDKs rebuilt with `mise run py:setup` and `mise run ts:build`. Postgres through `scripts/postgres/with-test-postgres.sh`, after `db:migrate:all:inner`.
+
+**Native HTTPS rotation and restart.**
+- Setup:
+  - An isolated `wyrd-server` ran with `WYRD_SERVER_TLS_DIR`, `WYRD_SERVER_BIND=127.0.0.1:18443` and `WYRD_PUBLIC_URL=https://localhost:18443`, serving a leaf for `localhost` signed by a throwaway CA.
+  - `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` named that CA. `WYRD_GRPC_URL` was unset and no verification was disabled.
+- Listener checks on each start:
+  - `/readyz` answered over HTTPS trusting only that CA.
+  - Plaintext HTTP on the TLS port was refused, and 50051 stayed closed.
+- Journey:
+  1. `wyrd-server setup --server https://localhost:18443` created tenant `acme` through the platform API over HTTPS, trusting the CA via `SSL_CERT_FILE`. This is the call that failed before the fix.
+  2. `test-sdk-transport.py before`: h2 ALPN, then Python, TypeScript and Rust each wrote and read back.
+  3. A new key and leaf replaced `tls.crt` and `tls.key`, and the server restarted.
+  4. `test-sdk-transport.py after`: the served leaf differed from the recorded one, and all three SDKs passed again.
+- Temporary certificates and state were removed.
+
+| Command | Result |
+| --- | --- |
+| `cargo nextest run -p wyrd-client --lib`, including `tenant_selector_is_refused_beside_a_self_naming_credential`, `only_tenant_product_paths_are_scoped` and `ssl_cert_file_roots_load_or_fail_closed` | 326/326 |
+| `test-sdk-transport.py` (local HTTP) | exit 0, 9/9: Python, TypeScript and Rust round-trip on derived 50051 and on the distinct override, and fail against the refused override with no other dial |
+| `test-sdk-transport.py gateway` (Caddy) | exit 0: h2 ALPN; the loopback route and the verified encrypted upstream return 200; the untrusted upstream returns 502 |
+| Native HTTPS `test-sdk-transport.py before` / `after` with `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` | exit 0; leaf changed; 3/3 SDKs before and after |
+| `wyrd-server --test integration --run-ignored=all -E "test(/^pg_principal_roles::/) \| test(/^pg_openapi_contract::/) \| test(/^pg_analytics::/) \| test(/^pg_verification_routes::/) \| test(=pg_router_smoke::console_public_origin) \| test(=pg_router_smoke::console_private_responses) \| test(=pg_router_smoke::console_resource_miss) \| test(=pg_router_smoke::public_stream_disconnect_releases_its_query) \| test(=platform_admin_e2e::signup::admission_keys_the_trusted_source) \| test(=pg_grpc_ingest_smoke::scribe_tail_listing_trusts_the_peer_and_scopes_to_the_table)"` | 100/108 measured; the one in-scope failure fixed and re-run 2/2, leaving the 7 below |
+| `WYRD_PUBLIC_URL=https://console.example.test:8443 … -E "test(=pg_router_smoke::console_configured_origin)"` | 1/1 |
+| Keycloak and Dex, `WYRD_PUBLIC_URL=http://test-tenant-1.wyrd.test`: `identity_e2e::{console_grant_and_refresh_workspace, tenant_callback_refusal_journey, tenant_human_login_journey, revoking_a_human_kills_the_session_refresh_authority}` | 4/4 |
+| `wyrd-cli --test cli -E "test(=card_lifecycle::pg_tests::card_lifecycle_cli_journey)"` | 1/1 |
+| `wyrd-mcp --test mcp -P journey`, the three named journeys | 3/3 |
+| `mise run fmt:check`; `cargo clippy --locked -p wyrd-spec -p wyrd-client -p wyrd-auth -p wyrd-server -p wyrd-cli -p wyrd-mcp -p wyrd-testing -p wyrd-tonic --all-targets -- -D warnings`; `codegen:check`; `docs:check` (52 pages, a11y AA); `check:examples`; `git diff --check` | clean |
+
+The whole-module server run first measured 100/108. `console_refresh_resolves_its_route_before_rotating` depended on an ambient `WYRD_PUBLIC_URL` for its browser `Origin`. It now pins `HUMAN_PUBLIC_ORIGIN` through `with_public_url_for_test` and passes without it, beside `console_transport_controls` (2/2). The remaining seven are the recorded non-TASK-001 failures:
+- later-task acceptance `console_permission_catalog`, `console_delivery_permissions` and `console_overview_owner_costs`;
+- MCP catalog drift (`verification.execute` absent) in `bifrost_targets_refuse_all_verifier_work`, `direct_target_runs_only_direct_work` and `worker_target_runs_only_queued_work`;
+- `local_publication_downloads_redeem_under_verifier_read` from another packet.

@@ -326,15 +326,24 @@ test('merged React production host serves authenticated pages, Bifrost query, fi
     });
     expect(ambiguousPassword.status).toBe(400);
 
+    const expectProtectedDetail = async (cookie: string) => {
+      const response = await fetch(detailUrl, { headers: { cookie }, redirect: 'manual' });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('location')).toBeNull();
+      const html = await response.text();
+      expect(html).toContain(modelCard.name);
+      expect(html).not.toContain('name="intent" value="password"');
+    };
+
     // Password was not changed and both sessions remain independently live.
     expect((await passwordSignIn(bff.origin, tenantA, 'ui-host-a-human-admin', newPassword)).status).toBe(401);
     const unchangedLogin = await passwordSignIn(bff.origin, tenantA, 'ui-host-a-human-admin', HUMAN_PASSWORD);
     expect(unchangedLogin.status).toBe(303);
-    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA } })).status).toBe(200);
-    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA2 } })).status).toBe(200);
+    await expectProtectedDetail(cookieA);
+    await expectProtectedDetail(cookieA2);
 
     // A valid selected workspace cookie continues to work alongside an unrelated workspace cookie.
-    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: `${cookieB}; ${cookieA}` } })).status).toBe(200);
+    await expectProtectedDetail(`${cookieB}; ${cookieA}`);
 
     // Ordinary single-cookie logout revokes only its selected session.
     const singleLogout = await fetch(`${bff.origin}/t/${tenantA}/settings/account`, {
@@ -344,8 +353,10 @@ test('merged React production host serves authenticated pages, Bifrost query, fi
       redirect: 'manual',
     });
     expect(singleLogout.status).toBe(303);
-    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA }, redirect: 'manual' })).status).toBe(302);
-    expect((await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA2 } })).status).toBe(200);
+    const revoked = await fetch(`${bff.origin}/t/${tenantA}`, { headers: { cookie: cookieA }, redirect: 'manual' });
+    expect(revoked.status).toBe(302);
+    expect(revoked.headers.get('location')).toBe(`/t/${tenantA}/login`);
+    await expectProtectedDetail(cookieA2);
   } finally {
     bff.stop();
   }

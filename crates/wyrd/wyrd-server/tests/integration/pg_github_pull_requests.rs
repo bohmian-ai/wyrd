@@ -3816,6 +3816,11 @@ async fn retained_review_warm_query_and_delayed_recording() {
         .await
         .expect("first review accepted");
     let first_generation = first.generation.to_string();
+    let expected_rows: Vec<(String, String)> = sorted(accepted(&first))
+        .into_iter()
+        .map(|id| (first_generation.clone(), id.to_string()))
+        .collect();
+    assert_eq!(expected_rows.len(), 2, "expected 2 accepted review members");
     deployment
         .server
         .flush_bifrost()
@@ -3830,38 +3835,48 @@ async fn retained_review_warm_query_and_delayed_recording() {
     let bifrost = Bifrost::query_only(&sdk);
     let request = BifrostQueryRequest {
         sql: format!(
-            "SELECT generation, execution_id FROM {REVIEWS} WHERE pr_number = 52 ORDER BY generation, execution_id"
+            "SELECT generation, CAST(execution_id AS VARCHAR) AS execution_id \
+               FROM {REVIEWS} WHERE pr_number = 52 \
+              ORDER BY generation, execution_id"
         ),
         params: Vec::new(),
         deadline_ms: Some(30_000),
         profile: false,
         row_limit: None,
     };
-    let query_once = async || {
+    let query_once = async |phase: &str| {
         let mut stream = bifrost.query(&request).await.expect("review query");
-        let mut rows = 0usize;
-        let mut seen_gen = None;
+        let mut observed = Vec::new();
         while let Some(batch) = stream.next_batch().await.expect("batch") {
-            rows += batch.num_rows();
-            if seen_gen.is_none() && batch.num_rows() > 0 {
-                let col = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<arrow::array::StringArray>()
-                    .expect("generation utf8");
-                seen_gen = Some(col.value(0).to_owned());
+            let generations = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("generation utf8");
+            let executions = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .expect("execution_id utf8");
+            for row in 0..batch.num_rows() {
+                observed.push((
+                    generations.value(row).to_owned(),
+                    executions.value(row).to_owned(),
+                ));
             }
         }
-        assert_eq!(rows, 2, "expected 2 member rows for first generation");
-        assert_eq!(seen_gen.as_deref(), Some(first_generation.as_str()));
+        assert_eq!(
+            observed, expected_rows,
+            "{phase} query rows did not match accepted review response"
+        );
         (capture.take(), capture.take_submissions())
     };
 
     // Cold read BEFORE any other query touches `bifrost.github.pull_request_reviews`:
-    // proves `oracle_read_table_cut` fires and returns the populated 2-member generation.
+    // proves `oracle_read_table_cut` fires and returns the exact accepted 2-member generation.
     capture.take();
     let _ = capture.take_submissions();
-    let (cold, cold_submitted) = query_once().await;
+    let (cold, cold_submitted) = query_once("cold").await;
     assert_eq!(cold_submitted, 1);
     assert!(
         cold.iter()
@@ -3935,7 +3950,7 @@ async fn retained_review_warm_query_and_delayed_recording() {
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
-        let (statements, submitted) = query_once().await;
+        let (statements, submitted) = query_once("warm-loop").await;
         assert_eq!(submitted, 1);
         if statements.is_empty() {
             break;
@@ -3950,23 +3965,17 @@ async fn retained_review_warm_query_and_delayed_recording() {
     while listener.paths.try_recv().is_ok() {}
     let authentication =
         crate::pg_principal_roles::authentication_cost(&mut listener, &reader, capture).await;
-    let (warm_stmts, warm_submitted) = query_once().await;
+    let (warm_stmts, warm_submitted) = query_once("warm").await;
     let warm_sql: Vec<String> = warm_stmts.into_iter().map(|(_, sql)| sql).collect();
-    let (authenticated, work) = warm_sql.split_at(authentication.len().min(warm_sql.len()));
     assert_eq!(
-        authenticated,
-        authentication.as_slice(),
-        "warm query authenticates identically to auth-only baseline"
-    );
-    assert!(
-        work.is_empty(),
-        "warm query on {REVIEWS} issued extra catalog SQL: {work:?}"
+        warm_sql, authentication,
+        "warm query on {REVIEWS} diverged from auth-only baseline"
     );
     assert_eq!(warm_submitted, 1, "warm query submits exactly once");
 
     // Delayed recording: stall the next write into execution_inputs and prove
-    // the reader still completes with the exact populated prior result before
-    // recording resumes.
+    // the reader still completes with the exact accepted prior result and
+    // identical auth-only SQL before recording resumes.
     let held = deployment
         .server
         .stall_next_bifrost_write_into("bifrost.verification.execution_inputs")
@@ -3982,14 +3991,13 @@ async fn retained_review_warm_query_and_delayed_recording() {
         })
     };
     held.wait_entered().await;
-    let (during_stmts, during_submitted) = query_once().await;
+    let (during_stmts, during_submitted) = query_once("delayed").await;
     let during_sql: Vec<String> = during_stmts.into_iter().map(|(_, sql)| sql).collect();
-    let (_, during_work) = during_sql.split_at(authentication.len().min(during_sql.len()));
-    assert!(
-        during_work.is_empty(),
-        "delayed-recording warm query issued extra SQL: {during_work:?}"
+    assert_eq!(
+        during_sql, authentication,
+        "delayed-recording query on {REVIEWS} diverged from auth-only baseline"
     );
-    assert_eq!(during_submitted, 1);
+    assert_eq!(during_submitted, 1, "delayed-recording query submits once");
     held.release();
     let _ = delayed_task.await.expect("delayed review joins");
 

@@ -284,6 +284,8 @@ pub struct OpenedVortexFileCache {
     state: RwLock<OpenedVortexFileCacheState>,
     /// Monotonic LRU access clock shared across warm reads and inserts.
     clock: std::sync::atomic::AtomicU64,
+    /// Opt-in v2 cache-owner telemetry counters (no-op when disabled).
+    profile: crate::profile_v2::CacheOwnerCounters,
 }
 
 impl OpenedVortexFileCache {
@@ -292,7 +294,19 @@ impl OpenedVortexFileCache {
         Self {
             state: RwLock::new(OpenedVortexFileCacheState::default()),
             clock: std::sync::atomic::AtomicU64::new(0),
+            profile: crate::profile_v2::CacheOwnerCounters::new(),
         }
+    }
+
+    /// Captures a cumulative v2 profile snapshot for [`CacheOwner::OpenedFile`].
+    #[must_use]
+    pub fn profile_snapshot(&self) -> crate::profile_v2::CacheOwnerCounterSnapshot {
+        let retained = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .weighted_bytes;
+        self.profile.snapshot(retained)
     }
 
     /// Returns the next monotonic LRU tick.
@@ -324,11 +338,17 @@ impl OpenedVortexFileCache {
         tenant: DataTenantId,
         size: u64,
     ) -> Option<Arc<CachedOpenedVortexFile>> {
-        let entry = self.get_for_owner_str(owner, path, tenant)?;
+        let entry = self.get_for_owner_str(owner, path, tenant);
+        let Some(entry) = entry else {
+            self.profile.record_miss();
+            return None;
+        };
         if entry.object_meta.size == size {
+            self.profile.record_hit();
             metrics::counter!("bifrost_vortex_file_cache_hits_total").increment(1);
             Some(entry)
         } else {
+            self.profile.record_miss();
             None
         }
     }
@@ -343,11 +363,17 @@ impl OpenedVortexFileCache {
         meta: &ObjectMeta,
         tenant: DataTenantId,
     ) -> Option<Arc<CachedOpenedVortexFile>> {
-        let entry = self.get_for_owner_str(owner, meta.location.as_ref(), tenant)?;
+        let entry = self.get_for_owner_str(owner, meta.location.as_ref(), tenant);
+        let Some(entry) = entry else {
+            self.profile.record_miss();
+            return None;
+        };
         if entry.matches_generation(meta) && entry.matches_store(store) {
+            self.profile.record_hit();
             metrics::counter!("bifrost_vortex_file_cache_hits_total").increment(1);
             Some(entry)
         } else {
+            self.profile.record_miss();
             None
         }
     }
@@ -395,6 +421,7 @@ impl OpenedVortexFileCache {
     pub fn insert(&self, path: &Path, tenant: DataTenantId, entry: Arc<CachedOpenedVortexFile>) {
         let weight = u64::try_from(entry.charged_bytes).unwrap_or(u64::MAX);
         if weight > OPENED_VORTEX_FILE_CACHE_BYTES {
+            self.profile.record_refusal();
             return;
         }
         let key = OpenedVortexFileKey {
@@ -424,9 +451,12 @@ impl OpenedVortexFileCache {
             ) {
                 let prev_weight = u64::try_from(prev.entry.charged_bytes).unwrap_or(u64::MAX);
                 guard.weighted_bytes = guard.weighted_bytes.saturating_sub(prev_weight);
+                self.profile.record_rebuild();
                 evicted.push(prev.entry);
             }
             guard.weighted_bytes = guard.weighted_bytes.saturating_add(weight);
+            self.profile.record_admission();
+            self.profile.observe_retained_bytes(guard.weighted_bytes);
             while guard.weighted_bytes > OPENED_VORTEX_FILE_CACHE_BYTES {
                 let victim = guard
                     .entries
@@ -442,6 +472,7 @@ impl OpenedVortexFileCache {
                     let removed_weight =
                         u64::try_from(removed.entry.charged_bytes).unwrap_or(u64::MAX);
                     guard.weighted_bytes = guard.weighted_bytes.saturating_sub(removed_weight);
+                    self.profile.record_eviction(1);
                     evicted.push(removed.entry);
                 }
             }
@@ -789,6 +820,10 @@ pub struct FrontCodedFingerprintsStore {
     /// Synchronized LRU table of governed resident slots, shared weakly with
     /// resident entries so runs builds reach it without a cycle.
     state: Arc<FingerprintStoreShared>,
+    /// Opt-in v2 cache-owner telemetry for front-coded dictionary entries.
+    front_coded_profile: crate::profile_v2::CacheOwnerCounters,
+    /// Opt-in v2 cache-owner telemetry for compact fingerprint tables.
+    fingerprint_profile: crate::profile_v2::CacheOwnerCounters,
 }
 
 impl FrontCodedFingerprintsStore {
@@ -847,7 +882,26 @@ impl FrontCodedFingerprintsStore {
             state: Arc::new(std::sync::Mutex::new(
                 FrontCodedFingerprintsStoreState::new(limit_bytes),
             )),
+            front_coded_profile: crate::profile_v2::CacheOwnerCounters::new(),
+            fingerprint_profile: crate::profile_v2::CacheOwnerCounters::new(),
         }
+    }
+
+    /// Captures cumulative v2 profile snapshots for [`CacheOwner::FrontCoded`]
+    /// and [`CacheOwner::Fingerprint`].
+    #[must_use]
+    pub fn profile_snapshots(
+        &self,
+    ) -> (
+        crate::profile_v2::CacheOwnerCounterSnapshot,
+        crate::profile_v2::CacheOwnerCounterSnapshot,
+    ) {
+        let retained = u64::try_from(lock_fingerprint_store(&self.state).map_reserved_bytes)
+            .unwrap_or(u64::MAX);
+        (
+            self.front_coded_profile.snapshot(retained),
+            self.fingerprint_profile.snapshot(retained),
+        )
     }
 
     /// Creates an empty fingerprint store bounded only by the ledger.
@@ -892,11 +946,16 @@ impl FrontCodedFingerprintsStore {
 
     /// Returns the resident fingerprint entry for `key`, updating its LRU tick.
     pub fn get(&self, key: FlatDictKey) -> Option<Arc<ResidentFrontCodedFingerprints>> {
-        let entry = Arc::clone(
-            lock_fingerprint_store(&self.state)
-                .touch(key, FingerprintSlotKind::Fp128)?
-                .fp128()?,
-        );
+        let entry = lock_fingerprint_store(&self.state)
+            .touch(key, FingerprintSlotKind::Fp128)
+            .and_then(|slot| slot.fp128().map(Arc::clone));
+        let Some(entry) = entry else {
+            self.front_coded_profile.record_miss();
+            self.fingerprint_profile.record_miss();
+            return None;
+        };
+        self.front_coded_profile.record_hit();
+        self.fingerprint_profile.record_hit();
         #[cfg(any(test, feature = "test-support"))]
         crate::storage::dictionary::diagnostics::record_warm_resident_reuse(
             entry.table_identity(),
@@ -1017,7 +1076,12 @@ impl FrontCodedFingerprintsStore {
                         last_access,
                     },
                 );
+                let retained = u64::try_from(guard.map_reserved_bytes).unwrap_or(u64::MAX);
                 drop(guard);
+                self.front_coded_profile.record_admission();
+                self.front_coded_profile.observe_retained_bytes(retained);
+                self.fingerprint_profile.record_admission();
+                self.fingerprint_profile.observe_retained_bytes(retained);
                 #[cfg(any(test, feature = "test-support"))]
                 crate::storage::dictionary::diagnostics::record_resident_table_insert(table_id);
                 return Some(resident);

@@ -445,7 +445,7 @@ impl ExecutionPlan for FusedDictGroupExec {
         let partition_filter =
             (spec.output_mode == AggregateOutputMode::Partial).then_some(partition);
 
-        // Allocate REQ-011 work-diagnostic counters ONLY when explicitly opted
+        // Allocate work-diagnostic counters ONLY when explicitly opted
         // in via `WYRD_ORACLE_WORK_DIAGNOSTICS=1` (or scoped test capture).
         let diag_enabled = work_diagnostics_enabled();
         let work_diag = diag_enabled.then(|| DictWorkDiagnosticCounts {
@@ -468,6 +468,14 @@ impl ExecutionPlan for FusedDictGroupExec {
             bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
             input_rows: MetricBuilder::new(&self.metrics).counter("input_rows", partition),
         };
+        let v2_work_diag = work_diag.as_ref().map(|d| {
+            (
+                self.metrics.clone(),
+                d.code_domain_rows.clone(),
+                d.full_string_fallback_rows.clone(),
+                substrate.input_rows.clone(),
+            )
+        });
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
@@ -484,6 +492,26 @@ impl ExecutionPlan for FusedDictGroupExec {
             })
             .await?;
             let total_rows = retained.total_rows();
+            if let Some((metrics_set, code_rows, fallback_rows, in_rows)) = &v2_work_diag {
+                MetricBuilder::new(metrics_set)
+                    .counter(crate::diagnostics::v2_metrics::DICT_CODE_LOOKUPS, partition)
+                    .add(code_rows.value());
+                MetricBuilder::new(metrics_set)
+                    .counter(
+                        crate::diagnostics::v2_metrics::DECODE_FALLBACK_ROWS,
+                        partition,
+                    )
+                    .add(fallback_rows.value());
+                MetricBuilder::new(metrics_set)
+                    .counter(
+                        crate::diagnostics::v2_metrics::EXEC_PHYSICAL_INPUT_ROWS,
+                        partition,
+                    )
+                    .add(in_rows.value());
+                MetricBuilder::new(metrics_set)
+                    .counter(crate::diagnostics::v2_metrics::EXEC_EMITTED_ROWS, partition)
+                    .add(total_rows);
+            }
             baseline.record_output(total_rows);
             Ok(retained)
         };
@@ -1760,7 +1788,7 @@ struct MorselWorkerShared {
     object_store: Arc<dyn ObjectStore>,
     /// Optional cooperative cancellation token.
     cancel: Option<CancellationToken>,
-    /// Optional REQ-011 work-diagnostic counters.
+    /// Optional work-diagnostic counters.
     work_diag: Option<DictWorkDiagnosticCounts>,
     /// Substrate diagnostic counter handles.
     substrate: DictGroupSubstrateMetrics,

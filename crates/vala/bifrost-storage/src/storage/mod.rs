@@ -257,6 +257,52 @@ impl BifrostStorage {
         self.immutable_file_cache.as_ref()
     }
 
+    /// Captures cumulative v2 profile snapshots for every cache owner attached
+    /// to this storage node (all 11 [`crate::profile_v2::CacheOwner`] owners).
+    ///
+    /// Absent node caches are omitted from the returned map so callers leave
+    /// missing owners explicitly unavailable rather than coercing them to `0`.
+    #[must_use]
+    pub fn cache_profile_snapshots(
+        &self,
+    ) -> std::collections::BTreeMap<
+        crate::profile_v2::CacheOwner,
+        crate::profile_v2::CacheOwnerCounterSnapshot,
+    > {
+        use crate::profile_v2::CacheOwner;
+        let mut out = std::collections::BTreeMap::new();
+        if let Some(range) = &self.data_cache {
+            out.insert(CacheOwner::Range, range.profile_snapshot());
+        }
+        if let Some(footer) = &self.footer_cache {
+            out.insert(CacheOwner::Footer, footer.profile_snapshot());
+        }
+        out.insert(
+            CacheOwner::OpenedFile,
+            crate::storage::dictionary::cache::opened_vortex_file_cache().profile_snapshot(),
+        );
+        if let Some(decoded) = &self.decoded_onpair_cache {
+            out.insert(CacheOwner::DecodedOnPair, decoded.onpair_profile_snapshot());
+            out.insert(CacheOwner::DecodedView, decoded.view_profile_snapshot());
+        }
+        if let Some(file_cache) = &self.immutable_file_cache {
+            for owner in [
+                CacheOwner::PreparedIndex,
+                CacheOwner::FlatDictionary,
+                CacheOwner::DictionaryExpression,
+                CacheOwner::Condition,
+            ] {
+                if let Some(snap) = file_cache.owner_profile_snapshot(owner) {
+                    out.insert(owner, snap);
+                }
+            }
+            let (front_coded, fingerprint) = file_cache.front_coded_profile_snapshots();
+            out.insert(CacheOwner::FrontCoded, front_coded);
+            out.insert(CacheOwner::Fingerprint, fingerprint);
+        }
+        out
+    }
+
     /// Drops every cached range/segment entry so a test read barrier observes
     /// a real object-store ranged read instead of a warm-cache hit.
     #[cfg(feature = "test-support")]

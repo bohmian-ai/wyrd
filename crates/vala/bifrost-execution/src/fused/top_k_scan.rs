@@ -696,17 +696,20 @@ impl VortexTopKScanExec {
         )
         .await?;
         if all_winners.len() <= spec.skip {
+            run_metrics.record_v2_settled(0);
             return Ok(RetainedBatches::empty(Arc::clone(&spec.output_schema)));
         }
 
         if let Some(direct_map) = &spec.direct_emit_map {
             drop(schedule);
+            let emitted_count = all_winners.len().saturating_sub(spec.skip);
             let retained = emit_direct_winners_in_batches(
                 &all_winners[spec.skip..],
                 direct_map,
                 &spec.output_schema,
                 pool,
             )?;
+            run_metrics.record_v2_settled(emitted_count);
             drop(all_winners);
             drop(global_res);
             return Ok(retained);

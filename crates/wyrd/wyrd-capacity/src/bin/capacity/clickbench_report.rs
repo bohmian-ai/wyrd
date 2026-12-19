@@ -15,6 +15,10 @@ use wyrd_spec::vala::api::BifrostQueryRequest;
 use super::work_diagnostics::{
     EvidenceStatus, WorkDiagnosticsReport, render_work_diagnostics_markdown,
 };
+use super::work_reports::{
+    ClickBenchWorkAndMemoryReport, FourMemoryFamiliesReport, ReportProvenance,
+    build_work_and_memory_report, render_work_and_memory_markdown,
+};
 use super::{
     ClickBenchConfig, ClickBenchResultJson, HITS_TABLE, LoadMetrics, QUERY_DEADLINE_MS,
     QueryRssMetrics, QueryTiming, TOTAL_PARTITIONS, TOTAL_QUERIES, WyrdMetadata,
@@ -826,10 +830,39 @@ pub(super) fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
 }
 
 /// Renders the human-readable Markdown summary table (`summary.md`), including
-/// a `Work Diagnostics` section when CPU diagnostic profiling is active.
+/// a `Work Diagnostics` section and Cold/Warm/4-Family-Memory tables when
+/// CPU diagnostic profiling or `--diagnostics` is active.
 pub(super) fn render_summary_markdown_with_diagnostics(
     ctx: &ReportContext<'_>,
     work_diagnostics: Option<&WorkDiagnosticsReport>,
+) -> String {
+    let generated = work_diagnostics.map(|report| {
+        let mem = FourMemoryFamiliesReport::from_work_diagnostics(report);
+        let prov = ReportProvenance {
+            candidate_source: report
+                .source_provenance
+                .clone()
+                .unwrap_or_else(|| "work_diagnostics.json".to_owned()),
+            work_schema_version: report.schema_version,
+            commit: Some(ctx.commit.to_owned()),
+            dirty: Some(ctx.dirty),
+            capture_mode: match ctx.config.profile {
+                Some(mode) => format!("profile:{mode:?}").to_lowercase(),
+                None => "diagnostics".to_owned(),
+            },
+            control_source: None,
+        };
+        build_work_and_memory_report(ctx.timings, report, mem, prov, None)
+    });
+    render_summary_markdown_with_reports(ctx, work_diagnostics, generated.as_ref())
+}
+
+/// Renders the human-readable Markdown summary table (`summary.md`) with
+/// optional precomputed Cold/Warm/4-Family-Memory/Delta report sections.
+pub(super) fn render_summary_markdown_with_reports(
+    ctx: &ReportContext<'_>,
+    work_diagnostics: Option<&WorkDiagnosticsReport>,
+    work_and_memory: Option<&ClickBenchWorkAndMemoryReport>,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# ClickBench — Wyrd Bifrost\n");
@@ -970,6 +1003,9 @@ pub(super) fn render_summary_markdown_with_diagnostics(
     }
     if ctx.config.work_diagnostics_enabled() {
         out.push_str(&render_work_diagnostics_markdown(work_diagnostics));
+        if let Some(wm) = work_and_memory {
+            out.push_str(&render_work_and_memory_markdown(wm));
+        }
     }
     out
 }
@@ -1288,6 +1324,7 @@ mod tests {
             allow_dirty: false,
             profile: None,
             diagnostics: WorkDiagnosticsMode::Disabled,
+            control_diagnostics: None,
         };
         let host = Host {
             cpu_model: "Test CPU".to_owned(),

@@ -48,6 +48,7 @@ fn sample_config(profile: Option<ProfileMode>) -> ClickBenchConfig {
         allow_dirty: false,
         profile,
         diagnostics: WorkDiagnosticsMode::Disabled,
+        control_diagnostics: None,
     }
 }
 
@@ -301,7 +302,7 @@ fn cpu_summary_markdown(report: &super::work_diagnostics::WorkDiagnosticsReport)
     )
 }
 
-/// Builds complete-record counts carrying the eleven Phase 3 counters in
+/// Builds complete-record counts carrying the eleven work-diagnostic counters in
 /// summary column order, every substrate counter and stage timing explicitly
 /// `0`, and RSS unknown.
 fn phase3_counts(values: [u64; 11]) -> super::work_diagnostics::WorkCounts {
@@ -746,7 +747,7 @@ fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_c
     );
 }
 
-/// Verifies that all 11 Phase 3 REQ-011 work-diagnostic counters parse from
+/// Verifies that all 11 execution work-diagnostic counters parse from
 /// plain `INFO` lines, JSON lines, and `profile="..."` operator blobs, join
 /// strictly by `trace_id`, round-trip through `work_diagnostics.json`, render
 /// in `summary.md`, and keep omitted counters as `None` (never coerced to `0`).
@@ -777,7 +778,7 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
         ),
         blob.clone(),
         settled_complete("2026-12-09T20:10:00.001Z", trace_blob, &blob),
-        // 3. Partial record carrying only one Phase 3 counter (no baseline prepared/generic).
+        // 3. Partial record carrying only one work counter (no baseline prepared/generic).
         format!(
             "2026-12-09T20:10:00.050Z  INFO bifrost_oracle::oracle::profile: Oracle query work diagnostics trace_id={trace_partial} two_pass_declined=1"
         ),
@@ -1581,4 +1582,906 @@ fn reset_1a_external_residual_failure() -> Result<(), Box<dyn std::error::Error>
         Ok(0)
     );
     Ok(())
+}
+
+/// Verifies cold (rep 1) vs warm (reps 2..=N) separation, deterministic
+/// tie-breaking in favor of repetition 2 on equal best-hot latency, declared
+/// median/mean latency reductions, and strict provenance preservation.
+///
+/// # Panics
+///
+/// Panics if cold/warm rows mix, ties pick a later repetition, or reductions
+/// differ from the declared formulas.
+#[test]
+fn cold_warm_separation_and_rep2_tie_breaking() {
+    use super::work_diagnostics::{EvidenceStatus, RepetitionWorkEvidence, WorkDiagnosticsReport};
+    use super::work_reports::{
+        FourMemoryFamiliesReport, ReportProvenance, build_work_and_memory_report, compute_mean,
+        compute_median, render_work_and_memory_markdown, select_best_hot_rep,
+    };
+
+    // Tie between rep 2 (idx 1, 10 ms) and rep 3 (idx 2, 10 ms), rep 4 is 16 ms.
+    assert_eq!(
+        select_best_hot_rep(&[Some(0.001), Some(0.010), Some(0.010), Some(0.016)]),
+        Some((1, 0.010)),
+        "cold rep 1 must be excluded and ties among warm reps must select rep 2 (idx 1)"
+    );
+    assert_eq!(select_best_hot_rep(&[Some(0.005)]), None);
+    assert_eq!(compute_median(&[10.0, 16.0]), Some(13.0));
+    assert_eq!(compute_median(&[10.0, 10.0, 16.0]), Some(10.0));
+    assert_eq!(compute_mean(&[10.0, 10.0, 16.0]), Some(12.0));
+    assert_eq!(compute_median(&[]), None);
+    assert_eq!(compute_mean(&[]), None);
+
+    let report = WorkDiagnosticsReport {
+        schema_version: 1,
+        unmatched_profile_records: 0,
+        source_provenance: Some("server.log".to_owned()),
+        execution_provenance: None,
+        repetitions: vec![
+            RepetitionWorkEvidence {
+                query_id: 7,
+                run_idx: 0,
+                trace_id: Some("t0".to_owned()),
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: phase3_counts([99, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                reason: None,
+                source_provenance: Some("cold.log".to_owned()),
+            },
+            RepetitionWorkEvidence {
+                query_id: 7,
+                run_idx: 1,
+                trace_id: Some("t1".to_owned()),
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: phase3_counts([22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                reason: None,
+                source_provenance: None,
+            },
+            RepetitionWorkEvidence {
+                query_id: 7,
+                run_idx: 2,
+                trace_id: Some("t2".to_owned()),
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: phase3_counts([33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                reason: None,
+                source_provenance: None,
+            },
+            RepetitionWorkEvidence {
+                query_id: 7,
+                run_idx: 3,
+                trace_id: Some("t3".to_owned()),
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: phase3_counts([44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                reason: None,
+                source_provenance: None,
+            },
+        ],
+    };
+    let timings = [query_timing(
+        7,
+        "SELECT 7",
+        vec![Some(0.050), Some(0.010), Some(0.010), Some(0.016)],
+    )];
+    let mem = FourMemoryFamiliesReport::from_work_diagnostics(&report);
+    let prov = ReportProvenance {
+        candidate_source: "server.log".to_owned(),
+        work_schema_version: 1,
+        commit: Some("deadbeef".to_owned()),
+        dirty: Some(false),
+        capture_mode: "diagnostics".to_owned(),
+        control_source: None,
+    };
+    let wm = build_work_and_memory_report(&timings, &report, mem, prov, None);
+
+    assert_eq!(wm.cold.len(), 1);
+    assert_eq!(wm.cold[0].run_idx, 0);
+    assert_eq!(wm.cold[0].counts.prepared_tiles_consumed, Some(99));
+    assert_eq!(wm.cold[0].source_provenance, "cold.log");
+
+    assert_eq!(wm.warm.len(), 1);
+    let warm_q7 = &wm.warm[0];
+    assert_eq!(warm_q7.repetitions.len(), 3);
+    assert_eq!(
+        warm_q7
+            .repetitions
+            .iter()
+            .map(|r| r.run_idx)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    let red = &warm_q7.reductions;
+    assert_eq!(red.best_hot_run_idx, Some(1), "tie must pick rep 2");
+    assert_eq!(red.best_hot_latency_ms, Some(10.0));
+    assert_eq!(red.median_hot_latency_ms, Some(10.0));
+    assert_eq!(red.mean_hot_latency_ms, Some(12.0));
+    assert_eq!(
+        red.best_hot_counts
+            .as_ref()
+            .and_then(|c| c.prepared_tiles_consumed),
+        Some(22),
+        "best_hot_counts must come strictly from rep 2 (22), never rep 3 (33) or cold (99)"
+    );
+    assert_eq!(
+        red.median_counts.get("prepared_tiles_consumed"),
+        Some(&33.0)
+    );
+    assert_eq!(red.mean_counts.get("prepared_tiles_consumed"), Some(&33.0));
+
+    let md = render_work_and_memory_markdown(&wm);
+    assert_contains_rows(
+        &md,
+        &[
+            "### Cold Work (Repetition 1)",
+            "| Q07 | 1 | `complete` | 50.0 | 99 |",
+            "### Warm Work (Repetitions 2..N)",
+            "| Q07 | 2 | `complete` | 10.0 | 22 |",
+            "| Q07 | 3 | `complete` | 10.0 | 33 |",
+            "| Q07 | 4 | `complete` | 16.0 | 44 |",
+            "#### Warm Reductions",
+            "| Q07 | 2 | 10.0 | 10.0 | 12.0 | `complete` | 22 |",
+        ],
+    );
+}
+
+/// Verifies all four independent memory measurement families remain strictly
+/// separated, current committed bytes are never substituted for cumulative
+/// commitment, unavailable exact allocations never coerce to `0`, and shutdown
+/// settlement verifies explicit `0 B`.
+///
+/// # Panics
+///
+/// Panics if any family conflates metrics, drops unavailable status, or fails
+/// JSON round-trip.
+#[test]
+fn four_memory_families_are_independent_and_honest() {
+    use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsReport};
+    use super::work_reports::{
+        ClickBenchWorkAndMemoryReport, ExactRequestedAllocationsFamily, FourMemoryFamiliesReport,
+        GovernedResourcesFamily, ProcessResidencyFamily, ReportProvenance, SampledHeapFamily,
+        build_work_and_memory_report, render_work_and_memory_markdown, write_work_and_memory_json,
+    };
+
+    // Current committed snapshot (5 GiB) must NEVER fill cumulative_committed_bytes.
+    let f1_partial = ProcessResidencyFamily::from_measurements(
+        "mimalloc mi_process_info",
+        Some(8 << 30),
+        Some(4 << 30),
+        Some(10 << 30),
+        Some(5 << 30),
+        None,
+    );
+    assert_eq!(f1_partial.status, EvidenceStatus::Partial);
+    assert_eq!(f1_partial.cumulative_committed_bytes, None);
+    assert!(
+        f1_partial
+            .cumulative_committed_note
+            .as_deref()
+            .is_some_and(|n| n.contains("never substituted"))
+    );
+
+    // Real cumulative allocator stat marks Family 1 Complete.
+    let f1_complete = ProcessResidencyFamily::from_measurements(
+        "mimalloc mi_process_info + mi_stats",
+        Some(8 << 30),
+        Some(4 << 30),
+        Some(16 << 30),
+        Some(5 << 30),
+        Some(32 << 30),
+    );
+    assert_eq!(f1_complete.status, EvidenceStatus::Complete);
+    assert_eq!(f1_complete.cumulative_committed_bytes, Some(32 << 30));
+
+    let f2 = GovernedResourcesFamily::from_measurements(
+        "memory_pool",
+        Some(6 << 30),
+        Some(512 << 20),
+        Some(0),
+        None,
+    );
+    assert_eq!(f2.status, EvidenceStatus::Complete);
+    assert_eq!(f2.shutdown_verified_zero, Some(true));
+
+    let f2_nonzero = GovernedResourcesFamily::from_measurements(
+        "memory_pool",
+        Some(6 << 30),
+        Some(512 << 20),
+        Some(128),
+        None,
+    );
+    assert_eq!(f2_nonzero.shutdown_verified_zero, Some(false));
+
+    let f3_unavail = ExactRequestedAllocationsFamily::unavailable("reference lacks hooks");
+    assert_eq!(f3_unavail.status, EvidenceStatus::Unavailable);
+    assert_eq!(f3_unavail.successful_calls, None);
+    assert_eq!(f3_unavail.requested_bytes, None);
+    assert_eq!(f3_unavail.live_balance_bytes, None);
+    assert_eq!(f3_unavail.peak_live_bytes, None);
+
+    let f3_overflow = ExactRequestedAllocationsFamily::from_snapshot(
+        "CountingMiMalloc",
+        Some(100),
+        Some(2048),
+        Some(512),
+        Some(1024),
+        false,
+        true,
+    );
+    assert_eq!(f3_overflow.status, EvidenceStatus::Partial);
+
+    let f4 = SampledHeapFamily::captured(
+        "wyrd-benchmark heap sampler",
+        Some("profiles/queries-heap.pb".to_owned()),
+        "Top frame: decode_dictionary (attribution only)",
+        Some(42),
+        vec!["decode_dictionary".to_owned()],
+    );
+    assert_eq!(f4.usage, "attribution_only");
+
+    let diag = WorkDiagnosticsReport {
+        schema_version: 2,
+        repetitions: Vec::new(),
+        unmatched_profile_records: 0,
+        source_provenance: Some("server.log".to_owned()),
+        execution_provenance: None,
+    };
+    let wm = build_work_and_memory_report(
+        &[],
+        &diag,
+        FourMemoryFamiliesReport {
+            process_residency_and_arenas: f1_partial,
+            governed_resources: f2,
+            exact_requested_allocations: f3_unavail,
+            sampled_heap: f4,
+        },
+        ReportProvenance {
+            candidate_source: "server.log".to_owned(),
+            work_schema_version: 2,
+            commit: None,
+            dirty: None,
+            capture_mode: "diagnostics".to_owned(),
+            control_source: None,
+        },
+        None,
+    );
+
+    let md = render_work_and_memory_markdown(&wm);
+    assert_contains_rows(
+        &md,
+        &[
+            "### Memory Measurement Families",
+            "| Process residency & allocator arenas | `partial` |",
+            "cumulative committed: unavailable",
+            "| Governed resources | `complete` |",
+            "shutdown settlement: 0 B (verified zero)",
+            "| Exact requested allocations | `unavailable` |",
+            "reference lacks hooks",
+            "| Sampled heap | `complete` |",
+            "Attribution only",
+        ],
+    );
+    assert!(
+        !md.contains("cumulative committed: 5.00 GiB"),
+        "current committed snapshot must never render as cumulative committed:\n{md}"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_work_and_memory_json(dir.path(), &wm).expect("write report");
+    let parsed: ClickBenchWorkAndMemoryReport =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read report"))
+            .expect("parse report");
+    assert_eq!(parsed, wm);
+    let raw_val = serde_json::to_value(&wm).expect("serialize value");
+    assert!(
+        raw_val["memory_families"].get("total_bytes").is_none(),
+        "four independent memory families must never expose a summed total"
+    );
+}
+
+/// Verifies schema v2 `profile_v2` JSON parsing (all 11 observation families,
+/// cache owners, `evidence_completeness: "inapplicable"`, missing vs zero,
+/// max-folding for `max_chain`/`active_workers`/`peak_retained_bytes`), and
+/// `load_work_diagnostics_json` accepting v1 & v2 while rejecting unknown
+/// versions.
+///
+/// # Panics
+///
+/// Panics when v2 parsing, merging, or schema validation behaves incorrectly.
+#[test]
+fn parses_v2_counter_families_and_preserves_missing_vs_zero() {
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkCounts, load_work_diagnostics_json, parse_settled_profile_line,
+    };
+
+    let trace_a = "12121212121212121212121212121212";
+    let trace_b = "34343434343434343434343434343434";
+    let line_v2 = format!(
+        r#"{{"target":"bifrost_oracle::oracle::profile","fields":{{"message":"Oracle query work diagnostics","trace_id":"{trace_a}","evidence_completeness":"partial","profile_v2":{{"sources":{{"acquisitions":4,"rebinds":0}},"decode":{{"decoded_values":1024,"fallback_rows":0}},"dictionary":{{"code_lookups":256}},"payload":{{"gathered_rows":10}},"spill":{{"events":0}},"recovery":{{"execution_retries":1}},"hashing":{{"lookups":500,"max_chain":3}},"arrow":{{"cast_batches":2}},"metadata":{{"answered_granules":8}},"conditions":{{"known_all":3}},"execution":{{"physical_input_rows":10000,"active_workers":4}},"caches":{{"range":{{"hits":12,"misses":2,"peak_retained_bytes":4096}}}}}}}}}}"#
+    );
+    let line_v2_merge = format!(
+        r#"{{"target":"bifrost_oracle::oracle::profile","fields":{{"message":"Oracle query profile","trace_id":"{trace_a}","profile_v2":{{"hashing":{{"max_chain":9}},"execution":{{"active_workers":8}},"caches":{{"range":{{"peak_retained_bytes":8192}}}}}}}}}}"#
+    );
+    let line_inapp = format!(
+        r#"{{"target":"bifrost_oracle::oracle::profile","fields":{{"message":"Oracle query work diagnostics","trace_id":"{trace_b}","evidence_completeness":"inapplicable"}}}}"#
+    );
+
+    assert!(parse_settled_profile_line(&line_v2).is_some());
+    assert!(parse_settled_profile_line(&line_inapp).is_some());
+
+    let report = collect_report(
+        &[(0, 0, trace_a), (1, 0, trace_b)],
+        &[line_v2, line_v2_merge, line_inapp],
+    );
+    let rep_a = &report.repetitions[0];
+    assert_eq!(rep_a.status, EvidenceStatus::Partial);
+    let v2 = rep_a.counts.v2.as_ref().expect("v2 parsed");
+    assert_eq!(v2.sources.as_ref().and_then(|s| s.acquisitions), Some(4));
+    assert_eq!(v2.sources.as_ref().and_then(|s| s.rebinds), Some(0));
+    assert_eq!(
+        v2.sources.as_ref().and_then(|s| s.stream_builds),
+        None,
+        "omitted v2 counter must remain None (never 0)"
+    );
+    assert_eq!(v2.decode.as_ref().and_then(|d| d.fallback_rows), Some(0));
+    assert_eq!(v2.hashing.as_ref().and_then(|h| h.max_chain), Some(9));
+    assert_eq!(
+        v2.execution.as_ref().and_then(|e| e.active_workers),
+        Some(8)
+    );
+    assert_eq!(
+        v2.caches.get("range").and_then(|c| c.peak_retained_bytes),
+        Some(8192)
+    );
+    assert_eq!(
+        report.repetitions[1].status,
+        EvidenceStatus::Unavailable,
+        "inapplicable without counters must not become complete"
+    );
+
+    // Omitted v1 fields deserialize cleanly as None via #[serde(default)].
+    let minimal_counts: WorkCounts =
+        serde_json::from_str(r#"{"prepared_tiles_consumed":0}"#).expect("minimal counts parse");
+    assert_eq!(minimal_counts.prepared_tiles_consumed, Some(0));
+    assert_eq!(minimal_counts.scans_built, None);
+
+    // load_work_diagnostics_json accepts v1 & v2, rejects v99.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let v2_path = dir.path().join("v2.json");
+    let v2_json = serde_json::json!({
+        "schema_version": 2,
+        "unmatched_profile_records": 0,
+        "repetitions": [{
+            "query_id": 0,
+            "run_idx": 0,
+            "status": "inapplicable",
+            "counts": { "scans_built": 0 }
+        }]
+    });
+    std::fs::write(&v2_path, serde_json::to_string(&v2_json).expect("json")).expect("write");
+    let loaded = load_work_diagnostics_json(&v2_path).expect("v2 artifact loads");
+    assert_eq!(loaded.schema_version, 2);
+    assert_eq!(loaded.repetitions[0].status, EvidenceStatus::NotApplicable);
+    assert_eq!(loaded.repetitions[0].counts.scans_built, Some(0));
+    assert_eq!(loaded.repetitions[0].counts.files_opened, None);
+
+    let bad_path = dir.path().join("bad.json");
+    std::fs::write(
+        &bad_path,
+        r#"{"schema_version":99,"repetitions":[],"unmatched_profile_records":0}"#,
+    )
+    .expect("write");
+    assert!(load_work_diagnostics_json(&bad_path).is_err());
+}
+
+/// Verifies exact cold/warm work deltas against a matched diagnostic control
+/// artifact (including negative/zero/positive deltas, `0` denominator handling,
+/// missing-vs-zero separation, v2 dotted counters, and `--control-diagnostics`
+/// CLI parsing).
+///
+/// # Panics
+///
+/// Panics if any delta, ratio, missing marker, or CLI parse check fails.
+#[test]
+fn computes_work_deltas_and_parses_control_flag() {
+    use super::work_diagnostics::{
+        DecodeWorkCounts, EvidenceStatus, RepetitionWorkEvidence, WorkCountsV2,
+        WorkDiagnosticsReport,
+    };
+    use super::work_reports::{
+        CounterDelta, WorkPhase, compute_work_deltas, render_work_and_memory_markdown,
+    };
+    use super::work_reports::{
+        FourMemoryFamiliesReport, ReportProvenance, build_work_and_memory_report,
+    };
+
+    assert_eq!(
+        CounterDelta::between(Some(0), Some(5)),
+        CounterDelta {
+            control: Some(0),
+            candidate: Some(5),
+            delta: Some(5),
+            ratio: None,
+        }
+    );
+    assert_eq!(
+        CounterDelta::between(None, Some(0)).delta,
+        None,
+        "missing control must never coerce to 0"
+    );
+    assert_eq!(CounterDelta::between(Some(10), Some(7)).delta, Some(-3));
+
+    let mut ctrl_counts = phase3_counts([10, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    ctrl_counts.bytes_read = Some(1000);
+    ctrl_counts.scans_built = None;
+    ctrl_counts.v2 = Some(WorkCountsV2 {
+        decode: Some(DecodeWorkCounts {
+            decoded_values: Some(500),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut cand_counts = phase3_counts([6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    cand_counts.bytes_read = Some(1400);
+    cand_counts.scans_built = Some(3);
+    cand_counts.v2 = Some(WorkCountsV2 {
+        decode: Some(DecodeWorkCounts {
+            decoded_values: Some(300),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    let matching_prov = |commit: &str| {
+        Some(super::work_diagnostics::ExecutionProvenance {
+            workload: "clickbench".to_owned(),
+            files: 1,
+            queries: Some(vec![0]),
+            runs: 2,
+            tuned: false,
+            capture_mode: "diagnostics".to_owned(),
+            dataset_rows: Some(1_000),
+            commit: Some(commit.to_owned()),
+            dirty: Some(false),
+        })
+    };
+    let control = WorkDiagnosticsReport {
+        schema_version: 2,
+        unmatched_profile_records: 0,
+        source_provenance: Some("control.json".to_owned()),
+        execution_provenance: matching_prov("ctrl-sha"),
+        repetitions: vec![
+            RepetitionWorkEvidence {
+                query_id: 0,
+                run_idx: 0,
+                trace_id: None,
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: ctrl_counts.clone(),
+                reason: None,
+                source_provenance: None,
+            },
+            RepetitionWorkEvidence {
+                query_id: 0,
+                run_idx: 1,
+                trace_id: None,
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: ctrl_counts,
+                reason: None,
+                source_provenance: None,
+            },
+        ],
+    };
+    let candidate = WorkDiagnosticsReport {
+        schema_version: 2,
+        unmatched_profile_records: 0,
+        source_provenance: Some("candidate.json".to_owned()),
+        execution_provenance: matching_prov("cand-sha"),
+        repetitions: vec![
+            RepetitionWorkEvidence {
+                query_id: 0,
+                run_idx: 0,
+                trace_id: None,
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: cand_counts.clone(),
+                reason: None,
+                source_provenance: None,
+            },
+            RepetitionWorkEvidence {
+                query_id: 0,
+                run_idx: 1,
+                trace_id: None,
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: cand_counts,
+                reason: None,
+                source_provenance: None,
+            },
+        ],
+    };
+    let timings = [query_timing(0, "SELECT 0", vec![Some(0.020), Some(0.005)])];
+    let deltas = compute_work_deltas(
+        &candidate,
+        &control,
+        &timings,
+        Some(&timings),
+        "candidate.json",
+        "control.json",
+    );
+    assert_eq!(deltas.deltas.len(), 2);
+    let cold_d = &deltas.deltas[0];
+    assert_eq!(cold_d.phase, WorkPhase::Cold);
+    assert_eq!(cold_d.counters["prepared_tiles_consumed"].delta, Some(-4));
+    assert_eq!(cold_d.counters["generic_decode_spans"].delta, Some(0));
+    assert_eq!(cold_d.counters["bytes_read"].delta, Some(400));
+    assert_eq!(cold_d.counters["scans_built"].delta, None);
+    assert_eq!(cold_d.counters["decode.decoded_values"].delta, Some(-200));
+
+    let wm = build_work_and_memory_report(
+        &timings,
+        &candidate,
+        FourMemoryFamiliesReport::from_work_diagnostics(&candidate),
+        ReportProvenance {
+            candidate_source: "candidate.json".to_owned(),
+            work_schema_version: 2,
+            commit: None,
+            dirty: None,
+            capture_mode: "diagnostics".to_owned(),
+            control_source: Some("control.json".to_owned()),
+        },
+        Some((&control, "control.json")),
+    );
+    let md = render_work_and_memory_markdown(&wm);
+    assert_contains_rows(
+        &md,
+        &[
+            "### Work Deltas (vs Matched Control)",
+            "| Q00 | `cold` | `complete` | -4 | 0 | - | 0 | 0 | +400 | 0 |",
+            "| Q00 | `warm_best_hot` | `complete` | -4 | 0 | - | 0 | 0 | +400 | 0 |",
+            "### Evidence Completeness & Source Provenance",
+        ],
+    );
+
+    let args = vec![
+        "--diagnostics".to_owned(),
+        "--control-diagnostics".to_owned(),
+        "/tmp/control.json".to_owned(),
+    ];
+    let runner = ClickBenchRunner::parse_args(&args, std::path::Path::new("."))
+        .expect("--control-diagnostics parses");
+    assert_eq!(
+        runner.config.control_diagnostics,
+        Some(PathBuf::from("/tmp/control.json"))
+    );
+    assert!(
+        ClickBenchRunner::parse_args(
+            &["--control-diagnostics".to_owned()],
+            std::path::Path::new(".")
+        )
+        .is_err()
+    );
+}
+
+/// Verifies real runtime memory evidence populates all four independent memory
+/// families from `BenchmarkSnapshot`, `AllocationWindowSnapshot`,
+/// `ProfileNote`, and explicit `server.log` shutdown settlement lines without
+/// fabricating `0 B` or substituting current committed for cumulative.
+///
+/// # Panics
+///
+/// Panics if any family drops real runtime evidence, marks unverified shutdown
+/// as zero, or reports invalid allocation windows as complete.
+#[test]
+fn runtime_evidence_populates_four_memory_families_and_verifies_shutdown_zero() {
+    use std::collections::BTreeMap;
+    use wyrd_benchmark::allocation::{AllocationAttribution, AllocationWindowSnapshot};
+    use wyrd_benchmark::{BenchmarkSnapshot, MetricSnapshot, MetricValue};
+    use wyrd_capacity::profile::ProfileNote;
+
+    use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsReport};
+    use super::work_reports::{
+        FourMemoryFamiliesReport, RuntimeMemoryCapture, parse_shutdown_settlement_log,
+    };
+
+    let gauge = |kind: &str, value: f64, peak: f64| MetricSnapshot {
+        name: "bifrost_oracle_local_bytes".to_owned(),
+        labels: BTreeMap::from([("kind".to_owned(), kind.to_owned())]),
+        rejected: 0,
+        value: MetricValue::Gauge { value, peak },
+    };
+    let snapshot = BenchmarkSnapshot {
+        process: "proc-1".to_owned(),
+        pid: 42,
+        taken_ns: 1_000,
+        method: wyrd_benchmark::Method::current(),
+        series: Vec::new(),
+        scans: Vec::new(),
+        metrics: vec![
+            gauge("allocator_committed", 256.0, 512.0),
+            gauge("root_reserved", 128.0, 1024.0),
+            gauge("query_used", 64.0, 512.0),
+            gauge("parked", 16.0, 64.0),
+            gauge("cached", 32.0, 128.0),
+            gauge("pinned", 8.0, 16.0),
+        ],
+        dropped: 0,
+        invalid_labels: 0,
+    };
+    let win = AllocationWindowSnapshot {
+        epoch: 1,
+        attribution: AllocationAttribution::ProcessWide,
+        alloc_calls: 10,
+        alloc_zeroed_calls: 2,
+        realloc_calls: 3,
+        dealloc_calls: 12,
+        failed_alloc_calls: 0,
+        failed_realloc_calls: 0,
+        requested_bytes: 4096,
+        freed_bytes: 3072,
+        live_added_bytes: 4096,
+        live_removed_bytes: 3072,
+        start_live_bytes: 100,
+        end_live_bytes: 1124,
+        peak_live_bytes: 2048,
+        underflow_calls: 0,
+        underflow_bytes: 0,
+        overflow: false,
+        live_bytes_valid: true,
+        valid: true,
+    };
+    let capture = RuntimeMemoryCapture {
+        snapshot: Some(snapshot),
+        allocation_window: Some(Ok(win)),
+        heap_enabled: true,
+        profile_note: Some(ProfileNote {
+            captures: vec!["profiles/heap-server-queries.pb.gz".to_owned()],
+            ..ProfileNote::default()
+        }),
+    };
+    let diag = WorkDiagnosticsReport {
+        schema_version: 2,
+        repetitions: Vec::new(),
+        unmatched_profile_records: 0,
+        source_provenance: None,
+        execution_provenance: None,
+    };
+    let clean_log = r#"{"fields":{"message":"Oracle shutdown settlement released every byte","remaining_bytes":0,"allocator_committed_bytes":256,"root_reserved_bytes":0}}"#;
+    let mem = FourMemoryFamiliesReport::from_runtime_evidence(
+        &diag,
+        &[],
+        Some(&capture),
+        Some(clean_log),
+    );
+    assert_eq!(
+        mem.process_residency_and_arenas.current_committed_bytes,
+        Some(256)
+    );
+    assert_eq!(
+        mem.process_residency_and_arenas.peak_committed_bytes,
+        Some(512)
+    );
+    assert_eq!(
+        mem.process_residency_and_arenas.cumulative_committed_bytes,
+        None
+    );
+    assert_eq!(mem.governed_resources.status, EvidenceStatus::Complete);
+    assert_eq!(mem.governed_resources.reservation_peak_bytes, Some(1024));
+    assert_eq!(mem.governed_resources.retained_balance_bytes, Some(120));
+    assert_eq!(mem.governed_resources.shutdown_settled_bytes, Some(0));
+    assert_eq!(mem.governed_resources.shutdown_verified_zero, Some(true));
+    assert_eq!(
+        mem.exact_requested_allocations.status,
+        EvidenceStatus::Complete
+    );
+    assert_eq!(mem.exact_requested_allocations.successful_calls, Some(15));
+    assert_eq!(mem.exact_requested_allocations.requested_bytes, Some(4096));
+    assert_eq!(mem.sampled_heap.status, EvidenceStatus::Complete);
+    assert_eq!(
+        mem.sampled_heap.profile_artifact.as_deref(),
+        Some("profiles/heap-server-queries.pb.gz")
+    );
+
+    // Absent warning must never fabricate 0 B settlement.
+    let unverified =
+        FourMemoryFamiliesReport::from_runtime_evidence(&diag, &[], None, Some("INFO ok"));
+    assert_eq!(unverified.governed_resources.shutdown_settled_bytes, None);
+    assert_eq!(unverified.governed_resources.shutdown_verified_zero, None);
+
+    // Underflowed allocation window stays Partial, never Complete.
+    let mut bad_win = win;
+    bad_win.underflow_calls = 1;
+    let bad_cap = RuntimeMemoryCapture {
+        allocation_window: Some(Ok(bad_win)),
+        ..RuntimeMemoryCapture::default()
+    };
+    let bad_mem = FourMemoryFamiliesReport::from_runtime_evidence(&diag, &[], Some(&bad_cap), None);
+    assert_eq!(
+        bad_mem.exact_requested_allocations.status,
+        EvidenceStatus::Partial
+    );
+
+    // Non-zero residual log parses exact byte total and reports verified_zero = false.
+    let residual_log = "WARN Oracle shutdown settlement retained bytes after=Ok(OracleSettlementSample { root_reserved_bytes: 100, cached_bytes: 20, pinned_bytes: 5, allocator_committed_bytes: 3 })";
+    let obs = parse_shutdown_settlement_log(residual_log).expect("residual parsed");
+    assert_eq!(obs.settled_bytes, Some(128));
+    let fatal_log = "ERROR Oracle shutdown retained admission, resource, or peer state active_queries=0 queued_queries=0 reserved_memory_bytes=77 peer_running=0";
+    assert_eq!(
+        parse_shutdown_settlement_log(fatal_log).and_then(|o| o.settled_bytes),
+        Some(77)
+    );
+}
+
+/// Verifies `compute_work_deltas` fails closed on missing or mismatched
+/// execution provenance and never selects a warm comparison when all warm
+/// timings failed on either side.
+///
+/// # Panics
+///
+/// Panics if incompatible runs emit deltas or failed warm timings produce a
+/// warm delta row.
+#[test]
+fn control_deltas_enforce_provenance_and_reject_all_failed_warm() {
+    use super::work_diagnostics::{
+        EvidenceStatus, ExecutionProvenance, RepetitionWorkEvidence, WorkCounts,
+        WorkDiagnosticsReport,
+    };
+    use super::work_reports::{ControlCompatibility, WorkPhase, compute_work_deltas};
+
+    let make_prov = |files: usize, tuned: bool| ExecutionProvenance {
+        workload: "clickbench".to_owned(),
+        files,
+        queries: Some(vec![0]),
+        runs: 3,
+        tuned,
+        capture_mode: "diagnostics".to_owned(),
+        dataset_rows: Some(1_000),
+        commit: None,
+        dirty: None,
+    };
+    let make_report = |prov: Option<ExecutionProvenance>| WorkDiagnosticsReport {
+        schema_version: 2,
+        unmatched_profile_records: 0,
+        source_provenance: None,
+        execution_provenance: prov,
+        repetitions: vec![
+            RepetitionWorkEvidence {
+                query_id: 0,
+                run_idx: 0,
+                trace_id: None,
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: WorkCounts {
+                    scans_built: Some(2),
+                    ..Default::default()
+                },
+                reason: None,
+                source_provenance: None,
+            },
+            RepetitionWorkEvidence {
+                query_id: 0,
+                run_idx: 1,
+                trace_id: None,
+                status: EvidenceStatus::Complete,
+                terminal_outcome: None,
+                counts: WorkCounts {
+                    scans_built: Some(1),
+                    ..Default::default()
+                },
+                reason: None,
+                source_provenance: None,
+            },
+        ],
+    };
+
+    let ok_timings = [query_timing(
+        0,
+        "SELECT 0",
+        vec![Some(0.1), Some(0.05), Some(0.04)],
+    )];
+    let unverified = compute_work_deltas(
+        &make_report(Some(make_prov(1, false))),
+        &make_report(None),
+        &ok_timings,
+        Some(&ok_timings),
+        "cand",
+        "ctrl",
+    );
+    assert!(matches!(
+        unverified.compatibility,
+        ControlCompatibility::Unverified { .. }
+    ));
+    assert!(unverified.deltas.is_empty());
+
+    let incompatible = compute_work_deltas(
+        &make_report(Some(make_prov(1, true))),
+        &make_report(Some(make_prov(2, false))),
+        &ok_timings,
+        Some(&ok_timings),
+        "cand",
+        "ctrl",
+    );
+    assert!(matches!(
+        incompatible.compatibility,
+        ControlCompatibility::Incompatible { .. }
+    ));
+    assert!(incompatible.deltas.is_empty());
+
+    // All candidate warm timings failed -> only Cold delta emitted, never WarmBestHot.
+    let failed_warm = [query_timing(0, "SELECT 0", vec![Some(0.1), None, None])];
+    let cand_failed = compute_work_deltas(
+        &make_report(Some(make_prov(1, false))),
+        &make_report(Some(make_prov(1, false))),
+        &failed_warm,
+        Some(&ok_timings),
+        "cand",
+        "ctrl",
+    );
+    assert_eq!(cand_failed.compatibility, ControlCompatibility::Compatible);
+    assert_eq!(cand_failed.deltas.len(), 1);
+    assert_eq!(cand_failed.deltas[0].phase, WorkPhase::Cold);
+
+    // All control warm timings failed -> only Cold delta emitted, never WarmBestHot.
+    let ctrl_failed = compute_work_deltas(
+        &make_report(Some(make_prov(1, false))),
+        &make_report(Some(make_prov(1, false))),
+        &ok_timings,
+        Some(&failed_warm),
+        "cand",
+        "ctrl",
+    );
+    assert_eq!(ctrl_failed.deltas.len(), 1);
+    assert_eq!(ctrl_failed.deltas[0].phase, WorkPhase::Cold);
+}
+
+/// Verifies `terminal_outcome` is preserved through JSON, plain-text fmt,
+/// `profile_v2`, `Unavailable` records, and monotonic multi-record merges.
+///
+/// # Panics
+///
+/// Panics if any parser or merge path drops or downgrades `terminal_outcome`.
+#[test]
+fn terminal_outcome_preserved_across_json_text_unavailable_and_merge() {
+    use super::work_diagnostics::{EvidenceStatus, TerminalOutcome, parse_settled_profile_line};
+
+    let t_json = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let t_text = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let t_merge = "cccccccccccccccccccccccccccccccc";
+    let line_json_unavail = format!(
+        r#"{{"target":"bifrost_oracle::oracle::profile","fields":{{"message":"Oracle query work diagnostics","trace_id":"{t_json}","evidence_status":"unavailable","terminal_outcome":"Failed","profile_v2":{{"terminal_outcome":"failed"}}}}}}"#
+    );
+    let line_text = format!(
+        r#"INFO bifrost_oracle::oracle::profile: message="Oracle query work diagnostics" trace_id={t_text} evidence_status=partial terminal_outcome=Cancelled scans_built=1"#
+    );
+    let line_merge_ok = format!(
+        r#"{{"target":"bifrost_oracle::oracle::profile","fields":{{"message":"Oracle query work diagnostics","trace_id":"{t_merge}","evidence_status":"partial","terminal_outcome":"Succeeded","scans_built":1}}}}"#
+    );
+    let line_merge_fail = format!(
+        r#"{{"target":"bifrost_oracle::oracle::profile","fields":{{"message":"Oracle query profile","trace_id":"{t_merge}","terminal_outcome":"Failed"}}}}"#
+    );
+
+    assert_eq!(
+        parse_settled_profile_line(&line_json_unavail).and_then(|r| r.terminal_outcome),
+        Some(TerminalOutcome::Failed)
+    );
+    let report = collect_report(
+        &[(0, 0, t_json), (1, 0, t_text), (2, 0, t_merge)],
+        &[line_json_unavail, line_text, line_merge_ok, line_merge_fail],
+    );
+    assert_eq!(report.repetitions[0].status, EvidenceStatus::Unavailable);
+    assert_eq!(
+        report.repetitions[0].terminal_outcome,
+        Some(TerminalOutcome::Failed)
+    );
+    assert_eq!(
+        report.repetitions[1].terminal_outcome,
+        Some(TerminalOutcome::Cancelled)
+    );
+    assert_eq!(
+        report.repetitions[2].terminal_outcome,
+        Some(TerminalOutcome::Failed)
+    );
 }

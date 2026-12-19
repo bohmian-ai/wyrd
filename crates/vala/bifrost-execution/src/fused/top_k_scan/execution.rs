@@ -1,3 +1,15 @@
+/// Optional v2 diagnostic counters allocated only when work diagnostics are enabled.
+struct TopKV2Metrics {
+    /// Gathered payload rows (`wp_payload_gathered_rows`).
+    payload_gathered_rows: Count,
+    /// Selected rows (`wp_exec_selected_rows`).
+    selected_rows: Count,
+    /// Metadata-answered granules (`wp_metadata_answered_granules`).
+    answered_granules: Count,
+    /// Emitted rows (`wp_exec_emitted_rows`).
+    emitted_rows: Count,
+}
+
 /// Execution-scoped metric handles allocated at the start of [`VortexTopKScanExec::run_top_k`].
 struct TopKRunMetrics {
     /// Optional diagnostic counter for Phase 2 gathered payload rows.
@@ -14,6 +26,8 @@ struct TopKRunMetrics {
     input_rows: Count,
     /// Substrate counters shared across Phase 1 and Phase 2 workers.
     substrate: TopKSubstrateMetrics,
+    /// Optional v2 diagnostic counters (`None` when disabled).
+    v2: Option<TopKV2Metrics>,
 }
 
 impl TopKRunMetrics {
@@ -46,7 +60,34 @@ impl TopKRunMetrics {
                 .then(|| MetricBuilder::new(metrics).counter("prepared_tiles_consumed", 0)),
             input_rows: MetricBuilder::new(metrics).counter("input_rows", 0),
             substrate,
+            v2: diag_enabled.then(|| TopKV2Metrics {
+                payload_gathered_rows: MetricBuilder::new(metrics)
+                    .counter(crate::diagnostics::v2_metrics::PAYLOAD_GATHERED_ROWS, 0),
+                selected_rows: MetricBuilder::new(metrics)
+                    .counter(crate::diagnostics::v2_metrics::EXEC_SELECTED_ROWS, 0),
+                answered_granules: MetricBuilder::new(metrics)
+                    .counter(crate::diagnostics::v2_metrics::METADATA_ANSWERED_GRANULES, 0),
+                emitted_rows: MetricBuilder::new(metrics)
+                    .counter(crate::diagnostics::v2_metrics::EXEC_EMITTED_ROWS, 0),
+            }),
         }
+    }
+
+    /// Records settled v2 work-diagnostic counters when enabled.
+    fn record_v2_settled(&self, emitted_rows: usize) {
+        let Some(v2) = &self.v2 else {
+            return;
+        };
+        if let Some(counter) = &self.payload_rows {
+            v2.payload_gathered_rows.add(counter.value());
+        }
+        if let Some(counter) = &self.phase2_selected_rows {
+            v2.selected_rows.add(counter.value());
+        }
+        if let Some(counter) = &self.granules_pruned {
+            v2.answered_granules.add(counter.value());
+        }
+        v2.emitted_rows.add(emitted_rows);
     }
 }
 
@@ -1963,5 +2004,7 @@ async fn execute_phase2_payload_gather(
     if let Some(counter) = &run_metrics.payload_rows {
         counter.add(accum.total_payload_rows_gathered);
     }
-    accum.finish(spec)
+    let result = accum.finish(spec)?;
+    run_metrics.record_v2_settled(result.total_rows());
+    Ok(result)
 }

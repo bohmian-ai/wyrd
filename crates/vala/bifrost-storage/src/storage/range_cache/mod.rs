@@ -22,6 +22,7 @@ use lru::LruCache;
 use object_store::path::Path;
 use vortex::buffer::ByteBuffer;
 
+use crate::profile_v2::{CacheOwnerCounterSnapshot, CacheOwnerCounters};
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 pub use decoded_onpair::{DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES};
 pub use decoded_view::CachedDecodedVarBinView;
@@ -112,6 +113,8 @@ pub struct RangeCache {
     /// Set once by [`Self::retire`]; a retired cache admits no entry, so a
     /// scan still running after its Oracle retired cannot refill it.
     retired: AtomicBool,
+    /// Opt-in v2 cache-owner telemetry counters (no-op when disabled).
+    profile: CacheOwnerCounters,
     /// Test-only counter tracking how many times [`Self::insert_aligned_copy`]
     /// allocated and copied a segment buffer.
     #[cfg(any(test, feature = "test-support"))]
@@ -233,6 +236,7 @@ impl RangeCache {
             resources,
             cache_id: NEXT_RANGE_CACHE_ID.fetch_add(1, AtomicOrdering::Relaxed),
             retired: AtomicBool::new(false),
+            profile: CacheOwnerCounters::new(),
             #[cfg(any(test, feature = "test-support"))]
             aligned_copy_count: AtomicUsize::new(0),
         }
@@ -242,6 +246,14 @@ impl RangeCache {
     #[must_use]
     pub const fn limit_bytes(&self) -> u64 {
         self.limit
+    }
+
+    /// Captures a cumulative v2 profile snapshot for [`CacheOwner::Range`].
+    #[must_use]
+    pub fn profile_snapshot(&self) -> CacheOwnerCounterSnapshot {
+        let retained =
+            u64::try_from(self.total_bytes.load(AtomicOrdering::Relaxed)).unwrap_or(u64::MAX);
+        self.profile.snapshot(retained)
     }
 
     /// Drops every cached range/segment entry synchronously, returning each
@@ -325,6 +337,7 @@ impl RangeCache {
                 guard.used_bytes = guard.used_bytes.saturating_sub(previous.charged_bytes);
                 self.total_bytes
                     .fetch_sub(previous.charged_bytes, AtomicOrdering::AcqRel);
+                self.profile.record_rebuild();
             }
             while guard.used_bytes.saturating_add(charged_bytes) > self.shard_limit {
                 let Some((_, evicted)) = guard.lru.pop_lru() else {
@@ -333,11 +346,17 @@ impl RangeCache {
                 guard.used_bytes = guard.used_bytes.saturating_sub(evicted.charged_bytes);
                 self.total_bytes
                     .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+                self.profile.record_eviction(1);
             }
             guard.lru.put(key, entry);
             guard.used_bytes = guard.used_bytes.saturating_add(charged_bytes);
-            self.total_bytes
-                .fetch_add(charged_bytes, AtomicOrdering::AcqRel);
+            let total = self
+                .total_bytes
+                .fetch_add(charged_bytes, AtomicOrdering::AcqRel)
+                .saturating_add(charged_bytes);
+            self.profile.record_admission();
+            self.profile
+                .observe_retained_bytes(u64::try_from(total).unwrap_or(u64::MAX));
         }
         if self.shard_mask != 0 && self.total_bytes.load(AtomicOrdering::Acquire) > limit {
             self.evict_other_shards_to_limit(idx, limit);
@@ -365,6 +384,7 @@ impl RangeCache {
                     guard.used_bytes = guard.used_bytes.saturating_sub(evicted.charged_bytes);
                     self.total_bytes
                         .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+                    self.profile.record_eviction(1);
                     evicted_any = true;
                 }
             }
@@ -737,6 +757,7 @@ impl RangeCache {
     ) {
         let charge = Self::retained_byte_buffer_charge(&mut_buf);
         let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
+            self.profile.record_refusal();
             metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
             return;
         };
@@ -904,8 +925,10 @@ impl RangeCache {
     fn lookup(&self, path: &Arc<str>, span: Span) -> Option<Entry> {
         let entry = self.get_entry(path, span);
         let counter = if entry.is_some() {
+            self.profile.record_hit();
             "bifrost_range_cache_hits_total"
         } else {
+            self.profile.record_miss();
             "bifrost_range_cache_misses_total"
         };
         metrics::counter!(counter).increment(1);
@@ -990,11 +1013,13 @@ impl RangeCache {
             return;
         }
         let Ok(reservation) = self.resources.try_reserve_metadata(padded) else {
+            self.profile.record_refusal();
             metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
             return;
         };
         let mut copy: Vec<u8> = Vec::new();
         if copy.try_reserve_exact(padded).is_err() {
+            self.profile.record_refusal();
             metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
             return;
         }

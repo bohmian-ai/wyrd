@@ -15,6 +15,7 @@ use super::dict_key::{
     BuiltVarBinFlatDict, FlatDictBuildErr, build_flat_dict_from_varbinview,
     extract_decoded_dict_key, extract_onpair_key, extract_stable_segment_dict_key,
 };
+use crate::profile_v2::{CacheOwnerCounterSnapshot, CacheOwnerCounters};
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::dictionary::onpair::CompressedOnPairDict;
 use crate::storage::file_cache::{
@@ -158,6 +159,10 @@ pub struct DecodedOnPairCache {
     decoded_misses: AtomicU64,
     /// Total LRU evictions across all shards.
     evictions: AtomicU64,
+    /// Opt-in v2 cache-owner telemetry for compressed `OnPair` dictionaries.
+    onpair_profile: CacheOwnerCounters,
+    /// Opt-in v2 cache-owner telemetry for canonical decoded `VarBinView` dictionaries.
+    view_profile: CacheOwnerCounters,
     /// Set once by [`Self::retire`]; a retired cache admits no entry or
     /// slice coordinate, so a scan still running after its Oracle retired
     /// cannot refill it.
@@ -193,6 +198,8 @@ impl DecodedOnPairCache {
             decoded_hits: AtomicU64::new(0),
             decoded_misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            onpair_profile: CacheOwnerCounters::new(),
+            view_profile: CacheOwnerCounters::new(),
             retired: AtomicBool::new(false),
         }
     }
@@ -245,6 +252,22 @@ impl DecodedOnPairCache {
     #[must_use]
     pub const fn limit_bytes(&self) -> usize {
         self.limit_bytes
+    }
+
+    /// Captures a cumulative v2 profile snapshot for [`CacheOwner::DecodedOnPair`].
+    #[must_use]
+    pub fn onpair_profile_snapshot(&self) -> CacheOwnerCounterSnapshot {
+        let retained =
+            u64::try_from(self.total_bytes.load(AtomicOrdering::Relaxed)).unwrap_or(u64::MAX);
+        self.onpair_profile.snapshot(retained)
+    }
+
+    /// Captures a cumulative v2 profile snapshot for [`CacheOwner::DecodedView`].
+    #[must_use]
+    pub fn view_profile_snapshot(&self) -> CacheOwnerCounterSnapshot {
+        let retained =
+            u64::try_from(self.total_bytes.load(AtomicOrdering::Relaxed)).unwrap_or(u64::MAX);
+        self.view_profile.snapshot(retained)
     }
 
     /// Returns the total retained bytes currently cached across all shards.
@@ -369,6 +392,10 @@ impl DecodedOnPairCache {
             self.total_bytes
                 .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
             self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+            match evicted.value {
+                CachedDictValue::Compressed(_) => self.onpair_profile.record_eviction(1),
+                CachedDictValue::Decoded(_) => self.view_profile.record_eviction(1),
+            }
             metrics::counter!("bifrost_decoded_dict_cache_evictions_total").increment(1);
             return true;
         }
@@ -393,6 +420,7 @@ impl DecodedOnPairCache {
         let structural_bytes = ENTRY_STRUCTURAL_BYTES;
         let charged_bytes = dict_bytes.saturating_add(structural_bytes);
         if self.shard_limit == 0 || dict_bytes == 0 || charged_bytes > self.shard_limit {
+            self.onpair_profile.record_refusal();
             return Arc::new(dict);
         }
         let idx = Self::shard_index(key);
@@ -409,6 +437,7 @@ impl DecodedOnPairCache {
                     Ok(res) => break res,
                     Err(_) => {
                         if !self.evict_one_in_shard(idx) {
+                            self.onpair_profile.record_refusal();
                             return Arc::new(dict);
                         }
                     }
@@ -464,8 +493,13 @@ impl DecodedOnPairCache {
             },
         );
         guard.bytes = guard.bytes.saturating_add(charged_bytes);
-        self.total_bytes
-            .fetch_add(charged_bytes, AtomicOrdering::AcqRel);
+        let total = self
+            .total_bytes
+            .fetch_add(charged_bytes, AtomicOrdering::AcqRel)
+            .saturating_add(charged_bytes);
+        self.onpair_profile.record_admission();
+        self.onpair_profile
+            .observe_retained_bytes(u64::try_from(total).unwrap_or(u64::MAX));
         arc
     }
 
@@ -487,6 +521,7 @@ impl DecodedOnPairCache {
         let structural_bytes = ENTRY_STRUCTURAL_BYTES;
         let charged_bytes = payload_bytes.saturating_add(structural_bytes);
         if self.shard_limit == 0 || payload_bytes == 0 || charged_bytes > self.shard_limit {
+            self.view_profile.record_refusal();
             return Arc::new(CachedDecodedVarBinView::with_reservation(
                 decoded,
                 payload_bytes,
@@ -508,6 +543,7 @@ impl DecodedOnPairCache {
                     Ok(res) => break res,
                     Err(_) => {
                         if !self.evict_one_in_shard(idx) {
+                            self.view_profile.record_refusal();
                             return Arc::new(CachedDecodedVarBinView::with_reservation(
                                 decoded,
                                 payload_bytes,
@@ -573,8 +609,13 @@ impl DecodedOnPairCache {
             },
         );
         guard.bytes = guard.bytes.saturating_add(charged_bytes);
-        self.total_bytes
-            .fetch_add(charged_bytes, AtomicOrdering::AcqRel);
+        let total = self
+            .total_bytes
+            .fetch_add(charged_bytes, AtomicOrdering::AcqRel)
+            .saturating_add(charged_bytes);
+        self.view_profile.record_admission();
+        self.view_profile
+            .observe_retained_bytes(u64::try_from(total).unwrap_or(u64::MAX));
         arc
     }
 
@@ -606,11 +647,13 @@ impl DecodedOnPairCache {
             && let Some(hit) = self.get_compressed(key)
         {
             self.compressed_hits.fetch_add(1, AtomicOrdering::Relaxed);
+            self.onpair_profile.record_hit();
             metrics::counter!("bifrost_decoded_dict_cache_hits_total", "repr" => "compressed")
                 .increment(1);
             return Ok(Some(hit));
         }
         self.compressed_misses.fetch_add(1, AtomicOrdering::Relaxed);
+        self.onpair_profile.record_miss();
         metrics::counter!("bifrost_decoded_dict_cache_misses_total", "repr" => "compressed")
             .increment(1);
         let Some(dict) = CompressedOnPairDict::try_new(source, ctx)? else {
@@ -657,6 +700,7 @@ impl DecodedOnPairCache {
         {
             if let Some(hit) = self.get_decoded(key) {
                 self.decoded_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                self.view_profile.record_hit();
                 metrics::counter!(
                     "bifrost_decoded_dict_cache_hits_total",
                     "repr" => "decoded"
@@ -665,6 +709,7 @@ impl DecodedOnPairCache {
                 return hit;
             }
             self.decoded_misses.fetch_add(1, AtomicOrdering::Relaxed);
+            self.view_profile.record_miss();
             metrics::counter!(
                 "bifrost_decoded_dict_cache_misses_total",
                 "repr" => "decoded"

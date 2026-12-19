@@ -43,6 +43,148 @@ static GLOBAL: CountingMiMalloc = CountingMiMalloc;
 /// than wrapping; the count can undercount by at most those bytes.
 struct CountingMiMalloc;
 
+/// Accounting callbacks executed by [`CountingMiMalloc`].
+///
+/// Keeping them in one constant struct lets unit tests exercise the exact
+/// allocation, resize, failure-rollback, and sampler ordering paths without
+/// forcing mimalloc to fail.
+struct AllocOps {
+    /// Tentatively charges `size` bytes to the Monty worker budget.
+    charge: fn(usize),
+    /// Refunds `size` bytes to the Monty worker budget.
+    refund: fn(usize),
+    /// Handles a null return from the underlying allocator.
+    refused: fn(usize),
+    /// Records a successful `alloc(size)` when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    exact_alloc: fn(usize),
+    /// Records a successful `alloc_zeroed(size)` when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    exact_alloc_zeroed: fn(usize),
+    /// Records a failed `alloc` or `alloc_zeroed` when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    exact_alloc_failed: fn(),
+    /// Records a successful `realloc(old_size, new_size)` when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    exact_realloc: fn(usize, usize),
+    /// Records a failed `realloc` when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    exact_realloc_failed: fn(),
+    /// Records a `dealloc(size)` when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    exact_dealloc: fn(usize),
+    /// Reports a live allocation to the heap sampler when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    heap_alloc: fn(*mut u8, usize),
+    /// Reports a freed allocation to the heap sampler when `bench` is enabled.
+    #[cfg(feature = "bench")]
+    heap_free: fn(*mut u8),
+}
+
+/// Production accounting callbacks for [`CountingMiMalloc`].
+const PROD_OPS: AllocOps = AllocOps {
+    charge: worker::charge,
+    refund: worker::refund,
+    refused: worker::refused,
+    #[cfg(feature = "bench")]
+    exact_alloc: wyrd_benchmark::allocation::allocated,
+    #[cfg(feature = "bench")]
+    exact_alloc_zeroed: wyrd_benchmark::allocation::allocated_zeroed,
+    #[cfg(feature = "bench")]
+    exact_alloc_failed: wyrd_benchmark::allocation::alloc_failed,
+    #[cfg(feature = "bench")]
+    exact_realloc: wyrd_benchmark::allocation::reallocated,
+    #[cfg(feature = "bench")]
+    exact_realloc_failed: wyrd_benchmark::allocation::realloc_failed,
+    #[cfg(feature = "bench")]
+    exact_dealloc: wyrd_benchmark::allocation::deallocated,
+    #[cfg(feature = "bench")]
+    heap_alloc: wyrd_benchmark::heap::allocated,
+    #[cfg(feature = "bench")]
+    heap_free: wyrd_benchmark::heap::freed,
+};
+
+/// Executes `allocate` with worker-budget charge/rollback and benchmark hooks.
+#[inline]
+fn run_alloc(
+    layout: Layout,
+    zeroed: bool,
+    ops: &AllocOps,
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> *mut u8 {
+    let size = layout.size();
+    (ops.charge)(size);
+    let ptr = allocate(layout);
+    if ptr.is_null() {
+        (ops.refund)(size);
+        (ops.refused)(size);
+        #[cfg(feature = "bench")]
+        (ops.exact_alloc_failed)();
+    } else {
+        #[cfg(feature = "bench")]
+        if zeroed {
+            (ops.exact_alloc_zeroed)(size);
+        } else {
+            (ops.exact_alloc)(size);
+        }
+        #[cfg(feature = "bench")]
+        (ops.heap_alloc)(ptr, size);
+    }
+    #[cfg(not(feature = "bench"))]
+    let _ = zeroed;
+    ptr
+}
+
+/// Executes `resize` while preserving old live accounting, sampler ownership,
+/// and worker budget on failure.
+#[inline]
+fn run_realloc(
+    ptr: *mut u8,
+    layout: Layout,
+    new_size: usize,
+    ops: &AllocOps,
+    resize: impl FnOnce(*mut u8, Layout, usize) -> *mut u8,
+) -> *mut u8 {
+    let old_size = layout.size();
+    let growth = new_size.checked_sub(old_size).filter(|&delta| delta > 0);
+    if let Some(delta) = growth {
+        (ops.charge)(delta);
+    }
+    let new_ptr = resize(ptr, layout, new_size);
+    if new_ptr.is_null() {
+        if let Some(delta) = growth {
+            (ops.refund)(delta);
+        }
+        (ops.refused)(new_size);
+        #[cfg(feature = "bench")]
+        (ops.exact_realloc_failed)();
+    } else {
+        if new_size < old_size {
+            (ops.refund)(old_size - new_size);
+        }
+        #[cfg(feature = "bench")]
+        {
+            (ops.exact_realloc)(old_size, new_size);
+            (ops.heap_free)(ptr);
+            (ops.heap_alloc)(new_ptr, new_size);
+        }
+    }
+    new_ptr
+}
+
+/// Runs worker-budget refund and benchmark hooks before freeing `ptr`.
+#[inline]
+fn run_dealloc(ptr: *mut u8, layout: Layout, ops: &AllocOps) {
+    (ops.refund)(layout.size());
+    #[cfg(feature = "bench")]
+    {
+        (ops.exact_dealloc)(layout.size());
+        (ops.heap_free)(ptr);
+    }
+    #[cfg(not(feature = "bench"))]
+    let _ = ptr;
+}
+
 // SAFETY: every method forwards its arguments unchanged to `MiMalloc` and
 // returns what `MiMalloc` returned (or diverges). No pointer is fabricated,
 // aliased or freed here, so this upholds exactly the invariants `MiMalloc`
@@ -54,57 +196,39 @@ struct CountingMiMalloc;
 unsafe impl GlobalAlloc for CountingMiMalloc {
     /// Charge `layout` to a worker's budget, then allocate it from mimalloc.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        worker::charge(layout.size());
         // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        let ptr = unsafe { MiMalloc.alloc(layout) };
-        if ptr.is_null() {
-            worker::refused(layout.size());
-        }
-        #[cfg(feature = "bench")]
-        wyrd_benchmark::heap::allocated(ptr, layout.size());
-        ptr
+        run_alloc(layout, false, &PROD_OPS, |layout| unsafe {
+            MiMalloc.alloc(layout)
+        })
     }
 
     /// Refund `layout` to a worker's budget, then free it through mimalloc.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        worker::refund(layout.size());
-        #[cfg(feature = "bench")]
-        wyrd_benchmark::heap::freed(ptr);
+        run_dealloc(ptr, layout, &PROD_OPS);
         // SAFETY: `ptr` came from our `alloc`/`realloc` with this same `layout`.
         unsafe { MiMalloc.dealloc(ptr, layout) };
     }
 
     /// Charge `layout`, then take mimalloc's pre-zeroed allocation.
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        worker::charge(layout.size());
         // SAFETY: `layout` comes from the caller and is forwarded unchanged.
-        let ptr = unsafe { MiMalloc.alloc_zeroed(layout) };
-        if ptr.is_null() {
-            worker::refused(layout.size());
-        }
-        #[cfg(feature = "bench")]
-        wyrd_benchmark::heap::allocated(ptr, layout.size());
-        ptr
+        run_alloc(layout, true, &PROD_OPS, |layout| unsafe {
+            MiMalloc.alloc_zeroed(layout)
+        })
     }
 
-    /// Charge or refund the size change, then let mimalloc resize in place
-    /// when it can.
+    /// Charge growth before resizing, refund shrink only after success, and
+    /// preserve old sampler/budget/live state if `MiMalloc.realloc` fails.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        match new_size.checked_sub(layout.size()) {
-            Some(growth) => worker::charge(growth),
-            None => worker::refund(layout.size() - new_size),
-        }
-        #[cfg(feature = "bench")]
-        wyrd_benchmark::heap::freed(ptr);
         // SAFETY: `ptr`/`layout` describe a live block from this allocator, and
         // `new_size` is the caller's — all forwarded unchanged.
-        let new_ptr = unsafe { MiMalloc.realloc(ptr, layout, new_size) };
-        if new_ptr.is_null() {
-            worker::refused(new_size);
-        }
-        #[cfg(feature = "bench")]
-        wyrd_benchmark::heap::allocated(new_ptr, new_size);
-        new_ptr
+        run_realloc(
+            ptr,
+            layout,
+            new_size,
+            &PROD_OPS,
+            |ptr, layout, size| unsafe { MiMalloc.realloc(ptr, layout, size) },
+        )
     }
 }
 
@@ -623,7 +747,91 @@ async fn operator_pool() -> Result<OperatorPool, BootExit> {
 
 #[cfg(test)]
 mod tests {
-    use super::committed_bytes;
+    use std::alloc::Layout;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{AllocOps, committed_bytes, run_alloc, run_dealloc, run_realloc};
+
+    static CHARGED: AtomicUsize = AtomicUsize::new(0);
+    static REFUNDED: AtomicUsize = AtomicUsize::new(0);
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static EXACT_ALLOC: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static EXACT_ZEROED: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static EXACT_ALLOC_FAILED: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static EXACT_REALLOC_NEW: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static EXACT_REALLOC_FAILED: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static EXACT_DEALLOC: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(feature = "bench")]
+    static HEAP_FREE: AtomicUsize = AtomicUsize::new(0);
+
+    const TEST_OPS: AllocOps = AllocOps {
+        charge: |size| {
+            CHARGED.fetch_add(size, Ordering::Relaxed);
+        },
+        refund: |size| {
+            REFUNDED.fetch_add(size, Ordering::Relaxed);
+        },
+        refused: |size| {
+            REFUSED.fetch_add(size, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        exact_alloc: |size| {
+            EXACT_ALLOC.fetch_add(size, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        exact_alloc_zeroed: |size| {
+            EXACT_ZEROED.fetch_add(size, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        exact_alloc_failed: || {
+            EXACT_ALLOC_FAILED.fetch_add(1, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        exact_realloc: |_old, new| {
+            EXACT_REALLOC_NEW.fetch_add(new, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        exact_realloc_failed: || {
+            EXACT_REALLOC_FAILED.fetch_add(1, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        exact_dealloc: |size| {
+            EXACT_DEALLOC.fetch_add(size, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        heap_alloc: |_ptr, size| {
+            HEAP_ALLOC.fetch_add(size, Ordering::Relaxed);
+        },
+        #[cfg(feature = "bench")]
+        heap_free: |_ptr| {
+            HEAP_FREE.fetch_add(1, Ordering::Relaxed);
+        },
+    };
+
+    fn reset_test_counters() {
+        CHARGED.store(0, Ordering::Relaxed);
+        REFUNDED.store(0, Ordering::Relaxed);
+        REFUSED.store(0, Ordering::Relaxed);
+        #[cfg(feature = "bench")]
+        {
+            EXACT_ALLOC.store(0, Ordering::Relaxed);
+            EXACT_ZEROED.store(0, Ordering::Relaxed);
+            EXACT_ALLOC_FAILED.store(0, Ordering::Relaxed);
+            EXACT_REALLOC_NEW.store(0, Ordering::Relaxed);
+            EXACT_REALLOC_FAILED.store(0, Ordering::Relaxed);
+            EXACT_DEALLOC.store(0, Ordering::Relaxed);
+            HEAP_ALLOC.store(0, Ordering::Relaxed);
+            HEAP_FREE.store(0, Ordering::Relaxed);
+        }
+    }
 
     /// The pressure sampler reads the allocator's live commitment, which
     /// always covers a touched block the process still holds.
@@ -640,5 +848,112 @@ mod tests {
             "a held, touched {BLOCK}-byte block is committed: {committed}"
         );
         drop(block);
+    }
+
+    /// Failed `alloc`, failed `alloc_zeroed`, and failed `realloc` (growth
+    /// and shrink) preserve the old live allocation, budget charge, and heap
+    /// sampler entry; successful `realloc` updates them only after resize.
+    ///
+    /// # Panics
+    /// Panics when any budget, exact-allocation, or sampler invariant drifts.
+    #[test]
+    fn counting_mimalloc_preserves_state_on_failures_and_updates_on_success() {
+        static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = TEST_LOCK.lock().expect("test lock");
+        let layout = Layout::from_size_align(128, 8).expect("layout");
+        let fake_old = std::ptr::dangling_mut::<u8>();
+        let fake_new = std::ptr::dangling_mut::<u8>().wrapping_add(8);
+
+        // Failed alloc rolls back budget charge and skips success hooks.
+        reset_test_counters();
+        assert!(run_alloc(layout, false, &TEST_OPS, |_| std::ptr::null_mut()).is_null());
+        assert_eq!(CHARGED.load(Ordering::Relaxed), 128);
+        assert_eq!(REFUNDED.load(Ordering::Relaxed), 128);
+        assert_eq!(REFUSED.load(Ordering::Relaxed), 128);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(EXACT_ALLOC.load(Ordering::Relaxed), 0);
+            assert_eq!(EXACT_ALLOC_FAILED.load(Ordering::Relaxed), 1);
+            assert_eq!(HEAP_ALLOC.load(Ordering::Relaxed), 0);
+        }
+
+        // Failed realloc growth rolls back tentative growth charge and never frees old sample.
+        reset_test_counters();
+        assert!(
+            run_realloc(fake_old, layout, 256, &TEST_OPS, |_, _, _| {
+                std::ptr::null_mut()
+            })
+            .is_null()
+        );
+        assert_eq!(CHARGED.load(Ordering::Relaxed), 128);
+        assert_eq!(REFUNDED.load(Ordering::Relaxed), 128);
+        assert_eq!(REFUSED.load(Ordering::Relaxed), 256);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(HEAP_FREE.load(Ordering::Relaxed), 0);
+            assert_eq!(HEAP_ALLOC.load(Ordering::Relaxed), 0);
+            assert_eq!(EXACT_REALLOC_NEW.load(Ordering::Relaxed), 0);
+            assert_eq!(EXACT_REALLOC_FAILED.load(Ordering::Relaxed), 1);
+        }
+
+        // Failed realloc shrink never refunds shrink or removes old sample.
+        reset_test_counters();
+        assert!(
+            run_realloc(fake_old, layout, 64, &TEST_OPS, |_, _, _| {
+                std::ptr::null_mut()
+            })
+            .is_null()
+        );
+        assert_eq!(CHARGED.load(Ordering::Relaxed), 0);
+        assert_eq!(REFUNDED.load(Ordering::Relaxed), 0);
+        assert_eq!(REFUSED.load(Ordering::Relaxed), 64);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(HEAP_FREE.load(Ordering::Relaxed), 0);
+            assert_eq!(HEAP_ALLOC.load(Ordering::Relaxed), 0);
+            assert_eq!(EXACT_REALLOC_FAILED.load(Ordering::Relaxed), 1);
+        }
+
+        // Successful realloc growth charges delta and rotates sampler entry.
+        reset_test_counters();
+        assert_eq!(
+            run_realloc(fake_old, layout, 256, &TEST_OPS, |_, _, _| fake_new),
+            fake_new
+        );
+        assert_eq!(CHARGED.load(Ordering::Relaxed), 128);
+        assert_eq!(REFUNDED.load(Ordering::Relaxed), 0);
+        assert_eq!(REFUSED.load(Ordering::Relaxed), 0);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(HEAP_FREE.load(Ordering::Relaxed), 1);
+            assert_eq!(HEAP_ALLOC.load(Ordering::Relaxed), 256);
+            assert_eq!(EXACT_REALLOC_NEW.load(Ordering::Relaxed), 256);
+            assert_eq!(EXACT_REALLOC_FAILED.load(Ordering::Relaxed), 0);
+        }
+
+        // Successful realloc shrink refunds delta after resize succeeds.
+        reset_test_counters();
+        assert_eq!(
+            run_realloc(fake_old, layout, 64, &TEST_OPS, |_, _, _| fake_new),
+            fake_new
+        );
+        assert_eq!(CHARGED.load(Ordering::Relaxed), 0);
+        assert_eq!(REFUNDED.load(Ordering::Relaxed), 64);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(HEAP_FREE.load(Ordering::Relaxed), 1);
+            assert_eq!(HEAP_ALLOC.load(Ordering::Relaxed), 64);
+            assert_eq!(EXACT_REALLOC_NEW.load(Ordering::Relaxed), 64);
+        }
+
+        // Dealloc refunds exact original size.
+        reset_test_counters();
+        run_dealloc(fake_old, layout, &TEST_OPS);
+        assert_eq!(REFUNDED.load(Ordering::Relaxed), 128);
+        #[cfg(feature = "bench")]
+        {
+            assert_eq!(EXACT_DEALLOC.load(Ordering::Relaxed), 128);
+            assert_eq!(HEAP_FREE.load(Ordering::Relaxed), 1);
+        }
     }
 }

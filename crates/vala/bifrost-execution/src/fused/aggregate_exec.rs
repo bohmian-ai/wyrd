@@ -12,7 +12,6 @@ use std::fmt::{self, Debug, Formatter};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use arrow::array::Array as _;
 use arrow::datatypes::DataType;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::datasource::listing::PartitionedFile;
@@ -283,19 +282,20 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             generic_decode_spans: MetricBuilder::new(&self.metrics)
                 .counter(GENERIC_DECODE_SPANS_METRIC, partition),
         });
+        let v2_metrics_set = work_diag.is_some().then(|| self.metrics.clone());
         let input_rows = MetricBuilder::new(&self.metrics).counter("input_rows", partition);
+        let physical_input_rows = input_rows.clone();
         let substrate = ScalarSubstrateMetrics {
             files_opened: MetricBuilder::new(&self.metrics).counter(FILES_OPENED_METRIC, partition),
             scans_built: MetricBuilder::new(&self.metrics).counter(SCANS_BUILT_METRIC, partition),
             segments_scanned: MetricBuilder::new(&self.metrics)
                 .counter(SEGMENTS_SCANNED_METRIC, partition),
             bytes_read: MetricBuilder::new(&self.metrics).counter(BYTES_READ_METRIC, partition),
+            input_rows,
         };
-        let segments_scanned = substrate.segments_scanned.clone();
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
-            let spec_for_rows = Arc::clone(&spec);
             let (batch, output_reservation) = execute_scalar_scan(
                 spec,
                 context,
@@ -305,21 +305,19 @@ impl ExecutionPlan for FusedScalarAggregateExec {
                 substrate,
             )
             .await?;
-            let counted_rows = spec_for_rows
-                .aggs
-                .iter()
-                .position(|k| matches!(k, ScalarAggKind::CountStar))
-                .and_then(|col_idx| {
-                    batch
-                        .column(col_idx)
-                        .as_any()
-                        .downcast_ref::<arrow::array::Int64Array>()
-                })
-                .filter(|arr| !arr.is_empty() && !arr.is_null(0))
-                .and_then(|arr| usize::try_from(arr.value(0)).ok())
-                .unwrap_or_else(|| segments_scanned.value());
-            input_rows.add(counted_rows.max(segments_scanned.value()));
-            baseline.record_output(batch.num_rows());
+            let emitted_rows = batch.num_rows();
+            if let Some(metrics_set) = &v2_metrics_set {
+                MetricBuilder::new(metrics_set)
+                    .counter(
+                        crate::diagnostics::v2_metrics::EXEC_PHYSICAL_INPUT_ROWS,
+                        partition,
+                    )
+                    .add(physical_input_rows.value());
+                MetricBuilder::new(metrics_set)
+                    .counter(crate::diagnostics::v2_metrics::EXEC_EMITTED_ROWS, partition)
+                    .add(emitted_rows);
+            }
+            baseline.record_output(emitted_rows);
             Ok((batch, output_reservation))
         };
 
@@ -357,6 +355,8 @@ struct ScalarSubstrateMetrics {
     segments_scanned: datafusion::physical_plan::metrics::Count,
     /// Scheduled storage bytes scanned across scalar scan workers.
     bytes_read: datafusion::physical_plan::metrics::Count,
+    /// Actual physical input rows scanned across scalar scan workers.
+    input_rows: datafusion::physical_plan::metrics::Count,
 }
 
 /// Shared immutable state handed to every spawned scalar aggregate worker.
@@ -845,12 +845,20 @@ async fn scan_morsel(
     spec: &FusedScalarSpec,
     pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     scan_ctx: &mut ScalarScanBatchCtx<'_>,
+    substrate: &ScalarSubstrateMetrics,
 ) -> DataFusionResult<usize> {
+    substrate.bytes_read.add(file_scanned_bytes(&morsel.file));
     cursor.advance(morsel, cancel).await?;
     let mut segments_scanned = 0usize;
+    let mut input_rows = 0usize;
     while let Some(item) = cursor.next_batch(cancel).await? {
         let (batch, norm_res) = normalize_scalar_vortex_batch(item, spec, scan_ctx.ctx, pool)?;
+        let batch_rows = match &batch {
+            VortexScanBatch::Vortex(arr) => arr.len(),
+            VortexScanBatch::Arrow(rb) => rb.num_rows(),
+        };
         segments_scanned = segments_scanned.saturating_add(1);
+        input_rows = input_rows.saturating_add(batch_rows);
         consume_scan_batch(batch, spec, scan_ctx)?;
         drop(norm_res);
         // `batch` and `norm_res` have been dropped; update high-water for live
@@ -861,6 +869,8 @@ async fn scan_morsel(
             .saturating_add(scan_ctx.acc.allocated_bytes());
         reserve_high_water(scan_ctx.reservation, live_bytes)?;
     }
+    substrate.segments_scanned.add(segments_scanned);
+    substrate.input_rows.add(input_rows);
 
     Ok(segments_scanned)
 }
@@ -935,25 +945,21 @@ async fn run_scalar_worker(
         Arc::clone(&shared.object_store),
         &shared.spec.file_scan_config,
     );
-    let mut w_segments_scanned = 0usize;
-    let mut w_bytes_read = 0usize;
-
     // 1. Drain pre-narrowed mixed-zone files once per file (one file open +
     //    one Vortex Scan covering all mixed zones of that file).
     while let Some((group_idx, file)) = {
         cursor.check_cancel(&shared.cancel)?;
         shared.pop_narrowed_file()
     } {
-        w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&file));
-        let segs = scan_morsel(
+        let _ = scan_morsel(
             Morsel::new(group_idx, file, 0),
             (&mut cursor, &shared.cancel),
             &shared.spec,
             &shared.pool,
             &mut scan_ctx,
+            &shared.substrate,
         )
         .await?;
-        w_segments_scanned = w_segments_scanned.saturating_add(segs);
     }
 
     // Projected scans expose unopened granules until the worker advances.
@@ -974,27 +980,24 @@ async fn run_scalar_worker(
             }
         } {
             let morsel_units = morsel.units;
-            w_bytes_read = w_bytes_read.saturating_add(file_scanned_bytes(&morsel.file));
             let segs = scan_morsel(
                 morsel,
                 (&mut cursor, &shared.cancel),
                 &shared.spec,
                 &shared.pool,
                 &mut scan_ctx,
+                &shared.substrate,
             )
             .await?;
             if segs == 0 {
                 claim.record_skipped(morsel_units);
             }
-            w_segments_scanned = w_segments_scanned.saturating_add(segs);
         }
     }
     cursor.release();
     let (files_opened, scans_built) = cursor.stats().plan_metrics();
     shared.substrate.files_opened.add(files_opened);
     shared.substrate.scans_built.add(scans_built);
-    shared.substrate.segments_scanned.add(w_segments_scanned);
-    shared.substrate.bytes_read.add(w_bytes_read);
 
     drop(scratch);
     reservation.sync_exact(acc.allocated_bytes())?;

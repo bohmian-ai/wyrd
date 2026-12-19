@@ -10,6 +10,7 @@ use datafusion::execution::cache::{Cache, CacheEntryInfo, CacheValue as _};
 use datafusion::parquet::file::metadata::ParquetMetaData;
 use object_store::path::Path;
 
+use crate::profile_v2::{CacheOwnerCounterSnapshot, CacheOwnerCounters};
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 
 /// `DataFusion`'s file metadata cache, served without a global lock.
@@ -36,6 +37,8 @@ pub(crate) struct FooterCache {
     resources: OracleMetadataResources,
     /// Every footer this cache charged and the handle that keeps it alive.
     charged: Mutex<ChargedFooters>,
+    /// Opt-in v2 cache-owner telemetry counters (no-op when disabled).
+    profile: CacheOwnerCounters,
     /// Set once by [`FooterCache::retire`] under the exclusive guard. Every
     /// lookup, removal, and put holds the shared guard across its whole cache
     /// operation, so none can queue a reference or charge a footer after
@@ -128,6 +131,7 @@ impl FooterCache {
                 footers: Vec::new(),
                 sweep_at: FIRST_SWEEP,
             }),
+            profile: CacheOwnerCounters::new(),
             retired: RwLock::new(false),
         }
     }
@@ -149,6 +153,13 @@ impl FooterCache {
         let mut retired = self.retired.write().unwrap_or_else(PoisonError::into_inner);
         *retired = true;
         self.drain(&mut self.charged());
+    }
+
+    /// Captures a cumulative v2 profile snapshot for [`CacheOwner::Footer`].
+    #[must_use]
+    pub(crate) fn profile_snapshot(&self) -> CacheOwnerCounterSnapshot {
+        let retained = self.entries.weighted_size();
+        self.profile.snapshot(retained)
     }
 
     /// Returns each still-charged footer's bytes and the strong count of
@@ -237,8 +248,10 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
         let entry = live.as_ref().and_then(|_| self.entries.get(key));
         drop(live);
         let counter = if entry.is_some() {
+            self.profile.record_hit();
             "bifrost_footer_cache_hits_total"
         } else {
+            self.profile.record_miss();
             "bifrost_footer_cache_misses_total"
         };
         metrics::counter!(counter).increment(1);
@@ -263,6 +276,7 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
             self.resources.try_reserve_metadata(size)
         });
         let Ok(reservation) = reservation else {
+            self.profile.record_refusal();
             metrics::counter!("bifrost_footer_cache_refusals_total").increment(1);
             return None;
         };
@@ -275,7 +289,13 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
             reservation,
         });
         let previous = self.entries.get(key);
+        if previous.is_some() {
+            self.profile.record_rebuild();
+        }
         self.entries.insert(key.clone(), value);
+        self.profile.record_admission();
+        self.profile
+            .observe_retained_bytes(self.entries.weighted_size());
         drop(charged);
         previous
     }
@@ -287,6 +307,9 @@ impl Cache<Path, CachedFileMetadataEntry> for FooterCache {
     fn remove(&self, key: &Path) -> Option<CachedFileMetadataEntry> {
         let _live = self.live()?;
         let previous = self.entries.get(key);
+        if previous.is_some() {
+            self.profile.record_eviction(1);
+        }
         self.entries.invalidate(key);
         previous
     }

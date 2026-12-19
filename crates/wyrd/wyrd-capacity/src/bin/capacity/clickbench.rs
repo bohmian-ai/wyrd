@@ -39,9 +39,16 @@ use wyrd_spec::vala::api::{
 
 #[path = "work_diagnostics.rs"]
 mod work_diagnostics;
+#[path = "work_reports.rs"]
+mod work_reports;
 
 use work_diagnostics::{
-    WorkDiagnosticsCollector, generate_trace_context, write_work_diagnostics_json,
+    ExecutionProvenance, WorkDiagnosticsCollector, generate_trace_context,
+    load_work_diagnostics_json, write_work_diagnostics_json,
+};
+use work_reports::{
+    FourMemoryFamiliesReport, ReportProvenance, RuntimeMemoryCapture, build_work_and_memory_report,
+    finalize_runtime_memory_capture, open_allocation_window, write_work_and_memory_json,
 };
 
 /// Base URL of ClickBench's official 100-file partitioned Parquet dataset.
@@ -222,6 +229,9 @@ pub struct ClickBenchConfig {
     /// (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) and print a concise per-query
     /// diagnostics summary without attaching CPU/heap profilers.
     pub diagnostics: WorkDiagnosticsMode,
+    /// Optional matched diagnostic control `work_diagnostics.json` artifact for
+    /// computing cold/warm work deltas.
+    pub control_diagnostics: Option<PathBuf>,
 }
 
 impl ClickBenchConfig {
@@ -453,6 +463,7 @@ impl ClickBenchRunner {
         let mut allow_dirty = false;
         let mut profile: Option<ProfileMode> = None;
         let mut diagnostics = WorkDiagnosticsMode::Disabled;
+        let mut control_diagnostics: Option<PathBuf> = None;
 
         let mut i = 0;
         while i < arguments.len() {
@@ -559,9 +570,16 @@ impl ClickBenchRunner {
                     diagnostics = WorkDiagnosticsMode::Enabled;
                     i += 1;
                 }
+                "--control-diagnostics" => {
+                    let value = arguments.get(i + 1).ok_or_else(|| {
+                        "--control-diagnostics requires a JSON file path".to_owned()
+                    })?;
+                    control_diagnostics = Some(PathBuf::from(value));
+                    i += 2;
+                }
                 other => {
                     return Err(format!(
-                        "unknown clickbench flag '{other}'; expected --files, --queries, --family, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile [cpu|heap|both], --diagnostics, or --allow-dirty"
+                        "unknown clickbench flag '{other}'; expected --files, --queries, --family, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile [cpu|heap|both], --diagnostics, --control-diagnostics, or --allow-dirty"
                     ));
                 }
             }
@@ -597,6 +615,7 @@ impl ClickBenchRunner {
                 allow_dirty,
                 profile,
                 diagnostics,
+                control_diagnostics,
             },
             root: root.to_path_buf(),
         })
@@ -784,7 +803,7 @@ impl ClickBenchRunner {
         let bifrost = Bifrost::query_only(&client);
 
         let profiles_dir = out_dir.join("profiles");
-        let (mut timings, profile_note, mut work_collector) = self
+        let (mut timings, profile_note, mut work_collector, runtime_memory) = self
             .execute_queries(&server, &bifrost, &profiles_dir)
             .await?;
 
@@ -814,16 +833,28 @@ impl ClickBenchRunner {
             );
         }
 
+        let server_log_text = fs::read_to_string(&server_log).ok();
+        let capture_mode = self.config.profile.map_or_else(
+            || "diagnostics".to_owned(),
+            |mode| format!("profile:{mode:?}").to_lowercase(),
+        );
         let (work_diagnostics, work_diagnostics_path) = if let Some(mut collector) = work_collector
         {
-            if server_log.exists()
-                && let Err(error) = collector.ingest_log_file(&server_log)
-            {
-                eprintln!(
-                    "[clickbench] warning: failed to read server log for work diagnostics: {error}"
-                );
+            if let Some(text) = server_log_text.as_deref() {
+                collector.ingest_log_lines(text.lines());
             }
-            let report = collector.finalize();
+            let mut report = collector.finalize();
+            report.execution_provenance = Some(ExecutionProvenance {
+                workload: "clickbench".to_owned(),
+                files: self.config.files,
+                queries: self.config.queries.clone(),
+                runs: self.config.runs,
+                tuned: self.config.tuned,
+                capture_mode: capture_mode.clone(),
+                dataset_rows: Some(load.rows_loaded),
+                commit: Some(commit.clone()),
+                dirty: Some(dirty),
+            });
             merge_work_diagnostics_rss(&mut timings, &report);
             let path = write_work_diagnostics_json(&profiles_dir, &report)?;
             (Some(report), Some(path))
@@ -857,9 +888,48 @@ impl ClickBenchRunner {
             failures: &failures,
         };
         let result_json = build_result_json(&ctx);
-        let summary_md = match work_diagnostics.as_ref() {
-            Some(report) => render_summary_markdown_with_diagnostics(&ctx, Some(report)),
-            None => render_summary_markdown(&ctx),
+        let control_report = match self.config.control_diagnostics.as_deref() {
+            Some(path) => Some((
+                load_work_diagnostics_json(path)?,
+                path.display().to_string(),
+            )),
+            None => None,
+        };
+        let work_memory_report = work_diagnostics.as_ref().map(|report| {
+            let mem = FourMemoryFamiliesReport::from_runtime_evidence(
+                report,
+                &timings,
+                Some(&runtime_memory),
+                server_log_text.as_deref(),
+            );
+            let prov = ReportProvenance {
+                candidate_source: server_log.display().to_string(),
+                work_schema_version: report.schema_version,
+                commit: Some(commit.clone()),
+                dirty: Some(dirty),
+                capture_mode,
+                control_source: control_report.as_ref().map(|(_, p)| p.clone()),
+            };
+            let ctrl = control_report.as_ref().map(|(r, p)| (r, p.as_str()));
+            build_work_and_memory_report(&timings, report, mem, prov, ctrl)
+        });
+        if let Some(wm_report) = work_memory_report.as_ref() {
+            let wm_path = write_work_and_memory_json(&profiles_dir, wm_report)?;
+            eprintln!(
+                "[clickbench] wrote work & memory report: {}",
+                wm_path.display()
+            );
+        }
+        let summary_md = match work_memory_report.as_ref() {
+            Some(wm_report) => render_summary_markdown_with_reports(
+                &ctx,
+                work_diagnostics.as_ref(),
+                Some(wm_report),
+            ),
+            None => match work_diagnostics.as_ref() {
+                Some(report) => render_summary_markdown_with_diagnostics(&ctx, Some(report)),
+                None => render_summary_markdown(&ctx),
+            },
         };
 
         let console = match work_diagnostics.as_ref() {
@@ -1273,6 +1343,7 @@ impl ClickBenchRunner {
             Vec<QueryTiming>,
             ProfileNote,
             Option<WorkDiagnosticsCollector>,
+            RuntimeMemoryCapture,
         ),
         String,
     > {
@@ -1323,6 +1394,11 @@ impl ClickBenchRunner {
             .config
             .work_diagnostics_enabled()
             .then(WorkDiagnosticsCollector::new);
+        let alloc_open = if work_collector.is_some() {
+            Some(open_allocation_window().await)
+        } else {
+            None
+        };
         let limits = query_limits();
 
         for query_id in selected {
@@ -1461,8 +1537,11 @@ impl ClickBenchRunner {
         }
         profile_note.absorb(cpu_profiler.finish());
         heap_profiler.finish(&mut profile_note);
+        let runtime_memory =
+            finalize_runtime_memory_capture(server, alloc_open, heap_enabled, profile_note.clone())
+                .await;
 
-        Ok((timings, profile_note, work_collector))
+        Ok((timings, profile_note, work_collector, runtime_memory))
     }
 
     /// Cross-checks executed query results against local DataFusion reading the
@@ -2169,8 +2248,8 @@ use report::{
     effective_server_pod_budget, fetch_ordered_boundary_pool, fetch_q17_reference_groups,
     fetch_q24_reference_boundary, merge_work_diagnostics_rss, ordered_sort_key_column,
     publish_and_qualify, query_limits, render_diagnostics_console_table, render_summary_markdown,
-    render_summary_markdown_with_diagnostics, to_gib, verify_all_runs, verify_q17_membership,
-    verify_q24_ordered_boundary,
+    render_summary_markdown_with_diagnostics, render_summary_markdown_with_reports, to_gib,
+    verify_all_runs, verify_q17_membership, verify_q24_ordered_boundary,
 };
 use storage::{
     bench_client, clickbench_server_env, default_data_dir, measure_published_storage,

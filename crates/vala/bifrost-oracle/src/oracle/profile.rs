@@ -16,8 +16,8 @@
 //! allocations.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use datafusion::physical_plan::ExecutionPlan;
@@ -39,6 +39,12 @@ pub use bifrost_execution::diagnostics::{
     ScopedWorkDiagnosticsGuard, ScopedWorkDiagnosticsOffGuard, enable_work_diagnostics_for_test,
     lock_work_diagnostics_off_for_test,
 };
+pub use bifrost_storage::profile_v2::{
+    CacheOwner, CacheOwnerCounterSnapshot, CacheOwnerCounters, CacheOwnerProfile,
+    EvidenceCompleteness, LegacyWorkCounters, ProfileFoldError, QUERY_PROFILE_SCHEMA_VERSION,
+    QueryProfileV2, SubstrateCounters, TerminalOutcome, WorkContribution,
+};
+use bifrost_storage::storage::BifrostStorage;
 
 /// Prefix naming the Oracle's own steps among the operator events.
 const ORACLE_EVENT: &str = "Oracle";
@@ -159,7 +165,7 @@ pub(crate) struct SubstrateDiagnosticsSnapshot {
     pub(crate) merge_ns: u64,
 }
 
-/// Returns `true` when `name` is one of the opt-in REQ-011 query work
+/// Returns `true` when `name` is one of the opt-in query work
 /// diagnostic counter names.
 #[inline]
 fn is_work_diagnostic_metric(name: &str) -> bool {
@@ -180,46 +186,139 @@ fn is_work_diagnostic_metric(name: &str) -> bool {
 }
 
 /// Returns `true` when `operator_name` is an execution-plan operator expected
-/// to emit REQ-011 work-diagnostic counters whenever
+/// to emit work-diagnostic counters whenever
 /// [`work_diagnostics_enabled`] is `true` on the executing node.
 #[inline]
 fn is_work_diagnostic_operator(operator_name: &str) -> bool {
-    matches!(
-        operator_name,
-        "FusedScalarAggregateExec"
-            | "FusedDictGroupExec"
-            | "FusedDistinctRidersExec"
-            | "FusedTwoPassTopKExec"
-            | "TwoPassDeclinedMarkerExec"
-            | "VortexTopKScanExec"
-            | "FusedUnorderedLimitExec"
-    ) || (cfg!(test) && operator_name == "SyntheticWorkPlan")
+    !expected_work_metrics(operator_name).is_empty()
+        || (cfg!(test) && operator_name == "SyntheticWorkPlan")
 }
 
-/// Completeness status emitted on settled REQ-011 work-diagnostic records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkEvidenceStatus {
-    /// Every participating work-diagnostic operator/partition reported counters.
-    Complete,
-    /// At least one participating work-diagnostic operator/partition reported
-    /// counters, while at least one other lacked work-diagnostic counters.
-    Partial,
-    /// No participating work-diagnostic operator reported counters (for
-    /// example, remote workers ran without capture or no root was folded).
-    Unavailable,
-}
-
-impl WorkEvidenceStatus {
-    /// Returns the canonical lowercase status string emitted to logs and spans.
-    #[inline]
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Complete => "complete",
-            Self::Partial => "partial",
-            Self::Unavailable => "unavailable",
+/// Returns the work-diagnostic counter names every executed partition of
+/// `operator_name` is expected to emit whenever [`work_diagnostics_enabled`]
+/// is `true`.
+#[inline]
+fn expected_work_metrics(operator_name: &str) -> &'static [&'static str] {
+    match operator_name {
+        "FusedScalarAggregateExec" => {
+            &[PREPARED_TILES_CONSUMED_METRIC, GENERIC_DECODE_SPANS_METRIC]
         }
+        "FusedDictGroupExec" => &[
+            CODE_DOMAIN_ROWS_METRIC,
+            DEFERRED_MATERIALIZATIONS_METRIC,
+            FULL_STRING_FALLBACK_ROWS_METRIC,
+            GENERIC_DECODE_SPANS_METRIC,
+        ],
+        "FusedDistinctRidersExec" => &[
+            FUSED_DISTINCT_RIDER_ROWS_METRIC,
+            PREPARED_TILES_CONSUMED_METRIC,
+            GENERIC_DECODE_SPANS_METRIC,
+            FULL_STRING_FALLBACK_ROWS_METRIC,
+        ],
+        "FusedTwoPassTopKExec" => &[
+            TWO_PASS_ADMITTED_KEYS_METRIC,
+            TWO_PASS_ELIMINATED_ROWS_METRIC,
+            GENERIC_DECODE_SPANS_METRIC,
+            FULL_STRING_FALLBACK_ROWS_METRIC,
+        ],
+        "TwoPassDeclinedMarkerExec" => &[TWO_PASS_DECLINED_METRIC],
+        "VortexTopKScanExec" => &[
+            TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
+            PREPARED_TILES_CONSUMED_METRIC,
+            GENERIC_DECODE_SPANS_METRIC,
+        ],
+        "FusedUnorderedLimitExec" => &[GENERIC_DECODE_SPANS_METRIC],
+        _ => &[],
     }
 }
+
+/// Observation bit indices for the 11 legacy work-diagnostic counters.
+const LEGACY_BIT_PREPARED_TILES: u16 = 1 << 0;
+const LEGACY_BIT_GENERIC_SPANS: u16 = 1 << 1;
+const LEGACY_BIT_CODE_DOMAIN_ROWS: u16 = 1 << 2;
+const LEGACY_BIT_DEFERRED_MAT: u16 = 1 << 3;
+const LEGACY_BIT_FULL_STRING_FALLBACK: u16 = 1 << 4;
+const LEGACY_BIT_FUSED_DISTINCT_RIDER: u16 = 1 << 5;
+const LEGACY_BIT_TWO_PASS_ADMITTED: u16 = 1 << 6;
+const LEGACY_BIT_TWO_PASS_ELIMINATED: u16 = 1 << 7;
+const LEGACY_BIT_TWO_PASS_DECLINED: u16 = 1 << 8;
+const LEGACY_BIT_TOPK_PAYLOAD: u16 = 1 << 9;
+const LEGACY_BIT_UNORDERED_LIMIT_LOCKED: u16 = 1 << 10;
+
+/// Observation bit indices for the 6 additive substrate counters.
+const SUBSTRATE_BIT_SCANS_BUILT: u8 = 1 << 0;
+const SUBSTRATE_BIT_FILES_OPENED: u8 = 1 << 1;
+const SUBSTRATE_BIT_SEGMENTS_SCANNED: u8 = 1 << 2;
+const SUBSTRATE_BIT_BYTES_READ: u8 = 1 << 3;
+const SUBSTRATE_BIT_HASHES_COMPUTED: u8 = 1 << 4;
+const SUBSTRATE_BIT_DICT_SLICES_MAT: u8 = 1 << 5;
+
+/// Computes `(observed_partitions, missing_partitions)` for one operator node.
+///
+/// A partition is credited as observed only when every metric expected for
+/// `plan_name` and every partition-scoped recognized metric reported by any
+/// sibling partition is present on that partition or globally.
+fn partition_completeness(
+    plan_name: &str,
+    executed_partitions: &BTreeSet<usize>,
+    observed_by_partition: &BTreeMap<usize, BTreeSet<&str>>,
+    required_partition_metrics: &BTreeSet<&str>,
+    global_observed: &BTreeSet<&str>,
+) -> (u64, u64) {
+    let expected = expected_work_metrics(plan_name);
+    let has_partition_work = !required_partition_metrics.is_empty();
+    let has_global_work = !global_observed.is_empty();
+    if executed_partitions.is_empty() {
+        if !expected.is_empty() {
+            let all_present = expected.iter().all(|name| global_observed.contains(name));
+            return if all_present { (1, 0) } else { (0, 1) };
+        }
+        return if has_global_work {
+            (1, 0)
+        } else if is_work_diagnostic_operator(plan_name) {
+            (0, 1)
+        } else {
+            (0, 0)
+        };
+    }
+    if expected.is_empty() && !has_partition_work {
+        return if has_global_work {
+            (1, 0)
+        } else if is_work_diagnostic_operator(plan_name) {
+            (
+                0,
+                u64::try_from(executed_partitions.len()).unwrap_or(u64::MAX),
+            )
+        } else {
+            (0, 0)
+        };
+    }
+    let mut observed = 0_u64;
+    let mut missing = 0_u64;
+    for partition in executed_partitions {
+        let present = observed_by_partition.get(partition);
+        let has_metric = |name: &str| {
+            global_observed.contains(name) || present.is_some_and(|set| set.contains(name))
+        };
+        let all_expected = expected.iter().all(|name| has_metric(name));
+        let all_sibling = required_partition_metrics
+            .iter()
+            .all(|name| has_metric(name));
+        if all_expected && all_sibling {
+            observed = observed.saturating_add(1);
+        } else {
+            missing = missing.saturating_add(1);
+        }
+    }
+    (observed, missing)
+}
+
+/// Fixed contribution identifier used when folding distributed follower stages
+/// through [`QueryProfile::fold_remote_contribution`].
+const DISTRIBUTED_CONTRIBUTION_ID: &str = "distributed-stages";
+
+/// Completeness status alias reusing [`EvidenceCompleteness`].
+type WorkEvidenceStatus = EvidenceCompleteness;
 
 /// Returns `true` when an operator-qualified profile event key
 /// (`<operator>.<metric>`) belongs to an opt-in query work diagnostic counter.
@@ -309,16 +408,29 @@ struct WorkDiagnostics {
     /// Total `unordered_limit_locked_groups` folded from the executed physical
     /// plan, including remote stages folded once on the leader.
     unordered_limit_locked_groups: AtomicU64,
+    /// Bitmask of legacy work-diagnostic counters actually observed locally.
+    observed_legacy_mask: AtomicU16,
+    /// Bitmask of additive substrate counters actually observed locally.
+    observed_substrate_mask: AtomicU8,
     /// Number of participating work-diagnostic operator/partition contributions
-    /// that reported at least one REQ-011 work-diagnostic counter.
+    /// that reported complete expected work-diagnostic counters.
     observed_work_contributions: AtomicU64,
     /// Number of participating work-diagnostic operator/partition contributions
-    /// that executed without reporting any REQ-011 work-diagnostic counter.
+    /// that executed without reporting complete expected work-diagnostic counters.
     missing_work_contributions: AtomicU64,
     /// Whether [`QueryProfile::fold_root`] folded an executed plan into this
     /// record (`false` distinguishes an unfolded/abandoned profile from a
     /// folded plan that executed zero fused diagnostic operators).
     folded: std::sync::atomic::AtomicBool,
+    /// Schema v2 deterministic work profile (allocated only when diagnostics are enabled).
+    profile_v2: Mutex<QueryProfileV2>,
+    /// First folding error (double fold or overflow) observed on this profile.
+    fold_error: Mutex<Option<ProfileFoldError>>,
+    /// Weak handle to the node storage used to snapshot cache-owner counters at
+    /// settlement without extending storage lifetime.
+    storage: Option<Weak<BifrostStorage>>,
+    /// Cache-owner snapshots captured at query start when `storage` was attached.
+    cache_start: BTreeMap<CacheOwner, CacheOwnerCounterSnapshot>,
 }
 
 impl WorkDiagnostics {
@@ -326,13 +438,21 @@ impl WorkDiagnostics {
     /// the caller's explicit request trace identity when present (normalized to
     /// lowercase ASCII and ignoring empty/whitespace values, falling back to
     /// the active tracing span's trace identity at creation time).
-    fn new(trace_id: Option<&str>) -> Self {
+    fn new(trace_id: Option<&str>, storage: Option<&Arc<BifrostStorage>>) -> Self {
+        let normalized_trace = trace_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_ascii_lowercase)
+            .or_else(current_trace_id);
+        let cache_start = storage
+            .map(|s| s.cache_profile_snapshots())
+            .unwrap_or_default();
         Self {
-            trace_id: trace_id
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_ascii_lowercase)
-                .or_else(current_trace_id),
+            profile_v2: Mutex::new(QueryProfileV2::new(normalized_trace.clone())),
+            fold_error: Mutex::new(None),
+            storage: storage.map(Arc::downgrade),
+            cache_start,
+            trace_id: normalized_trace,
             prepared_tiles_consumed: AtomicU64::new(0),
             generic_decode_spans: AtomicU64::new(0),
             code_domain_rows: AtomicU64::new(0),
@@ -344,15 +464,31 @@ impl WorkDiagnostics {
             two_pass_declined: AtomicU64::new(0),
             topk_payload_rows_gathered: AtomicU64::new(0),
             unordered_limit_locked_groups: AtomicU64::new(0),
+            observed_legacy_mask: AtomicU16::new(0),
+            observed_substrate_mask: AtomicU8::new(0),
             observed_work_contributions: AtomicU64::new(0),
             missing_work_contributions: AtomicU64::new(0),
             folded: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
+    /// Marks one legacy work-diagnostic counter bit as observed locally.
+    #[inline]
+    fn mark_legacy_observed(&self, bit: u16) {
+        self.observed_legacy_mask.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    /// Marks one additive substrate counter bit as observed locally.
+    #[inline]
+    fn mark_substrate_observed(&self, bit: u8) {
+        self.observed_substrate_mask
+            .fetch_or(bit, Ordering::Relaxed);
+    }
+
     /// Adds one executed-plan `prepared_tiles_consumed` count.
     #[inline]
     fn add_prepared_tiles(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_PREPARED_TILES);
         self.prepared_tiles_consumed
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -360,6 +496,7 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `generic_decode_spans` count.
     #[inline]
     fn add_generic_decode_spans(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_GENERIC_SPANS);
         self.generic_decode_spans
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -367,12 +504,14 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `code_domain_rows` count.
     #[inline]
     fn add_code_domain_rows(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_CODE_DOMAIN_ROWS);
         self.code_domain_rows.fetch_add(amount, Ordering::Relaxed);
     }
 
     /// Adds one executed-plan `deferred_materializations` count.
     #[inline]
     fn add_deferred_materializations(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_DEFERRED_MAT);
         self.deferred_materializations
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -380,6 +519,7 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `full_string_fallback_rows` count.
     #[inline]
     fn add_full_string_fallback_rows(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_FULL_STRING_FALLBACK);
         self.full_string_fallback_rows
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -387,6 +527,7 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `fused_distinct_rider_rows` count.
     #[inline]
     fn add_fused_distinct_rider_rows(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_FUSED_DISTINCT_RIDER);
         self.fused_distinct_rider_rows
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -394,6 +535,7 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `two_pass_admitted_keys` count.
     #[inline]
     fn add_two_pass_admitted_keys(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_TWO_PASS_ADMITTED);
         self.two_pass_admitted_keys
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -401,6 +543,7 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `two_pass_eliminated_rows` count.
     #[inline]
     fn add_two_pass_eliminated_rows(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_TWO_PASS_ELIMINATED);
         self.two_pass_eliminated_rows
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -408,12 +551,14 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `two_pass_declined` count.
     #[inline]
     fn add_two_pass_declined(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_TWO_PASS_DECLINED);
         self.two_pass_declined.fetch_add(amount, Ordering::Relaxed);
     }
 
     /// Adds one executed-plan `topk_payload_rows_gathered` count.
     #[inline]
     fn add_topk_payload_rows_gathered(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_TOPK_PAYLOAD);
         self.topk_payload_rows_gathered
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -421,6 +566,7 @@ impl WorkDiagnostics {
     /// Adds one executed-plan `unordered_limit_locked_groups` count.
     #[inline]
     fn add_unordered_limit_locked_groups(&self, amount: u64) {
+        self.mark_legacy_observed(LEGACY_BIT_UNORDERED_LIMIT_LOCKED);
         self.unordered_limit_locked_groups
             .fetch_add(amount, Ordering::Relaxed);
     }
@@ -506,9 +652,17 @@ impl WorkDiagnostics {
     }
 
     /// Derives the settled evidence completeness status from observed versus
-    /// missing work-diagnostic contributions.
+    /// missing work-diagnostic contributions and any fold error.
     #[inline]
     fn evidence_status(&self) -> WorkEvidenceStatus {
+        let has_error = self
+            .fold_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if has_error {
+            return WorkEvidenceStatus::Partial;
+        }
         let observed = self.observed_work_contributions.load(Ordering::Relaxed);
         let missing = self.missing_work_contributions.load(Ordering::Relaxed);
         if !self.folded.load(Ordering::Relaxed) || (observed == 0 && missing > 0) {
@@ -518,6 +672,100 @@ impl WorkDiagnostics {
         } else {
             WorkEvidenceStatus::Complete
         }
+    }
+
+    /// Synchronizes only actually observed local legacy/substrate counters,
+    /// cache-owner deltas, evidence status, and terminal outcome into a fresh
+    /// [`QueryProfileV2`] snapshot without coercing unobserved counters to `0`.
+    fn snapshot_v2(
+        &self,
+        substrate: SubstrateDiagnosticsSnapshot,
+        outcome: TerminalOutcome,
+    ) -> QueryProfileV2 {
+        let mut v2 = self
+            .profile_v2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        v2.evidence_status = self.evidence_status();
+        if v2.terminal_outcome == TerminalOutcome::Unavailable
+            || outcome != TerminalOutcome::Succeeded
+        {
+            v2.terminal_outcome = outcome;
+        }
+        let legacy_mask = self.observed_legacy_mask.load(Ordering::Relaxed);
+        let opt_legacy = |bit: u16, val: u64| (legacy_mask & bit != 0).then_some(val);
+        let local_legacy = LegacyWorkCounters {
+            prepared_tiles_consumed: opt_legacy(LEGACY_BIT_PREPARED_TILES, self.prepared_tiles()),
+            generic_decode_spans: opt_legacy(LEGACY_BIT_GENERIC_SPANS, self.generic_spans()),
+            code_domain_rows: opt_legacy(LEGACY_BIT_CODE_DOMAIN_ROWS, self.code_domain_rows()),
+            deferred_materializations: opt_legacy(
+                LEGACY_BIT_DEFERRED_MAT,
+                self.deferred_materializations(),
+            ),
+            full_string_fallback_rows: opt_legacy(
+                LEGACY_BIT_FULL_STRING_FALLBACK,
+                self.full_string_fallback_rows(),
+            ),
+            fused_distinct_rider_rows: opt_legacy(
+                LEGACY_BIT_FUSED_DISTINCT_RIDER,
+                self.fused_distinct_rider_rows(),
+            ),
+            two_pass_admitted_keys: opt_legacy(
+                LEGACY_BIT_TWO_PASS_ADMITTED,
+                self.two_pass_admitted_keys(),
+            ),
+            two_pass_eliminated_rows: opt_legacy(
+                LEGACY_BIT_TWO_PASS_ELIMINATED,
+                self.two_pass_eliminated_rows(),
+            ),
+            two_pass_declined: opt_legacy(LEGACY_BIT_TWO_PASS_DECLINED, self.two_pass_declined()),
+            topk_payload_rows_gathered: opt_legacy(
+                LEGACY_BIT_TOPK_PAYLOAD,
+                self.topk_payload_rows_gathered(),
+            ),
+            unordered_limit_locked_groups: opt_legacy(
+                LEGACY_BIT_UNORDERED_LIMIT_LOCKED,
+                self.unordered_limit_locked_groups(),
+            ),
+        };
+        if v2.legacy_work.fold_from(&local_legacy).is_err() {
+            v2.evidence_status = WorkEvidenceStatus::Partial;
+        }
+        let substrate_mask = self.observed_substrate_mask.load(Ordering::Relaxed);
+        let opt_sub = |bit: u8, val: u64| (substrate_mask & bit != 0).then_some(val);
+        let local_substrate = SubstrateCounters {
+            scans_built: opt_sub(SUBSTRATE_BIT_SCANS_BUILT, substrate.scans_built),
+            files_opened: opt_sub(SUBSTRATE_BIT_FILES_OPENED, substrate.files_opened),
+            segments_scanned: opt_sub(SUBSTRATE_BIT_SEGMENTS_SCANNED, substrate.segments_scanned),
+            bytes_read: opt_sub(SUBSTRATE_BIT_BYTES_READ, substrate.bytes_read),
+            hashes_computed: opt_sub(SUBSTRATE_BIT_HASHES_COMPUTED, substrate.hashes_computed),
+            dict_slices_materialized: opt_sub(
+                SUBSTRATE_BIT_DICT_SLICES_MAT,
+                substrate.dict_slices_materialized,
+            ),
+        };
+        if v2.substrate.fold_from(&local_substrate).is_err() {
+            v2.evidence_status = WorkEvidenceStatus::Partial;
+        }
+        if let Some(storage) = self.storage.as_ref().and_then(Weak::upgrade) {
+            for (owner, end) in storage.cache_profile_snapshots() {
+                let delta = self.cache_start.get(&owner).copied().map_or_else(
+                    || CacheOwnerCounters::to_profile(end),
+                    |start| CacheOwnerCounters::delta_profile(start, end),
+                );
+                if v2
+                    .caches
+                    .entry(owner)
+                    .or_insert_with(CacheOwnerProfile::unavailable)
+                    .fold_from(&delta, owner)
+                    .is_err()
+                {
+                    v2.evidence_status = WorkEvidenceStatus::Partial;
+                }
+            }
+        }
+        v2
     }
 }
 
@@ -735,12 +983,41 @@ impl QueryProfile {
     /// Retaining the request's explicit `trace_id` prevents asynchronous stream
     /// settlement or Drop-time context switches from emitting an unrelated
     /// ambient trace identity.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new_if_enabled_with_trace(trace_id: Option<&str>) -> Option<Arc<Self>> {
         let work_diag = work_diagnostics_enabled();
         let enabled =
             work_diag || tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
-        enabled.then(|| Arc::new(Self::with_options_and_trace(true, work_diag, trace_id)))
+        enabled.then(|| {
+            Arc::new(Self::with_options_and_trace(
+                true, work_diag, trace_id, None,
+            ))
+        })
+    }
+
+    /// Allocates a new [`QueryProfile`] pinned to `trace_id` and `storage` when
+    /// profiling is enabled.
+    ///
+    /// `storage` is only snapshotted and weakly retained when
+    /// [`work_diagnostics_enabled`] is `true`, so disabled execution pays zero
+    /// snapshot work and zero storage references.
+    #[must_use]
+    pub(crate) fn new_if_enabled_with_trace_and_storage(
+        trace_id: Option<&str>,
+        storage: &Arc<BifrostStorage>,
+    ) -> Option<Arc<Self>> {
+        let work_diag = work_diagnostics_enabled();
+        let enabled =
+            work_diag || tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
+        enabled.then(|| {
+            Arc::new(Self::with_options_and_trace(
+                true,
+                work_diag,
+                trace_id,
+                work_diag.then_some(storage),
+            ))
+        })
     }
 
     /// Returns a cheap clone of the process-wide disabled [`QueryProfile`],
@@ -844,7 +1121,102 @@ impl QueryProfile {
         }
     }
 
-    /// Returns a test-only snapshot of key folded REQ-011 work-diagnostic
+    /// Folds one named local or remote [`WorkContribution`] into this
+    /// profile's schema v2 state exactly once.
+    ///
+    /// Returns `Ok(())` as a no-op when work diagnostics are disabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProfileFoldError::DoubleFold`] if `contribution_id` was
+    /// already folded, or [`ProfileFoldError::CounterOverflow`] if any additive
+    /// counter overflows `u64`.
+    pub(crate) fn fold_remote_contribution(
+        &self,
+        contribution_id: &str,
+        contribution: &WorkContribution,
+    ) -> Result<(), ProfileFoldError> {
+        let Some(diag) = self.work_diagnostics.as_deref() else {
+            return Ok(());
+        };
+        let mut v2 = diag
+            .profile_v2
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = v2.fold_contribution(contribution_id, contribution);
+        if let Err(ref err) = result {
+            let mut slot = diag
+                .fold_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(err.clone());
+            }
+        }
+        result
+    }
+
+    /// Folds one rewritten distributed metric-carrier plan into this profile.
+    ///
+    /// Legacy operator metrics populate [`Self::operators`] and substrate
+    /// timings as usual; when work diagnostics are active, all observed remote
+    /// follower physical work metrics are extracted into a [`WorkContribution`]
+    /// (preserving `None` for every unobserved counter) and folded exactly once
+    /// through [`Self::fold_remote_contribution`].
+    pub(crate) fn fold_distributed_root(&self, root: &dyn ExecutionPlan) {
+        if !self.enabled {
+            return;
+        }
+        let mut operators = self
+            .operators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let work_diag = self.work_diagnostics.as_deref();
+        if let Some(diag) = work_diag {
+            diag.folded.store(true, Ordering::Relaxed);
+        }
+        let mut remote_contrib = work_diag.map(|_| WorkContribution {
+            evidence_status: WorkEvidenceStatus::Unavailable,
+            terminal_outcome: TerminalOutcome::Unavailable,
+            ..WorkContribution::default()
+        });
+        let mut observed_total = 0_u64;
+        let mut missing_total = 0_u64;
+        self.fold_distributed_plan(
+            root,
+            &mut operators,
+            remote_contrib.as_mut(),
+            &mut observed_total,
+            &mut missing_total,
+        );
+        operators.retain(|event, _| {
+            !is_substrate_diagnostic_event(event)
+                && (work_diag.is_some() || !is_work_diagnostic_event(event))
+        });
+        drop(operators);
+        if let (Some(diag), Some(mut contrib)) = (work_diag, remote_contrib) {
+            diag.record_work_observations(observed_total, missing_total);
+            contrib.evidence_status = if observed_total == 0 && missing_total > 0 {
+                WorkEvidenceStatus::Unavailable
+            } else if missing_total > 0 {
+                WorkEvidenceStatus::Partial
+            } else {
+                WorkEvidenceStatus::Complete
+            };
+            let _ = self.fold_remote_contribution(DISTRIBUTED_CONTRIBUTION_ID, &contrib);
+        }
+    }
+
+    /// Returns a snapshot of the schema v2 deterministic work profile when
+    /// work diagnostics are enabled, or `None` when disabled.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn profile_v2_snapshot(&self, outcome: TerminalOutcome) -> Option<QueryProfileV2> {
+        let diag = self.work_diagnostics.as_deref()?;
+        Some(diag.snapshot_v2(self.substrate_snapshot(), outcome))
+    }
+
+    /// Returns a test-only snapshot of key folded work-diagnostic
     /// counters (`(generic_decode_spans, full_string_fallback_rows,
     /// topk_payload_rows_gathered, code_domain_rows)`).
     #[cfg(test)]
@@ -902,16 +1274,21 @@ impl QueryProfile {
     /// allocating [`WorkDiagnostics`] only when both are `true`.
     #[cfg(test)]
     pub(crate) fn with_options(enabled: bool, work_diag: bool) -> Self {
-        Self::with_options_and_trace(enabled, work_diag, None)
+        Self::with_options_and_trace(enabled, work_diag, None, None)
     }
 
-    /// Creates a profile with explicit `enabled`, `work_diag`, and `trace_id`
-    /// states, allocating [`WorkDiagnostics`] only when both booleans are
-    /// `true`.
-    fn with_options_and_trace(enabled: bool, work_diag: bool, trace_id: Option<&str>) -> Self {
+    /// Creates a profile with explicit `enabled`, `work_diag`, `trace_id`, and
+    /// optional `storage` states, allocating [`WorkDiagnostics`] only when both
+    /// booleans are `true`.
+    fn with_options_and_trace(
+        enabled: bool,
+        work_diag: bool,
+        trace_id: Option<&str>,
+        storage: Option<&Arc<BifrostStorage>>,
+    ) -> Self {
         let mut profile = Self::with_enabled(enabled);
         if enabled && work_diag {
-            profile.work_diagnostics = Some(Box::new(WorkDiagnostics::new(trace_id)));
+            profile.work_diagnostics = Some(Box::new(WorkDiagnostics::new(trace_id, storage)));
         }
         profile
     }
@@ -988,9 +1365,8 @@ impl QueryProfile {
     ///
     /// Substrate counters and per-stage nanosecond metrics emitted by operators
     /// are folded directly into [`QueryProfile`]'s inline atomic accumulators.
-    /// When `work_diagnostics` is `Some`, also sums all 11 opt-in REQ-011
-    /// work-diagnostic counters across the executed plan tree (including
-    /// remote stages folded once on the leader).
+    /// When `work_diagnostics` is `Some`, also sums all 11 opt-in
+    /// work-diagnostic counters across the executed plan tree.
     /// When `work_diagnostics` is `None`, omits work-diagnostic metric keys so
     /// installing an ordinary `metrics` recorder alone never emits them.
     fn fold_plan(
@@ -1001,7 +1377,7 @@ impl QueryProfile {
     ) {
         if let Some(metrics) = plan.metrics() {
             ProfileValue::fold(plan.name(), &metrics, events);
-            self.fold_substrate_metrics(&metrics);
+            self.fold_substrate_metrics(&metrics, work_diagnostics);
             if let Some(diag) = work_diagnostics {
                 Self::fold_work_diagnostics(plan.name(), &metrics, diag);
             }
@@ -1015,21 +1391,148 @@ impl QueryProfile {
         }
     }
 
+    /// Walks a distributed metric-carrier plan, accumulating observed remote
+    /// follower work metrics into `contrib` for folding through
+    /// [`Self::fold_remote_contribution`].
+    fn fold_distributed_plan(
+        &self,
+        plan: &dyn ExecutionPlan,
+        events: &mut BTreeMap<String, ProfileValue>,
+        mut contrib: Option<&mut WorkContribution>,
+        observed_total: &mut u64,
+        missing_total: &mut u64,
+    ) {
+        if let Some(metrics) = plan.metrics() {
+            ProfileValue::fold(plan.name(), &metrics, events);
+            self.fold_substrate_metrics(&metrics, None);
+            if let Some(target) = contrib.as_deref_mut() {
+                let (obs, miss) = Self::collect_remote_metrics(plan.name(), &metrics, target);
+                *observed_total = observed_total.saturating_add(obs);
+                *missing_total = missing_total.saturating_add(miss);
+            }
+        } else if contrib.is_some() && is_work_diagnostic_operator(plan.name()) {
+            *missing_total = missing_total.saturating_add(1);
+        }
+        for child in plan.children() {
+            self.fold_distributed_plan(
+                child.as_ref(),
+                events,
+                contrib.as_deref_mut(),
+                observed_total,
+                missing_total,
+            );
+        }
+    }
+
+    /// Extracts observed legacy, substrate, and v2 work metrics from one remote
+    /// operator node into `contrib` without fabricating `Some(0)` for absent
+    /// counters, returning `(observed_partitions, missing_partitions)`.
+    fn collect_remote_metrics(
+        plan_name: &str,
+        metrics: &datafusion::physical_plan::metrics::MetricsSet,
+        contrib: &mut WorkContribution,
+    ) -> (u64, u64) {
+        let mut executed_partitions = BTreeSet::new();
+        let mut observed_by_partition: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+        let mut required_partition_metrics: BTreeSet<&str> = BTreeSet::new();
+        let mut global_observed: BTreeSet<&str> = BTreeSet::new();
+        let mut tmp_v2 = QueryProfileV2::new(None);
+        for metric in metrics.iter() {
+            if let Some(partition) = metric.partition() {
+                executed_partitions.insert(partition);
+            }
+            if let MetricValue::Count { name, count } = metric.value() {
+                let metric_name = name.as_ref();
+                let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
+                let matched_work =
+                    if Self::record_legacy_into(&mut contrib.legacy_work, metric_name, amount)
+                        || Self::record_substrate_into(&mut contrib.substrate, metric_name, amount)
+                    {
+                        is_work_diagnostic_metric(metric_name)
+                    } else {
+                        tmp_v2.record_metric(metric_name, amount).unwrap_or(false)
+                    };
+                if matched_work {
+                    if let Some(partition) = metric.partition() {
+                        observed_by_partition
+                            .entry(partition)
+                            .or_default()
+                            .insert(metric_name);
+                        required_partition_metrics.insert(metric_name);
+                    } else {
+                        global_observed.insert(metric_name);
+                    }
+                }
+            }
+        }
+        let _ = contrib.sources.fold_from(&tmp_v2.sources);
+        let _ = contrib.decode.fold_from(&tmp_v2.decode);
+        let _ = contrib.dictionary.fold_from(&tmp_v2.dictionary);
+        let _ = contrib.payload.fold_from(&tmp_v2.payload);
+        let _ = contrib.spill.fold_from(&tmp_v2.spill);
+        let _ = contrib.recovery.fold_from(&tmp_v2.recovery);
+        let _ = contrib.hashing.fold_from(&tmp_v2.hashing);
+        let _ = contrib.arrow.fold_from(&tmp_v2.arrow);
+        let _ = contrib.metadata.fold_from(&tmp_v2.metadata);
+        let _ = contrib.conditions.fold_from(&tmp_v2.conditions);
+        let _ = contrib.execution.fold_from(&tmp_v2.execution);
+        partition_completeness(
+            plan_name,
+            &executed_partitions,
+            &observed_by_partition,
+            &required_partition_metrics,
+            &global_observed,
+        )
+    }
+
     /// Folds substrate counters and per-stage nanosecond timings from one
     /// operator's [`datafusion::physical_plan::metrics::MetricsSet`] into this
-    /// profile's inline atomic accumulators.
-    fn fold_substrate_metrics(&self, metrics: &datafusion::physical_plan::metrics::MetricsSet) {
+    /// profile's inline atomic accumulators, marking observed additive counters
+    /// on `work_diagnostics` when active.
+    fn fold_substrate_metrics(
+        &self,
+        metrics: &datafusion::physical_plan::metrics::MetricsSet,
+        work_diagnostics: Option<&WorkDiagnostics>,
+    ) {
         for metric in metrics.iter() {
             match metric.value() {
                 MetricValue::Count { name, count } => {
                     let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
                     match name.as_ref() {
-                        SCANS_BUILT_METRIC => self.record_scan_built(amount),
-                        FILES_OPENED_METRIC => self.record_file_opened(amount),
-                        SEGMENTS_SCANNED_METRIC => self.record_segments_scanned(amount),
-                        BYTES_READ_METRIC => self.record_bytes_read(amount),
-                        HASHES_COMPUTED_METRIC => self.record_hashes_computed(amount),
+                        SCANS_BUILT_METRIC => {
+                            if let Some(diag) = work_diagnostics {
+                                diag.mark_substrate_observed(SUBSTRATE_BIT_SCANS_BUILT);
+                            }
+                            self.record_scan_built(amount);
+                        }
+                        FILES_OPENED_METRIC => {
+                            if let Some(diag) = work_diagnostics {
+                                diag.mark_substrate_observed(SUBSTRATE_BIT_FILES_OPENED);
+                            }
+                            self.record_file_opened(amount);
+                        }
+                        SEGMENTS_SCANNED_METRIC => {
+                            if let Some(diag) = work_diagnostics {
+                                diag.mark_substrate_observed(SUBSTRATE_BIT_SEGMENTS_SCANNED);
+                            }
+                            self.record_segments_scanned(amount);
+                        }
+                        BYTES_READ_METRIC => {
+                            if let Some(diag) = work_diagnostics {
+                                diag.mark_substrate_observed(SUBSTRATE_BIT_BYTES_READ);
+                            }
+                            self.record_bytes_read(amount);
+                        }
+                        HASHES_COMPUTED_METRIC => {
+                            if let Some(diag) = work_diagnostics {
+                                diag.mark_substrate_observed(SUBSTRATE_BIT_HASHES_COMPUTED);
+                            }
+                            self.record_hashes_computed(amount);
+                        }
                         DICT_SLICES_MATERIALIZED_METRIC => {
+                            if let Some(diag) = work_diagnostics {
+                                diag.mark_substrate_observed(SUBSTRATE_BIT_DICT_SLICES_MAT);
+                            }
                             self.record_dict_slice_materialized(amount);
                         }
                         SCAN_SCHEDULE_NS_METRIC => {
@@ -1058,7 +1561,7 @@ impl QueryProfile {
         }
     }
 
-    /// Accumulates one operator's opt-in REQ-011 work-diagnostic counters and
+    /// Accumulates one operator's opt-in work-diagnostic counters and
     /// partition observation coverage into `diag`.
     fn fold_work_diagnostics(
         plan_name: &str,
@@ -1066,44 +1569,101 @@ impl QueryProfile {
         diag: &WorkDiagnostics,
     ) {
         let mut executed_partitions = BTreeSet::new();
-        let mut observed_partitions = BTreeSet::new();
-        let mut has_global_work_metric = false;
+        let mut observed_by_partition: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
+        let mut required_partition_metrics: BTreeSet<&str> = BTreeSet::new();
+        let mut global_observed: BTreeSet<&str> = BTreeSet::new();
         for metric in metrics.iter() {
             if let Some(partition) = metric.partition() {
                 executed_partitions.insert(partition);
             }
             if let MetricValue::Count { name, count } = metric.value() {
+                let metric_name = name.as_ref();
                 let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
-                if Self::record_work_diagnostic_counter(diag, name.as_ref(), amount) {
-                    if let Some(partition) = metric.partition() {
-                        observed_partitions.insert(partition);
+                let matched_work =
+                    if Self::record_work_diagnostic_counter(diag, metric_name, amount) {
+                        true
                     } else {
-                        has_global_work_metric = true;
+                        let record_res = diag
+                            .profile_v2
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record_metric(metric_name, amount);
+                        match record_res {
+                            Ok(matched) => matched,
+                            Err(err) => {
+                                let mut slot = diag
+                                    .fold_error
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if slot.is_none() {
+                                    *slot = Some(err);
+                                }
+                                false
+                            }
+                        }
+                    };
+                if matched_work {
+                    if let Some(partition) = metric.partition() {
+                        observed_by_partition
+                            .entry(partition)
+                            .or_default()
+                            .insert(metric_name);
+                        required_partition_metrics.insert(metric_name);
+                    } else {
+                        global_observed.insert(metric_name);
                     }
                 }
             }
         }
-        if !observed_partitions.is_empty() || has_global_work_metric {
-            let observed = if observed_partitions.is_empty() {
-                1
-            } else {
-                u64::try_from(observed_partitions.len()).unwrap_or(u64::MAX)
-            };
-            let missing = if has_global_work_metric {
-                0
-            } else {
-                u64::try_from(executed_partitions.difference(&observed_partitions).count())
-                    .unwrap_or(u64::MAX)
-            };
+        let (observed, missing) = partition_completeness(
+            plan_name,
+            &executed_partitions,
+            &observed_by_partition,
+            &required_partition_metrics,
+            &global_observed,
+        );
+        if observed > 0 || missing > 0 {
             diag.record_work_observations(observed, missing);
-        } else if is_work_diagnostic_operator(plan_name) {
-            let missing = u64::try_from(executed_partitions.len().max(1)).unwrap_or(u64::MAX);
-            diag.record_work_observations(0, missing);
         }
     }
 
+    /// Dispatches one named legacy counter into a [`LegacyWorkCounters`] struct.
+    fn record_legacy_into(target: &mut LegacyWorkCounters, name: &str, amount: u64) -> bool {
+        let slot = match name {
+            PREPARED_TILES_CONSUMED_METRIC => &mut target.prepared_tiles_consumed,
+            GENERIC_DECODE_SPANS_METRIC => &mut target.generic_decode_spans,
+            CODE_DOMAIN_ROWS_METRIC => &mut target.code_domain_rows,
+            DEFERRED_MATERIALIZATIONS_METRIC => &mut target.deferred_materializations,
+            FULL_STRING_FALLBACK_ROWS_METRIC => &mut target.full_string_fallback_rows,
+            FUSED_DISTINCT_RIDER_ROWS_METRIC => &mut target.fused_distinct_rider_rows,
+            TWO_PASS_ADMITTED_KEYS_METRIC => &mut target.two_pass_admitted_keys,
+            TWO_PASS_ELIMINATED_ROWS_METRIC => &mut target.two_pass_eliminated_rows,
+            TWO_PASS_DECLINED_METRIC => &mut target.two_pass_declined,
+            TOPK_PAYLOAD_ROWS_GATHERED_METRIC => &mut target.topk_payload_rows_gathered,
+            UNORDERED_LIMIT_LOCKED_GROUPS_METRIC => &mut target.unordered_limit_locked_groups,
+            _ => return false,
+        };
+        *slot = Some(slot.unwrap_or(0).saturating_add(amount));
+        true
+    }
+
+    /// Dispatches one named additive substrate counter into a [`SubstrateCounters`] struct.
+    fn record_substrate_into(target: &mut SubstrateCounters, name: &str, amount: u64) -> bool {
+        let slot = match name {
+            SCANS_BUILT_METRIC => &mut target.scans_built,
+            FILES_OPENED_METRIC => &mut target.files_opened,
+            SEGMENTS_SCANNED_METRIC => &mut target.segments_scanned,
+            BYTES_READ_METRIC => &mut target.bytes_read,
+            HASHES_COMPUTED_METRIC => &mut target.hashes_computed,
+            DICT_SLICES_MATERIALIZED_METRIC => &mut target.dict_slices_materialized,
+            _ => return false,
+        };
+        *slot = Some(slot.unwrap_or(0).saturating_add(amount));
+        true
+    }
+
     /// Dispatches one named work-diagnostic count into `diag`, returning `true`
-    /// when `name` is one of the 11 pinned REQ-011 work-diagnostic counters.
+    /// when `name` is one of the 11 pinned work-diagnostic counters.
     fn record_work_diagnostic_counter(diag: &WorkDiagnostics, name: &str, amount: u64) -> bool {
         match name {
             PREPARED_TILES_CONSUMED_METRIC => diag.add_prepared_tiles(amount),
@@ -1128,17 +1688,25 @@ impl QueryProfile {
     /// span and emits the structured `INFO` work-diagnostics record; a record
     /// with evidence also carries the process-wide finalized and emitted
     /// profile counts, so duplicate or Drop-fallback records are visible.
-    fn emit_work_diagnostics(diag: &WorkDiagnostics, substrate: SubstrateDiagnosticsSnapshot) {
+    fn emit_work_diagnostics(
+        diag: &WorkDiagnostics,
+        substrate: SubstrateDiagnosticsSnapshot,
+        outcome: TerminalOutcome,
+    ) {
         let evidence_status = diag.evidence_status();
         let rss = sample_process_rss();
         let span = tracing::Span::current();
         span.record("evidence_status", evidence_status.as_str());
         let trace_id = diag.trace_id.as_deref().unwrap_or_default();
+        let profile_v2 = diag.snapshot_v2(substrate, outcome);
+        let profile_v2_json = serde_json::to_string(&profile_v2).unwrap_or_default();
         if evidence_status == WorkEvidenceStatus::Unavailable {
             tracing::info!(
                 target: "bifrost_oracle::oracle::profile",
                 trace_id = %trace_id,
                 evidence_status = %evidence_status.as_str(),
+                terminal_outcome = ?profile_v2.terminal_outcome,
+                profile_v2 = %profile_v2_json,
                 "Oracle query work diagnostics"
             );
             return;
@@ -1146,8 +1714,10 @@ impl QueryProfile {
         Self::record_work_diagnostics_span(&span, diag, substrate, rss);
         tracing::info!(
             target: "bifrost_oracle::oracle::profile",
+            schema_version = QUERY_PROFILE_SCHEMA_VERSION,
             trace_id = %trace_id,
             evidence_status = %evidence_status.as_str(),
+            terminal_outcome = ?profile_v2.terminal_outcome,
             finalized_profiles = FINALIZED_PROFILES.load(Ordering::Relaxed),
             emitted_profiles = EMITTED_PROFILES.load(Ordering::Relaxed),
             prepared_tiles_consumed = diag.prepared_tiles(),
@@ -1173,6 +1743,7 @@ impl QueryProfile {
             merge_ns = substrate.merge_ns,
             current_rss_bytes = rss.current_rss_bytes,
             peak_rss_bytes = rss.peak_rss_bytes,
+            profile_v2 = %profile_v2_json,
             "Oracle query work diagnostics"
         );
     }
@@ -1237,8 +1808,15 @@ impl QueryProfile {
     /// descendant has settled, so emission never waits on the last `Arc`
     /// drop, which a lingering owner can postpone indefinitely. A later call
     /// or the `Drop` fallback emits nothing more.
+    #[cfg(test)]
     pub(crate) fn settle(&self) {
-        self.emit_once(true);
+        self.settle_with_outcome(TerminalOutcome::Succeeded);
+    }
+
+    /// Emits this settled profile now, once, preserving the terminal outcome
+    /// distinctly (succeeded, failed, cancelled, or abandoned).
+    pub(crate) fn settle_with_outcome(&self, outcome: TerminalOutcome) {
+        self.emit_once(true, outcome);
     }
 
     /// Emits the profile as [`ProfileFamily::ORACLE_QUERY`] unless profiling
@@ -1246,10 +1824,11 @@ impl QueryProfile {
     /// [`EMITTED_PROFILES`] and, when `settled`, in [`FINALIZED_PROFILES`].
     ///
     /// When opt-in work diagnostics are active, also records all 11 folded
-    /// REQ-011 work-diagnostic totals on the active leader
+    /// work-diagnostic totals on the active leader
     /// `bifrost.oracle.stream` span and emits one structured `INFO`
-    /// work-diagnostics record keyed by `trace_id`, carrying both counts.
-    fn emit_once(&self, settled: bool) {
+    /// work-diagnostics record keyed by `trace_id`, carrying both counts and
+    /// the serialized schema v2 profile.
+    fn emit_once(&self, settled: bool, outcome: TerminalOutcome) {
         if !self.enabled || self.emitted.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1259,7 +1838,7 @@ impl QueryProfile {
         EMITTED_PROFILES.fetch_add(1, Ordering::Relaxed);
         let substrate = self.substrate_snapshot();
         if let Some(diag) = self.work_diagnostics.as_deref() {
-            Self::emit_work_diagnostics(diag, substrate);
+            Self::emit_work_diagnostics(diag, substrate, outcome);
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
             ProfileFamily::ORACLE_QUERY.emit(&self.events());
@@ -1333,7 +1912,7 @@ impl Drop for QueryProfile {
     /// Emits the profile if [`QueryProfile::settle`] never did, so an attempt
     /// abandoned before settlement still reports what it folded.
     fn drop(&mut self) {
-        self.emit_once(false);
+        self.emit_once(false, TerminalOutcome::Abandoned);
     }
 }
 

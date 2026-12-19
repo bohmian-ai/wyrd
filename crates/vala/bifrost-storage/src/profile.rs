@@ -12,6 +12,19 @@ use std::fmt::Write as _;
 
 use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
 
+pub use crate::profile_v2::{
+    ArrowProfile, CacheOwner, CacheOwnerCounterSnapshot, CacheOwnerCounters, CacheOwnerProfile,
+    ConditionsProfile, DecodeProfile, DictionaryProfile, EvidenceCompleteness, ExecutionProfile,
+    HashingProfile, LegacyWorkCounters, MetadataProfile, PayloadProfile, ProfileFoldError,
+    QUERY_PROFILE_SCHEMA_VERSION, QueryProfileV2, RecoveryProfile, SourcesProfile, SpillProfile,
+    SubstrateCounters, TerminalOutcome, WorkContribution, v2_metrics, work_diagnostics_enabled,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use crate::profile_v2::{
+    ScopedWorkDiagnosticsGuard, ScopedWorkDiagnosticsOffGuard, enable_work_diagnostics_for_test,
+    lock_work_diagnostics_off_for_test,
+};
+
 /// One profile event's accumulated value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileValue {

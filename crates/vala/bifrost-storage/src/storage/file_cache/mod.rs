@@ -44,6 +44,7 @@ use std::sync::{Arc, RwLock};
 
 use tokio_util::sync::CancellationToken;
 
+use crate::profile_v2::{CacheOwner, CacheOwnerCounterSnapshot, CacheOwnerCounters};
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::single_flight::SingleFlightCancelled;
 pub use charged_entry::ChargedEntry;
@@ -94,6 +95,8 @@ pub struct ImmutableFileCache {
     resources: Option<OracleMetadataResources>,
     /// Per-class telemetry counters (`[segments, indexes, flat_dicts, filters, conditions]`).
     stats: Arc<[CacheStats; CACHE_KIND_COUNT]>,
+    /// Opt-in v2 cache-owner telemetry counters per class (no-op when disabled).
+    owner_profile: [CacheOwnerCounters; CACHE_KIND_COUNT],
     /// Shared accounting handle referenced weakly by cached entries for
     /// secondary table admission (e.g. lazy `Fp128` tables).
     secondary_owner: Arc<SecondaryCacheOwner>,
@@ -128,6 +131,7 @@ impl ImmutableFileCache {
     pub fn new(budget_bytes: usize, resources: Option<OracleMetadataResources>) -> Self {
         let state = Arc::new(RwLock::new(UnifiedCacheState::default()));
         let stats = Arc::new(std::array::from_fn(|_| CacheStats::default()));
+        let owner_profile = std::array::from_fn(|_| CacheOwnerCounters::new());
         #[cfg(any(test, feature = "test-support"))]
         let kind_cap_override_bytes = Arc::new(std::array::from_fn(|_| {
             std::sync::atomic::AtomicUsize::new(usize::MAX)
@@ -145,6 +149,7 @@ impl ImmutableFileCache {
             budget_bytes,
             resources,
             stats,
+            owner_profile,
             secondary_owner,
             dict_hot_path_stats: DictHotPathStats::default(),
             front_coded_fingerprints:
@@ -162,6 +167,35 @@ impl ImmutableFileCache {
     #[must_use]
     pub const fn limit_bytes(&self) -> usize {
         self.budget_bytes
+    }
+
+    /// Captures a cumulative v2 profile snapshot for one of the classes owned
+    /// by this unified cache (`PreparedIndex`, `FlatDictionary`,
+    /// `DictionaryExpression`, or `Condition`).
+    #[must_use]
+    pub fn owner_profile_snapshot(&self, owner: CacheOwner) -> Option<CacheOwnerCounterSnapshot> {
+        let kind = match owner {
+            CacheOwner::PreparedIndex => CacheKind::PreparedIndex,
+            CacheOwner::FlatDictionary => CacheKind::FlatDict,
+            CacheOwner::DictionaryExpression => CacheKind::DictFilter,
+            CacheOwner::Condition => CacheKind::Condition,
+            _ => return None,
+        };
+        let retained = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .kind_resident_bytes[kind.index()];
+        Some(self.owner_profile[kind.index()].snapshot(u64::try_from(retained).unwrap_or(u64::MAX)))
+    }
+
+    /// Captures cumulative v2 profile snapshots for [`CacheOwner::FrontCoded`]
+    /// and [`CacheOwner::Fingerprint`] from this cache's resident store.
+    #[must_use]
+    pub fn front_coded_profile_snapshots(
+        &self,
+    ) -> (CacheOwnerCounterSnapshot, CacheOwnerCounterSnapshot) {
+        self.front_coded_fingerprints.profile_snapshots()
     }
 
     /// Evicts cold entries via the unified CLOCK hand until at least
@@ -186,6 +220,7 @@ impl ImmutableFileCache {
                 self.stats[kind.index()]
                     .evictions
                     .fetch_add(1, Ordering::Relaxed);
+                self.owner_profile[kind.index()].record_eviction(1);
                 freed = freed.saturating_add(bytes);
                 evicted_batch.push(value);
             }
@@ -226,6 +261,7 @@ impl ImmutableFileCache {
         self.stats[V::KIND.index()]
             .hits
             .fetch_add(1, Ordering::Relaxed);
+        self.owner_profile[V::KIND.index()].record_hit();
         Some(typed)
     }
 
@@ -491,6 +527,7 @@ impl ImmutableFileCache {
             self.stats[kind_idx]
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
+            self.owner_profile[kind_idx].record_refusal();
             drop(guard);
             return CacheOutcome::Uncached(value);
         }
@@ -503,6 +540,7 @@ impl ImmutableFileCache {
                     self.stats[kind_idx]
                         .refusals
                         .fetch_add(1, Ordering::Relaxed);
+                    self.owner_profile[kind_idx].record_refusal();
                     drop(guard);
                     return CacheOutcome::Uncached(value);
                 }
@@ -528,6 +566,16 @@ impl ImmutableFileCache {
         );
 
         if admitted {
+            self.owner_profile[kind_idx].record_admission();
+            if crate::profile_v2::work_diagnostics_enabled() {
+                let retained = self
+                    .state
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .kind_resident_bytes[kind_idx];
+                self.owner_profile[kind_idx]
+                    .observe_retained_bytes(u64::try_from(retained).unwrap_or(u64::MAX));
+            }
             guard.settle_cached(unified_value);
             CacheOutcome::Cached(entry)
         } else {
@@ -535,6 +583,7 @@ impl ImmutableFileCache {
             self.stats[kind_idx]
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
+            self.owner_profile[kind_idx].record_refusal();
             drop(guard);
             Self::unwrap_refused_entry(entry)
         }
@@ -581,6 +630,7 @@ impl ImmutableFileCache {
                         resident.referenced.store(true, Ordering::Relaxed);
                     }
                     self.stats[kind_idx].hits.fetch_add(1, Ordering::Relaxed);
+                    self.owner_profile[kind_idx].record_hit();
                     return Ok(CacheAdmissionOutcome::Cached(typed));
                 }
                 if let Some(slot) = state.in_flight.get(&unified_key) {
@@ -620,6 +670,7 @@ impl ImmutableFileCache {
         };
 
         self.stats[kind_idx].misses.fetch_add(1, Ordering::Relaxed);
+        self.owner_profile[kind_idx].record_miss();
         let charge = estimated_bytes.max(1);
         let ReserveOutcome::Admitted(reservation) =
             self.try_reserve_before_alloc(kind, charge, &mut guard)
@@ -627,6 +678,7 @@ impl ImmutableFileCache {
             self.stats[kind_idx]
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
+            self.owner_profile[kind_idx].record_refusal();
             drop(guard);
             return Ok(CacheAdmissionOutcome::Refused);
         };
@@ -718,6 +770,7 @@ impl ImmutableFileCache {
                         resident.referenced.store(true, Ordering::Relaxed);
                     }
                     self.stats[kind_idx].hits.fetch_add(1, Ordering::Relaxed);
+                    self.owner_profile[kind_idx].record_hit();
                     return Ok(CacheAdmissionOutcome::Cached(typed));
                 }
                 if let Some(slot) = state.in_flight.get(&unified_key) {
@@ -757,6 +810,7 @@ impl ImmutableFileCache {
         };
 
         self.stats[kind_idx].misses.fetch_add(1, Ordering::Relaxed);
+        self.owner_profile[kind_idx].record_miss();
         let charge = estimated_bytes.max(1);
         let ReserveOutcome::Admitted(reservation) =
             self.try_reserve_before_alloc(kind, charge, &mut guard)
@@ -764,6 +818,7 @@ impl ImmutableFileCache {
             self.stats[kind_idx]
                 .refusals
                 .fetch_add(1, Ordering::Relaxed);
+            self.owner_profile[kind_idx].record_refusal();
             drop(guard);
             return Ok(CacheAdmissionOutcome::Refused);
         };
@@ -1302,6 +1357,7 @@ impl ImmutableFileCache {
                 self.dict_hot_path_stats
                     .warm_dictionary_builds
                     .fetch_add(1, Ordering::Relaxed);
+                self.owner_profile[CacheKind::FlatDict.index()].record_rebuild();
             }
         }
         #[cfg(not(any(test, feature = "test-support")))]

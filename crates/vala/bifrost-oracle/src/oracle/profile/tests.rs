@@ -247,7 +247,7 @@ async fn s10_disabled_profile_avoids_allocation_and_enabled_emits_once_after_set
     );
 }
 
-/// Synthetic REQ-011 work-diagnostic counter values attached to one
+/// Synthetic work-diagnostic counter values attached to one
 /// [`SyntheticWorkPlan`] node.
 #[derive(Debug, Default, Clone, Copy)]
 struct SyntheticWorkCounts {
@@ -275,11 +275,13 @@ struct SyntheticWorkCounts {
     unordered_limit_locked_groups: usize,
 }
 
-/// Minimal `ExecutionPlan` emitting synthetic REQ-011 work-diagnostic
+/// Minimal `ExecutionPlan` emitting synthetic work-diagnostic
 /// counters and `output_rows` for unit testing [`QueryProfile::fold_root`]
 /// across multi-node trees.
 #[derive(Debug)]
 struct SyntheticWorkPlan {
+    /// Operator name reported by [`ExecutionPlan::name`].
+    name: &'static str,
     /// Plan schema (unused at runtime; this plan is never executed).
     schema: Arc<Schema>,
     /// Pre-computed plan properties.
@@ -347,6 +349,7 @@ impl SyntheticWorkPlan {
         let rows = MetricBuilder::new(&metrics).output_rows(0);
         rows.add(1);
         Arc::new(Self {
+            name: "SyntheticWorkPlan",
             schema,
             properties,
             metrics,
@@ -374,6 +377,7 @@ impl SyntheticWorkPlan {
         let rows = MetricBuilder::new(&metrics).output_rows(0);
         rows.add(1);
         Arc::new(Self {
+            name: "SyntheticWorkPlan",
             schema,
             properties,
             metrics,
@@ -409,11 +413,19 @@ impl SyntheticWorkPlan {
         // Partition 1: capture disabled (baseline metrics only).
         MetricBuilder::new(&metrics).output_rows(1).add(10);
         Arc::new(Self {
+            name: "SyntheticWorkPlan",
             schema,
             properties,
             metrics,
             children: Vec::new(),
         })
+    }
+
+    /// Builds a named synthetic plan node with baseline `output_rows` only.
+    fn named_without_work_metrics(name: &'static str) -> Arc<Self> {
+        let mut plan = Self::without_work_metrics(Vec::new());
+        Arc::get_mut(&mut plan).expect("unique Arc").name = name;
+        plan
     }
 }
 
@@ -423,13 +435,13 @@ impl datafusion::physical_plan::DisplayAs for SyntheticWorkPlan {
         _t: datafusion::physical_plan::DisplayFormatType,
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
-        f.write_str("SyntheticWorkPlan")
+        f.write_str(self.name)
     }
 }
 
 impl ExecutionPlan for SyntheticWorkPlan {
     fn name(&self) -> &'static str {
-        "SyntheticWorkPlan"
+        self.name
     }
 
     fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
@@ -445,6 +457,7 @@ impl ExecutionPlan for SyntheticWorkPlan {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         Ok(Arc::new(Self {
+            name: self.name,
             schema: Arc::clone(&self.schema),
             properties: Arc::clone(&self.properties),
             metrics: self.metrics.clone(),
@@ -480,7 +493,7 @@ impl ExecutionPlan for SyntheticWorkPlan {
 
 /// Installing an ordinary `metrics` recorder without
 /// `WYRD_ORACLE_WORK_DIAGNOSTICS=1` allocates no work-diagnostic state and
-/// suppresses all 11 REQ-011 work-diagnostic counters while still emitting
+/// suppresses all 11 work-diagnostic counters while still emitting
 /// normal `QueryProfile` metrics.
 ///
 /// # Panics
@@ -552,7 +565,7 @@ fn ordinary_metrics_recorder_does_not_enable_work_diagnostics() {
     );
 }
 
-/// Enabled work diagnostics fold all 11 REQ-011 counters across a
+/// Enabled work diagnostics fold all 11 counters across a
 /// multi-node tree once without double-counting, emit them as profile
 /// counters, and record them on the active leader span.
 ///
@@ -1251,7 +1264,7 @@ fn emit_settled_profile_waves(dispatch: &tracing::Dispatch, expected_traces: &[(
             } else {
                 canonical.clone()
             };
-            let profile = QueryProfile::with_options_and_trace(true, true, Some(&raw_trace));
+            let profile = QueryProfile::with_options_and_trace(true, true, Some(&raw_trace), None);
             let plan = SyntheticWorkPlan::new(
                 SyntheticWorkCounts {
                     prepared_tiles: usize::try_from(*tiles).unwrap_or(usize::MAX),
@@ -1272,8 +1285,12 @@ fn emit_settled_profile_waves(dispatch: &tracing::Dispatch, expected_traces: &[(
                     tracing::dispatcher::with_default(&dispatch, || {
                         let mut held = Vec::with_capacity(chunk.len());
                         for (canonical, tiles) in chunk {
-                            let profile =
-                                QueryProfile::with_options_and_trace(true, true, Some(canonical));
+                            let profile = QueryProfile::with_options_and_trace(
+                                true,
+                                true,
+                                Some(canonical),
+                                None,
+                            );
                             let plan = SyntheticWorkPlan::new(
                                 SyntheticWorkCounts {
                                     prepared_tiles: usize::try_from(*tiles).unwrap_or(usize::MAX),
@@ -1439,4 +1456,285 @@ fn global_work_metrics_cover_every_partition_while_partition_gaps_stay_partial()
             .map(super::WorkDiagnostics::evidence_status);
         assert_eq!(status, Some(expected), "global work metric: {global}");
     }
+}
+
+/// Verifies `QueryProfile` v2 folding covers additive and maximum physical
+/// counters, rejects double folding and overflow, preserves unsuccessful
+/// terminal outcomes distinctly, and stays completely unallocated when
+/// disabled.
+///
+/// # Panics
+///
+/// Panics if any v2 counter, error rejection, terminal outcome, or
+/// disabled-path invariant fails.
+#[test]
+fn profile_v2_folds_metrics_rejects_defects_and_skips_when_disabled() {
+    use bifrost_storage::profile_v2::{
+        EvidenceCompleteness, ProfileFoldError, QUERY_PROFILE_SCHEMA_VERSION, TerminalOutcome,
+        WorkContribution, v2_metrics,
+    };
+    use datafusion::physical_plan::metrics::MetricBuilder;
+
+    let disabled = QueryProfile::with_options(false, false);
+    assert!(
+        disabled
+            .profile_v2_snapshot(TerminalOutcome::Succeeded)
+            .is_none()
+    );
+    assert!(disabled.work_diagnostics.is_none());
+
+    let plan = SyntheticWorkPlan::without_work_metrics(Vec::new());
+    MetricBuilder::new(&plan.metrics)
+        .counter(v2_metrics::PAYLOAD_GATHERED_ROWS, 0)
+        .add(42);
+    MetricBuilder::new(&plan.metrics)
+        .counter(v2_metrics::HASH_MAX_CHAIN, 0)
+        .add(5);
+    MetricBuilder::new(&plan.metrics)
+        .counter(v2_metrics::HASH_MAX_CHAIN, 1)
+        .add(9);
+    MetricBuilder::new(&plan.metrics)
+        .counter(v2_metrics::EXEC_ACTIVE_WORKERS, 0)
+        .add(4);
+    MetricBuilder::new(&plan.metrics)
+        .counter(v2_metrics::EXEC_ACTIVE_WORKERS, 1)
+        .add(8);
+
+    let profile = QueryProfile::with_options_and_trace(true, true, Some("TRACE-V2"), None);
+    profile.fold_root(plan.as_ref());
+
+    let mut contrib = WorkContribution {
+        evidence_status: EvidenceCompleteness::Complete,
+        terminal_outcome: TerminalOutcome::Failed,
+        ..Default::default()
+    };
+    contrib.decode.decoded_values = Some(128);
+    profile
+        .fold_remote_contribution("remote-0", &contrib)
+        .expect("remote fold succeeds");
+    assert!(matches!(
+        profile.fold_remote_contribution("remote-0", &contrib),
+        Err(ProfileFoldError::DoubleFold { .. })
+    ));
+
+    let v2 = profile
+        .profile_v2_snapshot(TerminalOutcome::Cancelled)
+        .expect("v2 snapshot present");
+    assert_eq!(v2.schema_version, QUERY_PROFILE_SCHEMA_VERSION);
+    assert_eq!(v2.trace_id.as_deref(), Some("trace-v2"));
+    assert_eq!(v2.payload.gathered_rows, Some(42));
+    assert_eq!(v2.decode.decoded_values, Some(128));
+    assert_eq!(v2.hashing.max_chain, Some(9));
+    assert_eq!(v2.execution.active_workers, Some(8));
+    assert_eq!(v2.terminal_outcome, TerminalOutcome::Cancelled);
+    assert_eq!(v2.evidence_status, EvidenceCompleteness::Partial);
+    assert!(v2.sources.rebinds.is_none());
+}
+
+/// Verifies `RangeCache` owner counters record hits, misses, admissions, and
+/// peak retained bytes only when work diagnostics are enabled.
+#[test]
+fn range_cache_profile_counters_track_enabled_only() {
+    use bifrost_storage::resources::OracleMetadataResources;
+    use bifrost_storage::storage::RangeCache;
+    use bytes::Bytes;
+    use object_store::path::Path;
+
+    let off_guard = super::lock_work_diagnostics_off_for_test();
+    let resources = OracleMetadataResources::for_test(2 * 1024 * 1024 * 1024);
+    let cache = RangeCache::new(64 * 1024, resources);
+    let path = Path::from("file.vortex");
+    let _ = cache.get(&path, &(0..16));
+    let _ = cache.put(&path, 0..16, Bytes::from_static(b"0123456789abcdef"));
+    let _ = cache.get(&path, &(0..16));
+    let off_snap = cache.profile_snapshot();
+    assert_eq!(off_snap.lookups, 0);
+    assert_eq!(off_snap.admissions, 0);
+    drop(off_guard);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let _on = super::enable_work_diagnostics_for_test().await;
+        let path2 = Path::from("file2.vortex");
+        let _ = cache.get(&path2, &(0..8));
+        let _ = cache.put(&path2, 0..8, Bytes::from_static(b"abcdefgh"));
+        let _ = cache.get(&path2, &(0..8));
+        let on_snap = cache.profile_snapshot();
+        assert_eq!(on_snap.lookups, 2);
+        assert_eq!(on_snap.misses, 1);
+        assert_eq!(on_snap.hits, 1);
+        assert_eq!(on_snap.admissions, 1);
+        assert!(on_snap.peak_retained_bytes >= 8);
+    });
+}
+
+/// Verifies unobserved legacy and substrate counters stay `None` (never
+/// fabricated as `Some(0)`), while an explicitly emitted `0` stays `Some(0)`.
+#[test]
+fn profile_v2_preserves_none_for_unobserved_counters_and_some_zero_when_observed() {
+    use bifrost_storage::profile_v2::TerminalOutcome;
+    use datafusion::physical_plan::metrics::MetricBuilder;
+
+    let plan = SyntheticWorkPlan::without_work_metrics(Vec::new());
+    MetricBuilder::new(&plan.metrics)
+        .counter(super::PREPARED_TILES_CONSUMED_METRIC, 0)
+        .add(0);
+    MetricBuilder::new(&plan.metrics)
+        .counter(super::SCANS_BUILT_METRIC, 0)
+        .add(0);
+
+    let profile = QueryProfile::with_options(true, true);
+    profile.fold_root(plan.as_ref());
+    let v2 = profile
+        .profile_v2_snapshot(TerminalOutcome::Succeeded)
+        .expect("v2 snapshot present");
+
+    assert_eq!(v2.legacy_work.prepared_tiles_consumed, Some(0));
+    assert!(v2.legacy_work.generic_decode_spans.is_none());
+    assert!(v2.legacy_work.code_domain_rows.is_none());
+    assert_eq!(v2.substrate.scans_built, Some(0));
+    assert!(v2.substrate.files_opened.is_none());
+    assert!(v2.substrate.bytes_read.is_none());
+}
+
+/// Verifies an operator partition emitting only a subset of its expected
+/// counters is never credited as `Complete` (stays `Unavailable` when zero
+/// partitions are complete and `Partial` when another partition is complete).
+#[test]
+fn partial_operator_metrics_are_not_credited_as_complete() {
+    use bifrost_storage::profile_v2::{EvidenceCompleteness, TerminalOutcome, v2_metrics};
+    use datafusion::physical_plan::metrics::MetricBuilder;
+
+    let plan_none_complete =
+        SyntheticWorkPlan::named_without_work_metrics("FusedScalarAggregateExec");
+    MetricBuilder::new(&plan_none_complete.metrics)
+        .counter(v2_metrics::EXEC_PHYSICAL_INPUT_ROWS, 0)
+        .add(100);
+    let profile_none = QueryProfile::with_options(true, true);
+    profile_none.fold_root(plan_none_complete.as_ref());
+    let v2_none = profile_none
+        .profile_v2_snapshot(TerminalOutcome::Succeeded)
+        .expect("v2 snapshot present");
+    assert_eq!(v2_none.evidence_status, EvidenceCompleteness::Unavailable);
+
+    let plan_mixed = SyntheticWorkPlan::named_without_work_metrics("FusedScalarAggregateExec");
+    MetricBuilder::new(&plan_mixed.metrics)
+        .counter(super::PREPARED_TILES_CONSUMED_METRIC, 0)
+        .add(2);
+    MetricBuilder::new(&plan_mixed.metrics)
+        .counter(super::GENERIC_DECODE_SPANS_METRIC, 0)
+        .add(0);
+    MetricBuilder::new(&plan_mixed.metrics)
+        .counter(v2_metrics::EXEC_PHYSICAL_INPUT_ROWS, 0)
+        .add(50);
+    MetricBuilder::new(&plan_mixed.metrics)
+        .counter(v2_metrics::EXEC_PHYSICAL_INPUT_ROWS, 1)
+        .add(50);
+    let profile_mixed = QueryProfile::with_options(true, true);
+    profile_mixed.fold_root(plan_mixed.as_ref());
+    let v2_mixed = profile_mixed
+        .profile_v2_snapshot(TerminalOutcome::Succeeded)
+        .expect("v2 snapshot present");
+    assert_eq!(v2_mixed.evidence_status, EvidenceCompleteness::Partial);
+}
+
+/// Verifies `new_if_enabled_with_trace_and_storage` captures real
+/// `BifrostStorage::cache_profile_snapshots()` deltas into `QueryProfileV2`
+/// when work diagnostics are enabled and does not retain storage when disabled.
+#[test]
+fn query_profile_captures_storage_cache_deltas_when_enabled() {
+    use bifrost_storage::profile_v2::{CacheOwner, TerminalOutcome};
+    use bifrost_storage::resources::OracleResources;
+    use bifrost_storage::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
+    use bytes::Bytes;
+    use object_store::path::Path;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let oracle = OracleResources::for_test();
+    let managed_bytes = oracle
+        .snapshot()
+        .expect("oracle resource snapshot")
+        .plan
+        .managed_memory_bytes as u64;
+    let policy =
+        BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), managed_bytes, true)
+            .expect("resolve storage policy");
+    let storage = Arc::new(
+        BifrostStorage::new(
+            &wyrd_storage::BackendConfig::Local {
+                root: tmp.path().to_path_buf(),
+            },
+            policy,
+        )
+        .expect("create BifrostStorage")
+        .with_oracle_caches(&oracle.metadata())
+        .expect("wire oracle caches"),
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let _on = super::enable_work_diagnostics_for_test().await;
+        let profile =
+            QueryProfile::new_if_enabled_with_trace_and_storage(Some("cache-trace"), &storage)
+                .expect("profile enabled");
+        let range = storage.data_cache().expect("range cache present");
+        let path = Path::from("delta.vortex");
+        let _ = range.get(&path, &(0..8));
+        let _ = range.put(&path, 0..8, Bytes::from_static(b"abcdefgh"));
+        let _ = range.get(&path, &(0..8));
+
+        let v2 = profile
+            .profile_v2_snapshot(TerminalOutcome::Succeeded)
+            .expect("v2 snapshot present");
+        let range_profile = v2
+            .caches
+            .get(&CacheOwner::Range)
+            .expect("range cache profile present");
+        assert_eq!(range_profile.lookups, Some(2));
+        assert_eq!(range_profile.misses, Some(1));
+        assert_eq!(range_profile.hits, Some(1));
+        assert_eq!(range_profile.admissions, Some(1));
+    });
+}
+
+/// Verifies `fold_distributed_root` routes remote follower stage metrics
+/// through `fold_remote_contribution`, rejects double folding, and preserves
+/// `None` for unobserved counters.
+#[test]
+fn fold_distributed_root_routes_through_fold_remote_contribution() {
+    use bifrost_storage::profile_v2::{
+        EvidenceCompleteness, ProfileFoldError, TerminalOutcome, WorkContribution, v2_metrics,
+    };
+    use datafusion::physical_plan::metrics::MetricBuilder;
+
+    let plan = SyntheticWorkPlan::without_work_metrics(Vec::new());
+    MetricBuilder::new(&plan.metrics)
+        .counter(super::PREPARED_TILES_CONSUMED_METRIC, 0)
+        .add(3);
+    MetricBuilder::new(&plan.metrics)
+        .counter(v2_metrics::PAYLOAD_GATHERED_ROWS, 0)
+        .add(17);
+
+    let profile = QueryProfile::with_options(true, true);
+    profile.fold_distributed_root(plan.as_ref());
+    let v2 = profile
+        .profile_v2_snapshot(TerminalOutcome::Succeeded)
+        .expect("v2 snapshot present");
+    assert_eq!(v2.evidence_status, EvidenceCompleteness::Complete);
+    assert_eq!(v2.legacy_work.prepared_tiles_consumed, Some(3));
+    assert!(v2.legacy_work.generic_decode_spans.is_none());
+    assert_eq!(v2.payload.gathered_rows, Some(17));
+    assert!(v2.decode.decoded_values.is_none());
+
+    assert!(matches!(
+        profile.fold_remote_contribution(
+            super::DISTRIBUTED_CONTRIBUTION_ID,
+            &WorkContribution::default()
+        ),
+        Err(ProfileFoldError::DoubleFold { .. })
+    ));
 }

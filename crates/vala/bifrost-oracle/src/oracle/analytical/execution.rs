@@ -890,7 +890,7 @@ impl AnalyticalGraphMetricFold {
             plan = %datafusion::physical_plan::displayable(executed.as_ref()).indent(true),
             "analytical metric-carrier plan"
         );
-        self.profile.fold_root(executed.as_ref());
+        self.profile.fold_distributed_root(executed.as_ref());
         Ok(super::super::exec::output_sort_evidence(&executed))
     }
 }

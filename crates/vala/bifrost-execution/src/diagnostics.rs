@@ -1,13 +1,19 @@
-//! Work-diagnostic counter names and the process-wide diagnostics switch the
-//! physical operators consult.
+//! Work-diagnostic counter names and re-exports of the shared process-wide
+//! diagnostics switch owned by `bifrost_storage::profile_v2`.
 //!
 //! Operators register a work-diagnostic counter only when
 //! [`work_diagnostics_enabled`] is `true`; when it is `false` they allocate,
 //! mutate, time, lock, and emit nothing for diagnostics. Oracle owns the
 //! per-query `QueryProfile` that folds these counters and settles them; this
-//! module owns only the names both sides agree on and the switch.
+//! module owns only the legacy names both sides agree on and re-exports the
+//! v2 names and switch.
 
-use std::sync::LazyLock;
+#[cfg(any(test, feature = "test-support"))]
+pub use bifrost_storage::profile_v2::{
+    ScopedWorkDiagnosticsGuard, ScopedWorkDiagnosticsOffGuard, enable_work_diagnostics_for_test,
+    lock_work_diagnostics_off_for_test,
+};
+pub use bifrost_storage::profile_v2::{v2_metrics, work_diagnostics_enabled};
 
 /// Pinned work-diagnostic counter name for `<=1,024`-value prepared tiles
 /// consumed by `oracle/fused/` scalar execution.
@@ -92,91 +98,3 @@ pub const INGEST_NS_METRIC: &str = "ingest_ns";
 /// Pinned substrate-diagnostic timing name for nanoseconds spent merging
 /// partial operator states.
 pub const MERGE_NS_METRIC: &str = "merge_ns";
-
-/// Process-launch environment variable that opts into Oracle query work
-/// diagnostics capture.
-const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
-
-/// Process-launch opt-in cache for `WYRD_ORACLE_WORK_DIAGNOSTICS=1`.
-///
-/// Read once per process so hot-path [`work_diagnostics_enabled`] checks
-/// never lock or scan the process environment or allocate an `OsString`.
-static WORK_DIAGNOSTICS_ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var_os(WORK_DIAGNOSTICS_ENV).is_some_and(|value| value == "1"));
-
-#[cfg(any(test, feature = "test-support"))]
-static TEST_WORK_DIAGNOSTICS_GUARDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(any(test, feature = "test-support"))]
-static TEST_WORK_DIAGNOSTICS_LOCK: LazyLock<tokio::sync::RwLock<()>> =
-    LazyLock::new(|| tokio::sync::RwLock::new(()));
-
-/// Scoped RAII guard that opts in-process tests into REQ-011 query work
-/// diagnostics while coordinating with default-off tests via a reader/writer
-/// lock so concurrent `cargo test` runs never cross-contaminate.
-///
-/// Compiled only under `#[cfg(any(test, feature = "test-support"))]`, leaving
-/// production and benchmark builds with zero extra checks or state.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-pub struct ScopedWorkDiagnosticsGuard {
-    _read_lock: tokio::sync::RwLockReadGuard<'static, ()>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for ScopedWorkDiagnosticsGuard {
-    fn drop(&mut self) {
-        TEST_WORK_DIAGNOSTICS_GUARDS.fetch_sub(1, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Scoped RAII guard for default-off invariant tests, holding an exclusive
-/// write lock so no concurrent test can enable work diagnostics in the same
-/// process while the default-off assertion runs.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-pub struct ScopedWorkDiagnosticsOffGuard {
-    _write_lock: tokio::sync::RwLockWriteGuard<'static, ()>,
-}
-
-/// Enables REQ-011 query work diagnostics for the lifetime of the returned
-/// [`ScopedWorkDiagnosticsGuard`] in scoped async tests.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn enable_work_diagnostics_for_test() -> ScopedWorkDiagnosticsGuard {
-    let read_lock = TEST_WORK_DIAGNOSTICS_LOCK.read().await;
-    TEST_WORK_DIAGNOSTICS_GUARDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    ScopedWorkDiagnosticsGuard {
-        _read_lock: read_lock,
-    }
-}
-
-/// Acquires exclusive default-off isolation for synchronous tests verifying
-/// that work diagnostics remain disabled without explicit opt-in.
-#[cfg(any(test, feature = "test-support"))]
-#[must_use]
-pub fn lock_work_diagnostics_off_for_test() -> ScopedWorkDiagnosticsOffGuard {
-    let write_lock = TEST_WORK_DIAGNOSTICS_LOCK.blocking_write();
-    ScopedWorkDiagnosticsOffGuard {
-        _write_lock: write_lock,
-    }
-}
-
-/// Returns `true` only when explicit process-launch opt-in
-/// (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) or a scoped test guard is active.
-///
-/// Installing an ordinary `metrics` recorder enables the query profile but
-/// never enables work-diagnostic counter allocation, folding, or emission.
-#[inline]
-#[must_use]
-pub fn work_diagnostics_enabled() -> bool {
-    #[cfg(any(test, feature = "test-support"))]
-    {
-        *WORK_DIAGNOSTICS_ENABLED
-            || TEST_WORK_DIAGNOSTICS_GUARDS.load(std::sync::atomic::Ordering::Acquire) > 0
-    }
-    #[cfg(not(any(test, feature = "test-support")))]
-    {
-        *WORK_DIAGNOSTICS_ENABLED
-    }
-}

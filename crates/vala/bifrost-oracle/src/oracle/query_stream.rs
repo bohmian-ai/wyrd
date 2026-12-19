@@ -557,7 +557,7 @@ impl Drop for LeaderStreamOwners {
     fn drop(&mut self) {
         drop(self.admitted.take());
         if let Some(profile) = self.profile.take() {
-            profile.settle();
+            profile.settle_with_outcome(bifrost_storage::profile_v2::TerminalOutcome::Abandoned);
         }
     }
 }
@@ -702,7 +702,16 @@ async fn settle_and_finish_stream(inputs: StreamSettlementInputs<'_>) -> QueryTe
     // operator metrics are final. Emitting now, rather than on the last
     // reference's drop, keeps a lingering owner from postponing the record.
     if let Some(profile) = profile.take() {
-        profile.settle();
+        let outcome = match terminal.outcome {
+            QueryTerminalOutcome::Success => {
+                bifrost_storage::profile_v2::TerminalOutcome::Succeeded
+            }
+            QueryTerminalOutcome::Degraded => {
+                bifrost_storage::profile_v2::TerminalOutcome::Unavailable
+            }
+            QueryTerminalOutcome::Failed => bifrost_storage::profile_v2::TerminalOutcome::Failed,
+        };
+        profile.settle_with_outcome(outcome);
     }
     terminal
 }

@@ -26,6 +26,7 @@ pub mod namespaces;
 pub mod otlp_contract;
 pub mod parquet;
 pub mod profile;
+pub mod profile_v2;
 pub mod resources;
 pub mod scan_sizing;
 pub mod schema;

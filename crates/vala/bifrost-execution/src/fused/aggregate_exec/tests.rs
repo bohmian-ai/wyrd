@@ -1595,6 +1595,7 @@ async fn byte_governed_morsel_limit_and_dict_eval_contract() {
             scans_built: Count::new(),
             segments_scanned: Count::new(),
             bytes_read: Count::new(),
+            input_rows: Count::new(),
         },
         pool: Arc::clone(&pool),
     });

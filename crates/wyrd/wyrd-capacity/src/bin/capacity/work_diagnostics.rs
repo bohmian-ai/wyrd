@@ -27,8 +27,12 @@ use wyrd_spec::trace::TraceContext;
 /// query-work diagnostic collection during CPU-profiled ClickBench runs.
 pub const ORACLE_WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
 
-/// Current schema version for `work_diagnostics.json`.
+/// Current default schema version for `work_diagnostics.json`.
 pub const WORK_DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+
+/// Schema v2 version for `work_diagnostics.json` carrying physical observation
+/// families (`WorkCountsV2`) alongside preserved v1 counters.
+pub const WORK_DIAGNOSTICS_SCHEMA_VERSION_V2: u32 = 2;
 
 /// Pinned metric name for `<=1,024`-value prepared tiles consumed by fused
 /// scalar execution.
@@ -161,6 +165,7 @@ pub enum EvidenceStatus {
     Unavailable,
     /// Query-work diagnostics were not applicable for this repetition (for
     /// example, non-CPU profile mode or a query that failed before execution).
+    #[serde(alias = "inapplicable")]
     NotApplicable,
 }
 
@@ -177,6 +182,721 @@ impl EvidenceStatus {
     }
 }
 
+/// Per-cache-owner schema v2 observation counters.
+///
+/// Every counter stays `Option<u64>` so omitted fields remain distinct from
+/// explicit zero observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheOwnerWorkCounts {
+    /// Total cache lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookups: Option<u64>,
+    /// Cache hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hits: Option<u64>,
+    /// Cache misses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misses: Option<u64>,
+    /// Cache admissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admissions: Option<u64>,
+    /// Cache admission refusals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusals: Option<u64>,
+    /// Entry rebuilds triggered after miss or eviction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilds: Option<u64>,
+    /// Evictions performed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evictions: Option<u64>,
+    /// Retained bytes at query/window start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_start_bytes: Option<u64>,
+    /// Retained bytes at query/window end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_end_bytes: Option<u64>,
+    /// Peak retained bytes observed during query/window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_retained_bytes: Option<u64>,
+}
+
+impl CacheOwnerWorkCounts {
+    /// Returns `true` when at least one cache observation is present.
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.lookups.is_some()
+            || self.hits.is_some()
+            || self.misses.is_some()
+            || self.admissions.is_some()
+            || self.refusals.is_some()
+            || self.rebuilds.is_some()
+            || self.evictions.is_some()
+            || self.retained_start_bytes.is_some()
+            || self.retained_end_bytes.is_some()
+            || self.peak_retained_bytes.is_some()
+    }
+
+    /// Merges `incoming` cache counters into `self`, flagging `conflict` when
+    /// both records report differing additive values and taking the maximum
+    /// for `peak_retained_bytes`.
+    fn merge_from(&mut self, incoming: &Self, conflict: &mut bool) {
+        merge_counter_field(&mut self.lookups, incoming.lookups, conflict);
+        merge_counter_field(&mut self.hits, incoming.hits, conflict);
+        merge_counter_field(&mut self.misses, incoming.misses, conflict);
+        merge_counter_field(&mut self.admissions, incoming.admissions, conflict);
+        merge_counter_field(&mut self.refusals, incoming.refusals, conflict);
+        merge_counter_field(&mut self.rebuilds, incoming.rebuilds, conflict);
+        merge_counter_field(&mut self.evictions, incoming.evictions, conflict);
+        merge_counter_field(
+            &mut self.retained_start_bytes,
+            incoming.retained_start_bytes,
+            conflict,
+        );
+        merge_counter_field(
+            &mut self.retained_end_bytes,
+            incoming.retained_end_bytes,
+            conflict,
+        );
+        merge_max_field(&mut self.peak_retained_bytes, incoming.peak_retained_bytes);
+    }
+}
+
+/// Source-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcesWorkCounts {
+    /// Source acquisitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acquisitions: Option<u64>,
+    /// Source rebinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebinds: Option<u64>,
+    /// Stream builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_builds: Option<u64>,
+    /// Stream reopens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_reopens: Option<u64>,
+    /// Cursor resets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_resets: Option<u64>,
+}
+
+/// Decode-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecodeWorkCounts {
+    /// Restart-block resolutions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_resolutions: Option<u64>,
+    /// Restart-block revisits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_revisits: Option<u64>,
+    /// Decoded values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_values: Option<u64>,
+    /// Decompressed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decompressed_bytes: Option<u64>,
+    /// Fallback rows decoded outside fast paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_rows: Option<u64>,
+}
+
+/// Dictionary-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictionaryWorkCounts {
+    /// Dictionary entries evaluated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evaluated_entries: Option<u64>,
+    /// Dictionary expansions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansions: Option<u64>,
+    /// Materialized dictionary bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_bytes: Option<u64>,
+    /// Dictionary code lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_lookups: Option<u64>,
+    /// Dictionary reconstructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstructions: Option<u64>,
+}
+
+/// Payload-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadWorkCounts {
+    /// Payload rows requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_rows: Option<u64>,
+    /// Payload rows gathered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gathered_rows: Option<u64>,
+    /// Payload bytes materialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialized_bytes: Option<u64>,
+    /// Winning rows retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winners: Option<u64>,
+    /// Gather batches executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gather_batches: Option<u64>,
+}
+
+/// Spill-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpillWorkCounts {
+    /// Spill events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<u64>,
+    /// Bytes written to spill storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_written: Option<u64>,
+    /// Bytes read from spill storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_read: Option<u64>,
+    /// Spill partitions created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partitions: Option<u64>,
+}
+
+/// Recovery-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryWorkCounts {
+    /// Rows replayed during recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_rows: Option<u64>,
+    /// Bytes replayed during recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_bytes: Option<u64>,
+    /// Subdivisions triggered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subdivisions: Option<u64>,
+    /// Execution retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_retries: Option<u64>,
+    /// Admission retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_retries: Option<u64>,
+}
+
+/// Hashing-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HashingWorkCounts {
+    /// Hash lookups performed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookups: Option<u64>,
+    /// Probe steps traversed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_steps: Option<u64>,
+    /// Maximum probe chain length observed (maximum fold).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_chain: Option<u64>,
+    /// Routing collisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_collisions: Option<u64>,
+    /// Key-image comparisons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_image_comparisons: Option<u64>,
+    /// Rows rehashed during resize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rehash_rows: Option<u64>,
+}
+
+/// Arrow conversion-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrowWorkCounts {
+    /// Cast batches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cast_batches: Option<u64>,
+    /// Cast rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cast_rows: Option<u64>,
+    /// Physical input bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_input_bytes: Option<u64>,
+    /// Physical output bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_output_bytes: Option<u64>,
+}
+
+/// Metadata-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetadataWorkCounts {
+    /// Granules answered directly from metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_granules: Option<u64>,
+    /// Granules declined by metadata answering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_granules: Option<u64>,
+    /// Rows answered directly from metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_rows: Option<u64>,
+    /// Residual rows scanned after metadata pruning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_scanned_rows: Option<u64>,
+}
+
+/// Condition-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConditionsWorkCounts {
+    /// Known-none condition evaluations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_none: Option<u64>,
+    /// Known-all condition evaluations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_all: Option<u64>,
+    /// Known-mixed condition evaluations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_mixed: Option<u64>,
+    /// Unknown condition evaluations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<u64>,
+    /// Rows reusing cached condition evaluations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_rows: Option<u64>,
+}
+
+/// Execution-owner schema v2 physical observations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionWorkCounts {
+    /// Physical input rows entering execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_input_rows: Option<u64>,
+    /// Rows passing selection predicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_rows: Option<u64>,
+    /// Rows emitted by execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted_rows: Option<u64>,
+    /// Peak active workers observed (maximum fold).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workers: Option<u64>,
+    /// Useful worker overlap observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub useful_overlap: Option<u64>,
+}
+
+/// Terminal execution outcome emitted on a settled profile record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOutcome {
+    /// Query completed and settled successfully.
+    Succeeded,
+    /// Query settled with an execution error.
+    Failed,
+    /// Query settled due to cancellation.
+    Cancelled,
+    /// Profile was dropped before explicit settlement.
+    Abandoned,
+    /// Terminal outcome was not observed.
+    #[default]
+    Unavailable,
+}
+
+/// Execution provenance recorded on a [`WorkDiagnosticsReport`] so control
+/// comparisons validate equivalent workload parameters before emitting deltas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionProvenance {
+    /// Workload identifier (for example `"clickbench"`).
+    pub workload: String,
+    /// Number of dataset partitions selected (`1..=100`).
+    pub files: usize,
+    /// Optional explicit query subset; `None` means all queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queries: Option<Vec<usize>>,
+    /// Configured repetition count per query (cold + warm runs).
+    pub runs: usize,
+    /// Whether the tuned physical layout and compaction mode was enabled.
+    pub tuned: bool,
+    /// Capture mode label (for example `"diagnostics"`, `"profile:cpu"`).
+    pub capture_mode: String,
+    /// Verified dataset row count, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_rows: Option<u64>,
+    /// Optional git commit SHA for the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Whether the working tree had uncommitted modifications.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+}
+
+/// Schema v2 physical observation families parsed alongside v1 counters.
+///
+/// Missing families and fields remain `None` so unobserved work is never
+/// coerced to `0`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkCountsV2 {
+    /// Terminal execution outcome carried by the v2 profile payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<TerminalOutcome>,
+    /// Schema v2 source observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<SourcesWorkCounts>,
+    /// Schema v2 decode observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode: Option<DecodeWorkCounts>,
+    /// Schema v2 dictionary observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dictionary: Option<DictionaryWorkCounts>,
+    /// Schema v2 payload observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<PayloadWorkCounts>,
+    /// Schema v2 spill observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spill: Option<SpillWorkCounts>,
+    /// Schema v2 recovery observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryWorkCounts>,
+    /// Schema v2 hashing observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashing: Option<HashingWorkCounts>,
+    /// Schema v2 Arrow conversion observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow: Option<ArrowWorkCounts>,
+    /// Schema v2 metadata observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetadataWorkCounts>,
+    /// Schema v2 condition observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<ConditionsWorkCounts>,
+    /// Schema v2 execution observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<ExecutionWorkCounts>,
+    /// Per-cache-owner schema v2 observations keyed by canonical owner name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub caches: BTreeMap<String, CacheOwnerWorkCounts>,
+}
+
+impl WorkCountsV2 {
+    /// Returns every observed or declared dotted scalar counter in stable order
+    /// for work-delta comparisons.
+    #[must_use]
+    pub fn named_counters(&self) -> Vec<(String, Option<u64>)> {
+        let mut out = Vec::new();
+        self.push_scalar_families(&mut out);
+        for (owner, cache) in &self.caches {
+            for (name, val) in [
+                ("lookups", cache.lookups),
+                ("hits", cache.hits),
+                ("misses", cache.misses),
+                ("admissions", cache.admissions),
+                ("refusals", cache.refusals),
+                ("rebuilds", cache.rebuilds),
+                ("evictions", cache.evictions),
+                ("retained_start_bytes", cache.retained_start_bytes),
+                ("retained_end_bytes", cache.retained_end_bytes),
+                ("peak_retained_bytes", cache.peak_retained_bytes),
+            ] {
+                if val.is_some() {
+                    out.push((format!("caches.{owner}.{name}"), val));
+                }
+            }
+        }
+        out
+    }
+
+    /// Pushes all non-`None` scalar v2 family fields in deterministic order.
+    fn push_scalar_families(&self, out: &mut Vec<(String, Option<u64>)>) {
+        self.push_scalar_families_a(out);
+        self.push_scalar_families_b(out);
+    }
+
+    /// Pushes `sources`, `decode`, `dictionary`, `payload`, `spill`, and
+    /// `recovery` v2 counters.
+    fn push_scalar_families_a(&self, out: &mut Vec<(String, Option<u64>)>) {
+        if let Some(s) = &self.sources {
+            push_v2_fields(
+                out,
+                "sources",
+                &[
+                    ("acquisitions", s.acquisitions),
+                    ("rebinds", s.rebinds),
+                    ("stream_builds", s.stream_builds),
+                    ("stream_reopens", s.stream_reopens),
+                    ("cursor_resets", s.cursor_resets),
+                ],
+            );
+        }
+        if let Some(d) = &self.decode {
+            push_v2_fields(
+                out,
+                "decode",
+                &[
+                    ("restart_resolutions", d.restart_resolutions),
+                    ("restart_revisits", d.restart_revisits),
+                    ("decoded_values", d.decoded_values),
+                    ("decompressed_bytes", d.decompressed_bytes),
+                    ("fallback_rows", d.fallback_rows),
+                ],
+            );
+        }
+        if let Some(d) = &self.dictionary {
+            push_v2_fields(
+                out,
+                "dictionary",
+                &[
+                    ("evaluated_entries", d.evaluated_entries),
+                    ("expansions", d.expansions),
+                    ("materialized_bytes", d.materialized_bytes),
+                    ("code_lookups", d.code_lookups),
+                    ("reconstructions", d.reconstructions),
+                ],
+            );
+        }
+        if let Some(p) = &self.payload {
+            push_v2_fields(
+                out,
+                "payload",
+                &[
+                    ("requested_rows", p.requested_rows),
+                    ("gathered_rows", p.gathered_rows),
+                    ("materialized_bytes", p.materialized_bytes),
+                    ("winners", p.winners),
+                    ("gather_batches", p.gather_batches),
+                ],
+            );
+        }
+        if let Some(s) = &self.spill {
+            push_v2_fields(
+                out,
+                "spill",
+                &[
+                    ("events", s.events),
+                    ("bytes_written", s.bytes_written),
+                    ("bytes_read", s.bytes_read),
+                    ("partitions", s.partitions),
+                ],
+            );
+        }
+        if let Some(r) = &self.recovery {
+            push_v2_fields(
+                out,
+                "recovery",
+                &[
+                    ("replay_rows", r.replay_rows),
+                    ("replay_bytes", r.replay_bytes),
+                    ("subdivisions", r.subdivisions),
+                    ("execution_retries", r.execution_retries),
+                    ("admission_retries", r.admission_retries),
+                ],
+            );
+        }
+    }
+
+    /// Pushes `hashing`, `arrow`, `metadata`, `conditions`, and `execution` v2
+    /// counters.
+    fn push_scalar_families_b(&self, out: &mut Vec<(String, Option<u64>)>) {
+        if let Some(h) = &self.hashing {
+            push_v2_fields(
+                out,
+                "hashing",
+                &[
+                    ("lookups", h.lookups),
+                    ("probe_steps", h.probe_steps),
+                    ("max_chain", h.max_chain),
+                    ("routing_collisions", h.routing_collisions),
+                    ("key_image_comparisons", h.key_image_comparisons),
+                    ("rehash_rows", h.rehash_rows),
+                ],
+            );
+        }
+        if let Some(a) = &self.arrow {
+            push_v2_fields(
+                out,
+                "arrow",
+                &[
+                    ("cast_batches", a.cast_batches),
+                    ("cast_rows", a.cast_rows),
+                    ("physical_input_bytes", a.physical_input_bytes),
+                    ("physical_output_bytes", a.physical_output_bytes),
+                ],
+            );
+        }
+        if let Some(m) = &self.metadata {
+            push_v2_fields(
+                out,
+                "metadata",
+                &[
+                    ("answered_granules", m.answered_granules),
+                    ("declined_granules", m.declined_granules),
+                    ("answered_rows", m.answered_rows),
+                    ("residual_scanned_rows", m.residual_scanned_rows),
+                ],
+            );
+        }
+        if let Some(c) = &self.conditions {
+            push_v2_fields(
+                out,
+                "conditions",
+                &[
+                    ("known_none", c.known_none),
+                    ("known_all", c.known_all),
+                    ("known_mixed", c.known_mixed),
+                    ("unknown", c.unknown),
+                    ("reused_rows", c.reused_rows),
+                ],
+            );
+        }
+        if let Some(e) = &self.execution {
+            push_v2_fields(
+                out,
+                "execution",
+                &[
+                    ("physical_input_rows", e.physical_input_rows),
+                    ("selected_rows", e.selected_rows),
+                    ("emitted_rows", e.emitted_rows),
+                    ("active_workers", e.active_workers),
+                    ("useful_overlap", e.useful_overlap),
+                ],
+            );
+        }
+    }
+
+    /// Returns `true` when at least one v2 observation field is `Some(_)`.
+    #[must_use]
+    pub fn has_any_counter(&self) -> bool {
+        !self.named_counters().is_empty() || self.caches.values().any(CacheOwnerWorkCounts::has_any)
+    }
+
+    /// Merges `incoming` v2 observations into `self`, flagging `conflict` when
+    /// both records explicitly report differing values for an additive counter.
+    fn merge_from(&mut self, incoming: &Self, conflict: &mut bool) {
+        self.terminal_outcome =
+            merge_terminal_outcome(self.terminal_outcome, incoming.terminal_outcome);
+        self.merge_sources_decode_dict(incoming, conflict);
+        self.merge_payload_spill_recovery_hash(incoming, conflict);
+        self.merge_arrow_meta_cond_exec(incoming, conflict);
+        for (owner, inc_cache) in &incoming.caches {
+            self.caches
+                .entry(owner.clone())
+                .or_default()
+                .merge_from(inc_cache, conflict);
+        }
+    }
+
+    /// Merges `sources`, `decode`, and `dictionary` families from `incoming`.
+    fn merge_sources_decode_dict(&mut self, incoming: &Self, conflict: &mut bool) {
+        if let Some(inc) = &incoming.sources {
+            let t = self.sources.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.acquisitions, inc.acquisitions, conflict);
+            merge_counter_field(&mut t.rebinds, inc.rebinds, conflict);
+            merge_counter_field(&mut t.stream_builds, inc.stream_builds, conflict);
+            merge_counter_field(&mut t.stream_reopens, inc.stream_reopens, conflict);
+            merge_counter_field(&mut t.cursor_resets, inc.cursor_resets, conflict);
+        }
+        if let Some(inc) = &incoming.decode {
+            let t = self.decode.get_or_insert_with(Default::default);
+            merge_counter_field(
+                &mut t.restart_resolutions,
+                inc.restart_resolutions,
+                conflict,
+            );
+            merge_counter_field(&mut t.restart_revisits, inc.restart_revisits, conflict);
+            merge_counter_field(&mut t.decoded_values, inc.decoded_values, conflict);
+            merge_counter_field(&mut t.decompressed_bytes, inc.decompressed_bytes, conflict);
+            merge_counter_field(&mut t.fallback_rows, inc.fallback_rows, conflict);
+        }
+        if let Some(inc) = &incoming.dictionary {
+            let t = self.dictionary.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.evaluated_entries, inc.evaluated_entries, conflict);
+            merge_counter_field(&mut t.expansions, inc.expansions, conflict);
+            merge_counter_field(&mut t.materialized_bytes, inc.materialized_bytes, conflict);
+            merge_counter_field(&mut t.code_lookups, inc.code_lookups, conflict);
+            merge_counter_field(&mut t.reconstructions, inc.reconstructions, conflict);
+        }
+    }
+
+    /// Merges `payload`, `spill`, `recovery`, and `hashing` families from `incoming`.
+    fn merge_payload_spill_recovery_hash(&mut self, incoming: &Self, conflict: &mut bool) {
+        if let Some(inc) = &incoming.payload {
+            let t = self.payload.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.requested_rows, inc.requested_rows, conflict);
+            merge_counter_field(&mut t.gathered_rows, inc.gathered_rows, conflict);
+            merge_counter_field(&mut t.materialized_bytes, inc.materialized_bytes, conflict);
+            merge_counter_field(&mut t.winners, inc.winners, conflict);
+            merge_counter_field(&mut t.gather_batches, inc.gather_batches, conflict);
+        }
+        if let Some(inc) = &incoming.spill {
+            let t = self.spill.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.events, inc.events, conflict);
+            merge_counter_field(&mut t.bytes_written, inc.bytes_written, conflict);
+            merge_counter_field(&mut t.bytes_read, inc.bytes_read, conflict);
+            merge_counter_field(&mut t.partitions, inc.partitions, conflict);
+        }
+        if let Some(inc) = &incoming.recovery {
+            let t = self.recovery.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.replay_rows, inc.replay_rows, conflict);
+            merge_counter_field(&mut t.replay_bytes, inc.replay_bytes, conflict);
+            merge_counter_field(&mut t.subdivisions, inc.subdivisions, conflict);
+            merge_counter_field(&mut t.execution_retries, inc.execution_retries, conflict);
+            merge_counter_field(&mut t.admission_retries, inc.admission_retries, conflict);
+        }
+        if let Some(inc) = &incoming.hashing {
+            let t = self.hashing.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.lookups, inc.lookups, conflict);
+            merge_counter_field(&mut t.probe_steps, inc.probe_steps, conflict);
+            merge_max_field(&mut t.max_chain, inc.max_chain);
+            merge_counter_field(&mut t.routing_collisions, inc.routing_collisions, conflict);
+            merge_counter_field(
+                &mut t.key_image_comparisons,
+                inc.key_image_comparisons,
+                conflict,
+            );
+            merge_counter_field(&mut t.rehash_rows, inc.rehash_rows, conflict);
+        }
+    }
+
+    /// Merges `arrow`, `metadata`, `conditions`, and `execution` families from `incoming`.
+    fn merge_arrow_meta_cond_exec(&mut self, incoming: &Self, conflict: &mut bool) {
+        if let Some(inc) = &incoming.arrow {
+            let t = self.arrow.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.cast_batches, inc.cast_batches, conflict);
+            merge_counter_field(&mut t.cast_rows, inc.cast_rows, conflict);
+            merge_counter_field(
+                &mut t.physical_input_bytes,
+                inc.physical_input_bytes,
+                conflict,
+            );
+            merge_counter_field(
+                &mut t.physical_output_bytes,
+                inc.physical_output_bytes,
+                conflict,
+            );
+        }
+        if let Some(inc) = &incoming.metadata {
+            let t = self.metadata.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.answered_granules, inc.answered_granules, conflict);
+            merge_counter_field(&mut t.declined_granules, inc.declined_granules, conflict);
+            merge_counter_field(&mut t.answered_rows, inc.answered_rows, conflict);
+            merge_counter_field(
+                &mut t.residual_scanned_rows,
+                inc.residual_scanned_rows,
+                conflict,
+            );
+        }
+        if let Some(inc) = &incoming.conditions {
+            let t = self.conditions.get_or_insert_with(Default::default);
+            merge_counter_field(&mut t.known_none, inc.known_none, conflict);
+            merge_counter_field(&mut t.known_all, inc.known_all, conflict);
+            merge_counter_field(&mut t.known_mixed, inc.known_mixed, conflict);
+            merge_counter_field(&mut t.unknown, inc.unknown, conflict);
+            merge_counter_field(&mut t.reused_rows, inc.reused_rows, conflict);
+        }
+        if let Some(inc) = &incoming.execution {
+            let t = self.execution.get_or_insert_with(Default::default);
+            merge_counter_field(
+                &mut t.physical_input_rows,
+                inc.physical_input_rows,
+                conflict,
+            );
+            merge_counter_field(&mut t.selected_rows, inc.selected_rows, conflict);
+            merge_counter_field(&mut t.emitted_rows, inc.emitted_rows, conflict);
+            merge_max_field(&mut t.active_workers, inc.active_workers);
+            merge_counter_field(&mut t.useful_overlap, inc.useful_overlap, conflict);
+        }
+    }
+}
+
 /// Typed work-volume counters captured from one settled `QueryProfile`.
 ///
 /// Each counter is `Option<u64>` so a missing observation cannot silently
@@ -184,52 +904,73 @@ impl EvidenceStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkCounts {
     /// Prepared `<=1,024`-value tiles consumed by `oracle/fused/` execution.
+    #[serde(default)]
     pub prepared_tiles_consumed: Option<u64>,
     /// Fallback/generic decoded spans on unsupported encodings or old editions.
+    #[serde(default)]
     pub generic_decode_spans: Option<u64>,
     /// Selected rows processed in the dictionary code domain without per-row
     /// full-string decoding.
+    #[serde(default)]
     pub code_domain_rows: Option<u64>,
     /// Deferred dictionary-entry materializations (live-code transforms and
     /// deferred `MIN`/`MAX` output).
+    #[serde(default)]
     pub deferred_materializations: Option<u64>,
     /// Selected rows that fell back to full-string processing on
     /// non-dictionary or ineligible inputs.
+    #[serde(default)]
     pub full_string_fallback_rows: Option<u64>,
     /// Rows processed by fused `COUNT(DISTINCT)` riders alongside an aggregate
     /// scan.
+    #[serde(default)]
     pub fused_distinct_rider_rows: Option<u64>,
     /// Group keys admitted by pass 1 of two-pass Top-K grouped admission.
+    #[serde(default)]
     pub two_pass_admitted_keys: Option<u64>,
     /// Rows eliminated in pass 2 of two-pass Top-K grouped admission before
     /// payload accumulation.
+    #[serde(default)]
     pub two_pass_eliminated_rows: Option<u64>,
     /// Two-pass Top-K admission attempts declined because selectivity or
     /// key-cardinality criteria were not met.
+    #[serde(default)]
     pub two_pass_declined: Option<u64>,
     /// Payload rows gathered after ordered Top-K row-index selection.
+    #[serde(default)]
     pub topk_payload_rows_gathered: Option<u64>,
     /// Groups locked early under unordered grouped `LIMIT` execution.
+    #[serde(default)]
     pub unordered_limit_locked_groups: Option<u64>,
     /// Physical scans built during query execution.
+    #[serde(default)]
     pub scans_built: Option<u64>,
     /// Storage files opened during query execution.
+    #[serde(default)]
     pub files_opened: Option<u64>,
     /// Column segments scanned during query execution.
+    #[serde(default)]
     pub segments_scanned: Option<u64>,
     /// Encoded bytes read during query execution.
+    #[serde(default)]
     pub bytes_read: Option<u64>,
     /// Group/distinct hashes computed during query execution.
+    #[serde(default)]
     pub hashes_computed: Option<u64>,
     /// Dictionary slices materialized during query execution.
+    #[serde(default)]
     pub dict_slices_materialized: Option<u64>,
     /// Nanoseconds spent scheduling scan work.
+    #[serde(default)]
     pub scan_schedule_ns: Option<u64>,
     /// Nanoseconds spent decoding storage segments.
+    #[serde(default)]
     pub decode_ns: Option<u64>,
     /// Nanoseconds spent ingesting rows/tiles into operators.
+    #[serde(default)]
     pub ingest_ns: Option<u64>,
     /// Nanoseconds spent merging partial operator states.
+    #[serde(default)]
     pub merge_ns: Option<u64>,
     /// Server process current resident set size in bytes at query settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,13 +979,16 @@ pub struct WorkCounts {
     /// query settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_rss_bytes: Option<u64>,
+    /// Optional schema v2 physical observation families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2: Option<WorkCountsV2>,
     /// Additional phase-specific work counters folded from the settled profile.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, u64>,
 }
 
 impl WorkCounts {
-    /// Returns the 21 additive producer counters (11 REQ-011 work counters,
+    /// Returns the 21 additive producer counters (11 execution work counters,
     /// six substrate counters, four stage timings) in
     /// [`ALL_WORK_COUNTER_KEYS`] order; process RSS is excluded.
     fn producer_counters(&self) -> [(&'static str, Option<u64>); 21] {
@@ -328,12 +1072,13 @@ impl WorkCounts {
     }
 
     /// Returns `true` if at least one producer counter (including an explicit
-    /// `0`) or extra counter was observed on the settled profile.
+    /// `0`), schema v2 counter, or extra counter was observed on the settled profile.
     #[must_use]
-    fn has_any_counter(&self) -> bool {
+    pub fn has_any_counter(&self) -> bool {
         self.producer_counters()
             .iter()
             .any(|(_, value)| value.is_some())
+            || self.v2.as_ref().is_some_and(WorkCountsV2::has_any_counter)
             || !self.extra.is_empty()
     }
 }
@@ -369,6 +1114,8 @@ pub struct SettledProfileRecord {
     pub trace_id: String,
     /// Normalized evidence payload for this settled profile record.
     pub evidence: SettledProfileEvidence,
+    /// Terminal execution outcome reported by the settled profile, if present.
+    pub terminal_outcome: Option<TerminalOutcome>,
     /// True for the query's one settled [`WORK_DIAGNOSTICS_MESSAGE`]
     /// observation; false for supplementary profile lines that only fill
     /// counters.
@@ -387,23 +1134,35 @@ pub struct RepetitionWorkEvidence {
     pub trace_id: Option<String>,
     /// Explicit evidence completeness status.
     pub status: EvidenceStatus,
+    /// Terminal execution outcome reported for this repetition, when observed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_outcome: Option<TerminalOutcome>,
     /// Typed work counts (`None` fields when unobserved).
     pub counts: WorkCounts,
     /// Optional explanation when `status` is not [`EvidenceStatus::Complete`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Optional source provenance describing the log or artifact origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_provenance: Option<String>,
 }
 
 /// Typed ClickBench work-diagnostic artifact written beside CPU profiles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkDiagnosticsReport {
-    /// Forward-compatible schema version (`1`).
+    /// Forward-compatible schema version (`1` or `2`).
     pub schema_version: u32,
     /// Per-repetition work evidence ordered by registration `(query_id, run_idx)`.
     pub repetitions: Vec<RepetitionWorkEvidence>,
     /// Number of settled profile records whose `trace_id` matched no registered
     /// repetition.
     pub unmatched_profile_records: usize,
+    /// Optional source provenance describing where this artifact originated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_provenance: Option<String>,
+    /// Execution provenance used to verify control compatibility before deltas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_provenance: Option<ExecutionProvenance>,
 }
 
 impl WorkDiagnosticsReport {
@@ -471,10 +1230,14 @@ enum RegisteredRepetition {
 #[derive(Debug, Clone)]
 enum SettledState {
     /// Settled profile explicitly reported `unavailable` evidence.
-    Unavailable { detail: Option<String> },
+    Unavailable {
+        terminal_outcome: Option<TerminalOutcome>,
+        detail: Option<String>,
+    },
     /// Settled profile observed counter evidence (complete or partial).
     Observed {
         counts: Box<WorkCounts>,
+        terminal_outcome: Option<TerminalOutcome>,
         partial: bool,
         conflict: bool,
         detail: Option<String>,
@@ -484,15 +1247,22 @@ enum SettledState {
 impl SettledState {
     /// Builds an initial [`SettledState`] from a normalized
     /// [`SettledProfileEvidence`] payload.
-    fn from_evidence(evidence: SettledProfileEvidence) -> Self {
+    fn from_evidence(
+        evidence: SettledProfileEvidence,
+        terminal_outcome: Option<TerminalOutcome>,
+    ) -> Self {
         match evidence {
-            SettledProfileEvidence::Unavailable { detail } => Self::Unavailable { detail },
+            SettledProfileEvidence::Unavailable { detail } => Self::Unavailable {
+                terminal_outcome,
+                detail,
+            },
             SettledProfileEvidence::Observed {
                 counts,
                 partial,
                 detail,
             } => Self::Observed {
                 counts,
+                terminal_outcome,
                 partial,
                 conflict: false,
                 detail,
@@ -503,34 +1273,54 @@ impl SettledState {
     /// Merges an additional [`SettledProfileEvidence`] sharing the same
     /// `trace_id` monotonically, never upgrading `Unavailable` or `Partial`
     /// to `Complete`.
-    fn merge(&mut self, incoming: SettledProfileEvidence) {
+    fn merge(&mut self, incoming: SettledProfileEvidence, inc_outcome: Option<TerminalOutcome>) {
         match incoming {
             SettledProfileEvidence::Unavailable { detail: inc_detail } => {
-                let detail = match self {
-                    Self::Unavailable { detail } | Self::Observed { detail, .. } => detail.take(),
-                }
-                .or(inc_detail);
-                *self = Self::Unavailable { detail };
+                let (merged_outcome, detail) = match self {
+                    Self::Unavailable {
+                        terminal_outcome,
+                        detail,
+                    }
+                    | Self::Observed {
+                        terminal_outcome,
+                        detail,
+                        ..
+                    } => (
+                        merge_terminal_outcome(*terminal_outcome, inc_outcome),
+                        detail.take(),
+                    ),
+                };
+                *self = Self::Unavailable {
+                    terminal_outcome: merged_outcome,
+                    detail: detail.or(inc_detail),
+                };
             }
             SettledProfileEvidence::Observed {
                 counts: inc_counts,
                 partial: inc_partial,
                 detail: inc_detail,
             } => {
-                let Self::Observed {
-                    counts,
-                    partial,
-                    conflict,
-                    detail,
-                } = self
-                else {
-                    return;
+                let (merged_outcome, existing_counts, partial, conflict, detail) = match self {
+                    Self::Unavailable {
+                        terminal_outcome, ..
+                    } => {
+                        *terminal_outcome = merge_terminal_outcome(*terminal_outcome, inc_outcome);
+                        return;
+                    }
+                    Self::Observed {
+                        counts,
+                        terminal_outcome,
+                        partial,
+                        conflict,
+                        detail,
+                    } => (terminal_outcome, counts, partial, conflict, detail),
                 };
+                *merged_outcome = merge_terminal_outcome(*merged_outcome, inc_outcome);
                 *partial |= inc_partial;
                 if detail.is_none() {
                     *detail = inc_detail;
                 }
-                merge_work_counts(counts, *inc_counts, conflict);
+                merge_work_counts(existing_counts, *inc_counts, conflict);
                 if *conflict && detail.is_none() {
                     *detail = Some(
                         "conflicting settled profile records observed for trace_id".to_owned(),
@@ -634,10 +1424,12 @@ impl WorkDiagnosticsCollector {
         }
         match self.settled_by_trace_id.get_mut(&trace_id) {
             None => {
-                self.settled_by_trace_id
-                    .insert(trace_id, SettledState::from_evidence(record.evidence));
+                self.settled_by_trace_id.insert(
+                    trace_id,
+                    SettledState::from_evidence(record.evidence, record.terminal_outcome),
+                );
             }
-            Some(existing) => existing.merge(record.evidence),
+            Some(existing) => existing.merge(record.evidence, record.terminal_outcome),
         }
     }
 
@@ -648,23 +1440,6 @@ impl WorkDiagnosticsCollector {
                 self.ingest_settled_record(record);
             }
         }
-    }
-
-    /// Reads `server_log_path` after server shutdown and ingests all settled
-    /// profile records found in it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `server_log_path` cannot be read.
-    pub fn ingest_log_file(&mut self, server_log_path: &Path) -> Result<(), String> {
-        let content = fs::read_to_string(server_log_path).map_err(|error| {
-            format!(
-                "read server log {} for work diagnostics: {error}",
-                server_log_path.display()
-            )
-        })?;
-        self.ingest_log_lines(content.lines());
-        Ok(())
     }
 
     /// Joins every registered repetition against ingested settled profiles by
@@ -698,16 +1473,22 @@ impl WorkDiagnosticsCollector {
                     trace_id,
                     reason,
                 } => {
-                    if let Some(id) = trace_id.as_deref() {
+                    let matched_outcome = trace_id.as_deref().and_then(|id| {
                         matched_trace_ids.insert(id);
-                    }
+                        self.settled_by_trace_id.get(id).and_then(|entry| {
+                            let shared = shared_trace_ids.contains(id);
+                            self.classify(id, entry, shared).1
+                        })
+                    });
                     repetitions.push(RepetitionWorkEvidence {
                         query_id: *query_id,
                         run_idx: *run_idx,
-                        trace_id: None,
+                        trace_id: trace_id.clone(),
                         status: EvidenceStatus::NotApplicable,
+                        terminal_outcome: matched_outcome,
                         counts: WorkCounts::default(),
                         reason: Some(reason.clone()),
+                        source_provenance: None,
                     });
                 }
                 RegisteredRepetition::Tagged {
@@ -715,7 +1496,7 @@ impl WorkDiagnosticsCollector {
                     run_idx,
                     trace_id,
                 } => {
-                    let (status, counts, reason) =
+                    let (status, terminal_outcome, counts, reason) =
                         if let Some(entry) = self.settled_by_trace_id.get(trace_id.as_str()) {
                             matched_trace_ids.insert(trace_id.as_str());
                             let shared = shared_trace_ids.contains(trace_id.as_str());
@@ -723,6 +1504,7 @@ impl WorkDiagnosticsCollector {
                         } else {
                             (
                                 EvidenceStatus::Unavailable,
+                                None,
                                 WorkCounts::default(),
                                 Some("no settled QueryProfile record matched trace_id".to_owned()),
                             )
@@ -732,8 +1514,10 @@ impl WorkDiagnosticsCollector {
                         run_idx: *run_idx,
                         trace_id: Some(trace_id.clone()),
                         status,
+                        terminal_outcome,
                         counts,
                         reason,
+                        source_provenance: None,
                     });
                 }
             }
@@ -752,6 +1536,8 @@ impl WorkDiagnosticsCollector {
             schema_version: WORK_DIAGNOSTICS_SCHEMA_VERSION,
             repetitions,
             unmatched_profile_records,
+            source_provenance: None,
+            execution_provenance: None,
         }
     }
 }
@@ -769,24 +1555,40 @@ impl WorkDiagnosticsCollector {
         trace_id: &str,
         entry: &SettledState,
         shared: bool,
-    ) -> (EvidenceStatus, WorkCounts, Option<String>) {
-        let (counts, partial, detail) = match entry {
-            SettledState::Unavailable { detail } => {
+    ) -> (
+        EvidenceStatus,
+        Option<TerminalOutcome>,
+        WorkCounts,
+        Option<String>,
+    ) {
+        let (counts, terminal_outcome, partial, detail) = match entry {
+            SettledState::Unavailable {
+                terminal_outcome,
+                detail,
+            } => {
                 return (
                     EvidenceStatus::Unavailable,
+                    *terminal_outcome,
                     WorkCounts::default(),
                     detail.clone(),
                 );
             }
             SettledState::Observed {
                 counts,
+                terminal_outcome,
                 partial,
                 conflict,
                 detail,
-            } => (counts, *partial || *conflict, detail),
+            } => (counts, *terminal_outcome, *partial || *conflict, detail),
         };
-        let partial_because =
-            |reason: Option<String>| (EvidenceStatus::Partial, (**counts).clone(), reason);
+        let partial_because = |reason: Option<String>| {
+            (
+                EvidenceStatus::Partial,
+                terminal_outcome,
+                (**counts).clone(),
+                reason,
+            )
+        };
         if partial {
             return partial_because(detail.clone());
         }
@@ -805,6 +1607,7 @@ impl WorkDiagnosticsCollector {
             });
             return (
                 EvidenceStatus::Unavailable,
+                terminal_outcome,
                 WorkCounts::default(),
                 Some(reason),
             );
@@ -816,7 +1619,12 @@ impl WorkDiagnosticsCollector {
                 missing.join(", ")
             )));
         }
-        (EvidenceStatus::Complete, (**counts).clone(), None)
+        (
+            EvidenceStatus::Complete,
+            terminal_outcome,
+            (**counts).clone(),
+            None,
+        )
     }
 }
 
@@ -962,6 +1770,36 @@ fn fmt_opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
+/// Reads a `work_diagnostics.json` artifact accepting both schema v1 and v2.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, fails JSON deserialization, or
+/// carries an unsupported `schema_version`.
+pub fn load_work_diagnostics_json(path: &Path) -> Result<WorkDiagnosticsReport, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|error| format!("read work diagnostics artifact {}: {error}", path.display()))?;
+    let mut report: WorkDiagnosticsReport = serde_json::from_str(&raw).map_err(|error| {
+        format!(
+            "parse work diagnostics artifact {}: {error}",
+            path.display()
+        )
+    })?;
+    if report.schema_version != WORK_DIAGNOSTICS_SCHEMA_VERSION
+        && report.schema_version != WORK_DIAGNOSTICS_SCHEMA_VERSION_V2
+    {
+        return Err(format!(
+            "unsupported work diagnostics schema_version {} in {}; expected {WORK_DIAGNOSTICS_SCHEMA_VERSION} or {WORK_DIAGNOSTICS_SCHEMA_VERSION_V2}",
+            report.schema_version,
+            path.display()
+        ));
+    }
+    if report.source_provenance.is_none() {
+        report.source_provenance = Some(path.display().to_string());
+    }
+    Ok(report)
+}
+
 /// Parses an explicit `evidence_status` string emitted on a settled profile
 /// log line into [`EvidenceStatus`].
 fn parse_evidence_status(value: &str) -> Option<EvidenceStatus> {
@@ -971,7 +1809,9 @@ fn parse_evidence_status(value: &str) -> Option<EvidenceStatus> {
         Some(EvidenceStatus::Partial)
     } else if value.eq_ignore_ascii_case("unavailable") {
         Some(EvidenceStatus::Unavailable)
-    } else if value.eq_ignore_ascii_case("not_applicable") {
+    } else if value.eq_ignore_ascii_case("not_applicable")
+        || value.eq_ignore_ascii_case("inapplicable")
+    {
         Some(EvidenceStatus::NotApplicable)
     } else {
         None
@@ -1021,6 +1861,12 @@ fn merge_work_counts(target: &mut WorkCounts, incoming: WorkCounts, conflict: &m
                 .map_or(incoming_peak, |prev| prev.max(incoming_peak)),
         );
     }
+    if let Some(inc_v2) = incoming.v2 {
+        target
+            .v2
+            .get_or_insert_with(WorkCountsV2::default)
+            .merge_from(&inc_v2, conflict);
+    }
     for (key, value) in incoming.extra {
         match target.extra.get(&key) {
             None => {
@@ -1032,6 +1878,40 @@ fn merge_work_counts(target: &mut WorkCounts, incoming: WorkCounts, conflict: &m
     }
 }
 
+/// Parses a `terminal_outcome` string (snake_case or Debug variant name) into
+/// [`TerminalOutcome`].
+fn parse_terminal_outcome(value: &str) -> Option<TerminalOutcome> {
+    if value.eq_ignore_ascii_case("succeeded") {
+        Some(TerminalOutcome::Succeeded)
+    } else if value.eq_ignore_ascii_case("failed") {
+        Some(TerminalOutcome::Failed)
+    } else if value.eq_ignore_ascii_case("cancelled") {
+        Some(TerminalOutcome::Cancelled)
+    } else if value.eq_ignore_ascii_case("abandoned") {
+        Some(TerminalOutcome::Abandoned)
+    } else if value.eq_ignore_ascii_case("unavailable") {
+        Some(TerminalOutcome::Unavailable)
+    } else {
+        None
+    }
+}
+
+/// Folds two optional [`TerminalOutcome`] values monotonically so non-success
+/// terminal outcomes override `Succeeded` and observed outcomes override
+/// `Unavailable`.
+const fn merge_terminal_outcome(
+    existing: Option<TerminalOutcome>,
+    incoming: Option<TerminalOutcome>,
+) -> Option<TerminalOutcome> {
+    match (existing, incoming) {
+        (None, other) | (other, None) => other,
+        (Some(TerminalOutcome::Unavailable), Some(next)) => Some(next),
+        (Some(prev), Some(TerminalOutcome::Unavailable)) => Some(prev),
+        (Some(TerminalOutcome::Succeeded), Some(next)) => Some(next),
+        (Some(prev), _) => Some(prev),
+    }
+}
+
 /// Normalizes parsed log-line fields into a [`SettledProfileRecord`] once at
 /// the parser boundary so `Unavailable` records cannot carry counts and
 /// `Partial` records carry consistent status and fallback detail.
@@ -1039,9 +1919,14 @@ fn build_settled_profile_record(
     trace_id: String,
     counts: WorkCounts,
     evidence_status: Option<EvidenceStatus>,
+    terminal_outcome: Option<TerminalOutcome>,
     remote_contribution_missing: bool,
     detail: Option<String>,
 ) -> SettledProfileRecord {
+    let terminal_outcome = merge_terminal_outcome(
+        terminal_outcome,
+        counts.v2.as_ref().and_then(|v2| v2.terminal_outcome),
+    );
     let evidence = if evidence_status == Some(EvidenceStatus::Unavailable) {
         SettledProfileEvidence::Unavailable {
             detail: detail.or_else(|| {
@@ -1069,7 +1954,29 @@ fn build_settled_profile_record(
     SettledProfileRecord {
         trace_id,
         evidence,
+        terminal_outcome,
         settled: false,
+    }
+}
+
+/// Appends every `Some` `(prefix.name, value)` pair to `out`.
+fn push_v2_fields(
+    out: &mut Vec<(String, Option<u64>)>,
+    prefix: &str,
+    items: &[(&str, Option<u64>)],
+) {
+    for &(name, val) in items {
+        if val.is_some() {
+            out.push((format!("{prefix}.{name}"), val));
+        }
+    }
+}
+
+/// Merges one optional maximum-valued counter from a secondary record sharing
+/// the same `trace_id`, retaining the larger observed value.
+fn merge_max_field(target: &mut Option<u64>, incoming: Option<u64>) {
+    if let Some(next) = incoming {
+        *target = Some(target.map_or(next, |prev| prev.max(next)));
     }
 }
 
@@ -1124,7 +2031,10 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
         .iter()
         .any(|key| lookup_json_field(obj, fields, key).is_some())
         || lookup_json_field(obj, fields, "profile").is_some()
-        || lookup_json_field(obj, fields, "evidence_status").is_some();
+        || lookup_json_field(obj, fields, "profile_v2").is_some()
+        || lookup_json_field(obj, fields, "evidence_status").is_some()
+        || lookup_json_field(obj, fields, "evidence_completeness").is_some()
+        || lookup_json_field(obj, fields, "terminal_outcome").is_some();
 
     if !has_work_fields
         && !is_oracle_profile_marker(message)
@@ -1142,6 +2052,9 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
     if let Some(profile_str) = lookup_json_str(obj, fields, "profile") {
         apply_profile_events_blob(&profile_str, &mut counts);
     }
+    if let Some(v2_val) = lookup_json_field(obj, fields, "profile_v2") {
+        counts.v2 = parse_profile_v2_value(v2_val);
+    }
     for key in ALL_WORK_COUNTER_KEYS {
         if let Some(v) = lookup_json_u64(obj, fields, key) {
             set_named_counter(key, v, &mut counts);
@@ -1154,13 +2067,34 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
         .unwrap_or(false);
     let detail =
         lookup_json_str(obj, fields, "detail").or_else(|| lookup_json_str(obj, fields, "reason"));
-    let evidence_status =
-        lookup_json_str(obj, fields, "evidence_status").and_then(|s| parse_evidence_status(&s));
+    let evidence_status = lookup_json_str(obj, fields, "evidence_status")
+        .or_else(|| lookup_json_str(obj, fields, "evidence_completeness"))
+        .and_then(|s| parse_evidence_status(&s));
+    let terminal_outcome =
+        lookup_json_str(obj, fields, "terminal_outcome").and_then(|s| parse_terminal_outcome(&s));
 
-    let mut record =
-        build_settled_profile_record(trace_id, counts, evidence_status, remote_missing, detail);
+    let mut record = build_settled_profile_record(
+        trace_id,
+        counts,
+        evidence_status,
+        terminal_outcome,
+        remote_missing,
+        detail,
+    );
     record.settled = message.contains(WORK_DIAGNOSTICS_MESSAGE);
     Some(record)
+}
+
+/// Parses an embedded JSON `profile_v2` object or JSON string into
+/// [`WorkCountsV2`], leaving omitted fields as `None`.
+fn parse_profile_v2_value(value: &serde_json::Value) -> Option<WorkCountsV2> {
+    if value.is_object() {
+        return serde_json::from_value::<WorkCountsV2>(value.clone()).ok();
+    }
+    if let Some(raw) = value.as_str() {
+        return serde_json::from_str::<WorkCountsV2>(raw).ok();
+    }
+    None
 }
 
 /// Looks up a field in `fields`, top-level `obj`, `obj.span`, or `obj.spans`.
@@ -1275,7 +2209,10 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
         || line.contains("oracle_query_profile");
     let has_diagnostic_kv = kvs.iter().any(|(k, _)| {
         *k == "evidence_status"
+            || *k == "evidence_completeness"
+            || *k == "terminal_outcome"
             || *k == "profile"
+            || *k == "profile_v2"
             || ALL_WORK_COUNTER_KEYS
                 .iter()
                 .any(|key| *k == *key || k.rsplit_once('.').is_some_and(|(_, s)| s == *key))
@@ -1292,12 +2229,20 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
 
     let mut counts = WorkCounts::default();
     let mut evidence_status: Option<EvidenceStatus> = None;
+    let mut terminal_outcome: Option<TerminalOutcome> = None;
     let mut remote_missing = false;
     let mut detail: Option<String> = None;
 
     for (key, value) in &kvs {
         match *key {
             "profile" => apply_profile_events_blob(value, &mut counts),
+            "profile_v2" => {
+                if let Ok(parsed) =
+                    serde_json::from_str::<WorkCountsV2>(&value.replace("\\\"", "\""))
+                {
+                    counts.v2 = Some(parsed);
+                }
+            }
             PREPARED_TILES_CONSUMED_KEY
             | GENERIC_DECODE_SPANS_KEY
             | CODE_DOMAIN_ROWS_KEY
@@ -1330,9 +2275,13 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
                     remote_missing = true;
                 }
             }
-            "evidence_status" => {
+            "evidence_status" | "evidence_completeness" => {
                 evidence_status =
                     merge_evidence_status(evidence_status, parse_evidence_status(value));
+            }
+            "terminal_outcome" => {
+                terminal_outcome =
+                    merge_terminal_outcome(terminal_outcome, parse_terminal_outcome(value));
             }
             "detail" | "reason" if !value.is_empty() => {
                 detail = Some((*value).to_owned());
@@ -1343,8 +2292,14 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
         }
     }
 
-    let mut record =
-        build_settled_profile_record(trace_id, counts, evidence_status, remote_missing, detail);
+    let mut record = build_settled_profile_record(
+        trace_id,
+        counts,
+        evidence_status,
+        terminal_outcome,
+        remote_missing,
+        detail,
+    );
     record.settled = line.contains(WORK_DIAGNOSTICS_MESSAGE);
     Some(record)
 }
